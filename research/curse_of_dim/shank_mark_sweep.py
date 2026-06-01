@@ -28,7 +28,6 @@ import numpy as np
 
 from non_local_detector.models.decoder import ClusterlessDecoder
 from non_local_detector.simulate import ClusterlessSimOutput
-from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.mearec_placefield_simulation import (
     FeatureTransform,
     MearecPlacefieldSimOutput,
@@ -407,23 +406,6 @@ def _make_shank_mark_sim(
     )
 
 
-def _make_analytic_sim(
-    *,
-    n_tetrodes: int,
-    sampling_frequency: int,
-    n_runs: int,
-    seed: int,
-) -> ClusterlessSimOutput:
-    place_field_means = np.linspace(0.0, 175.0, n_tetrodes * 4, endpoint=False)
-    return make_simulated_run_data(
-        n_tetrodes=n_tetrodes,
-        place_field_means=place_field_means,
-        sampling_frequency=sampling_frequency,
-        n_runs=n_runs,
-        seed=seed,
-    )
-
-
 def _transform_specs(
     max_feature_dim: int,
     *,
@@ -550,76 +532,43 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
     results: list[SweepResult] = []
     condition_filter = set(args.condition or [])
     seeds = args.seeds if args.seeds is not None else (args.seed,)
-    # Real MEArec/.npz templates (one unit×contact matrix reused across the
-    # contacts sweep via column subselection). Conditions whose full-probe
-    # geometry does not match the template are skipped (see _geometry_matches).
-    template_amplitudes = None
+    # Real MEArec/.npz templates are MANDATORY (the synthetic point-source model
+    # was removed): one unit×contact amplitude matrix is reused across the
+    # contacts sweep via column subselection. Conditions whose full-probe geometry
+    # does not match the template are skipped.
+    if not getattr(args, "template_npz", None):
+        raise ValueError(
+            "A --template-npz amplitude source is required (the synthetic "
+            "point-source model was removed). Generate real biophysical templates "
+            "with mearec_gen_polymer.py / mearec_gen_dense.py first."
+        )
+    template_amplitudes = load_npz_template_amplitudes(args.template_npz)
     template_positions = None
-    if getattr(args, "template_npz", None):
-        template_amplitudes = load_npz_template_amplitudes(args.template_npz)
-        with np.load(args.template_npz, allow_pickle=True) as data:
-            has_positions = "contact_positions" in data.files
-            if has_positions:
-                template_positions = np.asarray(data["contact_positions"], dtype=float)[
-                    :, :2
-                ]
-        if not has_positions and not args.allow_unchecked_template_geometry:
-            raise ValueError(
-                f"{args.template_npz} has no 'contact_positions', so its geometry "
-                "cannot be checked against a condition's probe. Regenerate the .npz "
-                "with contact_positions, or pass --allow-unchecked-template-geometry "
-                "to bypass (NOT recommended)."
-            )
+    with np.load(args.template_npz, allow_pickle=True) as data:
+        has_positions = "contact_positions" in data.files
+        if has_positions:
+            template_positions = np.asarray(data["contact_positions"], dtype=float)[
+                :, :2
+            ]
+    if not has_positions and not args.allow_unchecked_template_geometry:
+        raise ValueError(
+            f"{args.template_npz} has no 'contact_positions', so its geometry "
+            "cannot be checked against a condition's probe. Regenerate the .npz "
+            "with contact_positions, or pass --allow-unchecked-template-geometry "
+            "to bypass (NOT recommended)."
+        )
 
-    # Per-row provenance: shank-mark rows are labeled by what actually drove their
-    # amplitudes (npz templates vs the analytic physics model), so an
-    # --include-analytic run does not mislabel its analytic baseline rows.
-    shank_source = (
-        f"npz:{Path(args.template_npz).name}"
-        if template_amplitudes is not None
-        else "physics"
-    )
+    shank_source = f"npz:{Path(args.template_npz).name}"
     # Count conditions whose geometry actually matched the templates, so a
     # --template-npz run that matched ZERO conditions fails loudly instead of
-    # silently decoding nothing with the templates. Only meaningful when geometry
-    # checking is ON (template_positions is not None); with
-    # --allow-unchecked-template-geometry every condition decodes unchecked, so
-    # the counter stays 0 by design and the final guard is skipped.
+    # silently decoding nothing. Only meaningful when geometry checking is ON
+    # (template_positions is not None); with --allow-unchecked-template-geometry
+    # every condition decodes unchecked, so the counter stays 0 by design.
     matched_template_conditions = 0
 
     for seed in seeds:
         if len(seeds) > 1:
             print(f"SEED {seed}")
-
-        if args.include_analytic:
-            condition = SweepCondition(
-                name="analytic_tetrodes_4x4",
-                layout_name="analytic_tetrode_marks",
-                contacts_per_shank=4,
-                n_shanks=4,
-                total_contacts=16,
-                simulator="analytic",
-            )
-            if not condition_filter or condition.name in condition_filter:
-                sim = _make_analytic_sim(
-                    n_tetrodes=4,
-                    sampling_frequency=args.sampling_frequency,
-                    n_runs=args.n_runs,
-                    seed=seed,
-                )
-                for spec in _transform_specs(
-                    4,
-                    include_physics=False,
-                    bandwidth_sweep=args.bandwidth_sweep,
-                    raw_waveform_stds=args.raw_waveform_stds,
-                    scaled_waveform_stds=args.scaled_waveform_stds,
-                    pca_components=args.pca_components,
-                ):
-                    results.append(
-                        _run_one_result(
-                            sim, condition, spec, args, seed, template_source="analytic"
-                        )
-                    )
 
         for condition, layout in _planned_conditions(args.quick):
             if condition_filter and condition.name not in condition_filter:
@@ -817,7 +766,6 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=OUT)
     parser.add_argument("--quick", action="store_true")
-    parser.add_argument("--include-analytic", action="store_true")
     parser.add_argument(
         "--condition",
         action="append",

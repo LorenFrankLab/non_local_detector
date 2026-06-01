@@ -24,22 +24,25 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 
 | Script | Purpose |
 |---|---|
-| `shank_mark_sweep.py` | Main experiment. Sweeps contacts-per-shank for the polymer / Neuropixels / tetrode layouts on the package shank-mark simulator; fits feature transforms (raw / pca / whiten / physics) on encoding spikes only; decodes held-out bins; writes JSON with accuracy, calibration, mark-space NN distances, and effective KDE sample size. `--bandwidth-sweep` adds the σ grid. |
+| `shank_mark_sweep.py` | Main experiment. Sweeps contacts-per-shank for the polymer / Neuropixels / tetrode layouts; fits feature transforms (raw / pca / whiten / physics) on encoding spikes only; decodes held-out bins; writes JSON with accuracy, calibration, mark-space NN distances, and effective KDE sample size. **`--template-npz` is REQUIRED** (the synthetic point-source model was removed — see below). `--bandwidth-sweep` adds the σ grid. |
 | `summarize_shank_mark_sweep.py` | Reduce a sweep JSON to per-condition best-over-bandwidth summaries. |
-| `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec on a built-in probe (e.g. Neuropixels-128). **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). |
+| `plot_polymer_marks_and_decode.py` | Visualize an 8-channel polymer shank's clusterless marks (real MEArec templates) and a held-out decode. |
+| `plot_realistic_marks.py` | Render a tetrode lower-triangular mark matrix with the realism knobs on (hash + shared gain + unit overlap) to compare against a real tetrode observation model. |
+| `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec on a built-in probe (e.g. Neuropixels-128, tetrode). **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). |
 | `mearec_gen_polymer.py` | Generate a real polymer 4-shank template set: biophysical templates on a 32-contact polymer shank, assembled into the 128c/4-shank polymer layout. Saves audit metadata (chosen units, MEArec/NEURON versions, params). **Python 3.11 env.** |
+
+> **MEArec-only (2026-06-01).** The synthetic point-source amplitude model was
+> removed: `make_mearec_placefield_run_data` and `shank_mark_sweep.py` now
+> require a real template source (an `.npz` from the generators, a MEArec `.h5`,
+> or an explicit amplitude array). The simulator layers place-field firing and a
+> realistic mark-variability model (shared gain, hash, unit overlap) on top of
+> those templates. Templates must be geometry-consistent with the harness probe
+> layout; the polymer set is, the prior Neuropixels set is not (see the doc).
 
 ## Reproduce
 
 ```bash
-# Full shank-independent bandwidth sweep
-uv run python research/curse_of_dim/shank_mark_sweep.py \
-    --bandwidth-sweep --n-runs 6 --n-units-per-shank 4 --decode-stride 8 \
-    --output research/curse_of_dim/_results_shank_mark_sweep_full_bandwidth.json
-uv run python research/curse_of_dim/summarize_shank_mark_sweep.py \
-    research/curse_of_dim/_results_shank_mark_sweep_full_bandwidth.json
-
-# Biophysical templates (separate Python 3.11 env)
+# Biophysical templates (separate Python 3.11 env) — REQUIRED before any sweep
 uv run --no-project --python 3.11 \
     --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with numpy \
     python research/curse_of_dim/mearec_gen_dense.py Neuropixels-128 13 8
@@ -53,6 +56,12 @@ uv run python research/curse_of_dim/shank_mark_sweep.py \
     --bandwidth-sweep --n-units-per-shank 4 --n-runs 4 --decode-stride 10 \
     --condition polymer_4x8 --condition polymer_4x16 --condition polymer_4x32 \
     --output research/curse_of_dim/_results_mearec_polymer.json
+uv run python research/curse_of_dim/summarize_shank_mark_sweep.py \
+    research/curse_of_dim/_results_mearec_polymer.json
+
+# Marks + decode figures (real templates)
+uv run python research/curse_of_dim/plot_polymer_marks_and_decode.py
+uv run python research/curse_of_dim/plot_realistic_marks.py
 ```
 
 ## Notes

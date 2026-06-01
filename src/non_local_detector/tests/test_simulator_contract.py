@@ -28,6 +28,30 @@ from non_local_detector.simulate.probe_layouts import (
 )
 
 
+def _demo_template_amplitudes(layout, n_units_per_shank, *, seed=0):
+    """Explicit unit×contact template amplitudes for exercising the simulator.
+
+    The synthetic point-source amplitude model was removed, so the simulator
+    requires a real template source; tests pass these arbitrary-but-structured
+    amplitudes (each unit peaks on a contact of its assigned shank so peak
+    routing is unambiguous and exactly ``n_units_per_shank`` units land on each
+    shank). Shape: ``(n_units_per_shank * n_shanks, layout.n_contacts)``, matching
+    the layout passed as ``probe_layout``.
+    """
+    rng = np.random.default_rng(seed)
+    shank_ids = layout.shank_ids
+    n_units = n_units_per_shank * len(shank_ids)
+    column_shank = np.asarray([c.shank_id for c in layout.contacts])
+    amps = rng.uniform(1.0, 5.0, size=(n_units, layout.n_contacts))
+    for unit in range(n_units):
+        target = shank_ids[unit // n_units_per_shank]
+        cols = np.flatnonzero(column_shank == target)
+        profile = rng.uniform(40.0, 120.0, size=cols.size)
+        profile[rng.integers(cols.size)] += 150.0  # clear peak for routing
+        amps[unit, cols] = profile
+    return amps
+
+
 def test_shapes_and_lengths_per_electrode() -> None:
     """Verify output shapes and per-electrode array lengths match."""
     n_tetrodes = 3
@@ -342,6 +366,7 @@ def test_mearec_placefield_shank_mark_contract() -> None:
     sim = make_mearec_placefield_run_data(
         probe_layout=layout,
         n_units_per_shank=2,
+        unit_contact_amplitudes=_demo_template_amplitudes(layout, 2),
         sampling_frequency=500,
         n_runs=1,
         max_rate=30.0,
@@ -375,9 +400,11 @@ def test_mearec_placefield_shank_mark_contract() -> None:
 
 def test_mearec_placefield_deterministic_seed() -> None:
     """Same seed produces identical shank-mark simulations."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(4)
     kwargs = {
-        "probe_layout": polymer_probe_layout().subsample_contacts_per_shank(4),
+        "probe_layout": layout,
         "n_units_per_shank": 2,
+        "unit_contact_amplitudes": _demo_template_amplitudes(layout, 2),
         "sampling_frequency": 500,
         "n_runs": 1,
         "max_rate": 25.0,
@@ -400,12 +427,15 @@ def test_mearec_placefield_deterministic_seed() -> None:
 
 def test_mearec_placefield_variable_contacts_per_shank() -> None:
     """Feature dimensionality follows the selected contact count."""
+    full = polymer_probe_layout()
+    amps = _demo_template_amplitudes(full, 1)
     reference_times = None
     for n_contacts in (4, 8, 16):
         sim = make_mearec_placefield_run_data(
-            probe_layout=polymer_probe_layout(),
+            probe_layout=full,
             contacts_per_shank=n_contacts,
             n_units_per_shank=1,
+            unit_contact_amplitudes=amps,
             sampling_frequency=500,
             n_runs=1,
             max_rate=30.0,
@@ -469,9 +499,11 @@ def test_template_amplitudes_shape_validation() -> None:
 
 def test_mark_transforms_for_shank_features() -> None:
     """Basic feature transforms produce decoder-shaped shank lists."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
     sim = make_mearec_placefield_run_data(
-        probe_layout=polymer_probe_layout().subsample_contacts_per_shank(8),
+        probe_layout=layout,
         n_units_per_shank=2,
+        unit_contact_amplitudes=_demo_template_amplitudes(layout, 2),
         sampling_frequency=500,
         n_runs=1,
         max_rate=30.0,
@@ -648,7 +680,13 @@ def test_load_npz_template_amplitudes_roundtrip(tmp_path) -> None:
 def test_place_soma_coupling_shuffled_permutes_centers() -> None:
     """'shuffled' reorders place centers (same set) vs 'ordered'."""
     layout = polymer_probe_layout().subsample_contacts_per_shank(8)
-    common = {"probe_layout": layout, "n_units_per_shank": 4, "n_runs": 1, "seed": 2}
+    common = {
+        "probe_layout": layout,
+        "n_units_per_shank": 4,
+        "unit_contact_amplitudes": _demo_template_amplitudes(layout, 4),
+        "n_runs": 1,
+        "seed": 2,
+    }
     ordered = make_mearec_placefield_run_data(**common, place_soma_coupling="ordered")
     shuffled = make_mearec_placefield_run_data(**common, place_soma_coupling="shuffled")
     pc_o = ordered.ground_truth.unit_place_field_centers
@@ -663,6 +701,7 @@ def test_max_visible_contacts_sparsifies_clean_marks() -> None:
     sim = make_mearec_placefield_run_data(
         probe_layout=layout,
         n_units_per_shank=4,
+        unit_contact_amplitudes=_demo_template_amplitudes(layout, 4),
         n_runs=1,
         seed=2,
         max_visible_contacts=3,
@@ -675,7 +714,13 @@ def test_max_visible_contacts_sparsifies_clean_marks() -> None:
 def test_realistic_noise_knobs_validate_and_change_output() -> None:
     """Noise knobs reject negatives and change the simulated marks."""
     layout = polymer_probe_layout().subsample_contacts_per_shank(8)
-    common = {"probe_layout": layout, "n_units_per_shank": 4, "n_runs": 1, "seed": 2}
+    common = {
+        "probe_layout": layout,
+        "n_units_per_shank": 4,
+        "unit_contact_amplitudes": _demo_template_amplitudes(layout, 4),
+        "n_runs": 1,
+        "seed": 2,
+    }
     base = make_mearec_placefield_run_data(**common)
     noisy = make_mearec_placefield_run_data(
         **common, common_mode_noise_std=20.0, template_jitter_std=0.3
@@ -696,7 +741,13 @@ def test_hash_population_adds_untuned_low_amplitude_spikes() -> None:
     amplitude than the isolated units, and (4) span the track (not place-tuned).
     """
     layout = polymer_probe_layout().subsample_contacts_per_shank(8)
-    common = {"probe_layout": layout, "n_units_per_shank": 4, "n_runs": 2, "seed": 3}
+    common = {
+        "probe_layout": layout,
+        "n_units_per_shank": 4,
+        "unit_contact_amplitudes": _demo_template_amplitudes(layout, 4),
+        "n_runs": 2,
+        "seed": 3,
+    }
     base = make_mearec_placefield_run_data(**common)
     hashed = make_mearec_placefield_run_data(
         **common, hash_rate=150.0, hash_amplitude=40.0
@@ -738,7 +789,13 @@ def test_hash_population_adds_untuned_low_amplitude_spikes() -> None:
 def test_unit_overlap_reduces_template_separation() -> None:
     """`unit_overlap` blends unit templates together so their marks overlap."""
     layout = polymer_probe_layout().subsample_contacts_per_shank(8)
-    common = {"probe_layout": layout, "n_units_per_shank": 6, "n_runs": 1, "seed": 4}
+    common = {
+        "probe_layout": layout,
+        "n_units_per_shank": 6,
+        "unit_contact_amplitudes": _demo_template_amplitudes(layout, 6),
+        "n_runs": 1,
+        "seed": 4,
+    }
 
     def mean_pairwise_template_distance(sim) -> float:
         dists = []
@@ -769,9 +826,11 @@ def test_amplitude_nuisance_creates_cross_contact_ridge() -> None:
     widening the spread of the per-spike amplitude vector's L2 norm — i.e. it
     pushes mass along the diagonal ridge rather than into a round blob.
     """
+    tetrode = tetrode_probe_layout()
     common = {
-        "probe_layout": tetrode_probe_layout(),
+        "probe_layout": tetrode,
         "n_units_per_shank": 1,
+        "unit_contact_amplitudes": _demo_template_amplitudes(tetrode, 1),
         "n_runs": 3,
         "seed": 5,
     }
@@ -824,7 +883,13 @@ def test_apply_mark_transform_rejects_column_count_mismatch() -> None:
 def test_amplitude_nuisance_changes_output_and_rejects_negative() -> None:
     """Per-spike amplitude nuisance scales marks and must be non-negative."""
     layout = polymer_probe_layout().subsample_contacts_per_shank(8)
-    common = {"probe_layout": layout, "n_units_per_shank": 4, "n_runs": 1, "seed": 7}
+    common = {
+        "probe_layout": layout,
+        "n_units_per_shank": 4,
+        "unit_contact_amplitudes": _demo_template_amplitudes(layout, 4),
+        "n_runs": 1,
+        "seed": 7,
+    }
     base = make_mearec_placefield_run_data(**common)
     jittered = make_mearec_placefield_run_data(**common, amplitude_nuisance_log_std=0.5)
     assert not np.array_equal(

@@ -1,0 +1,50 @@
+beta_distr_params:
+- 1.5
+- 5
+cell_models_folder: /private/tmp/claude-501/polymer_cells__nwadam6
+check_eap_shape: true
+check_for_drift_amp: false
+cut_out:
+- 2
+- 5
+delay: 10
+det_thresh: 30
+drift_steps: 31
+drift_within_bounds: false
+drift_xlim:
+- -10
+- 10
+drift_ylim:
+- -10
+- 10
+drift_zlim:
+- 30
+- 80
+drifting: false
+dt: 0.03125
+max_drift: 100
+max_iterations: 1000
+min_amp: 30
+min_drift: 30
+n: 8
+ncontacts: 10
+offset: 0
+overhang: 30
+probe: polymer_shank_32_4466_234234f5
+rot: physrot
+seed: 0
+sim_time: 1
+target_spikes:
+- 3
+- 50
+templates_folder: /Users/edeno/.config/mearec/1.10.0/templates
+timeout: null
+weights:
+- 0.25
+- 1.75
+x_distr: uniform
+xlim:
+- 10
+- 80
+ylim: null
+zlim: null

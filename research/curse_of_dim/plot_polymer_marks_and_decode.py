@@ -22,23 +22,36 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from non_local_detector.models.decoder import ClusterlessDecoder
+from non_local_detector.simulate import load_npz_template_amplitudes
 from non_local_detector.simulate.mearec_placefield_simulation import (
     make_mearec_placefield_run_data,
 )
 from non_local_detector.simulate.probe_layouts import polymer_probe_layout
 
 FIG_DIR = Path(__file__).parent / "_figs"
+TEMPLATE_NPZ = Path(__file__).parent / "_cache" / "templates_polymer_4s.npz"
 WAVEFORM_STD = 6.0  # KDE mark bandwidth for raw amplitudes (matches sweep best)
 SHANK_TO_SHOW = 0
 
 
 def main() -> None:
     FIG_DIR.mkdir(parents=True, exist_ok=True)
+    if not TEMPLATE_NPZ.exists():
+        raise SystemExit(
+            f"Missing {TEMPLATE_NPZ}. Generate real polymer MEArec templates first:\n"
+            "  uv run --no-project --python 3.11 --with 'NEURON<9' --with MEArec "
+            "--with LFPy --with MEAutility --with pyyaml --with numpy "
+            "python research/curse_of_dim/mearec_gen_polymer.py 6 4"
+        )
 
-    # Polymer probe, 8 contacts per shank (4 shanks x 8 = 32 contacts).
-    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
+    # Real polymer MEArec templates, 8 contacts per shank (column-subsampled from
+    # the full 128-contact polymer probe). The synthetic point-source model is gone.
+    full = polymer_probe_layout()
+    amps = load_npz_template_amplitudes(TEMPLATE_NPZ)
     sim = make_mearec_placefield_run_data(
-        probe_layout=layout,
+        probe_layout=full,
+        contacts_per_shank=8,
+        unit_contact_amplitudes=amps,
         n_units_per_shank=4,
         sampling_frequency=500,
         n_runs=10,

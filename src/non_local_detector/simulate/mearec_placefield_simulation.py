@@ -6,10 +6,12 @@ Spyglass.  Each probe shank is returned as one conditionally independent
 clusterless observation stream, and each spike mark is the vector of peak
 amplitudes across contacts on that shank.
 
-The default path uses a lightweight extracellular physics approximation to
-generate MEArec-like template amplitudes.  Optional helpers can load template
-amplitudes from MEArec recordings, but MEArec is imported only when those
-helpers are called.
+A real per-unit×contact amplitude template source is REQUIRED (MEArec ``.h5``,
+an ``.npz`` from the generators, or a supplied array) — the earlier synthetic
+point-source amplitude model was removed so the marks reflect real biophysical
+templates. The simulator layers place-field firing and a realistic mark
+variability model (shared gain, hash, unit overlap) on top of those templates.
+MEArec is imported only when its loader is called.
 """
 
 from __future__ import annotations
@@ -35,7 +37,6 @@ from non_local_detector.simulate.simulate import (
 )
 
 AmplitudeMetric = Literal["peak", "peak_to_peak"]
-DecayKind = Literal["exp", "monopole"]
 FeatureMethod = Literal["raw", "zscore", "pca", "whiten", "physics"]
 
 SAMPLING_FREQUENCY = 1000
@@ -124,30 +125,6 @@ class FeatureTransform:
                 "mean/scale/components must have one entry per shank (lengths "
                 f"disagree: {sorted(lengths)})"
             )
-
-
-def amplitude_decay(
-    distances_um: np.ndarray,
-    *,
-    kind: DecayKind = "exp",
-    space_constant_um: float = 30.0,
-) -> np.ndarray:
-    """Monotonic amplitude attenuation versus soma-to-contact distance.
-
-    ``distances_um`` must be non-negative (they are Euclidean distances). The
-    returned attenuation lies in ``(0, 1]`` and decreases with distance.
-    """
-    distances_um = np.asarray(distances_um, dtype=float)
-    space_constant_um = float(space_constant_um)
-    if space_constant_um <= 0:
-        raise ValueError("space_constant_um must be positive")
-    if np.any(distances_um < 0):
-        raise ValueError("distances_um must be non-negative")
-    if kind == "exp":
-        return np.exp(-distances_um / space_constant_um)
-    if kind == "monopole":
-        return space_constant_um / (space_constant_um + distances_um)
-    raise ValueError(f"Unknown decay kind {kind!r}")
 
 
 def load_mearec_template_amplitudes(
@@ -415,72 +392,6 @@ def _unit_place_centers(
     )
 
 
-def _make_unit_soma_positions(
-    layout: ProbeLayout,
-    unit_shank_ids: np.ndarray,
-    *,
-    lateral_offset_um: float,
-    lateral_jitter_um: float,
-    rng: np.random.Generator,
-) -> np.ndarray:
-    """Place simulated somas near their assigned shank."""
-    positions = np.zeros((unit_shank_ids.size, 3), dtype=float)
-    contacts_by_shank = layout.contacts_by_shank()
-    for shank_id in layout.shank_ids:
-        unit_inds = np.flatnonzero(unit_shank_ids == shank_id)
-        contacts = contacts_by_shank[shank_id]
-        contact_xyz = np.asarray(
-            [(c.rel_x, c.rel_y, c.rel_z) for c in contacts], dtype=float
-        )
-        y_min, y_max = contact_xyz[:, 1].min(), contact_xyz[:, 1].max()
-        if unit_inds.size == 1:
-            soma_y = np.asarray([(y_min + y_max) / 2.0])
-        else:
-            soma_y = np.linspace(y_min, y_max, unit_inds.size)
-        soma_x = contact_xyz[:, 0].mean() + lateral_offset_um
-        soma_x = soma_x + rng.normal(0.0, lateral_jitter_um, size=unit_inds.size)
-        soma_z = contact_xyz[:, 2].mean()
-        positions[unit_inds] = np.column_stack(
-            [soma_x, soma_y, np.full(unit_inds.size, soma_z)]
-        )
-    return positions
-
-
-def _make_physics_template_amplitudes(
-    layout: ProbeLayout,
-    unit_shank_ids: np.ndarray,
-    soma_positions_um: np.ndarray,
-    base_amplitudes: np.ndarray,
-    *,
-    decay_kind: DecayKind,
-    space_constant_um: float,
-    amplitude_metric: AmplitudeMetric,
-) -> list[np.ndarray]:
-    """Generate per-shank unit templates with a point-source approximation."""
-    templates: list[np.ndarray] = []
-    contacts_by_shank = layout.contacts_by_shank()
-    for shank_id in layout.shank_ids:
-        contacts = contacts_by_shank[shank_id]
-        contact_xyz = np.asarray(
-            [(c.rel_x, c.rel_y, c.rel_z) for c in contacts], dtype=float
-        )
-        unit_inds = np.flatnonzero(unit_shank_ids == shank_id)
-        shank_templates = np.zeros((unit_inds.size, len(contacts)), dtype=float)
-        for local_ind, unit_ind in enumerate(unit_inds):
-            distances = np.linalg.norm(
-                contact_xyz - soma_positions_um[unit_ind][None, :], axis=1
-            )
-            attenuation = amplitude_decay(
-                distances, kind=decay_kind, space_constant_um=space_constant_um
-            )
-            peak = base_amplitudes[unit_ind] * attenuation
-            shank_templates[local_ind] = (
-                2.0 * peak if amplitude_metric == "peak_to_peak" else peak
-            )
-        templates.append(shank_templates)
-    return templates
-
-
 def _strictly_increasing_times(
     spike_times: np.ndarray, sampling_frequency: float
 ) -> np.ndarray:
@@ -528,11 +439,6 @@ def make_mearec_placefield_run_data(
     place_field_variance: float = PLACE_FIELD_VARIANCE,
     place_field_means: np.ndarray | None = None,
     max_rate: float = 15.0,
-    base_amplitude_range: tuple[float, float] = (100.0, 300.0),
-    lateral_offset_um: float = 20.0,
-    lateral_jitter_um: float = 15.0,
-    decay_kind: DecayKind = "exp",
-    space_constant_um: float = 30.0,
     amplitude_metric: AmplitudeMetric = "peak",
     size_jitter_std: float = 0.1,
     contact_noise_std: float = 5.0,
@@ -588,11 +494,6 @@ def make_mearec_placefield_run_data(
         raise ValueError("place_field_variance must be positive")
     if max_rate < 0:
         raise ValueError("max_rate must be non-negative")
-    if space_constant_um <= 0:
-        raise ValueError("space_constant_um must be positive")
-    low, high = base_amplitude_range
-    if not (0 <= low <= high):
-        raise ValueError("base_amplitude_range must satisfy 0 <= low <= high")
     if contact_noise_std < 0:
         raise ValueError("contact_noise_std must be non-negative")
     if size_jitter_std < 0:
@@ -617,10 +518,11 @@ def make_mearec_placefield_run_data(
         x is not None
         for x in (mearec_h5_path, template_amplitudes, unit_contact_amplitudes)
     )
-    if n_sources > 1:
+    if n_sources != 1:
         raise ValueError(
-            "Provide at most one of mearec_h5_path / template_amplitudes / "
-            "unit_contact_amplitudes"
+            "A real template amplitude source is required (the synthetic "
+            "point-source model was removed): provide exactly one of "
+            "mearec_h5_path / template_amplitudes / unit_contact_amplitudes."
         )
 
     seed_sequence = np.random.SeedSequence(seed)
@@ -662,14 +564,9 @@ def make_mearec_placefield_run_data(
             unit_place_centers[in_shank] = setup_rng.permutation(
                 unit_place_centers[in_shank]
             )
-    unit_soma_positions = _make_unit_soma_positions(
-        layout,
-        unit_shank_ids,
-        lateral_offset_um=lateral_offset_um,
-        lateral_jitter_um=lateral_jitter_um,
-        rng=setup_rng,
-    )
-    unit_base_amplitudes = setup_rng.uniform(*base_amplitude_range, size=n_units)
+    # Soma positions are unknown for template-based amplitudes (the physics
+    # mark transform uses contact positions, not soma positions); record NaN.
+    unit_soma_positions = np.full((n_units, 3), np.nan, dtype=float)
 
     if mearec_h5_path is not None or unit_contact_amplitudes is not None:
         # Full unit×(full-probe) amplitude matrix. Assign units to shanks on the
@@ -717,19 +614,9 @@ def make_mearec_placefield_run_data(
         unit_base_amplitudes = np.concatenate(
             [templates.max(axis=1) for templates in shank_template_amplitudes]
         )
-    elif template_amplitudes is None:
-        shank_template_amplitudes = _make_physics_template_amplitudes(
-            layout,
-            unit_shank_ids,
-            unit_soma_positions,
-            unit_base_amplitudes,
-            decay_kind=decay_kind,
-            space_constant_um=space_constant_um,
-            amplitude_metric=amplitude_metric,
-        )
     else:
-        # Reached only when template_amplitudes was supplied (mearec_h5_path is
-        # None here, and the both-None case took the first branch).
+        # Pre-split per-shank template list (mearec_h5_path / unit_contact_amplitudes
+        # are both None here; n_sources==1 guarantees template_amplitudes is set).
         assert template_amplitudes is not None
         shank_template_amplitudes = [
             np.asarray(shank_templates, dtype=float)
