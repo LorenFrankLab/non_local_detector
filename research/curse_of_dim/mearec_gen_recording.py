@@ -54,7 +54,10 @@ DURATION = 120.0  # s (~5 round trips) — enough track passes for a decodable s
 N_UNITS = 50
 PLACE_VAR = 12.5
 MAX_RATE = 18.0  # Hz peak place-field rate (hippocampal place cells: ~5-30 Hz)
-PROBE = "tetrode"  # MEArec built-in; 1 shank, 4 dense contacts
+DEFAULT_PROBE = "tetrode"  # MEArec built-in; 1 shank, 4 dense contacts. Override
+# with argv[1] (e.g. SqMEA-10-15) to scale the mark dimensionality: a compact
+# dense grid lets a single spike's ~50-100 um footprint cover many contacts, so
+# the per-spike mark grows to test the high-D curse on real recording noise.
 # Clusterless detection / waveform-extraction parameters from the Frank Lab
 # spyglass pipeline (Extracting Clusterless Waveform Features): a FIXED 100 uV
 # negative-peak threshold (locally exclusive within EXCLUDE_SWEEP_MS), marks =
@@ -69,9 +72,18 @@ MS_AFTER = 0.5
 # gives only ~54 uV median, too small for the 100 uV threshold).
 SOMA_XLIM = [5, 15]
 CACHE = Path(__file__).parent / "_cache"
-TEMPLATES_H5 = CACHE / "templates_recording_tetrode_5_15.h5"
-OUT = CACHE / "recording_marks_tetrode.npz"
 SUMMARY = Path("/tmp/mearec_gen_recording.json")
+
+
+def _paths(probe: str) -> tuple[Path, Path]:
+    """Per-probe template cache + output npz paths (xlim in the template name so
+    a soma-distance change does not silently reuse stale templates)."""
+    tag = probe.lower().replace("-", "_")
+    xtag = f"{int(SOMA_XLIM[0])}_{int(SOMA_XLIM[1])}"
+    return (
+        CACHE / f"templates_recording_{tag}_{xtag}.h5",
+        CACHE / f"recording_marks_{tag}.npz",
+    )
 
 
 def _position(t: np.ndarray) -> np.ndarray:
@@ -107,16 +119,17 @@ def _detect_marks(rec: np.ndarray, fs: float):
     NEGATIVE peaks crossing a fixed DETECT_THRESHOLD_UV microvolt threshold on any
     channel, excluding peaks within EXCLUDE_SWEEP_MS; mark = per-channel
     negative-peak amplitude in a +-(MS_BEFORE/MS_AFTER) window. Returns
-    (spike_times_s, marks).
+    (spike_times_s, marks, peak_channel) where peak_channel is the most-negative
+    contact at each peak (used downstream to form local-neighborhood marks).
     """
     from scipy.signal import find_peaks
 
-    n_samp = rec.shape[1]
+    n_samp, n_ch = rec.shape[1], rec.shape[0]
     neg = -rec.min(axis=0)  # most-negative across channels (peak_sign='neg')
     distance = max(1, int(EXCLUDE_SWEEP_MS * 1e-3 * fs))
     peaks, _ = find_peaks(neg, height=DETECT_THRESHOLD_UV, distance=distance)
     if peaks.size == 0:
-        return np.zeros(0), np.zeros((0, rec.shape[0]))
+        return np.zeros(0), np.zeros((0, n_ch)), np.zeros(0, dtype=int)
     w_before = max(1, int(MS_BEFORE * 1e-3 * fs))
     w_after = max(1, int(MS_AFTER * 1e-3 * fs))
     # Vectorized window extraction: gather every +-window at once and take the
@@ -125,14 +138,17 @@ def _detect_marks(rec: np.ndarray, fs: float):
     offsets = np.arange(-w_before, w_after + 1)
     idx = np.clip(peaks[:, None] + offsets[None, :], 0, n_samp - 1)
     marks = -rec[:, idx].min(axis=2).T  # (n_peaks, n_channels)
-    return peaks / fs, marks
+    peak_channel = rec[:, peaks].argmin(axis=0)  # most-negative contact per peak
+    return peaks / fs, marks, peak_channel
 
 
 def main() -> None:
+    probe = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_PROBE
+    templates_h5, out = _paths(probe)
     # Single source for the run/provenance metadata: reused for the summary,
     # the failure record, and the npz `meta` blob.
     meta: dict = {
-        "probe": PROBE,
+        "probe": probe,
         "duration_s": DURATION,
         "n_units": N_UNITS,
         "detect_threshold_uv": DETECT_THRESHOLD_UV,
@@ -148,16 +164,16 @@ def main() -> None:
 
         # 1. Biophysical templates on the probe (NEURON+LFPy). Cache to h5 so
         # re-running the recording stage does not pay the ~1 min template cost.
-        if TEMPLATES_H5.exists():
-            tempgen = mr.load_templates(str(TEMPLATES_H5))
+        if templates_h5.exists():
+            tempgen = mr.load_templates(str(templates_h5))
         else:
             cell_root = Path(mr.__file__).parent / "cell_models" / "bbp"
             models = sorted(p.name for p in cell_root.iterdir() if p.is_dir())
             tparams = mr.get_default_templates_params()
-            tparams["probe"] = PROBE
+            tparams["probe"] = probe
             tparams["n"] = 8  # ~ 13 models * 8 = many templates to choose from
             tparams["seed"] = 0
-            tparams["xlim"] = SOMA_XLIM  # realistic tetrode soma distances
+            tparams["xlim"] = SOMA_XLIM  # realistic soma distances
             with tempfile.TemporaryDirectory(prefix="rec_cells_") as work_str:
                 work = Path(work_str)
                 for m in models:
@@ -170,7 +186,7 @@ def main() -> None:
                     verbose=False,
                 )
             CACHE.mkdir(parents=True, exist_ok=True)
-            mr.save_template_generator(tempgen, filename=str(TEMPLATES_H5))
+            mr.save_template_generator(tempgen, filename=str(templates_h5))
 
         # 2. Position-modulated spike trains -> SpikeTrainGenerator.
         trains = _place_spiketrains(rng)
@@ -232,7 +248,7 @@ def main() -> None:
         chan_pos = np.asarray(recgen.channel_positions, dtype=float)
 
         # 4. Detect + extract marks.
-        times, marks = _detect_marks(recordings, fs)
+        times, marks, peak_channel = _detect_marks(recordings, fs)
         true_pos = _position(times)
 
         # 5. Realism diagnostics.
@@ -275,7 +291,7 @@ def main() -> None:
         # like), then mirror the same dict into the JSON summary.
         meta.update(
             status="OK",
-            out=str(OUT),
+            out=str(out),
             fs=fs,
             recording_shape=list(recordings.shape),
             n_detected=int(times.size),
@@ -290,11 +306,12 @@ def main() -> None:
         # hard-coded constants. meta carries detection params + diagnostics.
         decode_time = np.arange(0.0, DURATION, 1.0 / 500.0)
         decode_pos = _position(decode_time)
-        OUT.parent.mkdir(parents=True, exist_ok=True)
+        out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(
-            OUT,
+            out,
             spike_times=times,
             marks=marks,
+            peak_channel=peak_channel,
             true_position=true_pos,
             position_time=decode_time,
             position=decode_pos,

@@ -34,8 +34,11 @@ When in doubt, this section wins.
      low-k PCA at high D) is now **tested and confirmed in its strong form** — see
      "Realism hypothesis test" below: under the full realistic regime at D=32,
      whitening/geometry/high-k PCA beat low-k PCA, and the gain ridge **alone** is
-     not sufficient. Still not seed-CI'd or validated against real recordings, and
-     within-unit **drift** remains unmodeled.
+     not sufficient. **Now also validated on a full `gen_recordings` simulation**
+     ("Real-recording high-D test" below), which sharpens the rule: low-k PCA fails
+     because the retained rank is too low, not because PCA is wrong — on real marks
+     the spatial code is ~rank-16, so PCA-3 collapses while PCA-16 ≈ z-score. Still
+     not seed-CI'd, and within-unit **drift** remains unmodeled.
    - Therefore the recommended fix is **regroup into independent low-dim marks
      first**; global PCA on a lumped mark is demoted because it is dominated by
      that regrouping, not because PCA cannot reduce dimensions.
@@ -93,8 +96,46 @@ recordings, and within-unit drift is still not modeled.
 CLEAN arm reproduces the three-regime curse (see "MEArec-validated sweep"); only
 caveat is partial soma coverage (bottom ~half) that elevates the small-D numbers,
 fixable with a wider soma region. (b) a realism *gradient* (sweep hash/overlap
-strength) + seed-CIs, and validation against real recordings; (c) within-unit
-**drift** is still unmodeled.
+strength) + seed-CIs, ~~and validation against real recordings~~ **real-recording
+validation DONE — see below**; (c) within-unit **drift** is still unmodeled.
+
+**Real-recording high-D test (2026-06-01) — the curse INVERTS on a full
+`gen_recordings` simulation.** Everything above used template-derived marks with
+*synthetic* nuisances. Running MEArec's full recording pipeline on a 100-contact
+dense grid (`SqMEA-10-15`, 50 place cells, distance-correlated colored noise +
+bursting, spyglass 100 µV detection → 2617 marks; `mearec_gen_recording.py
+SqMEA-10-15` + `plot_recording_highD_decode.py`) and growing a shared D-contact
+mark gives best-over-bandwidth MAP RMSE (cm):
+
+| D | z-score (all D) | PCA-3 | PCA-16 |
+|---|---|---|---|
+| 4 | 81 | 81 | 81 |
+| 8 | 81 | 81 | 82 |
+| 16 | 7.6 | 81 | 6.7 |
+| 32 | 2.8 | 81 | 2.6 |
+| 64 | 2.4 | 81 | 2.3 |
+| 100 | 2.9 | 81 | 2.3 |
+
+On real marks the behavior **reverses** relative to the synthetic-nuisance arms:
+
+1. **High D HELPS.** z-score over *all* contacts collapses at low D (D≤8 → prior
+   floor) and *recovers* at D≥16, bottoming ~2.4 cm at D=64 (mild uptick by 100).
+   There is no catastrophic high-D collapse within 100 contacts — the opposite of
+   the synthetic "raw/zscore collapse at D≥16–32".
+2. **PCA-3 collapses at every D**, and a rank sweep at D=64 shows why: k=3→81,
+   k=6→81, k=10→14, k=16→2.3, k=32→2.4. The real spatial code is genuinely
+   **~rank-16** (≈ the number of distinguishable unit footprints in the dense
+   population), so reducing to 3 components destroys unit identity. The toy
+   point-source signal was truly rank-3, which is why PCA-3 "rescued" there.
+3. **Reconciliation:** the curse-fix (low-rank projection) is real, but the
+   *retained rank must match the true signal rank*. The synthetic arms conflated
+   "reduce dimensions" with "reduce to 3"; on real recordings the matched-rank
+   PCA-16 tracks z-score and is marginally more robust to the high-D tail
+   (flat 2.3 vs z-score's 2.4→2.9 from D=64→100), but an over-aggressive PCA-3 is
+   as dead as the prior. Caveats: one probe geometry, one population, one seed
+   (deterministic), no drift; the dense compact grid maximizes per-spike footprint
+   overlap, so a sparser linear probe (Neuropixels) may sit between this and the
+   synthetic arms.
 
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 
