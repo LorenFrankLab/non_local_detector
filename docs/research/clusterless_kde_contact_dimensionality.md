@@ -37,8 +37,20 @@ When in doubt, this section wins.
    earlier "physics is most robust" claim held only in the synthetic noise arm
    and is corrected below).
 
-**Still open:** real-data realism (correlated noise + amplitude nuisance + drift
-+ overlapping units in one arm); whether physics survives those better than PCA.
+**Refresh (2026-06-01, hardened harness).** Re-ran the synthetic full grid and
+the polymer MEArec arm (clean + realistic) through the hardened harness
+(degenerate-bin accounting + config-aware best selection). The three-regime
+picture is unchanged, and **`degenerate_bin_frac = 0.000` on every row including
+the collapse rows** — confirming the raw/zscore collapse is a near-uniform
+*posterior over the prior*, not an all-zero degenerate decode, so the
+degenerate-bin fix does not move the headline. The polymer MEArec numbers
+(clean ~3.6 cm, realistic ~3.8 cm; raw collapses at per-shank D≥16; zscore/whiten
+also collapse at D=32; PCA/physics flat) reproduce within noise.
+
+**Still open:** (a) the Neuropixels **MEArec** arm needs templates regenerated on
+the harness probe geometry (the prior npz was a linear probe — see the geometry
+caveat in that section); (b) real-data realism (drift + overlapping/non-separable
+units in one arm), the remaining suspects for why PCA underperforms on real data.
 
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 
@@ -223,6 +235,21 @@ not clearly out-decode PCA.)
 
 ## MEArec-validated sweep (real biophysical templates)
 
+> **⚠️ Geometry caveat (added 2026-06-01, hardened harness).** The hardened
+> harness's probe-geometry guard revealed that this Neuropixels MEArec npz is a
+> **single-column linear** MEArec NP-128 probe (all contacts at x≈0, ~1284 µm
+> span), while the harness `neuropixels_probe_layout()` is a **2-column
+> staggered** design. The two do not match (max contact offset 1284 µm). The
+> earlier run decoded these templates on the *wrong* contact positions. The
+> **amplitude-only** transforms (raw / zscore / whiten / PCA) still demonstrate
+> the curse — they never use positions, so "raw collapses at D≥16, PCA recovers"
+> stands — but the **physics rows here are position-inconsistent** and should not
+> be trusted. The **polymer MEArec run below is geometry-consistent** (templates
+> generated on the harness's own polymer geometry) and is the trustworthy
+> real-template anchor; the synthetic NP grid is consistent by construction.
+> Re-running this arm now (with the guard) requires regenerating NP templates on
+> the harness geometry — see "Open / next."
+
 All sweeps above use the synthetic point-source simulator. To validate on REAL
 MEArec templates, `shank_mark_sweep.py --template-npz <amplitudes.npz>` loads a
 unit×contact amplitude matrix (`mearec_gen_dense.py`: NEURON+LFPy, 104 BBP units
@@ -267,13 +294,19 @@ peak contact and column-subsamples per shank; the geometry guard correctly
 **skips** mismatched conditions (a Neuropixels npz is refused on the polymer
 layout and vice-versa). Best-over-bandwidth MAP RMSE (n-runs 4, 4 units/shank):
 
+Refreshed 2026-06-01 on the hardened harness (degenerate-bin accounting +
+config-aware best selection); "collapse" = the spatial-prior floor (~63–78 cm,
+exact value is an arbitrary near-uniform argmax and not meaningful).
+`degenerate_bin_frac = 0.000` on every row, so the collapse is a prior-posterior,
+not an all-zero degenerate decode.
+
 | condition (4 shanks × D) | raw | zscore | pca4 | physics |
 |---|---|---|---|---|
-| polymer 4×8 clean      | 3.5 | 3.5 | 3.5 | 3.5 |
-| polymer 4×16 clean     | 66.9 | 3.5 | 3.5 | 3.5 |
-| polymer 4×32 clean     | 66.9 | 64.7 | 3.5 | 3.4 |
-| polymer 4×16 realistic | 63.2 | 3.7 | 3.6 | 3.6 |
-| polymer 4×32 realistic | 63.2 | 63.2 | 3.7 | 3.6 |
+| polymer 4×8 clean      | 3.6 | 3.6 | 3.6 | 3.6 |
+| polymer 4×16 clean     | collapse | 3.6 | 3.6 | 3.6 |
+| polymer 4×32 clean     | collapse | collapse | 3.6 | 3.6 |
+| polymer 4×16 realistic | collapse | 3.9 | 3.8 | 3.8 |
+| polymer 4×32 realistic | collapse | collapse | 3.8 | 3.8 |
 
 **The three-regime picture holds on real polymer-geometry biophysical templates:**
 raw collapses at per-shank D≥16; standardization rescues at 16 but fails at 32;
