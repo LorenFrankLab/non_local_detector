@@ -191,9 +191,17 @@ def _best_by_condition_family(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     )
 
 
+CONFIG_LABEL_WIDTH = 28
+
+
 def _config_label(row: dict[str, Any]) -> str:
-    """Compact run-config tag so duplicate condition/family rows are unambiguous."""
-    parts = [str(row.get("template_source", "physics"))]
+    """Compact run-config tag so duplicate condition/family rows are unambiguous.
+
+    The realism KNOBS come first (they distinguish clean vs realistic runs of the
+    same condition) and the template-source filename comes last, so the leading,
+    most-discriminating part survives the table's column truncation.
+    """
+    parts = []
     if str(row.get("place_soma_coupling", "ordered")) != "ordered":
         parts.append("shuf")
     if row.get("max_visible_contacts") is not None:
@@ -207,7 +215,13 @@ def _config_label(row: dict[str, Any]) -> str:
     if float(row.get("unit_overlap", 0.0)):
         parts.append(f"ov{float(row['unit_overlap']):g}")
     if float(row.get("hash_rate", 0.0)):
-        parts.append(f"hash{float(row['hash_rate']):g}")
+        # Include the hash amplitude when hash is on (rate alone is ambiguous).
+        parts.append(
+            f"hash{float(row['hash_rate']):g}@{float(row.get('hash_amplitude', 40.0)):g}"
+        )
+    # Strip the redundant "npz:" prefix; keep the filename so the source is known.
+    source = str(row.get("template_source", "npz")).removeprefix("npz:")
+    parts.append(source)
     return "|".join(parts)
 
 
@@ -226,15 +240,16 @@ def _format_float(value: Any, width: int = 8, digits: int = 2) -> str:
 def _print_best_table(best_rows: list[dict[str, Any]]) -> None:
     print("\nBest Bandwidth Per Condition And Transform")
     print(
-        "condition              family     config          bw        n  cps shanks"
-        " rmse_map  rmse_sd   med_abs   p90_abs       ess  pred_s     degen"
+        f"condition              family     {'config':{CONFIG_LABEL_WIDTH}s} bw"
+        "        n  cps shanks rmse_map  rmse_sd   med_abs   p90_abs       ess"
+        "  pred_s     degen"
     )
-    print("-" * 138)
+    print("-" * (138 + CONFIG_LABEL_WIDTH - 15))
     for row in best_rows:
         print(
             f"{str(row['condition'])[:22]:22s} "
             f"{_transform_family(row)[:10]:10s} "
-            f"{_config_label(row)[:15]:15s} "
+            f"{_config_label(row)[:CONFIG_LABEL_WIDTH]:{CONFIG_LABEL_WIDTH}s} "
             f"{_format_float(_waveform_std(row), width=7, digits=2)} "
             f"{int(row.get('n_seed_replicates', 1)):4d} "
             f"{int(row.get('contacts_per_shank', 0)):4d} "
@@ -269,10 +284,10 @@ def _print_contact_trends(best_rows: list[dict[str, Any]]) -> None:
 
     print("\nContact-Dimensionality Trends")
     print(
-        "layout                         family     config          shanks cps_range"
-        "      delta_rmse"
+        f"layout                         family     {'config':{CONFIG_LABEL_WIDTH}s}"
+        " shanks cps_range      delta_rmse"
     )
-    print("-" * 96)
+    print("-" * (96 + CONFIG_LABEL_WIDTH - 15))
     for key, group in sorted(grouped.items(), key=lambda kv: str(kv[0])):
         layout, _simulator, n_shanks, family, _config = key
         if len(group) < 2:
@@ -293,7 +308,8 @@ def _print_contact_trends(best_rows: list[dict[str, Any]]) -> None:
         )
         flag = "  *PARTIAL-GRID*" if punctured else ""
         print(
-            f"{layout[:30]:30s} {family[:10]:10s} {_config_label(first)[:15]:15s} "
+            f"{layout[:30]:30s} {family[:10]:10s} "
+            f"{_config_label(first)[:CONFIG_LABEL_WIDTH]:{CONFIG_LABEL_WIDTH}s} "
             f"{n_shanks:6d} "
             f"{int(first['contacts_per_shank']):3d}->{int(last['contacts_per_shank']):3d} "
             f"{float(last_rmse) - float(first_rmse):15.2f}{flag}"

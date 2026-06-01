@@ -25,10 +25,15 @@ When in doubt, this section wins.
    - *In our simulations* (synthetic and MEArec-template), PCA on a per-shank
      mark recovers (~3.2 cm). So PCA is **not** intrinsically broken.
    - *On real recordings*, the empirical prior is that PCA on a single **lumped
-     high-dimensional** mark underperforms. We attribute this to nuisances we do
-     **not yet model** (common-mode/correlated noise, amplitude-scale variance,
-     within-unit drift, overlapping/non-separable units) — not to dimensionality
-     reduction per se.
+     high-dimensional** mark underperforms. We attribute this to nuisances that
+     are **now modeled** by the sweep's realism knobs — common-mode/correlated
+     noise (`--common-mode-noise-std`), amplitude-scale variance
+     (`--amplitude-nuisance-log-std`), overlapping/non-separable units
+     (`--unit-overlap`), a near-threshold hash population (`--hash-rate`), and
+     sparse footprints (`--max-visible-contacts`) — but **not yet seed-replicated
+     or validated against real recordings**, and within-unit **drift is still not
+     modeled**. The hypothesis (these defeat lumped-mark PCA at high D) is now
+     testable but not yet quantitatively confirmed.
    - Therefore the recommended fix is **regroup into independent low-dim marks
      first**; global PCA on a lumped mark is demoted because it is dominated by
      that regrouping, not because PCA cannot reduce dimensions.

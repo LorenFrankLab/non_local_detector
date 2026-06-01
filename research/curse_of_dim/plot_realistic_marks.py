@@ -44,9 +44,28 @@ TETRODE_NPZ = CACHE / "templates_tetrode_6x4.npz"
 POLYMER_NPZ = CACHE / "templates_polymer_4s.npz"
 
 
+# Exact py3.11 generation command for each template set (so a clean checkout can
+# reproduce the figures without hunting for the generator invocation).
+_GEN_COMMANDS = {
+    "templates_tetrode_6x4.npz": (
+        "uv run --no-project --python 3.11 --with 'NEURON<9' --with MEArec "
+        "--with LFPy --with MEAutility --with numpy "
+        "python research/curse_of_dim/mearec_gen_dense.py tetrode 6 4"
+    ),
+    "templates_polymer_4s.npz": (
+        "uv run --no-project --python 3.11 --with 'NEURON<9' --with MEArec "
+        "--with LFPy --with MEAutility --with pyyaml --with numpy "
+        "python research/curse_of_dim/mearec_gen_polymer.py 8 6"
+    ),
+}
+
+
 def _sim(npz, layout, *, contacts_per_shank, n_units_per_shank, realistic, sparsify):
     if not npz.exists():
-        raise SystemExit(f"Missing {npz}. Generate real MEArec templates first.")
+        cmd = _GEN_COMMANDS.get(npz.name, "(see research/curse_of_dim/README.md)")
+        raise SystemExit(
+            f"Missing {npz}.\nGenerate it first (Python 3.11 env):\n  {cmd}"
+        )
     amps = load_npz_template_amplitudes(npz)
     peak = float(np.percentile(amps, 95))
     knobs = (

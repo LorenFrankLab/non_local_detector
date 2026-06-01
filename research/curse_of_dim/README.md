@@ -69,6 +69,11 @@ uv run python research/curse_of_dim/shank_mark_sweep.py \
     --unit-overlap 0.5 --hash-rate 100 --hash-amplitude 30 --max-visible-contacts 3 \
     --output research/curse_of_dim/_results_polymer_overlap_hash.json
 
+# Marks figures need a dense tetrode set too (Python 3.11 env)
+uv run --no-project --python 3.11 \
+    --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with numpy \
+    python research/curse_of_dim/mearec_gen_dense.py tetrode 6 4
+
 # Marks + decode figures (real templates)
 uv run python research/curse_of_dim/plot_polymer_marks_and_decode.py
 uv run python research/curse_of_dim/plot_realistic_marks.py
