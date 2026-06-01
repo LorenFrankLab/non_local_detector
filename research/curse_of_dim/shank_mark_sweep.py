@@ -382,6 +382,7 @@ def _transform_specs(
     bandwidth_sweep: bool,
     raw_waveform_stds: tuple[float, ...],
     scaled_waveform_stds: tuple[float, ...],
+    pca_components: tuple[int, ...] = (2, 4, 8),
 ) -> list[TransformSpec]:
     raw_stds = raw_waveform_stds if bandwidth_sweep else (24.0,)
     scaled_stds = scaled_waveform_stds if bandwidth_sweep else (1.0,)
@@ -404,7 +405,7 @@ def _transform_specs(
                     waveform_std=waveform_std,
                 )
             )
-    for n_components in (2, 4, 8):
+    for n_components in pca_components:
         if n_components > max_feature_dim:
             continue
         for waveform_std in scaled_stds:
@@ -527,6 +528,7 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                     bandwidth_sweep=args.bandwidth_sweep,
                     raw_waveform_stds=args.raw_waveform_stds,
                     scaled_waveform_stds=args.scaled_waveform_stds,
+                    pca_components=args.pca_components,
                 ):
                     results.append(_run_one_result(sim, condition, spec, args, seed))
 
@@ -549,6 +551,7 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 bandwidth_sweep=args.bandwidth_sweep,
                 raw_waveform_stds=args.raw_waveform_stds,
                 scaled_waveform_stds=args.scaled_waveform_stds,
+                pca_components=args.pca_components,
             ):
                 results.append(_run_one_result(sim, condition, spec, args, seed))
 
@@ -650,6 +653,12 @@ def main() -> None:
         "--scaled-waveform-stds",
         type=_parse_float_tuple,
         default=(0.25, 0.5, 1.0, 2.0, 4.0),
+    )
+    parser.add_argument(
+        "--pca-components",
+        type=_parse_int_tuple,
+        default=(2, 4, 8),
+        help="PCA component counts to sweep (per shank), e.g. 2,3,4,5,6,8,12,16.",
     )
     parser.add_argument("--n-runs", type=int, default=4)
     parser.add_argument("--n-units-per-shank", type=int, default=4)

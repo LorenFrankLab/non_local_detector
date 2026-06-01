@@ -1,8 +1,65 @@
 # Clusterless KDE Contact Dimensionality Notes
 
 **Started:** 2026-05-31  
-**Status:** shank-independent simulator and first full bandwidth sweep complete  
+**Status:** comprehensive contacts × bandwidth × transform × PCA-k sweep complete  
 **Principle:** keep claims tied to measurements or mark them as hypotheses.
+
+## Comprehensive Sweep — Three-Regime Picture (definitive)
+
+Full grid (`shank_mark_sweep.py --bandwidth-sweep --pca-components 2,3,4,5,6,8,12,16`,
+seed 7, n-runs 4): every condition × bandwidth × {raw, zscore, whiten, PCA-k,
+physics}. Best-over-bandwidth MAP RMSE (cm; ~64–67 = collapse to the spatial
+prior), by per-shank dimensionality **D = contacts per shank**:
+
+| condition (shanks×D) | raw | zscore | whiten | pca2 | pca4 | pca8 | physics |
+|---|---|---|---|---|---|---|---|
+| polymer 4×4   | 3.50 | 3.45 | 3.51 | 3.46 | 3.45 | – | 3.44 |
+| polymer 4×8   | 3.48 | 3.52 | 3.53 | 3.52 | 3.53 | 3.52 | 3.48 |
+| polymer 4×16  | **66.9** | 3.52 | 3.47 | 3.49 | 3.49 | 3.52 | 3.47 |
+| polymer 4×32  | **66.9** | 7.77 | **66.9** | 3.50 | 3.51 | 3.53 | 3.52 |
+| neuropixels 1×8   | 3.21 | 3.24 | 3.24 | 3.25 | 3.20 | 3.24 | 3.26 |
+| neuropixels 1×16  | **63.2** | 3.24 | 3.22 | 3.21 | 3.20 | 3.24 | 3.26 |
+| neuropixels 1×32  | **63.2** | **63.2** | **63.2** | 3.24 | 3.27 | 3.27 | 3.23 |
+| neuropixels 1×64  | **63.2** | **63.2** | **63.2** | 3.27 | 3.27 | 3.26 | 3.24 |
+| neuropixels 1×128 | **63.2** | **63.2** | **63.2** | 3.25 | 3.26 | 3.26 | 3.25 |
+
+**Raw collapse is NOT a bandwidth artifact.** Extending the raw σ grid to
+`0.25,0.5,1,2,3,4,6,12,24,48,96` leaves raw MAP RMSE **flat at 66.9 / 63.2** for
+all D≥16 (`_results_raw_bandwidth_lowfloor.json`): no σ rescues raw. Bandwidth is
+not the lever.
+
+**Three regimes by per-shank dimensionality D:**
+
+1. **D ≤ 8 — everything works (~3.2–3.5).** Raw amplitude marks are fine.
+2. **D = 16 — raw collapses at every σ; per-dimension standardization rescues.**
+   `zscore`/`whiten` (same 16 dims, just unit-scaled) fully recover, as do PCA
+   and physics. The failure here is **per-dimension scale heterogeneity**, not
+   dimensionality: sparse footprints (a spike lights up only a few of the 16
+   contacts) give wildly different per-dim scales that one isotropic σ cannot
+   fit; standardizing equalizes them. → see H1a.
+3. **D ≥ 32 — the genuine high-D KDE curse.** Raw collapses; standardization
+   also collapses on a single shank (Neuropixels 1×32/64/128) and only degrades
+   on 4 shanks (polymer 4×32 zscore 7.77). Now even after unit-scaling, the many
+   noise dimensions swamp the few signal dimensions. Only **dimensionality
+   reduction** (PCA at any k≥2) or a **geometry-aware low-D summary** (physics,
+   ~4 dims) decodes robustly (~3.3), independent of total contacts (works
+   through 128). → see H1/H3/H4.
+
+**Two corollaries:**
+
+- **PCA works at any k from 2 to D** (even pca8 on D=128 → 3.26) because it both
+  reduces and re-scales; the earlier "PCA-k knee" seen on the *pooled* single
+  electrode was an artifact of applying one σ to unscaled PCs. With per-component
+  scaling there is no sharp knee — small k is simply safest and cheapest.
+- **Conditional independence across shanks raises tolerance.** Polymer's 4
+  factorized shanks keep zscore usable at D=32 (7.77) where Neuropixels' single
+  shank collapses (63.2) — more independent low-D streams accumulate position
+  evidence.
+
+**Bottom line for real polymer recordings (4 shanks, 1–3 active contacts/spike):**
+keep each shank's mark small and well-scaled. Geometry-aware localization (the
+physics summary, ~3.2–3.5 everywhere) is the most principled route; per-shank
+standardization is a cheap stopgap that holds up to D≈16 but not beyond.
 
 ## Current Evidence
 
