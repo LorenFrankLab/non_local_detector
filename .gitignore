@@ -161,3 +161,4 @@ _version.py
 
 # Git worktrees
 .worktrees/
+tmp_params_path.yaml
