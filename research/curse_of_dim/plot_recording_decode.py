@@ -38,39 +38,6 @@ FIG_DIR = Path(__file__).parent / "_figs"
 MARKS_NPZ = CACHE / "recording_marks_tetrode_r0.npz"
 
 
-def _plot_marks(marks: np.ndarray, spike_pos: np.ndarray, out: Path) -> None:
-    n_ch = marks.shape[1]
-    amp_hi = float(np.percentile(marks, 99))
-    lo = float(np.percentile(marks, 1))
-    fig, ax = plt.subplots(n_ch, n_ch, figsize=(2.4 * n_ch, 2.4 * n_ch))
-    for r in range(n_ch):
-        for c in range(n_ch):
-            a = ax[r, c]
-            if c > r:
-                a.axis("off")
-                continue
-            # Column 0 is mark-vs-position; the rest are channel-vs-channel joints.
-            xdata = spike_pos if c == 0 else marks[:, c - 1]
-            a.scatter(xdata, marks[:, r], s=5, alpha=0.35, color="k")
-            a.set_ylim(lo, amp_hi)
-            if c == 0:
-                a.set_ylabel(f"Ch{r + 1} (uV)")
-            else:
-                a.set_xlim(lo, amp_hi)
-            if r == n_ch - 1:
-                a.set_xlabel("position (cm)" if c == 0 else f"Ch{c} (uV)")
-    fig.suptitle(
-        f"gen_recordings tetrode clusterless marks (spyglass 100 uV detect, "
-        f"n={marks.shape[0]})",
-        fontweight="bold",
-        y=0.995,
-    )
-    fig.tight_layout(rect=(0, 0, 1, 0.98))
-    fig.savefig(out, dpi=120, bbox_inches="tight")
-    plt.close(fig)
-    print(f"WROTE {out}")
-
-
 def _decode(
     times: np.ndarray,
     marks: np.ndarray,
@@ -144,12 +111,12 @@ def main() -> None:
     d = np.load(MARKS_NPZ, allow_pickle=True)
     times = np.asarray(d["spike_times"], dtype=float)
     marks = np.asarray(d["marks"], dtype=float)
-    spike_pos = np.asarray(d["true_position"], dtype=float)
     position_time = np.asarray(d["position_time"], dtype=float)
     position = np.asarray(d["position"], dtype=float)
     print(f"{marks.shape[0]} marks, {marks.shape[1]} channels")
 
-    _plot_marks(marks, spike_pos, FIG_DIR / "recording_marks_tetrode.png")
+    # The marks themselves are rendered by plot_recording_marks.py (one figure per
+    # probe); this script owns only the held-out decode figure.
     _decode(
         times,
         marks,

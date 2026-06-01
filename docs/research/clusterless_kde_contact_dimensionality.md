@@ -112,8 +112,12 @@ ACTUAL geometry as conditionally-independent per-shank groups (polymer = 4 shank
 
 Sessions are **15 min (900 s)** — realistic length; ~5–14 k detected marks per
 tetrode/polymer recording (Neuropixels kept at 120 s — a 128 c × 900 s recording
-is ~15–30 GB). `_figs/`: `recording_pergroup_decode.png`,
-`real_marks_sweep_polymer_shank.png`, `recording_{marks,decode}_tetrode.png`.
+is ~15–30 GB). `_figs/` (real-recording): `recording_marks_{tetrode,polymer_shank}.png`
+(per-contact mark amplitude vs position, from `plot_recording_marks.py` — on the
+polymer shank only a handful of the 32 contacts carry place-tuned signal, the rest
+are near-noise, which is *why* the full 32-c mark collapses),
+`recording_decode_tetrode.png`, `recording_pergroup_decode.png`,
+`real_marks_sweep_polymer_shank.png`.
 
 Per-group decode at the **full** real geometry (`plot_recording_pergroup_decode.py`,
 mean ± std over replicate populations): tetrode (1×4 c) **2.88 ± 0.36 cm**, while

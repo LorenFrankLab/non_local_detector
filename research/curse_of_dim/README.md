@@ -28,7 +28,8 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 | `summarize_shank_mark_sweep.py` | Reduce a sweep JSON to per-condition best-over-bandwidth summaries. |
 | `plot_polymer_marks_and_decode.py` | Visualize an 8-channel polymer shank's clusterless marks (real MEArec templates) and a held-out decode. |
 | `plot_realistic_marks.py` | Render a tetrode lower-triangular mark matrix with the realism knobs on (hash + shared gain + unit overlap) to compare against a real tetrode observation model. |
-| `plot_recording_decode.py` | Plot AND decode the `mearec_gen_recording.py` marks: renders the mark matrix and fits a `ClusterlessDecoder` on held-out time (MAP RMSE ~3.8 cm; the trajectory + sampling rate are read from the npz), validating that real-recording-derived marks are decodable. Reproducible: the generator pins MEArec's global-RNG colored-noise draw (see below). |
+| `plot_recording_marks.py` | Visualize the REAL `gen_recordings` marks for one or more recording npz: a grid of per-contact mark amplitude vs animal position (one panel per contact, ordered along the shank). Scales tetrode (4c) → polymer (32c); writes `recording_marks_<probe>.png`. Shows place-tuned units as amplitude bumps, and (polymer) that only a few of 32 contacts carry signal. |
+| `plot_recording_decode.py` | Decode the `mearec_gen_recording.py` tetrode marks: fits a `ClusterlessDecoder` on held-out time (MAP RMSE ~3.7 cm; trajectory + sampling rate read from the npz), validating that real-recording-derived marks are decodable. Marks themselves are rendered by `plot_recording_marks.py`. Reproducible: the generator pins MEArec's global-RNG colored-noise draw (see below). |
 | `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec on a built-in probe (e.g. Neuropixels-128, tetrode). **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). |
 | `mearec_gen_polymer.py` | Generate a real polymer 4-shank template set: biophysical templates on a 32-contact polymer shank, assembled into the 128c/4-shank polymer layout. Saves audit metadata (chosen units, MEArec/NEURON versions, params). **Python 3.11 env.** |
 | `mearec_gen_neuropixels.py` | Generate a **geometry-consistent** Neuropixels-128 template set by registering the harness's 2-column layout as a custom MEAutility probe (the built-in MEArec NP probe is a linear column that does NOT match). **Python 3.11 env.** |
@@ -115,6 +116,8 @@ uv run --no-project --python 3.11 \
     --with "NEURON<9" --with MEArec --with LFPy --with MEAutility \
     --with neo --with quantities --with scipy --with numpy \
     python research/curse_of_dim/mearec_gen_recording.py
+uv run python research/curse_of_dim/plot_recording_marks.py \
+    research/curse_of_dim/_cache/recording_marks_tetrode_r0.npz
 uv run python research/curse_of_dim/plot_recording_decode.py
 
 # Per-group decode at ACTUAL probe geometries (no pooling). Generate the real
