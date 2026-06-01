@@ -13,6 +13,7 @@ from non_local_detector.simulate.mearec_placefield_simulation import (
     load_npz_template_amplitudes,
     make_mearec_placefield_run_data,
     make_tetrode_mearec_placefield_run_data,
+    route_units_to_shanks_by_peak,
     split_template_amplitudes_by_shank,
 )
 from non_local_detector.simulate.probe_layouts import (
@@ -41,6 +42,7 @@ __all__ = [
     "make_mearec_placefield_run_data",
     "make_tetrode_mearec_placefield_run_data",
     "neuropixels_probe_layout",
+    "route_units_to_shanks_by_peak",
     "polymer_probe_layout",
     "split_template_amplitudes_by_shank",
     "tetrode_probe_layout",

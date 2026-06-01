@@ -153,11 +153,13 @@ per-contact pattern variability), layered on the shuffled-coupling + sparse
 
 **Findings (honest, partial):**
 
-- **Geometry/physics is the most noise-robust feature** — ~3.2–3.7 cm in *every*
-  arm, including full combined noise. Its amplitude-weighted center-of-mass is
-  **scale-invariant by construction**, so the amplitude-gain nuisance that hurts
-  PCA does not touch it. This is the strongest evidence yet for preferring
-  geometry-aware features over PCA.
+- **Geometry/physics is the most noise-robust feature *in this synthetic arm*** —
+  ~3.2–3.7 cm in every arm. Its center-of-mass / spread coordinates are
+  amplitude-scale-invariant, so the gain nuisance barely touches them; only the
+  one total-amplitude dimension it also includes (z-scored downstream) is
+  affected. **Caveat:** this advantage does NOT clearly survive on real MEArec
+  templates — see the MEArec section, where physics ≈ PCA. So the robustness
+  margin is simulator-specific, not a general property.
 - **Low-k PCA IS vulnerable to nuisance variance** (pca2 → 11–16 under noise;
   pca4 degrades too), exactly the H3a mechanism: the top PCs capture the
   amplitude/common-mode nuisance instead of position. Higher-k PCA recovers
@@ -179,9 +181,50 @@ or geometry) can separate them — irreducible clusterless ambiguity. Modeling t
 would hurt PCA and geometry alike, but geometry retains its scale/noise robustness
 advantage.
 
-**Practical takeaway (updated):** prefer geometry-aware/localization features —
-they are the most robust to the nuisance and noise structure real data adds. If
-using PCA, do not use too few components and standardize first.
+**Practical takeaway (updated):** prefer geometry-aware/localization features for
+interpretability/probe-transfer; standardize and don't use too few PCA
+components. (But see the MEArec section below: on *real* templates physics does
+not clearly out-decode PCA.)
+
+## MEArec-validated sweep (real biophysical templates)
+
+All sweeps above use the synthetic point-source simulator. To validate on REAL
+MEArec templates, `shank_mark_sweep.py --template-npz <amplitudes.npz>` loads a
+unit×contact amplitude matrix (`mearec_gen_dense.py`: NEURON+LFPy, 104 BBP units
+on a Neuropixels-128 probe), column-subsamples it across the contacts sweep, and
+routes units to shanks by peak contact. Best-over-bandwidth MAP RMSE (n-runs 4,
+8 units/shank, real templates):
+
+| condition | raw | zscore | pca4 | pca8 | physics |
+|---|---|---|---|---|---|
+| clean 1×8    | 67.5 | 63.1 | 75.1 | 63.1 | 87.6 |
+| clean 1×16   | 67.5 | 3.3 | 3.4 | 3.5 | 3.9 |
+| clean 1×32   | 67.5 | 67.5 | 3.2 | 3.2 | 3.7 |
+| clean 1×128  | 67.5 | 67.5 | 3.2 | 3.1 | 3.2 |
+| realistic 1×16  | 75 | 3.2 | 3.1 | 3.2 | 6.0 |
+| realistic 1×32  | 75 | 75 | 3.3 | 3.2 | 4.5 |
+| realistic 1×128 | 75 | 75 | 3.2 | 3.2 | 3.3 |
+
+(realistic = shuffled coupling + sparse top-3 contacts.)
+
+**MEArec-validated findings:**
+
+- **The raw-mark curse is real on actual biophysical templates** — raw collapses
+  to the prior at every contact count ≥16, just as on the synthetic sim. This is
+  the first MEArec-*template* (not just MEArec-geometry) confirmation.
+- **PCA and physics both recover at adequate contact counts** (~3.2 cm, 16→128).
+- **CORRECTION to the synthetic claim:** on real templates **physics does NOT
+  clearly out-decode PCA** (physics ~3.2–6 vs PCA ~3.2). The "physics is the most
+  robust feature" result holds in the synthetic noise arm but does not generalize
+  here — prefer geometry features for interpretability/transfer, not because they
+  decode better.
+- **Too few contacts (1×8) decode poorly even with PCA/physics** on real
+  templates: subsampling 128→8 can miss a unit's footprint, leaving uninformative
+  marks. Adequate spatial sampling matters.
+
+**Caveats:** single seed; a single (Neuropixels-128, 1-shank) template set;
+n_units_per_shank=8; multi-shank (polymer) needs templates generated on that
+geometry; still missing genuinely overlapping/non-separable units.
 
 ## Current Evidence
 
@@ -278,9 +321,12 @@ using PCA, do not use too few components and standardize first.
   correlated-signal regime than real polymer data.
 - H3a: PCA fails in practice when the dominant covariance reflects sparse
   active-contact identity, noise floor, amplitude scale, or probe geometry
-  rather than position-informative mark structure. Confidence 0.68. Evidence:
-  user/domain report that PCA has typically not worked and that polymer spikes
-  are localized to 1-3 contacts; needs a sparse-contact simulator ablation.
+  rather than position-informative mark structure. Confidence 0.6 (was 0.68).
+  Evidence: sparse-contact (`max_visible_contacts`) + amplitude/common-mode
+  nuisance now tested — they degrade *low-k* PCA (pca2 → 11–16) exactly as H3a
+  predicts, but high-k PCA still recovers, and on real MEArec templates PCA ≈
+  physics. So H3a is partially confirmed for low k; full "PCA categorically
+  fails" is NOT reproduced and likely needs overlapping/non-separable units.
 - H3b: Whitening can recover performance if bandwidth is chosen after
   transformation. Confidence 0.45. Evidence: targeted shank-mark
   `polymer_4x8` whitening performs well near `waveform_std=0.5` and moderate
@@ -415,13 +461,16 @@ version constraint).
 
 ## Self-Critique
 
-- The current checked-in simulator uses a lightweight point-source amplitude
-  approximation by default, not full MEArec waveform generation. That is useful
-  for controlled sweeps but must be validated against biophysical templates.
-- The current PCA result may be an artifact of the smooth amplitude simulator.
-  Because real polymer spikes are often visible on only 1-3 contacts, the
-  simulator should not be used to claim PCA will work until sparse-contact
-  visibility is explicitly tested.
+- The simulator uses a lightweight point-source approximation by default, but is
+  now **validated against real MEArec biophysical templates** via
+  `--template-npz` (see the MEArec section): the raw-mark curse reproduces, and
+  PCA/physics both recover at adequate contact counts.
+- **Sparse-contact visibility is now explicitly tested** (`max_visible_contacts`)
+  and on real templates. PCA and physics survive sparsity + decoupling; only
+  *low-k* PCA degrades under amplitude nuisance. The remaining untested
+  ingredient is genuinely **overlapping / non-separable units** (here every unit
+  has a distinct template), which is the most likely cause of real-world PCA
+  failure and would hurt PCA and geometry alike.
 - PCA/physics features are implemented as mark transforms only; a full
   experiment harness still needs train/test splitting, decoder fitting, and
   metric aggregation.

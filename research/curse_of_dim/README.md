@@ -11,12 +11,14 @@ Findings, hypothesis tree, and the dated research log live in
 
 ## Headline result
 
-The KDE collapses to the spatial prior once a single electrode's mark
-dimensionality exceeds ~6–7. Modeling contacts as small **per-shank /
-per-group conditionally-independent** marks (each spike routed to its peak
-group) avoids it: a single 128-D pooled mark collapses, while 32 independent
-4-D marks decode at ~3 cm RMSE. It is a geometry/manifold mismatch, not a
-bandwidth-tuning issue.
+The raw-amplitude KDE collapses to the spatial prior once a single electrode's
+mark dimensionality grows (D≥16 here). Modeling contacts as small **per-shank /
+per-group conditionally-independent** marks (each spike routed to its peak group)
+avoids it: a single 128-D pooled mark collapses, while 32 independent 4-D marks
+decode at ~3 cm RMSE. Bandwidth tuning rescues only small marks (D≤8); above that
+no σ helps — it is a geometry/manifold mismatch. **Confirmed on real MEArec
+templates** (raw collapses; PCA and geometry features both recover at adequate
+contact counts). See the canonical doc for the full, regime-by-regime picture.
 
 ## Scripts (canonical)
 

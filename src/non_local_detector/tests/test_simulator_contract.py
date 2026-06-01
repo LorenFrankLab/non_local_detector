@@ -15,6 +15,7 @@ from non_local_detector.simulate.mearec_placefield_simulation import (
     fit_mark_transform,
     load_npz_template_amplitudes,
     make_mearec_placefield_run_data,
+    route_units_to_shanks_by_peak,
     split_template_amplitudes_by_shank,
 )
 from non_local_detector.simulate.probe_layouts import polymer_probe_layout
@@ -553,6 +554,25 @@ def test_subsample_column_indices_align_with_subsampled_layout() -> None:
     assert cols.size == full.n_shanks * 8
     assert np.unique(cols).size == cols.size
     assert cols.max() < full.n_contacts
+
+
+def test_route_units_to_shanks_by_peak_assigns_by_peak() -> None:
+    """Real (unlabeled) template rows are routed to the shank of their peak."""
+    layout = polymer_probe_layout()  # 4 shanks x 32 contacts
+    column_shank = np.asarray([c.shank_id for c in layout.contacts])
+    n_per = 2
+    rows = []
+    for shank_id in layout.shank_ids:
+        peak_col = int(np.flatnonzero(column_shank == shank_id)[0])
+        for _ in range(n_per):
+            amp = np.ones(layout.n_contacts)
+            amp[peak_col] = 100.0  # unambiguous peak on this shank
+            rows.append(amp)
+    blocks = route_units_to_shanks_by_peak(
+        np.asarray(rows), layout, n_units_per_shank=n_per
+    )
+    assert len(blocks) == layout.n_shanks
+    assert all(b.shape == (n_per, layout.n_contacts // layout.n_shanks) for b in blocks)
 
 
 def test_load_npz_template_amplitudes_roundtrip(tmp_path) -> None:

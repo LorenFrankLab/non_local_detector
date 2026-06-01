@@ -34,6 +34,7 @@ from non_local_detector.simulate.mearec_placefield_simulation import (
     MearecPlacefieldSimOutput,
     apply_mark_transform,
     fit_mark_transform,
+    load_npz_template_amplitudes,
     make_mearec_placefield_run_data,
 )
 from non_local_detector.simulate.probe_layouts import (
@@ -104,6 +105,13 @@ class SweepResult:
     mark_nn_p90: float | None = None
     mark_kde_ess_median: float | None = None
     error: str | None = None
+    # Run configuration (recorded so result JSON is self-describing / auditable).
+    place_soma_coupling: str = "ordered"
+    max_visible_contacts: int | None = None
+    common_mode_noise_std: float = 0.0
+    amplitude_nuisance_log_std: float = 0.0
+    template_jitter_std: float = 0.0
+    template_source: str = "physics"
 
 
 def _logsumexp(x: np.ndarray, axis: int) -> np.ndarray:
@@ -351,6 +359,7 @@ def _make_shank_mark_sim(
     common_mode_noise_std: float = 0.0,
     amplitude_nuisance_log_std: float = 0.0,
     template_jitter_std: float = 0.0,
+    unit_contact_amplitudes: np.ndarray | None = None,
 ) -> MearecPlacefieldSimOutput:
     return make_mearec_placefield_run_data(
         probe_layout=layout,
@@ -364,6 +373,9 @@ def _make_shank_mark_sim(
         common_mode_noise_std=common_mode_noise_std,
         amplitude_nuisance_log_std=amplitude_nuisance_log_std,
         template_jitter_std=template_jitter_std,
+        unit_contact_amplitudes=unit_contact_amplitudes,
+        # Real templates carry no shank label -> assign units by peak contact.
+        route_by_peak_contact=unit_contact_amplitudes is not None,
         seed=seed,
     )
 
@@ -511,6 +523,14 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
     results: list[SweepResult] = []
     condition_filter = set(args.condition or [])
     seeds = args.seeds if args.seeds is not None else (args.seed,)
+    # Real MEArec/.npz templates (one unit×contact matrix reused across the
+    # contacts sweep via column subselection). Use with conditions whose probe
+    # matches the template geometry (e.g. neuropixels for a Neuropixels npz).
+    template_amplitudes = (
+        load_npz_template_amplitudes(args.template_npz)
+        if getattr(args, "template_npz", None)
+        else None
+    )
 
     for seed in seeds:
         if len(seeds) > 1:
@@ -558,6 +578,7 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 common_mode_noise_std=args.common_mode_noise_std,
                 amplitude_nuisance_log_std=args.amplitude_nuisance_log_std,
                 template_jitter_std=args.template_jitter_std,
+                unit_contact_amplitudes=template_amplitudes,
             )
             max_feature_dim = condition.contacts_per_shank
             for spec in _transform_specs(
@@ -571,6 +592,20 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 results.append(_run_one_result(sim, condition, spec, args, seed))
 
     return results
+
+
+def _annotate_run_config(result: SweepResult, args: argparse.Namespace) -> None:
+    """Record run-configuration knobs on a result so the JSON is self-describing."""
+    result.place_soma_coupling = args.place_soma_coupling
+    result.max_visible_contacts = args.max_visible_contacts
+    result.common_mode_noise_std = args.common_mode_noise_std
+    result.amplitude_nuisance_log_std = args.amplitude_nuisance_log_std
+    result.template_jitter_std = args.template_jitter_std
+    result.template_source = (
+        f"npz:{Path(args.template_npz).name}"
+        if getattr(args, "template_npz", None)
+        else "physics"
+    )
 
 
 def _run_one_result(
@@ -601,10 +636,11 @@ def _run_one_result(
             f"ess={result.mark_kde_ess_median:7.2f} "
             f"pred={result.predict_seconds:6.2f}s"
         )
+        _annotate_run_config(result, args)
         return result
     except Exception as exc:  # noqa: BLE001 - sweep records failures as data
         print(f"{condition.name:22s} {spec.name:8s} FAIL {exc!r}")
-        return SweepResult(
+        failure = SweepResult(
             condition=condition.name,
             layout=condition.layout_name,
             simulator=condition.simulator,
@@ -622,6 +658,8 @@ def _run_one_result(
             n_train_spikes=0,
             error=repr(exc),
         )
+        _annotate_run_config(failure, args)
+        return failure
 
 
 def _json_ready(result: SweepResult) -> dict:
@@ -686,6 +724,16 @@ def main() -> None:
         type=int,
         default=None,
         help="If set, each spike is visible on only its top-N contacts (sparse).",
+    )
+    parser.add_argument(
+        "--template-npz",
+        type=Path,
+        default=None,
+        help=(
+            "Use REAL MEArec template amplitudes from an .npz (unit×contact, "
+            "e.g. mearec_gen_dense output) instead of the synthetic point-source "
+            "simulator. Restrict --condition to the matching probe geometry."
+        ),
     )
     parser.add_argument(
         "--common-mode-noise-std",

@@ -246,6 +246,46 @@ def split_template_amplitudes_by_shank(
     return shank_templates
 
 
+def route_units_to_shanks_by_peak(
+    unit_contact_amplitudes: np.ndarray,
+    layout: ProbeLayout,
+    *,
+    n_units_per_shank: int,
+) -> list[np.ndarray]:
+    """Assign each unit to the shank of its PEAK contact, then take the first
+    ``n_units_per_shank`` units per shank and slice that shank's columns.
+
+    Use for REAL templates (e.g. MEArec ``.npz``/``.h5``), whose amplitude rows
+    carry no shank label: the first-``n``-rows-per-shank assumption of
+    :func:`split_template_amplitudes_by_shank` would mis-assign them. Columns are
+    interpreted in ``layout.contacts`` order.
+
+    Raises
+    ------
+    ValueError
+        If a shank has fewer than ``n_units_per_shank`` units peaking on it.
+    """
+    amplitudes = np.asarray(unit_contact_amplitudes, dtype=float)
+    if amplitudes.ndim != 2 or amplitudes.shape[1] != layout.n_contacts:
+        raise ValueError(
+            "unit_contact_amplitudes must be (n_units, layout.n_contacts); got "
+            f"{amplitudes.shape} for {layout.n_contacts} contacts"
+        )
+    column_shank = np.asarray([c.shank_id for c in layout.contacts], dtype=int)
+    unit_shank = column_shank[np.argmax(amplitudes, axis=1)]
+    blocks: list[np.ndarray] = []
+    for shank_id in layout.shank_ids:
+        unit_rows = np.flatnonzero(unit_shank == shank_id)
+        if unit_rows.size < n_units_per_shank:
+            raise ValueError(
+                f"shank {shank_id} has only {unit_rows.size} units peaking on it; "
+                f"need {n_units_per_shank}"
+            )
+        cols = np.flatnonzero(column_shank == shank_id)
+        blocks.append(amplitudes[np.ix_(unit_rows[:n_units_per_shank], cols)])
+    return blocks
+
+
 def load_mearec_shank_template_amplitudes(
     mearec_h5_path: str | Path,
     layout: ProbeLayout,
@@ -423,6 +463,7 @@ def make_mearec_placefield_run_data(
     mearec_h5_path: str | Path | None = None,
     template_amplitudes: list[np.ndarray] | None = None,
     unit_contact_amplitudes: np.ndarray | None = None,
+    route_by_peak_contact: bool = False,
     seed: int | None = 0,
 ) -> MearecPlacefieldSimOutput:
     """Make decoder-ready shank-mark data for a 1D place-field run.
@@ -490,11 +531,16 @@ def make_mearec_placefield_run_data(
         track_height=track_height,
     )
     if place_soma_coupling == "shuffled":
-        # Break the (default) monotonic place-field <-> soma-depth coupling so a
-        # unit's track tuning is independent of its probe location. Permuting the
-        # place centers across units keeps full track coverage but removes the
-        # geometry<->position correlation that otherwise flatters PCA/physics.
-        unit_place_centers = setup_rng.permutation(unit_place_centers)
+        # Break the monotonic place-field <-> soma-depth coupling WITHIN each
+        # shank: permute place centers among that shank's units only. This
+        # destroys the depth<->position ordering (the intended confound) while
+        # keeping each shank's place-field coverage identical to "ordered", so a
+        # global permutation does not perturb per-shank coverage by chance.
+        for sid in shank_ids:
+            in_shank = np.flatnonzero(unit_shank_ids == sid)
+            unit_place_centers[in_shank] = setup_rng.permutation(
+                unit_place_centers[in_shank]
+            )
     unit_soma_positions = _make_unit_soma_positions(
         layout,
         unit_shank_ids,
@@ -516,9 +562,14 @@ def make_mearec_placefield_run_data(
             full_amplitudes = np.asarray(unit_contact_amplitudes, dtype=float)
         if subsample_columns is not None:
             full_amplitudes = full_amplitudes[:, subsample_columns]
-        shank_template_amplitudes = split_template_amplitudes_by_shank(
-            full_amplitudes, layout, n_units_per_shank=n_units_per_shank
-        )
+        if route_by_peak_contact:
+            shank_template_amplitudes = route_units_to_shanks_by_peak(
+                full_amplitudes, layout, n_units_per_shank=n_units_per_shank
+            )
+        else:
+            shank_template_amplitudes = split_template_amplitudes_by_shank(
+                full_amplitudes, layout, n_units_per_shank=n_units_per_shank
+            )
         unit_base_amplitudes = np.concatenate(
             [templates.max(axis=1) for templates in shank_template_amplitudes]
         )
@@ -607,9 +658,14 @@ def make_mearec_placefield_run_data(
         pattern = np.broadcast_to(template, (n_spk, template.size)).copy()
         if template_jitter_std > 0.0:
             # Within-unit pattern variability: each spike deviates from the unit
-            # template, blurring the per-unit mark cluster.
-            pattern = pattern * (
-                1.0 + size_rng.normal(0.0, template_jitter_std, size=pattern.shape)
+            # template, blurring the per-unit mark cluster. Clip to non-negative
+            # so multiplicative jitter cannot flip a peak amplitude negative
+            # (unphysical for peak-amplitude marks).
+            pattern = np.clip(
+                pattern
+                * (1.0 + size_rng.normal(0.0, template_jitter_std, size=pattern.shape)),
+                0.0,
+                None,
             )
         clean = scale[:, None] * pattern
         if detection_threshold > 0.0:
