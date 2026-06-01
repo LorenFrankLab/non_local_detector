@@ -1,0 +1,417 @@
+# Clusterless KDE & the Curse of Dimensionality — Research Notes
+
+**Branch:** `clusterless-curse-of-dimensionality`
+**Started:** 2026-05-31
+**Owner:** Eric Denovellis (+ Claude)
+**Status:** ACTIVE — investigation phase (no solution implemented yet)
+
+> Living document. Everything here must be **data-driven**. Claims without
+> evidence are marked `[SPECULATION]` and must be either tested or removed.
+> Confidence is tracked explicitly (0–100%) to improve calibration; revisit
+> and update confidences as evidence arrives.
+
+---
+
+## 1. Problem statement
+
+The clusterless KDE likelihood
+([`clusterless_kde_log.py`](../../src/non_local_detector/likelihoods/clusterless_kde_log.py))
+estimates a joint mark intensity by placing a Gaussian KDE over per-spike
+**waveform features ("marks")** and over **position**. The mark feature vector
+is, in practice, something like the peak spike-waveform **amplitude on each
+recording contact**, so the **mark dimensionality grows with the number of
+contacts**.
+
+**Concern (to be tested):** as the number of recording contacts grows
+(tetrode → 128-channel polymer/Neuropixels probes), the KDE over the mark
+space suffers the **curse of dimensionality**, degrading decoding accuracy
+and/or compute.
+
+**Goal of this pass:** (1) reproduce the phenomenon with a ground-truth
+simulation, (2) quantify it (decoder accuracy & cost vs. n_contacts),
+(3) test simple baselines (PCA / whitening), (4) deliver an implementation
+plan + evidence-backed hypothesis. **Do not** implement the full fix yet.
+
+---
+
+## 2. What the code actually does (verified facts)
+
+> Fill/confirm with line refs as reading completes.
+
+- Mark kernel: isotropic Gaussian per mark dimension, bandwidth `waveform_std`
+  (default `24.0`). GEMM "compensated-linear" fast path is only numerically
+  safe for **≤ 8 feature dims** (`_COMPENSATED_LINEAR_MAX_FEATURES = 8`,
+  `clusterless_kde_log.py:20`); above that it falls back to a slower
+  logsumexp path. **[CONFIRMED via earlier read]**
+- Existing simulator `simulate_multiunit_with_place_fields`
+  (`simulate/simulate.py:184`) fabricates marks as **isotropic Gaussian blobs
+  linearly separated** in mark space (`mark_center[i] = i * mark_spacing`),
+  with **no physics** — amplitude does not depend on contact geometry.
+  **[CONFIRMED]**
+- Decoder under test: `ClusterlessDecoder` (`models/decoder.py:126`).
+  **[CONFIRMED]**
+
+---
+
+## 3. Hypothesis tree
+
+Legend: ⬜ untested · 🔬 testing · ✅ supported · ❌ refuted · confidence in (…)
+
+### H0 — There IS a measurable degradation as n_contacts grows (the premise)
+- ⬜ (prior 70%) Decoding error increases and/or runtime blows up as contacts
+  increase, holding information content fixed.
+- **Decisive test:** sweep n_contacts on ground-truth sim; plot decode error
+  (RMSE / posterior log-lik / coverage) and runtime vs. n_contacts.
+- *If H0 fails, the premise is wrong and we stop.*
+
+### H1 — Statistical curse of dimensionality in the mark KDE (primary)
+- ⬜ (prior 55%) With fixed bandwidth, high-D Gaussian KDE makes nearly all
+  encoding spikes "far" from a decoding spike → mark kernel ≈ uniform/tiny →
+  likelihood uninformative; needs exponentially more encoding spikes.
+- **Sub-hypotheses:**
+  - H1a ⬜ (50%) Fixed `waveform_std` is the culprit: per-dim bandwidth that
+    doesn't scale with dimension → joint kernel mass collapses.
+  - H1b ⬜ (45%) Marks live on a **low-dimensional manifold** (soma position +
+    spike size ⇒ ~3–4 effective DOF) embedded in n_contacts-D space; KDE in
+    ambient space wastes resolution on empty directions.
+  - H1c ⬜ (40%) Added contacts are **highly correlated** (same spike seen on
+    neighbors); isotropic kernel ignores covariance → double-counts evidence,
+    miscalibrating the likelihood.
+
+### H2 — It's mostly a compute/numerical problem, not statistical
+- ⬜ (prior 30%) Accuracy is fine but runtime/memory explode (GEMM path
+  disabled >8 dims → logsumexp), so it only *looks* broken at scale.
+
+### H3 — Added contacts are net-informative (curse is mild / absent here)
+- ⬜ (prior 25%) More contacts add SNR; with adequate bandwidth, accuracy
+  improves or plateaus rather than degrading. (Adversarial null to H1.)
+
+### H4 — The fix is structural: use contact geometry + amplitude physics
+- ⬜ (prior 60%, solution-side) Modeling amplitude decay vs. soma→contact
+  distance reduces marks to a few physical latents → decode in latent space,
+  sidestepping the curse. PCA/whitening is a model-free proxy for this.
+
+---
+
+## 4. Experimental design
+
+1. **Ground-truth sim** (realistic, MEArec on Frank-lab probe geometries —
+   polymer 128c-4s / Neuropixels-128 / tetrode) + a lightweight physics
+   fallback (point-source amplitude decay) for fast, fully-controlled sweeps.
+2. **Mark = peak amplitude per contact** (dim = n_contacts).
+3. **Sweep** n_contacts {4, 8, 16, 32, 64, 128}, holding the underlying
+   neuron population + trajectory fixed.
+4. **Metrics:** decode RMSE vs. true position, posterior calibration/coverage,
+   mean posterior log-likelihood, wall-clock + peak memory.
+5. **Baselines:** raw marks; PCA-k on marks; ZCA/whitening; (placeholder for
+   physics-aware latent).
+6. **Controls:** fix total spikes & SNR so we isolate dimensionality from
+   information content.
+
+---
+
+## 5. Running log
+
+- 2026-05-31 — Branch created. Mapped sim stack, KDE likelihood, decoder.
+  Confirmed existing marks are non-physical. MEArec not installed → install
+  kicked off (optional `sim` extra). Drafted hypotheses H0–H4 with priors.
+- 2026-05-31 — **MEArec install finished** (`mearec 1.9.2`, `meautility`,
+  `probeinterface`, `neo`, `elephant`, `quantities`, `zarr`). **Evidence:**
+  MEArec ships **0 bundled templates/cell models**, and **LFPy + NEURON are
+  MISSING**. MEArec `gen_recordings` needs templates; `gen_templates` needs
+  cell models + NEURON/LFPy (heavy, macOS build risk). **Decision:** do NOT
+  block on MEArec realism; build a lightweight, fully-controlled **physics
+  simulator** (point-source amplitude decay) as the primary instrument.
+  Rationale: (a) perfect ground truth, (b) directly encodes the soma→contact
+  amplitude-decay physics central to H1b/H4, (c) lets us hold information fixed
+  while sweeping `n_contacts` — the only clean way to test H1 vs H3. MEArec
+  realism validation deferred (needs NEURON+LFPy+cell-model download).
+- 2026-05-31 — **CORRECTION (reversed the defer-MEArec decision).** Follow-up
+  probe shows MEArec **bundles the full BBP biophysical cell models** (507
+  files under `cell_models/bbp/L5_*`: morphology, `.hoc`, `.mod` mechanisms).
+  The only missing pieces — NEURON & LFPy — are pip-installable. So MEArec is
+  *not* blocked; my earlier "rabbit hole" judgement was premature. **New plan:**
+  install NEURON+LFPy, generate biophysical **templates** on the real Frank-lab
+  probe geometries (tetrode / 128c-4s polymer / Neuropixels), and use each
+  unit's **template per-contact peak amplitude** as the basis for the marks.
+  Behavioral structure (linear-track place fields tied to the back-and-forth
+  trajectory) is supplied by the repo simulator, since MEArec spiketrains are
+  position-agnostic. Physics sim is demoted to a fast *idealized control*.
+  **Idealized-control finding (already in hand):** with a 32-contact linear
+  probe, clean amplitude marks are 91%/97% variance-explained by 3/4 PCs and
+  noisy marks 89%/96% — i.e. marks live on a ~3-D manifold in 32-D ambient
+  space. Supports H1b; magnitude TBD on biophysical marks.
+  **Verified KDE facts:** mark kernel is an isotropic per-dim Gaussian; the
+  `log_norm_const` (`clusterless_kde_log.py:218`) scales as `-0.5*(D*log2π +
+  2·Σlogσ)` — i.e. the normalizer shrinks the kernel by `(2π)^(-D/2)·Πσ^-1`
+  per added dimension, the textbook curse mechanism to test in H1a.
+
+---
+
+### 2026-05-31 (cont.) — harness validation + MEArec debugging
+
+- **Decode harness VERIFIED working** (`_validate_decode.py`, status OK).
+  `ClusterlessDecoder.fit/predict` returns `acausal_posterior` over
+  `state_bins`; decode position via the aligned **`position` coord**
+  (NOT `state_bins`, whose values are tuples). Baseline number: 8 contacts,
+  15 neurons, 3 runs, default `waveform_std=24, position_std=6` →
+  RMSE_mean≈65, RMSE_map≈95 on a 0–175 track. Poor — either under-tuned or
+  the curse is already biting at 8 dims; the sweep will disambiguate.
+- **MEArec build progression (3 failures, each deeper = real progress):**
+  1. custom-probe `add_mea` → `KeyError('electrode_name')` (MEAutility user-probe
+     registration quirk). Fix: use built-in probes (`tetrode`,
+     `Neuropixels-128`, `Neuronexus-32`) — bundled yamls are well-formed.
+  2. built-in `return_mea(name)` also `KeyError('electrode_name')` — suspected
+     poison user-yaml from step 1 contaminating `return_mea_list`.
+  3. `gen_templates(recompile=False)` reached NEURON and failed at
+     `hoc_Load_file biophysics.hoc` → **uncompiled `.mod` mechanisms**. Fix in
+     progress: copy cell-model dir + compile mechanisms (`nrnivmodl` /
+     `compile_all_mechanisms`) then `gen_templates(recompile=True)`.
+- **Parallel track:** run the physics-sim `n_contacts` sweep now (fully working)
+  for immediate curse-of-dimensionality evidence as the idealized control,
+  while the MEArec biophysical path is debugged for the realism arm.
+
+### 2026-05-31 (cont.) — DECISIVE RESULT: curse reproduced + PCA rescue
+
+Physics-sim DENSE arm (`run_sweep.py`, `_results_physics_sweep.json`). Neuron
+population (20 cells), trajectory, and spike times (2334 spikes) held FIXED;
+only mark dimensionality (= n_contacts) changes. Probe span fixed at 200 um;
+`waveform_std=24` fixed. Decode RMSE vs true position (track length 175):
+
+| contacts | raw (identity) | PCA-3 | ZCA-whiten |
+|---:|---:|---:|---:|
+| 4  | **6.83**  | 6.96 | 61.98 |
+| 8  | **93.21** | 6.61 | 93.21 |
+| 16 | **93.21** | 6.07 | 93.21 |
+| 32 | **93.21** | 5.82 | 93.21 |
+| 64 | **93.21** | 5.75 | 93.21 |
+
+**Interpretation (high confidence):**
+
+- **H0 ✅ (95%)** — degradation is real and severe.
+- **H1 ✅ (90%)** — statistical curse confirmed. Raw marks decode well at 4 dims
+  (RMSE 6.83) then collapse to the *exact* prior-level RMSE 93.214… for all
+  n≥8. The bit-identical RMSE across 8/16/32/64 is the signature of **complete
+  likelihood collapse**: the joint mark kernel becomes uniform across position,
+  so the posterior == prior regardless of how many contacts are added.
+- **H1a ✅ (85%)** — mechanism is fixed-bandwidth Gaussian-kernel mass collapse:
+  adding (largely noise-dominated) contacts inflates ‖Δmark‖² ~linearly, so
+  `exp(-0.5‖Δ‖²/σ²)` underflows uniformly → no position discrimination.
+- **H1b ✅ (90%)** — low-D manifold + DR rescue: **PCA-3 fully rescues decoding**
+  (RMSE ~6) AND *improves* as contacts grow (6.96 → 5.75), because more contacts
+  = more measurements of the same 3-D latent. This is the core evidence that the
+  fix is to decode in the intrinsic (geometry/physics) latent space.
+- **H3 ❌ (down to 10%)** — "more contacts help raw KDE" refuted for raw marks.
+- **Whitening ❌ as a fix** — ZCA *worsens* decoding (equalizes signal and noise
+  directions, amplifying noise-only dims). Informative: the rescue must be
+  variance-/signal-aware (PCA), not plain decorrelation. Note PCA-3 already
+  helps even at 4 dims vs raw whiten's failure.
+
+**Self-critique / caveats to close before final claims:**
+
+- Confirm the raw collapse is kernel underflow specifically (log the per-spike
+  joint-intensity spread across position at n=4 vs n=8), not a code path quirk.
+  The GEMM fast path covers ≤8 dims, yet 8 already fails and >8 (logsumexp) fails
+  identically — so it is NOT the path switch; still, verify directly.
+- Confirm 93.214… equals a prior-only decode (run with zero spikes / shuffled
+  marks → same RMSE) to nail "likelihood == uninformative".
+- The DENSE arm adds noise-dominated contacts; also run a WIDE arm (coverage
+  grows) and an SNR-controlled arm to show the curse isn't only from noise dims.
+- Tune `waveform_std` per dimension count: does scaling σ∝√D delay the collapse?
+  (Tests whether bandwidth alone explains it vs. genuine manifold mismatch.)
+
+### 2026-05-31 (cont.) — MEArec biophysics: BLOCKED (NEURON), 3 iterations
+
+`gen_templates` reaches NEURON but fails at `hoc_Load_file biophysics.hoc` even
+after `compile_all_mechanisms` reports success (`_results`: smoke3 status FAIL,
+compiled=true). Diagnosis: the BBP `biophysics.hoc` inserts mechanisms that
+NEURON cannot find at load time — the compiled mechanism library is not on
+NEURON's load path for the per-cell working dir MEArec chdir's into. This is a
+NEURON-on-macOS packaging issue, not a conceptual blocker. Candidate fixes (next
+session): (a) `neuron.load_mechanisms(<compiled dir>)` before gen; (b) run
+`nrnivmodl` inside each cell-model dir so the arch-specific lib sits beside the
+hoc; (c) pin a MEArec/NEURON/LFPy combo known to work on arm64; (d) generate
+templates once via the MEArec CLI (`mearec gen-templates`) which manages the
+mechanism build. **Decision:** the physics-sim result is already decisive, so
+MEArec realism is a validation nicety, not a gate — pursue (a)/(b) next but do
+not block the findings on it.
+
+### 2026-05-31 (cont.) — MEArec ROOT CAUSE: NEURON 9.0 too new
+
+`_diag_neuron.py` isolated it: `nrnivmodl` **fails to compile** the BBP mod files
+under `neuron==9.0.1` — `scop_random()` signature changed in NEURON's 9.0 C++
+migration (`error: ... requires 0 arguments, but 1 was provided`, fails on
+`ProbGABAAB_EMS.mod` / `ProbAMPANMDA_EMS.mod`). NEURON's own build note confirms
+("errors only with version 9.0 or later"). `load_mechanisms` reported OK only
+because there was nothing compiled to load; `morphology.hoc` then failed
+downstream. **Fix: pin `neuron<9` (8.2.x), the version MEArec 1.10.0 targets.**
+Downgrade in progress; will re-run the diagnostic, then the dense-template
+generation. (The stochastic-synapse mods aren't needed for extracellular AP
+templates, but `nrnivmodl` builds all mods together, so one failure blocks all.)
+
+### 2026-05-31 (cont.) — controls + MEArec unblocked (key mechanism refinement)
+
+**MEArec UNBLOCKED** via py3.11 ephemeral env (`uv run --no-project --python
+3.11 --with "NEURON<9" ...`, `mearec_gen_dense.py`). Tetrode validation: 4 units
+x 4 contacts, biophysical amplitudes 9.6–84.7 uV. **Biophysical amplitude
+profiles are low-rank too:** PCA var explained 1/2/3 PCs = 94/99/**100%**.
+=> H1b (low-D manifold) holds on *realistic* marks, not just the physics toy.
+Next: scale to a dense probe (Neuropixels-128) + more cells, run the sweep on
+biophysical marks.
+
+**Controls (`_control.py`, `_results_control.json`):**
+
+- Prior/shuffle: n=4 raw 6.83 vs shuffled 61.76 (marks informative); **n=32 raw
+  93.214 == shuffled 93.214** — at 32 dims real marks add *nothing* over random.
+  93.214 is the effective no-mark-information floor (= prior/rate-only decode).
+- **Bandwidth: scaling `waveform_std` 24→33.9→68→136→200→400 leaves RMSE at
+  93.214 (zero change).** Widening the kernel does NOT rescue high-D decoding.
+
+**Hypothesis refinement (this is the crux):**
+
+- **H1a REVISED ❌→ reframed (80%).** The naive "fixed scalar bandwidth is the
+  culprit; σ∝√D fixes it" is **refuted** — no σ recovers position info in high D.
+  Reason: an **isotropic** kernel (single σ across all dims) cannot be tight on
+  the few signal dims while loose on the many noise dims. As σ→∞ the mark kernel
+  →uniform (marks ignored → floor); as σ→0 only self-matches (→floor). The
+  failure is **isotropy + noise-dominated dims**, independent of σ.
+- **H1c ✅ promoted (80%).** The fix must be anisotropic / covariance- or
+  manifold-aware: discard noise dims (PCA/localization) OR replace the isotropic
+  mark kernel with a structured (per-dim / Mahalanobis / low-rank) kernel.
+- This *strengthens* the chosen fix direction (source-localization latent) and
+  adds "structured mark kernel" as the in-place alternative; it *demotes* simple
+  per-dim bandwidth tuning as a standalone fix.
+
+### 2026-05-31 (cont.) — REALISM ARM: curse confirmed on MEArec biophysics
+
+Dense biophysical templates generated (`Neuropixels-128`, 13 BBP cells x n=8 =
+104 units, amplitudes 0.03–773 uV). Sweep on biophysical marks
+(`run_mearec_sweep.py`, `_results_mearec_sweep.json`), RMSE vs true position:
+
+| contacts | raw | PCA-3 | localization-3 |
+|---:|---:|---:|---:|
+| 4   | 65.3 | 64.0 | 75.4 |
+| 8   | **98.25** | 65.5 | 62.1 |
+| 16  | **98.25** | 54.0 | 76.9 |
+| 32  | **98.25** | 65.0 | 63.3 |
+| 64  | **98.25** | 48.5 | 68.1 |
+| 128 | **98.25** | **28.3** | 68.2 |
+
+- **Curse reproduced on realistic marks**: raw collapses to the exact prior
+  floor 98.25 for all n>=8. ✅ (cross-validated against the physics toy).
+- **DR prevents collapse**; PCA improves with more contacts (best at 128).
+- **Honest nuances:** (a) absolute RMSE mediocre — 104 densely-tiled units with
+  overlapping biophysical profiles create genuine clusterless position
+  ambiguity (a property of the data, not the method); (b) **naive COM
+  localization underperforms PCA on Neuropixels** because the probe is nearly
+  1-D, so center-of-mass loses the soma-depth dimension. => the physics-aware
+  fix must be a proper geometry-based **source localization (3-D monopole/least-
+  squares fit)**, not a centroid. Population PCA spectrum is richer here
+  (k=3:55%, k=5:72%) than the tetrode, so the right latent dim is >3; a PCA-k
+  knee probe (`_pcak_probe.py`) is running to pin it down.
+
+### Final hypothesis (evidence-backed, both sims)
+
+The clusterless KDE applies an **isotropic, fixed-bandwidth Gaussian kernel over
+the full n_contacts-D amplitude mark**. Real marks lie on a low-D manifold set
+by source geometry (soma position + spike size). Adding contacts mostly adds
+redundant/noise-dominated dimensions; the isotropic kernel cannot be tight on
+signal dims and loose on noise dims simultaneously, so the per-spike joint mark
+intensity becomes ~uniform over position and the likelihood collapses to the
+prior. **It is a geometry/manifold mismatch, not a bandwidth-tuning issue**
+(σ-sweep flat; raw==shuffled at high D). The fix is to decode in the low-D
+geometry-aware latent (source localization) or to replace the isotropic mark
+kernel with a covariance-/low-rank-structured kernel.
+
+### 2026-05-31 (cont.) — THE CEILING: PCA-k cliff (`_results_pcak.json`)
+
+PCA-k decode at full 128 MEArec contacts (104 units), RMSE vs true position:
+
+| k | 2 | 3 | 4 | 5 | 6 | 8 | 10 | 12 | 16 | 24 | 32 | loc3 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| RMSE | 49.7 | 28.3 | 28.7 | 16.8 | **11.8** | 98.25 | 98.25 | 98.25 | 98.25 | 98.25 | 98.25 | 68.2 |
+
+**Headline finding:** the clusterless KDE has an **intrinsic mark-dimensionality
+ceiling (~6–7 here)**. Below it, more components help (PCA-6 → RMSE 11.8, near-
+ideal). At **k≥8 the decode collapses to the exact prior floor 98.25** — the
+curse reappears *within* PCA-space. So the failure is a property of the
+**isotropic Gaussian KDE in dimension D**, independent of whether the D axes are
+raw contacts or decorrelated PCs. (The repo's GEMM cap `≤8` is a downstream
+symptom of the same wall.) This is the single most decisive piece of evidence:
+the fix is to operate **below the ceiling** with position-informative features.
+Target latent dim ≈ 5–6. Naive COM localization (RMSE 68) is too lossy on a near-
+1-D probe → needs a real geometry fit. **Confidence in the mechanism: 92%.**
+
+### 2026-05-31 (cont.) — REFRAME: conditional independence was the missing piece
+
+Prompted by the question "shanks should be conditionally independent — are we
+doing that?" **Code check:** `predict_clusterless_kde_log_likelihood` SUMS
+per-electrode log-likelihoods over the electrode list (clusterless_kde_log.py
+~1426: `log_likelihood += ...` inside `for ... in zip(encoding lists)`), i.e. the
+framework already models electrodes/shanks as **conditionally independent given
+position**. **Our sweep did NOT use this** — `simulate_*` returned a SINGLE
+electrode holding all contacts as one high-dim mark. So the "curse" we measured
+conflated "more contacts" with "one giant joint mark space."
+
+**Grouped/factorized experiment** (`_grouped_experiment.py`,
+`_results_grouped.json`): partition the 128 contacts into G contiguous groups,
+assign each spike to its PEAK group (no double-counting), give each group its own
+mark, factorize. Decode RMSE (track 175, 104 units, same spikes):
+
+| G | contacts/group | RMSE |
+|---:|---:|---:|
+| 1 | 128 | 98.25 |
+| 2 | 64 | 98.25 |
+| 4 | 32 | 98.25 |
+| 8 | 16 | 98.25 |
+| 16 | 8 | 98.25 |
+| 32 | 4 | **3.09** |
+
+**Routing control (added after code review):** the table above assigns each
+spike to its peak group using the noise-free amplitude (an *oracle*). Re-running
+with **noisy** peak-group routing (the achievable real-data path) gives RMSE
+**3.16** at G=32 vs the oracle's 3.09 — essentially identical. With sparse 1–3
+contact footprints the additive noise rarely flips which group holds the peak,
+so the grouping result is robust under realistic routing (still far below the
+98.25 collapse). Both numbers are in `_results_grouped.json`.
+
+**Decisive reframe (confidence 90%):** the curse is governed by the
+**per-electrode (per conditionally-independent group) mark dimensionality**, not
+total contacts. Keep each independent group's mark BELOW the ~7-dim ceiling and
+factorize, and decoding is excellent (RMSE 3.09 at 4/group) — *better than any
+global PCA* (PCA-6 = 11.8). The collapse is purely an artifact of lumping
+contacts into one over-the-ceiling mark. Cliff at the ceiling: 4/group works,
+8/group collapses.
+
+**This rewrites the fix priority:**
+1. For **groupable** probes (multi-shank, or dense probes partitionable into
+   small contact groups): the real fix is *model the groups independently with
+   low-dim marks* — already supported by the framework; it's a
+   data-preparation/grouping choice, near-free. Likely explains why **PCA
+   underperformed on real data**: PCA on a lumped high-dim mark is the wrong
+   move; regrouping is the right one.
+2. **Source localization / footprint compression** is the fix for the
+   *irreducible* case: a single dense detection whose footprint spans many
+   contacts that you don't want to truncate to a peak group. Compress that
+   detection to ~3-4 physical latents so each independent observation stays
+   under the ceiling.
+3. PCA / global linear reduction is **dominated** by (1) and demoted.
+
+**Caveats to verify (real-data realism):** the 3.09 relies on (a) static
+per-unit profiles (no drift) so peak-group assignment is stable, and (b)
+truncating each spike to its peak group's 4 contacts (loses spread info but
+amplitude concentrates near peak). With drift, peak-group hopping and footprint
+truncation will cost accuracy — the localization route is more drift-robust.
+Next: add drift + a single-dense-shank (non-partitionable) arm to find where
+grouping stops sufficing and localization is required.
+
+## 6. Self-critique / open risks
+
+- MEArec recording generation may require heavy biophysical **template
+  generation (NEURON/LFPy)** — risk of a setup rabbit hole. Mitigation:
+  lightweight physics simulator gives immediate ground-truth evidence; treat
+  MEArec as realism validation, not a blocker. **[to confirm empirically]**
+- Must avoid confounding "more contacts" with "more information": hold
+  information fixed in at least one experimental arm.
+- KDE bandwidth choice is a hidden free parameter — sweep it, don't assume
+  the default is optimal, or H1a/H3 become untestable.

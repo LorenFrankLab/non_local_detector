@@ -1,0 +1,682 @@
+"""Shank-mark dimensionality sweep using the package simulator.
+
+This is the first experiment harness after graduating the simulator scaffolding
+from `research/curse_of_dim` into `src/non_local_detector/simulate`.  It keeps
+the older pooled-contact physics sweep as a useful adversarial control, but
+uses the production shank-mark simulator here:
+
+- polymer: 4 independent shanks, contacts-per-shank sweep
+- Neuropixels-style: 1 shank, contacts sweep
+- tetrode: 1 shank x 4 contacts baseline
+
+The harness fits transforms on encoding spikes only, decodes held-out time bins,
+and writes JSON records with decode accuracy, posterior calibration summaries,
+mark-space nearest-neighbor distances, and effective KDE sample size.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import time as _time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+
+from non_local_detector.models.decoder import ClusterlessDecoder
+from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
+from non_local_detector.simulate.mearec_placefield_simulation import (
+    FeatureTransform,
+    MearecPlacefieldSimOutput,
+    apply_mark_transform,
+    fit_mark_transform,
+    make_mearec_placefield_run_data,
+)
+from non_local_detector.simulate.probe_layouts import (
+    ProbeLayout,
+    neuropixels_probe_layout,
+    polymer_probe_layout,
+    tetrode_probe_layout,
+)
+from non_local_detector.tests._sim_contract import ClusterlessSimOutput
+
+OUT = Path(__file__).parent / "_results_shank_mark_sweep.json"
+
+TransformMethod = Literal["raw", "zscore", "pca", "whiten", "physics"]
+
+
+@dataclass(frozen=True)
+class TransformSpec:
+    """One mark feature treatment to evaluate."""
+
+    name: str
+    method: TransformMethod
+    waveform_std: float
+    n_components: int | None = None
+
+
+@dataclass(frozen=True)
+class SweepCondition:
+    """One simulated probe/contact condition."""
+
+    name: str
+    layout_name: str
+    contacts_per_shank: int
+    n_shanks: int
+    total_contacts: int
+    simulator: str
+
+
+@dataclass
+class SweepResult:
+    """JSON-serializable decode and mark-space metrics."""
+
+    condition: str
+    layout: str
+    simulator: str
+    transform: str
+    transform_method: str
+    n_components: int | None
+    waveform_std: float
+    status: str
+    seed: int | None
+    contacts_per_shank: int
+    n_shanks: int
+    total_contacts: int
+    feature_dims: list[int]
+    n_spikes: int
+    n_train_spikes: int
+    fit_seconds: float | None = None
+    predict_seconds: float | None = None
+    rmse_mean: float | None = None
+    rmse_map: float | None = None
+    median_abs_err_mean: float | None = None
+    median_abs_err_map: float | None = None
+    p90_abs_err_map: float | None = None
+    posterior_entropy_mean: float | None = None
+    hpd95_coverage: float | None = None
+    hpd_mass_at_true_median: float | None = None
+    true_position_log_posterior_mean: float | None = None
+    mark_nn_median: float | None = None
+    mark_nn_p90: float | None = None
+    mark_kde_ess_median: float | None = None
+    error: str | None = None
+
+
+def _logsumexp(x: np.ndarray, axis: int) -> np.ndarray:
+    max_x = np.max(x, axis=axis, keepdims=True)
+    finite_max = np.where(np.isfinite(max_x), max_x, 0.0)
+    out = np.log(np.sum(np.exp(x - finite_max), axis=axis)) + finite_max.squeeze(axis)
+    return np.where(np.isfinite(max_x.squeeze(axis)), out, -np.inf)
+
+
+def _posterior_to_position_posterior(result) -> tuple[np.ndarray, np.ndarray]:
+    posterior = result["acausal_posterior"]
+    if "state" in posterior.dims:
+        posterior = posterior.sum("state")
+    bins = np.asarray(result["position"].values, dtype=float)
+    probabilities = np.asarray(posterior.values, dtype=float)
+    probabilities = np.where(np.isfinite(probabilities), probabilities, 0.0)
+    row_sums = probabilities.sum(axis=1, keepdims=True)
+    probabilities = probabilities / np.where(row_sums > 0.0, row_sums, 1.0)
+    return bins, probabilities
+
+
+def _posterior_metrics(
+    bins: np.ndarray,
+    probabilities: np.ndarray,
+    true_position: np.ndarray,
+) -> dict[str, float]:
+    true_bin_ind = np.abs(bins[None, :] - true_position[:, None]).argmin(axis=1)
+    true_probability = probabilities[np.arange(probabilities.shape[0]), true_bin_ind]
+    positive_probabilities = np.clip(probabilities, 1e-300, None)
+    entropy = -np.sum(
+        np.where(
+            probabilities > 0.0, probabilities * np.log(positive_probabilities), 0.0
+        ),
+        axis=1,
+    )
+
+    hpd_mass_at_true = np.zeros(probabilities.shape[0], dtype=float)
+    for i, true_ind in enumerate(true_bin_ind):
+        threshold = probabilities[i, true_ind]
+        hpd_mass_at_true[i] = probabilities[i, probabilities[i] >= threshold].sum()
+
+    return {
+        "posterior_entropy_mean": float(np.mean(entropy)),
+        "hpd95_coverage": float(np.mean(hpd_mass_at_true <= 0.95)),
+        "hpd_mass_at_true_median": float(np.median(hpd_mass_at_true)),
+        "true_position_log_posterior_mean": float(
+            np.mean(np.log(np.clip(true_probability, 1e-300, None)))
+        ),
+    }
+
+
+def _fit_apply_transform(
+    sim: ClusterlessSimOutput,
+    spec: TransformSpec,
+    *,
+    training_masks: list[np.ndarray],
+) -> list[np.ndarray]:
+    if spec.method == "physics":
+        if not isinstance(sim, MearecPlacefieldSimOutput) or sim.ground_truth is None:
+            raise ValueError("physics transform requires MearecPlacefieldSimOutput")
+        if sim.probe_layout is None:
+            raise ValueError("physics transform requires probe_layout")
+        physics_features = apply_mark_transform(
+            sim.spike_waveform_features,
+            FeatureTransform(method="physics"),
+            contact_positions_by_shank_um=sim.ground_truth.contact_positions_by_shank_um,
+            shank_ids=sim.probe_layout.shank_ids,
+        )
+        zscore = fit_mark_transform(
+            physics_features,
+            method="zscore",
+            is_training=training_masks,
+        )
+        return apply_mark_transform(physics_features, zscore)
+
+    transform = fit_mark_transform(
+        sim.spike_waveform_features,
+        method=spec.method,
+        n_components=spec.n_components,
+        is_training=training_masks,
+    )
+    return apply_mark_transform(sim.spike_waveform_features, transform)
+
+
+def _mark_space_diagnostics(
+    features: list[np.ndarray],
+    training_masks: list[np.ndarray],
+    *,
+    waveform_std: float,
+    max_eval_spikes: int = 512,
+    seed: int = 0,
+) -> dict[str, float]:
+    rng = np.random.default_rng(seed)
+    nearest_neighbors: list[np.ndarray] = []
+    effective_sample_sizes: list[np.ndarray] = []
+
+    for electrode_features, train_mask in zip(features, training_masks, strict=True):
+        train_features = electrode_features[train_mask]
+        decode_features = electrode_features[~train_mask]
+        if train_features.size == 0 or decode_features.size == 0:
+            continue
+        if decode_features.shape[0] > max_eval_spikes:
+            eval_ind = rng.choice(
+                decode_features.shape[0], size=max_eval_spikes, replace=False
+            )
+            decode_features = decode_features[np.sort(eval_ind)]
+
+        scaled_diff = (
+            decode_features[:, None, :] - train_features[None, :, :]
+        ) / waveform_std
+        squared_distance = np.sum(scaled_diff**2, axis=2)
+        nearest_neighbors.append(np.sqrt(np.min(squared_distance, axis=1)))
+
+        log_weights = -0.5 * squared_distance
+        log_sum_weights = _logsumexp(log_weights, axis=1)
+        log_sum_weights_squared = _logsumexp(2.0 * log_weights, axis=1)
+        effective_sample_sizes.append(
+            np.exp(2.0 * log_sum_weights - log_sum_weights_squared)
+        )
+
+    if not nearest_neighbors:
+        return {
+            "mark_nn_median": math.nan,
+            "mark_nn_p90": math.nan,
+            "mark_kde_ess_median": math.nan,
+        }
+
+    nn = np.concatenate(nearest_neighbors)
+    ess = np.concatenate(effective_sample_sizes)
+    return {
+        "mark_nn_median": float(np.median(nn)),
+        "mark_nn_p90": float(np.percentile(nn, 90)),
+        "mark_kde_ess_median": float(np.median(ess)),
+    }
+
+
+def decode_and_score_shank_marks(
+    sim: ClusterlessSimOutput,
+    condition: SweepCondition,
+    spec: TransformSpec,
+    *,
+    algorithm: str,
+    train_frac: float,
+    decode_stride: int,
+    position_std: float,
+    block_size: int,
+    sampling_frequency: float,
+    diagnostic_seed: int,
+    seed: int | None,
+) -> SweepResult:
+    """Fit, decode, and score one simulator/transform pair."""
+    position_time = sim.position_time
+    split_time = position_time[int(train_frac * position_time.size)]
+    is_training_position = position_time < split_time
+    training_masks = [times < split_time for times in sim.spike_times]
+
+    features = _fit_apply_transform(sim, spec, training_masks=training_masks)
+    feature_dims = [int(feat.shape[1]) for feat in features]
+    n_spikes = int(sum(times.size for times in sim.spike_times))
+    n_train_spikes = int(sum(mask.sum() for mask in training_masks))
+
+    diagnostics = _mark_space_diagnostics(
+        features,
+        training_masks,
+        waveform_std=spec.waveform_std,
+        seed=diagnostic_seed,
+    )
+
+    decoder = ClusterlessDecoder(
+        clusterless_algorithm=algorithm,
+        clusterless_algorithm_params={
+            "waveform_std": spec.waveform_std,
+            "position_std": position_std,
+            "block_size": block_size,
+            "disable_progress_bar": True,
+        },
+        sampling_frequency=sampling_frequency,
+    )
+    fit_start = _time.perf_counter()
+    decoder.fit(
+        position_time,
+        sim.position,
+        sim.spike_times,
+        features,
+        is_training=is_training_position,
+    )
+    fit_seconds = _time.perf_counter() - fit_start
+
+    decode_time = position_time[~is_training_position][::decode_stride]
+    predict_start = _time.perf_counter()
+    decode_result = decoder.predict(sim.spike_times, features, time=decode_time)
+    predict_seconds = _time.perf_counter() - predict_start
+
+    bins, probabilities = _posterior_to_position_posterior(decode_result)
+    decoded_mean = probabilities @ bins
+    decoded_map = bins[np.argmax(probabilities, axis=1)]
+    true_position = np.interp(decode_time, position_time, sim.position[:, 0])
+    mean_error = decoded_mean - true_position
+    map_error = decoded_map - true_position
+    posterior = _posterior_metrics(bins, probabilities, true_position)
+
+    return SweepResult(
+        condition=condition.name,
+        layout=condition.layout_name,
+        simulator=condition.simulator,
+        transform=spec.name,
+        transform_method=spec.method,
+        n_components=spec.n_components,
+        waveform_std=spec.waveform_std,
+        status="OK",
+        seed=seed,
+        contacts_per_shank=condition.contacts_per_shank,
+        n_shanks=condition.n_shanks,
+        total_contacts=condition.total_contacts,
+        feature_dims=feature_dims,
+        n_spikes=n_spikes,
+        n_train_spikes=n_train_spikes,
+        fit_seconds=float(fit_seconds),
+        predict_seconds=float(predict_seconds),
+        rmse_mean=float(np.sqrt(np.mean(mean_error**2))),
+        rmse_map=float(np.sqrt(np.mean(map_error**2))),
+        median_abs_err_mean=float(np.median(np.abs(mean_error))),
+        median_abs_err_map=float(np.median(np.abs(map_error))),
+        p90_abs_err_map=float(np.percentile(np.abs(map_error), 90)),
+        posterior_entropy_mean=posterior["posterior_entropy_mean"],
+        hpd95_coverage=posterior["hpd95_coverage"],
+        hpd_mass_at_true_median=posterior["hpd_mass_at_true_median"],
+        true_position_log_posterior_mean=posterior["true_position_log_posterior_mean"],
+        mark_nn_median=diagnostics["mark_nn_median"],
+        mark_nn_p90=diagnostics["mark_nn_p90"],
+        mark_kde_ess_median=diagnostics["mark_kde_ess_median"],
+    )
+
+
+def _make_shank_mark_sim(
+    layout: ProbeLayout,
+    *,
+    contacts_per_shank: int | None,
+    n_units_per_shank: int,
+    sampling_frequency: int,
+    n_runs: int,
+    seed: int,
+) -> MearecPlacefieldSimOutput:
+    return make_mearec_placefield_run_data(
+        probe_layout=layout,
+        contacts_per_shank=contacts_per_shank,
+        n_units_per_shank=n_units_per_shank,
+        sampling_frequency=sampling_frequency,
+        n_runs=n_runs,
+        max_rate=25.0,
+        seed=seed,
+    )
+
+
+def _make_analytic_sim(
+    *,
+    n_tetrodes: int,
+    sampling_frequency: int,
+    n_runs: int,
+    seed: int,
+) -> ClusterlessSimOutput:
+    place_field_means = np.linspace(0.0, 175.0, n_tetrodes * 4, endpoint=False)
+    return make_simulated_run_data(
+        n_tetrodes=n_tetrodes,
+        place_field_means=place_field_means,
+        sampling_frequency=sampling_frequency,
+        n_runs=n_runs,
+        seed=seed,
+    )
+
+
+def _transform_specs(
+    max_feature_dim: int,
+    *,
+    include_physics: bool,
+    bandwidth_sweep: bool,
+    raw_waveform_stds: tuple[float, ...],
+    scaled_waveform_stds: tuple[float, ...],
+) -> list[TransformSpec]:
+    raw_stds = raw_waveform_stds if bandwidth_sweep else (24.0,)
+    scaled_stds = scaled_waveform_stds if bandwidth_sweep else (1.0,)
+
+    specs: list[TransformSpec] = []
+    for waveform_std in raw_stds:
+        specs.append(
+            TransformSpec(
+                _transform_name("raw", waveform_std, bandwidth_sweep),
+                "raw",
+                waveform_std=waveform_std,
+            )
+        )
+    for method in ("zscore", "whiten"):
+        for waveform_std in scaled_stds:
+            specs.append(
+                TransformSpec(
+                    _transform_name(method, waveform_std, bandwidth_sweep),
+                    method,
+                    waveform_std=waveform_std,
+                )
+            )
+    for n_components in (2, 4, 8):
+        if n_components > max_feature_dim:
+            continue
+        for waveform_std in scaled_stds:
+            specs.append(
+                TransformSpec(
+                    _transform_name(
+                        f"pca{n_components}", waveform_std, bandwidth_sweep
+                    ),
+                    "pca",
+                    waveform_std=waveform_std,
+                    n_components=n_components,
+                )
+            )
+    if include_physics:
+        for waveform_std in scaled_stds:
+            specs.append(
+                TransformSpec(
+                    _transform_name("physics", waveform_std, bandwidth_sweep),
+                    "physics",
+                    waveform_std=waveform_std,
+                )
+            )
+    return specs
+
+
+def _transform_name(
+    base_name: str, waveform_std: float, include_bandwidth: bool
+) -> str:
+    if not include_bandwidth:
+        return base_name
+    return f"{base_name}_bw{waveform_std:g}"
+
+
+def _planned_conditions(quick: bool) -> list[tuple[SweepCondition, ProbeLayout | None]]:
+    if quick:
+        polymer_contacts = [4, 8]
+        neuropixels_contacts = [8, 16]
+    else:
+        polymer_contacts = [4, 8, 16, 32]
+        neuropixels_contacts = [8, 16, 32, 64, 128]
+
+    conditions: list[tuple[SweepCondition, ProbeLayout | None]] = []
+    tetrode = tetrode_probe_layout()
+    conditions.append(
+        (
+            SweepCondition(
+                name="mearec_tetrode_1x4",
+                layout_name=tetrode.probe_type,
+                contacts_per_shank=4,
+                n_shanks=1,
+                total_contacts=4,
+                simulator="shank_mark",
+            ),
+            tetrode,
+        )
+    )
+
+    polymer = polymer_probe_layout()
+    for contacts_per_shank in polymer_contacts:
+        conditions.append(
+            (
+                SweepCondition(
+                    name=f"polymer_4x{contacts_per_shank}",
+                    layout_name=polymer.probe_type,
+                    contacts_per_shank=contacts_per_shank,
+                    n_shanks=4,
+                    total_contacts=4 * contacts_per_shank,
+                    simulator="shank_mark",
+                ),
+                polymer,
+            )
+        )
+
+    neuropixels = neuropixels_probe_layout()
+    for contacts_per_shank in neuropixels_contacts:
+        conditions.append(
+            (
+                SweepCondition(
+                    name=f"neuropixels_1x{contacts_per_shank}",
+                    layout_name=neuropixels.probe_type,
+                    contacts_per_shank=contacts_per_shank,
+                    n_shanks=1,
+                    total_contacts=contacts_per_shank,
+                    simulator="shank_mark",
+                ),
+                neuropixels,
+            )
+        )
+    return conditions
+
+
+def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
+    results: list[SweepResult] = []
+    condition_filter = set(args.condition or [])
+    seeds = args.seeds if args.seeds is not None else (args.seed,)
+
+    for seed in seeds:
+        if len(seeds) > 1:
+            print(f"SEED {seed}")
+
+        if args.include_analytic:
+            condition = SweepCondition(
+                name="analytic_tetrodes_4x4",
+                layout_name="analytic_tetrode_marks",
+                contacts_per_shank=4,
+                n_shanks=4,
+                total_contacts=16,
+                simulator="analytic",
+            )
+            if not condition_filter or condition.name in condition_filter:
+                sim = _make_analytic_sim(
+                    n_tetrodes=4,
+                    sampling_frequency=args.sampling_frequency,
+                    n_runs=args.n_runs,
+                    seed=seed,
+                )
+                for spec in _transform_specs(
+                    4,
+                    include_physics=False,
+                    bandwidth_sweep=args.bandwidth_sweep,
+                    raw_waveform_stds=args.raw_waveform_stds,
+                    scaled_waveform_stds=args.scaled_waveform_stds,
+                ):
+                    results.append(_run_one_result(sim, condition, spec, args, seed))
+
+        for condition, layout in _planned_conditions(args.quick):
+            if condition_filter and condition.name not in condition_filter:
+                continue
+            assert layout is not None
+            sim = _make_shank_mark_sim(
+                layout,
+                contacts_per_shank=condition.contacts_per_shank,
+                n_units_per_shank=args.n_units_per_shank,
+                sampling_frequency=args.sampling_frequency,
+                n_runs=args.n_runs,
+                seed=seed,
+            )
+            max_feature_dim = condition.contacts_per_shank
+            for spec in _transform_specs(
+                max_feature_dim,
+                include_physics=True,
+                bandwidth_sweep=args.bandwidth_sweep,
+                raw_waveform_stds=args.raw_waveform_stds,
+                scaled_waveform_stds=args.scaled_waveform_stds,
+            ):
+                results.append(_run_one_result(sim, condition, spec, args, seed))
+
+    return results
+
+
+def _run_one_result(
+    sim: ClusterlessSimOutput,
+    condition: SweepCondition,
+    spec: TransformSpec,
+    args: argparse.Namespace,
+    seed: int,
+) -> SweepResult:
+    try:
+        result = decode_and_score_shank_marks(
+            sim,
+            condition,
+            spec,
+            train_frac=args.train_frac,
+            decode_stride=args.decode_stride,
+            algorithm=args.algorithm,
+            position_std=args.position_std,
+            block_size=args.block_size,
+            sampling_frequency=float(args.sampling_frequency),
+            diagnostic_seed=seed,
+            seed=seed,
+        )
+        print(
+            f"{condition.name:22s} {spec.name:8s} "
+            f"dims={result.feature_dims} rmse_map={result.rmse_map:7.2f} "
+            f"med={result.median_abs_err_map:6.2f} "
+            f"ess={result.mark_kde_ess_median:7.2f} "
+            f"pred={result.predict_seconds:6.2f}s"
+        )
+        return result
+    except Exception as exc:  # noqa: BLE001 - sweep records failures as data
+        print(f"{condition.name:22s} {spec.name:8s} FAIL {exc!r}")
+        return SweepResult(
+            condition=condition.name,
+            layout=condition.layout_name,
+            simulator=condition.simulator,
+            transform=spec.name,
+            transform_method=spec.method,
+            n_components=spec.n_components,
+            waveform_std=spec.waveform_std,
+            status="FAIL",
+            seed=seed,
+            contacts_per_shank=condition.contacts_per_shank,
+            n_shanks=condition.n_shanks,
+            total_contacts=condition.total_contacts,
+            feature_dims=[],
+            n_spikes=int(sum(times.size for times in sim.spike_times)),
+            n_train_spikes=0,
+            error=repr(exc),
+        )
+
+
+def _json_ready(result: SweepResult) -> dict:
+    data = asdict(result)
+    return {
+        key: (None if isinstance(value, float) and not np.isfinite(value) else value)
+        for key, value in data.items()
+    }
+
+
+def _parse_float_tuple(value: str) -> tuple[float, ...]:
+    values = tuple(float(part) for part in value.split(",") if part.strip())
+    if not values:
+        raise argparse.ArgumentTypeError("expected at least one comma-separated float")
+    if any(val <= 0 for val in values):
+        raise argparse.ArgumentTypeError("waveform stds must be positive")
+    return values
+
+
+def _parse_int_tuple(value: str) -> tuple[int, ...]:
+    values = tuple(int(part) for part in value.split(",") if part.strip())
+    if not values:
+        raise argparse.ArgumentTypeError("expected at least one comma-separated int")
+    return values
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUT)
+    parser.add_argument("--quick", action="store_true")
+    parser.add_argument("--include-analytic", action="store_true")
+    parser.add_argument(
+        "--condition",
+        action="append",
+        help="Restrict to a condition name. Can be passed multiple times.",
+    )
+    parser.add_argument("--bandwidth-sweep", action="store_true")
+    parser.add_argument(
+        "--raw-waveform-stds",
+        type=_parse_float_tuple,
+        default=(6.0, 12.0, 24.0, 48.0, 96.0),
+    )
+    parser.add_argument(
+        "--scaled-waveform-stds",
+        type=_parse_float_tuple,
+        default=(0.25, 0.5, 1.0, 2.0, 4.0),
+    )
+    parser.add_argument("--n-runs", type=int, default=4)
+    parser.add_argument("--n-units-per-shank", type=int, default=4)
+    parser.add_argument("--sampling-frequency", type=int, default=500)
+    parser.add_argument("--decode-stride", type=int, default=8)
+    parser.add_argument("--train-frac", type=float, default=0.6)
+    parser.add_argument("--position-std", type=float, default=6.0)
+    parser.add_argument("--block-size", type=int, default=10000)
+    parser.add_argument(
+        "--algorithm",
+        choices=["clusterless_kde", "clusterless_kde_log"],
+        default="clusterless_kde_log",
+    )
+    parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument(
+        "--seeds",
+        type=_parse_int_tuple,
+        help="Comma-separated seed replicates. Overrides --seed when provided.",
+    )
+    args = parser.parse_args()
+
+    results = run_sweep(args)
+    args.output.write_text(
+        json.dumps([_json_ready(result) for result in results], indent=2)
+    )
+    print(f"WROTE {args.output}")
+
+
+if __name__ == "__main__":
+    main()

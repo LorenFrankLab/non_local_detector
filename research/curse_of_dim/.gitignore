@@ -1,0 +1,5 @@
+# Generated experiment artifacts (regenerable; keep out of version control)
+_results_*.json
+_summary_*.json
+_cache/
+__pycache__/

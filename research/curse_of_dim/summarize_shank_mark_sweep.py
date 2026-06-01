@@ -1,0 +1,241 @@
+"""Summarize shank-mark sweep JSON results.
+
+The sweep emits one row per condition, transform, and bandwidth.  This script
+selects the best bandwidth per transform family and prints compact tables for
+quick calibration while keeping the raw JSON as the source of truth.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import defaultdict
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+DEFAULT_INPUT = Path(__file__).parent / "_results_shank_mark_sweep.json"
+
+NUMERIC_SUMMARY_FIELDS = (
+    "n_spikes",
+    "n_train_spikes",
+    "fit_seconds",
+    "predict_seconds",
+    "rmse_mean",
+    "rmse_map",
+    "median_abs_err_mean",
+    "median_abs_err_map",
+    "p90_abs_err_map",
+    "posterior_entropy_mean",
+    "hpd95_coverage",
+    "hpd_mass_at_true_median",
+    "true_position_log_posterior_mean",
+    "mark_nn_median",
+    "mark_nn_p90",
+    "mark_kde_ess_median",
+)
+
+
+def _load_results(path: Path) -> list[dict[str, Any]]:
+    data = json.loads(path.read_text())
+    if not isinstance(data, list):
+        raise ValueError(f"Expected a list of records in {path}")
+    return [row for row in data if row.get("status") == "OK"]
+
+
+def _transform_family(row: dict[str, Any]) -> str:
+    method = row.get("transform_method") or row.get("transform", "")
+    n_components = row.get("n_components")
+    if method == "pca" and n_components is not None:
+        return f"pca{n_components}"
+    if str(row.get("transform", "")).startswith("pca") and method in {"", "pca"}:
+        return str(row["transform"]).split("_bw", maxsplit=1)[0]
+    return str(method or row.get("transform", "unknown")).split("_bw", maxsplit=1)[0]
+
+
+def _waveform_std(row: dict[str, Any]) -> float:
+    value = row.get("waveform_std")
+    if value is not None:
+        return float(value)
+    family = _transform_family(row)
+    return 24.0 if family == "raw" else 1.0
+
+
+def _finite_values(group: list[dict[str, Any]], field: str) -> list[float]:
+    values = []
+    for row in group:
+        value = row.get(field)
+        if value is None:
+            continue
+        value = float(value)
+        if np.isfinite(value):
+            values.append(value)
+    return values
+
+
+def _aggregate_replicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        grouped[
+            (
+                str(row["condition"]),
+                _transform_family(row),
+                _waveform_std(row),
+                row.get("n_components"),
+                str(row.get("transform_method")),
+                int(row.get("contacts_per_shank", 0)),
+                int(row.get("n_shanks", 0)),
+                int(row.get("total_contacts", 0)),
+                tuple(row.get("feature_dims") or []),
+            )
+        ].append(row)
+
+    aggregated = []
+    for group in grouped.values():
+        summary = dict(group[0])
+        seeds = sorted(
+            seed for seed in {row.get("seed") for row in group} if seed is not None
+        )
+        summary["seed"] = seeds[0] if len(seeds) == 1 else None
+        summary["seeds"] = seeds
+        summary["n_seed_replicates"] = len(seeds) if seeds else len(group)
+        summary["transform_family"] = _transform_family(summary)
+        summary["waveform_std"] = _waveform_std(summary)
+        for field in NUMERIC_SUMMARY_FIELDS:
+            values = _finite_values(group, field)
+            if not values:
+                summary[field] = None
+                summary[f"{field}_std"] = None
+                continue
+            summary[field] = float(np.mean(values))
+            summary[f"{field}_std"] = (
+                float(np.std(values, ddof=1)) if len(values) > 1 else None
+            )
+        aggregated.append(summary)
+    return aggregated
+
+
+def _best_by_condition_family(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows = _aggregate_replicates(rows)
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        grouped[(str(row["condition"]), _transform_family(row))].append(row)
+    best_rows = []
+    for (_condition, _family), group in grouped.items():
+        best_rows.append(
+            min(
+                group,
+                key=lambda row: (
+                    float("inf") if row.get("rmse_map") is None else row["rmse_map"],
+                    float("inf")
+                    if row.get("median_abs_err_map") is None
+                    else row["median_abs_err_map"],
+                ),
+            )
+        )
+    return sorted(
+        best_rows,
+        key=lambda row: (
+            str(row.get("layout")),
+            int(row.get("n_shanks", 0)),
+            int(row.get("contacts_per_shank", 0)),
+            _transform_family(row),
+        ),
+    )
+
+
+def _format_float(value: Any, width: int = 8, digits: int = 2) -> str:
+    if value is None:
+        return " " * (width - 2) + "NA"
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return str(value).rjust(width)
+    if not np.isfinite(value):
+        return " " * (width - 2) + "NA"
+    return f"{value:{width}.{digits}f}"
+
+
+def _print_best_table(best_rows: list[dict[str, Any]]) -> None:
+    print("\nBest Bandwidth Per Condition And Transform")
+    print(
+        "condition              family     bw        n  cps shanks rmse_map  rmse_sd"
+        "   med_abs   p90_abs       ess  pred_s"
+    )
+    print("-" * 112)
+    for row in best_rows:
+        print(
+            f"{str(row['condition'])[:22]:22s} "
+            f"{_transform_family(row)[:10]:10s} "
+            f"{_format_float(_waveform_std(row), width=7, digits=2)} "
+            f"{int(row.get('n_seed_replicates', 1)):4d} "
+            f"{int(row.get('contacts_per_shank', 0)):4d} "
+            f"{int(row.get('n_shanks', 0)):6d} "
+            f"{_format_float(row.get('rmse_map'))} "
+            f"{_format_float(row.get('rmse_map_std'))} "
+            f"{_format_float(row.get('median_abs_err_map'))} "
+            f"{_format_float(row.get('p90_abs_err_map'))} "
+            f"{_format_float(row.get('mark_kde_ess_median'))} "
+            f"{_format_float(row.get('predict_seconds'), width=7, digits=2)}"
+        )
+
+
+def _print_contact_trends(best_rows: list[dict[str, Any]]) -> None:
+    grouped: dict[tuple[str, str, int, str], list[dict[str, Any]]] = defaultdict(list)
+    for row in best_rows:
+        grouped[
+            (
+                str(row.get("layout")),
+                str(row.get("simulator")),
+                int(row.get("n_shanks", 0)),
+                _transform_family(row),
+            )
+        ].append(row)
+
+    print("\nContact-Dimensionality Trends")
+    print("layout                         family     shanks cps_range      delta_rmse")
+    print("-" * 78)
+    for (layout, _simulator, n_shanks, family), group in sorted(grouped.items()):
+        if len(group) < 2:
+            continue
+        group = sorted(group, key=lambda row: int(row.get("contacts_per_shank", 0)))
+        first, last = group[0], group[-1]
+        first_rmse = first.get("rmse_map")
+        last_rmse = last.get("rmse_map")
+        if first_rmse is None or last_rmse is None:
+            continue
+        print(
+            f"{layout[:30]:30s} {family[:10]:10s} {n_shanks:6d} "
+            f"{int(first['contacts_per_shank']):3d}->{int(last['contacts_per_shank']):3d} "
+            f"{float(last_rmse) - float(first_rmse):15.2f}"
+        )
+
+
+def _write_summary_json(best_rows: list[dict[str, Any]], output: Path) -> None:
+    summary_rows = []
+    for row in best_rows:
+        summary = dict(row)
+        summary["transform_family"] = _transform_family(row)
+        summary["waveform_std"] = _waveform_std(row)
+        summary_rows.append(summary)
+    output.write_text(json.dumps(summary_rows, indent=2))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", nargs="?", type=Path, default=DEFAULT_INPUT)
+    parser.add_argument("--output-json", type=Path)
+    args = parser.parse_args()
+
+    rows = _load_results(args.input)
+    best_rows = _best_by_condition_family(rows)
+    _print_best_table(best_rows)
+    _print_contact_trends(best_rows)
+    if args.output_json is not None:
+        _write_summary_json(best_rows, args.output_json)
+        print(f"\nWROTE {args.output_json}")
+
+
+if __name__ == "__main__":
+    main()
