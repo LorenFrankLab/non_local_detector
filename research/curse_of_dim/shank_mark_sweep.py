@@ -547,14 +547,18 @@ def _planned_conditions(quick: bool) -> list[tuple[SweepCondition, ProbeLayout |
 
 
 def _contiguous_k(
-    marks: np.ndarray, positions: np.ndarray, k: int
+    marks: np.ndarray, positions: np.ndarray, k: int, train_mask: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray]:
     """A contiguous block of k contacts (the most-energy window along the shank);
-    returns the subsampled (marks, positions) so physics positions stay aligned."""
+    returns the subsampled (marks, positions) so physics positions stay aligned.
+
+    The window is chosen from TRAINING spikes only (no held-out leakage): the
+    contact selection is part of the encoding model, fit on encoding spikes."""
     if k >= marks.shape[1]:
         return marks, positions
     order = np.argsort(positions[:, 1])  # contacts ordered along the shank
-    energy = marks.sum(axis=0)[order]
+    fit_marks = marks[train_mask] if train_mask.any() else marks
+    energy = fit_marks.sum(axis=0)[order]
     window = np.array([energy[i : i + k].sum() for i in range(len(order) - k + 1)])
     cols = order[int(window.argmax()) : int(window.argmax()) + k]
     return marks[:, cols], positions[cols]
@@ -567,15 +571,15 @@ def _real_marks_run(path: str) -> int:
 
 def _real_marks_probes(
     npz_paths: list[str],
-) -> tuple[np.ndarray, np.ndarray, list[tuple[str, int, list]]]:
+) -> list[tuple[str, int, np.ndarray, np.ndarray, list]]:
     """Group recording npz into replicate probes by geometry. polymer-shank:
     consecutive groups of 4 runs = one probe's conditionally-independent shanks;
-    tetrode/neuropixels: each run = a single-shank replicate probe. All runs share
-    one trajectory (one animal). Returns (position_time, position, probes) where
-    probes is a list of (probe_name, replicate_index, [per-shank (times, marks,
-    positions)])."""
+    tetrode/neuropixels: each run = a single-shank replicate probe. Each probe
+    carries its OWN trajectory (session length can differ between probes, e.g.
+    900 s polymer/tetrode vs 120 s Neuropixels). Returns a list of (probe_name,
+    replicate_index, position_time, position, [per-shank (times, marks, positions)])."""
+    # probe -> list of (times, marks, positions, position_time, position) per run.
     by_probe: dict[str, list[tuple]] = {}
-    position_time = position = None
     for path in sorted(npz_paths, key=_real_marks_run):
         with np.load(path, allow_pickle=True) as data:
             probe = str(json.loads(str(data["meta"])).get("probe", "unknown"))
@@ -584,32 +588,40 @@ def _real_marks_probes(
                     np.asarray(data["spike_times"], dtype=float),
                     np.asarray(data["marks"], dtype=float),
                     np.asarray(data["channel_positions"], dtype=float)[:, :2],
+                    np.asarray(data["position_time"], dtype=float),
+                    np.asarray(data["position"], dtype=float),
                 )
             )
-            if position_time is None:
-                position_time = np.asarray(data["position_time"], dtype=float)
-                position = np.asarray(data["position"], dtype=float)
-    probes: list[tuple[str, int, list]] = []
-    for probe, shanks in by_probe.items():
-        per_probe = 4 if probe == "polymer-shank" else 1
-        for replicate, start in enumerate(range(0, len(shanks), per_probe)):
-            chunk = shanks[start : start + per_probe]
-            if len(chunk) == per_probe:
-                probes.append((probe, replicate, chunk))
-    if position_time is None:
+    if not by_probe:
         raise ValueError("no --recording-npz files provided")
-    return position_time, position, probes
+    probes: list[tuple[str, int, np.ndarray, np.ndarray, list]] = []
+    for probe, entries in by_probe.items():
+        per_probe = 4 if probe == "polymer-shank" else 1
+        for replicate, start in enumerate(range(0, len(entries), per_probe)):
+            chunk = entries[start : start + per_probe]
+            if len(chunk) != per_probe:
+                continue
+            position_time, position = chunk[0][3], chunk[0][4]  # shared within probe
+            shanks = [(t, m, p) for (t, m, p, _, _) in chunk]
+            probes.append((probe, replicate, position_time, position, shanks))
+    return probes
 
 
 def _make_real_marks_sim(
-    position_time: np.ndarray, position: np.ndarray, shanks: list, k: int
+    position_time: np.ndarray,
+    position: np.ndarray,
+    shanks: list,
+    k: int,
+    train_frac: float,
 ) -> SimpleNamespace:
     """A ClusterlessSimOutput-shaped adapter from real per-shank marks, each
-    shank's mark restricted to a contiguous block of k contacts. Duck-typed: it
-    exposes only the attributes decode_and_score_shank_marks / the transforms read."""
+    shank's mark restricted to a contiguous block of k contacts (window chosen from
+    training spikes only). Duck-typed: it exposes only the attributes
+    decode_and_score_shank_marks / the transforms read."""
+    split_time = position_time[int(train_frac * position_time.size)]
     spike_times, features, positions_by_shank = [], [], {}
     for i, (times, marks, positions) in enumerate(shanks):
-        marks_k, positions_k = _contiguous_k(marks, positions, k)
+        marks_k, positions_k = _contiguous_k(marks, positions, k, times < split_time)
         spike_times.append(times)
         features.append(marks_k)
         positions_by_shank[i] = positions_k
@@ -629,13 +641,15 @@ def _run_real_marks_sweep(args: argparse.Namespace) -> list[SweepResult]:
     is decoded at its real geometry; per-shank marks are restricted to a contiguous
     block of `contacts_per_shank` contacts (a shorter k-contact shank)."""
     results: list[SweepResult] = []
-    position_time, position, probes = _real_marks_probes(args.recording_npz)
+    probes = _real_marks_probes(args.recording_npz)
     contacts = args.contacts or (2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32)
-    for probe, replicate, shanks in probes:
+    for probe, replicate, position_time, position, shanks in probes:
         n_shanks = len(shanks)
         n_contacts = int(shanks[0][1].shape[1])
         for k in [c for c in contacts if c <= n_contacts]:
-            sim = _make_real_marks_sim(position_time, position, shanks, k)
+            sim = _make_real_marks_sim(
+                position_time, position, shanks, k, args.train_frac
+            )
             condition = SweepCondition(
                 name=f"{probe}_{n_shanks}x{k}",
                 layout_name=probe,

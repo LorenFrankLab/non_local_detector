@@ -26,8 +26,6 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 |---|---|
 | `shank_mark_sweep.py` | Main experiment. Sweeps contacts-per-shank for the polymer / Neuropixels / tetrode layouts; fits feature transforms (raw / pca / whiten / physics) on encoding spikes only; decodes held-out bins; writes JSON with accuracy, calibration, mark-space NN distances, and effective KDE sample size. **`--template-npz` is REQUIRED** (the synthetic point-source model was removed — see below). `--bandwidth-sweep` adds the σ grid. **`--recording-npz <shank npz…>`** instead runs the *same* grid on REAL `gen_recordings` detected marks (bypasses the simulator): polymer runs group into 4-shank probes, tetrode/NP runs are single-shank replicates; per-shank marks are restricted to a contiguous block of `--contacts` k. |
 | `summarize_shank_mark_sweep.py` | Reduce a sweep JSON to per-condition best-over-bandwidth summaries. |
-| `plot_polymer_marks_and_decode.py` | Visualize an 8-channel polymer shank's clusterless marks (real MEArec templates) and a held-out decode. |
-| `plot_realistic_marks.py` | Render a tetrode lower-triangular mark matrix with the realism knobs on (hash + shared gain + unit overlap) to compare against a real tetrode observation model. |
 | `plot_recording_marks.py` | Visualize the REAL `gen_recordings` marks for one or more recording npz: a grid of per-contact mark amplitude vs animal position (one panel per contact, ordered along the shank). Scales tetrode (4c) → polymer (32c); writes `recording_marks_<probe>.png`. Shows place-tuned units as amplitude bumps, and (polymer) that only a few of 32 contacts carry signal. |
 | `plot_recording_decode.py` | Decode the `mearec_gen_recording.py` tetrode marks: fits a `ClusterlessDecoder` on held-out time (MAP RMSE ~3.7 cm; trajectory + sampling rate read from the npz), validating that real-recording-derived marks are decodable. Marks themselves are rendered by `plot_recording_marks.py`. Reproducible: the generator pins MEArec's global-RNG colored-noise draw (see below). |
 | `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec on a built-in probe (e.g. Neuropixels-128, tetrode). **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). |
@@ -100,14 +98,6 @@ uv run python research/curse_of_dim/shank_mark_sweep.py \
     --condition neuropixels_1x64 --condition neuropixels_1x128 \
     --output research/curse_of_dim/_results_np_mearec_clean.json
 
-# Marks figures need a dense tetrode set too (Python 3.11 env)
-uv run --no-project --python 3.11 \
-    --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with numpy \
-    python research/curse_of_dim/mearec_gen_dense.py tetrode 6 4
-
-# Marks + decode figures (real templates)
-uv run python research/curse_of_dim/plot_polymer_marks_and_decode.py
-uv run python research/curse_of_dim/plot_realistic_marks.py
 
 # Full-recording marks (Python 3.11 env), then plot + decode them.
 # _cache/ is git-ignored, so the npz must be regenerated on a clean checkout

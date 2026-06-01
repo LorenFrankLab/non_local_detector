@@ -50,6 +50,16 @@ import numpy as np
 TRACK_HEIGHT = 175.0  # cm
 SPEED = 15.0  # cm/s
 DURATION = 900.0  # s (15 min, realistic session; ~38 round trips at the period)
+# Neuropixels is kept SHORT: a 128 c × 900 s recording is ~15–30 GB. Each probe's
+# duration is fixed here (and recorded in the npz meta) so a clean reproduction
+# regenerates the SAME datasets the research note documents.
+NP_DURATION = 120.0  # s — the documented Neuropixels session length
+
+
+def _duration_for_probe(probe: str) -> float:
+    return NP_DURATION if probe == "neuropixels" else DURATION
+
+
 # A realistic dense population near the probe. At a 100 uV threshold the hash is
 # NOT noise — it is the many poorly-isolated units just above threshold, so it
 # only emerges with a dense population (a tetrode in CA1 sees ~50-150 neurons).
@@ -146,13 +156,13 @@ def _position(t: np.ndarray) -> np.ndarray:
     return half * np.sin(2.0 * np.pi * t / period - np.pi / 2.0) + half
 
 
-def _place_spiketrains(rng):
+def _place_spiketrains(rng, duration: float):
     """Position-modulated inhomogeneous-Poisson spike trains (one per unit)."""
     import neo
     import quantities as pq
 
     dt = 0.001
-    t = np.arange(0.0, DURATION, dt)
+    t = np.arange(0.0, duration, dt)
     pos = _position(t)
     centers = np.linspace(0.0, TRACK_HEIGHT, N_UNITS, endpoint=False)
     trains = []
@@ -160,7 +170,7 @@ def _place_spiketrains(rng):
         rate = MAX_RATE * np.exp(-((pos - c) ** 2) / (2.0 * PLACE_VAR))
         spikes = t[rng.random(t.size) < rate * dt]
         trains.append(
-            neo.SpikeTrain(spikes * pq.s, t_start=0 * pq.s, t_stop=DURATION * pq.s)
+            neo.SpikeTrain(spikes * pq.s, t_start=0 * pq.s, t_stop=duration * pq.s)
         )
     return trains
 
@@ -200,12 +210,13 @@ def main() -> None:
     run = int(sys.argv[2]) if len(sys.argv) > 2 else 0
     templates_h5, out = _paths(probe, run)
     custom_positions = _custom_positions(probe)
+    duration = _duration_for_probe(probe)
     # Single source for the run/provenance metadata: reused for the summary,
     # the failure record, and the npz `meta` blob.
     meta: dict = {
         "probe": probe,
         "run": run,
-        "duration_s": DURATION,
+        "duration_s": duration,
         "n_units": N_UNITS,
         "detect_threshold_uv": DETECT_THRESHOLD_UV,
         "exclude_sweep_ms": EXCLUDE_SWEEP_MS,
@@ -262,7 +273,7 @@ def main() -> None:
             mr.save_template_generator(tempgen, filename=str(templates_h5))
 
         # 2. Position-modulated spike trains -> SpikeTrainGenerator.
-        trains = _place_spiketrains(rng)
+        trains = _place_spiketrains(rng, duration)
         spgen = mr.SpikeTrainGenerator(spiketrains=trains)
 
         # 3. Recording with realistic noise / hash / bursting.
@@ -380,7 +391,7 @@ def main() -> None:
         # consumer reads ground truth from here instead of re-deriving it from
         # hard-coded constants. peak_channel + channel_positions let the consumer
         # route each spike to its electrode group. meta carries params/diagnostics.
-        decode_time = np.arange(0.0, DURATION, 1.0 / 500.0)
+        decode_time = np.arange(0.0, duration, 1.0 / 500.0)
         decode_pos = _position(decode_time)
         out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(

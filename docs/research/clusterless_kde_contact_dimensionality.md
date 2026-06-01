@@ -149,10 +149,19 @@ Findings (reproduce the established picture, now on real marks):
    120 s whiten fully collapses at 32 c (81 cm) while at 900 s it recovers to
    4.2 cm — a 15-min session gives enough spikes to condition the 32-D covariance.
 
-Caveats: one polymer probe / seed for the transform table; the contiguous-block
+Caveats: one polymer probe / seed for the transform table. The contiguous-block
 contact subsample places a shorter k-contact shank over each shank's active
-region; the full spyglass pipeline restricts a spike's mark to the local
-detection neighborhood (~100 µm radius), which the small-k regime approximates.
+region (window chosen from **training spikes only**, no held-out leakage); the
+full spyglass pipeline restricts a spike's mark to the local detection
+neighborhood (~100 µm radius), which the small-k regime approximates.
+**"Best-over-bandwidth" is an optimistic oracle, not held-out test performance**
+— the bandwidth is chosen by minimum *test* RMSE, so the absolute numbers
+overstate a deployed decoder (especially for zscore/whiten/pca/physics, which
+have a bandwidth grid to exploit). Read the table as a **relative diagnostic**
+(which transform tolerates more contacts), not as final accuracy; an honest
+deployed number needs a validation split or a bandwidth pre-registered from
+encoding data. The qualitative story — raw cliffs at ~10 c, the transforms
+defeat it, pca/physics most robust — holds either way.
 
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 
