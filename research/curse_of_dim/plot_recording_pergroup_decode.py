@@ -82,14 +82,26 @@ def _decode_rmse(
     bins = np.asarray(result["position"].values, dtype=float)
     posterior = np.where(np.isfinite(posterior), posterior, 0.0)
     row_sums = posterior.sum(axis=1, keepdims=True)
+    # Bins whose posterior was entirely zero/non-finite are degenerate: argmax
+    # would score an arbitrary bins[0] decode, so exclude them from the RMSE.
+    valid = row_sums[:, 0] > 0
     posterior = posterior / np.where(row_sums > 0, row_sums, 1.0)
     truth = np.interp(decode_time, position_time, position)
-    return float(np.sqrt(np.mean((bins[np.argmax(posterior, axis=1)] - truth) ** 2)))
+    decoded = bins[np.argmax(posterior, axis=1)]
+    if not valid.any():
+        return float("nan")
+    return float(np.sqrt(np.mean((decoded[valid] - truth[valid]) ** 2)))
 
 
 def _best_over_bw(spike_times, features, position_time, position, is_training) -> float:
-    """Min MAP RMSE over the bandwidth grid; one decode of a list of groups."""
-    rmses = []
+    """Min MAP RMSE over the bandwidth grid; one decode of a list of groups.
+
+    Decode failures are SURFACED, not hidden: the exception type + count are
+    printed, a partial grid is flagged (the reported min is over survivors only),
+    and an all-failed grid returns NaN so a systemic harness bug is visible rather
+    than masquerading as an optimistic best-bandwidth number."""
+    rmses: list[float] = []
+    failures: list[tuple[float, Exception]] = []
     for bw in BW_GRID_UV:
         try:
             rmses.append(
@@ -97,8 +109,15 @@ def _best_over_bw(spike_times, features, position_time, position, is_training) -
                     spike_times, features, position_time, position, is_training, bw
                 )
             )
-        except Exception as e:  # noqa: BLE001
-            print(f"      bw={bw}: decode failed ({e!r})")
+        except Exception as e:  # noqa: BLE001 - surfaced below with type + count
+            failures.append((bw, e))
+    if failures:
+        detail = ", ".join(f"bw={bw}:{type(e).__name__}" for bw, e in failures)
+        status = "min over SURVIVORS" if rmses else "ALL FAILED -> NaN"
+        print(
+            f"      WARNING: {len(failures)}/{len(BW_GRID_UV)} bandwidths failed "
+            f"({detail}); reporting {status}. first error: {failures[0][1]!r}"
+        )
     return min(rmses) if rmses else float("nan")
 
 

@@ -19,10 +19,12 @@ MEArec's own recording defaults select 50-300 uV units -- the real tetrode scale
 units just above threshold, so it only appears with a DENSE population. With
 N_UNITS=50 the marks reproduce real clusterless structure: a dominant ~100-150 uV
 near-threshold blob + a sparse higher-amplitude isolated-unit tail, with real
-cross-contact noise correlation (~0.73). The run is reproducible: MEArec's
-colored-noise floor and template placement both use the bare global np.random,
-so the generator deterministically scans seeds from 0 for the first that places
-N_UNITS (seed 6 for the default tetrode config) and records it in the npz meta.
+cross-contact noise correlation (order ~0.7 on a tetrode). The run is
+reproducible: MEArec's colored-noise floor and template placement both use the
+bare global np.random, so the generator deterministically scans a per-run seed
+window (``range(run*50, run*50+20)``; for the default ``run=0`` this is 0..19,
+where seed 6 places N_UNITS for the default tetrode config) and records the
+chosen seed in the npz meta.
 
 Saves a decoder-ready npz (spike_times, marks, true_position, channel_positions,
 fs) and prints realism diagnostics.

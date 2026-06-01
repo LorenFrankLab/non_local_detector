@@ -1,17 +1,12 @@
-"""Plot and DECODE the MEArec gen_recordings clusterless marks.
+"""DECODE the MEArec gen_recordings clusterless marks (tetrode).
 
 Loads the recording-derived marks produced by ``mearec_gen_recording.py`` (real
 gen_recordings noise + bursting, detected with the Frank-Lab/spyglass 100 uV
-clusterless params), then:
-
-  1. renders the lower-triangular mark matrix (mark amplitude vs position +
-     pairwise channel joints), and
-  2. fits a ``ClusterlessDecoder`` on the first part of the run and decodes
-     held-out time, plotting the posterior over position with the true path and
-     MAP overlaid, and reporting MAP RMSE.
-
-This validates that marks from a realistic recording (not reduced templates) are
-actually decodable.
+clusterless params), fits a ``ClusterlessDecoder`` on the first part of the run,
+decodes held-out time, and plots the posterior over position with the true path
+and MAP overlaid, reporting MAP RMSE. This validates that marks from a realistic
+recording (not reduced templates) are actually decodable. The marks themselves
+are rendered by ``plot_recording_marks.py``.
 
     uv run python research/curse_of_dim/plot_recording_decode.py
 """
@@ -72,11 +67,14 @@ def _decode(
     bins = np.asarray(result["position"].values, dtype=float)
     posterior = np.where(np.isfinite(posterior), posterior, 0.0)
     row_sums = posterior.sum(axis=1, keepdims=True)
+    # Degenerate (all-zero) posterior bins are excluded from the RMSE: argmax
+    # would otherwise score an arbitrary bins[0] decode.
+    valid = row_sums[:, 0] > 0
     posterior = posterior / np.where(row_sums > 0, row_sums, 1.0)
 
     true_position = np.interp(decode_time, position_time, position)
     decoded_map = bins[np.argmax(posterior, axis=1)]
-    rmse = float(np.sqrt(np.mean((decoded_map - true_position) ** 2)))
+    rmse = float(np.sqrt(np.mean((decoded_map[valid] - true_position[valid]) ** 2)))
     rel_t = decode_time - decode_time[0]
 
     fig, ax = plt.subplots(figsize=(13, 4.5))

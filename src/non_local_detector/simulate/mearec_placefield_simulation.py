@@ -16,6 +16,7 @@ MEArec is imported only when its loader is called.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -62,6 +63,32 @@ class ShankMarkGroundTruth:
     contact_indices_by_shank: dict[int, np.ndarray]
     contact_positions_by_shank_um: dict[int, np.ndarray]
 
+    def __post_init__(self) -> None:
+        # The parallel arrays/lists carry strong implied invariants; catch a
+        # producer desync (the most likely refactoring bug) at construction.
+        n_units = len(self.unit_shank_ids)
+        for name in (
+            "unit_place_field_centers",
+            "unit_soma_positions_um",
+            "unit_base_amplitudes",
+        ):
+            if len(getattr(self, name)) != n_units:
+                raise ValueError(
+                    f"{name} has {len(getattr(self, name))} entries; "
+                    f"expected n_units={n_units}"
+                )
+        n_shanks = len(self.template_amplitudes)
+        for name in (
+            "spike_unit_ids",
+            "spike_true_position",
+            "clean_waveform_features",
+        ):
+            if len(getattr(self, name)) != n_shanks:
+                raise ValueError(
+                    f"{name} has {len(getattr(self, name))} shanks; "
+                    f"expected {n_shanks} (from template_amplitudes)"
+                )
+
 
 @dataclass(frozen=True, eq=False)
 class MearecPlacefieldSimOutput(ClusterlessSimOutput):
@@ -73,6 +100,17 @@ class MearecPlacefieldSimOutput(ClusterlessSimOutput):
 
     probe_layout: ProbeLayout | None = None
     ground_truth: ShankMarkGroundTruth | None = None
+
+    def __post_init__(self) -> None:
+        # Run the base decoder-contract validation, then require the metadata the
+        # type is meant to carry (the `| None` defaults exist only because
+        # dataclass inheritance forbids non-default fields after the base's
+        # defaulted ones — they are not an "optional" contract).
+        super().__post_init__()
+        if self.probe_layout is None or self.ground_truth is None:
+            raise ValueError(
+                "MearecPlacefieldSimOutput requires probe_layout and ground_truth"
+            )
 
 
 @dataclass(frozen=True)
@@ -125,6 +163,24 @@ class FeatureTransform:
                 "mean/scale/components must have one entry per shank (lengths "
                 f"disagree: {sorted(lengths)})"
             )
+        # Per-shank shape agreement: the opaque `apply_mark_transform` broadcast
+        # error this type exists to prevent. mean[i]/scale[i] must share a contact
+        # count, and components[i] must map from that contact count.
+        assert self.mean is not None and self.scale is not None  # narrowed above
+        for i, (mean_i, scale_i) in enumerate(zip(self.mean, self.scale, strict=True)):
+            n_contacts = np.asarray(mean_i).shape[-1]
+            if np.asarray(scale_i).shape[-1] != n_contacts:
+                raise ValueError(
+                    f"shank {i}: mean ({n_contacts}) and scale "
+                    f"({np.asarray(scale_i).shape[-1]}) contact counts disagree"
+                )
+            if self.components is not None:
+                rows = np.asarray(self.components[i]).shape[0]
+                if rows != n_contacts:
+                    raise ValueError(
+                        f"shank {i}: components has {rows} input rows but the mark "
+                        f"has {n_contacts} contacts"
+                    )
 
 
 def load_mearec_template_amplitudes(
@@ -871,6 +927,17 @@ def fit_mark_transform(
             fit_features = features[mask]
 
         if fit_features.size == 0:
+            # pca/whiten cannot be fit with no training spikes; the zero/identity
+            # components below collapse this shank's marks to a constant, so warn
+            # rather than silently hand the decoder a degenerate feature.
+            if method in {"pca", "whiten"}:
+                warnings.warn(
+                    f"shank {i} has no training spikes; the {method!r} transform "
+                    "cannot be fit and collapses this shank's marks to a constant "
+                    "feature. Check the training split / shank occupancy.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             means.append(np.zeros(n_features))
             scales.append(np.ones(n_features))
             # Only pca/whiten consume `components`; zscore discards it (see the

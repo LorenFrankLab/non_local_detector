@@ -597,11 +597,28 @@ def _real_marks_probes(
     probes: list[tuple[str, int, np.ndarray, np.ndarray, list]] = []
     for probe, entries in by_probe.items():
         per_probe = 4 if probe == "polymer-shank" else 1
-        for replicate, start in enumerate(range(0, len(entries), per_probe)):
+        n_full = (len(entries) // per_probe) * per_probe
+        if n_full != len(entries):
+            print(
+                f"WARNING: {probe}: {len(entries) - n_full} trailing run(s) dropped "
+                f"(need {per_probe} shanks per probe, got {len(entries)})"
+            )
+        for replicate, start in enumerate(range(0, n_full, per_probe)):
             chunk = entries[start : start + per_probe]
-            if len(chunk) != per_probe:
-                continue
             position_time, position = chunk[0][3], chunk[0][4]  # shared within probe
+            # The shanks of one probe must share the animal's trajectory; a
+            # mismatch (e.g. different session lengths mixed into one probe) would
+            # silently score against the wrong ground truth.
+            for j, member in enumerate(chunk[1:], start=1):
+                if not (
+                    member[3].shape == position_time.shape
+                    and np.allclose(member[3], position_time)
+                    and np.allclose(member[4], position)
+                ):
+                    raise ValueError(
+                        f"{probe} replicate {replicate}: shank {j} has a different "
+                        "trajectory than shank 0 (cannot share one decode)"
+                    )
             shanks = [(t, m, p) for (t, m, p, _, _) in chunk]
             probes.append((probe, replicate, position_time, position, shanks))
     return probes
@@ -645,7 +662,13 @@ def _run_real_marks_sweep(args: argparse.Namespace) -> list[SweepResult]:
     contacts = args.contacts or (2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32)
     for probe, replicate, position_time, position, shanks in probes:
         n_shanks = len(shanks)
-        n_contacts = int(shanks[0][1].shape[1])
+        contact_counts = {int(m.shape[1]) for _, m, _ in shanks}
+        if len(contact_counts) != 1:
+            raise ValueError(
+                f"{probe} replicate {replicate}: shanks have differing contact "
+                f"counts {sorted(contact_counts)} (one probe must be homogeneous)"
+            )
+        n_contacts = contact_counts.pop()
         for k in [c for c in contacts if c <= n_contacts]:
             sim = _make_real_marks_sim(
                 position_time, position, shanks, k, args.train_frac
@@ -976,9 +999,10 @@ def main() -> None:
         type=Path,
         default=None,
         help=(
-            "Use REAL MEArec template amplitudes from an .npz (unit×contact, "
-            "e.g. mearec_gen_dense output) instead of the synthetic point-source "
-            "simulator. Conditions whose probe geometry does not match are skipped."
+            "REAL MEArec template amplitudes from an .npz (unit×contact, e.g. "
+            "mearec_gen_dense output). A template source is REQUIRED (the synthetic "
+            "point-source model was removed); omit only with --recording-npz. "
+            "Conditions whose probe geometry does not match are skipped."
         ),
     )
     parser.add_argument(
