@@ -212,13 +212,17 @@ knobs (`--place-soma-coupling shuffled`, `--max-visible-contacts N`) and ran a
 
 **Does NOT establish (open):**
 
-- That PCA works on real polymer data. This simulator's marks are **cleanly
-  separable** (one stable template per unit + small jitter) with **i.i.d.
-  Gaussian contact noise**. Real recordings add the things most likely to defeat
-  PCA, matching the empirical prior that PCA usually has not worked (H3a):
-  **correlated/common-mode + amplitude-scale nuisance variance** (PCA ranks these
-  on top), **within-unit mark variability and drift**, and **overlapping /
-  non-separable units**. None are modeled yet.
+- That PCA works on real polymer data. *When this was written* the simulator's
+  marks were **cleanly separable** (one stable template per unit + small jitter)
+  with **i.i.d. Gaussian contact noise**. Real recordings add the things most
+  likely to defeat PCA, matching the empirical prior that PCA usually has not
+  worked (H3a): **correlated/common-mode + amplitude-scale nuisance variance**
+  (PCA ranks these on top), **overlapping / non-separable units**, a
+  near-threshold **hash** population, and **within-unit drift**.
+  **UPDATE (2026-06-01):** all of these except drift are **now modeled and
+  tested** — see "Realism hypothesis test" in the Current Conclusion. Under the
+  full realistic regime, low-k PCA **does** underperform whitening/geometry at
+  high D, confirming this concern; the gain ridge alone is not sufficient.
 - That physics/geometry survives those either — though it should be more robust
   than PCA because it is position-informative *by construction* (electrode
   geometry), not variance-ranked.

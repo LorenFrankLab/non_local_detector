@@ -30,6 +30,7 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 | `plot_realistic_marks.py` | Render a tetrode lower-triangular mark matrix with the realism knobs on (hash + shared gain + unit overlap) to compare against a real tetrode observation model. |
 | `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec on a built-in probe (e.g. Neuropixels-128, tetrode). **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). |
 | `mearec_gen_polymer.py` | Generate a real polymer 4-shank template set: biophysical templates on a 32-contact polymer shank, assembled into the 128c/4-shank polymer layout. Saves audit metadata (chosen units, MEArec/NEURON versions, params). **Python 3.11 env.** |
+| `mearec_gen_neuropixels.py` | Generate a **geometry-consistent** Neuropixels-128 template set by registering the harness's 2-column layout as a custom MEAutility probe (the built-in MEArec NP probe is a linear column that does NOT match). **Python 3.11 env.** |
 
 > **MEArec-only (2026-06-01).** The synthetic point-source amplitude model was
 > removed: `make_mearec_placefield_run_data` and `shank_mark_sweep.py` now
@@ -53,7 +54,7 @@ uv run --no-project --python 3.11 \
 # Real polymer 4-shank templates, then a polymer MEArec-template sweep
 uv run --no-project --python 3.11 \
     --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with pyyaml \
-    --with numpy python research/curse_of_dim/mearec_gen_polymer.py 6 4
+    --with numpy python research/curse_of_dim/mearec_gen_polymer.py 8 6
 uv run python research/curse_of_dim/shank_mark_sweep.py \
     --template-npz research/curse_of_dim/_cache/templates_polymer_4s.npz \
     --bandwidth-sweep --n-units-per-shank 4 --n-runs 4 --decode-stride 10 \
@@ -62,12 +63,35 @@ uv run python research/curse_of_dim/shank_mark_sweep.py \
 uv run python research/curse_of_dim/summarize_shank_mark_sweep.py \
     research/curse_of_dim/_results_mearec_polymer.json
 
-# Hypothesis sweep: do overlapping / hash-dominated marks defeat PCA at high D?
+# Realism hypothesis test (3 arms; reproduces the doc's "Realism hypothesis test"
+# table). Each arm: D in {8,16,32}, seeds 7-9, best-over-bandwidth.
+COND="--condition polymer_4x8 --condition polymer_4x16 --condition polymer_4x32"
+BASE="--template-npz research/curse_of_dim/_cache/templates_polymer_4s.npz \
+    --bandwidth-sweep --seeds 7,8,9 --n-runs 2 --decode-stride 20 --n-units-per-shank 4"
+# (run each line as ONE command with $COND and $BASE expanded literally)
+# Arm 1 clean:
+uv run python research/curse_of_dim/shank_mark_sweep.py $BASE $COND \
+    --output research/curse_of_dim/_results_hyp_clean.json
+# Arm 2 gain-ridge only:
+uv run python research/curse_of_dim/shank_mark_sweep.py $BASE $COND \
+    --amplitude-nuisance-log-std 0.6 \
+    --output research/curse_of_dim/_results_hyp_gain.json
+# Arm 3 all-realistic:
+uv run python research/curse_of_dim/shank_mark_sweep.py $BASE $COND \
+    --amplitude-nuisance-log-std 0.6 --unit-overlap 0.5 --hash-rate 30 \
+    --hash-amplitude 40 --max-visible-contacts 3 --place-soma-coupling shuffled \
+    --output research/curse_of_dim/_results_hyp_realistic.json
+
+# Geometry-consistent Neuropixels templates (Python 3.11 env), then an NP sweep
+uv run --no-project --python 3.11 \
+    --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with pyyaml \
+    --with numpy python research/curse_of_dim/mearec_gen_neuropixels.py 10
 uv run python research/curse_of_dim/shank_mark_sweep.py \
-    --template-npz research/curse_of_dim/_cache/templates_polymer_4s.npz \
-    --bandwidth-sweep --condition polymer_4x32 \
-    --unit-overlap 0.5 --hash-rate 100 --hash-amplitude 30 --max-visible-contacts 3 \
-    --output research/curse_of_dim/_results_polymer_overlap_hash.json
+    --template-npz research/curse_of_dim/_cache/templates_neuropixels_harness.npz \
+    --bandwidth-sweep --seeds 7,8,9 --n-runs 2 --decode-stride 20 --n-units-per-shank 8 \
+    --condition neuropixels_1x8 --condition neuropixels_1x16 --condition neuropixels_1x32 \
+    --condition neuropixels_1x64 --condition neuropixels_1x128 \
+    --output research/curse_of_dim/_results_np_mearec_clean.json
 
 # Marks figures need a dense tetrode set too (Python 3.11 env)
 uv run --no-project --python 3.11 \
