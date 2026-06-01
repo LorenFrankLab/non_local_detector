@@ -452,9 +452,12 @@ def predict_clusterless_gmm_log_likelihood(
     """
     # NOTE: Keep position_time as numpy to avoid float64→float32 precision loss
     position_time = np.asarray(position_time)
-    position = _as_jnp(position if position.ndim > 1 else position[:, None])
 
     if is_local:
+        # `position` is only needed for the local likelihood; it is ``None`` when
+        # decoding non-locally over the place-bin grid (the standard decode path),
+        # so only normalize it here rather than unconditionally at the top.
+        position = _as_jnp(position if position.ndim > 1 else position[:, None])
         return compute_local_log_likelihood(
             time=time,
             position_time=position_time,

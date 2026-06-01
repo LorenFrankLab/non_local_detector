@@ -339,6 +339,30 @@ def test_clusterless_gmm_single_spike_per_electrode():
     assert not jnp.any(jnp.isnan(ll))
 
 
+def test_clusterless_gmm_nonlocal_predict_accepts_none_position():
+    """Non-local GMM decode must accept ``position=None``.
+
+    The ``ClusterlessDecoder`` passes ``position=None`` when decoding non-locally
+    over the place-bin grid (the standard decode path). Regression for a crash
+    where ``predict_clusterless_gmm_log_likelihood`` normalized ``position``
+    unconditionally at the top (``position.ndim``) before the ``is_local`` check,
+    making every non-local clusterless-GMM decode raise ``AttributeError``.
+    """
+    env = _make_env_1d()
+    spike_times = [jnp.array([3.0, 5.0, 6.0, 8.0])]
+    spike_features = [
+        jnp.array([[0.5, -0.5], [0.6, -0.4], [0.55, -0.45], [0.65, -0.35]])
+    ]
+    enc, t, _ = _fit_clusterless_gmm(env, spike_times, spike_features, n_components=1)
+
+    ll = _predict_clusterless_gmm(
+        enc, env, spike_times, spike_features, t, None, is_local=False
+    )
+    n_bins = enc["interior_place_bin_centers"].shape[0]
+    assert ll.shape[1] == n_bins
+    assert not jnp.any(jnp.isnan(ll))
+
+
 # ---------------------------------------------------------------------------
 # Extreme bandwidths
 # ---------------------------------------------------------------------------
