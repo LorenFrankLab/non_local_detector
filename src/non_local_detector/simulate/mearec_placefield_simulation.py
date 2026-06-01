@@ -542,6 +542,9 @@ def make_mearec_placefield_run_data(
     common_mode_noise_std: float = 0.0,
     amplitude_nuisance_log_std: float = 0.0,
     template_jitter_std: float = 0.0,
+    unit_overlap: float = 0.0,
+    hash_rate: float = 0.0,
+    hash_amplitude: float = 40.0,
     mearec_h5_path: str | Path | None = None,
     template_amplitudes: list[np.ndarray] | None = None,
     unit_contact_amplitudes: np.ndarray | None = None,
@@ -558,6 +561,18 @@ def make_mearec_placefield_run_data(
     template peak amplitudes plus additive zero-mean Gaussian contact noise
     (``contact_noise_std``), so a near-silent contact can read slightly
     negative; this is expected and the decoder handles it.
+
+    Realism knobs (off by default; together they reproduce real clusterless
+    mark structure — a low-amplitude position-untuned blob, a diagonal
+    cross-contact ridge, and overlapping unit clusters):
+
+    - ``amplitude_nuisance_log_std``: shared per-spike multiplicative gain
+      (log-normal) across all of a spike's contacts → the diagonal ridge.
+    - ``unit_overlap`` in [0, 1]: blends each unit's template toward its shank
+      mean so unit mark clusters smear into one another (1 = indistinguishable).
+    - ``hash_rate`` (spikes/s) / ``hash_amplitude``: a high-rate, position-
+      untuned, low-amplitude multiunit population (ground-truth unit id -1) that
+      forms the dominant near-threshold blob carrying little position info.
     """
     if n_units_per_shank < 1:
         raise ValueError("n_units_per_shank must be >= 1")
@@ -592,6 +607,12 @@ def make_mearec_placefield_run_data(
         raise ValueError("amplitude_nuisance_log_std must be non-negative")
     if template_jitter_std < 0:
         raise ValueError("template_jitter_std must be non-negative")
+    if not (0.0 <= unit_overlap <= 1.0):
+        raise ValueError("unit_overlap must be in [0, 1]")
+    if hash_rate < 0:
+        raise ValueError("hash_rate must be non-negative")
+    if hash_amplitude < 0:
+        raise ValueError("hash_amplitude must be non-negative")
     n_sources = sum(
         x is not None
         for x in (mearec_h5_path, template_amplitudes, unit_contact_amplitudes)
@@ -603,11 +624,12 @@ def make_mearec_placefield_run_data(
         )
 
     seed_sequence = np.random.SeedSequence(seed)
-    setup_seed, spike_seed, size_seed, noise_seed = seed_sequence.spawn(4)
+    setup_seed, spike_seed, size_seed, noise_seed, hash_seed = seed_sequence.spawn(5)
     setup_rng = np.random.default_rng(setup_seed)
     spike_rng = np.random.default_rng(spike_seed)
     size_rng = np.random.default_rng(size_seed)
     noise_rng = np.random.default_rng(noise_seed)
+    hash_rng = np.random.default_rng(hash_seed)
     full_layout = (
         probe_layout if probe_layout is not None else get_probe_layout(probe_name)
     )
@@ -738,6 +760,17 @@ def make_mearec_placefield_run_data(
             for templates in shank_template_amplitudes
         ]
 
+    if unit_overlap > 0.0:
+        # Blend each unit's template toward its shank's mean template so unit
+        # mark clusters smear into each other (real units are not cleanly
+        # separable). overlap=0 keeps distinct units; overlap=1 makes every unit
+        # on a shank share the mean template (mark-indistinguishable).
+        shank_template_amplitudes = [
+            (1.0 - unit_overlap) * templates
+            + unit_overlap * templates.mean(axis=0, keepdims=True)
+            for templates in shank_template_amplitudes
+        ]
+
     n_samples = int(n_runs * sampling_frequency * 2 * track_height / running_speed)
     position_time = simulate_time(n_samples, sampling_frequency)
     position_1d = simulate_position(position_time, track_height, running_speed)
@@ -811,6 +844,41 @@ def make_mearec_placefield_run_data(
             np.full(spike_sample_ind.size, unit_ind, dtype=int)
         )
         per_shank_true_position[shank_list_ind].append(position_1d[spike_sample_ind])
+
+    if hash_rate > 0.0:
+        # Near-threshold multiunit "hash": a high-rate, position-UNTUNED, low
+        # amplitude population (labeled unit id -1). Spike times are sampled
+        # uniformly so the mark distribution does not depend on position; each
+        # spike gets a small amplitude on every contact, scaled by the same
+        # per-spike shared gain as the units, so the hash forms the dominant
+        # low-amplitude blob (slightly stretched along the diagonal) that
+        # dominates real clusterless mark distributions.
+        duration = float(position_time[-1])
+        n_hash = int(round(hash_rate * duration))
+        for shank_list_ind, shank_id in enumerate(shank_ids):
+            if n_hash == 0:
+                continue
+            n_contacts = len(layout.contacts_by_shank()[shank_id])
+            sample_ind = hash_rng.integers(0, n_samples, size=n_hash)
+            base = hash_amplitude * hash_rng.uniform(
+                0.2, 1.0, size=(n_hash, n_contacts)
+            )
+            gain = np.ones(n_hash)
+            if amplitude_nuisance_log_std > 0.0:
+                gain = np.exp(
+                    hash_rng.normal(0.0, amplitude_nuisance_log_std, size=n_hash)
+                )
+            clean = gain[:, None] * base
+            noise = hash_rng.normal(0.0, contact_noise_std, size=clean.shape)
+            if common_mode_noise_std > 0.0:
+                noise = noise + hash_rng.normal(
+                    0.0, common_mode_noise_std, size=(n_hash, 1)
+                )
+            per_shank_times[shank_list_ind].append(position_time[sample_ind])
+            per_shank_features[shank_list_ind].append(clean + noise)
+            per_shank_clean[shank_list_ind].append(clean)
+            per_shank_unit_ids[shank_list_ind].append(np.full(n_hash, -1, dtype=int))
+            per_shank_true_position[shank_list_ind].append(position_1d[sample_ind])
 
     spike_times: list[np.ndarray] = []
     spike_waveform_features: list[np.ndarray] = []

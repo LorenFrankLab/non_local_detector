@@ -24,6 +24,7 @@ from non_local_detector.simulate.probe_layouts import (
     ProbeContact,
     ProbeLayout,
     polymer_probe_layout,
+    tetrode_probe_layout,
 )
 
 
@@ -684,6 +685,107 @@ def test_realistic_noise_knobs_validate_and_change_output() -> None:
     )
     with pytest.raises(ValueError):
         make_mearec_placefield_run_data(**common, template_jitter_std=-1.0)
+
+
+def test_hash_population_adds_untuned_low_amplitude_spikes() -> None:
+    """`hash_rate` injects a low-amplitude, position-untuned multiunit population.
+
+    Real clusterless marks are dominated by a near-threshold "hash" blob that
+    carries little position information. The hash spikes must (1) increase the
+    spike count, (2) be labeled (unit id -1) in ground truth, (3) be lower
+    amplitude than the isolated units, and (4) span the track (not place-tuned).
+    """
+    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
+    common = {"probe_layout": layout, "n_units_per_shank": 4, "n_runs": 2, "seed": 3}
+    base = make_mearec_placefield_run_data(**common)
+    hashed = make_mearec_placefield_run_data(
+        **common, hash_rate=150.0, hash_amplitude=40.0
+    )
+    assert sum(t.size for t in hashed.spike_times) > sum(
+        t.size for t in base.spike_times
+    )
+
+    gt = hashed.ground_truth
+    assert gt is not None
+    hash_peaks, unit_peaks, hash_positions = [], [], []
+    for feats, uids, pos in zip(
+        hashed.spike_waveform_features,
+        gt.spike_unit_ids,
+        gt.spike_true_position,
+        strict=True,
+    ):
+        is_hash = uids == -1
+        if is_hash.any():
+            hash_peaks.append(feats[is_hash].max(axis=1))
+            hash_positions.append(pos[is_hash])
+        if (~is_hash).any():
+            unit_peaks.append(feats[~is_hash].max(axis=1))
+    hash_peaks = np.concatenate(hash_peaks)
+    unit_peaks = np.concatenate(unit_peaks)
+    hash_positions = np.concatenate(hash_positions)
+
+    assert hash_peaks.size > 0
+    # Hash spikes are lower amplitude than the isolated units.
+    assert np.median(hash_peaks) < np.median(unit_peaks)
+    # Hash is position-untuned: its spikes span a wide fraction of the track.
+    track_span = hashed.position[:, 0].max() - hashed.position[:, 0].min()
+    assert (hash_positions.max() - hash_positions.min()) > 0.7 * track_span
+    # Negative rate is rejected.
+    with pytest.raises(ValueError):
+        make_mearec_placefield_run_data(**common, hash_rate=-1.0)
+
+
+def test_unit_overlap_reduces_template_separation() -> None:
+    """`unit_overlap` blends unit templates together so their marks overlap."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
+    common = {"probe_layout": layout, "n_units_per_shank": 6, "n_runs": 1, "seed": 4}
+
+    def mean_pairwise_template_distance(sim) -> float:
+        dists = []
+        assert sim.ground_truth is not None
+        for templ in sim.ground_truth.template_amplitudes:
+            n = templ.shape[0]
+            for i in range(n):
+                for j in range(i + 1, n):
+                    dists.append(float(np.linalg.norm(templ[i] - templ[j])))
+        return float(np.mean(dists))
+
+    distinct = make_mearec_placefield_run_data(**common, unit_overlap=0.0)
+    overlapping = make_mearec_placefield_run_data(**common, unit_overlap=0.8)
+    assert mean_pairwise_template_distance(
+        overlapping
+    ) < mean_pairwise_template_distance(distinct)
+    for bad in (-0.1, 1.5):
+        with pytest.raises(ValueError):
+            make_mearec_placefield_run_data(**common, unit_overlap=bad)
+
+
+def test_amplitude_nuisance_creates_cross_contact_ridge() -> None:
+    """Shared per-spike gain stretches marks along the diagonal (the real ridge).
+
+    Characterizes the existing `amplitude_nuisance_log_std` knob on a dense
+    single-unit tetrode (every contact sees every spike, so unit-identity does
+    not confound). A shared multiplicative gain scales all contacts together,
+    widening the spread of the per-spike amplitude vector's L2 norm — i.e. it
+    pushes mass along the diagonal ridge rather than into a round blob.
+    """
+    common = {
+        "probe_layout": tetrode_probe_layout(),
+        "n_units_per_shank": 1,
+        "n_runs": 3,
+        "seed": 5,
+    }
+
+    def gain_spread(sim, shank: int = 0) -> float:
+        feats = sim.spike_waveform_features[shank]
+        norms = np.linalg.norm(feats, axis=1)
+        return float(norms.std() / norms.mean())
+
+    isotropic = make_mearec_placefield_run_data(
+        **common, amplitude_nuisance_log_std=0.0
+    )
+    ridge = make_mearec_placefield_run_data(**common, amplitude_nuisance_log_std=0.6)
+    assert gain_spread(ridge) > gain_spread(isotropic) + 0.1
 
 
 def test_pca_whiten_training_mask_prevents_leakage() -> None:
