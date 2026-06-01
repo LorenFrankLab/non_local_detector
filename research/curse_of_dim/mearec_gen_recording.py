@@ -36,9 +36,11 @@ Exits non-zero on failure.
 """
 
 import json
+import os
 import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -54,7 +56,11 @@ DURATION = 120.0  # s (~5 round trips) — enough track passes for a decodable s
 N_UNITS = 50
 PLACE_VAR = 12.5
 MAX_RATE = 18.0  # Hz peak place-field rate (hippocampal place cells: ~5-30 Hz)
-PROBE = "tetrode"  # MEArec built-in; 1 shank, 4 dense contacts
+DEFAULT_PROBE = "tetrode"  # MEArec built-in; 1 shank, 4 dense contacts. Override
+# with argv[1] to scale the per-shank contact count for the per-group decode test
+# ("polymer-shank" = 32c linear, 26 um; "neuropixels" = 128c 2-col harness layout;
+# any MEArec built-in name is also accepted). These linear shanks are what the
+# real clusterless pipeline routes a spike's mark onto (one shank/group at a time).
 # Clusterless detection / waveform-extraction parameters from the Frank Lab
 # spyglass pipeline (Extracting Clusterless Waveform Features): a FIXED 100 uV
 # negative-peak threshold (locally exclusive within EXCLUDE_SWEEP_MS), marks =
@@ -69,9 +75,68 @@ MS_AFTER = 0.5
 # gives only ~54 uV median, too small for the 100 uV threshold).
 SOMA_XLIM = [5, 15]
 CACHE = Path(__file__).parent / "_cache"
-TEMPLATES_H5 = CACHE / "templates_recording_tetrode_5_15.h5"
-OUT = CACHE / "recording_marks_tetrode.npz"
 SUMMARY = Path("/tmp/mearec_gen_recording.json")
+
+# Custom (non-built-in) linear-shank geometries, as MEAutility contact positions
+# (N, 3) in um. Mirror the layouts the template generators register so the
+# recording geometry matches the rest of the study. A built-in probe name (e.g.
+# "tetrode") returns None here and is passed to MEArec directly.
+_PITCH_POLYMER_UM = 26.0  # within-shank pitch (polymer 128c-4s reference)
+_NP_COLUMN_X_UM = (0.0, 32.0)
+_NP_ROW_PITCH_UM = 20.0
+
+
+def _custom_positions(probe: str) -> np.ndarray | None:
+    if probe == "polymer-shank":  # one 32-contact polymer shank (linear)
+        return np.array([[0.0, -_PITCH_POLYMER_UM * i, 0.0] for i in range(32)])
+    if probe == "neuropixels":  # harness 2-col staggered 128-contact NP
+        return np.array(
+            [
+                [_NP_COLUMN_X_UM[e % 2], -_NP_ROW_PITCH_UM * (e // 2), 0.0]
+                for e in range(128)
+            ]
+        )
+    return None
+
+
+def _paths(probe: str, run: int) -> tuple[Path, Path]:
+    """Per-probe template cache + per-run output npz paths. The template cache is
+    shared across runs (same biophysical EAP pool; replicates differ only in which
+    units are selected + their firing + the noise draw), so only the recording
+    npz carries the run index. xlim is in the template name so a soma-distance
+    change does not silently reuse stale templates."""
+    tag = probe.lower().replace("-", "_")
+    xtag = f"{int(SOMA_XLIM[0])}_{int(SOMA_XLIM[1])}"
+    return (
+        CACHE / f"templates_recording_{tag}_{xtag}.h5",
+        CACHE / f"recording_marks_{tag}_r{run}.npz",
+    )
+
+
+def _register_probe(name: str, positions: np.ndarray) -> Path:
+    """Register a custom geometry as a temporary MEAutility probe by writing its
+    yaml into MEAutility's (ephemeral py3.11 env) ``electrodes`` dir, where
+    ``return_mea(name)`` reads it. Never touches user config; caller removes it."""
+    import MEAutility as mu
+    import yaml
+
+    electrodes_dir = Path(mu.__file__).parent / "electrodes"
+    if not electrodes_dir.is_dir():
+        raise RuntimeError(f"MEAutility electrodes dir not found at {electrodes_dir}")
+    yaml_path = electrodes_dir / f"{name}.yaml"
+    yaml_path.write_text(
+        yaml.safe_dump(
+            {
+                "electrode_name": name,
+                "description": "harness custom linear shank",
+                "pos": positions.tolist(),
+                "center": False,
+                "plane": "xy",
+                "type": "mea",
+            }
+        )
+    )
+    return yaml_path
 
 
 def _position(t: np.ndarray) -> np.ndarray:
@@ -107,16 +172,17 @@ def _detect_marks(rec: np.ndarray, fs: float):
     NEGATIVE peaks crossing a fixed DETECT_THRESHOLD_UV microvolt threshold on any
     channel, excluding peaks within EXCLUDE_SWEEP_MS; mark = per-channel
     negative-peak amplitude in a +-(MS_BEFORE/MS_AFTER) window. Returns
-    (spike_times_s, marks).
+    (spike_times_s, marks, peak_channel) where peak_channel is the most-negative
+    contact at each peak (used downstream to route a spike to its electrode group).
     """
     from scipy.signal import find_peaks
 
-    n_samp = rec.shape[1]
+    n_samp, n_ch = rec.shape[1], rec.shape[0]
     neg = -rec.min(axis=0)  # most-negative across channels (peak_sign='neg')
     distance = max(1, int(EXCLUDE_SWEEP_MS * 1e-3 * fs))
     peaks, _ = find_peaks(neg, height=DETECT_THRESHOLD_UV, distance=distance)
     if peaks.size == 0:
-        return np.zeros(0), np.zeros((0, rec.shape[0]))
+        return np.zeros(0), np.zeros((0, n_ch)), np.zeros(0, dtype=int)
     w_before = max(1, int(MS_BEFORE * 1e-3 * fs))
     w_after = max(1, int(MS_AFTER * 1e-3 * fs))
     # Vectorized window extraction: gather every +-window at once and take the
@@ -125,14 +191,20 @@ def _detect_marks(rec: np.ndarray, fs: float):
     offsets = np.arange(-w_before, w_after + 1)
     idx = np.clip(peaks[:, None] + offsets[None, :], 0, n_samp - 1)
     marks = -rec[:, idx].min(axis=2).T  # (n_peaks, n_channels)
-    return peaks / fs, marks
+    peak_channel = rec[:, peaks].argmin(axis=0)  # most-negative contact per peak
+    return peaks / fs, marks, peak_channel
 
 
 def main() -> None:
+    probe = sys.argv[1] if len(sys.argv) > 1 else DEFAULT_PROBE
+    run = int(sys.argv[2]) if len(sys.argv) > 2 else 0
+    templates_h5, out = _paths(probe, run)
+    custom_positions = _custom_positions(probe)
     # Single source for the run/provenance metadata: reused for the summary,
     # the failure record, and the npz `meta` blob.
     meta: dict = {
-        "probe": PROBE,
+        "probe": probe,
+        "run": run,
         "duration_s": DURATION,
         "n_units": N_UNITS,
         "detect_threshold_uv": DETECT_THRESHOLD_UV,
@@ -141,23 +213,40 @@ def main() -> None:
         "ms_after": MS_AFTER,
     }
     info: dict = dict(meta)
+    probe_yaml = None
     try:
         import MEArec as mr
 
-        rng = np.random.default_rng(0)
+        # Per-run population: the spike-train firing rng and the gen_recordings
+        # seed scan both key off `run`, so each run selects a different unit
+        # subset from the shared template pool with a different firing/noise draw
+        # -> independent replicate populations on the same probe + trajectory.
+        rng = np.random.default_rng(run)
 
         # 1. Biophysical templates on the probe (NEURON+LFPy). Cache to h5 so
         # re-running the recording stage does not pay the ~1 min template cost.
-        if TEMPLATES_H5.exists():
-            tempgen = mr.load_templates(str(TEMPLATES_H5))
+        if templates_h5.exists():
+            tempgen = mr.load_templates(str(templates_h5))
         else:
+            # Register a custom linear-shank geometry (polymer/NP) if requested;
+            # built-in probe names (tetrode) are passed straight through.
+            probe_name = probe
+            if custom_positions is not None:
+                probe_name = f"{probe}_{os.getpid()}_{uuid.uuid4().hex[:8]}"
+                probe_yaml = _register_probe(probe_name, custom_positions)
             cell_root = Path(mr.__file__).parent / "cell_models" / "bbp"
             models = sorted(p.name for p in cell_root.iterdir() if p.is_dir())
             tparams = mr.get_default_templates_params()
-            tparams["probe"] = PROBE
+            tparams["probe"] = probe_name
             tparams["n"] = 8  # ~ 13 models * 8 = many templates to choose from
             tparams["seed"] = 0
-            tparams["xlim"] = SOMA_XLIM  # realistic tetrode soma distances
+            tparams["xlim"] = SOMA_XLIM  # perpendicular soma distance -> amplitude
+            if custom_positions is not None:
+                # Spread somas along the full shank length (y) so units distribute
+                # over its contacts instead of clustering in a default soma box.
+                ylo = float(custom_positions[:, 1].min()) - 30.0
+                yhi = float(custom_positions[:, 1].max()) + 30.0
+                tparams["ylim"] = [ylo, yhi]
             with tempfile.TemporaryDirectory(prefix="rec_cells_") as work_str:
                 work = Path(work_str)
                 for m in models:
@@ -170,7 +259,7 @@ def main() -> None:
                     verbose=False,
                 )
             CACHE.mkdir(parents=True, exist_ok=True)
-            mr.save_template_generator(tempgen, filename=str(TEMPLATES_H5))
+            mr.save_template_generator(tempgen, filename=str(templates_h5))
 
         # 2. Position-modulated spike trains -> SpikeTrainGenerator.
         trains = _place_spiketrains(rng)
@@ -199,11 +288,12 @@ def main() -> None:
         # recording is non-deterministic unless we pin the global RNG here too.
         # A fixed global seed makes the run reproducible, but some seeds make the
         # placement of N_UNITS at min_dist fail outright -- so we deterministically
-        # scan seeds from 0 and take the first that succeeds, recording it for
-        # provenance. Template selection happens early in gen_recordings, so a
-        # failing seed fails fast.
+        # scan seeds from a per-run offset and take the first that succeeds,
+        # recording it for provenance. Disjoint per-run seed windows make each run
+        # select a different unit subset. Template selection happens early in
+        # gen_recordings, so a failing seed fails fast.
         recgen = None
-        for noise_seed in range(20):
+        for noise_seed in range(run * 50, run * 50 + 20):
             rparams["seeds"] = dict.fromkeys(rparams.get("seeds", {}), noise_seed)
             np.random.seed(noise_seed)
             try:
@@ -220,8 +310,9 @@ def main() -> None:
                     raise
         if recgen is None:
             raise RuntimeError(
-                f"No seed in 0..19 could place {N_UNITS} units at min_dist="
-                f"{rparams['templates']['min_dist']}; use more templates or fewer units."
+                f"No seed in {run * 50}..{run * 50 + 19} could place {N_UNITS} units "
+                f"at min_dist={rparams['templates']['min_dist']}; use more templates "
+                "or fewer units."
             )
         meta["noise_seed"] = noise_seed
 
@@ -232,7 +323,7 @@ def main() -> None:
         chan_pos = np.asarray(recgen.channel_positions, dtype=float)
 
         # 4. Detect + extract marks.
-        times, marks = _detect_marks(recordings, fs)
+        times, marks, peak_channel = _detect_marks(recordings, fs)
         true_pos = _position(times)
 
         # 5. Realism diagnostics.
@@ -275,7 +366,7 @@ def main() -> None:
         # like), then mirror the same dict into the JSON summary.
         meta.update(
             status="OK",
-            out=str(OUT),
+            out=str(out),
             fs=fs,
             recording_shape=list(recordings.shape),
             n_detected=int(times.size),
@@ -287,14 +378,16 @@ def main() -> None:
 
         # Self-describing output: save the position trajectory so the decoder
         # consumer reads ground truth from here instead of re-deriving it from
-        # hard-coded constants. meta carries detection params + diagnostics.
+        # hard-coded constants. peak_channel + channel_positions let the consumer
+        # route each spike to its electrode group. meta carries params/diagnostics.
         decode_time = np.arange(0.0, DURATION, 1.0 / 500.0)
         decode_pos = _position(decode_time)
-        OUT.parent.mkdir(parents=True, exist_ok=True)
+        out.parent.mkdir(parents=True, exist_ok=True)
         np.savez(
-            OUT,
+            out,
             spike_times=times,
             marks=marks,
+            peak_channel=peak_channel,
             true_position=true_pos,
             position_time=decode_time,
             position=decode_pos,
@@ -307,6 +400,9 @@ def main() -> None:
         import traceback
 
         info.update(status="FAIL", error=repr(e), traceback=traceback.format_exc())
+    finally:
+        if probe_yaml is not None:
+            probe_yaml.unlink(missing_ok=True)
     SUMMARY.write_text(json.dumps(info, indent=2, default=str))
     print(json.dumps({k: info[k] for k in info if k != "traceback"}, indent=2))
     if info.get("status") != "OK":

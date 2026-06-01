@@ -32,7 +32,8 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 | `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec on a built-in probe (e.g. Neuropixels-128, tetrode). **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). |
 | `mearec_gen_polymer.py` | Generate a real polymer 4-shank template set: biophysical templates on a 32-contact polymer shank, assembled into the 128c/4-shank polymer layout. Saves audit metadata (chosen units, MEArec/NEURON versions, params). **Python 3.11 env.** |
 | `mearec_gen_neuropixels.py` | Generate a **geometry-consistent** Neuropixels-128 template set by registering the harness's 2-column layout as a custom MEAutility probe (the built-in MEArec NP probe is a linear column that does NOT match). **Python 3.11 env.** |
-| `mearec_gen_recording.py` | **Full MEArec recording pipeline** (not just templates): biophysical templates → place-cell spike trains for a dense population → `gen_recordings` (distance-correlated + colored noise, bursting) → detect spikes with the real Frank-Lab/spyglass clusterless params (100 µV neg-peak, ±0.5 ms marks). Reproduces real clusterless mark structure (near-threshold blob + isolated-unit tail, correlated noise) with no hand-injected nuisances. **Python 3.11 env.** |
+| `mearec_gen_recording.py` | **Full MEArec recording pipeline** (not just templates): biophysical templates → place-cell spike trains for a dense population → `gen_recordings` (distance-correlated + colored noise, bursting) → detect spikes with the real Frank-Lab/spyglass clusterless params (100 µV neg-peak, ±0.5 ms marks). Reproduces real clusterless mark structure (near-threshold blob + isolated-unit tail, correlated noise) with no hand-injected nuisances. Reproducible (deterministic per-run seed scan). Args: `<probe> <run>` — probe is `tetrode` (default), `polymer-shank` (32c linear shank), `neuropixels` (128c 2-col harness), or any MEArec built-in; `run` selects an independent replicate population (and, for polymer, an independent shank). Saves per-contact marks + each spike's peak channel. **Python 3.11 env.** |
+| `plot_recording_pergroup_decode.py` | **Per-group clusterless decode of real recording marks at ACTUAL probe geometries** (no pooling, no contact subsampling). Decodes each probe's real layout as a list of conditionally-independent groups — tetrode (1×4c), polymer (4 shanks × 32c), Neuropixels (1×128c) — and reports best-over-bandwidth MAP RMSE, mean ± std over replicate populations. Confirms the curse on real marks: the small tetrode mark decodes (~3 cm) while the full polymer/NP per-group marks collapse to the prior. |
 
 > **MEArec-only (2026-06-01).** The synthetic point-source amplitude model was
 > removed: `make_mearec_placefield_run_data` and `shank_mark_sweep.py` now
@@ -114,6 +115,23 @@ uv run --no-project --python 3.11 \
     --with neo --with quantities --with scipy --with numpy \
     python research/curse_of_dim/mearec_gen_recording.py
 uv run python research/curse_of_dim/plot_recording_decode.py
+
+# Per-group decode at ACTUAL probe geometries (no pooling). Generate the real
+# geometries with independent populations (Python 3.11 env): tetrode runs 0-2
+# (replicate probes), polymer runs 0-3 (4 conditionally-independent shanks = one
+# probe), NP runs 0-2 (replicate probes). NEURON templates are cached per probe,
+# so only run 0 of each probe pays the template cost. Run this generator line
+# once per (probe, run), with the flags spelled out literally each time (a shell
+# var holding "NEURON<9" mangles the < into a redirect):
+uv run --no-project --python 3.11 \
+    --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with pyyaml \
+    --with neo --with quantities --with scipy --with numpy \
+    python research/curse_of_dim/mearec_gen_recording.py polymer-shank 0
+#   ... repeat for: tetrode 0..2, polymer-shank 0..3, neuropixels 0..2
+uv run python research/curse_of_dim/plot_recording_pergroup_decode.py \
+    research/curse_of_dim/_cache/recording_marks_tetrode_r*.npz \
+    research/curse_of_dim/_cache/recording_marks_polymer_shank_r*.npz \
+    research/curse_of_dim/_cache/recording_marks_neuropixels_r*.npz
 ```
 
 ## Notes
