@@ -363,6 +363,48 @@ def test_clusterless_gmm_nonlocal_predict_accepts_none_position():
     assert not jnp.any(jnp.isnan(ll))
 
 
+def test_clusterless_gmm_reg_covar_is_forwarded():
+    """``gmm_reg_covar`` must reach the GMM fit.
+
+    It was previously hardcoded at 1e-6 (swallowed by an ignored ``**kwargs``),
+    which makes high-component fits fail on near-singular real marks. A larger
+    ``reg_covar`` floors the fitted covariance eigenvalues, so the minimum joint
+    covariance eigenvalue must grow with it.
+    """
+    env = _make_env_1d()
+    spike_times = [jnp.array([2.0, 3.0, 4.0, 6.0, 7.0, 8.0])]
+    spike_features = [
+        jnp.array(
+            [[0.5, -0.5], [0.55, -0.45], [0.6, -0.4], [1.0, 1.0], [1.05, 0.95], [1.1, 0.9]]
+        )
+    ]
+
+    def _min_joint_eig(reg_covar):
+        enc = fit_clusterless_gmm_encoding_model(
+            position_time=jnp.linspace(0.0, 10.0, 101),
+            position=jnp.linspace(0.0, 10.0, 101)[:, None],
+            spike_times=spike_times,
+            spike_waveform_features=spike_features,
+            environment=env,
+            sampling_frequency=10,
+            gmm_components_occupancy=2,
+            gmm_components_gpi=2,
+            gmm_components_joint=2,
+            gmm_reg_covar=reg_covar,
+            gmm_random_state=0,
+            disable_progress_bar=True,
+        )
+        covs = np.asarray(enc["joint_models"][0].covariances_)  # (K, D, D)
+        return min(float(np.linalg.eigvalsh(c).min()) for c in covs)
+
+    eig_lo = _min_joint_eig(1e-6)
+    eig_hi = _min_joint_eig(1e-1)
+    # The regularization floors eigenvalues at ~reg_covar, so the high value must
+    # both reach its floor and exceed the low value -> the param is forwarded.
+    assert eig_hi >= 0.9e-1
+    assert eig_hi > eig_lo
+
+
 # ---------------------------------------------------------------------------
 # Extreme bandwidths
 # ---------------------------------------------------------------------------

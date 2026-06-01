@@ -184,11 +184,36 @@ count) gives:
 
 Both likelihoods **cliff at the same ~10 contacts/shank** — so the curse is a
 property of the high-dimensional clusterless mark, not of the KDE density
-estimator. KDE is slightly sharper in the working regime (≤8 c); above the cliff
-KDE collapses fully to the spatial prior (~102 cm) while GMM degrades to ~63 cm
-(its coarse low-component density retains weak structure but still fails to
-decode). The fix (`clusterless_gmm` usable for decoding at all) is itself a
-concrete "how the current clusterless code fails" result.
+estimator (verified below to be independent of GMM tuning).
+
+**Correction (don't trust "GMM is worse").** The 2.70-vs-2.08 gap above is NOT a
+real KDE advantage — it is an artifact of a *hidden hardcoded parameter*, found
+by (a) independently verifying the GMM likelihood and (b) actually exploring the
+GMM parameters rather than trusting the green agreement tests:
+
+- **The GMM clusterless likelihood is correct.** A from-scratch numpy
+  reconstruction of the non-local log-likelihood from its definition
+  (`−Σ ground intensity + Σ_spikes [log rate + log joint(mark,bin) − log occ(bin)]`)
+  matches the shipped `predict_clusterless_gmm_log_likelihood` to **5e-6** — an
+  independent check, not a KDE-agreement test (the package's equivalence/agreement
+  tests only show GMM≈KDE, and a shared assembly bug would pass them).
+- **`reg_covar` was hardcoded at 1e-6** (swallowed by an ignored `**kwargs` in
+  `fit_clusterless_gmm_encoding_model`), which makes the full-covariance EM fit
+  fail (`RuntimeError: Fitting failed`) at exactly the ≥32 components GMM needs to
+  reach KDE's resolution. KDE *is* a GMM with one component per spike, so GMM
+  converges to KDE as components grow — it just couldn't be fit there.
+- **Exposing `gmm_reg_covar` closes the gap.** At 8 contacts (KDE 2.08): with
+  `reg_covar ≥ 1e-3`, GMM fits 48 components → **2.08 cm** and 64 → **2.00 cm**,
+  i.e. **matches/beats KDE**. The earlier 2.70 was just an under-parameterized
+  GMM stuck at the fit-failure ceiling.
+
+So GMM is neither badly implemented nor fundamentally worse — its apparent deficit
+was a hidden, un-exposed regularization knob (now added, commit follows). The
+curse itself is robust to all of this: even a well-tuned GMM (64 components,
+`reg_covar=1e-2`) still collapses to **64.7 cm** at 16 contacts, confirming the
+~10-contact cliff is upstream of the density estimator. (The separately-fixed
+`position=None` crash, commit `8d23eb4`, remains a real "how the code fails"
+result — `clusterless_gmm` could not decode at all before it.)
 
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 

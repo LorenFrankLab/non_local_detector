@@ -205,6 +205,7 @@ def fit_clusterless_gmm_encoding_model(
     gmm_covariance_type_occupancy: str = "full",
     gmm_covariance_type_gpi: str = "full",
     gmm_covariance_type_joint: str = "full",
+    gmm_reg_covar: float = 1e-6,
     gmm_random_state: int | None = 0,
     disable_progress_bar: bool = False,
     **kwargs,  # Accept but ignore KDE-specific parameters for API compatibility
@@ -305,6 +306,7 @@ def fit_clusterless_gmm_encoding_model(
         n_components=gmm_components_occupancy,
         random_state=gmm_random_state,
         covariance_type=gmm_covariance_type_occupancy,
+        reg_covar=gmm_reg_covar,
     )
     log_occupancy = _gmm_logp(occupancy_model, interior_place_bin_centers)
 
@@ -350,6 +352,7 @@ def fit_clusterless_gmm_encoding_model(
             n_components=gmm_components_gpi,
             random_state=gmm_random_state,
             covariance_type=gmm_covariance_type_gpi,
+            reg_covar=gmm_reg_covar,
         )
         gpi_models.append(gpi_gmm)
 
@@ -361,6 +364,7 @@ def fit_clusterless_gmm_encoding_model(
             n_components=gmm_components_joint,
             random_state=gmm_random_state,
             covariance_type=gmm_covariance_type_joint,
+            reg_covar=gmm_reg_covar,
         )
         joint_models.append(joint_gmm)
 

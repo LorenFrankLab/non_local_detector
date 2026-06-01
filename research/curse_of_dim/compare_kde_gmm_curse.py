@@ -30,7 +30,11 @@ from non_local_detector.models.decoder import ClusterlessDecoder
 
 CONTACTS = [2, 4, 6, 8, 10, 12, 16, 24, 32]
 KDE_STDS = [12.0, 24.0, 48.0]
-GMM_COMPONENTS = [4, 8, 16]
+# GMM gets a fair grid: enough components to match KDE's resolution, with
+# reg_covar large enough that the full-covariance EM fit actually converges
+# (reg_covar=1e-6 fails at >=32 components on hash-dominated real marks).
+GMM_COMPONENTS = [16, 32, 48, 64]
+GMM_REG_COVAR = [1e-3, 1e-2]
 TRAIN_FRAC = 0.6
 DECODE_STRIDE = 10
 FIG_DIR = Path(__file__).parent / "_figs"
@@ -135,17 +139,16 @@ def main() -> None:
                 for b in KDE_STDS
             ],
         )
+        gmm_configs: list[dict] = []
+        for n in GMM_COMPONENTS:
+            for reg in GMM_REG_COVAR:
+                cfg: dict = {
+                    f"gmm_components_{x}": n for x in ("occupancy", "gpi", "joint")
+                }
+                cfg["gmm_reg_covar"] = reg
+                gmm_configs.append(cfg)
         rg = _best(
-            st,
-            ft,
-            position_time,
-            position,
-            is_training,
-            "clusterless_gmm",
-            [
-                {f"gmm_components_{x}": n for x in ("occupancy", "gpi", "joint")}
-                for n in GMM_COMPONENTS
-            ],
+            st, ft, position_time, position, is_training, "clusterless_gmm", gmm_configs
         )
         kde_rmse.append(rk if rk is not None else np.nan)
         gmm_rmse.append(rg if rg is not None else np.nan)
