@@ -1,0 +1,156 @@
+"""Generate a polymer 4-shank MEArec template set (run in a Python 3.11 env).
+
+Frank-lab polymer probe: 128c / 4 shanks x 32 contacts, 26 um within-shank
+pitch, shank x-offsets (0, 350, 774, 1124) um. The shanks are >=350 um apart, so
+a unit near one shank is biophysically invisible to the others (extracellular
+amplitude decays over ~tens of um). We therefore:
+
+  1. generate REAL MEArec biophysical templates on ONE 32-contact polymer shank
+     (a simple linear geometry MEArec can place somas against), then
+  2. assemble four physically-independent shanks into the full 128-contact
+     polymer layout: each unit's 32-contact template goes into its shank's
+     columns; all other (far-shank) columns are ~0.
+
+Saves an .npz (amplitude (n_units, 128), contact_positions (128,3), probe) that
+`shank_mark_sweep.py --template-npz` consumes (it routes units to shanks by peak
+contact and column-subsamples per shank).
+
+    uv run --no-project --python 3.11 --with "NEURON<9" --with MEArec \
+        --with LFPy --with MEAutility --with numpy \
+        python research/curse_of_dim/mearec_gen_polymer.py 6 4
+"""
+
+import json
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+# Polymer geometry (from trodes_to_nwb 128c-4s6mm6cm-15um-26um-sl reference).
+N_SHANKS = 4
+CONTACTS_PER_SHANK = 32
+PITCH_UM = 26.0
+SHANK_X_UM = (0.0, 350.0, 774.0, 1124.0)
+OUT_NPZ = Path(__file__).parent / "_cache" / "templates_polymer_4s.npz"
+SUMMARY = Path("/tmp/mearec_gen_polymer.json")
+
+
+def _polymer_positions() -> np.ndarray:
+    """(128, 3) polymer contact positions, contact order = shank-major."""
+    pos = []
+    for shank in range(N_SHANKS):
+        for within in range(CONTACTS_PER_SHANK):
+            pos.append((SHANK_X_UM[shank], -PITCH_UM * within, 0.0))
+    return np.asarray(pos, dtype=float)
+
+
+def _single_shank_positions() -> list[list[float]]:
+    """One 32-contact polymer shank in the xy-plane (MEArec convention)."""
+    return [[0.0, -PITCH_UM * i, 0.0] for i in range(CONTACTS_PER_SHANK)]
+
+
+def _register_shank_probe(name: str) -> None:
+    import MEAutility as mu
+
+    # Clean any malformed user probe yaml (missing 'electrode_name' would make
+    # MEAutility.return_mea_list crash inside add_mea).
+    import yaml
+
+    user_dir = Path.home() / ".config" / "mea"
+    if user_dir.is_dir():
+        for y in user_dir.glob("*.yaml"):
+            try:
+                obj = yaml.safe_load(y.read_text())
+                if not isinstance(obj, dict) or "electrode_name" not in obj:
+                    y.unlink()
+            except Exception:
+                y.unlink()
+
+    probe = {
+        "electrode_name": name,
+        "description": "polymer single shank (32c, 26um pitch)",
+        "pos": _single_shank_positions(),
+        "center": False,
+        "plane": "xy",
+        "type": "mea",
+    }
+    with tempfile.NamedTemporaryFile("w", suffix=f"_{name}.yaml", delete=False) as fh:
+        yaml.safe_dump(probe, fh)
+        path = fh.name
+    mu.add_mea(path)
+
+
+def main(n_per_cell: int, n_units_per_shank: int) -> None:
+    info: dict = {"n_per_cell": n_per_cell, "n_units_per_shank": n_units_per_shank}
+    try:
+        import MEArec as mr
+
+        probe_name = "polymer_shank_32"
+        _register_shank_probe(probe_name)
+        info["registered_probe"] = probe_name
+
+        cell_root = Path(mr.__file__).parent / "cell_models" / "bbp"
+        models = sorted(p.name for p in cell_root.iterdir() if p.is_dir())
+        work = Path(tempfile.mkdtemp(prefix="polymer_cells_"))
+        for m in models:
+            shutil.copytree(cell_root / m, work / m)
+
+        params = mr.get_default_templates_params()
+        params["probe"] = probe_name
+        params["n"] = int(n_per_cell)
+        params["seed"] = 0
+
+        tempgen = mr.gen_templates(
+            cell_models_folder=str(work),
+            params=params,
+            n_jobs=1,
+            recompile=True,
+            verbose=False,
+        )
+        templates = np.asarray(tempgen.templates)
+        if templates.ndim == 4:
+            templates = templates[:, 0]
+        shank_amp = np.abs(templates).max(axis=-1)  # (n_units, 32)
+        info["per_shank_template_shape"] = list(shank_amp.shape)
+
+        # Assemble 4 physically-independent shanks into the 128-contact layout.
+        need = N_SHANKS * n_units_per_shank
+        if shank_amp.shape[0] < need:
+            raise ValueError(f"need {need} units, MEArec produced {shank_amp.shape[0]}")
+        rng = np.random.default_rng(0)
+        chosen = rng.permutation(shank_amp.shape[0])[:need]
+        amplitude = np.zeros((need, N_SHANKS * CONTACTS_PER_SHANK), dtype=float)
+        unit = 0
+        for shank in range(N_SHANKS):
+            cols = slice(shank * CONTACTS_PER_SHANK, (shank + 1) * CONTACTS_PER_SHANK)
+            for _ in range(n_units_per_shank):
+                amplitude[unit, cols] = shank_amp[chosen[unit]]
+                unit += 1
+
+        OUT_NPZ.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            OUT_NPZ,
+            amplitude=amplitude,
+            contact_positions=_polymer_positions(),
+            probe="polymer-128c-4s",
+        )
+        info.update(
+            status="OK",
+            out=str(OUT_NPZ),
+            amplitude_shape=list(amplitude.shape),
+            amp_min_max=[float(amplitude.min()), float(amplitude.max())],
+        )
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        info.update(status="FAIL", error=repr(e), traceback=traceback.format_exc())
+    SUMMARY.write_text(json.dumps(info, indent=2, default=str))
+    print(info.get("status"), info.get("error", ""))
+
+
+if __name__ == "__main__":
+    n_per = int(sys.argv[1]) if len(sys.argv) > 1 else 6
+    n_units = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+    main(n_per, n_units)

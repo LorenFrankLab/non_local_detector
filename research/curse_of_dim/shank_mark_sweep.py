@@ -524,13 +524,17 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
     condition_filter = set(args.condition or [])
     seeds = args.seeds if args.seeds is not None else (args.seed,)
     # Real MEArec/.npz templates (one unit×contact matrix reused across the
-    # contacts sweep via column subselection). Use with conditions whose probe
-    # matches the template geometry (e.g. neuropixels for a Neuropixels npz).
-    template_amplitudes = (
-        load_npz_template_amplitudes(args.template_npz)
-        if getattr(args, "template_npz", None)
-        else None
-    )
+    # contacts sweep via column subselection). Conditions whose full-probe
+    # geometry does not match the template are skipped (see _geometry_matches).
+    template_amplitudes = None
+    template_positions = None
+    if getattr(args, "template_npz", None):
+        template_amplitudes = load_npz_template_amplitudes(args.template_npz)
+        with np.load(args.template_npz, allow_pickle=True) as data:
+            if "contact_positions" in data.files:
+                template_positions = np.asarray(data["contact_positions"], dtype=float)[
+                    :, :2
+                ]
 
     for seed in seeds:
         if len(seeds) > 1:
@@ -566,6 +570,17 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
             if condition_filter and condition.name not in condition_filter:
                 continue
             assert layout is not None
+            if template_amplitudes is not None and template_positions is not None:
+                layout_pos = layout.positions_um(dims=2)
+                if layout_pos.shape != template_positions.shape or not np.allclose(
+                    layout_pos, template_positions, atol=1e-3
+                ):
+                    print(
+                        f"SKIP {condition.name}: --template-npz geometry "
+                        f"{list(template_positions.shape)} != layout "
+                        f"{list(layout_pos.shape)} (probe mismatch)"
+                    )
+                    continue
             sim = _make_shank_mark_sim(
                 layout,
                 contacts_per_shank=condition.contacts_per_shank,

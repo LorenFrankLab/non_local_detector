@@ -222,9 +222,34 @@ routes units to shanks by peak contact. Best-over-bandwidth MAP RMSE (n-runs 4,
   templates: subsampling 128→8 can miss a unit's footprint, leaving uninformative
   marks. Adequate spatial sampling matters.
 
-**Caveats:** single seed; a single (Neuropixels-128, 1-shank) template set;
-n_units_per_shank=8; multi-shank (polymer) needs templates generated on that
-geometry; still missing genuinely overlapping/non-separable units.
+### Polymer 4-shank MEArec run
+
+Generated real biophysical templates on a 32-contact polymer shank
+(`mearec_gen_polymer.py`, NEURON+LFPy) and assembled four physically-independent
+shanks into the 128c/4-shank polymer layout (shanks are ≥350 µm apart, so
+cross-shank amplitude is negligible). `--template-npz` routes units to shanks by
+peak contact and column-subsamples per shank; the geometry guard correctly
+**skips** mismatched conditions (a Neuropixels npz is refused on the polymer
+layout and vice-versa). Best-over-bandwidth MAP RMSE (n-runs 4, 4 units/shank):
+
+| condition (4 shanks × D) | raw | zscore | pca4 | physics |
+|---|---|---|---|---|
+| polymer 4×8 clean      | 3.5 | 3.5 | 3.5 | 3.5 |
+| polymer 4×16 clean     | 66.9 | 3.5 | 3.5 | 3.5 |
+| polymer 4×32 clean     | 66.9 | 64.7 | 3.5 | 3.4 |
+| polymer 4×16 realistic | 63.2 | 3.7 | 3.6 | 3.6 |
+| polymer 4×32 realistic | 63.2 | 63.2 | 3.7 | 3.6 |
+
+**The three-regime picture holds on real polymer-geometry biophysical templates:**
+raw collapses at per-shank D≥16; standardization rescues at 16 but fails at 32;
+PCA and physics recover everywhere (~3.5, comparable). The four
+conditionally-independent shanks combine to ~3.5 cm — confirming the
+factorization on real multi-shank data.
+
+**Caveats:** single seed; modest unit counts; the 4-shank polymer set is
+assembled from per-shank biophysical templates (faithful given shank separation,
+but not a single joint 4-shank biophysical simulation); still missing genuinely
+overlapping/non-separable units (the last gap to the real-world "PCA fails" prior).
 
 ## Current Evidence
 

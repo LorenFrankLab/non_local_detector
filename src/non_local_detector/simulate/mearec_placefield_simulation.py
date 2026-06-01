@@ -271,19 +271,55 @@ def route_units_to_shanks_by_peak(
             "unit_contact_amplitudes must be (n_units, layout.n_contacts); got "
             f"{amplitudes.shape} for {layout.n_contacts} contacts"
         )
+    rows_per_shank = _assign_units_to_shanks(
+        amplitudes,
+        layout,
+        n_units_per_shank=n_units_per_shank,
+        route_by_peak_contact=True,
+    )
     column_shank = np.asarray([c.shank_id for c in layout.contacts], dtype=int)
-    unit_shank = column_shank[np.argmax(amplitudes, axis=1)]
-    blocks: list[np.ndarray] = []
-    for shank_id in layout.shank_ids:
-        unit_rows = np.flatnonzero(unit_shank == shank_id)
-        if unit_rows.size < n_units_per_shank:
-            raise ValueError(
-                f"shank {shank_id} has only {unit_rows.size} units peaking on it; "
-                f"need {n_units_per_shank}"
-            )
-        cols = np.flatnonzero(column_shank == shank_id)
-        blocks.append(amplitudes[np.ix_(unit_rows[:n_units_per_shank], cols)])
-    return blocks
+    return [
+        amplitudes[np.ix_(rows, np.flatnonzero(column_shank == shank_id))]
+        for shank_id, rows in zip(layout.shank_ids, rows_per_shank, strict=True)
+    ]
+
+
+def _assign_units_to_shanks(
+    amplitudes: np.ndarray,
+    layout: ProbeLayout,
+    *,
+    n_units_per_shank: int,
+    route_by_peak_contact: bool,
+) -> list[np.ndarray]:
+    """Per-shank row-index blocks into ``amplitudes`` (n_units_per_shank each).
+
+    ``route_by_peak_contact``: assign each unit to the shank of its peak contact
+    (columns interpreted in ``layout.contacts`` order). Otherwise assume rows are
+    already grouped first-``n``-per-shank. This is computed on the FULL probe so
+    the unit->shank assignment is frozen across a contacts-per-shank sweep.
+    """
+    n_units = n_units_per_shank * layout.n_shanks
+    if route_by_peak_contact:
+        column_shank = np.asarray([c.shank_id for c in layout.contacts], dtype=int)
+        unit_shank = column_shank[np.argmax(amplitudes, axis=1)]
+        rows_per_shank: list[np.ndarray] = []
+        for shank_id in layout.shank_ids:
+            rows = np.flatnonzero(unit_shank == shank_id)
+            if rows.size < n_units_per_shank:
+                raise ValueError(
+                    f"shank {shank_id} has only {rows.size} units peaking on it; "
+                    f"need {n_units_per_shank}"
+                )
+            rows_per_shank.append(rows[:n_units_per_shank])
+        return rows_per_shank
+    if amplitudes.shape[0] < n_units:
+        raise ValueError(
+            f"Need at least {n_units} template units, got {amplitudes.shape[0]}"
+        )
+    return [
+        np.arange(i * n_units_per_shank, (i + 1) * n_units_per_shank)
+        for i in range(layout.n_shanks)
+    ]
 
 
 def load_mearec_shank_template_amplitudes(
@@ -463,7 +499,7 @@ def make_mearec_placefield_run_data(
     mearec_h5_path: str | Path | None = None,
     template_amplitudes: list[np.ndarray] | None = None,
     unit_contact_amplitudes: np.ndarray | None = None,
-    route_by_peak_contact: bool = False,
+    route_by_peak_contact: bool = True,
     seed: int | None = 0,
 ) -> MearecPlacefieldSimOutput:
     """Make decoder-ready shank-mark data for a 1D place-field run.
@@ -551,25 +587,48 @@ def make_mearec_placefield_run_data(
     unit_base_amplitudes = setup_rng.uniform(*base_amplitude_range, size=n_units)
 
     if mearec_h5_path is not None or unit_contact_amplitudes is not None:
-        # Full unit×(full-probe) contact amplitude matrix. Column-subselect to the
-        # subsampled layout (so one template file serves every contacts count),
-        # then split by shank.
+        # Full unit×(full-probe) amplitude matrix. Assign units to shanks on the
+        # FULL probe FIRST (frozen across the contacts sweep), THEN slice the
+        # subsampled columns for each shank. Routing must precede subsampling so a
+        # peak contact dropped at low contacts_per_shank cannot reassign a unit's
+        # shank (which would break the fixed-population control).
         if mearec_h5_path is not None:
             full_amplitudes = load_mearec_template_amplitudes(
                 mearec_h5_path, amplitude_metric=amplitude_metric
             )
         else:
             full_amplitudes = np.asarray(unit_contact_amplitudes, dtype=float)
-        if subsample_columns is not None:
-            full_amplitudes = full_amplitudes[:, subsample_columns]
-        if route_by_peak_contact:
-            shank_template_amplitudes = route_units_to_shanks_by_peak(
-                full_amplitudes, layout, n_units_per_shank=n_units_per_shank
+        if (
+            full_amplitudes.ndim != 2
+            or full_amplitudes.shape[1] != full_layout.n_contacts
+        ):
+            raise ValueError(
+                f"template amplitudes must be (n_units, {full_layout.n_contacts}); "
+                f"got {full_amplitudes.shape}"
             )
-        else:
-            shank_template_amplitudes = split_template_amplitudes_by_shank(
-                full_amplitudes, layout, n_units_per_shank=n_units_per_shank
-            )
+        rows_per_shank = _assign_units_to_shanks(
+            full_amplitudes,
+            full_layout,
+            n_units_per_shank=n_units_per_shank,
+            route_by_peak_contact=route_by_peak_contact,
+        )
+        full_column_shank = np.asarray(
+            [c.shank_id for c in full_layout.contacts], dtype=int
+        )
+        shank_template_amplitudes = []
+        for shank_id, rows in zip(layout.shank_ids, rows_per_shank, strict=True):
+            if subsample_columns is not None:
+                cols = np.asarray(
+                    [
+                        int(subsample_columns[i])
+                        for i, contact in enumerate(layout.contacts)
+                        if contact.shank_id == shank_id
+                    ],
+                    dtype=int,
+                )
+            else:
+                cols = np.flatnonzero(full_column_shank == shank_id)
+            shank_template_amplitudes.append(full_amplitudes[np.ix_(rows, cols)])
         unit_base_amplitudes = np.concatenate(
             [templates.max(axis=1) for templates in shank_template_amplitudes]
         )

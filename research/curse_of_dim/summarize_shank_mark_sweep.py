@@ -88,6 +88,14 @@ def _aggregate_replicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 int(row.get("n_shanks", 0)),
                 int(row.get("total_contacts", 0)),
                 tuple(row.get("feature_dims") or []),
+                # Run-configuration knobs: never average across different template
+                # source / coupling / sparsity / noise as "replicates".
+                str(row.get("template_source", "physics")),
+                str(row.get("place_soma_coupling", "ordered")),
+                row.get("max_visible_contacts"),
+                float(row.get("common_mode_noise_std", 0.0)),
+                float(row.get("amplitude_nuisance_log_std", 0.0)),
+                float(row.get("template_jitter_std", 0.0)),
             )
         ].append(row)
 

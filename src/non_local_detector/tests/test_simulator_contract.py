@@ -557,22 +557,67 @@ def test_subsample_column_indices_align_with_subsampled_layout() -> None:
 
 
 def test_route_units_to_shanks_by_peak_assigns_by_peak() -> None:
-    """Real (unlabeled) template rows are routed to the shank of their peak."""
+    """Units route to the shank of their peak, regardless of row order."""
     layout = polymer_probe_layout()  # 4 shanks x 32 contacts
     column_shank = np.asarray([c.shank_id for c in layout.contacts])
+    per_shank = layout.n_contacts // layout.n_shanks
     n_per = 2
-    rows = []
+    # One unambiguous unit per (shank, replicate), labeled by a marker amplitude
+    # so we can check WHICH unit landed where; deliberately shuffled row order.
+    amps, want_shank, marker = [], [], 1
     for shank_id in layout.shank_ids:
         peak_col = int(np.flatnonzero(column_shank == shank_id)[0])
         for _ in range(n_per):
-            amp = np.ones(layout.n_contacts)
-            amp[peak_col] = 100.0  # unambiguous peak on this shank
-            rows.append(amp)
-    blocks = route_units_to_shanks_by_peak(
-        np.asarray(rows), layout, n_units_per_shank=n_per
-    )
+            a = np.full(layout.n_contacts, 0.1)
+            a[peak_col] = 100.0 + marker  # peak on this shank; unique marker
+            amps.append(a)
+            want_shank.append(shank_id)
+            marker += 1
+    amps = np.asarray(amps)
+    order = np.array([5, 0, 7, 2, 4, 1, 6, 3])  # shuffled, not shank-grouped
+    blocks = route_units_to_shanks_by_peak(amps[order], layout, n_units_per_shank=n_per)
     assert len(blocks) == layout.n_shanks
-    assert all(b.shape == (n_per, layout.n_contacts // layout.n_shanks) for b in blocks)
+    for shank_id, block in zip(layout.shank_ids, blocks, strict=True):
+        assert block.shape == (n_per, per_shank)
+        # every routed unit's peak (its unique marker) must belong to this shank
+        peak_markers = block.max(axis=1) - 100.0
+        for m in peak_markers:
+            assert want_shank[int(round(m)) - 1] == shank_id
+
+
+def test_route_units_to_shanks_raises_on_shortage() -> None:
+    """A shank with too few peaking units is an error, not a silent drop."""
+    layout = polymer_probe_layout()
+    column_shank = np.asarray([c.shank_id for c in layout.contacts])
+    # All units peak on shank 0 -> shanks 1-3 have zero units.
+    peak_col = int(np.flatnonzero(column_shank == layout.shank_ids[0])[0])
+    amps = np.full((8, layout.n_contacts), 0.1)
+    amps[:, peak_col] = 100.0
+    with pytest.raises(ValueError, match="units peaking on it"):
+        route_units_to_shanks_by_peak(amps, layout, n_units_per_shank=2)
+
+
+def test_template_unit_population_frozen_across_contacts_sweep() -> None:
+    """Routing on the FULL probe keeps the unit->shank population fixed as the
+    contacts-per-shank changes (the subsample-after-route control)."""
+    full = polymer_probe_layout()
+    rng = np.random.default_rng(0)
+    amps = rng.uniform(1.0, 5.0, size=(40, full.n_contacts))
+    for unit in range(amps.shape[0]):
+        amps[unit, int(rng.integers(full.n_contacts))] = 500.0  # strong peak
+
+    def assignment(cps: int) -> list[int]:
+        sim = make_mearec_placefield_run_data(
+            probe_layout=full,
+            unit_contact_amplitudes=amps,
+            contacts_per_shank=cps,
+            n_units_per_shank=3,
+            n_runs=1,
+            seed=1,
+        )
+        return sim.ground_truth.unit_shank_ids.tolist()
+
+    assert assignment(8) == assignment(16) == assignment(32)
 
 
 def test_load_npz_template_amplitudes_roundtrip(tmp_path) -> None:
