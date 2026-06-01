@@ -1,0 +1,245 @@
+"""Clusterless marks from a MEArec gen_recordings simulation (py3.11 env).
+
+Instead of reducing clean biophysical templates to per-contact peak amplitudes
+(what mearec_gen_*.py do), this runs MEArec's FULL recording pipeline, then
+DETECTS spikes on the noisy trace with the real Frank-Lab/spyglass clusterless
+parameters -- so the realism the template path lacks (spatially-correlated
+colored noise, bursting, collisions, the near-threshold "hash") emerges from a
+real recording + a real detector, not from hand-injected nuisances:
+
+  gen_templates (close somas -> realistic 50-300 uV amplitudes)
+  -> position-modulated place-cell spike trains for a DENSE population
+  -> gen_recordings (distance-correlated + colored noise, bursting)
+  -> detect locally-exclusive negative peaks at a fixed 100 uV threshold
+  -> mark = per-channel negative-peak amplitude in a +-0.5 ms window.
+
+Two findings drive the config: (1) MEArec amplitude is set by soma distance, and
+MEArec's own recording defaults select 50-300 uV units -- the real tetrode scale;
+(2) at a 100 uV threshold the hash is NOT noise but the many poorly-isolated
+units just above threshold, so it only appears with a DENSE population. With
+N_UNITS=50 the marks reproduce real clusterless structure: a dominant ~100-150 uV
+near-threshold blob + a sparse higher-amplitude isolated-unit tail, with real
+cross-contact noise correlation (~0.76).
+
+Saves a decoder-ready npz (spike_times, marks, true_position, channel_positions,
+fs) and prints realism diagnostics.
+
+    uv run --no-project --python 3.11 --with "NEURON<9" --with MEArec \
+        --with LFPy --with MEAutility --with neo --with quantities \
+        --with scipy --with numpy \
+        python research/curse_of_dim/mearec_gen_recording.py
+
+Exits non-zero on failure.
+"""
+
+import json
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+# Position model mirrors simulate.simulate_position so true positions match the
+# rest of the study (back-and-forth on a linear track at constant speed).
+TRACK_HEIGHT = 175.0  # cm
+SPEED = 15.0  # cm/s
+DURATION = 120.0  # s (~5 round trips) — enough track passes for a decodable set
+# A realistic dense population near the probe. At a 100 uV threshold the hash is
+# NOT noise — it is the many poorly-isolated units just above threshold, so it
+# only emerges with a dense population (a tetrode in CA1 sees ~50-150 neurons).
+N_UNITS = 50
+PLACE_VAR = 12.5
+MAX_RATE = 18.0  # Hz peak place-field rate (hippocampal place cells: ~5-30 Hz)
+PROBE = "tetrode"  # MEArec built-in; 1 shank, 4 dense contacts
+# Clusterless detection / waveform-extraction parameters from the Frank Lab
+# spyglass pipeline (Extracting Clusterless Waveform Features): a FIXED 100 uV
+# negative-peak threshold (locally exclusive within EXCLUDE_SWEEP_MS), marks =
+# per-channel negative-peak amplitude in a +-0.5 ms window.
+DETECT_THRESHOLD_UV = 100.0
+EXCLUDE_SWEEP_MS = 0.1
+MS_BEFORE = 0.5
+MS_AFTER = 0.5
+# Soma depth = perpendicular distance to the probe (MEArec docs). Close placement
+# gives realistic tetrode amplitudes: a measured xlim [5,15] yields median ~75 uV,
+# 31% > 100 uV, up to ~600 uV -- the scale real tetrodes record (default [10,80]
+# gives only ~54 uV median, too small for the 100 uV threshold).
+SOMA_XLIM = [5, 15]
+CACHE = Path(__file__).parent / "_cache"
+TEMPLATES_H5 = CACHE / "templates_recording_tetrode_5_15.h5"
+OUT = CACHE / "recording_marks_tetrode.npz"
+SUMMARY = Path("/tmp/mearec_gen_recording.json")
+
+
+def _position(t: np.ndarray) -> np.ndarray:
+    """Linear-track sinusoid; one round trip every 2*height/speed seconds."""
+    period = 2.0 * TRACK_HEIGHT / SPEED
+    half = TRACK_HEIGHT / 2.0
+    return half * np.sin(2.0 * np.pi * t / period - np.pi / 2.0) + half
+
+
+def _place_spiketrains(rng):
+    """Position-modulated inhomogeneous-Poisson spike trains (one per unit)."""
+    import neo
+    import quantities as pq
+
+    dt = 0.001
+    t = np.arange(0.0, DURATION, dt)
+    pos = _position(t)
+    centers = np.linspace(0.0, TRACK_HEIGHT, N_UNITS, endpoint=False)
+    trains = []
+    for c in centers:
+        rate = MAX_RATE * np.exp(-((pos - c) ** 2) / (2.0 * PLACE_VAR))
+        spikes = t[rng.random(t.size) < rate * dt]
+        trains.append(
+            neo.SpikeTrain(spikes * pq.s, t_start=0 * pq.s, t_stop=DURATION * pq.s)
+        )
+    return trains
+
+
+def _detect_marks(rec: np.ndarray, fs: float):
+    """Frank-Lab clusterless detection on the filtered trace (spyglass defaults).
+
+    rec: (n_channels, n_samples) filtered recording. Detect locally-exclusive
+    NEGATIVE peaks crossing a fixed DETECT_THRESHOLD_UV microvolt threshold on any
+    channel, excluding peaks within EXCLUDE_SWEEP_MS; mark = per-channel
+    negative-peak amplitude in a +-(MS_BEFORE/MS_AFTER) window. Returns
+    (spike_times_s, marks).
+    """
+    from scipy.signal import find_peaks
+
+    n_samp = rec.shape[1]
+    neg = -rec.min(axis=0)  # most-negative across channels (peak_sign='neg')
+    distance = max(1, int(EXCLUDE_SWEEP_MS * 1e-3 * fs))
+    peaks, _ = find_peaks(neg, height=DETECT_THRESHOLD_UV, distance=distance)
+    w_before = max(1, int(MS_BEFORE * 1e-3 * fs))
+    w_after = max(1, int(MS_AFTER * 1e-3 * fs))
+    times, marks = [], []
+    for s in peaks:
+        lo, hi = max(0, s - w_before), min(n_samp, s + w_after + 1)
+        marks.append(-rec[:, lo:hi].min(axis=1))  # neg-peak amplitude per channel
+        times.append(s / fs)
+    return np.asarray(times), np.asarray(marks)
+
+
+def main() -> None:
+    info: dict = {"duration_s": DURATION, "n_units": N_UNITS, "probe": PROBE}
+    try:
+        import MEArec as mr
+
+        rng = np.random.default_rng(0)
+
+        # 1. Biophysical templates on the probe (NEURON+LFPy). Cache to h5 so
+        # re-running the recording stage does not pay the ~1 min template cost.
+        if TEMPLATES_H5.exists():
+            tempgen = mr.load_templates(str(TEMPLATES_H5))
+        else:
+            cell_root = Path(mr.__file__).parent / "cell_models" / "bbp"
+            models = sorted(p.name for p in cell_root.iterdir() if p.is_dir())
+            tparams = mr.get_default_templates_params()
+            tparams["probe"] = PROBE
+            tparams["n"] = 8  # ~ 13 models * 8 = many templates to choose from
+            tparams["seed"] = 0
+            tparams["xlim"] = SOMA_XLIM  # realistic tetrode soma distances
+            with tempfile.TemporaryDirectory(prefix="rec_cells_") as work_str:
+                work = Path(work_str)
+                for m in models:
+                    shutil.copytree(cell_root / m, work / m)
+                tempgen = mr.gen_templates(
+                    cell_models_folder=str(work),
+                    params=tparams,
+                    n_jobs=1,
+                    recompile=True,
+                    verbose=False,
+                )
+            CACHE.mkdir(parents=True, exist_ok=True)
+            mr.save_template_generator(tempgen, filename=str(TEMPLATES_H5))
+
+        # 2. Position-modulated spike trains -> SpikeTrainGenerator.
+        trains = _place_spiketrains(rng)
+        spgen = mr.SpikeTrainGenerator(spiketrains=trains)
+
+        # 3. Recording with realistic noise / hash / bursting.
+        rparams = mr.get_default_recordings_params()
+        # MEArec's own realistic recording defaults: select recorded units in the
+        # 50-300 uV range (min_amp/max_amp), the real tetrode recorded-unit scale.
+        # The 50-100 uV units sit below the 100 uV detection threshold -> they form
+        # the multiunit hash; 100-300 uV units detect as clusters. Only min_dist is
+        # relaxed (a tetrode is one point, so units can be close).
+        rparams["templates"]["min_dist"] = 1
+        rparams["templates"]["min_amp"] = 50  # MEArec default; realistic floor
+        rparams["templates"]["max_amp"] = 300  # MEArec default; realistic cap
+        rec = rparams["recordings"]
+        rec["noise_mode"] = "distance-correlated"  # spatially-correlated noise
+        rec["noise_color"] = True  # colored, experiment-like spike-band noise
+        rec["noise_level"] = 10  # MEArec default ~10 uV RMS (realistic)
+        rec["far_neurons_n"] = 300  # distant cells -> realistic noise floor (~10 uV)
+        rec["bursting"] = True  # bursting...
+        rec["shape_mod"] = True  # ...with amplitude/shape decrement
+        rec["filter"] = True
+        rparams["seeds"] = dict.fromkeys(rparams.get("seeds", {}), 0)
+        recgen = mr.gen_recordings(
+            params=rparams, tempgen=tempgen, spgen=spgen, verbose=False, n_jobs=0
+        )
+
+        recordings = np.asarray(recgen.recordings)
+        if recordings.shape[0] != np.asarray(recgen.channel_positions).shape[0]:
+            recordings = recordings.T  # ensure (n_channels, n_samples)
+        fs = float(np.asarray(recgen.info["recordings"]["fs"]).ravel()[0])
+        chan_pos = np.asarray(recgen.channel_positions, dtype=float)
+
+        # 4. Detect + extract marks.
+        times, marks = _detect_marks(recordings, fs)
+        true_pos = _position(times)
+
+        # 5. Realism diagnostics.
+        noise_samples = recordings[:, :: max(1, recordings.shape[1] // 20000)]
+        noise_corr = np.corrcoef(noise_samples)
+        offdiag = float(
+            np.nanmean(noise_corr[np.triu_indices(noise_corr.shape[0], k=1)])
+        )
+        # "hash" proxy: detections far from any injected spike time.
+        true_spike_t = np.sort(
+            np.concatenate([np.asarray(st.rescale("s").magnitude) for st in trains])
+        )
+        if true_spike_t.size and times.size:
+            nn = np.abs(times[:, None] - true_spike_t[None, :]).min(axis=1)
+            hash_frac = float(np.mean(nn > 0.0015))  # >1.5 ms from any true spike
+        else:
+            hash_frac = float("nan")
+
+        OUT.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            OUT,
+            spike_times=times,
+            marks=marks,
+            true_position=true_pos,
+            channel_positions=chan_pos,
+            fs=fs,
+            meta=json.dumps(
+                {"probe": PROBE, "duration_s": DURATION, "n_units": N_UNITS}
+            ),
+        )
+        info.update(
+            status="OK",
+            out=str(OUT),
+            fs=fs,
+            recording_shape=list(recordings.shape),
+            n_detected=int(times.size),
+            marks_shape=list(marks.shape) if marks.size else [0, 0],
+            noise_offdiag_corr=round(offdiag, 3),
+            detected_hash_fraction=round(hash_frac, 3),
+        )
+    except Exception as e:  # noqa: BLE001
+        import traceback
+
+        info.update(status="FAIL", error=repr(e), traceback=traceback.format_exc())
+    SUMMARY.write_text(json.dumps(info, indent=2, default=str))
+    print(json.dumps({k: info[k] for k in info if k != "traceback"}, indent=2))
+    if info.get("status") != "OK":
+        print(info.get("traceback", ""), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

@@ -31,6 +31,7 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 | `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec on a built-in probe (e.g. Neuropixels-128, tetrode). **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). |
 | `mearec_gen_polymer.py` | Generate a real polymer 4-shank template set: biophysical templates on a 32-contact polymer shank, assembled into the 128c/4-shank polymer layout. Saves audit metadata (chosen units, MEArec/NEURON versions, params). **Python 3.11 env.** |
 | `mearec_gen_neuropixels.py` | Generate a **geometry-consistent** Neuropixels-128 template set by registering the harness's 2-column layout as a custom MEAutility probe (the built-in MEArec NP probe is a linear column that does NOT match). **Python 3.11 env.** |
+| `mearec_gen_recording.py` | **Full MEArec recording pipeline** (not just templates): biophysical templates → place-cell spike trains for a dense population → `gen_recordings` (distance-correlated + colored noise, bursting) → detect spikes with the real Frank-Lab/spyglass clusterless params (100 µV neg-peak, ±0.5 ms marks). Reproduces real clusterless mark structure (near-threshold blob + isolated-unit tail, correlated noise) with no hand-injected nuisances. **Python 3.11 env.** |
 
 > **MEArec-only (2026-06-01).** The synthetic point-source amplitude model was
 > removed: `make_mearec_placefield_run_data` and `shank_mark_sweep.py` now
