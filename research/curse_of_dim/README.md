@@ -47,12 +47,14 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 
 ## Reproduce
 
-```bash
-# Biophysical templates (separate Python 3.11 env) — REQUIRED before any sweep
-uv run --no-project --python 3.11 \
-    --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with numpy \
-    python research/curse_of_dim/mearec_gen_dense.py Neuropixels-128 13 8
+A real template source is REQUIRED before any sweep (the synthetic point-source
+model was removed). Each set is generated in a separate Python 3.11 env, then a
+sweep is run in the project env. Templates must be **geometry-consistent** with
+the harness probe layout — the polymer and `mearec_gen_neuropixels.py` paths are;
+`mearec_gen_dense.py` on the built-in MEArec `Neuropixels-128` is NOT (linear
+probe ≠ the harness 2-column layout) and is kept only for the tetrode marks set.
 
+```bash
 # Real polymer 4-shank templates, then a polymer MEArec-template sweep
 uv run --no-project --python 3.11 \
     --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with pyyaml \

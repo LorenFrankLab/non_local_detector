@@ -319,14 +319,21 @@ not clearly out-decode PCA.)
 > the hardest regime (heavy hash on one undecomposed stream) and is mostly
 > degraded, with per-contact `zscore` the surprising survivor at 1×128 (~4 cm).
 
-All sweeps above use the synthetic point-source simulator. To validate on REAL
-MEArec templates, `shank_mark_sweep.py --template-npz <amplitudes.npz>` loads a
-unit×contact amplitude matrix (`mearec_gen_dense.py`: NEURON+LFPy, 104 BBP units
-on a Neuropixels-128 probe), column-subsamples it across the contacts sweep, and
-routes units to shanks by peak contact. Best-over-bandwidth MAP RMSE (n-runs 4,
-8 units/shank, real templates):
+> **⛔ DEPRECATED / HISTORICAL (geometry-mismatched).** The table below is the
+> EARLIER Neuropixels MEArec arm: it used `mearec_gen_dense.py` on the built-in
+> **linear** `Neuropixels-128` probe, whose geometry does NOT match the harness
+> 2-column layout (see the geometry caveat above). The amplitude-only transforms
+> (raw / zscore / pca) still demonstrate the curse, but the **physics rows are
+> position-inconsistent and should not be trusted**. It is **superseded by the
+> geometry-consistent NP table in the "Geometry caveat RESOLVED" box above**, and
+> retained only for the audit trail.
 
-| condition | raw | zscore | pca4 | pca8 | physics |
+These numbers loaded a unit×contact amplitude matrix (`mearec_gen_dense.py`:
+NEURON+LFPy, 104 BBP units on the built-in `Neuropixels-128` probe),
+column-subsampled across the contacts sweep, routing units to shanks by peak
+contact. Best-over-bandwidth MAP RMSE (n-runs 4, 8 units/shank):
+
+| condition (linear-probe, mismatched) | raw | zscore | pca4 | pca8 | physics |
 |---|---|---|---|---|---|
 | clean 1×8    | 67.5 | 63.1 | 75.1 | 63.1 | 87.6 |
 | clean 1×16   | 67.5 | 3.3 | 3.4 | 3.5 | 3.9 |
@@ -338,7 +345,7 @@ routes units to shanks by peak contact. Best-over-bandwidth MAP RMSE (n-runs 4,
 
 (realistic = shuffled coupling + sparse top-3 contacts.)
 
-**MEArec-validated findings:**
+**Historical findings (amplitude-only rows still valid; physics rows not):**
 
 - **The raw-mark curse is real on actual biophysical templates** — raw collapses
   to the prior at every contact count ≥16, just as on the synthetic sim. This is

@@ -198,15 +198,27 @@ def main() -> None:
         offdiag = float(
             np.nanmean(noise_corr[np.triu_indices(noise_corr.shape[0], k=1)])
         )
-        # "hash" proxy: detections far from any injected spike time.
+        # Near-threshold "hash" blob: the dense population of poorly-isolated
+        # detections just above threshold (real clusterless marks are dominated by
+        # this). Measured as the fraction of detected peaks within 1.5x the
+        # detection threshold (100-150 uV) -- this is what the docstring's "hash"
+        # refers to, NOT the false-positive rate below.
+        peak_amp = marks.max(axis=1) if marks.size else np.zeros(0)
+        blob_frac = (
+            float(np.mean(peak_amp < 1.5 * DETECT_THRESHOLD_UV))
+            if peak_amp.size
+            else 0.0
+        )
+        # Separate diagnostic: detections far (>1.5 ms) from any injected spike,
+        # i.e. noise/collision false positives (NOT the multiunit hash).
         true_spike_t = np.sort(
             np.concatenate([np.asarray(st.rescale("s").magnitude) for st in trains])
         )
         if true_spike_t.size and times.size:
             nn = np.abs(times[:, None] - true_spike_t[None, :]).min(axis=1)
-            hash_frac = float(np.mean(nn > 0.0015))  # >1.5 ms from any true spike
+            false_pos_frac = float(np.mean(nn > 0.0015))
         else:
-            hash_frac = float("nan")
+            false_pos_frac = float("nan")
 
         OUT.parent.mkdir(parents=True, exist_ok=True)
         np.savez(
@@ -228,7 +240,8 @@ def main() -> None:
             n_detected=int(times.size),
             marks_shape=list(marks.shape) if marks.size else [0, 0],
             noise_offdiag_corr=round(offdiag, 3),
-            detected_hash_fraction=round(hash_frac, 3),
+            near_threshold_blob_fraction=round(blob_frac, 3),
+            false_positive_fraction=round(false_pos_frac, 3),
         )
     except Exception as e:  # noqa: BLE001
         import traceback

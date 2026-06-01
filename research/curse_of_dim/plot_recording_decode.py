@@ -115,7 +115,9 @@ def _decode(times: np.ndarray, marks: np.ndarray, out: Path) -> float:
     rel_t = decode_time - decode_time[0]
 
     fig, ax = plt.subplots(figsize=(13, 4.5))
-    mesh = ax.pcolormesh(rel_t, bins, posterior.T, cmap="bone_r", shading="auto", vmin=0)
+    mesh = ax.pcolormesh(
+        rel_t, bins, posterior.T, cmap="bone_r", shading="auto", vmin=0
+    )
     ax.plot(rel_t, true_position, color="tab:green", lw=2.0, label="true position")
     ax.plot(rel_t, decoded_map, ".", color="tab:red", ms=4, alpha=0.7, label="MAP")
     ax.set_xlabel("time (s, held-out)")
