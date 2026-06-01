@@ -60,6 +60,19 @@ dev = [
 ]
 gpu = ["jax[cuda]"]
 viz = ["sortingview"]
+# Optional simulation stack: read MEArec recordings + probe geometry on the
+# project's Python (>=3.10). NOTE: biophysical *template generation* additionally
+# needs NEURON+LFPy, but NEURON 8.2 (the version whose BBP .mod files MEArec can
+# compile) has no Python 3.13 wheel, and NEURON 9.0 fails to compile those mods
+# (scop_random C++ migration). NEURON/LFPy are therefore intentionally NOT pinned
+# here; generate templates in a throwaway Python 3.11 env instead, e.g.:
+#   uv run --no-project --python 3.11 --with "NEURON<9" --with MEArec --with LFPy \
+#       --with MEAutility --with numpy python <gen_script>.py
+sim = [
+    "mearec>=1.10.0",
+    "meautility>=1.5.3",
+    "probeinterface>=0.3.1",
+]
 
 [tool.hatch.version]
 source = "vcs"

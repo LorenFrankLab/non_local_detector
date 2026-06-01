@@ -9,6 +9,14 @@ import numpy as np
 import pytest
 
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
+from non_local_detector.simulate.mearec_placefield_simulation import (
+    FeatureTransform,
+    apply_mark_transform,
+    fit_mark_transform,
+    make_mearec_placefield_run_data,
+    split_template_amplitudes_by_shank,
+)
+from non_local_detector.simulate.probe_layouts import polymer_probe_layout
 
 
 def test_shapes_and_lengths_per_electrode() -> None:
@@ -317,3 +325,203 @@ def test_position_is_2d():
     assert sim.position.shape[1] == 1, (
         "position must have 1 spatial dimension for 1D track"
     )
+
+
+def test_mearec_placefield_shank_mark_contract() -> None:
+    """Shank-mark simulator returns one decoder stream per shank."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
+    sim = make_mearec_placefield_run_data(
+        probe_layout=layout,
+        n_units_per_shank=2,
+        sampling_frequency=500,
+        n_runs=1,
+        max_rate=30.0,
+        seed=0,
+    )
+
+    assert len(sim.spike_times) == 4
+    assert len(sim.spike_waveform_features) == 4
+    assert sim.probe_layout is not None
+    assert sim.ground_truth is not None
+    assert sim.probe_layout.n_shanks == 4
+    assert sim.position.ndim == 2
+    assert sim.position.shape[1] == 1
+    assert np.all(np.diff(sim.position_time) > 0)
+    assert np.all(np.diff(sim.edges) > 0)
+
+    for shank_id, (times, features) in enumerate(
+        zip(sim.spike_times, sim.spike_waveform_features, strict=True)
+    ):
+        assert times.ndim == 1
+        assert features.ndim == 2
+        assert features.shape[0] == times.shape[0]
+        assert features.shape[1] == 8
+        assert np.all(np.isfinite(times))
+        assert np.all(np.isfinite(features))
+        if times.size > 1:
+            assert np.all(np.diff(times) > 0), (
+                f"Shank {shank_id} times must be strictly increasing"
+            )
+
+
+def test_mearec_placefield_deterministic_seed() -> None:
+    """Same seed produces identical shank-mark simulations."""
+    kwargs = {
+        "probe_layout": polymer_probe_layout().subsample_contacts_per_shank(4),
+        "n_units_per_shank": 2,
+        "sampling_frequency": 500,
+        "n_runs": 1,
+        "max_rate": 25.0,
+        "seed": 123,
+    }
+    sim1 = make_mearec_placefield_run_data(**kwargs)
+    sim2 = make_mearec_placefield_run_data(**kwargs)
+
+    np.testing.assert_array_equal(sim1.position_time, sim2.position_time)
+    np.testing.assert_array_equal(sim1.position, sim2.position)
+    for times1, times2 in zip(sim1.spike_times, sim2.spike_times, strict=True):
+        np.testing.assert_array_equal(times1, times2)
+    for features1, features2 in zip(
+        sim1.spike_waveform_features,
+        sim2.spike_waveform_features,
+        strict=True,
+    ):
+        np.testing.assert_array_equal(features1, features2)
+
+
+def test_mearec_placefield_variable_contacts_per_shank() -> None:
+    """Feature dimensionality follows the selected contact count."""
+    reference_times = None
+    for n_contacts in (4, 8, 16):
+        sim = make_mearec_placefield_run_data(
+            probe_layout=polymer_probe_layout(),
+            contacts_per_shank=n_contacts,
+            n_units_per_shank=1,
+            sampling_frequency=500,
+            n_runs=1,
+            max_rate=30.0,
+            seed=10,
+        )
+        assert len(sim.spike_waveform_features) == 4
+        if reference_times is None:
+            reference_times = sim.spike_times
+        else:
+            for observed, expected in zip(
+                sim.spike_times, reference_times, strict=True
+            ):
+                np.testing.assert_array_equal(observed, expected)
+        for features in sim.spike_waveform_features:
+            assert features.shape[1] == n_contacts
+            assert np.all(np.isfinite(features))
+
+
+def test_template_amplitudes_split_by_shank() -> None:
+    """MEArec-style unit-contact amplitudes split into shank-local marks."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(4)
+    n_units_per_shank = 2
+    n_units = layout.n_shanks * n_units_per_shank
+    amplitudes = np.arange(n_units * layout.n_contacts, dtype=float).reshape(
+        n_units, layout.n_contacts
+    )
+
+    shank_templates = split_template_amplitudes_by_shank(
+        amplitudes,
+        layout,
+        n_units_per_shank=n_units_per_shank,
+    )
+
+    assert len(shank_templates) == layout.n_shanks
+    for shank_ind, templates in enumerate(shank_templates):
+        assert templates.shape == (n_units_per_shank, 4)
+        expected_units = slice(
+            shank_ind * n_units_per_shank, (shank_ind + 1) * n_units_per_shank
+        )
+        expected_contacts = slice(shank_ind * 4, (shank_ind + 1) * 4)
+        np.testing.assert_array_equal(
+            templates, amplitudes[expected_units, expected_contacts]
+        )
+
+
+def test_template_amplitudes_shape_validation() -> None:
+    """Bad manually supplied templates fail before spike generation."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(4)
+    bad_templates = [np.zeros((2, 4), dtype=float) for _ in range(layout.n_shanks)]
+    bad_templates[0] = np.zeros((2, 3), dtype=float)
+
+    with pytest.raises(ValueError, match="expected \\(2, 4\\)"):
+        make_mearec_placefield_run_data(
+            probe_layout=layout,
+            n_units_per_shank=2,
+            template_amplitudes=bad_templates,
+            sampling_frequency=500,
+            n_runs=1,
+        )
+
+
+def test_mark_transforms_for_shank_features() -> None:
+    """Basic feature transforms produce decoder-shaped shank lists."""
+    sim = make_mearec_placefield_run_data(
+        probe_layout=polymer_probe_layout().subsample_contacts_per_shank(8),
+        n_units_per_shank=2,
+        sampling_frequency=500,
+        n_runs=1,
+        max_rate=30.0,
+        seed=9,
+    )
+
+    zscore = fit_mark_transform(sim.spike_waveform_features, method="zscore")
+    z_features = apply_mark_transform(sim.spike_waveform_features, zscore)
+    pca = fit_mark_transform(sim.spike_waveform_features, method="pca", n_components=2)
+    pca_features = apply_mark_transform(sim.spike_waveform_features, pca)
+    training_masks = [
+        times < sim.position_time[int(0.6 * sim.position_time.size)]
+        for times in sim.spike_times
+    ]
+    whiten = fit_mark_transform(
+        sim.spike_waveform_features,
+        method="whiten",
+        is_training=training_masks,
+    )
+    whitened_features = apply_mark_transform(sim.spike_waveform_features, whiten)
+
+    assert len(z_features) == len(sim.spike_waveform_features)
+    assert len(pca_features) == len(sim.spike_waveform_features)
+    assert len(whitened_features) == len(sim.spike_waveform_features)
+    for original, zed, projected, whitened in zip(
+        sim.spike_waveform_features,
+        z_features,
+        pca_features,
+        whitened_features,
+        strict=True,
+    ):
+        assert zed.shape == original.shape
+        assert projected.shape == (original.shape[0], 2)
+        assert whitened.shape == original.shape
+        assert np.all(np.isfinite(zed))
+        assert np.all(np.isfinite(projected))
+        assert np.all(np.isfinite(whitened))
+
+    assert sim.ground_truth is not None
+    assert sim.probe_layout is not None
+    physics = apply_mark_transform(
+        sim.spike_waveform_features,
+        FeatureTransform(method="physics"),
+        contact_positions_by_shank_um=sim.ground_truth.contact_positions_by_shank_um,
+        shank_ids=sim.probe_layout.shank_ids,
+    )
+    for features in physics:
+        assert features.shape[1] == 4
+        assert np.all(np.isfinite(features))
+
+
+def test_mark_transform_training_mask_prevents_leakage() -> None:
+    """Feature transforms can be fit on training spikes only."""
+    features = [np.asarray([[0.0], [100.0]], dtype=float)]
+    transform = fit_mark_transform(
+        features,
+        method="zscore",
+        is_training=[np.asarray([True, False])],
+    )
+    transformed = apply_mark_transform(features, transform)
+
+    np.testing.assert_array_equal(transformed[0], features[0])

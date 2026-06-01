@@ -1,0 +1,742 @@
+"""MEArec-style shank-mark simulator for clusterless decoder experiments.
+
+This module provides a fast, decoder-ready simulator for the contact
+dimensionality study.  It intentionally does not write NWB files or depend on
+Spyglass.  Each probe shank is returned as one conditionally independent
+clusterless observation stream, and each spike mark is the vector of peak
+amplitudes across contacts on that shank.
+
+The default path uses a lightweight extracellular physics approximation to
+generate MEArec-like template amplitudes.  Optional helpers can load template
+amplitudes from MEArec recordings, but MEArec is imported only when those
+helpers are called.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+
+from non_local_detector.environment import Environment
+from non_local_detector.simulate.probe_layouts import (
+    ProbeLayout,
+    get_probe_layout,
+    tetrode_probe_layout,
+)
+from non_local_detector.simulate.simulate import (
+    simulate_place_field_firing_rate,
+    simulate_poisson_spikes,
+    simulate_position,
+    simulate_time,
+)
+from non_local_detector.tests._sim_contract import ClusterlessSimOutput
+
+AmplitudeMetric = Literal["peak", "peak_to_peak"]
+DecayKind = Literal["exp", "monopole"]
+FeatureMethod = Literal["raw", "zscore", "pca", "whiten", "physics"]
+
+SAMPLING_FREQUENCY = 1000
+TRACK_HEIGHT = 175.0
+RUNNING_SPEED = 15.0
+PLACE_FIELD_VARIANCE = 12.5
+N_RUNS = 15
+N_UNITS_PER_SHANK = 8
+
+
+@dataclass(frozen=True)
+class ShankMarkGroundTruth:
+    """Ground-truth metadata aligned to shank-mark simulator outputs."""
+
+    unit_shank_ids: np.ndarray
+    unit_place_field_centers: np.ndarray
+    unit_soma_positions_um: np.ndarray
+    unit_base_amplitudes: np.ndarray
+    template_amplitudes: list[np.ndarray]
+    spike_unit_ids: list[np.ndarray]
+    spike_true_position: list[np.ndarray]
+    clean_waveform_features: list[np.ndarray]
+    contact_indices_by_shank: dict[int, np.ndarray]
+    contact_positions_by_shank_um: dict[int, np.ndarray]
+
+
+@dataclass
+class MearecPlacefieldSimOutput(ClusterlessSimOutput):
+    """Decoder-ready shank-mark simulation plus ground-truth metadata."""
+
+    probe_layout: ProbeLayout | None = None
+    ground_truth: ShankMarkGroundTruth | None = None
+
+
+@dataclass(frozen=True)
+class FeatureTransform:
+    """Parameters used to transform shank-level mark features."""
+
+    method: FeatureMethod
+    mean: list[np.ndarray] | None = None
+    scale: list[np.ndarray] | None = None
+    components: list[np.ndarray] | None = None
+
+
+def amplitude_decay(
+    distances_um: np.ndarray,
+    *,
+    kind: DecayKind = "exp",
+    space_constant_um: float = 30.0,
+) -> np.ndarray:
+    """Monotonic amplitude attenuation versus soma-to-contact distance.
+
+    ``distances_um`` must be non-negative (they are Euclidean distances). The
+    returned attenuation lies in ``(0, 1]`` and decreases with distance.
+    """
+    distances_um = np.asarray(distances_um, dtype=float)
+    space_constant_um = float(space_constant_um)
+    if space_constant_um <= 0:
+        raise ValueError("space_constant_um must be positive")
+    if np.any(distances_um < 0):
+        raise ValueError("distances_um must be non-negative")
+    if kind == "exp":
+        return np.exp(-distances_um / space_constant_um)
+    if kind == "monopole":
+        return space_constant_um / (space_constant_um + distances_um)
+    raise ValueError(f"Unknown decay kind {kind!r}")
+
+
+def load_mearec_template_amplitudes(
+    mearec_h5_path: str | Path,
+    *,
+    amplitude_metric: AmplitudeMetric = "peak",
+) -> np.ndarray:
+    """Load unit-by-contact template amplitudes from a MEArec recording.
+
+    Parameters
+    ----------
+    mearec_h5_path : str or pathlib.Path
+        MEArec ``.h5`` recording containing templates.
+    amplitude_metric : {'peak', 'peak_to_peak'}, optional
+        Feature to extract from each template waveform.
+
+    Returns
+    -------
+    np.ndarray, shape (n_units, n_contacts)
+        Per-unit amplitudes across all contacts.
+    """
+    import MEArec  # type: ignore[import-not-found]
+
+    recgen = MEArec.load_recordings(
+        str(mearec_h5_path),
+        return_h5_objects=False,
+        load=["templates"],
+        load_waveforms=True,
+        verbose=False,
+    )
+    templates = np.asarray(recgen.templates, dtype=float)
+    if templates.ndim == 5:
+        # Drifting recordings: average over drift steps and jitters.
+        templates = templates.mean(axis=(1, 2))
+    elif templates.ndim == 4:
+        # Non-drifting recordings: average over temporal jitters.
+        templates = templates.mean(axis=1)
+    elif templates.ndim != 3:
+        raise ValueError(
+            f"Unsupported MEArec templates shape {templates.shape}; expected "
+            "(unit, jitter, contact, sample) or (unit, contact, sample)"
+        )
+
+    if amplitude_metric == "peak":
+        return np.asarray(np.max(np.abs(templates), axis=-1), dtype=float)
+    if amplitude_metric == "peak_to_peak":
+        return np.asarray(np.ptp(templates, axis=-1), dtype=float)
+    raise ValueError(f"Unknown amplitude metric {amplitude_metric!r}")
+
+
+def split_template_amplitudes_by_shank(
+    unit_contact_amplitudes: np.ndarray,
+    layout: ProbeLayout,
+    *,
+    n_units_per_shank: int,
+    unit_indices: np.ndarray | None = None,
+) -> list[np.ndarray]:
+    """Split unit-by-contact template amplitudes into shank template blocks.
+
+    ``unit_contact_amplitudes`` columns are interpreted in ``layout.contacts``
+    order, matching the channel order produced by ``to_probeinterface_probe``.
+    """
+    amplitudes = np.asarray(unit_contact_amplitudes, dtype=float)
+    if n_units_per_shank < 1:
+        raise ValueError("n_units_per_shank must be >= 1")
+    if amplitudes.ndim != 2:
+        raise ValueError("unit_contact_amplitudes must be a 2D array")
+    if amplitudes.shape[1] != layout.n_contacts:
+        raise ValueError(
+            "unit_contact_amplitudes must have one column per layout contact; "
+            f"got {amplitudes.shape[1]} columns for {layout.n_contacts} contacts"
+        )
+
+    n_units = n_units_per_shank * layout.n_shanks
+    if unit_indices is None:
+        if amplitudes.shape[0] < n_units:
+            raise ValueError(
+                f"Need at least {n_units} template units, got {amplitudes.shape[0]}"
+            )
+        selected_unit_indices = np.arange(n_units, dtype=int)
+    else:
+        selected_unit_indices = np.asarray(unit_indices, dtype=int).ravel()
+        if selected_unit_indices.size != n_units:
+            raise ValueError(
+                f"unit_indices must contain {n_units} entries, got "
+                f"{selected_unit_indices.size}"
+            )
+        if (
+            selected_unit_indices.size
+            and selected_unit_indices.max(initial=-1) >= amplitudes.shape[0]
+        ):
+            raise ValueError("unit_indices contains an out-of-bounds unit index")
+        if selected_unit_indices.size and selected_unit_indices.min(initial=0) < 0:
+            raise ValueError("unit_indices contains a negative unit index")
+
+    contact_column_by_id = {
+        contact.electrode_id: i for i, contact in enumerate(layout.contacts)
+    }
+    if len(contact_column_by_id) != layout.n_contacts:
+        raise ValueError("layout contact electrode_id values must be unique")
+    shank_templates: list[np.ndarray] = []
+    contacts_by_shank = layout.contacts_by_shank()
+    for shank_list_ind, shank_id in enumerate(layout.shank_ids):
+        unit_start = shank_list_ind * n_units_per_shank
+        unit_stop = unit_start + n_units_per_shank
+        shank_unit_indices = selected_unit_indices[unit_start:unit_stop]
+        shank_contact_columns = np.asarray(
+            [
+                contact_column_by_id[contact.electrode_id]
+                for contact in contacts_by_shank[shank_id]
+            ],
+            dtype=int,
+        )
+        shank_templates.append(
+            amplitudes[np.ix_(shank_unit_indices, shank_contact_columns)]
+        )
+    return shank_templates
+
+
+def load_mearec_shank_template_amplitudes(
+    mearec_h5_path: str | Path,
+    layout: ProbeLayout,
+    *,
+    n_units_per_shank: int,
+    amplitude_metric: AmplitudeMetric = "peak",
+    unit_indices: np.ndarray | None = None,
+) -> list[np.ndarray]:
+    """Load MEArec templates and split them into per-shank amplitude blocks."""
+    amplitudes = load_mearec_template_amplitudes(
+        mearec_h5_path, amplitude_metric=amplitude_metric
+    )
+    return split_template_amplitudes_by_shank(
+        amplitudes,
+        layout,
+        n_units_per_shank=n_units_per_shank,
+        unit_indices=unit_indices,
+    )
+
+
+def _unit_place_centers(
+    *,
+    place_field_means: np.ndarray | None,
+    n_units_per_shank: int,
+    n_shanks: int,
+    track_height: float,
+) -> np.ndarray:
+    n_units = n_units_per_shank * n_shanks
+    if place_field_means is None:
+        base = np.linspace(
+            0.05 * track_height,
+            0.95 * track_height,
+            n_units_per_shank,
+        )
+        return np.tile(base, n_shanks).astype(float)
+
+    means = np.asarray(place_field_means, dtype=float).ravel()
+    if means.size == n_units_per_shank:
+        return np.tile(means, n_shanks)
+    if means.size == n_units:
+        return means
+    raise ValueError(
+        "place_field_means must have length n_units_per_shank or "
+        f"n_units_per_shank * n_shanks ({n_units}); got {means.size}"
+    )
+
+
+def _make_unit_soma_positions(
+    layout: ProbeLayout,
+    unit_shank_ids: np.ndarray,
+    *,
+    lateral_offset_um: float,
+    lateral_jitter_um: float,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    """Place simulated somas near their assigned shank."""
+    positions = np.zeros((unit_shank_ids.size, 3), dtype=float)
+    contacts_by_shank = layout.contacts_by_shank()
+    for shank_id in layout.shank_ids:
+        unit_inds = np.flatnonzero(unit_shank_ids == shank_id)
+        contacts = contacts_by_shank[shank_id]
+        contact_xyz = np.asarray(
+            [(c.rel_x, c.rel_y, c.rel_z) for c in contacts], dtype=float
+        )
+        y_min, y_max = contact_xyz[:, 1].min(), contact_xyz[:, 1].max()
+        if unit_inds.size == 1:
+            soma_y = np.asarray([(y_min + y_max) / 2.0])
+        else:
+            soma_y = np.linspace(y_min, y_max, unit_inds.size)
+        soma_x = contact_xyz[:, 0].mean() + lateral_offset_um
+        soma_x = soma_x + rng.normal(0.0, lateral_jitter_um, size=unit_inds.size)
+        soma_z = contact_xyz[:, 2].mean()
+        positions[unit_inds] = np.column_stack(
+            [soma_x, soma_y, np.full(unit_inds.size, soma_z)]
+        )
+    return positions
+
+
+def _make_physics_template_amplitudes(
+    layout: ProbeLayout,
+    unit_shank_ids: np.ndarray,
+    soma_positions_um: np.ndarray,
+    base_amplitudes: np.ndarray,
+    *,
+    decay_kind: DecayKind,
+    space_constant_um: float,
+    amplitude_metric: AmplitudeMetric,
+) -> list[np.ndarray]:
+    """Generate per-shank unit templates with a point-source approximation."""
+    templates: list[np.ndarray] = []
+    contacts_by_shank = layout.contacts_by_shank()
+    for shank_id in layout.shank_ids:
+        contacts = contacts_by_shank[shank_id]
+        contact_xyz = np.asarray(
+            [(c.rel_x, c.rel_y, c.rel_z) for c in contacts], dtype=float
+        )
+        unit_inds = np.flatnonzero(unit_shank_ids == shank_id)
+        shank_templates = np.zeros((unit_inds.size, len(contacts)), dtype=float)
+        for local_ind, unit_ind in enumerate(unit_inds):
+            distances = np.linalg.norm(
+                contact_xyz - soma_positions_um[unit_ind][None, :], axis=1
+            )
+            attenuation = amplitude_decay(
+                distances, kind=decay_kind, space_constant_um=space_constant_um
+            )
+            peak = base_amplitudes[unit_ind] * attenuation
+            shank_templates[local_ind] = (
+                2.0 * peak if amplitude_metric == "peak_to_peak" else peak
+            )
+        templates.append(shank_templates)
+    return templates
+
+
+def _strictly_increasing_times(
+    spike_times: np.ndarray, sampling_frequency: float
+) -> np.ndarray:
+    """Nudge ties within a sample interval so each shank stream is sorted."""
+    if spike_times.size <= 1:
+        return spike_times.astype(np.float64, copy=False)
+    adjusted = spike_times.astype(np.float64, copy=True)
+    epsilon = 1e-9 / float(sampling_frequency)
+    for i in range(1, adjusted.size):
+        if adjusted[i] <= adjusted[i - 1]:
+            adjusted[i] = adjusted[i - 1] + epsilon
+    return adjusted
+
+
+def make_mearec_placefield_run_data(
+    *,
+    probe_layout: ProbeLayout | None = None,
+    probe_name: str = "tetrode",
+    contacts_per_shank: int | None = None,
+    n_units_per_shank: int = N_UNITS_PER_SHANK,
+    sampling_frequency: int = SAMPLING_FREQUENCY,
+    track_height: float = TRACK_HEIGHT,
+    running_speed: float = RUNNING_SPEED,
+    n_runs: int = N_RUNS,
+    place_field_variance: float = PLACE_FIELD_VARIANCE,
+    place_field_means: np.ndarray | None = None,
+    max_rate: float = 15.0,
+    base_amplitude_range: tuple[float, float] = (100.0, 300.0),
+    lateral_offset_um: float = 20.0,
+    lateral_jitter_um: float = 15.0,
+    decay_kind: DecayKind = "exp",
+    space_constant_um: float = 30.0,
+    amplitude_metric: AmplitudeMetric = "peak",
+    size_jitter_std: float = 0.1,
+    contact_noise_std: float = 5.0,
+    detection_threshold: float = 0.0,
+    mearec_h5_path: str | Path | None = None,
+    template_amplitudes: list[np.ndarray] | None = None,
+    seed: int | None = 0,
+) -> MearecPlacefieldSimOutput:
+    """Make decoder-ready shank-mark data for a 1D place-field run.
+
+    Returns one entry in ``spike_times`` and ``spike_waveform_features`` per
+    shank.  Within each shank, feature dimensionality equals the number of
+    contacts on that shank.
+
+    Note: ``spike_waveform_features`` can contain negative values. Marks are
+    template peak amplitudes plus additive zero-mean Gaussian contact noise
+    (``contact_noise_std``), so a near-silent contact can read slightly
+    negative; this is expected and the decoder handles it.
+    """
+    if n_units_per_shank < 1:
+        raise ValueError("n_units_per_shank must be >= 1")
+    if contact_noise_std < 0:
+        raise ValueError("contact_noise_std must be non-negative")
+    if size_jitter_std < 0:
+        raise ValueError("size_jitter_std must be non-negative")
+    if mearec_h5_path is not None and template_amplitudes is not None:
+        raise ValueError(
+            "Provide either mearec_h5_path or template_amplitudes, not both"
+        )
+
+    seed_sequence = np.random.SeedSequence(seed)
+    setup_seed, spike_seed, size_seed, noise_seed = seed_sequence.spawn(4)
+    setup_rng = np.random.default_rng(setup_seed)
+    spike_rng = np.random.default_rng(spike_seed)
+    size_rng = np.random.default_rng(size_seed)
+    noise_rng = np.random.default_rng(noise_seed)
+    layout = probe_layout if probe_layout is not None else get_probe_layout(probe_name)
+    if contacts_per_shank is not None:
+        layout = layout.subsample_contacts_per_shank(contacts_per_shank)
+
+    shank_ids = layout.shank_ids
+    n_shanks = len(shank_ids)
+    unit_shank_ids = np.repeat(np.asarray(shank_ids, dtype=int), n_units_per_shank)
+    n_units = unit_shank_ids.size
+    unit_place_centers = _unit_place_centers(
+        place_field_means=place_field_means,
+        n_units_per_shank=n_units_per_shank,
+        n_shanks=n_shanks,
+        track_height=track_height,
+    )
+    unit_soma_positions = _make_unit_soma_positions(
+        layout,
+        unit_shank_ids,
+        lateral_offset_um=lateral_offset_um,
+        lateral_jitter_um=lateral_jitter_um,
+        rng=setup_rng,
+    )
+    unit_base_amplitudes = setup_rng.uniform(*base_amplitude_range, size=n_units)
+
+    if template_amplitudes is None and mearec_h5_path is None:
+        shank_template_amplitudes = _make_physics_template_amplitudes(
+            layout,
+            unit_shank_ids,
+            unit_soma_positions,
+            unit_base_amplitudes,
+            decay_kind=decay_kind,
+            space_constant_um=space_constant_um,
+            amplitude_metric=amplitude_metric,
+        )
+    elif mearec_h5_path is not None:
+        shank_template_amplitudes = load_mearec_shank_template_amplitudes(
+            mearec_h5_path,
+            layout,
+            n_units_per_shank=n_units_per_shank,
+            amplitude_metric=amplitude_metric,
+        )
+        unit_base_amplitudes = np.concatenate(
+            [templates.max(axis=1) for templates in shank_template_amplitudes]
+        )
+    else:
+        # Reached only when template_amplitudes was supplied (mearec_h5_path is
+        # None here, and the both-None case took the first branch).
+        assert template_amplitudes is not None
+        shank_template_amplitudes = [
+            np.asarray(shank_templates, dtype=float)
+            for shank_templates in template_amplitudes
+        ]
+        if len(shank_template_amplitudes) != n_shanks:
+            raise ValueError(
+                "template_amplitudes must have one array per shank; got "
+                f"{len(shank_template_amplitudes)} for {n_shanks} shanks"
+            )
+        for shank_list_ind, shank_id in enumerate(shank_ids):
+            n_contacts = len(layout.contacts_by_shank()[shank_id])
+            expected_shape = (n_units_per_shank, n_contacts)
+            if shank_template_amplitudes[shank_list_ind].shape != expected_shape:
+                raise ValueError(
+                    "template_amplitudes arrays must have shape "
+                    "(n_units_per_shank, n_contacts_for_shank); shank "
+                    f"{shank_id} expected {expected_shape}, got "
+                    f"{shank_template_amplitudes[shank_list_ind].shape}"
+                )
+        unit_base_amplitudes = np.concatenate(
+            [templates.max(axis=1) for templates in shank_template_amplitudes]
+        )
+
+    n_samples = int(n_runs * sampling_frequency * 2 * track_height / running_speed)
+    position_time = simulate_time(n_samples, sampling_frequency)
+    position_1d = simulate_position(position_time, track_height, running_speed)
+    position = position_1d[:, None]
+
+    per_shank_times: list[list[np.ndarray]] = [[] for _ in shank_ids]
+    per_shank_features: list[list[np.ndarray]] = [[] for _ in shank_ids]
+    per_shank_clean: list[list[np.ndarray]] = [[] for _ in shank_ids]
+    per_shank_unit_ids: list[list[np.ndarray]] = [[] for _ in shank_ids]
+    per_shank_true_position: list[list[np.ndarray]] = [[] for _ in shank_ids]
+
+    shank_to_list_ind = {shank_id: i for i, shank_id in enumerate(shank_ids)}
+    for unit_ind in range(n_units):
+        rate = simulate_place_field_firing_rate(
+            np.atleast_1d(unit_place_centers[unit_ind]),
+            position_1d,
+            max_rate=max_rate,
+            variance=place_field_variance,
+        )
+        spike_indicator = (
+            simulate_poisson_spikes(rate, sampling_frequency, rng=spike_rng) > 0
+        )
+        spike_sample_ind = np.flatnonzero(spike_indicator)
+        if spike_sample_ind.size == 0:
+            continue
+
+        shank_id = int(unit_shank_ids[unit_ind])
+        shank_list_ind = shank_to_list_ind[shank_id]
+        local_unit_ind = int(np.sum(unit_shank_ids[:unit_ind] == shank_id))
+        template = shank_template_amplitudes[shank_list_ind][local_unit_ind]
+        size = 1.0 + size_rng.normal(0.0, size_jitter_std, size=spike_sample_ind.size)
+        size = np.clip(size, 0.0, None)
+        clean = size[:, None] * template[None, :]
+        if detection_threshold > 0.0:
+            keep = clean.max(axis=1) >= detection_threshold
+            spike_sample_ind = spike_sample_ind[keep]
+            clean = clean[keep]
+            if spike_sample_ind.size == 0:
+                continue
+        features = clean + noise_rng.normal(0.0, contact_noise_std, size=clean.shape)
+
+        per_shank_times[shank_list_ind].append(position_time[spike_sample_ind])
+        per_shank_features[shank_list_ind].append(features)
+        per_shank_clean[shank_list_ind].append(clean)
+        per_shank_unit_ids[shank_list_ind].append(
+            np.full(spike_sample_ind.size, unit_ind, dtype=int)
+        )
+        per_shank_true_position[shank_list_ind].append(position_1d[spike_sample_ind])
+
+    spike_times: list[np.ndarray] = []
+    spike_waveform_features: list[np.ndarray] = []
+    clean_waveform_features: list[np.ndarray] = []
+    spike_unit_ids: list[np.ndarray] = []
+    spike_true_position: list[np.ndarray] = []
+
+    for shank_list_ind, shank_id in enumerate(shank_ids):
+        n_features = len(layout.contacts_by_shank()[shank_id])
+        if per_shank_times[shank_list_ind]:
+            times = np.concatenate(per_shank_times[shank_list_ind])
+            features = np.concatenate(per_shank_features[shank_list_ind], axis=0)
+            clean = np.concatenate(per_shank_clean[shank_list_ind], axis=0)
+            unit_ids = np.concatenate(per_shank_unit_ids[shank_list_ind])
+            true_pos = np.concatenate(per_shank_true_position[shank_list_ind])
+            order = np.argsort(times, kind="stable")
+            times = _strictly_increasing_times(times[order], sampling_frequency)
+            spike_times.append(times)
+            spike_waveform_features.append(features[order].astype(np.float64))
+            clean_waveform_features.append(clean[order].astype(np.float64))
+            spike_unit_ids.append(unit_ids[order])
+            spike_true_position.append(true_pos[order].astype(np.float64))
+        else:
+            spike_times.append(np.zeros((0,), dtype=np.float64))
+            spike_waveform_features.append(np.zeros((0, n_features), dtype=np.float64))
+            clean_waveform_features.append(np.zeros((0, n_features), dtype=np.float64))
+            spike_unit_ids.append(np.zeros((0,), dtype=int))
+            spike_true_position.append(np.zeros((0,), dtype=np.float64))
+
+    dt = 1.0 / float(sampling_frequency)
+    edges = np.arange(0.0, position_time[-1] + dt + 1e-12, dt)
+    environment = Environment(place_bin_size=1.0)
+    environment.fit_place_grid(position)
+    contacts_by_shank = layout.contacts_by_shank()
+    contact_positions_by_shank = {
+        shank_id: np.asarray(
+            [(c.rel_x, c.rel_y, c.rel_z) for c in contacts], dtype=float
+        )
+        for shank_id, contacts in contacts_by_shank.items()
+    }
+
+    return MearecPlacefieldSimOutput(
+        position_time=position_time.astype(np.float64),
+        position=position.astype(np.float64),
+        edges=edges.astype(np.float64),
+        spike_times=spike_times,
+        spike_waveform_features=spike_waveform_features,
+        environment=environment,
+        bin_widths=np.diff(edges).astype(np.float64),
+        probe_layout=layout,
+        ground_truth=ShankMarkGroundTruth(
+            unit_shank_ids=unit_shank_ids,
+            unit_place_field_centers=unit_place_centers,
+            unit_soma_positions_um=unit_soma_positions,
+            unit_base_amplitudes=unit_base_amplitudes,
+            template_amplitudes=shank_template_amplitudes,
+            spike_unit_ids=spike_unit_ids,
+            spike_true_position=spike_true_position,
+            clean_waveform_features=clean_waveform_features,
+            contact_indices_by_shank=layout.contact_indices_by_shank(),
+            contact_positions_by_shank_um=contact_positions_by_shank,
+        ),
+    )
+
+
+def fit_mark_transform(
+    spike_waveform_features: list[np.ndarray],
+    *,
+    method: FeatureMethod = "raw",
+    n_components: int | None = None,
+    is_training: list[np.ndarray] | None = None,
+    whitening_eps: float = 1e-6,
+) -> FeatureTransform:
+    """Fit a simple per-shank mark transform for experiments."""
+    if method == "raw" or method == "physics":
+        return FeatureTransform(method=method)
+    if is_training is not None and len(is_training) != len(spike_waveform_features):
+        raise ValueError("is_training must have one mask per shank")
+    if whitening_eps <= 0.0:
+        raise ValueError("whitening_eps must be positive")
+
+    means: list[np.ndarray] = []
+    scales: list[np.ndarray] = []
+    components: list[np.ndarray] = []
+    for i, features in enumerate(spike_waveform_features):
+        features = np.asarray(features, dtype=float)
+        n_features = features.shape[1]
+        if is_training is None:
+            fit_features = features
+        else:
+            mask = np.asarray(is_training[i], dtype=bool)
+            if mask.shape != (features.shape[0],):
+                raise ValueError(
+                    "Each is_training mask must match the corresponding "
+                    f"feature row count; shank {i} got mask shape {mask.shape} "
+                    f"for {features.shape[0]} rows"
+                )
+            fit_features = features[mask]
+
+        if fit_features.size == 0:
+            means.append(np.zeros(n_features))
+            scales.append(np.ones(n_features))
+            # Only pca/whiten consume `components`; zscore discards it (see the
+            # return), so don't append a placeholder for it.
+            if method == "pca":
+                if n_components is None:
+                    raise ValueError("n_components is required for method='pca'")
+                components.append(np.zeros((n_features, n_components)))
+            elif method == "whiten":
+                components.append(np.eye(n_features))
+            continue
+
+        if method == "zscore" or method == "pca":
+            mean = fit_features.mean(axis=0)
+            scale = fit_features.std(axis=0)
+            scale = np.where(scale > 0.0, scale, 1.0)
+            centered = (fit_features - mean) / scale
+            means.append(mean)
+            scales.append(scale)
+        elif method == "whiten":
+            mean = fit_features.mean(axis=0)
+            centered = fit_features - mean
+            means.append(mean)
+            scales.append(np.ones(n_features))
+        else:
+            raise ValueError(f"Unknown feature transform {method!r}")
+
+        if method == "pca":
+            if n_components is None:
+                raise ValueError("n_components is required for method='pca'")
+            _, _, vt = np.linalg.svd(centered, full_matrices=False)
+            k = min(n_components, vt.shape[0])
+            component_matrix = np.zeros((features.shape[1], n_components))
+            component_matrix[:, :k] = vt[:k].T
+            components.append(component_matrix)
+        elif method == "whiten":
+            if fit_features.shape[0] <= 1:
+                components.append(np.eye(n_features))
+            else:
+                cov = np.atleast_2d(np.cov(centered, rowvar=False))
+                vals, vecs = np.linalg.eigh(cov)
+                inv_sqrt = 1.0 / np.sqrt(np.maximum(vals, whitening_eps))
+                components.append(vecs @ np.diag(inv_sqrt) @ vecs.T)
+    return FeatureTransform(
+        method=method,
+        mean=means,
+        scale=scales,
+        components=components if method in {"pca", "whiten"} else None,
+    )
+
+
+def apply_mark_transform(
+    spike_waveform_features: list[np.ndarray],
+    transform: FeatureTransform,
+    *,
+    contact_positions_by_shank_um: dict[int, np.ndarray] | None = None,
+    shank_ids: tuple[int, ...] | None = None,
+) -> list[np.ndarray]:
+    """Apply a fitted per-shank mark transform."""
+    if transform.method == "raw":
+        return [
+            np.asarray(features, dtype=float) for features in spike_waveform_features
+        ]
+
+    if transform.method in {"zscore", "pca", "whiten"}:
+        if transform.mean is None or transform.scale is None:
+            raise ValueError("zscore/pca/whiten transforms require mean and scale")
+        out: list[np.ndarray] = []
+        for i, features in enumerate(spike_waveform_features):
+            centered = (features - transform.mean[i]) / transform.scale[i]
+            if transform.method in {"pca", "whiten"}:
+                if transform.components is None:
+                    raise ValueError("pca/whiten transform requires components")
+                centered = centered @ transform.components[i]
+            out.append(centered.astype(np.float64))
+        return out
+
+    if transform.method == "physics":
+        if contact_positions_by_shank_um is None or shank_ids is None:
+            raise ValueError(
+                "physics transform requires contact_positions_by_shank_um and shank_ids"
+            )
+        return [
+            _physics_summary_features(
+                features, contact_positions_by_shank_um[int(shank_id)]
+            )
+            for features, shank_id in zip(
+                spike_waveform_features, shank_ids, strict=True
+            )
+        ]
+
+    raise ValueError(f"Unknown feature transform {transform.method!r}")
+
+
+def _physics_summary_features(
+    features: np.ndarray, contact_positions_um: np.ndarray
+) -> np.ndarray:
+    """Summarize amplitude pattern using simple contact-geometry features."""
+    if features.size == 0:
+        return np.zeros((0, 4), dtype=np.float64)
+    weights = np.clip(np.asarray(features, dtype=float), 0.0, None)
+    total = weights.sum(axis=1)
+    safe_total = np.where(total > 0.0, total, 1.0)
+    y = np.asarray(contact_positions_um, dtype=float)[:, 1]
+    center_y = (weights @ y) / safe_total
+    spread_y = np.sqrt(
+        np.sum(weights * ((y[None, :] - center_y[:, None]) ** 2), axis=1) / safe_total
+    )
+    max_y = y[np.argmax(weights, axis=1)]
+    return np.column_stack([total, center_y, spread_y, max_y]).astype(np.float64)
+
+
+def make_tetrode_mearec_placefield_run_data(
+    **kwargs,
+) -> MearecPlacefieldSimOutput:
+    """Convenience wrapper for the 1-shank x 4-contact tetrode baseline."""
+    return make_mearec_placefield_run_data(
+        probe_layout=tetrode_probe_layout(),
+        **kwargs,
+    )
