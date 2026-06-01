@@ -641,20 +641,25 @@ def make_mearec_placefield_run_data(
             [templates.max(axis=1) for templates in shank_template_amplitudes]
         )
 
-    if max_visible_contacts is not None:
-        shank_template_amplitudes = [
-            _sparsify_template_rows(templates, max_visible_contacts)
-            for templates in shank_template_amplitudes
-        ]
-
     if unit_overlap > 0.0:
         # Blend each unit's template toward its shank's mean template so unit
         # mark clusters smear into each other (real units are not cleanly
         # separable). overlap=0 keeps distinct units; overlap=1 makes every unit
-        # on a shank share the mean template (mark-indistinguishable).
+        # on a shank share the mean template (mark-indistinguishable). Done BEFORE
+        # sparsification so the final visible-contact budget is still enforced
+        # (blending would otherwise re-introduce contacts the mean is nonzero on).
         shank_template_amplitudes = [
             (1.0 - unit_overlap) * templates
             + unit_overlap * templates.mean(axis=0, keepdims=True)
+            for templates in shank_template_amplitudes
+        ]
+
+    if max_visible_contacts is not None:
+        # Sparsify LAST so each spike's clean mark lights up at most
+        # max_visible_contacts contacts (real polymer spikes appear on 1-3),
+        # regardless of any overlap blending applied above.
+        shank_template_amplitudes = [
+            _sparsify_template_rows(templates, max_visible_contacts)
             for templates in shank_template_amplitudes
         ]
 

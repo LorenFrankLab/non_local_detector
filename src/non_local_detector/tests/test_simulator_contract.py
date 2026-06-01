@@ -817,6 +817,32 @@ def test_unit_overlap_reduces_template_separation() -> None:
             make_mearec_placefield_run_data(**common, unit_overlap=bad)
 
 
+def test_unit_overlap_respects_max_visible_contacts() -> None:
+    """Overlap blending must not re-introduce contacts past the sparsity budget.
+
+    Real spikes appear on only a few contacts (``max_visible_contacts``). Blending
+    toward the shank mean for ``unit_overlap`` is applied BEFORE sparsification, so
+    the final template still has at most ``max_visible_contacts`` nonzero contacts
+    per unit even when units peak on disjoint contact neighborhoods.
+    """
+    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
+    sim = make_mearec_placefield_run_data(
+        probe_layout=layout,
+        n_units_per_shank=4,
+        unit_contact_amplitudes=_demo_template_amplitudes(layout, 4, seed=1),
+        n_runs=1,
+        seed=3,
+        max_visible_contacts=3,
+        unit_overlap=0.5,
+    )
+    assert sim.ground_truth is not None
+    for templ in sim.ground_truth.template_amplitudes:
+        nonzero = (np.abs(templ) > 1e-9).sum(axis=1)
+        assert int(nonzero.max()) <= 3, (
+            f"a template row has {int(nonzero.max())} > 3 visible contacts"
+        )
+
+
 def test_amplitude_nuisance_creates_cross_contact_ridge() -> None:
     """Shared per-spike gain stretches marks along the diagonal (the real ridge).
 

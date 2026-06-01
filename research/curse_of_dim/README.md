@@ -35,9 +35,12 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 > removed: `make_mearec_placefield_run_data` and `shank_mark_sweep.py` now
 > require a real template source (an `.npz` from the generators, a MEArec `.h5`,
 > or an explicit amplitude array). The simulator layers place-field firing and a
-> realistic mark-variability model (shared gain, hash, unit overlap) on top of
-> those templates. Templates must be geometry-consistent with the harness probe
-> layout; the polymer set is, the prior Neuropixels set is not (see the doc).
+> realistic mark-variability model on top of those templates, and the sweep can
+> vary it: `--amplitude-nuisance-log-std` (diagonal gain ridge),
+> `--unit-overlap` (non-separable units), `--hash-rate` / `--hash-amplitude`
+> (near-threshold multiunit blob), `--max-visible-contacts` (sparse footprints).
+> Templates must be geometry-consistent with the harness probe layout; the
+> polymer set is, the prior Neuropixels set is not (see the doc).
 
 ## Reproduce
 
@@ -58,6 +61,13 @@ uv run python research/curse_of_dim/shank_mark_sweep.py \
     --output research/curse_of_dim/_results_mearec_polymer.json
 uv run python research/curse_of_dim/summarize_shank_mark_sweep.py \
     research/curse_of_dim/_results_mearec_polymer.json
+
+# Hypothesis sweep: do overlapping / hash-dominated marks defeat PCA at high D?
+uv run python research/curse_of_dim/shank_mark_sweep.py \
+    --template-npz research/curse_of_dim/_cache/templates_polymer_4s.npz \
+    --bandwidth-sweep --condition polymer_4x32 \
+    --unit-overlap 0.5 --hash-rate 100 --hash-amplitude 30 --max-visible-contacts 3 \
+    --output research/curse_of_dim/_results_polymer_overlap_hash.json
 
 # Marks + decode figures (real templates)
 uv run python research/curse_of_dim/plot_polymer_marks_and_decode.py

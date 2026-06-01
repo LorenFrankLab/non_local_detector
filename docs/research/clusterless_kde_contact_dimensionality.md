@@ -602,6 +602,14 @@ version constraint).
 
 ## Appendix: Research log & hypothesis trail (2026-05-31)
 
+> **HISTORICAL (predates the 2026-06-01 MEArec-only change).** This log was
+> written while the simulator still had the synthetic point-source amplitude
+> model and before the hash / shared-gain / unit-overlap realism knobs and their
+> sweep flags existed. References below to a "default" point-source path, planned
+> baselines, or synthetic-only results describe the code as it was then. See
+> "Current Conclusion" (top) for the reconciled view; the README documents the
+> current MEArec-only harness and the realism flags now exposed on the sweep.
+
 > Dated reasoning trail behind the findings above, kept for transparency.
 > It uses the earlier **pooled-electrode** framing and references scripts
 > that have since been removed (see git history, commit `8cea41b`). Where

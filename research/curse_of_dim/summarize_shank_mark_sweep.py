@@ -79,12 +79,15 @@ def _run_config_key(row: dict[str, Any]) -> tuple[Any, ...]:
     silently win the "best" slot over a hard one for the same condition/family.
     """
     return (
-        str(row.get("template_source", "physics")),
+        str(row.get("template_source", "npz")),
         str(row.get("place_soma_coupling", "ordered")),
         row.get("max_visible_contacts"),
         float(row.get("common_mode_noise_std", 0.0)),
         float(row.get("amplitude_nuisance_log_std", 0.0)),
         float(row.get("template_jitter_std", 0.0)),
+        float(row.get("unit_overlap", 0.0)),
+        float(row.get("hash_rate", 0.0)),
+        float(row.get("hash_amplitude", 40.0)),
     )
 
 
@@ -201,6 +204,10 @@ def _config_label(row: dict[str, Any]) -> str:
         parts.append(f"amp{float(row['amplitude_nuisance_log_std']):g}")
     if float(row.get("template_jitter_std", 0.0)):
         parts.append(f"jit{float(row['template_jitter_std']):g}")
+    if float(row.get("unit_overlap", 0.0)):
+        parts.append(f"ov{float(row['unit_overlap']):g}")
+    if float(row.get("hash_rate", 0.0)):
+        parts.append(f"hash{float(row['hash_rate']):g}")
     return "|".join(parts)
 
 

@@ -27,27 +27,27 @@ from non_local_detector.simulate import load_npz_template_amplitudes
 from non_local_detector.simulate.mearec_placefield_simulation import (
     make_mearec_placefield_run_data,
 )
-from non_local_detector.simulate.probe_layouts import tetrode_probe_layout
+from non_local_detector.simulate.probe_layouts import (
+    polymer_probe_layout,
+    tetrode_probe_layout,
+)
 
 FIG_DIR = Path(__file__).parent / "_figs"
-# Real tetrode MEArec templates: 4 tightly-clustered contacts where every spike
-# appears on all four (the dense geometry that produces the diagonal ridge). The
-# synthetic point-source model was removed; hash_amplitude is scaled to the
-# templates so the hash forms the near-threshold blob.
-# NOTE: this template set has only 4 units (mearec_gen_dense tetrode 2 2); a
-# larger tetrode set (regen in the py3.11 env) would give richer tuned tails.
-TEMPLATE_NPZ = Path(__file__).parent / "_cache" / "templates_tetrode_2x2.npz"
+CACHE = Path(__file__).parent / "_cache"
+# Real MEArec templates. The tetrode's 4 contacts are tightly clustered (every
+# spike appears on all four -> strong diagonal ridge); the polymer shank's
+# contacts are 26 um apart (sparse footprints, max_visible_contacts enforced), so
+# its per-shank marks are MORE separable -- which is why per-shank polymer
+# decoding is easier. The synthetic point-source model was removed; hash_amplitude
+# is scaled to the templates so the hash forms the near-threshold blob.
+TETRODE_NPZ = CACHE / "templates_tetrode_6x4.npz"
+POLYMER_NPZ = CACHE / "templates_polymer_4s.npz"
 
 
-def _sim(realistic: bool):
-    if not TEMPLATE_NPZ.exists():
-        raise SystemExit(
-            f"Missing {TEMPLATE_NPZ}. Generate real tetrode MEArec templates first:\n"
-            "  uv run --no-project --python 3.11 --with 'NEURON<9' --with MEArec "
-            "--with LFPy --with MEAutility --with numpy "
-            "python research/curse_of_dim/mearec_gen_dense.py tetrode 2 2"
-        )
-    amps = load_npz_template_amplitudes(TEMPLATE_NPZ)
+def _sim(npz, layout, *, contacts_per_shank, n_units_per_shank, realistic, sparsify):
+    if not npz.exists():
+        raise SystemExit(f"Missing {npz}. Generate real MEArec templates first.")
+    amps = load_npz_template_amplitudes(npz)
     peak = float(np.percentile(amps, 95))
     knobs = (
         {
@@ -59,10 +59,13 @@ def _sim(realistic: bool):
         if realistic
         else {}
     )
+    if realistic and sparsify is not None:
+        knobs["max_visible_contacts"] = sparsify
     return make_mearec_placefield_run_data(
-        probe_layout=tetrode_probe_layout(),
+        probe_layout=layout,
+        contacts_per_shank=contacts_per_shank,
         unit_contact_amplitudes=amps,
-        n_units_per_shank=4,
+        n_units_per_shank=n_units_per_shank,
         sampling_frequency=500,
         n_runs=14,
         max_rate=30.0,
@@ -115,23 +118,57 @@ def _plot_matrix(sim, title: str, out: Path) -> None:
     print(f"WROTE {out}")
 
 
+def _hash_fraction(sim) -> str:
+    n_hash = int((sim.ground_truth.spike_unit_ids[0] == -1).sum())
+    n_tot = sim.spike_waveform_features[0].shape[0]
+    return f"{n_tot} spikes on shank 0, {n_hash} hash ({100 * n_hash / max(n_tot, 1):.0f}%)"
+
+
 def main() -> None:
     FIG_DIR.mkdir(parents=True, exist_ok=True)
+
+    # Tetrode: 4 tightly-clustered contacts -> strong diagonal ridge.
+    tet = {
+        "npz": TETRODE_NPZ,
+        "layout": tetrode_probe_layout(),
+        "contacts_per_shank": None,
+        "n_units_per_shank": 8,
+        "sparsify": None,
+    }
     _plot_matrix(
-        _sim(realistic=False),
-        "Simulated tetrode marks — CLEAN (no hash / gain / overlap)",
+        _sim(**tet, realistic=False),
+        "Simulated TETRODE marks — CLEAN (no hash / gain / overlap)",
         FIG_DIR / "tetrode_marks_clean.png",
     )
-    real = _sim(realistic=True)
-    n_hash = int((real.ground_truth.spike_unit_ids[0] == -1).sum())
-    n_tot = real.spike_waveform_features[0].shape[0]
-    print(
-        f"realistic: {n_tot} spikes on shank 0, {n_hash} hash ({100 * n_hash / n_tot:.0f}%)"
-    )
+    real_tet = _sim(**tet, realistic=True)
+    print(f"tetrode realistic: {_hash_fraction(real_tet)}")
     _plot_matrix(
-        real,
-        "Simulated tetrode marks — REALISTIC (hash + shared gain + unit overlap)",
+        real_tet,
+        "Simulated TETRODE marks — REALISTIC (hash + shared gain + unit overlap)",
         FIG_DIR / "tetrode_marks_realistic.png",
+    )
+
+    # Polymer: one 6-contact shank (26 um pitch), spikes visible on <=3 contacts.
+    # Sparse footprints -> marks are more separable than a dense tetrode.
+    poly = {
+        "npz": POLYMER_NPZ,
+        "layout": polymer_probe_layout(),
+        "contacts_per_shank": 6,
+        "n_units_per_shank": 6,
+        "sparsify": 3,
+    }
+    _plot_matrix(
+        _sim(**poly, realistic=False),
+        "Simulated POLYMER shank marks — CLEAN (6 contacts, 26 um pitch)",
+        FIG_DIR / "polymer_marks_clean.png",
+    )
+    real_poly = _sim(**poly, realistic=True)
+    print(f"polymer realistic: {_hash_fraction(real_poly)}")
+    _plot_matrix(
+        real_poly,
+        "Simulated POLYMER shank marks — REALISTIC (hash + gain + overlap, "
+        "<=3 visible contacts)",
+        FIG_DIR / "polymer_marks_realistic.png",
     )
 
 

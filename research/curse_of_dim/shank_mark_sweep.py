@@ -110,7 +110,10 @@ class SweepResult:
     common_mode_noise_std: float = 0.0
     amplitude_nuisance_log_std: float = 0.0
     template_jitter_std: float = 0.0
-    template_source: str = "physics"
+    unit_overlap: float = 0.0
+    hash_rate: float = 0.0
+    hash_amplitude: float = 40.0
+    template_source: str = "npz"
     degenerate_bin_frac: float | None = None
     error_type: str | None = None
 
@@ -385,6 +388,9 @@ def _make_shank_mark_sim(
     common_mode_noise_std: float = 0.0,
     amplitude_nuisance_log_std: float = 0.0,
     template_jitter_std: float = 0.0,
+    unit_overlap: float = 0.0,
+    hash_rate: float = 0.0,
+    hash_amplitude: float = 40.0,
     unit_contact_amplitudes: np.ndarray | None = None,
 ) -> MearecPlacefieldSimOutput:
     return make_mearec_placefield_run_data(
@@ -399,6 +405,9 @@ def _make_shank_mark_sim(
         common_mode_noise_std=common_mode_noise_std,
         amplitude_nuisance_log_std=amplitude_nuisance_log_std,
         template_jitter_std=template_jitter_std,
+        unit_overlap=unit_overlap,
+        hash_rate=hash_rate,
+        hash_amplitude=hash_amplitude,
         unit_contact_amplitudes=unit_contact_amplitudes,
         # Real templates carry no shank label -> assign units by peak contact.
         route_by_peak_contact=unit_contact_amplitudes is not None,
@@ -574,7 +583,7 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
             if condition_filter and condition.name not in condition_filter:
                 continue
             assert layout is not None
-            if template_amplitudes is not None and template_positions is not None:
+            if template_positions is not None:
                 layout_pos = layout.positions_um(dims=2)
                 if layout_pos.shape != template_positions.shape or not np.allclose(
                     layout_pos, template_positions, atol=1e-3
@@ -587,6 +596,18 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                     results.append(_skipped_result(condition, seed, reason, args))
                     continue
                 matched_template_conditions += 1
+            elif template_amplitudes.shape[1] != layout.n_contacts:
+                # Geometry checking is OFF (--allow-unchecked-template-geometry),
+                # but the template column count must still match this condition's
+                # full probe or the simulator raises mid-loop. Pre-skip as a
+                # recorded row instead of crashing a multi-condition sweep.
+                reason = (
+                    f"--template-npz has {template_amplitudes.shape[1]} contacts "
+                    f"!= layout {layout.n_contacts} (unchecked geometry)"
+                )
+                print(f"SKIP {condition.name}: {reason}")
+                results.append(_skipped_result(condition, seed, reason, args))
+                continue
             sim = _make_shank_mark_sim(
                 layout,
                 contacts_per_shank=condition.contacts_per_shank,
@@ -599,6 +620,9 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 common_mode_noise_std=args.common_mode_noise_std,
                 amplitude_nuisance_log_std=args.amplitude_nuisance_log_std,
                 template_jitter_std=args.template_jitter_std,
+                unit_overlap=args.unit_overlap,
+                hash_rate=args.hash_rate,
+                hash_amplitude=args.hash_amplitude,
                 unit_contact_amplitudes=template_amplitudes,
             )
             max_feature_dim = condition.contacts_per_shank
@@ -637,14 +661,16 @@ def _annotate_run_config(
     """Record run-configuration knobs on a result so the JSON is self-describing.
 
     ``template_source`` is supplied per-result (not derived from ``args``) so a
-    synthetic/analytic condition is never mislabeled as ``npz:...`` just because
-    ``--template-npz`` was passed for OTHER conditions in the same run.
+    SKIPPED row records which template file it would have used.
     """
     result.place_soma_coupling = args.place_soma_coupling
     result.max_visible_contacts = args.max_visible_contacts
     result.common_mode_noise_std = args.common_mode_noise_std
     result.amplitude_nuisance_log_std = args.amplitude_nuisance_log_std
     result.template_jitter_std = args.template_jitter_std
+    result.unit_overlap = args.unit_overlap
+    result.hash_rate = args.hash_rate
+    result.hash_amplitude = args.hash_amplitude
     result.template_source = template_source
 
 
@@ -832,6 +858,26 @@ def main() -> None:
         type=float,
         default=0.0,
         help="Std of per-spike, per-contact template jitter (within-unit variability).",
+    )
+    parser.add_argument(
+        "--unit-overlap",
+        type=float,
+        default=0.0,
+        help="In [0,1]: blend unit templates toward the shank mean so unit mark "
+        "clusters overlap (tests the 'non-separable units defeat PCA' hypothesis).",
+    )
+    parser.add_argument(
+        "--hash-rate",
+        type=float,
+        default=0.0,
+        help="Spikes/s of a low-amplitude, position-untuned multiunit hash "
+        "population (the dominant near-threshold blob in real marks).",
+    )
+    parser.add_argument(
+        "--hash-amplitude",
+        type=float,
+        default=40.0,
+        help="Mean peak amplitude of hash spikes (scale to your template units).",
     )
     parser.add_argument("--n-runs", type=int, default=4)
     parser.add_argument("--n-units-per-shank", type=int, default=4)
