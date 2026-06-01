@@ -598,26 +598,36 @@ def test_route_units_to_shanks_raises_on_shortage() -> None:
 
 
 def test_template_unit_population_frozen_across_contacts_sweep() -> None:
-    """Routing on the FULL probe keeps the unit->shank population fixed as the
-    contacts-per-shank changes (the subsample-after-route control)."""
+    """Routing on the FULL probe selects the SAME template rows as the
+    contacts-per-shank changes (subsample-after-route control). Each source unit
+    carries a unique marker amplitude on its shank's contacts, so we can verify
+    the identical rows (not just the same shank counts) are chosen at every cps."""
     full = polymer_probe_layout()
+    column_shank = np.asarray([c.shank_id for c in full.contacts])
     rng = np.random.default_rng(0)
-    amps = rng.uniform(1.0, 5.0, size=(40, full.n_contacts))
-    for unit in range(amps.shape[0]):
-        amps[unit, int(rng.integers(full.n_contacts))] = 500.0  # strong peak
+    n_units, n_per = 40, 3
+    amps = np.full((n_units, full.n_contacts), 0.1)
+    shank_of_unit = rng.integers(full.n_shanks, size=n_units)
+    for unit in range(n_units):
+        on = column_shank == full.shank_ids[int(shank_of_unit[unit])]
+        amps[unit, on] = 100.0 + unit  # unique marker, peak on the unit's shank
 
-    def assignment(cps: int) -> list[int]:
+    def selected_markers(cps: int) -> list[list[int]]:
         sim = make_mearec_placefield_run_data(
             probe_layout=full,
             unit_contact_amplitudes=amps,
             contacts_per_shank=cps,
-            n_units_per_shank=3,
+            n_units_per_shank=n_per,
             n_runs=1,
             seed=1,
         )
-        return sim.ground_truth.unit_shank_ids.tolist()
+        # per shank: the sorted unique markers of the selected template rows
+        return [
+            sorted(int(round(float(block[r].max()))) for r in range(block.shape[0]))
+            for block in sim.ground_truth.template_amplitudes
+        ]
 
-    assert assignment(8) == assignment(16) == assignment(32)
+    assert selected_markers(8) == selected_markers(16) == selected_markers(32)
 
 
 def test_load_npz_template_amplitudes_roundtrip(tmp_path) -> None:

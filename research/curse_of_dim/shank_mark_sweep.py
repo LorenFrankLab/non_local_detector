@@ -531,10 +531,18 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
     if getattr(args, "template_npz", None):
         template_amplitudes = load_npz_template_amplitudes(args.template_npz)
         with np.load(args.template_npz, allow_pickle=True) as data:
-            if "contact_positions" in data.files:
+            has_positions = "contact_positions" in data.files
+            if has_positions:
                 template_positions = np.asarray(data["contact_positions"], dtype=float)[
                     :, :2
                 ]
+        if not has_positions and not args.allow_unchecked_template_geometry:
+            raise ValueError(
+                f"{args.template_npz} has no 'contact_positions', so its geometry "
+                "cannot be checked against a condition's probe. Regenerate the .npz "
+                "with contact_positions, or pass --allow-unchecked-template-geometry "
+                "to bypass (NOT recommended)."
+            )
 
     for seed in seeds:
         if len(seeds) > 1:
@@ -747,8 +755,13 @@ def main() -> None:
         help=(
             "Use REAL MEArec template amplitudes from an .npz (unit×contact, "
             "e.g. mearec_gen_dense output) instead of the synthetic point-source "
-            "simulator. Restrict --condition to the matching probe geometry."
+            "simulator. Conditions whose probe geometry does not match are skipped."
         ),
+    )
+    parser.add_argument(
+        "--allow-unchecked-template-geometry",
+        action="store_true",
+        help="Allow a --template-npz without contact_positions (skips the guard).",
     )
     parser.add_argument(
         "--common-mode-noise-std",

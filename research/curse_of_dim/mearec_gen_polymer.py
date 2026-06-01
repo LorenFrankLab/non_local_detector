@@ -51,23 +51,23 @@ def _single_shank_positions() -> list[list[float]]:
     return [[0.0, -PITCH_UM * i, 0.0] for i in range(CONTACTS_PER_SHANK)]
 
 
-def _register_shank_probe(name: str) -> None:
-    import MEAutility as mu
+def _register_shank_probe(name: str) -> Path:
+    """Register a temporary probe by writing its yaml into MEAutility's (ephemeral
+    py3.11 env) package ``electrodes`` dir, where ``return_mea(name)`` reads it.
 
-    # Clean any malformed user probe yaml (missing 'electrode_name' would make
-    # MEAutility.return_mea_list crash inside add_mea).
+    Deliberately does NOT call ``mu.add_mea`` (which scans/validates ALL probe
+    yamls and would crash on any pre-existing malformed one) and NEVER touches the
+    user's ``~/.config/mea`` directory. The caller removes the file when done.
+    """
+    import MEAutility as mu
     import yaml
 
-    user_dir = Path.home() / ".config" / "mea"
-    if user_dir.is_dir():
-        for y in user_dir.glob("*.yaml"):
-            try:
-                obj = yaml.safe_load(y.read_text())
-                if not isinstance(obj, dict) or "electrode_name" not in obj:
-                    y.unlink()
-            except Exception:
-                y.unlink()
-
+    electrodes_dir = Path(mu.__file__).parent / "electrodes"
+    if not electrodes_dir.is_dir():
+        raise RuntimeError(
+            f"MEAutility electrodes dir not found at {electrodes_dir}; cannot "
+            "register a temporary probe without modifying user config."
+        )
     probe = {
         "electrode_name": name,
         "description": "polymer single shank (32c, 26um pitch)",
@@ -76,19 +76,20 @@ def _register_shank_probe(name: str) -> None:
         "plane": "xy",
         "type": "mea",
     }
-    with tempfile.NamedTemporaryFile("w", suffix=f"_{name}.yaml", delete=False) as fh:
-        yaml.safe_dump(probe, fh)
-        path = fh.name
-    mu.add_mea(path)
+    yaml_path = electrodes_dir / f"{name}.yaml"
+    yaml_path.write_text(yaml.safe_dump(probe))
+    return yaml_path
 
 
 def main(n_per_cell: int, n_units_per_shank: int) -> None:
     info: dict = {"n_per_cell": n_per_cell, "n_units_per_shank": n_units_per_shank}
+    probe_yaml = None
     try:
         import MEArec as mr
+        import neuron
 
         probe_name = "polymer_shank_32"
-        _register_shank_probe(probe_name)
+        probe_yaml = _register_shank_probe(probe_name)
         info["registered_probe"] = probe_name
 
         cell_root = Path(mr.__file__).parent / "cell_models" / "bbp"
@@ -135,6 +136,34 @@ def main(n_per_cell: int, n_units_per_shank: int) -> None:
             amplitude=amplitude,
             contact_positions=_polymer_positions(),
             probe="polymer-128c-4s",
+            chosen_source_units=chosen,
+            meta=json.dumps(
+                {
+                    "gen_seed": 0,
+                    "select_seed": 0,
+                    "mearec_version": getattr(mr, "__version__", "?"),
+                    "neuron_version": getattr(neuron, "__version__", "?"),
+                    "cell_models": models,
+                    "n_per_cell": n_per_cell,
+                    "n_units_per_shank": n_units_per_shank,
+                    "per_shank_template_shape": list(shank_amp.shape),
+                    "templates_params": {
+                        k: params.get(k)
+                        for k in (
+                            "probe",
+                            "n",
+                            "seed",
+                            "sim_time",
+                            "dt",
+                            "cut_out",
+                            "xlim",
+                            "ylim",
+                            "zlim",
+                        )
+                    },
+                },
+                default=str,
+            ),
         )
         info.update(
             status="OK",
@@ -146,6 +175,13 @@ def main(n_per_cell: int, n_units_per_shank: int) -> None:
         import traceback
 
         info.update(status="FAIL", error=repr(e), traceback=traceback.format_exc())
+    finally:
+        # Remove only our own temporary probe yaml; never touch user files.
+        if probe_yaml is not None:
+            try:
+                probe_yaml.unlink(missing_ok=True)
+            except OSError:
+                pass
     SUMMARY.write_text(json.dumps(info, indent=2, default=str))
     print(info.get("status"), info.get("error", ""))
 

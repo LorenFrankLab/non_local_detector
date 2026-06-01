@@ -26,7 +26,8 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 |---|---|
 | `shank_mark_sweep.py` | Main experiment. Sweeps contacts-per-shank for the polymer / Neuropixels / tetrode layouts on the package shank-mark simulator; fits feature transforms (raw / pca / whiten / physics) on encoding spikes only; decodes held-out bins; writes JSON with accuracy, calibration, mark-space NN distances, and effective KDE sample size. `--bandwidth-sweep` adds the σ grid. |
 | `summarize_shank_mark_sweep.py` | Reduce a sweep JSON to per-condition best-over-bandwidth summaries. |
-| `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec. **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). See the doc appendix. |
+| `mearec_gen_dense.py` | Generate biophysical per-contact amplitude templates with MEArec on a built-in probe (e.g. Neuropixels-128). **Run in a Python 3.11 env** (NEURON 8.2 has no py3.13 wheel; NEURON 9.0 can't compile MEArec's BBP mods). |
+| `mearec_gen_polymer.py` | Generate a real polymer 4-shank template set: biophysical templates on a 32-contact polymer shank, assembled into the 128c/4-shank polymer layout. Saves audit metadata (chosen units, MEArec/NEURON versions, params). **Python 3.11 env.** |
 
 ## Reproduce
 
@@ -42,6 +43,16 @@ uv run python research/curse_of_dim/summarize_shank_mark_sweep.py \
 uv run --no-project --python 3.11 \
     --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with numpy \
     python research/curse_of_dim/mearec_gen_dense.py Neuropixels-128 13 8
+
+# Real polymer 4-shank templates, then a polymer MEArec-template sweep
+uv run --no-project --python 3.11 \
+    --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with pyyaml \
+    --with numpy python research/curse_of_dim/mearec_gen_polymer.py 6 4
+uv run python research/curse_of_dim/shank_mark_sweep.py \
+    --template-npz research/curse_of_dim/_cache/templates_polymer_4s.npz \
+    --bandwidth-sweep --n-units-per-shank 4 --n-runs 4 --decode-stride 10 \
+    --condition polymer_4x8 --condition polymer_4x16 --condition polymer_4x32 \
+    --output research/curse_of_dim/_results_mearec_polymer.json
 ```
 
 ## Notes
