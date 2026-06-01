@@ -208,12 +208,18 @@ GMM parameters rather than trusting the green agreement tests:
   GMM stuck at the fit-failure ceiling.
 
 So GMM is neither badly implemented nor fundamentally worse — its apparent deficit
-was a hidden, un-exposed regularization knob (now added, commit follows). The
-curse itself is robust to all of this: even a well-tuned GMM (64 components,
-`reg_covar=1e-2`) still collapses to **64.7 cm** at 16 contacts, confirming the
-~10-contact cliff is upstream of the density estimator. (The separately-fixed
-`position=None` crash, commit `8d23eb4`, remains a real "how the code fails"
-result — `clusterless_gmm` could not decode at all before it.)
+was a hidden, un-exposed regularization knob (now added, commit `3f83c32`). With a
+fair grid (16–64 components × `reg_covar` 1e-3/1e-2) GMM **matches or beats KDE
+below the cliff** at every contact count (e.g. 2 c: 2.78 vs 3.26; 8 c: 2.00 vs
+2.08). The curse itself is robust to all of this: above the cliff a well-tuned GMM
+collapses to ~64 cm, and **adding Gaussians does not help** — 64→96→128 components
+is flat at ~63 cm, and the collapse value is insensitive to *both* component count
+and contact count (16 c and 32 c give identical numbers). Once the mark is mostly
+noise dimensions the GMM posterior is governed by its occupancy/ground-process
+terms, not the mark components, so no resolution recovers position — the cliff is
+upstream of the density estimator. (The separately-fixed `position=None` crash,
+commit `8d23eb4`, remains a real "how the code fails" result — `clusterless_gmm`
+could not decode at all before it.)
 
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 
