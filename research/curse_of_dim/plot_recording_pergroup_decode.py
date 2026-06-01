@@ -119,31 +119,38 @@ def main() -> None:
         raise SystemExit("usage: plot_recording_pergroup_decode.py <marks_*.npz> [...]")
     FIG_DIR.mkdir(parents=True, exist_ok=True)
 
-    # One shared trajectory across all runs (same animal); read from the first.
-    first = np.load(sys.argv[1], allow_pickle=True)
-    position_time = np.asarray(first["position_time"], dtype=float)
-    position = np.asarray(first["position"], dtype=float)
-    duration = float(position_time[-1])
-    is_training = position_time < (TRAIN_FRAC * duration)
-    decode_time = position_time[~is_training][::DECODE_STRIDE]
-    truth = np.interp(decode_time, position_time, position)
-    prior_floor = float(np.sqrt(np.mean((truth - np.median(position)) ** 2)))
-
-    # Load each run as one (times, marks) group, keyed by probe, ordered by run.
+    # Each probe carries its own trajectory (session length can differ between
+    # probes, e.g. 900 s polymer/tetrode vs 120 s Neuropixels), so read the
+    # trajectory per probe from its own npz rather than sharing one.
     by_probe: dict[str, list[tuple[int, np.ndarray, np.ndarray]]] = defaultdict(list)
+    traj_by_probe: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for path in sorted(sys.argv[1:], key=_run_of):
         d = np.load(path, allow_pickle=True)
-        by_probe[_probe_of(d)].append(
+        probe = _probe_of(d)
+        by_probe[probe].append(
             (
                 _run_of(path),
                 np.asarray(d["spike_times"], dtype=float),
                 np.asarray(d["marks"], dtype=float),
             )
         )
+        traj_by_probe.setdefault(
+            probe,
+            (
+                np.asarray(d["position_time"], dtype=float),
+                np.asarray(d["position"], dtype=float),
+            ),
+        )
 
+    prior_floor = 0.0
     results = {}  # probe -> (mean, std, per_probe_rmses)
     for probe, runs in by_probe.items():
         runs.sort(key=lambda r: r[0])
+        position_time, position = traj_by_probe[probe]
+        is_training = position_time < (TRAIN_FRAC * float(position_time[-1]))
+        decode_time = position_time[~is_training][::DECODE_STRIDE]
+        truth = np.interp(decode_time, position_time, position)
+        prior_floor = float(np.sqrt(np.mean((truth - np.median(position)) ** 2)))
         if probe == "polymer-shank":
             # Consecutive groups of SHANKS_PER_POLYMER runs = one polymer probe's
             # conditionally-independent shanks; extra groups -> replicate probes.

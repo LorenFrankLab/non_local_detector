@@ -35,7 +35,7 @@ DECODE_STRIDE = 10
 
 CACHE = Path(__file__).parent / "_cache"
 FIG_DIR = Path(__file__).parent / "_figs"
-MARKS_NPZ = CACHE / "recording_marks_tetrode.npz"
+MARKS_NPZ = CACHE / "recording_marks_tetrode_r0.npz"
 
 
 def _plot_marks(marks: np.ndarray, spike_pos: np.ndarray, out: Path) -> None:

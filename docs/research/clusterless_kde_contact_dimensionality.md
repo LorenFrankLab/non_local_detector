@@ -110,32 +110,40 @@ whiten, pca-k, physics}, no reimplementation). Each probe is decoded at its
 ACTUAL geometry as conditionally-independent per-shank groups (polymer = 4 shanks
 × 32 c; per-shank marks restricted to a contiguous block of k contacts).
 
+Sessions are **15 min (900 s)** — realistic length; ~5–14 k detected marks per
+tetrode/polymer recording (Neuropixels kept at 120 s — a 128 c × 900 s recording
+is ~15–30 GB). `_figs/`: `recording_pergroup_decode.png`,
+`real_marks_sweep_polymer_shank.png`, `recording_{marks,decode}_tetrode.png`.
+
 Per-group decode at the **full** real geometry (`plot_recording_pergroup_decode.py`,
-mean ± std over replicate populations): tetrode (1×4 c) **2.97 ± 0.26 cm**, while
-polymer (4×32 c) and Neuropixels (1×128 c) **collapse** to the prior (~91–105 cm) —
-the full-contact per-group mark is past the curse.
+mean ± std over replicate populations): tetrode (1×4 c) **2.88 ± 0.36 cm**, while
+polymer (4×32 c, **102 cm**) and Neuropixels (1×128 c, ~91 cm) **collapse** to the
+prior — the full-contact per-group mark is past the curse.
 
 Polymer contacts × transform sweep on real marks (best-over-bandwidth MAP RMSE,
-cm; one 4-shank probe):
+cm; one 4-shank probe, 15-min session):
 
 | contacts/shank | raw | zscore | whiten | pca-8 | physics |
 |---|---|---|---|---|---|
-| 6 | 2.07 | 2.08 | 2.07 | — | 2.14 |
-| 8 | 1.88 | 1.90 | 1.87 | 1.90 | 1.94 |
-| 10 | **98.0** | 1.84 | 1.85 | 1.85 | 1.91 |
-| 16 | **104.7** | 1.71 | 1.73 | 1.74 | 1.86 |
-| 32 | **104.7** | 2.86 | **81.1** | 1.90 | 1.93 |
+| 6 | 2.17 | 2.22 | 2.19 | — | 2.24 |
+| 8 | 1.91 | 1.92 | 1.88 | 1.92 | 1.95 |
+| 10 | **98.2** | 1.83 | 1.83 | 1.83 | 1.86 |
+| 16 | **102.2** | 1.74 | 1.74 | 1.75 | 1.79 |
+| 32 | **102.2** | 2.12 | 4.19 | 1.81 | 1.80 |
 
 Findings (reproduce the established picture, now on real marks):
 
 1. **Raw collapses at ~10 contacts/shank** — a sharp cliff (8 c → 1.9 cm decodes;
    10 c → 98 cm). The full 32-c shank mark is deep in the collapsed regime, which
-   is why the all-contacts per-group decode above hits the prior floor.
+   is why the all-contacts per-group decode above hits the prior floor. **The cliff
+   sits at 10 c regardless of session length** (120 s vs 900 s identical) — the
+   curse is structural (noise dimensions), not a sample-size artifact.
 2. **zscore / whiten / pca-k / physics defeat the curse**, holding ~1.7–1.9 cm
    through ~24 contacts (beating raw's best).
-3. **pca-8 and physics are the most robust** — flat ~1.9 cm out to 32 c.
-   **whiten itself collapses at 32 c** (81.1) and **zscore wobbles up** (2.86),
-   the known high-D instability of those transforms.
+3. **pca-8 and physics are the most robust** — flat ~1.8 cm out to 32 c. zscore
+   and whiten **wobble up at 32 c**, but this part IS sample-size-limited: at
+   120 s whiten fully collapses at 32 c (81 cm) while at 900 s it recovers to
+   4.2 cm — a 15-min session gives enough spikes to condition the 32-D covariance.
 
 Caveats: one polymer probe / seed for the transform table; the contiguous-block
 contact subsample places a shorter k-contact shank over each shank's active

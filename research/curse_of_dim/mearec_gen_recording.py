@@ -49,7 +49,7 @@ import numpy as np
 # rest of the study (back-and-forth on a linear track at constant speed).
 TRACK_HEIGHT = 175.0  # cm
 SPEED = 15.0  # cm/s
-DURATION = 120.0  # s (~5 round trips) — enough track passes for a decodable set
+DURATION = 900.0  # s (15 min, realistic session; ~38 round trips at the period)
 # A realistic dense population near the probe. At a 100 uV threshold the hash is
 # NOT noise — it is the many poorly-isolated units just above threshold, so it
 # only emerges with a dense population (a tetrode in CA1 sees ~50-150 neurons).
