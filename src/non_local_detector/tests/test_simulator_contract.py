@@ -794,6 +794,8 @@ def test_feature_transform_rejects_inconsistent_fields() -> None:
         FeatureTransform(method="raw", mean=[np.zeros(2)])
     with pytest.raises(ValueError):
         FeatureTransform(method="zscore", mean=[np.zeros(2)])  # missing scale
+    with pytest.raises(ValueError, match="Unknown feature transform"):
+        FeatureTransform(method="bogus")  # type: ignore[arg-type]
 
 
 def test_probe_layout_rejects_duplicate_electrode_ids() -> None:
@@ -815,12 +817,26 @@ def test_probe_layout_rejects_duplicate_electrode_ids() -> None:
 def test_clusterless_sim_output_validates_contract() -> None:
     """The contract dataclass rejects mismatched per-electrode lists."""
     sim = make_simulated_run_data(sampling_frequency=500, track_height=100.0)
+
+    def rebuild(**overrides):
+        fields = {
+            "position_time": sim.position_time,
+            "position": sim.position,
+            "edges": sim.edges,
+            "spike_times": sim.spike_times,
+            "spike_waveform_features": sim.spike_waveform_features,
+            "environment": sim.environment,
+        }
+        fields.update(overrides)
+        return ClusterlessSimOutput(**fields)
+
     with pytest.raises(ValueError, match="one entry per electrode"):
-        ClusterlessSimOutput(
-            position_time=sim.position_time,
-            position=sim.position,
-            edges=sim.edges,
-            spike_times=sim.spike_times,
-            spike_waveform_features=sim.spike_waveform_features[:-1],
-            environment=sim.environment,
+        rebuild(spike_waveform_features=sim.spike_waveform_features[:-1])
+    with pytest.raises(ValueError, match="position_time must be strictly increasing"):
+        rebuild(position_time=sim.position_time[::-1])
+    with pytest.raises(ValueError, match="position must be 2-D"):
+        rebuild(position=sim.position[:, 0])
+    with pytest.raises(ValueError, match="spike_times must be 1-D"):
+        rebuild(
+            spike_times=[t[:, None] for t in sim.spike_times],
         )

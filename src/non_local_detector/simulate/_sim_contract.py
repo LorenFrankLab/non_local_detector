@@ -78,6 +78,14 @@ class ClusterlessSimOutput:
             array = getattr(self, name)
             if not np.all(np.isfinite(array)):
                 raise ValueError(f"{name} must be finite (no NaN/inf)")
+        if self.position_time.ndim != 1:
+            raise ValueError("position_time must be 1-D, shape (n_time_position,)")
+        if not np.all(np.diff(self.position_time) > 0):
+            raise ValueError("position_time must be strictly increasing")
+        if self.position.ndim != 2:
+            raise ValueError(
+                "position must be 2-D, shape (n_time_position, n_pos_dims)"
+            )
         if self.edges.ndim != 1 or self.edges.size < 2:
             raise ValueError("edges must be a 1-D array with at least two entries")
         if not np.all(np.diff(self.edges) > 0):
@@ -90,6 +98,16 @@ class ClusterlessSimOutput:
         for electrode, (times, features) in enumerate(
             zip(self.spike_times, self.spike_waveform_features, strict=True)
         ):
+            if times.ndim != 1:
+                raise ValueError(
+                    f"Electrode {electrode}: spike_times must be 1-D, shape "
+                    f"(n_spikes,); got ndim {times.ndim}"
+                )
+            if features.ndim != 2:
+                raise ValueError(
+                    f"Electrode {electrode}: spike_waveform_features must be 2-D, "
+                    f"shape (n_spikes, n_features); got ndim {features.ndim}"
+                )
             if times.shape[0] != features.shape[0]:
                 raise ValueError(
                     f"Electrode {electrode}: spike_times has {times.shape[0]} "

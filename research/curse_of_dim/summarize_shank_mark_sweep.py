@@ -34,6 +34,7 @@ NUMERIC_SUMMARY_FIELDS = (
     "mark_nn_median",
     "mark_nn_p90",
     "mark_kde_ess_median",
+    "degenerate_bin_frac",
 )
 
 
@@ -64,6 +65,23 @@ def _waveform_std(row: dict[str, Any]) -> float:
     return 24.0 if family == "raw" else 1.0
 
 
+def _run_config_key(row: dict[str, Any]) -> tuple[Any, ...]:
+    """Run-configuration knobs that make two rows NOT comparable.
+
+    Best-over-bandwidth and failure accounting must group within a single run
+    configuration; otherwise an easy config (e.g. clean templates, no noise) can
+    silently win the "best" slot over a hard one for the same condition/family.
+    """
+    return (
+        str(row.get("template_source", "physics")),
+        str(row.get("place_soma_coupling", "ordered")),
+        row.get("max_visible_contacts"),
+        float(row.get("common_mode_noise_std", 0.0)),
+        float(row.get("amplitude_nuisance_log_std", 0.0)),
+        float(row.get("template_jitter_std", 0.0)),
+    )
+
+
 def _finite_values(group: list[dict[str, Any]], field: str) -> list[float]:
     values = []
     for row in group:
@@ -92,12 +110,7 @@ def _aggregate_replicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 tuple(row.get("feature_dims") or []),
                 # Run-configuration knobs: never average across different template
                 # source / coupling / sparsity / noise as "replicates".
-                str(row.get("template_source", "physics")),
-                str(row.get("place_soma_coupling", "ordered")),
-                row.get("max_visible_contacts"),
-                float(row.get("common_mode_noise_std", 0.0)),
-                float(row.get("amplitude_nuisance_log_std", 0.0)),
-                float(row.get("template_jitter_std", 0.0)),
+                *_run_config_key(row),
             )
         ].append(row)
 
@@ -128,11 +141,13 @@ def _aggregate_replicates(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _best_by_condition_family(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     rows = _aggregate_replicates(rows)
-    grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
     for row in rows:
-        grouped[(str(row["condition"]), _transform_family(row))].append(row)
+        grouped[
+            (str(row["condition"]), _transform_family(row), _run_config_key(row))
+        ].append(row)
     best_rows = []
-    for (_condition, _family), group in grouped.items():
+    for group in grouped.values():
         best = min(
             group,
             key=lambda row: (
@@ -174,9 +189,9 @@ def _print_best_table(best_rows: list[dict[str, Any]]) -> None:
     print("\nBest Bandwidth Per Condition And Transform")
     print(
         "condition              family     bw        n  cps shanks rmse_map  rmse_sd"
-        "   med_abs   p90_abs       ess  pred_s"
+        "   med_abs   p90_abs       ess  pred_s     degen"
     )
-    print("-" * 112)
+    print("-" * 122)
     for row in best_rows:
         print(
             f"{str(row['condition'])[:22]:22s} "
@@ -190,7 +205,8 @@ def _print_best_table(best_rows: list[dict[str, Any]]) -> None:
             f"{_format_float(row.get('median_abs_err_map'))} "
             f"{_format_float(row.get('p90_abs_err_map'))} "
             f"{_format_float(row.get('mark_kde_ess_median'))} "
-            f"{_format_float(row.get('predict_seconds'), width=7, digits=2)}"
+            f"{_format_float(row.get('predict_seconds'), width=7, digits=2)} "
+            f"{_format_float(row.get('degenerate_bin_frac'), width=9, digits=3)}"
             f"{'  *DEGENERATE*' if row.get('status') == 'DEGENERATE' else ''}"
             f"{'  *PARTIAL(' + str(row.get('n_failed_bandwidths', 0)) + ' failed σ)*' if row.get('partial') else ''}"
         )
@@ -252,19 +268,22 @@ def main() -> None:
     all_rows = _load_results(args.input)
     ok_rows = [row for row in all_rows if row.get("status") == "OK"]
 
-    # Account for the punctured grid: count non-OK rows per (condition, family)
-    # so a "best-over-bandwidth" taken over a subset is flagged, not hidden.
-    fail_counts: dict[tuple[str, str], dict[str, int]] = defaultdict(
+    # Account for the punctured grid: count non-OK rows per (condition, family,
+    # run-config) so a "best-over-bandwidth" taken over a subset is flagged, not
+    # hidden, and is not blamed on a different run configuration.
+    fail_counts: dict[tuple[Any, ...], dict[str, int]] = defaultdict(
         lambda: defaultdict(int)
     )
     for row in all_rows:
         status = str(row.get("status"))
         if status != "OK":
-            fail_counts[(str(row["condition"]), _transform_family(row))][status] += 1
+            key = (str(row["condition"]), _transform_family(row), _run_config_key(row))
+            fail_counts[key][status] += 1
 
     best_rows = _best_by_condition_family(ok_rows)
     for row in best_rows:
-        fc = fail_counts.get((str(row["condition"]), _transform_family(row)), {})
+        key = (str(row["condition"]), _transform_family(row), _run_config_key(row))
+        fc = fail_counts.get(key, {})
         row["n_failed_bandwidths"] = int(sum(fc.values()))
         if fc:
             row["partial"] = True
@@ -274,10 +293,12 @@ def main() -> None:
         print(
             f"\nWARNING: {total_fail} non-OK result row(s) excluded from the "
             "best-over-bandwidth selection (the σ grid is punctured for these "
-            "condition/transform families; their 'best' is over a SUBSET):"
+            "condition/transform/config families; their 'best' is over a SUBSET):"
         )
-        for (cond, fam), fc in sorted(fail_counts.items()):
-            print(f"  {cond} / {fam}: {dict(fc)}")
+        for (cond, fam, cfg), fc in sorted(
+            fail_counts.items(), key=lambda kv: str(kv[0])
+        ):
+            print(f"  {cond} / {fam} / {cfg}: {dict(fc)}")
 
     _print_best_table(best_rows)
     _print_contact_trends(best_rows)

@@ -5,6 +5,41 @@
 one seed, best-over-bandwidth — see limitations)  
 **Principle:** keep claims tied to measurements or mark them as hypotheses.
 
+## Current Conclusion (read this first)
+
+This is the reconciled, current view. The sections below it are a **dated
+chronological log**: they record what was believed at each step and are kept for
+provenance, so an individual older paragraph may state a view later refined here.
+When in doubt, this section wins.
+
+1. **The raw high-dimensional mark curse is real.** Raw per-contact amplitude
+   KDE marks collapse to the spatial prior once one electrode's mark
+   dimensionality reaches D≥16 — on the synthetic point-source simulator AND on
+   real MEArec biophysical templates (Neuropixels and polymer). No bandwidth
+   rescues it; it is a manifold/geometry mismatch, not a tuning artifact.
+2. **Conditionally-independent low-dimensional per-shank marks are the fix.**
+   Both dimensionality reduction (PCA-k) and a geometry-aware summary (physics,
+   ~4-D) avoid the collapse in our simulations.
+3. **PCA's status is regime-dependent — this is the point most easily
+   misread:**
+   - *In our simulations* (synthetic and MEArec-template), PCA on a per-shank
+     mark recovers (~3.2 cm). So PCA is **not** intrinsically broken.
+   - *On real recordings*, the empirical prior is that PCA on a single **lumped
+     high-dimensional** mark underperforms. We attribute this to nuisances we do
+     **not yet model** (common-mode/correlated noise, amplitude-scale variance,
+     within-unit drift, overlapping/non-separable units) — not to dimensionality
+     reduction per se.
+   - Therefore the recommended fix is **regroup into independent low-dim marks
+     first**; global PCA on a lumped mark is demoted because it is dominated by
+     that regrouping, not because PCA cannot reduce dimensions.
+4. **Physics/geometry features are preferred for interpretability/transfer, not
+   because they decode better.** On real MEArec templates physics ≈ PCA (an
+   earlier "physics is most robust" claim held only in the synthetic noise arm
+   and is corrected below).
+
+**Still open:** real-data realism (correlated noise + amplitude nuisance + drift
++ overlapping units in one arm); whether physics survives those better than PCA.
+
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 
 > **Scope/limitations (read first).** All numbers below are from ONE controlled
@@ -930,7 +965,9 @@ contacts into one over-the-ceiling mark. Cliff at the ceiling: 4/group works,
    contacts that you don't want to truncate to a peak group. Compress that
    detection to ~3-4 physical latents so each independent observation stays
    under the ceiling.
-3. PCA / global linear reduction is **dominated** by (1) and demoted.
+3. PCA / global linear reduction is **dominated** by (1) and demoted. (See
+   "Current Conclusion" at the top: this demotes PCA *on a lumped high-dim mark*,
+   not PCA per se — PCA on an already-regrouped per-shank mark recovers.)
 
 **Caveats to verify (real-data realism):** the 3.09 relies on (a) static
 per-unit profiles (no drift) so peak-group assignment is stable, and (b)

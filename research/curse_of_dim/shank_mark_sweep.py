@@ -125,7 +125,7 @@ def _logsumexp(x: np.ndarray, axis: int) -> np.ndarray:
 
 def _posterior_to_position_posterior(
     result,
-) -> tuple[np.ndarray, np.ndarray, float]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     # `acausal_posterior` is over `state_bins`; the aligned `position` coord gives
     # each bin's track location. `ClusterlessDecoder` is single-state, so there is
     # no `state` dimension to marginalize.
@@ -134,13 +134,13 @@ def _posterior_to_position_posterior(
     probabilities = np.asarray(posterior.values, dtype=float)
     probabilities = np.where(np.isfinite(probabilities), probabilities, 0.0)
     row_sums = probabilities.sum(axis=1, keepdims=True)
-    # Time bins whose posterior was entirely non-finite / zero get renormalized to
-    # an all-zero row -> decoded_map collapses to bins[0]. Surface the fraction so
-    # a partly-failed decode is not read as a clean RMSE.
+    # Time bins whose posterior was entirely non-finite / zero renormalize to an
+    # all-zero row; their MAP/mean position is undefined (argmax would collapse to
+    # bins[0]). Return the per-bin degenerate mask so the caller EXCLUDES these
+    # bins from error metrics rather than scoring an arbitrary bins[0] decode.
     degenerate = (row_sums[:, 0] <= 0.0) if row_sums.size else np.zeros(0, dtype=bool)
     probabilities = probabilities / np.where(row_sums > 0.0, row_sums, 1.0)
-    degenerate_bin_frac = float(np.mean(degenerate)) if degenerate.size else 0.0
-    return bins, probabilities, degenerate_bin_frac
+    return bins, probabilities, degenerate
 
 
 def _posterior_metrics(
@@ -315,15 +315,29 @@ def decode_and_score_shank_marks(
     decode_result = decoder.predict(sim.spike_times, features, time=decode_time)
     predict_seconds = _time.perf_counter() - predict_start
 
-    bins, probabilities, degenerate_bin_frac = _posterior_to_position_posterior(
-        decode_result
-    )
+    bins, probabilities, degenerate = _posterior_to_position_posterior(decode_result)
+    degenerate_bin_frac = float(np.mean(degenerate)) if degenerate.size else 0.0
     decoded_mean = probabilities @ bins
     decoded_map = bins[np.argmax(probabilities, axis=1)]
     true_position = np.interp(decode_time, position_time, sim.position[:, 0])
-    mean_error = decoded_mean - true_position
-    map_error = decoded_map - true_position
-    posterior = _posterior_metrics(bins, probabilities, true_position)
+    # Exclude degenerate (all-zero posterior) bins: their decoded position is
+    # undefined and would otherwise score an arbitrary bins[0] decode into RMSE.
+    valid = ~degenerate
+    if valid.any():
+        mean_error = (decoded_mean - true_position)[valid]
+        map_error = (decoded_map - true_position)[valid]
+        posterior = _posterior_metrics(bins, probabilities[valid], true_position[valid])
+    else:
+        # Whole decode degenerated -> NaN metrics (summarizer flags DEGENERATE).
+        nan_array = np.array([np.nan])
+        mean_error = nan_array
+        map_error = nan_array
+        posterior = {
+            "posterior_entropy_mean": float("nan"),
+            "hpd95_coverage": float("nan"),
+            "hpd_mass_at_true_median": float("nan"),
+            "true_position_log_posterior_mean": float("nan"),
+        }
 
     return SweepResult(
         condition=condition.name,

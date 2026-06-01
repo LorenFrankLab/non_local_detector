@@ -91,6 +91,12 @@ class FeatureTransform:
     components: list[np.ndarray] | None = None
 
     def __post_init__(self) -> None:
+        allowed = {"raw", "zscore", "pca", "whiten", "physics"}
+        if self.method not in allowed:
+            raise ValueError(
+                f"Unknown feature transform method {self.method!r}; "
+                f"expected one of {sorted(allowed)}"
+            )
         needs_stats = {"zscore", "pca", "whiten"}
         needs_components = {"pca", "whiten"}
         if self.method in {"raw", "physics"}:
