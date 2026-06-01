@@ -19,7 +19,10 @@ MEArec's own recording defaults select 50-300 uV units -- the real tetrode scale
 units just above threshold, so it only appears with a DENSE population. With
 N_UNITS=50 the marks reproduce real clusterless structure: a dominant ~100-150 uV
 near-threshold blob + a sparse higher-amplitude isolated-unit tail, with real
-cross-contact noise correlation (~0.76).
+cross-contact noise correlation (~0.73). The run is reproducible: MEArec's
+colored-noise floor and template placement both use the bare global np.random,
+so the generator deterministically scans seeds from 0 for the first that places
+N_UNITS (seed 6 for the default tetrode config) and records it in the npz meta.
 
 Saves a decoder-ready npz (spike_times, marks, true_position, channel_positions,
 fs) and prints realism diagnostics.
@@ -191,10 +194,36 @@ def main() -> None:
         rec["bursting"] = True  # bursting with per-spike amplitude/shape decrement
         rec["shape_mod"] = True
         rec["filter"] = True
-        rparams["seeds"] = dict.fromkeys(rparams.get("seeds", {}), 0)
-        recgen = mr.gen_recordings(
-            params=rparams, tempgen=tempgen, spgen=spgen, verbose=False, n_jobs=0
-        )
+        # MEArec's colored-noise floor AND its template-placement loop both draw
+        # from the bare *global* np.random, bypassing the seeds dict above, so the
+        # recording is non-deterministic unless we pin the global RNG here too.
+        # A fixed global seed makes the run reproducible, but some seeds make the
+        # placement of N_UNITS at min_dist fail outright -- so we deterministically
+        # scan seeds from 0 and take the first that succeeds, recording it for
+        # provenance. Template selection happens early in gen_recordings, so a
+        # failing seed fails fast.
+        recgen = None
+        for noise_seed in range(20):
+            rparams["seeds"] = dict.fromkeys(rparams.get("seeds", {}), noise_seed)
+            np.random.seed(noise_seed)
+            try:
+                recgen = mr.gen_recordings(
+                    params=rparams,
+                    tempgen=tempgen,
+                    spgen=spgen,
+                    verbose=False,
+                    n_jobs=0,
+                )
+                break
+            except RuntimeError as e:
+                if "could not be selected" not in str(e):
+                    raise
+        if recgen is None:
+            raise RuntimeError(
+                f"No seed in 0..19 could place {N_UNITS} units at min_dist="
+                f"{rparams['templates']['min_dist']}; use more templates or fewer units."
+            )
+        meta["noise_seed"] = noise_seed
 
         recordings = np.asarray(recgen.recordings)
         if recordings.shape[0] != np.asarray(recgen.channel_positions).shape[0]:
