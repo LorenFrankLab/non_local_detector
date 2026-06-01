@@ -14,7 +14,7 @@ import numpy as np
 from non_local_detector.environment import Environment
 
 
-@dataclass
+@dataclass(frozen=True, eq=False)
 class ClusterlessSimOutput:
     """Standard output format for clusterless simulations.
 
@@ -60,3 +60,54 @@ class ClusterlessSimOutput:
     spike_waveform_features: list[np.ndarray]
     environment: Environment
     bin_widths: np.ndarray | None = None
+
+    def __post_init__(self) -> None:
+        """Enforce the documented contract at construction time.
+
+        Catches simulator bugs (mismatched per-electrode lists, non-finite or
+        non-increasing times, ragged feature arrays) at the boundary instead of
+        deep inside a decoder, where the failure mode is opaque.
+        """
+        if len(self.spike_times) != len(self.spike_waveform_features):
+            raise ValueError(
+                "spike_times and spike_waveform_features must have one entry per "
+                f"electrode; got {len(self.spike_times)} and "
+                f"{len(self.spike_waveform_features)}"
+            )
+        for name in ("position_time", "position", "edges"):
+            array = getattr(self, name)
+            if not np.all(np.isfinite(array)):
+                raise ValueError(f"{name} must be finite (no NaN/inf)")
+        if self.edges.ndim != 1 or self.edges.size < 2:
+            raise ValueError("edges must be a 1-D array with at least two entries")
+        if not np.all(np.diff(self.edges) > 0):
+            raise ValueError("edges must be strictly increasing")
+        if len(self.position_time) != len(self.position):
+            raise ValueError(
+                "position_time and position must have the same length; got "
+                f"{len(self.position_time)} and {len(self.position)}"
+            )
+        for electrode, (times, features) in enumerate(
+            zip(self.spike_times, self.spike_waveform_features, strict=True)
+        ):
+            if times.shape[0] != features.shape[0]:
+                raise ValueError(
+                    f"Electrode {electrode}: spike_times has {times.shape[0]} "
+                    f"entries but spike_waveform_features has {features.shape[0]}"
+                )
+            if times.size and not np.all(np.isfinite(times)):
+                raise ValueError(f"Electrode {electrode}: spike_times must be finite")
+            if times.size > 1 and not np.all(np.diff(times) > 0):
+                raise ValueError(
+                    f"Electrode {electrode}: spike_times must be strictly increasing"
+                )
+            if features.size and not np.all(np.isfinite(features)):
+                raise ValueError(
+                    f"Electrode {electrode}: spike_waveform_features must be finite"
+                )
+        if self.bin_widths is not None:
+            expected = np.diff(self.edges)
+            if self.bin_widths.shape != expected.shape or not np.allclose(
+                self.bin_widths, expected
+            ):
+                raise ValueError("bin_widths must equal np.diff(edges)")

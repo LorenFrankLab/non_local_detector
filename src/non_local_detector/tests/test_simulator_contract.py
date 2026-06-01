@@ -8,9 +8,11 @@ invariants to catch regressions early.
 import numpy as np
 import pytest
 
+from non_local_detector.simulate._sim_contract import ClusterlessSimOutput
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.mearec_placefield_simulation import (
     FeatureTransform,
+    _strictly_increasing_times,
     apply_mark_transform,
     fit_mark_transform,
     load_npz_template_amplitudes,
@@ -18,7 +20,11 @@ from non_local_detector.simulate.mearec_placefield_simulation import (
     route_units_to_shanks_by_peak,
     split_template_amplitudes_by_shank,
 )
-from non_local_detector.simulate.probe_layouts import polymer_probe_layout
+from non_local_detector.simulate.probe_layouts import (
+    ProbeContact,
+    ProbeLayout,
+    polymer_probe_layout,
+)
 
 
 def test_shapes_and_lengths_per_electrode() -> None:
@@ -678,3 +684,143 @@ def test_realistic_noise_knobs_validate_and_change_output() -> None:
     )
     with pytest.raises(ValueError):
         make_mearec_placefield_run_data(**common, template_jitter_std=-1.0)
+
+
+def test_pca_whiten_training_mask_prevents_leakage() -> None:
+    """PCA/whiten components are fit on training rows only.
+
+    Fitting with an ``is_training`` mask must give the SAME parameters as fitting
+    on the explicitly-sliced training rows with no mask. Otherwise held-out rows
+    would leak into the learned subspace.
+    """
+    rng = np.random.default_rng(0)
+    features = [rng.normal(size=(60, 4)), rng.normal(size=(40, 4))]
+    masks = [np.arange(f.shape[0]) < (f.shape[0] // 2) for f in features]
+    train_only = [f[m] for f, m in zip(features, masks, strict=True)]
+
+    for method, kwargs in (("pca", {"n_components": 2}), ("whiten", {})):
+        masked = fit_mark_transform(
+            features, method=method, is_training=masks, **kwargs
+        )
+        sliced = fit_mark_transform(train_only, method=method, **kwargs)
+        assert masked.components is not None and sliced.components is not None
+        for shank in range(len(features)):
+            np.testing.assert_allclose(masked.mean[shank], sliced.mean[shank])
+            np.testing.assert_allclose(masked.scale[shank], sliced.scale[shank])
+            np.testing.assert_allclose(
+                masked.components[shank], sliced.components[shank]
+            )
+
+
+def test_apply_mark_transform_rejects_column_count_mismatch() -> None:
+    """A transform fit on D-column marks cannot be applied to a different D."""
+    fitted = fit_mark_transform([np.ones((10, 4))], method="zscore")
+    with pytest.raises(ValueError):
+        apply_mark_transform([np.ones((10, 3))], fitted)
+
+
+def test_amplitude_nuisance_changes_output_and_rejects_negative() -> None:
+    """Per-spike amplitude nuisance scales marks and must be non-negative."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
+    common = {"probe_layout": layout, "n_units_per_shank": 4, "n_runs": 1, "seed": 7}
+    base = make_mearec_placefield_run_data(**common)
+    jittered = make_mearec_placefield_run_data(**common, amplitude_nuisance_log_std=0.5)
+    assert not np.array_equal(
+        base.spike_waveform_features[0], jittered.spike_waveform_features[0]
+    )
+    with pytest.raises(ValueError):
+        make_mearec_placefield_run_data(**common, amplitude_nuisance_log_std=-0.1)
+
+
+def test_route_by_peak_contact_false_uses_positional_assignment() -> None:
+    """With ``route_by_peak_contact=False`` units keep their row-block shank.
+
+    Build an amplitude matrix whose PEAK contradicts the positional block order,
+    then confirm the two routing modes disagree (peak-routing follows the peak,
+    positional routing follows the row block) — i.e. the flag actually switches
+    behavior rather than being ignored.
+    """
+    full = polymer_probe_layout()
+    column_shank = np.asarray([c.shank_id for c in full.contacts])
+    n_per = 2
+    n_units = full.n_shanks * n_per
+    # Every unit peaks on shank 0, but row blocks span all shanks in order.
+    peak_col = int(np.flatnonzero(column_shank == full.shank_ids[0])[0])
+    amps = np.full((n_units, full.n_contacts), 0.1)
+    amps[:, peak_col] = 200.0
+
+    positional = make_mearec_placefield_run_data(
+        probe_layout=full,
+        unit_contact_amplitudes=amps,
+        n_units_per_shank=n_per,
+        n_runs=1,
+        seed=1,
+        route_by_peak_contact=False,
+    )
+    # Positional assignment must succeed and yield one stream per shank, even
+    # though every unit's peak is on shank 0 (which would starve peak-routing).
+    assert len(positional.spike_waveform_features) == full.n_shanks
+    with pytest.raises(ValueError, match="units peaking on it"):
+        make_mearec_placefield_run_data(
+            probe_layout=full,
+            unit_contact_amplitudes=amps,
+            n_units_per_shank=n_per,
+            n_runs=1,
+            seed=1,
+            route_by_peak_contact=True,
+        )
+
+
+def test_strictly_increasing_times_breaks_ties() -> None:
+    """Tied/decreasing spike times are nudged to a strictly increasing stream."""
+    # Called on an already-sorted stream (the simulator sorts first); ties within
+    # a sample interval are the case it must break.
+    times = np.asarray([0.0, 0.0, 0.0, 0.5, 0.5], dtype=float)
+    out = _strictly_increasing_times(times, sampling_frequency=1000.0)
+    assert np.all(np.diff(out) > 0)
+    # Nudges are tiny (sub-sample), so values stay essentially unchanged.
+    np.testing.assert_allclose(out, times, atol=1e-6)
+    # Degenerate sizes pass through unchanged.
+    np.testing.assert_array_equal(
+        _strictly_increasing_times(np.asarray([3.0]), 1000.0), [3.0]
+    )
+
+
+def test_feature_transform_rejects_inconsistent_fields() -> None:
+    """FeatureTransform forbids method/parameter combinations that disagree."""
+    with pytest.raises(ValueError):
+        FeatureTransform(method="pca", mean=[np.zeros(2)], scale=[np.ones(2)])
+    with pytest.raises(ValueError):
+        FeatureTransform(method="raw", mean=[np.zeros(2)])
+    with pytest.raises(ValueError):
+        FeatureTransform(method="zscore", mean=[np.zeros(2)])  # missing scale
+
+
+def test_probe_layout_rejects_duplicate_electrode_ids() -> None:
+    """Duplicate electrode ids would collapse amplitude columns -> rejected."""
+    dup = (
+        ProbeContact(electrode_id=0, shank_id=0, rel_x=0.0, rel_y=0.0),
+        ProbeContact(electrode_id=0, shank_id=0, rel_x=0.0, rel_y=-20.0),
+    )
+    with pytest.raises(ValueError, match="unique electrode_id"):
+        ProbeLayout(
+            probe_type="dup",
+            description="duplicate ids",
+            contact_size_um=10.0,
+            contact_side_numbering=True,
+            contacts=dup,
+        )
+
+
+def test_clusterless_sim_output_validates_contract() -> None:
+    """The contract dataclass rejects mismatched per-electrode lists."""
+    sim = make_simulated_run_data(sampling_frequency=500, track_height=100.0)
+    with pytest.raises(ValueError, match="one entry per electrode"):
+        ClusterlessSimOutput(
+            position_time=sim.position_time,
+            position=sim.position,
+            edges=sim.edges,
+            spike_times=sim.spike_times,
+            spike_waveform_features=sim.spike_waveform_features[:-1],
+            environment=sim.environment,
+        )

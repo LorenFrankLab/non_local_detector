@@ -37,6 +37,45 @@ _TETRODE_HALF_PITCH_UM = 6.25
 SubsampleMode = Literal["first", "even", "center", "dense", "wide"]
 
 
+def _within_shank_indices(
+    n_available: int, n_keep: int, mode: SubsampleMode
+) -> np.ndarray:
+    """Indices (into one shank's contacts) that a subsample keeps, in order.
+
+    Shared by both :meth:`ProbeLayout.subsample_column_indices` and
+    :meth:`ProbeLayout.subsample_contacts_per_shank` so they cannot drift. The
+    ``"even"`` (linspace) path can in principle collapse two samples onto the
+    same contact; we reject that explicitly rather than silently return a probe
+    with a duplicated contact.
+    """
+    if n_keep < 1:
+        raise ValueError("n_contacts_per_shank must be >= 1")
+    if n_keep > n_available:
+        raise ValueError(
+            f"Requested {n_keep} contacts per shank, but shank only has {n_available}"
+        )
+    # Normalize sweep-arm aliases while preserving the Literal type.
+    if mode == "dense":
+        mode = "even"
+    elif mode == "wide":
+        mode = "first"
+    if mode == "first":
+        inds = np.arange(n_keep)
+    elif mode == "even":
+        inds = np.linspace(0, n_available - 1, n_keep, dtype=int)
+    elif mode == "center":
+        start = (n_available - n_keep) // 2
+        inds = np.arange(start, start + n_keep)
+    else:
+        raise ValueError(f"Unknown subsample mode {mode!r}")
+    if np.unique(inds).size != inds.size:
+        raise ValueError(
+            f"Subsample mode {mode!r} selected duplicate contacts "
+            f"({n_keep} of {n_available}); this would collapse feature columns"
+        )
+    return inds
+
+
 @dataclass(frozen=True)
 class ProbeContact:
     """One recording contact on a simulated probe."""
@@ -57,6 +96,22 @@ class ProbeLayout:
     contact_size_um: float
     contact_side_numbering: bool
     contacts: tuple[ProbeContact, ...]
+
+    def __post_init__(self) -> None:
+        """Reject malformed geometries up front.
+
+        Duplicate ``electrode_id`` values would silently collapse amplitude
+        columns (``col_by_eid`` in :meth:`subsample_column_indices` is keyed by
+        electrode id), so a duplicate id must fail loudly here rather than
+        produce a quietly wrong template/feature alignment downstream.
+        """
+        if not self.contacts:
+            raise ValueError("ProbeLayout must have at least one contact")
+        electrode_ids = [c.electrode_id for c in self.contacts]
+        if len(set(electrode_ids)) != len(electrode_ids):
+            raise ValueError(
+                "ProbeLayout contacts must have unique electrode_id values"
+            )
 
     @property
     def n_contacts(self) -> int:
@@ -119,30 +174,10 @@ class ProbeLayout:
         template file) so it aligns with a subsampled layout across a
         contacts-per-shank sweep.
         """
-        if n_contacts_per_shank < 1:
-            raise ValueError("n_contacts_per_shank must be >= 1")
-        if mode == "dense":
-            mode = "even"
-        elif mode == "wide":
-            mode = "first"
         col_by_eid = {c.electrode_id: i for i, c in enumerate(self.contacts)}
         cols: list[int] = []
         for contacts in self.contacts_by_shank().values():
-            n_available = len(contacts)
-            if n_contacts_per_shank > n_available:
-                raise ValueError(
-                    f"Requested {n_contacts_per_shank} contacts per shank, but "
-                    f"shank {contacts[0].shank_id} only has {n_available}"
-                )
-            if mode == "first":
-                inds = np.arange(n_contacts_per_shank)
-            elif mode == "even":
-                inds = np.linspace(0, n_available - 1, n_contacts_per_shank, dtype=int)
-            elif mode == "center":
-                start = (n_available - n_contacts_per_shank) // 2
-                inds = np.arange(start, start + n_contacts_per_shank)
-            else:
-                raise ValueError(f"Unknown subsample mode {mode!r}")
+            inds = _within_shank_indices(len(contacts), n_contacts_per_shank, mode)
             cols.extend(col_by_eid[contacts[int(i)].electrode_id] for i in inds)
         return np.asarray(cols, dtype=int)
 
@@ -157,32 +192,9 @@ class ProbeLayout:
         The returned contacts are renumbered from zero so their order matches
         the feature-column order used by the simulator.
         """
-        if n_contacts_per_shank < 1:
-            raise ValueError("n_contacts_per_shank must be >= 1")
-        # Normalize sweep-arm aliases to the underlying selection mode while
-        # preserving the Literal type (a dict.get would widen it to str).
-        if mode == "dense":
-            mode = "even"
-        elif mode == "wide":
-            mode = "first"
-
         selected: list[ProbeContact] = []
         for contacts in self.contacts_by_shank().values():
-            n_available = len(contacts)
-            if n_contacts_per_shank > n_available:
-                raise ValueError(
-                    f"Requested {n_contacts_per_shank} contacts per shank, "
-                    f"but shank {contacts[0].shank_id} only has {n_available}"
-                )
-            if mode == "first":
-                inds = np.arange(n_contacts_per_shank)
-            elif mode == "even":
-                inds = np.linspace(0, n_available - 1, n_contacts_per_shank, dtype=int)
-            elif mode == "center":
-                start = (n_available - n_contacts_per_shank) // 2
-                inds = np.arange(start, start + n_contacts_per_shank)
-            else:
-                raise ValueError(f"Unknown subsample mode {mode!r}")
+            inds = _within_shank_indices(len(contacts), n_contacts_per_shank, mode)
             selected.extend(contacts[int(i)] for i in inds)
 
         renumbered = tuple(

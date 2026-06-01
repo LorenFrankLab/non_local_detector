@@ -62,9 +62,13 @@ class ShankMarkGroundTruth:
     contact_positions_by_shank_um: dict[int, np.ndarray]
 
 
-@dataclass
+@dataclass(frozen=True, eq=False)
 class MearecPlacefieldSimOutput(ClusterlessSimOutput):
-    """Decoder-ready shank-mark simulation plus ground-truth metadata."""
+    """Decoder-ready shank-mark simulation plus ground-truth metadata.
+
+    Frozen to match its base ``ClusterlessSimOutput`` (which validates the
+    decoder contract in ``__post_init__``); both are built in a single call.
+    """
 
     probe_layout: ProbeLayout | None = None
     ground_truth: ShankMarkGroundTruth | None = None
@@ -72,12 +76,48 @@ class MearecPlacefieldSimOutput(ClusterlessSimOutput):
 
 @dataclass(frozen=True)
 class FeatureTransform:
-    """Parameters used to transform shank-level mark features."""
+    """Parameters used to transform shank-level mark features.
+
+    The populated fields must agree with ``method`` so that ``method`` and the
+    parameters can never disagree (e.g. a ``"pca"`` transform with no
+    ``components``). ``__post_init__`` rejects such inconsistent states, since
+    they would otherwise surface only later as an opaque error in
+    :func:`apply_mark_transform`.
+    """
 
     method: FeatureMethod
     mean: list[np.ndarray] | None = None
     scale: list[np.ndarray] | None = None
     components: list[np.ndarray] | None = None
+
+    def __post_init__(self) -> None:
+        needs_stats = {"zscore", "pca", "whiten"}
+        needs_components = {"pca", "whiten"}
+        if self.method in {"raw", "physics"}:
+            if any(
+                field is not None for field in (self.mean, self.scale, self.components)
+            ):
+                raise ValueError(
+                    f"method={self.method!r} is parameter-free; mean/scale/components "
+                    "must all be None"
+                )
+            return
+        if self.method in needs_stats and (self.mean is None or self.scale is None):
+            raise ValueError(f"method={self.method!r} requires mean and scale")
+        if self.method in needs_components and self.components is None:
+            raise ValueError(f"method={self.method!r} requires components")
+        if self.method not in needs_components and self.components is not None:
+            raise ValueError(f"method={self.method!r} must not carry components")
+        lengths = {
+            len(field)
+            for field in (self.mean, self.scale, self.components)
+            if field is not None
+        }
+        if len(lengths) > 1:
+            raise ValueError(
+                "mean/scale/components must have one entry per shank (lengths "
+                f"disagree: {sorted(lengths)})"
+            )
 
 
 def amplitude_decay(
@@ -515,6 +555,23 @@ def make_mearec_placefield_run_data(
     """
     if n_units_per_shank < 1:
         raise ValueError("n_units_per_shank must be >= 1")
+    if sampling_frequency <= 0:
+        raise ValueError("sampling_frequency must be positive")
+    if n_runs < 1:
+        raise ValueError("n_runs must be >= 1")
+    if track_height <= 0:
+        raise ValueError("track_height must be positive")
+    if running_speed <= 0:
+        raise ValueError("running_speed must be positive")
+    if place_field_variance <= 0:
+        raise ValueError("place_field_variance must be positive")
+    if max_rate < 0:
+        raise ValueError("max_rate must be non-negative")
+    if space_constant_um <= 0:
+        raise ValueError("space_constant_um must be positive")
+    low, high = base_amplitude_range
+    if not (0 <= low <= high):
+        raise ValueError("base_amplitude_range must satisfy 0 <= low <= high")
     if contact_noise_std < 0:
         raise ValueError("contact_noise_std must be non-negative")
     if size_jitter_std < 0:

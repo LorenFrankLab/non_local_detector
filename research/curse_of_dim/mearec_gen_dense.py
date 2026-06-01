@@ -4,15 +4,20 @@ Run in a Python 3.11 env where NEURON < 9 has wheels (NEURON 9.0 fails to
 compile the BBP mods on py3.13). Example:
 
     uv run --no-project --python 3.11 \
-        --with "NEURON<9" --with MEArec --with LFPy --with numpy \
+        --with "NEURON<9" --with MEArec --with LFPy --with MEAutility --with numpy \
         python research/curse_of_dim/mearec_gen_dense.py tetrode 2 2
 
 Writes an .npz (amplitude profile per unit x contact, soma locations, contact
 positions) consumed by the main (py3.13) env without importing NEURON.
+
+Exits non-zero if template generation fails, so a CLI/CI caller is not misled by
+a stale .npz from a previous run.
 """
 
 import json
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -28,25 +33,26 @@ def main(probe: str, n_cells: int, n_per: int) -> None:
 
         cell_root = Path(mr.__file__).parent / "cell_models" / "bbp"
         models = sorted(p.name for p in cell_root.iterdir() if p.is_dir())[:n_cells]
-        import shutil
-        import tempfile
-
-        work = Path(tempfile.mkdtemp(prefix="gen_dense_"))
-        for m in models:
-            shutil.copytree(cell_root / m, work / m)
 
         params = mr.get_default_templates_params()
         params["probe"] = probe
         params["n"] = int(n_per)
         params["seed"] = 0
 
-        tempgen = mr.gen_templates(
-            cell_models_folder=str(work),
-            params=params,
-            n_jobs=1,
-            recompile=True,
-            verbose=False,
-        )
+        # TemporaryDirectory (not mkdtemp): the copied BBP cell models are
+        # cleaned up even if generation raises, so repeated runs do not leak
+        # hundreds of MB of /tmp.
+        with tempfile.TemporaryDirectory(prefix="gen_dense_") as work_str:
+            work = Path(work_str)
+            for m in models:
+                shutil.copytree(cell_root / m, work / m)
+            tempgen = mr.gen_templates(
+                cell_models_folder=str(work),
+                params=params,
+                n_jobs=1,
+                recompile=True,
+                verbose=False,
+            )
         templates = np.asarray(tempgen.templates)
         locations = np.asarray(tempgen.locations)
         if templates.ndim == 4:
@@ -93,6 +99,10 @@ def main(probe: str, n_cells: int, n_per: int) -> None:
         info.update(status="FAIL", error=repr(e), traceback=traceback.format_exc())
     SUMMARY.write_text(json.dumps(info, indent=2, default=str))
     print(info.get("status"), info.get("error", ""))
+    # Non-zero exit on failure so a shell/CI caller does not proceed against a
+    # stale .npz left from a previous successful run.
+    if info.get("status") != "OK":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

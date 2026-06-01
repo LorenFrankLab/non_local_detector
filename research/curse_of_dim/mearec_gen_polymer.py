@@ -16,14 +16,20 @@ Saves an .npz (amplitude (n_units, 128), contact_positions (128,3), probe) that
 contact and column-subsamples per shank).
 
     uv run --no-project --python 3.11 --with "NEURON<9" --with MEArec \
-        --with LFPy --with MEAutility --with numpy \
+        --with LFPy --with MEAutility --with pyyaml --with numpy \
         python research/curse_of_dim/mearec_gen_polymer.py 6 4
+
+Exits non-zero if template generation fails, so a CLI/CI caller is not misled by
+a stale .npz from a previous run.
 """
 
 import json
+import math
+import os
 import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -88,28 +94,43 @@ def main(n_per_cell: int, n_units_per_shank: int) -> None:
         import MEArec as mr
         import neuron
 
-        probe_name = "polymer_shank_32"
+        # Unique per-process probe name so two concurrent runs writing into the
+        # shared MEAutility electrodes dir cannot collide on (or clobber) each
+        # other's yaml; the finally block removes only this run's file.
+        probe_name = f"polymer_shank_32_{os.getpid()}_{uuid.uuid4().hex[:8]}"
         probe_yaml = _register_shank_probe(probe_name)
         info["registered_probe"] = probe_name
 
         cell_root = Path(mr.__file__).parent / "cell_models" / "bbp"
-        models = sorted(p.name for p in cell_root.iterdir() if p.is_dir())
-        work = Path(tempfile.mkdtemp(prefix="polymer_cells_"))
-        for m in models:
-            shutil.copytree(cell_root / m, work / m)
+        all_models = sorted(p.name for p in cell_root.iterdir() if p.is_dir())
+        # Copy only as many BBP cell models as needed to source `need` units
+        # (each model yields n_per_cell templates), plus a one-model margin for
+        # diversity. Avoids copying the full ~13-model set (hundreds of MB).
+        need = N_SHANKS * n_units_per_shank
+        n_models = min(
+            len(all_models), max(2, math.ceil(need / max(1, n_per_cell)) + 1)
+        )
+        models = all_models[:n_models]
+        info["cell_models_copied"] = n_models
 
         params = mr.get_default_templates_params()
         params["probe"] = probe_name
         params["n"] = int(n_per_cell)
         params["seed"] = 0
 
-        tempgen = mr.gen_templates(
-            cell_models_folder=str(work),
-            params=params,
-            n_jobs=1,
-            recompile=True,
-            verbose=False,
-        )
+        # TemporaryDirectory (not mkdtemp): the copied cell models are removed
+        # even if generation raises, so repeated runs do not leak /tmp.
+        with tempfile.TemporaryDirectory(prefix="polymer_cells_") as work_str:
+            work = Path(work_str)
+            for m in models:
+                shutil.copytree(cell_root / m, work / m)
+            tempgen = mr.gen_templates(
+                cell_models_folder=str(work),
+                params=params,
+                n_jobs=1,
+                recompile=True,
+                verbose=False,
+            )
         templates = np.asarray(tempgen.templates)
         if templates.ndim == 4:
             templates = templates[:, 0]
@@ -117,7 +138,6 @@ def main(n_per_cell: int, n_units_per_shank: int) -> None:
         info["per_shank_template_shape"] = list(shank_amp.shape)
 
         # Assemble 4 physically-independent shanks into the 128-contact layout.
-        need = N_SHANKS * n_units_per_shank
         if shank_amp.shape[0] < need:
             raise ValueError(f"need {need} units, MEArec produced {shank_amp.shape[0]}")
         rng = np.random.default_rng(0)
@@ -177,13 +197,23 @@ def main(n_per_cell: int, n_units_per_shank: int) -> None:
         info.update(status="FAIL", error=repr(e), traceback=traceback.format_exc())
     finally:
         # Remove only our own temporary probe yaml; never touch user files.
+        # WARN (don't swallow) on failure: a left-behind yaml in the shared
+        # MEAutility electrodes dir would otherwise silently pollute later runs.
         if probe_yaml is not None:
             try:
                 probe_yaml.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except OSError as cleanup_err:
+                info["cleanup_warning"] = (
+                    f"could not remove temporary probe yaml {probe_yaml}: "
+                    f"{cleanup_err!r}"
+                )
+                print(f"WARNING: {info['cleanup_warning']}", file=sys.stderr)
     SUMMARY.write_text(json.dumps(info, indent=2, default=str))
     print(info.get("status"), info.get("error", ""))
+    # Non-zero exit on failure so a shell/CI caller does not proceed against a
+    # stale .npz left from a previous successful run.
+    if info.get("status") != "OK":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

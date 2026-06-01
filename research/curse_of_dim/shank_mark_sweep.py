@@ -112,6 +112,8 @@ class SweepResult:
     amplitude_nuisance_log_std: float = 0.0
     template_jitter_std: float = 0.0
     template_source: str = "physics"
+    degenerate_bin_frac: float | None = None
+    error_type: str | None = None
 
 
 def _logsumexp(x: np.ndarray, axis: int) -> np.ndarray:
@@ -121,16 +123,24 @@ def _logsumexp(x: np.ndarray, axis: int) -> np.ndarray:
     return np.where(np.isfinite(max_x.squeeze(axis)), out, -np.inf)
 
 
-def _posterior_to_position_posterior(result) -> tuple[np.ndarray, np.ndarray]:
+def _posterior_to_position_posterior(
+    result,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    # `acausal_posterior` is over `state_bins`; the aligned `position` coord gives
+    # each bin's track location. `ClusterlessDecoder` is single-state, so there is
+    # no `state` dimension to marginalize.
     posterior = result["acausal_posterior"]
-    if "state" in posterior.dims:
-        posterior = posterior.sum("state")
     bins = np.asarray(result["position"].values, dtype=float)
     probabilities = np.asarray(posterior.values, dtype=float)
     probabilities = np.where(np.isfinite(probabilities), probabilities, 0.0)
     row_sums = probabilities.sum(axis=1, keepdims=True)
+    # Time bins whose posterior was entirely non-finite / zero get renormalized to
+    # an all-zero row -> decoded_map collapses to bins[0]. Surface the fraction so
+    # a partly-failed decode is not read as a clean RMSE.
+    degenerate = (row_sums[:, 0] <= 0.0) if row_sums.size else np.zeros(0, dtype=bool)
     probabilities = probabilities / np.where(row_sums > 0.0, row_sums, 1.0)
-    return bins, probabilities
+    degenerate_bin_frac = float(np.mean(degenerate)) if degenerate.size else 0.0
+    return bins, probabilities, degenerate_bin_frac
 
 
 def _posterior_metrics(
@@ -305,7 +315,9 @@ def decode_and_score_shank_marks(
     decode_result = decoder.predict(sim.spike_times, features, time=decode_time)
     predict_seconds = _time.perf_counter() - predict_start
 
-    bins, probabilities = _posterior_to_position_posterior(decode_result)
+    bins, probabilities, degenerate_bin_frac = _posterior_to_position_posterior(
+        decode_result
+    )
     decoded_mean = probabilities @ bins
     decoded_map = bins[np.argmax(probabilities, axis=1)]
     true_position = np.interp(decode_time, position_time, sim.position[:, 0])
@@ -343,6 +355,7 @@ def decode_and_score_shank_marks(
         mark_nn_median=diagnostics["mark_nn_median"],
         mark_nn_p90=diagnostics["mark_nn_p90"],
         mark_kde_ess_median=diagnostics["mark_kde_ess_median"],
+        degenerate_bin_frac=float(degenerate_bin_frac),
     )
 
 
@@ -544,6 +557,19 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 "to bypass (NOT recommended)."
             )
 
+    # Per-row provenance: shank-mark rows are labeled by what actually drove their
+    # amplitudes (npz templates vs the analytic physics model), so an
+    # --include-analytic run does not mislabel its analytic baseline rows.
+    shank_source = (
+        f"npz:{Path(args.template_npz).name}"
+        if template_amplitudes is not None
+        else "physics"
+    )
+    # Count conditions whose geometry actually matched the templates, so a
+    # --template-npz run that matched ZERO conditions fails loudly instead of
+    # silently decoding nothing with the templates.
+    matched_template_conditions = 0
+
     for seed in seeds:
         if len(seeds) > 1:
             print(f"SEED {seed}")
@@ -572,7 +598,11 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                     scaled_waveform_stds=args.scaled_waveform_stds,
                     pca_components=args.pca_components,
                 ):
-                    results.append(_run_one_result(sim, condition, spec, args, seed))
+                    results.append(
+                        _run_one_result(
+                            sim, condition, spec, args, seed, template_source="analytic"
+                        )
+                    )
 
         for condition, layout in _planned_conditions(args.quick):
             if condition_filter and condition.name not in condition_filter:
@@ -583,12 +613,14 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 if layout_pos.shape != template_positions.shape or not np.allclose(
                     layout_pos, template_positions, atol=1e-3
                 ):
-                    print(
-                        f"SKIP {condition.name}: --template-npz geometry "
-                        f"{list(template_positions.shape)} != layout "
-                        f"{list(layout_pos.shape)} (probe mismatch)"
+                    reason = (
+                        f"--template-npz geometry {list(template_positions.shape)} "
+                        f"!= layout {list(layout_pos.shape)} (probe mismatch)"
                     )
+                    print(f"SKIP {condition.name}: {reason}")
+                    results.append(_skipped_result(condition, seed, reason, args))
                     continue
+                matched_template_conditions += 1
             sim = _make_shank_mark_sim(
                 layout,
                 contacts_per_shank=condition.contacts_per_shank,
@@ -612,23 +644,67 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 scaled_waveform_stds=args.scaled_waveform_stds,
                 pca_components=args.pca_components,
             ):
-                results.append(_run_one_result(sim, condition, spec, args, seed))
+                results.append(
+                    _run_one_result(
+                        sim, condition, spec, args, seed, template_source=shank_source
+                    )
+                )
 
+    if template_amplitudes is not None and matched_template_conditions == 0:
+        raise ValueError(
+            f"--template-npz {args.template_npz} matched NONE of the requested "
+            "conditions' probe geometry, so nothing was decoded with the "
+            "templates. Restrict --condition to the matching probe (e.g. the "
+            "polymer conditions for a polymer .npz), or regenerate the templates "
+            "for the probe you intend to sweep."
+        )
     return results
 
 
-def _annotate_run_config(result: SweepResult, args: argparse.Namespace) -> None:
-    """Record run-configuration knobs on a result so the JSON is self-describing."""
+def _annotate_run_config(
+    result: SweepResult, args: argparse.Namespace, *, template_source: str
+) -> None:
+    """Record run-configuration knobs on a result so the JSON is self-describing.
+
+    ``template_source`` is supplied per-result (not derived from ``args``) so a
+    synthetic/analytic condition is never mislabeled as ``npz:...`` just because
+    ``--template-npz`` was passed for OTHER conditions in the same run.
+    """
     result.place_soma_coupling = args.place_soma_coupling
     result.max_visible_contacts = args.max_visible_contacts
     result.common_mode_noise_std = args.common_mode_noise_std
     result.amplitude_nuisance_log_std = args.amplitude_nuisance_log_std
     result.template_jitter_std = args.template_jitter_std
-    result.template_source = (
-        f"npz:{Path(args.template_npz).name}"
-        if getattr(args, "template_npz", None)
-        else "physics"
+    result.template_source = template_source
+
+
+def _skipped_result(
+    condition: SweepCondition, seed: int, reason: str, args: argparse.Namespace
+) -> SweepResult:
+    """A recorded SKIPPED row so the results JSON documents dropped conditions
+    (e.g. a --template-npz geometry mismatch) instead of only printing to stdout."""
+    result = SweepResult(
+        condition=condition.name,
+        layout=condition.layout_name,
+        simulator=condition.simulator,
+        transform="-",
+        transform_method="-",
+        n_components=None,
+        waveform_std=float("nan"),
+        status="SKIPPED",
+        seed=seed,
+        contacts_per_shank=condition.contacts_per_shank,
+        n_shanks=condition.n_shanks,
+        total_contacts=condition.total_contacts,
+        feature_dims=[],
+        n_spikes=0,
+        n_train_spikes=0,
+        error=reason,
     )
+    _annotate_run_config(
+        result, args, template_source=f"npz:{Path(args.template_npz).name}"
+    )
+    return result
 
 
 def _run_one_result(
@@ -637,6 +713,8 @@ def _run_one_result(
     spec: TransformSpec,
     args: argparse.Namespace,
     seed: int,
+    *,
+    template_source: str,
 ) -> SweepResult:
     try:
         result = decode_and_score_shank_marks(
@@ -659,9 +737,13 @@ def _run_one_result(
             f"ess={result.mark_kde_ess_median:7.2f} "
             f"pred={result.predict_seconds:6.2f}s"
         )
-        _annotate_run_config(result, args)
+        _annotate_run_config(result, args, template_source=template_source)
         return result
     except Exception as exc:  # noqa: BLE001 - sweep records failures as data
+        # Broad catch: record numerical failures AS DATA, but keep the exception
+        # TYPE so a systemic harness bug (e.g. every row KeyError) is visible in
+        # the JSON / summary rather than masquerading as a numerical failure.
+        # (KeyboardInterrupt/SystemExit are BaseException and still propagate.)
         print(f"{condition.name:22s} {spec.name:8s} FAIL {exc!r}")
         failure = SweepResult(
             condition=condition.name,
@@ -680,8 +762,9 @@ def _run_one_result(
             n_spikes=int(sum(times.size for times in sim.spike_times)),
             n_train_spikes=0,
             error=repr(exc),
+            error_type=type(exc).__name__,
         )
-        _annotate_run_config(failure, args)
+        _annotate_run_config(failure, args, template_source=template_source)
         return failure
 
 

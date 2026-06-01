@@ -38,10 +38,12 @@ NUMERIC_SUMMARY_FIELDS = (
 
 
 def _load_results(path: Path) -> list[dict[str, Any]]:
+    """Load ALL result rows (including FAIL/SKIPPED), so the caller can account
+    for a punctured bandwidth grid instead of silently dropping failures."""
     data = json.loads(path.read_text())
     if not isinstance(data, list):
         raise ValueError(f"Expected a list of records in {path}")
-    return [row for row in data if row.get("status") == "OK"]
+    return data
 
 
 def _transform_family(row: dict[str, Any]) -> str:
@@ -131,17 +133,20 @@ def _best_by_condition_family(rows: list[dict[str, Any]]) -> list[dict[str, Any]
         grouped[(str(row["condition"]), _transform_family(row))].append(row)
     best_rows = []
     for (_condition, _family), group in grouped.items():
-        best_rows.append(
-            min(
-                group,
-                key=lambda row: (
-                    float("inf") if row.get("rmse_map") is None else row["rmse_map"],
-                    float("inf")
-                    if row.get("median_abs_err_map") is None
-                    else row["median_abs_err_map"],
-                ),
-            )
+        best = min(
+            group,
+            key=lambda row: (
+                float("inf") if row.get("rmse_map") is None else row["rmse_map"],
+                float("inf")
+                if row.get("median_abs_err_map") is None
+                else row["median_abs_err_map"],
+            ),
         )
+        if best.get("rmse_map") is None:
+            # Every bandwidth in this family produced a non-finite RMSE: the
+            # "winner" is an arbitrary all-inf-keyed row. Flag it, don't pretend.
+            best = {**best, "status": "DEGENERATE"}
+        best_rows.append(best)
     return sorted(
         best_rows,
         key=lambda row: (
@@ -186,6 +191,8 @@ def _print_best_table(best_rows: list[dict[str, Any]]) -> None:
             f"{_format_float(row.get('p90_abs_err_map'))} "
             f"{_format_float(row.get('mark_kde_ess_median'))} "
             f"{_format_float(row.get('predict_seconds'), width=7, digits=2)}"
+            f"{'  *DEGENERATE*' if row.get('status') == 'DEGENERATE' else ''}"
+            f"{'  *PARTIAL(' + str(row.get('n_failed_bandwidths', 0)) + ' failed σ)*' if row.get('partial') else ''}"
         )
 
 
@@ -213,10 +220,16 @@ def _print_contact_trends(best_rows: list[dict[str, Any]]) -> None:
         last_rmse = last.get("rmse_map")
         if first_rmse is None or last_rmse is None:
             continue
+        # If either endpoint's σ grid was punctured/degenerate, the delta
+        # differences best-over-DIFFERENT subsets -> flag it, don't read as clean.
+        punctured = any(
+            r.get("partial") or r.get("status") == "DEGENERATE" for r in (first, last)
+        )
+        flag = "  *PARTIAL-GRID*" if punctured else ""
         print(
             f"{layout[:30]:30s} {family[:10]:10s} {n_shanks:6d} "
             f"{int(first['contacts_per_shank']):3d}->{int(last['contacts_per_shank']):3d} "
-            f"{float(last_rmse) - float(first_rmse):15.2f}"
+            f"{float(last_rmse) - float(first_rmse):15.2f}{flag}"
         )
 
 
@@ -236,8 +249,36 @@ def main() -> None:
     parser.add_argument("--output-json", type=Path)
     args = parser.parse_args()
 
-    rows = _load_results(args.input)
-    best_rows = _best_by_condition_family(rows)
+    all_rows = _load_results(args.input)
+    ok_rows = [row for row in all_rows if row.get("status") == "OK"]
+
+    # Account for the punctured grid: count non-OK rows per (condition, family)
+    # so a "best-over-bandwidth" taken over a subset is flagged, not hidden.
+    fail_counts: dict[tuple[str, str], dict[str, int]] = defaultdict(
+        lambda: defaultdict(int)
+    )
+    for row in all_rows:
+        status = str(row.get("status"))
+        if status != "OK":
+            fail_counts[(str(row["condition"]), _transform_family(row))][status] += 1
+
+    best_rows = _best_by_condition_family(ok_rows)
+    for row in best_rows:
+        fc = fail_counts.get((str(row["condition"]), _transform_family(row)), {})
+        row["n_failed_bandwidths"] = int(sum(fc.values()))
+        if fc:
+            row["partial"] = True
+
+    total_fail = sum(int(sum(fc.values())) for fc in fail_counts.values())
+    if total_fail:
+        print(
+            f"\nWARNING: {total_fail} non-OK result row(s) excluded from the "
+            "best-over-bandwidth selection (the σ grid is punctured for these "
+            "condition/transform families; their 'best' is over a SUBSET):"
+        )
+        for (cond, fam), fc in sorted(fail_counts.items()):
+            print(f"  {cond} / {fam}: {dict(fc)}")
+
     _print_best_table(best_rows)
     _print_contact_trends(best_rows)
     if args.output_json is not None:
