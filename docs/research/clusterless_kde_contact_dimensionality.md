@@ -88,11 +88,13 @@ Caveats: harsh single realism point (overlap 0.5, hash 30/s ≈ 83% hash, sparse
 top-3), 3 seeds, best-over-bandwidth (optimistic); not yet validated against real
 recordings, and within-unit drift is still not modeled.
 
-**Still open:** (a) the Neuropixels **MEArec** arm needs templates regenerated on
-the harness probe geometry (the prior npz was a linear probe — see the geometry
-caveat in that section); (b) a realism *gradient* (sweep hash/overlap strength) +
-seed-CIs, and validation against real recordings; (c) within-unit **drift** is
-still unmodeled.
+**Still open:** ~~(a) the Neuropixels MEArec arm~~ **DONE** —
+`mearec_gen_neuropixels.py` generates geometry-consistent templates and the
+CLEAN arm reproduces the three-regime curse (see "MEArec-validated sweep"); only
+caveat is partial soma coverage (bottom ~half) that elevates the small-D numbers,
+fixable with a wider soma region. (b) a realism *gradient* (sweep hash/overlap
+strength) + seed-CIs, and validation against real recordings; (c) within-unit
+**drift** is still unmodeled.
 
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 
@@ -288,20 +290,34 @@ not clearly out-decode PCA.)
 
 ## MEArec-validated sweep (real biophysical templates)
 
-> **⚠️ Geometry caveat (added 2026-06-01, hardened harness).** The hardened
-> harness's probe-geometry guard revealed that this Neuropixels MEArec npz is a
-> **single-column linear** MEArec NP-128 probe (all contacts at x≈0, ~1284 µm
-> span), while the harness `neuropixels_probe_layout()` is a **2-column
-> staggered** design. The two do not match (max contact offset 1284 µm). The
-> earlier run decoded these templates on the *wrong* contact positions. The
-> **amplitude-only** transforms (raw / zscore / whiten / PCA) still demonstrate
-> the curse — they never use positions, so "raw collapses at D≥16, PCA recovers"
-> stands — but the **physics rows here are position-inconsistent** and should not
-> be trusted. The **polymer MEArec run below is geometry-consistent** (templates
-> generated on the harness's own polymer geometry) and is the trustworthy
-> real-template anchor; the synthetic NP grid is consistent by construction.
-> Re-running this arm now (with the guard) requires regenerating NP templates on
-> the harness geometry — see "Open / next."
+> **✅ Geometry caveat RESOLVED (2026-06-01).** The earlier Neuropixels MEArec
+> npz was a **single-column linear** MEArec NP-128 probe, mismatched with the
+> harness's **2-column staggered** `neuropixels_probe_layout()`, so the guard
+> skipped it. `mearec_gen_neuropixels.py` now registers the harness geometry as a
+> custom MEAutility probe and generates templates on it (verified: npz contact
+> positions match the layout exactly). The geometry-consistent run below
+> reproduces the three-regime curse, so the NP arm is now a trustworthy
+> real-template anchor alongside polymer.
+>
+> **Geometry-consistent NP-MEArec, CLEAN** (130 biophysical units, 8 units/shank,
+> 3 seeds, best-over-bandwidth MAP RMSE cm; `degenerate_bin_frac` ≈ 0):
+>
+> | per-shank D | raw | zscore | whiten | pca2 | pca4 | pca8 | physics |
+> |---|---|---|---|---|---|---|---|
+> | 16 | **72** | 7.2 | 7.3 | 7.4 | 6.7 | 7.1 | 17.3 |
+> | 32 | **72** | **72** | **72** | 11.7 | 7.0 | 6.7 | 11.4 |
+> | 64 | **72** | **72** | **72** | 5.9 | 5.7 | 6.8 | 5.7 |
+> | 128 | **72** | **72** | **72** | 3.4 | 3.2 | 3.4 | 3.3 |
+>
+> Same three regimes as polymer/synthetic: raw collapses at D≥16; per-dimension
+> standardization (zscore/whiten) collapses at D≥32 on this single dense shank;
+> only **dimensionality reduction (PCA-k) or geometry (physics)** decode through
+> 128 contacts (~3.2–3.4 cm). Caveats: the soma box covered only the **bottom
+> ~half** of the probe (35/128 distinct peak contacts), which elevates the
+> small-D numbers (1×8 decodes poorly, D=16–64 floor ~6–7 vs ~3.3 at 128); a
+> wider soma region would sharpen them. The **realistic** single-128-shank arm is
+> the hardest regime (heavy hash on one undecomposed stream) and is mostly
+> degraded, with per-contact `zscore` the surprising survivor at 1×128 (~4 cm).
 
 All sweeps above use the synthetic point-source simulator. To validate on REAL
 MEArec templates, `shank_mark_sweep.py --template-npz <amplitudes.npz>` loads a
