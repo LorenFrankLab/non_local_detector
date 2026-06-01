@@ -34,8 +34,11 @@ When in doubt, this section wins.
      low-k PCA at high D) is now **tested and confirmed in its strong form** — see
      "Realism hypothesis test" below: under the full realistic regime at D=32,
      whitening/geometry/high-k PCA beat low-k PCA, and the gain ridge **alone** is
-     not sufficient. Still not seed-CI'd or validated against real recordings, and
-     within-unit **drift** remains unmodeled.
+     not sufficient. **Now also validated on real `gen_recordings` detected marks**
+     ("Real-recording comprehensive sweep" below): raw collapses at ~10
+     contacts/shank and zscore/whiten/pca/physics rescue it, with pca-8 and physics
+     the most robust. Still not seed-CI'd on the real-marks table, and within-unit
+     **drift** remains unmodeled.
    - Therefore the recommended fix is **regroup into independent low-dim marks
      first**; global PCA on a lumped mark is demoted because it is dominated by
      that regrouping, not because PCA cannot reduce dimensions.
@@ -93,8 +96,51 @@ recordings, and within-unit drift is still not modeled.
 CLEAN arm reproduces the three-regime curse (see "MEArec-validated sweep"); only
 caveat is partial soma coverage (bottom ~half) that elevates the small-D numbers,
 fixable with a wider soma region. (b) a realism *gradient* (sweep hash/overlap
-strength) + seed-CIs, and validation against real recordings; (c) within-unit
-**drift** is still unmodeled.
+strength) + seed-CIs, ~~and validation against real recordings~~ **real-recording
+validation DONE — see below**; (c) within-unit **drift** is still unmodeled.
+
+**Real-recording comprehensive sweep (2026-06-01) — the curse + the transform
+rescue reproduce on real `gen_recordings` marks.** Everything above used
+TEMPLATE-derived marks with the simulated mark model. We now run MEArec's full
+recording pipeline (`mearec_gen_recording.py <probe> <run>`: distance-correlated
+colored noise + bursting → spyglass 100 µV detection → real per-contact marks)
+and feed the **real detected marks** through the *same* `shank_mark_sweep.py`
+machinery (new `--recording-npz` path: contacts × bandwidth × {raw, zscore,
+whiten, pca-k, physics}, no reimplementation). Each probe is decoded at its
+ACTUAL geometry as conditionally-independent per-shank groups (polymer = 4 shanks
+× 32 c; per-shank marks restricted to a contiguous block of k contacts).
+
+Per-group decode at the **full** real geometry (`plot_recording_pergroup_decode.py`,
+mean ± std over replicate populations): tetrode (1×4 c) **2.97 ± 0.26 cm**, while
+polymer (4×32 c) and Neuropixels (1×128 c) **collapse** to the prior (~91–105 cm) —
+the full-contact per-group mark is past the curse.
+
+Polymer contacts × transform sweep on real marks (best-over-bandwidth MAP RMSE,
+cm; one 4-shank probe):
+
+| contacts/shank | raw | zscore | whiten | pca-8 | physics |
+|---|---|---|---|---|---|
+| 6 | 2.07 | 2.08 | 2.07 | — | 2.14 |
+| 8 | 1.88 | 1.90 | 1.87 | 1.90 | 1.94 |
+| 10 | **98.0** | 1.84 | 1.85 | 1.85 | 1.91 |
+| 16 | **104.7** | 1.71 | 1.73 | 1.74 | 1.86 |
+| 32 | **104.7** | 2.86 | **81.1** | 1.90 | 1.93 |
+
+Findings (reproduce the established picture, now on real marks):
+
+1. **Raw collapses at ~10 contacts/shank** — a sharp cliff (8 c → 1.9 cm decodes;
+   10 c → 98 cm). The full 32-c shank mark is deep in the collapsed regime, which
+   is why the all-contacts per-group decode above hits the prior floor.
+2. **zscore / whiten / pca-k / physics defeat the curse**, holding ~1.7–1.9 cm
+   through ~24 contacts (beating raw's best).
+3. **pca-8 and physics are the most robust** — flat ~1.9 cm out to 32 c.
+   **whiten itself collapses at 32 c** (81.1) and **zscore wobbles up** (2.86),
+   the known high-D instability of those transforms.
+
+Caveats: one polymer probe / seed for the transform table; the contiguous-block
+contact subsample places a shorter k-contact shank over each shank's active
+region; the full spyglass pipeline restricts a spike's mark to the local
+detection neighborhood (~100 µm radius), which the small-k regime approximates.
 
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 

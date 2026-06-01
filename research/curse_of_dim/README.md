@@ -24,7 +24,7 @@ contact counts). See the canonical doc for the full, regime-by-regime picture.
 
 | Script | Purpose |
 |---|---|
-| `shank_mark_sweep.py` | Main experiment. Sweeps contacts-per-shank for the polymer / Neuropixels / tetrode layouts; fits feature transforms (raw / pca / whiten / physics) on encoding spikes only; decodes held-out bins; writes JSON with accuracy, calibration, mark-space NN distances, and effective KDE sample size. **`--template-npz` is REQUIRED** (the synthetic point-source model was removed — see below). `--bandwidth-sweep` adds the σ grid. |
+| `shank_mark_sweep.py` | Main experiment. Sweeps contacts-per-shank for the polymer / Neuropixels / tetrode layouts; fits feature transforms (raw / pca / whiten / physics) on encoding spikes only; decodes held-out bins; writes JSON with accuracy, calibration, mark-space NN distances, and effective KDE sample size. **`--template-npz` is REQUIRED** (the synthetic point-source model was removed — see below). `--bandwidth-sweep` adds the σ grid. **`--recording-npz <shank npz…>`** instead runs the *same* grid on REAL `gen_recordings` detected marks (bypasses the simulator): polymer runs group into 4-shank probes, tetrode/NP runs are single-shank replicates; per-shank marks are restricted to a contiguous block of `--contacts` k. |
 | `summarize_shank_mark_sweep.py` | Reduce a sweep JSON to per-condition best-over-bandwidth summaries. |
 | `plot_polymer_marks_and_decode.py` | Visualize an 8-channel polymer shank's clusterless marks (real MEArec templates) and a held-out decode. |
 | `plot_realistic_marks.py` | Render a tetrode lower-triangular mark matrix with the realism knobs on (hash + shared gain + unit overlap) to compare against a real tetrode observation model. |
@@ -132,6 +132,19 @@ uv run python research/curse_of_dim/plot_recording_pergroup_decode.py \
     research/curse_of_dim/_cache/recording_marks_tetrode_r*.npz \
     research/curse_of_dim/_cache/recording_marks_polymer_shank_r*.npz \
     research/curse_of_dim/_cache/recording_marks_neuropixels_r*.npz
+
+# Comprehensive contacts x bandwidth x transform grid on the REAL marks, through
+# the canonical shank_mark_sweep harness (raw collapses at ~10 c/shank;
+# zscore/whiten/pca/physics rescue; pca-8/physics most robust).
+uv run python research/curse_of_dim/shank_mark_sweep.py \
+    --recording-npz research/curse_of_dim/_cache/recording_marks_polymer_shank_r0.npz \
+        research/curse_of_dim/_cache/recording_marks_polymer_shank_r1.npz \
+        research/curse_of_dim/_cache/recording_marks_polymer_shank_r2.npz \
+        research/curse_of_dim/_cache/recording_marks_polymer_shank_r3.npz \
+    --bandwidth-sweep --contacts 2,4,6,8,10,12,14,16,20,24,28,32 \
+    --output research/curse_of_dim/_results_real_marks_polymer.json
+uv run python research/curse_of_dim/summarize_shank_mark_sweep.py \
+    research/curse_of_dim/_results_real_marks_polymer.json
 ```
 
 ## Notes

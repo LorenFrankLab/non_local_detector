@@ -19,9 +19,11 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import re
 import time as _time
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 import numpy as np
@@ -182,15 +184,22 @@ def _fit_apply_transform(
     training_masks: list[np.ndarray],
 ) -> list[np.ndarray]:
     if spec.method == "physics":
-        if not isinstance(sim, MearecPlacefieldSimOutput) or sim.ground_truth is None:
-            raise ValueError("physics transform requires MearecPlacefieldSimOutput")
-        if sim.probe_layout is None:
+        # Duck-typed: any sim exposing ground-truth contact positions + a probe
+        # layout works (the template MearecPlacefieldSimOutput and the real-marks
+        # adapter both do), so physics runs on real recording marks too.
+        ground_truth = getattr(sim, "ground_truth", None)
+        probe_layout = getattr(sim, "probe_layout", None)
+        if ground_truth is None:
+            raise ValueError(
+                "physics transform requires ground-truth contact positions"
+            )
+        if probe_layout is None:
             raise ValueError("physics transform requires probe_layout")
         physics_features = apply_mark_transform(
             sim.spike_waveform_features,
             FeatureTransform(method="physics"),
-            contact_positions_by_shank_um=sim.ground_truth.contact_positions_by_shank_um,
-            shank_ids=sim.probe_layout.shank_ids,
+            contact_positions_by_shank_um=ground_truth.contact_positions_by_shank_um,
+            shank_ids=probe_layout.shank_ids,
         )
         zscore = fit_mark_transform(
             physics_features,
@@ -537,7 +546,129 @@ def _planned_conditions(quick: bool) -> list[tuple[SweepCondition, ProbeLayout |
     return conditions
 
 
+def _contiguous_k(
+    marks: np.ndarray, positions: np.ndarray, k: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """A contiguous block of k contacts (the most-energy window along the shank);
+    returns the subsampled (marks, positions) so physics positions stay aligned."""
+    if k >= marks.shape[1]:
+        return marks, positions
+    order = np.argsort(positions[:, 1])  # contacts ordered along the shank
+    energy = marks.sum(axis=0)[order]
+    window = np.array([energy[i : i + k].sum() for i in range(len(order) - k + 1)])
+    cols = order[int(window.argmax()) : int(window.argmax()) + k]
+    return marks[:, cols], positions[cols]
+
+
+def _real_marks_run(path: str) -> int:
+    match = re.search(r"_r(\d+)\.npz$", str(path))
+    return int(match.group(1)) if match else 0
+
+
+def _real_marks_probes(
+    npz_paths: list[str],
+) -> tuple[np.ndarray, np.ndarray, list[tuple[str, int, list]]]:
+    """Group recording npz into replicate probes by geometry. polymer-shank:
+    consecutive groups of 4 runs = one probe's conditionally-independent shanks;
+    tetrode/neuropixels: each run = a single-shank replicate probe. All runs share
+    one trajectory (one animal). Returns (position_time, position, probes) where
+    probes is a list of (probe_name, replicate_index, [per-shank (times, marks,
+    positions)])."""
+    by_probe: dict[str, list[tuple]] = {}
+    position_time = position = None
+    for path in sorted(npz_paths, key=_real_marks_run):
+        with np.load(path, allow_pickle=True) as data:
+            probe = str(json.loads(str(data["meta"])).get("probe", "unknown"))
+            by_probe.setdefault(probe, []).append(
+                (
+                    np.asarray(data["spike_times"], dtype=float),
+                    np.asarray(data["marks"], dtype=float),
+                    np.asarray(data["channel_positions"], dtype=float)[:, :2],
+                )
+            )
+            if position_time is None:
+                position_time = np.asarray(data["position_time"], dtype=float)
+                position = np.asarray(data["position"], dtype=float)
+    probes: list[tuple[str, int, list]] = []
+    for probe, shanks in by_probe.items():
+        per_probe = 4 if probe == "polymer-shank" else 1
+        for replicate, start in enumerate(range(0, len(shanks), per_probe)):
+            chunk = shanks[start : start + per_probe]
+            if len(chunk) == per_probe:
+                probes.append((probe, replicate, chunk))
+    if position_time is None:
+        raise ValueError("no --recording-npz files provided")
+    return position_time, position, probes
+
+
+def _make_real_marks_sim(
+    position_time: np.ndarray, position: np.ndarray, shanks: list, k: int
+) -> SimpleNamespace:
+    """A ClusterlessSimOutput-shaped adapter from real per-shank marks, each
+    shank's mark restricted to a contiguous block of k contacts. Duck-typed: it
+    exposes only the attributes decode_and_score_shank_marks / the transforms read."""
+    spike_times, features, positions_by_shank = [], [], {}
+    for i, (times, marks, positions) in enumerate(shanks):
+        marks_k, positions_k = _contiguous_k(marks, positions, k)
+        spike_times.append(times)
+        features.append(marks_k)
+        positions_by_shank[i] = positions_k
+    return SimpleNamespace(
+        position_time=position_time,
+        position=position.reshape(-1, 1),
+        spike_times=spike_times,
+        spike_waveform_features=features,
+        ground_truth=SimpleNamespace(contact_positions_by_shank_um=positions_by_shank),
+        probe_layout=SimpleNamespace(shank_ids=tuple(range(len(shanks)))),
+    )
+
+
+def _run_real_marks_sweep(args: argparse.Namespace) -> list[SweepResult]:
+    """Sweep contacts x bandwidth x transforms on REAL gen_recordings marks,
+    reusing the same transform/scoring machinery as the template path. Each probe
+    is decoded at its real geometry; per-shank marks are restricted to a contiguous
+    block of `contacts_per_shank` contacts (a shorter k-contact shank)."""
+    results: list[SweepResult] = []
+    position_time, position, probes = _real_marks_probes(args.recording_npz)
+    contacts = args.contacts or (2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32)
+    for probe, replicate, shanks in probes:
+        n_shanks = len(shanks)
+        n_contacts = int(shanks[0][1].shape[1])
+        for k in [c for c in contacts if c <= n_contacts]:
+            sim = _make_real_marks_sim(position_time, position, shanks, k)
+            condition = SweepCondition(
+                name=f"{probe}_{n_shanks}x{k}",
+                layout_name=probe,
+                contacts_per_shank=k,
+                n_shanks=n_shanks,
+                total_contacts=n_shanks * k,
+                simulator="real_marks",
+            )
+            for spec in _transform_specs(
+                k,
+                include_physics=True,
+                bandwidth_sweep=args.bandwidth_sweep,
+                raw_waveform_stds=args.raw_waveform_stds,
+                scaled_waveform_stds=args.scaled_waveform_stds,
+                pca_components=args.pca_components,
+            ):
+                results.append(
+                    _run_one_result(
+                        sim,  # type: ignore[arg-type]  # duck-typed sim adapter
+                        condition,
+                        spec,
+                        args,
+                        replicate,
+                        template_source=f"recording:{probe}",
+                    )
+                )
+    return results
+
+
 def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
+    # Real detected marks bypass the template -> simulated-mark path entirely.
+    if getattr(args, "recording_npz", None):
+        return _run_real_marks_sweep(args)
     results: list[SweepResult] = []
     condition_filter = set(args.condition or [])
     seeds = args.seeds if args.seeds is not None else (args.seed,)
@@ -840,6 +971,25 @@ def main() -> None:
         "--allow-unchecked-template-geometry",
         action="store_true",
         help="Allow a --template-npz without contact_positions (skips the guard).",
+    )
+    parser.add_argument(
+        "--recording-npz",
+        nargs="+",
+        default=None,
+        help=(
+            "Decode REAL gen_recordings detected marks instead of template-"
+            "simulated marks (bypasses the simulator). Pass per-shank npz from "
+            "mearec_gen_recording.py: polymer-shank runs are grouped into 4-shank "
+            "probes; tetrode/neuropixels runs are single-shank replicate probes. "
+            "Sweeps the same contacts x bandwidth x transform grid."
+        ),
+    )
+    parser.add_argument(
+        "--contacts",
+        type=_parse_int_tuple,
+        default=None,
+        help="Contacts-per-shank grid for --recording-npz (contiguous block per "
+        "shank). Default: 2,4,6,8,10,12,14,16,20,24,28,32.",
     )
     parser.add_argument(
         "--common-mode-noise-std",
