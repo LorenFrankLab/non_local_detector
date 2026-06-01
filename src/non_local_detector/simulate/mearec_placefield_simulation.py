@@ -348,6 +348,26 @@ def _strictly_increasing_times(
     return adjusted
 
 
+def _sparsify_template_rows(
+    template_amplitudes: np.ndarray, max_visible_contacts: int
+) -> np.ndarray:
+    """Keep only each unit's strongest ``max_visible_contacts`` contacts.
+
+    Mimics real polymer recordings where a spike is visible on only a few
+    contacts; all other contacts are zeroed in the clean template (they then
+    carry only additive contact noise downstream). Operates per row (unit).
+    """
+    amplitudes = np.asarray(template_amplitudes, dtype=float)
+    n_contacts = amplitudes.shape[1]
+    if max_visible_contacts >= n_contacts:
+        return amplitudes
+    sparse = np.zeros_like(amplitudes)
+    keep = np.argsort(np.abs(amplitudes), axis=1)[:, -max_visible_contacts:]
+    rows = np.arange(amplitudes.shape[0])[:, None]
+    sparse[rows, keep] = amplitudes[rows, keep]
+    return sparse
+
+
 def make_mearec_placefield_run_data(
     *,
     probe_layout: ProbeLayout | None = None,
@@ -370,6 +390,8 @@ def make_mearec_placefield_run_data(
     size_jitter_std: float = 0.1,
     contact_noise_std: float = 5.0,
     detection_threshold: float = 0.0,
+    place_soma_coupling: Literal["ordered", "shuffled"] = "ordered",
+    max_visible_contacts: int | None = None,
     mearec_h5_path: str | Path | None = None,
     template_amplitudes: list[np.ndarray] | None = None,
     seed: int | None = 0,
@@ -391,6 +413,10 @@ def make_mearec_placefield_run_data(
         raise ValueError("contact_noise_std must be non-negative")
     if size_jitter_std < 0:
         raise ValueError("size_jitter_std must be non-negative")
+    if place_soma_coupling not in ("ordered", "shuffled"):
+        raise ValueError("place_soma_coupling must be 'ordered' or 'shuffled'")
+    if max_visible_contacts is not None and max_visible_contacts < 1:
+        raise ValueError("max_visible_contacts must be >= 1 when set")
     if mearec_h5_path is not None and template_amplitudes is not None:
         raise ValueError(
             "Provide either mearec_h5_path or template_amplitudes, not both"
@@ -416,6 +442,12 @@ def make_mearec_placefield_run_data(
         n_shanks=n_shanks,
         track_height=track_height,
     )
+    if place_soma_coupling == "shuffled":
+        # Break the (default) monotonic place-field <-> soma-depth coupling so a
+        # unit's track tuning is independent of its probe location. Permuting the
+        # place centers across units keeps full track coverage but removes the
+        # geometry<->position correlation that otherwise flatters PCA/physics.
+        unit_place_centers = setup_rng.permutation(unit_place_centers)
     unit_soma_positions = _make_unit_soma_positions(
         layout,
         unit_shank_ids,
@@ -471,6 +503,12 @@ def make_mearec_placefield_run_data(
         unit_base_amplitudes = np.concatenate(
             [templates.max(axis=1) for templates in shank_template_amplitudes]
         )
+
+    if max_visible_contacts is not None:
+        shank_template_amplitudes = [
+            _sparsify_template_rows(templates, max_visible_contacts)
+            for templates in shank_template_amplitudes
+        ]
 
     n_samples = int(n_runs * sampling_frequency * 2 * track_height / running_speed)
     position_time = simulate_time(n_samples, sampling_frequency)

@@ -1,10 +1,17 @@
 # Clusterless KDE Contact Dimensionality Notes
 
 **Started:** 2026-05-31  
-**Status:** comprehensive contacts × bandwidth × transform × PCA-k sweep complete  
+**Status:** comprehensive sweep + adversarial ablation complete (one simulator,
+one seed, best-over-bandwidth — see limitations)  
 **Principle:** keep claims tied to measurements or mark them as hypotheses.
 
-## Comprehensive Sweep — Three-Regime Picture (definitive)
+## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
+
+> **Scope/limitations (read first).** All numbers below are from ONE controlled
+> point-source simulator, ONE seed, and the BEST bandwidth per transform
+> (optimistic). They establish a real failure mode for raw high-dimensional
+> ambient KDE marks and the right modeling direction; they do **not** prove that
+> PCA works on real polymer data — see "What this does and does not establish."
 
 Full grid (`shank_mark_sweep.py --bandwidth-sweep --pca-components 2,3,4,5,6,8,12,16`,
 seed 7, n-runs 4): every condition × bandwidth × {raw, zscore, whiten, PCA-k,
@@ -45,21 +52,88 @@ not the lever.
    ~4 dims) decodes robustly (~3.3), independent of total contacts (works
    through 128). → see H1/H3/H4.
 
-**Two corollaries:**
+**Mechanism of the transforms (corrected — matches the implementation).** The
+`pca`/`zscore`/`whiten` transforms first **z-score the input contact dimensions**
+(`fit_mark_transform`), then PCA applies an **orthonormal projection to k**
+components — it does NOT rescale PC scores by singular values. So PCA = *per-input
+standardization* (fixes the D=16 scale heterogeneity, exactly like zscore) **plus
+truncation** (fixes the D≥32 curse). At k=D, PCA is standardize-then-rotate (and
+an isotropic KDE kernel is rotation-invariant), i.e. effectively zscore — *not*
+reduction; only k<D is genuine reduction, which is what matters at D≥32. We tested
+**k ∈ {2,…,16}, not k=D for D=32/64/128**, so "works at every k" should be read as
+"works at every tested k≤16."
 
-- **PCA works at any k from 2 to D** (even pca8 on D=128 → 3.26) because it both
-  reduces and re-scales; the earlier "PCA-k knee" seen on the *pooled* single
-  electrode was an artifact of applying one σ to unscaled PCs. With per-component
-  scaling there is no sharp knee — small k is simply safest and cheapest.
-- **Conditional independence across shanks raises tolerance.** Polymer's 4
-  factorized shanks keep zscore usable at D=32 (7.77) where Neuropixels' single
-  shank collapses (63.2) — more independent low-D streams accumulate position
-  evidence.
+**Bandwidth reconciliation (resolves the apparent H1a conflict).** Bandwidth is a
+real lever **only for D≤8** (there a small enough σ rescues raw). For D≥16 raw is
+flat-collapsed across the entire σ grid → bandwidth is not the lever there. So
+"bandwidth miscalibration matters" (H1a) and "bandwidth is not the lever" are both
+true, in different D regimes.
 
-**Bottom line for real polymer recordings (4 shanks, 1–3 active contacts/spike):**
-keep each shank's mark small and well-scaled. Geometry-aware localization (the
-physics summary, ~3.2–3.5 everywhere) is the most principled route; per-shank
-standardization is a cheap stopgap that holds up to D≈16 but not beyond.
+**Conditional independence across shanks raises tolerance.** Polymer's 4
+factorized shanks keep zscore usable at D=32 (7.77) where Neuropixels' single
+shank collapses (63.2).
+
+## Adversarial Ablation — does the simulator flatter PCA/physics?
+
+A review flagged that the simulator (a) couples place-field order to soma/probe
+depth (both ordered linspaces) and (b) gives smooth point-source amplitudes
+across all contacts, which could artificially help PCA/physics. We added two
+knobs (`--place-soma-coupling shuffled`, `--max-visible-contacts N`) and ran a
+2×2 (coupling × sparsity) plus a crowding arm (best-over-bandwidth MAP RMSE):
+
+| condition | ordered+dense | shuffled+sparse3 | shuffled+sparse3, 16 units/shank |
+|---|---|---|---|
+| polymer 4×32 raw    | 66.9 | 63.2 | 101 |
+| polymer 4×32 zscore | 7.77 | **66.9** | 2.23 |
+| polymer 4×32 pca4   | 3.51 | **3.60** | 2.23 |
+| polymer 4×32 physics| 3.52 | **3.63** | 2.30 |
+| np 1×32 raw         | 63.2 | 77.8 | 108 |
+| np 1×32 pca4        | 3.27 | **3.58** | 2.39 |
+| np 1×32 physics     | 3.23 | **3.59** | 2.54 |
+
+**Findings:**
+
+- **Decoupling place↔soma does NOT explain the PCA/physics recovery** — they stay
+  ~3.6 cm when shuffled. The coupling confound is real in the code but is not the
+  reason these features win.
+- **Sparsity (top-3 contacts) kills the zscore stopgap** at D=32 (7.77 → 66.9)
+  while PCA/physics are unaffected → standardization is *not* a robust fix for
+  realistic sparse marks; reduction/geometry are.
+- **Crowding (16 units/shank) helps everything except raw** (more spikes/coverage
+  → ~2.3 cm; zscore even recovers). Unit count is not the breaker here.
+
+## What this DOES and does NOT establish
+
+**Does establish (high confidence):**
+
+- Raw high-dimensional ambient-amplitude KDE marks collapse to the prior at
+  per-shank D≥16, at every bandwidth — a real failure mode.
+- Conditionally-independent, low-dimensional per-shank marks are the right
+  modeling direction; both dimensionality reduction (PCA, k≤16) and a
+  geometry-aware summary (physics, ~4-D) avoid the collapse here.
+- The specific confounds raised in review — place↔soma coupling, sparse
+  visibility, unit crowding — do **not** explain the PCA/physics recovery.
+
+**Does NOT establish (open):**
+
+- That PCA works on real polymer data. This simulator's marks are **cleanly
+  separable** (one stable template per unit + small jitter) with **i.i.d.
+  Gaussian contact noise**. Real recordings add the things most likely to defeat
+  PCA, matching the empirical prior that PCA usually has not worked (H3a):
+  **correlated/common-mode + amplitude-scale nuisance variance** (PCA ranks these
+  on top), **within-unit mark variability and drift**, and **overlapping /
+  non-separable units**. None are modeled yet.
+- That physics/geometry survives those either — though it should be more robust
+  than PCA because it is position-informative *by construction* (electrode
+  geometry), not variance-ranked.
+
+**Next test (to actually probe the real-data prior):** add nuisance/correlated
+noise + amplitude-scale variation + within-unit mark variability (and optionally
+drift), find the regime where PCA fails, and check whether the geometry/physics
+summary survives it. Until then, the practical recommendation is unchanged in
+*direction* (small, well-scaled, conditionally-independent per-shank marks;
+geometry-aware features preferred) but the strength of the PCA claim is downgraded
+to "holds in a clean simulator; unverified on real data."
 
 ## Current Evidence
 

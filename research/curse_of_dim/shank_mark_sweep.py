@@ -346,6 +346,8 @@ def _make_shank_mark_sim(
     sampling_frequency: int,
     n_runs: int,
     seed: int,
+    place_soma_coupling: str = "ordered",
+    max_visible_contacts: int | None = None,
 ) -> MearecPlacefieldSimOutput:
     return make_mearec_placefield_run_data(
         probe_layout=layout,
@@ -354,6 +356,8 @@ def _make_shank_mark_sim(
         sampling_frequency=sampling_frequency,
         n_runs=n_runs,
         max_rate=25.0,
+        place_soma_coupling=place_soma_coupling,  # type: ignore[arg-type]
+        max_visible_contacts=max_visible_contacts,
         seed=seed,
     )
 
@@ -543,6 +547,8 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 sampling_frequency=args.sampling_frequency,
                 n_runs=args.n_runs,
                 seed=seed,
+                place_soma_coupling=args.place_soma_coupling,
+                max_visible_contacts=args.max_visible_contacts,
             )
             max_feature_dim = condition.contacts_per_shank
             for spec in _transform_specs(
@@ -659,6 +665,18 @@ def main() -> None:
         type=_parse_int_tuple,
         default=(2, 4, 8),
         help="PCA component counts to sweep (per shank), e.g. 2,3,4,5,6,8,12,16.",
+    )
+    parser.add_argument(
+        "--place-soma-coupling",
+        choices=["ordered", "shuffled"],
+        default="ordered",
+        help="'shuffled' decouples place-field location from soma/probe depth.",
+    )
+    parser.add_argument(
+        "--max-visible-contacts",
+        type=int,
+        default=None,
+        help="If set, each spike is visible on only its top-N contacts (sparse).",
     )
     parser.add_argument("--n-runs", type=int, default=4)
     parser.add_argument("--n-units-per-shank", type=int, default=4)
