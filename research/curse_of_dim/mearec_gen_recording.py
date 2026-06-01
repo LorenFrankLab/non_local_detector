@@ -112,18 +112,32 @@ def _detect_marks(rec: np.ndarray, fs: float):
     neg = -rec.min(axis=0)  # most-negative across channels (peak_sign='neg')
     distance = max(1, int(EXCLUDE_SWEEP_MS * 1e-3 * fs))
     peaks, _ = find_peaks(neg, height=DETECT_THRESHOLD_UV, distance=distance)
+    if peaks.size == 0:
+        return np.zeros(0), np.zeros((0, rec.shape[0]))
     w_before = max(1, int(MS_BEFORE * 1e-3 * fs))
     w_after = max(1, int(MS_AFTER * 1e-3 * fs))
-    times, marks = [], []
-    for s in peaks:
-        lo, hi = max(0, s - w_before), min(n_samp, s + w_after + 1)
-        marks.append(-rec[:, lo:hi].min(axis=1))  # neg-peak amplitude per channel
-        times.append(s / fs)
-    return np.asarray(times), np.asarray(marks)
+    # Vectorized window extraction: gather every +-window at once and take the
+    # per-channel negative-peak amplitude (clipping indices is equivalent to
+    # shrinking the window at the trace edges for a min).
+    offsets = np.arange(-w_before, w_after + 1)
+    idx = np.clip(peaks[:, None] + offsets[None, :], 0, n_samp - 1)
+    marks = -rec[:, idx].min(axis=2).T  # (n_peaks, n_channels)
+    return peaks / fs, marks
 
 
 def main() -> None:
-    info: dict = {"duration_s": DURATION, "n_units": N_UNITS, "probe": PROBE}
+    # Single source for the run/provenance metadata: reused for the summary,
+    # the failure record, and the npz `meta` blob.
+    meta = {
+        "probe": PROBE,
+        "duration_s": DURATION,
+        "n_units": N_UNITS,
+        "detect_threshold_uv": DETECT_THRESHOLD_UV,
+        "exclude_sweep_ms": EXCLUDE_SWEEP_MS,
+        "ms_before": MS_BEFORE,
+        "ms_after": MS_AFTER,
+    }
+    info: dict = dict(meta)
     try:
         import MEArec as mr
 
@@ -174,8 +188,8 @@ def main() -> None:
         rec["noise_color"] = True  # colored, experiment-like spike-band noise
         rec["noise_level"] = 10  # MEArec default ~10 uV RMS (realistic)
         rec["far_neurons_n"] = 300  # distant cells -> realistic noise floor (~10 uV)
-        rec["bursting"] = True  # bursting...
-        rec["shape_mod"] = True  # ...with amplitude/shape decrement
+        rec["bursting"] = True  # bursting with per-spike amplitude/shape decrement
+        rec["shape_mod"] = True
         rec["filter"] = True
         rparams["seeds"] = dict.fromkeys(rparams.get("seeds", {}), 0)
         recgen = mr.gen_recordings(
@@ -210,27 +224,39 @@ def main() -> None:
             else 0.0
         )
         # Separate diagnostic: detections far (>1.5 ms) from any injected spike,
-        # i.e. noise/collision false positives (NOT the multiunit hash).
+        # i.e. noise/collision false positives (NOT the multiunit hash). Nearest
+        # true spike via searchsorted on the sorted train (avoids an O(n^2) matrix).
         true_spike_t = np.sort(
             np.concatenate([np.asarray(st.rescale("s").magnitude) for st in trains])
         )
         if true_spike_t.size and times.size:
-            nn = np.abs(times[:, None] - true_spike_t[None, :]).min(axis=1)
+            right = np.clip(
+                np.searchsorted(true_spike_t, times), 0, true_spike_t.size - 1
+            )
+            left = np.clip(right - 1, 0, true_spike_t.size - 1)
+            nn = np.minimum(
+                np.abs(times - true_spike_t[left]), np.abs(times - true_spike_t[right])
+            )
             false_pos_frac = float(np.mean(nn > 0.0015))
         else:
             false_pos_frac = float("nan")
 
+        # Self-describing output: save the position trajectory so the decoder
+        # consumer reads ground truth from here instead of re-deriving it from
+        # hard-coded constants. meta records the detection params for provenance.
+        decode_time = np.arange(0.0, DURATION, 1.0 / 500.0)
+        decode_pos = _position(decode_time)
         OUT.parent.mkdir(parents=True, exist_ok=True)
         np.savez(
             OUT,
             spike_times=times,
             marks=marks,
             true_position=true_pos,
+            position_time=decode_time,
+            position=decode_pos,
             channel_positions=chan_pos,
             fs=fs,
-            meta=json.dumps(
-                {"probe": PROBE, "duration_s": DURATION, "n_units": N_UNITS}
-            ),
+            meta=json.dumps(meta),
         )
         info.update(
             status="OK",

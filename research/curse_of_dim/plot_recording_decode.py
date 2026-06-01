@@ -28,23 +28,14 @@ import numpy as np
 
 from non_local_detector.models.decoder import ClusterlessDecoder
 
-# Must match mearec_gen_recording.py's position model.
-TRACK_HEIGHT = 175.0
-SPEED = 15.0
-DURATION = 120.0
-FS_DECODE = 500  # decode-bin rate (Hz)
+# Decode-side tuning (the position trajectory + sampling rate come from the npz,
+# written by mearec_gen_recording.py, so they need not be re-declared here).
 WAVEFORM_STD = 24.0  # KDE mark bandwidth (uV) for the amplitude marks
 DECODE_STRIDE = 10
 
 CACHE = Path(__file__).parent / "_cache"
 FIG_DIR = Path(__file__).parent / "_figs"
 MARKS_NPZ = CACHE / "recording_marks_tetrode.npz"
-
-
-def _position(t: np.ndarray) -> np.ndarray:
-    period = 2.0 * TRACK_HEIGHT / SPEED
-    half = TRACK_HEIGHT / 2.0
-    return half * np.sin(2.0 * np.pi * t / period - np.pi / 2.0) + half
 
 
 def _plot_marks(marks: np.ndarray, spike_pos: np.ndarray, out: Path) -> None:
@@ -55,20 +46,19 @@ def _plot_marks(marks: np.ndarray, spike_pos: np.ndarray, out: Path) -> None:
     for r in range(n_ch):
         for c in range(n_ch):
             a = ax[r, c]
-            if c == 0:
-                a.scatter(spike_pos, marks[:, r], s=5, alpha=0.35, color="k")
-                a.set_ylabel(f"Ch{r + 1} (uV)")
-                a.set_ylim(lo, amp_hi)
-                if r == n_ch - 1:
-                    a.set_xlabel("position (cm)")
-            elif c <= r:
-                a.scatter(marks[:, c - 1], marks[:, r], s=5, alpha=0.35, color="k")
-                a.set_xlim(lo, amp_hi)
-                a.set_ylim(lo, amp_hi)
-                if r == n_ch - 1:
-                    a.set_xlabel(f"Ch{c} (uV)")
-            else:
+            if c > r:
                 a.axis("off")
+                continue
+            # Column 0 is mark-vs-position; the rest are channel-vs-channel joints.
+            xdata = spike_pos if c == 0 else marks[:, c - 1]
+            a.scatter(xdata, marks[:, r], s=5, alpha=0.35, color="k")
+            a.set_ylim(lo, amp_hi)
+            if c == 0:
+                a.set_ylabel(f"Ch{r + 1} (uV)")
+            else:
+                a.set_xlim(lo, amp_hi)
+            if r == n_ch - 1:
+                a.set_xlabel("position (cm)" if c == 0 else f"Ch{c} (uV)")
     fig.suptitle(
         f"gen_recordings tetrode clusterless marks (spyglass 100 uV detect, "
         f"n={marks.shape[0]})",
@@ -81,10 +71,16 @@ def _plot_marks(marks: np.ndarray, spike_pos: np.ndarray, out: Path) -> None:
     print(f"WROTE {out}")
 
 
-def _decode(times: np.ndarray, marks: np.ndarray, out: Path) -> float:
-    position_time = np.arange(0.0, DURATION, 1.0 / FS_DECODE)
-    position = _position(position_time)[:, None]
-    is_training = position_time < (0.6 * DURATION)
+def _decode(
+    times: np.ndarray,
+    marks: np.ndarray,
+    position_time: np.ndarray,
+    position: np.ndarray,
+    out: Path,
+) -> float:
+    fs_decode = 1.0 / np.median(np.diff(position_time))
+    duration = float(position_time[-1])
+    is_training = position_time < (0.6 * duration)
 
     spike_times = [times]
     features = [marks.astype(np.float64)]
@@ -97,9 +93,11 @@ def _decode(times: np.ndarray, marks: np.ndarray, out: Path) -> float:
             "block_size": 10000,
             "disable_progress_bar": True,
         },
-        sampling_frequency=FS_DECODE,
+        sampling_frequency=fs_decode,
     )
-    decoder.fit(position_time, position, spike_times, features, is_training=is_training)
+    decoder.fit(
+        position_time, position[:, None], spike_times, features, is_training=is_training
+    )
 
     decode_time = position_time[~is_training][::DECODE_STRIDE]
     result = decoder.predict(spike_times, features, time=decode_time)
@@ -109,7 +107,7 @@ def _decode(times: np.ndarray, marks: np.ndarray, out: Path) -> float:
     row_sums = posterior.sum(axis=1, keepdims=True)
     posterior = posterior / np.where(row_sums > 0, row_sums, 1.0)
 
-    true_position = _position(decode_time)
+    true_position = np.interp(decode_time, position_time, position)
     decoded_map = bins[np.argmax(posterior, axis=1)]
     rmse = float(np.sqrt(np.mean((decoded_map - true_position) ** 2)))
     rel_t = decode_time - decode_time[0]
@@ -147,10 +145,18 @@ def main() -> None:
     times = np.asarray(d["spike_times"], dtype=float)
     marks = np.asarray(d["marks"], dtype=float)
     spike_pos = np.asarray(d["true_position"], dtype=float)
+    position_time = np.asarray(d["position_time"], dtype=float)
+    position = np.asarray(d["position"], dtype=float)
     print(f"{marks.shape[0]} marks, {marks.shape[1]} channels")
 
     _plot_marks(marks, spike_pos, FIG_DIR / "recording_marks_tetrode.png")
-    _decode(times, marks, FIG_DIR / "recording_decode_tetrode.png")
+    _decode(
+        times,
+        marks,
+        position_time,
+        position,
+        FIG_DIR / "recording_decode_tetrode.png",
+    )
 
 
 if __name__ == "__main__":
