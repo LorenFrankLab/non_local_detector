@@ -128,7 +128,7 @@ def _detect_marks(rec: np.ndarray, fs: float):
 def main() -> None:
     # Single source for the run/provenance metadata: reused for the summary,
     # the failure record, and the npz `meta` blob.
-    meta = {
+    meta: dict = {
         "probe": PROBE,
         "duration_s": DURATION,
         "n_units": N_UNITS,
@@ -241,9 +241,24 @@ def main() -> None:
         else:
             false_pos_frac = float("nan")
 
+        # Fold the run results + realism diagnostics into meta so the npz is a
+        # self-contained audit trail (provenance + what the recording looked
+        # like), then mirror the same dict into the JSON summary.
+        meta.update(
+            status="OK",
+            out=str(OUT),
+            fs=fs,
+            recording_shape=list(recordings.shape),
+            n_detected=int(times.size),
+            marks_shape=list(marks.shape) if marks.size else [0, 0],
+            noise_offdiag_corr=round(offdiag, 3),
+            near_threshold_blob_fraction=round(blob_frac, 3),
+            false_positive_fraction=round(false_pos_frac, 3),
+        )
+
         # Self-describing output: save the position trajectory so the decoder
         # consumer reads ground truth from here instead of re-deriving it from
-        # hard-coded constants. meta records the detection params for provenance.
+        # hard-coded constants. meta carries detection params + diagnostics.
         decode_time = np.arange(0.0, DURATION, 1.0 / 500.0)
         decode_pos = _position(decode_time)
         OUT.parent.mkdir(parents=True, exist_ok=True)
@@ -258,17 +273,7 @@ def main() -> None:
             fs=fs,
             meta=json.dumps(meta),
         )
-        info.update(
-            status="OK",
-            out=str(OUT),
-            fs=fs,
-            recording_shape=list(recordings.shape),
-            n_detected=int(times.size),
-            marks_shape=list(marks.shape) if marks.size else [0, 0],
-            noise_offdiag_corr=round(offdiag, 3),
-            near_threshold_blob_fraction=round(blob_frac, 3),
-            false_positive_fraction=round(false_pos_frac, 3),
-        )
+        info.update(meta)
     except Exception as e:  # noqa: BLE001
         import traceback
 
