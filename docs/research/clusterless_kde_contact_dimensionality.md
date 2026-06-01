@@ -30,10 +30,12 @@ When in doubt, this section wins.
      noise (`--common-mode-noise-std`), amplitude-scale variance
      (`--amplitude-nuisance-log-std`), overlapping/non-separable units
      (`--unit-overlap`), a near-threshold hash population (`--hash-rate`), and
-     sparse footprints (`--max-visible-contacts`) — but **not yet seed-replicated
-     or validated against real recordings**, and within-unit **drift is still not
-     modeled**. The hypothesis (these defeat lumped-mark PCA at high D) is now
-     testable but not yet quantitatively confirmed.
+     sparse footprints (`--max-visible-contacts`). The hypothesis (these defeat
+     low-k PCA at high D) is now **tested and confirmed in its strong form** — see
+     "Realism hypothesis test" below: under the full realistic regime at D=32,
+     whitening/geometry/high-k PCA beat low-k PCA, and the gain ridge **alone** is
+     not sufficient. Still not seed-CI'd or validated against real recordings, and
+     within-unit **drift** remains unmodeled.
    - Therefore the recommended fix is **regroup into independent low-dim marks
      first**; global PCA on a lumped mark is demoted because it is dominated by
      that regrouping, not because PCA cannot reduce dimensions.
@@ -52,10 +54,45 @@ degenerate-bin fix does not move the headline. The polymer MEArec numbers
 (clean ~3.6 cm, realistic ~3.8 cm; raw collapses at per-shank D≥16; zscore/whiten
 also collapse at D=32; PCA/physics flat) reproduce within noise.
 
+**Realism hypothesis test (2026-06-01) — does the realistic regime make low-k PCA
+underperform whitening/geometry at high D?** Three polymer MEArec arms, per-shank
+D ∈ {8,16,32}, 3 seeds, best-over-bandwidth MAP RMSE (cm), `degenerate_bin_frac`
+mean ≈ 0.02 so the decodes are real:
+
+| arm | D | raw | zscore | whiten | pca2 | pca4 | pca8 | physics |
+|---|---|---|---|---|---|---|---|---|
+| gain-ridge only (`amp0.6`) | 32 | 72 | 59 | 72 | 3.7 | 3.7 | 3.6 | 3.6 |
+| all-realistic (gain+overlap+hash+sparse) | 16 | 73 | 20.8 | 20.2 | 37.1 | 24.0 | 25.7 | **12.7** |
+| all-realistic | 32 | 63 | 14.6 | **10.6** | 25.4 | 19.0 | 13.8 | 12.7 |
+
+Findings (nuanced):
+
+1. **The shared-gain ridge ALONE does not defeat PCA.** The `amp0.6` arm is
+   essentially identical to clean — PCA recovers (~3.6) at every D. So the simple
+   "PC1 locks onto the gain axis" story is **not** sufficient on its own (with
+   k≥2 there is room for both the gain axis and signal).
+2. **The full realistic regime DOES make low-k PCA underperform whitening and
+   geometry at high D.** At D=32, whiten (10.6) ≈ physics (12.7) ≈ pca8 (13.8) <
+   pca4 (19.0) < pca2 (25.4). The **monotonic improvement with more PCA
+   components** (pca2→pca8) is the signature of low-k starvation: PCA's top
+   components are spent on the dominant *uninformative* variance (hash blob +
+   shared gain + unit overlap), so a small k discards the discriminative
+   directions. Whitening decorrelates that nuisance away; geometry sidesteps it.
+   → **hypothesis confirmed in its strong form**, with the refinement that it
+   takes the *combination* (hash + overlap), not the gain ridge alone.
+3. **The hash degrades every method** (best ~10–13 cm vs ~3.6 clean): ~83% of
+   spikes are position-untuned, swamping the KDE. This is a separate, dominant
+   effect, not specific to PCA.
+
+Caveats: harsh single realism point (overlap 0.5, hash 30/s ≈ 83% hash, sparse
+top-3), 3 seeds, best-over-bandwidth (optimistic); not yet validated against real
+recordings, and within-unit drift is still not modeled.
+
 **Still open:** (a) the Neuropixels **MEArec** arm needs templates regenerated on
 the harness probe geometry (the prior npz was a linear probe — see the geometry
-caveat in that section); (b) real-data realism (drift + overlapping/non-separable
-units in one arm), the remaining suspects for why PCA underperforms on real data.
+caveat in that section); (b) a realism *gradient* (sweep hash/overlap strength) +
+seed-CIs, and validation against real recordings; (c) within-unit **drift** is
+still unmodeled.
 
 ## Comprehensive Sweep — Three-Regime Picture (current-simulator evidence)
 
