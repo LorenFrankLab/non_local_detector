@@ -27,6 +27,7 @@ from typing import Literal
 import numpy as np
 
 from non_local_detector.models.decoder import ClusterlessDecoder
+from non_local_detector.simulate import ClusterlessSimOutput
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.mearec_placefield_simulation import (
     FeatureTransform,
@@ -41,7 +42,6 @@ from non_local_detector.simulate.probe_layouts import (
     polymer_probe_layout,
     tetrode_probe_layout,
 )
-from non_local_detector.tests._sim_contract import ClusterlessSimOutput
 
 OUT = Path(__file__).parent / "_results_shank_mark_sweep.json"
 
@@ -348,6 +348,9 @@ def _make_shank_mark_sim(
     seed: int,
     place_soma_coupling: str = "ordered",
     max_visible_contacts: int | None = None,
+    common_mode_noise_std: float = 0.0,
+    amplitude_nuisance_log_std: float = 0.0,
+    template_jitter_std: float = 0.0,
 ) -> MearecPlacefieldSimOutput:
     return make_mearec_placefield_run_data(
         probe_layout=layout,
@@ -358,6 +361,9 @@ def _make_shank_mark_sim(
         max_rate=25.0,
         place_soma_coupling=place_soma_coupling,  # type: ignore[arg-type]
         max_visible_contacts=max_visible_contacts,
+        common_mode_noise_std=common_mode_noise_std,
+        amplitude_nuisance_log_std=amplitude_nuisance_log_std,
+        template_jitter_std=template_jitter_std,
         seed=seed,
     )
 
@@ -549,6 +555,9 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                 seed=seed,
                 place_soma_coupling=args.place_soma_coupling,
                 max_visible_contacts=args.max_visible_contacts,
+                common_mode_noise_std=args.common_mode_noise_std,
+                amplitude_nuisance_log_std=args.amplitude_nuisance_log_std,
+                template_jitter_std=args.template_jitter_std,
             )
             max_feature_dim = condition.contacts_per_shank
             for spec in _transform_specs(
@@ -677,6 +686,24 @@ def main() -> None:
         type=int,
         default=None,
         help="If set, each spike is visible on only its top-N contacts (sparse).",
+    )
+    parser.add_argument(
+        "--common-mode-noise-std",
+        type=float,
+        default=0.0,
+        help="Std of per-spike noise shared across contacts (correlated noise).",
+    )
+    parser.add_argument(
+        "--amplitude-nuisance-log-std",
+        type=float,
+        default=0.0,
+        help="Log-std of per-spike multiplicative amplitude nuisance (gain).",
+    )
+    parser.add_argument(
+        "--template-jitter-std",
+        type=float,
+        default=0.0,
+        help="Std of per-spike, per-contact template jitter (within-unit variability).",
     )
     parser.add_argument("--n-runs", type=int, default=4)
     parser.add_argument("--n-units-per-shank", type=int, default=4)

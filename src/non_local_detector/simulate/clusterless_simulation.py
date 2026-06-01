@@ -7,19 +7,20 @@ Simulator return contract (decoder-ready):
 - position_time / position: used for local decoding & encoding interpolation
 All times are in SECONDS. No NaNs in marks. Empty electrodes: (0,), (0, n_features).
 
-See tests._sim_contract.ClusterlessSimOutput for the full contract definition.
+See non_local_detector.simulate._sim_contract.ClusterlessSimOutput for the full
+contract definition.
 """
 
 import numpy as np
 
 from non_local_detector.environment import Environment
+from non_local_detector.simulate._sim_contract import ClusterlessSimOutput
 from non_local_detector.simulate.simulate import (
     get_trajectory_direction,
     simulate_multiunit_with_place_fields,
     simulate_position,
     simulate_time,
 )
-from non_local_detector.tests._sim_contract import ClusterlessSimOutput
 
 SAMPLING_FREQUENCY = 1000
 TRACK_HEIGHT = 175

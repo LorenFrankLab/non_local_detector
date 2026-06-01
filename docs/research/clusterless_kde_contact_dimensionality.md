@@ -135,6 +135,54 @@ summary survives it. Until then, the practical recommendation is unchanged in
 geometry-aware features preferred) but the strength of the PCA claim is downgraded
 to "holds in a clean simulator; unverified on real data."
 
+## Realistic-noise stress test — PCA vs geometry
+
+Ran the "next test" above. Added simulator knobs `common_mode_noise_std`
+(correlated noise shared across contacts), `amplitude_nuisance_log_std`
+(per-spike multiplicative gain), and `template_jitter_std` (within-unit
+per-contact pattern variability), layered on the shuffled-coupling + sparse
+(top-3) base. Factorial (8 units/shank, n-runs 4), best-over-bandwidth MAP RMSE:
+
+| condition / arm | raw | zscore | pca2 | pca4 | pca8 | physics |
+|---|---|---|---|---|---|---|
+| np 1×8  base       | 3.2 | 3.2 | 3.2 | 3.2 | 3.2 | 3.2 |
+| np 1×8  +all noise | **75** | 3.3 | **11.2** | **8.6** | 3.3 | 3.3 |
+| np 1×32 base       | 75 | 3.9 | 7.7 | 3.2 | 3.2 | 3.2 |
+| np 1×32 +all noise | 75 | 3.5 | **16.4** | **7.4** | 3.2 | 3.3 |
+| polymer 4×32 +all  | 80 | 4.0 | 3.8 | 3.8 | 3.8 | 3.7 |
+
+**Findings (honest, partial):**
+
+- **Geometry/physics is the most noise-robust feature** — ~3.2–3.7 cm in *every*
+  arm, including full combined noise. Its amplitude-weighted center-of-mass is
+  **scale-invariant by construction**, so the amplitude-gain nuisance that hurts
+  PCA does not touch it. This is the strongest evidence yet for preferring
+  geometry-aware features over PCA.
+- **Low-k PCA IS vulnerable to nuisance variance** (pca2 → 11–16 under noise;
+  pca4 degrades too), exactly the H3a mechanism: the top PCs capture the
+  amplitude/common-mode nuisance instead of position. Higher-k PCA recovers
+  because it keeps the signal directions the nuisance pushed down the ranking.
+- **Common-mode noise makes raw collapse even at D=8** (3.2 → 75): unstandardized
+  ambient marks have no defense against a shared offset.
+- **But this still does NOT make PCA categorically fail at adequate k.** pca8 and
+  zscore largely survive. So these noise mechanisms, at these magnitudes,
+  reproduce the *direction* of the real-data PCA weakness (low-k PCA degrades)
+  without fully reproducing categorical failure.
+
+**Remaining gap to the real-data prior.** The one ingredient still missing is
+genuine **unit non-separability**: here every unit has a distinct template by
+construction, so adequate-k PCA can always find a separating subspace. Real
+recordings have units with near-identical waveforms (overlapping marks); when two
+units share a mark but have different place fields, *no* mark-based feature (PCA
+or geometry) can separate them — irreducible clusterless ambiguity. Modeling that
+(shared/overlapping templates) is the next step to fully reproduce the prior; it
+would hurt PCA and geometry alike, but geometry retains its scale/noise robustness
+advantage.
+
+**Practical takeaway (updated):** prefer geometry-aware/localization features —
+they are the most robust to the nuisance and noise structure real data adds. If
+using PCA, do not use too few components and standardize first.
+
 ## Current Evidence
 
 - Confirmed in the likelihood implementation that mark KDE cost and density

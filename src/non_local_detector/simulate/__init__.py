@@ -1,5 +1,6 @@
 """Simulation helpers for sorted-spike and clusterless decoder tests."""
 
+from non_local_detector.simulate._sim_contract import ClusterlessSimOutput
 from non_local_detector.simulate.mearec_placefield_simulation import (
     FeatureTransform,
     MearecPlacefieldSimOutput,
@@ -9,6 +10,7 @@ from non_local_detector.simulate.mearec_placefield_simulation import (
     fit_mark_transform,
     load_mearec_shank_template_amplitudes,
     load_mearec_template_amplitudes,
+    load_npz_template_amplitudes,
     make_mearec_placefield_run_data,
     make_tetrode_mearec_placefield_run_data,
     split_template_amplitudes_by_shank,
@@ -23,6 +25,7 @@ from non_local_detector.simulate.probe_layouts import (
 )
 
 __all__ = [
+    "ClusterlessSimOutput",
     "FeatureTransform",
     "MearecPlacefieldSimOutput",
     "ProbeContact",
@@ -34,6 +37,7 @@ __all__ = [
     "get_probe_layout",
     "load_mearec_shank_template_amplitudes",
     "load_mearec_template_amplitudes",
+    "load_npz_template_amplitudes",
     "make_mearec_placefield_run_data",
     "make_tetrode_mearec_placefield_run_data",
     "neuropixels_probe_layout",

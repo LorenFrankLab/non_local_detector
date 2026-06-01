@@ -1,7 +1,7 @@
 """Tests for simulator contract compliance.
 
 These tests verify that simulator outputs conform to the ClusterlessSimOutput
-contract defined in tests._sim_contract. They enforce shapes, units, and
+contract defined in non_local_detector.simulate. They enforce shapes, units, and
 invariants to catch regressions early.
 """
 
@@ -13,6 +13,7 @@ from non_local_detector.simulate.mearec_placefield_simulation import (
     FeatureTransform,
     apply_mark_transform,
     fit_mark_transform,
+    load_npz_template_amplitudes,
     make_mearec_placefield_run_data,
     split_template_amplitudes_by_shank,
 )
@@ -525,3 +526,80 @@ def test_mark_transform_training_mask_prevents_leakage() -> None:
     transformed = apply_mark_transform(features, transform)
 
     np.testing.assert_array_equal(transformed[0], features[0])
+
+
+def test_unit_contact_amplitudes_reused_across_contacts_sweep() -> None:
+    """One full unit×contact matrix feeds any contacts-per-shank (column subsample)."""
+    full = polymer_probe_layout()  # 4 shanks x 32 contacts
+    rng = np.random.default_rng(0)
+    amps = rng.uniform(50.0, 300.0, size=(40, full.n_contacts))
+    for cps in (8, 16, 32):
+        sim = make_mearec_placefield_run_data(
+            probe_layout=full,
+            unit_contact_amplitudes=amps,
+            contacts_per_shank=cps,
+            n_units_per_shank=4,
+            n_runs=1,
+            seed=1,
+        )
+        assert len(sim.spike_waveform_features) == full.n_shanks
+        assert all(f.shape[1] == cps for f in sim.spike_waveform_features)
+
+
+def test_subsample_column_indices_align_with_subsampled_layout() -> None:
+    """Column indices are unique and count n_shanks * contacts_per_shank."""
+    full = polymer_probe_layout()
+    cols = full.subsample_column_indices(8)
+    assert cols.size == full.n_shanks * 8
+    assert np.unique(cols).size == cols.size
+    assert cols.max() < full.n_contacts
+
+
+def test_load_npz_template_amplitudes_roundtrip(tmp_path) -> None:
+    """The npz reader returns the stored unit×contact amplitude matrix."""
+    amps = np.random.default_rng(0).uniform(0.0, 1.0, size=(5, 12))
+    path = tmp_path / "amp.npz"
+    np.savez(path, amplitude=amps)
+    np.testing.assert_allclose(load_npz_template_amplitudes(path), amps)
+
+
+def test_place_soma_coupling_shuffled_permutes_centers() -> None:
+    """'shuffled' reorders place centers (same set) vs 'ordered'."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
+    common = {"probe_layout": layout, "n_units_per_shank": 4, "n_runs": 1, "seed": 2}
+    ordered = make_mearec_placefield_run_data(**common, place_soma_coupling="ordered")
+    shuffled = make_mearec_placefield_run_data(**common, place_soma_coupling="shuffled")
+    pc_o = ordered.ground_truth.unit_place_field_centers
+    pc_s = shuffled.ground_truth.unit_place_field_centers
+    assert not np.array_equal(pc_o, pc_s)
+    np.testing.assert_array_equal(np.sort(pc_o), np.sort(pc_s))
+
+
+def test_max_visible_contacts_sparsifies_clean_marks() -> None:
+    """Each spike's clean mark is nonzero on at most N contacts."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(16)
+    sim = make_mearec_placefield_run_data(
+        probe_layout=layout,
+        n_units_per_shank=4,
+        n_runs=1,
+        seed=2,
+        max_visible_contacts=3,
+    )
+    for clean in sim.ground_truth.clean_waveform_features:
+        if clean.size:
+            assert int((np.abs(clean) > 1e-9).sum(axis=1).max()) <= 3
+
+
+def test_realistic_noise_knobs_validate_and_change_output() -> None:
+    """Noise knobs reject negatives and change the simulated marks."""
+    layout = polymer_probe_layout().subsample_contacts_per_shank(8)
+    common = {"probe_layout": layout, "n_units_per_shank": 4, "n_runs": 1, "seed": 2}
+    base = make_mearec_placefield_run_data(**common)
+    noisy = make_mearec_placefield_run_data(
+        **common, common_mode_noise_std=20.0, template_jitter_std=0.3
+    )
+    assert not np.array_equal(
+        base.spike_waveform_features[0], noisy.spike_waveform_features[0]
+    )
+    with pytest.raises(ValueError):
+        make_mearec_placefield_run_data(**common, template_jitter_std=-1.0)

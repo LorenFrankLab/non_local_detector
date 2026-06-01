@@ -105,6 +105,47 @@ class ProbeLayout:
             for shank_id, contacts in self.contacts_by_shank().items()
         }
 
+    def subsample_column_indices(
+        self,
+        n_contacts_per_shank: int,
+        *,
+        mode: SubsampleMode = "even",
+    ) -> np.ndarray:
+        """Global contact-column indices that ``subsample_contacts_per_shank`` keeps.
+
+        Returns indices into ``self.contacts`` (i.e. amplitude-matrix columns), in
+        the same order as the subsampled layout's contacts. Use this to
+        column-subselect a full unit×contact amplitude matrix (e.g. one MEArec
+        template file) so it aligns with a subsampled layout across a
+        contacts-per-shank sweep.
+        """
+        if n_contacts_per_shank < 1:
+            raise ValueError("n_contacts_per_shank must be >= 1")
+        if mode == "dense":
+            mode = "even"
+        elif mode == "wide":
+            mode = "first"
+        col_by_eid = {c.electrode_id: i for i, c in enumerate(self.contacts)}
+        cols: list[int] = []
+        for contacts in self.contacts_by_shank().values():
+            n_available = len(contacts)
+            if n_contacts_per_shank > n_available:
+                raise ValueError(
+                    f"Requested {n_contacts_per_shank} contacts per shank, but "
+                    f"shank {contacts[0].shank_id} only has {n_available}"
+                )
+            if mode == "first":
+                inds = np.arange(n_contacts_per_shank)
+            elif mode == "even":
+                inds = np.linspace(0, n_available - 1, n_contacts_per_shank, dtype=int)
+            elif mode == "center":
+                start = (n_available - n_contacts_per_shank) // 2
+                inds = np.arange(start, start + n_contacts_per_shank)
+            else:
+                raise ValueError(f"Unknown subsample mode {mode!r}")
+            cols.extend(col_by_eid[contacts[int(i)].electrode_id] for i in inds)
+        return np.asarray(cols, dtype=int)
+
     def subsample_contacts_per_shank(
         self,
         n_contacts_per_shank: int,

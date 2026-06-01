@@ -2,7 +2,9 @@
 
 This module defines the standard output format for clusterless simulation
 functions, ensuring compatibility with decoder APIs without intermediate
-conversions.
+conversions. It lives in the production ``simulate`` package (not ``tests``) so
+production simulators do not depend on the test package. Import it from
+``non_local_detector.simulate``.
 """
 
 from dataclasses import dataclass

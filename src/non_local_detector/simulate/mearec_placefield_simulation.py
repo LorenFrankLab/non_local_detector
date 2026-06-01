@@ -21,6 +21,7 @@ from typing import Literal
 import numpy as np
 
 from non_local_detector.environment import Environment
+from non_local_detector.simulate._sim_contract import ClusterlessSimOutput
 from non_local_detector.simulate.probe_layouts import (
     ProbeLayout,
     get_probe_layout,
@@ -32,7 +33,6 @@ from non_local_detector.simulate.simulate import (
     simulate_position,
     simulate_time,
 )
-from non_local_detector.tests._sim_contract import ClusterlessSimOutput
 
 AmplitudeMetric = Literal["peak", "peak_to_peak"]
 DecayKind = Literal["exp", "monopole"]
@@ -150,6 +150,31 @@ def load_mearec_template_amplitudes(
     if amplitude_metric == "peak_to_peak":
         return np.asarray(np.ptp(templates, axis=-1), dtype=float)
     raise ValueError(f"Unknown amplitude metric {amplitude_metric!r}")
+
+
+def load_npz_template_amplitudes(
+    npz_path: str | Path, *, key: str = "amplitude"
+) -> np.ndarray:
+    """Load a unit×contact amplitude matrix from an ``.npz`` file.
+
+    Convenience reader for the matrices written by
+    ``research/curse_of_dim/mearec_gen_dense.py``. Pass the returned array as
+    ``unit_contact_amplitudes`` to :func:`make_mearec_placefield_run_data`
+    (it is column-subsampled to the chosen ``contacts_per_shank`` automatically).
+
+    Parameters
+    ----------
+    npz_path : str or pathlib.Path
+        Path to an ``.npz`` containing a unit×contact amplitude array.
+    key : str, optional
+        Array name within the archive. Default ``"amplitude"``.
+
+    Returns
+    -------
+    np.ndarray, shape (n_units, n_contacts)
+    """
+    with np.load(npz_path, allow_pickle=True) as data:
+        return np.asarray(data[key], dtype=float)
 
 
 def split_template_amplitudes_by_shank(
@@ -392,8 +417,12 @@ def make_mearec_placefield_run_data(
     detection_threshold: float = 0.0,
     place_soma_coupling: Literal["ordered", "shuffled"] = "ordered",
     max_visible_contacts: int | None = None,
+    common_mode_noise_std: float = 0.0,
+    amplitude_nuisance_log_std: float = 0.0,
+    template_jitter_std: float = 0.0,
     mearec_h5_path: str | Path | None = None,
     template_amplitudes: list[np.ndarray] | None = None,
+    unit_contact_amplitudes: np.ndarray | None = None,
     seed: int | None = 0,
 ) -> MearecPlacefieldSimOutput:
     """Make decoder-ready shank-mark data for a 1D place-field run.
@@ -417,9 +446,20 @@ def make_mearec_placefield_run_data(
         raise ValueError("place_soma_coupling must be 'ordered' or 'shuffled'")
     if max_visible_contacts is not None and max_visible_contacts < 1:
         raise ValueError("max_visible_contacts must be >= 1 when set")
-    if mearec_h5_path is not None and template_amplitudes is not None:
+    if common_mode_noise_std < 0:
+        raise ValueError("common_mode_noise_std must be non-negative")
+    if amplitude_nuisance_log_std < 0:
+        raise ValueError("amplitude_nuisance_log_std must be non-negative")
+    if template_jitter_std < 0:
+        raise ValueError("template_jitter_std must be non-negative")
+    n_sources = sum(
+        x is not None
+        for x in (mearec_h5_path, template_amplitudes, unit_contact_amplitudes)
+    )
+    if n_sources > 1:
         raise ValueError(
-            "Provide either mearec_h5_path or template_amplitudes, not both"
+            "Provide at most one of mearec_h5_path / template_amplitudes / "
+            "unit_contact_amplitudes"
         )
 
     seed_sequence = np.random.SeedSequence(seed)
@@ -428,9 +468,16 @@ def make_mearec_placefield_run_data(
     spike_rng = np.random.default_rng(spike_seed)
     size_rng = np.random.default_rng(size_seed)
     noise_rng = np.random.default_rng(noise_seed)
-    layout = probe_layout if probe_layout is not None else get_probe_layout(probe_name)
+    full_layout = (
+        probe_layout if probe_layout is not None else get_probe_layout(probe_name)
+    )
+    layout = full_layout
+    subsample_columns: np.ndarray | None = None
     if contacts_per_shank is not None:
-        layout = layout.subsample_contacts_per_shank(contacts_per_shank)
+        # Column indices kept by the subsample, so a FULL unit×contact amplitude
+        # matrix (MEArec / npz / array) can be reused across a contacts sweep.
+        subsample_columns = full_layout.subsample_column_indices(contacts_per_shank)
+        layout = full_layout.subsample_contacts_per_shank(contacts_per_shank)
 
     shank_ids = layout.shank_ids
     n_shanks = len(shank_ids)
@@ -457,7 +504,25 @@ def make_mearec_placefield_run_data(
     )
     unit_base_amplitudes = setup_rng.uniform(*base_amplitude_range, size=n_units)
 
-    if template_amplitudes is None and mearec_h5_path is None:
+    if mearec_h5_path is not None or unit_contact_amplitudes is not None:
+        # Full unit×(full-probe) contact amplitude matrix. Column-subselect to the
+        # subsampled layout (so one template file serves every contacts count),
+        # then split by shank.
+        if mearec_h5_path is not None:
+            full_amplitudes = load_mearec_template_amplitudes(
+                mearec_h5_path, amplitude_metric=amplitude_metric
+            )
+        else:
+            full_amplitudes = np.asarray(unit_contact_amplitudes, dtype=float)
+        if subsample_columns is not None:
+            full_amplitudes = full_amplitudes[:, subsample_columns]
+        shank_template_amplitudes = split_template_amplitudes_by_shank(
+            full_amplitudes, layout, n_units_per_shank=n_units_per_shank
+        )
+        unit_base_amplitudes = np.concatenate(
+            [templates.max(axis=1) for templates in shank_template_amplitudes]
+        )
+    elif template_amplitudes is None:
         shank_template_amplitudes = _make_physics_template_amplitudes(
             layout,
             unit_shank_ids,
@@ -466,16 +531,6 @@ def make_mearec_placefield_run_data(
             decay_kind=decay_kind,
             space_constant_um=space_constant_um,
             amplitude_metric=amplitude_metric,
-        )
-    elif mearec_h5_path is not None:
-        shank_template_amplitudes = load_mearec_shank_template_amplitudes(
-            mearec_h5_path,
-            layout,
-            n_units_per_shank=n_units_per_shank,
-            amplitude_metric=amplitude_metric,
-        )
-        unit_base_amplitudes = np.concatenate(
-            [templates.max(axis=1) for templates in shank_template_amplitudes]
         )
     else:
         # Reached only when template_amplitudes was supplied (mearec_h5_path is
@@ -540,16 +595,36 @@ def make_mearec_placefield_run_data(
         shank_list_ind = shank_to_list_ind[shank_id]
         local_unit_ind = int(np.sum(unit_shank_ids[:unit_ind] == shank_id))
         template = shank_template_amplitudes[shank_list_ind][local_unit_ind]
-        size = 1.0 + size_rng.normal(0.0, size_jitter_std, size=spike_sample_ind.size)
-        size = np.clip(size, 0.0, None)
-        clean = size[:, None] * template[None, :]
+        n_spk = spike_sample_ind.size
+        scale = 1.0 + size_rng.normal(0.0, size_jitter_std, size=n_spk)
+        if amplitude_nuisance_log_std > 0.0:
+            # Large per-spike multiplicative gain nuisance (bursting attenuation,
+            # gain drift): a dominant variance direction unrelated to position.
+            scale = scale * np.exp(
+                size_rng.normal(0.0, amplitude_nuisance_log_std, size=n_spk)
+            )
+        scale = np.clip(scale, 0.0, None)
+        pattern = np.broadcast_to(template, (n_spk, template.size)).copy()
+        if template_jitter_std > 0.0:
+            # Within-unit pattern variability: each spike deviates from the unit
+            # template, blurring the per-unit mark cluster.
+            pattern = pattern * (
+                1.0 + size_rng.normal(0.0, template_jitter_std, size=pattern.shape)
+            )
+        clean = scale[:, None] * pattern
         if detection_threshold > 0.0:
             keep = clean.max(axis=1) >= detection_threshold
             spike_sample_ind = spike_sample_ind[keep]
             clean = clean[keep]
             if spike_sample_ind.size == 0:
                 continue
-        features = clean + noise_rng.normal(0.0, contact_noise_std, size=clean.shape)
+        noise = noise_rng.normal(0.0, contact_noise_std, size=clean.shape)
+        if common_mode_noise_std > 0.0:
+            # Correlated noise shared across all contacts of a spike.
+            noise = noise + noise_rng.normal(
+                0.0, common_mode_noise_std, size=(clean.shape[0], 1)
+            )
+        features = clean + noise
 
         per_shank_times[shank_list_ind].append(position_time[spike_sample_ind])
         per_shank_features[shank_list_ind].append(features)
