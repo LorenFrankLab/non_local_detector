@@ -237,6 +237,14 @@ def fit_clusterless_gmm_encoding_model(
     gmm_covariance_type_joint : str, default="full"
         Covariance type for joint GMM. Options: "full", "tied", "diag", "spherical".
         Note: "diag" may offer speedups but currently has JIT compatibility issues.
+    gmm_reg_covar : float, default=1e-6
+        Non-negative regularization added to the diagonal of every fitted GMM
+        covariance (occupancy, gpi, and joint). INCREASE THIS (e.g. 1e-3 to 1e-1)
+        when the fit raises ``RuntimeError: Fitting failed`` — this happens with
+        many full-covariance components on high-dimensional or near-degenerate
+        marks (e.g. dense near-threshold "hash"), where 1e-6 leaves the EM
+        covariance estimates singular. A larger value lets the model use the many
+        components needed to match the KDE likelihood's resolution.
     gmm_random_state : int | None, default=0
         Random state for reproducibility.
     disable_progress_bar : bool, default=False

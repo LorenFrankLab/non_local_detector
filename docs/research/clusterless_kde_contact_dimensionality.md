@@ -172,11 +172,11 @@ non-locally over the place-bin grid (the standard path), so *every* non-local
 clusterless-GMM decode raised `AttributeError` (the package's own GMM tests pass
 a real `position` even for non-local, so they never caught it). Fixed by moving
 the normalization into the `is_local` branch + a regression test (commit
-`8d23eb4`). With GMM working, the contacts sweep on the polymer 4-shank probe
-(`compare_kde_gmm_curse.py`, best-over-config: KDE bandwidth ~ GMM component
-count) gives:
+`8d23eb4`). The first contacts sweep on the polymer 4-shank probe — with GMM at
+its hardcoded `reg_covar=1e-6` and ≤16 components — gave (**superseded; see the
+correction below — this GMM is under-parameterized, not a real KDE advantage**):
 
-| contacts/shank | clusterless_kde_log | clusterless_gmm |
+| contacts/shank | clusterless_kde_log | clusterless_gmm (under-parameterized) |
 |---|---|---|
 | 8 | 2.08 | 2.70 |
 | **10** | **102** (collapse) | **63** (collapse) |
