@@ -17,6 +17,12 @@ import numpy as np
 
 DEFAULT_INPUT = Path(__file__).parent / "_results_shank_mark_sweep.json"
 
+# A row whose decode degenerated on more than this fraction of bins scored its
+# RMSE on only an easy subset; such rows must not win "best-over-bandwidth" over
+# a row that decoded (nearly) all bins, and are flagged when they are the best
+# available.
+DEGENERATE_FRAC_THRESHOLD = 0.05
+
 NUMERIC_SUMMARY_FIELDS = (
     "n_spikes",
     "n_train_spikes",
@@ -151,6 +157,11 @@ def _best_by_condition_family(rows: list[dict[str, Any]]) -> list[dict[str, Any]
         best = min(
             group,
             key=lambda row: (
+                # Deprioritize rows that only decoded an easy subset: a low RMSE
+                # over few valid bins must not beat a full decode.
+                1
+                if (row.get("degenerate_bin_frac") or 0.0) > DEGENERATE_FRAC_THRESHOLD
+                else 0,
                 float("inf") if row.get("rmse_map") is None else row["rmse_map"],
                 float("inf")
                 if row.get("median_abs_err_map") is None
@@ -161,6 +172,10 @@ def _best_by_condition_family(rows: list[dict[str, Any]]) -> list[dict[str, Any]
             # Every bandwidth in this family produced a non-finite RMSE: the
             # "winner" is an arbitrary all-inf-keyed row. Flag it, don't pretend.
             best = {**best, "status": "DEGENERATE"}
+        elif (best.get("degenerate_bin_frac") or 0.0) > DEGENERATE_FRAC_THRESHOLD:
+            # Best available still degenerated on a large fraction of bins: its
+            # RMSE is over a subset only. Flag so the table does not read clean.
+            best = {**best, "degenerate_subset": True}
         best_rows.append(best)
     return sorted(
         best_rows,
@@ -171,6 +186,22 @@ def _best_by_condition_family(rows: list[dict[str, Any]]) -> list[dict[str, Any]
             _transform_family(row),
         ),
     )
+
+
+def _config_label(row: dict[str, Any]) -> str:
+    """Compact run-config tag so duplicate condition/family rows are unambiguous."""
+    parts = [str(row.get("template_source", "physics"))]
+    if str(row.get("place_soma_coupling", "ordered")) != "ordered":
+        parts.append("shuf")
+    if row.get("max_visible_contacts") is not None:
+        parts.append(f"vis{int(row['max_visible_contacts'])}")
+    if float(row.get("common_mode_noise_std", 0.0)):
+        parts.append(f"cm{float(row['common_mode_noise_std']):g}")
+    if float(row.get("amplitude_nuisance_log_std", 0.0)):
+        parts.append(f"amp{float(row['amplitude_nuisance_log_std']):g}")
+    if float(row.get("template_jitter_std", 0.0)):
+        parts.append(f"jit{float(row['template_jitter_std']):g}")
+    return "|".join(parts)
 
 
 def _format_float(value: Any, width: int = 8, digits: int = 2) -> str:
@@ -188,14 +219,15 @@ def _format_float(value: Any, width: int = 8, digits: int = 2) -> str:
 def _print_best_table(best_rows: list[dict[str, Any]]) -> None:
     print("\nBest Bandwidth Per Condition And Transform")
     print(
-        "condition              family     bw        n  cps shanks rmse_map  rmse_sd"
-        "   med_abs   p90_abs       ess  pred_s     degen"
+        "condition              family     config          bw        n  cps shanks"
+        " rmse_map  rmse_sd   med_abs   p90_abs       ess  pred_s     degen"
     )
-    print("-" * 122)
+    print("-" * 138)
     for row in best_rows:
         print(
             f"{str(row['condition'])[:22]:22s} "
             f"{_transform_family(row)[:10]:10s} "
+            f"{_config_label(row)[:15]:15s} "
             f"{_format_float(_waveform_std(row), width=7, digits=2)} "
             f"{int(row.get('n_seed_replicates', 1)):4d} "
             f"{int(row.get('contacts_per_shank', 0)):4d} "
@@ -208,12 +240,15 @@ def _print_best_table(best_rows: list[dict[str, Any]]) -> None:
             f"{_format_float(row.get('predict_seconds'), width=7, digits=2)} "
             f"{_format_float(row.get('degenerate_bin_frac'), width=9, digits=3)}"
             f"{'  *DEGENERATE*' if row.get('status') == 'DEGENERATE' else ''}"
+            f"{'  *DEGEN-SUBSET*' if row.get('degenerate_subset') else ''}"
             f"{'  *PARTIAL(' + str(row.get('n_failed_bandwidths', 0)) + ' failed σ)*' if row.get('partial') else ''}"
         )
 
 
 def _print_contact_trends(best_rows: list[dict[str, Any]]) -> None:
-    grouped: dict[tuple[str, str, int, str], list[dict[str, Any]]] = defaultdict(list)
+    # Group by run-config too, so a contacts trend never compares endpoints from
+    # different configurations (e.g. a clean low-D vs a realistic high-D).
+    grouped: dict[tuple[Any, ...], list[dict[str, Any]]] = defaultdict(list)
     for row in best_rows:
         grouped[
             (
@@ -221,13 +256,18 @@ def _print_contact_trends(best_rows: list[dict[str, Any]]) -> None:
                 str(row.get("simulator")),
                 int(row.get("n_shanks", 0)),
                 _transform_family(row),
+                _run_config_key(row),
             )
         ].append(row)
 
     print("\nContact-Dimensionality Trends")
-    print("layout                         family     shanks cps_range      delta_rmse")
-    print("-" * 78)
-    for (layout, _simulator, n_shanks, family), group in sorted(grouped.items()):
+    print(
+        "layout                         family     config          shanks cps_range"
+        "      delta_rmse"
+    )
+    print("-" * 96)
+    for key, group in sorted(grouped.items(), key=lambda kv: str(kv[0])):
+        layout, _simulator, n_shanks, family, _config = key
         if len(group) < 2:
             continue
         group = sorted(group, key=lambda row: int(row.get("contacts_per_shank", 0)))
@@ -236,14 +276,18 @@ def _print_contact_trends(best_rows: list[dict[str, Any]]) -> None:
         last_rmse = last.get("rmse_map")
         if first_rmse is None or last_rmse is None:
             continue
-        # If either endpoint's σ grid was punctured/degenerate, the delta
-        # differences best-over-DIFFERENT subsets -> flag it, don't read as clean.
+        # If either endpoint's σ grid was punctured or its decode degenerated on a
+        # subset, the delta compares best-over-DIFFERENT subsets -> flag it.
         punctured = any(
-            r.get("partial") or r.get("status") == "DEGENERATE" for r in (first, last)
+            r.get("partial")
+            or r.get("status") == "DEGENERATE"
+            or r.get("degenerate_subset")
+            for r in (first, last)
         )
         flag = "  *PARTIAL-GRID*" if punctured else ""
         print(
-            f"{layout[:30]:30s} {family[:10]:10s} {n_shanks:6d} "
+            f"{layout[:30]:30s} {family[:10]:10s} {_config_label(first)[:15]:15s} "
+            f"{n_shanks:6d} "
             f"{int(first['contacts_per_shank']):3d}->{int(last['contacts_per_shank']):3d} "
             f"{float(last_rmse) - float(first_rmse):15.2f}{flag}"
         )

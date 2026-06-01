@@ -581,7 +581,10 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
     )
     # Count conditions whose geometry actually matched the templates, so a
     # --template-npz run that matched ZERO conditions fails loudly instead of
-    # silently decoding nothing with the templates.
+    # silently decoding nothing with the templates. Only meaningful when geometry
+    # checking is ON (template_positions is not None); with
+    # --allow-unchecked-template-geometry every condition decodes unchecked, so
+    # the counter stays 0 by design and the final guard is skipped.
     matched_template_conditions = 0
 
     for seed in seeds:
@@ -664,7 +667,11 @@ def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
                     )
                 )
 
-    if template_amplitudes is not None and matched_template_conditions == 0:
+    if (
+        template_amplitudes is not None
+        and template_positions is not None
+        and matched_template_conditions == 0
+    ):
         raise ValueError(
             f"--template-npz {args.template_npz} matched NONE of the requested "
             "conditions' probe geometry, so nothing was decoded with the "
