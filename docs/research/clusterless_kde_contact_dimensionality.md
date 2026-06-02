@@ -204,14 +204,38 @@ GMM parameters rather than trusting the green agreement tests:
   converges to KDE as components grow — it just couldn't be fit there.
 - **Exposing `gmm_reg_covar` closes the gap.** At 8 contacts (KDE 2.08): with
   `reg_covar ≥ 1e-3`, GMM fits 48 components → **2.08 cm** and 64 → **2.00 cm**,
-  i.e. **matches/beats KDE**. The earlier 2.70 was just an under-parameterized
+  i.e. **on par with KDE**. The earlier 2.70 was just an under-parameterized
   GMM stuck at the fit-failure ceiling.
 
 So GMM is neither badly implemented nor fundamentally worse — its apparent deficit
 was a hidden, un-exposed regularization knob (now added, commit `3f83c32`). With a
-fair grid (16–64 components × `reg_covar` 1e-3/1e-2) GMM **matches or beats KDE
-below the cliff** at every contact count (e.g. 2 c: 2.78 vs 3.26; 8 c: 2.00 vs
-2.08). The curse itself is robust to all of this: above the cliff a well-tuned GMM
+fair grid (16–64 components × `reg_covar` 1e-3/1e-2) GMM is **comparable to KDE
+below the cliff** at every contact count — the differences are sub-centimeter
+(e.g. 8 c: 2.00 vs 2.08 → 0.08 cm; 4 c: 2.31 vs 2.44 → 0.13 cm) on a ~100 cm
+track. **Treat these below-cliff numbers as provisional, not a verdict**, for two
+selection reasons (on top of the Gaussian-by-construction caveat below): the
+config is chosen **best-over-test** (the RMSE is minimized on the held-out decode
+period itself — optimistic/leaky), and that selection **favors GMM**, which
+searched 8 configs vs KDE's 3 — and KDE's grid omitted `waveform_std=6`, the
+bandwidth this note finds rescues low-contact KDE (now added to the script, numbers
+not yet re-run under the corrected grid). The mechanism plan's Phase-0
+**validation-selected** rule supersedes this. The defensible claim is **parity, not
+GMM superiority** — and even that is provisional.
+
+**Scope caveat — this parity is on simulated marks and likely overstates GMM.**
+Every number here is on MEArec `gen_recordings` marks (including the "tetrode"
+npz — it is gen_recordings output, *not* a real experimental recording).
+gen_recordings marks are close to a mixture of Gaussians by construction
+(templates + roughly-Gaussian noise), which is the GMM's exact generative
+assumption — i.e. a best case for GMM. On **real experimental data the GMM does
+not work well at any dimensionality** (operator experience): real marks are
+heavy-tailed, multimodal per unit, attenuate within bursts, and drift over a
+session, so a finite full-covariance mixture is a parametric bottleneck (and EM
+stalls / needs heavy `reg_covar` even at 4 channels), whereas KDE's one-kernel-
+per-spike estimator adapts to whatever the empirical mark shape is. So read the
+GMM≈KDE parity as a property of Gaussian-friendly *simulated* marks; these
+experiments cannot validate GMM on real data, and on real data KDE is preferred
+across dimensionalities. The curse itself is robust to all of this: above the cliff a well-tuned GMM
 collapses to ~64 cm, and **adding Gaussians does not help** — 64→96→128 components
 is flat at ~63 cm, and the collapse value is insensitive to *both* component count
 and contact count (16 c and 32 c give identical numbers). Once the mark is mostly
