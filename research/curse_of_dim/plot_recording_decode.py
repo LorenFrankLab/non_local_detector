@@ -8,6 +8,10 @@ and MAP overlaid, reporting MAP RMSE. This validates that marks from a realistic
 recording (not reduced templates) are actually decodable. The marks themselves
 are rendered by ``plot_recording_marks.py``.
 
+Run once per shipped clusterless likelihood on the SAME train/test split, so the
+two figures (``recording_decode_tetrode.png`` for KDE,
+``recording_decode_tetrode_gmm.png`` for GMM) are directly comparable.
+
     uv run python research/curse_of_dim/plot_recording_decode.py
 """
 
@@ -28,6 +32,33 @@ from non_local_detector.models.decoder import ClusterlessDecoder
 WAVEFORM_STD = 24.0  # KDE mark bandwidth (uV) for the amplitude marks
 DECODE_STRIDE = 10
 
+# The two shipped clusterless likelihoods, decoded on the SAME split/stride so the
+# pair of figures is directly comparable (only the density estimator differs). GMM
+# uses reg_covar >= 1e-3 so its full-covariance EM fit converges (the hardcoded
+# 1e-6 default fails at the component counts needed to match KDE's resolution).
+ALGORITHMS = {
+    "kde": (
+        "clusterless_kde_log",
+        {
+            "waveform_std": WAVEFORM_STD,
+            "position_std": 6.0,
+            "block_size": 10000,
+            "disable_progress_bar": True,
+        },
+        "KDE",
+    ),
+    "gmm": (
+        "clusterless_gmm",
+        {
+            "gmm_components_occupancy": 64,
+            "gmm_components_gpi": 64,
+            "gmm_components_joint": 64,
+            "gmm_reg_covar": 1e-3,
+        },
+        "GMM",
+    ),
+}
+
 CACHE = Path(__file__).parent / "_cache"
 FIG_DIR = Path(__file__).parent / "_figs"
 MARKS_NPZ = CACHE / "recording_marks_tetrode_r0.npz"
@@ -39,6 +70,9 @@ def _decode(
     position_time: np.ndarray,
     position: np.ndarray,
     out: Path,
+    algorithm: str,
+    params: dict,
+    title_tag: str,
 ) -> float:
     fs_decode = 1.0 / np.median(np.diff(position_time))
     duration = float(position_time[-1])
@@ -48,13 +82,8 @@ def _decode(
     features = [marks.astype(np.float64)]
 
     decoder = ClusterlessDecoder(
-        clusterless_algorithm="clusterless_kde_log",
-        clusterless_algorithm_params={
-            "waveform_std": WAVEFORM_STD,
-            "position_std": 6.0,
-            "block_size": 10000,
-            "disable_progress_bar": True,
-        },
+        clusterless_algorithm=algorithm,
+        clusterless_algorithm_params=params,
         sampling_frequency=fs_decode,
     )
     decoder.fit(
@@ -86,7 +115,8 @@ def _decode(
     ax.set_xlabel("time (s, held-out)")
     ax.set_ylabel("position (cm)")
     ax.set_title(
-        f"Decode of gen_recordings clusterless marks (MAP RMSE = {rmse:.2f} cm)",
+        f"Decode of gen_recordings clusterless marks — {title_tag} "
+        f"(MAP RMSE = {rmse:.2f} cm)",
         fontweight="bold",
     )
     ax.legend(loc="upper right", framealpha=0.9)
@@ -114,14 +144,24 @@ def main() -> None:
     print(f"{marks.shape[0]} marks, {marks.shape[1]} channels")
 
     # The marks themselves are rendered by plot_recording_marks.py (one figure per
-    # probe); this script owns only the held-out decode figure.
-    _decode(
-        times,
-        marks,
-        position_time,
-        position,
-        FIG_DIR / "recording_decode_tetrode.png",
-    )
+    # probe); this script owns the held-out decode figures — one per shipped
+    # clusterless likelihood (KDE and GMM), on the same split so they are comparable.
+    for key, (algorithm, params, title_tag) in ALGORITHMS.items():
+        out = FIG_DIR / (
+            "recording_decode_tetrode.png"
+            if key == "kde"
+            else f"recording_decode_tetrode_{key}.png"
+        )
+        _decode(
+            times,
+            marks,
+            position_time,
+            position,
+            out,
+            algorithm,
+            params,
+            title_tag,
+        )
 
 
 if __name__ == "__main__":
