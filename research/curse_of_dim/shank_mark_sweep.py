@@ -27,6 +27,7 @@ from types import SimpleNamespace
 from typing import Literal
 
 import numpy as np
+from phase0_harness import true_position_log_density
 
 from non_local_detector.models.decoder import ClusterlessDecoder
 from non_local_detector.simulate import ClusterlessSimOutput
@@ -102,6 +103,10 @@ class SweepResult:
     hpd95_coverage: float | None = None
     hpd_mass_at_true_median: float | None = None
     true_position_log_posterior_mean: float | None = None
+    # Bin-width-invariant proper score (mass/width, interpolated) — the Phase-0
+    # leading indicator; comparable across bin widths/estimators unlike the
+    # nearest-bin mass `true_position_log_posterior_mean` above.
+    true_position_log_density_mean: float | None = None
     mark_nn_median: float | None = None
     mark_nn_p90: float | None = None
     mark_kde_ess_median: float | None = None
@@ -282,8 +287,16 @@ def decode_and_score_shank_marks(
     sampling_frequency: float,
     diagnostic_seed: int,
     seed: int | None,
+    decode_time: np.ndarray | None = None,
 ) -> SweepResult:
-    """Fit, decode, and score one simulator/transform pair."""
+    """Fit, decode, and score one simulator/transform pair.
+
+    The encoder is always fit on the first ``train_frac`` of the session. By
+    default the decode/scoring window is the rest of the session; pass an explicit
+    ``decode_time`` (e.g. a validation or test sub-window) to score only that
+    window while still training on the same first ``train_frac`` — this is how the
+    Phase-0 harness does chronological train/validation/test selection.
+    """
     position_time = sim.position_time
     split_time = position_time[int(train_frac * position_time.size)]
     is_training_position = position_time < split_time
@@ -321,7 +334,11 @@ def decode_and_score_shank_marks(
     )
     fit_seconds = _time.perf_counter() - fit_start
 
-    decode_time = position_time[~is_training_position][::decode_stride]
+    # Default decode window = the whole held-out region; an explicit decode_time
+    # (e.g. a validation or test sub-window) overrides it while keeping the same
+    # train-only encoder fit above.
+    if decode_time is None:
+        decode_time = position_time[~is_training_position][::decode_stride]
     predict_start = _time.perf_counter()
     decode_result = decoder.predict(sim.spike_times, features, time=decode_time)
     predict_seconds = _time.perf_counter() - predict_start
@@ -338,6 +355,9 @@ def decode_and_score_shank_marks(
         mean_error = (decoded_mean - true_position)[valid]
         map_error = (decoded_map - true_position)[valid]
         posterior = _posterior_metrics(bins, probabilities[valid], true_position[valid])
+        log_density = true_position_log_density(
+            bins, probabilities[valid], true_position[valid]
+        )
     else:
         # Whole decode degenerated -> NaN metrics (summarizer flags DEGENERATE).
         nan_array = np.array([np.nan])
@@ -349,6 +369,7 @@ def decode_and_score_shank_marks(
             "hpd_mass_at_true_median": float("nan"),
             "true_position_log_posterior_mean": float("nan"),
         }
+        log_density = float("nan")
 
     return SweepResult(
         condition=condition.name,
@@ -377,6 +398,7 @@ def decode_and_score_shank_marks(
         hpd95_coverage=posterior["hpd95_coverage"],
         hpd_mass_at_true_median=posterior["hpd_mass_at_true_median"],
         true_position_log_posterior_mean=posterior["true_position_log_posterior_mean"],
+        true_position_log_density_mean=float(log_density),
         mark_nn_median=diagnostics["mark_nn_median"],
         mark_nn_p90=diagnostics["mark_nn_p90"],
         mark_kde_ess_median=diagnostics["mark_kde_ess_median"],
