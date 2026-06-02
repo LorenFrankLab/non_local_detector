@@ -127,14 +127,18 @@ def _eval_configs(
                 }
             )
             print(f"      {algo} {params}: FAIL {type(e).__name__}")
-    # Select only finite (OK) configs; FAIL and INVALID are both excluded.
+    # Select only finite (OK) configs; FAIL and INVALID are both excluded. Count
+    # them separately: a thrown FAIL (estimator crashed) and an INVALID (the fit
+    # ran but the decode degenerated to a non-finite RMSE) are distinct scientific
+    # diagnostics.
     ok = [r for r in per_config if r["status"] == "OK"]
     best = min(ok, key=lambda r: r["rmse"]) if ok else None
     return {
         "algorithm": algo,
         "best_rmse": best["rmse"] if best else None,
         "best_params": best["params"] if best else None,
-        "n_fail": len(per_config) - len(ok),
+        "n_fail": sum(r["status"] == "FAIL" for r in per_config),
+        "n_invalid": sum(r["status"] == "INVALID" for r in per_config),
         "per_config": per_config,
     }
 
@@ -203,7 +207,7 @@ def main() -> None:
         ktxt = f"{rk:.2f}" if rk is not None else "ALL-FAIL"
         print(
             f"  contacts/shank={k:3d}: KDE={ktxt} cm | GMM={gtxt} cm "
-            f"(GMM fails: {gmm['n_fail']}/{len(gmm_configs)})"
+            f"(GMM fail={gmm['n_fail']} invalid={gmm['n_invalid']}/{len(gmm_configs)})"
         )
 
     out_json = Path(__file__).parent / "_results_kde_gmm_curse.json"
