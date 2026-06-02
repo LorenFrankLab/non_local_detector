@@ -214,6 +214,18 @@ the position; the high-dimensional raw mark representation makes the clusterless
 unable to read it past ~10 contacts.** (Sample-size is separately structural: the
 cliff sits at ~10 c at 120 s and 900 s alike.)
 
+**Phase-1 GMM (2026-06-02, Q7a) — a correctly-specified parametric smoother cliffs
+too, and not by failing to fit.** `run_phase1_gmm_cliff.py` decodes the same polymer
+marks with `clusterless_gmm` (well-specified here — the marks are ~Gaussian by
+construction). GMM cliffs at the **same ~10 contacts** (k=8 → 2.00, k=10 → 39.4,
+k≥12 → 64.3), the **EM fits succeed at every k** (`n_fail=0` with `reg_covar≥1e-3`,
+`degen=0`), and the collapse signature matches KDE (entropy 1.48 → 2.89, log-density
+−2.05 → −23.8). So the cliff is **intrinsic to density estimation in high-D sparse
+mark space**, not a KDE-specific quirk and not a GMM fit failure — parametric vs
+nonparametric does not change it. (Secondary: GMM collapses to ~64 cm vs KDE's
+~102 cm prior floor; its parametric occupancy/ground-process terms keep coarse
+position structure that KDE's full collapse discards.)
+
 **Algorithm coverage (2026-06-01) — the curse is algorithm-agnostic, and a GMM
 decode bug was found + fixed.** The package ships two clusterless likelihoods:
 `clusterless_kde` and `clusterless_gmm`. Testing GMM under the curse first
