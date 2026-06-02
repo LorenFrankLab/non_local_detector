@@ -226,6 +226,29 @@ nonparametric does not change it. (Secondary: GMM collapses to ~64 cm vs KDE's
 ~102 cm prior floor; its parametric occupancy/ground-process terms keep coarse
 position structure that KDE's full collapse discards.)
 
+**Phase-2.1 (2026-06-02, Q7b) — MEArec bursting cannot make single-unit DETECTED
+marks non-Gaussian; the detection threshold dominates.** To test whether GMM
+underperforms KDE on non-Gaussian marks, the marks must first *be* non-Gaussian per
+unit. Using the ground-truth `true_unit` labels (not GMM-assigned clusters — that
+was circular), each true unit's collision-free marks in the baseline sim are
+~Gaussian (tetrode 60% / polymer 66% pass a normaltest, |skew|≈0.2, |exkurt|≈0.2)
+*despite* `bursting=True` — the burst params were too mild. Driving MEArec's native
+bursting hard (`MEAREC_BURST=strong`: every unit bursts, `exp_decay=0.5`,
+`n_burst_spikes=15`) did **not** help — collision-free marks went *more* Gaussian
+(60→70%). Mechanism (measured): the 100 µV detection threshold shapes the
+single-unit mark distribution, not the emission. Marks are hard-floored at threshold;
+per-unit skew is set by the unit's amplitude relative to threshold (near-threshold
+units right-skewed by the truncated left tail, high-amplitude units left-skewed),
+and these ± skews average out. Bursting's amplitude *decrement* pushes spikes *below*
+threshold (undetected) rather than adding a detected low-amplitude tail — the
+threshold truncates exactly the skew bursting would create. So **MEArec bursting is
+not the lever** for non-Gaussian single-unit marks in a threshold-detected pipeline.
+Note the threshold-induced per-unit skew is real (±0.6–1.2) yet still did not break
+GMM (tetrode GMM≈KDE), and collisions (which *do* make the matched-set marks
+heavy-tailed, |exkurt|≈8) also did not (oracle collision-free pass unchanged). Q7b
+therefore moves to a different MEArec lever (**drift**, Phase 2.2 — it moves the whole
+amplitude footprint, not truncated the same way) or, failing that, a real-data check.
+
 **Algorithm coverage (2026-06-01) — the curse is algorithm-agnostic, and a GMM
 decode bug was found + fixed.** The package ships two clusterless likelihoods:
 `clusterless_kde` and `clusterless_gmm`. Testing GMM under the curse first
