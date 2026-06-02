@@ -197,6 +197,19 @@ as far as real data warrants — not to a harsh strawman.
    - Predict, once the marks are genuinely non-Gaussian: GMM falls behind KDE on
      otherwise-clean data (parametric misspecification), and the zscore/whiten/PCA
      rescue shrinks. This is the proposed real GMM-vs-KDE discriminator.
+   - **RESULT (2026-06-02) — DONE, NEGATIVE; Q7b escalated to real data.** Label-free
+     per-true-unit measurement (`measure_mark_gaussianity.py`, using the persisted
+     `true_unit`) shows the baseline single-unit (collision-free) marks are already
+     ~Gaussian (tetrode 60% / polymer 66% normaltest pass). Driving MEArec bursting
+     hard (`MEAREC_BURST=strong`) did **not** help — it went *more* Gaussian (→70%).
+     Mechanism: the 100 µV **detection threshold dominates** the mark-distribution
+     shape; bursting's amplitude decrement pushes spikes *below* threshold rather
+     than adding a detected skew tail, so the threshold truncates the very
+     non-Gaussianity bursting creates. The threshold-induced per-unit skew and the
+     collision heavy tails that *are* present did not break GMM (GMM≈KDE). Per the
+     rule above, MEArec bursting cannot reach the regime → **Q7b is sim-unanswerable
+     via bursting and moves to a real-data check** (or drift, item 2, as a distinct
+     non-stationary lever). See the dimensionality note's Phase-2.1 entry.
 2. **Drift — use MEArec's native drifting recordings** *(Q6)*. **Verified in MEArec
    1.10.0** (not assumed): the recording switch is `recordings["drifting"]=True`,
    with `slow_drift_velocity` / `slow_drift_amplitude` / `slow_drift_waveform`
