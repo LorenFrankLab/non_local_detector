@@ -81,6 +81,11 @@ DETECT_THRESHOLD_UV = 100.0
 EXCLUDE_SWEEP_MS = 0.1
 MS_BEFORE = 0.5
 MS_AFTER = 0.5
+# Spike-identity match window: a detection within +/- this of an injected spike is
+# attributed to that spike's unit (the same window used for false_positive_fraction).
+# Used to persist a detected-spike -> true-unit label for the sorted-decode ORACLE
+# baseline (mechanism plan, Phase 0) without snapping unmatched detections to a unit.
+MATCH_WINDOW_MS = 1.5
 # Soma depth = perpendicular distance to the probe (MEArec docs). Close placement
 # gives realistic tetrode amplitudes: a measured xlim [5,15] yields median ~75 uV,
 # 31% > 100 uV, up to ~600 uV -- the scale real tetrodes record (default [10,80]
@@ -205,6 +210,47 @@ def _detect_marks(rec: np.ndarray, fs: float):
     marks = -rec[:, idx].min(axis=2).T  # (n_peaks, n_channels)
     peak_channel = rec[:, peaks].argmin(axis=0)  # most-negative contact per peak
     return peaks / fs, marks, peak_channel
+
+
+def _assign_true_units(
+    times: np.ndarray, trains: list, window_s: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Label each detected spike with its true unit, for the sorted-decode ORACLE.
+
+    Returns ``(true_unit, n_true_in_window)``. ``true_unit[i]`` is the index of the
+    unit whose injected spike is nearest detection ``i`` *within ``window_s``*, or
+    ``-1`` if no injected spike is in the window (an unmatched / noise detection —
+    deliberately NOT snapped to a unit, so the oracle gets no information the
+    clusterless decoder lacks). ``n_true_in_window[i]`` is the number of injected
+    spikes within +/- ``window_s`` of the detection; ``>= 2`` flags a collision (two
+    cells firing together) so a downstream policy can handle it explicitly rather
+    than silently cleaning it. Collisions are labeled by the nearest spike here.
+    """
+    n = times.size
+    unit_t, unit_u = [], []
+    for u, st in enumerate(trains):
+        ts = np.asarray(st.rescale("s").magnitude, dtype=float)
+        unit_t.append(ts)
+        unit_u.append(np.full(ts.size, u, dtype=int))
+    if not unit_t or n == 0:
+        return np.full(n, -1, dtype=int), np.zeros(n, dtype=int)
+    all_t = np.concatenate(unit_t)
+    all_u = np.concatenate(unit_u)
+    order = np.argsort(all_t, kind="stable")
+    all_t, all_u = all_t[order], all_u[order]
+
+    right = np.clip(np.searchsorted(all_t, times), 0, all_t.size - 1)
+    left = np.clip(right - 1, 0, all_t.size - 1)
+    d_left = np.abs(times - all_t[left])
+    d_right = np.abs(times - all_t[right])
+    nearest = np.where(d_left <= d_right, left, right)
+    nearest_dist = np.minimum(d_left, d_right)
+    true_unit = np.where(nearest_dist <= window_s, all_u[nearest], -1).astype(int)
+
+    lo = np.searchsorted(all_t, times - window_s, side="left")
+    hi = np.searchsorted(all_t, times + window_s, side="right")
+    n_true_in_window = (hi - lo).astype(int)
+    return true_unit, n_true_in_window
 
 
 def main() -> None:
@@ -356,23 +402,19 @@ def main() -> None:
             if peak_amp.size
             else 0.0
         )
-        # Separate diagnostic: detections far (>1.5 ms) from any injected spike,
-        # i.e. noise/collision false positives (NOT the multiunit hash). Nearest
-        # true spike via searchsorted on the sorted train (avoids an O(n^2) matrix).
-        true_spike_t = np.sort(
-            np.concatenate([np.asarray(st.rescale("s").magnitude) for st in trains])
-        )
-        if true_spike_t.size and times.size:
-            right = np.clip(
-                np.searchsorted(true_spike_t, times), 0, true_spike_t.size - 1
-            )
-            left = np.clip(right - 1, 0, true_spike_t.size - 1)
-            nn = np.minimum(
-                np.abs(times - true_spike_t[left]), np.abs(times - true_spike_t[right])
-            )
-            false_pos_frac = float(np.mean(nn > 0.0015))
+        # Detected-spike -> true-unit labels for the sorted-decode ORACLE baseline,
+        # which double as the realism diagnostics: an unmatched detection (no
+        # injected spike within MATCH_WINDOW_MS) is a noise/false-positive, and >=2
+        # injected spikes in the window is a collision. true_unit == -1 marks the
+        # unmatched detections (deliberately not snapped to a unit).
+        window_s = MATCH_WINDOW_MS * 1e-3
+        true_unit, n_true_in_window = _assign_true_units(times, trains, window_s)
+        if times.size:
+            false_pos_frac = float(np.mean(true_unit < 0))
+            matched_frac = float(np.mean(true_unit >= 0))
+            collision_frac = float(np.mean(n_true_in_window >= 2))
         else:
-            false_pos_frac = float("nan")
+            false_pos_frac = matched_frac = collision_frac = float("nan")
 
         # Fold the run results + realism diagnostics into meta so the npz is a
         # self-contained audit trail (provenance + what the recording looked
@@ -387,6 +429,10 @@ def main() -> None:
             noise_offdiag_corr=round(offdiag, 3),
             near_threshold_blob_fraction=round(blob_frac, 3),
             false_positive_fraction=round(false_pos_frac, 3),
+            matched_fraction=round(matched_frac, 3),
+            collision_fraction=round(collision_frac, 3),
+            match_window_ms=MATCH_WINDOW_MS,
+            n_true_units=len(trains),
         )
 
         # Self-describing output: save the position trajectory so the decoder
@@ -401,6 +447,10 @@ def main() -> None:
             spike_times=times,
             marks=marks,
             peak_channel=peak_channel,
+            # Per-detection true unit (-1 = unmatched/noise) and collision count, for
+            # the sorted-decode oracle baseline (Phase 0). Older npz lack these keys.
+            true_unit=true_unit,
+            n_true_in_window=n_true_in_window,
             true_position=true_pos,
             position_time=decode_time,
             position=decode_pos,
