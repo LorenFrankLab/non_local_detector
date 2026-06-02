@@ -86,6 +86,32 @@ MS_AFTER = 0.5
 # Used to persist a detected-spike -> true-unit label for the sorted-decode ORACLE
 # baseline (mechanism plan, Phase 0) without snapping unmatched detections to a unit.
 MATCH_WINDOW_MS = 1.5
+
+# Phase-2.1 burst-strength presets (MEArec-native bursting only). "baseline" keeps
+# the original mild config, whose collision-free single-unit marks are ~Gaussian.
+# "strong" drives MEArec's burst amplitude/shape modulation hard so each unit's
+# amplitude distribution becomes skewed/heavy-tailed -- the real-data non-Gaussian
+# single-unit emission that tests whether GMM underperforms KDE (mechanism plan Q7b).
+# Selected via env var MEAREC_BURST; a non-baseline level tags the output npz so the
+# bursty variant coexists with the Gaussian baseline cache. The N_UNITS reference
+# makes every unit eligible to burst.
+BURST_LEVEL = os.environ.get("MEAREC_BURST", "baseline").lower()
+# The skewed single-unit amplitude comes from the burst amplitude DECAY (every unit
+# bursts; exp_decay sets how hard within-burst amplitude drops; n_burst_spikes
+# lengthens bursts -> more decremented spikes in the tail). shape_mod (waveform-shape
+# stretching) is DISABLED for strong bursting: combined with the larger burst
+# modulation it overflows MEArec's compute_stretched_template (even at the default
+# shape_stretch=30), and it modulates shape not peak amplitude, so it is not needed
+# for the mark (= peak amplitude) non-Gaussianity we are after.
+BURST_PRESETS: dict[str, dict] = {
+    "baseline": {},
+    "strong": {
+        "n_bursting": N_UNITS,
+        "exp_decay": 0.5,
+        "n_burst_spikes": 15,
+        "shape_mod": False,
+    },
+}
 # Soma depth = perpendicular distance to the probe (MEArec docs). Close placement
 # gives realistic tetrode amplitudes: a measured xlim [5,15] yields median ~75 uV,
 # 31% > 100 uV, up to ~600 uV -- the scale real tetrodes record (default [10,80]
@@ -124,9 +150,12 @@ def _paths(probe: str, run: int) -> tuple[Path, Path]:
     change does not silently reuse stale templates."""
     tag = probe.lower().replace("-", "_")
     xtag = f"{int(SOMA_XLIM[0])}_{int(SOMA_XLIM[1])}"
+    # Bursting is a recording-stage param, so the template cache is shared across
+    # burst levels; only the recording npz is tagged so variants coexist.
+    btag = "" if BURST_LEVEL == "baseline" else f"_burst{BURST_LEVEL}"
     return (
         CACHE / f"templates_recording_{tag}_{xtag}.h5",
-        CACHE / f"recording_marks_{tag}_r{run}.npz",
+        CACHE / f"recording_marks_{tag}{btag}_r{run}.npz",
     )
 
 
@@ -342,6 +371,17 @@ def main() -> None:
         rec["bursting"] = True  # bursting with per-spike amplitude/shape decrement
         rec["shape_mod"] = True
         rec["filter"] = True
+        # Phase-2.1: drive MEArec's native bursting harder (skewed single-unit
+        # amplitude) when MEAREC_BURST != baseline. Baseline leaves MEArec's mild
+        # defaults (single-unit emission ~Gaussian).
+        if BURST_LEVEL not in BURST_PRESETS:
+            raise SystemExit(
+                f"unknown MEAREC_BURST={BURST_LEVEL!r}; expected one of "
+                f"{sorted(BURST_PRESETS)}"
+            )
+        for key, value in BURST_PRESETS[BURST_LEVEL].items():
+            rec[key] = value
+        meta["burst_level"] = BURST_LEVEL
         # MEArec's colored-noise floor AND its template-placement loop both draw
         # from the bare *global* np.random, bypassing the seeds dict above, so the
         # recording is non-deterministic unless we pin the global RNG here too.
