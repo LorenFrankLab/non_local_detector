@@ -105,7 +105,11 @@ def main() -> None:
                     f"test_log_density={test['true_position_log_density_mean']:7.3f}"
                 )
 
-    probe_tag = records[0]["probe"] if records else "none"
+    probes_seen = {r["probe"] for r in records}
+    # Avoid a misleading single-probe filename when several probes are in one run.
+    probe_tag = records[0]["probe"] if len(probes_seen) == 1 else "multi"
+    if not records:
+        probe_tag = "none"
     out = Path(
         args.output or Path(__file__).parent / f"_results_phase0_{probe_tag}.json"
     )

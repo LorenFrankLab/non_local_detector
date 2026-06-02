@@ -55,9 +55,17 @@ def true_position_log_density(
     posterior = np.asarray(posterior, dtype=float)
     true_position = np.asarray(true_position, dtype=float)
 
-    # Uniform place bins -> a single bin width; median diff is robust to a stray
-    # edge bin. density = mass / width converts the discrete posterior to a density.
-    bin_width = float(np.median(np.diff(bins)))
+    # density = mass / bin_width is only well-defined with a single bin width, so
+    # the bin-width-invariance claim requires (approximately) uniform place bins.
+    # The track_linearization grids used here are uniform; guard against a caller
+    # passing a non-uniform grid, which would silently corrupt the score.
+    spacing = np.diff(bins)
+    bin_width = float(np.median(spacing))
+    if bin_width <= 0 or np.ptp(spacing) / bin_width > 0.05:
+        raise ValueError(
+            "true_position_log_density requires approximately-uniform bins; got "
+            f"spacing range {float(np.ptp(spacing)):.4g} vs median width {bin_width:.4g}"
+        )
     density = posterior / bin_width  # (n_time, n_bins)
 
     # Interpolate each row's density at its own true position. np.interp clamps
@@ -86,17 +94,26 @@ def chronological_windows(
     report (test).
 
     Returns ``(validation_time, test_time)``, each strided by ``decode_stride``.
+    Raises ``ValueError`` if either window is empty (e.g. ``train_frac + val_frac
+    >= 1.0``), so a misconfigured split fails loudly instead of silently decoding
+    over an empty time array and reporting bogus metrics.
     """
     t = np.asarray(position_time, dtype=float)
     n = t.size
     val_lo = int(train_frac * n)
     val_hi = int((train_frac + val_frac) * n)
-    return t[val_lo:val_hi][::decode_stride], t[val_hi:][::decode_stride]
+    val_time = t[val_lo:val_hi][::decode_stride]
+    test_time = t[val_hi:][::decode_stride]
+    if val_time.size == 0 or test_time.size == 0:
+        raise ValueError(
+            f"empty decode window (train_frac={train_frac}, val_frac={val_frac}, "
+            f"n={n}, stride={decode_stride}): validation has {val_time.size} bins, "
+            f"test has {test_time.size} bins"
+        )
+    return val_time, test_time
 
 
-def select_best_by_validation(
-    records: list[dict], *, score_key: str
-) -> dict | None:
+def select_best_by_validation(records: list[dict], *, score_key: str) -> dict | None:
     """Pick the record with the highest finite ``score_key`` (a proper score:
     higher log-density is better). Non-finite scores — degenerate/failed configs —
     are excluded. Returns ``None`` if no config produced a finite score."""
@@ -133,11 +150,21 @@ def select_and_report(
     winner, and the winner's test metrics — so the selection is auditable and no
     test-set tuning leaks into the reported number.
     """
-    from dataclasses import asdict
+    from dataclasses import asdict, fields
 
     # Lazy import breaks the cycle: shank_mark_sweep imports this module's
     # true_position_log_density, so it cannot be imported at module load here.
-    from shank_mark_sweep import decode_and_score_shank_marks
+    from shank_mark_sweep import SweepResult, decode_and_score_shank_marks
+
+    # Validate score_field up front so a typo surfaces as a clear error rather than
+    # being swallowed by the per-config try/except below (which would mislabel every
+    # config as a numerical FAIL and return winner=None for a programming mistake).
+    valid_fields = {f.name for f in fields(SweepResult)}
+    if score_field not in valid_fields:
+        raise ValueError(
+            f"score_field {score_field!r} is not a SweepResult field; "
+            f"valid options include 'true_position_log_density_mean', 'rmse_map'"
+        )
 
     val_time, test_time = chronological_windows(
         sim.position_time,
@@ -146,6 +173,9 @@ def select_and_report(
         decode_stride=decode_stride,
     )
 
+    # decode_stride is inert for these calls (the val/test windows are already
+    # strided by chronological_windows and passed explicitly as decode_time); it is
+    # only required because decode_and_score_shank_marks takes it as a keyword.
     common = {
         "algorithm": algorithm,
         "train_frac": train_frac,
@@ -177,10 +207,15 @@ def select_and_report(
                 }
             )
         except Exception as e:  # noqa: BLE001 - record config failures AS DATA
+            # Keep the same identifying keys as the OK branch so the audit JSON has a
+            # consistent schema (failed rows are still identifiable by transform).
             per_config.append(
                 {
                     "index": index,
                     "transform": getattr(spec, "name", str(index)),
+                    "transform_method": getattr(spec, "method", None),
+                    "waveform_std": getattr(spec, "waveform_std", None),
+                    "n_components": getattr(spec, "n_components", None),
                     "val_score": float("nan"),
                     "status": "FAIL",
                     "error_type": type(e).__name__,
