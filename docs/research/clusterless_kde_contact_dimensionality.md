@@ -169,6 +169,30 @@ deployed number needs a validation split or a bandwidth pre-registered from
 encoding data. The qualitative story — raw cliffs at ~10 c, the transforms
 defeat it, pca/physics most robust — holds either way.
 
+**Phase-0 oracle (2026-06-02) — the curse is REPRESENTATIONAL, not informational.**
+The mechanism plan's oracle baseline (`research/curse_of_dim/oracle_decode.py`)
+decodes the **same detected events** two ways on the same chronological split: a
+sorted-spikes decode using each event's **true unit label** (perfect sorting,
+persisted by `mearec_gen_recording.py` as `true_unit`) vs the clusterless KDE decode
+using each event's **mark**. On the polymer probe (4 shanks, 193 cells) the oracle
+holds **flat at 1.71 cm at every contact count**, while clusterless collapses at the
+cliff (k=4 → 2.37, k=8 → 1.88, **k=10 → 73.5, k=16/32 → 102.2 = prior**). The exact
+same spikes decode position to ~1.7 cm with true labels, so **the information is
+fully present in the events**; the curse lives entirely in the high-dimensional mark
+representation / clusterless density estimator, not in the information or geometry.
+A collision-free pass (drop ≥2-true-spike events from both) is identical (oracle
+1.75 flat), ruling out a collision artifact. On the tetrode (below the cliff)
+clusterless ≈ oracle (gap +0.33 cm, −0.09 collision-free) — no information loss at
+low dimension. This is the Q2/Q7a discriminator: the *next* question (Phase 1) is
+*what* about KDE-on-raw-marks collapses at ~10 D (bandwidth / sample / underflow /
+true high-D sparsity), now that the oracle has proven the information is there.
+
+(Honest model selection now exists: `phase0_harness.py` + `run_phase0_selection.py`
+do chronological train/validation/test selection by a bin-width-invariant
+true-position log-density, replacing the best-over-test selection the caveat above
+flags. On the tetrode it independently selects `waveform_std=6`; on the polymer the
+transform rescue survives validation selection, whiten at k≥10 ≈ 1.8 cm.)
+
 **Algorithm coverage (2026-06-01) — the curse is algorithm-agnostic, and a GMM
 decode bug was found + fixed.** The package ships two clusterless likelihoods:
 `clusterless_kde` and `clusterless_gmm`. Testing GMM under the curse first
