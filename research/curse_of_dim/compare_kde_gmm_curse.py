@@ -1,8 +1,8 @@
 """Does clusterless_gmm hit the contact-dimensionality curse like clusterless_kde?
 
-Decodes the polymer probe (4 conditionally-independent shanks) at its real
-gen_recordings marks, per-group, across contacts-per-shank, with BOTH shipped
-clusterless likelihoods:
+Decodes the polymer probe (4 conditionally-independent shanks) at its MEArec
+recording-derived (simulated) marks, per-group, across contacts-per-shank, with
+BOTH shipped clusterless likelihoods:
 
   * clusterless_kde_log  (best over a small bandwidth grid)
   * clusterless_gmm      (best over a small GMM-component grid)
@@ -11,12 +11,25 @@ Each likelihood gets its own "best config" (KDE's bandwidth ~ GMM's component
 count), so the comparison is the algorithm, not a single tuning. GMM fit/predict
 failures are recorded as FAIL (a failure mode in itself), not hidden.
 
+LIMITATIONS — this is a *provisional* diagnostic, NOT a GMM-vs-KDE verdict, and is
+superseded by the mechanism plan's Phase-0 rules
+(``docs/research/clusterless_curse_mechanism_plan.md``):
+  * **Best-over-TEST selection.** Each config's RMSE is computed on the held-out
+    decode period and the minimum is reported — an optimistic, leaky selection. It
+    also favors GMM, which searches more configs (components x reg_covar) than KDE
+    (bandwidth only). Phase 0 replaces this with chronological validation selection.
+  * **Gaussian-by-construction marks.** gen_recordings marks are ~Gaussian-friendly,
+    so a well-specified GMM tying KDE is near-circular and says little about real
+    (non-Gaussian) data.
+Read any below-cliff "parity" through both caveats.
+
     uv run python research/curse_of_dim/compare_kde_gmm_curse.py \
         research/curse_of_dim/_cache/recording_marks_polymer_shank_r{0,1,2,3}.npz
 """
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -29,7 +42,10 @@ import numpy as np
 from non_local_detector.models.decoder import ClusterlessDecoder
 
 CONTACTS = [2, 4, 6, 8, 10, 12, 16, 24, 32]
-KDE_STDS = [12.0, 24.0, 48.0]
+# Include 6.0: the dimensionality note finds raw 8-contact KDE is rescued at
+# waveform_std=6, so omitting it under-tuned KDE below the cliff (unfair vs GMM's
+# larger grid). It is unlikely to rescue 10+ contacts but can shift below-cliff parity.
+KDE_STDS = [6.0, 12.0, 24.0, 48.0]
 # GMM gets a fair grid: enough components to match KDE's resolution, with
 # reg_covar large enough that the full-covariance EM fit actually converges
 # (reg_covar=1e-6 fails at >=32 components on hash-dominated real marks).
@@ -75,25 +91,52 @@ def _decode(spike_times, features, position_time, position, is_training, algo, p
     return float(np.sqrt(np.mean((decoded[valid] - truth[valid]) ** 2)))
 
 
-def _best(spike_times, features, position_time, position, is_training, algo, configs):
-    """Best RMSE over the algorithm's config grid; None if every config errors."""
-    rmses = []
+def _eval_configs(
+    spike_times, features, position_time, position, is_training, algo, configs
+):
+    """Evaluate every config in the grid; return a self-describing record with the
+    per-config rmse/failure, the best (min) rmse, and the winning config so the
+    result is auditable as data (not just a printed best)."""
+    per_config = []
     for params in configs:
         try:
-            rmses.append(
-                _decode(
-                    spike_times,
-                    features,
-                    position_time,
-                    position,
-                    is_training,
-                    algo,
-                    params,
-                )
+            rmse = _decode(
+                spike_times,
+                features,
+                position_time,
+                position,
+                is_training,
+                algo,
+                params,
             )
-        except Exception as e:  # noqa: BLE001 - record algorithm failures as data
+            # A non-finite RMSE means the decode degenerated (no valid posterior
+            # row -> _decode returns nan). That is a failure mode, NOT a usable
+            # config: record it as INVALID so it cannot win min(...) below.
+            if np.isfinite(rmse):
+                per_config.append({"params": params, "rmse": rmse, "status": "OK"})
+            else:
+                per_config.append({"params": params, "rmse": None, "status": "INVALID"})
+                print(f"      {algo} {params}: INVALID (non-finite RMSE)")
+        except Exception as e:  # noqa: BLE001 - record algorithm failures AS DATA
+            per_config.append(
+                {
+                    "params": params,
+                    "rmse": None,
+                    "status": "FAIL",
+                    "error_type": type(e).__name__,
+                }
+            )
             print(f"      {algo} {params}: FAIL {type(e).__name__}")
-    return min(rmses) if rmses else None
+    # Select only finite (OK) configs; FAIL and INVALID are both excluded.
+    ok = [r for r in per_config if r["status"] == "OK"]
+    best = min(ok, key=lambda r: r["rmse"]) if ok else None
+    return {
+        "algorithm": algo,
+        "best_rmse": best["rmse"] if best else None,
+        "best_params": best["params"] if best else None,
+        "n_fail": len(per_config) - len(ok),
+        "per_config": per_config,
+    }
 
 
 def main() -> None:
@@ -118,11 +161,11 @@ def main() -> None:
             )
         )
 
-    kde_rmse, gmm_rmse = [], []
+    records, kde_rmse, gmm_rmse = [], [], []
     for k in CONTACTS:
         st = [s[0] for s in shanks]
         ft = [_contiguous_k(s[1], s[2], k, s[0] < split_time) for s in shanks]
-        rk = _best(
+        kde = _eval_configs(
             st,
             ft,
             position_time,
@@ -147,13 +190,25 @@ def main() -> None:
                 }
                 cfg["gmm_reg_covar"] = reg
                 gmm_configs.append(cfg)
-        rg = _best(
+        gmm = _eval_configs(
             st, ft, position_time, position, is_training, "clusterless_gmm", gmm_configs
         )
+        records.append(
+            {"contacts_per_shank": k, "n_shanks": len(shanks), "kde": kde, "gmm": gmm}
+        )
+        rk, rg = kde["best_rmse"], gmm["best_rmse"]
         kde_rmse.append(rk if rk is not None else np.nan)
         gmm_rmse.append(rg if rg is not None else np.nan)
         gtxt = f"{rg:.2f}" if rg is not None else "ALL-FAIL"
-        print(f"  contacts/shank={k:3d}: KDE={rk:.2f} cm | GMM={gtxt} cm")
+        ktxt = f"{rk:.2f}" if rk is not None else "ALL-FAIL"
+        print(
+            f"  contacts/shank={k:3d}: KDE={ktxt} cm | GMM={gtxt} cm "
+            f"(GMM fails: {gmm['n_fail']}/{len(gmm_configs)})"
+        )
+
+    out_json = Path(__file__).parent / "_results_kde_gmm_curse.json"
+    out_json.write_text(json.dumps(records, indent=2, default=float))
+    print(f"WROTE {out_json}")
 
     fig, ax = plt.subplots(figsize=(8, 5))
     ax.plot(
