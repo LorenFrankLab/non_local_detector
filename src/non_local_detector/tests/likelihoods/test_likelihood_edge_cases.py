@@ -375,7 +375,14 @@ def test_clusterless_gmm_reg_covar_is_forwarded():
     spike_times = [jnp.array([2.0, 3.0, 4.0, 6.0, 7.0, 8.0])]
     spike_features = [
         jnp.array(
-            [[0.5, -0.5], [0.55, -0.45], [0.6, -0.4], [1.0, 1.0], [1.05, 0.95], [1.1, 0.9]]
+            [
+                [0.5, -0.5],
+                [0.55, -0.45],
+                [0.6, -0.4],
+                [1.0, 1.0],
+                [1.05, 0.95],
+                [1.1, 0.9],
+            ]
         )
     ]
 
@@ -403,6 +410,103 @@ def test_clusterless_gmm_reg_covar_is_forwarded():
     # both reach its floor and exceed the low value -> the param is forwarded.
     assert eig_hi >= 0.9e-1
     assert eig_hi > eig_lo
+
+
+def test_clusterless_gmm_nonlocal_loglik_matches_definition():
+    """The non-local GMM clusterless log-likelihood equals its mathematical
+    definition, recomputed from an INDEPENDENT Gaussian-mixture log-density.
+
+    Independence: the reference does NOT call the shipped ``_gmm_logp``
+    (``score_samples``). It rebuilds each joint density directly from the fitted
+    mixture parameters (``means_``/``covariances_``/``weights_``) with
+    ``scipy.stats.multivariate_normal`` + ``logsumexp``. So a bug in *either* the
+    component log-density *or* the marked-point-process assembly (sign,
+    normalization, per-spike and per-electrode accumulation) is caught — a
+    reference that reused ``_gmm_logp`` would miss the former, and the GMM<->KDE
+    agreement tests miss both. ``_fit_gmm_density`` fits on raw ``[position, mark]``
+    with no scaler, so a from-scratch mixture logpdf on the raw points is exact.
+    **Two electrodes** exercise the per-electrode sum:
+
+        log L(t, bin) = -summed_ground_process_intensity(bin)
+            + sum over electrodes e, spikes s in time-bin t of
+                [ log(mean_rate_e) + log joint_e([bin, mark_s]) - log occ(bin) ]
+
+    Only the time-bin index helper is shared (it is not the quantity under test).
+    """
+    from scipy.special import logsumexp
+    from scipy.stats import multivariate_normal
+
+    from non_local_detector.likelihoods.clusterless_gmm import get_spike_time_bin_ind
+
+    def _mixture_logpdf(gmm, X):
+        """log sum_k w_k N(x; mu_k, Sigma_k) — independent of ``_gmm_logp``."""
+        means = np.asarray(gmm.means_)
+        covs = np.asarray(gmm.covariances_)
+        logw = np.log(np.asarray(gmm.weights_))
+        comp = np.stack(
+            [
+                multivariate_normal(means[k], covs[k], allow_singular=True).logpdf(X)
+                + logw[k]
+                for k in range(means.shape[0])
+            ],
+            axis=1,
+        )
+        return logsumexp(comp, axis=1)
+
+    env = _make_env_1d()
+    rng = np.random.default_rng(1)
+    # Two electrodes -> exercises the per-electrode accumulation in the assembly.
+    spike_times = [
+        jnp.asarray(np.sort(rng.uniform(0.0, 10.0, size=25))),
+        jnp.asarray(np.sort(rng.uniform(0.0, 10.0, size=18))),
+    ]
+    spike_features = [
+        jnp.asarray(rng.normal(100.0, 12.0, size=(25, 2))),
+        jnp.asarray(rng.normal(90.0, 15.0, size=(18, 2))),
+    ]
+    enc, _, _ = _fit_clusterless_gmm(env, spike_times, spike_features, n_components=2)
+
+    time = jnp.asarray(np.linspace(0.0, 10.0, 7))
+    shipped = np.asarray(
+        predict_clusterless_gmm_log_likelihood(
+            time=time,
+            position_time=jnp.linspace(0.0, 10.0, 200),
+            position=None,
+            spike_times=spike_times,
+            spike_waveform_features=spike_features,
+            environment=env,
+            occupancy_model=enc["occupancy_model"],
+            interior_place_bin_centers=enc["interior_place_bin_centers"],
+            log_occupancy=enc["log_occupancy"],
+            gpi_models=enc["gpi_models"],
+            joint_models=enc["joint_models"],
+            mean_rates=enc["mean_rates"],
+            summed_ground_process_intensity=enc["summed_ground_process_intensity"],
+            is_local=False,
+            disable_progress_bar=True,
+        )
+    )
+
+    # Independent from-definition reconstruction, summed over electrodes.
+    bins = np.asarray(enc["interior_place_bin_centers"])  # (n_bins, 1)
+    log_occ = np.asarray(enc["log_occupancy"])  # (n_bins,)
+    gpi = np.asarray(enc["summed_ground_process_intensity"])  # (n_bins,)
+    n_time, n_bins = shipped.shape
+    ref = -gpi[None, :].repeat(n_time, axis=0).astype(float)
+    for e in range(len(spike_times)):
+        seg = np.asarray(get_spike_time_bin_ind(spike_times[e], time))
+        feats = np.asarray(spike_features[e])
+        mean_rate = float(enc["mean_rates"][e])
+        joint_gmm = enc["joint_models"][e]
+        for s_idx, t_bin in enumerate(seg):
+            if t_bin < 0 or t_bin >= n_time:
+                continue
+            mark = feats[s_idx]
+            X = np.concatenate([bins, np.tile(mark, (n_bins, 1))], axis=1)
+            joint_logp = _mixture_logpdf(joint_gmm, X)
+            ref[int(t_bin)] += np.log(mean_rate) + joint_logp - log_occ
+
+    assert np.allclose(shipped, ref, rtol=1e-4, atol=1e-2, equal_nan=True)
 
 
 # ---------------------------------------------------------------------------
