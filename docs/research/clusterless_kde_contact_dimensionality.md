@@ -34,14 +34,19 @@ When in doubt, this section wins.
      low-k PCA at high D) is now **tested and confirmed in its strong form** — see
      "Realism hypothesis test" below: under the full realistic regime at D=32,
      whitening/geometry/high-k PCA beat low-k PCA, and the gain ridge **alone** is
-     not sufficient. **Now also validated on real `gen_recordings` detected marks**
-     ("Real-recording comprehensive sweep" below): raw collapses at ~10
+     not sufficient. **Now also validated on MEArec recording-derived (simulated)
+     `gen_recordings` detected marks** ("Recording-derived comprehensive sweep"
+     below): raw collapses at ~10
      contacts/shank and zscore/whiten/pca/physics rescue it, with pca-8 and physics
-     the most robust. Still not seed-CI'd on the real-marks table, and within-unit
-     **drift** remains unmodeled.
+     the most robust. Still not seed-CI'd on the recording-derived-marks table, and
+     within-unit **drift** remains unmodeled.
    - Therefore the recommended fix is **regroup into independent low-dim marks
      first**; global PCA on a lumped mark is demoted because it is dominated by
      that regrouping, not because PCA cannot reduce dimensions.
+   - *Naming note:* "gen_recordings marks" throughout this note are **MEArec
+     recording-derived (simulated) marks** (full recording pipeline + spyglass
+     detection), **not real experimental recordings**. Where this note says "real
+     data" / "real recordings" it means genuine experiment, used as the contrast.
 4. **Physics/geometry features are preferred for interpretability/transfer, not
    because they decode better.** On real MEArec templates physics ≈ PCA (an
    earlier "physics is most robust" claim held only in the synthetic noise arm
@@ -96,15 +101,16 @@ recordings, and within-unit drift is still not modeled.
 CLEAN arm reproduces the three-regime curse (see "MEArec-validated sweep"); only
 caveat is partial soma coverage (bottom ~half) that elevates the small-D numbers,
 fixable with a wider soma region. (b) a realism *gradient* (sweep hash/overlap
-strength) + seed-CIs, ~~and validation against real recordings~~ **real-recording
-validation DONE — see below**; (c) within-unit **drift** is still unmodeled.
+strength) + seed-CIs, ~~and validation against real recordings~~ **recording-derived
+(simulated) validation DONE — see below**; (c) within-unit **drift** is still unmodeled.
 
-**Real-recording comprehensive sweep (2026-06-01) — the curse + the transform
-rescue reproduce on real `gen_recordings` marks.** Everything above used
-TEMPLATE-derived marks with the simulated mark model. We now run MEArec's full
-recording pipeline (`mearec_gen_recording.py <probe> <run>`: distance-correlated
-colored noise + bursting → spyglass 100 µV detection → real per-contact marks)
-and feed the **real detected marks** through the *same* `shank_mark_sweep.py`
+**Recording-derived comprehensive sweep (2026-06-01) — the curse + the transform
+rescue reproduce on MEArec recording-derived (simulated) `gen_recordings` marks.**
+Everything above used TEMPLATE-derived marks with the reduced mark model. We now run
+MEArec's full recording pipeline (`mearec_gen_recording.py <probe> <run>`:
+distance-correlated colored noise + bursting → spyglass 100 µV detection →
+recording-derived (simulated) per-contact marks) and feed the **detected marks**
+through the *same* `shank_mark_sweep.py`
 machinery (new `--recording-npz` path: contacts × bandwidth × {raw, zscore,
 whiten, pca-k, physics}, no reimplementation). Each probe is decoded at its
 ACTUAL geometry as conditionally-independent per-shank groups (polymer = 4 shanks
@@ -112,19 +118,19 @@ ACTUAL geometry as conditionally-independent per-shank groups (polymer = 4 shank
 
 Sessions are **15 min (900 s)** — realistic length; ~5–14 k detected marks per
 tetrode/polymer recording (Neuropixels kept at 120 s — a 128 c × 900 s recording
-is ~15–30 GB). `_figs/` (real-recording): `recording_marks_{tetrode,polymer_shank}.png`
+is ~15–30 GB). `_figs/` (recording-derived): `recording_marks_{tetrode,polymer_shank}.png`
 (per-contact mark amplitude vs position, from `plot_recording_marks.py` — on the
 polymer shank only a handful of the 32 contacts carry place-tuned signal, the rest
 are near-noise, which is *why* the full 32-c mark collapses),
 `recording_decode_tetrode.png`, `recording_pergroup_decode.png`,
 `real_marks_sweep_polymer_shank.png`.
 
-Per-group decode at the **full** real geometry (`plot_recording_pergroup_decode.py`,
+Per-group decode at the **full** actual geometry (`plot_recording_pergroup_decode.py`,
 mean ± std over replicate populations): tetrode (1×4 c) **2.88 ± 0.36 cm**, while
 polymer (4×32 c, **102 cm**) and Neuropixels (1×128 c, ~91 cm) **collapse** to the
 prior — the full-contact per-group mark is past the curse.
 
-Polymer contacts × transform sweep on real marks (best-over-bandwidth MAP RMSE,
+Polymer contacts × transform sweep on recording-derived (simulated) marks (best-over-bandwidth MAP RMSE,
 cm; one 4-shank probe, 15-min session):
 
 | contacts/shank | raw | zscore | whiten | pca-8 | physics |
@@ -135,7 +141,7 @@ cm; one 4-shank probe, 15-min session):
 | 16 | **102.2** | 1.74 | 1.74 | 1.75 | 1.79 |
 | 32 | **102.2** | 2.12 | 4.19 | 1.81 | 1.80 |
 
-Findings (reproduce the established picture, now on real marks):
+Findings (reproduce the established picture, now on recording-derived simulated marks):
 
 1. **Raw collapses at ~10 contacts/shank** — a sharp cliff (8 c → 1.9 cm decodes;
    10 c → 98 cm). The full 32-c shank mark is deep in the collapsed regime, which

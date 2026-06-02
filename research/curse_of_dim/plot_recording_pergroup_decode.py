@@ -1,10 +1,10 @@
-"""Per-group clusterless decode of REAL gen_recordings marks at ACTUAL probe
-geometries (no contact subsampling, no pooling).
+"""Per-group clusterless decode of MEArec recording-derived (simulated) marks at
+ACTUAL probe geometries (no contact subsampling, no pooling).
 
-The real Frank-Lab/spyglass clusterless decoder consumes a LIST of
+The Frank-Lab/spyglass clusterless decoder consumes a LIST of
 ``(spike_times, features)`` -- one marked point process per conditionally
 independent electrode group -- and uses each group's full set of contacts as the
-mark. So we decode each real probe at its defined geometry:
+mark. So we decode each probe at its defined geometry:
 
   * tetrode     : 1 group  x  4 contacts
   * polymer     : 4 shanks x 32 contacts, each shank a conditionally-independent
@@ -223,7 +223,7 @@ def main() -> None:
     ax.set_xticklabels([PROBE_LABEL.get(p, p) for p in probes])
     ax.set_ylabel("best-over-bandwidth MAP RMSE (cm)")
     ax.set_title(
-        "Per-group clusterless decode of REAL marks at actual probe geometries",
+        "Per-group clusterless decode of simulated marks at actual probe geometries",
         fontweight="bold",
         fontsize=11,
     )

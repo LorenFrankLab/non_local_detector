@@ -1,4 +1,4 @@
-"""Visualize the REAL gen_recordings clusterless marks for a probe.
+"""Visualize the MEArec recording-derived (simulated) clusterless marks for a probe.
 
 Renders the detected per-contact marks as a grid of "mark amplitude vs animal
 position" panels (one per contact, ordered along the shank). Each place-tuned
@@ -64,7 +64,7 @@ def _plot_one(path: str) -> None:
         axes[panel // ncols][panel % ncols].axis("off")
 
     fig.suptitle(
-        f"{probe} real gen_recordings marks: per-contact amplitude vs position "
+        f"{probe} MEArec recording-derived (simulated) marks: per-contact amplitude vs position "
         f"(n={n_spikes}, {n_ch} contacts, {meta.get('duration_s', '?')} s)",
         fontweight="bold",
         fontsize=10,

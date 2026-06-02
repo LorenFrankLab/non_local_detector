@@ -185,8 +185,8 @@ def _fit_apply_transform(
 ) -> list[np.ndarray]:
     if spec.method == "physics":
         # Duck-typed: any sim exposing ground-truth contact positions + a probe
-        # layout works (the template MearecPlacefieldSimOutput and the real-marks
-        # adapter both do), so physics runs on real recording marks too.
+        # layout works (the template MearecPlacefieldSimOutput and the recording-marks
+        # adapter both do), so physics runs on recording-derived (simulated) marks too.
         ground_truth = getattr(sim, "ground_truth", None)
         probe_layout = getattr(sim, "probe_layout", None)
         if ground_truth is None:
@@ -631,10 +631,10 @@ def _make_real_marks_sim(
     k: int,
     train_frac: float,
 ) -> SimpleNamespace:
-    """A ClusterlessSimOutput-shaped adapter from real per-shank marks, each
-    shank's mark restricted to a contiguous block of k contacts (window chosen from
-    training spikes only). Duck-typed: it exposes only the attributes
-    decode_and_score_shank_marks / the transforms read."""
+    """A ClusterlessSimOutput-shaped adapter from MEArec recording-derived
+    (simulated) per-shank marks, each shank's mark restricted to a contiguous block
+    of k contacts (window chosen from training spikes only). Duck-typed: it exposes
+    only the attributes decode_and_score_shank_marks / the transforms read."""
     split_time = position_time[int(train_frac * position_time.size)]
     spike_times, features, positions_by_shank = [], [], {}
     for i, (times, marks, positions) in enumerate(shanks):
@@ -653,10 +653,11 @@ def _make_real_marks_sim(
 
 
 def _run_real_marks_sweep(args: argparse.Namespace) -> list[SweepResult]:
-    """Sweep contacts x bandwidth x transforms on REAL gen_recordings marks,
-    reusing the same transform/scoring machinery as the template path. Each probe
-    is decoded at its real geometry; per-shank marks are restricted to a contiguous
-    block of `contacts_per_shank` contacts (a shorter k-contact shank)."""
+    """Sweep contacts x bandwidth x transforms on MEArec recording-derived
+    (simulated) marks, reusing the same transform/scoring machinery as the template
+    path. Each probe is decoded at its actual geometry; per-shank marks are
+    restricted to a contiguous block of `contacts_per_shank` contacts (a shorter
+    k-contact shank)."""
     results: list[SweepResult] = []
     probes = _real_marks_probes(args.recording_npz)
     contacts = args.contacts or (2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 28, 32)
@@ -703,7 +704,7 @@ def _run_real_marks_sweep(args: argparse.Namespace) -> list[SweepResult]:
 
 
 def run_sweep(args: argparse.Namespace) -> list[SweepResult]:
-    # Real detected marks bypass the template -> simulated-mark path entirely.
+    # Recording-derived detected marks bypass the template -> reduced-mark path entirely.
     if getattr(args, "recording_npz", None):
         return _run_real_marks_sweep(args)
     results: list[SweepResult] = []
@@ -1015,8 +1016,9 @@ def main() -> None:
         nargs="+",
         default=None,
         help=(
-            "Decode REAL gen_recordings detected marks instead of template-"
-            "simulated marks (bypasses the simulator). Pass per-shank npz from "
+            "Decode MEArec recording-derived (simulated) detected marks instead of "
+            "template-reduced amplitude marks (full recording pipeline rather than "
+            "the template-amplitude path). Pass per-shank npz from "
             "mearec_gen_recording.py: polymer-shank runs are grouped into 4-shank "
             "probes; tetrode/neuropixels runs are single-shank replicate probes. "
             "Sweeps the same contacts x bandwidth x transform grid."
