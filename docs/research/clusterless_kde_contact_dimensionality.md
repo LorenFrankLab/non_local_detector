@@ -15,7 +15,7 @@ When in doubt, this section wins.
 1. **The raw high-dimensional mark curse is real.** Raw per-contact amplitude
    KDE marks collapse to the spatial prior once one electrode's mark
    dimensionality reaches D≥16 — on the synthetic point-source simulator AND on
-   real MEArec biophysical templates (Neuropixels and polymer). No bandwidth
+   MEArec biophysical templates (Neuropixels and polymer). No bandwidth
    rescues it; it is a manifold/geometry mismatch, not a tuning artifact.
 2. **Conditionally-independent low-dimensional per-shank marks are the fix.**
    Both dimensionality reduction (PCA-k) and a geometry-aware summary (physics,
@@ -48,7 +48,7 @@ When in doubt, this section wins.
      detection), **not real experimental recordings**. Where this note says "real
      data" / "real recordings" it means genuine experiment, used as the contrast.
 4. **Physics/geometry features are preferred for interpretability/transfer, not
-   because they decode better.** On real MEArec templates physics ≈ PCA (an
+   because they decode better.** On MEArec templates physics ≈ PCA (an
    earlier "physics is most robust" claim held only in the synthetic noise arm
    and is corrected below).
 
@@ -101,8 +101,8 @@ recordings, and within-unit drift is still not modeled.
 CLEAN arm reproduces the three-regime curse (see "MEArec-validated sweep"); only
 caveat is partial soma coverage (bottom ~half) that elevates the small-D numbers,
 fixable with a wider soma region. (b) a realism *gradient* (sweep hash/overlap
-strength) + seed-CIs, ~~and validation against real recordings~~ **recording-derived
-(simulated) validation DONE — see below**; (c) within-unit **drift** is still unmodeled.
+strength) + seed-CIs, and **recording-derived (simulated) validation DONE — see
+below**; (c) within-unit **drift** is still unmodeled.
 
 **Recording-derived comprehensive sweep (2026-06-01) — the curse + the transform
 rescue reproduce on MEArec recording-derived (simulated) `gen_recordings` marks.**
@@ -130,8 +130,8 @@ mean ± std over replicate populations): tetrode (1×4 c) **2.88 ± 0.36 cm**, w
 polymer (4×32 c, **102 cm**) and Neuropixels (1×128 c, ~91 cm) **collapse** to the
 prior — the full-contact per-group mark is past the curse.
 
-Polymer contacts × transform sweep on recording-derived (simulated) marks (best-over-bandwidth MAP RMSE,
-cm; one 4-shank probe, 15-min session):
+Polymer contacts × transform sweep on recording-derived (simulated) marks
+(best-over-bandwidth MAP RMSE, cm; one 4-shank probe, 15-min session):
 
 | contacts/shank | raw | zscore | whiten | pca-8 | physics |
 |---|---|---|---|---|---|
@@ -141,7 +141,8 @@ cm; one 4-shank probe, 15-min session):
 | 16 | **102.2** | 1.74 | 1.74 | 1.75 | 1.79 |
 | 32 | **102.2** | 2.12 | 4.19 | 1.81 | 1.80 |
 
-Findings (reproduce the established picture, now on recording-derived simulated marks):
+Findings (reproduce the established picture, now on recording-derived
+simulated marks):
 
 1. **Raw collapses at ~10 contacts/shank** — a sharp cliff (8 c → 1.9 cm decodes;
    10 c → 98 cm). The full 32-c shank mark is deep in the collapsed regime, which
@@ -866,7 +867,7 @@ version constraint).
 ## Self-Critique
 
 - The simulator uses a lightweight point-source approximation by default, but is
-  now **validated against real MEArec biophysical templates** via
+  now **validated against MEArec biophysical templates** via
   `--template-npz` (see the MEArec section): the raw-mark curse reproduces, and
   PCA/physics both recover at adequate contact counts.
 - **Sparse-contact visibility is now explicitly tested** (`max_visible_contacts`)

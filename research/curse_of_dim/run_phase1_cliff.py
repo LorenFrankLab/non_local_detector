@@ -45,6 +45,18 @@ TRAIN_FRAC = 0.6
 DECODE_STRIDE = 10
 
 
+def _is_valid_result(result) -> bool:
+    """A row must have finite operating metrics before it can win a sweep."""
+    return all(
+        value is not None and np.isfinite(float(value))
+        for value in (
+            result.rmse_map,
+            result.true_position_log_density_mean,
+            result.posterior_entropy_mean,
+        )
+    )
+
+
 def main() -> None:
     paths = sys.argv[1:]
     if not paths:
@@ -84,10 +96,12 @@ def main() -> None:
                 seed=None,
             )
             by_bw[bw] = result
+            status = "OK" if _is_valid_result(result) else "INVALID"
             records.append(
                 {
                     "contacts_per_shank": k,
                     "waveform_std": bw,
+                    "status": status,
                     "rmse_map": result.rmse_map,
                     "true_position_log_density_mean": result.true_position_log_density_mean,
                     "mark_nn_median": result.mark_nn_median,
@@ -104,9 +118,13 @@ def main() -> None:
     print("\nBANDWIDTH axis -- RMSE(cm) by contacts x waveform_std:")
     print("  k  " + "".join(f"bw{b:<7.0f}" for b in RAW_BANDWIDTHS))
     for k, by_bw in by_k.items():
-        print(
-            f"{k:>3}  " + "".join(f"{by_bw[b].rmse_map:<9.1f}" for b in RAW_BANDWIDTHS)
-        )
+
+        def _rmse_cell(result):
+            if not _is_valid_result(result):
+                return f"{'INVALID':<9s}"
+            return f"{result.rmse_map:<9.1f}"
+
+        print(f"{k:>3}  " + "".join(_rmse_cell(by_bw[b]) for b in RAW_BANDWIDTHS))
 
     # Other axes, reported at each k's OWN best bandwidth (the operating point) --
     # reporting at a fixed wide bandwidth would mask the collapse.
@@ -116,7 +134,13 @@ def main() -> None:
         f"{'entropy':>8} {'logdens':>9} {'degen':>6}"
     )
     for k, by_bw in by_k.items():
-        bw = min(by_bw, key=lambda b: by_bw[b].rmse_map)
+        valid_bandwidths = [
+            b for b, result in by_bw.items() if _is_valid_result(result)
+        ]
+        if not valid_bandwidths:
+            print(f"{k:>3} {'--':>4} {'ALL-INVALID':>7}")
+            continue
+        bw = min(valid_bandwidths, key=lambda b: by_bw[b].rmse_map)
         r = by_bw[bw]
         print(
             f"{k:>3} {bw:>4.0f} {r.rmse_map:>7.2f} {r.mark_nn_median:>7.3f} "

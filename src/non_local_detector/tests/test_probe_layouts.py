@@ -8,6 +8,8 @@ import numpy as np
 import pytest
 
 from non_local_detector.simulate.probe_layouts import (
+    ProbeContact,
+    ProbeLayout,
     neuropixels_probe_layout,
     polymer_probe_layout,
     tetrode_probe_layout,
@@ -43,6 +45,26 @@ def test_polymer_contact_subsampling_per_shank(n_contacts: int, mode: str) -> No
     )
     for indices in layout.contact_indices_by_shank().values():
         assert indices.size == n_contacts
+
+
+def test_contact_indices_by_shank_are_column_indices_not_electrode_ids() -> None:
+    """Arbitrary electrode IDs must not be mistaken for feature-column indices."""
+    layout = ProbeLayout(
+        probe_type="custom",
+        description="non-contiguous ids",
+        contact_size_um=10.0,
+        contact_side_numbering=False,
+        contacts=(
+            ProbeContact(electrode_id=101, shank_id=2, rel_x=0.0, rel_y=0.0),
+            ProbeContact(electrode_id=42, shank_id=1, rel_x=0.0, rel_y=1.0),
+            ProbeContact(electrode_id=77, shank_id=2, rel_x=0.0, rel_y=2.0),
+        ),
+    )
+
+    indices = layout.contact_indices_by_shank()
+
+    np.testing.assert_array_equal(indices[1], np.array([1]))
+    np.testing.assert_array_equal(indices[2], np.array([0, 2]))
 
 
 def test_subsampling_wide_alias_matches_first_contacts() -> None:

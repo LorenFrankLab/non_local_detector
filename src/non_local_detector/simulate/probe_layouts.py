@@ -154,10 +154,13 @@ class ProbeLayout:
         }
 
     def contact_indices_by_shank(self) -> dict[int, np.ndarray]:
-        """Return global contact indices for each shank."""
+        """Return global contact-column indices for each shank."""
+        grouped: dict[int, list[int]] = {}
+        for contact_ind, contact in enumerate(self.contacts):
+            grouped.setdefault(contact.shank_id, []).append(contact_ind)
         return {
-            shank_id: np.asarray([c.electrode_id for c in contacts], dtype=int)
-            for shank_id, contacts in self.contacts_by_shank().items()
+            shank_id: np.asarray(indices, dtype=int)
+            for shank_id, indices in sorted(grouped.items())
         }
 
     def subsample_column_indices(

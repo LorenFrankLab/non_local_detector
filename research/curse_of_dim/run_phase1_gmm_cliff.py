@@ -41,6 +41,14 @@ TRAIN_FRAC = 0.6
 DECODE_STRIDE = 10
 
 
+def _is_finite_decode(res: dict) -> bool:
+    """A config is usable only if the operating metrics are finite."""
+    return all(
+        np.isfinite(float(res.get(key, np.nan)))
+        for key in ("rmse_map", "log_density", "entropy")
+    )
+
+
 def _gmm_params(n_components: int, reg_covar: float) -> dict:
     params: dict = {
         f"gmm_components_{x}": n_components for x in ("occupancy", "gpi", "joint")
@@ -77,6 +85,13 @@ def _decode_gmm(shanks, position_time, position, k, params, fs):
     result = decoder.predict(spike_times_list, features_list, time=decode_time)
     bins, probabilities, degenerate = _posterior_to_position_posterior(result)
     valid = ~degenerate
+    if not valid.any():
+        return {
+            "rmse_map": float("nan"),
+            "log_density": float("nan"),
+            "entropy": float("nan"),
+            "degen": float(np.mean(degenerate)) if degenerate.size else float("nan"),
+        }
     truth = np.interp(decode_time, position_time, position)
     decoded_map = bins[np.argmax(probabilities, axis=1)]
     rmse = float(np.sqrt(np.mean((decoded_map[valid] - truth[valid]) ** 2)))
@@ -104,18 +119,23 @@ def main() -> None:
     print(f"probe={probe} shanks={len(shanks)} contacts={n_contacts} fs={fs:.0f}")
     print(
         f"{'k':>3} {'best_rmse':>9} {'@cfg':>14} {'logdens':>9} {'entropy':>8} "
-        f"{'degen':>6} {'n_fail':>7}"
+        f"{'degen':>6} {'n_fail':>7} {'n_inv':>6}"
     )
     for k in [c for c in CONTACTS if c <= n_contacts]:
         by_cfg = {}
         n_fail = 0
+        n_invalid = 0
         for n in GMM_COMPONENTS:
             for reg in GMM_REG_COVAR:
                 params = _gmm_params(n, reg)
                 tag = f"{n}c/reg{reg:g}"
                 try:
                     res = _decode_gmm(shanks, position_time, position, k, params, fs)
-                    res["status"] = "OK"
+                    if _is_finite_decode(res):
+                        res["status"] = "OK"
+                    else:
+                        res["status"] = "INVALID"
+                        n_invalid += 1
                 except Exception as e:  # noqa: BLE001 - record fit failures AS DATA
                     res = {"status": "FAIL", "error_type": type(e).__name__}
                     n_fail += 1
@@ -135,11 +155,12 @@ def main() -> None:
             b = ok[best_tag]
             print(
                 f"{k:>3} {b['rmse_map']:>9.2f} {best_tag:>14} {b['log_density']:>9.3f} "
-                f"{b['entropy']:>8.3f} {b['degen']:>6.3f} {n_fail:>7}"
+                f"{b['entropy']:>8.3f} {b['degen']:>6.3f} {n_fail:>7} {n_invalid:>6}"
             )
         else:
             print(
-                f"{k:>3} {'ALL-FAIL':>9} {'':>14} {'':>9} {'':>8} {'':>6} {n_fail:>7}"
+                f"{k:>3} {'ALL-FAIL':>9} {'':>14} {'':>9} {'':>8} {'':>6} "
+                f"{n_fail:>7} {n_invalid:>6}"
             )
 
     out = Path(__file__).parent / "_results_phase1_gmm_cliff.json"

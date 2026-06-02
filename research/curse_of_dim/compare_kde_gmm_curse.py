@@ -48,7 +48,7 @@ CONTACTS = [2, 4, 6, 8, 10, 12, 16, 24, 32]
 KDE_STDS = [6.0, 12.0, 24.0, 48.0]
 # GMM gets a fair grid: enough components to match KDE's resolution, with
 # reg_covar large enough that the full-covariance EM fit actually converges
-# (reg_covar=1e-6 fails at >=32 components on hash-dominated real marks).
+# (reg_covar=1e-6 fails at >=32 components on hash-dominated recording-derived marks).
 GMM_COMPONENTS = [16, 32, 48, 64]
 GMM_REG_COVAR = [1e-3, 1e-2]
 TRAIN_FRAC = 0.6
@@ -225,7 +225,7 @@ def main() -> None:
     ax.set_xlabel("contacts per shank (polymer, 4-shank per-group decode)")
     ax.set_ylabel("best-over-config MAP RMSE (cm)")
     ax.set_title(
-        "Curse on real marks: KDE vs GMM clusterless likelihoods", fontweight="bold"
+        "Curse on MEArec recording-derived marks: KDE vs GMM", fontweight="bold"
     )
     ax.legend()
     ax.grid(alpha=0.3)
