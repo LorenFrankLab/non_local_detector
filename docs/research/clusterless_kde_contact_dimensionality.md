@@ -193,6 +193,27 @@ true-position log-density, replacing the best-over-test selection the caveat abo
 flags. On the tetrode it independently selects `waveform_std=6`; on the polymer the
 transform rescue survives validation selection, whiten at k≥10 ≈ 1.8 cm.)
 
+**Phase-1 decomposition (2026-06-02) — the raw-KDE cliff is a high-dimensional
+statistical sparsity threshold.** Sweeping raw marks over contacts × a wide
+bandwidth grid (`research/curse_of_dim/run_phase1_cliff.py`) attributes the cliff
+across four axes. (1) **Bandwidth — ruled out:** every bandwidth column collapses at
+k≥10 and the *viable* bandwidth window shrinks with dimension (k=6 decodes to bw≤48,
+k=8 only bw 6/12, k=10 none). (2) **Underflow — ruled out:** `degenerate_bin_frac=0`
+even at full collapse — no all-zero posteriors, the math does not break. (3)
+**Statistical flattening — confirmed:** at each k's operating bandwidth the posterior
+goes flat at the cliff — entropy jumps (k=8 good 1.78 → k=10 collapse 2.90) and the
+true-position log-density craters (−2.16 → −8.18 → −24.8) as the likelihood becomes
+position-uninformative → posterior reverts to the spatial prior. (4) **Sparsity is
+the driver, via a threshold:** mark-space nearest-neighbor distance grows *smoothly*
+(1.15 → 1.51 → 3.96 bandwidth units) and KDE ESS falls *smoothly* (62 → 36 → 6), yet
+RMSE jumps ~40× at k=10 — a phase transition once test marks sit ~1.5 bandwidths from
+their nearest training neighbor. So the curse is the KDE density estimate going
+position-uninformative in high-D mark space, not tuning and not numerics. Combined
+with the Phase-0 oracle (information is present), the chain is: **the spikes carry
+the position; the high-dimensional raw mark representation makes the clusterless KDE
+unable to read it past ~10 contacts.** (Sample-size is separately structural: the
+cliff sits at ~10 c at 120 s and 900 s alike.)
+
 **Algorithm coverage (2026-06-01) — the curse is algorithm-agnostic, and a GMM
 decode bug was found + fixed.** The package ships two clusterless likelihoods:
 `clusterless_kde` and `clusterless_gmm`. Testing GMM under the curse first
