@@ -1,0 +1,228 @@
+# Overview — Scope, dependencies, integration, risks
+
+[← back to PLAN.md](PLAN.md)
+
+All work happens in the worktree
+`/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/velocity-decoding`
+on branch `feat/velocity-decoding`, created from `origin/main` at `9344c321`.
+Each phase branches from the previous phase's merged result (or from this
+branch while earlier PRs are under review) and opens its own PR against `main`.
+
+## Current codebase integration points
+
+Paths are relative to `src/non_local_detector/`. Line numbers are from
+`9344c321`.
+
+**Transitions and operators**
+- `continuous_state_transitions.py:137-323`: `RandomWalk`, untouched. The new
+  `Momentum` class sits beside it.
+- `transition_operators.py:106-296`: block types (`UniformBlock`,
+  `IdentityBlock`, `GaussianGridBlock`, `DenseBlock`, `RestrictedBlock`).
+  `MomentumBlock` is added. `UniformBlock.forward` (`:119-124`) already
+  multiplies by destination *values*, which carries the velocity-prior entry
+  weights.
+- `transition_operators.py:299-521`: `BlockTransitionOperator`, with
+  `restricted` (`:343-363`), `pair_products` (`:402-441`) and `fused`
+  (`:443-485`). These are unchanged and consume the new block through its
+  `forward` and `backward`.
+- `transition_operators.py:885-1004`: `_gaussian_block`, reused for the
+  optional position blur. Its grid checks (`:894-907`) are reused.
+- `transition_operators.py:1007-1055`: `_structured_block`, which dispatches
+  `Momentum` and builds hidden-state entry and exit vectors.
+- `transition_operators.py:1095-1285`: `build_transition_operator`, which gains
+  per-state velocity priors.
+
+**Inference drivers**
+- `checkpointed_inference.py:44-54`: the output name sets. `:455-1015` is the
+  driver, which gains `projections`. Hooks are at `:602-605`, `:651-692` and
+  `:924-943`.
+- `checkpointed_inference.py:194-211`: `default_chunk_size`, which sizes from
+  the bins passed in (the inference bins).
+- `core.py:814-1078`: `chunked_filter_smoother`, dense in-memory only and
+  untouched. The detector reduces its outputs afterwards.
+
+**Detector (`models/base.py`)**
+- `:1952-2004`: `initialize_state_index`. Adds the inference layout attributes.
+- `:2006-2036`: `initialize_initial_conditions`. Velocity prior ⊗ position.
+- `:2038-2223`: `initialize_continuous_state_transition`. The structured path
+  is at `:2091-2114`; the dense path raises for hidden states.
+- `:5168-5219` (clusterless) and `:6435-6486` (sorted): likelihood assembly,
+  inside `compute_log_likelihood`. Expand to inference columns once at the end.
+- `:2713-2866` `_predict`, `:2891-2926` `_checkpointed_transition_args`,
+  `:2928-2985` `_checkpointed_e_step`, `:2987-3181` `_predict_checkpointed`:
+  switch to the inference layout and request projections.
+- `:3769-3784`: EM initial-conditions update. `:3267-3304`
+  `_choose_em_representation`.
+- `:4367-4551` `_convert_results_to_xarray` and `:170-221`
+  `_label_checkpointed_result`: output layout unchanged; add velocity variables.
+- `:4057-4150`: `most_likely_sequence`, which raises for hidden states.
+
+**Models and defaults**
+- `models/_defaults.py:124-201` (`non_local_defaults`) and
+  `models/non_local_model.py:231-291`, `:417-477`: the pattern for the
+  Phase 4 momentum defaults and classes.
+- `models/non_local_model.py:24-76`: `_get_conditional_non_local_posterior`
+  indexes states 2 and 3 by position. It works unchanged on the output layout.
+- `models/cont_frag_model.py:24-47`: `_state_probabilities_from_results`.
+  Untouched, since the output layout is unchanged.
+
+**Simulation and analysis**
+- `simulate/_common.py:71` and `:109`: N-D place-field rate and Poisson
+  helpers, reused. Every existing trajectory or replay generator is 1-D.
+- `analysis/distance2D.py:284` (`head_direction_simliarity`) and `:437`
+  (`get_velocity`) are reused in Phase 5. No forward/reverse classifier
+  exists today.
+
+**Tests and benchmarks**
+- `tests/conftest.py:137`: `simple_2d_environment` (50×50, 5-unit bins).
+- `tests/environment/test_track_graph.py:18` and
+  `tests/likelihoods/test_diffusion.py:845`: small graph fixtures.
+- Markers are in `pyproject.toml:154-161` (`slow`, `gpu`, `integration`,
+  `unit`, `property`, `snapshot`). CI runs plain `pytest`, so slow tests run
+  in CI. Keep them under a minute or move them to `benchmarks/`.
+- `benchmarks/benchmark_transition_operators.py`: the pattern for the Phase 3
+  operator benchmark. `docs/performance_artifacts/em/real-track/README.md`
+  shows the real-recording benchmark format.
+
+## Scope and dependency policy
+
+### Goals
+
+- **Velocity-augmented decoding.** A state whose continuous state is
+  (2-D or 1-D position × velocity), with momentum dynamics, explicit wall
+  rules and velocity-space boundary rules.
+- **Tractability.** It must be usable on full recordings on one A100 through
+  the structured operator and checkpointed inference, without materializing
+  the joint posterior.
+- **Non-local detector variant.** Momentum replaces Non-Local Continuous;
+  Local, No-Spike and Fragmented are unchanged.
+- **Direction measures.** Generalized forward/reverse (experienced flow,
+  goal, animal heading, radial) and theta-sweep descriptors.
+- **Staged validation.**
+  1. Simulated data: 1-D, then 2-D open field.
+  2. Simulated spikes on real track geometries and real behavioural paths
+     (Jaq W-track, j16 bandit maze).
+  3. Real recordings.
+
+### Non-Goals
+
+- Changing any existing transition, likelihood or model default. Existing
+  models stay bitwise unchanged.
+- Graph-aware momentum on linearized track graphs. This is deferred: see
+  Open Question 3.
+- Learning the velocity-kernel parameters by EM. Discrete transitions and
+  encoding refits keep working under EM.
+- Viterbi for velocity-augmented states.
+- Multiple velocity-augmented states in one model.
+- An animal-centred theta-sweep *state*. Phase 5 only *describes* sweeps.
+- Flow-following (direction-biased) dynamics. Phase 5 uses direction-neutral
+  priors and post-hoc measures.
+
+### Dependency policy
+
+No new runtime dependencies. Everything uses NumPy, SciPy and JAX, which are
+already required.
+
+## Tractability
+
+Notation: `n` = interior position bins, `S` = velocity bins, `N = S·n`
+(inference bins of the velocity-augmented state), `R` = decode rows
+(709,319 for the 23.6-min j16 run at 500 Hz).
+
+| Quantity | Formula | 2 cm open field, n = 2,500 |
+|---|---|---|
+| Dense float32 transition | `4 N²` bytes | S = 9: 2.0 GB; S = 25: 15.6 GB; S = 225: 1.3 TB, which is why the structured block is required |
+| Velocity mixing per step | `S² n` MAC | S = 25: 1.6 M; S = 225: 127 M |
+| Drift gathers per step | `n_substeps · N · E_in` | S = 25, E_in ≈ 10: 0.6 M |
+| Likelihood chunk row | `4 N` bytes | S = 25: 250 kB, so about 1,070 rows per 256 MiB chunk |
+| Full joint posterior | `4 R N` bytes | S = 25: 177 GB, so never stored |
+| Position-marginal output | `4 R n` bytes | 7.1 GB, same as today's 2-D output |
+
+These are estimates. Phase 3 measures the real numbers: per-step time, compile
+time, device peak and the bin counts of the real geometries. Two scaling
+hazards have measurement-based triggers in Phase 3:
+
+1. **Likelihood tiling.** A tiled likelihood scales with `S`, so chunks
+   shrink to about 120 rows at S = 225.
+2. **Full-grid overhead.** The `RestrictedBlock` scatter/gather
+   (`transition_operators.py:271-289`) runs over the full grid. Narrow mazes
+   have mostly exterior bins.
+
+Hardware: breeze and zephyr each have 10× A100 80 GB, shared. Pick a free GPU
+with `nvidia-smi` and pin it with `CUDA_VISIBLE_DEVICES`. See
+[appendix](appendix.md#gpu-hosts).
+
+## Metrics
+
+- **Correctness.** The invariants in
+  [shared-contracts §7](shared-contracts.md#7-invariants-do-not-weaken) are
+  tested. Existing golden and snapshot tests pass unchanged.
+- **Calibration.** On data sampled from the exact grid model, 95% highest
+  posterior density regions cover the true position in 0.90–0.99 of rows.
+  Velocity-bin PIT histograms are flat (KS p > 0.01 over pooled seeds).
+- **Recovery** on continuous-model simulations:
+  - Heading argmax accuracy is at least 3× chance once a trajectory has run
+    for 20 steps.
+  - The momentum model's position error is no worse than the best of three
+    `RandomWalk` variances.
+- **Model selection in both directions.**
+  - Momentum-generated data: the momentum model has higher marginal
+    log-likelihood than the best random walk in at least 9/10 seeds.
+  - Diffusion-generated data: the reverse holds in at least 9/10 seeds.
+- **Detector.** On simulated replay sessions, per-row state classification
+  (Local / Non-Local / No-Spike) matches today's detector within 2 percentage
+  points on non-momentum events and improves on momentum events.
+- **Tractability.** These are targets, to be measured in Phase 3: S = 25 on
+  the j16 run predicts in ≤ 15 min warm and fits in ≤ 40 GB device memory on
+  one A100. If a target is missed, report the measurement instead of tuning
+  the test.
+
+## Risks and Mitigations
+
+| Risk | Mitigation |
+| --- | --- |
+| Momentum not identifiable on a grid. A bin-centre Gaussian with sigma ≥ bin hides the drift. | Multilinear drift (D4) adds at most bin²/4 per sub-step. Phase 2 tests model selection in both directions. |
+| Numerical diffusion accumulates as `n·f(1-f)·bin²` | Report it in the docs. Phase 3 measures position-error growth along long trajectories for 2 cm vs 4 cm bins. |
+| Narrow corridors (6.5 cm hallways in the bandit maze) make reflection bounce | Phase 3 compares reflect, slide and stick on that geometry and picks the default from measurements. If all three fail, that is the trigger for graph-aware momentum (Open Question 3). |
+| Likelihood tiling memory at large S | Phase 3 trigger: if chunk rows < 500 at the chosen S, implement a broadcast-aware likelihood expansion. |
+| Compile time grows with S | No per-velocity Python loops in jitted code: one matmul plus `n_substeps` gathers. Phase 3 records compile time. |
+| GPU nondeterminism breaks checkpoint replay | Gathers only (invariant 5). |
+| Polar-grid density bias in the velocity kernel | Phase 2 measures heading and speed recovery for polar vs Cartesian grids and records the result. |
+| Changing existing results | Invariant 4. The identity layout is tested bitwise. |
+
+## Rollout Strategy
+
+Additive and opt-in. `Momentum`, the velocity-grid helpers, the momentum
+detector classes and the direction measures are new public API. Nothing
+changes for users who don't use them. Each phase updates `CHANGELOG.md` under
+`[Unreleased]` and documents its public API. No deprecations are needed.
+
+## Open Questions
+
+1. **Default velocity grid and kernel for non-local momentum.** Current best
+   answer: polar, 8 headings × speeds (25, 100, 400, 1000) cm/s plus
+   stationary. Phase 4 finalizes it from Phase 2 and 3 measurements.
+2. **Default wall rule.** Current best answer: reflect. Phase 3 decides it on
+   the bandit-maze geometry.
+3. **Graph-aware momentum on linearized tracks.** Deferred. Trigger: Phase 3
+   or 6 shows that 2-D wall rules fail in narrow corridors (position error
+   > 2× the random walk, or mass trapped at walls for > 50 ms).
+4. **Should Local → Momentum entry be centred on the animal** (replay launched
+   from the current location)? This needs a time-varying entry block, which
+   does not exist yet. Deferred. Trigger: Phase 6 shows most momentum events
+   start within 20 cm of the animal.
+5. **Learning ρ and acceleration_std by EM.** Deferred. Trigger: Phase 6 shows
+   that results change materially across a 2× range of either parameter.
+
+## Estimated Effort
+
+About 4,000–5,500 LOC including tests:
+
+| Phase | LOC |
+|---|---|
+| 1 | about 900 (operator, grid, simulator, tests) |
+| 2 | about 1,400 (detector layout, driver projections, outputs, tests, docs) |
+| 3 | about 500 (benchmarks, scripts, possible optimizations) |
+| 4 | about 700 (defaults, classes, replay simulator, tests) |
+| 5 | about 800 (measures, sweep descriptors, tests) |
+| 6 | about 400 (analysis scripts and report, no core changes expected) |
