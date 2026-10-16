@@ -145,6 +145,21 @@ Paths are relative to `src/non_local_detector/`. Line numbers are from
 - Flow-following (direction-biased) *dynamics*. Direction enters only through
   the Phase 5 likelihood coupling and the Phase 7 post-hoc measures.
 
+### Decision log
+
+Decisions that later work relies on. Change one only after asking the user.
+
+| Date | Decision | Reason | Source |
+|---|---|---|---|
+| 2026-10-16 | Velocity lives inside one discrete state ("velocity-augmented"), not one discrete state per velocity bin | Wall reflection moves mass between velocity bins inside a step, which the existing `w × C` block factorization cannot express. One state also keeps group-level priors, EM and outputs simple. | Design, accepted by user |
+| 2026-10-16 | The part of a theta sweep that moves away from the animal counts as non-local; labels are reported by running state, theta phase and distance ahead | Sweeps are non-local content at the theta timescale | User |
+| 2026-10-16 | Measure direction dependence of place fields on held-out running spikes before building it in. Never name maps; if direction wins, use forward- and reverse-consistent states. | Inbound/outbound maps are established on linear tracks and the W-track, but not on tracks in general | User |
+| 2026-10-16 | Graph-aware 1-D momentum for tracks; 2-D grids for open fields | Both real datasets are tracks with narrow corridors, where 2-D wall reflection is unphysiological | User |
+| 2026-10-16 | Additive only; existing models stay bitwise unchanged. Work in a worktree on `feat/velocity-decoding`. | Ongoing analyses depend on current results | User |
+| 2026-10-16 | The velocity prior is explicit (uniform by default), and the kernel is checked for irreducibility in float32 | An eigenvector-derived prior gave a (+237.5, 0) cm/s directional bias on a nearly reducible kernel | Code review |
+| 2026-10-16 | Velocity-augmented models use structured EM; `_predict` returns joint arrays | Dense EM statistics need the joint posterior | Code review |
+| 2026-10-16 | Optional `position_std` blur keeps `RandomWalk` semantics; the no-wall-crossing guarantee covers the drift | It preserves the parity tests against today's detector. Blur is off by default and unused on graphs. | Code review |
+
 ### Dependency policy
 
 No new runtime dependencies. Everything uses NumPy, SciPy and JAX, which are
@@ -188,8 +203,13 @@ with `nvidia-smi` and pin it with `CUDA_VISIBLE_DEVICES`. See
 
 ## Metrics
 
+Correctness items are hard requirements. The statistical numbers below are
+initial targets chosen to show the method works: a missed target is a finding
+to investigate and report, not a test to loosen. See "Thresholds" in
+[PLAN.md](PLAN.md#how-to-work-with-this-plan).
+
 - **Correctness.** The invariants in
-  [shared-contracts §7](shared-contracts.md#7-invariants-do-not-weaken) are
+  [shared-contracts §7](shared-contracts.md#7-invariants) are
   tested. Existing golden and snapshot tests pass unchanged.
 - **Calibration.** On data sampled from the exact grid model, 95% highest
   posterior density regions cover the true position in 0.90–0.99 of rows.

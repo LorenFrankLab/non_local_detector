@@ -28,6 +28,73 @@ It builds up from simple to hard:
 Existing models are unchanged. Work happens in the worktree
 `.claude/worktrees/velocity-decoding` on branch `feat/velocity-decoding`.
 
+## Why this exists
+
+The package decodes hippocampal spiking as a hidden position that follows a
+random walk. Replay and theta sequences are better described as trajectories:
+they move with a speed and direction, often compressed in time, and sometimes
+hover and jump. This plan lets the decoder represent that velocity explicitly,
+then uses it to ask scientific questions the current model cannot answer.
+
+- Does awake replay carry momentum or look like diffusion?
+- How fast and in which direction does it move, relative to the animal, to
+  its past paths, and to goals?
+- What do theta sweeps look like cycle by cycle?
+
+The intended users are the lab's analyses of the W-track and spatial-bandit
+recordings. Results should be trustworthy enough to report, which is why every
+phase is validated on simulations with known ground truth before real data.
+
+## How to work with this plan
+
+**What is fixed.** The items below are commitments that other phases or the
+user rely on. If one looks wrong, stop and raise it rather than working
+around it.
+
+- The decision log in [overview.md](overview.md#decision-log).
+- The contracts and invariants in [shared-contracts.md](shared-contracts.md).
+- The phase order and the Phase 5 gate.
+- Anything the repo's `CLAUDE.md` reserves for the user: snapshot and golden
+  updates, tolerance changes, commits and pushes.
+
+**What is yours.** Everything else:
+
+- internal design;
+- names other than the public API in the contracts;
+- test structure and file layout;
+- the order of work inside a phase;
+- whether to delegate independent pieces (benchmarks on breeze, literature
+  checks) to sub-agents.
+
+Phase files describe a suggested approach. Use your judgment where you have
+a better one, and note notable deviations in the PR description.
+
+**Code in [designs.md](designs.md).** Some sections are verified reference
+implementations that were executed on test geometries; the rest are interface
+sketches whose interfaces and invariants matter more than their internals.
+The legend at the top of designs.md says which is which.
+
+**When reality disagrees with the plan.** Code drifts: line numbers are from
+commit `9344c321`, so locate code by symbol. Measurements can also contradict
+an assumption. Prefer the evidence. Make the smallest sensible adjustment and
+record it, either in the phase's PR description or, if it changes a decision,
+in the overview's decision log after asking. When a phase's results trigger a
+deferred item ([overview open questions](overview.md#open-questions)), record
+the trigger and propose a follow-up instead of implementing it.
+
+**Thresholds.** These come in two kinds:
+
+- **Hard.** Mathematical invariants, regression reproductions and bitwise
+  equality must hold exactly.
+- **Target.** Statistical recovery numbers in validation tables are starting
+  targets, each with a rationale. If a target is missed, investigate, and
+  report the measurement and your diagnosis. Tolerance changes need the
+  user's approval.
+
+**Reporting.** Each phase ends with a PR and a short summary for the user:
+what was done, what the evidence shows, what was not verified, and anything
+that needs their decision. Update `Status:` above as phases land.
+
 ## Reading order
 
 For agent invocation, **load only the slice you need**:

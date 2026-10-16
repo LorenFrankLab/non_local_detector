@@ -2,81 +2,51 @@
 
 [← back to PLAN.md](PLAN.md) · [overview](overview.md) · [designs D2-D5, D8](designs.md#d2-velocity-grids)
 
-Builds and tests the mathematical core in isolation, with no detector
-changes. It covers:
+## Goal
+
+Build and test the numerical core of velocity-augmented decoding, with no
+detector changes:
 
 - velocity grids and the velocity kernel;
-- the drift stencil for grids, with wall rules;
+- the drift stencil for 2-D grids, with wall rules;
 - the drift stencil for linearized track graphs, with junction branching and
   dead ends;
-- the `MomentumBlock` operator;
+- the `MomentumBlock` transition operator;
 - simulators.
 
 The operator is exercised directly through the existing checkpointed driver
-on small 1-D, track-graph and 2-D problems.
+on small 1-D, track-graph and 2-D problems. Phase 2 wires `MomentumBlock`
+into the detector through `_structured_block`, and Phases 2, 3 and 6 use the
+simulators for recovery tests. Shipping the core first means Phase 2's layout
+refactor is reviewed against an operator already known to be correct.
 
-**Inputs to read first:**
+## Done when
 
-- `src/non_local_detector/transition_operators.py:32-54`: `_register_operator`,
-  the pytree registration every block uses.
-- `src/non_local_detector/transition_operators.py:106-296`: existing block
-  types. Copy the `forward`/`backward`/`entries` conventions and `_nan_result`
-  (`:81-83`).
-- `src/non_local_detector/transition_operators.py:885-1004`: `_gaussian_block`.
-  Reuse its canonical-grid checks (`:894-907`) and call it for the optional blur.
-- `src/non_local_detector/transition_operators.py:299-441`:
-  `BlockTransitionOperator` forward/backward/`restricted`/`pair_products`,
-  which must accept the new block unchanged.
-- `src/non_local_detector/checkpointed_inference.py:455-560`: driver
-  signature and operator contract (`transition_operator` must be a registered
-  pytree with `forward(p, w)` / `backward(v, w)`; see `:622-650`).
-- `src/non_local_detector/simulate/_common.py:71-145`: N-D place-field rate
-  and Poisson helpers to reuse.
-- `src/non_local_detector/likelihoods/diffusion.py:594-685`
-  (`environment_graph`): the interior bin-centre graph of a track graph,
-  reused by the graph stencil.
-- `src/non_local_detector/environment.py:1630-1763` (`get_track_grid`): how
-  `place_bin_centers_nodes_df_` (columns `edge_id`, `node_id`,
-  `linear_position`; gap bins have `edge_id == -1`) aligns with
-  `place_bin_centers_`.
-- `src/non_local_detector/tests/conftest.py:137` (`simple_2d_environment`) and
-  `:282-464` (probability and stochastic-matrix assertion helpers).
+- `src/non_local_detector/velocity.py` provides the
+  [velocity grid API](shared-contracts.md#2-velocity-grid-api) plus
+  `graph_min_spacing` and `check_reflection_closure`, with the behaviour of
+  designs D2–D4b, exported from the package.
+- `momentum_block(...)` builds a `MomentumBlock` on 1-D strips, 2-D grids
+  and track graphs. Tests evidence invariants 1–3 and 5–8. The block runs
+  unchanged inside `BlockTransitionOperator` and through
+  `checkpointed_forward_backward`, matching `core.chunked_filter_smoother` on
+  its dense matrix.
+- The four code-review regressions (see [Validation](#regression-cases))
+  are tests and pass.
+- `simulate/momentum.py` provides the D8 items 1–3 simulators. They are
+  deterministic given `rng`, and their statistical checks pass.
+- A CPU forward + backward benchmark baseline exists for Phase 3.
+- Public docstrings and the `CHANGELOG.md` entry ship in the same PR.
+  Existing transition types and `_structured_block` are unchanged.
 
-**Contracts referenced:**
+## Fixed decisions and constraints
 
-- [Velocity grid API](shared-contracts.md#2-velocity-grid-api): created here.
-- [Simulator API](shared-contracts.md#6-simulator-api): created here, except
-  `simulate_replay_session` (Phase 6).
-- [Invariants 1, 2, 3, 5, 6](shared-contracts.md#7-invariants-do-not-weaken):
-  established and tested here.
-
-**Designs referenced:** [D2](designs.md#d2-velocity-grids),
-[D3](designs.md#d3-velocity-transition-kernel),
-[D4](designs.md#d4-drift-stencil-and-wall-rules),
-[D4b](designs.md#d4b-graph-drift-stencil-1-d-momentum-on-a-track-graph),
-[D5](designs.md#d5-momentumblock-operator), [D8 items 1-3](designs.md#d8-simulators).
-
-## Tasks
-
-- **Create `src/non_local_detector/velocity.py`**, implementing D2-D4 exactly:
-  - `VelocityGrid`, `signed_speed_grid`, `polar_velocity_grid` and
-    `cartesian_velocity_grid`;
-  - `velocity_transition_matrix`, with its float32 irreducibility check, and
-    `default_velocity_prior`. Do not add an eigenvector-based stationary
-    prior; the prior policy is explicit (D3);
-  - `drift_stencil`, with the no-corner-cutting `_is_reachable` rule;
-  - `check_reflection_closure(grid)`, which calls `grid.index_of` on each
-    per-axis negation and raises `ValueError` naming the fix (for a polar
-    grid, `n_headings % 4 == 0`).
-
-  Use NumPy-style docstrings with array shapes. Export the public names from
-  `non_local_detector/__init__.py`.
-- **Graph stencil.** Add `graph_drift_stencil`, `graph_min_spacing` and
-  `behavioral_branch_weights` to `velocity.py`, following D4b. That design
-  covers per-branch fractions, dead-end spacing from geometry, and
-  missing branch-weight keys meaning uniform.
-- **Add `MomentumBlock` and `momentum_block(...)` to
-  `transition_operators.py`**, following D5. The builder signature is:
+- **D2, D3, D4 and D4b are verified reference implementations.** Their code
+  was executed on test geometries during review. Port it with its semantics
+  intact. If you find a bug, fix it with a test and note it in the PR.
+  **D5 and D8 are interface sketches**: the signatures, invariants and listed
+  behaviours are fixed, and the internals are yours.
+- **Builder signature.** Phase 2's `_structured_block` calls it:
 
   ```python
   def momentum_block(environment, velocity_grid, time_step, *, persistence,
@@ -86,116 +56,251 @@ on small 1-D, track-graph and 2-D problems.
                      position_std=None) -> MomentumBlock
   ```
 
-  - **Dispatch.** If `environment.track_graph` is set, use
-    `graph_drift_stencil(..., dead_end=dead_end, branch_weights=branch_weights)`.
-    Sub-steps are `ceil(max |v| dt / graph_min_spacing(environment))`.
+- **Dispatch.**
+  - If `environment.track_graph` is set, use
+    `graph_drift_stencil(..., dead_end=dead_end, branch_weights=branch_weights)`
+    with `ceil(max |v| dt / graph_min_spacing(environment))` sub-steps.
     `boundary` is ignored.
-  - **Otherwise** require a complete canonical Cartesian grid. Use
-    `drift_stencil(..., boundary=boundary)` with sub-steps from the bin size;
-    `dead_end` and `branch_weights` are ignored.
-  - **Raise `UnsupportedTransitionError`** for a non-canonical or incomplete
-    grid, for `position_std` on a track graph, and for more than 2 dimensions.
-    Track graphs are supported, not rejected.
-  - **Checks and tables.** Implement `_numpy_forward` (float64) and use it for
-    `entries`. Build the padded in/out gather tables from the summed COO
-    stencil. Run the float64 row-sum check (invariant 1) inside the builder.
-  - Do **not** wire it into `_structured_block` yet; that is Phase 2.
-- **Create `src/non_local_detector/simulate/momentum.py`** with
-  `simulate_momentum_trajectory`, `simulate_graph_momentum_trajectory`,
-  `sample_from_operator`, `simulate_place_cells` and
-  `simulate_spikes_at_positions` (D8 items 1-3).
-  - `simulate_spikes_at_positions` includes the realism options:
+  - Otherwise require a complete canonical Cartesian grid, using the same
+    checks as `_gaussian_block`. Use `drift_stencil(..., boundary=boundary)`
+    with sub-steps from the bin size. `dead_end` and `branch_weights` are
+    ignored.
+  - Sub-stepping keeps each move at most one bin per axis, and each graph
+    branch fraction at most 1. That is what stops drift crossing a one-bin
+    wall.
+- **Rejections.** Raise `UnsupportedTransitionError` for:
+  - a non-canonical or incomplete grid;
+  - `position_std` on a track graph, because graph blur would need graph
+    distances and non-zero |v| already spreads mass;
+  - more than 2 dimensions.
+
+  Track graphs are supported, not rejected.
+- **Explicit velocity prior.** `default_velocity_prior` is uniform. There is
+  no eigenvector-based stationary prior. On a nearly reducible kernel an
+  eigensolver returns an arbitrary vector from a degenerate eigenspace. With
+  the provisional 33-bin grid that gave a prior mean of (+237.5, 0) cm/s
+  (D3). `velocity_transition_matrix` checks irreducibility in float32 and
+  raises if the check fails.
+- **Reflection closure.** `check_reflection_closure(grid)` calls
+  `grid.index_of` on each per-axis negation. It raises `ValueError` naming
+  the fix (for a polar grid, `n_headings % 4 == 0`), because `reflect` sends
+  mass to the negated velocity bin.
+- **No corner cutting.** `drift_stencil` uses the `_is_reachable` rule: a
+  move that changes more than one axis needs every intermediate bin interior.
+  With destination-only checks, mass passed through a one-bin diagonal
+  barrier; review reproduced this.
+- **Gathers and float64 checks.**
+  - Forward and backward gather from padded in/out tables built from the
+    summed COO stencil. They use no scatter-add and no `segment_sum`
+    (invariant 5). Scatter-add is not bitwise reproducible on GPU, and the
+    checkpointed driver recomputes forward passes during replay.
+  - `_numpy_forward` (float64) is the reference implementation and backs
+    `entries` and `to_dense`.
+  - The builder runs the float64 interior row-sum check (invariant 1, 1e-12).
+- **The optional blur has `RandomWalk` semantics.** `position_std` calls
+  `_gaussian_block` and can cross walls thinner than about 2σ. The
+  no-wall-crossing guarantee therefore covers the drift only (D5 step 5,
+  invariant 7). The docstring says so.
+- **Simulated spike times** are the bin centre plus `U(-dt/2, dt/2)`, not
+  `[t, t+dt)`. Decode bins from `time_edges_from_centers` are centred on
+  samples, so uncentred spikes produce a false recovery bias.
+- **Simulators** take `rng: np.random.Generator` and are deterministic given
+  it ([contracts §6](shared-contracts.md#6-simulator-api)).
+- **Synthetic data only.** This phase uses no real data.
+- The invariants are in [shared-contracts §7](shared-contracts.md#7-invariants).
+  This phase establishes 1–3 and 5–8.
+
+## Context to read
+
+Line numbers are from commit 9344c321 and drift; locate by symbol name.
+
+- `src/non_local_detector/transition_operators.py`:
+  - `:32-54` `_register_operator`: the pytree registration every block uses.
+  - `:106-296` existing block types: the `forward`/`backward`/`entries`
+    conventions, and `_nan_result` (`:81-83`).
+  - `:885-1004` `_gaussian_block`: its canonical-grid checks (`:894-907`)
+    are reused, and it is called for the optional blur.
+  - `:299-441` `BlockTransitionOperator` (`forward`, `backward`,
+    `restricted`, `pair_products`): it must accept the new block unchanged.
+- `src/non_local_detector/checkpointed_inference.py:455-560`: the driver
+  signature and operator contract. `transition_operator` is a registered
+  pytree with `forward(p, w)` / `backward(v, w)`; see `:622-650`.
+- `src/non_local_detector/simulate/_common.py:71-145`: N-D place-field rate
+  and Poisson helpers to reuse.
+- `src/non_local_detector/likelihoods/diffusion.py:594-685`
+  (`environment_graph`): the interior bin-centre graph of a track graph,
+  reused by the graph stencil.
+- `src/non_local_detector/environment.py:1630-1763` (`get_track_grid`): how
+  `place_bin_centers_nodes_df_` (columns `edge_id`, `node_id`,
+  `linear_position`; gap bins have `edge_id == -1`) aligns with
+  `place_bin_centers_`.
+- `src/non_local_detector/tests/conftest.py`: `simple_2d_environment`
+  (`:137`), and the probability and stochastic-matrix assertion helpers at
+  `:282-464`.
+- Designs: [D2](designs.md#d2-velocity-grids),
+  [D3](designs.md#d3-velocity-transition-kernel),
+  [D4](designs.md#d4-drift-stencil-and-wall-rules),
+  [D4b](designs.md#d4b-graph-drift-stencil-1-d-momentum-on-a-track-graph),
+  [D5](designs.md#d5-momentumblock-operator) and
+  [D8 items 1–3](designs.md#d8-simulators).
+- Contracts: [velocity grid API](shared-contracts.md#2-velocity-grid-api)
+  (created here) and [simulator API](shared-contracts.md#6-simulator-api).
+  The simulator API is created here except `simulate_replay_session`, which
+  is Phase 6.
+
+## Suggested approach
+
+You may restructure, rename private helpers, reorder the work or choose a
+different method when you have a reason, as long as the fixed items above
+hold. Record notable deviations in the PR description.
+
+- **`velocity.py`:**
+  - `VelocityGrid` and the three grid builders;
+  - `velocity_transition_matrix` and `default_velocity_prior`;
+  - `drift_stencil`;
+  - `check_reflection_closure`.
+
+  Port these from D2–D4. The operator and simulators depend on this module,
+  so building and testing it first is natural.
+- **Graph stencil.** `graph_drift_stencil`, `graph_min_spacing` and
+  `behavioral_branch_weights` go in `velocity.py`, following D4b. D4b
+  covers:
+  - per-branch fractions;
+  - dead-end spacing from geometry, never a constant;
+  - missing branch-weight keys meaning uniform.
+
+  `behavioral_branch_weights` is first used on real geometries in Phase 3.
+- **`MomentumBlock` and `momentum_block`** go in `transition_operators.py`,
+  following D5:
+  - The step is `T = M · D^n_substeps · B`.
+  - Internally the block uses the interior-compressed layout
+    (`S * n_interior`). Its external shape stays `(S * n_full,) * 2`, so
+    `state_sizes` and `restricted()` keep their meaning.
+- **`simulate/momentum.py`**, D8 items 1–3, exported from
+  `simulate/__init__.py`:
+  - `simulate_momentum_trajectory`;
+  - `simulate_graph_momentum_trajectory`;
+  - `sample_from_operator`;
+  - `simulate_place_cells`;
+  - `simulate_spikes_at_positions`. It has four realism options:
     participation, lognormal rate gain, gamma-Poisson overdispersion and
     direction-tuned fields.
-  - Spike times are bin centre plus `U(-dt/2, dt/2)`.
-  - Export the functions from `simulate/__init__.py`.
-- **Add an operator benchmark entry.** Extend
-  `benchmarks/benchmark_transition_operators.py`, or add
-  `benchmarks/benchmark_momentum_block.py` in the same style. It times one
-  forward + backward for S ∈ {9, 25} on a 50×50 grid on CPU, as a baseline
-  for Phase 3.
-- **Documentation:**
-  - NumPy docstrings on every public function, explaining the wall rules, the
-    sub-step rule and the bin²/4 numerical-diffusion bound.
-  - `CHANGELOG.md` `[Unreleased]`: a new "Velocity-augmented transitions"
-    section with one bullet for the grid/kernel/stencil helpers and the
-    momentum simulators. Mark them as building blocks; detector support
-    follows.
+- **Benchmark baseline.** Time one forward + backward for S ∈ {9, 25} on a
+  50×50 grid on CPU, as the baseline for Phase 3. Phase 3 extends
+  `benchmarks/benchmark_momentum_block.py`, so a new file with that name, in
+  the style of `benchmarks/benchmark_transition_operators.py`, is the simplest
+  handoff. Extending the existing file also works.
+- **Documentation.**
+  - Public docstrings explain:
+    - the wall rules;
+    - the sub-step rule;
+    - the bin²/4 per-sub-step numerical-diffusion bound;
+    - the blur exception above.
+  - `CHANGELOG.md` `[Unreleased]` gets a new "Velocity-augmented
+    transitions" section. One bullet covers the grid, kernel and stencil
+    helpers and the momentum simulators. It marks them as building blocks
+    and says detector support follows.
+  - `docs/velocity_transitions.md` is Phase 2.
 
-## Deliberately not in this phase
+## Validation
 
-- `Momentum` transition class, detector integration, driver projections and
-  result variables: Phase 2. Doing them here would mix the layout refactor
-  with the numerical core and make review hard.
-- Performance tuning (gather vs. scatter variants, restricted fast path):
-  Phase 3, and only with a measured trigger.
-- Replay-session simulator: Phase 6.
-- Any change to existing transition types, including `RandomWalk` with a
-  vector `movement_mean`. Not needed: momentum uses the new block.
+Put new tests under `src/non_local_detector/tests/transitions/`, and the
+simulator tests under `src/non_local_detector/tests/`. Mark them `unit`
+unless noted. Keep each test under about 5 s on CPU, because CI runs plain
+`pytest`, including slow tests. Test names are suggestions.
 
-## Validation slice
+**Threshold kinds.**
 
-New test files go under `src/non_local_detector/tests/transitions/` and
-`src/non_local_detector/tests/` (simulator), marked `unit` unless noted.
+- *Hard* thresholds stay exact: invariants, regressions and bitwise equality.
+- *Target* thresholds are initial statistical targets: chi-square p, ±SE and
+  ±% bounds. If a measured value misses a target, investigate and report the
+  measurement. Do not loosen the threshold silently: tolerance changes need
+  user approval (CLAUDE.md).
 
-| Test | Asserts |
+### Regression cases
+
+These reproduce bugs found in code review. They are hard requirements: keep
+the geometries and numbers as given. Where it is cheap, confirm that each
+test fails under the old rule.
+
+| Behaviour | Evidence (suggested test) |
 | --- | --- |
-| `test_velocity_grid.py::test_builders_shapes_and_zero` | Each builder has exactly one zero row. Polar size is `1 + len(speeds)*n_headings`. Cartesian drops corners with speed above `max_speed`. |
-| `test_velocity_grid.py::test_reflection_closure` | Polar with `n_headings` 8 passes and 6 raises with the fix in the message. Cartesian odd grids pass. |
-| `test_velocity_grid.py::test_velocity_kernel_rows_and_edges` | `A` is row-stochastic. Rows at the edge of the velocity grid renormalize (no mass lost). `redraw_probability=1` gives rows equal to the prior. |
-| `test_velocity_grid.py::test_kernel_rejects_reducible_float32` | Regression for the provisional 33-bin polar grid (8 headings × {25, 100, 400, 1000} cm/s + stationary), persistence 0.98, acceleration_std 20: raises `ValueError` reporting 17 groups and the 19.1 cm/s spacing. The same grid with `redraw_probability=0.01` is accepted. |
-| `test_velocity_grid.py::test_default_prior_symmetric` | For signed-speed, polar (n_headings 8, 16) and Cartesian grids: `default_velocity_prior(grid) @ grid.velocities == 0` within 1e-12, and `A[np.ix_(p, p)] == A` for the axis-reflection permutations `p` (and the 90° rotation on polar grids). |
-| `test_momentum_block.py::test_rows_sum_to_one` (parametrized: 1-D/2-D × reflect/slide/stick × with/without blur) | `to_dense()` interior rows sum to 1 ± 1e-12 (float64). Exterior rows and columns are 0. |
-| `test_momentum_block.py::test_open_space_mean_and_variance` | On interior sources whose stencil stays interior, the mean displacement per velocity bin equals `v·dt` within 1e-10. The per-axis variance equals `n_substeps·f(1-f)·bin²`. |
-| `test_momentum_block.py::test_forward_backward_match_dense` | For random `p`, `v`: `forward(p) ≈ p @ dense` and `backward(v) ≈ dense @ v`. rtol 1e-5 in float32 against the float64 dense reference; exact identity `u·(Tv) = (uT)·v` within 1e-5. |
-| `test_momentum_block.py::test_reflection_flips_velocity` | On a 1-D strip with a wall, mass in a velocity bin moving into the wall ends at the same position with the negated velocity, and total mass is unchanged. |
-| `test_momentum_block.py::test_slide_and_stick` | Slide maps to `nearest(v with blocked axes zeroed)`. Stick keeps `k`. Both conserve mass. |
-| `test_momentum_block.py::test_substeps_prevent_wall_crossing` | A one-bin-thick wall between two open regions with speed × dt = 1.8 bins: no mass reaches the far side after one step. |
-| `test_momentum_block.py::test_no_corner_cutting_diagonal_barrier` | 5×5 grid with blocked bins on `i + j = 3`, velocity (1, 1) per step from (1, 1). For every boundary mode, zero mass crosses the barrier, rows stay stochastic, and under `reflect` the mass stays at (1, 1) with velocity (−1, −1). Repeat with random diagonal barriers in the property test. |
-| `test_graph_stencil.py::test_rows_and_gaps` (parametrized over dead-end rules) | On the Y-track and on a W-track graph (5 nodes, 4 edges, `edge_spacing > 0`): interior rows sum to 1 ± 1e-12, and no mass enters bins with `edge_id == -1`. |
-| `test_graph_stencil.py::test_junction_branching_and_sign` | From each arm's junction-end bin moving toward the junction, the moved fraction splits equally (or by `branch_weights`) into the other arms' first bins. Arrival sign is + when entering an edge at its low-linear-position end and − at its high end. |
-| `test_graph_stencil.py::test_dead_ends` | Reflect gives the same bin with `-v`; stop gives the zero-velocity bin; stick keeps `v`. Mass is conserved. |
-| `test_graph_stencil.py::test_mean_displacement_along_edge` | Away from junctions and ends, mean signed displacement along the edge equals `v·dt`. |
-| `test_graph_stencil.py::test_branch_weighted_mean_displacement` | Regression. On a fitted Y-track with unequal edge lengths (7, 9 and 12 cm at 2 cm bins), with 9:1 branch weights at the junction, the mean path displacement from the junction-end bin equals speed × dt within 1e-12. The old unweighted-mean-spacing rule gave 0.1956 cm instead of 0.2 cm. Branch-weight keys absent from the dict mean uniform. |
-| `test_graph_stencil.py::test_high_speed_dead_ends` | Regression. 1,280 cm/s at 500 Hz on 2 cm bins builds with ceil(max speed × dt / `graph_min_spacing`) sub-steps for every dead-end rule (it previously raised at dead ends). Rows stay stochastic and non-negative. |
-| `test_graph_stencil.py::test_rejects_short_edges` | An edge with one bin raises `ValueError`. |
-| `test_simulator_momentum.py::test_graph_trajectory_follows_edges` | `simulate_graph_momentum_trajectory` positions always lie on track edges; junction branch frequencies match `branch_weights` (chi-square p > 0.001). |
-| `test_simulator_momentum.py::test_spike_realism_options` | Participation p gives about p of cells silent per segment (±3 SE). Gamma-Poisson counts have variance/mean ≈ 1 + mean/shape (±10%). Gain variability gives the requested log-std. |
-| `test_momentum_block.py::test_holes_and_corners` | A grid with an interior hole and an L-shaped corner: rows stochastic. The equal split between two minimal fixes is symmetric under mirroring the geometry. |
-| `test_momentum_block.py::test_inside_block_operator` | A `BlockTransitionOperator` with blocks `[[MomentumBlock]]`, after `.restricted(mask).fused()`: forward/backward/`pair_products` match a dense reference. |
-| `test_momentum_block.py::test_deterministic_repeat` | Two jitted forward calls on the same input are bitwise equal. (Marked `gpu` for the GPU variant; CPU always runs.) |
-| `test_momentum_block.py::test_checkpointed_driver_matches_dense_core` (`integration`) | 1-D strip, S = 7, 300 rows with a synthetic Gaussian likelihood: `checkpointed_forward_backward(transition_operator=...)` smoothed posterior equals `core.chunked_filter_smoother` with `to_dense()` within rtol 1e-5. Marginal log-likelihoods are equal within 1e-4 relative. |
-| `properties/test_momentum_properties.py` (`property`, hypothesis ≤ 25 examples) | For random small masks (6×6, ≥ 50% interior, connected), random polar or Cartesian grids and boundary modes: rows stochastic, transpose identity, no negative entries, and no one-step transition between two interior bins whose axis-aligned intermediates are both blocked. |
-| `test_simulator_momentum.py::test_trajectory_stays_interior` | 10,000 steps in an L-shaped mask: every position's bin is interior. Speed statistics match the AR(1) stationary std `σ_a/sqrt(1-ρ²)` within 10%. |
-| `test_simulator_momentum.py::test_sample_from_operator_matches_rows` | Empirical one-step transition frequencies from 20,000 samples match dense rows (chi-square p > 0.001). |
-| `test_simulator_momentum.py::test_spikes_centered_jitter` | Spike times stay within ±dt/2 of their bin centres. Counts match Poisson means within 3 SE. |
+| No corner cutting through a diagonal barrier | `test_momentum_block.py::test_no_corner_cutting_diagonal_barrier`. Setup: 5×5 grid, blocked bins on `i + j = 3`, velocity (1, 1) per step from (1, 1). For every boundary mode, zero mass crosses the barrier and rows stay stochastic. Under `reflect`, the mass stays at (1, 1) with velocity (−1, −1). The property test repeats this with random diagonal barriers. Old rule: destination-only checks let all the mass through. |
+| Reducible velocity kernel is rejected | `test_velocity_grid.py::test_kernel_rejects_reducible_float32`. Setup: the provisional 33-bin polar grid (8 headings × {25, 100, 400, 1000} cm/s + stationary), persistence 0.98, acceleration_std 20. It raises `ValueError` reporting 17 groups and the 19.1 cm/s spacing. The same grid with `redraw_probability=0.01` is accepted. |
+| Branch-weighted displacement is exact | `test_graph_stencil.py::test_branch_weighted_mean_displacement`. Setup: a fitted Y-track with unequal edge lengths (7, 9 and 12 cm at 2 cm bins) and 9:1 branch weights at the junction. The mean path displacement from the junction-end bin equals speed × dt within 1e-12. The old unweighted-mean-spacing rule gave 0.1956 cm instead of 0.2 cm. Branch-weight keys absent from the dict mean uniform. |
+| High speeds build at dead ends | `test_graph_stencil.py::test_high_speed_dead_ends`. Setup: 1,280 cm/s at 500 Hz on 2 cm bins. It builds with ceil(max speed × dt / `graph_min_spacing`) sub-steps (two here) for every dead-end rule. Rows stay stochastic and non-negative. The old 1.0 dead-end spacing raised "exceeds one bin" here. |
 
-Keep each test under about 5 s on CPU (CI runs slow tests too).
+### Behaviour
 
-## Fixtures
+| Behaviour | Evidence (suggested test) | Kind |
+| --- | --- | --- |
+| Grid builders | `test_velocity_grid.py::test_builders_shapes_and_zero`. Each builder has exactly one zero row. Polar size is `1 + len(speeds)*n_headings`. Cartesian drops corners with speed above `max_speed`. | Hard |
+| Reflection closure check | `test_reflection_closure`. A polar grid with `n_headings` 8 passes, and 6 raises with the fix in the message. Odd Cartesian grids pass. | Hard |
+| Velocity kernel | `test_velocity_kernel_rows_and_edges`. `A` is row-stochastic. Rows at the edge of the velocity grid renormalize, so no mass is lost. `redraw_probability=1` gives rows equal to the prior. | Hard |
+| Default prior and kernel symmetry | `test_default_prior_symmetric`, for signed-speed, polar (n_headings 8 and 16) and Cartesian grids. `default_velocity_prior(grid) @ grid.velocities == 0` within 1e-12. `A[np.ix_(p, p)] == A` for the axis-reflection permutations `p`, and for the 90° rotation on polar grids. | Hard |
+| Stochastic rows (inv. 1) | `test_momentum_block.py::test_rows_sum_to_one`, parametrized over 1-D/2-D × reflect/slide/stick × with/without blur. `to_dense()` interior rows sum to 1 ± 1e-12 in float64. Exterior rows and columns are 0. | Hard |
+| Open-space drift moments (inv. 3) | `test_open_space_mean_and_variance`, on interior sources whose stencil stays interior. The mean displacement per velocity bin equals `v·dt` within 1e-10. The per-axis variance equals `n_substeps·f(1-f)·bin²`. | Hard |
+| Forward/backward are transposes (inv. 2) | `test_forward_backward_match_dense`, with random `p` and `v`. `forward(p) ≈ p @ dense` and `backward(v) ≈ dense @ v`, rtol 1e-5 in float32 against the float64 dense reference. The identity `u·(Tv) = (uT)·v` holds within 1e-5. | Hard |
+| Reflection (inv. 6) | `test_reflection_flips_velocity`, on a 1-D strip with a wall. Mass in a velocity bin moving into the wall ends at the same position with the negated velocity. Total mass is unchanged. | Hard |
+| Slide and stick | `test_slide_and_stick`. Slide maps to `nearest(v with blocked axes zeroed)`. Stick keeps `k`. Both conserve mass. | Hard |
+| Sub-steps stop wall crossing (inv. 7) | `test_substeps_prevent_wall_crossing`. Setup: a one-bin-thick wall between two open regions, with speed × dt = 1.8 bins. No mass reaches the far side after one step. | Hard |
+| Holes and corners | `test_holes_and_corners`, on a grid with an interior hole and an L-shaped corner. Rows are stochastic. The equal split between two minimal fixes is symmetric when the geometry is mirrored. | Hard |
+| Composes with existing operators | `test_inside_block_operator`. Build a `BlockTransitionOperator` with blocks `[[MomentumBlock]]` and apply `.restricted(mask).fused()`. Forward, backward and `pair_products` match a dense reference. | Hard |
+| Bitwise repeatable (inv. 5) | `test_deterministic_repeat`. Two jitted forward calls on the same input are bitwise equal. The CPU test always runs; the GPU variant is marked `gpu`. | Hard |
+| Checkpointed driver matches dense core | `test_checkpointed_driver_matches_dense_core` (`integration`). Setup: a 1-D strip, S = 7, 300 rows and a synthetic Gaussian likelihood. The smoothed posterior from `checkpointed_forward_backward(transition_operator=...)` equals `core.chunked_filter_smoother` with `to_dense()` within rtol 1e-5. Marginal log-likelihoods agree within 1e-4 relative. | Hard |
+| Operator properties | `properties/test_momentum_properties.py` (`property`, at most 25 hypothesis examples). Inputs: random small masks (6×6, ≥ 50% interior, connected), random polar or Cartesian grids, and random boundary modes. Checks: rows are stochastic, the transpose identity holds and no entry is negative. No one-step transition links two interior bins whose axis-aligned intermediates are both blocked. | Hard |
+| Graph rows and gaps (inv. 1, 6) | `test_graph_stencil.py::test_rows_and_gaps`, parametrized over dead-end rules, on the Y-track and on a W-track graph (6 nodes, 5 edges: 3 arms plus 2 bottom segments, so one 3-way junction below the centre arm and two 2-way corners; `edge_spacing > 0`). Interior rows sum to 1 ± 1e-12. No mass enters bins with `edge_id == -1`. | Hard |
+| Junction branching and arrival sign | `test_junction_branching_and_sign`. Start from each arm's junction-end bin, moving toward the junction. The moved fraction splits equally, or by `branch_weights`, into the other arms' first bins. The arrival sign is + when entering an edge at its low-linear-position end and − at its high end. | Hard |
+| Dead-end rules | `test_dead_ends`. `reflect` gives the same bin with `-v`. `stop` gives the zero-velocity bin. `stick` keeps `v`. Mass is conserved. | Hard |
+| Along-edge displacement | `test_mean_displacement_along_edge`. Away from junctions and ends, the mean signed displacement along the edge equals `v·dt`. | Hard |
+| Short edges rejected | `test_rejects_short_edges`. An edge with one bin raises `ValueError`, because its entry end would be ambiguous. | Hard |
+| Continuous trajectory stays interior | `test_simulator_momentum.py::test_trajectory_stays_interior`. Setup: 10,000 steps in an L-shaped mask. Every position's bin is interior (hard). Speed statistics match the AR(1) stationary std `σ_a/sqrt(1-ρ²)` within 10% (target). | Hard / Target |
+| Graph trajectory follows edges | `test_graph_trajectory_follows_edges`. `simulate_graph_momentum_trajectory` positions always lie on track edges (hard). Junction branch frequencies match `branch_weights` with chi-square p > 0.001 (target). | Hard / Target |
+| Grid sampler matches operator | `test_sample_from_operator_matches_rows`. Empirical one-step transition frequencies from 20,000 samples match the dense rows, with chi-square p > 0.001. | Target |
+| Spike realism options | `test_spike_realism_options`. With participation p, about 1 − p of cells are silent per segment (±3 SE). Gamma-Poisson counts have variance/mean ≈ 1 + mean/shape (±10%). Gain variability gives the requested log-std. | Target |
+| Centred spike jitter | `test_spikes_centered_jitter`. Spike times stay within ±dt/2 of their bin centres (hard). Counts match Poisson means within 3 SE (target). | Hard / Target |
 
-Synthesized in a new `tests/transitions/conftest.py`. All are small
-`Environment`s fit from synthetic positions with `place_bin_size` 1–2:
+### Fixtures
+
+Synthesize the fixtures in a new `tests/transitions/conftest.py`. Each is a
+small `Environment` fit from synthetic positions, with `place_bin_size` 1–2
+unless stated:
 
 - a 1-D strip, 30 bins;
 - a 2-D 12×12 open box;
 - a 2-D box with a central hole;
 - an L-shaped corridor 2 bins wide;
 - a "wall" fixture: two 6×6 rooms joined by a doorway;
-- track graphs: the Y-track (same construction as
-  `tests/likelihoods/test_diffusion.py:845`), and a W-track with 3 arms
-  joined by a bottom segment (edge_spacing > 0).
+- track graphs:
+  - the Y-track, built as in `tests/likelihoods/test_diffusion.py:845`;
+  - the Y-track with 7, 9 and 12 cm edges at 2 cm bins, for the
+    branch-weight regression;
+  - a W-track: 3 arms joined by 2 bottom segments (6 nodes, 5 edges, one 3-way junction below the centre arm; `edge_spacing > 0`).
 
-No real data.
+## Out of scope
+
+- **Phase 2 work:** the `Momentum` transition class, `_structured_block`
+  wiring, detector integration, driver projections, result variables and
+  `docs/velocity_transitions.md`. Mixing the layout refactor with the
+  numerical core would make review hard.
+- **Performance tuning** (gather vs. scatter variants, the restricted fast
+  path): Phase 3, and only with a measured trigger.
+- **The replay-session simulator:** Phase 6.
+- **Changes to existing transition types**, including `RandomWalk` with a
+  vector `movement_mean`. Momentum uses the new block, and existing models
+  must stay bitwise unchanged (invariant 4).
 
 ## Review
 
-Before opening the PR for this phase, dispatch `code-reviewer` (or equivalent independent reviewer) against the diff. Confirm:
-- Every task in this phase is implemented as specified.
-- The "Deliberately not in this phase" list is honored — no scope creep into adjacent phases.
-- Validation slice tests pass; slow / integration tests are marked.
-- Tests aren't trivial — they exercise the asserted behavior, not tautologies (no `assert True`; no assertions that only verify the mock the test just configured). Shared setup is in fixtures, not copy-pasted across tests. (`testing-anti-patterns` covers the failure modes in detail.)
-- Docstrings, test names, and module names don't reference this plan or its milestones.
-- Old code paths flagged for removal in this phase are actually removed (no orphans left behind).
-- User-facing documentation listed as tasks is updated, not deferred.
-- Numerical validation (`numerical-validation` skill) is run for the new operator: invariants 1-3, 5, 6 are evidenced by the tests above.
+Before opening the PR, dispatch an independent reviewer (`code-reviewer` or
+equivalent) on the diff. Confirm:
+
+- Every "Done when" item holds, and the out-of-scope list is respected.
+- The four regression cases are present with their exact geometries and
+  numbers.
+- The ported D2–D4b code keeps the reference semantics. Any change is
+  justified by a test.
+- The `numerical-validation` skill was run for the new operator, and its
+  invariants are evidenced by the tests above.
+- The tests exercise the asserted behaviour and are not tautologies
+  (`testing-anti-patterns`). Slow, integration and GPU tests are marked.

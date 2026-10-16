@@ -17,7 +17,9 @@
 - Set `XLA_PYTHON_CLIENT_PREALLOCATE=false` for memory measurements, as in
   `docs/performance_artifacts/em/real-track/README.md`.
 
-## Real data (breeze, `/cumulus/edeno/non_local_paper/notebooks/`)
+## Real data
+
+Location on breeze: `/cumulus/edeno/non_local_paper/notebooks/`.
 
 Checked 2026-10-16.
 

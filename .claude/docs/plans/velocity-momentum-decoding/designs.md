@@ -5,6 +5,16 @@
 One section per component. Phases link here by anchor; task lists live in the
 phase files. All units are cm and seconds unless stated.
 
+**How much of each design is fixed.** Every section's stated behaviour,
+interfaces and invariants (see
+[shared-contracts §7](shared-contracts.md#7-invariants)) are what matter. How
+much of the code is meant literally varies by section:
+
+| Status | Sections | What it means |
+|---|---|---|
+| **Verified reference implementation** | D2, D3, D4, D4b | The code was run on test geometries and the stated results were checked (row sums, exact drift, junction branching, regression cases from review). Start from it; restructure freely, but keep the behaviour and re-run the same checks. |
+| **Interface sketch** | D5, D6, D7, D8, D9, D10, D11 | Interfaces, invariants and the reasons given are the commitment. The internals are a plausible way to meet them. Replace them if you find a better one, and say why in the PR. |
+
 - [D1. Joint state layout](#d1-joint-state-layout)
 - [D2. Velocity grids](#d2-velocity-grids)
 - [D3. Velocity transition kernel](#d3-velocity-transition-kernel)

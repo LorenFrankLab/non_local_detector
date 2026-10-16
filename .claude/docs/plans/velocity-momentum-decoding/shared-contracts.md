@@ -11,7 +11,7 @@ Cross-phase API and invariants. Implementation code for each item lives in
 - [4. Projection protocol](#4-projection-protocol)
 - [5. Result variables](#5-result-variables)
 - [6. Simulator API](#6-simulator-api)
-- [7. Invariants (do not weaken)](#7-invariants-do-not-weaken)
+- [7. Invariants](#7-invariants)
 
 ## 1. Momentum transition type
 
@@ -173,7 +173,9 @@ Semantics: [designs D8](designs.md#d8-simulators) and
 [D11](designs.md#d11-theta-sweeps-simulation-and-labels).
 All take `rng: np.random.Generator` and are deterministic given it.
 
-## 7. Invariants (do not weaken)
+## 7. Invariants
+
+These are the properties that tests and reviewers check and that later phases rely on. Changing one needs the user's agreement.
 
 1. Every interior row of a `MomentumBlock` sums to 1 (host float64 check,
    1e-12), for every boundary mode and velocity grid.
