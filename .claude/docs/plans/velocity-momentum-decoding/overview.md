@@ -214,7 +214,7 @@ with `nvidia-smi` and pin it with `CUDA_VISIBLE_DEVICES`. See
     at least today's.
 - **Real data.** Decoded mental velocity during running shows
   theta-sequence structure (cycle-averaged agreement with the animal, forward
-  sweeps resetting at a consistent theta phase) beyond the shuffled-phase
+  sweeps resetting at a consistent theta phase) beyond the per-cycle random-phase-offset
   control.
 - **Tractability.** These are targets, to be measured in Phase 3: S = 25 on
   the j16 run predicts in ≤ 15 min warm and fits in ≤ 40 GB device memory on
@@ -279,8 +279,12 @@ changes for users who don't use them. Each phase updates `CHANGELOG.md` under
 7. **Theta-phase-dependent velocity dynamics** (persistent within a cycle,
    reset between cycles). Deferred. Trigger: Phase 8 finds forward sweeps that
    reset at a consistent theta phase, and the stationary kernel fits them
-   poorly (sweep length or reset timing biased versus the shuffled-phase
+   poorly (sweep length or reset timing biased versus the per-cycle random-phase-offset
    control).
+8. **Wall-respecting position blur** (nearest-neighbour diffusion on the
+   interior adjacency, instead of the `RandomWalk`-equivalent masked
+   Gaussian). Deferred. Trigger: Phase 3 or 6 finds that a non-zero
+   `position_std` improves fit or recovery on a geometry with internal walls.
 
 ## Estimated Effort
 

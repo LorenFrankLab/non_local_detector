@@ -105,7 +105,9 @@ Local/Non-Local detector.
   and `RandomWalk` (3 variances, in both representations). For each, report:
   - position error (median and 90th percentile; for 2-D also projected onto
     the track);
-  - heading or direction-along-track error during running (speed > 10 cm/s);
+  - heading error during running (speed > 10 cm/s). It is computed from
+    `acausal_mental_velocity` (physical) for both representations, never from
+    the graph's edge-relative velocity marginal;
   - decoded speed vs true speed (Spearman);
   - the same metrics separately for rows within 2 bins of a wall (2-D) and
     within 10 cm of a junction or dead end (both).

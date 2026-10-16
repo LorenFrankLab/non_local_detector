@@ -403,32 +403,45 @@ with their path distance:
   start) and `-` if it is the highest. Each edge must have ≥ 2 bins, or the
   builder raises (otherwise the entry end would be ambiguous).
 
-**One sub-step** for velocity `v_k`, with `s = sign(v_k)`, and
-`f = |v_k| dt / spacing(b, s)` (`spacing` = mean path distance to the side-`s`
-neighbours; sub-steps keep `f <= 1`):
+**One sub-step** for velocity `v_k` (`s = sign(v_k)`) from bin `b`. Each
+side-`s` neighbour `j` sits at path distance `d_j` and has branch weight
+`w_j` (normalized, uniform by default):
 
-- Weight `1 - f` stays at `(b, k)`.
-- Weight `f` goes to the side-`s` neighbours, split by branch weights
-  (uniform by default). Each neighbour `j` receives velocity
+- Neighbour `j` receives `w_j * |v_k| dt / d_j`, arriving with velocity
   `grid.index_of(sigma_j * |v_k|)`, where `sigma_j` is its arrival sign.
-- **Dead end** (no side-`s` neighbour, e.g. a reward port). The weight `f`
-  stays at `b`, with velocity `-v_k` (`dead_end="reflect"`), zero
-  (`"stop"`) or `v_k` (`"stick"`).
+- The rest, `1 - sum_j w_j |v_k| dt / d_j`, stays at `(b, k)`.
+- The expected path displacement is `sum_j (w_j |v_k| dt / d_j) d_j = |v_k| dt`
+  **exactly**, for any branch weights and unequal neighbour distances. An
+  earlier rule (one moved fraction from the unweighted mean spacing, then
+  split by weight) gave 0.1956 cm instead of 0.2 cm with 9:1 weights on a
+  fitted Y-track; the review reproduced 0.1784 cm on another graph.
+- **Dead end** (no side-`s` neighbour, e.g. a reward port). A fraction
+  `|v_k| dt / d_b` stays at `b` with velocity `-v_k` (`dead_end="reflect"`),
+  zero (`"stop"`) or `v_k` (`"stick"`). Here `d_b` is the bin's own spacing:
+  the distance to its nearest same-edge neighbour, which exists because every
+  edge has ≥ 2 bins. It is never a hard-coded constant.
 - Zero velocity: all weight stays.
+
+**Sub-steps.** `n_substeps = ceil(max |v| dt / graph_min_spacing(environment))`,
+where `graph_min_spacing` is the smallest neighbour distance in the graph.
+That distance also bounds every `d_b`, so every per-branch fraction is ≤ 1.
+For 1,280 cm/s at 500 Hz on 2 cm bins this gives two sub-steps; the earlier
+`1.0` dead-end spacing raised "exceeds one bin" there.
 
 Neighbours reuse `environment_graph` (`likelihoods/diffusion.py:594-685`).
 It already contracts `track_graph_with_bin_centers_edges_` to an interior
 bin-centre adjacency graph with `"distance"` edge weights, links arms at
 junctions and excludes gap bins. Its result is cached on the environment.
 
-The code below was prototyped on the Y-track fixture
-(`tests/likelihoods/test_diffusion.py:845`). Results:
+Checks run on fitted track graphs (Y-track fixture, and a Y-track with 7, 9
+and 12 cm edges at 2 cm bins):
 
-- Every interior row sums to 1 for every dead-end rule.
+- Interior rows sum to 1 and are non-negative for every dead-end rule.
 - No mass enters gap bins.
-- Mass leaving an arm toward the junction splits 0.25 / 0.25 into the other
-  two arms' first bins with arrival sign +.
-- Dead ends reflect, stop or stick as specified.
+- Mass leaving an arm toward the junction splits into the other arms' first
+  bins with arrival sign +.
+- Weighted mean displacement is exact.
+- 1,280 cm/s with two sub-steps builds.
 
 ```python
 import numpy as np
@@ -437,7 +450,16 @@ from non_local_detector.likelihoods.diffusion import environment_graph
 
 
 def _bin_sides(environment):
-    """{(bin, side): [(neighbour_bin, arrival_sign, distance)]} for interior bins."""
+    """Neighbours by side and each bin's own spacing.
+
+    Returns
+    -------
+    sides : dict[(int, int), list[(int, int, float)]]
+        (bin, side) -> [(neighbour_bin, arrival_sign, path_distance)].
+    own_spacing : dict[int, float]
+        Distance from each interior bin to its nearest same-edge neighbour.
+    interior_bins : np.ndarray
+    """
     graph, node_order, _ = environment_graph(environment)
     table = environment.place_bin_centers_nodes_df_
     edge_id = table.edge_id.to_numpy()
@@ -447,7 +469,7 @@ def _bin_sides(environment):
         raise ValueError("every track edge needs at least 2 bins for momentum")
     lo = {e: linear[edge_id == e].min() for e in edges}
     hi = {e: linear[edge_id == e].max() for e in edges}
-    sides = {}
+    sides, own_spacing = {}, {}
     for node in graph.nodes:
         b = int(node_order[node])
         for neighbour in graph.neighbors(node):
@@ -455,11 +477,18 @@ def _bin_sides(environment):
             distance = graph.edges[node, neighbour]["distance"]
             if edge_id[j] == edge_id[b]:
                 side = arrival = int(np.sign(linear[j] - linear[b]))
+                own_spacing[b] = min(own_spacing.get(b, np.inf), distance)
             else:  # through a junction: leave b's edge at its high or low end
                 side = 1 if np.isclose(linear[b], hi[edge_id[b]]) else -1
                 arrival = 1 if np.isclose(linear[j], lo[edge_id[j]]) else -1
             sides.setdefault((b, side), []).append((j, arrival, distance))
-    return sides, np.sort(np.asarray(node_order))
+    return sides, own_spacing, np.sort(np.asarray(node_order))
+
+
+def graph_min_spacing(environment):
+    """Smallest neighbour path distance; sizes the sub-steps."""
+    sides, _, _ = _bin_sides(environment)
+    return min(d for neighbours in sides.values() for _, _, d in neighbours)
 
 
 def graph_drift_stencil(environment, grid, dt, dead_end="reflect", branch_weights=None):
@@ -472,10 +501,11 @@ def graph_drift_stencil(environment, grid, dt, dead_end="reflect", branch_weight
     grid : VelocityGrid
         1-D signed-speed grid; + means increasing linear position on the edge.
     dt : float
-        Duration of one sub-step, s.
+        Duration of one sub-step, s. Requires ``max |v| dt <= graph_min_spacing``.
     dead_end : {"reflect", "stop", "stick"}
     branch_weights : dict[(int, int), dict[int, float]] | None
-        Keyed by (bin, side) -> {neighbour bin: weight}; None = uniform.
+        (bin, side) -> {neighbour bin: weight}. Missing keys (and None) mean
+        uniform; only junction keys normally need entries.
 
     Returns
     -------
@@ -486,7 +516,8 @@ def graph_drift_stencil(environment, grid, dt, dead_end="reflect", branch_weight
         raise ValueError("graph momentum needs a 1-D signed-speed grid")
     if dead_end not in ("reflect", "stop", "stick"):
         raise ValueError("dead_end must be 'reflect', 'stop' or 'stick'")
-    sides, interior_bins = _bin_sides(environment)
+    sides, own_spacing, interior_bins = _bin_sides(environment)
+    branch_weights = branch_weights or {}
     n_full = len(environment.place_bin_centers_)
     rows, cols, weights = [], [], []
     for k, (v,) in enumerate(grid.velocities):
@@ -497,36 +528,63 @@ def graph_drift_stencil(environment, grid, dt, dead_end="reflect", branch_weight
                 continue
             side = int(np.sign(v))
             neighbours = sides.get((b, side), [])
-            spacing = np.mean([d for _, _, d in neighbours]) if neighbours else 1.0
-            fraction = abs(v) * dt / spacing
-            if fraction > 1 + 1e-12:
-                raise ValueError("sub-step displacement exceeds one bin")
-            rows.append(source); cols.append(source); weights.append(1 - fraction)
-            if not neighbours:  # dead end
+            if not neighbours:  # dead end: geometry-derived spacing
+                fraction = abs(v) * dt / own_spacing[b]
+                if fraction > 1 + 1e-12:
+                    raise ValueError("sub-step displacement exceeds the bin spacing")
                 target_velocity = {
                     "reflect": int(grid.index_of(np.array([[-v]]))[0]),
                     "stop": grid.zero_index,
                     "stick": k,
                 }[dead_end]
-                rows.append(source); cols.append(target_velocity * n_full + b)
-                weights.append(fraction)
+                rows += [source, source]
+                cols += [source, target_velocity * n_full + b]
+                weights += [1 - fraction, fraction]
                 continue
-            branch = (
-                np.ones(len(neighbours))
-                if branch_weights is None
-                else np.array([branch_weights[(b, side)][j] for j, _, _ in neighbours])
+            given = branch_weights.get((b, side))
+            share = np.array(
+                [1.0 if given is None else given[j] for j, _, _ in neighbours]
             )
-            branch = branch / branch.sum()
-            for (j, arrival, _), share in zip(neighbours, branch):
+            share = share / share.sum()
+            moved = []
+            for (j, arrival, distance), w in zip(neighbours, share):
+                if abs(v) * dt / distance > 1 + 1e-12:
+                    raise ValueError("sub-step displacement exceeds the bin spacing")
+                moved.append(w * abs(v) * dt / distance)
                 target_velocity = int(grid.index_of(np.array([[arrival * abs(v)]]))[0])
                 rows.append(source); cols.append(target_velocity * n_full + j)
-                weights.append(fraction * share)
+                weights.append(moved[-1])
+            rows.append(source); cols.append(source); weights.append(1 - sum(moved))
     return np.asarray(rows), np.asarray(cols), np.asarray(weights)
+
+
+def graph_bin_tangents(environment):
+    """Unit (x, y) direction of + travel at each bin, from node positions.
+
+    Used to turn edge-relative signed speed into physical velocity. Each
+    bin's tangent points from it toward its + same-edge neighbour (or away
+    from its - neighbour at the + end of the edge). Rows for gap bins are NaN.
+
+    Returns
+    -------
+    tangents : np.ndarray, shape (n_full, 2)
+    """
+    sides, _, interior_bins = _bin_sides(environment)
+    table = environment.place_bin_centers_nodes_df_
+    xy = table[["x_position", "y_position"]].to_numpy(dtype=float)
+    edge_id = table.edge_id.to_numpy()
+    tangents = np.full((len(table), 2), np.nan)
+    for b in interior_bins:
+        j, side = next(
+            (j, side)
+            for side in (1, -1)
+            for j, _, _ in sides.get((b, side), [])
+            if edge_id[j] == edge_id[b]
+        )
+        direction = side * (xy[j] - xy[b])
+        tangents[b] = direction / np.linalg.norm(direction)
+    return tangents
 ```
-
-Sub-steps for graphs use the smallest neighbour spacing in place of the bin
-size: `n_substeps = ceil(max |v| dt / min spacing)`.
-
 **Behavioural branch weights.** `behavioral_branch_weights(environment,
 track_segment_id, time)` counts the animal's edge-to-edge transitions at each
 junction and adds one (Laplace) to every allowed branch. It is used from
@@ -653,9 +711,25 @@ JAX path.
    in/out tables, padding with index 0 and weight 0.
 4. Assert on the host, in float64, that every interior row sums to 1 within
    1e-12, so the stencil is stochastic.
-5. If `position_std` is set, `blur = _gaussian_block(RandomWalk(movement_var=position_std**2,
+5. If `position_std` is set (grids only; the default is None),
+   `blur = _gaussian_block(RandomWalk(movement_var=position_std**2,
    environment_name=...), environment)` (`transition_operators.py:885-1004`),
    or raise if it is unsupported.
+
+   **Blur has `RandomWalk` semantics and can cross thin walls.** It is a
+   masked, renormalized separable Gaussian between bin centres. It does not
+   look at the bins in between, so mass can jump a wall thinner than about
+   2σ. Measured across a one-bin wall: 1.3% at movement_var 0.5, 7.8% at 1.0
+   and 18.7% at 2.0 cm². The no-wall-crossing guarantee (invariant 7) therefore
+   covers the **drift** only. The docstring and `docs/velocity_transitions.md`
+   state this exception.
+
+   It is kept this way on purpose. Blur is optional and off by default.
+   Tracks use the graph representation, which has no blur. And this
+   equivalence is what lets the zero-velocity momentum state reproduce
+   today's `RandomWalk` exactly in the Phase 2 and 6 regression tests. A
+   wall-respecting blur (nearest-neighbour diffusion on the interior
+   adjacency) is deferred ([overview Q8](overview.md#open-questions)).
 
 ## D6. Hidden layout in the detector
 
@@ -830,8 +904,27 @@ Detector use (checkpointed): user output `acausal_posterior` (and
 `causal_posterior`) becomes `HiddenMarginal(over="velocity")`, so the result
 has the usual output layout. New outputs `acausal_velocity_posterior` and
 `causal_velocity_posterior` use `HiddenMarginal(over="position")`. Their dims
-are `(time, velocity_bins)`, with coordinates `x_velocity` / `y_velocity`, or
-`velocity` in 1-D.
+are `(time, velocity_state, velocity_bins)`, with coordinates
+`x_velocity` / `y_velocity`, or `velocity` in 1-D.
+
+**Physical mental velocity.** On a track graph, `velocity` is signed speed
+*relative to each bin's edge*, so its physical direction depends on position.
+Two joint posteriors can share the same position and signed-speed marginals
+yet have opposite physical velocities. The velocity marginal alone therefore
+cannot give a heading on graphs, and anything that needs physical direction
+must be projected from the joint first. The detector always adds
+`acausal_mental_velocity` (and `causal_mental_velocity` with `"filter"`),
+with dims `(time, velocity_state, velocity_axis)`. It is a `WeightedSums`
+projection with weights `v_phys(k, i)`, restricted to each velocity
+state's bins:
+
+- 2-D grid: `v_phys(k, i) = v_k`;
+- track graph: `v_phys(k, i) = v_k * graph_bin_tangents(environment)[i]`
+  (D4b), in cm/s along x and y;
+- 1-D grid (no track graph): `v_k`, one axis.
+
+Values are joint-weighted sums, `sum over (k, i) of P(state, k, i) * v_phys(k, i)`.
+Divide by the state probability for the conditional mean.
 
 ## D8. Simulators
 
@@ -924,8 +1017,8 @@ categories; it never returns an average angle alone.
 |---|---|---|---|
 | Experienced flow | Behaviour position and velocity, interior grid | holding, forward, reverse, both, novel | Static `WeightedSums` over the hidden state's inference bins |
 | Toward goal | Goal bins; environment distances | holding, toward, away, sideways | Static `WeightedSums`; goal direction = minus the gradient of the path distance to the nearest goal |
-| Animal heading | Head direction per decode row | holding, ahead, behind, left, right | Post hoc from `acausal_velocity_posterior` (needs velocity only) |
-| Radial from animal | Animal position per decode row | holding, outward, inward, sideways | Per-row projection, `dynamic_slice` of animal position by `row_start` |
+| Animal heading | Head direction per decode row | holding, ahead, behind, left, right | **2-D grid:** post hoc from `acausal_velocity_posterior`, valid because `v_phys` does not depend on position there. **Track graph:** per-row projection on the joint, comparing `v_phys(k, i)` (edge tangents) with the head direction from `dynamic_slice` by `row_start`; the velocity marginal is insufficient (see D7). |
+| Radial from animal | Animal position per decode row | holding, outward, inward, sideways | **2-D:** per-row projection comparing `v_phys(k, i)` with `x_i - animal_t`. **Graph:** per-row projection on the sign of the change in graph distance from the animal's bin when moving from `i` in direction `sign(v_k)`. It uses a precomputed interior distance matrix (`n_int²`; small on graphs), gathered at the animal's bin for each row. |
 
 **Experienced-flow field.** Bin behaviour samples with speed above
 `min_speed` by position bin and heading bin. Use the same headings as the
@@ -949,14 +1042,33 @@ For a unit reference `u`: forward if `cos(v, u) >= cos(45°)`, reverse if
 `<= -cos(45°)`, otherwise sideways. Left and right split sideways by the
 sign of the 2-D cross product.
 
-**Theta-sweep descriptors** (post hoc). Given theta-cycle boundaries (rows),
-each cycle's sweep vector is the summed posterior-mean mental velocity
-(over the velocity-augmented state, weighted by its probability) times
-`dt`. Report length, angle relative to head direction, and lateral sign.
+**Theta-sweep descriptors** (post hoc). Cut cycles at a fixed theta phase.
+Each cycle's sweep vector is `dt` times the sum over its rows of
+`acausal_mental_velocity` (physical, D7). It is never computed from the
+velocity marginal, which on graphs is edge-relative. Report length, angle
+relative to head direction and lateral sign. On graphs also report the branch
+entered past a junction, from the position marginal.
 
-**Null.** `rotate_reference(frame, angle)` rotates every reference direction
-by `angle`. The event-level null distribution is the measure recomputed with
-rotations drawn uniformly from (30°, 330°).
+**Theta-phase null.** Permuting whole cycles does not remove phase locking.
+Each cycle keeps its own phase trace aligned with its own decoded activity,
+and with a fixed-frequency simulator every cycle has the same trace, so a
+permutation changes nothing. The null therefore adds a random offset to each
+cycle's phase:
+
+- `theta_phase_null(theta_phase, cycle_ids, rng)` returns
+  `(theta_phase + phi_c) mod 2pi`, with `phi_c ~ Uniform(0, 2pi)` drawn
+  independently per original cycle.
+- Cycles are then re-cut on the offset phase and every descriptor is
+  recomputed. If the cut phase was chosen by maximizing sweep length,
+  re-optimize it inside each null draw, so the null pays the same selection
+  cost.
+- The locking statistic is the Rayleigh resultant length of sweep-reset
+  phases. Report the true value against the null distribution from 1,000
+  draws.
+
+**Null for reference frames.** `rotate_reference(frame, angle)` rotates every
+reference direction by `angle`. The event-level null distribution is the
+measure recomputed with rotations drawn uniformly from (30°, 330°).
 
 ## D10. Direction-coupled likelihood
 

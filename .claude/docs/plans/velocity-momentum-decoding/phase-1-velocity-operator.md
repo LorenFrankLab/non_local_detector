@@ -58,21 +58,23 @@ on small 1-D, track-graph and 2-D problems.
 
 ## Tasks
 
-- **Create `src/non_local_detector/velocity.py`** with `VelocityGrid`,
-  `signed_speed_grid`, `polar_velocity_grid`, `cartesian_velocity_grid`,
-  `velocity_transition_matrix` (with its float32 irreducibility check),
-  `default_velocity_prior` and `drift_stencil` (with the no-corner-cutting
-  `_is_reachable` rule), exactly as in D2-D4. Do not add an eigenvector-based
-  stationary prior; the prior policy is explicit (D3).
-- **Graph stencil.** Add `graph_drift_stencil` and
-  `behavioral_branch_weights` to `velocity.py`, following D4b (the
-  prototyped code). `momentum_block` dispatches to it when
-  `environment.track_graph` is set, and raises if `position_std` is given for
-  a graph. Add `check_reflection_closure(grid)`, which calls
-  `grid.index_of` on each per-axis negation and raises `ValueError` naming
-  the fix (for a polar grid, `n_headings % 4 == 0`). Use NumPy-style
-  docstrings with array shapes. Export the public names from
+- **Create `src/non_local_detector/velocity.py`**, implementing D2-D4 exactly:
+  - `VelocityGrid`, `signed_speed_grid`, `polar_velocity_grid` and
+    `cartesian_velocity_grid`;
+  - `velocity_transition_matrix`, with its float32 irreducibility check, and
+    `default_velocity_prior`. Do not add an eigenvector-based stationary
+    prior; the prior policy is explicit (D3);
+  - `drift_stencil`, with the no-corner-cutting `_is_reachable` rule;
+  - `check_reflection_closure(grid)`, which calls `grid.index_of` on each
+    per-axis negation and raises `ValueError` naming the fix (for a polar
+    grid, `n_headings % 4 == 0`).
+
+  Use NumPy-style docstrings with array shapes. Export the public names from
   `non_local_detector/__init__.py`.
+- **Graph stencil.** Add `graph_drift_stencil`, `graph_min_spacing` and
+  `behavioral_branch_weights` to `velocity.py`, following D4b. That design
+  covers per-branch fractions, dead-end spacing from geometry, and
+  missing branch-weight keys meaning uniform.
 - **Add `MomentumBlock` and `momentum_block(...)` to
   `transition_operators.py`**, following D5. The builder signature is:
 
@@ -80,14 +82,24 @@ on small 1-D, track-graph and 2-D problems.
   def momentum_block(environment, velocity_grid, time_step, *, persistence,
                      acceleration_std, redraw_probability=0.0,
                      velocity_prior=None, boundary="reflect",
+                     dead_end="reflect", branch_weights=None,
                      position_std=None) -> MomentumBlock
   ```
 
-  Implement `_numpy_forward` (float64) and use it for `entries`. Build the
-  padded in/out gather tables from the summed COO stencil. Run the float64
-  row-sum check (invariant 1) inside the builder and raise
-  `UnsupportedTransitionError` for track-graph or non-canonical grids.
-  Do **not** wire it into `_structured_block` yet; that is Phase 2.
+  - **Dispatch.** If `environment.track_graph` is set, use
+    `graph_drift_stencil(..., dead_end=dead_end, branch_weights=branch_weights)`.
+    Sub-steps are `ceil(max |v| dt / graph_min_spacing(environment))`.
+    `boundary` is ignored.
+  - **Otherwise** require a complete canonical Cartesian grid. Use
+    `drift_stencil(..., boundary=boundary)` with sub-steps from the bin size;
+    `dead_end` and `branch_weights` are ignored.
+  - **Raise `UnsupportedTransitionError`** for a non-canonical or incomplete
+    grid, for `position_std` on a track graph, and for more than 2 dimensions.
+    Track graphs are supported, not rejected.
+  - **Checks and tables.** Implement `_numpy_forward` (float64) and use it for
+    `entries`. Build the padded in/out gather tables from the summed COO
+    stencil. Run the float64 row-sum check (invariant 1) inside the builder.
+  - Do **not** wire it into `_structured_block` yet; that is Phase 2.
 - **Create `src/non_local_detector/simulate/momentum.py`** with
   `simulate_momentum_trajectory`, `simulate_graph_momentum_trajectory`,
   `sample_from_operator`, `simulate_place_cells` and
@@ -144,6 +156,8 @@ New test files go under `src/non_local_detector/tests/transitions/` and
 | `test_graph_stencil.py::test_junction_branching_and_sign` | From each arm's junction-end bin moving toward the junction, the moved fraction splits equally (or by `branch_weights`) into the other arms' first bins. Arrival sign is + when entering an edge at its low-linear-position end and − at its high end. |
 | `test_graph_stencil.py::test_dead_ends` | Reflect gives the same bin with `-v`; stop gives the zero-velocity bin; stick keeps `v`. Mass is conserved. |
 | `test_graph_stencil.py::test_mean_displacement_along_edge` | Away from junctions and ends, mean signed displacement along the edge equals `v·dt`. |
+| `test_graph_stencil.py::test_branch_weighted_mean_displacement` | Regression. On a fitted Y-track with unequal edge lengths (7, 9 and 12 cm at 2 cm bins), with 9:1 branch weights at the junction, the mean path displacement from the junction-end bin equals speed × dt within 1e-12. The old unweighted-mean-spacing rule gave 0.1956 cm instead of 0.2 cm. Branch-weight keys absent from the dict mean uniform. |
+| `test_graph_stencil.py::test_high_speed_dead_ends` | Regression. 1,280 cm/s at 500 Hz on 2 cm bins builds with ceil(max speed × dt / `graph_min_spacing`) sub-steps for every dead-end rule (it previously raised at dead ends). Rows stay stochastic and non-negative. |
 | `test_graph_stencil.py::test_rejects_short_edges` | An edge with one bin raises `ValueError`. |
 | `test_simulator_momentum.py::test_graph_trajectory_follows_edges` | `simulate_graph_momentum_trajectory` positions always lie on track edges; junction branch frequencies match `branch_weights` (chi-square p > 0.001). |
 | `test_simulator_momentum.py::test_spike_realism_options` | Participation p gives about p of cells silent per segment (±3 SE). Gamma-Poisson counts have variance/mean ≈ 1 + mean/shape (±10%). Gain variability gives the requested log-std. |

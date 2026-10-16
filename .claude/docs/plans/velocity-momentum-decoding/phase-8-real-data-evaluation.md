@@ -55,8 +55,15 @@ are not expected; any bug found becomes its own PR.
     reach further ahead at higher speed.
   - **Junctions.** Branch entered per cycle near a choice point, and the
     alternation rate across consecutive cycles (Kay et al. 2020).
-  - **Controls.** Theta phase shuffled across cycles, and a 10 s time offset
-    between decode and behaviour.
+  - **Controls.**
+    - `theta_phase_null`: an independent random phase offset per cycle, with
+      the cut phase re-optimized inside each draw if it was optimized. This
+      replaces "shuffling phase across cycles", which leaves within-cycle
+      alignment intact and so does not remove phase locking.
+    - A 10 s time offset between decode and behaviour.
+  - **Physical velocity only.** Within-cycle direction and sweep vectors use
+    `acausal_mental_velocity`, never the graph's edge-relative velocity
+    marginal.
   - **Jaq.** Without theta, report only the cycle-free checks: displacement
     over 125 ms windows, and direction relative to running.
 - **Detector comparison.** Run `NonLocalMomentumSortedSpikesDetector` and
@@ -128,7 +135,7 @@ are not expected; any bug found becomes its own PR.
 | Test | Asserts |
 | --- | --- |
 | Smoke runs (manual) | Finish within the Phase 3 extrapolation ±50%; outputs finite; velocity posteriors sum to the hidden-state probability |
-| Running-period theta check (manual) | Cycle-averaged slope, within-cycle phase profiles and alternation rates are reported with bootstrap CIs, beside the shuffled-phase and time-offset controls |
+| Running-period theta check (manual) | Cycle-averaged slope, within-cycle phase profiles and alternation rates are reported with bootstrap CIs, beside the `theta_phase_null` (per-cycle random offset) and time-offset controls |
 | Detector comparison (manual) | Every aggregate is spot-checked against at least 5 example events plotted with spikes, position posterior, velocity posterior and theta phase |
 | Report review | Every number in the report traces to a script and code hash in `docs/performance_artifacts/momentum/real_data/` |
 

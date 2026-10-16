@@ -152,6 +152,13 @@ When a model has a velocity-augmented state:
     (1-D; on a track graph this is signed speed along the edge), in cm/s.
   - Values are joint probabilities `P(state = s, velocity = k)`, so for each
     `velocity_state` they sum to that state's probability, not to 1.
+- `acausal_mental_velocity` (and `causal_mental_velocity` with `"filter"`):
+  dims `(time, velocity_state, velocity_axis)`, physical velocity in cm/s,
+  joint-weighted (D7).
+  - On track graphs this is the only valid source of physical direction: the
+    `velocity` coordinate there is edge-relative signed speed, and its
+    marginal cannot be turned into a heading.
+  - On 2-D grids it equals the velocity marginal's mean.
 - Phase 7 adds direction variables named `direction_<frame>` with dims
   `(time, <frame>_category)`.
 
@@ -186,7 +193,10 @@ All take `rng: np.random.Generator` and are deterministic given it.
    track graph, drift follows graph connections only. It never crosses
    `edge_spacing` gaps, and a bin entering a new edge gets the sign of that
    edge's travel direction (D4b).
-7. No mass crosses a wall, including diagonal barriers. A move that changes
+7. **The drift** never moves mass across a wall, including diagonal
+   barriers. The optional `position_std` blur is excluded: it has
+   `RandomWalk` semantics and can cross walls thinner than about 2σ
+   (documented, off by default; D5 step 5). A move that changes
    more than one axis needs every intermediate bin interior (no corner
    cutting).
 8. The velocity kernel is irreducible in float32 (one strongly connected

@@ -44,8 +44,13 @@ reversals, novel paths and alternating theta sweeps.
   - `goal_direction_field(environment, goal_bins)`;
   - `direction_projection(model, frame, **params)`, returning a projection
     plus category labels for the frame;
-  - `animal_heading_direction(velocity_posterior, velocity_coords,
-    head_direction, min_mental_speed)`, post hoc;
+  - `animal_heading_direction(...)`:
+    - on 2-D grids, post hoc from the velocity marginal;
+    - on track graphs, a per-row projection on the joint using
+      `graph_bin_tangents`, because the edge-relative velocity marginal cannot
+      give a heading (D7, D9);
+  - `theta_phase_null(theta_phase, cycle_ids, rng)`: a random phase offset
+    per cycle (D9 theta-phase null), used by every theta-locked statistic;
   - `theta_sweep_descriptors(results, theta_phase, head_direction,
     environment)`. Cycles are cut at a fixed theta phase, chosen by maximizing
     the mean sweep length (report the phase). On graphs, the lateral sign is
@@ -103,6 +108,8 @@ reversals, novel paths and alternating theta sweeps.
 | `::test_goal_and_radial_frames` (`slow`) | Toward-goal events have P(toward) > 0.7. An event launched outward from the animal's position has P(outward) > 0.7. |
 | `::test_rotation_null` | With rotations in (30°, 330°), the null distribution of event-level P(forward) is below the true value for clean forward events in ≥ 95% of rotations. |
 | `::test_theta_sweep_descriptors` | 2-D: simulated sweeps (`simulate_replay_session` with `theta`) alternating ±30° from the heading each 125 ms cycle; recovered lateral sign alternates in ≥ 80% of cycles, and length is within 25%. Graph: at a W-track junction with `alternate=True`, the recovered branch alternates in ≥ 80% of cycles. |
+| `::test_graph_heading_needs_joint` | On a graph with physically opposed edges, two joints with identical position and signed-speed marginals but opposite physical velocity get different animal-heading categories and opposite sweep vectors. A marginal-only implementation would fail this test. |
+| `::test_theta_phase_null_removes_locking` | On simulated sweeps phase-locked at a fixed-frequency 8 Hz (`simulate_replay_session` with `theta`), the Rayleigh resultant length of reset phases is far above the null. Under `theta_phase_null` the null distribution's median is at chance (Rayleigh p > 0.05 in ≥ 90% of draws). A cycle *permutation* is shown to leave the statistic unchanged, documenting why it is not used. |
 | `::test_graph_flow_field` | On a W-track graph with back-and-forth behaviour, both travel directions are "both". On an edge travelled one way only, the opposite direction is "reverse" and never "novel". |
 | `::test_direction_agreement` (`slow`, only if Phase 5 ran) | On simulated direction-tuned data, the experienced-flow reading and the forward/reverse-consistent state reading agree on ≥ 80% of moving event rows |
 | `::test_requires_hidden_state` | Passing direction measures to a model without a velocity-augmented state raises `ValidationError`. |

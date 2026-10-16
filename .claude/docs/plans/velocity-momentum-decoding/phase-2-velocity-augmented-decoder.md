@@ -131,7 +131,10 @@ Existing models stay bitwise unchanged.
   `_label_checkpointed_result`, add `acausal_velocity_posterior` /
   `causal_velocity_posterior` with dims `(time, velocity_state, velocity_bins)`
   and coordinates `x_velocity`/`y_velocity` (2-D) or `velocity` (1-D signed
-  speed; along the edge on a track graph). Whether a
+  speed; along the edge on a track graph). Also add `acausal_mental_velocity`
+  / `causal_mental_velocity` (D7, physical velocity via
+  `graph_bin_tangents` on graphs). Document that on graphs the `velocity`
+  coordinate is edge-relative and must not be read as a heading. Whether a
   state is velocity-augmented comes from `has_velocity_`, never from
   `hidden_sizes_ > 1`.
 - **Inference-entry checks.**
@@ -188,6 +191,7 @@ Existing models stay bitwise unchanged.
 | `tests/models/test_momentum_decoder.py::test_zero_velocity_equals_random_walk` | `Momentum(VelocityGrid([[0,0]]), position_std=sqrt(6))` decoder vs `RandomWalk(movement_var=6)` decoder (both structured): posteriors equal within float32 rounding (rtol 1e-5); marginal log-likelihood within 1e-4 relative. |
 | `tests/models/test_momentum_decoder.py::test_dense_and_checkpointed_agree` | Small 1-D momentum decoder: dense `inference_mode` vs `"checkpointed"` (compact and spatial with `result_path`) give equal posteriors and velocity posteriors within 1e-5. |
 | `tests/models/test_momentum_decoder.py::test_velocity_posterior_sums` | `acausal_velocity_posterior.sum(["velocity_state", "velocity_bins"]) == 1` within 1e-6 (float32) for a one-state decoder. In a two-state model it equals the hidden state's probability. Both hold for the one-bin grid `VelocityGrid([[0, 0]])`, whose velocity posterior must equal the state probability, not 0. |
+| `tests/models/test_momentum_decoder.py::test_mental_velocity_uses_joint` | On a two-edge graph whose edges point in opposite physical directions, build two joint posteriors with identical position and signed-speed marginals but opposite physical velocity. `acausal_mental_velocity` differs in sign between them, and equals the NumPy reference `sum P(k, i) * v_k * tangent_i`. On a 2-D grid it equals the velocity-marginal mean. |
 | `tests/models/test_momentum_decoder.py::test_bin_width_check` | With a bin width ≠ 1/sampling_frequency, `predict` **and** `estimate_parameters` each raise `ValidationError` before any likelihood is computed. A model with no velocity-augmented state accepts the same edges. |
 | `tests/models/test_momentum_decoder.py::test_em_runs` (`integration`) | Two-state model (Momentum + Uniform fragmented) on a model small enough that `"auto"` would pick dense EM for an equivalent `RandomWalk` model. `estimate_parameters` with `"auto"` selects structured EM (asserted from `em_transition_representation` in the results and the log). It completes, the log-likelihood is non-decreasing over 3 iterations (existing EM monotonicity helper), and the velocity part of the initial conditions equals the prior. |
 | `tests/models/test_momentum_decoder.py::test_dense_predict_returns_joint` | `_predict` arrays have `is_track_interior_inference_bins_.sum()` columns. `predict` results have the output-layout width plus velocity variables. |
