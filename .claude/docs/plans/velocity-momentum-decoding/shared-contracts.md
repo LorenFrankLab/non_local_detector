@@ -38,10 +38,26 @@ class Momentum:
     redraw_probability : float
         Per-step probability of drawing a new velocity from ``velocity_prior``.
     velocity_prior : np.ndarray | None, shape (n_velocity,)
-        Entry and redraw distribution; None = stationary distribution of the kernel.
+        Entry, redraw and initial-condition distribution; None = uniform over
+        velocity bins (``default_velocity_prior``). Never derived from the
+        kernel's eigenvectors.
     boundary : {"reflect", "slide", "stick"}
+        Wall rule on grid environments.
+    dead_end : {"reflect", "stop", "stick"}
+        Rule at graph dead ends (track-graph environments).
+    branch_weights : dict | None
+        Junction branch weights on track graphs; None = uniform
+        (see ``behavioral_branch_weights``).
     position_std : float | None
-        Optional extra position noise per step, cm.
+        Optional extra position noise per step, cm (grids only).
+    direction_coupling : {None, "forward", "reverse"}
+        Which direction-group likelihood each velocity bin uses (Phase 5).
+        None = pooled for every bin.
+    direction_groups : {"graph"} | int
+        Direction groups for coupling: the two travel directions along each
+        edge, or an even number of heading sectors (Phase 5).
+    direction_min_speed : float
+        Training samples slower than this (cm/s) only fit the pooled model.
     """
 
     velocity_grid: VelocityGrid
@@ -51,7 +67,12 @@ class Momentum:
     redraw_probability: float = 0.0
     velocity_prior: np.ndarray | None = None
     boundary: str = "reflect"
+    dead_end: str = "reflect"
+    branch_weights: dict | None = None
     position_std: float | None = None
+    direction_coupling: str | None = None  # accepted from Phase 5 on; earlier phases raise if not None
+    direction_groups: str | int = "graph"
+    direction_min_speed: float = 4.0
 
     @property
     def n_velocity(self) -> int: ...
@@ -67,15 +88,20 @@ through the operator's `entries`.
 
 The numeric defaults (0.98, 20 cm/s) are placeholders for the decoder phase.
 Phase 2 replaces them with values justified by its simulated recovery runs and
-records the justification in the docstring.
+records the justification in the docstring. The defaults must pass the
+kernel irreducibility check (invariant 8) on every built-in grid used in the
+docs and in Phase 6's detector defaults. The provisional 33-bin polar grid
+with (0.98, 20 cm/s) does **not** pass: minimum spacing is 19.1 cm/s, and the
+kernel splits into 17 groups.
 
 ## 2. Velocity grid API
 
 `src/non_local_detector/velocity.py` (public; exported from the package):
 `VelocityGrid`, `signed_speed_grid`, `polar_velocity_grid`,
 `cartesian_velocity_grid`, `velocity_transition_matrix`,
-`stationary_distribution`, `drift_stencil`. Signatures and semantics:
-[designs D2-D4](designs.md#d2-velocity-grids).
+`default_velocity_prior`, `drift_stencil`, `graph_drift_stencil`,
+`behavioral_branch_weights`. Signatures and semantics:
+[designs D2-D4b](designs.md#d2-velocity-grids).
 
 ## 3. Detector layout attributes
 
@@ -85,6 +111,7 @@ Set by `initialize_state_index` and fitted with the model
 | Attribute | Shape | Meaning |
 |---|---|---|
 | `state_ind_`, `bin_sizes_`, `is_track_interior_state_bins_` | unchanged | Output (position) layout, as today |
+| `has_velocity_` | `(n_states,)` bool | State's diagonal transition is `Momentum`. This is the only test for "velocity-augmented"; a one-bin `VelocityGrid([[0, 0]])` is still `True` |
 | `hidden_sizes_` | `(n_states,)` | Velocity bins per state (1 if none) |
 | `inference_state_ind_` | `(n_inference_bins,)` | State of each inference bin |
 | `inference_bin_sizes_` | `(n_states,)` | `bin_sizes_ * hidden_sizes_` |
@@ -99,11 +126,16 @@ uses the inference layout. Result conversion uses the output layout.
 
 A projection is a registered JAX pytree with a static `n_outputs` and
 `__call__(values: (rows, n_bins), row_start: int) -> (rows, n_outputs)`.
-It must be pure and deterministic (no scatter with atomics).
+It must be pure and bitwise repeatable: static slices, reshapes, `jnp.sum`,
+gathers and matmuls only. No `segment_sum`, no scatter-add.
 `checkpointed_forward_backward(..., projections={name: (source, projection)})`;
-`source in {"causal", "predictive", "acausal", "log_likelihood"}`.
-Built-ins `SegmentSum` and `WeightedSums`:
-[designs D7](designs.md#d7-driver-projections).
+`source in {"causal", "predictive", "acausal", "log_likelihood"}`. The driver
+must make every requested source available on every replay path: cached
+filtered-only chunks, replayed chunks and non-predictive replays.
+Built-ins `HiddenMarginal` and `WeightedSums`:
+[designs D7](designs.md#d7-driver-projections). From Phase 5,
+`HiddenMarginal` takes a tuple of static `(start, n_velocity, n_position)`
+slices, one per velocity-augmented state.
 
 ## 5. Result variables
 
@@ -113,19 +145,25 @@ When a model has a velocity-augmented state:
   same coords as today.
 - `acausal_state_probabilities` etc.: unchanged.
 - `acausal_velocity_posterior` (and `causal_velocity_posterior` with
-  `"filter"`): dims `(time, velocity_bins)`. Coords are `x_velocity`,
-  `y_velocity` (2-D) or `velocity` (1-D), in cm/s. Values are joint
-  probabilities `P(state = hidden state, velocity = k)`, so they sum to that
-  state's probability, not to 1.
-- Phase 5 adds direction variables named `direction_<frame>` with dims
+  `"filter"`): dims `(time, velocity_state, velocity_bins)`.
+  - `velocity_state` holds the names of the velocity-augmented states
+    (length 1, or 2 from Phase 5).
+  - Velocity coords are `x_velocity`, `y_velocity` (2-D) or `velocity`
+    (1-D; on a track graph this is signed speed along the edge), in cm/s.
+  - Values are joint probabilities `P(state = s, velocity = k)`, so for each
+    `velocity_state` they sum to that state's probability, not to 1.
+- Phase 7 adds direction variables named `direction_<frame>` with dims
   `(time, <frame>_category)`.
 
 ## 6. Simulator API
 
 `src/non_local_detector/simulate/momentum.py`:
-`simulate_momentum_trajectory`, `sample_from_operator`,
-`simulate_place_cells`, `simulate_spikes_at_positions`,
-`simulate_replay_session`. Semantics: [designs D8](designs.md#d8-simulators).
+`simulate_momentum_trajectory`, `simulate_graph_momentum_trajectory`,
+`sample_from_operator`, `simulate_place_cells`, `simulate_spikes_at_positions`
+(with participation, gain and overdispersion options) and
+`simulate_replay_session` (with theta sweeps and hover-and-jump events).
+Semantics: [designs D8](designs.md#d8-simulators) and
+[D11](designs.md#d11-theta-sweeps-simulation-and-labels).
 All take `rng: np.random.Generator` and are deterministic given it.
 
 ## 7. Invariants (do not weaken)
@@ -141,5 +179,22 @@ All take `rng: np.random.Generator` and are deterministic given it.
 4. Models without a velocity-augmented state are **bitwise unchanged**,
    including golden regression and snapshot tests. No golden or snapshot file is
    updated by this plan without the approval process in `CLAUDE.md`.
-5. Forward and backward are deterministic on GPU: gathers only.
-6. Reflection conserves mass and sends it to the negated velocity bin.
+5. Forward, backward and projections are bitwise repeatable on GPU: gathers,
+   reshape-reductions and matmuls only. The `.at[].set` expansion onto unique
+   interior indices is allowed; scatter-add and `segment_sum` are not.
+6. Reflection conserves mass and sends it to the negated velocity bin. On a
+   track graph, drift follows graph connections only. It never crosses
+   `edge_spacing` gaps, and a bin entering a new edge gets the sign of that
+   edge's travel direction (D4b).
+7. No mass crosses a wall, including diagonal barriers. A move that changes
+   more than one axis needs every intermediate bin interior (no corner
+   cutting).
+8. The velocity kernel is irreducible in float32 (one strongly connected
+   component); otherwise the builder raises. The velocity prior is explicit,
+   either user-given or uniform. On the symmetric built-in grids the default
+   prior has zero mean and the kernel commutes with axis reflections.
+9. Models whose diagonal transition is `Momentum` never run dense EM in this
+   version; `_predict` returns joint arrays wherever EM consumes them.
+10. Every inference entry point with `time_edges` (`predict`,
+    `estimate_parameters`) rejects a bin width ≠ `1 / sampling_frequency`
+    when a velocity-augmented state exists.

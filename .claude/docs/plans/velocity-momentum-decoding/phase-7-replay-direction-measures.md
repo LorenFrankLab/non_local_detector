@@ -1,21 +1,24 @@
-# Phase 5 — Generalized forward/reverse and theta-sweep measures
+# Phase 7 — Generalized forward/reverse and theta-sweep measures
 
 [← back to PLAN.md](PLAN.md) · [overview](overview.md) · [designs D9](designs.md#d9-direction-measures)
 
 Adds per-row direction measures computed from the joint (position, velocity)
-posterior. These generalize forward/reverse replay to 2-D with four reference
-frames: experienced flow, goal, animal heading and radial-from-animal. The
-categories include novel paths and holding still. Theta-sweep descriptors are
-added as post-hoc functions. The prior stays direction-neutral, so any
-direction found comes from the spikes. Validation is on simulations with known
-direction, including mid-event reversals and novel paths.
+posterior. These generalize forward/reverse replay to track graphs and 2-D
+with four reference frames: experienced flow, goal, animal heading and
+radial-from-animal. The categories include novel paths and holding still.
+Theta-sweep descriptors are added as post-hoc functions using theta phase. The
+velocity prior stays direction-neutral, so any direction found comes from the
+spikes. If Phase 5 ran, the forward/reverse-consistent state posterior is
+reported beside the experienced-flow measure as an independent reading.
+Validation is on simulations with known direction, including mid-event
+reversals, novel paths and alternating theta sweeps.
 
 **Inputs to read first:**
 
 - [designs D9](designs.md#d9-direction-measures): frames, categories,
   thresholds and the null.
 - [designs D7](designs.md#d7-driver-projections) and the Phase 2
-  `SegmentSum`/`WeightedSums`. The `row_start` argument is what per-row
+  `HiddenMarginal`/`WeightedSums`. The `row_start` argument is what per-row
   covariate projections use.
 - `src/non_local_detector/analysis/distance2D.py:284`
   (`head_direction_simliarity`) and `:437` (`get_velocity`): reuse them for
@@ -43,8 +46,14 @@ direction, including mid-event reversals and novel paths.
     plus category labels for the frame;
   - `animal_heading_direction(velocity_posterior, velocity_coords,
     head_direction, min_mental_speed)`, post hoc;
-  - `theta_sweep_descriptors(results, theta_cycle_edges, head_direction)`;
-  - `rotate_reference(...)` and `direction_null(...)`.
+  - `theta_sweep_descriptors(results, theta_phase, head_direction,
+    environment)`. Cycles are cut at a fixed theta phase, chosen by maximizing
+    the mean sweep length (report the phase). On graphs, the lateral sign is
+    replaced by *which branch* the sweep enters past a junction;
+  - `rotate_reference(...)` and `direction_null(...)`;
+  - `direction_agreement(direction_measure, forward_reverse_state_probability)`,
+    available when Phase 5 ran: agreement rate and a confusion table between
+    the experienced-flow reading and the coupled-state reading.
 - **Predict hook.** Add `direction_measures: dict[str, Projection] | None` to
   both `predict` methods. The detector forwards them as projections with
   source `"acausal"`, and the results gain variables `direction_<frame>` with
@@ -73,9 +82,10 @@ direction, including mid-event reversals and novel paths.
 
 ## Deliberately not in this phase
 
-- Direction-biased (flow-following) dynamics or forward/reverse *states*: a
-  model-comparison extension, deferred until Phase 6 shows experienced-flow
-  structure ([overview non-goals](overview.md#non-goals)).
+- Direction-biased (flow-following) *dynamics*: a model-comparison extension,
+  deferred until Phase 8 shows experienced-flow structure
+  ([overview non-goals](overview.md#non-goals)). The forward/reverse-consistent
+  *likelihood* states are Phase 5, not this phase.
 - An animal-centred sweep *state* with theta-phase-dependent drift: deferred.
 - Event detection and segmentation. Measures are per row; event-level
   summaries are a sum over rows inside events given by the caller.
@@ -92,12 +102,14 @@ direction, including mid-event reversals and novel paths.
 | `::test_novel_path` (`slow`) | A diagonal path through axis-only experience: P(novel) > 0.5 median. |
 | `::test_goal_and_radial_frames` (`slow`) | Toward-goal events have P(toward) > 0.7. An event launched outward from the animal's position has P(outward) > 0.7. |
 | `::test_rotation_null` | With rotations in (30°, 330°), the null distribution of event-level P(forward) is below the true value for clean forward events in ≥ 95% of rotations. |
-| `::test_theta_sweep_descriptors` | Simulated sweeps alternating ±30° from the heading each 125 ms cycle: recovered lateral sign alternates in ≥ 80% of cycles; length within 25%. |
+| `::test_theta_sweep_descriptors` | 2-D: simulated sweeps (`simulate_replay_session` with `theta`) alternating ±30° from the heading each 125 ms cycle; recovered lateral sign alternates in ≥ 80% of cycles, and length is within 25%. Graph: at a W-track junction with `alternate=True`, the recovered branch alternates in ≥ 80% of cycles. |
+| `::test_graph_flow_field` | On a W-track graph with back-and-forth behaviour, both travel directions are "both". On an edge travelled one way only, the opposite direction is "reverse" and never "novel". |
+| `::test_direction_agreement` (`slow`, only if Phase 5 ran) | On simulated direction-tuned data, the experienced-flow reading and the forward/reverse-consistent state reading agree on ≥ 80% of moving event rows |
 | `::test_requires_hidden_state` | Passing direction measures to a model without a velocity-augmented state raises `ValidationError`. |
 
 ## Fixtures
 
-The scenes are synthesized in `tests/analysis/conftest.py` with Phase 1 and 4
+The scenes are synthesized in `tests/analysis/conftest.py` with Phase 1 and 6
 simulators: a corridor 4 bins wide and 60 bins long, and a 100×100 open field
 at 4 cm. All are seeded.
 

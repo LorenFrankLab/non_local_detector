@@ -28,7 +28,14 @@ Checked 2026-10-16.
 
 More bandit sessions: `/cumulus/edeno/state-space-playground/cache/sessions/`
 holds `j1620210710_{02..14}_r{1..7}_sortedHPC.pkl` and one clusterless
-pickle. Load them through that project:
+pickle (`02_r1`). These are run epochs only, with no sleep. Each cached
+session is a dict whose keys (checked 2026-10-16 on `02_r1_sortedHPC`)
+include `position_info`, `spike_times`, `track_graph`, `linear_edge_order`,
+`linear_edge_spacing`, `theta_phase`, `theta_power`, `theta_filtered_lfp`,
+`ripple_times`, `hse_times`, `multiunit_firing_rate`, `trials`,
+`well_visits`, `task_variables` and `spike_waveform_features`. Theta comes
+from the playground's `get_theta` (`data_loaders/lfp.py:80`, Spyglass
+`theta_5_11` band). **The Jaq pickles have no theta.** Load them through that project:
 `uv run --project /cumulus/edeno/state-space-playground ...`, calling
 `pick_free_gpu()` first. Its `CLAUDE.md` documents the session dict and notes
 the project defaults to float64. Task description: Comrie et al. (2024),
@@ -51,7 +58,20 @@ These motivate the scientific questions. Verify each with
   ripples feature spatial trajectories with momentum": bioRxiv
   10.1101/2021.05.13.444067 verified 2026-10-16; the journal version is
   **not verified**.
+- Gupta, van der Meer, Touretzky & Redish 2012, Nature Neuroscience
+  15:1032-1039, "Segmentation of spatial experience by hippocampal theta
+  sequences": theta-sequence paths extend further ahead at higher speed and
+  during acceleration. Verified 2026-10-16.
+- Kay et al. 2020, Cell 180(3):552-567, "Constant sub-second cycling between
+  representations of possible futures in the hippocampus": 8 Hz alternation
+  between upcoming paths on a W-track. Verified 2026-10-16.
+- Berners-Lee et al. 2022, Neuron: slow-gamma hover-and-jump dynamics within
+  replay. Known only from a search summary; the paper was not read.
+- Comrie et al. 2024, bioRxiv 10.1101/2024.09.23.613567: the spatial bandit
+  task and representations of alternatives (source of the task description).
 - Foster & Wilson 2006 (reverse replay); Diba & Buzsáki 2007 (forward and
   reverse); Pfeiffer & Foster 2013 (goal-directed open-field trajectories);
-  Gupta et al. 2010 (never-experienced trajectories); Kay et al. 2020
-  (alternating theta-sweep content). Not verified in this session.
+  Pfeiffer & Foster 2015 (discrete steps in replay; citation confirmed,
+  content not read); Gupta et al. 2010 (never-experienced trajectories);
+  Ambrose et al. 2016 (reward and reverse replay). Not verified in this
+  session.

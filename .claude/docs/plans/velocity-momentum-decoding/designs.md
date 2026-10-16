@@ -9,11 +9,14 @@ phase files. All units are cm and seconds unless stated.
 - [D2. Velocity grids](#d2-velocity-grids)
 - [D3. Velocity transition kernel](#d3-velocity-transition-kernel)
 - [D4. Drift stencil and wall rules](#d4-drift-stencil-and-wall-rules)
+- [D4b. Graph drift stencil (1-D momentum on a track graph)](#d4b-graph-drift-stencil-1-d-momentum-on-a-track-graph)
 - [D5. MomentumBlock operator](#d5-momentumblock-operator)
 - [D6. Hidden layout in the detector](#d6-hidden-layout-in-the-detector)
 - [D7. Driver projections](#d7-driver-projections)
 - [D8. Simulators](#d8-simulators)
 - [D9. Direction measures](#d9-direction-measures)
+- [D10. Direction-coupled likelihood](#d10-direction-coupled-likelihood)
+- [D11. Theta sweeps: simulation and labels](#d11-theta-sweeps-simulation-and-labels)
 
 ---
 
@@ -148,6 +151,18 @@ def cartesian_velocity_grid(max_speed: float, n_per_axis: int, n_dims: int = 2) 
 Also in `velocity.py`. `A[j, k] = P(v_t = v_k | v_{t-1} = v_j)`.
 
 ```python
+from scipy.sparse.csgraph import connected_components
+
+
+def default_velocity_prior(grid: VelocityGrid) -> np.ndarray:
+    """Uniform over velocity bins.
+
+    For the symmetric grids built here (signed-speed, polar, Cartesian), the
+    mean prior velocity is exactly zero.
+    """
+    return np.full(grid.n_velocity, 1.0 / grid.n_velocity)
+
+
 def velocity_transition_matrix(
     grid: VelocityGrid,
     persistence: float,
@@ -162,7 +177,16 @@ def velocity_transition_matrix(
     Each row is renormalized over the grid, so mass that would leave the
     velocity domain returns to it (the velocity-space boundary rule).
     Redraw part: with ``redraw_probability`` draw a fresh velocity from
-    ``prior`` (default uniform) — a sudden change of direction.
+    ``prior`` (default `default_velocity_prior`) — a sudden change of direction.
+
+    Raises
+    ------
+    ValueError
+        If the kernel, cast to float32 as it is used at run time, is not
+        irreducible: some velocity bins can never be reached from others, so
+        rows become absorbing. The message reports the smallest distance
+        between grid velocities against ``acceleration_std`` and suggests a
+        larger ``acceleration_std``, a finer grid, or ``redraw_probability > 0``.
     """
     if not 0 <= persistence <= 1:
         raise ValueError("persistence must be in [0, 1]")
@@ -175,18 +199,34 @@ def velocity_transition_matrix(
     log_kernel = -0.5 * squared / acceleration_std**2
     persistent = np.exp(log_kernel - log_kernel.max(axis=1, keepdims=True))
     persistent /= persistent.sum(axis=1, keepdims=True)
-    n = grid.n_velocity
-    prior = np.full(n, 1.0 / n) if prior is None else np.asarray(prior, float) / np.sum(prior)
-    return (1 - redraw_probability) * persistent + redraw_probability * prior[None, :]
-
-
-def stationary_distribution(matrix: np.ndarray) -> np.ndarray:
-    """Left eigenvector of a row-stochastic matrix for eigenvalue 1, sum 1."""
-    values, vectors = np.linalg.eig(matrix.T)
-    vector = np.real(vectors[:, np.argmin(np.abs(values - 1))])
-    vector = np.abs(vector)
-    return vector / vector.sum()
+    prior = default_velocity_prior(grid) if prior is None else np.asarray(prior, float) / np.sum(prior)
+    kernel = (1 - redraw_probability) * persistent + redraw_probability * prior[None, :]
+    n_components, _ = connected_components(
+        kernel.astype(np.float32) > 0, directed=True, connection="strong"
+    )
+    if n_components != 1:
+        spacing = np.min(
+            np.linalg.norm(v[:, None] - v[None], axis=-1)[~np.eye(len(v), dtype=bool)]
+        )
+        raise ValueError(
+            f"velocity kernel splits into {n_components} unreachable groups in float32 "
+            f"(acceleration_std={acceleration_std} cm/s vs minimum grid spacing "
+            f"{spacing:.3g} cm/s); increase acceleration_std, refine the grid, or set "
+            "redraw_probability > 0"
+        )
+    return kernel
 ```
+
+**Prior policy.** The velocity prior is used for entry into the state, for
+redraws and for the initial conditions. It is **always explicit**: the
+user's `velocity_prior`, or `default_velocity_prior` (uniform over bins). It
+is never derived from the kernel's eigenvectors. An eigenvector solver on a
+nearly reducible kernel returns an arbitrary vector from a degenerate
+eigenspace. With the provisional 33-bin polar grid, persistence 0.98 and
+acceleration_std 20 cm/s, that gave a prior mean velocity of
+(+237.5, 0) cm/s. Sixteen rows were absorbing in float32, the
+eigenvalue-1 eigenspace had 17 dimensions, and `pi @ A ≈ pi` still passed.
+The irreducibility check above rejects that configuration.
 
 Known limitation, recorded in the docstring: on a polar grid the points are
 denser near zero speed, so the Gaussian kernel is not uniform in velocity
@@ -204,9 +244,18 @@ measured 0.2 cm → 0.003 cm at sigma = bin/4).
 The stencil is built for `dt / n_substeps`, so every displacement is at most
 one bin per axis. Mass then cannot cross a one-bin wall in a single move.
 
-**Walls.** If a stencil target bin is outside the grid or not interior, find
-the smallest set `B` of moved axes whose reset to the source coordinate gives
-an interior bin. Try single axes first, then pairs; the source bin itself is
+**Walls.** A stencil target is *reachable* if it is interior and, when it
+differs from the source on more than one axis, every intermediate bin is
+interior too. An intermediate bin is the source moved along a proper,
+non-empty subset of the moved axes; in 2-D, that is both bins that share a side
+with the source and the target. This **no corner cutting** rule stops a
+diagonal move from crossing a one-bin diagonal barrier. Example: blocked bins
+on `i + j = 3`, and a step from (1, 1) to (2, 2). Destination checks alone
+would let all the mass through; the review reproduced this. The builder
+supports `D` in {1, 2} and raises otherwise.
+
+If a target is not reachable, find the smallest set `B` of moved axes whose
+reset to the source coordinate gives a reachable bin. Try single axes first, then pairs; the source bin itself is
 always interior. When several sets of the same size work, split the weight
 equally among them so the rule has no axis-order bias. That part of the mass
 lands on the reset bin with target velocity:
@@ -238,6 +287,8 @@ def drift_stencil(
     duplicate (source, target) pairs are summed by the caller.
     """
     D = len(grid_shape)
+    if D not in (1, 2):
+        raise ValueError("drift_stencil supports 1-D and 2-D grids")
     if boundary not in ("reflect", "slide", "stick"):
         raise ValueError("boundary must be 'reflect', 'slide' or 'stick'")
     axes = [np.unique(centers[:, a]) for a in range(D)]
@@ -260,7 +311,7 @@ def drift_stencil(
                 continue
             offset = base + corner
             target = source_coords + offset
-            unresolved = ~_is_interior(target, mask_grid)
+            unresolved = ~_is_reachable(source_coords, target, mask_grid)
             # interior targets keep velocity k
             ok = ~unresolved
             rows.append(k * n_full + sources[ok])
@@ -274,7 +325,9 @@ def drift_stencil(
                 for subset in itertools.combinations(moved, size):
                     candidate = target.copy()
                     candidate[:, subset] = source_coords[:, subset]
-                    options.append((subset, candidate, _is_interior(candidate, mask_grid)))
+                    options.append(
+                        (subset, candidate, _is_reachable(source_coords, candidate, mask_grid))
+                    )
                 n_ok = np.sum([valid for _, _, valid in options], axis=0) * unresolved
                 for subset, candidate, valid in options:
                     take = unresolved & valid
@@ -296,6 +349,22 @@ def _is_interior(coords, mask_grid):
     return result
 
 
+def _is_reachable(source_coords, target, mask_grid):
+    """Interior target with every intermediate bin interior (no corner cutting)."""
+    result = _is_interior(target, mask_grid)
+    moved = target != source_coords                      # (n, D)
+    for size in range(1, target.shape[1]):
+        for subset in itertools.combinations(range(target.shape[1]), size):
+            intermediate = source_coords.copy()
+            intermediate[:, subset] = target[:, subset]
+            # only a proper subset of the moved axes forms an intermediate
+            applies = moved[:, subset].all(axis=1) & (
+                moved.sum(axis=1) > size
+            )
+            result &= ~applies | _is_interior(intermediate, mask_grid)
+    return result
+
+
 def _wall_velocity(grid, k, axes, boundary):
     v = grid.velocities[k].copy()
     if boundary == "stick":
@@ -310,6 +379,162 @@ def _wall_velocity(grid, k, axes, boundary):
 Velocity grids are checked against `boundary="reflect"` at build time: call
 `grid.index_of` on every per-axis negation and re-raise with a message naming
 the fix (for example, a polar grid with `n_headings % 4 != 0`).
+
+## D4b. Graph drift stencil (1-D momentum on a track graph)
+
+For environments with a `track_graph`, position is linearized: one bin per row
+of `place_bin_centers_nodes_df_`. That table is sorted by `linear_position`
+and aligned with `place_bin_centers_`; gap bins have `edge_id == -1`
+(`environment.py:1694-1745`). The velocity grid is 1-D
+(`signed_speed_grid`). **The sign is relative to the bin's edge: +
+means increasing linear position along that edge.** Drift follows graph
+connections (`track_graph_with_bin_centers_edges_`), never the linear
+coordinate. Mass therefore never crosses the inserted `edge_spacing` gaps or
+jumps to a segment that is merely adjacent in the 1-D coordinate.
+
+**Neighbours.** For each interior bin `b` and side `s` in {+1, -1}, the
+side-`s` neighbours are the nearest bin-centre nodes reached from `b`'s node
+by walking through non-centre nodes (bin-edge and original track nodes),
+with their path distance:
+
+- Same edge: the next bin along the edge, arriving with sign `s`.
+- Across a junction: one bin per other incident edge. The arrival sign is `+`
+  if the bin is its edge's lowest-`linear_position` bin (entering at its
+  start) and `-` if it is the highest. Each edge must have ≥ 2 bins, or the
+  builder raises (otherwise the entry end would be ambiguous).
+
+**One sub-step** for velocity `v_k`, with `s = sign(v_k)`, and
+`f = |v_k| dt / spacing(b, s)` (`spacing` = mean path distance to the side-`s`
+neighbours; sub-steps keep `f <= 1`):
+
+- Weight `1 - f` stays at `(b, k)`.
+- Weight `f` goes to the side-`s` neighbours, split by branch weights
+  (uniform by default). Each neighbour `j` receives velocity
+  `grid.index_of(sigma_j * |v_k|)`, where `sigma_j` is its arrival sign.
+- **Dead end** (no side-`s` neighbour, e.g. a reward port). The weight `f`
+  stays at `b`, with velocity `-v_k` (`dead_end="reflect"`), zero
+  (`"stop"`) or `v_k` (`"stick"`).
+- Zero velocity: all weight stays.
+
+Neighbours reuse `environment_graph` (`likelihoods/diffusion.py:594-685`).
+It already contracts `track_graph_with_bin_centers_edges_` to an interior
+bin-centre adjacency graph with `"distance"` edge weights, links arms at
+junctions and excludes gap bins. Its result is cached on the environment.
+
+The code below was prototyped on the Y-track fixture
+(`tests/likelihoods/test_diffusion.py:845`). Results:
+
+- Every interior row sums to 1 for every dead-end rule.
+- No mass enters gap bins.
+- Mass leaving an arm toward the junction splits 0.25 / 0.25 into the other
+  two arms' first bins with arrival sign +.
+- Dead ends reflect, stop or stick as specified.
+
+```python
+import numpy as np
+
+from non_local_detector.likelihoods.diffusion import environment_graph
+
+
+def _bin_sides(environment):
+    """{(bin, side): [(neighbour_bin, arrival_sign, distance)]} for interior bins."""
+    graph, node_order, _ = environment_graph(environment)
+    table = environment.place_bin_centers_nodes_df_
+    edge_id = table.edge_id.to_numpy()
+    linear = table.linear_position.to_numpy()
+    edges = np.unique(edge_id[edge_id >= 0])
+    if any(np.count_nonzero(edge_id == e) < 2 for e in edges):
+        raise ValueError("every track edge needs at least 2 bins for momentum")
+    lo = {e: linear[edge_id == e].min() for e in edges}
+    hi = {e: linear[edge_id == e].max() for e in edges}
+    sides = {}
+    for node in graph.nodes:
+        b = int(node_order[node])
+        for neighbour in graph.neighbors(node):
+            j = int(node_order[neighbour])
+            distance = graph.edges[node, neighbour]["distance"]
+            if edge_id[j] == edge_id[b]:
+                side = arrival = int(np.sign(linear[j] - linear[b]))
+            else:  # through a junction: leave b's edge at its high or low end
+                side = 1 if np.isclose(linear[b], hi[edge_id[b]]) else -1
+                arrival = 1 if np.isclose(linear[j], lo[edge_id[j]]) else -1
+            sides.setdefault((b, side), []).append((j, arrival, distance))
+    return sides, np.sort(np.asarray(node_order))
+
+
+def graph_drift_stencil(environment, grid, dt, dead_end="reflect", branch_weights=None):
+    """COO (source_flat, target_flat, weight) of one drift sub-step on a track graph.
+
+    Parameters
+    ----------
+    environment : Environment
+        Fitted with a track_graph (1-D linearized bins).
+    grid : VelocityGrid
+        1-D signed-speed grid; + means increasing linear position on the edge.
+    dt : float
+        Duration of one sub-step, s.
+    dead_end : {"reflect", "stop", "stick"}
+    branch_weights : dict[(int, int), dict[int, float]] | None
+        Keyed by (bin, side) -> {neighbour bin: weight}; None = uniform.
+
+    Returns
+    -------
+    rows, cols, weights : np.ndarray
+        Flat index = velocity * n_full + bin. Duplicates are summed by the caller.
+    """
+    if grid.n_dims != 1:
+        raise ValueError("graph momentum needs a 1-D signed-speed grid")
+    if dead_end not in ("reflect", "stop", "stick"):
+        raise ValueError("dead_end must be 'reflect', 'stop' or 'stick'")
+    sides, interior_bins = _bin_sides(environment)
+    n_full = len(environment.place_bin_centers_)
+    rows, cols, weights = [], [], []
+    for k, (v,) in enumerate(grid.velocities):
+        for b in interior_bins:
+            source = k * n_full + b
+            if v == 0:
+                rows.append(source); cols.append(source); weights.append(1.0)
+                continue
+            side = int(np.sign(v))
+            neighbours = sides.get((b, side), [])
+            spacing = np.mean([d for _, _, d in neighbours]) if neighbours else 1.0
+            fraction = abs(v) * dt / spacing
+            if fraction > 1 + 1e-12:
+                raise ValueError("sub-step displacement exceeds one bin")
+            rows.append(source); cols.append(source); weights.append(1 - fraction)
+            if not neighbours:  # dead end
+                target_velocity = {
+                    "reflect": int(grid.index_of(np.array([[-v]]))[0]),
+                    "stop": grid.zero_index,
+                    "stick": k,
+                }[dead_end]
+                rows.append(source); cols.append(target_velocity * n_full + b)
+                weights.append(fraction)
+                continue
+            branch = (
+                np.ones(len(neighbours))
+                if branch_weights is None
+                else np.array([branch_weights[(b, side)][j] for j, _, _ in neighbours])
+            )
+            branch = branch / branch.sum()
+            for (j, arrival, _), share in zip(neighbours, branch):
+                target_velocity = int(grid.index_of(np.array([[arrival * abs(v)]]))[0])
+                rows.append(source); cols.append(target_velocity * n_full + j)
+                weights.append(fraction * share)
+    return np.asarray(rows), np.asarray(cols), np.asarray(weights)
+```
+
+Sub-steps for graphs use the smallest neighbour spacing in place of the bin
+size: `n_substeps = ceil(max |v| dt / min spacing)`.
+
+**Behavioural branch weights.** `behavioral_branch_weights(environment,
+track_segment_id, time)` counts the animal's edge-to-edge transitions at each
+junction and adds one (Laplace) to every allowed branch. It is used from
+Phase 3 on real geometries.
+
+Reflection closure is automatic for signed-speed grids. `position_std` blur
+is not supported on graphs (it raises): Gaussian blur along a graph needs
+graph distances, and a non-zero `|v|` already spreads mass.
 
 ## D5. MomentumBlock operator
 
@@ -417,9 +642,10 @@ JAX path.
 **Builder** (`transition_operators.py`, called from `_structured_block` for a
 `Momentum` transition, see [contracts §1](shared-contracts.md#1-momentum-transition-type)):
 
-1. Require a complete canonical Cartesian grid, using the same checks as
-   `_gaussian_block` (`transition_operators.py:894-907`). Raise
-   `UnsupportedTransitionError` for track-graph environments.
+1. If `environment.track_graph` is set, use `graph_drift_stencil` (D4b).
+   Otherwise require a complete canonical Cartesian grid, using the same checks
+   as `_gaussian_block` (`transition_operators.py:894-907`), and use
+   `drift_stencil` (D4).
 2. `A = velocity_transition_matrix(...)`, then
    `n_substeps = ceil(max |v| dt / bin)` and the stencil for `dt / n_substeps`.
 3. Sum duplicate COO pairs (`np.unique` on `row * N + col` with
@@ -446,7 +672,12 @@ Two layouts coexist in `_DetectorBase`, `models/base.py`:
   `initialize_state_index`:
 
 ```python
-# after the existing loop; hidden[s] = S for a Momentum diagonal, else 1
+# after the existing loop. Whether a state is velocity-augmented is decided by
+# its transition type, never by its bin count: Momentum(VelocityGrid([[0, 0]]))
+# has S = 1 but is still velocity-augmented.
+# has_velocity[s] = isinstance(continuous_transition_types[s][s], Momentum)
+# hidden[s] = that Momentum's n_velocity if has_velocity[s] else 1
+self.has_velocity_ = np.asarray(has_velocity, dtype=bool)
 self.hidden_sizes_ = np.asarray(hidden, dtype=int)
 self.inference_bin_sizes_ = self.bin_sizes_ * self.hidden_sizes_
 self.inference_state_ind_ = np.repeat(np.arange(n_states), self.inference_bin_sizes_)
@@ -457,13 +688,13 @@ self.is_track_interior_inference_bins_ = np.concatenate([
 self.inference_to_output_ = np.concatenate([
     offset + np.tile(np.arange(size), h)
     for offset, size, h in zip(output_offsets, self.bin_sizes_, self.hidden_sizes_)])
-# velocity index of each inference bin (-1 for non-hidden states)
+# velocity index of each inference bin (-1 for states without velocity)
 self.inference_velocity_ = np.concatenate([
-    np.repeat(np.arange(h), size) if h > 1 else np.full(size, -1)
-    for size, h in zip(self.bin_sizes_, self.hidden_sizes_)])
+    np.repeat(np.arange(h), size) if has else np.full(size, -1)
+    for size, h, has in zip(self.bin_sizes_, self.hidden_sizes_, self.has_velocity_)])
 ```
 
-When no state is velocity-augmented, every inference attribute equals its
+When no state is velocity-augmented (`not self.has_velocity_.any()`), every inference attribute equals its
 output counterpart, `inference_to_output_ == arange` and the reductions are
 identities. The existing paths must then stay **bitwise unchanged**;
 Phase 2's regression test checks this.
@@ -472,20 +703,31 @@ How each consumer switches to the inference layout:
 
 | Consumer | Change |
 |---|---|
-| `initialize_initial_conditions` (`base.py:2006-2036`) | Hidden state: `np.kron(velocity_prior, position_ic)`. Default prior is `stationary_distribution(A)`. |
+| `initialize_initial_conditions` (`base.py:2006-2036`) | Hidden state: `np.kron(velocity_prior, position_ic)`. The prior is the explicit `Momentum.velocity_prior`, or `default_velocity_prior` (D3); it is never kernel-derived. |
 | `initialize_continuous_state_transition` (`base.py:2038-2223`) | Pass `self.inference_bin_sizes_` and per-state velocity priors to `build_transition_operator`. Dense representation with a hidden state raises `ValidationError` ("use transition_representation='structured' or 'auto'"). |
 | `_structured_block` (`transition_operators.py:1007-1055`) | Destination vector of any block entering a hidden state is `np.kron(prior, mask / mask.sum())`. Source vector of any block leaving it is `np.tile(mask, S)`. Both are expressed as `UniformBlock(source, destination, normalization=1.0)` with a weighted destination; `UniformBlock` already multiplies by its destination values (`transition_operators.py:119-136`). |
 | Likelihood assembly (`base.py:5168-5219` clusterless, `6435-6486` sorted) | Unchanged in the output layout, then expanded once: `log_likelihood[:, self._likelihood_expand_index_]`, a gather from interior output columns to interior inference columns. |
-| `_predict` (`base.py:2713-2866`) and `_checkpointed_*` (`2891-3181`) | Use `inference_state_ind_` and `is_track_interior_inference_bins_`. Posteriors are reduced to the output layout with `SegmentSum` ([D7](#d7-driver-projections)), plus a velocity projection. |
-| EM initial conditions (`base.py:3769-3784`) | For hidden states, update the position part from the reduced first row and keep the velocity prior: `kron(prior, position_row / sum)`. |
-| `_choose_em_representation` (`base.py:3267-3304`) | Size by inference interior bins. |
+| `_predict` (`base.py:2713-2866`) | Use `inference_state_ind_` and `is_track_interior_inference_bins_`. It **keeps returning joint (inference-layout) arrays**, because dense EM passes its causal, predictive and acausal posteriors to `_discrete_transition_statistics` with the interior transition (`base.py:3627-3729`). Reduction to the output layout and the velocity marginal happens only when `predict` builds user results. |
+| `_checkpointed_*` (`base.py:2891-3181`) | Same layout switch. User-facing posteriors are requested as `HiddenMarginal` projections ([D7](#d7-driver-projections)). EM E-steps request no spatial projection; they use transition statistics and `first_smoothed`, both in the inference layout. |
+| EM initial conditions (`base.py:3769-3784`) | For hidden states, update the position part from `first_smoothed` summed over velocity, and keep the velocity prior: `kron(prior, position_row / sum)`. |
+| `_choose_em_representation` (`base.py:3267-3304`) | When `self.has_velocity_.any()`, always keep the operator (structured, checkpointed EM) and log why. Dense EM is never chosen for these models in this version. |
 | `most_likely_sequence` (`base.py:4057-4150`) | Raise `NotImplementedError` for hidden states (deferred). |
-| `predict` | When a hidden state exists, check the decode bin width equals `1 / sampling_frequency` within the tolerance of `uniform_time_edges` (`time_edges.py:254`), because `v * dt` was built with it. Raise `ValidationError` otherwise. |
+| Time-step check | New `_validate_hidden_time_step(time_edges)` on `_DetectorBase`. When `self.has_velocity_.any()`, the decode bin width from `uniform_time_edges` (`time_edges.py:254`) must equal `1 / sampling_frequency` within that function's tolerance, because `v * dt` was built with it; otherwise raise `ValidationError`. Called at the start of **both** `predict` methods, and at the start of `_DetectorBase.estimate_parameters` (`base.py:3306`, which receives its own `time_edges`), before any likelihood or E-step work. Both subclass `estimate_parameters` overrides delegate to it (`base.py:5792`, `:6968`). |
 
-Restrictions in the first version, each validated with a clear error: at most
-one velocity-augmented state per model; `Momentum` only on the diagonal; blocks
-into or out of it must be `Uniform` or `Discrete`; its environment must be a
-grid (no track graph); it cannot be Local or No-Spike.
+Restrictions, each validated with a clear error:
+
+- Velocity-augmented states per model: at most one through Phase 4. At most
+  two from Phase 5 (the forward- and reverse-consistent pair, D10), and the
+  two must share environment, velocity grid and kernel.
+- `Momentum` only on the diagonal.
+- Blocks into or out of a velocity-augmented state must be `Uniform` or
+  `Discrete`.
+- It cannot be Local or No-Spike.
+- Multi-environment models (one momentum state per environment) are out of
+  scope. Remote replay of another environment still needs the existing
+  multi-environment models.
+
+Grids use D4 and track graphs use D4b.
 
 ## D7. Driver projections
 
@@ -496,17 +738,44 @@ of `"causal"`, `"predictive"`, `"acausal"` or `"log_likelihood"`. Projection
 outputs are allowed in compact and spatial modes. Their dims are
 `("time", f"{name}_bins")` and their length is `projection.n_outputs`.
 
+Reductions use static slices, reshapes and `jnp.sum`, or matmuls. They never
+use `jax.ops.segment_sum` or scatter-add. Those lower to repeated-index
+accumulation, which the driver already avoids for state marginals because of
+float32 roundoff (`_sum_state_rows`, `checkpointed_inference.py:329-337`), and
+which is not bitwise repeatable on GPU.
+
+After interior restriction, a velocity-augmented state's bins are one
+contiguous, velocity-major slice of the row. With `n_int` interior positions,
+`values[:, start : start + S * n_int]` reshapes to `(rows, S, n_int)`.
+
 ```python
 @_register_operator
 @dataclass(frozen=True)
-class SegmentSum:
-    """(rows, n_bins) -> (rows, n_segments); bins with id == n_segments dropped."""
-    segment_ids: object                       # (n_bins,) int32
+class HiddenMarginal:
+    """Sum the velocity-augmented state's bins over velocity or over position.
+
+    over="velocity": (rows, n_inference) -> (rows, n_output), the output
+    layout; other states' columns pass through unchanged.
+    over="position": (rows, n_inference) -> (rows, S), the joint probability
+    of (hidden state, velocity k).
+    """
+    start: int = field(metadata={"static": True})
+    n_velocity: int = field(metadata={"static": True})
+    n_position: int = field(metadata={"static": True})
+    over: str = field(metadata={"static": True})
     n_outputs: int = field(metadata={"static": True})
 
     def __call__(self, values, row_start):
-        summed = jax.ops.segment_sum(values.T, self.segment_ids, self.n_outputs + 1)
-        return summed[: self.n_outputs].T
+        stop = self.start + self.n_velocity * self.n_position
+        block = values[:, self.start:stop].reshape(
+            values.shape[0], self.n_velocity, self.n_position
+        )
+        if self.over == "position":
+            return jnp.sum(block, axis=2)
+        return jnp.concatenate(
+            [values[:, : self.start], jnp.sum(block, axis=1), values[:, stop:]],
+            axis=1,
+        )
 
 
 @_register_operator
@@ -532,16 +801,36 @@ Where it hooks in:
 - Name validation goes next to `:602-605`.
 - Per-chunk computation goes inside the output loop at `:924-943`, after
   `chunk_outputs` is filled: `chunk_outputs[name] = projection(source_value, first)`.
+- **Replay and cache decisions must count projection sources.** Today the
+  driver decides two things from fixed output names:
+  - whether a cached chunk may keep only filtered rows
+    (`cache_rows`, `checkpointed_inference.py:771-775`);
+  - whether the replayed forward pass keeps predictive rows
+    (`keep_predictive`, `:896-899`).
 
-The detector's dense `_predict` path applies the same projection objects to its
-full in-memory arrays with `row_start=0`.
+  If those decisions ignored projections, a projection with source
+  `"predictive"` or `"log_likelihood"` would receive `None` on a cached or
+  non-predictive replay (`:879-881`). Compute both from the union of output
+  names and projection sources:
 
-Detector use: user output `acausal_posterior` (and `causal_posterior`) becomes
-the projection `SegmentSum(output index of each interior inference bin)`, so
-the result has the usual output layout. New outputs `acausal_velocity_posterior`
-and `causal_velocity_posterior` use `SegmentSum(inference_velocity_,
-n_outputs=S)`, with non-hidden bins mapped to the dropped id. Their dims are
-`(time, velocity_bins)`, with coordinates `x_velocity` / `y_velocity`, or
+  ```python
+  sources = {source for source, _ in (projections or {}).values()}
+  needs_predictive = bool(outputs & {"predictive_posterior",
+                                     "predictive_state_probabilities"}) or "predictive" in sources
+  needs_likelihood = "log_likelihood" in outputs or "log_likelihood" in sources
+  cache_rows = not (needs_predictive or needs_likelihood)
+  # ... keep_predictive=needs_predictive in the replayed _forward_chunk call
+  ```
+
+The detector's dense `_predict` path returns joint arrays (D6). `predict`
+applies the same projection objects to them with `row_start=0` when building
+results.
+
+Detector use (checkpointed): user output `acausal_posterior` (and
+`causal_posterior`) becomes `HiddenMarginal(over="velocity")`, so the result
+has the usual output layout. New outputs `acausal_velocity_posterior` and
+`causal_velocity_posterior` use `HiddenMarginal(over="position")`. Their dims
+are `(time, velocity_bins)`, with coordinates `x_velocity` / `y_velocity`, or
 `velocity` in 1-D.
 
 ## D8. Simulators
@@ -568,6 +857,13 @@ def simulate_momentum_trajectory(
     """
 ```
 
+   Track-graph variant: `simulate_graph_momentum_trajectory(n_steps, dt,
+   environment, persistence, acceleration_std, dead_end="reflect",
+   branch_weights=None, start_bin=None, rng=None)`. It uses the same AR(1)
+   on signed speed and continuous position along edges. At a junction it
+   picks a branch with the branch weights. It returns linear position,
+   2-D position (from the node table) and signed speed.
+
 2. **Exact grid-model sampler**, for calibration tests on small problems:
    `sample_from_operator(block, initial_bin, n_steps, rng)` samples a chain of
    joint bins using rows of `block.to_dense`-style host rows (`_numpy_forward`
@@ -576,20 +872,46 @@ def simulate_momentum_trajectory(
 3. **Place cells and spikes**: `simulate_place_cells(environment, n_cells,
    field_std, peak_rate, rng)` puts centres on interior bins.
    `simulate_spikes_at_positions(place_cells, mental_position, time,
-   peak_rate, rng)` returns a list of spike-time arrays. Spike counts at
-   mental positions come from the existing N-D rate
-   `simulate_place_field_firing_rate` (`simulate/_common.py:71`) and Poisson.
-   Spike times are bin centre plus `U(-dt/2, dt/2)`. Do not use `[t, t+dt)`:
-   decode bins from `time_edges_from_centers` are centred on samples.
+   peak_rate, rng, *, segments=None, participation=1.0, rate_gain_std=0.0,
+   overdispersion=None, direction_fields=None, mental_direction=None)`
+   returns a list of spike-time arrays.
+   - The rate at the mental position comes from the existing N-D rate
+     `simulate_place_field_firing_rate` (`simulate/_common.py:71`).
+   - With `direction_fields`, each cell has one field per direction group and
+     the group of `mental_direction` is used (D10). On a graph the groups are
+     the two travel directions; in 2-D they are heading sectors.
+   - Realism options apply per `segments` (row ranges, e.g. events):
+     - each cell takes part with probability `participation`;
+     - its rate is scaled by a lognormal gain with log-std `rate_gain_std`;
+     - counts are Poisson, or gamma-Poisson with shape `overdispersion`
+       (smaller = more overdispersed).
+   - Spike times are bin centre plus `U(-dt/2, dt/2)`. Do not use
+     `[t, t+dt)`: decode bins from `time_edges_from_centers` are centred on
+     samples.
 
-4. **Replay session** (Phase 4): `simulate_replay_session(environment,
-   behavior_position, events, place_cells, rng)` returns spikes and a
-   per-row truth table (`state`, `mental_position`, `mental_velocity`).
-   `events` is a list of `(start_row, duration_rows, kind, params)` where
-   `kind` is one of `"momentum"`, `"diffusion"`, `"stationary"`,
-   `"fragmented"` or `"no_spike"`. Rows outside events are Local: the mental
-   position is the animal's position and the peak rate is the behavioural
-   rate. Inside events the peak rate is `params["peak_rate"]`.
+   Recovery tests use the realism options. A test that passes only with
+   `participation=1`, no gain variability and Poisson counts must say so in
+   its name and docstring.
+
+4. **Replay session** (Phase 6): `simulate_replay_session(environment,
+   behavior_position, events, place_cells, rng, *, theta=None)` returns
+   spikes and a per-row truth table. The table's columns are `state`,
+   `mental_position`, `mental_velocity`, `distance_ahead` (signed, along the
+   animal's heading or the graph), `theta_phase`, and `event_start_distance`
+   (on event rows). `events` is a list of
+   `(start_row, duration_rows, kind, params)`, where `kind` is one of:
+   - `"momentum"`;
+   - `"diffusion"`;
+   - `"stationary"`;
+   - `"hover_jump"`: hold for `hover_ms` (e.g. 20–40 ms, slow-gamma
+     periods), then jump `step_cm` along the path, repeated;
+   - `"fragmented"`;
+   - `"no_spike"`.
+
+   Rows outside events follow the animal. With `theta` (D11) set, running
+   rows carry theta sweeps; otherwise the mental position is the animal's
+   position. Inside events the peak rate, participation and gain come from
+   `params`.
 
 ## D9. Direction measures
 
@@ -613,7 +935,14 @@ then normalize per bin into `H[i, h]`. Velocity bin `k` at position `i` is
 forward-consistent if `H[i, heading(k)] >= consistency_threshold * max_h H[i, h]`
 and reverse-consistent if the same holds for `heading(k) + pi`. Bins with
 `|v_k| < min_mental_speed` are "holding". Thresholds are explicit arguments
-with documented defaults (`consistency_threshold=0.5`).
+with documented defaults (`consistency_threshold=0.5`). On a track graph the
+two "headings" are the two travel directions along each edge (D4b sign
+convention), so H has two columns per bin.
+
+If Phase 5's forward-/reverse-consistent momentum states are present,
+report their posterior probabilities beside the experienced-flow measure.
+They are two independent readings of replay direction: one from the dynamics
+plus behaviour, one from direction-tuned fields.
 
 **Angle categories.** These apply to toward-goal, animal-heading and radial.
 For a unit reference `u`: forward if `cos(v, u) >= cos(45°)`, reverse if
@@ -628,3 +957,83 @@ each cycle's sweep vector is the summed posterior-mean mental velocity
 **Null.** `rotate_reference(frame, angle)` rotates every reference direction
 by `angle`. The event-level null distribution is the measure recomputed with
 rotations drawn uniformly from (30°, 330°).
+
+## D10. Direction-coupled likelihood
+
+Built in Phase 5, and only if Phase 4 shows direction-conditioned fields
+predict held-out running spikes better than pooled fields. "Inbound/outbound"
+maps are established on linear tracks and the W-track, but not on tracks in
+general. So this design never names maps. It conditions fields on the
+direction of travel and lets two states differ only in how that direction
+relates to the replayed motion.
+
+**Direction groups.** `G` groups plus a pooled group:
+
+- track graph: `G = 2`, the two travel directions along an edge (D4b sign);
+- 2-D: `G = H` heading sectors, with `H` even so the opposite sector is
+  `(h + H/2) mod H`;
+- open fields are expected to favour pooled fields (one group). Phase 4
+  decides.
+
+**Encoding.** Fit a pooled encoding model on all training samples, plus one
+model per direction group on the samples whose behavioural direction falls in
+that group (speed > `min_speed`). Store them as
+`encoding_model_[(environment_name, ("direction", g))]` beside the pooled
+`encoding_model_[(environment_name, encoding_group)]`. A sector with
+low occupancy at a position must not invent a field. Phase 4 measures whether
+plain per-group fits overfit, by held-out likelihood. If they do, Phase 5
+uses a shrinkage estimate (group field pulled toward the pooled field by
+occupancy) instead.
+
+**Coupling.** `Momentum.direction_coupling` is one of:
+
+- `None`: every velocity bin uses the pooled likelihood (Phases 1–4 behaviour);
+- `"forward"`: velocity bin `k` with direction group `g(k)` uses group
+  `g(k)`'s likelihood. The replay moves the way the cells were tuned.
+- `"reverse"`: uses the opposite group's likelihood. The sequence is played
+  backward relative to the tuning.
+
+The zero-velocity bin always uses pooled. A model may hold one `"forward"`
+and one `"reverse"` momentum state, which share environment, grid and kernel.
+On a linear track they are exactly "outbound map, outbound motion" and
+"outbound map, inbound motion"; no map labels are needed. Neither replay
+direction is penalized, because both states are always present.
+
+**Likelihood assembly.** Compute the pooled and `G` direction likelihoods
+once each, in the output layout, as columns `(G + 1) * n_int`. The expansion
+for a coupled state is a gather: inference bin `(k, i)` reads column
+`group_column(k, coupling) * n_int + i`. This generalizes the single
+`_likelihood_expand_index_` (D6) to one gather index per state. Cost:
+`G + 1` likelihood evaluations instead of 1.
+
+## D11. Theta sweeps: simulation and labels
+
+**Decision (2026-10-16).** The part of a theta sweep that moves away from the
+animal counts as **non-local**; the part near the animal stays Local. Labels
+are therefore expected to switch within a theta cycle. Every detector
+evaluation reports labels by running state, theta phase and distance ahead of
+the animal.
+
+**Simulated sweeps** (`theta=` in `simulate_replay_session`):
+
+- Theta phase advances at `theta_frequency` (default 8 Hz).
+- In each cycle, while the animal runs at speed `u`, the mental position
+  moves along the animal's heading (2-D) or along the graph in the travel
+  direction (1-D, branching at junctions). It goes linearly from
+  `-behind_cm` to `ahead_cm(u) = ahead_base_cm + ahead_gain_s * u`, then
+  resets at the cycle boundary. Sweeps extend further ahead at higher speed
+  ([Gupta et al. 2012](https://www.nature.com/articles/nn.3138)).
+- At junctions, `alternate=True` sends successive cycles down alternating
+  branches ([Kay et al. 2020](https://www.biorxiv.org/content/10.1101/528976v2)).
+- Spikes come from the mental position with the behavioural rate.
+
+**Truth labels for evaluation.** A running row is non-local in truth when
+`|distance_ahead| > local_radius_cm`. Report metrics at `local_radius_cm` in
+{5, 10, 20}; no single threshold is privileged. Compare against the detector's
+Local / Non-Local labels. The non-local position penalty
+(`models/base.py:1394-1471`) affects where the decoded boundary falls, so
+report its setting.
+
+**Real data.** Theta phase is in the cached bandit sessions
+(`theta_phase`, [appendix](appendix.md#real-data)). The Jaq pickles have no
+theta, so theta-locked analyses use j16 only unless Jaq LFP is found.
