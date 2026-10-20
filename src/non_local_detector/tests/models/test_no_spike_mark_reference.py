@@ -439,6 +439,36 @@ def test_every_clusterless_algorithm_has_a_mark_reference_scale():
     assert scales["clusterless_gmm"](gmm_reg_covar=4.0, waveform_std=7.0) == 2.0
 
 
+def test_fit_that_takes_a_mark_reference_receives_the_detectors(run_data, monkeypatch):
+    """An encoding fit with a ``mark_reference`` argument gets the detector's."""
+    fit_kde, predict_kde = _CLUSTERLESS_ALGORITHMS["clusterless_kde"]
+    received = []
+
+    def fit_with_reference(*args, mark_reference, **kwargs):
+        received.append(mark_reference)
+        return fit_kde(*args, **kwargs)
+
+    monkeypatch.setitem(
+        _CLUSTERLESS_ALGORITHMS, "kde_with_reference", (fit_with_reference, predict_kde)
+    )
+    monkeypatch.setitem(
+        _CLUSTERLESS_MARK_REFERENCE_SCALES,
+        "kde_with_reference",
+        _CLUSTERLESS_MARK_REFERENCE_SCALES["clusterless_kde"],
+    )
+    detector = NonLocalClusterlessDetector(
+        clusterless_algorithm="kde_with_reference",
+        clusterless_algorithm_params={"disable_progress_bar": True},
+    ).fit(
+        run_data["train_time"],
+        run_data["train_position"],
+        run_data["train_spikes"],
+        run_data["train_marks"],
+    )
+    assert received
+    assert all(reference is detector.mark_reference_ for reference in received)
+
+
 def test_detector_alone_holds_the_mark_reference(run_data):
     """Encoding models carry no reference; a saved detector keeps its own."""
     detector = NonLocalClusterlessDetector(

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Clusterless detector fits the mark reference first
+
+- **Changed:** a clusterless detector now fits `mark_reference_` before the encoding models and passes it to any encoding fit that takes a `mark_reference` argument, so a learned model whose intensity is a ratio to the reference uses the same measure as every state's background. Fits that do not take it are unchanged (golden and snapshot tests pass unchanged).
+
 ### New clusterless likelihood: mark-mixture GLM
 
 - **Added:** `clusterless_mark_glm`, selectable with `clusterless_algorithm="clusterless_mark_glm"`. Each electrode's mark intensity is `lambda(x, m) = sum_k lambda_k(x) N(m; mu_k, Sigma_k)`.

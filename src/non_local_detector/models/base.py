@@ -5068,6 +5068,26 @@ class ClusterlessDetector(_DetectorBase):
         )
 
         kwargs = self._resolve_clusterless_algorithm_params()
+        # Resolve the algorithm first: an unknown name raises its own error.
+        encoding_algorithm, _ = self._clusterless_algorithm_functions()
+
+        # The reference is fit first: a fit that takes ``mark_reference`` (a
+        # learned model whose intensity is a ratio to it) must use the same
+        # measure as every state's background.
+        mark_reference = (
+            self._fit_mark_reference(
+                position_time,
+                spike_times,
+                spike_waveform_features,
+                is_training,
+                environment_labels,
+                weights,
+                support,
+                kwargs,
+            )
+            if _refit_mark_reference
+            else self.mark_reference_
+        )
 
         # Build the new models locally so a failed refit keeps the previous
         # encoding model and its stored log likelihood.
@@ -5090,7 +5110,6 @@ class ClusterlessDetector(_DetectorBase):
             is_encoding = np.isin(encoding_group_labels, obs.encoding_group)
             is_environment = environment_labels == obs.environment_name
 
-            encoding_algorithm, _ = self._clusterless_algorithm_functions()
             is_group = is_training & is_encoding & is_environment
             # The mask is this model's exposure on the full timeline, as for
             # sorted spikes: a subset timeline would let spike-weight
@@ -5110,6 +5129,11 @@ class ClusterlessDetector(_DetectorBase):
                     spike_waveform_features, is_group_spike, strict=True
                 )
             ]
+            reference_kwargs = (
+                {"mark_reference": mark_reference}
+                if "mark_reference" in inspect.signature(encoding_algorithm).parameters
+                else {}
+            )
             encoding_model[likelihood_name] = encoding_algorithm(
                 position_time=position_time,
                 position=position,
@@ -5119,22 +5143,8 @@ class ClusterlessDetector(_DetectorBase):
                 _encoding_support=support,
                 weights=group_weights,
                 **kwargs,
+                **reference_kwargs,
             )
-
-        mark_reference = (
-            self._fit_mark_reference(
-                position_time,
-                spike_times,
-                spike_waveform_features,
-                is_training,
-                environment_labels,
-                weights,
-                support,
-                kwargs,
-            )
-            if _refit_mark_reference
-            else self.mark_reference_
-        )
 
         self._invalidate_stored_log_likelihood()  # stale: encoding model replaced
         self.encoding_model_ = encoding_model
