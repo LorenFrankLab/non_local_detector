@@ -46,6 +46,7 @@ from functools import partial
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy.linalg import solve_triangular  # type: ignore[import-untyped]
 from scipy.special import logsumexp  # type: ignore[import-untyped]
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
 from tqdm.autonotebook import tqdm  # type: ignore[import-untyped]
@@ -278,6 +279,56 @@ class _WeightedBayesianGaussianMixture(BayesianGaussianMixture):
         )
 
 
+def _validate_noise_covariance(noise_covariance, n_features: int) -> np.ndarray:
+    """A finite, symmetric positive-definite (n_features, n_features) matrix.
+
+    Returns
+    -------
+    cholesky : np.ndarray, shape (n_features, n_features)
+        Its lower Cholesky factor.
+    """
+    covariance = np.asarray(noise_covariance, dtype=float)
+    if covariance.shape != (n_features, n_features) or not np.all(
+        np.isfinite(covariance)
+    ):
+        raise ValidationError(
+            "A mark noise covariance must be a finite matrix over the marks",
+            expected=f"shape ({n_features}, {n_features})",
+            got=f"shape {covariance.shape}",
+        )
+    if not np.allclose(covariance, covariance.T):
+        raise ValidationError("A mark noise covariance must be symmetric")
+    try:
+        return np.linalg.cholesky(covariance)
+    except np.linalg.LinAlgError as error:
+        raise ValidationError(
+            "A mark noise covariance must be positive definite",
+            hint="Estimate it from enough spike-free samples, or add a small "
+            "diagonal term.",
+        ) from error
+
+
+def _precisions_cholesky(covariances: np.ndarray) -> np.ndarray:
+    """scikit-learn's upper-triangular precision factors of covariances.
+
+    Parameters
+    ----------
+    covariances : np.ndarray, shape (n_components, n_features, n_features)
+
+    Returns
+    -------
+    precisions_cholesky : np.ndarray, shape (n_components, n_features, n_features)
+        ``P`` with ``inv(covariance) = P @ P.T``.
+    """
+    identity = np.eye(covariances.shape[1])
+    return np.stack(
+        [
+            solve_triangular(np.linalg.cholesky(covariance), identity, lower=True).T
+            for covariance in covariances
+        ]
+    )
+
+
 def fit_mark_mixture(
     marks: np.ndarray,
     weights: np.ndarray,
@@ -289,6 +340,7 @@ def fit_mark_mixture(
     max_iter: int = 500,
     tol: float = 1e-4,
     random_state: int = 0,
+    noise_covariance: np.ndarray | None = None,
 ) -> MarkMixture:
     """Fit a Dirichlet-process variational Bayes mixture to weighted marks.
 
@@ -318,6 +370,13 @@ def fit_mark_mixture(
         spikes, so its tolerance is ``tol`` times the fit's total weight.
     random_state : int, optional
         Seed for the subsample and the k-means initialization, by default 0.
+    noise_covariance : np.ndarray, shape (n_features, n_features), optional
+        Measured channel noise covariance ``C``, in squared mark units. The
+        mixture is fit to the marks whitened by ``C`` (``L^-1 m`` with
+        ``C = L L^T``), so ``reg_covar`` regularizes towards ``reg_covar * C``
+        rather than ``reg_covar * I``, and k-means and the priors see the
+        noise-whitened marks; the components are mapped back to mark units. By
+        default None (no whitening).
 
     Returns
     -------
@@ -325,10 +384,40 @@ def fit_mark_mixture(
         The components supported by at least one weighted spike (the most
         supported one if none is), with their weights renormalized. A single
         spike gives one component centred on its mark with covariance
-        ``reg_covar`` times the identity, as the clusterless GMM fits it.
+        ``reg_covar`` times the identity (times ``C`` with a noise covariance),
+        as the clusterless GMM fits it.
+
+    Raises
+    ------
+    ValidationError
+        If ``noise_covariance`` is not a finite symmetric positive-definite
+        matrix over the marks.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
+    if noise_covariance is not None:
+        noise_cholesky = _validate_noise_covariance(noise_covariance, marks.shape[1])
+        mixture = fit_mark_mixture(
+            solve_triangular(noise_cholesky, marks.T, lower=True).T,
+            weights,
+            n_components=n_components,
+            weight_concentration_prior=weight_concentration_prior,
+            reg_covar=reg_covar,
+            max_spikes=max_spikes,
+            max_iter=max_iter,
+            tol=tol,
+            random_state=random_state,
+        )
+        precisions = np.einsum(
+            "kde,kfe->kdf", mixture.precisions_cholesky, mixture.precisions_cholesky
+        )
+        # Back to mark units: m = L z, so mu = L mu_z, Sigma = L Sigma_z L^T.
+        covariances = noise_cholesky @ np.linalg.inv(precisions) @ noise_cholesky.T
+        return MarkMixture(
+            weights=mixture.weights,
+            means=mixture.means @ noise_cholesky.T,
+            precisions_cholesky=_precisions_cholesky(covariances),
+        )
     positive = weights > 0.0
     marks, weights = marks[positive], weights[positive]
     if len(marks) > max_spikes:
@@ -401,6 +490,7 @@ def fit_clusterless_mark_glm_encoding_model(
     mark_max_iter: int = 500,
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,
+    mark_noise_covariances: list[np.ndarray | None] | None = None,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     spike_block_size: int = 1000,
@@ -450,6 +540,10 @@ def fit_clusterless_mark_glm_encoding_model(
         weighted spike, in nats, by default 1e-4.
     mark_random_state : int, optional
         Seed of the mark subsample and k-means initialization, by default 0.
+    mark_noise_covariances : list of np.ndarray or None, optional
+        Per electrode, a measured channel noise covariance of shape
+        (n_features, n_features), or None. Each electrode's mixture is fit to
+        its noise-whitened marks (see ``fit_mark_mixture``). By default None.
     emission_knot_spacing : float, optional
         Spacing of the rate-map spline knots in position units, by default
         ``sqrt(12.5) * 2`` (about 7.07), as in the sorted-spikes GLM.
@@ -535,7 +629,10 @@ def fit_clusterless_mark_glm_encoding_model(
         "electrode",
         spike_times=spike_times,
         spike_waveform_features=spike_waveform_features,
+        mark_noise_covariances=mark_noise_covariances,
     )
+    if mark_noise_covariances is None:
+        mark_noise_covariances = [None] * len(spike_times)
     position = position if position.ndim > 1 else position[:, None]
     weight_sum = float(exposure_weights.sum())
     warn_if_no_encoding_exposure(
@@ -562,8 +659,8 @@ def fit_clusterless_mark_glm_encoding_model(
     support_position[support.indices] = np.arange(len(support.indices))
     mark_mixtures: list[MarkMixture | None] = []
     mean_rates, mark_dimensions, spike_events = [], [], []
-    for electrode, (electrode_times, electrode_marks) in enumerate(
-        zip(spike_times, spike_waveform_features, strict=True)
+    for electrode, (electrode_times, electrode_marks, noise_covariance) in enumerate(
+        zip(spike_times, spike_waveform_features, mark_noise_covariances, strict=True)
     ):
         validate_spike_feature_pair(electrode_times, electrode_marks, electrode)
         electrode_times = np.asarray(electrode_times, dtype=float)
@@ -606,6 +703,7 @@ def fit_clusterless_mark_glm_encoding_model(
             max_iter=mark_max_iter,
             tol=mark_tol,
             random_state=mark_random_state,
+            noise_covariance=noise_covariance,
         )
         mark_mixtures.append(mixture)
         spike_events.append(

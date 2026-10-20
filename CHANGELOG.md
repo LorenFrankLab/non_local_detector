@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mark GLM: noise-covariance regularization
+
+- **Added:** `clusterless_mark_glm` takes `mark_noise_covariances`, one measured channel noise covariance `C` (or None) per electrode; `fit_mark_mixture` takes `noise_covariance`. The mark mixture is fit to the noise-whitened marks and mapped back, so the covariance floor is `mark_reg_covar * C` instead of `mark_reg_covar * I`. Off by default; default fits are bit-identical.
+  - On RS58 (31-channel marks, 5 blocked folds) with `mark_reg_covar=0.1`, it adds +1.06 ± 1.60 nats/s of held-out information over the same regularization without `C` (4/5 folds), raises bits per spike from 0.223 to 0.232 and lowers median running decoding error from 5.9 to 5.5 cm. A floor of `1.0 * C` costs 1.6–2.1 nats per spike on every shank.
+
 ### New clusterless likelihood: mark-mixture GLM
 
 - **Added:** `clusterless_mark_glm`, selectable with `clusterless_algorithm="clusterless_mark_glm"`. Each electrode's mark intensity is `lambda(x, m) = sum_k lambda_k(x) N(m; mu_k, Sigma_k)`.
