@@ -542,44 +542,24 @@ def fit_clusterless_mark_glm_encoding_model(
         exposure_weights, "Clusterless mark GLM", clusterless=True
     )
 
-    if environment.is_track_interior_ is not None:
-        is_track_interior = environment.is_track_interior_.ravel()
-    else:
-        is_track_interior = np.ones(len(environment.place_bin_centers_), dtype=bool)
-    interior_place_bin_centers = jnp.asarray(
-        environment.place_bin_centers_[is_track_interior]
+    interior_place_bin_centers, encoding_positions, support_position = (
+        _rate_map_positions(environment, position, support)
     )
-    encoding_positions = position[support.indices]
-    if (
-        environment.track_graph is not None
-        and encoding_positions.shape[1] > 1
-        and len(encoding_positions)
-    ):
-        encoding_positions = environment._linear_position(encoding_positions)[:, None]
-
-    # Position of each tracking sample within the support (-1 outside it).
-    support_position = np.full(len(position), -1)
-    support_position[support.indices] = np.arange(len(support.indices))
     mark_mixtures: list[MarkMixture | None] = []
     mean_rates, mark_dimensions, spike_events = [], [], []
     for electrode, (electrode_times, electrode_marks) in enumerate(
         zip(spike_times, spike_waveform_features, strict=True)
     ):
-        validate_spike_feature_pair(electrode_times, electrode_marks, electrode)
-        electrode_times = np.asarray(electrode_times, dtype=float)
-        electrode_marks = np.asarray(electrode_marks, dtype=float)
-        mark_dimensions.append(int(electrode_marks.shape[1]))
-        # Each spike's unit event is split between its bracketing samples by
-        # their weights (as in ``EncodingSupport.event_counts``); its weight is
-        # the sum of the two shares.
-        spike_index, left, right, fraction = support.event_basis(electrode_times)
-        # Only the spikes the support owns enter the fit, as in the KDE.
-        validate_finite(electrode_marks[spike_index], "spike_waveform_features")
-        left_share = (1.0 - fraction) * weights[left]
-        right_share = fraction * weights[right]
-        spike_weight = left_share + right_share
-        positive = spike_weight > 0.0
-        if not np.any(positive):
+        mark_dimensions.append(int(np.shape(electrode_marks)[1]))
+        events = _electrode_spike_events(
+            support,
+            weights,
+            support_position,
+            electrode,
+            electrode_times,
+            electrode_marks,
+        )
+        if events is None:
             # No effective spikes to fit: the electrode is zero-rate, and
             # predict explains each observed decode spike by the background
             # alone (as the KDE and GMM do).
@@ -594,11 +574,11 @@ def fit_clusterless_mark_glm_encoding_model(
             mark_mixtures.append(None)
             mean_rates.append(0.0)
             continue
-        mean_rates.append(weighted_mean_rate(spike_weight, weight_sum))
-        marks = electrode_marks[spike_index[positive]]
+        marks, left, right, left_share, right_share = events
+        mean_rates.append(weighted_mean_rate(left_share + right_share, weight_sum))
         mixture = fit_mark_mixture(
             marks,
-            spike_weight[positive],
+            left_share + right_share,
             n_components=n_mark_components,
             weight_concentration_prior=mark_weight_concentration,
             reg_covar=mark_reg_covar,
@@ -610,12 +590,12 @@ def fit_clusterless_mark_glm_encoding_model(
         mark_mixtures.append(mixture)
         spike_events.append(
             (
-                mixture,
-                marks,
-                support_position[left[positive]],
-                support_position[right[positive]],
-                left_share[positive],
-                right_share[positive],
+                partial(mixture.responsibilities, marks),
+                mixture.n_components,
+                left,
+                right,
+                left_share,
+                right_share,
             )
         )
 
@@ -628,26 +608,12 @@ def fit_clusterless_mark_glm_encoding_model(
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
-        n_maps=sum(event[0].n_components for event in spike_events),
+        n_maps=sum(event[1] for event in spike_events),
     )
-    coefficients = np.asarray(coefficients)
-    interior_rates = np.asarray(interior_rates)
-    rate_coefficients: list[np.ndarray | None] = []
-    log_rate_maps: list[np.ndarray | None] = []
-    first = 0
-    for mixture in mark_mixtures:
-        if mixture is None:
-            rate_coefficients.append(None)
-            log_rate_maps.append(None)
-            continue
-        maps = slice(first, first + mixture.n_components)
-        rate_coefficients.append(coefficients[maps])
-        log_rate_maps.append(np.log(interior_rates[:, maps]))
-        first += mixture.n_components
-    summed_ground_process_intensity = jnp.asarray(
-        interior_rates.sum(axis=1)
-        if interior_rates.size
-        else np.zeros(len(interior_place_bin_centers))
+    rate_coefficients, log_rate_maps, summed_ground_process_intensity = (
+        _split_rate_maps(
+            mark_mixtures, coefficients, interior_rates, len(interior_place_bin_centers)
+        )
     )
 
     return {
@@ -667,6 +633,127 @@ def fit_clusterless_mark_glm_encoding_model(
     }
 
 
+def _rate_map_positions(
+    environment: Environment, position: np.ndarray, support
+) -> tuple[jnp.ndarray, np.ndarray, np.ndarray]:
+    """Interior bin centers, encoding positions and each sample's support index.
+
+    Parameters
+    ----------
+    environment : Environment
+    position : np.ndarray, shape (n_time_position, n_position_dims)
+    support : EncodingSupport
+
+    Returns
+    -------
+    interior_place_bin_centers : jnp.ndarray, shape (n_interior_bins, n_position_dims)
+    encoding_positions : np.ndarray, shape (n_support, n_basis_dims)
+        Position of each support sample; linear position on a track graph.
+    support_position : np.ndarray of int, shape (n_time_position,)
+        Each tracking sample's index within the support, -1 outside it.
+    """
+    if environment.is_track_interior_ is not None:
+        is_track_interior = environment.is_track_interior_.ravel()
+    else:
+        is_track_interior = np.ones(len(environment.place_bin_centers_), dtype=bool)
+    interior_place_bin_centers = jnp.asarray(
+        environment.place_bin_centers_[is_track_interior]
+    )
+    encoding_positions = position[support.indices]
+    if (
+        environment.track_graph is not None
+        and encoding_positions.shape[1] > 1
+        and len(encoding_positions)
+    ):
+        encoding_positions = environment._linear_position(encoding_positions)[:, None]
+    support_position = np.full(len(position), -1)
+    support_position[support.indices] = np.arange(len(support.indices))
+    return interior_place_bin_centers, encoding_positions, support_position
+
+
+def _electrode_spike_events(
+    support,
+    weights: np.ndarray,
+    support_position: np.ndarray,
+    electrode: int,
+    electrode_times: np.ndarray,
+    electrode_marks: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
+    """One electrode's positive-weight encoding spikes and their sample shares.
+
+    Each spike's unit event is split between its bracketing samples by their
+    weights (as in ``EncodingSupport.event_counts``); its weight is the sum of
+    the two shares. Only the spikes the support owns enter the fit, as in the
+    KDE.
+
+    Returns
+    -------
+    events : tuple or None
+        None when no spike has positive weight; otherwise the marks, shape
+        (n_spikes, n_features), the support positions of each spike's left and
+        right samples, shape (n_spikes,), and their weight shares, shape
+        (n_spikes,).
+    """
+    validate_spike_feature_pair(electrode_times, electrode_marks, electrode)
+    electrode_times = np.asarray(electrode_times, dtype=float)
+    electrode_marks = np.asarray(electrode_marks, dtype=float)
+    spike_index, left, right, fraction = support.event_basis(electrode_times)
+    validate_finite(electrode_marks[spike_index], "spike_waveform_features")
+    left_share = (1.0 - fraction) * weights[left]
+    right_share = fraction * weights[right]
+    positive = left_share + right_share > 0.0
+    if not np.any(positive):
+        return None
+    return (
+        electrode_marks[spike_index[positive]],
+        support_position[left[positive]],
+        support_position[right[positive]],
+        left_share[positive],
+        right_share[positive],
+    )
+
+
+def _split_rate_maps(
+    mark_mixtures: list,
+    coefficients: np.ndarray,
+    interior_rates: np.ndarray,
+    n_interior_bins: int,
+) -> tuple[list, list, jnp.ndarray]:
+    """Per-electrode rate coefficients and log rate maps, and their summed rate.
+
+    Parameters
+    ----------
+    mark_mixtures : list of MarkMixture or None
+        The maps are stacked electrode by electrode, one per component.
+    coefficients : np.ndarray, shape (n_maps, n_coefficients)
+    interior_rates : np.ndarray, shape (n_interior_bins, n_maps)
+    n_interior_bins : int
+
+    Returns
+    -------
+    rate_coefficients, log_rate_maps : list of np.ndarray or None
+    summed_ground_process_intensity : jnp.ndarray, shape (n_interior_bins,)
+    """
+    coefficients = np.asarray(coefficients)
+    interior_rates = np.asarray(interior_rates)
+    rate_coefficients: list[np.ndarray | None] = []
+    log_rate_maps: list[np.ndarray | None] = []
+    first = 0
+    for mixture in mark_mixtures:
+        if mixture is None:
+            rate_coefficients.append(None)
+            log_rate_maps.append(None)
+            continue
+        maps = slice(first, first + mixture.n_components)
+        rate_coefficients.append(coefficients[maps])
+        log_rate_maps.append(np.log(interior_rates[:, maps]))
+        first += mixture.n_components
+    summed_ground_process_intensity = jnp.asarray(
+        interior_rates.sum(axis=1) if interior_rates.size else np.zeros(n_interior_bins)
+    )
+    return rate_coefficients, log_rate_maps, summed_ground_process_intensity
+
+
 def _soft_cell_counts(
     spike_events: list[tuple],
 ) -> Callable[[np.ndarray, int], np.ndarray]:
@@ -675,10 +762,11 @@ def _soft_cell_counts(
     Parameters
     ----------
     spike_events : list of tuple
-        Per fitted electrode: its ``MarkMixture``, the marks of its
-        positive-weight spikes, shape (n_spikes, n_features), the support
-        positions of each spike's left and right samples, shape (n_spikes,),
-        and the weight shares of those samples, shape (n_spikes,).
+        Per fitted electrode: a callable returning its positive-weight spikes'
+        component responsibilities, shape (n_spikes, n_components), the number
+        of components, the support positions of each spike's left and right
+        samples, shape (n_spikes,), and the weight shares of those samples,
+        shape (n_spikes,).
 
     Returns
     -------
@@ -691,9 +779,15 @@ def _soft_cell_counts(
 
     def counts(cell: np.ndarray, n_cells: int) -> np.ndarray:
         rows = []
-        for mixture, marks, left, right, left_share, right_share in spike_events:
-            responsibilities = mixture.responsibilities(marks)
-            n_components = mixture.n_components
+        for (
+            responsibilities_of,
+            n_components,
+            left,
+            right,
+            left_share,
+            right_share,
+        ) in spike_events:
+            responsibilities = responsibilities_of()
             electrode_counts = np.zeros(n_cells * n_components)
             for sample, share in ((left, left_share), (right, right_share)):
                 inside = sample >= 0
