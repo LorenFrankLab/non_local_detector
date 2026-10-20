@@ -341,6 +341,7 @@ def fit_mark_mixture(
     tol: float = 1e-4,
     random_state: int = 0,
     noise_covariance: np.ndarray | None = None,
+    amplitude_scale_std: float | None = None,
 ) -> MarkMixture:
     """Fit a Dirichlet-process variational Bayes mixture to weighted marks.
 
@@ -377,6 +378,14 @@ def fit_mark_mixture(
         rather than ``reg_covar * I``, and k-means and the priors see the
         noise-whitened marks; the components are mapped back to mark units. By
         default None (no whitening).
+    amplitude_scale_std : float, optional
+        Relative spread ``s`` of each unit's spike amplitude, which bursts
+        shrink: each fitted component's covariance gains ``s**2 * mu mu^T``
+        along its own mean ``mu``. Marks must be amplitudes, zero meaning no
+        signal (not centred or z-scored). It widens the components after the
+        fit, so it covers amplitudes the training spikes under-represent; it
+        changes the rate maps' responsibilities and the prediction, not the
+        number or means of the components. By default None.
 
     Returns
     -------
@@ -391,14 +400,28 @@ def fit_mark_mixture(
     ------
     ValidationError
         If ``noise_covariance`` is not a finite symmetric positive-definite
-        matrix over the marks.
+        matrix over the marks, or ``amplitude_scale_std`` is negative or not
+        finite.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
-    if noise_covariance is not None:
-        noise_cholesky = _validate_noise_covariance(noise_covariance, marks.shape[1])
+    if amplitude_scale_std is not None and not (
+        np.isfinite(amplitude_scale_std) and amplitude_scale_std >= 0
+    ):
+        raise ValidationError(
+            "amplitude_scale_std must be finite and non-negative",
+            got=repr(amplitude_scale_std),
+        )
+    if noise_covariance is not None or amplitude_scale_std is not None:
+        noise_cholesky = (
+            None
+            if noise_covariance is None
+            else _validate_noise_covariance(noise_covariance, marks.shape[1])
+        )
         mixture = fit_mark_mixture(
-            solve_triangular(noise_cholesky, marks.T, lower=True).T,
+            marks
+            if noise_cholesky is None
+            else solve_triangular(noise_cholesky, marks.T, lower=True).T,
             weights,
             n_components=n_components,
             weight_concentration_prior=weight_concentration_prior,
@@ -408,14 +431,22 @@ def fit_mark_mixture(
             tol=tol,
             random_state=random_state,
         )
+        means = mixture.means
         precisions = np.einsum(
             "kde,kfe->kdf", mixture.precisions_cholesky, mixture.precisions_cholesky
         )
-        # Back to mark units: m = L z, so mu = L mu_z, Sigma = L Sigma_z L^T.
-        covariances = noise_cholesky @ np.linalg.inv(precisions) @ noise_cholesky.T
+        covariances = np.linalg.inv(precisions)
+        if noise_cholesky is not None:
+            # Back to mark units: m = L z, so mu = L mu_z, Sigma = L Sigma_z L^T.
+            means = means @ noise_cholesky.T
+            covariances = noise_cholesky @ covariances @ noise_cholesky.T
+        if amplitude_scale_std:
+            covariances = covariances + amplitude_scale_std**2 * np.einsum(
+                "kd,ke->kde", means, means
+            )
         return MarkMixture(
             weights=mixture.weights,
-            means=mixture.means @ noise_cholesky.T,
+            means=means,
             precisions_cholesky=_precisions_cholesky(covariances),
         )
     positive = weights > 0.0
@@ -491,6 +522,7 @@ def fit_clusterless_mark_glm_encoding_model(
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,
     mark_noise_covariances: list[np.ndarray | None] | None = None,
+    mark_amplitude_scale_std: float | None = None,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     spike_block_size: int = 1000,
@@ -544,6 +576,9 @@ def fit_clusterless_mark_glm_encoding_model(
         Per electrode, a measured channel noise covariance of shape
         (n_features, n_features), or None. Each electrode's mixture is fit to
         its noise-whitened marks (see ``fit_mark_mixture``). By default None.
+    mark_amplitude_scale_std : float, optional
+        Relative spike-amplitude spread added along each component's mean (see
+        ``fit_mark_mixture``); marks must be amplitudes. By default None.
     emission_knot_spacing : float, optional
         Spacing of the rate-map spline knots in position units, by default
         ``sqrt(12.5) * 2`` (about 7.07), as in the sorted-spikes GLM.
@@ -704,6 +739,7 @@ def fit_clusterless_mark_glm_encoding_model(
             tol=mark_tol,
             random_state=mark_random_state,
             noise_covariance=noise_covariance,
+            amplitude_scale_std=mark_amplitude_scale_std,
         )
         mark_mixtures.append(mixture)
         spike_events.append(

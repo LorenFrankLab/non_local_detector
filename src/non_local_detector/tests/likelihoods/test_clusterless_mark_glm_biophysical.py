@@ -1,5 +1,8 @@
 """Biophysical structure in the mark GLM's mark mixture.
 
+- Amplitude scaling: bursts shrink a unit's spike amplitudes along its
+  template, so each component gains variance ``s**2 * mu mu^T`` along its own
+  mean (marks are amplitudes, with zero meaning no signal).
 - Noise covariance: neighbouring channels share noise, so the mixture is fit in
   coordinates whitened by a measured channel noise covariance ``C``, where the
   covariance regularization ``reg_covar * I`` becomes ``reg_covar * C``.
@@ -70,6 +73,39 @@ def _unit_marks(rng, templates, n_per_unit, gain_low, gain_high, noise_covarianc
 
 
 @pytest.mark.unit
+def test_amplitude_scaling_adds_variance_along_each_components_mean():
+    rng = np.random.default_rng(0)
+    templates = _templates(rng, 3, 8)
+    marks = _unit_marks(rng, templates, 300, 0.95, 1.05, 4.0 * np.eye(8))
+    weights = np.ones(len(marks))
+    plain = fit_mark_mixture(marks, weights, n_components=8)
+    scaled = fit_mark_mixture(marks, weights, n_components=8, amplitude_scale_std=0.2)
+    np.testing.assert_array_equal(scaled.weights, plain.weights)
+    np.testing.assert_array_equal(scaled.means, plain.means)
+    expected = _covariances(plain) + 0.2**2 * np.einsum(
+        "kd,ke->kde", plain.means, plain.means
+    )
+    np.testing.assert_allclose(_covariances(scaled), expected, rtol=1e-8)
+
+
+@pytest.mark.unit
+def test_amplitude_scaling_explains_marks_shrunk_by_bursts():
+    """Trained on full-size spikes, scored on spikes shrunk to 60-90%."""
+    rng = np.random.default_rng(1)
+    templates = _templates(rng, 3, 8)
+    noise = 4.0 * np.eye(8)
+    train = _unit_marks(rng, templates, 400, 0.97, 1.03, noise)
+    shrunk = _unit_marks(rng, templates, 200, 0.6, 0.9, noise)
+    weights = np.ones(len(train))
+    plain = fit_mark_mixture(train, weights, n_components=8)
+    scaled = fit_mark_mixture(train, weights, n_components=8, amplitude_scale_std=0.2)
+    assert (
+        _mixture_log_likelihood(scaled, shrunk)
+        > _mixture_log_likelihood(plain, shrunk) + 1.0
+    )
+
+
+@pytest.mark.unit
 def test_identity_noise_covariance_is_the_plain_fit():
     rng = np.random.default_rng(2)
     templates = _templates(rng, 3, 6)
@@ -134,6 +170,8 @@ def test_noise_covariance_regularizes_few_spikes_in_many_channels():
 @pytest.mark.parametrize(
     "params",
     [
+        {"amplitude_scale_std": -0.1},
+        {"amplitude_scale_std": float("nan")},
         {"noise_covariance": np.eye(3)},
         {"noise_covariance": -np.eye(4)},
         {
@@ -185,7 +223,7 @@ def two_electrodes():
 
 
 @pytest.mark.integration
-def test_encoding_model_fits_and_predicts_with_noise_covariances(two_electrodes):
+def test_encoding_model_fits_and_predicts_with_both_options(two_electrodes):
     data = two_electrodes
     encoding = fit_clusterless_mark_glm_encoding_model(
         data["time"],
@@ -194,6 +232,7 @@ def test_encoding_model_fits_and_predicts_with_noise_covariances(two_electrodes)
         data["features"],
         data["environment"],
         mark_noise_covariances=[data["noise"], None],
+        mark_amplitude_scale_std=0.15,
         disable_progress_bar=True,
     )
     time_edges = np.arange(0.0, 20.0 + 1e-9, 0.02)

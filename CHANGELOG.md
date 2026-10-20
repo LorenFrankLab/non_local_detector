@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mark GLM: amplitude-scale widening
+
+- **Added:** `clusterless_mark_glm` takes `mark_amplitude_scale_std` (`amplitude_scale_std` in `fit_mark_mixture`): after the fit, each component's covariance gains `s**2 * mu mu^T` along its own mean, to cover spike amplitudes that bursts shrink. Marks must be amplitudes (zero meaning no signal). Off by default.
+  - It helps in simulation (spikes shrunk to 60–90%) but slightly hurts on real data: −0.58 ± 0.28 (s = 0.1) and −1.81 ± 0.37 nats/s (s = 0.2) on RS58, −0.61 ± 2.20 on j16 (s = 0.2), so it is not recommended.
+
 ### Mark GLM: noise-covariance regularization
 
 - **Added:** `clusterless_mark_glm` takes `mark_noise_covariances`, one measured channel noise covariance `C` (or None) per electrode; `fit_mark_mixture` takes `noise_covariance`. The mark mixture is fit to the noise-whitened marks and mapped back, so the covariance floor is `mark_reg_covar * C` instead of `mark_reg_covar * I`. Off by default; default fits are bit-identical.
