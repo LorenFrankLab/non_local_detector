@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### New clusterless likelihood: jointly fitted mark mixture (`clusterless_mdn`)
+
+- **Added:** `clusterless_mdn`, selectable with `clusterless_algorithm="clusterless_mdn"`. Its intensity is `Lambda(x) sum_k pi_k(x) N(m; mu_k, Sigma_k)` with `pi_k(x) = softmax_k(phi(x) . u_k)` on the GLM spline basis. With position-independent means this is the `clusterless_mark_glm` intensity, so prediction is the mark GLM's.
+  - The fit is EM on the marked Poisson likelihood, initialized with the mark GLM fit (iteration 0 is the mark GLM exactly). Responsibilities use each spike's position; the M-step refits component means and covariances (plus `mark_reg_covar`) and the rate maps (`_fit_rate_maps` on the soft counts).
+  - The iteration count (0 to `n_em_iterations`, default 50) is chosen by leave-one-block-out validation over `em_validation_blocks` (default 4) contiguous blocks of equal weighted exposure, with early stopping after `em_patience` (default 5) iterations without improvement; then that many iterations run on all the data. `em_diagnostics` records the training and pooled held-out traces and the count.
+  - The flat (position-free) version of a fitted model keeps its iteration count: refit with `log_rate_prior_std=1e-3`, `n_em_iterations=em_diagnostics["n_iterations"]`, `em_validation_blocks=0`, `em_tol=-inf`.
+- On four recordings (5 blocked folds; held-out position information vs the matched flat), against `clusterless_mark_glm`: +26.0 ± 4.1 nats/s on RS58 (11 CA1 shanks, 26–32-channel marks; 5/5 folds, 50 iterations chosen on every fold); identical on j16 (22 tetrodes) and Jacob (7 probes), where validation chose 0 iterations; −3.6 ± 7.2 on L14 (0 iterations on 4 folds; −17.9 on the fold where it chose 31). Prediction costs the same as the mark GLM; the fit costs 6–10× (RS58 3,682 s vs 350 s).
+- Limitations: component means do not depend on position; off a track graph the patsy basis cannot be pickled; `model_checking.clusterless` does not support it.
+- Internal: the mark GLM fit is factored into `_rate_map_positions`, `_electrode_spike_events` and `_split_rate_maps`, and `_soft_cell_counts` takes each electrode's responsibilities; mark GLM fits are bit-identical.
+
 ### New clusterless likelihood: mark-mixture GLM
 
 - **Added:** `clusterless_mark_glm`, selectable with `clusterless_algorithm="clusterless_mark_glm"`. Each electrode's mark intensity is `lambda(x, m) = sum_k lambda_k(x) N(m; mu_k, Sigma_k)`.

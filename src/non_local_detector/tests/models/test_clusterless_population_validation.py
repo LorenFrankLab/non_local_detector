@@ -29,6 +29,7 @@ ALGORITHMS = [
     "clusterless_gmm",
     "clusterless_diffusion",
     "clusterless_mark_glm",
+    "clusterless_mdn",
 ]
 N_DECODE = 300
 
