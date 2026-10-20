@@ -29,6 +29,7 @@ POSITION_FREE_ALGORITHMS = [
     "clusterless_gmm",
     "clusterless_kde",
     "clusterless_mark_glm",
+    "clusterless_ratio",
 ]
 N_DECODE = 400
 

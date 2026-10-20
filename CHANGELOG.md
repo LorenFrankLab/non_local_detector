@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### New clusterless likelihood: density ratio (`clusterless_ratio`)
+
+- **Added:** `clusterless_ratio`, selectable with `clusterless_algorithm="clusterless_ratio"`, which needs the new optional extra `non_local_detector[neural]` (optax). Base installs import without it; fitting without it raises an `ImportError` that names the extra.
+  - A class-balanced logistic classifier separates encoding spikes `(x, m)` from negatives that pair an exposure-weighted occupancy position with an independent mark from the electrode's mark reference `q(m)`. Its logit is `s(x, m) = a(m) . phi(x)`, with `phi` the sorted-spikes GLM's spatial basis (branch splines on a track graph) and `a` a mark encoder: a layer of Gaussian radial basis functions with learned centres and widths (`n_mark_centers`, default 128), optional bias-free tanh layers (`encoder_hidden_units`, default `(64,)`) and a bias-free output.
+  - The intensity is calibrated to a Poisson-GLM ground rate `Lambda(x)` on the same basis: `lambda(x, m) = q(m) exp(s) Lambda(x) / Z(x)` with `Z(x) = E_q[exp s(x, .)]`, estimated by importance sampling from a fixed bank of reference marks, so the expected count is `Lambda(x)` by construction.
+  - Far from every RBF centre the score tends to a spatially flat offset. A tanh network instead extrapolated learned place fields to marks no spike had (8–10 nats of spatial spread for a junk mark in simulation), and a score linear in the marks would make `Z` infinite under the reference's Student-t tails. Half of each batch of negatives draws its marks from a widened reference, importance-weighted back to `q`.
+  - The epoch, and optionally the encoder (`encoder_hidden_units` as a list of candidates), are chosen on validation time blocks inside the training data (`validation_block_seconds`, `validation_every`).
+  - `negative_marks="spikes"` draws the negatives' marks from other encoding spikes instead of `q`, so the classifier learns only the spatial modulation `log lambda(x, m) - log lambda_bar(m)`; the intensity is then `p(m) exp(s) / E_occ[exp s(., m)]`, calibrated to `Lambda(x)`, with `p` a mark mixture (`mark_density_components`, as in `clusterless_mark_glm`). With many mark dimensions the reference is so far from real marks that a classifier against it separates them by mark alone and `Z(x)` rests on a tiny region of mark space.
+  - `spatially_flat=True` removes all spatial structure (constant basis function, mean-rate ground rate): the flat reference of the information metric.
+  - Each electrode records diagnostics: validation loss, held-out spatial information per spike, the uncalibrated-vs-GLM ground-rate mismatch, and the reference integral's effective sample size and change with bank size.
+- Limitations: off a track graph the patsy spatial basis cannot be pickled; `model_checking.clusterless` does not support it; `Z(x)` is a Monte Carlo estimate.
+
 ### Clusterless detector fits the mark reference first
 
 - **Changed:** a clusterless detector now fits `mark_reference_` before the encoding models and passes it to any encoding fit that takes a `mark_reference` argument, so a learned model whose intensity is a ratio to the reference uses the same measure as every state's background. Fits that do not take it are unchanged (golden and snapshot tests pass unchanged).

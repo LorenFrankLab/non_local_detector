@@ -128,7 +128,8 @@ def test_grid_refit_on_the_same_positions_keeps_the_model(fitted, encoding_data,
     [
         name
         for name in ALGORITHMS
-        if name not in ("sorted_spikes_glm", "clusterless_mark_glm")
+        if name
+        not in ("sorted_spikes_glm", "clusterless_mark_glm", "clusterless_ratio")
     ],
 )
 def test_grid_check_survives_pickling(fitted, encoding_data, name):

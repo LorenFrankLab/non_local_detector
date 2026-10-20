@@ -23,6 +23,7 @@ ALGORITHMS = [
     "clusterless_gmm",
     "clusterless_diffusion",
     "clusterless_mark_glm",
+    "clusterless_ratio",
 ]
 
 
@@ -108,7 +109,8 @@ def test_known_rate_is_calibrated_through_public_fit_and_predict(
     [
         name
         for name in ALGORITHMS
-        if name not in ("sorted_spikes_glm", "clusterless_mark_glm")
+        if name
+        not in ("sorted_spikes_glm", "clusterless_mark_glm", "clusterless_ratio")
     ],
 )
 def test_serializable_backend_round_trip_preserves_units_and_predictions(

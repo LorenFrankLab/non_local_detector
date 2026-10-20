@@ -5,6 +5,7 @@ from non_local_detector.likelihoods import (
     clusterless_gmm,
     clusterless_kde,
     clusterless_mark_glm,
+    clusterless_ratio,
 )
 from non_local_detector.likelihoods.clusterless_diffusion import (
     fit_clusterless_diffusion_encoding_model,
@@ -21,6 +22,10 @@ from non_local_detector.likelihoods.clusterless_kde import (
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
     predict_clusterless_mark_glm_log_likelihood,
+)
+from non_local_detector.likelihoods.clusterless_ratio import (
+    fit_clusterless_ratio_encoding_model,
+    predict_clusterless_ratio_log_likelihood,
 )
 from non_local_detector.likelihoods.mark_reference import (  # noqa
     fit_mark_references,
@@ -80,6 +85,10 @@ _CLUSTERLESS_ALGORITHMS: dict[str, tuple[Callable, Callable]] = {
         fit_clusterless_mark_glm_encoding_model,
         predict_clusterless_mark_glm_log_likelihood,
     ),
+    "clusterless_ratio": (
+        fit_clusterless_ratio_encoding_model,
+        predict_clusterless_ratio_log_likelihood,
+    ),
 }
 # Each clusterless algorithm's mark-kernel width, from its fit parameters, which
 # the mark reference adds in quadrature to each feature's training spread (see
@@ -89,4 +98,5 @@ _CLUSTERLESS_MARK_REFERENCE_SCALES: dict[str, Callable[..., object]] = {
     "clusterless_gmm": clusterless_gmm.mark_reference_scale,
     "clusterless_diffusion": clusterless_diffusion.mark_reference_scale,
     "clusterless_mark_glm": clusterless_mark_glm.mark_reference_scale,
+    "clusterless_ratio": clusterless_ratio.mark_reference_scale,
 }
