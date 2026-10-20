@@ -53,6 +53,8 @@ test = [
     "hypothesis",
     # Benchmark scripts record memory with psutil; their smoke test runs in CI.
     "psutil",
+    # The clusterless_ratio likelihood trains with optax; its tests run in CI.
+    "non_local_detector[neural]",
 ]
 dev = [
     "non_local_detector[test]",
@@ -62,6 +64,8 @@ dev = [
     "pre-commit",
 ]
 gpu = ["jax[cuda]"]
+# Optimizers for the learned clusterless likelihoods (clusterless_ratio).
+neural = ["optax"]
 viz = ["sortingview"]
 
 [tool.hatch.version]
