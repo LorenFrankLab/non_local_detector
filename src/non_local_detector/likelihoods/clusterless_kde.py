@@ -6,7 +6,10 @@ by the occupancy density, evaluated in log space. Each spike's term is
 ``RATE_EPS_HZ * q(mark)`` (see ``mark_reference``), so every intensity that can
 change that term must be exact even far below float32's probability range. A
 scaled GEMM keeps the reduction fast; spikes whose relevant range it cannot cover
-are recomputed with an exact logsumexp.
+are recomputed with an exact logsumexp. With many mark features and a shared
+bandwidth, on GPU the mark kernel is formed by one matrix product, within a per-spike
+rounding bound of ``_EXPANDED_MARK_KERNEL_TOLERANCE`` nats; spikes beyond it are
+recomputed with the per-feature kernel.
 """
 
 from functools import partial
@@ -94,6 +97,19 @@ _EXACT_REPAIR_SLOTS = 32
 # position tile): 16 MiB of float32. It sets how many flagged spikes are
 # reduced together.
 _EXACT_REPAIR_ELEMENTS = 1 << 22
+# Largest rounding error, in nats of a spike's log intensity, that the linear
+# reduction accepts from forming its mark kernel by one matrix product; a spike
+# whose bound exceeds it is recomputed with the per-feature kernel.
+_EXPANDED_MARK_KERNEL_TOLERANCE = 1e-2
+# Fewest mark features for which that product is used. On an A100 it tied the
+# per-feature loop at 8 features and was slower at 4 (tetrodes), where the loop
+# is short and the exact recomputation of flagged spikes costs more than it
+# saves; it was 7% faster at 12 and 43% faster at 26-32.
+_EXPANDED_MARK_KERNEL_MIN_FEATURES = 9
+# Backends that use that product. On CPU it was 13% slower than the loop (26-32
+# features); TPU's HIGHEST float32 product is emulated in bfloat16 passes, which
+# the rounding bound does not cover.
+_EXPANDED_MARK_KERNEL_BACKENDS = frozenset({"gpu"})
 
 
 def _masked_logsumexp(values: jnp.ndarray) -> jnp.ndarray:
@@ -608,6 +624,127 @@ def _mark_kernel_peak(waveform_stds, n_features: int, mark_projections, dtype):
     return _compute_log_mark_kernel_gemm(origin, origin, waveform_stds)[0, 0]
 
 
+def _scaled_mark_offsets(features, center, waveform_stds, dtype):
+    """Bandwidth-scaled offsets of marks from a shared center, and their norms.
+
+    Parameters
+    ----------
+    features : jnp.ndarray, shape (n_spikes, n_features)
+    center : jnp.ndarray, shape (n_features,)
+    waveform_stds : jnp.ndarray, shape (n_features,) or (1,)
+        Shared bandwidths, clipped below at ``EPS``.
+    dtype : dtype
+
+    Returns
+    -------
+    offsets : jnp.ndarray, shape (n_spikes, n_features)
+        ``(features - center) / waveform_stds``.
+    sq_norms : jnp.ndarray, shape (n_spikes,)
+        Squared norms of the offsets.
+    overflowed : jnp.ndarray of bool, shape (n_spikes,)
+        Rows whose squared norm overflows, whose kernel entries the expanded
+        kernel masks.
+    """
+    offsets = (features.astype(dtype) - center) / jnp.clip(waveform_stds, min=EPS)
+    sq_norms = jnp.sum(offsets**2, axis=1)
+    return offsets, sq_norms, jnp.isposinf(sq_norms)
+
+
+def _expanded_log_mark_kernel(decoding, encoding, log_normalizer):
+    """Log Gaussian mark kernel from one matrix product of scaled offsets.
+
+    ``|e - d|^2 = |e|^2 + |d|^2 - 2 e.d`` replaces the per-feature loop of
+    ``_compute_log_mark_kernel_gemm``. It loses accuracy as the offsets grow
+    relative to the distance (see ``_expanded_mark_kernel_error_bound``), so it
+    only serves spikes whose bound is within tolerance.
+
+    Parameters
+    ----------
+    decoding, encoding : tuple of jnp.ndarray
+        ``_scaled_mark_offsets`` of each spike set against the same center.
+    log_normalizer : jnp.ndarray, shape ()
+        The kernel's value at zero distance.
+
+    Returns
+    -------
+    logK_mark : jnp.ndarray, shape (n_encoding_spikes, n_decoding_spikes)
+        ``-inf`` where either spike overflowed.
+    """
+    decoding_offsets, decoding_sq_norms, decoding_overflowed = decoding
+    encoding_offsets, encoding_sq_norms, encoding_overflowed = encoding
+    sq_dist = (
+        encoding_sq_norms[:, None]
+        + decoding_sq_norms[None, :]
+        - 2.0
+        * jnp.matmul(
+            encoding_offsets, decoding_offsets.T, precision=jax.lax.Precision.HIGHEST
+        )
+    )
+    # Rounding can push a near-zero distance below zero; the kernel peaks at 0.
+    sq_dist = jnp.where(
+        encoding_overflowed[:, None] | decoding_overflowed[None, :],
+        jnp.inf,
+        jnp.maximum(sq_dist, 0.0),
+    )
+    return log_normalizer - 0.5 * sq_dist
+
+
+def _expanded_mark_kernel_scale(n_features: int, dtype) -> float:
+    """Rounding coefficient of the expanded mark kernel.
+
+    With offsets ``e`` and ``d`` from a shared center, forming
+    ``|e|^2 + |d|^2 - 2 e.d`` in ``dtype`` (offsets within ``2u`` of exact,
+    norms and dot product within ``n_features * u`` each, ``u`` the unit
+    roundoff) errs from the exact squared distance by at most about
+    ``(2 n_features + 11) u (|e|^2 + |d|^2)``, using
+    ``|e - d|^2 <= 2 (|e|^2 + |d|^2)``. The log kernel errs by half that. The
+    returned ``(n_features + 4) * eps`` exceeds that half by a factor of at
+    least 1.45.
+    """
+    return (n_features + 4) * float(jnp.finfo(dtype).eps)
+
+
+def _expanded_mark_kernel_error_bound(
+    decoding_sq_norms, n_features: int, n_encoding: int, headroom, query_floor, dtype
+):
+    """Per-spike bound, in nats, on the expanded kernel's error in the intensity.
+
+    An entry's log kernel errs by at most ``k (|e|^2 + |d|^2)``, ``k`` the
+    ``_expanded_mark_kernel_scale``, which is at most ``k (2 s + 3 |d|^2)``
+    for squared distance ``s``. Entries with ``s`` up to the spike's reach
+    ``S`` err by at most ``k (2 S + 3 |d|^2)``. Every entry beyond ``S`` lies,
+    with or without its error, below its peak by more than
+    ``S (1/2 - 2 k) - 3 k |d|^2``. ``S`` is set so that ``n_encoding`` such
+    entries sum below the spike's floor at every position, where they cannot
+    change its term (see ``_log_marginal_floor``).
+
+    Parameters
+    ----------
+    decoding_sq_norms : jnp.ndarray, shape (n_decoding_spikes,)
+        ``|d|^2`` of each spike's scaled offset.
+    n_features : int
+    n_encoding : int
+        Encoding rows in the reduction.
+    headroom : jnp.ndarray, shape ()
+        Largest kernel peak above the per-bin floor:
+        ``max(mark_peak + position_peak - position_floor)``.
+    query_floor : jnp.ndarray, shape (n_decoding_spikes,)
+        Each spike's floor, ``log_background + log(eps)``.
+    dtype : dtype
+
+    Returns
+    -------
+    bound : jnp.ndarray, shape (n_decoding_spikes,)
+        Infinite or NaN where no bound holds.
+    """
+    scale = _expanded_mark_kernel_scale(n_features, dtype)
+    reach = jnp.maximum(
+        np.log(n_encoding) + headroom + 3.0 * scale * decoding_sq_norms - query_floor,
+        0.0,
+    ) / (0.5 - 2.0 * scale)
+    return scale * (2.0 * reach + 3.0 * decoding_sq_norms)
+
+
 def mark_projections(
     mark_stds: np.ndarray, mark_factors: np.ndarray
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
@@ -790,11 +927,20 @@ def _estimate_with_enc_chunking(
     spike is recomputed with a direct logsumexp over each encoding x position
     tile.
 
+    With one diagonal bandwidth shared by every kernel, at least
+    ``_EXPANDED_MARK_KERNEL_MIN_FEATURES`` features and a backend in
+    ``_EXPANDED_MARK_KERNEL_BACKENDS``, the linear reduction
+    forms mark kernels by one matrix product (``_expanded_log_mark_kernel``).
+    Each spike's intensity then errs by at most its
+    ``_expanded_mark_kernel_error_bound``; spikes whose bound exceeds
+    ``_EXPANDED_MARK_KERNEL_TOLERANCE`` nats are flagged too, and the direct
+    recomputation always uses the per-feature kernel.
+
     Returns
     -------
     log_joint : jnp.ndarray, shape (n_dec, n_pos)
-        Log joint mark intensity, exact above each spike's floor; ``-inf``
-        where it is zero.
+        Log joint mark intensity above each spike's floor, exact up to the
+        expanded kernel's tolerance; ``-inf`` where it is zero.
     """
     n_enc = encoding_spike_waveform_features.shape[0]
     n_dec = decoding_spike_waveform_features.shape[0]
@@ -880,29 +1026,71 @@ def _estimate_with_enc_chunking(
         )
         > query_floor
     )
+    # With one diagonal bandwidth shared by every kernel and enough features,
+    # on GPU, the linear reduction forms each tile's mark kernel by one matrix product
+    # of offsets from the encoding mean, which compiles and runs faster than
+    # the per-feature loop. Spikes whose rounding bound exceeds the tolerance
+    # are recomputed exactly.
+    expanded_marks = (
+        not per_kernel_marks
+        and mark_projections is None
+        and n_features >= _EXPANDED_MARK_KERNEL_MIN_FEATURES
+        and jax.default_backend() in _EXPANDED_MARK_KERNEL_BACKENDS
+    )
+    if expanded_marks:
+        center = jnp.mean(encoding_spike_waveform_features.astype(dtype), axis=0)
+        center = jnp.where(jnp.isfinite(center), center, 0.0)
+        encoding_offsets = _scaled_mark_offsets(
+            encoding_spike_waveform_features, center, waveform_stds, dtype
+        )
+        decoding_offsets = _scaled_mark_offsets(
+            decoding_spike_waveform_features, center, waveform_stds, dtype
+        )
+        error_bound = _expanded_mark_kernel_error_bound(
+            decoding_offsets[1],
+            n_features,
+            n_enc,
+            jnp.max(mark_peak + position_peak - position_floor),
+            query_floor,
+            dtype,
+        )
+        # An overflowed or NaN spike has no finite bound.
+        needs_exact_row = needs_exact_row | ~(
+            error_bound <= _EXPANDED_MARK_KERNEL_TOLERANCE
+        )
 
-    def encoding_tile(enc_idx, queries):
+    def encoding_tile(enc_idx, queries, expanded=False):
         requested_enc_start = enc_idx * enc_tile_size
         enc_start = jnp.minimum(requested_enc_start, n_enc - enc_tile_size)
-        marks = jax.lax.dynamic_slice_in_dim(
-            encoding_spike_waveform_features, enc_start, enc_tile_size
-        )
-        mark_stds = (
-            jax.lax.dynamic_slice_in_dim(waveform_stds, enc_start, enc_tile_size)
-            if per_kernel_marks
-            else waveform_stds
-        )
-        tile_projections = (
-            None
-            if mark_projections is None
-            else tuple(
-                jax.lax.dynamic_slice_in_dim(array, enc_start, enc_tile_size)
-                for array in mark_projections
+        if expanded:
+            log_mark = _expanded_log_mark_kernel(
+                queries,
+                tuple(
+                    jax.lax.dynamic_slice_in_dim(array, enc_start, enc_tile_size)
+                    for array in encoding_offsets
+                ),
+                mark_peak,
             )
-        )
-        log_mark = _compute_log_mark_kernel_gemm(
-            queries, marks, mark_stds, tile_projections
-        )
+        else:
+            marks = jax.lax.dynamic_slice_in_dim(
+                encoding_spike_waveform_features, enc_start, enc_tile_size
+            )
+            mark_stds = (
+                jax.lax.dynamic_slice_in_dim(waveform_stds, enc_start, enc_tile_size)
+                if per_kernel_marks
+                else waveform_stds
+            )
+            tile_projections = (
+                None
+                if mark_projections is None
+                else tuple(
+                    jax.lax.dynamic_slice_in_dim(array, enc_start, enc_tile_size)
+                    for array in mark_projections
+                )
+            )
+            log_mark = _compute_log_mark_kernel_gemm(
+                queries, marks, mark_stds, tile_projections
+            )
         weights = jax.lax.dynamic_slice_in_dim(log_w, enc_start, enc_tile_size)
         # Slice an overlapping final tile and mask its prefix, avoiding a
         # padded copy of the potentially very large precomputed matrix.
@@ -964,8 +1152,10 @@ def _estimate_with_enc_chunking(
         safe_position_peak = jnp.broadcast_to(_zero_if_neginf(position_peak), (n_pos,))
 
         def process_enc_chunk(enc_idx, numerator):
-            enc_start, log_mark, weights, positions = encoding_tile(
-                enc_idx, decoding_spike_waveform_features
+            enc_start, log_mark, weights, positions = (
+                encoding_tile(enc_idx, decoding_offsets, expanded=True)
+                if expanded_marks
+                else encoding_tile(enc_idx, decoding_spike_waveform_features)
             )
             # Zero-weight rows have zero position factors; NaN marks propagate.
             mark_factor = jnp.exp(log_mark - _zero_if_neginf(mark_peak) + shift)
@@ -1212,8 +1402,9 @@ def estimate_log_joint_mark_intensity(
     log_joint_mark_intensity : jnp.ndarray, shape (n_decoding_spikes, n_position_bins)
         ``logaddexp(log intensity, log_background)`` on both paths. A zero
         intensity (no support, zero rate) leaves the background. Values are exact
-        to float32 roundoff regardless of the other decoding spikes in the call;
-        ``NaN`` inputs propagate.
+        to float32 roundoff, or on GPU within 1e-2 nats for marks of 9 or
+        more features with shared bandwidths (see Notes), regardless of the other
+        decoding spikes in the call; ``NaN`` inputs propagate.
 
     Notes
     -----
@@ -1227,6 +1418,13 @@ def estimate_log_joint_mark_intensity(
     background far below the peaks, that spike is recomputed with a direct
     logsumexp. Under ``vmap`` the repair runs for every spike, so map over
     blocks with ``jax.lax.map`` instead.
+
+    On GPU, with at least 9 mark features and one shared diagonal bandwidth,
+    the GEMM path forms the mark kernel from one matrix product of bandwidth-scaled
+    offsets from the encoding mean, which is faster than a loop over features
+    but loses accuracy for marks far from that mean. Each spike gets a float32
+    rounding bound on its intensity, and spikes whose bound exceeds 1e-2 nats
+    are recomputed with the per-feature kernel.
 
     The module-level ``estimate_log_joint_mark_intensity`` name is rebound just
     below its definition to a jitted version with

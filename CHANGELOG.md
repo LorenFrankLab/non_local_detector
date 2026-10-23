@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Faster clusterless KDE for many-channel marks
+
+- **Changed:** on GPU, for marks with at least 9 features and one shared diagonal bandwidth (the default fit), `clusterless_kde`'s non-local reduction forms each tile's mark kernel with one matrix product, `|e|^2 + |d|^2 - 2 e.d` of bandwidth-scaled offsets from the encoding mean, instead of a loop over features. That expansion loses accuracy as the offsets grow, so every spike gets a float32 rounding bound on its intensity (about `(n_features + 4) * eps` times its squared offsets, plus a term covering the kernel entries that can reach its background). A spike whose bound exceeds 1e-2 nats is recomputed with the per-feature kernel, as are overflowed and NaN marks. Marks with fewer than 9 features, per-kernel bandwidths (`"merge"` compression), low-rank kernels, CPU and TPU are unchanged.
+  - On an A100, a full non-local prediction of an 11-shank recording with 26–32 features per shank (fold 0, block 10,000) took 1.52–1.53 s instead of 2.70 s warm, and its first call took 40.5–42.9 s instead of 62.1 s (two runs). 0.13% of spikes exceeded the bound, and recomputing them cost 0.08 s. Log likelihoods differ by at most 4.9e-4 (99.99th percentile 1.8e-4, at most 1.5e-6 relative), float32 rounding of the per-bin sums; without the bound they differed by the same amount on this recording, so the bound guards marks far from the encoding mean rather than typical recordings.
+  - With the shanks' marks truncated to 4, 8, 12 and 16 features, the product took 1.19, 1.20, 1.26 and 1.26 s warm against 1.09, 1.22, 1.35 and 1.50 s for the loop, which sets the 9-feature threshold. On tetrodes the loop is short, and recomputing the few flagged spikes in nearly every block costs more than the product saves.
+  - On CPU the product was 13% slower than the loop on the same recording (34.3 s against 30.3 s warm), so CPU keeps the loop. TPU's HIGHEST float32 product is emulated in bfloat16 passes, which the bound's float32 rounding argument does not cover.
+  - The compiled step holds one more encoding tile x query block temporary: 165 MiB instead of 89 MiB at 32 features and blocks of 10,000. It does not grow with the encoding count, and the recording's peak GPU memory stayed at 0.95 GB.
+  - A tighter bound is not practical: at 3e-3 nats 1.6% of that recording's spikes were recomputed and the step took 3.1 s; at 1e-3, 98%.
+
 ### Faster compilation of clusterless spike sums on GPU
 
 - **Changed:** off CPU, the deterministic sum of per-spike terms into time bins (`deterministic_segment_sum`, `deterministic_row_add`), used by `clusterless_kde`, `clusterless_gmm`, `clusterless_diffusion` and `clusterless_mark_glm`, compiles about 10x faster. It is now a Hillis-Steele segmented scan in a loop instead of `jax.lax.associative_scan`, and a scatter with unique indices adds each bin's total to the bins a block of spikes owns. Before, each block of spikes built an array the size of the whole output.
