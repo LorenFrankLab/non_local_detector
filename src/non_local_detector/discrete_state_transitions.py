@@ -19,7 +19,7 @@ from patsy import (  # type: ignore[import-untyped]
 from patsy.splines import BS  # type: ignore[import-untyped]
 from scipy.interpolate import BSpline  # type: ignore[import-untyped]
 from scipy.linalg import cho_factor, cho_solve  # type: ignore[import-untyped]
-from scipy.optimize import minimize, minimize_scalar  # type: ignore[import-untyped]
+from scipy.optimize import minimize  # type: ignore[import-untyped]
 from scipy.special import expit, logit, softmax, xlogy  # type: ignore[import-untyped]
 from scipy.stats import norm  # type: ignore[import-untyped]
 
@@ -945,24 +945,27 @@ class CovariateTransitionFit(NamedTuple):
     covariance: np.ndarray
 
 
-# REML searches the curvature-penalty strength over this grid of log10
-# strengths, then refines the best grid point within one decade to this
-# log10 tolerance. Above 1e6 the fitted curve is already its linear limit
+# REML scores one shared strength for every spline term on this grid of
+# log10 strengths, strongest first with each fit starting from the
+# next-stronger one, then climbs from the best grid point with L-BFGS-B over
+# each term's log10 strength, using the LAML's exact gradient, within the
+# grid's range. The grid spans that whole range because the LAML can have
+# maxima decades apart (one 13 nats higher three decades below a 0.2-nat
+# dip, in one test). Above 1e6 the fitted curve is already its linear limit
 # (transitions move by < 0.002) and the LAML is flat (within 4e-4 nats to
 # 1e7 in one test). From about 3e7 the inner fit stops converging (its
 # Hessian's condition number passes 1e14), so the LAML it gives is wrong:
-# by 0.2 nats at 3e8 and 37 at 1e10 in that test.
-# The grid reaches 1e-12 because the penalty is on the covariate rescaled
-# between the spline's boundaries: a boundary far beyond the data (e.g. set
-# by tracking glitches) moves the useful strengths down by decades, and the
-# LAML can have maxima there and near 1 (0.2 nats apart in one test).
-# Per-term searches around a current value scan down to the floor too.
+# by 0.2 nats at 3e8 and 37 at 1e10 in that test. The range reaches 1e-12
+# because the penalty is on the covariate rescaled between the spline's
+# boundaries: a boundary far beyond the data (e.g. set by tracking glitches)
+# moves the useful strengths down by decades.
 _REML_LOG10_FLOOR = -12.0
-_REML_LOG10_GRID = np.arange(_REML_LOG10_FLOOR, 6.5, 1.0)
-_REML_LOG10_TOLERANCE = 0.02
-# With several spline terms, REML then refines each term's strength in turn,
-# in at most this many sweeps over the terms.
-_REML_MAX_SWEEPS = 5
+_REML_LOG10_CEILING = 6.0
+_REML_LOG10_GRID = np.arange(_REML_LOG10_CEILING, _REML_LOG10_FLOOR - 1.0, -2.0)
+# L-BFGS-B stops when the LAML's projected gradient is below this, in nats
+# per unit of log strength, or after this many iterations.
+_REML_GRADIENT_TOLERANCE = 1e-4
+_REML_MAX_ITERATIONS = 50
 
 
 def estimate_non_stationary_state_transition_from_responses(
@@ -1472,6 +1475,42 @@ def _inverse_symmetric(matrix: np.ndarray) -> np.ndarray:
     return cho_solve(factor, np.eye(matrix.shape[0]))
 
 
+def _term_spectrum(term: np.ndarray) -> tuple[np.ndarray, int, float]:
+    """A curvature penalty's eigenvalues on its own columns, its rank and the
+    log pseudo-determinant of its block.
+
+    A range stretched by outliers puts genuine eigenvalues of the penalty at
+    1e-16 of its largest, among its null directions' round-off. Scaled by
+    its diagonal (a congruence, which keeps the rank) they sit near 1e-2, far
+    above round-off. The log pseudo-determinant of the scaled penalty plus
+    that of the scaling is exact for a full-rank penalty and otherwise off
+    by a constant, which does not depend on the strength.
+
+    Parameters
+    ----------
+    term : np.ndarray, shape (n_coefficients, n_coefficients)
+        One spline term's curvature penalty, zero outside its columns.
+
+    Returns
+    -------
+    eigenvalues : np.ndarray, shape (n_columns,)
+        Of the penalty on its columns, clipped at 0.
+    rank : int
+    log_pdet : float
+    """
+    columns = np.flatnonzero(np.any(term != 0.0, axis=0))
+    block = term[np.ix_(columns, columns)]
+    diagonal = np.diag(block)
+    scaled = block / np.sqrt(np.outer(diagonal, diagonal))
+    rank = int(np.linalg.matrix_rank(scaled, hermitian=True))
+    scaled_eigenvalues = np.linalg.eigvalsh(scaled)
+    log_pdet = float(
+        np.sum(np.log(scaled_eigenvalues[scaled_eigenvalues.size - rank :]))
+        + np.sum(np.log(diagonal))
+    )
+    return np.maximum(np.linalg.eigvalsh(block), 0.0), rank, log_pdet
+
+
 def _precision_log_pdet(
     penalties: np.ndarray, strengths: np.ndarray, l2_penalty: float
 ) -> float:
@@ -1505,35 +1544,79 @@ def _precision_log_pdet(
     log_pdet = 0.0
     n_term_columns = 0
     for strength, term in zip(strengths, penalties, strict=True):
-        columns = np.flatnonzero(np.any(term != 0.0, axis=0))
-        n_term_columns += columns.size
+        eigenvalues, rank, term_log_pdet = _term_spectrum(term)
+        n_term_columns += eigenvalues.size
         if l2_penalty > 0.0:
-            eigenvalues = np.linalg.eigvalsh(term[np.ix_(columns, columns)])
-            log_pdet += np.sum(
-                np.log(2.0 * (l2_penalty + strength * np.maximum(eigenvalues, 0.0)))
-            )
+            log_pdet += np.sum(np.log(2.0 * (l2_penalty + strength * eigenvalues)))
         else:
-            # A range stretched by outliers puts genuine eigenvalues of the
-            # penalty at 1e-16 of its largest, among its null directions'
-            # round-off. Scaled by its diagonal (a congruence, which keeps the
-            # rank) they sit near 1e-2, far above round-off. The log
-            # pseudo-determinant of the scaled penalty plus that of the
-            # scaling is exact for a full-rank penalty and otherwise off by a
-            # constant in the strength, which the LAML's comparisons cancel.
-            block = term[np.ix_(columns, columns)]
-            diagonal = np.diag(block)
-            scaled = block / np.sqrt(np.outer(diagonal, diagonal))
-            rank = np.linalg.matrix_rank(scaled, hermitian=True)
-            scaled_eigenvalues = np.linalg.eigvalsh(scaled)
-            log_pdet += (
-                rank * np.log(2.0 * strength)
-                + np.sum(np.log(scaled_eigenvalues[scaled_eigenvalues.size - rank :]))
-                + np.sum(np.log(diagonal))
-            )
+            log_pdet += rank * np.log(2.0 * strength) + term_log_pdet
     if l2_penalty > 0.0:
         # Penalized columns outside every spline term carry the L2 penalty.
         log_pdet += (n_coefficients - 1 - n_term_columns) * np.log(2.0 * l2_penalty)
     return float(log_pdet)
+
+
+def _laml_gradient(
+    coefficients: np.ndarray,
+    hessian: np.ndarray,
+    strengths: np.ndarray,
+    blocks: list,
+    prior_per_bin: jnp.ndarray,
+    penalties: np.ndarray,
+    l2_penalty: float,
+) -> np.ndarray:
+    """Gradient of one row's LAML in the log of each term's strength.
+
+    The LAML is ``-L(b) + 0.5 n_free log|Q|+ - 0.5 log|H|`` at the fit ``b``,
+    which moves with the strengths. ``L``'s own gradient vanishes there, so
+    ``d/d ln lambda_j`` is ``-lambda_j b' S_j b + 0.5 n_free d log|Q|+ -
+    0.5 tr(H^-1 dH)``, where ``dH`` is the penalty's ``2 lambda_j S_j`` plus
+    the data Hessian's change along ``db = -H^-1 2 lambda_j S_j b`` (``S_j``
+    applied to each logit). Call with JAX in float64.
+
+    Parameters
+    ----------
+    coefficients : np.ndarray, shape (n_coefficients, n_states - 1)
+        The fit at ``strengths``.
+    hessian : np.ndarray, shape (n_parameters, n_parameters)
+        :func:`_blocked_hessian` at the fit, positive definite.
+    strengths : np.ndarray, shape (n_terms,)
+    blocks, prior_per_bin
+        From :func:`_row_problem`.
+    penalties : np.ndarray, shape (n_terms, n_coefficients, n_coefficients)
+    l2_penalty : float
+
+    Returns
+    -------
+    gradient : np.ndarray, shape (n_terms,)
+    """
+    beta = np.ravel(coefficients)
+    n_free = beta.size // penalties.shape[-1]
+    inverse = _inverse_symmetric(hessian)
+    device_beta = jnp.asarray(beta)
+    gradient = np.empty(len(strengths))
+    for term, (strength, penalty) in enumerate(zip(strengths, penalties, strict=True)):
+        eigenvalues, rank, _ = _term_spectrum(penalty)
+        log_pdet_slope = (
+            np.sum(strength * eigenvalues / (l2_penalty + strength * eigenvalues))
+            if l2_penalty > 0.0
+            else rank
+        )
+        penalty_change = 2.0 * strength * np.kron(penalty, np.eye(n_free))
+        direction = jnp.asarray(-inverse @ (penalty_change @ beta))
+        data_change = sum(
+            _block_hessian_change(
+                device_beta, direction, design, response, prior_per_bin
+            )
+            for design, response in blocks
+        )
+        hessian_change = penalty_change + np.asarray(data_change)
+        gradient[term] = (
+            -0.5 * beta @ penalty_change @ beta
+            + 0.5 * n_free * log_pdet_slope
+            - 0.5 * np.sum(inverse * hessian_change.T)
+        )
+    return gradient
 
 
 def _reml_row(
@@ -1547,12 +1630,13 @@ def _reml_row(
 ) -> tuple[np.ndarray, np.ndarray]:
     """One row's curvature-penalty strengths maximizing its LAML.
 
-    The strengths of all spline terms are first searched together, as one
-    shared strength; with several terms each is then searched in turn,
-    around its current value with the others fixed, until none moves by more
-    than the search tolerance. A search keeps its starting value unless it
-    finds a higher LAML, so the LAML never decreases. Call with JAX in
-    float64. See :func:`_fit_covariate_transition`.
+    One strength shared by every spline term is scored on
+    ``_REML_LOG10_GRID``, strongest first with each fit starting from the
+    next-stronger one; L-BFGS-B then climbs from the best grid point over
+    each term's log strength with :func:`_laml_gradient`, each fit starting
+    from the previous one. The highest LAML evaluated is returned, so it is
+    never below the grid's best. Call with JAX in float64. See
+    :func:`_fit_covariate_transition`.
 
     Parameters
     ----------
@@ -1578,108 +1662,74 @@ def _reml_row(
     """
     n_terms, n_coefficients = penalties.shape[:2]
     n_free = np.size(coefficients) // n_coefficients
-    fits: dict[tuple, tuple[np.ndarray, float]] = {}
+    # log10 strengths -> (fit, LAML, Hessian at the fit)
+    fits: dict[tuple, tuple[np.ndarray, float, np.ndarray]] = {}
 
-    def laml(log10_strengths: np.ndarray, start: np.ndarray) -> float:
+    def laml(log10_strengths: np.ndarray, start: np.ndarray) -> tuple:
         key = tuple(np.asarray(log10_strengths, dtype=np.float64))
-        if key in fits:
-            return fits[key][1]
-        strengths = 10.0 ** np.asarray(log10_strengths, dtype=np.float64)
-        beta = np.reshape(
-            fit_row(start, strengths, warn=False), (n_coefficients, n_free)
-        )
-        row_penalty = penalty(strengths)
-        log_pdet = n_free * _precision_log_pdet(penalties, strengths, l2_penalty)
-        sign, log_det = np.linalg.slogdet(
-            _blocked_hessian(beta, blocks, prior_per_bin, row_penalty)
-        )
-        value = (
-            -_blocked_loss(beta, blocks, prior_per_bin, row_penalty)
-            + 0.5 * log_pdet
-            - 0.5 * log_det
-        )
-        # A singular or indefinite Hessian (e.g. a row without expected
-        # transitions) has no Laplace approximation.
-        if sign <= 0 or not np.isfinite(value):
-            value = -np.inf
-        fits[key] = (beta, value)
-        return value
-
-    def search(
-        point: Callable[[float], np.ndarray], grid: np.ndarray, start: np.ndarray
-    ) -> float:
-        """The log10 strength ``x`` maximizing ``laml(point(x))``: a grid,
-        strongest first with each fit starting from the next-stronger one,
-        then a bounded refinement within a decade of the best."""
-        scores: dict[float, tuple] = {}
-
-        def score(x: float, start: np.ndarray) -> float:
-            value = laml(point(x), start)
-            scores[float(x)] = tuple(point(x))
-            return value
-
-        for x in np.sort(grid)[::-1]:
-            score(x, start)
-            start = fits[scores[float(x)]][0]
-
-        def best() -> float:
-            return max(scores, key=lambda x: fits[scores[x]][1])
-
-        if not np.isfinite(fits[scores[best()]][1]):
-            # No strength has a Laplace approximation: keep the strongest
-            # (searched first), whose curve is flattest.
-            return best()
-
-        # When the weakest strength searched scores best, scan every decade
-        # to the floor: the LAML can dip and rise again (a 0.2-nat dip hid a
-        # maximum 13 nats higher three decades down).
-        lowest = float(np.min(grid))
-        if best() == lowest:
-            while lowest > _REML_LOG10_FLOOR:
-                above, lowest = lowest, lowest - 1.0
-                score(lowest, fits[scores[above]][0])
-        best_start = fits[scores[best()]][0]
-        minimize_scalar(
-            lambda x: -score(x, best_start),
-            bounds=(max(best() - 1.0, lowest), min(best() + 1.0, float(np.max(grid)))),
-            method="bounded",
-            options={"xatol": _REML_LOG10_TOLERANCE},
-        )
-        return best()
+        if key not in fits:
+            strengths = 10.0 ** np.asarray(key)
+            beta = np.reshape(
+                fit_row(start, strengths, warn=False), (n_coefficients, n_free)
+            )
+            row_penalty = penalty(strengths)
+            hessian = _blocked_hessian(beta, blocks, prior_per_bin, row_penalty)
+            sign, log_det = np.linalg.slogdet(hessian)
+            value = (
+                -_blocked_loss(beta, blocks, prior_per_bin, row_penalty)
+                + 0.5 * n_free * _precision_log_pdet(penalties, strengths, l2_penalty)
+                - 0.5 * log_det
+            )
+            # A singular or indefinite Hessian (e.g. a row without expected
+            # transitions) has no Laplace approximation.
+            if sign <= 0 or not np.isfinite(value):
+                value = -np.inf
+            fits[key] = (beta, value, hessian)
+        return key
 
     start = np.reshape(coefficients, (n_coefficients, n_free))
-    shared = search(lambda x: np.full(n_terms, x), _REML_LOG10_GRID, start)
-    log10_strengths = np.full(n_terms, shared)
-    if n_terms > 1:
-        for _ in range(_REML_MAX_SWEEPS):
-            previous = log10_strengths.copy()
-            for term in range(n_terms):
+    for x in _REML_LOG10_GRID:
+        start = fits[laml(np.full(n_terms, x), start)][0]
+    best = max(fits, key=lambda key: fits[key][1])
+    if not np.isfinite(fits[best][1]):
+        # No strength has a Laplace approximation: keep the strongest
+        # (scored first), whose curve is flattest.
+        best = next(iter(fits))
+        return fits[best][0], 10.0 ** np.asarray(best)
 
-                def point(
-                    x: float,
-                    term: int = term,
-                    base: np.ndarray = log10_strengths.copy(),
-                ) -> np.ndarray:
-                    moved = base.copy()
-                    moved[term] = x
-                    return moved
+    warm = [fits[best][0]]
 
-                current = log10_strengths[term]
-                # Within two decades of the current value, which is on the
-                # grid so the search never returns a lower LAML.
-                grid = np.unique(
-                    np.clip(
-                        current + np.arange(-2.0, 3.0),
-                        _REML_LOG10_FLOOR,
-                        _REML_LOG10_GRID[-1],
-                    )
-                )
-                log10_strengths = point(
-                    search(point, grid, fits[tuple(log10_strengths)][0])
-                )
-            if np.max(np.abs(log10_strengths - previous)) < _REML_LOG10_TOLERANCE:
-                break
-    return fits[tuple(log10_strengths)][0], 10.0**log10_strengths
+    def objective(log10_strengths: np.ndarray) -> tuple[float, np.ndarray]:
+        key = laml(log10_strengths, warm[0])
+        beta, value, hessian = fits[key]
+        if not np.isfinite(value):
+            return np.inf, np.zeros(n_terms)
+        warm[0] = beta
+        gradient = _laml_gradient(
+            beta,
+            hessian,
+            10.0 ** np.asarray(key),
+            blocks,
+            prior_per_bin,
+            penalties,
+            l2_penalty,
+        )
+        return -value, -np.log(10.0) * gradient
+
+    minimize(
+        objective,
+        np.asarray(best),
+        jac=True,
+        method="L-BFGS-B",
+        bounds=[(_REML_LOG10_FLOOR, _REML_LOG10_CEILING)] * n_terms,
+        options={
+            "maxiter": _REML_MAX_ITERATIONS,
+            "ftol": 0.0,
+            "gtol": _REML_GRADIENT_TOLERANCE * np.log(10.0),
+        },
+    )
+    best = max(fits, key=lambda key: fits[key][1])
+    return fits[best][0], 10.0 ** np.asarray(best)
 
 
 def _fit_covariate_row(
@@ -2002,6 +2052,23 @@ def _block_hessian(
 
 _jit_block_loss = jax.jit(_block_loss)
 _block_loss_and_gradient = jax.jit(jax.value_and_grad(_block_loss))
+
+
+@jax.jit
+def _block_hessian_change(
+    coefficients: jnp.ndarray,
+    direction: jnp.ndarray,
+    design_matrix: jnp.ndarray,
+    response: jnp.ndarray,
+    prior_per_bin: jnp.ndarray,
+) -> jnp.ndarray:
+    """Derivative of :func:`_block_hessian` along ``direction`` in the
+    coefficients, shape (n_parameters, n_parameters)."""
+    return jax.jvp(
+        lambda values: _block_hessian(values, design_matrix, response, prior_per_bin),
+        (coefficients,),
+        (direction,),
+    )[1]
 
 
 def _transition_blocks(

@@ -591,6 +591,82 @@ def _assert_reml_matches_the_grid_best(design, response, ridge: float) -> None:
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("ridge", [0.1, 0.0])
+@pytest.mark.parametrize("n_terms", [1, 2])
+def test_laml_gradient_matches_finite_differences(n_terms, ridge):
+    """The LAML's exact gradient in each term's log strength, which follows
+    the fit as it moves with the strengths, matches central differences of
+    the reference LAML over refits."""
+    from non_local_detector.discrete_state_transitions import (
+        _blocked_hessian,
+        _float64_jax,
+        _laml_gradient,
+        _penalty_matrix,
+        _transition_blocks,
+        get_transition_prior,
+    )
+    from non_local_detector.discrete_state_transitions import (
+        _row_problem as row_blocks,
+    )
+
+    if n_terms == 1:
+        _, _, design, _, response = _row_problem(seed=8, n_time=3_000)
+    else:
+        design, response = _two_term_problem(seed=35, n_time=3_000)
+    design_matrix = np.asarray(design, dtype=float)
+    penalties = _smoothness_matrix(design.design_info)
+    strengths = np.array([30.0, 0.01])[:n_terms]
+    start = np.zeros((design.shape[1], N_STATES, N_STATES - 1))
+    row = 0
+
+    def refit(values):
+        return _fit_covariate_transition(
+            start,
+            design_matrix,
+            response,
+            smoothness=np.broadcast_to(values, (N_STATES, n_terms)),
+            transition_regularization=ridge,
+            smoothness_matrix=penalties,
+            compute_covariance=False,
+        ).coefficients[:, row]
+
+    def laml(values):
+        return _laml(
+            design_matrix[:-1],
+            response[:, row],
+            refit(values),
+            values,
+            penalties,
+            ridge,
+        )
+
+    coefficients = refit(strengths)
+    with _float64_jax():
+        blocks, prior_per_bin = row_blocks(
+            _transition_blocks(design_matrix[:-1]),
+            response[:, row, :],
+            get_transition_prior(1.0, 0.0, N_STATES)[row],
+        )
+        hessian = _blocked_hessian(
+            coefficients,
+            blocks,
+            prior_per_bin,
+            _penalty_matrix(design.shape[1], ridge, strengths, penalties),
+        )
+        gradient = _laml_gradient(
+            coefficients, hessian, strengths, blocks, prior_per_bin, penalties, ridge
+        )
+
+    step = 1e-3
+    expected = [
+        (laml(strengths * np.exp(step * unit)) - laml(strengths * np.exp(-step * unit)))
+        / (2.0 * step)
+        for unit in np.eye(n_terms)
+    ]
+    np.testing.assert_allclose(gradient, expected, rtol=1e-3, atol=1e-3)
+
+
+@pytest.mark.unit
 class TestRemlSmoothness:
     @pytest.mark.parametrize(
         ("n_time", "ridge"),
