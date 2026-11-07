@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Results as xarray
+
+- **Changed:** `ContFragSortedSpikesClassifier.get_posterior` and `ContFragClusterlessClassifier.get_posterior` return the results' `acausal_state_probabilities` with the dimension renamed `state` (and the states' `environments` and `encoding_groups` along it), instead of unstacking the whole posterior into a dense `(time, state, *position)` array and summing it. The values agree to float32 rounding (at most 1.8e-7 on 1-D and 2-D test decodes), and compact checkpointed results, which have no `acausal_posterior`, now work. A dataset without `acausal_state_probabilities` (every result has one) raises `KeyError`; the `DataError` for a `state_bins` index without a position level is gone with the unstack.
+
 ### One input step, and tracking coverage at decode
 
 - **Added:** `predict`, `most_likely_sequence` and `compute_log_likelihood` take `valid_position_intervals`, shape `(n_intervals, 2)`, as `fit` does. A bin that owns a time more than half a position sample outside the intervals decodes as missing, whole, and `is_missing` says so. They used to interpolate position across a gap `fit` refuses: on a simulated 120-s recording with tracking dropped from 40 to 80 s, the gap's mean state probabilities went from 0.994 Local with full tracking to 0.990 Non-Local Continuous, with no warning and `is_missing` False. With the intervals the gap's bins are missing and the states follow the transitions to their steady state (0.57 Local, 0.12 Non-Local Continuous). A model that reads no position ignores the argument. Saved files do not change.

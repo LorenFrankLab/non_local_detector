@@ -4,13 +4,11 @@ Two-state models, for sorted spikes and clusterless data, that distinguish
 replay that moves continuously through space from fragmented replay.
 """
 
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import xarray as xr
 
-from non_local_detector._position_dims import get_position_dims
-from non_local_detector.exceptions import DataError
 from non_local_detector.models._defaults import (
     _initialize_params,
     _ModelDefaults,
@@ -36,62 +34,28 @@ __all__ = [
 ]
 
 
-def _state_probabilities_from_results(results: xr.Dataset) -> xr.DataArray:
-    """Marginalize the acausal posterior over position to per-state probabilities.
-
-    Unstacks the ``state_bins`` MultiIndex and sums over every position
-    dimension, leaving ``(time, state)``. Position dims are those named
-    ``position`` (1D) or ending in ``_position`` (``x_position``/``y_position``
-    for 2D, ``z_position`` and beyond, or ``dim{i}_position`` past six
-    dimensions), matching the names ``convert_results_to_xarray`` assigns.
-
-    Raises
-    ------
-    DataError
-        If no position dimension is present (``unstacked.sum([])`` would
-        otherwise silently return the full per-bin array).
-    """
-    unstacked = results.acausal_posterior.unstack("state_bins")
-    position_dims = get_position_dims(unstacked)
-    if not position_dims:
-        msg = (
-            "get_posterior found no position dimension to marginalize over; "
-            f"acausal_posterior unstacked to dims {tuple(unstacked.dims)}. "
-            "Expected a dim named 'position' or ending in '_position'."
-        )
-        raise DataError(msg)
-    return cast("xr.DataArray", unstacked.sum(position_dims))
-
-
 class _ContFragResultsMixin:
     """Results helpers shared by the continuous/fragmented classifiers."""
 
     @staticmethod
     def get_posterior(results: xr.Dataset) -> xr.DataArray:
-        """Extract posterior probabilities for continuous vs fragmented states.
+        """Probability of each state (continuous vs. fragmented) at each time.
 
-        This method extracts and sums the posterior probabilities across all
-        position bins to get the overall probability of each state (continuous
-        vs fragmented) at each time point. Every position dimension is
-        collapsed: the dim named ``position`` (1D) plus any dim whose name ends
-        in ``_position`` (``x_position``/``y_position`` for 2D, ``z_position``
-        and beyond for 3-6D, or ``dim{i}_position`` past six dimensions).
+        The results' ``acausal_state_probabilities``, the acausal posterior
+        summed over each state's position bins, with its ``states``
+        dimension renamed ``state`` to match the level of the
+        ``acausal_posterior`` ``state_bins`` index.
 
         Parameters
         ----------
         results : xr.Dataset
-            Results dataset from model prediction containing acausal_posterior
-            with dimensions (time, state_bins) where state_bins combines
-            discrete states and position bins.
+            Output of ``predict`` or ``estimate_parameters``.
 
         Returns
         -------
         xr.DataArray, shape (n_time, n_states)
-            Posterior probabilities for each state at each time point,
-            with dimensions (time, state) where states are
-            [Continuous, Fragmented]. The state dim is named ``state``
-            (singular), matching the MultiIndex level name on
-            ``acausal_posterior``.
+            Dimensions ``(time, state)``; the states are [Continuous,
+            Fragmented].
 
         Examples
         --------
@@ -99,7 +63,7 @@ class _ContFragResultsMixin:
         >>> state_probs = classifier.get_posterior(results)
         >>> continuous_prob = state_probs.sel(state='Continuous')
         """
-        return _state_probabilities_from_results(results)
+        return results["acausal_state_probabilities"].rename(states="state")
 
 
 class ContFragSortedSpikesClassifier(_ContFragResultsMixin, SortedSpikesDetector):

@@ -6,7 +6,6 @@ logic is tested via the base class tests.
 """
 
 import numpy as np
-import pandas as pd
 import pytest
 import xarray as xr
 
@@ -54,15 +53,25 @@ def _make_cont_frag_results(
     Returns
     -------
     xr.Dataset
-        Dataset with ``acausal_posterior`` (time, state_bins).
+        Dataset with ``acausal_posterior`` (time, state_bins) and
+        ``acausal_state_probabilities`` (time, states), its sum over each
+        state's bins.
     """
     mesh = np.meshgrid(*position_grid.values(), indexing="ij")
     position_columns = {
         name: grid.ravel() for name, grid in zip(position_grid, mesh, strict=False)
     }
-    return make_state_bins_results(
+    results = make_state_bins_results(
         state_names, position_columns, n_time=n_time, seed=seed
     )
+    state_probabilities = (
+        results["acausal_posterior"]
+        .groupby("state")
+        .sum()
+        .rename(state="states")
+        .sel(states=list(state_names))
+    )
+    return results.assign(acausal_state_probabilities=state_probabilities)
 
 
 @pytest.mark.unit
@@ -142,7 +151,7 @@ class TestVariantSharedDefaults:
 
 @pytest.mark.unit
 class TestContFragGetPosterior:
-    """``get_posterior`` must marginalize all position dims across env shapes."""
+    """``get_posterior`` gives the per-state probabilities with a ``state`` dim."""
 
     @pytest.mark.parametrize(
         "position_grid",
@@ -161,11 +170,11 @@ class TestContFragGetPosterior:
             ),
         ],
     )
-    def test_cont_frag_get_posterior_collapses_all_position_dims(self, position_grid):
-        """``get_posterior`` marginalizes every position dim regardless of name.
+    def test_cont_frag_get_posterior_is_the_state_probabilities(self, position_grid):
+        """``get_posterior`` is the posterior summed over each state's bins.
 
-        Covers 1D (``position``), 2D (``x_position``/``y_position``), and the
-        >6D fallback (``dim{i}_position``), returning ``(time, state)`` with the
+        Over 1D (``position``), 2D (``x_position``/``y_position``) and >6D
+        (``dim{i}_position``) grids it returns ``(time, state)`` with the
         state dim named ``state`` so the documented ``sel(state=...)`` keeps
         working.
         """
@@ -186,33 +195,13 @@ class TestContFragGetPosterior:
             assert not any(
                 d == "position" or d.endswith("_position") for d in state_probs.dims
             )
+            # The posterior summed over each state's bins.
+            expected = results["acausal_posterior"].groupby("state").sum()
+            xr.testing.assert_allclose(
+                state_probs.transpose("time", "state"),
+                expected.transpose("time", "state"),
+            )
             # Each time row sums to ~1 (probability marginalized over space).
             np.testing.assert_allclose(state_probs.sum("state").values, 1.0, atol=1e-10)
             # The documented selection API keeps working.
             assert state_probs.sel(state="Continuous").shape == (n_time,)
-
-    def test_cont_frag_get_posterior_raises_without_position_dim(self):
-        """If no dim names a position, the marginalization target is empty;
-        ``unstacked.sum([])`` would silently return the full per-bin array, so
-        the method must instead raise rather than produce a wrong-shaped result.
-        """
-        n_time = 4
-        # A MultiIndex over ("state", "foo") — "foo" is not a position dim.
-        mindex = pd.MultiIndex.from_arrays(
-            [
-                np.array(["Continuous", "Continuous", "Fragmented", "Fragmented"]),
-                np.array([0.0, 1.0, 0.0, 1.0]),
-            ],
-            names=("state", "foo"),
-        )
-        raw = np.random.default_rng(0).random((n_time, len(mindex)))
-        posterior = raw / raw.sum(axis=1, keepdims=True)
-        mindex_coords = xr.Coordinates.from_pandas_multiindex(mindex, "state_bins")
-        results = xr.Dataset(
-            data_vars={"acausal_posterior": (("time", "state_bins"), posterior)},
-            coords={"time": np.arange(n_time), **mindex_coords},
-        )
-
-        for cls in (ContFragSortedSpikesClassifier, ContFragClusterlessClassifier):
-            with pytest.raises(ValueError, match="no position dimension"):
-                cls.get_posterior(results)

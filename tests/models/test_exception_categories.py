@@ -7,17 +7,14 @@ and ``DataError`` by category; none of these paths may raise a bare
 
 import numpy as np
 import pytest
-import xarray as xr
 
 from non_local_detector import (
-    ContFragSortedSpikesClassifier,
     Environment,
     SortedSpikesDecoder,
     time_edges_from_centers,
 )
 from non_local_detector.exceptions import (
     ConfigurationError,
-    DataError,
     NotFittedError,
     ValidationError,
 )
@@ -160,20 +157,6 @@ def test_covariate_length_mismatch_is_a_validation_error():
 def test_unknown_set_params_key_is_a_validation_error():
     with pytest.raises(ValidationError, match="Invalid parameter"):
         _decoder().set_params(not_a_parameter=1)
-
-
-@pytest.mark.unit
-def test_cont_frag_posterior_without_position_dim_is_a_data_error():
-    import pandas as pd
-
-    mindex = pd.MultiIndex.from_product([["a", "b"], [0, 1]], names=("state", "foo"))
-    mindex_coords = xr.Coordinates.from_pandas_multiindex(mindex, "state_bins")
-    results = xr.Dataset(
-        {"acausal_posterior": (("time", "state_bins"), np.full((3, 4), 0.25))},
-        coords={"time": np.arange(3), **mindex_coords},
-    )
-    with pytest.raises(DataError, match="no position dimension"):
-        ContFragSortedSpikesClassifier.get_posterior(results)
 
 
 # -- return_outputs collections ---------------------------------------------
