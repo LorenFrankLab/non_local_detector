@@ -233,13 +233,6 @@ if sortingview_available():
             y_width,
         ) = get_base_track_information(posterior)
         validate_grid_within_uint16(x_count, y_count)
-        grid = {
-            "x_count": x_count,
-            "x_min": x_min,
-            "x_width": x_width,
-            "y_min": y_min,
-            "y_width": y_width,
-        }
 
         total_frame_count = len(posterior.time)
         final_frame_bounds = np.zeros(total_frame_count, dtype=np.uint8)
@@ -258,7 +251,12 @@ if sortingview_available():
                 time=slice(frames_done, frames_done + frame_step_size)
             )
             observations, positions, observations_per_frame = extract_slice_data(
-                base_slice, **grid
+                base_slice,
+                x_count=x_count,
+                x_min=x_min,
+                x_width=x_width,
+                y_min=y_min,
+                y_width=y_width,
             )
             final_frame_bounds[
                 frames_done : frames_done + len(observations_per_frame)
