@@ -117,9 +117,9 @@ def align_tracking_to_results(
         if name not in results.coords:
             msg = f"Result coordinates must include {name}; retain the saved bin bounds"
             raise ValidationError(msg)
-    center = np.asarray(results.time, dtype=float)
-    start = np.asarray(results.time_bin_start, dtype=float)
-    stop = np.asarray(results.time_bin_end, dtype=float)
+    center = np.asarray(results["time"], dtype=float)
+    start = np.asarray(results["time_bin_start"], dtype=float)
+    stop = np.asarray(results["time_bin_end"], dtype=float)
     if (
         center.ndim != 1
         or start.shape != center.shape
@@ -134,7 +134,7 @@ def align_tracking_to_results(
         )
         raise ValidationError(msg)
     missing = (
-        np.asarray(results.is_missing, dtype=bool)
+        np.asarray(results["is_missing"], dtype=bool)
         if "is_missing" in results
         else np.zeros(len(center), bool)
     )

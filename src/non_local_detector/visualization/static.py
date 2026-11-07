@@ -171,16 +171,16 @@ def plot_non_local_model(
         Upper color limit of the posterior heatmap, by default 0.25.
     """
     if time_slice is None:
-        time_slice = slice(results.time.values[0], results.time.values[-1])
+        time_slice = slice(results["time"].values[0], results["time"].values[-1])
 
     env = detector.environments_[0]
     neuron_sort_ind, cell_label = _unit_order(detector, len(spike_times))
 
     state_names = detector.state_space_.state_names
-    acausal_state_probabilities = results.sel(
-        time=time_slice
-    ).acausal_state_probabilities.values
-    results_time = results.sel(time=time_slice).time.values
+    acausal_state_probabilities = (
+        results["acausal_state_probabilities"].sel(time=time_slice).values
+    )
+    results_time = results["time"].sel(time=time_slice).values
 
     _, axes = plt.subplots(
         4,

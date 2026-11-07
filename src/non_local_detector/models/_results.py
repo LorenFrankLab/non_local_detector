@@ -150,7 +150,7 @@ def label_checkpointed_result(
         dataset = dataset.assign_coords(
             time_bin_end_inclusive=(
                 "time",
-                np.asarray(dataset.source_row)
+                np.asarray(dataset["source_row"])
                 == int(dataset.attrs["recording_rows"]) - 1,
             )
         )

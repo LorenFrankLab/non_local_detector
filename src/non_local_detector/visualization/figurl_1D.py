@@ -149,7 +149,7 @@ if sortingview_available():
         ):
             probability_view.add_line_series(
                 name=state,
-                t=np.asarray(results.time),
+                t=results["time"].values,
                 y=np.asarray(probability, dtype=np.float32),
                 color=color,
                 width=1,
@@ -157,17 +157,17 @@ if sortingview_available():
 
         speed_view = vv.TimeseriesGraph().add_line_series(
             name="Speed [cm/s]",
-            t=np.asarray(results.time),
+            t=results["time"].values,
             y=np.asarray(speed, dtype=np.float32),
             color="black",
             width=1,
         )
         multiunit_firing_rate = get_multiunit_firing_rate(
-            spike_times, results.time.values
+            spike_times, results["time"].values
         )
         multiunit_firing_rate_view = vv.TimeseriesGraph().add_line_series(
             name="Multiunit Rate [spikes/s]",
-            t=np.asarray(results.time.values),
+            t=results["time"].values,
             y=np.asarray(multiunit_firing_rate, dtype=np.float32),
             color="black",
             width=1,

@@ -142,18 +142,14 @@ if sortingview_available():
         base_probabilities: xr.DataArray,
     ) -> tuple[int, float, float, int, float, float]:
         """Return the x/y bin counts, minima and widths of the base track."""
-        x_count = len(base_probabilities.x_position)
-        y_count = len(base_probabilities.y_position)
-        x_min = np.min(base_probabilities.x_position).item()
-        y_min = np.min(base_probabilities.y_position).item()
-        x_width = round(
-            (np.max(base_probabilities.x_position).item() - x_min) / (x_count - 1),
-            6,
-        )
-        y_width = round(
-            (np.max(base_probabilities.y_position).item() - y_min) / (y_count - 1),
-            6,
-        )
+        x_position = base_probabilities["x_position"].values
+        y_position = base_probabilities["y_position"].values
+        x_count = len(x_position)
+        y_count = len(y_position)
+        x_min = x_position.min().item()
+        y_min = y_position.min().item()
+        x_width = round((x_position.max().item() - x_min) / (x_count - 1), 6)
+        y_width = round((y_position.max().item() - y_min) / (y_count - 1), 6)
         return (x_count, x_min, x_width, y_count, y_min, y_width)
 
     def extract_slice_data(
@@ -234,7 +230,7 @@ if sortingview_available():
         ) = get_base_track_information(posterior)
         validate_grid_within_uint16(x_count, y_count)
 
-        total_frame_count = len(posterior.time)
+        total_frame_count = posterior.sizes["time"]
         final_frame_bounds = np.zeros(total_frame_count, dtype=np.uint8)
         # intentionally oversized preallocation--will trim later
         # Note: By definition there can't be more than 255 observations per frame (since we drop any observation
@@ -496,10 +492,10 @@ if sortingview_available():
             env.is_track_interior_.ravel()
         ]
         if posterior is None:
-            posterior = get_position_posterior(results.acausal_posterior)
+            posterior = get_position_posterior(results["acausal_posterior"])
         place_bin_size = (
-            posterior.x_position.values[1] - posterior.x_position.values[0],
-            posterior.y_position.values[1] - posterior.y_position.values[0],
+            posterior["x_position"].values[1] - posterior["x_position"].values[0],
+            posterior["y_position"].values[1] - posterior["y_position"].values[0],
         )
         decode_view = create_2D_decode_view(
             position_time=position_time,
@@ -528,7 +524,7 @@ if sortingview_available():
         ):
             probability_view.add_line_series(
                 name=state,
-                t=np.asarray(results.time),
+                t=results["time"].values,
                 y=np.asarray(probability, dtype=np.float32),
                 color=color,
                 width=1,
@@ -546,12 +542,12 @@ if sortingview_available():
             msg = "spike_times is required for multiunit firing rate visualization"
             raise ValueError(msg)
         multiunit_firing_rate = get_multiunit_firing_rate(
-            spike_times, results.time.values
+            spike_times, results["time"].values
         )
 
         multiunit_firing_rate_view = vv.TimeseriesGraph().add_line_series(
             name="Multiunit Rate [spikes/s]",
-            t=np.asarray(results.time.values),
+            t=results["time"].values,
             y=np.asarray(multiunit_firing_rate, dtype=np.float32),
             color="black",
             width=1,

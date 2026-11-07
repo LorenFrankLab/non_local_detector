@@ -167,7 +167,7 @@ def _spatial_posterior_for_movie(
     xr.DataArray, shape (n_time, n_x_bins, n_y_bins)
     """
     return get_position_posterior(
-        results.acausal_posterior.isel(time=time_slice)
+        results["acausal_posterior"].isel(time=time_slice)
     ).where(is_track_interior)
 
 
@@ -294,9 +294,7 @@ def _render_single_env_frame(
         )
 
     # Update title
-    axes["title"].set_text(
-        f"time = {data['posterior'].isel(time=frame_idx).time.values:0.2f}"
-    )
+    axes["title"].set_text(f"time = {data['posterior']['time'].values[frame_idx]:0.2f}")
 
     # Update multiunit firing rate
     try:
