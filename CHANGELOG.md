@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Results as xarray
 
 - **Changed:** `ContFragSortedSpikesClassifier.get_posterior` and `ContFragClusterlessClassifier.get_posterior` return the results' `acausal_state_probabilities` with the dimension renamed `state` (and the states' `environments` and `encoding_groups` along it), instead of unstacking the whole posterior into a dense `(time, state, *position)` array and summing it. The values agree to float32 rounding (at most 1.8e-7 on 1-D and 2-D test decodes), and compact checkpointed results, which have no `acausal_posterior`, now work. A dataset without `acausal_state_probabilities` (every result has one) raises `KeyError`; the `DataError` for a `state_bins` index without a position level is gone with the unstack.
+- **Changed:** the figurl views find their nonzero entries with `np.nonzero` and count them per frame with `np.bincount`, instead of stacking the posterior into a MultiIndex, masking it through float and, in 2-D, linearizing positions in a Python loop over the index tuples. The views are identical. On a 100,000-frame chunk of a 32 x 32 grid (3.2 million entries) the 2-D view took 0.32 s and 0.25 GB of transient memory instead of 3.0 s and 4.6 GB; on a million-frame, 100-bin 1-D decode (7.9 million entries) the 1-D view took 0.33 s and 0.33 GB instead of 1.4 s and 3.3 GB.
 
 ### One input step, and tracking coverage at decode
 

@@ -56,7 +56,6 @@ def validate_grid_within_uint16(x_count: int, y_count: int) -> int:
 
 
 if sortingview_available():
-    from collections.abc import Callable
     from typing import Any, cast
 
     import numpy as np
@@ -157,178 +156,59 @@ if sortingview_available():
         )
         return (x_count, x_min, x_width, y_count, y_min, y_width)
 
-    def memo_linearize(
-        t: tuple[float, float, float],
-        /,
-        location_lookup: dict[tuple[float, float], int],
+    def extract_slice_data(
+        base_slice: xr.DataArray,
+        *,
         x_count: int,
         x_min: float,
         x_width: float,
         y_min: float,
         y_width: float,
-    ) -> int:
-        """Memoized linearization function.
-
-        Parameters
-        ----------
-        t : tuple[float, float, float]
-            Entry of the stacked index; the last two elements are the y and x
-            positions.
-        location_lookup : dict[tuple[float, float], int]
-            Cache from ``(x, y)`` to linear index; updated in place.
-        x_count : int
-            Number of x positions.
-        x_min : float
-            Smallest x position.
-        x_width : float
-            Spacing between x positions.
-        y_min : float
-            Smallest y position.
-        y_width : float
-            Spacing between y positions.
-
-        Returns
-        -------
-        linearize_location : int
-        """
-        (_, y, x) = t
-        my_tuple = (x, y)
-        if my_tuple not in location_lookup:
-            lin = x_count * round((y - y_min) / y_width) + round((x - x_min) / x_width)
-            location_lookup[my_tuple] = lin
-        return location_lookup[my_tuple]
-
-    def generate_linearization_function(
-        location_lookup: dict[tuple[float, float], int],
-        x_count: int,
-        x_min: float,
-        x_width: float,
-        y_min: float,
-        y_width: float,
-    ) -> Callable[[tuple[float, float, float]], int]:
-        """Generate a linearization function.
-
-        Parameters
-        ----------
-        location_lookup : dict[tuple[float, float], int]
-            Cache from ``(x, y)`` to linear index; updated in place.
-        x_count : int
-            Number of x positions.
-        x_min : float
-            Smallest x position.
-        x_width : float
-            Spacing between x positions.
-        y_min : float
-            Smallest y position.
-        y_width : float
-            Spacing between y positions.
-
-        Returns
-        -------
-        linearization_fn : Callable[[tuple[float, float, float]], int]
-        """
-        args: dict[str, Any] = {
-            "location_lookup": location_lookup,
-            "x_count": x_count,
-            "x_min": x_min,
-            "x_width": x_width,
-            "y_min": y_min,
-            "y_width": y_width,
-        }
-
-        def inner(t: tuple[float, float, float]) -> int:
-            return memo_linearize(t, **args)
-
-        return inner
-
-    def discretize_and_trim(base_slice: xr.DataArray) -> xr.DataArray:
-        """Discretizes and trims a series for visualization.
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Discretize a block of frames to uint8 and keep the nonzero entries.
 
         Parameters
         ----------
         base_slice : xr.DataArray
             Probabilities with ``time``, ``y_position`` and ``x_position``
             dimensions and values in [0, 1].
+        x_count : int
+            Number of x positions.
+        x_min : float
+            Smallest x position.
+        x_width : float
+            Spacing between x positions.
+        y_min : float
+            Smallest y position.
+        y_width : float
+            Spacing between y positions.
 
         Returns
         -------
-        trimmed : xr.DataArray
+        values : np.ndarray of uint8, shape (n_entries,)
+            ``floor(255 * probability)`` of each nonzero entry, frame by
+            frame and, within a frame, in row-major ``(y, x)`` order.
+        positions : np.ndarray of uint16, shape (n_entries,)
+            Linear position bin of each entry, numbered with x fastest:
+            ``x_count * y_index + x_index``.
+        observations_per_frame : np.ndarray of uint8, shape (n_time,)
+            Number of entries kept in each frame.
         """
-        i = np.multiply(base_slice, 255).astype(np.uint8)
-        i_stack = i.stack(unified_index=["time", "y_position", "x_position"])  # type: ignore[union-attr]
-
-        return cast(
-            "xr.DataArray", i_stack.where(i_stack > 0, drop=True).astype(np.uint8)
+        discretized = (
+            (base_slice.transpose("time", "y_position", "x_position") * 255)
+            .to_numpy()
+            .astype(np.uint8)
         )
-
-    def get_positions(
-        i_trim: xr.DataArray,
-        linearization_fn: Callable[[tuple[float, float, float]], int],
-    ) -> np.ndarray:
-        """Get the positions.
-
-        Parameters
-        ----------
-        i_trim : xr.Dataset
-            Discretized, trimmed probabilities with a stacked ``unified_index``.
-        linearization_fn : Callable[[tuple[float, float, float]], int]
-            Maps a ``unified_index`` entry to a linear position index.
-
-        Returns
-        -------
-        positions : np.ndarray, shape (n_time,)
-        """
-        linearizer_map = map(linearization_fn, i_trim.unified_index.values)
-        return np.array(list(linearizer_map), dtype=np.uint16)
-
-    def get_observations_per_frame(
-        i_trim: xr.DataArray, base_slice: xr.DataArray
-    ) -> np.ndarray:
-        """Get the observations per frame.
-
-        Parameters
-        ----------
-        i_trim : xr.DataArray
-            Discretized, trimmed probabilities with a ``time`` coordinate per
-            retained entry.
-        base_slice : xr.DataArray
-            Full-resolution data whose ``time`` coordinate defines the frames.
-
-        Returns
-        -------
-        observations_per_frame : np.ndarray, shape (n_time,)
-        """
-        (times, time_counts_np) = np.unique(i_trim.time.values, return_counts=True)
-        time_counts = xr.DataArray(time_counts_np, coords={"time": times})
-        raw_times = base_slice.time
-        (_, good_counts) = xr.align(raw_times, time_counts, join="left", fill_value=0)
-        return good_counts.values.astype(np.uint8)
-
-    def extract_slice_data(
-        base_slice: xr.DataArray,
-        location_fn: Callable[[tuple[float, float, float]], int],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Extract slice data.
-
-        Parameters
-        ----------
-        base_slice : xr.DataArray
-            Probabilities with ``time``, ``y_position`` and ``x_position``
-            dimensions.
-        location_fn : Callable[[tuple[float, float, float]], int]
-            Maps a stacked index entry to a linear position index.
-
-        Returns
-        -------
-        i_trim : np.ndarray, shape (n_time,)
-        positions : np.ndarray, shape (n_time,)
-        observations_per_frame : np.ndarray, shape (n_time,)
-        """
-        i_trim = discretize_and_trim(base_slice)
-
-        positions = get_positions(i_trim, location_fn)
-        observations_per_frame = get_observations_per_frame(i_trim, base_slice)
-        return i_trim.values, positions, observations_per_frame
+        frame, y_index, x_index = np.nonzero(discretized)
+        x = base_slice["x_position"].to_numpy()[x_index]
+        y = base_slice["y_position"].to_numpy()[y_index]
+        positions = (
+            x_count * np.rint((y - y_min) / y_width) + np.rint((x - x_min) / x_width)
+        ).astype(np.uint16)
+        observations_per_frame = np.bincount(frame, minlength=len(discretized)).astype(
+            np.uint8
+        )
+        return discretized[frame, y_index, x_index], positions, observations_per_frame
 
     def process_decoded_data(posterior: xr.DataArray) -> dict[str, Any]:
         """Process decoded data.
@@ -343,7 +223,6 @@ if sortingview_available():
         vis_data : dict[str, Any]
         """
         frame_step_size = 100_000
-        location_lookup: dict[tuple[float, float], int] = {}
 
         (
             x_count,
@@ -354,9 +233,13 @@ if sortingview_available():
             y_width,
         ) = get_base_track_information(posterior)
         validate_grid_within_uint16(x_count, y_count)
-        location_fn = generate_linearization_function(
-            location_lookup, x_count, x_min, x_width, y_min, y_width
-        )
+        grid = {
+            "x_count": x_count,
+            "x_min": x_min,
+            "x_width": x_width,
+            "y_min": y_min,
+            "y_width": y_width,
+        }
 
         total_frame_count = len(posterior.time)
         final_frame_bounds = np.zeros(total_frame_count, dtype=np.uint8)
@@ -375,7 +258,7 @@ if sortingview_available():
                 time=slice(frames_done, frames_done + frame_step_size)
             )
             observations, positions, observations_per_frame = extract_slice_data(
-                base_slice, location_fn
+                base_slice, **grid
             )
             final_frame_bounds[
                 frames_done : frames_done + len(observations_per_frame)
