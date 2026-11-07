@@ -5,11 +5,12 @@ No-Spike, Non-Local Continuous and Non-Local Fragmented states.
 """
 
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 import xarray as xr
 
+from non_local_detector._position_dims import get_position_dims
 from non_local_detector.analysis.posterior import _environment_names
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.models._defaults import (
@@ -63,12 +64,11 @@ def _get_conditional_non_local_posterior(
 
     Returns
     -------
-    conditional_posterior : xr.DataArray
+    conditional_posterior : xr.DataArray, shape (n_time, *n_position_bins)
         Posterior over position given a non-local state, with dimensions
-        ``(time, position)`` for 1-D environments and ``(time, state_bins)``
-        otherwise, where ``state_bins`` stays stacked: ``x_position`` and
-        ``y_position`` are its levels, not dimensions. Rows where the
-        non-local states have no posterior mass are NaN.
+        ``(time, position)`` in 1-D and ``(time, x_position, y_position)``
+        in 2-D (and so on). Bins off the track are NaN, as in the results,
+        and so are rows where the non-local states have no posterior mass.
 
     Raises
     ------
@@ -92,7 +92,8 @@ def _get_conditional_non_local_posterior(
             "and is_no_spike=False",
             got=f"states {list(state_names)}",
         )
-    result_states = set(results.acausal_posterior.coords["state"].values)
+    posterior = results["acausal_posterior"]
+    result_states = set(posterior.coords["state"].values)
     missing = [name for name in non_local_states if name not in result_states]
     if missing:
         msg = f"results lack the detector's non-local states {missing}"
@@ -103,10 +104,10 @@ def _get_conditional_non_local_posterior(
             hint="Pass results from this detector's predict method.",
         )
 
-    if "environment" in results.acausal_posterior.coords:
-        is_non_local = results.acausal_posterior["state"].isin(non_local_states)
+    if "environment" in posterior.coords:
+        is_non_local = posterior["state"].isin(non_local_states)
         environments = _environment_names(
-            results.acausal_posterior["environment"].isel(state_bins=is_non_local)
+            posterior["environment"].isel(state_bins=is_non_local)
         )
         if len(environments) > 1:
             msg = "positions in different environments cannot be summed"
@@ -118,20 +119,21 @@ def _get_conditional_non_local_posterior(
                 "get_spatial_posterior(results.acausal_posterior, states=[...]).",
             )
 
-    acausal_posterior = sum(
-        results.acausal_posterior.sel(state=name) for name in non_local_states
-    )
-
-    # Marginalize over position. After .sel(state=...), the position bins stay
-    # stacked under the single "state_bins" dim (2D+) or appear as the unstacked
-    # "position" dim (1D), so summing every non-"time" dim handles both. NB: this
-    # is the stacked layout, not the named-position-dim convention used
-    # elsewhere -- do not substitute _position_dims.get_position_dims here; it
-    # would return [] for the stacked "state_bins" case and break normalization.
-    position_dims = [d for d in acausal_posterior.dims if d != "time"]
-    return cast(
-        "xr.DataArray", acausal_posterior / acausal_posterior.sum(position_dims)
-    )
+    # Selecting one state drops the ``state`` level of ``state_bins``. What
+    # remains is the position: a ``position`` dimension in 1-D; in 2-D and
+    # beyond the position levels still stacked under ``state_bins``, which are
+    # unstacked once, after the sum, so the result is a position grid whatever
+    # the dimensionality. NaN bins (off the track) stay NaN through the sum.
+    # Each state's slice is summed and dropped in turn, so the unstack below
+    # does not run with every slice still in memory.
+    names = iter(non_local_states)
+    summed = posterior.sel(state=next(names))
+    for name in names:
+        summed = summed + posterior.sel(state=name)
+    summed = summed.drop_vars(["state_ind", "environment"], errors="ignore")
+    if "state_bins" in summed.dims:
+        summed = summed.unstack("state_bins")
+    return summed / summed.sum(get_position_dims(summed))
 
 
 class _NonLocalMixin:

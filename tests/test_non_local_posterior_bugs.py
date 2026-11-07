@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 
+from non_local_detector.analysis import maximum_a_posteriori_estimate
 from non_local_detector.continuous_state_transitions import (
     Discrete,
     RandomWalk,
@@ -55,14 +56,18 @@ def _make_results_dataset_1d(state_names, n_time=10, n_bins_per_state=5):
     )
 
 
-def _make_results_dataset_2d(state_names, n_time=10, n_bins_per_state=4):
-    """Minimal 2D results xr.Dataset mimicking predict() output."""
+def _make_results_dataset_2d(state_names, n_time=10, n_x=2, n_y=2):
+    """Minimal 2D results xr.Dataset mimicking predict() output.
+
+    Each state's bins are the ``n_x`` by ``n_y`` grid in the order of
+    ``Environment.place_bin_centers_`` (x-major), as ``predict`` lays them out.
+    """
+    x, y = np.meshgrid(
+        np.arange(n_x, dtype=float), np.arange(n_y, dtype=float) * 10, indexing="ij"
+    )
     return make_state_bins_results(
         state_names,
-        {
-            "x_position": np.arange(n_bins_per_state, dtype=float),
-            "y_position": np.arange(n_bins_per_state, dtype=float) * 10,
-        },
+        {"x_position": x.ravel(), "y_position": y.ravel()},
         n_time=n_time,
     )
 
@@ -250,6 +255,17 @@ class TestTwoDimensionalPosition:
         results = _make_results_dataset_2d(DEFAULT_NAMES)
         posterior = detector_cls().get_conditional_non_local_posterior(results)
         _assert_matches_expected(posterior, results, DEFAULT_NAMES[2:])
+
+    def test_2d_is_a_position_grid(self):
+        """2-D results give ``(time, x_position, y_position)``, which the
+        position analyses accept and xarray plots; the position bins left
+        stacked under ``state_bins`` could be neither."""
+        results = _make_results_dataset_2d(DEFAULT_NAMES, n_x=3, n_y=2)
+        detector = NonLocalSortedSpikesDetector()
+        posterior = detector.get_conditional_non_local_posterior(results)
+        assert posterior.dims == ("time", "x_position", "y_position")
+        assert posterior.sizes == {"time": 10, "x_position": 3, "y_position": 2}
+        assert maximum_a_posteriori_estimate(posterior).shape == (10, 2)
 
     def test_2d_reordered(self):
         """Reordered states and a 2D environment together."""
