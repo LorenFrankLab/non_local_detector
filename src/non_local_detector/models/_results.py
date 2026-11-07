@@ -37,6 +37,50 @@ if TYPE_CHECKING:
 # 8.9 s; 1 MiB blocks took 3.8 s, 4-16 MiB 4.4 s and 64 MiB 5.7 s.
 _MASKED_POSTERIOR_BLOCK_BYTES = 2**20
 
+# Metadata of the results' coordinates and variables, under the attribute
+# names xarray and netCDF conventions read (``units`` labels plot axes).
+_VARIABLE_ATTRS: dict[str, dict[str, str]] = {
+    "time": {"units": "s", "long_name": "time bin center"},
+    "time_bin_start": {"units": "s", "long_name": "time bin start"},
+    "time_bin_end": {"units": "s", "long_name": "time bin end"},
+    "time_bin_width": {"units": "s", "long_name": "time bin width"},
+    "acausal_posterior": {
+        "long_name": "acausal posterior probability of each state bin"
+    },
+    "acausal_state_probabilities": {
+        "long_name": "acausal posterior probability of each state"
+    },
+    "causal_posterior": {
+        "long_name": "causal (filtered) posterior probability of each state bin"
+    },
+    "causal_state_probabilities": {
+        "long_name": "causal (filtered) posterior probability of each state"
+    },
+    "predictive_posterior": {
+        "long_name": "one-step-ahead predicted probability of each state bin"
+    },
+    "predictive_state_probabilities": {
+        "long_name": "one-step-ahead predicted probability of each state"
+    },
+    "log_likelihood": {
+        "long_name": "log likelihood of each bin's spikes at each state bin"
+    },
+}
+
+
+def annotate_variables(dataset: xr.Dataset) -> None:
+    """Give the results' variables their ``units`` and ``long_name``, in place.
+
+    Parameters
+    ----------
+    dataset : xr.Dataset
+        Results being built; the variables named in ``_VARIABLE_ATTRS``
+        that it holds get their attributes.
+    """
+    for name, attrs in _VARIABLE_ATTRS.items():
+        if name in dataset.variables:
+            dataset.variables[name].attrs.update(attrs)
+
 
 def state_bin_positions(detector: "_DetectorBase") -> list[np.ndarray]:
     """Position of each state's bins, state by state as in ``state_ind_``.
@@ -145,6 +189,7 @@ def label_checkpointed_result(
             np.asarray(metadata["environment_names"])[state_ind],
         )
         dataset = xr.Dataset(variables, coords=coordinates, attrs=dataset.attrs)
+    annotate_variables(dataset)
     if len(states) == 1:
         dataset = dataset.squeeze("states")
     return dataset
@@ -353,6 +398,7 @@ def convert_results_to_xarray(
     results = xr.Dataset(data_vars=data_vars, coords=coords, attrs=attrs)
 
     results = results.assign_coords(mindex_coords)
+    annotate_variables(results)
 
     return results.squeeze(
         dim=[

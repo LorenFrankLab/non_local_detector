@@ -42,6 +42,11 @@ array for any model.
 
 "With `state_bins`" means dense results and checkpointed spatial results.
 
+`time`, `time_bin_start`, `time_bin_end` and `time_bin_width` carry the
+attribute `units="s"`, so a `DataArray` taken out of the results keeps its
+unit and xarray's plots label the time axis in seconds. The Dataset's
+`time_units` attribute says the same for the whole result.
+
 The states, their environments, encoding groups and bins are those the
 detector was fitted with (`detector.state_space_`), so changing `state_names`
 or `observation_models` with `set_params` after fitting does not relabel
@@ -79,6 +84,7 @@ on both sides. See [Time bins and rates](time_grid_migration.md).
 
 Variables along `state_bins` are float32 and are NaN at bins off the track
 interior. State probabilities are float32 with JAX's default precision.
+Every variable has a `long_name` attribute saying what it holds.
 
 | Variable | Dimensions | Added by `return_outputs` | In compact results | Meaning |
 | --- | --- | --- | --- | --- |

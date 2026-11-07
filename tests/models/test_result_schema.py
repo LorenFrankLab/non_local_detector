@@ -159,6 +159,15 @@ def test_dense_and_checkpointed_results_share_one_layout(dense, checkpointed):
             )
 
 
+def test_variables_carry_units_and_long_names(result):
+    """The time coordinates say their unit and every variable what it holds,
+    so a DataArray taken out of the results keeps that metadata."""
+    for name in ("time", "time_bin_start", "time_bin_end", "time_bin_width"):
+        assert result[name].attrs["units"] == "s", name
+    for name, variable in result.data_vars.items():
+        assert variable.attrs["long_name"], name
+
+
 def test_single_state_results_drop_the_states_dimension(fitted, dense):
     is_single_state = len(fitted.state_names) == 1
     assert ("states" in dense.dims) is not is_single_state
