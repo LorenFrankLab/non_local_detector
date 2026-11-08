@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed:** `fit_place_grid` raises `ValidationError` with a hint, instead of a raw NumPy error, when a dimension of `position` has zero extent without `position_range` (one sample, or a constant coordinate), or when a `place_bin_size` tuple or `position_range` has another number of dimensions than `position`.
 - **Fixed:** `position_range` accepts NumPy scalar endpoints (`np.float32`, `np.int64`, ...), which it rejected as not numeric.
 - **Changed:** a track graph that is a `MultiGraph`, has node positions that are not 2-D, or has an edge of zero length raises `ValidationError` naming the problem. These raised `ValueError` or `IndexError` from deep inside the fit.
+- **Changed:** `RandomWalk` on a track graph or with `use_manifold_distance=True` raises `ValidationError` for a `movement_var` with more than one value, where it raised a reshape `ValueError`, and for a nonzero `movement_mean`. The step there is a Gaussian in the unsigned distance between bins, so a mean was no drift: with `movement_mean=3`, the mean step stayed 0 and staying in a bin (0.088) became half as likely as a 2 or 4 cm step either way (0.171). On a Cartesian grid `movement_mean` is still a drift.
 
 ### Spatial boundary fixes
 

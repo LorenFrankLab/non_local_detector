@@ -489,9 +489,14 @@ class RandomWalk(_DropsLegacyEnvironment, _EnvironmentBlock):
     environment_name : str, optional
         Name of environment to fit, defaults to "".
     movement_var : float, optional
-        Variance of the displacement in one time step. Defaults to 6.0.
+        Variance of the displacement in one time step. Defaults to 6.0. On a
+        track graph or with ``use_manifold_distance``, one variance of the
+        distance between bins.
     movement_mean : float, optional
-        Mean displacement in one time step. Defaults to 0.0.
+        Mean displacement in one time step, a drift on a Cartesian grid.
+        Defaults to 0.0. Must be 0 on a track graph or with
+        ``use_manifold_distance``, where the step is a Gaussian in the
+        unsigned distance between bins and a mean would not be a drift.
     use_manifold_distance : bool, optional
         Whether to use graph distance (if available) or Euclidean distance.
         Defaults to False (Euclidean).
@@ -509,7 +514,10 @@ class RandomWalk(_DropsLegacyEnvironment, _EnvironmentBlock):
     ValidationError
         If ``direction`` is not None, "inward" or "outward",
         ``use_diffusion`` is True, ``movement_var`` is not a positive variance
-        (or positive definite covariance), or ``movement_mean`` is not finite.
+        (or positive definite covariance), or ``movement_mean`` is not finite;
+        when the transition is built on a track graph or with
+        ``use_manifold_distance``, if ``movement_var`` has more than one value
+        or ``movement_mean`` is not 0.
     """
 
     environment_name: str = ""
@@ -614,6 +622,8 @@ class RandomWalk(_DropsLegacyEnvironment, _EnvironmentBlock):
                     "argument."
                 ),
             )
+        if environment.track_graph is not None or self.use_manifold_distance:
+            self._check_distance_step()
         if environment.track_graph is None:
             transition_matrix = self._handle_no_track_graph(environment)
         else:
@@ -623,6 +633,47 @@ class RandomWalk(_DropsLegacyEnvironment, _EnvironmentBlock):
         transition_matrix[~is_track_interior] = 0.0
         transition_matrix[:, ~is_track_interior] = 0.0
         return _normalize_row_probability(transition_matrix)
+
+    def _check_distance_step(self) -> None:
+        """Check the step of a random walk in distance between bins.
+
+        On a track graph, or with ``use_manifold_distance``, the step is a
+        Gaussian in the unsigned distance between bins: it takes one variance,
+        and a mean would not be a drift but would put the most likely step at
+        that distance in every direction.
+
+        Raises
+        ------
+        ValidationError
+            If ``movement_var`` has more than one value or ``movement_mean``
+            is not 0.
+        """
+        if np.size(self.movement_var) != 1:
+            msg = (
+                "RandomWalk in distance along the track or grid takes one "
+                f"variance, got movement_var={self.movement_var!r}"
+            )
+            raise ValidationError(
+                msg,
+                expected="a single variance (a scalar)",
+                got=f"movement_var of shape {np.shape(self.movement_var)}",
+                hint="On a track graph, or with use_manifold_distance=True, the "
+                "step is a Gaussian in the (scalar) distance between bins.",
+            )
+        if np.any(np.asarray(self.movement_mean) != 0):
+            msg = (
+                "RandomWalk in distance along the track or grid needs "
+                f"movement_mean=0, got {self.movement_mean!r}"
+            )
+            raise ValidationError(
+                msg,
+                expected="movement_mean=0.0",
+                got=f"movement_mean={self.movement_mean!r}",
+                hint="Distance between bins has no direction, so a mean is no "
+                "drift: it would make the most likely step that distance in "
+                "every direction. For directed movement use "
+                "RandomWalkDirection1/2 or direction=.",
+            )
 
     def _handle_no_track_graph(self, environment: Environment) -> np.ndarray:
         """Calculate transition for environments without a defined track graph."""

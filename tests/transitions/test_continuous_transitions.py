@@ -836,3 +836,45 @@ def test_random_walk_crosses_junction_by_track_distance():
     # Last bin of edge 0 -> first bin of edge 1 vs. a within-edge step.
     np.testing.assert_allclose(trans[4, 6], trans[4, 3], rtol=1e-6)
     assert trans[4, 6] > 0.1
+
+
+@pytest.mark.unit
+def test_distance_random_walk_needs_one_variance():
+    """A Gaussian in graph distance has one variance, not one per dimension."""
+    position = np.random.default_rng(0).uniform(0.0, 20.0, size=(500, 2))
+    env = Environment(place_bin_size=5.0).fit_place_grid(position)
+    walk = RandomWalk(movement_var=[6.0, 6.0], use_manifold_distance=True)
+    with pytest.raises(ValidationError, match="one variance"):
+        walk.make_state_transition([env])
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("on_track_graph", [True, False])
+def test_distance_random_walk_rejects_a_movement_mean(on_track_graph):
+    """In unsigned distance a mean is no drift: it would peak in every direction."""
+    if on_track_graph:
+        graph = nx.Graph()
+        graph.add_node(0, pos=(0.0, 0.0))
+        graph.add_node(1, pos=(100.0, 0.0))
+        graph.add_edge(0, 1, distance=100.0, edge_id=0)
+        env = Environment(
+            place_bin_size=2.0, track_graph=graph, edge_order=[(0, 1)], edge_spacing=0.0
+        ).fit_place_grid()
+        walk = RandomWalk(movement_mean=3.0)
+    else:
+        position = np.random.default_rng(0).uniform(0.0, 20.0, size=(500, 2))
+        env = Environment(place_bin_size=5.0).fit_place_grid(position)
+        walk = RandomWalk(movement_mean=3.0, use_manifold_distance=True)
+    with pytest.raises(ValidationError, match="movement_mean"):
+        walk.make_state_transition([env])
+
+
+@pytest.mark.unit
+def test_euclidean_random_walk_mean_is_a_drift():
+    position = np.linspace(0.0, 100.0, 2001)[:, np.newaxis]
+    env = Environment(place_bin_size=2.0).fit_place_grid(position)
+    transition = RandomWalk(movement_mean=3.0).make_state_transition([env])
+    centers = env.place_bin_centers_[:, 0]
+    middle = 25
+    mean_step = transition[middle] @ (centers - centers[middle])
+    np.testing.assert_allclose(mean_step, 3.0, atol=1e-6)
