@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Spatial input checks
+
+- **Fixed:** `position_range` accepts NumPy scalar endpoints (`np.float32`, `np.int64`, ...), which it rejected as not numeric.
+
 ### Spatial boundary fixes
 
 - **Fixed (changes results):** on a track graph, tracking at or past a reward well that ends an edge of `edge_order` was binned onto the next edge when the spacing between them is 0 (the default): the end of one edge and the start of the next share a linear position, and `get_bin_ind` breaks ties to the right. On a T-maze with 2 cm bins, 51% of samples jittered 1.5 cm around the left-arm well went to the first bin of the right arm, 60 cm away along the track; now none do. `decoding_position` now keeps each linear position within the bins of the edge the point was projected onto, which moves positions inside an edge by at most rounding. Affected: positions the package linearizes and then bins, in the Local state and the non-local position penalty (through `get_bin_ind` and `get_distances_to_interior_bins`), the sorted and clusterless diffusion likelihoods and `EmpiricalMovement`. The KDE likelihoods read the linear position itself, which moves by at most one rounding step. Detectors take 2-D position on a track graph and linearize it, so they always get this. A linear position passed directly to `Environment.get_bin_ind` cannot carry the edge, so it is binned as before.
