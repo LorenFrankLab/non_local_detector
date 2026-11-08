@@ -192,6 +192,8 @@ def _node2_field_fit(env, seed=0):
     return _fit(env, time, position, [spikes])
 
 
+# Zero-spacing seams between edges that do not meet are what the test checks.
+@pytest.mark.filterwarnings("ignore:edge_spacing is 0 between:UserWarning")
 @pytest.mark.parametrize("edge_spacing", [0.0, 15.0])
 def test_field_at_segment_end_does_not_leak_into_next_segment_in_linear_order(
     edge_spacing,
@@ -223,6 +225,8 @@ def test_field_at_a_leaf_end_keeps_its_peak_there(y_track):
     assert rate.max() > 0.8 * 20.0
 
 
+# Zero-spacing seams between edges that do not meet are what the test checks.
+@pytest.mark.filterwarnings("ignore:edge_spacing is 0 between:UserWarning")
 def test_fields_do_not_depend_on_edge_spacing():
     """``edge_spacing`` only lays segments out on the linear axis; the same spikes
     give the same field at the same place on the track whatever the gap."""
@@ -374,6 +378,8 @@ def test_branch_returning_to_its_own_junction(nodes, edges):
     np.testing.assert_allclose(rows, np.broadcast_to(rows[0], rows.shape), atol=1e-10)
 
 
+# Zero-spacing seams between edges that do not meet are what the test checks.
+@pytest.mark.filterwarnings("ignore:edge_spacing is 0 between:UserWarning")
 def test_local_rate_at_an_arm_end_that_float32_rounds_onto_the_next_arm():
     """With no gap, the end of arm 1-2 and the junction end of arm 1-3 share a
     linear position. Here that position rounds up in float32, onto arm 1-3, so the
@@ -418,6 +424,8 @@ def test_local_rate_at_an_arm_end_that_float32_rounds_onto_the_next_arm():
     )
 
 
+# Zero-spacing seams between edges that do not meet are what the test checks.
+@pytest.mark.filterwarnings("ignore:edge_spacing is 0 between:UserWarning")
 def test_fit_cells_at_an_arm_end_stay_on_their_edge(monkeypatch):
     """The fit evaluates the basis at each position cell's mean position. Averaging
     the samples at an arm end can land one ulp past the edge's end; with no gap

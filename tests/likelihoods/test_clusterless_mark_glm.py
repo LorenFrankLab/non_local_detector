@@ -531,6 +531,8 @@ def test_hard_zero_weights_equal_fitting_the_subset(track_1d):
 
 
 @pytest.mark.integration
+# The zero-spacing seam between edges that do not meet is the point of the test.
+@pytest.mark.filterwarnings("ignore:edge_spacing is 0 between:UserWarning")
 def test_track_graph_seam_does_not_leak_between_arms():
     """With no gap between edges in linear position, a field at the end of one arm
     stays off the start of the next arm in edge_order, which it does not touch."""

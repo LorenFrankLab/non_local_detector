@@ -91,6 +91,7 @@ from non_local_detector.exceptions import (
     ConfigurationError,
     DataQualityWarning,
     NotFittedError,
+    ParameterWarning,
     ValidationError,
 )
 from non_local_detector.graph_distances import (
@@ -1558,6 +1559,7 @@ class Environment:
             )
         assert self.edge_order is not None  # required by _validate_track_graph
         assert self.edge_spacing is not None  # required by _validate_track_graph
+        self._warn_if_disjoint_edge_ends_touch()
         (
             place_bin_centers,
             place_bin_edges,
@@ -1590,6 +1592,55 @@ class Environment:
             place_bin_centers_nodes_df=place_bin_centers_nodes_df,
             nodes_df=nodes_df,
         )
+
+    def _warn_if_disjoint_edge_ends_touch(self) -> None:
+        """Warn where zero spacing joins edges that do not meet at a node.
+
+        The end of ``edge_order[k]`` and the start of ``edge_order[k + 1]``
+        share a linear position when the spacing between them is zero. Unless
+        they are the same node, two places on the track then look adjacent in
+        linear position: smoothing in linear position (the KDE likelihoods)
+        mixes them, and a linear position supplied at that value could belong
+        to either edge.
+        """
+        assert self.track_graph is not None  # called on a track graph only
+        assert self.edge_order is not None
+        assert self.edge_spacing is not None
+        n_gaps = len(self.edge_order) - 1
+        spacing = (
+            [self.edge_spacing] * n_gaps
+            if isinstance(self.edge_spacing, int | float)
+            else self.edge_spacing
+        )
+        touching = []
+        for k, gap in enumerate(spacing):
+            end = self.edge_order[k][1]
+            start = self.edge_order[k + 1][0]
+            if gap == 0 and end != start:
+                try:
+                    distance = nx.shortest_path_length(
+                        self.track_graph, end, start, weight="distance"
+                    )
+                    apart = f"{distance:g} apart on the track"
+                except nx.NetworkXNoPath:
+                    apart = "not connected on the track"
+                touching.append(
+                    f"{self.edge_order[k]} and {self.edge_order[k + 1]} "
+                    f"(nodes {end} and {start}, {apart})"
+                )
+        if touching:
+            warnings.warn(
+                "edge_spacing is 0 between consecutive edges of edge_order whose "
+                "ends are different nodes: "
+                + "; ".join(touching)
+                + ". Each pair touches in linear position, so the KDE "
+                "likelihoods, which smooth in linear position, mix firing "
+                "between them, and a supplied linear position at the shared "
+                "value could belong to either edge. Use a positive edge_spacing "
+                "there, several times position_std (e.g. 15 for the default).",
+                ParameterWarning,
+                stacklevel=user_stacklevel(),
+            )
 
     def plot_grid(self, ax: mpl.axes.Axes | None = None) -> mpl.axes.Axes:
         """Plot the fitted spatial grid of the environment.

@@ -5,15 +5,19 @@ outermost bin edge (clipped tracking, or projection onto a track end). These
 tests pin down where such samples are binned and counted.
 """
 
+import warnings
+
 import networkx as nx
 import numpy as np
 import pytest
 
 from non_local_detector.environment import Environment
+from non_local_detector.exceptions import ParameterWarning
 
 pytestmark = pytest.mark.unit
 
-def _t_maze(right_arm_from_well: bool) -> Environment:
+
+def _t_maze(right_arm_from_well: bool, *, quiet: bool = True) -> Environment:
     """Fit a T-maze of a 50 cm stem and two 30 cm arms with 2 cm bins.
 
     The stem runs from node 0 to the junction (node 1); the left arm ends at
@@ -22,7 +26,8 @@ def _t_maze(right_arm_from_well: bool) -> Environment:
     80-110, so the end of the left arm and the start of the right arm share
     linear position 80 although the two points are 60 cm apart. When
     ``right_arm_from_well`` the right arm is laid out from its well, so both
-    wells are at linear position 80.
+    wells are at linear position 80. ``quiet`` silences the warning about
+    that zero spacing.
     """
     graph = nx.Graph()
     for node, pos in enumerate([(0.0, 0.0), (0.0, 50.0), (-30.0, 50.0), (30.0, 50.0)]):
@@ -33,12 +38,16 @@ def _t_maze(right_arm_from_well: bool) -> Environment:
         )
         graph.add_edge(u, v, distance=distance, edge_id=edge_id)
     right_arm = (3, 1) if right_arm_from_well else (1, 3)
-    return Environment(
+    environment = Environment(
         place_bin_size=2.0,
         track_graph=graph,
         edge_order=[(0, 1), (1, 2), right_arm],
         edge_spacing=0.0,
-    ).fit_place_grid()
+    )
+    with warnings.catch_warnings():
+        if quiet:
+            warnings.simplefilter("ignore", ParameterWarning)
+        return environment.fit_place_grid()
 
 
 @pytest.mark.parametrize("right_arm_from_well", [False, True])
@@ -120,3 +129,33 @@ def test_dilated_interior_excludes_padding_bins_on_both_sides():
         assert not interior.take(0, axis=axis).any()
         assert not interior.take(-1, axis=axis).any()
     assert interior[1:-1, 1:-1].all()
+
+
+def test_zero_spacing_between_edges_that_do_not_meet_warns():
+    """The end of the left arm and the start of the right arm share linear
+    position 80 although they are 60 cm apart on the track."""
+    with pytest.warns(ParameterWarning, match=r"\(1, 2\) and \(1, 3\)"):
+        _t_maze(right_arm_from_well=False, quiet=False)
+
+
+@pytest.mark.parametrize(
+    ("edge_order", "edge_spacing"),
+    [
+        ([(0, 1), (1, 2)], 0.0),  # consecutive edges meet at node 1
+        ([(0, 1), (2, 3)], 10.0),  # disjoint edges, separated by a gap
+    ],
+)
+def test_zero_spacing_warning_needs_disjoint_ends(edge_order, edge_spacing):
+    graph = nx.Graph()
+    for node in sorted({node for edge in edge_order for node in edge}):
+        graph.add_node(node, pos=(10.0 * node, 0.0))
+    for edge_id, (u, v) in enumerate(edge_order):
+        graph.add_edge(u, v, distance=10.0, edge_id=edge_id)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", ParameterWarning)
+        Environment(
+            place_bin_size=2.0,
+            track_graph=graph,
+            edge_order=edge_order,
+            edge_spacing=edge_spacing,
+        ).fit_place_grid()
