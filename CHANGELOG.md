@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Spatial boundary fixes
 
+- **Fixed (changes results):** a 2-D (or higher) environment inferred its interior from an occupancy count that dropped samples exactly at the maximum of each dimension, so clipped tracking at a wall counted at the minimum wall but not at the maximum. With `bin_count_threshold > 0`, or sparse occupancy near the wall, the outermost column at the maximum could leave the interior while the one at the minimum stayed. Both walls now count alike.
+- **Fixed (changes results):** with `dilate=True`, a 2-D interior grew into the padding bins below the minimum of each dimension (bin centers one bin outside the data), but not into those above the maximum. The padding bins at both ends are now excluded.
 - **Fixed (changes results):** in 1-D, `get_bin_ind` assigned a position exactly on the edge between the last two bins to the second-to-last bin, unlike every other edge and `np.histogram` (e.g. 90.0 with edges 0, 10, ..., 100 went to [80, 90)). This hit integer-valued tracking.
 
 ### Test suite audit
