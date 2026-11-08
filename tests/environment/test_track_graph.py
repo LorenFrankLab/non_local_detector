@@ -501,3 +501,21 @@ def test_all_pairs_distances_in_row_blocks_match_networkx(monkeypatch):
     assert actual.keys() == expected.keys()
     for node, distances in expected.items():
         assert actual[node] == distances
+
+
+def test_get_manifold_distances_reads_a_flat_array_as_linear_positions():
+    """On a 1-D grid, a flat array holds one linear position per pair."""
+    env = make_env_graph(place_bin_size=1.0)
+    flat = env.get_manifold_distances(np.array([1.5, 2.5]), np.array([5.5, 9.5]))
+    column = env.get_manifold_distances(
+        np.array([[1.5], [2.5]]), np.array([[5.5], [9.5]])
+    )
+    np.testing.assert_allclose(flat, [4.0, 7.0])
+    np.testing.assert_allclose(column, [4.0, 7.0])
+
+
+def test_get_manifold_distances_rejects_positions_of_other_dimensions():
+    """2-D tracking on a track graph must be linearized first."""
+    env = make_env_graph(place_bin_size=1.0)
+    with pytest.raises(ValidationError, match="decoding_position"):
+        env.get_manifold_distances(np.array([[1.0, 0.0]]), np.array([[5.0, 0.0]]))

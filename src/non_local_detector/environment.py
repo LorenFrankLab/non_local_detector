@@ -2012,7 +2012,8 @@ class Environment:
         position1 : np.ndarray, shape (n_time, n_dims) or (n_dims,)
             The first set of positions, in the coordinates the grid is binned
             in (see :meth:`decoding_position`): on a track graph, linear
-            position of shape (n_time, 1).
+            position of shape (n_time, 1). On a 1-D grid a flat array of shape
+            (n_time,) holds one position per entry.
         position2 : np.ndarray, shape (n_time, n_dims) or (n_dims,)
             The second set of positions. Must have the same shape as position1.
 
@@ -2022,14 +2023,45 @@ class Environment:
             The shortest path distance along the track for each pair of positions.
             Returns np.inf if no path exists between the bins corresponding to the
             positions.
+
+        Raises
+        ------
+        RuntimeError
+            If the environment has not been fitted.
+        ValidationError
+            If the positions do not have one column per grid dimension, or
+            their shapes differ.
         """
         if not self._is_fitted:
             msg = "Environment has not been fitted yet. Call `fit_place_grid` first."
             raise RuntimeError(msg)
         distance_between_nodes = self.distance_between_nodes_
 
-        position1 = np.atleast_2d(position1)
-        position2 = np.atleast_2d(position2)
+        n_grid_dims = len(self.edges_)
+        positions = []
+        for name, position in (("position1", position1), ("position2", position2)):
+            position = np.asarray(position)
+            # On a 1-D grid one position has shape (1,), so a flat array holds
+            # one position per entry; otherwise it is a single position.
+            position = (
+                position[:, np.newaxis]
+                if n_grid_dims == 1 and position.ndim == 1
+                else np.atleast_2d(position)
+            )
+            if position.shape[1] != n_grid_dims:
+                msg = (
+                    f"{name} has {position.shape[1]} columns but the grid has "
+                    f"{n_grid_dims} dimension(s)"
+                )
+                raise ValidationError(
+                    msg,
+                    expected=f"shape (n_points, {n_grid_dims})",
+                    got=f"shape {position.shape}",
+                    hint="Pass positions in the grid's coordinates; on a track "
+                    "graph, linearize 2-D tracking with decoding_position first.",
+                )
+            positions.append(position)
+        position1, position2 = positions
 
         # Validate input shapes
         if position1.shape != position2.shape:
