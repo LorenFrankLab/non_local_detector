@@ -429,3 +429,77 @@ class TestGridDimensionValidation:
         )
         env.fit_place_grid(np.linspace(0.0, 100.0, 11)[:, np.newaxis])
         assert env.place_bin_centers_.shape == (10, 1)
+
+    def test_constant_dimension_raises_with_position_range_hint(self):
+        position = np.column_stack([np.linspace(0.0, 100.0, 50), np.full(50, 3.0)])
+        with pytest.raises(ValidationError, match="zero extent") as exc_info:
+            Environment().fit_place_grid(position)
+        assert "position_range" in str(exc_info.value)
+
+    def test_single_sample_raises_with_position_range_hint(self):
+        with pytest.raises(ValidationError, match="zero extent"):
+            Environment().fit_place_grid(np.array([[1.0, 2.0]]))
+
+    def test_constant_dimension_fits_with_position_range(self):
+        position = np.column_stack([np.linspace(0.0, 100.0, 50), np.full(50, 3.0)])
+        env = Environment(
+            place_bin_size=10.0, position_range=[(0.0, 100.0), (0.0, 10.0)]
+        ).fit_place_grid(position)
+        assert env.centers_shape_ == (12, 3)
+
+    def test_place_bin_size_tuple_must_match_dimensions(self):
+        with pytest.raises(ValidationError, match="place_bin_size"):
+            Environment(place_bin_size=(2.0, 2.0, 2.0)).fit_place_grid(
+                np.random.default_rng(0).uniform(0.0, 10.0, (20, 2))
+            )
+
+    def test_position_range_must_match_dimensions(self):
+        with pytest.raises(ValidationError, match="position_range"):
+            Environment(position_range=[(0.0, 10.0)]).fit_place_grid(
+                np.random.default_rng(0).uniform(0.0, 10.0, (20, 2))
+            )
+
+
+def _fit_track(graph: nx.Graph) -> Environment:
+    edge_order = [tuple(edge) for edge in graph.edges()]
+    for edge_id, edge in enumerate(graph.edges):
+        graph.edges[edge]["edge_id"] = edge_id
+    return Environment(
+        place_bin_size=1.0,
+        track_graph=graph,
+        edge_order=edge_order,
+        edge_spacing=0.0,
+    ).fit_place_grid()
+
+
+@pytest.mark.unit
+class TestTrackGraphGeometryValidation:
+    """Track graphs the grid cannot be built from raise a clear error at fit."""
+
+    def test_multigraph_raises(self):
+        graph = nx.MultiGraph()
+        graph.add_node(0, pos=(0.0, 0.0))
+        graph.add_node(1, pos=(10.0, 0.0))
+        graph.add_edge(0, 1, distance=10.0, edge_id=0)
+        with pytest.raises(ValidationError, match="MultiGraph"):
+            Environment(
+                track_graph=graph, edge_order=[(0, 1)], edge_spacing=0.0
+            ).fit_place_grid()
+
+    def test_zero_length_edge_raises(self):
+        graph = nx.Graph()
+        graph.add_node(0, pos=(0.0, 0.0))
+        graph.add_node(1, pos=(10.0, 0.0))
+        graph.add_node(2, pos=(10.0, 0.0))
+        graph.add_edge(0, 1, distance=10.0)
+        graph.add_edge(1, 2, distance=0.0)
+        with pytest.raises(ValidationError, match=r"zero length.*\(1, 2\)"):
+            _fit_track(graph)
+
+    def test_three_dimensional_node_positions_raise(self):
+        graph = nx.Graph()
+        graph.add_node(0, pos=(0.0, 0.0, 0.0))
+        graph.add_node(1, pos=(10.0, 0.0, 5.0))
+        graph.add_edge(0, 1, distance=float(np.hypot(10.0, 5.0)))
+        with pytest.raises(ValidationError, match="2-D"):
+            _fit_track(graph)

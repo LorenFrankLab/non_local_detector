@@ -9,7 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Spatial input checks
 
+- **Changed:** `fit_place_grid` raises `ValidationError` with a hint, instead of a raw NumPy error, when a dimension of `position` has zero extent without `position_range` (one sample, or a constant coordinate), or when a `place_bin_size` tuple or `position_range` has another number of dimensions than `position`.
 - **Fixed:** `position_range` accepts NumPy scalar endpoints (`np.float32`, `np.int64`, ...), which it rejected as not numeric.
+- **Changed:** a track graph that is a `MultiGraph`, has node positions that are not 2-D, or has an edge of zero length raises `ValidationError` naming the problem. These raised `ValueError` or `IndexError` from deep inside the fit.
 
 ### Spatial boundary fixes
 

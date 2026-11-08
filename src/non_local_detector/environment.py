@@ -1056,6 +1056,16 @@ class Environment:
         # Validate track_graph is a NetworkX Graph
         val.ensure_networkx_graph(self.track_graph, "track_graph")
         assert self.track_graph is not None  # ensure_networkx_graph rejects None
+        if self.track_graph.is_multigraph():
+            msg = "track_graph must not be a MultiGraph"
+            raise ValidationError(
+                msg,
+                expected="networkx.Graph",
+                got=type(self.track_graph).__name__,
+                hint="The grid is built from one edge per pair of nodes. Without "
+                "parallel edges, convert it with networkx.Graph(track_graph); "
+                "otherwise split a parallel edge with an extra node.",
+            )
 
         # Validate graph has sufficient nodes and edges
         val.ensure_graph_has_nodes(self.track_graph, "track_graph", min_nodes=2)
@@ -1245,6 +1255,15 @@ class Environment:
             built completely before it is assigned: if the fit raises, the
             environment keeps its previous grid (or stays unfitted) and its
             cache. A new grid clears the cache.
+
+        Raises
+        ------
+        ValidationError
+            If ``position`` is not a 1-D or 2-D array of finite or NaN values,
+            does not match the dimensions of ``place_bin_size`` or
+            ``position_range``, or has zero extent in a dimension without
+            ``position_range``; or if the track graph has node positions that
+            are not 2-D or edges of zero length.
         """
         # Validate position if provided
         if position is not None:
@@ -1424,6 +1443,7 @@ class Environment:
         -------
         PlaceGrid
         """
+        self._check_grid_matches_position(position)
         edges, place_bin_edges, place_bin_centers, centers_shape = get_grid(
             position,
             self.place_bin_size,
@@ -1470,6 +1490,51 @@ class Environment:
             compute_all_pairs_distances=compute_all_pairs_distances,
             max_dense_distance_bytes=max_dense_distance_bytes,
         )
+
+    def _check_grid_matches_position(self, position: np.ndarray) -> None:
+        """Check the grid settings against the position that sets the grid.
+
+        Parameters
+        ----------
+        position : np.ndarray, shape (n_time, n_dims)
+            Position passed to the fit, NaN rows included.
+
+        Raises
+        ------
+        ValidationError
+            If a ``place_bin_size`` tuple or ``position_range`` has another
+            number of dimensions than ``position``, or a dimension without
+            ``position_range`` has zero extent (one sample, or constant).
+        """
+        n_dims = position.shape[1]
+        settings: dict[str, Any] = {"position_range": self.position_range}
+        if isinstance(self.place_bin_size, tuple):
+            settings["place_bin_size"] = self.place_bin_size
+        for name, value in settings.items():
+            if value is not None and len(value) != n_dims:
+                msg = f"{name} has {len(value)} dimensions but position has {n_dims}"
+                raise ValidationError(
+                    msg,
+                    expected=f"one entry per position dimension ({n_dims})",
+                    got=f"{name}={value!r}",
+                    hint=f"Give {name} one entry for each column of position.",
+                )
+        if self.position_range is not None:
+            return
+        finite = position[~np.any(np.isnan(position), axis=1)]
+        extent = np.ptp(finite, axis=0) if len(finite) else np.zeros(n_dims)
+        if np.any(extent == 0):
+            dims = np.flatnonzero(extent == 0).tolist()
+            msg = f"position has zero extent in dimension(s) {dims}"
+            raise ValidationError(
+                msg,
+                expected="position that varies along every dimension",
+                got=f"{len(finite)} finite sample(s), extent {extent.tolist()}",
+                hint="The grid spans the range of position in each dimension. "
+                "Pass position_range to give it an extent, e.g. for a "
+                "single sample or a dimension the animal does not move along.",
+                example="    Environment(position_range=[(0.0, 100.0), (0.0, 10.0)])",
+            )
 
     def _cartesian_place_grid(
         self,
@@ -1562,6 +1627,7 @@ class Environment:
             )
         assert self.edge_order is not None  # required by _validate_track_graph
         assert self.edge_spacing is not None  # required by _validate_track_graph
+        self._check_track_graph_geometry()
         self._warn_if_disjoint_edge_ends_touch()
         (
             place_bin_centers,
@@ -1595,6 +1661,48 @@ class Environment:
             place_bin_centers_nodes_df=place_bin_centers_nodes_df,
             nodes_df=nodes_df,
         )
+
+    def _check_track_graph_geometry(self) -> None:
+        """Check that the track graph's nodes and edges can be binned.
+
+        Raises
+        ------
+        ValidationError
+            If a node position is not 2-D, or an edge has zero length.
+        """
+        assert self.track_graph is not None  # called on a track graph only
+        not_2d = [
+            node
+            for node, pos in self.track_graph.nodes(data="pos")
+            if np.shape(pos) != (2,)
+        ]
+        if not_2d:
+            msg = "track_graph node positions must be 2-D"
+            raise ValidationError(
+                msg,
+                expected="pos of shape (2,), (x, y), on every node",
+                got=f"nodes {not_2d[:5]} with pos shape "
+                f"{np.shape(self.track_graph.nodes[not_2d[0]]['pos'])}",
+                hint="Project the node positions onto the plane of the track.",
+            )
+        zero_length = [
+            (u, v)
+            for u, v in self.track_graph.edges
+            if np.linalg.norm(
+                np.subtract(
+                    self.track_graph.nodes[u]["pos"], self.track_graph.nodes[v]["pos"]
+                )
+            )
+            == 0
+        ]
+        if zero_length:
+            msg = f"track_graph has edges of zero length: {zero_length[:5]}"
+            raise ValidationError(
+                msg,
+                expected="edges between nodes at different positions",
+                got=f"{len(zero_length)} edge(s) whose two nodes share a position",
+                hint="Merge the two nodes of each such edge into one.",
+            )
 
     def _warn_if_disjoint_edge_ends_touch(self) -> None:
         """Warn where zero spacing joins edges that do not meet at a node.
