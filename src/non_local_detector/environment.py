@@ -889,6 +889,10 @@ class Environment:
         bounded by ``_LINEAR_POSITION_CACHE_BYTES`` (the latest result is always
         kept), cleared by ``fit_place_grid`` and not pickled.
 
+        Once the grid is fitted, each linear position is kept within the bins
+        of the edge the point was projected onto (see
+        ``_within_projected_edge``).
+
         Parameters
         ----------
         points : np.ndarray, shape (n_points, n_position_dims)
@@ -908,14 +912,19 @@ class Environment:
         if key in cache:
             cache.move_to_end(key)
             return cast("np.ndarray", cache[key].copy())
-        # A copy: a view would keep the linearization's other columns alive,
-        # outside the bytes counted below.
-        result = get_linearized_position(
+        linearized = get_linearized_position(
             points,
             _with_edge_ids_in_edges_order(self.track_graph),
             edge_order=self.edge_order,
             edge_spacing=self.edge_spacing,
-        ).linear_position.to_numpy(copy=True)
+        )
+        # A copy: a view would keep the linearization's other columns alive,
+        # outside the bytes counted below.
+        result = linearized.linear_position.to_numpy(copy=True)
+        if self._is_fitted:
+            result = self._within_projected_edge(
+                result, linearized.track_segment_id.to_numpy(dtype=float)
+            )
         cache[key] = result
         while (
             sum(value.nbytes for value in cache.values()) > _LINEAR_POSITION_CACHE_BYTES
@@ -923,6 +932,62 @@ class Environment:
         ):
             cache.popitem(last=False)
         return cast("np.ndarray", result.copy())
+
+    def _within_projected_edge(
+        self, linear_position: np.ndarray, track_segment_id: np.ndarray
+    ) -> np.ndarray:
+        """Keep each linear position within the bins of its projected edge.
+
+        The end of an edge and the start of the next edge in ``edge_order``
+        share a linear position when the spacing between them is zero, so a
+        point projected onto an edge's end node (tracking at or past a reward
+        well) would be binned on the next edge, which may be far away on the
+        track. Clipping to ``[first bin edge, last bin edge)`` of the projected
+        edge bins it on its own edge; positions inside the edge move by at
+        most rounding.
+
+        Parameters
+        ----------
+        linear_position : np.ndarray, shape (n_points,)
+            Linear position of each point.
+        track_segment_id : np.ndarray, shape (n_points,)
+            Index in ``track_graph.edges`` of the edge each point was projected
+            onto, as ``track_linearization`` reports it; NaN for NaN points.
+
+        Returns
+        -------
+        linear_position : np.ndarray, shape (n_points,)
+        """
+        grid = self.place_grid_
+        assert self.track_graph is not None  # only called on a track graph
+        assert grid.place_bin_centers_nodes_df is not None  # set for track graphs
+        bin_edges = grid.edges[0]
+        centers = grid.place_bin_centers_nodes_df
+        centers = centers[centers.edge_id >= 0]  # gap bins have edge_id -1
+        bin_ind = np.searchsorted(bin_edges, centers.linear_position, side="right") - 1
+        bins_by_edge_id = (
+            pd.Series(bin_ind, index=centers.edge_id.to_numpy())
+            .groupby(level=0)
+            .agg(["min", "max"])
+        )
+        n_edges = self.track_graph.number_of_edges()
+        lower = np.full(n_edges, -np.inf)
+        upper = np.full(n_edges, np.inf)
+        for index, (_, _, edge_id) in enumerate(self.track_graph.edges(data="edge_id")):
+            if edge_id in bins_by_edge_id.index:
+                first, last = bins_by_edge_id.loc[edge_id]
+                # The ends of the track border no other bin: leave them be.
+                if first > 0:
+                    lower[index] = bin_edges[first]
+                if last + 2 < len(bin_edges):
+                    upper[index] = np.nextafter(bin_edges[last + 1], -np.inf)
+        projected = np.isfinite(track_segment_id)
+        segment = track_segment_id[projected].astype(int)
+        linear_position = linear_position.copy()
+        linear_position[projected] = np.clip(
+            linear_position[projected], lower[segment], upper[segment]
+        )
+        return linear_position
 
     @overload
     def decoding_position(self, points: np.ndarray) -> np.ndarray: ...

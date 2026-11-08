@@ -5,12 +5,64 @@ outermost bin edge (clipped tracking, or projection onto a track end). These
 tests pin down where such samples are binned and counted.
 """
 
+import networkx as nx
 import numpy as np
 import pytest
 
 from non_local_detector.environment import Environment
 
 pytestmark = pytest.mark.unit
+
+def _t_maze(right_arm_from_well: bool) -> Environment:
+    """Fit a T-maze of a 50 cm stem and two 30 cm arms with 2 cm bins.
+
+    The stem runs from node 0 to the junction (node 1); the left arm ends at
+    the well at node 2 and the right arm at the well at node 3. With zero
+    edge spacing the left arm covers linear positions 50-80 and the right arm
+    80-110, so the end of the left arm and the start of the right arm share
+    linear position 80 although the two points are 60 cm apart. When
+    ``right_arm_from_well`` the right arm is laid out from its well, so both
+    wells are at linear position 80.
+    """
+    graph = nx.Graph()
+    for node, pos in enumerate([(0.0, 0.0), (0.0, 50.0), (-30.0, 50.0), (30.0, 50.0)]):
+        graph.add_node(node, pos=pos)
+    for edge_id, (u, v) in enumerate([(0, 1), (1, 2), (1, 3)]):
+        distance = float(
+            np.linalg.norm(np.subtract(graph.nodes[u]["pos"], graph.nodes[v]["pos"]))
+        )
+        graph.add_edge(u, v, distance=distance, edge_id=edge_id)
+    right_arm = (3, 1) if right_arm_from_well else (1, 3)
+    return Environment(
+        place_bin_size=2.0,
+        track_graph=graph,
+        edge_order=[(0, 1), (1, 2), right_arm],
+        edge_spacing=0.0,
+    ).fit_place_grid()
+
+
+@pytest.mark.parametrize("right_arm_from_well", [False, True])
+def test_well_positions_bin_onto_their_own_arm(right_arm_from_well):
+    """Tracking at or past a well bins to the well's own arm.
+
+    Positions past a well project onto the arm's end node, at the linear
+    position where the next arm in ``edge_order`` starts. They must land in
+    the arm's terminal bin, not in the next arm's first bin 60 cm away.
+    """
+    env = _t_maze(right_arm_from_well)
+    past = np.linspace(0.0, 5.0, 11)
+    left_well = np.column_stack([-30.0 - past, np.full_like(past, 50.0)])
+    right_well = np.column_stack([30.0 + past, np.full_like(past, 50.0)])
+
+    left_bins = env.get_bin_ind(env.decoding_position(left_well))
+    right_bins = env.get_bin_ind(env.decoding_position(right_well))
+
+    centers = env.place_bin_centers_[:, 0]
+    # Left arm bins are centered at 51, ..., 79; right arm bins at 81, ..., 109.
+    np.testing.assert_array_equal(centers[left_bins], 79.0)
+    expected_right = 81.0 if right_arm_from_well else 109.0
+    np.testing.assert_array_equal(centers[right_bins], expected_right)
+
 
 @pytest.mark.parametrize("n_dims", [1, 2])
 def test_samples_on_bin_edges_bin_to_the_right_except_at_the_maximum(n_dims):
