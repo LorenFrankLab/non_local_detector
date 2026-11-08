@@ -182,8 +182,11 @@ def estimate_movement_var(position: np.ndarray) -> np.ndarray:
 
     Returns
     -------
-    movement_var : np.ndarray, shape (n_position_dim,)
-        Variance of the movement per time bin.
+    movement_var : np.ndarray, shape () or (n_position_dim, n_position_dim)
+        Variance of the step between consecutive position samples: a 0-d
+        array for one position dimension, else the steps' covariance matrix.
+        It is per time bin when the time bins have the position sampling
+        interval.
     """
     position = position if position.ndim > 1 else position[:, np.newaxis]
     steps = np.diff(position, axis=0)

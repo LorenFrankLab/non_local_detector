@@ -1233,7 +1233,10 @@ class Environment:
         position : np.ndarray, shape (n_time, n_dim) or (n_time,), optional
             Position of the animal. Required without a ``track_graph``, where it
             sets the grid's extent. A one-dimensional ``(n_time,)`` array is
-            treated as ``(n_time, 1)``.
+            treated as ``(n_time, 1)``. With ``position_range``, samples outside
+            it add no occupancy to the bins inside it when the interior is
+            inferred; :meth:`get_bin_ind` assigns them to the edge of the grid,
+            snapped to the nearest interior bin.
         infer_track_interior : bool, optional
             Whether to infer the interior of the track from ``position`` when
             ``is_track_interior`` was not given, by default True. Stored as
@@ -2007,7 +2010,9 @@ class Environment:
         Parameters
         ----------
         position1 : np.ndarray, shape (n_time, n_dims) or (n_dims,)
-            The first set of positions.
+            The first set of positions, in the coordinates the grid is binned
+            in (see :meth:`decoding_position`): on a track graph, linear
+            position of shape (n_time, 1).
         position2 : np.ndarray, shape (n_time, n_dims) or (n_dims,)
             The second set of positions. Must have the same shape as position1.
 
@@ -2093,8 +2098,9 @@ class Environment:
         Returns
         -------
         distances : np.ndarray, shape (n_positions, n_interior_bins)
-            Distance from each position to each interior bin. Rows for
-            off-track positions are NaN; unreachable bin pairs are inf. The
+            Distance from each position to each interior bin. Off-track
+            positions are snapped to the nearest interior bin, so their rows
+            are finite; unreachable bin pairs are inf. The
             array is float64 and caller-owned: deferred graph distances budget
             only their Dijkstra workspace and row cache, not this output, so
             whole-recording requests allocate ``8 * n_positions *

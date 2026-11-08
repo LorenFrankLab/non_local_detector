@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** `position_range` accepts NumPy scalar endpoints (`np.float32`, `np.int64`, ...), which it rejected as not numeric.
 - **Changed:** a track graph that is a `MultiGraph`, has node positions that are not 2-D, or has an edge of zero length raises `ValidationError` naming the problem. These raised `ValueError` or `IndexError` from deep inside the fit.
 - **Changed:** `RandomWalk` on a track graph or with `use_manifold_distance=True` raises `ValidationError` for a `movement_var` with more than one value, where it raised a reshape `ValueError`, and for a nonzero `movement_mean`. The step there is a Gaussian in the unsigned distance between bins, so a mean was no drift: with `movement_mean=3`, the mean step stayed 0 and staying in a bin (0.088) became half as likely as a 2 or 4 cm step either way (0.171). On a Cartesian grid `movement_mean` is still a drift.
+- **Fixed (docs):** `estimate_movement_var` documents its return: a 0-d array in 1-D, the steps' covariance matrix otherwise, per position sample. `get_manifold_distances` documents that positions are in the grid's coordinates (linear position on a track graph), `get_distances_to_interior_bins` no longer says off-track rows are NaN (they are snapped), and `fit_place_grid` says how samples outside `position_range` are treated.
 
 ### Spatial boundary fixes
 
