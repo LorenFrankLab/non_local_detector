@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Spatial boundary fixes
+
+- **Fixed (changes results):** in 1-D, `get_bin_ind` assigned a position exactly on the edge between the last two bins to the second-to-last bin, unlike every other edge and `np.histogram` (e.g. 90.0 with edges 0, 10, ..., 100 went to [80, 90)). This hit integer-valued tracking.
+
 ### Test suite audit
 
 - **Breaking:** `fit_sorted_spikes_diffusion_encoding_model` and `fit_sorted_spikes_mrf_encoding_model` no longer return `interior_log_place_fields`, and their predict functions no longer accept it. Prediction only checked its length; the likelihood never read it. Detectors pickled or saved with `save_model` by earlier versions drop the key on load and decode identically. A direct predict call with an old encoding dict raises `TypeError`.
