@@ -42,15 +42,18 @@ from non_local_detector.core import check_converged
 from non_local_detector.discrete_state_transitions import (
     estimate_discrete_transition_counts_from_factorized_posteriors,
 )
+from non_local_detector.encoding_time import parse_tracking_intervals
 from non_local_detector.exceptions import (
     DataError,
     NumericalWarning,
     ParameterWarning,
     ValidationError,
 )
+from non_local_detector.likelihoods.common.position import get_position_at_time
 from non_local_detector.models._checkpointed import _driver_outputs, _PosteriorOutputs
 from non_local_detector.models._input_validation import (
     _normalize_return_outputs,
+    _untracked_bins,
 )
 from non_local_detector.models._results import convert_results_to_xarray
 from non_local_detector.result_store import DEFAULT_MAX_READ_BYTES
@@ -460,7 +463,12 @@ class _EMSettings:
         transition over the interior state bins.
     encoding_fit_arguments : dict or None
         Arguments of ``_validated_inputs`` that the encoding M-step
-        refits with, besides the posterior weights.
+        refits with, besides the posterior weights: on the decode bins when
+        ``encoding_tracked_bins`` is set, else on the position samples.
+    encoding_tracked_bins : np.ndarray of bool, shape (n_time,), or None
+        When tracking is sampled less often than the bins, the bins with a
+        tracked position, which the encoding M-step refits on (see
+        ``_encoding_arguments_on_bins``); None refits on the position samples.
     """
 
     time_edges: np.ndarray
@@ -496,6 +504,7 @@ class _EMSettings:
     interior_state_ind: np.ndarray | None
     interior_continuous_transition: np.ndarray | None
     encoding_fit_arguments: dict[str, Any] | None
+    encoding_tracked_bins: np.ndarray | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -703,6 +712,105 @@ def _require_observed_bins(is_missing: np.ndarray | None) -> None:
         )
 
 
+def _tracking_coarser_than_bins(
+    position_time: np.ndarray, time_edges: np.ndarray, time_bin_width: float
+) -> bool:
+    """Whether position is sampled less often than the decode bins.
+
+    Parameters
+    ----------
+    position_time : np.ndarray, shape (n_time_position,)
+        Times of the position samples.
+    time_edges : np.ndarray, shape (n_bins + 1,)
+        Uniform decode bin edges.
+    time_bin_width : float
+        Their width, in seconds.
+
+    Returns
+    -------
+    coarser : bool
+        True when the median sampling interval exceeds the bin width by more
+        than the edges' uniformity tolerance.
+    """
+    if position_time.size < 2:
+        return False
+    sample_interval = float(np.median(np.diff(position_time)))
+    return sample_interval > time_bin_width + _uniformity_tolerance(
+        time_edges, time_bin_width
+    )
+
+
+def _encoding_arguments_on_bins(
+    encoding_fit_arguments: dict[str, Any], time_edges: np.ndarray
+) -> tuple[dict[str, Any], np.ndarray]:
+    """Return the encoding refit arguments with the decode bins as samples.
+
+    Each bin's position is read at its center as decoding reads it: linear
+    interpolation of the tracking samples, NaN for a bin that decoding treats
+    as missing for lack of tracking (see ``_missing_bins``; the caller's
+    ``is_missing`` is not used, as it does not exclude encoding data). A bin
+    with NaN position adds no occupancy, and the encoding support splits
+    there, so position is never interpolated across such a gap. Each bin's
+    ``is_training``, ``encoding_group_labels`` and ``environment_labels``
+    are those of the sample owning its center: the nearest sample, the later
+    one at a tie. ``encoding_time_range`` is clipped to the decoded span, and
+    a bin wholly outside it has NaN position.
+
+    Parameters
+    ----------
+    encoding_fit_arguments : dict
+        Arguments of ``_validated_inputs`` on the position samples, as
+        ``estimate_parameters`` passes them.
+    time_edges : np.ndarray, shape (n_bins + 1,)
+        Uniform decode bin edges.
+
+    Returns
+    -------
+    arguments : dict
+        The same keys on the decode bins: ``position_time`` is the bin
+        centers, with no ``valid_position_intervals``.
+    is_tracked : np.ndarray of bool, shape (n_bins,)
+        Bins with a tracked position.
+    """
+    position_time = np.asarray(encoding_fit_arguments["position_time"])
+    position = np.asarray(encoding_fit_arguments["position"])
+    position = position.reshape(len(position_time), -1)
+    intervals = encoding_fit_arguments.get("valid_position_intervals")
+    _, is_untracked = _untracked_bins(
+        time_edges,
+        position_time,
+        position,
+        None if intervals is None else parse_tracking_intervals(intervals),
+    )
+    centers = decode_bin_centers(time_edges, 0, len(time_edges) - 1)
+    encoding_time_range = encoding_fit_arguments.get("encoding_time_range")
+    if encoding_time_range is not None:
+        start, stop = np.asarray(encoding_time_range, dtype=float)
+        start, stop = max(start, time_edges[0]), min(stop, time_edges[-1])
+        is_untracked = (
+            is_untracked | (time_edges[1:] <= start) | (time_edges[:-1] >= stop)
+        )
+        encoding_time_range = None if stop <= start else np.array([start, stop])
+    bin_position = np.asarray(get_position_at_time(position_time, position, centers))
+    bin_position = bin_position.reshape(len(centers), -1).astype(float)
+    bin_position[is_untracked] = np.nan
+    owner = np.searchsorted(
+        0.5 * (position_time[1:] + position_time[:-1]), centers, side="right"
+    )
+    arguments = {
+        **encoding_fit_arguments,
+        "position_time": centers,
+        "position": bin_position,
+        "encoding_time_range": encoding_time_range,
+        "valid_position_intervals": None,
+    }
+    for name in ("is_training", "encoding_group_labels", "environment_labels"):
+        labels = encoding_fit_arguments.get(name)
+        if labels is not None:
+            arguments[name] = np.asarray(labels)[owner]
+    return arguments, ~is_untracked
+
+
 class _EMMixin:
     """EM methods of ``_DetectorBase``."""
 
@@ -720,11 +828,13 @@ class _EMMixin:
 
         Parameters
         ----------
-        weights : np.ndarray, shape (n_time_position,)
-            Posterior weight of each time sample in the refit.
+        weights : np.ndarray, shape (n_samples,)
+            Posterior weight of each sample of ``encoding_fit_arguments``.
         encoding_fit_arguments : dict
             The estimation's position, spike data, training mask and labels
-            (see ``_validated_inputs``).
+            (see ``_validated_inputs``), on the position samples or, when
+            tracking is coarser than the bins, on the decode bins (see
+            ``_encoding_arguments_on_bins``).
         """
         self._fit_encoding_model(
             self._validated_inputs("refit", **encoding_fit_arguments, weights=weights)
@@ -1223,6 +1333,23 @@ class _EMMixin:
         # objective it maximizes.
         frozen_rows = self._frozen_discrete_transition_rows_mask_
         free_rows = None if frozen_rows is None else ~frozen_rows
+        # Tracking sampled less often than the bins would carry the Local
+        # posterior only at its samples, aliasing what changes within a
+        # sample (replay events): refit on the decode bins instead.
+        encoding_tracked_bins = None
+        if (
+            estimate_encoding_model
+            and encoding_fit_arguments is not None
+            and encoding_fit_arguments.get("position_time") is not None
+            and _tracking_coarser_than_bins(
+                np.asarray(encoding_fit_arguments["position_time"]),
+                time_edges,
+                time_bin_width,
+            )
+        ):
+            encoding_fit_arguments, encoding_tracked_bins = _encoding_arguments_on_bins(
+                encoding_fit_arguments, time_edges
+            )
         return _EMSettings(
             time_edges=time_edges,
             time_bin_width=time_bin_width,
@@ -1257,6 +1384,7 @@ class _EMMixin:
             interior_state_ind=interior_state_ind,
             interior_continuous_transition=interior_continuous_transition,
             encoding_fit_arguments=encoding_fit_arguments,
+            encoding_tracked_bins=encoding_tracked_bins,
         )
 
     def _em_reset_fitted_attributes(  # type: ignore[misc]
@@ -1401,13 +1529,20 @@ class _EMMixin:
             local_state_weights = e_step.acausal_state_probabilities[
                 :, local_state_indices
             ].sum(axis=1)
-            # Weights live on the decode bins; the encoding model is
-            # fit on the position samples. Interpolate from the bin
-            # centers even when the counts match: equal lengths do not
-            # mean equal coordinates. Samples outside the decoded edges
-            # have no posterior and get no weight.
             position_time = encoding_fit_arguments.get("position_time")
-            if position_time is not None:
+            if settings.encoding_tracked_bins is not None:
+                # Tracking is coarser than the bins, so the refit runs on the
+                # bins themselves and each takes its own posterior; bins
+                # without tracked position take none.
+                local_state_weights = np.where(
+                    settings.encoding_tracked_bins, local_state_weights, 0.0
+                )
+            elif position_time is not None:
+                # Tracking is at least as fine as the bins: the refit runs on
+                # the position samples, which take the posterior interpolated
+                # from the bin centers, even when the counts match (equal
+                # lengths do not mean equal coordinates). Samples outside the
+                # decoded edges have no posterior and get no weight.
                 position_time = np.asarray(position_time)
                 local_state_weights = np.where(
                     (position_time >= settings.time_edges[0])

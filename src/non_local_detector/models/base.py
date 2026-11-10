@@ -3039,10 +3039,11 @@ class ClusterlessDetector(_DetectorBase):
 
         Parameters
         ----------
-        weights : np.ndarray, shape (n_time_position,)
-            Posterior weight of each time sample in the refit.
+        weights : np.ndarray, shape (n_samples,)
+            Posterior weight of each sample of ``encoding_fit_arguments``.
         encoding_fit_arguments : dict
-            Keyword arguments of ``_validated_inputs``.
+            Keyword arguments of ``_validated_inputs``, on the position
+            samples or the decode bins.
         """
         self._fit_encoding_model(
             self._validated_inputs("refit", **encoding_fit_arguments, weights=weights),
@@ -3856,7 +3857,20 @@ class ClusterlessDetector(_DetectorBase):
             encoding model, so weighting it by the Local state alone is not
             an exact M-step: it can lower the penalized log-likelihood, which
             EM reports as a monotonicity violation and never counts as
-            convergence. Off by default for that reason.
+            convergence. Off by default for that reason. When position is
+            sampled less often than the decode bins (a 30 Hz camera with
+            2 ms bins), each refit runs on the decode bins: every bin takes
+            its own Local posterior and the position decoding reads at its
+            center, a bin decoded as missing for lack of tracking takes no
+            weight, and ``is_training`` and the labels are those of the
+            sample owning the bin center. Occupancy then follows the path
+            between the samples, so even with an all-Local posterior the
+            refit differs from ``fit`` on the samples: on simulated data at
+            30 Hz, the population rate by up to 1.6% (sorted KDE), 7.7%
+            (sorted GLM) and 0.7% (clusterless KDE); the sorted fields were
+            closer to a fit on full-rate tracking. Otherwise each refit runs
+            on the position samples, weighted by the posterior interpolated
+            from the bin centers.
         max_iter : int, optional
             Maximum number of EM iterations, by default 100. EM stops earlier once it converges.
         tolerance : float, optional
@@ -4770,7 +4784,20 @@ class SortedSpikesDetector(_DetectorBase):
             encoding model, so weighting it by the Local state alone is not
             an exact M-step: it can lower the penalized log-likelihood, which
             EM reports as a monotonicity violation and never counts as
-            convergence. Off by default for that reason.
+            convergence. Off by default for that reason. When position is
+            sampled less often than the decode bins (a 30 Hz camera with
+            2 ms bins), each refit runs on the decode bins: every bin takes
+            its own Local posterior and the position decoding reads at its
+            center, a bin decoded as missing for lack of tracking takes no
+            weight, and ``is_training`` and the labels are those of the
+            sample owning the bin center. Occupancy then follows the path
+            between the samples, so even with an all-Local posterior the
+            refit differs from ``fit`` on the samples: on simulated data at
+            30 Hz, the population rate by up to 1.6% (sorted KDE), 7.7%
+            (sorted GLM) and 0.7% (clusterless KDE); the sorted fields were
+            closer to a fit on full-rate tracking. Otherwise each refit runs
+            on the position samples, weighted by the posterior interpolated
+            from the bin centers.
         max_iter : int, optional
             Maximum number of EM iterations, by default 100. EM stops earlier once it converges.
         tolerance : float, optional

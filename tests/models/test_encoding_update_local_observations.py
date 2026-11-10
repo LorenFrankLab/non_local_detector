@@ -76,11 +76,9 @@ def test_encoding_update_uses_local_observation_posterior(
     local_indices = [
         i for i, obs in enumerate(model.observation_models) if obs.is_local
     ]
-    expected = np.interp(
-        fit_kwargs["position_time"],
-        edges[:-1] + np.diff(edges) / 2,
-        posterior_rows[0][:, local_indices].sum(axis=1),
-    )
+    # Tracking (30 Hz) is coarser than the 20 ms bins, so the refit runs on
+    # the bins, each weighted by its own posterior; every bin is tracked.
+    expected = posterior_rows[0][:, local_indices].sum(axis=1)
     np.testing.assert_allclose(encoding_weights[0], expected, rtol=1e-6, atol=1e-8)
 
 
