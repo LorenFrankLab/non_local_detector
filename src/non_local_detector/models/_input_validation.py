@@ -1071,12 +1071,10 @@ def _missing_bins(
     )
     if not reads_position:
         return is_missing
-    is_outside, affected = _untracked_bins(
-        time_edges, position_time, position, valid_position_intervals
-    )
-    if np.any(is_outside):
+    affected = _bins_outside_tracking(time_edges, position_time)
+    if np.any(affected):
         warnings.warn(
-            f"{int(is_outside.sum())} of {n_bins} decode bins extend more than half "
+            f"{int(affected.sum())} of {n_bins} decode bins extend more than half "
             "a position sample outside the tracked period "
             f"[{position_time[0]:.6g}, {position_time[-1]:.6g}] s. Position there "
             "could only be extrapolated from the first or last tracking interval, "
@@ -1087,48 +1085,16 @@ def _missing_bins(
             DataQualityWarning,
             stacklevel=user_stacklevel(),
         )
+    is_nan = ~np.all(np.isfinite(position.reshape(position.shape[0], -1)), axis=1)
+    if np.any(is_nan):
+        affected |= _bins_reading_nan_position(time_edges, position_time, is_nan)
+    if valid_position_intervals is not None:
+        affected |= _bins_outside_intervals(
+            time_edges, position_time, valid_position_intervals
+        )
     if not np.any(affected):
         return is_missing
     return affected if is_missing is None else is_missing | affected
-
-
-def _untracked_bins(
-    time_edges: np.ndarray,
-    position_time: np.ndarray,
-    position: np.ndarray,
-    valid_position_intervals: np.ndarray | None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Bins without tracked position, by the rules of :func:`_missing_bins`.
-
-    Parameters
-    ----------
-    time_edges : np.ndarray, shape (n_bins + 1,)
-        Time bin edges of the decode grid.
-    position_time : np.ndarray, shape (n_time_position,)
-        Finite and strictly increasing.
-    position : np.ndarray, shape (n_time_position, n_position_dims)
-        Position samples; non-finite rows mark untracked times.
-    valid_position_intervals : np.ndarray, shape (n_intervals, 2), or None
-        Parsed spans of continuous tracking.
-
-    Returns
-    -------
-    is_outside : np.ndarray of bool, shape (n_bins,)
-        Bins reaching more than half a sample outside the tracked period.
-    is_untracked : np.ndarray of bool, shape (n_bins,)
-        Those, the bins reading a NaN sample and the bins outside every
-        interval.
-    """
-    is_outside = _bins_outside_tracking(time_edges, position_time)
-    is_untracked = is_outside.copy()
-    is_nan = ~np.all(np.isfinite(position.reshape(position.shape[0], -1)), axis=1)
-    if np.any(is_nan):
-        is_untracked |= _bins_reading_nan_position(time_edges, position_time, is_nan)
-    if valid_position_intervals is not None:
-        is_untracked |= _bins_outside_intervals(
-            time_edges, position_time, valid_position_intervals
-        )
-    return is_outside, is_untracked
 
 
 def _half_sample(position_time: np.ndarray) -> float:
