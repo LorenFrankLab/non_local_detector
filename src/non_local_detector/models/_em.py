@@ -1030,7 +1030,11 @@ class _EMMixin:
         min_encoding_local_mass : float, optional
             Minimum sum of local state weights required to update the encoding
             model. If the total mass is below this threshold, the encoding
-            M-step is skipped for that iteration. By default 1.0.
+            M-step is skipped for that iteration. The sum is over the rows
+            the refit runs on: the decode bins when position is sampled less
+            often than the bins, otherwise the position samples. So 1.0 is
+            one decode bin of Local time in the first case and one position
+            sample in the second. By default 1.0.
         min_encoding_local_ess : float, optional
             Minimum effective sample size (ESS) of local state weights required
             to update the encoding model. ESS = sum(w)^2 / sum(w^2). If ESS

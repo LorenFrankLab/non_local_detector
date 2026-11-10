@@ -3898,7 +3898,9 @@ class ClusterlessDetector(_DetectorBase):
             Controls which optional outputs are returned. See predict() for full
             documentation of options. By default None.
         min_encoding_local_mass : float, optional
-            Minimum sum of local state weights to update encoding model. By default 1.0.
+            Minimum sum of local state weights to update encoding model, summed
+            over the decode bins when position is sampled less often than the
+            bins and over the position samples otherwise. By default 1.0.
         min_encoding_local_ess : float, optional
             Minimum effective sample size of local weights to update encoding. By default 1.0.
         encoding_update_damping : float, optional
@@ -4826,7 +4828,9 @@ class SortedSpikesDetector(_DetectorBase):
             Controls which optional outputs are returned. See predict() for full
             documentation of options. By default None.
         min_encoding_local_mass : float, optional
-            Minimum sum of local state weights to update encoding model. By default 1.0.
+            Minimum sum of local state weights to update encoding model, summed
+            over the decode bins when position is sampled less often than the
+            bins and over the position samples otherwise. By default 1.0.
         min_encoding_local_ess : float, optional
             Minimum effective sample size of local weights to update encoding. By default 1.0.
         encoding_update_damping : float, optional
