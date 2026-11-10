@@ -42,18 +42,17 @@ from non_local_detector.core import check_converged
 from non_local_detector.discrete_state_transitions import (
     estimate_discrete_transition_counts_from_factorized_posteriors,
 )
-from non_local_detector.encoding_time import parse_tracking_intervals
+from non_local_detector.encoding_time import EncodingSupport
 from non_local_detector.exceptions import (
     DataError,
+    DataQualityWarning,
     NumericalWarning,
     ParameterWarning,
     ValidationError,
 )
-from non_local_detector.likelihoods.common.position import get_position_at_time
 from non_local_detector.models._checkpointed import _driver_outputs, _PosteriorOutputs
 from non_local_detector.models._input_validation import (
     _normalize_return_outputs,
-    _untracked_bins,
 )
 from non_local_detector.models._results import convert_results_to_xarray
 from non_local_detector.result_store import DEFAULT_MAX_READ_BYTES
@@ -745,16 +744,20 @@ def _encoding_arguments_on_bins(
 ) -> tuple[dict[str, Any], np.ndarray]:
     """Return the encoding refit arguments with the decode bins as samples.
 
-    Each bin's position is read at its center as decoding reads it: linear
-    interpolation of the tracking samples, NaN for a bin that decoding treats
-    as missing for lack of tracking (see ``_missing_bins``; the caller's
-    ``is_missing`` is not used, as it does not exclude encoding data). A bin
-    with NaN position adds no occupancy, and the encoding support splits
-    there, so position is never interpolated across such a gap. Each bin's
-    ``is_training``, ``encoding_group_labels`` and ``environment_labels``
-    are those of the sample owning its center: the nearest sample, the later
-    one at a tie. ``encoding_time_range`` is clipped to the decoded span, and
-    a bin wholly outside it has NaN position.
+    The bins are tracked within the spans the refit on the position samples
+    uses: the segments of its ``EncodingSupport`` (each
+    ``valid_position_intervals`` interval, or the whole tracking, split at
+    NaN runs and bounded by ``encoding_time_range``), cut where the
+    environment or encoding group of consecutive samples changes, and
+    clipped to the decoded edges. A bin whose center lies in a span reads
+    position from that span's samples only, interpolated linearly and held at
+    the span's end samples, as the sample refit reads it. Any other bin has
+    NaN position, so it adds no occupancy and owns no spikes. The returned
+    arguments bound the encoding support by the same spans, so exposure
+    stops where the sample refit's does. Each bin takes ``is_training``,
+    ``encoding_group_labels`` and ``environment_labels`` from the sample of
+    its span nearest its center, the later one at a tie. The caller's
+    ``is_missing`` is not used: it does not exclude encoding data.
 
     Parameters
     ----------
@@ -768,47 +771,78 @@ def _encoding_arguments_on_bins(
     -------
     arguments : dict
         The same keys on the decode bins: ``position_time`` is the bin
-        centers, with no ``valid_position_intervals``.
+        centers and ``valid_position_intervals`` the tracked spans.
     is_tracked : np.ndarray of bool, shape (n_bins,)
-        Bins with a tracked position.
+        Bins whose center lies in a tracked span.
     """
     position_time = np.asarray(encoding_fit_arguments["position_time"])
-    position = np.asarray(encoding_fit_arguments["position"])
+    position = np.asarray(encoding_fit_arguments["position"], dtype=float)
     position = position.reshape(len(position_time), -1)
-    intervals = encoding_fit_arguments.get("valid_position_intervals")
-    _, is_untracked = _untracked_bins(
-        time_edges,
+    support = EncodingSupport(
         position_time,
         position,
-        None if intervals is None else parse_tracking_intervals(intervals),
+        encoding_time_range=encoding_fit_arguments.get("encoding_time_range"),
+        valid_position_intervals=encoding_fit_arguments.get("valid_position_intervals"),
     )
+    # A change of environment or encoding group between two samples ends a
+    # span: their positions belong to different encoding models.
+    switches = np.zeros(max(len(position_time) - 1, 0), dtype=bool)
+    for name in ("environment_labels", "encoding_group_labels"):
+        labels = encoding_fit_arguments.get(name)
+        if labels is not None:
+            labels = np.asarray(labels)
+            switches |= labels[1:] != labels[:-1]
+
     centers = decode_bin_centers(time_edges, 0, len(time_edges) - 1)
-    encoding_time_range = encoding_fit_arguments.get("encoding_time_range")
-    if encoding_time_range is not None:
-        start, stop = np.asarray(encoding_time_range, dtype=float)
-        start, stop = max(start, time_edges[0]), min(stop, time_edges[-1])
-        is_untracked = (
-            is_untracked | (time_edges[1:] <= start) | (time_edges[:-1] >= stop)
-        )
-        encoding_time_range = None if stop <= start else np.array([start, stop])
-    bin_position = np.asarray(get_position_at_time(position_time, position, centers))
-    bin_position = bin_position.reshape(len(centers), -1).astype(float)
-    bin_position[is_untracked] = np.nan
+    bin_position = np.full((len(centers), position.shape[1]), np.nan)
     owner = np.searchsorted(
         0.5 * (position_time[1:] + position_time[:-1]), centers, side="right"
     )
+    spans = []
+    for start, stop, samples in support.segments:
+        # Segment samples are consecutive, so a switch after samples[i] is
+        # switches[samples[i]].
+        cuts = np.flatnonzero(switches[samples[:-1]])
+        bounds = [
+            start,
+            *0.5 * (position_time[samples[cuts]] + position_time[samples[cuts + 1]]),
+            stop,
+        ]
+        pieces = np.split(samples, cuts + 1)
+        for index, piece in enumerate(pieces):
+            lower = max(bounds[index], time_edges[0])
+            upper = min(bounds[index + 1], time_edges[-1])
+            in_span = (centers >= lower) & (
+                centers <= upper if index == len(pieces) - 1 else centers < upper
+            )
+            if not np.any(in_span):
+                continue
+            piece_time = position_time[piece]
+            for column in range(position.shape[1]):
+                bin_position[in_span, column] = np.interp(
+                    centers[in_span], piece_time, position[piece, column]
+                )
+            owner[in_span] = piece[
+                np.searchsorted(
+                    0.5 * (piece_time[1:] + piece_time[:-1]),
+                    centers[in_span],
+                    side="right",
+                )
+            ]
+            spans.append((lower, upper))
+
     arguments = {
         **encoding_fit_arguments,
         "position_time": centers,
         "position": bin_position,
-        "encoding_time_range": encoding_time_range,
-        "valid_position_intervals": None,
+        "encoding_time_range": None,
+        "valid_position_intervals": np.array(spans) if spans else None,
     }
     for name in ("is_training", "encoding_group_labels", "environment_labels"):
         labels = encoding_fit_arguments.get(name)
         if labels is not None:
             arguments[name] = np.asarray(labels)[owner]
-    return arguments, ~is_untracked
+    return arguments, np.all(np.isfinite(bin_position), axis=1)
 
 
 class _EMMixin:
@@ -1584,7 +1618,18 @@ class _EMMixin:
                 # expected complete-data log-likelihood and can break the
                 # EM monotonicity guarantee. The monotonicity-violation /
                 # final-E-step warnings now surface this when it occurs.
-                self._refit_encoding_model(local_state_weights, encoding_fit_arguments)
+                with warnings.catch_warnings():
+                    if settings.encoding_tracked_bins is not None:
+                        # The bins are not tracking samples: ``fit`` already
+                        # warned about the spacing of the real samples.
+                        warnings.filterwarnings(
+                            "ignore",
+                            message="Tracking moves up to",
+                            category=DataQualityWarning,
+                        )
+                    self._refit_encoding_model(
+                        local_state_weights, encoding_fit_arguments
+                    )
 
                 # The encoding model changed, so the likelihood
                 # computed from the previous one is stale.

@@ -5,10 +5,13 @@ decoding reads it, its weight is its Local posterior, and the per-sample
 training mask and labels are those of the sample that owns the bin center.
 """
 
+import warnings
+
 import numpy as np
 import pytest
 
 from non_local_detector import (
+    Environment,
     NonLocalSortedSpikesDetector,
     calculate_time_edges,
     time_edges_from_centers,
@@ -18,7 +21,6 @@ from non_local_detector.likelihoods.common.weights import (
     interpolate_weights_at_spike_times,
 )
 from non_local_detector.models._em import _encoding_arguments_on_bins
-from non_local_detector.models._input_validation import _missing_bins
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from tests.conftest import em_stops_at_max_iter
 
@@ -138,22 +140,21 @@ def test_spikes_carry_their_bins_posterior_and_occupancy_is_weighted_time(
     )
 
 
-def test_untracked_bins_get_no_weight_and_labels_follow_the_owning_sample(
+def test_bins_outside_tracking_get_no_weight_and_labels_follow_the_owning_sample(
     replay_recording, monkeypatch
 ):
-    """A bin that decoding treats as missing for lack of tracking (a NaN run,
-    a gap between ``valid_position_intervals``) adds no occupancy and owns no
-    spikes, and each bin takes ``is_training`` from the sample owning its
-    center. The caller's ``is_missing`` does not exclude encoding data."""
+    """The refit's tracked spans are those of the sample refit (each
+    ``valid_position_intervals`` span, split at NaN runs): a bin whose center
+    is outside them adds no occupancy and owns no spikes, a bin inside reads
+    position from its own span's samples only, the spans' total exposure is
+    the sample refit's within the decoded edges, and each bin takes
+    ``is_training`` from the sample of its span owning its center. The
+    caller's ``is_missing`` does not exclude encoding data."""
     position_time, position, spikes, edges, _ = _camera(replay_recording, 50)
     position = position.astype(float).copy()
     position[300:310] = np.nan
-    intervals = np.array(
-        [
-            [position_time[0], position_time[400]],
-            [position_time[450], position_time[-1]],
-        ]
-    )
+    intervals = np.array([[position_time[0], 13.99], [15.0, position_time[-1]]])
+    position[(position_time > 13.99) & (position_time < 15.0)] += 60.0
     is_training = np.ones(len(position_time), dtype=bool)
     is_training[100:200] = False
     is_missing = np.zeros(len(edges) - 1, dtype=bool)
@@ -162,7 +163,7 @@ def test_untracked_bins_get_no_weight_and_labels_follow_the_owning_sample(
         sampling_frequency=BIN_RATE,
         sorted_spikes_algorithm_params={"disable_progress_bar": True},
     )
-    _, (_, arguments) = _estimate_one_iteration(
+    _, (weights, arguments) = _estimate_one_iteration(
         monkeypatch,
         detector,
         position_time=position_time,
@@ -176,19 +177,168 @@ def test_untracked_bins_get_no_weight_and_labels_follow_the_owning_sample(
 
     centers = 0.5 * (edges[:-1] + edges[1:])
     np.testing.assert_array_equal(arguments["position_time"], centers)
-    untracked = _missing_bins(
-        edges, None, position_time, position, valid_position_intervals=intervals
+    sample_support = EncodingSupport(
+        position_time, position[:, None], valid_position_intervals=intervals
     )
-    assert untracked.sum() > 0
-    np.testing.assert_array_equal(
-        ~np.all(np.isfinite(arguments["position"]), axis=1), untracked
+    span = np.full(len(centers), -1)
+    for index, (start, stop, _) in enumerate(sample_support.segments):
+        span[(centers >= start) & (centers <= stop)] = index
+    is_tracked = np.all(np.isfinite(arguments["position"]), axis=1)
+    np.testing.assert_array_equal(is_tracked, span >= 0)
+    assert np.all(weights[~is_tracked] == 0.0)
+    assert is_tracked[1000:1100].all()
+    np.testing.assert_allclose(
+        arguments["position"][is_tracked, 0],
+        sample_support.interpolate(position[:, None], centers[is_tracked])[:, 0],
+        rtol=1e-12,
     )
     exposure = _refit_support(arguments).exposure
-    assert np.all(exposure[untracked] == 0.0)
-    np.testing.assert_allclose(exposure[~untracked], np.diff(edges)[~untracked])
+    assert np.all(exposure[~is_tracked] == 0.0)
+    spans_within_edges = sum(
+        max(min(stop, edges[-1]) - max(start, edges[0]), 0.0)
+        for start, stop, _ in sample_support.segments
+    )
+    np.testing.assert_allclose(exposure.sum(), spans_within_edges, rtol=1e-9)
 
-    owner = np.abs(centers[:, None] - position_time[None, :]).argmin(axis=1)
-    np.testing.assert_array_equal(arguments["is_training"], is_training[owner])
+    for index, (_, _, samples) in enumerate(sample_support.segments):
+        in_span = span == index
+        nearest = samples[
+            np.abs(centers[in_span, None] - position_time[None, samples]).argmin(axis=1)
+        ]
+        np.testing.assert_array_equal(
+            arguments["is_training"][in_span], is_training[nearest]
+        )
+
+
+def _bin_arguments(position_time, position, edges, **arguments):
+    return _encoding_arguments_on_bins(
+        {
+            "position_time": position_time,
+            "position": np.asarray(position, dtype=float).reshape(
+                len(position_time), -1
+            ),
+            "spike_data": ([],),
+            "is_training": None,
+            "encoding_group_labels": None,
+            "environment_labels": None,
+            "encoding_time_range": None,
+            "valid_position_intervals": None,
+            **arguments,
+        },
+        edges,
+    )[0]
+
+
+@pytest.mark.parametrize("stop", [9.99, 10.0], ids=["between-samples", "on-a-sample"])
+def test_no_bin_reads_position_across_a_tracking_gap(replay_recording, stop):
+    """Moving the samples inside a declared gap, or those of the next
+    interval, moves no bin of the first interval."""
+    position_time, position, _, edges, _ = _camera(replay_recording, 50)
+    intervals = np.array([[position_time[0], stop], [12.0, position_time[-1]]])
+    in_gap = (position_time > stop) & (position_time < 12.0)
+    position = position.astype(float).copy()
+    position[in_gap] += 60.0
+    reference = _bin_arguments(
+        position_time, position, edges, valid_position_intervals=intervals
+    )["position"]
+
+    for moved_samples in (in_gap, position_time >= 12.0):
+        moved = position.copy()
+        moved[moved_samples] += 37.0
+        positions = _bin_arguments(
+            position_time, moved, edges, valid_position_intervals=intervals
+        )["position"]
+        first_interval = np.isfinite(reference[:, 0]) & (edges[1:] <= 11.0)
+        np.testing.assert_array_equal(
+            positions[first_interval], reference[first_interval]
+        )
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    assert not np.any(np.isfinite(reference[(centers > stop) & (centers < 12.0)]))
+
+
+def test_bins_past_the_last_sample_hold_its_position(replay_recording):
+    """Within half a frame past the tracking, position is held, as ``fit``
+    holds it, not extrapolated."""
+    position_time, position, _, _, _ = _camera(replay_recording, 50)
+    frame = position_time[1] - position_time[0]
+    n_bins = int((position_time[-1] - position_time[0] + frame) * BIN_RATE)
+    edges = calculate_time_edges(
+        [
+            position_time[0] - frame / 2,
+            position_time[0] - frame / 2 + n_bins / BIN_RATE,
+        ],
+        BIN_RATE,
+    )
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    positions = _bin_arguments(position_time, position, edges)["position"][:, 0]
+
+    before, after = centers < position_time[0], centers > position_time[-1]
+    assert before.sum() > 0
+    assert after.sum() > 0
+    np.testing.assert_array_equal(positions[before], position[0])
+    np.testing.assert_array_equal(positions[after], position[-1])
+
+
+def test_bins_do_not_blend_position_across_an_environment_switch():
+    """Each bin reads position only from samples of its own environment: the
+    bins between the last sample of one environment and the first of the
+    next hold their owner's position."""
+    position_time = np.arange(60) / 30.0
+    position = np.where(
+        position_time < 1.0, 10.0 + position_time, 210.0 + position_time
+    )
+    labels = np.where(position_time < 1.0, "A", "B")
+    edges = calculate_time_edges([0.0, 1.9], BIN_RATE)
+    arguments = _bin_arguments(
+        position_time, position, edges, environment_labels=labels
+    )
+
+    switch = (arguments["position_time"] > position_time[29]) & (
+        arguments["position_time"] < position_time[30]
+    )
+    assert switch.sum() > 0
+    held = np.where(
+        arguments["environment_labels"][switch] == "A", position[29], position[30]
+    )
+    np.testing.assert_array_equal(arguments["position"][switch, 0], held)
+
+
+# At 40 times the speed, consecutive bins are farther apart than the
+# bandwidth, so the bins themselves would warn.
+@pytest.mark.parametrize("scale", [1.0, 40.0], ids=["recorded", "fast"])
+def test_refit_on_bins_adds_no_sparse_tracking_warning(
+    replay_recording, monkeypatch, scale
+):
+    """``fit`` warns about the real samples; the refit on the bins, whose rows
+    are not tracking samples, adds no warning of its own."""
+    position_time, position, spikes, edges, _ = _camera(replay_recording, 50)
+    intervals = np.array([[position_time[0], 9.99], [12.0, position_time[-1]]])
+    position = scale * position.astype(float)
+    position[(position_time > 9.99) & (position_time < 12.0)] += 60.0
+    arguments = {
+        "position_time": position_time,
+        "position": position,
+        "spike_times": spikes,
+        "valid_position_intervals": intervals,
+    }
+
+    def detector():
+        return NonLocalSortedSpikesDetector(
+            environments=Environment(place_bin_size=2.5 * scale),
+            sampling_frequency=BIN_RATE,
+            sorted_spikes_algorithm_params={"disable_progress_bar": True},
+        )
+
+    def sparse_warnings(caught):
+        return [w for w in caught if "Tracking moves up to" in str(w.message)]
+
+    with warnings.catch_warnings(record=True) as from_fit:
+        warnings.simplefilter("always")
+        detector().fit(**arguments)
+    with warnings.catch_warnings(record=True) as from_em:
+        warnings.simplefilter("always")
+        _estimate_one_iteration(monkeypatch, detector(), **arguments, time_edges=edges)
+    assert len(sparse_warnings(from_em)) == len(sparse_warnings(from_fit))
 
 
 def test_bin_refit_matches_the_sample_refit_when_bins_are_the_samples(
