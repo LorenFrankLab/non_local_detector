@@ -3860,17 +3860,19 @@ class ClusterlessDetector(_DetectorBase):
             convergence. Off by default for that reason. When position is
             sampled less often than the decode bins (a 30 Hz camera with
             2 ms bins), each refit runs on the decode bins: every bin takes
-            its own Local posterior and the position decoding reads at its
-            center, a bin decoded as missing for lack of tracking takes no
-            weight, and ``is_training`` and the labels are those of the
-            sample owning the bin center. Occupancy then follows the path
-            between the samples, so even with an all-Local posterior the
-            refit differs from ``fit`` on the samples: on simulated data at
-            30 Hz, the population rate by up to 1.6% (sorted KDE), 7.7%
-            (sorted GLM) and 0.7% (clusterless KDE); the sorted fields were
-            closer to a fit on full-rate tracking. Otherwise each refit runs
-            on the position samples, weighted by the posterior interpolated
-            from the bin centers.
+            its own Local posterior, its position is interpolated from the
+            samples of its own tracked span (a ``valid_position_intervals``
+            interval or a run of finite samples, of one environment and
+            encoding group) and held at the span's ends, a bin outside every
+            span takes no weight, and ``is_training`` and the labels are
+            those of the span's sample nearest the bin center. Occupancy
+            then follows the path between the samples, so even with an
+            all-Local posterior the refit differs from ``fit`` on the
+            samples: by a few percent for the kernel-density algorithms and
+            more for those that bin occupancy. On simulated data the sorted
+            refits were closer to a fit on full-rate tracking. Otherwise each
+            refit runs on the position samples, weighted by the posterior
+            interpolated from the bin centers.
         max_iter : int, optional
             Maximum number of EM iterations, by default 100. EM stops earlier once it converges.
         tolerance : float, optional
@@ -3902,7 +3904,11 @@ class ClusterlessDetector(_DetectorBase):
             over the decode bins when position is sampled less often than the
             bins and over the position samples otherwise. By default 1.0.
         min_encoding_local_ess : float, optional
-            Minimum effective sample size of local weights to update encoding. By default 1.0.
+            Minimum effective sample size of local weights to update encoding,
+            over the same rows as ``min_encoding_local_mass``. Over the decode
+            bins it is about the number of bins per position sample times
+            the effective sample size of the same posterior over the
+            samples. By default 1.0.
         encoding_update_damping : float, optional
             Must be 0.0 (the default). Damped encoding updates are not supported
             by any likelihood; a nonzero value raises ``ValidationError`` before
@@ -4789,17 +4795,19 @@ class SortedSpikesDetector(_DetectorBase):
             convergence. Off by default for that reason. When position is
             sampled less often than the decode bins (a 30 Hz camera with
             2 ms bins), each refit runs on the decode bins: every bin takes
-            its own Local posterior and the position decoding reads at its
-            center, a bin decoded as missing for lack of tracking takes no
-            weight, and ``is_training`` and the labels are those of the
-            sample owning the bin center. Occupancy then follows the path
-            between the samples, so even with an all-Local posterior the
-            refit differs from ``fit`` on the samples: on simulated data at
-            30 Hz, the population rate by up to 1.6% (sorted KDE), 7.7%
-            (sorted GLM) and 0.7% (clusterless KDE); the sorted fields were
-            closer to a fit on full-rate tracking. Otherwise each refit runs
-            on the position samples, weighted by the posterior interpolated
-            from the bin centers.
+            its own Local posterior, its position is interpolated from the
+            samples of its own tracked span (a ``valid_position_intervals``
+            interval or a run of finite samples, of one environment and
+            encoding group) and held at the span's ends, a bin outside every
+            span takes no weight, and ``is_training`` and the labels are
+            those of the span's sample nearest the bin center. Occupancy
+            then follows the path between the samples, so even with an
+            all-Local posterior the refit differs from ``fit`` on the
+            samples: by a few percent for the kernel-density algorithms and
+            more for those that bin occupancy. On simulated data the sorted
+            refits were closer to a fit on full-rate tracking. Otherwise each
+            refit runs on the position samples, weighted by the posterior
+            interpolated from the bin centers.
         max_iter : int, optional
             Maximum number of EM iterations, by default 100. EM stops earlier once it converges.
         tolerance : float, optional
@@ -4832,7 +4840,11 @@ class SortedSpikesDetector(_DetectorBase):
             over the decode bins when position is sampled less often than the
             bins and over the position samples otherwise. By default 1.0.
         min_encoding_local_ess : float, optional
-            Minimum effective sample size of local weights to update encoding. By default 1.0.
+            Minimum effective sample size of local weights to update encoding,
+            over the same rows as ``min_encoding_local_mass``. Over the decode
+            bins it is about the number of bins per position sample times
+            the effective sample size of the same posterior over the
+            samples. By default 1.0.
         encoding_update_damping : float, optional
             Must be 0.0 (the default). Damped encoding updates are not supported
             by any likelihood; a nonzero value raises ``ValidationError`` before

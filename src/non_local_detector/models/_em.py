@@ -1071,8 +1071,12 @@ class _EMMixin:
             sample in the second. By default 1.0.
         min_encoding_local_ess : float, optional
             Minimum effective sample size (ESS) of local state weights required
-            to update the encoding model. ESS = sum(w)^2 / sum(w^2). If ESS
-            is below this threshold, the encoding M-step is skipped. By default 1.0.
+            to update the encoding model. ESS = sum(w)^2 / sum(w^2), over
+            the same rows as ``min_encoding_local_mass``: over the decode
+            bins it is about the number of bins per position sample times
+            the effective sample size of the same posterior over the
+            samples. If ESS is below this threshold, the encoding M-step is
+            skipped. By default 1.0.
         chunk_size : int, optional
             Rows per checkpoint chunk when the model was fit with structured
             transitions (``transition_representation="structured"`` or

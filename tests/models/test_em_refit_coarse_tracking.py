@@ -1,8 +1,9 @@
 """EM encoding refits when tracking is sampled less often than the decode bins.
 
-The refit then runs on the decode bins: each bin's position is read as
-decoding reads it, its weight is its Local posterior, and the per-sample
-training mask and labels are those of the sample that owns the bin center.
+The refit then runs on the decode bins: each bin's position is read from the
+samples of its own tracked span, as the refit on the samples reads it, its
+weight is its Local posterior, and the per-sample training mask and labels
+are those of the span's sample nearest the bin center.
 """
 
 import warnings
