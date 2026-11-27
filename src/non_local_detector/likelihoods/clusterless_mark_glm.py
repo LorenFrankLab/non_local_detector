@@ -628,6 +628,7 @@ def fit_clusterless_mark_glm_encoding_model(
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
+    log_rate_smoothness_length: float | None = None,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
     encoding_time_range: ArrayLike | None = None,
@@ -695,6 +696,12 @@ def fit_clusterless_mark_glm_encoding_model(
         Number of eigenmode basis columns, the intercept included, by default
         None: as many as the spline basis at ``emission_knot_spacing`` has.
         Ignored for the spline basis.
+    log_rate_smoothness_length : float, optional
+        Optional positive spatial correlation length scale (in position units)
+        for a Whittle-Matern graph-Laplacian smoothness prior on each
+        component's log-rate map (see
+        :func:`~non_local_detector.likelihoods.sorted_spikes_glm.log_rate_prior_smoothness_penalty`).
+        By default None (uncoupled diagonal ridge prior).
     spike_block_size : int, optional
         Decode spikes scored per block at predict, by default 1000. Stored in
         the encoding model.
@@ -844,6 +851,7 @@ def fit_clusterless_mark_glm_encoding_model(
         log_rate_prior_std=log_rate_prior_std,
         rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
         n_rate_map_modes=n_rate_map_modes,
+        log_rate_smoothness_length=log_rate_smoothness_length,
         n_maps=sum(event[0].n_components for event in spike_events),
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy

@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Whittle-Matern spatial smoothness penalty for GLM rate maps
+
+- **Added:** opt-in `log_rate_smoothness_length` (position units, default `None`) on `fit_sorted_spikes_glm_encoding_model`, `fit_clusterless_mark_glm_encoding_model`, and `fit_rate_maps`, backed by `log_rate_prior_smoothness_penalty` and general symmetric positive semidefinite `penalty_matrix` support in `fit_poisson_regressions` / `fit_poisson_regression`.
+  - Uses the environment's cached finite-volume graph Laplacian (`diffusion.cached_laplacian`) to assemble the Whittle-Matern SPDE ($\alpha = 2$) prior precision $\beta_s^\top P_s \beta_s$ on the spline log-rate deviation (unpenalized intercept), respecting 1-D/2-D/3-D geometry, non-convex walls, track-graph junctions, and unequal bin widths while remaining invariant to coordinate unit rescaling and place bin size.
+  - Prevents overfitting on large sparse 2-D arenas at default `emission_knot_spacing` without degrading compact 2-D boxes or 1-D tracks. Default behavior (`log_rate_smoothness_length=None`) is unchanged.
+
 ### Probe mixture: full-covariance mark M-step on the GPU
 
 - **Changed:** when `clusterless_probe_mixture` fits on a GPU (or other accelerator) and every electrode's mixture is full-support and full-covariance without `tail_df` (`covariance_rank=None`, or at least the channel count, with every component spanning every channel), the joint-EM mark M-step runs on the device from the E-step's resident spikes: float32 two-pass weighted moments (each component's scatter about its own mean) at highest matmul precision and one batched eigendecomposition, with the host's variance floor (1 for measured-noise-whitened marks, otherwise `mark_reg_covar`) and massless components kept. Each electrode's responsibilities are uploaded for its step, so no run holds them on the device between steps. Other configurations, and CPU, keep the float64 host M-step: on CPU the device path was slower (RS58 scale, 11 electrodes: 3.1 s per step against 0.4 to 0.6 s).
