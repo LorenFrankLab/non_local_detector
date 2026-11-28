@@ -24,8 +24,12 @@ from non_local_detector.models._state_space import continuous_state_transitions
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.transition_operators import (
     DEFAULT_MAX_DENSE_BYTES,
+    BlockTransitionOperator,
+    DenseBlock,
     DenseTransitionBudgetError,
+    IdentityBlock,
     LazyDenseTransition,
+    UniformBlock,
     UnsupportedTransitionError,
     build_transition_operator,
 )
@@ -1189,6 +1193,166 @@ def test_backward_and_pairs_matches_separate_products(max_dense_bytes):
     backward, pairs = jax.jit(fused.backward_and_pairs)(ratio, filtered)
     np.testing.assert_allclose(backward, fused.backward(ratio), rtol=1e-6)
     np.testing.assert_allclose(pairs, fused.pair_products(filtered, ratio), rtol=1e-6)
+
+
+def rank_one_operator():
+    """Five states covering each kind of rank-one block the fused form folds.
+
+    States 0 and 1 have one bin, 2 and 3 are spatial with holes, and 4 has
+    only dense blocks (no rank-one block leaves or enters it). State 2's
+    masked source is shared by two targets with different normalizations;
+    state 3's whole-segment source likewise; destinations repeat across
+    sources; the scalar identity blocks have masks 1 and 0.
+    """
+    rng = np.random.default_rng(11)
+    hole_2 = np.array([1, 1, 0, 1, 1, 1], dtype=bool)
+    hole_3 = np.array([1, 0, 1, 1, 0], dtype=bool)
+    sizes = (1, 1, 6, 5, 4)
+
+    def ones(n):
+        return np.ones(n, dtype=bool)
+
+    def dense(i, j):
+        return DenseBlock(rng.uniform(0.0, 0.3, (sizes[i], sizes[j])))
+
+    blocks = (
+        (
+            IdentityBlock(ones(1)),
+            UniformBlock(ones(1), ones(1), np.array(0.5)),
+            UniformBlock(ones(1), hole_2, np.array(1 / 5)),
+            UniformBlock(ones(1), ones(5), np.array(1 / 5)),
+            dense(0, 4),
+        ),
+        (
+            UniformBlock(ones(1), ones(1), np.array(1.0)),
+            IdentityBlock(np.zeros(1, dtype=bool)),
+            UniformBlock(ones(1), hole_2, np.array(1 / 5)),
+            UniformBlock(ones(1), hole_3, np.array(1 / 3)),
+            dense(1, 4),
+        ),
+        (
+            UniformBlock(ones(6), ones(1), np.array(1.0)),
+            UniformBlock(hole_2, ones(1), np.array(0.3)),
+            IdentityBlock(hole_2),
+            UniformBlock(hole_2, ones(5), np.array(0.7 / 5)),
+            dense(2, 4),
+        ),
+        (
+            UniformBlock(ones(5), ones(1), np.array(0.5)),
+            UniformBlock(ones(5), ones(1), np.array(0.25)),
+            UniformBlock(ones(5), hole_2, np.array(0.2 / 5)),
+            dense(3, 3),
+            dense(3, 4),
+        ),
+        tuple(dense(4, j) for j in range(5)),
+    )
+    # Restriction: state 2 keeps its interior (its masks become whole), state
+    # 3 keeps every bin (its hole stays a masked destination), state 4 drops one.
+    keep = np.concatenate([ones(2), hole_2, ones(5), [True, False, True, True]])
+    return BlockTransitionOperator(blocks, sizes), keep
+
+
+RANK_ONE_WEIGHTS = np.array(
+    [
+        [0.3, 0.1, 0.2, 0.2, 0.2],
+        [0.1, 0.5, 0.2, 0.1, 0.1],
+        [0.2, 0.1, 0.4, 0.2, 0.1],
+        [0.0, 0.3, 0.2, 0.4, 0.1],
+        [0.2, 0.2, 0.2, 0.2, 0.2],
+    ]
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("restricted", [False, True])
+@pytest.mark.parametrize("per_step", [False, True])
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_fused_rank_one_blocks_match_the_dense_matrix(restricted, per_step, dtype):
+    """Masked, whole-segment, shared and scalar rank-one blocks, restricted or
+    not, with bound or per-step discrete weights, against the dense matrix."""
+    from functools import partial
+    from types import SimpleNamespace
+
+    with precision_mode(dtype == np.float64):
+        operator, keep = rank_one_operator()
+        if restricted:
+            operator = operator.restricted(keep)
+        state_ind = np.repeat(np.arange(5), operator.state_sizes)
+        continuous = operator.to_dense()
+        joint = continuous * RANK_ONE_WEIGHTS[np.ix_(state_ind, state_ind)]
+        if per_step:
+            fused = operator.fused()
+            weights = jnp.asarray(RANK_ONE_WEIGHTS, dtype=dtype)
+            products = SimpleNamespace(
+                forward=partial(fused.forward, discrete_weights=weights),
+                backward=partial(fused.backward, discrete_weights=weights),
+            )
+            extra = (weights,)
+        else:
+            fused = products = operator.bind_discrete(RANK_ONE_WEIGHTS).fused()
+            extra = ()
+        assert_products(products, joint, dtype)
+
+        rng = np.random.default_rng(12)
+        filtered = rng.uniform(0.0, 1.0, operator.n_bins)
+        ratio = rng.uniform(0.0, 2.0, operator.n_bins)
+        expected = pair_reference(
+            continuous, state_ind, RANK_ONE_WEIGHTS, filtered, ratio
+        )
+        tolerance = (
+            {"rtol": 1e-5, "atol": 1e-7}
+            if dtype == np.float32
+            else {"rtol": 1e-12, "atol": 1e-14}
+        )
+        filtered = jnp.asarray(filtered, dtype=dtype)
+        ratio = jnp.asarray(ratio, dtype=dtype)
+        pairs = jax.jit(fused.pair_products)(filtered, ratio, *extra)
+        assert pairs.dtype == dtype
+        np.testing.assert_allclose(pairs, expected, **tolerance)
+        backward, pairs = jax.jit(fused.backward_and_pairs)(ratio, filtered, *extra)
+        np.testing.assert_allclose(pairs, expected, **tolerance)
+        np.testing.assert_allclose(
+            backward,
+            joint @ np.asarray(ratio, dtype=np.float64),
+            rtol=1e-6 if dtype == np.float32 else 1e-12,
+        )
+
+        # Any NaN input makes the whole product NaN, as a dense product would
+        # for every bin it reaches.
+        for index in (0, operator.n_bins - 1):
+            nan_input = filtered.at[index].set(jnp.nan)
+            assert np.all(np.isnan(fused.forward(nan_input, *extra)))
+            assert np.all(np.isnan(fused.backward(nan_input, *extra)))
+            assert np.all(
+                np.isnan(fused.backward_and_pairs(nan_input, filtered, *extra)[0])
+            )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("restricted", [False, True])
+def test_fused_rank_one_blocks_keep_one_factor_per_distinct_mask(restricted):
+    """Constant source and destination vectors become per-state sums and
+    broadcasts; each distinct masked vector is stored once, however many
+    blocks share it."""
+    operator, keep = rank_one_operator()
+    if restricted:
+        operator = operator.restricted(keep)
+    fused = operator.fused()
+    n_bins = operator.n_bins
+    if restricted:
+        # State 2's interior makes its hole masks whole; state 3's hole stays.
+        assert np.shape(fused.source_masks) == (n_bins, 0)
+        assert np.shape(fused.destination_masks) == (1, n_bins)
+        assert fused.masked_source_states == ()
+        assert fused.masked_destination_states == (3,)
+    else:
+        assert np.shape(fused.source_masks) == (n_bins, 1)
+        assert np.shape(fused.destination_masks) == (2, n_bins)
+        assert fused.masked_source_states == (2,)
+        assert fused.masked_destination_states == (2, 3)
+    # The dense blocks and the spatial identity keep their own products.
+    n_dense = 5 + 4 + 1
+    assert len(fused.blocks) == n_dense + 1
 
 
 @pytest.mark.unit
