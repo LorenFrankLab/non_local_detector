@@ -1276,10 +1276,9 @@ class FusedBlockTransition(TransitionOperator):
 
         On GPU, XLA compiles a matrix product this small to a reduction of
         its own and can fuse the per-state bin sums that produce its operand
-        into it, so each of its few outputs sums a state's bins again (A100,
-        states of 1,648 bins: 10.5 us of a 35 us smoother step). The sum of
-        scaled rows or columns is elementwise and fuses with its neighbours
-        instead.
+        into it, so each of its few outputs sums a state's bins again. The
+        sum of scaled rows or columns is elementwise and fuses with its
+        neighbours instead.
         """
         if left.ndim == 1:
             terms = [left[k] * right[k] for k in range(right.shape[0])]
