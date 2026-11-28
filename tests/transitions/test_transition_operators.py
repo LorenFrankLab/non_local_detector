@@ -1,6 +1,8 @@
 """Exact structured products against the unchanged dense model constructor."""
 
 import pickle
+from functools import partial
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
@@ -1273,9 +1275,6 @@ RANK_ONE_WEIGHTS = np.array(
 def test_fused_rank_one_blocks_match_the_dense_matrix(restricted, per_step, dtype):
     """Masked, whole-segment, shared and scalar rank-one blocks, restricted or
     not, with bound or per-step discrete weights, against the dense matrix."""
-    from functools import partial
-    from types import SimpleNamespace
-
     with precision_mode(dtype == np.float64):
         operator, keep = rank_one_operator()
         if restricted:
@@ -1332,8 +1331,18 @@ def test_fused_rank_one_blocks_match_the_dense_matrix(restricted, per_step, dtyp
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("restricted", [False, True])
-def test_fused_rank_one_blocks_keep_one_factor_per_distinct_mask(restricted):
+@pytest.mark.parametrize(
+    ("restricted", "source_states", "destination_states"),
+    [
+        # ``hole`` is stored once in each of states 2 and 3.
+        (False, (2, 3), (2, 3, 3)),
+        # State 2's interior makes its hole masks whole; state 3's holes stay.
+        (True, (3,), (3, 3)),
+    ],
+)
+def test_fused_rank_one_blocks_keep_one_factor_per_distinct_mask(
+    restricted, source_states, destination_states
+):
     """Constant source and destination vectors become per-state sums and
     broadcasts; each distinct masked vector is stored once, however many
     blocks share it."""
@@ -1341,20 +1350,15 @@ def test_fused_rank_one_blocks_keep_one_factor_per_distinct_mask(restricted):
     if restricted:
         operator = operator.restricted(keep)
     fused = operator.fused()
-    n_bins = operator.n_bins
-    if restricted:
-        # State 2's interior makes its hole masks whole; state 3's holes stay.
-        assert np.shape(fused.source_masks) == (n_bins, 1)
-        assert np.shape(fused.destination_masks) == (2, n_bins)
-        assert fused.masked_source_states == (3,)
-        assert fused.masked_destination_states == (3, 3)
-    else:
-        # ``hole`` is stored once in each of states 2 and 3.
-        assert np.shape(fused.source_masks) == (n_bins, 2)
-        assert np.shape(fused.destination_masks) == (3, n_bins)
-        assert fused.masked_source_states == (2, 3)
-        assert fused.masked_destination_states == (2, 3, 3)
-    # The dense blocks and the spatial identity keep their own products.
+    assert fused.masked_source_states == source_states
+    assert fused.masked_destination_states == destination_states
+    assert np.shape(fused.source_masks) == (len(source_states), operator.n_bins)
+    assert np.shape(fused.destination_masks) == (
+        len(destination_states),
+        operator.n_bins,
+    )
+    # The dense blocks (state 4's row and column, and 3 -> 3) and the spatial
+    # identity block (2 -> 2) keep their own products.
     n_dense = 5 + 4 + 1
     assert len(fused.blocks) == n_dense + 1
 
