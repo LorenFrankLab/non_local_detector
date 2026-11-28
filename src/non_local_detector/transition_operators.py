@@ -6,7 +6,9 @@ Gaussian factors retain every grid-to-grid term, including tails and holes.
 The host builder is outside JAX tracing; runtime products are pure JAX.
 """
 
+import functools
 import itertools
+import operator
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
@@ -1228,13 +1230,17 @@ class FusedBlockTransition(TransitionOperator):
         return jnp.asarray(self.rank_one, dtype=weights.dtype) * weights
 
     def _state_sums(self, values: jax.Array) -> jax.Array:
+        # Each state's bins, zero-padded to the largest state, as the rows of
+        # one array: all the sums are one reduction (one GPU kernel), not one
+        # per state.
         boundaries = self._boundaries()
+        width = max(self.state_sizes)
         return jnp.stack(
             [
-                jnp.sum(values[start:stop])
+                jnp.pad(values[start:stop], (0, width - (stop - start)))
                 for start, stop in itertools.pairwise(boundaries)
             ]
-        )
+        ).sum(axis=1)
 
     def _spread(self, per_state: jax.Array) -> jax.Array:
         return jnp.concatenate(
@@ -1263,6 +1269,23 @@ class FusedBlockTransition(TransitionOperator):
         return jnp.concatenate(
             [sums, jnp.matmul(masks, values, precision=jax.lax.Precision.HIGHEST)]
         )
+
+    @staticmethod
+    def _small_product(left: jax.Array, right: jax.Array) -> jax.Array:
+        """Return ``left @ right`` for a short contraction, as a sum of terms.
+
+        On GPU, XLA compiles a matrix product this small to a reduction of
+        its own and can fuse the per-state bin sums that produce its operand
+        into it, so each of its few outputs sums a state's bins again (A100,
+        states of 1,648 bins: 10.5 us of a 35 us smoother step). The sum of
+        scaled rows or columns is elementwise and fuses with its neighbours
+        instead.
+        """
+        if left.ndim == 1:
+            terms = [left[k] * right[k] for k in range(right.shape[0])]
+        else:
+            terms = [left[:, k] * right[k] for k in range(right.shape[0])]
+        return functools.reduce(operator.add, terms)
 
     def _from_destinations(self, factors: jax.Array) -> jax.Array:
         """Map destination-factor coefficients to the combined bins, ``factors @ D``."""
@@ -1328,10 +1351,8 @@ class FusedBlockTransition(TransitionOperator):
         weights = self._weights(probabilities, discrete_weights)
         boundaries = self._boundaries()
         result = self._from_destinations(
-            jnp.matmul(
-                self._source_sums(probabilities),
-                self._weighted_rank_one(weights),
-                precision=jax.lax.Precision.HIGHEST,
+            self._small_product(
+                self._source_sums(probabilities), self._weighted_rank_one(weights)
             )
         )
         for (source, target), block in zip(
@@ -1365,10 +1386,8 @@ class FusedBlockTransition(TransitionOperator):
         weights = self._weights(values, discrete_weights)
         boundaries = self._boundaries()
         result = self._from_sources(
-            jnp.matmul(
-                self._weighted_rank_one(weights),
-                self._destination_sums(values),
-                precision=jax.lax.Precision.HIGHEST,
+            self._small_product(
+                self._weighted_rank_one(weights), self._destination_sums(values)
             )
         )
         for (source, target), block in zip(
@@ -1444,9 +1463,7 @@ class FusedBlockTransition(TransitionOperator):
         precision = jax.lax.Precision.HIGHEST
         destination_sums = self._destination_sums(values)
         result = self._from_sources(
-            jnp.matmul(
-                self._weighted_rank_one(weights), destination_sums, precision=precision
-            )
+            self._small_product(self._weighted_rank_one(weights), destination_sums)
         )
         pairs = self._rank_one_pairs(self._source_sums(filtered), destination_sums)
         for (source, target), block in zip(
