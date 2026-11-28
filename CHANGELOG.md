@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Structured filter and smoother steps fold the rank-one transition blocks per state
+
+- **Changed:** the fused transition operator that structured EM and `predict(inference_mode="checkpointed")` use applies its rank-one blocks (uniform blocks, one-bin identity blocks, and their restrictions) as one bin sum per state, a small (states by states) product with the blocks' normalizations and discrete weights, and one broadcast per state. Before, each block was a full-length column and row of two matrices, so every filter and smoother step multiplied by an (n_bins, n_blocks) matrix twice. A source or destination mask that is not constant on its state's bins (an operator not restricted to the track interior) is stored once per state, however many blocks share it, and multiplied as before.
+- CPU, simulated 2-D structured EM (states of 1, 1, 484 and 484 bins, 20,000 rows in chunks of 4,000; main and this change alternating, three processes each, median of the steady E-steps): 0.737 s per E-step before and 0.580 s after (36.8 and 29.0 µs per row). Covariate EM: 0.738 s and 0.565 s (one process each).
+- Results change by float32 rounding only. On the same simulation (with non-local events and silent gaps, so every state carries mass): stationary EM state probabilities moved by at most 4.2e-7, marginal log likelihoods by 6.1e-5 (1.1e-9 relative) and the fitted discrete transitions by 2.3e-9; covariate EM ("responses") by 6.6e-7, 2.7e-5 (4.6e-10) and 8.9e-9; checkpointed predict state probabilities by 7.2e-7. No bin's most probable state changed. Main reruns are bitwise identical. Products still match the dense matrix within the existing tolerances, any NaN input still makes `forward` and `backward` all NaN, and the golden regression and stored-artifact tests pass unchanged.
+- **Changed (development):** `FusedBlockTransition` holds `rank_one`, `source_masks`, `destination_masks`, `masked_source_states` and `masked_destination_states` in place of `sources`, `destinations` and `weight_index`. A NaN in `pair_products`' inputs now reaches only the state pairs whose bins it touches (and those of masked vectors over its state), as in `BlockTransitionOperator`; before, it reached every rank-one pair.
+
 ### Structured EM reuses a fixed encoding model's likelihood, and kept rows stay on the device
 
 - **Changed:** with `estimate_encoding_model=False` (the default), structured EM keeps each chunk's likelihood rows from its first E-step and feeds every later E-step, the final one included, from them instead of evaluating the likelihood again. With `estimate_encoding_model=True` every E-step evaluates it, as before.
