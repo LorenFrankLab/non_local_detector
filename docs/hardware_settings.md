@@ -69,7 +69,8 @@ only when the encoding data were large: with 30 minutes of encoding, peaks were
 the compiled clusterless KDE likelihood). These peaks were measured before kept
 rows went on the device. With them, a 23.6 min 2-D decode at 2 cm on the A100
 peaked at 9.5 GiB of device memory instead of 1.0 GiB, and host RSS fell from
-10.6 to 2.1 GB. Pass `replay_cache_bytes=0` for the smaller device footprint.
+10.6 to 2.1 GB. To cap the device footprint, set `XLA_PYTHON_CLIENT_MEM_FRACTION`
+(see below); `replay_cache_bytes=0` is the minimum-memory setting, and costs time.
 
 On a CPU, chunks live in RAM: 30 s at 2 cm peaked at 3.3–3.5 GB with the default
 `chunk_size` (64 sorted units or 8 electrodes, the upper end with rates spread
@@ -163,9 +164,15 @@ before) and each later one 6.
 JAX's memory figures do not see memory that other processes hold on the
 same GPU, so on a shared card (for example with
 `XLA_PYTHON_CLIENT_PREALLOCATE=false`) rows can be placed where there is no
-room left. To avoid it, pass `replay_cache_bytes=0`, which keeps no rows on
-the device or in host memory, or limit JAX's share of the card with
-`XLA_PYTHON_CLIENT_MEM_FRACTION`.
+room left. To avoid it, set `XLA_PYTHON_CLIENT_MEM_FRACTION` to the share of
+the card this job may use. That caps its footprint, and rows that do not fit
+go to host memory within `replay_cache_bytes` (a sorted KDE checkpointed predict
+of 23.6 min at 2 cm: 8 GB cap, 6.2 GB of rows on the device, 3.2 GB on the
+host, 49.1 s against 48.4 s uncapped; peak 6.8 GiB against 9.5 GiB; EM with a
+cap was not measured, but the same placement rule applies). `replay_cache_bytes=0`
+is the minimum-memory setting: it keeps no rows on the device or in host
+memory, so every chunk's likelihood is evaluated twice (73.6 s, device peak
+1.3 GiB on the same decode).
 
 "auto" runs dense EM when the float32 interior transition is at most 16 MiB,
 the full transition (every state bin, float64) fits
