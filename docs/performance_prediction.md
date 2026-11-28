@@ -129,11 +129,14 @@ recomputed, so smaller budgets cost time, not correctness. The peak memory
 figures above were measured without kept rows; with them, device and host
 memory grow by up to those budgets: a 23.6 min 2-D decode at 2 cm on the A100
 peaked at 9.5 GiB of device memory instead of 1.0 GiB, with host RSS 2.1 GB
-instead of 10.6 GB. Pass `replay_cache_bytes=0` to keep the previous footprint.
-JAX's memory figures do not see memory other processes hold on the same GPU,
-so on a shared card rows can be placed where there is no room left; pass
-`replay_cache_bytes=0` there, or limit JAX's share of the card with
-`XLA_PYTHON_CLIENT_MEM_FRACTION`. `checkpoint_dir` chooses
+instead of 10.6 GB. JAX's memory figures do not see memory other processes
+hold on the same GPU, so on a shared card rows can be placed where there is no
+room left; set `XLA_PYTHON_CLIENT_MEM_FRACTION` to the share of the card this
+job may use, and rows that do not fit go to host memory within `replay_cache_bytes`
+(the same decode with an 8 GB cap: 49.1 s, device peak 6.8 GiB).
+`replay_cache_bytes=0` is the minimum-memory setting, and costs time: it keeps
+no rows, so the likelihood is evaluated twice (73.6 s, device peak 1.3 GiB).
+`checkpoint_dir` chooses
 where temporary boundary files are written; files are removed after success or
 failure. Supplying `result_path` also persists compact outputs when desired.
 

@@ -968,10 +968,13 @@ class _EMMixin:
             this budget; chunks beyond both are recomputed. A positive value
             caps host memory only; 0 keeps no rows, on the device either. JAX's
             figures do not see memory other processes hold on a shared GPU, so
-            rows can be placed where there is no room: pass 0 there, or limit
-            JAX's share of the device (``XLA_PYTHON_CLIENT_MEM_FRACTION``). By
-            default None, which uses 16 GiB or half the available host memory
-            (counting a container's limit), whichever is smaller.
+            rows can be placed where there is no room: set
+            ``XLA_PYTHON_CLIENT_MEM_FRACTION`` to the share of the device this
+            job may use, which caps its footprint and sends rows that do not
+            fit to host memory within this budget. 0 is the minimum-memory
+            setting, and costs time because the likelihood is evaluated twice.
+            By default None, which uses 16 GiB or half the available host
+            memory (counting a container's limit), whichever is smaller.
         encoding_fit_arguments : dict, optional
             Arguments of ``_validated_inputs``, except ``weights``,
             that the encoding M-step refits with. Required with
