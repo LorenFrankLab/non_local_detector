@@ -94,6 +94,8 @@ from non_local_detector.likelihoods.mark_reference import (
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
+    EigenmodeBasis,
+    RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
     fit_rate_maps,
@@ -430,7 +432,7 @@ class ClusterlessMarkGLMEncodingModel(ClusterlessEncodingModel):
     ``predict_clusterless_mark_glm_log_likelihood``, documented there.
     """
 
-    emission_design_info: TrackGraphBasis | TensorSplineBasis
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
     mark_mixtures: list[MarkMixture | None]
     rate_coefficients: list[np.ndarray | jax.Array | None]
     log_rate_maps: list[np.ndarray | None]
@@ -455,6 +457,8 @@ def fit_clusterless_mark_glm_encoding_model(
     mark_random_state: int = 0,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    rate_map_basis: RateMapBasis = "spline",
+    n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
     encoding_time_range: ArrayLike | None = None,
@@ -509,6 +513,16 @@ def fit_clusterless_mark_glm_encoding_model(
         Prior SD, in nats, of each component's log-rate deviation from its
         baseline across the interior bins, by default
         ``GLM_LOG_RATE_PRIOR_STD``.
+    rate_map_basis : {"spline", "eigenmodes"}, optional
+        The rate maps' log-rate basis, by default ``"spline"``. ``"eigenmodes"``
+        uses the environment's smoothest graph-Laplacian eigenmodes, as
+        ``sorted_spikes_mrf`` does, instead of the tensor-product spline over
+        the bounding box, so maps do not smooth across walls the animal never
+        crossed; it needs an environment without a track graph.
+    n_rate_map_modes : int, optional
+        Number of eigenmode basis columns, the intercept included, by default
+        None: as many as the spline basis at ``emission_knot_spacing`` has.
+        Ignored for the spline basis.
     spike_block_size : int, optional
         Decode spikes scored per block at predict, by default 1000. Stored in
         the encoding model.
@@ -534,7 +548,7 @@ def fit_clusterless_mark_glm_encoding_model(
         Keys ``algorithm`` (``"clusterless_mark_glm"``), ``environment`` and
         ``environment_grid``, and:
 
-        emission_design_info : TrackGraphBasis or TensorSplineBasis
+        emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
             The rate maps' spline basis.
         mark_mixtures : list of MarkMixture or None
             Per electrode; None for a zero-rate electrode (no positive-weight
@@ -656,6 +670,8 @@ def fit_clusterless_mark_glm_encoding_model(
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
+        rate_map_basis=rate_map_basis,
+        n_rate_map_modes=n_rate_map_modes,
         n_maps=sum(event[0].n_components for event in spike_events),
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
@@ -983,7 +999,7 @@ def predict_clusterless_mark_glm_log_likelihood(
     spike_waveform_features: Sequence[ArrayLike],
     *,
     environment: Environment,
-    emission_design_info: TrackGraphBasis | TensorSplineBasis,
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
     mark_mixtures: list[MarkMixture | None],
     rate_coefficients: list[np.ndarray | None],
     log_rate_maps: list[np.ndarray | None],
@@ -1019,7 +1035,7 @@ def predict_clusterless_mark_glm_log_likelihood(
         Decoding spike marks per electrode.
     environment : Environment
         The environment the model was fit on.
-    emission_design_info : TrackGraphBasis or TensorSplineBasis
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
         The rate maps' spline basis, from the fit.
     mark_mixtures : list of MarkMixture or None
         Per electrode, from the fit; None for a zero-rate electrode.

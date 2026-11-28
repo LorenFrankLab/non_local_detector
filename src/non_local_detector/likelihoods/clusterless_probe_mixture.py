@@ -117,6 +117,8 @@ from non_local_detector.likelihoods.probe_geometry import (
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
+    EigenmodeBasis,
+    RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
     fit_prepared_rate_maps,
@@ -1929,6 +1931,8 @@ class _EMRun:
         init_kwargs: dict[str, Any],
         emission_knot_spacing: float,
         log_rate_prior_std: float,
+        rate_map_basis: RateMapBasis,
+        n_rate_map_modes: int | None,
         covariance_rank: int | None,
         mark_reg_covar: float,
         warn_empty: bool,
@@ -1946,6 +1950,8 @@ class _EMRun:
             exposure_weights[support.indices],
             emission_knot_spacing=emission_knot_spacing,
             log_rate_prior_std=log_rate_prior_std,
+            rate_map_basis=rate_map_basis,
+            n_rate_map_modes=n_rate_map_modes,
         )
 
         self.mark_mixtures: list[ProbeMarkMixture | None] = []
@@ -2344,7 +2350,7 @@ class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel):
     ``predict_clusterless_probe_mixture_log_likelihood``, documented there.
     """
 
-    emission_design_info: TrackGraphBasis | TensorSplineBasis
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
     mark_mixtures: list[ProbeMarkMixture | None]
     rate_coefficients: list[np.ndarray | jax.Array | None]
     log_rate_maps: list[np.ndarray | None]
@@ -2382,6 +2388,8 @@ def fit_clusterless_probe_mixture_encoding_model(
     em_glm_steps: int = 2,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    rate_map_basis: RateMapBasis = "spline",
+    n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
     max_candidate_components: int | None = None,
     disable_progress_bar: bool = False,
@@ -2514,6 +2522,16 @@ def fit_clusterless_probe_mixture_encoding_model(
     log_rate_prior_std : float, optional
         Prior SD (nats) of each component's log-rate deviation from baseline,
         by default ``GLM_LOG_RATE_PRIOR_STD``.
+    rate_map_basis : {"spline", "eigenmodes"}, optional
+        The rate maps' log-rate basis, by default ``"spline"``. ``"eigenmodes"``
+        uses the environment's smoothest graph-Laplacian eigenmodes, as
+        ``sorted_spikes_mrf`` does, instead of the tensor-product spline over
+        the bounding box, so maps do not smooth across walls the animal never
+        crossed; it needs an environment without a track graph.
+    n_rate_map_modes : int, optional
+        Number of eigenmode basis columns, the intercept included, by default
+        None: as many as the spline basis at ``emission_knot_spacing`` has.
+        Ignored for the spline basis.
     spike_block_size : int, optional
         Decode spikes scored per block at predict, by default 1000.
     max_candidate_components : int or None, optional
@@ -2671,6 +2689,8 @@ def fit_clusterless_probe_mixture_encoding_model(
         "init_kwargs": init_kwargs,
         "emission_knot_spacing": emission_knot_spacing,
         "log_rate_prior_std": log_rate_prior_std,
+        "rate_map_basis": rate_map_basis,
+        "n_rate_map_modes": n_rate_map_modes,
         "covariance_rank": covariance_rank,
         "mark_reg_covar": mark_reg_covar,
     }
@@ -3212,7 +3232,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
     spike_waveform_features: Sequence[ArrayLike],
     *,
     environment: Environment,
-    emission_design_info: TrackGraphBasis | TensorSplineBasis,
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
     mark_mixtures: list[ProbeMarkMixture | None],
     rate_coefficients: list[np.ndarray | None],
     log_rate_maps: list[np.ndarray | None],
@@ -3248,7 +3268,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
         Decoding spike marks per electrode.
     environment : Environment
         Environment the model was fit on.
-    emission_design_info : TrackGraphBasis or TensorSplineBasis
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
         Rate-map spline basis, from the fit.
     mark_mixtures : list of ProbeMarkMixture or None
         Fitted probe mixtures per electrode; None for zero-rate electrodes.
