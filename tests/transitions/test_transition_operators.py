@@ -1198,16 +1198,19 @@ def test_backward_and_pairs_matches_separate_products(max_dense_bytes):
 def rank_one_operator():
     """Five states covering each kind of rank-one block the fused form folds.
 
-    States 0 and 1 have one bin, 2 and 3 are spatial with holes, and 4 has
-    only dense blocks (no rank-one block leaves or enters it). State 2's
-    masked source is shared by two targets with different normalizations;
-    state 3's whole-segment source likewise; destinations repeat across
-    sources; the scalar identity blocks have masks 1 and 0.
+    States 0 and 1 have one bin, 2 and 3 are spatial with holes and the same
+    size, and 4 has only dense blocks (no rank-one block leaves or enters
+    it). States 2 and 3 both have the masked vector ``hole`` as a source and
+    as a destination, so equal vectors of different states must stay apart.
+    Each of them has a masked source and a constant source shared by two
+    targets with different normalizations; state 2's constant source is 0.5
+    rather than 1; destinations repeat across sources; the scalar identity
+    blocks have masks 1 and 0.
     """
     rng = np.random.default_rng(11)
-    hole_2 = np.array([1, 1, 0, 1, 1, 1], dtype=bool)
-    hole_3 = np.array([1, 0, 1, 1, 0], dtype=bool)
-    sizes = (1, 1, 6, 5, 4)
+    hole = np.array([1, 1, 0, 1, 1, 1], dtype=bool)
+    hole_3 = np.array([1, 0, 1, 1, 0, 1], dtype=bool)
+    sizes = (1, 1, 6, 6, 4)
 
     def ones(n):
         return np.ones(n, dtype=bool)
@@ -1219,36 +1222,36 @@ def rank_one_operator():
         (
             IdentityBlock(ones(1)),
             UniformBlock(ones(1), ones(1), np.array(0.5)),
-            UniformBlock(ones(1), hole_2, np.array(1 / 5)),
-            UniformBlock(ones(1), ones(5), np.array(1 / 5)),
+            UniformBlock(ones(1), hole, np.array(1 / 5)),
+            UniformBlock(ones(1), hole, np.array(1 / 5)),
             dense(0, 4),
         ),
         (
             UniformBlock(ones(1), ones(1), np.array(1.0)),
             IdentityBlock(np.zeros(1, dtype=bool)),
-            UniformBlock(ones(1), hole_2, np.array(1 / 5)),
-            UniformBlock(ones(1), hole_3, np.array(1 / 3)),
+            UniformBlock(ones(1), ones(6), np.array(1 / 6)),
+            UniformBlock(ones(1), hole_3, np.array(1 / 4)),
             dense(1, 4),
         ),
         (
-            UniformBlock(ones(6), ones(1), np.array(1.0)),
-            UniformBlock(hole_2, ones(1), np.array(0.3)),
-            IdentityBlock(hole_2),
-            UniformBlock(hole_2, ones(5), np.array(0.7 / 5)),
+            UniformBlock(np.full(6, 0.5), ones(1), np.array(1.0)),
+            UniformBlock(hole, ones(1), np.array(0.3)),
+            IdentityBlock(hole),
+            UniformBlock(np.full(6, 0.5), ones(6), np.array(0.7 / 6)),
             dense(2, 4),
         ),
         (
-            UniformBlock(ones(5), ones(1), np.array(0.5)),
-            UniformBlock(ones(5), ones(1), np.array(0.25)),
-            UniformBlock(ones(5), hole_2, np.array(0.2 / 5)),
+            UniformBlock(ones(6), ones(1), np.array(0.5)),
+            UniformBlock(ones(6), ones(1), np.array(0.25)),
+            UniformBlock(hole, hole, np.array(0.2 / 5)),
             dense(3, 3),
             dense(3, 4),
         ),
         tuple(dense(4, j) for j in range(5)),
     )
     # Restriction: state 2 keeps its interior (its masks become whole), state
-    # 3 keeps every bin (its hole stays a masked destination), state 4 drops one.
-    keep = np.concatenate([ones(2), hole_2, ones(5), [True, False, True, True]])
+    # 3 keeps every bin (its holes stay masked), state 4 drops one.
+    keep = np.concatenate([ones(2), hole, ones(6), [True, False, True, True]])
     return BlockTransitionOperator(blocks, sizes), keep
 
 
@@ -1257,7 +1260,7 @@ RANK_ONE_WEIGHTS = np.array(
         [0.3, 0.1, 0.2, 0.2, 0.2],
         [0.1, 0.5, 0.2, 0.1, 0.1],
         [0.2, 0.1, 0.4, 0.2, 0.1],
-        [0.0, 0.3, 0.2, 0.4, 0.1],
+        [0.1, 0.3, 0.2, 0.3, 0.1],
         [0.2, 0.2, 0.2, 0.2, 0.2],
     ]
 )
@@ -1340,16 +1343,17 @@ def test_fused_rank_one_blocks_keep_one_factor_per_distinct_mask(restricted):
     fused = operator.fused()
     n_bins = operator.n_bins
     if restricted:
-        # State 2's interior makes its hole masks whole; state 3's hole stays.
-        assert np.shape(fused.source_masks) == (n_bins, 0)
-        assert np.shape(fused.destination_masks) == (1, n_bins)
-        assert fused.masked_source_states == ()
-        assert fused.masked_destination_states == (3,)
-    else:
+        # State 2's interior makes its hole masks whole; state 3's holes stay.
         assert np.shape(fused.source_masks) == (n_bins, 1)
         assert np.shape(fused.destination_masks) == (2, n_bins)
-        assert fused.masked_source_states == (2,)
-        assert fused.masked_destination_states == (2, 3)
+        assert fused.masked_source_states == (3,)
+        assert fused.masked_destination_states == (3, 3)
+    else:
+        # ``hole`` is stored once in each of states 2 and 3.
+        assert np.shape(fused.source_masks) == (n_bins, 2)
+        assert np.shape(fused.destination_masks) == (3, n_bins)
+        assert fused.masked_source_states == (2, 3)
+        assert fused.masked_destination_states == (2, 3, 3)
     # The dense blocks and the spatial identity keep their own products.
     n_dense = 5 + 4 + 1
     assert len(fused.blocks) == n_dense + 1
