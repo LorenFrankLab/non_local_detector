@@ -1533,6 +1533,18 @@ def _device_spikes(
     )
 
 
+@jax.jit
+def _gather_block_log_rates(
+    cell_log_rates: jax.Array, cells_left: jax.Array, cells_right: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Log rates ``(block, n_components)`` at a block's left and right cells.
+
+    One compiled call per block: indexing a device array from Python costs
+    more than the gather itself.
+    """
+    return cell_log_rates[cells_left], cell_log_rates[cells_right]
+
+
 def _e_step_electrode(
     spikes: _DeviceSpikes,
     mixture: ProbeMarkMixture,
@@ -1582,6 +1594,9 @@ def _e_step_electrode(
         spikes.right_share,
         strict=True,
     ):
+        log_rates_l, log_rates_r = _gather_block_log_rates(
+            cell_log_rates, cells_l, cells_r
+        )
         rl_blk, rr_blk, ll_blk = _e_step_block(
             y_blk,
             means,
@@ -1592,8 +1607,8 @@ def _e_step_electrode(
             noise_var,
             bg_mean,
             is_comp,
-            cell_log_rates[cells_l],
-            cell_log_rates[cells_r],
+            log_rates_l,
+            log_rates_r,
             ls_blk,
             rs_blk,
             log_det_w,
