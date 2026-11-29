@@ -3841,7 +3841,11 @@ class ClusterlessDetector(_DetectorBase):
         replay_cache_bytes: int | None = None,
     ) -> xr.Dataset:
         """
-        Estimate the initial conditions and transition probabilities using the Expectation-Maximization (EM) algorithm.
+        Estimate the discrete transition probabilities with the Expectation-Maximization (EM) algorithm.
+
+        The encoding model is re-estimated too when ``estimate_encoding_model``
+        is True. The initial conditions are not estimated; they stay as
+        configured.
 
         Parameters
         ----------
@@ -4786,9 +4790,11 @@ class SortedSpikesDetector(_DetectorBase):
         result_path: str | Path | None = None,
         replay_cache_bytes: int | None = None,
     ) -> xr.Dataset:
-        """Estimate the initial conditions and transition probabilities.
+        """Estimate the discrete transition probabilities with EM.
 
-        Uses the Expectation-Maximization (EM) algorithm.
+        Uses the Expectation-Maximization (EM) algorithm. The encoding model is
+        re-estimated too when ``estimate_encoding_model`` is True. The initial
+        conditions are not estimated; they stay as configured.
 
         Parameters
         ----------
