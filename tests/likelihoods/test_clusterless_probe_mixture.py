@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import warnings
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 from scipy.stats import multivariate_normal
@@ -1320,6 +1321,7 @@ class TestReviewRegressions:
     def test_em_uses_consistent_split_event_positions_for_midpoint_spike(self):
         """Comment 2 (P1): midpoint spike between opposing fields splits symmetrically."""
         from non_local_detector.likelihoods.clusterless_probe_mixture import (
+            _device_spikes,
             _e_step_electrode,
             _ElectrodeEvents,
             _soft_cell_counts,
@@ -1340,17 +1342,18 @@ class TestReviewRegressions:
             contact_positions=None,
             component_peak_channels=np.array([0, 0], dtype=np.int32),
         )
-        # Midpoint spike: left sample strongly favors comp 0, right sample favors comp 1.
-        lr_left = np.log(np.array([[20.0, 0.1]]))
-        lr_right = np.log(np.array([[0.1, 20.0]]))
-        resp_l, resp_r, _ = _e_step_electrode(
+        # Midpoint spike: its left sample's cell (0) strongly favors comp 0, its
+        # right sample's cell (1) favors comp 1.
+        cell_log_rates = jnp.asarray(np.log([[20.0, 0.1], [0.1, 20.0]]), jnp.float32)
+        spikes = _device_spikes(
             np.zeros((1, 2)),
-            mix,
-            lr_left,
-            lr_right,
+            np.array([0]),
+            np.array([1]),
             np.array([0.5]),
             np.array([0.5]),
         )
+        resp_l, resp_r, _ = _e_step_electrode(spikes, mix, cell_log_rates)
+        resp_l, resp_r = np.asarray(resp_l[:1]), np.asarray(resp_r[:1])
         # Left endpoint favors comp 0, right endpoint favors comp 1 symmetrically.
         assert resp_l[0, 0] > 0.99
         assert resp_r[0, 1] > 0.99

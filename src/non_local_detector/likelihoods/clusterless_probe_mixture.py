@@ -1472,16 +1472,88 @@ def _e_step_block(
     return resp_l, resp_r, weighted_ll
 
 
-def _e_step_electrode(
+class _DeviceSpikes(NamedTuple):
+    """One electrode's EM spikes on the device, in zero-padded E-step blocks.
+
+    Every block holds ``block`` rows; the last is zero-padded (padded rows
+    have zero shares, so they add nothing to the log likelihood).
+    """
+
+    marks: list[jax.Array]  # each (block, n_channels) float32, noise-whitened
+    cells_left: list[jax.Array]  # each (block,) int32 position cell
+    cells_right: list[jax.Array]
+    left_share: list[jax.Array]  # each (block,) float32
+    right_share: list[jax.Array]
+    n_spikes: int
+
+
+def _device_spikes(
     marks_whitened: np.ndarray,
-    mixture: ProbeMarkMixture,
-    log_rates_left: np.ndarray,
-    log_rates_right: np.ndarray,
+    cells_left: np.ndarray,
+    cells_right: np.ndarray,
     left_share: np.ndarray,
     right_share: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, float]:
-    """Compute exact split-position responsibilities (float64) and weighted spike LL."""
+) -> _DeviceSpikes:
+    """Upload one electrode's EM spikes once, split into E-step blocks.
+
+    Parameters
+    ----------
+    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
+        Noise-whitened marks.
+    cells_left, cells_right : np.ndarray, shape (n_spikes,)
+        Position cell of each spike's bracketing tracking samples.
+    left_share, right_share : np.ndarray, shape (n_spikes,)
+        Each spike's weight on its bracketing samples.
+
+    Returns
+    -------
+    spikes : _DeviceSpikes
+    """
     n_spikes = len(marks_whitened)
+    block = min(_E_STEP_BLOCK, max(n_spikes, 1))
+
+    def blocks(values: np.ndarray, dtype: type) -> list[jax.Array]:
+        return [
+            jnp.asarray(
+                pad_rows(np.asarray(values[start : start + block], dtype), block)
+            )
+            for start in range(0, n_spikes, block)
+        ]
+
+    return _DeviceSpikes(
+        marks=blocks(marks_whitened, np.float32),
+        cells_left=blocks(cells_left, np.int32),
+        cells_right=blocks(cells_right, np.int32),
+        left_share=blocks(left_share, np.float32),
+        right_share=blocks(right_share, np.float32),
+        n_spikes=n_spikes,
+    )
+
+
+def _e_step_electrode(
+    spikes: _DeviceSpikes,
+    mixture: ProbeMarkMixture,
+    cell_log_rates: jax.Array,
+) -> tuple[jax.Array, jax.Array, float]:
+    """Compute exact split-position responsibilities and weighted spike LL.
+
+    Parameters
+    ----------
+    spikes : _DeviceSpikes
+        The electrode's spikes, from :func:`_device_spikes`.
+    mixture : ProbeMarkMixture
+        The electrode's mark mixture.
+    cell_log_rates : jax.Array, shape (n_position_cells, n_components)
+        float32 log rate of each component in each position cell.
+
+    Returns
+    -------
+    resp_left, resp_right : jax.Array, shape (n_padded_spikes, n_components)
+        float32 responsibilities at each spike's left and right bracketing
+        sample, on the device; rows past ``spikes.n_spikes`` are padding.
+    log_likelihood : float
+        Share-weighted sum of the spikes' log mark intensities.
+    """
     n_comp = mixture.n_components
     all_full = mixture.all_full_support
     means = jnp.asarray(mixture.means, dtype=jnp.float32)
@@ -1494,27 +1566,19 @@ def _e_step_electrode(
     is_comp = jnp.ones((n_comp,), dtype=bool)
     log_det_w = jnp.asarray(mixture.log_det_whitener, dtype=jnp.float32)
 
-    resp_l_out = np.empty((n_spikes, n_comp), dtype=np.float64)
-    resp_r_out = np.empty((n_spikes, n_comp), dtype=np.float64)
-    total_ll = 0.0
-    block = min(_E_STEP_BLOCK, max(n_spikes, 1))
-    for start in range(0, n_spikes, block):
-        stop = min(start + block, n_spikes)
-        n_cur = stop - start
-        n_pad = max(n_cur, block)
-        y_blk = jnp.asarray(
-            pad_rows(marks_whitened[start:stop], n_pad), dtype=jnp.float32
-        )
-        lrl_blk = jnp.asarray(
-            pad_rows(log_rates_left[start:stop], n_pad), dtype=jnp.float32
-        )
-        lrr_blk = jnp.asarray(
-            pad_rows(log_rates_right[start:stop], n_pad), dtype=jnp.float32
-        )
-        ls_blk = jnp.asarray(pad_rows(left_share[start:stop], n_pad), dtype=jnp.float32)
-        rs_blk = jnp.asarray(
-            pad_rows(right_share[start:stop], n_pad), dtype=jnp.float32
-        )
+    resp_l_blocks: list[jax.Array] = []
+    resp_r_blocks: list[jax.Array] = []
+    ll_blocks: list[jax.Array] = []
+    # Dispatch every block before reading any result back, so the device
+    # never waits on the host between blocks.
+    for y_blk, cells_l, cells_r, ls_blk, rs_blk in zip(
+        spikes.marks,
+        spikes.cells_left,
+        spikes.cells_right,
+        spikes.left_share,
+        spikes.right_share,
+        strict=True,
+    ):
         rl_blk, rr_blk, ll_blk = _e_step_block(
             y_blk,
             means,
@@ -1525,18 +1589,21 @@ def _e_step_electrode(
             noise_var,
             bg_mean,
             is_comp,
-            lrl_blk,
-            lrr_blk,
+            cell_log_rates[cells_l],
+            cell_log_rates[cells_r],
             ls_blk,
             rs_blk,
             log_det_w,
             all_full_support=all_full,
             tail_df=mixture.tail_df,
         )
-        resp_l_out[start:stop] = np.asarray(rl_blk[:n_cur], dtype=np.float64)
-        resp_r_out[start:stop] = np.asarray(rr_blk[:n_cur], dtype=np.float64)
+        resp_l_blocks.append(rl_blk)
+        resp_r_blocks.append(rr_blk)
+        ll_blocks.append(ll_blk)
+    total_ll = 0.0
+    for ll_blk in np.asarray(jnp.stack(ll_blocks)):
         total_ll += float(ll_blk)
-    return resp_l_out, resp_r_out, total_ll
+    return jnp.concatenate(resp_l_blocks), jnp.concatenate(resp_r_blocks), total_ll
 
 
 def _weighted_full_support_moments(
@@ -2039,8 +2106,7 @@ class _EMRun:
         self.fitted_indices: list[int] = []
         self.fitted: list[ProbeMarkMixture] = []
         self.events: list[_ElectrodeEvents] = []
-        self.spike_cells_left: list[np.ndarray] = []
-        self.spike_cells_right: list[np.ndarray] = []
+        self.device_spikes: list[_DeviceSpikes] = []
 
         for electrode, (times, marks, pos_c, noise_c) in enumerate(
             zip(
@@ -2098,17 +2164,14 @@ class _EMRun:
                     primary_sample=primary,
                 )
             )
-            if self.prepared.sample_cells.size:
-                self.spike_cells_left.append(
-                    self.prepared.sample_cells[np.maximum(left, 0)]
+            self.device_spikes.append(
+                _device_spikes(
+                    self.events[-1].marks_whitened,
+                    *self._spike_cells(left, right),
+                    l_sh,
+                    r_sh,
                 )
-                self.spike_cells_right.append(
-                    self.prepared.sample_cells[np.maximum(right, 0)]
-                )
-            else:
-                zeros = np.zeros(len(primary), dtype=np.int64)
-                self.spike_cells_left.append(zeros)
-                self.spike_cells_right.append(zeros)
+            )
 
         self.total_spike_weight = sum(
             float(np.sum(ev.total_weight)) for ev in self.events
@@ -2133,9 +2196,7 @@ class _EMRun:
         self._val_data: dict[str, Any] | None = None
         if validation is not None and self.fitted:
             val_w, val_exp, val_sample_mask = validation
-            val_events: list[
-                tuple[int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
-            ] = []
+            val_events: list[tuple[int, _DeviceSpikes]] = []
             val_spikes = 0.0
             for fit_idx, electrode in enumerate(self.fitted_indices):
                 raw_v = _collect_electrode_events(
@@ -2150,14 +2211,16 @@ class _EMRun:
                     continue
                 v_marks, v_left, v_right, v_l_sh, v_r_sh, _ = raw_v
                 val_spikes += float(np.sum(v_l_sh + v_r_sh))
-                if self.prepared.sample_cells.size:
-                    v_cells_l = self.prepared.sample_cells[np.maximum(v_left, 0)]
-                    v_cells_r = self.prepared.sample_cells[np.maximum(v_right, 0)]
-                else:
-                    v_cells_l = np.zeros(len(v_marks), dtype=np.int64)
-                    v_cells_r = v_cells_l
                 val_events.append(
-                    (fit_idx, v_marks, v_cells_l, v_cells_r, v_l_sh, v_r_sh)
+                    (
+                        fit_idx,
+                        _device_spikes(
+                            self.fitted[fit_idx].whiten_marks(v_marks),
+                            *self._spike_cells(v_left, v_right),
+                            v_l_sh,
+                            v_r_sh,
+                        ),
+                    )
                 )
             val_exp_support = val_exp[support.indices]
             val_exp_cells = np.bincount(
@@ -2170,6 +2233,18 @@ class _EMRun:
                 "cell_exposure": val_exp_cells,
                 "spikes": val_spikes,
             }
+
+    def _spike_cells(
+        self, left: np.ndarray, right: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Position cells of the spikes' bracketing samples (0 when none exist)."""
+        if self.prepared.sample_cells.size:
+            return (
+                self.prepared.sample_cells[np.maximum(left, 0)],
+                self.prepared.sample_cells[np.maximum(right, 0)],
+            )
+        zeros = np.zeros(len(left), dtype=np.int64)
+        return zeros, zeros
 
     def _fit_rate_maps(
         self,
@@ -2212,31 +2287,29 @@ class _EMRun:
         """Run exact split-position E-step and record penalized & validation LL."""
         if not self.fitted:
             return
-        cell_log_rates = np.log(self.cell_rates)  # (n_cells, total_K)
+        # float32 log rates on the device, gathered there per spike block.
+        cell_log_rates = jnp.asarray(np.log(self.cell_rates))  # (n_cells, total_K)
+        offsets: list[slice] = []
+        offset = 0
+        for mixture in self.fitted:
+            offsets.append(slice(offset, offset + mixture.n_components))
+            offset += mixture.n_components
         responsibilities: list[tuple[np.ndarray, np.ndarray]] = []
         spike_ll = 0.0
-        first = 0
-        for mixture, ev, cells_l, cells_r in zip(
-            self.fitted,
-            self.events,
-            self.spike_cells_left,
-            self.spike_cells_right,
-            strict=True,
+        for mixture, spikes, maps in zip(
+            self.fitted, self.device_spikes, offsets, strict=True
         ):
-            k_count = mixture.n_components
-            maps = slice(first, first + k_count)
-            first += k_count
-            lr_left = cell_log_rates[cells_l, maps]
-            lr_right = cell_log_rates[cells_r, maps]
             resp_l, resp_r, e_ll = _e_step_electrode(
-                ev.marks_whitened,
-                mixture,
-                lr_left,
-                lr_right,
-                ev.left_share,
-                ev.right_share,
+                spikes, mixture, cell_log_rates[:, maps]
             )
-            responsibilities.append((resp_l, resp_r))
+            # Kept as float32 on the host: every use promotes them exactly to
+            # float64, and converting first would double the transfer's cost.
+            responsibilities.append(
+                (
+                    np.asarray(resp_l)[: spikes.n_spikes],
+                    np.asarray(resp_r)[: spikes.n_spikes],
+                )
+            )
             spike_ll += e_ll
         self._responsibilities = responsibilities
 
@@ -2254,28 +2327,9 @@ class _EMRun:
 
         if self._val_data is not None:
             val_ll = 0.0
-            offsets: list[slice] = []
-            offset = 0
-            for mixture in self.fitted:
-                offsets.append(slice(offset, offset + mixture.n_components))
-                offset += mixture.n_components
-            for (
-                fit_idx,
-                v_marks,
-                v_cells_l,
-                v_cells_r,
-                v_l_sh,
-                v_r_sh,
-            ) in self._val_data["events"]:
-                mixture = self.fitted[fit_idx]
-                maps = offsets[fit_idx]
+            for fit_idx, spikes in self._val_data["events"]:
                 _, _, e_vll = _e_step_electrode(
-                    mixture.whiten_marks(v_marks),
-                    mixture,
-                    cell_log_rates[v_cells_l, maps],
-                    cell_log_rates[v_cells_r, maps],
-                    v_l_sh,
-                    v_r_sh,
+                    spikes, self.fitted[fit_idx], cell_log_rates[:, offsets[fit_idx]]
                 )
                 val_ll += e_vll
             val_expected = float(
