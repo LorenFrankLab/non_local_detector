@@ -1470,10 +1470,21 @@ def _encoding_tiles(
             np.ones(np.shape(f)[0]) if w is None else np.asarray(w)
             for f, w in zip(encoding_features, encoding_weights, strict=True)
         ]
-        tile_positions, tile_weights, tile_electrode = _sample_tiles(
-            [np.asarray(p) for p in encoding_positions], weights
+        # One tiling of positions and marks side by side; each keeps the dtype
+        # it would have had tiled alone.
+        positions_host = [np.asarray(p) for p in encoding_positions]
+        n_position_dims = positions_host[0].shape[1]
+        tile_samples, tile_weights, tile_electrode = _sample_tiles(
+            [
+                np.concatenate([p, m], axis=1)
+                for p, m in zip(positions_host, marks, strict=True)
+            ],
+            weights,
         )
-        tile_marks, _, _ = _sample_tiles(marks, weights)
+        tile_positions = tile_samples[..., :n_position_dims].astype(
+            np.result_type(*positions_host)
+        )
+        tile_marks = tile_samples[..., n_position_dims:].astype(np.result_type(*marks))
         n_electrodes = len(n_features)
         first_tile = np.searchsorted(tile_electrode, np.arange(n_electrodes + 1))
         positions, device_weights, device_electrode = _bucketed_tiles(
