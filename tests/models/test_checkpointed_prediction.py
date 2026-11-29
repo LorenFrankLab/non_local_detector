@@ -97,7 +97,7 @@ def _placed_prediction(model, predict, tmp_path, output_mode, budgets):
     Compact output keeps filtered rows; spatial output with every output
     keeps likelihood rows. Returns the results and one chunk's bytes.
     """
-    from non_local_detector.models import _checkpointed
+    from non_local_detector import checkpointed_inference
 
     chunk_bytes = 20 * int(model.state_space_.is_track_interior.sum()) * 4
     device_chunks, host_chunks = budgets
@@ -108,7 +108,7 @@ def _placed_prediction(model, predict, tmp_path, output_mode, budgets):
     )
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(
-            _checkpointed,
+            checkpointed_inference,
             "default_device_cache_bytes",
             lambda nbytes: device_chunks * nbytes,
         )

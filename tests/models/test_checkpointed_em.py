@@ -691,7 +691,7 @@ def _placed_fit(dims, transitions, placement):
     chunk_bytes : int
         Bytes of one chunk of rows.
     """
-    from non_local_detector.models import _checkpointed
+    from non_local_detector import checkpointed_inference
 
     model, data = _recording("sorted", dims)
     extra = {}
@@ -711,7 +711,7 @@ def _placed_fit(dims, transitions, placement):
         extra["replay_cache_bytes"] = int(host_chunks * chunk_bytes)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(
-            _checkpointed,
+            checkpointed_inference,
             "default_device_cache_bytes",
             lambda nbytes: device_chunks * nbytes,
         )

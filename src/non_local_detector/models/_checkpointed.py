@@ -28,7 +28,6 @@ from non_local_detector._position_dims import get_position_dim_names
 from non_local_detector.checkpointed_inference import (
     CheckpointedResult,
     default_chunk_size,
-    default_device_cache_bytes,
     default_replay_cache_bytes,
 )
 from non_local_detector.exceptions import ValidationError
@@ -50,28 +49,6 @@ if TYPE_CHECKING:
 
 # The likelihood and state-probability dtype both entry points pass the driver.
 _DRIVER_DTYPE = np.float32
-
-
-def _device_cache_bytes(chunk_size: int, n_rows: int, n_bins: int) -> int:
-    """Device budget for kept rows, given one chunk's likelihood rows.
-
-    Parameters
-    ----------
-    chunk_size : int
-        Rows per checkpoint chunk.
-    n_rows : int
-        Decode bins of the recording.
-    n_bins : int
-        Interior state bins per row.
-
-    Returns
-    -------
-    device_cache_bytes : int
-        ``default_device_cache_bytes`` for one chunk of ``_DRIVER_DTYPE`` rows.
-    """
-    return default_device_cache_bytes(
-        min(chunk_size, n_rows) * n_bins * np.dtype(_DRIVER_DTYPE).itemsize
-    )
 
 
 def _driver_outputs(requested_outputs: set[str], *, spatial: bool) -> set[str]:
@@ -316,9 +293,6 @@ class _CheckpointedPredictionMixin:
             dtype=_DRIVER_DTYPE,
             transition_statistics=transition_statistics,
             replay_cache_bytes=replay_cache_bytes,
-            device_cache_bytes=_device_cache_bytes(
-                chunk_size, len(centers), int(np.count_nonzero(interior))
-            ),
             kept_likelihoods=kept_likelihoods,
             **self._checkpointed_transition_args(
                 self.discrete_state_transitions_, len(centers)
@@ -503,9 +477,6 @@ class _CheckpointedPredictionMixin:
                 else lambda marginal: {**attrs, **em_attrs(marginal)}
             ),
             replay_cache_bytes=replay_cache_bytes,
-            device_cache_bytes=_device_cache_bytes(
-                chunk_size, len(centers), int(np.count_nonzero(interior))
-            ),
             kept_likelihoods=kept_likelihoods,
             **transition_args,
         )
