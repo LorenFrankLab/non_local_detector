@@ -90,6 +90,7 @@ from non_local_detector.likelihoods.common.padding import (
     padded_sample_count,
     padded_spike_count,
     padded_tile_count,
+    power_of_two_below,
 )
 from non_local_detector.likelihoods.common.poisson import (
     _EMISSION_BLOCK_ROWS,
@@ -110,7 +111,6 @@ from non_local_detector.likelihoods.common.position import (
     snap_off_track_positions,
 )
 from non_local_detector.likelihoods.common.reductions import (
-    _bucketed_size,
     _reduces_sequentially,
     _scatter_add_segment_totals,
     _segment_totals,
@@ -188,7 +188,6 @@ __all__ = [
     "SpikeTimeOrder",
     "ValidationError",
     "_DecodeTimeGrid",
-    "_bucketed_size",
     "_compiled_block_kde",
     "_compiled_block_log_kde",
     "_compiled_log_space_kde_log_density",
@@ -261,6 +260,7 @@ __all__ = [
     "padded_tile_count",
     "place_encoding_spikes",
     "poisson_row_log_likelihood",
+    "power_of_two_below",
     "prepare_decode_rows",
     "prepare_kde_local_inputs",
     "prepared_kde_log_densities",

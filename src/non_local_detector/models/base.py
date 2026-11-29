@@ -40,7 +40,7 @@ from patsy import DesignMatrix
 from sklearn.base import BaseEstimator  # type: ignore[import-untyped]
 
 from non_local_detector._transition_estimation import _row_smoothness
-from non_local_detector._warnings import user_stacklevel
+from non_local_detector._warnings import user_stacklevel, warn_ignored_argument
 from non_local_detector.continuous_state_transitions import TransitionContext
 from non_local_detector.core import (
     chunked_filter_smoother,
@@ -60,7 +60,6 @@ from non_local_detector.discrete_state_transitions import (
 from non_local_detector.encoding_time import EncodingSupport
 from non_local_detector.environment import Environment, find_environment_by_name
 from non_local_detector.exceptions import (
-    CompatibilityWarning,
     ConfigurationError,
     DataQualityWarning,
     NotFittedError,
@@ -348,28 +347,15 @@ def _group_weights(
     return group_weights
 
 
-def _warn_estimate_initial_conditions(
-    *, estimate_initial_conditions: bool | None
-) -> None:
-    """Warn that ``estimate_initial_conditions`` was passed: it has no effect.
-
-    Parameters
-    ----------
-    estimate_initial_conditions : bool or None
-        The value the caller passed; None (left out) does not warn.
-    """
-    if estimate_initial_conditions is not None:
-        warnings.warn(
-            "estimate_initial_conditions has no effect and will be removed; "
-            "leave it out. estimate_parameters no longer estimates the initial "
-            "conditions: one recording holds one observation of how a "
-            "recording starts, and the estimate made every later decode start "
-            "in the fitted recording's first state. Set the starting "
-            "probabilities with the discrete_initial_conditions constructor "
-            "argument.",
-            CompatibilityWarning,
-            stacklevel=user_stacklevel(),
-        )
+_ESTIMATE_INITIAL_CONDITIONS_MESSAGE = (
+    "estimate_initial_conditions has no effect and will be removed; "
+    "leave it out. estimate_parameters no longer estimates the initial "
+    "conditions: one recording holds one observation of how a "
+    "recording starts, and the estimate made every later decode start "
+    "in the fitted recording's first state. Set the starting "
+    "probabilities with the discrete_initial_conditions constructor "
+    "argument."
+)
 
 
 class _DetectorBase(
@@ -3671,9 +3657,18 @@ class ClusterlessDetector(_DetectorBase):
             Checkpointed mode only: host memory for keeping forward-pass rows
             (filtered rows, or likelihoods when the likelihood or predictive
             outputs are requested) so the backward replay does not recompute
-            them. Chunks beyond the budget are recomputed. By default None,
-            which uses 16 GiB or half the available host memory, whichever is
-            smaller.
+            them. Rows go on the device first, while JAX reports memory free
+            there beyond a reserve for the filter and smoother's workspace
+            (never on CPU), then in host memory within this budget; chunks
+            beyond both are recomputed. A positive value caps host memory only;
+            0 keeps no rows, on the device either. JAX's figures do not see
+            memory other processes hold on a shared GPU, so rows can be placed
+            where there is no room: set ``XLA_PYTHON_CLIENT_MEM_FRACTION`` to
+            the share of the device this job may use, which caps its footprint
+            and sends rows that do not fit to host memory within this budget.
+            0 is the minimum-memory setting, and costs time because the
+            likelihood is evaluated twice. By default None, which uses 16 GiB
+            or half the available host memory, whichever is smaller.
         return_outputs : str, collection of str, or None, optional
             Controls which optional outputs are returned.
 
@@ -3832,7 +3827,11 @@ class ClusterlessDetector(_DetectorBase):
         replay_cache_bytes: int | None = None,
     ) -> xr.Dataset:
         """
-        Estimate the initial conditions and transition probabilities using the Expectation-Maximization (EM) algorithm.
+        Estimate the discrete transition probabilities with the Expectation-Maximization (EM) algorithm.
+
+        The encoding model is re-estimated too when ``estimate_encoding_model``
+        is True. The initial conditions are not estimated; they stay as
+        configured.
 
         Parameters
         ----------
@@ -3955,9 +3954,12 @@ class ClusterlessDetector(_DetectorBase):
         chunk_size : int, optional
             Rows per checkpoint chunk for structured-transition EM. Working
             memory scales with ``chunk_size`` times the state bins instead of
-            the recording length, and each uncached chunk evaluates the
-            likelihood twice (see ``replay_cache_bytes``; ``cache_likelihood``
-            has no effect). The final E-step returns the same outputs as dense
+            the recording length. With ``estimate_encoding_model=False`` the
+            likelihood rows of the first E-step are reused by every later one
+            where they fit; a chunk whose rows are not kept is evaluated in
+            every E-step, twice when its forward-pass rows are not kept either
+            (see ``replay_cache_bytes``; ``cache_likelihood`` has no effect).
+            The final E-step returns the same outputs as dense
             EM, held in memory unless ``result_path`` is given. Selects
             structured EM under "auto" and cannot be combined with
             ``n_chunks``. By default None, which sizes chunks so one chunk of
@@ -3968,11 +3970,23 @@ class ClusterlessDetector(_DetectorBase):
             does not hold the full posterior. Cannot be combined with
             ``store_log_likelihood``.
         replay_cache_bytes : int, optional
-            Structured-transition EM only: host memory for reusing each
-            E-step's forward-pass rows in its backward replay instead of
-            filtering and evaluating them again. Selects structured EM under
-            "auto". By default None, which uses 16 GiB or half the available
-            host memory (counting a container's limit), whichever is smaller.
+            Structured-transition EM only: host memory for kept rows: each
+            E-step's forward-pass rows, reused in its backward replay instead
+            of filtering and evaluating them again, and, with a fixed encoding
+            model, the likelihood rows later E-steps reuse. Rows go on the
+            device first, while JAX reports memory free there beyond a reserve
+            for the filter and smoother's workspace (never on CPU), then in
+            host memory within this budget; chunks beyond both are recomputed.
+            A positive value caps host memory only; 0 keeps no rows, on the
+            device either. JAX's figures do not see memory other processes hold
+            on a shared GPU, so rows can be placed where there is no room: set
+            ``XLA_PYTHON_CLIENT_MEM_FRACTION`` to the share of the device this
+            job may use, which caps its footprint and sends rows that do not
+            fit to host memory within this budget. 0 is the minimum-memory
+            setting, and costs time because the likelihood is evaluated twice.
+            Selects structured EM under "auto". By default None, which uses 16
+            GiB or half the available host memory (counting a container's
+            limit), whichever is smaller.
 
         Returns
         -------
@@ -3999,8 +4013,8 @@ class ClusterlessDetector(_DetectorBase):
         so EM holds this second copy; a dense continuous transition has
         ``n_state_bins ** 2`` float64 values.
         """
-        _warn_estimate_initial_conditions(
-            estimate_initial_conditions=estimate_initial_conditions
+        warn_ignored_argument(
+            estimate_initial_conditions, _ESTIMATE_INITIAL_CONDITIONS_MESSAGE
         )
         return self._estimate_spike_parameters(
             position_time,
@@ -4681,9 +4695,18 @@ class SortedSpikesDetector(_DetectorBase):
             Checkpointed mode only: host memory for keeping forward-pass rows
             (filtered rows, or likelihoods when the likelihood or predictive
             outputs are requested) so the backward replay does not recompute
-            them. Chunks beyond the budget are recomputed. By default None,
-            which uses 16 GiB or half the available host memory, whichever is
-            smaller.
+            them. Rows go on the device first, while JAX reports memory free
+            there beyond a reserve for the filter and smoother's workspace
+            (never on CPU), then in host memory within this budget; chunks
+            beyond both are recomputed. A positive value caps host memory only;
+            0 keeps no rows, on the device either. JAX's figures do not see
+            memory other processes hold on a shared GPU, so rows can be placed
+            where there is no room: set ``XLA_PYTHON_CLIENT_MEM_FRACTION`` to
+            the share of the device this job may use, which caps its footprint
+            and sends rows that do not fit to host memory within this budget.
+            0 is the minimum-memory setting, and costs time because the
+            likelihood is evaluated twice. By default None, which uses 16 GiB
+            or half the available host memory, whichever is smaller.
         return_outputs : str, collection of str, or None, optional
             Controls which optional outputs are returned. See ClusterlessDetector.predict
             for full documentation. By default None.
@@ -4753,9 +4776,11 @@ class SortedSpikesDetector(_DetectorBase):
         result_path: str | Path | None = None,
         replay_cache_bytes: int | None = None,
     ) -> xr.Dataset:
-        """Estimate the initial conditions and transition probabilities.
+        """Estimate the discrete transition probabilities with EM.
 
-        Uses the Expectation-Maximization (EM) algorithm.
+        Uses the Expectation-Maximization (EM) algorithm. The encoding model is
+        re-estimated too when ``estimate_encoding_model`` is True. The initial
+        conditions are not estimated; they stay as configured.
 
         Parameters
         ----------
@@ -4876,9 +4901,12 @@ class SortedSpikesDetector(_DetectorBase):
         chunk_size : int, optional
             Rows per checkpoint chunk for structured-transition EM. Working
             memory scales with ``chunk_size`` times the state bins instead of
-            the recording length, and each uncached chunk evaluates the
-            likelihood twice (see ``replay_cache_bytes``; ``cache_likelihood``
-            has no effect). The final E-step returns the same outputs as dense
+            the recording length. With ``estimate_encoding_model=False`` the
+            likelihood rows of the first E-step are reused by every later one
+            where they fit; a chunk whose rows are not kept is evaluated in
+            every E-step, twice when its forward-pass rows are not kept either
+            (see ``replay_cache_bytes``; ``cache_likelihood`` has no effect).
+            The final E-step returns the same outputs as dense
             EM, held in memory unless ``result_path`` is given. Selects
             structured EM under "auto" and cannot be combined with
             ``n_chunks``. By default None, which sizes chunks so one chunk of
@@ -4889,11 +4917,23 @@ class SortedSpikesDetector(_DetectorBase):
             does not hold the full posterior. Cannot be combined with
             ``store_log_likelihood``.
         replay_cache_bytes : int, optional
-            Structured-transition EM only: host memory for reusing each
-            E-step's forward-pass rows in its backward replay instead of
-            filtering and evaluating them again. Selects structured EM under
-            "auto". By default None, which uses 16 GiB or half the available
-            host memory (counting a container's limit), whichever is smaller.
+            Structured-transition EM only: host memory for kept rows: each
+            E-step's forward-pass rows, reused in its backward replay instead
+            of filtering and evaluating them again, and, with a fixed encoding
+            model, the likelihood rows later E-steps reuse. Rows go on the
+            device first, while JAX reports memory free there beyond a reserve
+            for the filter and smoother's workspace (never on CPU), then in
+            host memory within this budget; chunks beyond both are recomputed.
+            A positive value caps host memory only; 0 keeps no rows, on the
+            device either. JAX's figures do not see memory other processes hold
+            on a shared GPU, so rows can be placed where there is no room: set
+            ``XLA_PYTHON_CLIENT_MEM_FRACTION`` to the share of the device this
+            job may use, which caps its footprint and sends rows that do not
+            fit to host memory within this budget. 0 is the minimum-memory
+            setting, and costs time because the likelihood is evaluated twice.
+            Selects structured EM under "auto". By default None, which uses 16
+            GiB or half the available host memory (counting a container's
+            limit), whichever is smaller.
 
         Returns
         -------
@@ -4920,8 +4960,8 @@ class SortedSpikesDetector(_DetectorBase):
         so EM holds this second copy; a dense continuous transition has
         ``n_state_bins ** 2`` float64 values.
         """
-        _warn_estimate_initial_conditions(
-            estimate_initial_conditions=estimate_initial_conditions
+        warn_ignored_argument(
+            estimate_initial_conditions, _ESTIMATE_INITIAL_CONDITIONS_MESSAGE
         )
         return self._estimate_spike_parameters(
             position_time,

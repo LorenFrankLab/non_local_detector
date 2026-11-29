@@ -6,7 +6,9 @@ Gaussian factors retain every grid-to-grid term, including tails and holes.
 The host builder is outside JAX tracing; runtime products are pure JAX.
 """
 
+import functools
 import itertools
+import operator
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
 from typing import Any, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
@@ -112,6 +114,22 @@ def _budget(nbytes: int, maximum: Any, description: str) -> None:
             "plotting may need the dense transition."
         )
         raise DenseTransitionBudgetError(msg)
+
+
+def _discrete_weights(
+    bound: _Array | None,
+    override: _Array | None,
+    n_states: int,
+    values: jax.Array,
+) -> jax.Array:
+    """Return one step's (n_states, n_states) discrete weights in ``values``' dtype."""
+    weights = bound if override is None else override
+    if weights is None:
+        return jnp.ones((n_states, n_states), dtype=values.dtype)
+    if weights.shape != (n_states, n_states):
+        msg = "Pass one S-by-S discrete transition matrix per step"
+        raise ValueError(msg)
+    return jnp.asarray(weights, dtype=values.dtype)
 
 
 def _nan_result(result: jax.Array, source: jax.Array) -> jax.Array:
@@ -737,13 +755,9 @@ class BlockTransitionOperator(TransitionOperator):
         )
 
     def _weights(self, values: jax.Array, override: _Array | None) -> jax.Array:
-        weights = self.discrete_weights if override is None else override
-        if weights is None:
-            return jnp.ones((len(self.state_sizes),) * 2, dtype=values.dtype)
-        if weights.shape != (len(self.state_sizes),) * 2:
-            msg = "Pass one S-by-S discrete transition matrix per step"
-            raise ValueError(msg)
-        return jnp.asarray(weights, dtype=values.dtype)
+        return _discrete_weights(
+            self.discrete_weights, override, len(self.state_sizes), values
+        )
 
     def forward(
         self, probabilities: ArrayLike, discrete_weights: _Array | None = None
@@ -865,8 +879,13 @@ class BlockTransitionOperator(TransitionOperator):
     ) -> "FusedBlockTransition":
         """Return a product-only operator with rank-one blocks folded together.
 
-        See ``FusedBlockTransition``. Gaussian blocks whose float32 dense form
-        fits ``_DENSE_GAUSSIAN_BLOCK_BYTES`` are stored dense while all retained
+        See ``FusedBlockTransition``. Each rank-one block's source and
+        destination vectors are stored once per distinct vector: a vector
+        constant on its state's bins becomes that state's bin sum (source) or
+        broadcast (destination), with the constant folded into the block's
+        normalization; any other vector is stored once per state however many
+        blocks share it. Gaussian blocks whose float32 dense form fits
+        ``_DENSE_GAUSSIAN_BLOCK_BYTES`` are stored dense while all retained
         dense matrices (as ``dense_fallback_nbytes`` counts them, float64 on the
         host) fit ``max_dense_bytes``; the rest keep separable products.
         Products agree with this operator to rounding; ``entries`` and dense
@@ -884,9 +903,9 @@ class BlockTransitionOperator(TransitionOperator):
         """
         boundaries = np.cumsum((0, *self.state_sizes))
         n_states = len(self.state_sizes)
-        sources: list[np.ndarray] = []
-        destinations: list[np.ndarray] = []
-        weight_index: list[int] = []
+        source_factors = _MaskedFactors(boundaries)
+        destination_factors = _MaskedFactors(boundaries)
+        rank_one: list[tuple[int, int, float]] = []
         blocks: list[Block] = []
         positions: list[tuple[int, int]] = []
         dense_budget = int(max_dense_bytes) - self.dense_fallback_nbytes
@@ -902,17 +921,32 @@ class BlockTransitionOperator(TransitionOperator):
                     blocks.append(block)
                     positions.append((source, target))
                     continue
-                column = np.zeros(boundaries[-1])
-                column[boundaries[source] : boundaries[source + 1]] = factors[0]
-                destination = np.zeros(boundaries[-1])
-                destination[boundaries[target] : boundaries[target + 1]] = factors[1]
-                sources.append(column)
-                destinations.append(destination)
-                weight_index.append(source * n_states + target)
+                source_vector, normalization, destination_vector = factors
+                row_index, source_scale = source_factors.add(source_vector, source)
+                column_index, destination_scale = destination_factors.add(
+                    destination_vector, target
+                )
+                rank_one.append(
+                    (
+                        row_index,
+                        column_index,
+                        normalization * source_scale * destination_scale,
+                    )
+                )
+        coefficients = np.zeros(
+            (
+                n_states + len(source_factors.states),
+                n_states + len(destination_factors.states),
+            )
+        )
+        for row_index, column_index, value in rank_one:
+            coefficients[row_index, column_index] += value
         return FusedBlockTransition(
-            np.stack(sources, axis=1) if sources else np.zeros((boundaries[-1], 0)),
-            np.stack(destinations) if destinations else np.zeros((0, boundaries[-1])),
-            np.asarray(weight_index, dtype=np.int32),
+            coefficients,
+            source_factors.matrix(),
+            destination_factors.matrix(),
+            tuple(source_factors.states),
+            tuple(destination_factors.states),
             tuple(blocks),
             tuple(positions),
             self.state_sizes,
@@ -1029,23 +1063,27 @@ def _small_gaussian_as_dense(block: Block, dense_budget: int) -> Block:
     )
 
 
-def _rank_one_factors(block: Block) -> tuple[np.ndarray, np.ndarray] | None:
-    """Host ``(source, destination)`` vectors of a rank-one block, else None.
+def _rank_one_factors(
+    block: Block,
+) -> tuple[np.ndarray, float, np.ndarray] | None:
+    """Host ``(source, normalization, destination)`` of a rank-one block, else None.
 
-    A uniform block adds ``(source * normalization) . p`` times its destination
-    mask; a scalar identity block is the same with unit vectors. Restricted
-    blocks index their original's vectors. Returns ``_EMPTY_BLOCK`` for a
-    restriction with no rows or columns, which contributes nothing.
+    A uniform block adds ``normalization * (source . p)`` times its
+    destination mask; a scalar identity block is the same with unit vectors.
+    Restricted blocks index their original's vectors. Returns ``_EMPTY_BLOCK``
+    for a restriction with no rows or columns, which contributes nothing.
     """
     if isinstance(block, RestrictedBlock):
         if not len(block.rows) or not len(block.columns):
-            return _EMPTY_BLOCK  # type: ignore[no-any-return]  # sentinel, not a factor pair
+            return _EMPTY_BLOCK  # type: ignore[no-any-return]  # sentinel, not factors
         factors = _rank_one_factors(block.original)
         if factors is None or factors is _EMPTY_BLOCK:
             return None
-        return cast(
-            tuple[np.ndarray, np.ndarray],
-            (factors[0][np.asarray(block.rows)], factors[1][np.asarray(block.columns)]),
+        source, scale, destination = factors
+        return (
+            source[np.asarray(block.rows)],
+            scale,
+            destination[np.asarray(block.columns)],
         )
     if isinstance(block, UniformBlock):
         normalization = np.asarray(block.normalization, dtype=float)
@@ -1053,29 +1091,80 @@ def _rank_one_factors(block: Block) -> tuple[np.ndarray, np.ndarray] | None:
         if normalization.ndim or not np.isfinite(normalization):
             return None
         return (
-            np.asarray(block.source_mask, dtype=float) * normalization,
+            np.asarray(block.source_mask, dtype=float),
+            float(normalization),
             np.asarray(block.destination_mask, dtype=float),
         )
     if isinstance(block, IdentityBlock) and block.shape == (1, 1):
-        return np.asarray(block.mask, dtype=float), np.ones(1)
+        return np.asarray(block.mask, dtype=float), 1.0, np.ones(1)
     return None
+
+
+class _MaskedFactors:
+    """Distinct rank-one source (or destination) vectors over the combined bins.
+
+    ``add`` files a block's vector over one state's bins. A vector constant
+    on those bins needs no storage: it is that constant times the state's
+    bin sum (or broadcast), at index ``state``. Any other vector is stored
+    once per state, at index ``n_states + k`` for the ``k``-th one stored.
+    """
+
+    def __init__(self, boundaries: np.ndarray) -> None:
+        self.boundaries = boundaries
+        self.vectors: list[np.ndarray] = []
+        self.states: list[int] = []
+
+    def add(self, vector: np.ndarray, state: int) -> tuple[int, float]:
+        """Return the vector's index and the scale it multiplies there."""
+        n_states = len(self.boundaries) - 1
+        if vector.size and np.all(vector == vector[0]):
+            return state, float(vector[0])
+        for index, (stored, stored_state) in enumerate(
+            zip(self.vectors, self.states, strict=True)
+        ):
+            if stored_state == state and np.array_equal(stored, vector):
+                return n_states + index, 1.0
+        self.vectors.append(vector)
+        self.states.append(state)
+        return n_states + len(self.vectors) - 1, 1.0
+
+    def matrix(self) -> np.ndarray:
+        """Return the stored vectors as rows over the combined bins, zero off their state."""
+        matrix = np.zeros((len(self.vectors), self.boundaries[-1]))
+        for row, vector, state in zip(matrix, self.vectors, self.states, strict=True):
+            row[self.boundaries[state] : self.boundaries[state + 1]] = vector
+        return matrix
 
 
 @_register_operator
 @dataclass(frozen=True)
 class FusedBlockTransition(TransitionOperator):
-    """Block-operator products with every rank-one block in two matrices.
+    """Block-operator products with every rank-one block in one small matrix.
 
-    Uniform and scalar identity blocks are rank one. Their source vectors,
-    scaled by their normalizations, form the columns of ``sources`` and their
-    destination masks the rows of ``destinations``, so all of them cost one
-    product with each matrix per call instead of a reduction, scatter and
-    gather per block. Gaussian, dense and spatial identity blocks keep their
-    own products, except small Gaussian blocks, which are stored dense (see
+    Uniform and scalar identity blocks are rank one, and their factors repeat:
+    a block's source vector is a mask over its source state's bins and its
+    destination vector a mask over its target state's bins. Their sum over
+    all blocks is ``A @ C @ D``: the columns of ``A`` are the distinct source
+    vectors, the rows of ``D`` the distinct destination vectors, and ``C``
+    holds each block's normalization at its (source, destination) factor
+    pair, times the discrete weight of the pair's states. A vector constant
+    on its state's bins (the usual case: masks restricted to the track
+    interior, and every one-bin state) is that constant times the state's
+    indicator, so its product is the state's bin sum (source) or a
+    per-state broadcast (destination), with the constant folded into ``C``.
+    Only the other, masked vectors are stored, once per state each. Every
+    call therefore costs one bin sum per state, a product with ``C`` and
+    one broadcast per state, plus products with the masked vectors when
+    there are any, instead of products with one full-length column and row
+    per block.
+
+    Gaussian, dense and spatial identity blocks keep their own products,
+    except small Gaussian blocks, which are stored dense (see
     ``_DENSE_GAUSSIAN_BLOCK_BYTES``). Any NaN in the input makes the whole
-    output NaN, as in ``BlockTransitionOperator``. Products agree with that
-    operator to rounding, not bitwise, because the rank-one sums are taken in
-    a different order and small Gaussian blocks are products with a dense
+    output of ``forward`` and ``backward`` NaN, as in
+    ``BlockTransitionOperator``. Products agree with that operator to
+    rounding, not bitwise, because the rank-one sums are taken in a
+    different order and small Gaussian blocks are products with a dense
     matrix.
 
     Built by ``BlockTransitionOperator.fused``. Forward products are ``p @ T``
@@ -1083,13 +1172,20 @@ class FusedBlockTransition(TransitionOperator):
 
     Attributes
     ----------
-    sources : np.ndarray or jax.Array, shape (n_bins, n_rank_one)
-        Source vectors of the rank-one blocks, scaled by their normalizations.
-    destinations : np.ndarray or jax.Array, shape (n_rank_one, n_bins)
-        Destination masks of the rank-one blocks.
-    weight_index : np.ndarray or jax.Array, shape (n_rank_one,)
-        Flat index into the ``(n_states, n_states)`` discrete weights for each
-        rank-one block.
+    rank_one : np.ndarray or jax.Array, shape (n_states + n_masked_sources, n_states + n_masked_destinations)
+        Normalization of the rank-one block between each source and
+        destination factor (before discrete weights). Factor ``i < n_states``
+        is state ``i``'s bin sum (source) or broadcast (destination); factor
+        ``n_states + k`` is the ``k``-th masked vector.
+    source_masks : np.ndarray or jax.Array, shape (n_masked_sources, n_bins)
+        Masked source vectors over the combined bins, zero off their state.
+    destination_masks : np.ndarray or jax.Array, shape (n_masked_destinations, n_bins)
+        Masked destination vectors over the combined bins, zero off their
+        state.
+    masked_source_states : tuple of int
+        Discrete state of each masked source vector.
+    masked_destination_states : tuple of int
+        Discrete state of each masked destination vector.
     blocks : tuple of Block
         Blocks that keep their own products.
     block_positions : tuple of tuple of int
@@ -1100,9 +1196,11 @@ class FusedBlockTransition(TransitionOperator):
         Stationary discrete transition probabilities, by default None (all ones).
     """
 
-    sources: _Array  # (n_bins, n_rank_one)
-    destinations: _Array  # (n_rank_one, n_bins)
-    weight_index: _Array  # (n_rank_one,) flat index into the S-by-S weights
+    rank_one: _Array
+    source_masks: _Array
+    destination_masks: _Array
+    masked_source_states: tuple[int, ...] = field(metadata={"static": True})
+    masked_destination_states: tuple[int, ...] = field(metadata={"static": True})
     blocks: tuple[Block, ...]
     block_positions: tuple[tuple[int, int], ...] = field(metadata={"static": True})
     state_sizes: tuple[int, ...] = field(metadata={"static": True})
@@ -1118,14 +1216,101 @@ class FusedBlockTransition(TransitionOperator):
         """Total number of bins over all discrete states."""
         return self.shape[0]
 
-    def _flat_weights(self, values: jax.Array, override: _Array | None) -> jax.Array:
-        weights = self.discrete_weights if override is None else override
-        if weights is None:
-            return jnp.ones(len(self.state_sizes) ** 2, dtype=values.dtype)
-        if weights.shape != (len(self.state_sizes),) * 2:
-            msg = "Pass one S-by-S discrete transition matrix per step"
-            raise ValueError(msg)
-        return jnp.asarray(weights, dtype=values.dtype).ravel()
+    def _weights(self, values: jax.Array, override: _Array | None) -> jax.Array:
+        return _discrete_weights(
+            self.discrete_weights, override, len(self.state_sizes), values
+        )
+
+    def _boundaries(self) -> tuple[int, ...]:
+        return tuple(int(bound) for bound in np.cumsum((0, *self.state_sizes)))
+
+    def _weighted_rank_one(self, weights: jax.Array) -> jax.Array:
+        """``rank_one`` times the discrete weight of each factor pair's states."""
+        if self.masked_source_states:
+            weights = jnp.concatenate(
+                [weights, weights[np.asarray(self.masked_source_states)]]
+            )
+        if self.masked_destination_states:
+            weights = jnp.concatenate(
+                [weights, weights[:, np.asarray(self.masked_destination_states)]],
+                axis=1,
+            )
+        return jnp.asarray(self.rank_one, dtype=weights.dtype) * weights
+
+    def _state_sums(self, values: jax.Array) -> jax.Array:
+        # Each state's bins, zero-padded to the largest state, as the rows of
+        # one array: all the sums are one reduction (one GPU kernel), not one
+        # per state.
+        boundaries = self._boundaries()
+        width = max(self.state_sizes)
+        return jnp.stack(
+            [
+                jnp.pad(values[start:stop], (0, width - (stop - start)))
+                for start, stop in itertools.pairwise(boundaries)
+            ]
+        ).sum(axis=1)
+
+    def _spread(self, per_state: jax.Array) -> jax.Array:
+        return jnp.concatenate(
+            [
+                jnp.broadcast_to(per_state[state], (size,))
+                for state, size in enumerate(self.state_sizes)
+            ]
+        )
+
+    def _factor_sums(self, values: jax.Array, masks: _Array) -> jax.Array:
+        """Return each factor's product with ``values``: state sums, then ``masks``."""
+        sums = self._state_sums(values)
+        if not np.shape(masks)[0]:
+            return sums
+        masks = jnp.asarray(masks, dtype=values.dtype)
+        return jnp.concatenate(
+            [sums, jnp.matmul(masks, values, precision=jax.lax.Precision.HIGHEST)]
+        )
+
+    @staticmethod
+    def _small_product(left: jax.Array, right: jax.Array) -> jax.Array:
+        """Return ``left @ right`` for a short contraction, as a sum of terms.
+
+        On GPU, XLA compiles a matrix product this small to a reduction of
+        its own and can fuse the per-state bin sums that produce its operand
+        into it, so each of its few outputs sums a state's bins again. The
+        sum of scaled rows or columns is elementwise and fuses with its
+        neighbours instead.
+        """
+        terms = [left[..., k] * right[k] for k in range(right.shape[0])]
+        return functools.reduce(operator.add, terms)
+
+    def _from_factors(self, factors: jax.Array, masks: _Array) -> jax.Array:
+        """Map factor coefficients to the combined bins: per-state, then ``masks``."""
+        n_states = len(self.state_sizes)
+        result = self._spread(factors[:n_states])
+        if not np.shape(masks)[0]:
+            return result
+        masks = jnp.asarray(masks, dtype=factors.dtype)
+        return result + jnp.matmul(
+            factors[n_states:], masks, precision=jax.lax.Precision.HIGHEST
+        )
+
+    def _rank_one_pairs(
+        self, source_sums: jax.Array, destination_sums: jax.Array
+    ) -> jax.Array:
+        """Return the unweighted rank-one pair terms summed onto their state pairs."""
+        n_states = len(self.state_sizes)
+        factor_pairs = jnp.asarray(self.rank_one, dtype=source_sums.dtype) * jnp.outer(
+            source_sums, destination_sums
+        )
+        rows = factor_pairs[:n_states]
+        if self.masked_source_states:
+            rows = rows.at[np.asarray(self.masked_source_states)].add(
+                factor_pairs[n_states:]
+            )
+        pairs = rows[:, :n_states]
+        if self.masked_destination_states:
+            pairs = pairs.at[:, np.asarray(self.masked_destination_states)].add(
+                rows[:, n_states:]
+            )
+        return pairs
 
     def forward(
         self, probabilities: ArrayLike, discrete_weights: _Array | None = None
@@ -1146,25 +1331,21 @@ class FusedBlockTransition(TransitionOperator):
             The one-step-ahead prediction ``probabilities @ T``.
         """
         probabilities = jnp.asarray(probabilities)
-        weights = self._flat_weights(probabilities, discrete_weights)
-        boundaries = tuple(np.cumsum((0, *self.state_sizes)))
-        precision = jax.lax.Precision.HIGHEST
-        source_sums = jnp.matmul(
-            probabilities,
-            jnp.asarray(self.sources, dtype=probabilities.dtype),
-            precision=precision,
-        )
-        result = jnp.matmul(
-            source_sums * weights[self.weight_index],
-            jnp.asarray(self.destinations, dtype=probabilities.dtype),
-            precision=precision,
+        weights = self._weights(probabilities, discrete_weights)
+        boundaries = self._boundaries()
+        result = self._from_factors(
+            self._small_product(
+                self._factor_sums(probabilities, self.source_masks),
+                self._weighted_rank_one(weights),
+            ),
+            self.destination_masks,
         )
         for (source, target), block in zip(
             self.block_positions, self.blocks, strict=True
         ):
             values = probabilities[boundaries[source] : boundaries[source + 1]]
             result = result.at[boundaries[target] : boundaries[target + 1]].add(
-                weights[source * len(self.state_sizes) + target] * block.forward(values)
+                weights[source, target] * block.forward(values)
             )
         return _nan_result(result, probabilities)
 
@@ -1187,25 +1368,21 @@ class FusedBlockTransition(TransitionOperator):
             The product ``T @ values``.
         """
         values = jnp.asarray(values)
-        weights = self._flat_weights(values, discrete_weights)
-        boundaries = tuple(np.cumsum((0, *self.state_sizes)))
-        precision = jax.lax.Precision.HIGHEST
-        destination_sums = jnp.matmul(
-            jnp.asarray(self.destinations, dtype=values.dtype),
-            values,
-            precision=precision,
-        )
-        result = jnp.matmul(
-            jnp.asarray(self.sources, dtype=values.dtype),
-            destination_sums * weights[self.weight_index],
-            precision=precision,
+        weights = self._weights(values, discrete_weights)
+        boundaries = self._boundaries()
+        result = self._from_factors(
+            self._small_product(
+                self._weighted_rank_one(weights),
+                self._factor_sums(values, self.destination_masks),
+            ),
+            self.source_masks,
         )
         for (source, target), block in zip(
             self.block_positions, self.blocks, strict=True
         ):
             part = values[boundaries[target] : boundaries[target + 1]]
             result = result.at[boundaries[source] : boundaries[source + 1]].add(
-                weights[source * len(self.state_sizes) + target] * block.backward(part)
+                weights[source, target] * block.backward(part)
             )
         return _nan_result(result, values)
 
@@ -1217,8 +1394,9 @@ class FusedBlockTransition(TransitionOperator):
     ) -> jax.Array:
         """Per-state-pair terms; see ``BlockTransitionOperator.pair_products``.
 
-        A rank-one block contributes ``(filtered . source) * (destination .
-        ratio)``, so all of them cost one product with each factor matrix.
+        A rank-one block contributes ``normalization * (filtered . source) *
+        (destination . ratio)``, so all of them cost the per-state sums, the
+        masked-vector products and one outer product.
 
         Parameters
         ----------
@@ -1235,36 +1413,7 @@ class FusedBlockTransition(TransitionOperator):
         pairs : jax.Array, shape (n_states, n_states)
             Expected transition mass between each pair of discrete states.
         """
-        filtered, ratio = jnp.asarray(filtered), jnp.asarray(ratio)
-        weights = self._flat_weights(filtered, discrete_weights)
-        n_states = len(self.state_sizes)
-        boundaries = tuple(np.cumsum((0, *self.state_sizes)))
-        precision = jax.lax.Precision.HIGHEST
-        rank_one = jnp.matmul(
-            filtered,
-            jnp.asarray(self.sources, dtype=filtered.dtype),
-            precision=precision,
-        ) * jnp.matmul(
-            jnp.asarray(self.destinations, dtype=filtered.dtype),
-            ratio,
-            precision=precision,
-        )
-        pairs = (
-            jnp.zeros(n_states * n_states, dtype=filtered.dtype)
-            .at[jnp.asarray(self.weight_index)]
-            .add(rank_one)
-        )
-        for (source, target), block in zip(
-            self.block_positions, self.blocks, strict=True
-        ):
-            pairs = pairs.at[source * n_states + target].add(
-                jnp.dot(
-                    filtered[boundaries[source] : boundaries[source + 1]],
-                    block.backward(ratio[boundaries[target] : boundaries[target + 1]]),
-                    precision=precision,
-                )
-            )
-        return (weights * pairs).reshape(n_states, n_states)
+        return self.backward_and_pairs(ratio, filtered, discrete_weights)[1]
 
     def backward_and_pairs(
         self,
@@ -1296,23 +1445,16 @@ class FusedBlockTransition(TransitionOperator):
             Per-state-pair terms of ``pair_products(filtered, values)``.
         """
         values, filtered = jnp.asarray(values), jnp.asarray(filtered)
-        weights = self._flat_weights(values, discrete_weights)
-        n_states = len(self.state_sizes)
-        boundaries = tuple(np.cumsum((0, *self.state_sizes)))
+        weights = self._weights(values, discrete_weights)
+        boundaries = self._boundaries()
         precision = jax.lax.Precision.HIGHEST
-        sources = jnp.asarray(self.sources, dtype=values.dtype)
-        destination_sums = jnp.matmul(
-            jnp.asarray(self.destinations, dtype=values.dtype),
-            values,
-            precision=precision,
+        destination_sums = self._factor_sums(values, self.destination_masks)
+        result = self._from_factors(
+            self._small_product(self._weighted_rank_one(weights), destination_sums),
+            self.source_masks,
         )
-        result = jnp.matmul(
-            sources, destination_sums * weights[self.weight_index], precision=precision
-        )
-        pairs = (
-            jnp.zeros(n_states * n_states, dtype=values.dtype)
-            .at[jnp.asarray(self.weight_index)]
-            .add(jnp.matmul(filtered, sources, precision=precision) * destination_sums)
+        pairs = self._rank_one_pairs(
+            self._factor_sums(filtered, self.source_masks), destination_sums
         )
         for (source, target), block in zip(
             self.block_positions, self.blocks, strict=True
@@ -1320,20 +1462,17 @@ class FusedBlockTransition(TransitionOperator):
             product = block.backward(
                 values[boundaries[target] : boundaries[target + 1]]
             )
-            flat = source * n_states + target
             result = result.at[boundaries[source] : boundaries[source + 1]].add(
-                weights[flat] * product
+                weights[source, target] * product
             )
-            pairs = pairs.at[flat].add(
+            pairs = pairs.at[source, target].add(
                 jnp.dot(
                     filtered[boundaries[source] : boundaries[source + 1]],
                     product,
                     precision=precision,
                 )
             )
-        return _nan_result(result, values), (weights * pairs).reshape(
-            n_states, n_states
-        )
+        return _nan_result(result, values), weights * pairs
 
 
 class LazyDenseTransition:

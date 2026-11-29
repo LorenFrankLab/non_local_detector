@@ -48,6 +48,11 @@ def padded_repair_count(n: int) -> int:
     return 1 << (max(n, 1) - 1).bit_length()
 
 
+def power_of_two_below(n: int) -> int:
+    """Return the largest power of two at most ``max(n, 1)``."""
+    return 1 << (max(n, 1).bit_length() - 1)
+
+
 def padded_occupancy_count(n_samples: int) -> int:
     """Occupancy KDE samples: 64 sizes per octave, at most 1/64 padding.
 

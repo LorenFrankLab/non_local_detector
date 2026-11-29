@@ -144,10 +144,6 @@ def _padded_block_rows(n_rows: int, max_rows: int, point_rows: int) -> int:
     return min(max_rows, point_rows * n_blocks)
 
 
-# Every place-field and Local rate is clipped up to this many Hz.
-_RATE_FLOOR_HZ = RATE_EPS_HZ
-
-
 def _kde_rates(
     mean_rates: jax.Array | float,
     log_marginals: jax.Array,
@@ -175,7 +171,7 @@ def _kde_rates(
     """
     return jnp.clip(
         jnp.exp(log_density_intensity(mean_rates, log_marginals, log_occupancy)),
-        min=_RATE_FLOOR_HZ,
+        min=RATE_EPS_HZ,
         max=None,
     )
 
@@ -183,7 +179,7 @@ def _kde_rates(
 def _unit_log_density_floor(mean_rates: np.ndarray) -> np.ndarray:
     """Per-unit term of the log density below which a rate is surely clipped.
 
-    A density below ``log(_RATE_FLOOR_HZ / 2) - log(mean_rate) + log_occupancy``
+    A density below ``log(RATE_EPS_HZ / 2) - log(mean_rate) + log_occupancy``
     gives a rate below half of the clip in :func:`_kde_rates`, so its exact
     value does not change the result; the factor 2 leaves room for the
     rounding of the floor and of the log ratio.
@@ -200,7 +196,7 @@ def _unit_log_density_floor(mean_rates: np.ndarray) -> np.ndarray:
     """
     with np.errstate(divide="ignore"):
         log_mean_rates: np.ndarray = np.log(np.asarray(mean_rates, float))
-    log_floor: np.ndarray = np.log(_RATE_FLOOR_HZ / 2) - log_mean_rates
+    log_floor: np.ndarray = np.log(RATE_EPS_HZ / 2) - log_mean_rates
     return log_floor
 
 

@@ -886,13 +886,13 @@ class TestAheadBehindDistance2DTrackGraph:
         table = small_budget.distance_between_nodes_
         table.max_workspace_bytes = 3 * 8 * table.shape[1]
         block_rows = []
-        cross_distances = table.cross_distances
+        rows_for = table._rows_for
 
-        def recording_cross_distances(rows, columns):
-            block_rows.append(len(rows))
-            return cross_distances(rows, columns)
+        def recording_rows_for(sources):
+            block_rows.append(len(sources))
+            return rows_for(sources)
 
-        monkeypatch.setattr(table, "cross_distances", recording_cross_distances)
+        monkeypatch.setattr(table, "_rows_for", recording_rows_for)
         default_budget = u_environments["deferred"]
         head, heading, map_position = _random_pairs(small_budget, 80, seed=3)
         # The budget refuses a selection of 14 pairs' 9 distances.

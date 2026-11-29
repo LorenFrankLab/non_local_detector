@@ -7,6 +7,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
+from non_local_detector.likelihoods.common.padding import padded_repair_count
+
 
 def _segmented_inclusive_sum(starts: jax.Array, values: jax.Array) -> jax.Array:
     """Return the running sum of ``values`` that restarts at each ``starts`` position.
@@ -209,11 +211,6 @@ def _reduces_sequentially(values: jax.Array) -> bool:
     return all(device.platform == "cpu" for device in values.devices())
 
 
-def _bucketed_size(n: int) -> int:
-    """Next power of two, so varying spike counts share few executables."""
-    return 1 << max(n - 1, 0).bit_length()
-
-
 def deterministic_row_sum(
     values: jax.Array | np.ndarray,
     row_ids: jax.Array | np.ndarray,
@@ -264,7 +261,7 @@ def deterministic_row_sum(
     # Widen before padding so the n_rows sentinel cannot wrap in narrow dtypes.
     row_ids = jnp.asarray(row_ids).astype(jax.dtypes.canonicalize_dtype(jnp.int64))
     if not isinstance(values, jax.core.Tracer):
-        padding = _bucketed_size(values.shape[0]) - values.shape[0]
+        padding = padded_repair_count(values.shape[0]) - values.shape[0]
         if padding:
             # Trailing n_rows ids are dropped and keep sorted ids sorted.
             values = jnp.concatenate(

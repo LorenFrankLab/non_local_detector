@@ -303,6 +303,33 @@ class LazyGraphDistances:
             out[select] = block[inverse[select] - start]
         return out
 
+    def _paired_entries(
+        self, rows: ArrayLike, columns: ArrayLike
+    ) -> NDArray[np.float64]:
+        """Exact entries ``[rows[i], columns[i, j]]``; the output is caller-owned.
+
+        Whole source rows are computed a batch of distinct sources at a time,
+        as many as the Dijkstra workspace holds.
+
+        Parameters
+        ----------
+        rows : array-like of int, shape (n_pairs,)
+            Source node of each output row; repeated sources are computed once.
+        columns : array-like of int, shape (n_pairs, n_columns)
+            Destination nodes read from that row.
+
+        Returns
+        -------
+        distances : np.ndarray, shape (n_pairs, n_columns)
+            Only the Dijkstra workspace and the row cache are budgeted; the
+            caller already owns an array of this size.
+        """
+        # Same normalization as ``__getitem__``: negative indices wrap and
+        # out-of-range indices raise.
+        rows = np.arange(self.shape[0])[np.asarray(rows).astype(np.intp)]
+        columns = np.arange(self.shape[1])[np.asarray(columns).astype(np.intp)]
+        return self._entries(rows[:, np.newaxis], columns, max_bytes=columns.size * 8)
+
     def __getitem__(self, key: Any) -> Any:
         if not isinstance(key, tuple):
             if np.ndim(key) > 1 and np.asarray(key).dtype == bool:

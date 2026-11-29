@@ -575,6 +575,11 @@ def _require_spline_term(
         raise ValueError(msg)
 
 
+def _starts_with_intercept(design_matrix: DesignMatrix) -> bool:
+    """Return whether the first design column is the intercept."""
+    return bool(design_matrix.design_info.column_names[0] == "Intercept")
+
+
 def _check_smoothness_design(
     smoothness: float | str, design_matrix: DesignMatrix
 ) -> None:
@@ -586,9 +591,9 @@ def _check_smoothness_design(
     """
     _validate_smoothness(smoothness)
     _require_spline_term(smoothness, _smoothness_matrix(design_matrix.design_info))
-    if (isinstance(smoothness, str) or smoothness != 0.0) and (
-        design_matrix.design_info.column_names[0] != "Intercept"
-    ):
+    if (
+        isinstance(smoothness, str) or smoothness != 0.0
+    ) and not _starts_with_intercept(design_matrix):
         msg = (
             "A smoothness penalty needs an intercept as the first column of the "
             "transition formula, e.g. '1 + quantile_bs(speed)', got columns "
@@ -1080,8 +1085,8 @@ def _require_transition_intercept(
     ValueError
         If the design's first column is not ``"Intercept"``.
     """
-    column_names = design_matrix.design_info.column_names
-    if column_names[0] != "Intercept":
+    if not _starts_with_intercept(design_matrix):
+        column_names = design_matrix.design_info.column_names
         msg = (
             f"{type(transition).__name__}: a covariate-dependent transition needs "
             "an intercept as the first column of its formula, e.g. '1 + speed' or "
