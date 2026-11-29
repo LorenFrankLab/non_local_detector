@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Wall-respecting rate maps for the clusterless GLMs in 2-D
+
+- **Changed:** `clusterless_mark_glm` and `clusterless_probe_mixture` now fit their rate maps on the environment's smoothest graph-Laplacian eigenmodes (the basis `sorted_spikes_mrf` uses) when the environment has no track graph, instead of a tensor-product spline over the bounding box. The spline smoothed across walls the animal never crossed, so a field beside a wall leaked onto the far side; the eigenmodes follow the interior-bin graph and do not. Track-graph environments keep the branch splines.
+  - New options `rate_map_basis` (`None` = the default above, `"spline"`, or `"eigenmodes"`; `"eigenmodes"` refuses a track graph) and `n_rate_map_modes` (basis columns including the intercept; default = the spline's column count at `emission_knot_spacing`).
+  - Positions between connected interior bins are interpolated linearly; positions beside a wall or off the interior take the nearest interior bin.
+  - Saved models (`.nld`) store the basis as `nld.EigenmodeBasis`.
+  - In a simulated arena with an 8 cm wall and 10 cm knots, the spline put 2.2 Hz across the wall from a field where the true rate is 0.62 Hz; the eigenmodes put 0.66 Hz. On a real 2-D recording (31-channel polymer probe, five held-out blocks) the score was within fold noise of the spline (−2.0 and +3.0 nats/s at 3.5 cm and default knots) and fit and predict were no slower.
+
 ### New clusterless likelihood: probe-localized structured mixture (`clusterless_probe_mixture`)
 
 - **Added:** `clusterless_probe_mixture`, selectable with `clusterless_algorithm="clusterless_probe_mixture"`, designed for high-density multielectrode probes (polymer shanks, silicon probes, Neuropixels) while falling back to dense groups (tetrodes) when contact coordinates are omitted.

@@ -626,7 +626,12 @@ def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
     ]
     spike_times, features = _simulate(rng, time, position, units)
     encoding = fit_clusterless_mark_glm_encoding_model(
-        time, position, spike_times, features, environment
+        time,
+        position,
+        spike_times,
+        features,
+        environment,
+        rate_map_basis="spline",  # the sorted-spikes GLM's basis, so the fits can match
     )
     unit = np.argmin(
         np.linalg.norm(features[0][:, None] - np.asarray(means)[None], axis=2),

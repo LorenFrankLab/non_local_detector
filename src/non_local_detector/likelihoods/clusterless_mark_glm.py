@@ -98,6 +98,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
+    default_rate_map_basis,
     fit_rate_maps,
     glm_rates,
     make_spline_predict_matrix,
@@ -457,7 +458,7 @@ def fit_clusterless_mark_glm_encoding_model(
     mark_random_state: int = 0,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-    rate_map_basis: RateMapBasis = "spline",
+    rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
@@ -514,11 +515,13 @@ def fit_clusterless_mark_glm_encoding_model(
         baseline across the interior bins, by default
         ``GLM_LOG_RATE_PRIOR_STD``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
-        The rate maps' log-rate basis, by default ``"spline"``. ``"eigenmodes"``
-        uses the environment's smoothest graph-Laplacian eigenmodes, as
-        ``sorted_spikes_mrf`` does, instead of the tensor-product spline over
-        the bounding box, so maps do not smooth across walls the animal never
-        crossed; it needs an environment without a track graph.
+        The rate maps' log-rate basis, by default None: ``"spline"`` on a track
+        graph and ``"eigenmodes"`` otherwise. ``"eigenmodes"`` uses the
+        environment's smoothest graph-Laplacian eigenmodes, as
+        ``sorted_spikes_mrf`` does, so maps do not smooth across walls the
+        animal never crossed; it needs an environment without a track graph.
+        ``"spline"`` is the branch spline on a track graph and the
+        tensor-product spline over the bounding box otherwise.
     n_rate_map_modes : int, optional
         Number of eigenmode basis columns, the intercept included, by default
         None: as many as the spline basis at ``emission_knot_spacing`` has.
@@ -670,7 +673,7 @@ def fit_clusterless_mark_glm_encoding_model(
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
-        rate_map_basis=rate_map_basis,
+        rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
         n_rate_map_modes=n_rate_map_modes,
         n_maps=sum(event[0].n_components for event in spike_events),
     )

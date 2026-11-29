@@ -101,6 +101,7 @@ def builtin_types() -> list[BuiltinType]:
     from non_local_detector.likelihoods.mark_reference import MarkReference
     from non_local_detector.likelihoods.probe_geometry import ProbeGeometry
     from non_local_detector.likelihoods.sorted_spikes_glm import (
+        EigenmodeBasis,
         TensorSplineBasis,
         TrackGraphBasis,
     )
@@ -160,6 +161,7 @@ def builtin_types() -> list[BuiltinType]:
         MarkReference: "nld.MarkReference",
         TrackGraphBasis: "nld.TrackGraphBasis",
         TensorSplineBasis: "nld.TensorSplineBasis",
+        EigenmodeBasis: "nld.EigenmodeBasis",
         SortedSpikesDetector: "nld.SortedSpikesDetector",
         ClusterlessDetector: "nld.ClusterlessDetector",
         models.NonLocalSortedSpikesDetector: "nld.NonLocalSortedSpikesDetector",
@@ -296,6 +298,7 @@ def builtin_types() -> list[BuiltinType]:
                 ),
             ),
         ),
+        (EigenmodeBasis, ("environment", "modes"), {}),
         *detectors,
     ]
     return [(names[cls], cls, fields, options) for cls, fields, options in types]

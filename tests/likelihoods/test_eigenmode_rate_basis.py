@@ -220,8 +220,8 @@ def test_unknown_basis_name_raises(u_arena):
         _fit(u_arena, "fourier")
 
 
-def test_track_graph_environment_raises():
-    """A track graph's branch splines already follow its topology."""
+def _track_graph_environment():
+    """A 50 cm linear track graph environment and positions along it."""
     import networkx as nx
 
     graph = nx.Graph()
@@ -232,7 +232,25 @@ def test_track_graph_environment_raises():
         place_bin_size=2.0, track_graph=graph, edge_order=[(0, 1)], edge_spacing=0.0
     )
     position = np.linspace(0.0, 50.0, 200)[:, np.newaxis]
-    environment = environment.fit_place_grid(position)
+    return environment.fit_place_grid(position), position
+
+
+def test_default_basis_is_eigenmodes_in_2d_and_spline_on_a_track_graph(u_arena):
+    assert (
+        sorted_spikes_glm.default_rate_map_basis(None, u_arena["environment"])
+        == "eigenmodes"
+    )
+    track, _ = _track_graph_environment()
+    assert sorted_spikes_glm.default_rate_map_basis(None, track) == "spline"
+    assert (
+        sorted_spikes_glm.default_rate_map_basis("spline", u_arena["environment"])
+        == "spline"
+    )
+
+
+def test_track_graph_environment_raises():
+    """A track graph's branch splines already follow its topology."""
+    environment, position = _track_graph_environment()
     with pytest.raises(ValidationError, match="track graph"):
         sorted_spikes_glm.fit_rate_maps(
             environment,
@@ -256,7 +274,7 @@ def _clusterless_recording(u_arena):
 
 
 @pytest.mark.integration
-def test_mark_glm_with_eigenmodes_keeps_the_field_on_its_side(u_arena):
+def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena):
     environment = u_arena["environment"]
     time, spike_times, marks = _clusterless_recording(u_arena)
     position = u_arena["position"]
@@ -268,7 +286,6 @@ def test_mark_glm_with_eigenmodes_keeps_the_field_on_its_side(u_arena):
         environment,
         n_mark_components=2,
         emission_knot_spacing=KNOT_SPACING,
-        rate_map_basis="eigenmodes",
         disable_progress_bar=True,
     )
     assert isinstance(encoding["emission_design_info"], EigenmodeBasis)
@@ -295,7 +312,7 @@ def test_mark_glm_with_eigenmodes_keeps_the_field_on_its_side(u_arena):
 
 
 @pytest.mark.integration
-def test_probe_mixture_with_eigenmodes_fits_and_predicts(u_arena):
+def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
     environment = u_arena["environment"]
     time, spike_times, marks = _clusterless_recording(u_arena)
     position = u_arena["position"]
@@ -310,7 +327,6 @@ def test_probe_mixture_with_eigenmodes_fits_and_predicts(u_arena):
         n_em_iterations=2,
         em_validation_blocks=0,
         emission_knot_spacing=KNOT_SPACING,
-        rate_map_basis="eigenmodes",
         disable_progress_bar=True,
     )
     assert isinstance(encoding["emission_design_info"], EigenmodeBasis)

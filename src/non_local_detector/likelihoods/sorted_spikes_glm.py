@@ -754,6 +754,20 @@ def make_track_graph_basis(
 RateMapBasis = Literal["spline", "eigenmodes"]
 
 
+def default_rate_map_basis(
+    rate_map_basis: RateMapBasis | None, environment: Environment
+) -> RateMapBasis:
+    """Return ``rate_map_basis``, or for None the default rate-map basis.
+
+    The default is ``"spline"`` on a track graph (branch splines that follow
+    its topology) and ``"eigenmodes"`` otherwise (graph-Laplacian modes that do
+    not smooth across walls the animal never crossed).
+    """
+    if rate_map_basis is not None:
+        return rate_map_basis
+    return "spline" if environment.track_graph is not None else "eigenmodes"
+
+
 def _validate_rate_map_basis(
     rate_map_basis: str,
     environment: Environment,
