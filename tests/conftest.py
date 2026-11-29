@@ -13,6 +13,7 @@ Usage:
 """
 
 import dataclasses
+import gc
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -80,6 +81,21 @@ def pytest_collection_modifyitems(items):
     for item in items:
         if not TEST_CATEGORIES & {marker.name for marker in item.iter_markers()}:
             item.add_marker(pytest.mark.unit)
+
+
+def pytest_runtest_teardown(item, nextitem):
+    """Clear JAX's in-memory caches when the next test is in another module.
+
+    Compiled kernels and the arrays they hold stay in JAX's caches for the
+    whole session; over the suite they grew to 14.5 GB on a 16 GB CI runner,
+    which then lost the job (the lowest-dependencies job peaks at 5.5 GB with
+    this). Kernels shared by the tests of one module stay, and later modules
+    reload theirs from the persistent compilation cache. Clearing after every
+    test kept memory lower but ran past the 90-minute job limit.
+    """
+    if nextitem is None or nextitem.module is not item.module:
+        jax.clear_caches()
+        gc.collect()
 
 
 # ==============================================================================
