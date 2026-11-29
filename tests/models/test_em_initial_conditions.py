@@ -217,3 +217,35 @@ def test_estimate_initial_conditions_warns_and_changes_nothing(recording, value)
     np.testing.assert_array_equal(
         detector.discrete_state_transitions_, reference.discrete_state_transitions_
     )
+
+
+@pytest.mark.integration
+@em_stops_at_max_iter
+def test_clusterless_estimate_initial_conditions_warns_and_changes_nothing(
+    checkpoint_recording,
+):
+    """The clusterless detector accepts ``estimate_initial_conditions`` as the
+    sorted one does: one ``CompatibilityWarning``, attributed to the caller,
+    and the result of leaving it out."""
+    model, fit_kwargs, predict_kwargs = checkpoint_recording("clusterless")
+    data = {**fit_kwargs, "time_edges": predict_kwargs["time_edges"]}
+    expected = model.estimate_parameters(**data, max_iter=1)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        warnings.filterwarnings(
+            "ignore",
+            message="EM did not converge after max_iter=",
+            category=UserWarning,
+        )
+        results = model.estimate_parameters(
+            **data, max_iter=1, estimate_initial_conditions=True
+        )
+
+    compatibility = [w for w in caught if w.category is CompatibilityWarning]
+    assert len(compatibility) == 1
+    assert "estimate_initial_conditions" in str(compatibility[0].message)
+    assert compatibility[0].filename == __file__
+    np.testing.assert_array_equal(
+        results.acausal_posterior.values, expected.acausal_posterior.values
+    )

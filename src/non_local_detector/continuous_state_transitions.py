@@ -1391,6 +1391,30 @@ class Discrete:
         return np.ones((1, 1))
 
 
+def _is_multi_bin_local(
+    observation: ObservationModel, local_position_std: float | None
+) -> bool:
+    """Return whether a state is a Local state with place bins."""
+    return observation.is_local and local_position_std is not None
+
+
+def _is_block_into_multi_bin_local(
+    from_observation: ObservationModel,
+    to_observation: ObservationModel,
+    local_position_std: float | None,
+) -> bool:
+    """Return whether a block enters a multi-bin Local state from a spatial state.
+
+    Such a block must be ``Discrete`` or ``Uniform``; a block from No-Spike,
+    which has one bin, is uniform over the destination whatever its
+    transition.
+    """
+    return (
+        _is_multi_bin_local(to_observation, local_position_std)
+        and not from_observation.is_no_spike
+    )
+
+
 def _multi_bin_local_transition(
     transition: ContinuousTransition,
     from_observation: ObservationModel,
@@ -1439,11 +1463,9 @@ def _multi_bin_local_transition(
     """
     if local_position_std is None:
         return transition
-    if (
-        to_observation.is_local
-        and not from_observation.is_no_spike
-        and not isinstance(transition, (Discrete, Uniform))
-    ):
+    if _is_block_into_multi_bin_local(
+        from_observation, to_observation, local_position_std
+    ) and not isinstance(transition, (Discrete, Uniform)):
         from_state, to_state = block
         msg = (
             "A block into the multi-bin Local state must be uniform: "

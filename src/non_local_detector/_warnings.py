@@ -2,7 +2,10 @@
 
 import os
 import sys
+import warnings
 from types import FrameType
+
+from non_local_detector.exceptions import CompatibilityWarning
 
 # Not resolved: frame filenames carry the same, possibly symlinked, path the
 # package was imported from.
@@ -34,3 +37,17 @@ def user_stacklevel() -> int:
         frame = frame.f_back
         level += 1
     return level
+
+
+def warn_ignored_argument(value: object, message: str) -> None:
+    """Warn that an argument with no effect was passed.
+
+    Parameters
+    ----------
+    value : object
+        The value the caller passed; None (left out) does not warn.
+    message : str
+        Warning text.
+    """
+    if value is not None:
+        warnings.warn(message, CompatibilityWarning, stacklevel=user_stacklevel())

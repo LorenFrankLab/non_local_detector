@@ -68,6 +68,7 @@ from non_local_detector.likelihoods.common import (
     padded_spike_count,
     padded_tile_count,
     place_encoding_spikes,
+    power_of_two_below,
     prepare_decode_rows,
     prepare_kde_local_inputs,
     prepared_kde_log_densities,
@@ -1525,11 +1526,6 @@ def _encoding_tiles(
     )
 
 
-def _power_of_two_below(n: int) -> int:
-    """Return the largest power of two at most ``max(n, 1)``."""
-    return 1 << (max(n, 1).bit_length() - 1)
-
-
 def _nonlocal_sizes(
     n_spikes: Sequence[int],
     n_tiles: Sequence[int],
@@ -1569,7 +1565,7 @@ def _nonlocal_sizes(
     block_rows, group_blocks, group_tiles : int
     """
     tile_bytes = _NONLOCAL_TILE_BUFFERS * _KDE_SAMPLE_TILE * n_bins * itemsize
-    group_tiles = _power_of_two_below(
+    group_tiles = power_of_two_below(
         min(
             _LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE,
             widest_tiles,
@@ -1615,7 +1611,7 @@ def _local_sizes(
     block_rows, group_blocks, group_tiles : int
     """
     itemsize = jnp.dtype(jax.dtypes.canonicalize_dtype(jnp.float64)).itemsize
-    group_tiles = _power_of_two_below(
+    group_tiles = power_of_two_below(
         min(_LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE, widest_tiles)
     )
     row_limit = max(
@@ -1641,7 +1637,7 @@ def _group_sizes(
     """
     block_rows = _block_rows(n_spikes, n_tiles, block_size, row_limit)
     n_blocks = padded_block_count(sum(-(-n // block_rows) for n in n_spikes))
-    group_blocks = _power_of_two_below(
+    group_blocks = power_of_two_below(
         min(_GROUP_BLOCKS, min(block_size, row_limit) // block_rows, n_blocks)
     )
     return block_rows, group_blocks, group_tiles
@@ -2593,8 +2589,9 @@ def fit_clusterless_kde_encoding_model(
         prediction (see ``predict_clusterless_kde_log_likelihood``).
     enc_tile_size : int, optional
         Encoding samples per reduction tile at predict time (capped at 2048),
-        bounding the workspace by the tile rather than the encoding count. By
-        default None (one tile of up to 2048 samples).
+        bounding the workspace by the tile rather than the encoding count; a
+        value selects the block-wise path. By default None: every electrode's
+        samples are cut into tiles of 256 and reduced up to 2048 at a time.
     pos_tile_size : int, optional
         Position bins per tile at predict time. By default None (all bins).
     use_streaming : bool, optional
@@ -2857,9 +2854,10 @@ def predict_clusterless_kde_log_likelihood(
     disable_progress_bar : bool, optional
         Turn off progress bar, by default False.
     enc_tile_size : int | None, optional
-        Encoding samples are always reduced in tiles of at most 2048 rows; a
-        smaller value lowers peak memory further and selects the block-wise path.
-        By default None.
+        Encoding samples per reduction tile (capped at 2048); a value selects
+        the block-wise path, and a smaller one lowers peak memory further. By
+        default None: every electrode's samples are cut into tiles of 256 and
+        reduced up to 2048 at a time.
     pos_tile_size : int | None, optional
         If provided, tile computation over position dimension to reduce memory.
         By default None (no tiling).

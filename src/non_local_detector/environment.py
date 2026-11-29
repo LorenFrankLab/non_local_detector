@@ -2452,7 +2452,17 @@ def get_track_interior(
             got=f"bin counts {bins!r}",
             hint="Pass the edges that get_grid returns.",
         )
-    _, bin_edges = np.histogramdd(position, bins=bins)
+    if (
+        not isinstance(bins, int | np.integer)
+        and len(bins) == n_position_dims
+        and all(np.ndim(dim_bins) == 1 for dim_bins in bins)
+        and all(np.all(np.diff(dim_bins) >= 0) for dim_bins in bins)
+    ):
+        # Valid edge arrays are the edges; only bin counts, or malformed edges
+        # that histogramdd rejects, go through it.
+        bin_edges = tuple(np.asarray(dim_bins) for dim_bins in bins)
+    else:
+        _, bin_edges = np.histogramdd(position, bins=bins)
     in_grid = np.all(
         (position >= np.array([edges[0] for edges in bin_edges]))
         & (position <= np.array([edges[-1] for edges in bin_edges])),

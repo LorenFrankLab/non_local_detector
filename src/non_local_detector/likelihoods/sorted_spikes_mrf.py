@@ -321,9 +321,6 @@ def _newton_fit_jax(
     lower = -_ETA_CLIP + log_rate_scale
     upper = _ETA_CLIP + log_rate_scale
 
-    def clip_eta(eta: jax.Array) -> jax.Array:
-        return jnp.clip(eta, lower, upper)
-
     # A bin's term is held flat past the clip only on the side where its own
     # maximum-likelihood log-rate, log(counts / occupancy), lies beyond the clip:
     # there the clipped term is already at its best and the returned rate is the
@@ -464,7 +461,7 @@ def _newton_fit_jax(
     )
     # Clip eta so any rate the caller derives via exp(eta) stays finite even if a
     # low-penalty / near-zero-occupancy fit drove eta large (mirrors mgcv).
-    eta = clip_eta(_matmul(basis, coeffs))
+    eta = jnp.clip(_matmul(basis, coeffs), lower, upper)
     mu = occupancy[:, None] * jnp.exp(eta)
     return coeffs, eta, mu, n_iter, max_step, (rel_decrease < tol) & ~failed
 
@@ -508,7 +505,8 @@ def mrf_penalized_poisson_fit(
         Relative tolerance on the decrease of the penalized objective (the negative
         Poisson log-likelihood plus the penalty, each bin's log-rate held at the rate
         clip on the side where its maximum-likelihood rate lies beyond it); the fit
-        stops when the objective improves by less than this, by default 1e-10.
+        stops when the objective improves by less than this, but never less than
+        1e-6 (the float32-safe floor), by default 1e-10.
     validate : bool, optional
         Validate inputs via :func:`_validate_mrf_problem`, by default True. The REML
         search passes False to skip re-validation on every candidate fit (the caller
@@ -643,7 +641,8 @@ def mrf_reml_objective(
         Relative tolerance on the decrease of the penalized objective (the negative
         Poisson log-likelihood plus the penalty, each bin's log-rate held at the rate
         clip on the side where its maximum-likelihood rate lies beyond it); the fit
-        stops when the objective improves by less than this, by default 1e-10.
+        stops when the objective improves by less than this, but never less than
+        1e-6 (the float32-safe floor), by default 1e-10.
     validate : bool, optional
         Validate inputs via :func:`_validate_mrf_problem`, by default True. The REML
         search passes False to skip re-validation on every evaluation.
@@ -726,7 +725,8 @@ def select_penalty_by_reml(
         Relative tolerance on the decrease of the penalized objective (the negative
         Poisson log-likelihood plus the penalty, each bin's log-rate held at the rate
         clip on the side where its maximum-likelihood rate lies beyond it); the fit
-        stops when the objective improves by less than this, by default 1e-10.
+        stops when the objective improves by less than this, but never less than
+        1e-6 (the float32-safe floor), by default 1e-10.
 
     rate_scale : float, optional
         Positive conversion from reference rate units to fitted rate units,
@@ -940,7 +940,8 @@ def fit_sorted_spikes_mrf_encoding_model(
         Relative tolerance on the decrease of the penalized objective (the negative
         Poisson log-likelihood plus the penalty, each bin's log-rate held at the rate
         clip on the side where its maximum-likelihood rate lies beyond it); the fit
-        stops when the objective improves by less than this, by default 1e-10.
+        stops when the objective improves by less than this, but never less than
+        1e-6 (the float32-safe floor), by default 1e-10.
     log_penalty_bounds : tuple[float, float], optional
         REML search interval for ``log(lambda)`` when ``penalty`` is None, by default
         (-8.0, 20.0).

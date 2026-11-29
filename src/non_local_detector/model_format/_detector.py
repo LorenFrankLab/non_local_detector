@@ -60,6 +60,7 @@ from non_local_detector._formula_grammar import (
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.continuous_state_transitions import (
     _declared_destination,
+    _is_block_into_multi_bin_local,
     _RebuildContext,
 )
 from non_local_detector.environment import Environment
@@ -556,13 +557,13 @@ def _refuse_stored_blocks_into_multi_bin_local(
         If ``blocks`` holds a block from a spatial state into a multi-bin
         Local state.
     """
-    if detector.local_position_std is None:
-        return
     models = detector.observation_models
     into_local = sorted(
         (source, target)
         for source, target in blocks
-        if models[target].is_local and not models[source].is_no_spike
+        if _is_block_into_multi_bin_local(
+            models[source], models[target], detector.local_position_std
+        )
     )
     if into_local:
         msg = (
