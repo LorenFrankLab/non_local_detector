@@ -143,6 +143,10 @@ __all__ = [
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
+# Target float64 elements in the (block, n_channel_pairs) outer-product block
+# of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
+# slower on 32 channels).
+_M_STEP_BLOCK_ELEMENTS = 1 << 20
 # Target maximum elements in the (block, k_cand, n_bins) candidate gather tensor
 # (~16 MiB in float32) so 2-D grids stay memory-bounded.
 _CANDIDATE_GATHER_ELEMENTS = 1 << 22
@@ -1534,6 +1538,75 @@ def _e_step_electrode(
     return resp_l_out, resp_r_out, total_ll
 
 
+def _weighted_full_support_moments(
+    marks_whitened: np.ndarray,
+    gamma: np.ndarray,
+    comp_mass: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Weighted means and covariances of every component over all channels.
+
+    Equal to each component's two-pass ``sum_i gamma_ik (y_i - mu_k)(y_i -
+    mu_k)^T / n_k`` up to float64 rounding, but computed for all components
+    at once as matrix products over spike blocks: the second moments are
+    taken about the spikes' weighted mean, so the subtraction of ``mu_k
+    mu_k^T`` that turns them into covariances cancels digits only in
+    proportion to the squared distance of ``mu_k`` from that mean.
+
+    Parameters
+    ----------
+    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
+        Noise-whitened marks.
+    gamma : np.ndarray, shape (n_spikes, n_components)
+        Weighted responsibilities.
+    comp_mass : np.ndarray, shape (n_components,)
+        Column sums of ``gamma``.
+
+    Returns
+    -------
+    means : np.ndarray, shape (n_components, n_channels)
+        Weighted component means (0 for components without mass).
+    covariances : np.ndarray, shape (n_components, n_channels, n_channels)
+        Symmetric weighted component covariances (0 without mass).
+    """
+    n_spikes, n_ch = marks_whitened.shape
+    n_comp = gamma.shape[1]
+    spike_mass = np.sum(gamma, axis=1)
+    pivot = (spike_mass @ marks_whitened) / max(
+        float(np.sum(spike_mass)), _MIN_RESPONSIBILITY_MASS
+    )
+    upper_row, upper_col = np.triu_indices(n_ch)
+    n_pairs = len(upper_row)
+    first = np.zeros((n_comp, n_ch), dtype=np.float64)
+    second = np.zeros((n_comp, n_pairs), dtype=np.float64)
+    block = max(1, _M_STEP_BLOCK_ELEMENTS // n_pairs)
+    products = np.empty((min(block, n_spikes), n_pairs), dtype=np.float64)
+    for start in range(0, n_spikes, block):
+        centered = marks_whitened[start : start + block] - pivot[None, :]
+        n_rows = len(centered)
+        # Row-major upper triangle of each spike's outer product, written one
+        # row of the triangle at a time (contiguous slices, no index gathers).
+        offset = 0
+        for row in range(n_ch):
+            np.multiply(
+                centered[:, row : row + 1],
+                centered[:, row:],
+                out=products[:n_rows, offset : offset + n_ch - row],
+            )
+            offset += n_ch - row
+        gamma_t = gamma[start : start + block].T
+        first += gamma_t @ centered
+        second += gamma_t @ products[:n_rows]
+    has_mass = comp_mass > _MIN_RESPONSIBILITY_MASS
+    inv_mass = np.where(has_mass, 1.0 / np.where(has_mass, comp_mass, 1.0), 0.0)
+    shift = first * inv_mass[:, None]
+    upper = second * inv_mass[:, None] - shift[:, upper_row] * shift[:, upper_col]
+    covariances = np.zeros((n_comp, n_ch, n_ch), dtype=np.float64)
+    covariances[:, upper_row, upper_col] = upper
+    covariances[:, upper_col, upper_row] = upper
+    means = np.where(has_mass[:, None], pivot[None, :] + shift, 0.0)
+    return means, covariances
+
+
 def _mark_m_step(
     marks_whitened: np.ndarray,
     weights: np.ndarray,
@@ -1604,6 +1677,10 @@ def _mark_m_step(
     # 2. Update local component means and sample covariances C_k on S_k.
     if tail_df is not None:
         inv_bvar_old = 1.0 / previous.basis_variances
+    elif all_full:
+        full_means, full_covs = _weighted_full_support_moments(
+            marks_whitened, gamma, comp_mass
+        )
     means = previous.means.copy()
     sample_covs: list[np.ndarray | None] = []
     for k in range(n_comp):
@@ -1644,6 +1721,9 @@ def _mark_m_step(
             diff = y_act - mu_k[None, :]
             # Exact scale-mixture Gaussian MLE divides by unweighted mass n_k.
             cov_k = (diff * g_eff[:, None]).T @ diff / n_k
+        elif all_full:
+            means[k, mask_k] = full_means[k, ch_k]
+            cov_k = full_covs[k][np.ix_(ch_k, ch_k)]
         else:
             y_k = marks_whitened[:, ch_k]
             mu_k = (g_k @ y_k) / n_k

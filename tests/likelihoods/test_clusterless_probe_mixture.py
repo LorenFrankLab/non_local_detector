@@ -444,6 +444,51 @@ class TestProbeMarkMixtureMath:
         assert np.all(np.isfinite(f32))
         np.testing.assert_allclose(f32, exact, rtol=1e-5, atol=1e-3)
 
+    def test_full_support_moments_match_two_pass_per_component(self):
+        """Blocked one-pass moments equal each component's two-pass weighted moments."""
+        from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+        rng = np.random.default_rng(7)
+        n_spikes, n_channels = 3001, 6
+        # Components ~200 noise SDs from the spikes' mean with unit spread: their
+        # second moments cancel ~4e4-fold when turned into covariances.
+        centers = rng.normal(0.0, 200.0, size=(3, n_channels))
+        labels = rng.integers(0, 3, size=n_spikes)
+        marks = centers[labels] + rng.normal(size=(n_spikes, n_channels))
+        gamma = rng.dirichlet(np.ones(4), size=n_spikes)
+        gamma[:, 3] = 0.0  # a component without mass
+        gamma *= rng.uniform(0.2, 1.0, size=(n_spikes, 1))
+        comp_mass = gamma.sum(axis=0)
+
+        means, covariances = cpm._weighted_full_support_moments(marks, gamma, comp_mass)
+
+        for k in range(3):
+            expected_mean = gamma[:, k] @ marks / comp_mass[k]
+            diff = marks - expected_mean
+            expected_cov = (diff * gamma[:, k, None]).T @ diff / comp_mass[k]
+            np.testing.assert_allclose(means[k], expected_mean, rtol=1e-12)
+            np.testing.assert_allclose(
+                covariances[k], expected_cov, rtol=1e-9, atol=1e-9
+            )
+        np.testing.assert_array_equal(covariances, np.swapaxes(covariances, 1, 2))
+        np.testing.assert_array_equal(means[3], 0.0)
+        np.testing.assert_array_equal(covariances[3], 0.0)
+
+    def test_full_support_moments_do_not_depend_on_block_size(self, monkeypatch):
+        """Splitting spikes into blocks only reorders the float64 sums."""
+        from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+        rng = np.random.default_rng(3)
+        marks = rng.normal(5.0, 3.0, size=(500, 5))
+        gamma = rng.dirichlet(np.ones(3), size=500)
+        comp_mass = gamma.sum(axis=0)
+        one_block = cpm._weighted_full_support_moments(marks, gamma, comp_mass)
+        # 7 spikes per block: 15 channel pairs on 5 channels.
+        monkeypatch.setattr(cpm, "_M_STEP_BLOCK_ELEMENTS", 7 * 15)
+        many_blocks = cpm._weighted_full_support_moments(marks, gamma, comp_mass)
+        for single, blocked in zip(one_block, many_blocks, strict=True):
+            np.testing.assert_allclose(blocked, single, rtol=1e-12, atol=1e-12)
+
 
 @pytest.mark.integration
 class TestNestedLimitAndJointEM:
