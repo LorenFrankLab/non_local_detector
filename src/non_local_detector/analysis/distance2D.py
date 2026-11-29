@@ -148,10 +148,11 @@ def _sorted_neighbors(
     edge_distance : np.ndarray, shape (n_nodes, max_degree)
         Distance of the edge to each neighbor; inf in the padding.
     """
-    adjacency = [sorted(track_graph.adj[node].items()) for node in nodes.tolist()]
+    distinct, node_ind = np.unique(nodes, return_inverse=True)
+    adjacency = [sorted(track_graph.adj[node].items()) for node in distinct.tolist()]
     degree = np.array([len(items) for items in adjacency], dtype=np.intp)
     neighbors = np.repeat(
-        nodes[:, np.newaxis], max(1, int(degree.max(initial=0))), axis=1
+        distinct[:, np.newaxis], max(1, int(degree.max(initial=0))), axis=1
     )
     edge_distance = np.full(neighbors.shape, np.inf)
     is_neighbor = np.arange(neighbors.shape[1]) < degree[:, np.newaxis]
@@ -159,7 +160,7 @@ def _sorted_neighbors(
     edge_distance[is_neighbor] = [
         data["distance"] for items in adjacency for _, data in items
     ]
-    return neighbors, edge_distance
+    return neighbors[node_ind], edge_distance[node_ind]
 
 
 def _paired_distances(
