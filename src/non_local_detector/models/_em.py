@@ -20,7 +20,6 @@ from logging import getLogger
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-import jax
 import numpy as np
 import xarray as xr
 from numpy.typing import ArrayLike
@@ -35,6 +34,7 @@ from non_local_detector._transition_estimation import (
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.checkpointed_inference import (
     _available_host_bytes,
+    _default_device,
     default_chunk_size,
     default_replay_cache_bytes,
 )
@@ -136,7 +136,7 @@ _TRANSITION_CHANGE_TOLERANCE = 1e-4
 
 def _device_memory_limit() -> int | None:
     """Bytes JAX may allocate on the default device, or None if unknown (CPU)."""
-    stats = jax.local_devices()[0].memory_stats()
+    stats = _default_device().memory_stats()
     return None if not stats else stats.get("bytes_limit")
 
 
