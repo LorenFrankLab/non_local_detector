@@ -170,10 +170,9 @@ def _paired_distances(
 ) -> np.ndarray:
     """Entries ``distances[rows[i], columns[i, j]]`` of a distance table.
 
-    A `LazyGraphDistances` is read with ``cross_distances``, whole rows for a
-    batch of distinct `rows` at a time, as many as its Dijkstra workspace
-    holds. The result belongs to the caller, so the table's dense budget does
-    not limit it.
+    A `LazyGraphDistances` is read a batch of distinct `rows` at a time, as
+    many as its Dijkstra workspace holds. The result belongs to the caller,
+    so the table's dense budget does not limit it.
 
     Parameters
     ----------
@@ -190,19 +189,7 @@ def _paired_distances(
     """
     if not isinstance(distances, LazyGraphDistances):
         return np.asarray(distances[rows[:, np.newaxis], columns])
-    n_bins = distances.shape[1]
-    sources, source_ind = np.unique(rows, return_inverse=True)
-    batch_size = max(1, distances.max_workspace_bytes // (8 * n_bins))
-    entries = np.empty(columns.shape)
-    for start in range(0, len(sources), batch_size):
-        block = distances.cross_distances(
-            sources[start : start + batch_size], np.arange(n_bins)
-        )
-        in_batch = (source_ind >= start) & (source_ind < start + batch_size)
-        entries[in_batch] = block[
-            (source_ind[in_batch] - start)[:, np.newaxis], columns[in_batch]
-        ]
-    return entries
+    return distances.paired_distances(rows, columns)
 
 
 def _graph_distance_and_direction(
