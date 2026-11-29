@@ -1938,10 +1938,12 @@ def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
     For independent per-electrode NumPy work, which mostly runs outside the
     GIL, so the electrodes overlap. Results keep the input order.
 
-    BLAS runs single-threaded meanwhile (restored afterwards): concurrent
-    calls share OpenBLAS's threads, and its float64 results depend on how
-    many threads a call gets, which would make the fit differ from run to
-    run.
+    BLAS runs single-threaded meanwhile (restored afterwards), for two
+    reasons. Concurrent calls share OpenBLAS's threads, and its float64
+    results depend on how many threads a call gets, which would make the
+    fit differ from run to run. And scikit-learn's k-means limits BLAS to one
+    thread while it runs and then restores the limit it found, which
+    concurrent fits would interleave, leaving the process limited.
     """
     items = list(zip(*iterables, strict=True))
     with (
@@ -2132,6 +2134,7 @@ class _EMRun:
         self.events: list[_ElectrodeEvents] = []
         self.device_spikes: list[_DeviceSpikes] = []
 
+        collected: list[tuple[int, tuple[np.ndarray, ...], Any, Any]] = []
         for electrode, (times, marks, pos_c, noise_c) in enumerate(
             zip(
                 spike_times,
@@ -2149,6 +2152,7 @@ class _EMRun:
                 marks,
                 allowed_samples=train_sample_mask,
             )
+            self.mark_mixtures.append(None)
             if raw is None:
                 if warn_empty:
                     warnings.warn(
@@ -2159,22 +2163,35 @@ class _EMRun:
                         DataQualityWarning,
                         stacklevel=user_stacklevel(),
                     )
-                self.mark_mixtures.append(None)
                 self.mean_rates.append(0.0)
                 continue
-            e_marks, left, right, l_sh, r_sh, primary = raw
-            e_weight = l_sh + r_sh
-            self.mean_rates.append(weighted_mean_rate(e_weight, weight_sum))
-            mixture = _initialize_probe_mixture(
-                e_marks,
-                e_weight,
+            self.mean_rates.append(weighted_mean_rate(raw[3] + raw[4], weight_sum))
+            collected.append((electrode, raw, pos_c, noise_c))
+
+        def initialize(
+            raw: tuple[np.ndarray, ...], pos_c: Any, noise_c: Any
+        ) -> ProbeMarkMixture:
+            return _initialize_probe_mixture(
+                raw[0],
+                raw[3] + raw[4],
                 contact_positions=pos_c,
                 noise_covariance=noise_c,
                 covariance_rank=covariance_rank,
                 mark_reg_covar=mark_reg_covar,
                 **init_kwargs,
             )
-            self.mark_mixtures.append(mixture)
+
+        # The electrodes' initial mixture fits are independent, so threads
+        # overlap them.
+        initial = _map_in_threads(
+            initialize,
+            [entry[1] for entry in collected],
+            [entry[2] for entry in collected],
+            [entry[3] for entry in collected],
+        )
+        for (electrode, kept, _, _), mixture in zip(collected, initial, strict=True):
+            e_marks, left, right, l_sh, r_sh, primary = kept
+            self.mark_mixtures[electrode] = mixture
             self.fitted_indices.append(electrode)
             self.fitted.append(mixture)
             self.events.append(
@@ -2184,7 +2201,7 @@ class _EMRun:
                     right=right,
                     left_share=l_sh,
                     right_share=r_sh,
-                    total_weight=e_weight,
+                    total_weight=l_sh + r_sh,
                     primary_sample=primary,
                 )
             )
