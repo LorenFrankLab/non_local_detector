@@ -43,8 +43,10 @@ sub-linear scoring on Neuropixels-scale component counts.
 
 from __future__ import annotations
 
+import os
 import warnings
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, NamedTuple, cast
@@ -55,6 +57,7 @@ import numpy as np
 import scipy.sparse
 from numpy.typing import ArrayLike
 from scipy.special import gammaincinv, logsumexp
+from threadpoolctl import threadpool_limits
 
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.encoding_time import (
@@ -1929,6 +1932,27 @@ def _mark_m_step(
     )
 
 
+def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
+    """``list(map(function, *iterables))`` evaluated on a thread pool.
+
+    For independent per-electrode NumPy work, which mostly runs outside the
+    GIL, so the electrodes overlap. Results keep the input order.
+
+    BLAS runs single-threaded meanwhile (restored afterwards): concurrent
+    calls share OpenBLAS's threads, and its float64 results depend on how
+    many threads a call gets, which would make the fit differ from run to
+    run.
+    """
+    items = list(zip(*iterables, strict=True))
+    with (
+        threadpool_limits(limits=1, user_api="blas"),
+        ThreadPoolExecutor(
+            max_workers=max(1, min(len(items), os.cpu_count() or 1))
+        ) as pool,
+    ):
+        return list(pool.map(lambda args: function(*args), items))
+
+
 class _ElectrodeEvents(NamedTuple):
     """Positive-weight encoding spikes for one electrode."""
 
@@ -2178,14 +2202,18 @@ class _EMRun:
         )
         # Iteration 0: exact two-stage fit (position-free mark responsibilities,
         # identical on both bracketing endpoints).
-        init_resp: list[tuple[np.ndarray, np.ndarray]] = []
-        for mixture, ev in zip(self.fitted, self.events, strict=True):
-            r0 = (
-                mixture.responsibilities(ev.marks_whitened)
-                if mixture.noise_whitener is None
-                else _responsibilities_whitened(mixture, ev.marks_whitened)
+        init_resp = [
+            (r0, r0)
+            for r0 in _map_in_threads(
+                lambda mixture, ev: (
+                    mixture.responsibilities(ev.marks_whitened)
+                    if mixture.noise_whitener is None
+                    else _responsibilities_whitened(mixture, ev.marks_whitened)
+                ),
+                self.fitted,
+                self.events,
             )
-            init_resp.append((r0, r0))
+        ]
         self._fit_rate_maps(init_resp, warm_start=False, max_steps=None, warn=True)
         self.train_log_likelihood: list[float] = []
         self.validation_nats: list[float] = []
@@ -2346,24 +2374,28 @@ class _EMRun:
         """Apply one generalized-EM M-step (marks + warm-started GLM rate maps)."""
         if not self.fitted:
             return
-        updated_fitted: list[ProbeMarkMixture] = []
-        for ev, (resp_l, resp_r), mixture in zip(
-            self.events, self._responsibilities, self.fitted, strict=True
-        ):
+
+        def mark_step(
+            ev: _ElectrodeEvents,
+            responsibilities: tuple[np.ndarray, np.ndarray],
+            mixture: ProbeMarkMixture,
+        ) -> ProbeMarkMixture:
+            resp_l, resp_r = responsibilities
             # Combine split-position responsibilities using exact endpoint shares.
             gamma = ev.left_share[:, None] * resp_l + ev.right_share[:, None] * resp_r
             resp_mark = gamma / np.maximum(ev.total_weight[:, None], 1e-300)
-            updated_fitted.append(
-                _mark_m_step(
-                    ev.marks_whitened,
-                    ev.total_weight,
-                    resp_mark,
-                    mixture,
-                    covariance_rank=self.covariance_rank,
-                    mark_reg_covar=self.mark_reg_covar,
-                )
+            return _mark_m_step(
+                ev.marks_whitened,
+                ev.total_weight,
+                resp_mark,
+                mixture,
+                covariance_rank=self.covariance_rank,
+                mark_reg_covar=self.mark_reg_covar,
             )
-        self.fitted = updated_fitted
+
+        self.fitted = _map_in_threads(
+            mark_step, self.events, self._responsibilities, self.fitted
+        )
         for fit_idx, electrode in enumerate(self.fitted_indices):
             self.mark_mixtures[electrode] = self.fitted[fit_idx]
         self._fit_rate_maps(
