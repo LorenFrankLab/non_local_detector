@@ -52,6 +52,7 @@ from typing import Any, NamedTuple, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
+import scipy.sparse
 from numpy.typing import ArrayLike
 from scipy.special import gammaincinv, logsumexp
 
@@ -1950,7 +1951,7 @@ def _soft_cell_counts(
         events_list, responsibilities_list, strict=True
     ):
         n_comp = resp_l.shape[1]
-        counts = np.zeros(n_cells * n_comp, dtype=np.float64)
+        counts = np.zeros((n_cells, n_comp), dtype=np.float64)
         for sample, share, resp in (
             (events.left, events.left_share, resp_l),
             (events.right, events.right_share, resp_r),
@@ -1958,16 +1959,14 @@ def _soft_cell_counts(
             inside = (sample >= 0) & (share > 0.0)
             if not np.any(inside):
                 continue
-            index = (
-                sample_cells[sample[inside]][:, None] * n_comp
-                + np.arange(n_comp)[None, :]
+            # Sparse (n_cells, n_spikes) share matrix: one product sums every
+            # component's responsibility-weighted shares per cell.
+            spread = scipy.sparse.csr_matrix(
+                (share[inside], (sample_cells[sample[inside]], np.flatnonzero(inside))),
+                shape=(n_cells, len(sample)),
             )
-            counts += np.bincount(
-                index.ravel(),
-                weights=(share[inside, None] * resp[inside]).ravel(),
-                minlength=n_cells * n_comp,
-            )
-        rows.append(counts.reshape(n_cells, n_comp).T)
+            counts += spread @ resp
+        rows.append(counts.T)
     return np.concatenate(rows, axis=0) if rows else np.zeros((0, n_cells))
 
 
