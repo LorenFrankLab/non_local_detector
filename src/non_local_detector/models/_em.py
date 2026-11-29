@@ -1034,43 +1034,43 @@ class _EMMixin:
             )
         )
 
-        while not state.converged and (state.n_iter < settings.max_iter):
-            e_step = self._em_e_step(settings, state)
-
-            # Maximization step
-            logger.info("Maximization step...")
-            if settings.estimate_encoding_model:
-                self._em_update_encoding_model(settings, state, e_step)
-            if settings.estimate_discrete_transition:
-                log_prior_before, log_prior_after = (
-                    self._em_update_discrete_transitions(settings, state, e_step)
-                )
-            else:
-                log_prior_before = log_prior_after = 0.0
-
-            self._em_record_iteration(
-                settings,
-                state,
-                e_step.marginal_log_likelihood,
-                log_prior_before,
-                log_prior_after,
-            )
-
-        if (
-            settings.estimate_discrete_transition
-            and settings.covariate_transitions
-            and state.n_iter > 0
-        ):
-            self._em_update_transition_covariance(settings, state)
-
-        if not state.converged:
-            self._em_warn_not_converged(settings, state)
-
         try:
+            while not state.converged and (state.n_iter < settings.max_iter):
+                e_step = self._em_e_step(settings, state)
+
+                # Maximization step
+                logger.info("Maximization step...")
+                if settings.estimate_encoding_model:
+                    self._em_update_encoding_model(settings, state, e_step)
+                if settings.estimate_discrete_transition:
+                    log_prior_before, log_prior_after = (
+                        self._em_update_discrete_transitions(settings, state, e_step)
+                    )
+                else:
+                    log_prior_before = log_prior_after = 0.0
+
+                self._em_record_iteration(
+                    settings,
+                    state,
+                    e_step.marginal_log_likelihood,
+                    log_prior_before,
+                    log_prior_after,
+                )
+
+            if (
+                settings.estimate_discrete_transition
+                and settings.covariate_transitions
+                and state.n_iter > 0
+            ):
+                self._em_update_transition_covariance(settings, state)
+
+            if not state.converged:
+                self._em_warn_not_converged(settings, state)
+
             final = self._em_final_e_step(settings, state)
         finally:
-            # Release the kept rows (possibly most of the device) even when
-            # the final E-step raises: emptying the store frees them although
+            # Release the kept rows (possibly most of the device) even when an
+            # E-step or M-step raises: emptying the store frees them although
             # the traceback's driver and E-step frames still hold the dict.
             if state.kept_likelihoods is not None:
                 state.kept_likelihoods.clear()

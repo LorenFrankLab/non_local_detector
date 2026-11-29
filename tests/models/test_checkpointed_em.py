@@ -607,25 +607,32 @@ def _record_passes(monkeypatch):
     return passes
 
 
-def test_failed_final_e_step_releases_the_kept_likelihood_rows(monkeypatch):
-    """A final E-step that raises leaves no kept rows behind its traceback."""
+@pytest.mark.parametrize("failing_pass", ["second", "final"])
+def test_failed_e_step_releases_the_kept_likelihood_rows(monkeypatch, failing_pass):
+    """An E-step that raises, in the loop or the final one, leaves no kept rows
+    behind its traceback."""
     from non_local_detector import checkpointed_inference
 
     driver = checkpointed_inference.checkpointed_forward_backward
     stores = []
+    n_calls = []
 
-    def failing_final_pass(*args, **kwargs):
-        if kwargs["transition_statistics"] is None:
+    def failing_pass_driver(*args, **kwargs):
+        n_calls.append(1)
+        is_final = kwargs["transition_statistics"] is None
+        if (failing_pass == "final" and is_final) or (
+            failing_pass == "second" and len(n_calls) == 2
+        ):
             stores.append((kwargs["kept_likelihoods"], len(kwargs["kept_likelihoods"])))
-            msg = "final E-step failed"
+            msg = "E-step failed"
             raise RuntimeError(msg)
         return driver(*args, **kwargs)
 
     monkeypatch.setattr(
-        checkpointed_inference, "checkpointed_forward_backward", failing_final_pass
+        checkpointed_inference, "checkpointed_forward_backward", failing_pass_driver
     )
     model, data = _recording("sorted")
-    with pytest.raises(RuntimeError, match="final E-step failed"):
+    with pytest.raises(RuntimeError, match="E-step failed"):
         _fit(
             model,
             data,
@@ -634,7 +641,7 @@ def test_failed_final_e_step_releases_the_kept_likelihood_rows(monkeypatch):
             estimate_encoding_model=False,
         )
     ((store, n_kept_at_failure),) = stores
-    # The final E-step held all six chunks; the traceback's frames keep this
+    # The first E-step kept all six chunks; the traceback's frames keep this
     # dict, so it must be emptied, not just dropped.
     assert n_kept_at_failure == 6
     assert store == {}
