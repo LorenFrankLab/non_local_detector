@@ -830,7 +830,9 @@ class EigenmodeBasis:
         """
         environment = self.environment
         position = np.asarray(position, dtype=float)
-        position = position.reshape(len(position), -1)
+        position = position.reshape(
+            len(position), environment.place_bin_centers_.shape[1]
+        )
         is_nan = np.any(np.isnan(position), axis=1)
         position = np.where(is_nan[:, np.newaxis], 0.0, position)
         _, node_order, _ = environment_graph(environment)
