@@ -235,13 +235,17 @@ def _track_graph_environment():
     return environment.fit_place_grid(position), position
 
 
-def test_default_basis_is_eigenmodes_in_2d_and_spline_on_a_track_graph(u_arena):
+def test_default_basis_is_eigenmodes_in_2d_and_spline_otherwise(u_arena):
     assert (
         sorted_spikes_glm.default_rate_map_basis(None, u_arena["environment"])
         == "eigenmodes"
     )
     track, _ = _track_graph_environment()
     assert sorted_spikes_glm.default_rate_map_basis(None, track) == "spline"
+    line = Environment(place_bin_size=2.0).fit_place_grid(
+        np.linspace(0.0, 50.0, 200)[:, np.newaxis]
+    )
+    assert sorted_spikes_glm.default_rate_map_basis(None, line) == "spline"
     assert (
         sorted_spikes_glm.default_rate_map_basis("spline", u_arena["environment"])
         == "spline"

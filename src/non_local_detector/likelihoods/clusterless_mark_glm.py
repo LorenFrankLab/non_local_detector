@@ -515,8 +515,9 @@ def fit_clusterless_mark_glm_encoding_model(
         baseline across the interior bins, by default
         ``GLM_LOG_RATE_PRIOR_STD``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
-        The rate maps' log-rate basis, by default None: ``"spline"`` on a track
-        graph and ``"eigenmodes"`` otherwise. ``"eigenmodes"`` uses the
+        The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
+        or more without a track graph and ``"spline"`` otherwise (on a track
+        graph or in 1-D). ``"eigenmodes"`` uses the
         environment's smoothest graph-Laplacian eigenmodes, as
         ``sorted_spikes_mrf`` does, so maps do not smooth across walls the
         animal never crossed; it needs an environment without a track graph.

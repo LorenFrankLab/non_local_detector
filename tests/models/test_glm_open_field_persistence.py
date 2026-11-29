@@ -1,8 +1,8 @@
 """Detectors fitted with a GLM likelihood without a track graph can be saved.
 
-The open-field spline basis of ``sorted_spikes_glm`` is a patsy design, which
-patsy cannot pickle; the clusterless GLMs store an eigenmode basis, which holds
-its environment. These tests save, pickle and deep-copy fitted 1-D (no graph)
+The open-field spline basis is a patsy design, which patsy cannot pickle; in 2-D
+the clusterless GLMs store an eigenmode basis instead, which holds its
+environment. These tests save, pickle and deep-copy fitted 1-D (no graph)
 and 2-D detectors, including a 2-D maze whose spline fit drops columns, and
 require the copies to decode exactly as the original does.
 """
@@ -126,12 +126,12 @@ def fitted(request):
     detector.fit(time, position, *spikes)
     (encoding_model,) = detector.encoding_model_.values()
     basis = encoding_model["emission_design_info"]
-    if algorithm == "sorted_spikes_glm":
+    if algorithm == "sorted_spikes_glm" or geometry == "1d":
         # The maze fills a small part of its box, so the fit drops spline columns.
         assert isinstance(basis, TensorSplineBasis)
         assert (basis.columns is not None) == (geometry == "plus-maze")
     else:
-        # Off a track graph the clusterless GLMs default to eigenmodes.
+        # In 2-D without a track graph the clusterless GLMs default to eigenmodes.
         assert isinstance(basis, EigenmodeBasis)
     end = time[N_PREDICT - 1]
     if algorithm == "sorted_spikes_glm":

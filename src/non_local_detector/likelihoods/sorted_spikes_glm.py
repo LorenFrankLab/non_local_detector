@@ -759,13 +759,17 @@ def default_rate_map_basis(
 ) -> RateMapBasis:
     """Return ``rate_map_basis``, or for None the default rate-map basis.
 
-    The default is ``"spline"`` on a track graph (branch splines that follow
-    its topology) and ``"eigenmodes"`` otherwise (graph-Laplacian modes that do
-    not smooth across walls the animal never crossed).
+    The default is ``"eigenmodes"`` in 2-D or more without a track graph
+    (graph-Laplacian modes that do not smooth across walls the animal never
+    crossed) and ``"spline"`` otherwise: branch splines that follow a track
+    graph's topology, or the 1-D spline, where there are no walls to respect.
     """
     if rate_map_basis is not None:
         return rate_map_basis
-    return "spline" if environment.track_graph is not None else "eigenmodes"
+    is_open_field = (
+        environment.track_graph is None and environment.place_bin_centers_.shape[1] >= 2
+    )
+    return "eigenmodes" if is_open_field else "spline"
 
 
 def _validate_rate_map_basis(
