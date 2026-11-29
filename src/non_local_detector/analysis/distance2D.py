@@ -189,7 +189,7 @@ def _paired_distances(
     """
     if not isinstance(distances, LazyGraphDistances):
         return np.asarray(distances[rows[:, np.newaxis], columns])
-    return distances.paired_distances(rows, columns)
+    return distances._paired_entries(rows, columns)
 
 
 def _graph_distance_and_direction(

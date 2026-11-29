@@ -303,7 +303,7 @@ class LazyGraphDistances:
             out[select] = block[inverse[select] - start]
         return out
 
-    def paired_distances(
+    def _paired_entries(
         self, rows: ArrayLike, columns: ArrayLike
     ) -> NDArray[np.float64]:
         """Exact entries ``[rows[i], columns[i, j]]``; the output is caller-owned.
