@@ -1,21 +1,19 @@
 """Distances, directions and speeds of decoded positions in 2D environments."""
 
 import logging
-import warnings
 from collections.abc import Sequence
 from typing import cast
 
 import networkx as nx
 import numpy as np
 
-from non_local_detector._warnings import user_stacklevel
+from non_local_detector._warnings import warn_ignored_argument
 from non_local_detector.environment import (
     Environment,
     _bin_ind_before_snap,
     make_nD_track_graph_from_environment,
 )
 from non_local_detector.environment import gaussian_smooth as _gaussian_smooth
-from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.graph_distances import LazyGraphDistances
 
 __all__ = [
@@ -57,22 +55,11 @@ def make_2D_track_graph_from_environment(
     return make_nD_track_graph_from_environment(environment)
 
 
-def _warn_precomputed_distance(*, precomputed_distance: bool | None) -> None:
-    """Warn that ``precomputed_distance`` was passed: it has no effect.
-
-    Parameters
-    ----------
-    precomputed_distance : bool or None
-        The value the caller passed; None (left out) does not warn.
-    """
-    if precomputed_distance is not None:
-        warnings.warn(
-            "precomputed_distance has no effect and will be removed; leave it "
-            "out. Graph distances come from the environment's distance table, "
-            "or from shortest paths computed once per distinct MAP bin.",
-            CompatibilityWarning,
-            stacklevel=user_stacklevel(),
-        )
+_PRECOMPUTED_DISTANCE_MESSAGE = (
+    "precomputed_distance has no effect and will be removed; leave it "
+    "out. Graph distances come from the environment's distance table, "
+    "or from shortest paths computed once per distinct MAP bin."
+)
 
 
 def _graph_and_distances(
@@ -161,10 +148,11 @@ def _sorted_neighbors(
     edge_distance : np.ndarray, shape (n_nodes, max_degree)
         Distance of the edge to each neighbor; inf in the padding.
     """
-    adjacency = [sorted(track_graph.adj[node].items()) for node in nodes.tolist()]
+    distinct, node_ind = np.unique(nodes, return_inverse=True)
+    adjacency = [sorted(track_graph.adj[node].items()) for node in distinct.tolist()]
     degree = np.array([len(items) for items in adjacency], dtype=np.intp)
     neighbors = np.repeat(
-        nodes[:, np.newaxis], max(1, int(degree.max(initial=0))), axis=1
+        distinct[:, np.newaxis], max(1, int(degree.max(initial=0))), axis=1
     )
     edge_distance = np.full(neighbors.shape, np.inf)
     is_neighbor = np.arange(neighbors.shape[1]) < degree[:, np.newaxis]
@@ -172,7 +160,7 @@ def _sorted_neighbors(
     edge_distance[is_neighbor] = [
         data["distance"] for items in adjacency for _, data in items
     ]
-    return neighbors, edge_distance
+    return neighbors[node_ind], edge_distance[node_ind]
 
 
 def _paired_distances(
@@ -182,10 +170,9 @@ def _paired_distances(
 ) -> np.ndarray:
     """Entries ``distances[rows[i], columns[i, j]]`` of a distance table.
 
-    A `LazyGraphDistances` is read with ``cross_distances``, whole rows for a
-    batch of distinct `rows` at a time, as many as its Dijkstra workspace
-    holds. The result belongs to the caller, so the table's dense budget does
-    not limit it.
+    A `LazyGraphDistances` is read a batch of distinct `rows` at a time, as
+    many as its Dijkstra workspace holds. The result belongs to the caller,
+    so the table's dense budget does not limit it.
 
     Parameters
     ----------
@@ -202,19 +189,7 @@ def _paired_distances(
     """
     if not isinstance(distances, LazyGraphDistances):
         return np.asarray(distances[rows[:, np.newaxis], columns])
-    n_bins = distances.shape[1]
-    sources, source_ind = np.unique(rows, return_inverse=True)
-    batch_size = max(1, distances.max_workspace_bytes // (8 * n_bins))
-    entries = np.empty(columns.shape)
-    for start in range(0, len(sources), batch_size):
-        block = distances.cross_distances(
-            sources[start : start + batch_size], np.arange(n_bins)
-        )
-        in_batch = (source_ind >= start) & (source_ind < start + batch_size)
-        entries[in_batch] = block[
-            (source_ind[in_batch] - start)[:, np.newaxis], columns[in_batch]
-        ]
-    return entries
+    return distances._paired_entries(rows, columns)
 
 
 def _graph_distance_and_direction(
@@ -380,7 +355,7 @@ def get_map_estimate_direction_from_track_graph(
     the lowest node id: the first exact minimum, with the neighbors in
     ascending node id.
     """
-    _warn_precomputed_distance(precomputed_distance=precomputed_distance)
+    warn_ignored_argument(precomputed_distance, _PRECOMPUTED_DISTANCE_MESSAGE)
     return _graph_distance_and_direction(
         head_position, map_estimate, track_graph, edges, environment
     )[1]
@@ -429,7 +404,7 @@ def get_2D_distance(
         distinct bin of `position2`. With a graph, NaN where either position
         has a non-finite coordinate.
     """
-    _warn_precomputed_distance(precomputed_distance=precomputed_distance)
+    warn_ignored_argument(precomputed_distance, _PRECOMPUTED_DISTANCE_MESSAGE)
     position1 = np.asarray(position1)
     position2 = np.asarray(position2)
 
@@ -496,7 +471,7 @@ def head_direction_similarity(
         Cosine of the angle between the head direction and the direction to the
         MAP estimate; 1 means directly ahead, -1 directly behind.
     """
-    _warn_precomputed_distance(precomputed_distance=precomputed_distance)
+    warn_ignored_argument(precomputed_distance, _PRECOMPUTED_DISTANCE_MESSAGE)
     head_position = np.asarray(head_position)
     head_direction = np.asarray(head_direction)
     map_estimate = np.asarray(map_estimate)
@@ -576,7 +551,7 @@ def get_ahead_behind_distance2D(
         NaN where either position has a non-finite coordinate or the graph
         has no path between the two bins.
     """
-    _warn_precomputed_distance(precomputed_distance=precomputed_distance)
+    warn_ignored_argument(precomputed_distance, _PRECOMPUTED_DISTANCE_MESSAGE)
     if track_graph is None and environment is None:
         distance = get_2D_distance(head_position, map_position)
         direction_similarity = head_direction_similarity(

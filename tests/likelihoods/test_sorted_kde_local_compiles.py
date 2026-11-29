@@ -15,6 +15,7 @@ from non_local_detector.likelihoods import sorted_spikes_kde
 from non_local_detector.likelihoods.common import (
     _KDE_BLOCK_KERNEL_BYTES,
     EPS,
+    RATE_EPS_HZ,
     KDEModel,
     kde_log_density,
     poisson,
@@ -508,4 +509,4 @@ def test_log_floor_leaves_every_local_rate_bit_identical():
         )
     np.testing.assert_array_equal(rates[0], rates[1])
     # Not vacuous: the clip is active at some units and rows.
-    assert (rates[0] == sorted_spikes_kde._RATE_FLOOR_HZ).mean() > 0.01
+    assert (rates[0] == RATE_EPS_HZ).mean() > 0.01

@@ -321,9 +321,6 @@ def _newton_fit_jax(
     lower = -_ETA_CLIP + log_rate_scale
     upper = _ETA_CLIP + log_rate_scale
 
-    def clip_eta(eta: jax.Array) -> jax.Array:
-        return jnp.clip(eta, lower, upper)
-
     # A bin's term is held flat past the clip only on the side where its own
     # maximum-likelihood log-rate, log(counts / occupancy), lies beyond the clip:
     # there the clipped term is already at its best and the returned rate is the
@@ -464,7 +461,7 @@ def _newton_fit_jax(
     )
     # Clip eta so any rate the caller derives via exp(eta) stays finite even if a
     # low-penalty / near-zero-occupancy fit drove eta large (mirrors mgcv).
-    eta = clip_eta(_matmul(basis, coeffs))
+    eta = jnp.clip(_matmul(basis, coeffs), lower, upper)
     mu = occupancy[:, None] * jnp.exp(eta)
     return coeffs, eta, mu, n_iter, max_step, (rel_decrease < tol) & ~failed
 

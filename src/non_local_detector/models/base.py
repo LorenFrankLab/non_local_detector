@@ -40,7 +40,7 @@ from patsy import DesignMatrix
 from sklearn.base import BaseEstimator  # type: ignore[import-untyped]
 
 from non_local_detector._transition_estimation import _row_smoothness
-from non_local_detector._warnings import user_stacklevel
+from non_local_detector._warnings import user_stacklevel, warn_ignored_argument
 from non_local_detector.continuous_state_transitions import TransitionContext
 from non_local_detector.core import (
     chunked_filter_smoother,
@@ -60,7 +60,6 @@ from non_local_detector.discrete_state_transitions import (
 from non_local_detector.encoding_time import EncodingSupport
 from non_local_detector.environment import Environment, find_environment_by_name
 from non_local_detector.exceptions import (
-    CompatibilityWarning,
     ConfigurationError,
     DataQualityWarning,
     NotFittedError,
@@ -348,28 +347,15 @@ def _group_weights(
     return group_weights
 
 
-def _warn_estimate_initial_conditions(
-    *, estimate_initial_conditions: bool | None
-) -> None:
-    """Warn that ``estimate_initial_conditions`` was passed: it has no effect.
-
-    Parameters
-    ----------
-    estimate_initial_conditions : bool or None
-        The value the caller passed; None (left out) does not warn.
-    """
-    if estimate_initial_conditions is not None:
-        warnings.warn(
-            "estimate_initial_conditions has no effect and will be removed; "
-            "leave it out. estimate_parameters no longer estimates the initial "
-            "conditions: one recording holds one observation of how a "
-            "recording starts, and the estimate made every later decode start "
-            "in the fitted recording's first state. Set the starting "
-            "probabilities with the discrete_initial_conditions constructor "
-            "argument.",
-            CompatibilityWarning,
-            stacklevel=user_stacklevel(),
-        )
+_ESTIMATE_INITIAL_CONDITIONS_MESSAGE = (
+    "estimate_initial_conditions has no effect and will be removed; "
+    "leave it out. estimate_parameters no longer estimates the initial "
+    "conditions: one recording holds one observation of how a "
+    "recording starts, and the estimate made every later decode start "
+    "in the fitted recording's first state. Set the starting "
+    "probabilities with the discrete_initial_conditions constructor "
+    "argument."
+)
 
 
 class _DetectorBase(
@@ -4027,8 +4013,8 @@ class ClusterlessDetector(_DetectorBase):
         so EM holds this second copy; a dense continuous transition has
         ``n_state_bins ** 2`` float64 values.
         """
-        _warn_estimate_initial_conditions(
-            estimate_initial_conditions=estimate_initial_conditions
+        warn_ignored_argument(
+            estimate_initial_conditions, _ESTIMATE_INITIAL_CONDITIONS_MESSAGE
         )
         return self._estimate_spike_parameters(
             position_time,
@@ -4974,8 +4960,8 @@ class SortedSpikesDetector(_DetectorBase):
         so EM holds this second copy; a dense continuous transition has
         ``n_state_bins ** 2`` float64 values.
         """
-        _warn_estimate_initial_conditions(
-            estimate_initial_conditions=estimate_initial_conditions
+        warn_ignored_argument(
+            estimate_initial_conditions, _ESTIMATE_INITIAL_CONDITIONS_MESSAGE
         )
         return self._estimate_spike_parameters(
             position_time,

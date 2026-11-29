@@ -24,6 +24,7 @@ from non_local_detector.continuous_state_transitions import (
     TransitionContext,
     _check_block_environments,
     _check_continuous_transition,
+    _is_multi_bin_local,
     _make_transition_block,
     _multi_bin_local_transition,
 )
@@ -409,7 +410,7 @@ def initial_conditions(
         )
     ):
         # Multi-bin local uses full spatial initial conditions
-        is_multi_bin_local = obs.is_local and local_position_std is not None
+        is_multi_bin_local = _is_multi_bin_local(obs, local_position_std)
         effective_obs = replace(obs, is_local=False) if is_multi_bin_local else obs
         ic_parts.append(cont_ic.make_initial_conditions(effective_obs, environments))
         is_interior = is_track_interior[state_ind == state]

@@ -110,6 +110,7 @@ from non_local_detector.likelihoods.common import (
     pad_rows,
     padded_sample_count,
     padded_spike_count,
+    power_of_two_below,
     prepare_decode_rows,
     repair_flagged,
     require_position,
@@ -274,7 +275,7 @@ def _effective_block(
     """
     bytes_per_col = _WORKING_ITEMSIZE * (n_enc + 2 * n_sources + 3 * n_bins)
     raw = max(memory_budget // (bytes_per_col * 2), 1)
-    return min(1 << (raw.bit_length() - 1), block_size)
+    return min(power_of_two_below(raw), block_size)
 
 
 class _RecordedDiffusionOperator(TypedDict, total=False):
@@ -746,7 +747,7 @@ def _source_tile_size(memory_budget: int, n_bins: int, rank: int) -> int:
     count is a power of two, for shared compiled kernels.
     """
     raw = max(memory_budget // (2 * _WORKING_ITEMSIZE * (3 * n_bins + rank)), 1)
-    return 1 << (raw.bit_length() - 1)
+    return power_of_two_below(raw)
 
 
 def _diffuse_fields(

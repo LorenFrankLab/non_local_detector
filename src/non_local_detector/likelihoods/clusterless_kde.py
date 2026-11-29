@@ -68,6 +68,7 @@ from non_local_detector.likelihoods.common import (
     padded_spike_count,
     padded_tile_count,
     place_encoding_spikes,
+    power_of_two_below,
     prepare_decode_rows,
     prepare_kde_local_inputs,
     prepared_kde_log_densities,
@@ -1525,11 +1526,6 @@ def _encoding_tiles(
     )
 
 
-def _power_of_two_below(n: int) -> int:
-    """Return the largest power of two at most ``max(n, 1)``."""
-    return 1 << (max(n, 1).bit_length() - 1)
-
-
 def _nonlocal_sizes(
     n_spikes: Sequence[int],
     n_tiles: Sequence[int],
@@ -1569,7 +1565,7 @@ def _nonlocal_sizes(
     block_rows, group_blocks, group_tiles : int
     """
     tile_bytes = _NONLOCAL_TILE_BUFFERS * _KDE_SAMPLE_TILE * n_bins * itemsize
-    group_tiles = _power_of_two_below(
+    group_tiles = power_of_two_below(
         min(
             _LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE,
             widest_tiles,
@@ -1615,7 +1611,7 @@ def _local_sizes(
     block_rows, group_blocks, group_tiles : int
     """
     itemsize = jnp.dtype(jax.dtypes.canonicalize_dtype(jnp.float64)).itemsize
-    group_tiles = _power_of_two_below(
+    group_tiles = power_of_two_below(
         min(_LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE, widest_tiles)
     )
     row_limit = max(
@@ -1641,7 +1637,7 @@ def _group_sizes(
     """
     block_rows = _block_rows(n_spikes, n_tiles, block_size, row_limit)
     n_blocks = padded_block_count(sum(-(-n // block_rows) for n in n_spikes))
-    group_blocks = _power_of_two_below(
+    group_blocks = power_of_two_below(
         min(_GROUP_BLOCKS, min(block_size, row_limit) // block_rows, n_blocks)
     )
     return block_rows, group_blocks, group_tiles

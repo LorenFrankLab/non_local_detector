@@ -487,7 +487,7 @@ def checkpointed_forward_backward(
     evidence_accumulation: EvidenceAccumulation = "stable",
     transition_statistics: TransitionStatistics | None = None,
     replay_cache_bytes: int = 0,
-    device_cache_bytes: int = 0,
+    device_cache_bytes: int | None = None,
     kept_likelihoods: dict[int, Any] | None = None,
 ) -> CheckpointedResult:
     """Filter once, replay each chunk in reverse, and emit exact requested rows.
@@ -555,9 +555,9 @@ def checkpointed_forward_backward(
     evaluated; the rows of chunks evaluated in this call are added to it,
     before the chunk's filtered rows, under the same budgets. Its host rows
     count against ``replay_cache_bytes``. Its device rows count against
-    nothing here, as the caller sizes ``device_cache_bytes`` from the memory
-    the device reports free (``default_device_cache_bytes``), which excludes
-    them.
+    nothing here, as the default ``device_cache_bytes`` is sized from the
+    memory the device reports free (``default_device_cache_bytes``), which
+    excludes them.
 
     Global diagnostic masks
     cost two bytes per recording row while computing; exact NumPy index arrays
@@ -654,7 +654,8 @@ def checkpointed_forward_backward(
         the device either.
     device_cache_bytes : int, optional
         Device memory budget for kept rows, used before the host budget and
-        ignored when ``replay_cache_bytes`` is 0, by default 0.
+        ignored when ``replay_cache_bytes`` is 0. By default None, which
+        is :func:`default_device_cache_bytes` for one chunk of ``dtype`` rows.
     kept_likelihoods : dict, optional
         A caller's store of likelihood rows kept across calls (see above). By
         default None, which keeps likelihood rows for this call's replay
@@ -717,9 +718,11 @@ def checkpointed_forward_backward(
         ("replay_cache_bytes", replay_cache_bytes),
         ("device_cache_bytes", device_cache_bytes),
     ):
+        if name == "device_cache_bytes" and nbytes is None:
+            continue
         if (
             isinstance(nbytes, bool)
-            or not isinstance(nbytes, (int, np.integer))  # type: ignore[redundant-expr]  # runtime check of caller input
+            or not isinstance(nbytes, (int, np.integer))
             or nbytes < 0
         ):
             msg = f"{name} must be a nonnegative integer"
@@ -1058,8 +1061,12 @@ def checkpointed_forward_backward(
             )
             keep_likelihoods = persistent or not cache_rows
             # replay_cache_bytes=0 keeps no rows, on the device either.
+            if device_cache_bytes is None and replay_cache_bytes:
+                device_cache_bytes = default_device_cache_bytes(
+                    min(int(chunk_size), n_time) * n_bins * dtype.itemsize
+                )
             budget = _RowBudget(
-                device=int(device_cache_bytes) if replay_cache_bytes else 0,
+                device=int(device_cache_bytes or 0) if replay_cache_bytes else 0,
                 host=max(
                     int(replay_cache_bytes)
                     - sum(
