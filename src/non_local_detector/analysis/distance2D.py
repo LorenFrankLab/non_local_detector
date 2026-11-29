@@ -1,21 +1,19 @@
 """Distances, directions and speeds of decoded positions in 2D environments."""
 
 import logging
-import warnings
 from collections.abc import Sequence
 from typing import cast
 
 import networkx as nx
 import numpy as np
 
-from non_local_detector._warnings import user_stacklevel
+from non_local_detector._warnings import warn_ignored_argument
 from non_local_detector.environment import (
     Environment,
     _bin_ind_before_snap,
     make_nD_track_graph_from_environment,
 )
 from non_local_detector.environment import gaussian_smooth as _gaussian_smooth
-from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.graph_distances import LazyGraphDistances
 
 __all__ = [
@@ -57,22 +55,11 @@ def make_2D_track_graph_from_environment(
     return make_nD_track_graph_from_environment(environment)
 
 
-def _warn_precomputed_distance(*, precomputed_distance: bool | None) -> None:
-    """Warn that ``precomputed_distance`` was passed: it has no effect.
-
-    Parameters
-    ----------
-    precomputed_distance : bool or None
-        The value the caller passed; None (left out) does not warn.
-    """
-    if precomputed_distance is not None:
-        warnings.warn(
-            "precomputed_distance has no effect and will be removed; leave it "
-            "out. Graph distances come from the environment's distance table, "
-            "or from shortest paths computed once per distinct MAP bin.",
-            CompatibilityWarning,
-            stacklevel=user_stacklevel(),
-        )
+_PRECOMPUTED_DISTANCE_MESSAGE = (
+    "precomputed_distance has no effect and will be removed; leave it "
+    "out. Graph distances come from the environment's distance table, "
+    "or from shortest paths computed once per distinct MAP bin."
+)
 
 
 def _graph_and_distances(
@@ -380,7 +367,7 @@ def get_map_estimate_direction_from_track_graph(
     the lowest node id: the first exact minimum, with the neighbors in
     ascending node id.
     """
-    _warn_precomputed_distance(precomputed_distance=precomputed_distance)
+    warn_ignored_argument(precomputed_distance, _PRECOMPUTED_DISTANCE_MESSAGE)
     return _graph_distance_and_direction(
         head_position, map_estimate, track_graph, edges, environment
     )[1]
@@ -429,7 +416,7 @@ def get_2D_distance(
         distinct bin of `position2`. With a graph, NaN where either position
         has a non-finite coordinate.
     """
-    _warn_precomputed_distance(precomputed_distance=precomputed_distance)
+    warn_ignored_argument(precomputed_distance, _PRECOMPUTED_DISTANCE_MESSAGE)
     position1 = np.asarray(position1)
     position2 = np.asarray(position2)
 
@@ -496,7 +483,7 @@ def head_direction_similarity(
         Cosine of the angle between the head direction and the direction to the
         MAP estimate; 1 means directly ahead, -1 directly behind.
     """
-    _warn_precomputed_distance(precomputed_distance=precomputed_distance)
+    warn_ignored_argument(precomputed_distance, _PRECOMPUTED_DISTANCE_MESSAGE)
     head_position = np.asarray(head_position)
     head_direction = np.asarray(head_direction)
     map_estimate = np.asarray(map_estimate)
@@ -576,7 +563,7 @@ def get_ahead_behind_distance2D(
         NaN where either position has a non-finite coordinate or the graph
         has no path between the two bins.
     """
-    _warn_precomputed_distance(precomputed_distance=precomputed_distance)
+    warn_ignored_argument(precomputed_distance, _PRECOMPUTED_DISTANCE_MESSAGE)
     if track_graph is None and environment is None:
         distance = get_2D_distance(head_position, map_position)
         direction_similarity = head_direction_similarity(
