@@ -2122,7 +2122,7 @@ class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
     """
 
     coefficients: jax.Array
-    emission_design_info: "TrackGraphBasis | TensorSplineBasis"
+    emission_design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis"
     no_spike_part_log_likelihood: jax.Array
     is_track_interior: np.ndarray
 
@@ -2316,7 +2316,7 @@ def predict_sorted_spikes_glm_log_likelihood(
     *,
     environment: Environment,
     coefficients: jax.Array,
-    emission_design_info: "TrackGraphBasis | TensorSplineBasis",
+    emission_design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
     place_fields: jax.Array,
     no_spike_part_log_likelihood: jax.Array,
     is_track_interior: jax.Array,
@@ -2351,9 +2351,11 @@ def predict_sorted_spikes_glm_log_likelihood(
         The spatial environment object containing track geometry information.
     coefficients : jax.Array, shape (n_neurons, n_coefficients)
         Fitted GLM coefficients for each neuron.
-    emission_design_info : TrackGraphBasis or TensorSplineBasis
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
         The encoding fit's basis (a ``TensorSplineBasis``, or a
-        ``TrackGraphBasis`` on a track graph), needed for prediction.
+        ``TrackGraphBasis`` on a track graph), needed for prediction. The
+        sorted-spikes fit never stores an ``EigenmodeBasis``; prediction
+        accepts one because the clusterless GLMs share this key.
     place_fields : jax.Array, shape (n_neurons, n_position_bins)
         Expected firing rate in Hz for each neuron in each position bin, derived
         from the fitted GLM (`exp(predict_matrix @ coefficients)`).
