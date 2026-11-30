@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Sorted-spikes GLM fit sums spike counts into position cells without a per-sample array
+
+- **Changed:** `fit_sorted_spikes_glm_encoding_model` sums each neuron's weighted spike events straight into the fit's position cells from its spikes, as the clusterless mark GLM does. It no longer builds a dense `(n_neurons, n_tracking_samples)` float64 count array and a per-neuron copy of it, which together held 2 × 8 bytes per neuron and sample through the whole fit.
+- Results are bitwise identical on CPU: coefficients and place fields of simulated 1-D, 2-D and track-graph fits, with non-uniform weights, a NaN tracking gap, an empty neuron and spikes outside the tracking support.
+- CPU, simulated 300 neurons and 700,000 position samples at 500 Hz (main and this change alternating, three processes each, repeat fits): the fit took 1.45 s, against 2.9 s before, and its peak NumPy memory was 0.13 GB, against 3.42 GB.
+
 ### `TimeRescaling` groups trials in one pass
 
 - **Changed:** `TimeRescaling.uniform_rescaled_ISIs` (and `ks_statistic`, `rescaled_ISI_autocorrelation` and the plots, which call it) finds each trial's bins with one sort of the trial labels instead of a mask over every bin for each trial, so its time grows with the number of bins, not with trials times bins (#287). One core, Apple silicon, 200 bins per trial, best of 3: 4,000 trials (800,000 bins) took 0.058 s against 2.42 s before; 1,000 trials 0.015 s against 0.175 s. Results are identical, NaNs included, on 216 outputs (rescaled intervals, KS values and warnings) covering no, contiguous, interleaved, split-block, string and float trial labels in every input mode, with and without the discrete-time correction and the short-trial adjustment. Trials still come in `np.unique` order, each with its bins in time order.
