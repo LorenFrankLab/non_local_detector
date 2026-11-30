@@ -374,7 +374,7 @@ def _newton_fit_jax(
         # A bin held on a flat side adds nothing to the gradient. Its curvature
         # (mu at the clip) is kept: the Hessian stays positive definite, so the
         # step is a descent direction of the convex objective, and masking it as
-        # well made a 1600-bin, rank-200 fit 12% slower on CPU.
+        # well made the fit slower.
         grad = (
             _matmul(basis.T, jnp.where(held == eta, counts - mu, 0.0))
             - penalty_diag[:, None] * coeffs
