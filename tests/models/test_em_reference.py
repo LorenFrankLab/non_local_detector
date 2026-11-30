@@ -35,8 +35,6 @@ from non_local_detector.discrete_state_transitions import (
 from tests.conftest import em_stops_at_max_iter
 from tests.models._detector_reference import (
     BIN_CENTERS,
-    CLUSTERLESS_DECODING_MARKS,
-    CLUSTERLESS_DECODING_TIMES,
     CLUSTERLESS_ENCODING_MARKS,
     CLUSTERLESS_ENCODING_TIMES,
     CLUSTERLESS_TOLERANCE,
@@ -47,7 +45,6 @@ from tests.models._detector_reference import (
     POSITION_TIME,
     SAMPLING_FREQUENCY,
     SORTED_ENCODING_SPIKES,
-    TIME_EDGES,
     WAVEFORM_STD,
     assert_matches_reference,
     clusterless_kde_log_likelihoods,
@@ -258,15 +255,16 @@ def test_encoding_refit_is_the_local_posterior_weighted_kde():
 
 @pytest.mark.filterwarnings("ignore:Final E-step penalized log-likelihood")
 def test_clusterless_encoding_refit_is_the_local_posterior_weighted_kde():
-    """One encoding M-step of the clusterless KDE, read through ``predict``.
+    """One encoding M-step of the clusterless KDE, read through the final E-step.
 
     The Local state's smoothed posterior at each decode bin is the weight of
     the position sample at its centre. Weighted by it are the occupancy, each
     electrode's ground process and mean rate, and the joint mark KDE, whose
     encoding spikes take the weight interpolated to their times and the
     share-weighted position. The mark reference stays the initial fit's. The
-    refit model's log likelihood and posterior on the eight-bin decode window
-    must equal the reference built from those weights.
+    final E-step decodes with the refit model, so its log likelihood and
+    posterior must equal the reference built from those weights (which move
+    the log likelihood by up to 0.33 nats).
     """
     detector = NonLocalClusterlessDetector(
         **_settings(),
@@ -278,7 +276,7 @@ def test_clusterless_encoding_refit_is_the_local_posterior_weighted_kde():
             "disable_progress_bar": True,
         },
     )
-    detector.estimate_parameters(
+    results = detector.estimate_parameters(
         POSITION_TIME,
         POSITION,
         CLUSTERLESS_ENCODING_TIMES,
@@ -287,27 +285,21 @@ def test_clusterless_encoding_refit_is_the_local_posterior_weighted_kde():
         max_iter=1,
         estimate_discrete_transition=False,
         estimate_encoding_model=True,
-    )
-    results = detector.predict(
-        CLUSTERLESS_DECODING_TIMES,
-        CLUSTERLESS_DECODING_MARKS,
-        time_edges=TIME_EDGES,
-        position=POSITION,
-        position_time=POSITION_TIME,
         return_outputs="all",
     )
 
-    e_step, _, sizes = reference_e_step(
-        clusterless_kde_log_likelihoods(
+    def log_likelihoods(sample_weights=None):
+        return clusterless_kde_log_likelihoods(
             decoding_times=CLUSTERLESS_ENCODING_TIMES,
             decoding_marks=CLUSTERLESS_ENCODING_MARKS,
             time_edges=EM_TIME_EDGES,
+            sample_weights=sample_weights,
         )
-    )
+
+    e_step, _, sizes = reference_e_step(log_likelihoods())
     assert sizes[0] == 1
     initial, transition, log_likelihood, sizes = non_local_reference(
-        clusterless_kde_log_likelihoods(sample_weights=e_step["smoothed"][:, 0]),
-        local_position_std=None,
+        log_likelihoods(e_step["smoothed"][:, 0]), local_position_std=None
     )
     reference = forward_backward(initial, transition, log_likelihood)
     assert_matches_reference(
