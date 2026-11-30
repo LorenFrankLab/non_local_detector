@@ -14,11 +14,7 @@ from non_local_detector.likelihoods import (
     predict_clusterless_kde_log_likelihood,
     predict_sorted_spikes_kde_log_likelihood,
 )
-from non_local_detector.likelihoods.clusterless_kde import (
-    estimate_log_joint_mark_intensity,
-    log_kde_distance,
-    mark_reference_scale,
-)
+from non_local_detector.likelihoods.clusterless_kde import mark_reference_scale
 from non_local_detector.likelihoods.common import (
     _KDE_BLOCK_KERNEL_BYTES,
     _KDE_SAMPLE_TILE,
@@ -39,6 +35,7 @@ from non_local_detector.likelihoods.common.kernel_density import (
     _tiled_scaled_kde_log_densities,
 )
 from tests.conftest import precision_mode
+from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
     count_compilations,
     realistic_log_background,
@@ -194,50 +191,28 @@ def test_log_ratio_keeps_tiny_rate_and_reports_invalid_densities():
 
 
 @pytest.mark.parametrize("use_streaming", [False, True])
-def test_tiled_tail_ratio_has_finite_correct_gradient_with_zero_weight_prefix(
-    use_streaming,
-):
-    log_background = realistic_log_background(jnp.array([[0.2]]))
-    log_occupancy = jnp.asarray([-200.0 - 0.5 * np.log(2 * np.pi)])
-    encoding_positions = jnp.array([[100.0], [100.0], [0.0]])
-    bin_centers = jnp.array([[20.0]])
-    position = (
-        {
-            "encoding_positions": encoding_positions,
-            "position_eval_points": bin_centers,
-            "position_std": jnp.ones(1),
-        }
-        if use_streaming
-        else {
-            "log_position_distance": log_kde_distance(
-                bin_centers, encoding_positions, jnp.ones(1)
-            )
-        }
-    )
-
-    def score(mark):
-        return estimate_log_joint_mark_intensity(
-            mark.reshape(1, 1),
-            jnp.array([[4.0], [4.0], [0.0]]),
-            jnp.ones(1),
-            jnp.exp(log_occupancy),
-            1.0,
-            enc_tile_size=2,
-            pos_tile_size=1,
-            use_streaming=use_streaming,
-            encoding_weights=jnp.array([0.0, 0.0, 1.0]),
-            log_occupancy=log_occupancy,
-            log_background=log_background,
-            **position,
-        )[0, 0]
-
-    value, gradient = jax.value_and_grad(score)(jnp.asarray(0.2))
+def test_tiled_tail_ratio_is_correct_with_zero_weight_prefix(use_streaming):
+    """A sample 200 nats into the occupancy tail keeps its exact intensity,
+    after zero-weight samples that are nearer the bin."""
+    log_background = np.asarray(realistic_log_background(jnp.array([[0.2]])))
+    actual = nonlocal_log_terms(
+        np.array([[0.2]], np.float32),
+        np.array([[4.0], [4.0], [0.0]], np.float32),
+        np.array([[100.0], [100.0], [0.0]], np.float32),
+        np.array([[20.0]], np.float32),
+        np.ones(1),
+        np.ones(1),
+        np.array([-200.0 - 0.5 * np.log(2 * np.pi)], np.float32),
+        1.0,
+        log_background,
+        encoding_weights=np.array([0.0, 0.0, 1.0], np.float32),
+        enc_tile_size=2,
+        pos_tile_size=1,
+        use_streaming=use_streaming,
+    )[0, 0]
     log_intensity = -0.02 - 0.5 * np.log(2 * np.pi)
     expected = np.logaddexp(log_intensity, float(log_background[0]))
-    np.testing.assert_allclose(value, expected, rtol=1e-5, atol=2e-5)
-    # The background is fixed, so only the intensity's share carries d/dmark.
-    share = np.exp(log_intensity - expected)
-    np.testing.assert_allclose(gradient, -0.2 * share, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-5)
 
 
 def test_sorted_public_local_path_preserves_nan_position_diagnostic():

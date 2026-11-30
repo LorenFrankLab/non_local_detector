@@ -1,78 +1,56 @@
 """Position tiling (``pos_tile_size``) of the GEMM KDE path matches the untiled result."""
 
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from non_local_detector.likelihoods.clusterless_kde import (
-    estimate_log_joint_mark_intensity as estimate_log,
+from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
+from tests.likelihoods._kde_reference import (
+    reference_log_joint_mark_intensity,
+    reference_log_position_kernel,
 )
-from tests.likelihoods._kde_reference import reference_log_joint_mark_intensity
 from tests.likelihoods.conftest import realistic_log_background
 
 pytestmark = pytest.mark.unit
 
+POSITION_STD = np.array([3.0])
 
-@pytest.fixture
-def tiling_test_data():
-    """Generate test data with large position dimension."""
-    rng = np.random.default_rng(42)
 
-    n_encoding = 100
-    n_decoding = 50
-    n_features = 4
-    n_position = 500  # Large position grid
-
-    encoding_features = jnp.array(
-        rng.standard_normal((n_encoding, n_features)).astype(np.float32)
-    )
-    decoding_features = jnp.array(
-        rng.standard_normal((n_decoding, n_features)).astype(np.float32)
-    )
-    waveform_stds = jnp.array(
-        np.abs(rng.standard_normal(n_features).astype(np.float32)) + 0.5
-    )
-    occupancy = jnp.ones(n_position, dtype=jnp.float32)
-    mean_rate = 5.0
-
-    log_position_distance = jnp.array(
-        rng.standard_normal((n_encoding, n_position)).astype(np.float32)
-    )
-
+def make_data(seed, n_enc, n_dec, n_features, n_pos, waveform_stds=None):
+    """Spikes over a 1-D grid of ``n_pos`` unit bins with unit occupancy."""
+    rng = np.random.default_rng(seed)
+    if waveform_stds is None:
+        waveform_stds = np.abs(rng.standard_normal(n_features)) + 0.5
+    decoding = rng.standard_normal((n_dec, n_features)).astype(np.float32)
     return {
-        "encoding_features": encoding_features,
-        "decoding_features": decoding_features,
-        "waveform_stds": waveform_stds,
-        "occupancy": occupancy,
-        "mean_rate": mean_rate,
-        "log_position_distance": log_position_distance,
+        "decoding_features": decoding,
+        "encoding_features": rng.standard_normal((n_enc, n_features)).astype(
+            np.float32
+        ),
+        "encoding_positions": rng.uniform(0, n_pos, (n_enc, 1)).astype(np.float32),
+        "place_bin_centers": np.arange(n_pos, dtype=np.float32)[:, None],
+        "waveform_std": np.broadcast_to(
+            np.asarray(waveform_stds, np.float32), (n_features,)
+        ),
+        "position_std": POSITION_STD,
+        "log_occupancy": np.zeros(n_pos, np.float32),
+        "mean_rate": 5.0,
+        "log_background": np.asarray(realistic_log_background(decoding)),
     }
 
 
-def test_log_space_no_tiling_vs_tiling(tiling_test_data):
-    """Test that log-space tiled computation matches non-tiled."""
-    # No tiling (default)
-    result_no_tile = estimate_log(
-        tiling_test_data["decoding_features"],
-        tiling_test_data["encoding_features"],
-        tiling_test_data["waveform_stds"],
-        tiling_test_data["occupancy"],
-        tiling_test_data["mean_rate"],
-        tiling_test_data["log_position_distance"],
-        pos_tile_size=None,
-        log_background=realistic_log_background(tiling_test_data["decoding_features"]),
-    )
+@pytest.fixture
+def tiling_test_data():
+    """Test data with a large position grid."""
+    return make_data(42, n_enc=100, n_dec=50, n_features=4, n_pos=500)
 
-    # With tiling (tile_size=100)
-    result_tiled = estimate_log(
-        tiling_test_data["decoding_features"],
-        tiling_test_data["encoding_features"],
-        tiling_test_data["waveform_stds"],
-        tiling_test_data["occupancy"],
-        tiling_test_data["mean_rate"],
-        tiling_test_data["log_position_distance"],
-        pos_tile_size=100,
-        log_background=realistic_log_background(tiling_test_data["decoding_features"]),
+
+@pytest.mark.parametrize("use_streaming", [False, True], ids=["held", "streamed"])
+def test_log_space_no_tiling_vs_tiling(tiling_test_data, use_streaming):
+    """Position tiles match no tiling, with held or streamed position factors."""
+    streaming = {"enc_tile_size": 256, "use_streaming": True} if use_streaming else {}
+    result_no_tile = nonlocal_log_terms(**tiling_test_data)
+    result_tiled = nonlocal_log_terms(
+        **tiling_test_data, pos_tile_size=100, **streaming
     )
 
     assert result_no_tile.shape == result_tiled.shape
@@ -84,32 +62,10 @@ def test_log_space_no_tiling_vs_tiling(tiling_test_data):
 
 def test_various_tile_sizes(tiling_test_data):
     """Test that various tile sizes all produce same result."""
-    # Reference (no tiling)
-    reference = estimate_log(
-        tiling_test_data["decoding_features"],
-        tiling_test_data["encoding_features"],
-        tiling_test_data["waveform_stds"],
-        tiling_test_data["occupancy"],
-        tiling_test_data["mean_rate"],
-        tiling_test_data["log_position_distance"],
-        pos_tile_size=None,
-        log_background=realistic_log_background(tiling_test_data["decoding_features"]),
-    )
+    reference = nonlocal_log_terms(**tiling_test_data)
 
-    # Test various tile sizes
     for tile_size in [50, 100, 150, 250, 600]:  # Last one > n_pos (500)
-        result_tiled = estimate_log(
-            tiling_test_data["decoding_features"],
-            tiling_test_data["encoding_features"],
-            tiling_test_data["waveform_stds"],
-            tiling_test_data["occupancy"],
-            tiling_test_data["mean_rate"],
-            tiling_test_data["log_position_distance"],
-            pos_tile_size=tile_size,
-            log_background=realistic_log_background(
-                tiling_test_data["decoding_features"]
-            ),
-        )
+        result_tiled = nonlocal_log_terms(**tiling_test_data, pos_tile_size=tile_size)
 
         assert np.allclose(reference, result_tiled, rtol=1e-5, atol=1e-6), (
             f"Tile size {tile_size} produces different result: "
@@ -118,62 +74,12 @@ def test_various_tile_sizes(tiling_test_data):
 
 
 def test_tiling_edge_cases():
-    """Test tiling with edge cases."""
-    rng = np.random.default_rng(123)
-
-    n_enc = 10
-    n_dec = 5
-    n_features = 2
-    n_pos = 11  # Prime number for uneven tiling
-
-    encoding_features = jnp.array(
-        rng.standard_normal((n_enc, n_features)).astype(np.float32)
-    )
-    decoding_features = jnp.array(
-        rng.standard_normal((n_dec, n_features)).astype(np.float32)
-    )
-    waveform_stds = jnp.array([1.0, 1.0])
-    occupancy = jnp.ones(n_pos, dtype=jnp.float32)
-    log_position_distance = jnp.array(
-        rng.standard_normal((n_enc, n_pos)).astype(np.float32)
-    )
-    mean_rate = 5.0
-
-    # No tiling
-    reference = estimate_log(
-        decoding_features,
-        encoding_features,
-        waveform_stds,
-        occupancy,
-        mean_rate,
-        log_position_distance,
-        pos_tile_size=None,
-        log_background=realistic_log_background(decoding_features),
-    )
-
-    # Tile size = 1 (extreme case)
-    result_tile_1 = estimate_log(
-        decoding_features,
-        encoding_features,
-        waveform_stds,
-        occupancy,
-        mean_rate,
-        log_position_distance,
-        pos_tile_size=1,
-        log_background=realistic_log_background(decoding_features),
-    )
-
-    # Tile size = 3 (doesn't divide evenly into 11)
-    result_tile_3 = estimate_log(
-        decoding_features,
-        encoding_features,
-        waveform_stds,
-        occupancy,
-        mean_rate,
-        log_position_distance,
-        pos_tile_size=3,
-        log_background=realistic_log_background(decoding_features),
-    )
+    """Tiles of one bin, and tiles that do not divide the bins evenly."""
+    # 11 bins, a prime number, for uneven tiling.
+    data = make_data(123, n_enc=10, n_dec=5, n_features=2, n_pos=11, waveform_stds=1.0)
+    reference = nonlocal_log_terms(**data)
+    result_tile_1 = nonlocal_log_terms(**data, pos_tile_size=1)
+    result_tile_3 = nonlocal_log_terms(**data, pos_tile_size=3)
 
     assert np.allclose(reference, result_tile_1, rtol=1e-5, atol=1e-6)
     assert np.allclose(reference, result_tile_3, rtol=1e-5, atol=1e-6)
@@ -181,65 +87,32 @@ def test_tiling_edge_cases():
 
 def test_tiled_gemm_matches_float64_reference(tiling_test_data):
     """The position-tiled GEMM path matches a float64 logsumexp reference."""
-    log_background = realistic_log_background(tiling_test_data["decoding_features"])
-    args = (
-        tiling_test_data["decoding_features"],
-        tiling_test_data["encoding_features"],
-        tiling_test_data["waveform_stds"],
-        tiling_test_data["occupancy"],
-        tiling_test_data["mean_rate"],
-        tiling_test_data["log_position_distance"],
+    data = tiling_test_data
+    result_gemm_tiled = nonlocal_log_terms(**data, pos_tile_size=100)
+    reference = reference_log_joint_mark_intensity(
+        data["decoding_features"],
+        data["encoding_features"],
+        data["waveform_std"],
+        np.exp(data["log_occupancy"]),
+        data["mean_rate"],
+        reference_log_position_kernel(
+            data["place_bin_centers"], data["encoding_positions"], POSITION_STD
+        ),
+        log_background=data["log_background"],
     )
-    result_gemm_tiled = estimate_log(
-        *args, pos_tile_size=100, log_background=log_background
-    )
-    reference = reference_log_joint_mark_intensity(*args, log_background=log_background)
 
     assert np.allclose(result_gemm_tiled, reference, rtol=1e-5, atol=1e-6)
 
 
 def test_tiling_very_large_grid():
     """Ten position tiles over a 5000-bin grid match the untiled result."""
-    rng = np.random.default_rng(456)
-
-    n_enc = 100
-    n_dec = 50
-    n_features = 4
-    n_pos = 5000  # Very large position grid
-
-    encoding_features = jnp.array(
-        rng.standard_normal((n_enc, n_features)).astype(np.float32)
-    )
-    decoding_features = jnp.array(
-        rng.standard_normal((n_dec, n_features)).astype(np.float32)
-    )
-    waveform_stds = jnp.array(
-        np.abs(rng.standard_normal(n_features).astype(np.float32)) + 0.5
-    )
-    occupancy = jnp.ones(n_pos, dtype=jnp.float32)
-    log_position_distance = jnp.array(
-        rng.standard_normal((n_enc, n_pos)).astype(np.float32)
-    )
-    mean_rate = 5.0
-
-    args = (
-        decoding_features,
-        encoding_features,
-        waveform_stds,
-        occupancy,
-        mean_rate,
-        log_position_distance,
-    )
-    log_background = realistic_log_background(decoding_features)
-    reference = estimate_log(*args, pos_tile_size=None, log_background=log_background)
-    result = estimate_log(
-        *args,
-        pos_tile_size=500,  # Process 500 positions at a time
-        log_background=log_background,
-    )
+    n_dec, n_pos = 50, 5000
+    data = make_data(456, n_enc=100, n_dec=n_dec, n_features=4, n_pos=n_pos)
+    reference = nonlocal_log_terms(**data)
+    result = nonlocal_log_terms(**data, pos_tile_size=500)
 
     assert result.shape == (n_dec, n_pos)
-    assert jnp.all(jnp.isfinite(result))
+    assert np.all(np.isfinite(result))
     assert np.allclose(result, reference, rtol=1e-5, atol=1e-6), (
         f"max diff = {np.abs(result - reference).max()}"
     )

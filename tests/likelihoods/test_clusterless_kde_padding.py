@@ -11,9 +11,7 @@ from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods import clusterless_kde
 from non_local_detector.likelihoods.clusterless_kde import (
     _log_joint_from_log_marginal,
-    block_estimate_log_joint_mark_intensity,
     fit_clusterless_kde_encoding_model,
-    log_kde_distance,
     mark_reference_scale,
     predict_clusterless_kde_log_likelihood,
 )
@@ -25,7 +23,6 @@ from non_local_detector.likelihoods.common import (
     block_log_kde,
     get_position_at_time,
     padded_sample_count,
-    padded_spike_count,
     select_spike_rows,
     select_spikes_in_rows,
     sum_spikes_into_rows,
@@ -35,6 +32,10 @@ from non_local_detector.likelihoods.mark_reference import (
 )
 from non_local_detector.time_edges import decode_bin_centers
 from tests.conftest import precision_mode
+from tests.likelihoods._kde_reference import (
+    reference_log_joint_mark_intensity,
+    reference_log_position_kernel,
+)
 from tests.likelihoods.conftest import (
     count_compilations,
     log_duration_per_spike,
@@ -164,19 +165,19 @@ def reference(recording, is_local, row_slice):
             dec_times,
         ) in electrodes:
             selection = select_spikes_in_rows(dec_times, start, stop, time_edges=edges)
-            total = total + sum_spikes_into_rows(
-                block_estimate_log_joint_mark_intensity(
+            with np.errstate(divide="ignore"):  # a zero mean rate: no intensity
+                terms = reference_log_joint_mark_intensity(
                     select_spike_rows(dec_marks, selection),
                     enc_marks,
                     as_std_array(encoding["waveform_std"], enc_marks.shape[1]),
                     encoding["occupancy"],
                     rate * RATE_REFERENCE_SECONDS,
-                    log_kde_distance(bins, enc_pos, std=position_std),
-                    block_size=block_size,
+                    reference_log_position_kernel(bins, enc_pos, position_std),
                     encoding_weights=w,
                     log_background=background(reference, dec_marks, selection),
-                ),
-                selection,
+                )
+            total = total + sum_spikes_into_rows(
+                jnp.asarray(terms, total.dtype), selection
             )
     else:
         occupancy_model = encoding["occupancy_model"]
@@ -542,63 +543,6 @@ def test_ragged_final_encoding_tile_counts_each_sample_once():
     expected = reference(recording, False, slice(0, 1000))
     assert np.all(np.isfinite(actual))
     np.testing.assert_allclose(actual, expected, **PER_ELECTRODE_FLOAT32)
-
-
-@pytest.mark.parametrize(
-    "policy",
-    [{"enc_tile_size": 64}, {"enc_tile_size": 64, "use_streaming": True}],
-    ids=["tiled", "streaming"],
-)
-def test_tiled_electrodes_and_chunks_with_nearby_sizes_share_compiled_kernels(
-    policy,
-):
-    """Encoding tiles and streaming pad like the default path, so electrodes
-    and row chunks with nearby sizes reuse one compiled reduction."""
-    rng = np.random.default_rng(34)
-    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
-    position_time = np.arange(0, 20.0, 1 / 30)
-    position = np.column_stack(
-        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
-    )
-    env = env.fit_place_grid(position, infer_track_interior=False)
-    encoding_times = [np.sort(rng.uniform(0, 20, n)) for n in (200, 210)]
-    encoding = fit_encoding(
-        position_time=position_time,
-        position=position,
-        spike_times=encoding_times,
-        spike_waveform_features=[
-            rng.normal(0, 30, (len(t), 4)) for t in encoding_times
-        ],
-        environment=env,
-        disable_progress_bar=True,
-        **policy,
-    )
-    assert padded_sample_count(200) == padded_sample_count(210)
-    # Two row chunks per electrode; every chunk holds between 17 and 32
-    # decoding spikes, which share one padded count.
-    decode_times = [
-        np.sort(np.concatenate([rng.uniform(0, 1, n0), rng.uniform(1, 2, n1)]))
-        for n0, n1 in ((20, 30), (25, 18))
-    ]
-    assert padded_spike_count(17, 10_000) == padded_spike_count(32, 10_000)
-    edges = np.arange(0, 2.0 + 1e-9, 0.002)
-    recording = (
-        env,
-        position_time,
-        position,
-        {**encoding, "block_size": 10_000},
-        decode_times,
-        [rng.normal(0, 30, (len(t), 4)) for t in decode_times],
-        edges,
-    )
-    kernel = clusterless_kde.estimate_log_joint_mark_intensity
-    kernel.clear_cache()
-    chunks = [
-        predict(recording, False, rows) for rows in (slice(0, 500), slice(500, 1000))
-    ]
-    assert kernel._cache_size() == 1
-    whole = predict(recording, False, slice(0, 1000))
-    np.testing.assert_allclose(np.concatenate(chunks), whole, rtol=1e-5, atol=1e-4)
 
 
 def make_translated_recording(offset, far_spike_time=None):

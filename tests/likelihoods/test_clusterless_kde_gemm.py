@@ -1,18 +1,13 @@
-"""Mark kernel GEMM and the GEMM joint mark intensity match loop and float64 references."""
+"""The mark kernel GEMM matches a per-feature loop of Gaussian log densities."""
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from non_local_detector.likelihoods.clusterless_kde import (
-    estimate_log_joint_mark_intensity,
-    log_gaussian_pdf,
-)
+from non_local_detector.likelihoods.clusterless_kde import log_gaussian_pdf
 from non_local_detector.likelihoods.common import (
     compute_log_mark_kernel_gemm,
 )
-from tests.likelihoods._kde_reference import reference_log_joint_mark_intensity
-from tests.likelihoods.conftest import realistic_log_background
 
 pytestmark = pytest.mark.unit
 
@@ -25,29 +20,16 @@ def synthetic_waveform_data():
     n_encoding = 100
     n_decoding = 50
     n_features = 4
-    n_position = 30
 
     # Generate random waveform features
     encoding_features = rng.standard_normal((n_encoding, n_features)).astype(np.float32)
     decoding_features = rng.standard_normal((n_decoding, n_features)).astype(np.float32)
     waveform_stds = np.abs(rng.standard_normal(n_features).astype(np.float32)) + 0.5
 
-    # Other parameters
-    encoding_weights = np.ones(n_encoding, dtype=np.float32)
-    occupancy = np.ones(n_position, dtype=np.float32)
-    log_position_distance = rng.standard_normal((n_encoding, n_position)).astype(
-        np.float32
-    )
-    mean_rate = 5.0
-
     return {
         "encoding_features": jnp.array(encoding_features),
         "decoding_features": jnp.array(decoding_features),
         "waveform_stds": jnp.array(waveform_stds),
-        "encoding_weights": jnp.array(encoding_weights),
-        "occupancy": jnp.array(occupancy),
-        "log_position_distance": jnp.array(log_position_distance),
-        "mean_rate": mean_rate,
     }
 
 
@@ -81,29 +63,6 @@ def test_gemm_vs_loop_mark_kernel(synthetic_waveform_data):
         f"GEMM and loop mark kernels differ: "
         f"max diff = {np.abs(logK_gemm - logK_loop).max()}, "
         f"mean diff = {np.abs(logK_gemm - logK_loop).mean()}"
-    )
-
-
-def test_estimate_intensity_gemm_matches_float64_reference(synthetic_waveform_data):
-    """The GEMM joint intensity matches a float64 logsumexp of the same kernels."""
-    args = (
-        synthetic_waveform_data["decoding_features"],
-        synthetic_waveform_data["encoding_features"],
-        synthetic_waveform_data["waveform_stds"],
-        synthetic_waveform_data["occupancy"],
-        synthetic_waveform_data["mean_rate"],
-        synthetic_waveform_data["log_position_distance"],
-    )
-    log_background = realistic_log_background(args[0])
-    log_joint_gemm = estimate_log_joint_mark_intensity(
-        *args, log_background=log_background
-    )
-    reference = reference_log_joint_mark_intensity(*args, log_background=log_background)
-
-    assert log_joint_gemm.shape == reference.shape
-    assert np.allclose(log_joint_gemm, reference, rtol=1e-5, atol=1e-6), (
-        f"GEMM and float64 reference differ: "
-        f"max diff = {np.abs(log_joint_gemm - reference).max()}"
     )
 
 

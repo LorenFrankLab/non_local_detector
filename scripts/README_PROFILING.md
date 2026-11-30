@@ -8,9 +8,6 @@ This directory contains profiling scripts for the clusterless KDE likelihood (`c
 # Basic performance comparison
 python scripts/profile_clusterless_kde.py --size medium
 
-# Detailed JAX profiling
-python scripts/profile_jax_detailed.py
-
 # Memory profiling
 python scripts/profile_memory.py
 ```
@@ -49,28 +46,7 @@ python scripts/profile_clusterless_kde.py --size medium --device gpu
 - Total time and speedup
 - Numerical agreement verification
 
-### 2. `profile_jax_detailed.py` - JAX-Specific Analysis
-
-**Purpose**: Analyze JAX compilation, caching, and optimization strategies.
-
-**Usage**:
-```bash
-python scripts/profile_jax_detailed.py
-```
-
-**Analyses**:
-- **Compilation vs Execution**: Shows JIT compilation overhead
-- **Memory Usage**: Estimates for different dataset sizes
-- **Optimization Strategies**: Compares GEMM, tiling, etc.
-- **Compilation Caching**: Demonstrates JAX function caching
-
-**Key Insights**:
-- First call includes compilation (~100-1000ms)
-- Subsequent calls are cached (~1-10ms)
-- Changing input shapes triggers recompilation
-- Keep consistent shapes for best performance
-
-### 3. `profile_memory.py` - Memory Usage Analysis
+### 2. `profile_memory.py` - Memory Usage Analysis
 
 **Purpose**: Track memory consumption over time.
 
@@ -187,18 +163,10 @@ jax.profiler.stop_trace()
 ### HLO Analysis
 
 ```python
-from jax import jit
+from non_local_detector.likelihoods.clusterless_kde import log_kde_distance
 
-# Get HLO (High-Level Optimizer) representation
-jitted_func = jit(estimate_log_joint_mark_intensity)
-lowered = jitted_func.lower(
-    decoding_features,
-    encoding_features,
-    waveform_std,
-    occupancy,
-    mean_rate,
-    position_distance,
-)
+# Get HLO (High-Level Optimizer) representation of a jitted kernel
+lowered = log_kde_distance.lower(place_bin_centers, encoding_positions, position_std)
 
 # Print HLO
 print(lowered.as_text())

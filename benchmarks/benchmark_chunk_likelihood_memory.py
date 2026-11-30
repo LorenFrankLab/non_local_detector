@@ -35,10 +35,9 @@ Measurements
 * Peak process RSS around the same call, sampled by a background thread at 1 ms
   (this is what catches XLA's CPU buffers, which ``tracemalloc`` cannot see).
 * ``jax.live_arrays()`` byte total before/after (buffers that survive the call).
-* ``jax.jit(...).lower(...).compile().memory_analysis()`` for the one jitted
-  clusterless kernel reachable with concrete arguments
-  (``estimate_log_joint_mark_intensity``), as a function of the selected
-  decoding-spike count.
+* ``jax.jit(...).lower(...).compile().memory_analysis()`` of the clusterless
+  KDE's non-local pass (``_add_log_mark_intensities``) for one electrode, as a
+  function of the selected decoding-spike count.
 
 Usage
 -----
@@ -696,41 +695,76 @@ def measure_chunk(
 
 
 def xla_memory_analysis(n_decoding_spikes_list, n_encoding_spikes, n_position_bins):
-    """``memory_analysis()`` of the jitted clusterless mark-intensity kernel.
+    """``memory_analysis()`` of the clusterless KDE's non-local pass.
 
-    ``estimate_log_joint_mark_intensity`` is the one jitted kernel in the
-    likelihood path reachable with concrete arguments; its leading dimension is
-    the number of decoding spikes the row request SELECTED, so its temp/argument
+    One electrode's selected decoding spikes, each in a row of its own, are
+    reduced against its encoding samples at ``n_position_bins`` bins, sized as
+    a prediction sizes the pass. The pass's leading dimensions follow the
+    number of decoding spikes the row request SELECTED, so its temp/argument
     sizes are the device-side statement of the same scaling claim.
     """
     from non_local_detector.likelihoods.clusterless_kde import (
-        estimate_log_joint_mark_intensity,
+        _add_log_mark_intensities,
+        _encoding_tiles,
+        _nonlocal_sizes,
+        _spike_blocks,
     )
-    from non_local_detector.likelihoods.common import LOG_EPS
+    from non_local_detector.likelihoods.common import LOG_EPS, SpikeTimeOrder
 
     rng = np.random.default_rng(5)
-    encoding_features = jnp.asarray(
-        rng.standard_normal((n_encoding_spikes, N_FEATURES)), dtype=jnp.float32
+    encoding_features = rng.standard_normal((n_encoding_spikes, N_FEATURES)).astype(
+        np.float32
     )
-    waveform_stds = jnp.full((N_FEATURES,), 24.0, dtype=jnp.float32)
-    occupancy = jnp.full((n_position_bins,), 0.5, dtype=jnp.float32)
-    log_position_distance = jnp.asarray(
-        rng.standard_normal((n_encoding_spikes, n_position_bins)), dtype=jnp.float32
+    encoding_positions = rng.uniform(0, 100, (n_encoding_spikes, 1)).astype(np.float32)
+    tiles, electrodes, n_tiles = _encoding_tiles(
+        SpikeTimeOrder(), [encoding_features], [encoding_positions], [None], 24.0
     )
+    bin_centers = jnp.linspace(0, 100, n_position_bins, dtype=jnp.float32)[:, None]
+    log_occupancy = jnp.full((n_position_bins,), np.log(0.5), jnp.float32)
 
     rows = []
     for n_decoding_spikes in n_decoding_spikes_list:
-        decoding_features = jnp.asarray(
-            rng.standard_normal((n_decoding_spikes, N_FEATURES)), dtype=jnp.float32
+        decoding_features = rng.standard_normal((n_decoding_spikes, N_FEATURES)).astype(
+            np.float32
         )
-        compiled = estimate_log_joint_mark_intensity.lower(
-            decoding_features,
-            encoding_features,
-            waveform_stds,
-            occupancy,
-            1.0,
-            log_position_distance,
-            log_background=jnp.full((n_decoding_spikes,), LOG_EPS, jnp.float32),
+        block_rows, group_blocks, group_tiles = _nonlocal_sizes(
+            [n_decoding_spikes],
+            [int(n_tiles[0])],
+            10_000,
+            n_position_bins,
+            4,
+            int(n_tiles[0]),
+            None,
+        )
+        blocks, _ = _spike_blocks(
+            [
+                (
+                    0,
+                    decoding_features,
+                    np.full(n_decoding_spikes, LOG_EPS, np.float32),
+                    np.arange(n_decoding_spikes),
+                )
+            ],
+            n_decoding_spikes,
+            [N_FEATURES],
+            block_rows,
+            pad_with_last=True,
+        )
+        compiled = _add_log_mark_intensities.lower(
+            jnp.zeros((n_decoding_spikes, n_position_bins), jnp.float32),
+            blocks,
+            tiles,
+            electrodes,
+            jnp.asarray([1.0]),
+            jnp.asarray([4.0]),
+            bin_centers,
+            log_occupancy,
+            widest_tiles=int(n_tiles[0]),
+            group_blocks=group_blocks,
+            group_tiles=group_tiles,
+            pos_tile_size=None,
+            stream_positions=False,
+            indices_are_sorted=True,
         ).compile()
         analysis = compiled.memory_analysis()
         rows.append(
@@ -1000,7 +1034,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         results["xla_memory_analysis"] = rows
         print_table(
-            "C. XLA `memory_analysis()` of `estimate_log_joint_mark_intensity`",
+            "C. XLA `memory_analysis()` of the clusterless KDE non-local pass",
             [
                 {
                     "dec": r["n_decoding_spikes"],

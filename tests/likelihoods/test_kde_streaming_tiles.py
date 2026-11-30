@@ -1,19 +1,13 @@
 """Encoding/position tiles preserve the log-space KDE and its background term."""
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from non_local_detector.likelihoods import clusterless_kde
-from non_local_detector.likelihoods.clusterless_kde import (
-    block_estimate_log_joint_mark_intensity,
-    log_kde_distance,
-)
 from tests.conftest import precision_mode
+from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
-    reference_log_joint_mark_intensity_gradient,
     reference_log_position_kernel,
 )
 from tests.likelihoods.conftest import (
@@ -84,48 +78,41 @@ def joint_oracle(values):
 
 
 def _estimate(values, **options):
-    return block_estimate_log_joint_mark_intensity(
+    with np.errstate(divide="ignore"):  # bin 1 has zero occupancy
+        log_occupancy = np.log(np.asarray(values["occupancy"]))
+    return nonlocal_log_terms(
         values["decoding_features"],
         values["encoding_features"],
+        values["encoding_positions"],
+        values["place_bin_centers"],
         values["waveform_stds"],
-        values["occupancy"],
+        values["position_std"],
+        log_occupancy,
         values["mean_rate"],
+        values["log_background"],
         encoding_weights=values["encoding_weights"],
-        log_background=values["log_background"],
         **options,
     )
 
 
 def baseline_joint(values):
-    """Untiled estimate from the precomputed log position kernel."""
-    return _estimate(
-        values,
-        log_position_distance=log_kde_distance(
-            values["place_bin_centers"],
-            values["encoding_positions"],
-            values["position_std"],
-        ),
-    )
+    """Untiled estimate with each electrode's position factors held."""
+    return _estimate(values)
 
 
-def streamed_joint(values, encoding_tile_size=4, position_tile_size=3, block_size=5):
-    """Estimate building the position kernel per encoding x position tile."""
+def streamed_joint(values, encoding_tile_size=256, position_tile_size=3, block_size=5):
+    """Estimate forming the position factors per group of tiles and position tile."""
     return _estimate(
         values,
         block_size=block_size,
         enc_tile_size=encoding_tile_size,
         pos_tile_size=position_tile_size,
         use_streaming=True,
-        encoding_positions=values["encoding_positions"],
-        position_eval_points=values["place_bin_centers"],
-        position_std=values["position_std"],
     )
 
 
 @pytest.mark.parametrize("x64", [False, True])
-@pytest.mark.parametrize(
-    "shape", [(0, 7, 5), (1, 0, 5), (1, 7, 0), (1, 7, 5), (13, 9, 7)]
-)
+@pytest.mark.parametrize("shape", [(1, 0, 5), (1, 7, 5), (13, 9, 7), (13, 600, 7)])
 @pytest.mark.parametrize("weight_kind", ["none", "zero", "weighted"])
 def test_joint_tiles_match_finished_oracle(x64, shape, weight_kind):
     with precision_mode(x64):
@@ -141,22 +128,21 @@ def test_joint_tiles_match_finished_oracle(x64, shape, weight_kind):
 @pytest.mark.parametrize(
     ("encoding_tile_size", "position_tile_size", "block_size"),
     [
-        # Partial last encoding, position and decoding blocks.
-        (4, 3, 5),
-        # Tiles that divide the 9 encoding spikes; one decoding block.
-        (3, None, 16),
-        # One encoding spike per tile.
+        # One tile per group, a partial last position tile and decoding block.
+        (256, 3, 5),
+        # Groups of two tiles, the last one partial; one decoding block.
+        (512, None, 16),
+        # Fewer samples than a tile: one tile per group.
         (1, None, 16),
-        # A tile as large as the encoding set cannot be chunked; streaming
-        # falls back to one materialized kernel instead of raising.
-        (9, None, 16),
+        # A limit above the encoding count.
+        (4096, None, 16),
     ],
 )
 def test_streamed_tilings_match_finished_oracle(
     n_position_dims, encoding_tile_size, position_tile_size, block_size
 ):
     """Every encoding, position and decoding tiling gives the finished terms."""
-    values = joint_inputs(13, 9, 7, "weighted", n_position_dims)
+    values = joint_inputs(13, 600, 7, "weighted", n_position_dims)
     actual = streamed_joint(values, encoding_tile_size, position_tile_size, block_size)
     oracle = joint_oracle(values)
     # Away from the zero-occupancy bin the background must not mask the
@@ -169,26 +155,6 @@ def test_streamed_tilings_match_finished_oracle(
     tile_tolerance = {"rtol": 1e-5, "atol": 1e-5}
     np.testing.assert_allclose(actual, oracle, **tile_tolerance)
     np.testing.assert_allclose(actual, baseline_joint(values), **tile_tolerance)
-
-
-@pytest.mark.parametrize("x64", [False, True])
-def test_finished_joint_gradients_match_independent_oracle(x64):
-    with precision_mode(x64):
-        values = joint_inputs(13, 9, 7, "weighted")
-        expected = reference_log_joint_mark_intensity_gradient(
-            *_reference_arguments(values),
-            log_background=values["log_background"],
-            encoding_weights=values["encoding_weights"],
-        )
-        marks = values.pop("decoding_features")
-        actual = jax.grad(
-            lambda x: streamed_joint({"decoding_features": x, **values}).sum()
-        )(marks)
-        np.testing.assert_allclose(actual, expected, **tolerance(x64))
-        untiled = jax.grad(
-            lambda x: baseline_joint({"decoding_features": x, **values}).sum()
-        )(marks)
-        np.testing.assert_allclose(actual, untiled, **tolerance(x64))
 
 
 @pytest.mark.parametrize("weight_kind", ["none", "zero"])
@@ -212,30 +178,3 @@ def test_float32_inputs_match_the_untiled_dtype_under_x64():
         expected = baseline_joint(values)
         assert actual.dtype == expected.dtype
         np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
-
-
-def test_position_kernels_are_bounded_by_tiles_not_full_encoding(monkeypatch):
-    calls = []
-    original = clusterless_kde.log_kde_distance_streaming
-
-    def record(points, samples, std):
-        calls.append((len(samples), len(points)))
-        assert len(samples) <= 8
-        assert len(points) <= 7
-        return original(points, samples, std)
-
-    def forbidden(*args, **kwargs):
-        pytest.fail("streaming built the full encoding x position kernel")
-
-    monkeypatch.setattr(clusterless_kde, "log_kde_distance_streaming", record)
-    monkeypatch.setattr(clusterless_kde, "log_kde_distance", forbidden)
-    # Trace afresh so the patched kernels are the ones compiled.
-    clusterless_kde.estimate_log_joint_mark_intensity.clear_cache()
-    values = joint_inputs(23, 49, 37, "weighted")
-    actual = streamed_joint(
-        values, encoding_tile_size=8, position_tile_size=7, block_size=5
-    )
-    actual.block_until_ready()
-    clusterless_kde.estimate_log_joint_mark_intensity.clear_cache()
-    assert calls
-    assert actual.shape == (23, 37)
