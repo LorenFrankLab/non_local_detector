@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### KDE density with integer samples
+
+- **Fixed:** `kde_log_density` on 1-D points with integer samples and a sample of zero weight cast that sample's sort key, `inf`, to the integer dtype, which NumPy warns about ("invalid value encountered in cast") and leaves undefined. The keys are now in a floating dtype, as the batched `kde_log_densities` path already does. The densities were already correct, because an undefined key only changes which points are re-evaluated in log space; they now match float samples bit for bit. Float samples are unchanged.
+
 ### Structured filter and smoother steps fold the rank-one transition blocks per state
 
 - **Changed:** the fused transition operator that structured EM and `predict(inference_mode="checkpointed")` use applies its rank-one blocks (uniform blocks, one-bin identity blocks, and their restrictions) as bin sums per state (one reduction over the states' bins, zero-padded to the largest state), a small (states by states) product with the blocks' normalizations and discrete weights, written as a sum of scaled rows so XLA does not fuse the bin sums into it and repeat them for each entry, and one broadcast per state. Before, each block was a full-length column and row of two matrices, so every filter and smoother step multiplied by an (n_bins, n_blocks) matrix twice. A source or destination mask that is not constant on its state's bins (an operator not restricted to the track interior) is stored once per state, however many blocks share it, and multiplied as before.
