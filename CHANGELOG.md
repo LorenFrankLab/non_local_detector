@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Sharded pull-request CI and a slow tier
+
+- **CI:** a pull request runs quality and two test configurations, Python 3.13 (locked) and the lowest dependencies (Python 3.10), each as four parallel shards of the tests not marked `slow`. A push to `main` adds one job per configuration for the slow tier and uploads coverage from the Python 3.13 jobs; the weekly run, a manual dispatch and tags run every configuration (Python 3.10–3.14, lowest and latest dependencies, macOS allowed to fail) with the slow tier. The `full-ci` label adds the slow tier to a pull request. Building and installing the package waits only for the quality job. On the audit's timings (one CI runner, main d6dbf6db) each pull-request shard runs 11.2–11.4 min of tests, against 53.6 min for the whole suite in one job.
+- **Changed (development):** `slow` now marks the tests pull requests leave to `main` and the weekly run: long statistical-recovery tests, compile-count and memory/workspace-budget guards, checks of the benchmark scripts and the multi-device subprocess test (107 tests, 501 s on that runner). The golden regression tests and the EM monotonicity and EM/predict consistency checks lose the mark and run on every pull request. The `unit` and `integration` markers are removed.
+- **Added (development):** `pytest --shard I/N` runs the I-th of N shards of whole test files, balanced by the per-test seconds in `tests/shard_durations.json`; `--store-shard-durations PATH` records them. CONTRIBUTING.md says how to refresh the file from the weekly run.
+- **Changed (development):** pytest no longer runs with `-v`, and lists the 25 slowest tests that took over 2 s.
+
 ### Probe mixture: full-covariance mark M-step on the GPU
 
 - **Changed:** when `clusterless_probe_mixture` fits on a GPU (or other accelerator) and every electrode's mixture is full-support and full-covariance without `tail_df` (`covariance_rank=None`, or at least the channel count, with every component spanning every channel), the joint-EM mark M-step runs on the device from the E-step's resident spikes: float32 two-pass weighted moments (each component's scatter about its own mean) at highest matmul precision and one batched eigendecomposition, with the host's variance floor (1 for measured-noise-whitened marks, otherwise `mark_reg_covar`) and massless components kept. Each electrode's responsibilities are uploaded for its step, so no run holds them on the device between steps. Other configurations, and CPU, keep the float64 host M-step: on CPU the device path was slower (RS58 scale, 11 electrodes: 3.1 s per step against 0.4 to 0.6 s).
