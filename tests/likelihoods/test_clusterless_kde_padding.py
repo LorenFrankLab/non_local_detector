@@ -661,27 +661,30 @@ def local_occupancy(monkeypatch):
     """
     passes = []
     repaired = None
-    true_density = clusterless_kde.true_kde_log_density
-    repair = kernel_density._repair_in_log_space
+    density_rows = clusterless_kde.kde_log_density_rows
+    scaled_pass = kernel_density._tiled_scaled_kde_log_densities
 
-    def recording_density(points, *args, **kwargs):
+    def recording_density(models, points, *args, **kwargs):
         nonlocal repaired
         repaired = np.zeros(0, int)
         try:
-            values = true_density(points, *args, **kwargs)
-            passes.append((np.asarray(points), np.asarray(values), repaired))
+            values = density_rows(models, points, *args, **kwargs)
+            passes.append((np.asarray(points), np.asarray(values)[0], repaired))
         finally:
             repaired = None
         return values
 
-    def recording_repair(values, needs_log_space, points, *args):
+    def recording_pass(*args, **kwargs):
         nonlocal repaired
+        values, needs_log_space, any_needs_log_space = scaled_pass(*args, **kwargs)
         if repaired is not None:
-            repaired = np.flatnonzero(needs_log_space)
-        return repair(values, needs_log_space, points, *args)
+            repaired = np.flatnonzero(np.asarray(needs_log_space)[0])
+        return values, needs_log_space, any_needs_log_space
 
-    monkeypatch.setattr(clusterless_kde, "true_kde_log_density", recording_density)
-    monkeypatch.setattr(kernel_density, "_repair_in_log_space", recording_repair)
+    monkeypatch.setattr(clusterless_kde, "kde_log_density_rows", recording_density)
+    monkeypatch.setattr(
+        kernel_density, "_tiled_scaled_kde_log_densities", recording_pass
+    )
     return passes
 
 

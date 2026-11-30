@@ -54,6 +54,7 @@ from non_local_detector.likelihoods.common import (
     get_position_at_time,
     kde_log_densities,
     kde_log_density,
+    kde_log_density_rows,
     kde_model_with_block_size,
     log_bin_duration_evidence,
     log_density_intensity,
@@ -63,7 +64,6 @@ from non_local_detector.likelihoods.common import (
     masked_logsumexp,
     pad_rows,
     padded_block_count,
-    padded_occupancy_count,
     padded_samples,
     padded_spike_count,
     padded_tile_count,
@@ -79,7 +79,6 @@ from non_local_detector.likelihoods.common import (
     snap_off_track_positions,
     spike_row_ids,
     sum_spikes_into_rows,
-    true_kde_log_density,
     validate_bandwidth,
     validate_encoding_contract,
     validate_finite,
@@ -3137,11 +3136,9 @@ def predict_clusterless_kde_log_likelihood(
 
 def _log_occupancy_at_spikes(
     positions: Sequence[np.ndarray],
-    occupancy_samples: jax.Array,
-    occupancy_std: jax.Array,
-    occupancy_block_size: int | None,
-    occupancy_weights: jax.Array,
+    occupancy_model: KDEModel,
     block_size: int,
+    tiles: dict[tuple[int, ...], Any],
 ) -> list[np.ndarray]:
     """Evaluate the true log occupancy density at every electrode's spikes in one pass.
 
@@ -3153,15 +3150,14 @@ def _log_occupancy_at_spikes(
     ----------
     positions : sequence of np.ndarray, each shape (n_spikes, n_position_dims)
         Each electrode's position at its decoding spikes.
-    occupancy_samples, occupancy_weights : jax.Array
-        Padded occupancy samples and weights (see ``padded_samples``).
-    occupancy_std : jax.Array, shape (n_position_dims,)
-        Occupancy kernel bandwidth.
-    occupancy_block_size : int or None
-        The occupancy model's evaluation points per block; None evaluates
-        the padded spikes in one block.
+    occupancy_model : KDEModel
+        The fitted occupancy model. Without a block size of its own, the
+        padded spikes are evaluated in one block.
     block_size : int
         Decoding spikes per block, which sets the padded sizes.
+    tiles : dict
+        The prediction's store of the occupancy model's sample tiles (see
+        ``kde_log_density_rows``).
 
     Returns
     -------
@@ -3173,18 +3169,17 @@ def _log_occupancy_at_spikes(
     n_spikes = [electrode_positions.shape[0] for electrode_positions in positions]
     n_valid = sum(n_spikes)
     n_padded = padded_spike_count(n_valid, block_size)
+    # Zero padding rows can lie far from every occupancy sample; their values
+    # are dropped, so they are not repaired (an infinite floor).
+    point_floor = np.where(np.arange(n_padded) < n_valid, -np.inf, np.inf)
     values = np.asarray(
-        true_kde_log_density(
-            jnp.asarray(pad_rows(np.concatenate(positions), n_padded)),
-            occupancy_samples,
-            occupancy_std,
-            occupancy_block_size or n_padded,
-            occupancy_weights,
-            # Zero padding rows can lie far from every occupancy sample;
-            # their values are dropped, so they are not repaired.
-            n_valid=n_valid,
+        kde_log_density_rows(
+            [occupancy_model],
+            pad_rows(np.concatenate(positions), n_padded),
+            log_floor=(np.zeros(1), point_floor),
+            tiles=tiles,
         )
-    )
+    )[0]
     return np.split(values[:n_valid], np.cumsum(n_spikes)[:-1])
 
 
@@ -3293,14 +3288,6 @@ def compute_local_log_likelihood(
         rows.spike_time_order,
     )
 
-    n_position_dims = np.shape(interpolated_position)[1]
-    occupancy_std = as_std_array(occupancy_model.std, n_position_dims)
-    occupancy_samples, occupancy_weights = padded_samples(
-        rows.spike_time_order,
-        cast(jax.Array, occupancy_model.samples_),
-        occupancy_model.weights_,
-        count=padded_occupancy_count,
-    )
     selections = [
         select_spikes_in_rows(
             electrode_spike_times,
@@ -3332,11 +3319,13 @@ def compute_local_log_likelihood(
     # chunk, not for each electrode's spike, encoding or feature count.
     occupancy_at_spikes = _log_occupancy_at_spikes(
         positions_at_spike_times,
-        occupancy_samples,
-        occupancy_std,
-        occupancy_model.block_size,
-        occupancy_weights,
+        occupancy_model,
         block_size,
+        rows.spike_time_order.memo(
+            "occupancy_tiles",
+            (occupancy_model, occupancy_model.samples_, occupancy_model.weights_),
+            dict,
+        ),
     )
     log_gpi_densities = prepared_kde_log_densities(
         gpi_models, interpolated_position, rows.spike_time_order

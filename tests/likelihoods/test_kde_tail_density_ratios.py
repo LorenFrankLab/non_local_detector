@@ -24,16 +24,13 @@ from non_local_detector.likelihoods.common import (
     _KDE_SAMPLE_TILE,
     LOG_EPS,
     KDEModel,
-    _compiled_scaled_kde_log_density,
-    _sorted_sample_keys,
     _tiled_kde_rows,
     kde_log_densities,
     kde_log_density,
+    kernel_density,
     log_density_intensity,
-    log_space_kde_log_density,
     padded_repair_count,
     padded_tile_count,
-    true_kde_log_density,
 )
 from non_local_detector.likelihoods.common.kernel_density import (
     _KDE_REPAIR_POINTS,
@@ -273,6 +270,12 @@ def _true_log_density(points, samples, std, block_size, weights):
     return kde_log_density(model, points)
 
 
+def _log_space_density(points, samples, std, block_size, weights):
+    """The same model's log density evaluated entirely in log space."""
+    model = KDEModel(std=std, block_size=block_size).fit(samples, weights)
+    return model.predict_log(points)
+
+
 def _tail_case(n_dims):
     """Points near weighted samples, then three hundreds to thousands of nats out."""
     rng = np.random.default_rng(12)
@@ -297,21 +300,26 @@ def test_true_log_density_matches_log_space_evaluation_in_and_beyond_tails(
     """
     points, samples, std, weights = _tail_case(n_dims)
     actual = _true_log_density(points, samples, std, block_size, weights)
-    expected = log_space_kde_log_density(points, samples, std, block_size, weights)
+    expected = _log_space_density(points, samples, std, block_size, weights)
     assert np.isfinite(expected).all()
     assert (np.asarray(expected[-3:]) < LOG_EPS).all()
     assert (np.asarray(expected[:-3]) > LOG_EPS).all()
     np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=2e-5)
 
 
-def test_one_dimensional_pass_scales_distant_tails_without_log_space():
+def test_one_dimensional_pass_scales_distant_tails_without_log_space(monkeypatch):
     """Sorted sample keys give 1D tail points their exact scale in one pass."""
     points, samples, std, weights = _tail_case(1)
-    values, needs_log_space = _compiled_scaled_kde_log_density(
-        points, samples, std, 64, weights, _sorted_sample_keys(points, samples, weights)
+
+    def no_repair(*args, **kwargs):
+        msg = "a 1D point was re-evaluated in log space"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(
+        kernel_density, "_paired_log_space_kde_log_densities", no_repair
     )
-    expected = log_space_kde_log_density(points, samples, std, 64, weights)
-    assert not np.asarray(needs_log_space).any()
+    values = _true_log_density(points, samples, std, 64, weights)
+    expected = _log_space_density(points, samples, std, 64, weights)
     np.testing.assert_allclose(values, expected, rtol=1e-6, atol=2e-5)
 
 
@@ -328,8 +336,8 @@ def _float64_log_kde(points, samples, std, weights):
 def test_repairs_of_different_counts_share_compiled_kernels():
     """Flagged counts that pad to one size share every compiled repair kernel.
 
-    Each call flags a different number of the 45 points (1 to 16, which pad
-    to one index size), so only the first repair may compile.
+    Each call flags a different number of the 45 points (1 to 16, one
+    repair block), so only the first repair may compile.
     """
     rng = np.random.default_rng(41)
     samples = rng.normal(0.0, 5.0, (333, 2)).astype(np.float32)
@@ -341,11 +349,11 @@ def test_repairs_of_different_counts_share_compiled_kernels():
         n_far: jnp.asarray(np.concatenate([far[:n_far], near[n_far:]]), jnp.float32)
         for n_far in (1, 2, 5, 9, 16)
     }
-    arguments = (jnp.asarray(samples), jnp.asarray(std), 64, jnp.asarray(weights))
-    actual = {1: true_kde_log_density(cases[1], *arguments)}
+    model = KDEModel(std=std, block_size=64).fit(samples, weights)
+    actual = {1: kde_log_density(model, cases[1])}
     with count_compilations() as compiled:
         for n_far in (2, 5, 9, 16):
-            actual[n_far] = true_kde_log_density(cases[n_far], *arguments)
+            actual[n_far] = kde_log_density(model, cases[n_far])
     assert compiled == []
     for n_far, points in cases.items():
         expected = _float64_log_kde(points, samples, std, weights)
@@ -364,7 +372,7 @@ def test_true_log_density_matches_log_space_for_extremely_light_neighbors():
     points = jnp.asarray([[0.0]])
     std = jnp.ones(1)
     actual = _true_log_density(points, samples, std, 64, weights)
-    expected = log_space_kde_log_density(points, samples, std, 64, weights)
+    expected = _log_space_density(points, samples, std, 64, weights)
     np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-4)
 
 
@@ -451,7 +459,7 @@ def test_true_log_density_keeps_nan_points_and_samples_visible():
     assert np.isnan(with_nan_point[0])
     np.testing.assert_allclose(
         with_nan_point[1],
-        log_space_kde_log_density(points, samples, std, 64, jnp.ones(3))[1],
+        _log_space_density(points, samples, std, 64, jnp.ones(3))[1],
         rtol=1e-6,
     )
     with_nan_sample = _true_log_density(
@@ -473,22 +481,6 @@ def test_true_log_density_keeps_empty_support_and_rejects_nan_weights():
     assert np.isneginf(empty).all()
     with pytest.raises(ValidationError, match="finite"):
         _true_log_density(points, samples, std, 64, jnp.asarray([1.0, jnp.nan, 1.0]))
-
-
-def test_unvalidated_true_log_density_keeps_nan_weights_visible():
-    """A NaN weight passed straight to the kernel gives NaN, not a density.
-
-    The local clusterless likelihood evaluates the occupancy density through
-    ``true_kde_log_density`` without ``KDEModel.fit``'s validation.
-    """
-    samples = jnp.zeros((3, 1))
-    points = jnp.asarray([[0.0], [50.0]])
-    std = jnp.ones(1)
-    nan_weights = jnp.asarray([1.0, jnp.nan, 1.0])
-    assert np.isnan(true_kde_log_density(points, samples, std, 64, nan_weights)).all()
-    assert np.isneginf(
-        true_kde_log_density(points, samples, std, 64, jnp.zeros(3))
-    ).all()
 
 
 @pytest.mark.parametrize("n_dims", [1, 2])
@@ -538,12 +530,13 @@ def test_batched_1d_scale_keeps_sample_precision_at_other_point_dtypes(
 ):
     """Integer or narrower points do not round the samples that set each
     point's scale: a rounded sample moved away from the point scaled it
-    below its log kernel, and the density overflowed to ``inf``."""
+    below its log kernel, and the density overflowed to ``inf``. Log-space
+    evaluation, which needs no scale, is the reference."""
     with precision_mode(x64):
         model = KDEModel(std=std).fit(np.array([[sample]], sample_dtype))
         points = np.array([[point]], point_dtype)
         (batched,) = kde_log_densities([model], points)
-        expected = kde_log_density(model, points)
+        expected = model.predict_log(jnp.asarray(points))
         assert np.all(np.isfinite(batched))
         np.testing.assert_allclose(batched, expected, rtol=1e-6)
 
@@ -565,14 +558,13 @@ def test_batched_log_densities_group_bandwidths_by_value_and_dtype():
     [(1_000, 10_000, 4_000), (22, 40_000, 50_000)],
     ids=["many-models", "many-points"],
 )
-def test_tiled_kernel_workspace_stays_within_the_widest_model_pass(
+def test_tiled_kernel_workspace_stays_within_the_kernel_budget(
     n_models, n_samples, n_points
 ):
     """Each tiled pass, sized as ``kde_log_densities`` sizes it, stays within
-    a bounded workspace beyond four copies of its output: the scaled pass
-    within the widest model's own single-model pass at the same points, the
-    log-space repair within the kernel budget. The repair is sized for every
-    model flagged at every point, as production pads it.
+    the kernel budget: the scaled pass outright, the log-space repair beyond
+    four copies of its output. The repair is sized for every model flagged
+    at every point, as production pads it.
     The scaled pass's tiles also serve the repair.
     2-D points, ``block_size=10_000``, the ``sorted_spikes_kde`` default."""
     block_size, n_dims = 10_000, 2
@@ -635,17 +627,8 @@ def test_tiled_kernel_workspace_stays_within_the_widest_model_pass(
             batch_size=batch_size,
         )
     )
-    outputs = 4 * n_models * n_points * 4
-    samples = sds((n_samples, n_dims), jnp.float32)
-    weights = sds((n_samples,), jnp.float32)
-    assert scaled <= outputs + _compiled_workspace(
-        _compiled_scaled_kde_log_density.lower(
-            points, samples, std, block_size, weights, None
-        )
-    )
-    # The repair is bounded by the kernel budget itself, beyond four copies
-    # of its (n_blocks, _KDE_REPAIR_POINTS) output: tighter than the
-    # single-model pass, whose workspace a looser repair sizing still fits.
+    assert scaled <= _KDE_BLOCK_KERNEL_BYTES
+    # Beyond four copies of its (n_blocks, _KDE_REPAIR_POINTS) output.
     assert log_space <= (
         _KDE_BLOCK_KERNEL_BYTES + 4 * n_blocks * _KDE_REPAIR_POINTS * 4
     )
