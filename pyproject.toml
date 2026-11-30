@@ -209,12 +209,12 @@ python_files = ["test_*.py"]
 python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = [
-    "-v",
+    "-ra",
     "--tb=short",
     "--strict-config",
     "--strict-markers",
-    "--durations=10",
-    "-ra",
+    "--durations=25",
+    "--durations-min=2",
 ]
 xfail_strict = true
 log_level = "INFO"

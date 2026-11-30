@@ -4,6 +4,7 @@ This module provides:
 1. A builder for synthetic decoder results and a JAX precision context manager
 2. Environment fixtures for common test scenarios
 3. An assertion helper for stochastic matrices
+4. ``--shard I/N``, which splits a run across CI jobs by whole test files
 
 Usage:
     pytest automatically discovers fixtures in conftest.py. Import helpers
@@ -14,6 +15,7 @@ Usage:
 
 import dataclasses
 import gc
+import json
 import os
 from contextlib import contextmanager
 from pathlib import Path
@@ -84,6 +86,109 @@ def pytest_runtest_teardown(item, nextitem):
     if nextitem is None or nextitem.module is not item.module:
         jax.clear_caches()
         gc.collect()
+
+
+# ==============================================================================
+# SHARDING ACROSS CI JOBS
+# ==============================================================================
+
+# Seconds per test (setup, call and teardown) on a CI runner, keyed by test file
+# and then by the rest of the node id.
+SHARD_DURATIONS = Path(__file__).with_name("shard_durations.json")
+
+
+def _split_nodeid(nodeid):
+    file, _, name = nodeid.partition("::")
+    return file, name
+
+
+def pytest_addoption(parser):
+    group = parser.getgroup("shard", "splitting the run across CI jobs")
+    group.addoption(
+        "--shard",
+        metavar="I/N",
+        help=(
+            "Run the I-th of N shards (1-based): whole test files in collection"
+            " order, cut into N runs of about equal time by"
+            " tests/shard_durations.json."
+        ),
+    )
+    group.addoption(
+        "--store-shard-durations",
+        metavar="PATH",
+        help="Write each test's seconds (setup, call and teardown) to PATH as JSON.",
+    )
+
+
+def _parse_shard(spec):
+    index, _, count = spec.partition("/")
+    if not (index.isdigit() and count.isdigit() and 1 <= int(index) <= int(count)):
+        msg = f"--shard expects I/N with 1 <= I <= N, got {spec!r}"
+        raise pytest.UsageError(msg)
+    return int(index) - 1, int(count)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(config, items):
+    """Keep the test files of the shard ``--shard`` asks for.
+
+    Runs after ``-m`` and ``-k`` have deselected, so the shards split the time
+    of the tests that run. Each file stays in one shard, in collection order:
+    splitting a module would compile its programs in two jobs, since the cache
+    clear above runs at module boundaries. A file goes to the shard holding the
+    midpoint of its time on the running total; a test missing from
+    ``shard_durations.json`` counts as the mean of the listed ones.
+    """
+    spec = config.getoption("--shard")
+    if spec is None or not items:
+        return
+    index, count = _parse_shard(spec)
+    durations = json.loads(SHARD_DURATIONS.read_text())
+    listed = [
+        durations.get(file, {}).get(name)
+        for file, name in map(_split_nodeid, (item.nodeid for item in items))
+    ]
+    known = [seconds for seconds in listed if seconds is not None]
+    default = sum(known) / len(known) if known else 1.0
+
+    file_seconds: dict[str, float] = {}
+    for item, seconds in zip(items, listed, strict=True):
+        file = _split_nodeid(item.nodeid)[0]
+        file_seconds[file] = file_seconds.get(file, 0.0) + (
+            default if seconds is None else seconds
+        )
+    total = sum(file_seconds.values())
+    shard_of = {}
+    elapsed = 0.0
+    for file, seconds in file_seconds.items():
+        shard_of[file] = min(int((elapsed + seconds / 2) / total * count), count - 1)
+        elapsed += seconds
+
+    selected, deselected = [], []
+    for item in items:
+        in_shard = shard_of[_split_nodeid(item.nodeid)[0]] == index
+        (selected if in_shard else deselected).append(item)
+    config.hook.pytest_deselected(items=deselected)
+    items[:] = selected
+
+
+_test_seconds: dict[str, float] = {}
+
+
+def pytest_runtest_logreport(report):
+    _test_seconds[report.nodeid] = _test_seconds.get(report.nodeid, 0.0) + (
+        report.duration
+    )
+
+
+def pytest_sessionfinish(session):
+    path = session.config.getoption("--store-shard-durations")
+    if path is not None:
+        seconds: dict[str, dict[str, float]] = {}
+        for nodeid, total in _test_seconds.items():
+            file, name = _split_nodeid(nodeid)
+            seconds.setdefault(file, {})[name] = round(total, 3)
+        Path(path).write_text(json.dumps(seconds, indent=2, sort_keys=True) + "\n")
 
 
 # ==============================================================================
