@@ -4,7 +4,7 @@ import copy
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, TypeVar, cast
+from typing import Any, NamedTuple, TypeVar, cast
 
 import jax
 import jax.numpy as jnp
@@ -1249,9 +1249,34 @@ def _bounded_log_scale(scale: jax.Array, peak: jax.Array) -> jax.Array:
 _KDE_SAMPLE_TILE = 256
 
 
+class _HostTiles(NamedTuple):
+    """Models' samples cut into tiles, on the host.
+
+    Attributes
+    ----------
+    samples : np.ndarray, shape (n_tiles, _KDE_SAMPLE_TILE, n_dims)
+    weights : np.ndarray, shape (n_tiles, _KDE_SAMPLE_TILE)
+        Zero on padding rows.
+    model : np.ndarray of int32, shape (n_tiles,)
+        The model of each tile, nondecreasing.
+    """
+
+    samples: np.ndarray
+    weights: np.ndarray
+    model: np.ndarray
+
+
+class _DeviceTiles(NamedTuple):
+    """:class:`_HostTiles` on the device, padded to a tile count."""
+
+    samples: jax.Array
+    weights: jax.Array
+    model: jax.Array
+
+
 def _sample_tiles(
     samples: Sequence[np.ndarray], weights: Sequence[np.ndarray]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> _HostTiles:
     """Cut each model's samples into zero-weight padded tiles, on the host.
 
     Parameters
@@ -1280,7 +1305,7 @@ def _sample_tiles(
         [pad_rows(w, n * size) for w, n in zip(weights, n_tiles, strict=True)]
     ).reshape(sum(n_tiles), size)
     tile_model = np.repeat(np.arange(len(samples), dtype=np.int32), n_tiles)
-    return tile_samples, tile_weights, tile_model
+    return _HostTiles(tile_samples, tile_weights, tile_model)
 
 
 def _bucketed_tiles(
@@ -1288,7 +1313,7 @@ def _bucketed_tiles(
     tile_weights: np.ndarray,
     tile_model: np.ndarray,
     n_padded: int,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> _DeviceTiles:
     """Move every model's tiles to the device, padded to ``n_padded`` tiles.
 
     Padding tiles have zero weight and the model id ``n_models``, which the
@@ -1309,7 +1334,7 @@ def _bucketed_tiles(
     """
     n_models = int(tile_model[-1]) + 1
     padding = n_padded - tile_model.size
-    return (
+    return _DeviceTiles(
         jnp.asarray(pad_rows(tile_samples, n_padded)),
         jnp.asarray(pad_rows(tile_weights, n_padded)),
         jnp.asarray(
@@ -1830,7 +1855,7 @@ class _GroupTiles:
 
     Attributes
     ----------
-    host : (np.ndarray, np.ndarray, np.ndarray)
+    host : _HostTiles
         From :func:`_sample_tiles`.
     widest : int
         Tiles of the model with the most.
@@ -1849,13 +1874,11 @@ class _GroupTiles:
         :func:`_bucketed_tiles`).
     """
 
-    host: tuple[np.ndarray, np.ndarray, np.ndarray]
+    host: _HostTiles
     widest: int
     counts: np.ndarray
     keys: list[np.ndarray] | None
-    device: dict[int, tuple[jax.Array, jax.Array, jax.Array]] = field(
-        default_factory=dict
-    )
+    device: dict[int, _DeviceTiles] = field(default_factory=dict)
     device_keys: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
 
     @classmethod
@@ -1870,7 +1893,7 @@ class _GroupTiles:
         host = _sample_tiles(samples, weights)
         return cls(
             host=host,
-            widest=int(np.bincount(host[2]).max()),
+            widest=int(np.bincount(host.model).max()),
             counts=np.asarray([np.shape(s)[0] for s in samples]),
             keys=_sorted_model_keys(samples, weights) if one_dimensional else None,
         )
@@ -1898,7 +1921,7 @@ class _GroupTiles:
             )
         return self.device_keys
 
-    def on_device(self, n_padded: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+    def on_device(self, n_padded: int) -> _DeviceTiles:
         """Return the tiles padded to ``n_padded``, moved to the device once."""
         if n_padded not in self.device:
             self.device[n_padded] = _bucketed_tiles(*self.host, n_padded)
@@ -1947,9 +1970,9 @@ def _tiled_kde_log_densities(
     host_points = np.asarray(points)
     host_tiles = group.host
     widest = group.widest
-    n_tiles = padded_tile_count(host_tiles[2].size)
+    n_tiles = padded_tile_count(host_tiles.model.size)
     rows, batch_size, n_pass_tiles = _tiled_kde_rows(
-        block_size, points, n_tiles, std, *host_tiles[:2], widest
+        block_size, points, n_tiles, std, host_tiles.samples, host_tiles.weights, widest
     )
     tiles = group.on_device(n_pass_tiles)
     # Models without samples have no keys and no mass: the peak scales them.
@@ -1984,7 +2007,7 @@ def _tiled_kde_log_densities(
     # item per tile and block. Blocks and items are padded to powers of two,
     # so repairs of different flagged sets (chunks, refits) share kernels.
     size = _KDE_REPAIR_POINTS
-    tile_start = np.searchsorted(host_tiles[2], np.arange(n_models + 1))
+    tile_start = np.searchsorted(host_tiles.model, np.arange(n_models + 1))
     flagged_models = np.flatnonzero(needs_log_space.any(axis=1))
     flagged_points = [np.flatnonzero(needs_log_space[m]) for m in flagged_models]
     n_model_blocks = [-(-indices.size // size) for indices in flagged_points]
@@ -2016,7 +2039,8 @@ def _tiled_kde_log_densities(
         block_size,
         host_points,
         std,
-        *host_tiles[:2],
+        host_tiles.samples,
+        host_tiles.weights,
         widest,
     )
     exact = np.asarray(

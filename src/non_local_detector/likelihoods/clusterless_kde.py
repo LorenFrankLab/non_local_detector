@@ -860,7 +860,7 @@ def _encoding_tiles(
         tile_positions, tile_weights, tile_electrode = _sample_tiles(
             [np.asarray(p) for p in encoding_positions], weights
         )
-        tile_marks, _, _ = _sample_tiles(marks, weights)
+        tile_marks = _sample_tiles(marks, weights).samples
         n_electrodes = len(n_features)
         first_tile = np.searchsorted(tile_electrode, np.arange(n_electrodes + 1))
         positions, device_weights, device_electrode = _bucketed_tiles(
