@@ -283,7 +283,9 @@ def test_bypassed_weighted_m_step_raises(monkeypatch):
     """If scikit-learn stopped calling the weighted M-step, the fit would ignore
     the weights; it raises instead."""
     monkeypatch.setattr(
-        _WeightedBayesianGaussianMixture, "_m_step", BayesianGaussianMixture._m_step
+        clusterless_mark_glm._OuterProductBayesianGaussianMixture,
+        "_m_step",
+        BayesianGaussianMixture._m_step,
     )
     marks = np.random.default_rng(8).standard_normal((50, 2))
     with pytest.raises(RuntimeError, match="sample weights were not applied"):
@@ -416,26 +418,6 @@ def test_outer_product_updates_match_the_component_loops(weights):
     np.testing.assert_allclose(products.lower_bound_, loops.lower_bound_, rtol=1e-12)
     np.testing.assert_allclose(
         products.predict_proba(marks), loops.predict_proba(marks), atol=1e-9
-    )
-
-
-@pytest.mark.unit
-def test_fit_mark_mixture_outer_product_updates_option():
-    """``outer_product_updates`` changes only the arithmetic of the fit."""
-    rng = np.random.default_rng(6)
-    marks = np.concatenate(
-        [center + MARK_STD * rng.standard_normal((400, 4)) for center in (0.0, 50.0)]
-    )
-    weights = rng.uniform(0.2, 1.0, len(marks))
-    loops = fit_mark_mixture(marks, weights, n_components=8)
-    products = fit_mark_mixture(
-        marks, weights, n_components=8, outer_product_updates=True
-    )
-    assert products.n_components == loops.n_components
-    np.testing.assert_allclose(products.weights, loops.weights, rtol=1e-9)
-    np.testing.assert_allclose(products.means, loops.means, rtol=1e-9)
-    np.testing.assert_allclose(
-        products.precisions_cholesky, loops.precisions_cholesky, rtol=1e-9
     )
 
 
