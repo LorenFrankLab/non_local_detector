@@ -175,6 +175,47 @@ class TestProbeGeometry:
         np.testing.assert_allclose(cov_list[0], noise[:6, :6])
         np.testing.assert_allclose(cov_list[1], noise[6:, 6:])
 
+    def test_conditioning_is_checked_on_each_shank_block_not_the_whole_probe(self):
+        """A common average across two shanks makes the whole-probe covariance
+        singular, but each shank is whitened with its own well-conditioned
+        block (condition number 2), so every contact can be kept."""
+        from non_local_detector.likelihoods.probe_geometry import (
+            resolve_probe_geometry,
+        )
+
+        pos = np.vstack(
+            [
+                _make_two_column_probe(2, pitch=20.0),
+                _make_two_column_probe(2, pitch=20.0) + np.array([250.0, 0.0]),
+            ]
+        )
+        shank_ids = np.array([0, 0, 1, 1])
+        cross_shank_average = np.eye(4) - 1.0 / 4.0
+        assert np.linalg.eigvalsh(cross_shank_average)[0] < 1e-12
+
+        geom = ProbeGeometry(
+            contact_positions=pos,
+            shank_ids=shank_ids,
+            noise_covariance=cross_shank_average,
+            shank_order=[0, 1],
+        )
+        _, covariances = resolve_probe_geometry(geom, None, [2, 2])
+        for block in covariances:
+            eigvals = np.linalg.eigvalsh(block)
+            assert eigvals[-1] / eigvals[0] == pytest.approx(2.0)
+
+        # A shank whose own block is singular is still refused where it is used.
+        within_shank_average = np.eye(4)
+        within_shank_average[:2, :2] = np.eye(2) - 1.0 / 2.0
+        singular_shank = ProbeGeometry(
+            contact_positions=pos,
+            shank_ids=shank_ids,
+            noise_covariance=within_shank_average,
+            shank_order=[0, 1],
+        )
+        with pytest.raises(ValidationError, match="electrode 0"):
+            resolve_probe_geometry(singular_shank, None, [2, 2])
+
     def test_shanks_map_to_electrodes_in_shank_order(self):
         """String shank ids sort lexically ("10" before "2"); electrode e must
         receive the shank the user names at position e, not a sorted one."""

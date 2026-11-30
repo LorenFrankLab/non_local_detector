@@ -116,6 +116,27 @@ def validate_contact_positions(
     return positions
 
 
+def _validated_symmetric(
+    noise_covariance: ArrayLike, n_channels: int, label: str
+) -> np.ndarray:
+    """Check shape, finiteness and symmetry; return the symmetrized float64 matrix."""
+    cov = np.asarray(noise_covariance, dtype=np.float64)
+    if cov.shape != (n_channels, n_channels):
+        msg = f"{label} shape does not match channel count"
+        raise ValidationError(
+            msg,
+            expected=f"shape ({n_channels}, {n_channels})",
+            got=f"shape {cov.shape}",
+        )
+    if not np.all(np.isfinite(cov)):
+        msg = f"{label} must contain only finite values"
+        raise ValidationError(msg)
+    if not np.allclose(cov, cov.T, rtol=1e-5, atol=1e-8):
+        msg = f"{label} must be symmetric"
+        raise ValidationError(msg)
+    return 0.5 * (cov + cov.T)
+
+
 def validate_noise_covariance(
     noise_covariance: ArrayLike,
     n_channels: int,
@@ -156,26 +177,12 @@ def validate_noise_covariance(
         symmetric positive definite, or ill-conditioned (condition number
         above ``MAX_NOISE_CONDITION_NUMBER``).
     """
-    cov = np.asarray(noise_covariance, dtype=np.float64)
     label = (
         f"noise_covariance of electrode {electrode}"
         if electrode is not None
         else "noise_covariance"
     )
-    if cov.shape != (n_channels, n_channels):
-        msg = f"{label} shape does not match channel count"
-        raise ValidationError(
-            msg,
-            expected=f"shape ({n_channels}, {n_channels})",
-            got=f"shape {cov.shape}",
-        )
-    if not np.all(np.isfinite(cov)):
-        msg = f"{label} must contain only finite values"
-        raise ValidationError(msg)
-    if not np.allclose(cov, cov.T, rtol=1e-5, atol=1e-8):
-        msg = f"{label} must be symmetric"
-        raise ValidationError(msg)
-    sym = 0.5 * (cov + cov.T)
+    sym = _validated_symmetric(noise_covariance, n_channels, label)
     eigvals = np.linalg.eigvalsh(sym)
     if not (np.all(np.isfinite(eigvals)) and float(np.min(eigvals)) > 0.0):
         msg = f"{label} must be symmetric positive definite"
@@ -250,7 +257,12 @@ class ProbeGeometry:
         Shank identifier (integer or string) per contact, by default None
         (single shank).
     noise_covariance : np.ndarray or None, shape (n_contacts, n_contacts), optional
-        Measured channel noise covariance, by default None.
+        Measured channel noise covariance, by default None. Each shank is
+        whitened with its own diagonal block, so with several shanks only
+        those blocks must be well conditioned (checked when a fit resolves
+        the geometry); the whole matrix may be singular, e.g. after a common
+        average across shanks. A single-shank covariance is checked in full
+        here.
     shank_order : np.ndarray or None, shape (n_electrodes,), optional
         The shank id of each electrode, in the order of the electrodes'
         ``spike_times`` and ``spike_waveform_features``: electrode ``e`` is
@@ -285,7 +297,13 @@ class ProbeGeometry:
             object.__setattr__(self, "shank_ids", shanks_copy)
 
         if self.noise_covariance is not None:
-            cov = validate_noise_covariance(self.noise_covariance, n_contacts)
+            cov = (
+                validate_noise_covariance(self.noise_covariance, n_contacts)
+                if self.shank_ids is None
+                else _validated_symmetric(
+                    self.noise_covariance, n_contacts, "noise_covariance"
+                )
+            )
             object.__setattr__(self, "noise_covariance", _read_only_copy(cov))
 
         if self.shank_order is not None:
