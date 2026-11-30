@@ -43,8 +43,6 @@ from tests.likelihoods.conftest import (
     training_mark_references,
 )
 
-pytestmark = pytest.mark.unit
-
 # float32 bound for the padded kernels against the per-electrode formulation.
 PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
 

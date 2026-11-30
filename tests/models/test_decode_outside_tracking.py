@@ -34,7 +34,6 @@ def _outside_tracking_warnings(caught):
 
 
 @pytest.mark.filterwarnings("ignore:.*decode bins extend:UserWarning")  # the point
-@pytest.mark.unit
 def test_missing_bins_marks_bins_more_than_half_a_sample_outside_tracking():
     position_time = np.arange(10) * 0.1  # 0.0 ... 0.9 s
     position = position_time[:, None]
@@ -49,7 +48,6 @@ def test_missing_bins_marks_bins_more_than_half_a_sample_outside_tracking():
     np.testing.assert_array_equal(is_missing, expected)
 
 
-@pytest.mark.unit
 def test_missing_bins_keeps_sample_centered_bins_over_the_tracking():
     position_time = np.arange(10) * 0.1
     position = position_time[:, None]
@@ -62,7 +60,6 @@ def test_missing_bins_keeps_sample_centered_bins_over_the_tracking():
 
 
 @pytest.mark.filterwarnings("ignore:.*decode bins extend:UserWarning")  # the point
-@pytest.mark.unit
 def test_missing_bins_combines_outside_tracking_with_caller_mask():
     position_time = np.arange(10) * 0.1
     position = position_time[:, None]
@@ -140,7 +137,6 @@ def _detector(kind, tracking, *, reads_position=True):
     return detector, (spike_times, marks)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("kind", ["sorted", "clusterless"])
 @pytest.mark.parametrize("n_chunks", [1, 3])
 def test_predict_beyond_tracking_warns_once_and_marks_bins_missing(
@@ -174,7 +170,6 @@ def test_predict_beyond_tracking_warns_once_and_marks_bins_missing(
     np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5)
 
 
-@pytest.mark.integration
 def test_predict_over_the_tracking_does_not_warn(tracking):
     time, position, _, _ = tracking
     detector, spikes = _detector("sorted", tracking)
@@ -191,7 +186,6 @@ def test_predict_over_the_tracking_does_not_warn(tracking):
     assert not _outside_tracking_warnings(caught)
 
 
-@pytest.mark.integration
 def test_compute_log_likelihood_beyond_tracking_warns_and_masks(tracking):
     time, position, spike_times, _ = tracking
     detector, _ = _detector("sorted", tracking)
@@ -209,7 +203,6 @@ def test_compute_log_likelihood_beyond_tracking_warns_and_masks(tracking):
     np.testing.assert_array_equal(log_likelihood[-249:], 0.0)
 
 
-@pytest.mark.integration
 def test_estimate_parameters_beyond_tracking_warns_once(tracking):
     time, position, spike_times, _ = tracking
     detector, _ = _detector("sorted", tracking)
@@ -232,7 +225,6 @@ def _decode_edges():
     return time_edges_from_centers(np.arange(0.0, 12.0, 1.0 / SAMPLING_FREQUENCY))
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("kind", ["sorted", "clusterless"])
 def test_predict_without_position_reads_ignores_the_tracking_range(tracking, kind):
     """A model that never reads position decodes every bin, as without it."""
@@ -262,7 +254,6 @@ def test_predict_without_position_reads_ignores_the_tracking_range(tracking, kin
     )
 
 
-@pytest.mark.integration
 def test_compute_log_likelihood_without_position_reads_ignores_the_tracking_range(
     tracking,
 ):
@@ -284,7 +275,6 @@ def test_compute_log_likelihood_without_position_reads_ignores_the_tracking_rang
     )
 
 
-@pytest.mark.integration
 def test_most_likely_sequence_without_position_reads_ignores_the_tracking_range(
     tracking,
 ):
@@ -309,7 +299,6 @@ def test_most_likely_sequence_without_position_reads_ignores_the_tracking_range(
     )
 
 
-@pytest.mark.integration
 def test_estimate_parameters_without_position_reads_decodes_every_bin(tracking):
     """EM still fits on the tracking but its E-step masks no bin."""
     time, position, spike_times, _ = tracking
@@ -332,7 +321,6 @@ def test_estimate_parameters_without_position_reads_decodes_every_bin(tracking):
     assert not np.any(np.all(results.log_likelihood.values == 0.0, axis=1))
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("kind", ["sorted", "clusterless"])
 @pytest.mark.parametrize("nan_samples", [slice(300, 400), slice(None)])
 def test_predict_without_position_reads_ignores_nan_position(
@@ -365,7 +353,6 @@ def test_predict_without_position_reads_ignores_nan_position(
     )
 
 
-@pytest.mark.integration
 def test_predict_with_position_reads_still_masks_nan_position(tracking):
     time, position, spike_times, _ = tracking
     detector, _ = _detector("sorted", tracking)

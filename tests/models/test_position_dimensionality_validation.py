@@ -32,7 +32,6 @@ def _make_track_graph_env():
     return env.fit_place_grid()
 
 
-@pytest.mark.unit
 class TestPositionDimensionalityValidation:
     """Validate that 1D position with track_graph env raises a clear error."""
 

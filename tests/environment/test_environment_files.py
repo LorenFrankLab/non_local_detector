@@ -12,8 +12,6 @@ import pytest
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 
-pytestmark = pytest.mark.unit
-
 # Every unpickling of a ``_Payload`` appends to this list.
 UNPICKLED: list[int] = []
 

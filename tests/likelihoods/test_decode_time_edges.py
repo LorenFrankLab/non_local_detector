@@ -27,7 +27,6 @@ EDGES = np.arange(6.0)  # five bins
 
 
 # ------------------------------------------------------------ event assignment
-@pytest.mark.unit
 def test_every_bin_including_the_last_can_own_a_spike():
     counts = get_spikecount_per_time_bin(
         np.array([0.5, 1.5, 2.5, 3.5, 4.5]), time_edges=EDGES
@@ -35,14 +34,12 @@ def test_every_bin_including_the_last_can_own_a_spike():
     np.testing.assert_array_equal(counts, [1, 1, 1, 1, 1])
 
 
-@pytest.mark.unit
 def test_boundaries_are_left_closed_and_the_final_edge_is_included():
     np.testing.assert_array_equal(
         get_spikecount_per_time_bin(EDGES.copy(), time_edges=EDGES), [1, 1, 1, 1, 2]
     )
 
 
-@pytest.mark.unit
 def test_events_outside_the_edges_are_not_counted():
     spikes = np.array([-1e-9, -0.5, 5.0 + 1e-9, 6.0])
     np.testing.assert_array_equal(
@@ -50,7 +47,6 @@ def test_events_outside_the_edges_are_not_counted():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("ascending", [True, False])
 def test_any_row_partition_reproduces_the_full_counts(ascending):
     rng = np.random.default_rng(0)
@@ -94,7 +90,6 @@ def _predict(
     return np.asarray(predict(*args, time_edges=time_edges, **model, is_local=is_local))
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 @pytest.mark.parametrize("is_local", [False, True])
 def test_backend_returns_one_row_per_bin_and_owns_the_final_edge(
@@ -135,7 +130,6 @@ def test_backend_returns_one_row_per_bin_and_owns_the_final_edge(
     np.testing.assert_array_equal(outside, empty)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 @pytest.mark.parametrize(
     ("edges", "error", "message"),
@@ -167,7 +161,6 @@ def test_backend_rejects_invalid_edges(
         )
 
 
-@pytest.mark.unit
 def test_no_spike_returns_one_row_per_bin_and_owns_the_final_edge():
     edges = np.linspace(0.0, 1.0, 11)
     empty = np.asarray(
@@ -186,7 +179,6 @@ def test_no_spike_returns_one_row_per_bin_and_owns_the_final_edge():
         )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 @pytest.mark.parametrize(
     ("edges", "expected_position"),

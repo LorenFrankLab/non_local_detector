@@ -43,8 +43,6 @@ from tests.likelihoods._sorted_spikes_helpers import (
 )
 from tests.likelihoods.conftest import fit_registered_backends
 
-pytestmark = pytest.mark.unit
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------

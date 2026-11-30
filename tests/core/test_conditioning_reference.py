@@ -252,7 +252,6 @@ def _covariate_model(
     return initial, discrete, continuous, state_ind, log_likelihoods, expanded
 
 
-@pytest.mark.unit
 class TestNormalizeSmallMass:
     """``_normalize`` must divide by the true sum, not ``sum + eps``."""
 
@@ -283,7 +282,6 @@ class TestNormalizeSmallMass:
         assert jnp.any(jnp.isnan(normalized))
 
 
-@pytest.mark.unit
 class TestConditionOnReference:
     """One-step conditioning reproduces the float64 reference."""
 
@@ -340,7 +338,6 @@ class TestConditionOnReference:
         assert not caplog.records, [r.getMessage() for r in caplog.records]
 
 
-@pytest.mark.unit
 class TestConditionOnInvariants:
     """Structural properties that hold for any correct Bayes update."""
 
@@ -411,7 +408,6 @@ class TestConditionOnInvariants:
         assert float(log_norm) == pytest.approx(expected_evidence, rel=1e-6)
 
 
-@pytest.mark.unit
 class TestGenuineImpossibilityAndNaN:
     """Zero support keeps the prior fallback; NaN stays visible everywhere."""
 
@@ -464,7 +460,6 @@ class TestGenuineImpossibilityAndNaN:
         assert jnp.isnan(log_norm)
 
 
-@pytest.mark.unit
 class TestPositiveInfiniteLikelihood:
     """A ``+inf`` log-likelihood is invalid input and must stay visible."""
 
@@ -489,7 +484,6 @@ class TestPositiveInfiniteLikelihood:
         assert not jnp.isfinite(log_norm)
 
 
-@pytest.mark.unit
 class TestConditionOnGradients:
     """Gradients through the Bayes update match the closed forms.
 
@@ -707,7 +701,6 @@ class TestConditionOnGradients:
         np.testing.assert_allclose(np.asarray(actual), expected, rtol=RTOL, atol=ATOL)
 
 
-@pytest.mark.unit
 class TestMultiStepEnumerationReference:
     """Filtered/predicted/smoothed marginals and evidence vs path enumeration."""
 
@@ -873,7 +866,6 @@ class TestMultiStepEnumerationReference:
         assert marginal == pytest.approx(ref["log_evidence"], abs=1e-4)
 
 
-@pytest.mark.unit
 class TestViterbiEnumerationReference:
     """Viterbi paths equal the best path found by scoring every path."""
 
@@ -1094,7 +1086,6 @@ class TestViterbiEnumerationReference:
         np.testing.assert_array_equal(np.asarray(path), expected)
 
 
-@pytest.mark.unit
 class TestDtypes:
     """Outputs carry the requested dtype; float64 is not silently truncated."""
 

@@ -53,7 +53,6 @@ def run_data():
     return time, position, [spike_times], is_training
 
 
-@pytest.mark.unit
 def test_detector_passes_exposure_mask_as_weights(monkeypatch, run_data):
     """The mask reaches the encoding fit as weights, not as ``None``.
 
@@ -86,7 +85,6 @@ def test_detector_passes_exposure_mask_as_weights(monkeypatch, run_data):
     np.testing.assert_allclose(weights, is_training.astype(float))
 
 
-@pytest.mark.integration
 def test_glm_group_without_training_coverage_returns_eps_model():
     """A group observed only outside training fits defined rates and can decode."""
     time = np.arange(400, dtype=float) / SAMPLING_FREQUENCY
@@ -132,7 +130,6 @@ def test_glm_group_without_training_coverage_returns_eps_model():
     np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5, atol=0.0)
 
 
-@pytest.mark.unit
 def test_masked_fit_matches_subset_fit(run_data):
     """Weighting the full arrays by the mask equals fitting the subset arrays.
 
@@ -201,7 +198,6 @@ def _group_exposure_warnings(kind, run_data, *, position, is_training, **fit_kwa
     return [w for w in caught if "Encoding group" in str(w.message)]
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("kind", ["sorted", "clusterless"])
 def test_group_trained_only_on_nan_positions_warns(run_data, kind):
     """Positive group weights on NaN-position samples are zero exposure."""
@@ -218,7 +214,6 @@ def test_group_trained_only_on_nan_positions_warns(run_data, kind):
     assert "no training samples with positive exposure" in str(caught[0].message)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("kind", ["sorted", "clusterless"])
 def test_group_trained_only_outside_encoding_time_range_warns(run_data, kind):
     """Positive group weights outside the encoding support are zero exposure."""
@@ -235,7 +230,6 @@ def test_group_trained_only_outside_encoding_time_range_warns(run_data, kind):
     assert len(caught) == 1
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("kind", ["sorted", "clusterless"])
 def test_group_with_training_exposure_does_not_warn(run_data, kind):
     _, position, _, is_training = run_data
@@ -247,7 +241,6 @@ def test_group_with_training_exposure_does_not_warn(run_data, kind):
     assert not caught
 
 
-@pytest.mark.unit
 def test_all_ones_weights_match_unweighted_fit(run_data):
     """All-ones weights give exactly the unweighted (``weights=None``) fit.
 

@@ -5,8 +5,6 @@ import pytest
 from non_local_detector.exceptions import ConfigurationError
 from non_local_detector.observation_models import ObservationModel
 
-pytestmark = pytest.mark.unit
-
 
 def test_observation_model_eq_all_fields():
     """ObservationModel equality compares all four fields, not just (env, group).

@@ -12,7 +12,6 @@ from tests.conftest import tiny_fixture_warnings
 pytestmark = tiny_fixture_warnings
 
 
-@pytest.mark.integration
 def test_all_backends_recover_declared_rate_with_nan_outside_segment():
     from non_local_detector.environment import Environment
     from tests.likelihoods.conftest import (

@@ -240,11 +240,10 @@ filterwarnings = [
 # Per-test limit from pytest-timeout (in the test dependency group), locally and in CI.
 timeout = 900
 
-# Test markers for selective running
+# Pull-request CI runs -m "not slow"; pushes to main, the weekly run and a
+# pull request labelled full-ci run everything (CONTRIBUTING.md, "Test tiers").
 markers = [
-    "slow: marks tests as slow (deselect with '-m \"not slow\"')",
-    "integration: marks integration tests",
-    "unit: marks unit tests",
+    "slow: off the pull-request tier: long statistical-recovery tests, compile-count and memory/workspace-budget guards, checks of the benchmark scripts, and the multi-device subprocess test. Deselect with -m \"not slow\".",
 ]
 
 [tool.codespell]

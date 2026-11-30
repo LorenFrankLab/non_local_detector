@@ -9,12 +9,9 @@ save.
 import tracemalloc
 
 import numpy as np
-import pytest
 
 import non_local_detector as nld
 from tests.model_format.conftest import algorithm_params
-
-pytestmark = pytest.mark.integration
 
 N_VALUES = 1_000_000  # 8 MB of float64
 

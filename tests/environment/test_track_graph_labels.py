@@ -10,8 +10,6 @@ import pytest
 
 from non_local_detector.environment import Environment
 
-pytestmark = pytest.mark.unit
-
 LABELLINGS = {
     "0-based": lambda i: i,
     "1-based": lambda i: i + 1,

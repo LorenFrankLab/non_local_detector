@@ -9,13 +9,10 @@ import sys
 import types
 
 import numpy as np
-import pytest
 
 from non_local_detector import SortedSpikesDecoder
 from non_local_detector.models.non_local_model import NonLocalSortedSpikesDetector
 from tests.conftest import make_state_bins_results
-
-pytestmark = pytest.mark.unit
 
 
 class _Recorder:

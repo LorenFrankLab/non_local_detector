@@ -36,8 +36,6 @@ from tests.models._detector_reference import (
     uniform_density_random_walk,
 )
 
-pytestmark = pytest.mark.unit
-
 MOVEMENT_VAR = 6.0  # RandomWalk's default
 
 

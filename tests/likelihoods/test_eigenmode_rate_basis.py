@@ -379,7 +379,6 @@ def _clusterless_recording(u_arena):
     return time, [spike_times], [marks]
 
 
-@pytest.mark.integration
 def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena):
     environment = u_arena["environment"]
     time, spike_times, marks = _clusterless_recording(u_arena)
@@ -417,7 +416,6 @@ def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena
         assert np.all(np.isfinite(log_likelihood))
 
 
-@pytest.mark.integration
 def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
     environment = u_arena["environment"]
     time, spike_times, marks = _clusterless_recording(u_arena)
@@ -505,7 +503,6 @@ def _finite_volume_prior(environment, values, length, sigma=2.0):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("log_rate_smoothness_length", [3.0, 15.0])
 @pytest.mark.parametrize(
     "grid", ["wall_arena", "two_widths", "two_rooms", "single_row"]
@@ -544,7 +541,6 @@ def test_eigenmode_smoothness_penalty_is_the_dense_prior_on_the_modes(
     )
 
 
-@pytest.mark.unit
 def test_eigenmode_smoothness_penalty_leaves_the_intercept_free(u_arena):
     """The intercept is unpenalized; every mode is penalized, rougher modes
     (larger eigenvalues) more."""
@@ -555,7 +551,6 @@ def test_eigenmode_smoothness_penalty_leaves_the_intercept_free(u_arena):
     assert np.all(np.diff(diagonal[1:]) >= 0.0)
 
 
-@pytest.mark.unit
 def test_eigenmode_smoothness_penalty_rejects_a_bad_length(u_arena):
     basis = sorted_spikes_glm.make_eigenmode_basis(u_arena["environment"], 10)
     with pytest.raises(ValidationError, match="log_rate_smoothness_length"):
@@ -598,7 +593,6 @@ def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
     assert np.max(np.abs(np.asarray(coef_ref) - np.asarray(coef_ridge))) > 1e-3
 
 
-@pytest.mark.integration
 def test_mark_glm_smoothness_prior_on_default_eigenmodes(u_arena):
     """The mark GLM's default 2-D basis takes the smoothness prior."""
     time, spike_times, marks = _clusterless_recording(u_arena)

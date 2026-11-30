@@ -22,7 +22,6 @@ DETECTOR_CLASSES = [NonLocalSortedSpikesDetector, NonLocalClusterlessDetector]
 DETECTOR_IDS = ["sorted", "clusterless"]
 
 
-@pytest.mark.unit
 class TestValidatePenaltyParams:
     """Test _validate_penalty_params directly."""
 
@@ -60,7 +59,6 @@ class TestValidatePenaltyParams:
             _validate_penalty_params(penalty, sigma)
 
 
-@pytest.mark.unit
 class TestDetectorPenaltyValidation:
     """Test that detector constructors validate penalty params."""
 
@@ -122,7 +120,6 @@ def _fitted_detector(detector_cls):
     return detector, predict_kwargs
 
 
-@pytest.mark.integration
 class TestPenaltyValidatedWhenDecoding:
     """``set_params`` rejects invalid values and leaves a fitted detector usable."""
 

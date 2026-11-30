@@ -23,8 +23,6 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
 )
 
-pytestmark = pytest.mark.unit
-
 BIN_SIZE = 3.5
 DT = 0.002
 

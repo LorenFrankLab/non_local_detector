@@ -21,8 +21,6 @@ from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDete
 from tests.compat_data.generate_saved_model_files import decode, recording
 from tests.models.test_stored_artifact_compatibility import COMPAT_DATA
 
-pytestmark = pytest.mark.integration
-
 FILES = {
     ("format_v1", "nonlocal_sorted_1d"): nld.NonLocalSortedSpikesDetector,
     ("format_v1", "nonlocal_clusterless_2d"): nld.NonLocalClusterlessDetector,

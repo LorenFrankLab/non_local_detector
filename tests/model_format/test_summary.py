@@ -10,8 +10,6 @@ from non_local_detector.exceptions import DataError, ValidationError
 from non_local_detector.model_format import read_model_summary
 from tests.model_format.conftest import algorithm_params
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture(scope="module")
 def sorted_model(sorted_recording, tmp_path_factory):

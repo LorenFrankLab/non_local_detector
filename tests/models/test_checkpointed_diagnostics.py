@@ -8,8 +8,6 @@ import pytest
 from non_local_detector.models._em import _EMDiagnostics
 from tests.conftest import em_stops_at_max_iter
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 @pytest.mark.parametrize("output_mode", ["compact", "spatial"])

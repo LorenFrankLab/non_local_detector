@@ -32,8 +32,6 @@ from tests.models._helpers import CLUSTERLESS_SIM_RATE, SORTED_SIM_RATE
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 
-pytestmark = pytest.mark.integration
-
 # The parameters a fit records in ``state_space_``.
 RECORDED = (
     "state_names",

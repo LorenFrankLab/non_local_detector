@@ -73,7 +73,6 @@ def simple_spike_data():
     }
 
 
-@pytest.mark.unit
 class TestSplineDesignMatrix:
     """Test spline design matrix generation."""
 
@@ -116,7 +115,6 @@ class TestSplineDesignMatrix:
         assert jnp.all(jnp.isfinite(predict_matrix[2, :]))
 
 
-@pytest.mark.unit
 class TestPoissonRegression:
     """Test Poisson regression fitting."""
 
@@ -327,7 +325,6 @@ def _poisson_optimum64(design_matrix, spikes, weights, l2_penalty):
     return np.array(optimum)
 
 
-@pytest.mark.unit
 def test_fit_converges_whatever_order_float32_sums_the_rows(
     monkeypatch, line_env_100cm, simple_spike_data
 ):
@@ -393,7 +390,6 @@ def test_fit_converges_whatever_order_float32_sums_the_rows(
         )
 
 
-@pytest.mark.unit
 def test_fit_stops_where_no_float32_step_lowers_the_objective(monkeypatch):
     """The fitted coefficients are float32, and at a high rate even the
     float32 coefficients nearest the optimum have a gradient above
@@ -440,7 +436,6 @@ def test_fit_stops_where_no_float32_step_lowers_the_objective(monkeypatch):
     assert float(np.asarray(fitted)[0]) == float(below)
 
 
-@pytest.mark.unit
 def test_step_change_of_the_data_term_applies_the_rate_floor():
     """The step test's change of the data term is the difference of the two
     floored terms, ``rate = max(exp(x @ b), rate_floor)`` before and after the
@@ -503,7 +498,6 @@ def test_step_change_of_the_data_term_applies_the_rate_floor():
     assert np.all(np.abs(np.asarray(change) - terms.sum(axis=1)) <= summation_rounding)
 
 
-@pytest.mark.unit
 class TestBatchedPoissonRegression:
     """All cells share the design matrix and exposure; one solve fits them all."""
 
@@ -770,7 +764,6 @@ def _spy_l2_penalty(monkeypatch):
     return penalties
 
 
-@pytest.mark.unit
 class TestLogRatePrior:
     """By default the coefficient penalty is a Gaussian prior on log-rate."""
 
@@ -854,7 +847,6 @@ def test_encoding_fit_solves_all_cells_in_one_call(
     assert encoding["coefficients"].shape[0] == n_cells
 
 
-@pytest.mark.unit
 class TestFitGLMEncodingModel:
     """Test full GLM encoding model fitting."""
 
@@ -876,7 +868,6 @@ class TestFitGLMEncodingModel:
         assert n_coef_fine > n_coef_coarse
 
 
-@pytest.mark.unit
 class TestPredictGLMLogLikelihood:
     """Test GLM log-likelihood prediction."""
 
@@ -935,7 +926,6 @@ def _spy_event_counts(monkeypatch):
     return captured
 
 
-@pytest.mark.unit
 class TestWeightedEventOwnership:
     """The GLM event term splits each spike's interpolated weight between the
     two position samples that bracket it.
@@ -1077,7 +1067,6 @@ def _corner_track_data(environment_name="corner", seed=0):
     return env, time, position, spike_times, place_centers
 
 
-@pytest.mark.unit
 def test_track_graph_fit_linearizes_two_dimensional_position():
     """On a track graph, 2-D positions are linearized before the spline basis.
 
@@ -1109,7 +1098,6 @@ def test_track_graph_fit_linearizes_two_dimensional_position():
     )
 
 
-@pytest.mark.integration
 def test_detector_fits_glm_on_a_track_graph():
     """The detector's GLM fit runs with a track graph and 2-D positions."""
     from non_local_detector import NonLocalSortedSpikesDetector
@@ -1134,7 +1122,6 @@ def test_detector_fits_glm_on_a_track_graph():
         assert abs(linear_centers[np.argmax(field)] - center) < 2.0
 
 
-@pytest.mark.unit
 def test_place_field_rates_request_highest_precision():
     """Non-local place fields use the local likelihood's full-precision product.
 
@@ -1163,7 +1150,6 @@ def test_place_field_rates_request_highest_precision():
     )
 
 
-@pytest.mark.unit
 class TestWarmStartAndPreparedRateMaps:
     """Warm-started damped Newton steps and cached cell basis for EM loops."""
 
@@ -1381,7 +1367,6 @@ class TestWarmStartAndPreparedRateMaps:
         np.testing.assert_array_equal(np.asarray(g_rates_new), np.asarray(g_rates_ref))
 
 
-@pytest.mark.unit
 class TestSpatialSmoothnessPenalty:
     """Whittle-Matern graph-Laplacian smoothness prior and matrix penalty."""
 
@@ -1781,7 +1766,6 @@ def _prepared_and_direct_fits(env, positions, counts, exposure, knot_spacing, **
     )
 
 
-@pytest.mark.unit
 class TestSmoothnessPriorOnPreparedBasis:
     """The cached basis the EM refits use carries the smoothness prior."""
 

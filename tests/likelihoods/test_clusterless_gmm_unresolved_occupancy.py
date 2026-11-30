@@ -35,8 +35,6 @@ from non_local_detector.model_checking.clusterless import (
 from non_local_detector.time_edges import time_edges_from_centers
 from tests.conftest import precision_mode
 
-pytestmark = pytest.mark.unit
-
 DT = 0.002
 # 20,000 position samples per recording.
 DURATION = 40.0

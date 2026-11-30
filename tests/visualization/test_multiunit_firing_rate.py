@@ -6,7 +6,6 @@ import pytest
 from non_local_detector.visualization.static import get_multiunit_firing_rate
 
 
-@pytest.mark.unit
 def test_each_row_counts_the_spikes_nearest_its_timestamp():
     """Row ``i`` covers the half intervals on either side of ``time[i]``, so a
     spike just before a timestamp and one just after it both count there, and
@@ -17,7 +16,6 @@ def test_each_row_counts_the_spikes_nearest_its_timestamp():
     np.testing.assert_allclose(rate.ravel(), [1.0, 2.0, 0.0, 0.0, 2.0])
 
 
-@pytest.mark.unit
 def test_single_timestamp_is_rejected():
     """One timestamp does not determine a row duration, so the rate is
     undefined; the caller gets a ``ValidationError`` rather than an index or
@@ -28,7 +26,6 @@ def test_single_timestamp_is_rejected():
         get_multiunit_firing_rate([np.array([0.5])], np.array([0.5]))
 
 
-@pytest.mark.unit
 def test_irregular_rows_use_their_own_exposure():
     """The rate times each bin's duration recovers its spike count."""
     time = np.array([0.0, 0.1, 1.1])

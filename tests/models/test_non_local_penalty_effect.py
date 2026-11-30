@@ -8,7 +8,6 @@ wrong sign, or is centered in the wrong place.
 """
 
 import numpy as np
-import pytest
 
 from non_local_detector import NonLocalSortedSpikesDetector, time_edges_from_centers
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
@@ -42,7 +41,6 @@ def _non_local_mass_near_animal(results, animal_position, radius):
     return float((non_local_mass * is_near).sum() / non_local_mass.sum())
 
 
-@pytest.mark.integration
 def test_penalty_suppresses_non_local_mass_near_animal():
     """A positive penalty removes most non-local mass within one std of the animal.
 

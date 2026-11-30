@@ -21,7 +21,6 @@ OUT_OF_RANGE_COVERAGE = [95.0, 1.5, -0.1, 0.0, np.nan]
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestGetHighestPosteriorThreshold:
     """Test HPD threshold computation."""
 
@@ -130,7 +129,6 @@ def _reference_region_fraction(row: np.ndarray, threshold: float) -> float:
     return float(row[row >= threshold].sum() / row.sum())
 
 
-@pytest.mark.unit
 class TestHPDThresholdOnUnnormalisedRows:
     """Rows that do not sum to one, such as one state's slice of a posterior.
 
@@ -205,7 +203,6 @@ class TestHPDThresholdOnUnnormalisedRows:
         assert held.min() >= coverage - n_bins * np.finfo(dtype).eps
 
 
-@pytest.mark.integration
 def test_default_detector_conditional_nonlocal_posterior():
     """Every frame of the default detector's conditional non-local posterior
     has an HPD threshold, the first included: the default initial conditions
@@ -236,7 +233,6 @@ def test_default_detector_conditional_nonlocal_posterior():
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestGetHPDSpatialCoverage:
     """Test HPD spatial coverage computation."""
 
@@ -537,7 +533,6 @@ def _two_arm_posterior(within_arm_slope):
     return posterior, widths
 
 
-@pytest.mark.unit
 class TestHPDUnequalBinWidths:
     """``coverage`` with ``bin_width`` gives the highest-density region."""
 
@@ -634,7 +629,6 @@ class TestHPDUnequalBinWidths:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestPosteriorConsistencyKLDivergence:
     """Test KL divergence computation."""
 
@@ -701,7 +695,6 @@ class TestPosteriorConsistencyKLDivergence:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestPosteriorConsistencyHPDOverlap:
     """Test HPD overlap computation."""
 

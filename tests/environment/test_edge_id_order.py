@@ -25,8 +25,6 @@ from non_local_detector.environment import Environment
 from non_local_detector.models import SortedSpikesDecoder
 from non_local_detector.time_edges import time_edges_from_centers
 
-pytestmark = pytest.mark.unit
-
 PLACE_BIN_SIZE = 2.0
 
 # name: (node positions, edges in the order added, edge_order, edge_spacing).

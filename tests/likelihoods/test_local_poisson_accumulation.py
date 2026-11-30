@@ -23,8 +23,6 @@ from non_local_detector.likelihoods.common import (
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import spike_counts_by_edge_comparison, tolerance
 
-pytestmark = pytest.mark.unit
-
 # float32 bound for the compiled local KDE against its eager per-model sum.
 LOCAL_KDE_FLOAT32 = {"rtol": 1e-6, "atol": 1e-10}
 

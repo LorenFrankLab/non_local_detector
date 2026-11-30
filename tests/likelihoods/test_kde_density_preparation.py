@@ -18,8 +18,6 @@ from non_local_detector.likelihoods.common import spike_rows
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.time_edges import _DecodeTimeGrid
 
-pytestmark = pytest.mark.unit
-
 
 def test_local_density_preparation_reuses_geometry_and_invalidates_model_leaves(
     monkeypatch,

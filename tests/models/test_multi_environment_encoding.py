@@ -34,7 +34,6 @@ from tests.conftest import em_stops_at_max_iter, spread_over_sample_bins
 from tests.models._helpers import record_refit_weights
 
 pytestmark = [
-    pytest.mark.integration,
     # The animal jumps between environments once, between two samples.
     pytest.mark.filterwarnings("ignore:Tracking moves up to"),
 ]

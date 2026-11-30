@@ -23,8 +23,6 @@ from non_local_detector.likelihoods.diffusion import check_smoothing_bandwidth
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from tests.models._helpers import SORTED_SIM_RATE
 
-pytestmark = pytest.mark.unit
-
 SPECIFIC = [
     DataQualityWarning,
     NumericalWarning,

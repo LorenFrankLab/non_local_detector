@@ -36,7 +36,6 @@ def _poisson_mixture_log_likelihood(p: np.ndarray) -> float:
     return float(np.sum(_DEATHS * np.log(density)))
 
 
-@pytest.mark.unit
 def test_squarem_matches_r_package_on_poisson_mixture():
     """Same fixed point, map evaluations and cycles as R SQUAREM::squarem.
 
@@ -77,7 +76,6 @@ def test_squarem_matches_r_package_on_poisson_mixture():
     assert objective == pytest.approx(-1989.94585988297, rel=1e-13)
 
 
-@pytest.mark.unit
 def test_rejected_extrapolation_falls_back_to_two_em_steps():
     """An extrapolation that lowers the objective is replaced by F(F(p))."""
 

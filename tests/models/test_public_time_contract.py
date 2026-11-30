@@ -22,7 +22,6 @@ def recording():
     return detector, time, position, spikes
 
 
-@pytest.mark.unit
 def test_grid_constructor_is_available_from_package():
     from non_local_detector import calculate_time_edges
 
@@ -32,13 +31,11 @@ def test_grid_constructor_is_available_from_package():
     )
 
 
-@pytest.mark.unit
 def test_positional_count_edges_cannot_silently_change_meaning():
     with pytest.raises(TypeError, match="time_edges"):
         get_spikecount_per_time_bin(np.array([0.001]), np.arange(4) * 0.002)
 
 
-@pytest.mark.unit
 def test_old_keyword_explains_centered_grid_migration(recording):
     detector, time, _, spikes = recording
     with pytest.raises(TypeError, match="time_edges_from_centers") as old_keyword:
@@ -55,7 +52,6 @@ def test_old_keyword_explains_centered_grid_migration(recording):
         detector.predict(spikes)
 
 
-@pytest.mark.integration
 def test_results_preserve_edges_and_missing_mask_through_pickle_and_concat(recording):
     detector, _, _, spikes = recording
     pieces = []
@@ -82,7 +78,6 @@ def test_results_preserve_edges_and_missing_mask_through_pickle_and_concat(recor
     )
 
 
-@pytest.mark.integration
 def test_saved_results_recover_time_metadata_and_spatial_index(recording, tmp_path):
     detector, _, _, spikes = recording
     result = detector.predict(
@@ -103,7 +98,6 @@ def test_saved_results_recover_time_metadata_and_spatial_index(recording, tmp_pa
         )
 
 
-@pytest.mark.integration
 def test_viterbi_accepts_same_position_free_call_as_predict(recording):
     detector, _, _, spikes = recording
     edges = np.arange(21) * 0.002
@@ -112,7 +106,6 @@ def test_viterbi_accepts_same_position_free_call_as_predict(recording):
     np.testing.assert_array_equal(sequence.index, result.time)
 
 
-@pytest.mark.integration
 # The gap sits at the end of a 100-sample recording, so the last decode bin
 # extends past the tracked period; the test is about the masked Local likelihood.
 @pytest.mark.filterwarnings(
@@ -156,7 +149,6 @@ def test_clusterless_diffusion_masks_missing_tracking_for_local_prediction(
     np.testing.assert_array_equal(missing_ll, np.zeros_like(missing_ll))
 
 
-@pytest.mark.integration
 def test_single_bin_keeps_a_time_dimension(recording):
     detector, _, _, spikes = recording
     result = detector.predict(spikes, time_edges=np.array([0.0, 0.002]))
@@ -164,7 +156,6 @@ def test_single_bin_keeps_a_time_dimension(recording):
     np.testing.assert_array_equal(result.time_bin_end_inclusive, [True])
 
 
-@pytest.mark.unit
 def test_public_counting_validates_array_like_edges():
     from non_local_detector.exceptions import DataError
     from non_local_detector.likelihoods.common import get_spikecount_per_time_bin
@@ -177,7 +168,6 @@ def test_public_counting_validates_array_like_edges():
             get_spikecount_per_time_bin(np.array([0.5]), time_edges=edges)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "method", ["predict", "most_likely_sequence", "compute_log_likelihood"]
 )
@@ -194,7 +184,6 @@ def test_unfitted_decoder_explains_fit_requirement(method):
         )
 
 
-@pytest.mark.integration
 # With one bin, the recording's single spike lies after the window, and a
 # single spike has no spread to tell a quiet window from a clock mismatch.
 @pytest.mark.filterwarnings("ignore:None of the .* spike times:UserWarning")
@@ -218,7 +207,6 @@ def test_one_spatial_bin_keeps_its_index_through_save_load(tmp_path, n_bins):
         xr.testing.assert_equal(restored.load(), result)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_transition_rows", [4, 6])
 def test_viterbi_rejects_unaligned_covariate_transitions_before_likelihood(
     recording, monkeypatch, n_transition_rows
@@ -238,7 +226,6 @@ def test_viterbi_rejects_unaligned_covariate_transitions_before_likelihood(
         detector.most_likely_sequence(spikes, time_edges=np.arange(6) * 0.002)
 
 
-@pytest.mark.integration
 def test_viterbi_accepts_aligned_fitted_covariate_transitions(recording):
     detector, _, _, spikes = recording
     detector.discrete_state_transitions_ = np.broadcast_to(
@@ -249,7 +236,6 @@ def test_viterbi_accepts_aligned_fitted_covariate_transitions(recording):
     np.testing.assert_array_equal(sequence.index, (edges[:-1] + edges[1:]) / 2)
 
 
-@pytest.mark.integration
 def test_fit_keeps_missing_tracking_gaps_and_endpoint_support():
     time = np.arange(5.0)
     position = np.array([1.0, 2.0, np.nan, 3.0, 4.0])[:, None]

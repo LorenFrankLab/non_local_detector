@@ -6,7 +6,6 @@ first detector's grid, and its decodes, unchanged.
 """
 
 import numpy as np
-import pytest
 
 from non_local_detector import Environment, SortedSpikesDecoder, Uniform
 
@@ -21,7 +20,6 @@ def _decoder(environment):
     )
 
 
-@pytest.mark.integration
 def test_detectors_sharing_an_environment_keep_their_own_grids():
     time = np.arange(100) * 0.002
     position = (50 + 8 * np.sin(time * 40))[:, None]

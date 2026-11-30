@@ -12,8 +12,6 @@ from non_local_detector.graph_distances import (
     LazyGraphDistances,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def graph_fixture():
     graph = nx.Graph()
@@ -318,7 +316,6 @@ def test_environment_routes_whole_recording_requests_through_cross_distances():
         lazy_env.distance_between_nodes_.to_dense()
 
 
-@pytest.mark.unit
 def test_budget_error_names_the_detector_settings():
     """The graph-distance budget error names the detector settings that set
     or avoid the budget."""

@@ -18,8 +18,6 @@ from non_local_detector.likelihoods.gmm import (
     estimate_log_gaussian_prob,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def _data() -> tuple[jax.Array, np.ndarray]:
     """Two well-separated float32 clusters; every 13th sample weight is zeroed."""

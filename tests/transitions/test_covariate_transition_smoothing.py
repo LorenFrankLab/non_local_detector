@@ -64,7 +64,6 @@ def _design(speed: np.ndarray, formula: str = "1 + quantile_bs(speed, n_knots=8)
     return dmatrix(formula, {"speed": speed}, NA_action="raise")
 
 
-@pytest.mark.unit
 class TestQuantileBSplineBoundary:
     def test_upper_quantile_clips_the_tail_to_the_boundary(self):
         rng = np.random.default_rng(0)
@@ -126,7 +125,6 @@ def _quantile_bs_transform(design):
     return transform
 
 
-@pytest.mark.unit
 class TestCurvaturePenalty:
     """``_smoothness_matrix`` is the integrated squared second derivative of
     each ``quantile_bs`` term, with the covariate rescaled to [0, 1] over the
@@ -185,7 +183,6 @@ def _cyclic_design(phase: np.ndarray, term: str = CYCLIC):
     return dmatrix(f"1 + {term}", {"phase": phase}, NA_action="raise")
 
 
-@pytest.mark.unit
 class TestCyclicBSpline:
     """``cyclic_bs`` is a periodic cubic B-spline over ``[lower, upper)``
     with knots at quantiles of the fitted values."""
@@ -264,7 +261,6 @@ def _two_term_problem(seed: int, n_time: int = 8_000):
     return design, _sampled_responses(rng, softmax(logits, axis=-1))
 
 
-@pytest.mark.unit
 class TestPerTermSmoothness:
     @pytest.mark.parametrize("glitch", [None, 1e6, 1e9])
     def test_precision_log_pdet_counts_every_penalized_direction(self, glitch):
@@ -413,7 +409,6 @@ def _row_problem(seed: int = 7, n_time: int = 6_000):
     return rng, speed, design, truth, response
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n_states", [2, 4])
 def test_block_hessian_matches_automatic_differentiation(n_states):
     """The closed-form Hessian of a block's multinomial-logit loss equals
@@ -444,7 +439,6 @@ def test_block_hessian_matches_automatic_differentiation(n_states):
         )
 
 
-@pytest.mark.unit
 class TestSmoothedRowObjective:
     def test_gradient_and_hessian_match_finite_differences(self):
         rng, _, design, _, response = _row_problem(n_time=400)
@@ -645,7 +639,6 @@ def _assert_reml_matches_the_grid_best(design, response, ridge: float) -> None:
         )
 
 
-@pytest.mark.unit
 class TestRemlSmoothness:
     @pytest.mark.parametrize(
         ("n_time", "ridge"),
@@ -779,7 +772,6 @@ class TestRemlSmoothness:
         np.testing.assert_allclose(transition, fit.transition)
 
 
-@pytest.mark.unit
 class TestLaplaceIntervals:
     def test_covariance_is_the_inverse_penalized_hessian(self):
         _, _, design, _, response = _row_problem(n_time=2_000)
@@ -898,7 +890,6 @@ class TestLaplaceIntervals:
         assert 0.84 <= np.mean(covered) <= 0.97
 
 
-@pytest.mark.unit
 class TestTransitionLogPriorSmoothness:
     def test_log_prior_includes_the_smoothness_penalty(self):
         """The EM objective's covariate log prior is minus the M-step loss
@@ -939,7 +930,6 @@ class TestTransitionLogPriorSmoothness:
         assert log_prior == pytest.approx(expected, rel=1e-10)
 
 
-@pytest.mark.unit
 class TestTransitionTypeSmoothness:
     @pytest.mark.parametrize("smoothness", [-1.0, "gcv"])
     def test_invalid_smoothness_raises(self, smoothness):
@@ -976,7 +966,6 @@ class TestTransitionTypeSmoothness:
         model.make_state_transition({"speed": np.linspace(0, 10, 50)})
 
 
-@pytest.mark.unit
 class TestSplineEdgeCases:
     @pytest.mark.parametrize(
         ("formula", "column"),
@@ -1026,7 +1015,6 @@ class TestSplineEdgeCases:
         assert np.all(np.isfinite(fit.transition))
 
 
-@pytest.mark.unit
 def test_a_row_without_transitions_has_no_intervals():
     """A row never visited, with a flat prior, has an unidentified intercept:
     its intervals are unavailable (NaN), not zero-width."""
@@ -1052,7 +1040,6 @@ def test_a_row_without_transitions_has_no_intervals():
     assert np.all(upper[:, [0, 2]] - lower[:, [0, 2]] > 0.0)
 
 
-@pytest.mark.unit
 def test_a_single_bin_recording_has_no_intervals():
     """With one time bin there are no transitions: no row is identified, so
     every fitted row's covariance is NaN, not zero (false certainty)."""
@@ -1066,7 +1053,6 @@ def test_a_single_bin_recording_has_no_intervals():
     assert np.all(np.isnan(fit.covariance))
 
 
-@pytest.mark.unit
 def test_a_worse_reml_fit_keeps_the_previous_coefficients_and_warns(
     monkeypatch, caplog
 ):
@@ -1094,7 +1080,6 @@ def test_a_worse_reml_fit_keeps_the_previous_coefficients_and_warns(
     assert len(kept) == N_STATES
 
 
-@pytest.mark.unit
 def test_max_transition_change_matches_the_full_transitions():
     rng, _, design, _, _ = _row_problem(n_time=3_000)
     old = rng.normal(0.0, 0.5, (design.shape[1], N_STATES, N_STATES - 1))
@@ -1114,7 +1099,6 @@ def _transitions_on_design(design_matrix, coefficients):
     return softmax(logits, axis=-1)
 
 
-@pytest.mark.unit
 def test_a_failing_newton_optimizer_falls_back_to_gradient_steps(monkeypatch):
     """If trust-exact raises (as scipy 1.12's can on a badly conditioned
     Hessian), the row is refit with L-BFGS-B instead of failing the M-step."""

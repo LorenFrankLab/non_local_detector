@@ -46,8 +46,6 @@ if os.environ.get("NLD_TEST_JAX_CACHE", "1") != "0":
 else:
     jax.config.update("jax_enable_compilation_cache", False)
 
-TEST_CATEGORIES = {"unit", "integration"}
-
 # For tests that cap EM's max_iter for speed: EM stops before converging and
 # says so, which is expected there, not a failure.
 em_stops_at_max_iter = pytest.mark.filterwarnings(
@@ -58,7 +56,7 @@ em_stops_at_max_iter = pytest.mark.filterwarnings(
 # fixtures: a small position_std, zero-rate electrodes and k-means seeding that
 # finds fewer distinct points than components are properties of the fixture,
 # not under test. Use as ``pytestmark = tiny_fixture_warnings``, or unpack it
-# beside other marks: ``pytestmark = [pytest.mark.unit, *tiny_fixture_warnings]``.
+# beside other marks: ``pytestmark = [pytest.mark.slow, *tiny_fixture_warnings]``.
 tiny_fixture_warnings = [
     pytest.mark.filterwarnings("ignore:position_std \\(:UserWarning"),
     pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning"),
@@ -71,16 +69,6 @@ tiny_fixture_warnings = [
         "ignore:electrode \\d+ has zero total encoding weight:UserWarning"
     ),
 ]
-
-
-def pytest_collection_modifyitems(items):
-    """Mark tests without a category marker as unit tests.
-
-    ``-m unit`` / ``-m integration`` would otherwise silently skip them.
-    """
-    for item in items:
-        if not TEST_CATEGORIES & {marker.name for marker in item.iter_markers()}:
-            item.add_marker(pytest.mark.unit)
 
 
 def pytest_runtest_teardown(item, nextitem):
