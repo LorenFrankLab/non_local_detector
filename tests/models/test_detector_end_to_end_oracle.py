@@ -24,17 +24,21 @@ checkpointed driver runs in chunks of three bins, so the replay crosses chunk
 boundaries. The detector's float32 outputs must match within float32 rounding.
 """
 
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 from non_local_detector import (
+    ClusterlessDecoder,
     ContFragClusterlessClassifier,
     ContFragSortedSpikesClassifier,
+    MultiEnvironmentClusterlessClassifier,
     MultiEnvironmentSortedSpikesClassifier,
     NonLocalClusterlessDetector,
     NonLocalSortedSpikesDetector,
+    NoSpikeContFragClusterlessClassifier,
     NoSpikeContFragSortedSpikesClassifier,
     SortedSpikesDecoder,
     transition_operators,
@@ -64,6 +68,7 @@ from tests.models._detector_reference import (
     SORTED_TOLERANCE,
     TIME_EDGES,
     WAVEFORM_STD,
+    Tolerance,
     assert_environment_matches,
     assert_matches_reference,
     clusterless_kde_log_likelihoods,
@@ -96,8 +101,17 @@ MULTI_ENVIRONMENT_TRANSITIONS = np.array([[0.9, 0.1], [0.3, 0.7]])
 MULTI_ENVIRONMENT_INITIAL = np.array([0.35, 0.65])
 # The second environment covers the same track in four 3 cm bins.
 SECOND_BIN_CENTERS = np.array([1.5, 4.5, 7.5, 10.5])
-# The first half of the recording is in env1, the second in env2.
-IN_FIRST_ENVIRONMENT = POSITION_TIME < 2.0
+# The first half of the recording is in env1, the second in env2. The switch
+# falls between the samples at 2.00 and 2.02 s, so the encoding spike at
+# 2.011 s has one bracketing sample in each environment.
+IN_FIRST_ENVIRONMENT = POSITION_TIME < 2.01
+CLUSTERLESS_FIT_DATA = (
+    POSITION_TIME,
+    POSITION,
+    CLUSTERLESS_ENCODING_TIMES,
+    CLUSTERLESS_ENCODING_MARKS,
+)
+CLUSTERLESS_PREDICT_DATA = (CLUSTERLESS_DECODING_TIMES, CLUSTERLESS_DECODING_MARKS)
 
 # (transition_representation, inference_mode)
 MODES = {
@@ -157,6 +171,13 @@ def _clusterless_params() -> dict:
         "position_std": POSITION_STD,
         "waveform_std": WAVEFORM_STD,
         "disable_progress_bar": True,
+    }
+
+
+def _clusterless_kde() -> dict:
+    return {
+        "clusterless_algorithm": "clusterless_kde",
+        "clusterless_algorithm_params": _clusterless_params(),
     }
 
 
@@ -346,33 +367,23 @@ def test_cont_frag_clusterless_classifier_matches_reference(mode, tmp_path):
     )
 
 
-def test_no_spike_cont_frag_classifier_matches_reference(mode, tmp_path):
-    """No-Spike / Continuous / Fragmented, the detector's default blocks.
-
-    Entering No-Spike lands on its one bin; leaving it, or entering
-    Fragmented, lands uniformly; Continuous moves by the random walk.
-    """
-    detector = NoSpikeContFragSortedSpikesClassifier(
-        environments=environment(),
-        infer_track_interior=False,
-        sampling_frequency=SAMPLING_FREQUENCY,
-        discrete_transition_type=DiscreteStationaryCustom(
+def _no_spike_cont_frag_kwargs() -> dict:
+    return {
+        "environments": environment(),
+        "infer_track_interior": False,
+        "sampling_frequency": SAMPLING_FREQUENCY,
+        "discrete_transition_type": DiscreteStationaryCustom(
             values=NO_SPIKE_CONT_FRAG_TRANSITIONS
         ),
-        discrete_initial_conditions=NO_SPIKE_CONT_FRAG_INITIAL,
-        no_spike_rate=NO_SPIKE_RATE,
-        sorted_spikes_algorithm_params=_sorted_params(),
-    )
-    results = fit_and_predict(
-        detector,
-        (POSITION_TIME, POSITION, SORTED_ENCODING_SPIKES),
-        (SORTED_DECODING_SPIKES,),
-        mode,
-        tmp_path,
-    )
-    assert_environment_matches(detector)
+        "discrete_initial_conditions": NO_SPIKE_CONT_FRAG_INITIAL,
+        "no_spike_rate": NO_SPIKE_RATE,
+    }
 
-    log_likelihoods = sorted_kde_log_likelihoods()
+
+def no_spike_cont_frag_reference(
+    log_likelihoods: dict[str, np.ndarray],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
+    """Reference inputs of No-Spike / Continuous / Fragmented, default blocks."""
     sizes = [1, N_BINS, N_BINS]
     blocks = [[uniform_block(n_from, n_to) for n_to in sizes] for n_from in sizes]
     blocks[1][1] = uniform_density_random_walk()
@@ -384,79 +395,22 @@ def test_no_spike_cont_frag_classifier_matches_reference(mode, tmp_path):
         ],
         axis=1,
     )
-    reference = forward_backward(
+    return (
         joint_initial(NO_SPIKE_CONT_FRAG_INITIAL, sizes),
         joint_transition(NO_SPIKE_CONT_FRAG_TRANSITIONS, blocks),
         log_likelihood,
-    )
-    assert_matches_reference(
-        results, log_likelihood, reference, sizes, SORTED_TOLERANCE, mode
+        sizes,
     )
 
 
-def test_multi_environment_classifier_matches_reference(mode, tmp_path):
-    """Two environments, each with its own grid and encoding model.
+def test_no_spike_cont_frag_classifier_matches_reference(mode, tmp_path):
+    """No-Spike / Continuous / Fragmented, the detector's default blocks.
 
-    env1 (six 2 cm bins) is fit on the first half of the recording and env2
-    (four 3 cm bins) on the second; each moves by its random walk, and
-    switching lands uniformly on the other environment's bins.
+    Entering No-Spike lands on its one bin; leaving it, or entering
+    Fragmented, lands uniformly; Continuous moves by the random walk.
     """
-    detector = MultiEnvironmentSortedSpikesClassifier(
-        environments=[
-            environment("env1"),
-            environment("env2", place_bin_size=3.0),
-        ],
-        infer_track_interior=False,
-        sampling_frequency=SAMPLING_FREQUENCY,
-        discrete_transition_type=DiscreteStationaryCustom(
-            values=MULTI_ENVIRONMENT_TRANSITIONS
-        ),
-        discrete_initial_conditions=MULTI_ENVIRONMENT_INITIAL,
-        sorted_spikes_algorithm_params=_sorted_params(),
-    )
-    results = fit_and_predict(
-        detector,
-        (POSITION_TIME, POSITION, SORTED_ENCODING_SPIKES),
-        (SORTED_DECODING_SPIKES,),
-        mode,
-        tmp_path,
-        environment_labels=np.where(IN_FIRST_ENVIRONMENT, "env1", "env2"),
-    )
-    assert_environment_matches(detector, BIN_CENTERS, index=0)
-    assert_environment_matches(detector, SECOND_BIN_CENTERS, index=1)
-
-    first = sorted_kde_log_likelihoods(
-        sample_weights=IN_FIRST_ENVIRONMENT.astype(float)
-    )["non_local"]
-    second = sorted_kde_log_likelihoods(
-        SECOND_BIN_CENTERS, sample_weights=(~IN_FIRST_ENVIRONMENT).astype(float)
-    )["non_local"]
-    sizes = [N_BINS, SECOND_BIN_CENTERS.size]
-    blocks = [
-        [uniform_density_random_walk(), uniform_block(*sizes)],
-        [
-            uniform_block(*sizes[::-1]),
-            uniform_density_random_walk(bin_centers=SECOND_BIN_CENTERS),
-        ],
-    ]
-    log_likelihood = np.concatenate([first, second], axis=1)
-    reference = forward_backward(
-        joint_initial(MULTI_ENVIRONMENT_INITIAL, sizes),
-        joint_transition(MULTI_ENVIRONMENT_TRANSITIONS, blocks),
-        log_likelihood,
-    )
-    assert_matches_reference(
-        results, log_likelihood, reference, sizes, SORTED_TOLERANCE, mode
-    )
-
-
-def test_sorted_spikes_decoder_matches_reference(mode, tmp_path):
-    """One state, starting uniform and moving by the random walk."""
-    detector = SortedSpikesDecoder(
-        environments=environment(),
-        infer_track_interior=False,
-        sampling_frequency=SAMPLING_FREQUENCY,
-        observation_models=[ObservationModel()],
+    detector = NoSpikeContFragSortedSpikesClassifier(
+        **_no_spike_cont_frag_kwargs(),
         sorted_spikes_algorithm_params=_sorted_params(),
     )
     results = fit_and_predict(
@@ -468,12 +422,200 @@ def test_sorted_spikes_decoder_matches_reference(mode, tmp_path):
     )
     assert_environment_matches(detector)
 
-    log_likelihood = sorted_kde_log_likelihoods()["non_local"]
-    reference = forward_backward(
-        np.full(N_BINS, 1 / N_BINS), uniform_density_random_walk(), log_likelihood
+    initial, transition, log_likelihood, sizes = no_spike_cont_frag_reference(
+        sorted_kde_log_likelihoods()
     )
+    reference = forward_backward(initial, transition, log_likelihood)
     assert_matches_reference(
-        results, log_likelihood, reference, [N_BINS], SORTED_TOLERANCE, mode
+        results, log_likelihood, reference, sizes, SORTED_TOLERANCE, mode
+    )
+
+
+def test_no_spike_cont_frag_clusterless_classifier_matches_reference(mode, tmp_path):
+    """No-Spike / Continuous / Fragmented on the clusterless KDE likelihood.
+
+    No-Spike scores each spike's mark with the mark reference density.
+    """
+    detector = NoSpikeContFragClusterlessClassifier(
+        **_no_spike_cont_frag_kwargs(), **_clusterless_kde()
+    )
+    results = fit_and_predict(
+        detector, CLUSTERLESS_FIT_DATA, CLUSTERLESS_PREDICT_DATA, mode, tmp_path
+    )
+    assert_environment_matches(detector)
+
+    initial, transition, log_likelihood, sizes = no_spike_cont_frag_reference(
+        clusterless_kde_log_likelihoods()
+    )
+    reference = forward_backward(initial, transition, log_likelihood)
+    assert_matches_reference(
+        results, log_likelihood, reference, sizes, CLUSTERLESS_TOLERANCE, mode
+    )
+
+
+def _multi_environment_kwargs() -> dict:
+    return {
+        "environments": [
+            environment("env1"),
+            environment("env2", place_bin_size=3.0),
+        ],
+        "infer_track_interior": False,
+        "sampling_frequency": SAMPLING_FREQUENCY,
+        "discrete_transition_type": DiscreteStationaryCustom(
+            values=MULTI_ENVIRONMENT_TRANSITIONS
+        ),
+        "discrete_initial_conditions": MULTI_ENVIRONMENT_INITIAL,
+    }
+
+
+def multi_environment_reference(
+    log_likelihoods: Callable[..., dict[str, np.ndarray]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
+    """Reference inputs of the two-environment classifier.
+
+    ``log_likelihoods`` is ``sorted_kde_log_likelihoods`` or
+    ``clusterless_kde_log_likelihoods``: each environment's encoding is that
+    model weighted by the environment's labels, on its own bins.
+    """
+    first = log_likelihoods(
+        BIN_CENTERS, sample_weights=IN_FIRST_ENVIRONMENT.astype(float)
+    )["non_local"]
+    second = log_likelihoods(
+        SECOND_BIN_CENTERS, sample_weights=(~IN_FIRST_ENVIRONMENT).astype(float)
+    )["non_local"]
+    sizes = [N_BINS, SECOND_BIN_CENTERS.size]
+    blocks = [
+        [uniform_density_random_walk(), uniform_block(*sizes)],
+        [
+            uniform_block(*sizes[::-1]),
+            uniform_density_random_walk(bin_centers=SECOND_BIN_CENTERS),
+        ],
+    ]
+    return (
+        joint_initial(MULTI_ENVIRONMENT_INITIAL, sizes),
+        joint_transition(MULTI_ENVIRONMENT_TRANSITIONS, blocks),
+        np.concatenate([first, second], axis=1),
+        sizes,
+    )
+
+
+def assert_environments_match(detector) -> None:
+    """env1 has the reference's six 2 cm bins, env2 its four 3 cm bins."""
+    assert_environment_matches(detector, BIN_CENTERS, index=0)
+    assert_environment_matches(detector, SECOND_BIN_CENTERS, index=1)
+
+
+def test_multi_environment_classifier_matches_reference(mode, tmp_path):
+    """Two environments, each with its own grid and encoding model.
+
+    env1 (six 2 cm bins) is fit on the first half of the recording and env2
+    (four 3 cm bins) on the second; each moves by its random walk, and
+    switching lands uniformly on the other environment's bins.
+    """
+    detector = MultiEnvironmentSortedSpikesClassifier(
+        **_multi_environment_kwargs(),
+        sorted_spikes_algorithm_params=_sorted_params(),
+    )
+    results = fit_and_predict(
+        detector,
+        (POSITION_TIME, POSITION, SORTED_ENCODING_SPIKES),
+        (SORTED_DECODING_SPIKES,),
+        mode,
+        tmp_path,
+        environment_labels=np.where(IN_FIRST_ENVIRONMENT, "env1", "env2"),
+    )
+    assert_environments_match(detector)
+
+    initial, transition, log_likelihood, sizes = multi_environment_reference(
+        sorted_kde_log_likelihoods
+    )
+    reference = forward_backward(initial, transition, log_likelihood)
+    assert_matches_reference(
+        results, log_likelihood, reference, sizes, SORTED_TOLERANCE, mode
+    )
+
+
+def test_multi_environment_clusterless_classifier_matches_reference(mode, tmp_path):
+    """Two environments on the clusterless KDE likelihood.
+
+    Each environment's occupancy, ground process, mean rate and joint mark
+    KDE are weighted by its labels; a spike between two samples of different
+    environments takes the documented share-weighted weight and position.
+    Both environments share one mark reference, fit on every training spike.
+    """
+    detector = MultiEnvironmentClusterlessClassifier(
+        **_multi_environment_kwargs(), **_clusterless_kde()
+    )
+    results = fit_and_predict(
+        detector,
+        CLUSTERLESS_FIT_DATA,
+        CLUSTERLESS_PREDICT_DATA,
+        mode,
+        tmp_path,
+        environment_labels=np.where(IN_FIRST_ENVIRONMENT, "env1", "env2"),
+    )
+    assert_environments_match(detector)
+
+    initial, transition, log_likelihood, sizes = multi_environment_reference(
+        clusterless_kde_log_likelihoods
+    )
+    reference = forward_backward(initial, transition, log_likelihood)
+    assert_matches_reference(
+        results, log_likelihood, reference, sizes, CLUSTERLESS_TOLERANCE, mode
+    )
+
+
+def _decoder_kwargs() -> dict:
+    return {
+        "environments": environment(),
+        "infer_track_interior": False,
+        "sampling_frequency": SAMPLING_FREQUENCY,
+        "observation_models": [ObservationModel()],
+    }
+
+
+def assert_decoder_matches_reference(
+    results, non_local: np.ndarray, tolerance: Tolerance, mode: str
+) -> None:
+    """One state, starting uniform and moving by the random walk."""
+    reference = forward_backward(
+        np.full(N_BINS, 1 / N_BINS), uniform_density_random_walk(), non_local
+    )
+    assert_matches_reference(results, non_local, reference, [N_BINS], tolerance, mode)
+
+
+def test_sorted_spikes_decoder_matches_reference(mode, tmp_path):
+    """One state, starting uniform and moving by the random walk."""
+    detector = SortedSpikesDecoder(
+        **_decoder_kwargs(), sorted_spikes_algorithm_params=_sorted_params()
+    )
+    results = fit_and_predict(
+        detector,
+        (POSITION_TIME, POSITION, SORTED_ENCODING_SPIKES),
+        (SORTED_DECODING_SPIKES,),
+        mode,
+        tmp_path,
+    )
+    assert_environment_matches(detector)
+
+    assert_decoder_matches_reference(
+        results, sorted_kde_log_likelihoods()["non_local"], SORTED_TOLERANCE, mode
+    )
+
+
+def test_clusterless_decoder_matches_reference(mode, tmp_path):
+    """One state on the clusterless KDE likelihood."""
+    detector = ClusterlessDecoder(**_decoder_kwargs(), **_clusterless_kde())
+    results = fit_and_predict(
+        detector, CLUSTERLESS_FIT_DATA, CLUSTERLESS_PREDICT_DATA, mode, tmp_path
+    )
+    assert_environment_matches(detector)
+
+    assert_decoder_matches_reference(
+        results,
+        clusterless_kde_log_likelihoods()["non_local"],
+        CLUSTERLESS_TOLERANCE,
+        mode,
     )
 
 
