@@ -18,7 +18,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Literal, cast
 
 import jax
 import jax.numpy as jnp
@@ -257,6 +257,9 @@ def default_device_cache_bytes(chunk_bytes: int) -> int:
     return max(free - reserve, 0)
 
 
+_Placement = Literal["device", "host"]
+
+
 @dataclass
 class _RowBudget:
     """Bytes left for keeping rows on the device and in host memory.
@@ -268,7 +271,7 @@ class _RowBudget:
     device: int
     host: int
 
-    def place(self, nbytes: int) -> str | None:
+    def place(self, nbytes: int) -> _Placement | None:
         """Charge ``nbytes`` to a budget; return "device", "host" or None."""
         if nbytes <= self.device:
             self.device -= nbytes
@@ -1086,7 +1089,7 @@ def checkpointed_forward_backward(
                 degenerate: Any,
                 nan: Any,
                 checksum: jax.Array,
-                kept: list[tuple[dict[int, Any], jax.Array, str]],
+                kept: list[tuple[dict[int, Any], jax.Array, _Placement]],
                 increments: Any,
             ) -> Any:
                 """Pull one dispatched chunk's results to the host and checkpoint it."""
@@ -1126,7 +1129,7 @@ def checkpointed_forward_backward(
                     nbytes = (stop - start) * n_bins * dtype.itemsize
                     # Arrays to keep, with where each goes; likelihood rows
                     # are placed before the chunk's filtered rows.
-                    kept: list[tuple[dict[int, Any], jax.Array, str]] = []
+                    kept: list[tuple[dict[int, Any], jax.Array, _Placement]] = []
                     if start in likelihood_rows:
                         # Rows an earlier call kept, prepared again for the
                         # diagnostic masks and checksum.
