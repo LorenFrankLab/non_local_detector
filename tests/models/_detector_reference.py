@@ -545,11 +545,26 @@ def local_position_log_kernel(time_edges: np.ndarray = TIME_EDGES) -> np.ndarray
 
 
 def gaussian_step_kernel(
-    bin_centers: np.ndarray, mean: float, variance: float
+    bin_centers: np.ndarray, mean: float, variance: float | np.ndarray
 ) -> np.ndarray:
-    """``K[i, j]``: density of the step from bin centre i to bin centre j."""
-    step = bin_centers[None, :] - bin_centers[:, None]
-    return norm.pdf(step, loc=mean, scale=np.sqrt(variance))
+    """``K[i, j]``: density of the step from bin centre i to bin centre j.
+
+    Parameters
+    ----------
+    bin_centers : np.ndarray, shape (n_bins,) or (n_bins, n_dims)
+    mean : float
+        Mean step along every axis.
+    variance : float or np.ndarray, shape (n_dims,)
+        Step variance of each axis (a diagonal covariance).
+
+    Returns
+    -------
+    kernel : np.ndarray, shape (n_bins, n_bins)
+        The product over axes of the Gaussian density of each axis's step.
+    """
+    centers = bin_centers.reshape(len(bin_centers), -1)
+    step = centers[None, :, :] - centers[:, None, :]
+    return np.prod(norm.pdf(step, loc=mean, scale=np.sqrt(variance)), axis=-1)
 
 
 def balanced_kernel(kernel: np.ndarray, volumes: np.ndarray) -> np.ndarray:
@@ -585,19 +600,22 @@ def balanced_kernel(kernel: np.ndarray, volumes: np.ndarray) -> np.ndarray:
 
 
 def uniform_density_random_walk(
-    variance: float = DEFAULT_MOVEMENT_VAR, bin_centers: np.ndarray = BIN_CENTERS
+    variance: float | np.ndarray = DEFAULT_MOVEMENT_VAR,
+    bin_centers: np.ndarray = BIN_CENTERS,
 ) -> np.ndarray:
     """A zero-mean random walk on an equal-bin grid: ``balanced_kernel`` with unit volumes."""
     return balanced_kernel(
-        gaussian_step_kernel(bin_centers, 0.0, variance), np.ones(bin_centers.size)
+        gaussian_step_kernel(bin_centers, 0.0, variance), np.ones(len(bin_centers))
     )
 
 
 def row_normalized_random_walk(
-    mean: float, variance: float = DEFAULT_MOVEMENT_VAR
+    mean: float,
+    variance: float | np.ndarray = DEFAULT_MOVEMENT_VAR,
+    bin_centers: np.ndarray = BIN_CENTERS,
 ) -> np.ndarray:
     """A random walk with a mean step: the Gaussian kernel over row sums."""
-    kernel = gaussian_step_kernel(BIN_CENTERS, mean, variance)
+    kernel = gaussian_step_kernel(bin_centers, mean, variance)
     return kernel / kernel.sum(axis=1, keepdims=True)
 
 

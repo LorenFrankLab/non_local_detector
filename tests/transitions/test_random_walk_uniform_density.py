@@ -15,7 +15,12 @@ import numpy as np
 import pytest
 from scipy.stats import norm
 
-from non_local_detector.continuous_state_transitions import RandomWalk
+from non_local_detector import transition_operators
+from non_local_detector.continuous_state_transitions import (
+    Identity,
+    RandomWalk,
+    Uniform,
+)
 from non_local_detector.environment import Environment
 from non_local_detector.transition_operators import (
     GaussianGridBlock,
@@ -23,7 +28,13 @@ from non_local_detector.transition_operators import (
     build_transition_operator,
 )
 from tests.conftest import set_place_grid
-from tests.models._detector_reference import balanced_kernel
+from tests.models._detector_reference import (
+    balanced_kernel,
+    joint_transition,
+    row_normalized_random_walk,
+    uniform_block,
+    uniform_density_random_walk,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -358,6 +369,126 @@ def test_structured_block_matches_the_dense_walk(make_environment):
     np.testing.assert_allclose(
         np.asarray(LazyDenseTransition(operator)), dense, rtol=0, atol=1e-12
     )
+
+
+def small_field_with_hole():
+    """24 x 20 cm field in 2 cm bins with a 4 x 4 cm interior obstacle and a
+    masked corner bin."""
+    xy = np.stack(
+        np.meshgrid(np.linspace(0, 20, 41), np.linspace(0, 16, 33)), -1
+    ).reshape(-1, 2)
+    kwargs = {"place_bin_size": 2.0}
+    shape = Environment(**kwargs).fit_place_grid(xy, infer_track_interior=False)
+    mask = np.ones(shape.centers_shape_, dtype=bool)
+    mask[5:7, 4:6] = False
+    mask[0, 0] = False
+    return Environment(**kwargs, is_track_interior=mask).fit_place_grid(
+        xy, infer_track_interior=False
+    )
+
+
+# Three states on the field: a zero-mean walk with a diagonal covariance, a
+# walk with a mean step, and a uniform state. Every off-diagonal pair differs,
+# so a transposed weight or block changes the products.
+FIELD_DISCRETE = np.array([[0.80, 0.15, 0.05], [0.10, 0.70, 0.20], [0.30, 0.04, 0.66]])
+# Another matrix for one step's products, as covariate transitions pass them.
+FIELD_STEP_DISCRETE = np.array(
+    [[0.50, 0.30, 0.20], [0.25, 0.60, 0.15], [0.05, 0.45, 0.50]]
+)
+FIELD_VARIANCE = np.array([4.0, 9.0])
+FIELD_MEAN = 1.0
+# Float32 products of positive terms: each output sums positive float32
+# terms, so it is float32-accurate to a few eps (1.2e-7) relative (measured:
+# 2.3e-7). A transposed block or weight moves outputs by 1e-2 or more.
+FIELD_RTOL = 1e-6
+
+
+def test_fused_operator_on_a_grid_with_a_hole_matches_the_block_reference(
+    monkeypatch,
+):
+    """Forward, backward and pair products of the fused three-state operator,
+    with its Gaussian blocks kept separable, against ``np.block`` of the
+    discrete weights times each block built from its definition: the
+    zero-mean walk by Sinkhorn balancing, the mean-step walk row-normalized,
+    identity and uniform blocks over the bins on the track, all zero on the
+    hole and the masked corner."""
+    monkeypatch.setattr(transition_operators, "_DENSE_GAUSSIAN_BLOCK_BYTES", 0)
+    env = small_field_with_hole()
+    interior = env.is_track_interior_flat_
+    n_bins = interior.size
+    transitions = [
+        [RandomWalk(movement_var=np.diag(FIELD_VARIANCE)), Identity(), Uniform()],
+        [Uniform(), RandomWalk(movement_mean=FIELD_MEAN), Uniform()],
+        [Uniform(), Identity(), Uniform()],
+    ]
+    operator = (
+        build_transition_operator(transitions, [env], (n_bins,) * 3)
+        .bind_discrete(FIELD_DISCRETE)
+        .fused()
+    )
+    assert sum(isinstance(block, GaussianGridBlock) for block in operator.blocks) == 2
+
+    centers = env.place_bin_centers_[interior]
+    n_interior = interior.sum()
+
+    def on_grid(block):
+        padded = np.zeros((n_bins, n_bins))
+        padded[np.ix_(interior, interior)] = block
+        return padded
+
+    uniform = on_grid(uniform_block(n_interior, n_interior))
+    identity = on_grid(np.eye(n_interior))
+    blocks = [
+        [
+            on_grid(uniform_density_random_walk(FIELD_VARIANCE, centers)),
+            identity,
+            uniform,
+        ],
+        [
+            uniform,
+            on_grid(row_normalized_random_walk(FIELD_MEAN, 6.0, centers)),
+            uniform,
+        ],
+        [uniform, identity, uniform],
+    ]
+    rng = np.random.default_rng(2)
+    on_track = np.tile(interior, 3)
+    probability = rng.random(3 * n_bins) * on_track
+    probability /= probability.sum()
+    values = rng.random(3 * n_bins) * on_track
+    p32 = jnp.asarray(probability, dtype=jnp.float32)
+    v32 = jnp.asarray(values, dtype=jnp.float32)
+    starts = np.arange(4) * n_bins
+
+    for discrete, override in (
+        (FIELD_DISCRETE, None),
+        (FIELD_STEP_DISCRETE, FIELD_STEP_DISCRETE),
+    ):
+        expected = joint_transition(discrete, blocks)
+        weights = None if override is None else jnp.asarray(override, jnp.float32)
+        np.testing.assert_allclose(
+            operator.forward(p32, weights),
+            probability @ expected,
+            rtol=FIELD_RTOL,
+            atol=0,
+        )
+        np.testing.assert_allclose(
+            operator.backward(v32, weights), expected @ values, rtol=FIELD_RTOL, atol=0
+        )
+        pairs = np.array(
+            [
+                [
+                    probability[starts[a] : starts[a + 1]]
+                    @ expected[starts[a] : starts[a + 1], starts[b] : starts[b + 1]]
+                    @ values[starts[b] : starts[b + 1]]
+                    for b in range(3)
+                ]
+                for a in range(3)
+            ]
+        )
+        np.testing.assert_allclose(
+            operator.pair_products(p32, v32, weights), pairs, rtol=FIELD_RTOL, atol=0
+        )
 
 
 def test_structured_block_pickled_in_the_earlier_layout_applies_its_matrix():
