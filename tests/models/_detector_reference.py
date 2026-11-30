@@ -263,6 +263,33 @@ def sorted_kde_rates(
     return np.stack(rates, axis=1)
 
 
+def pixellated_rates(encoding_spikes: list[np.ndarray]) -> np.ndarray:
+    """Spikes per second of exposure in each bin: the unpenalized MRF fit.
+
+    Each position sample adds ``DT`` of exposure to the bin of its position;
+    each spike is split between its two bracketing samples by its
+    interpolation fraction and added to their bins. With a full-rank basis
+    and no penalty the MRF's maximum-likelihood rate of each bin is its spike
+    count over its exposure.
+
+    Returns
+    -------
+    rates : np.ndarray, shape (n_bins, n_cells)
+    """
+    sample_bin = np.digitize(POSITION, BIN_EDGES) - 1
+    exposure = np.bincount(sample_bin, minlength=N_BINS) * DT
+    rates = []
+    for times in encoding_spikes:
+        right = np.searchsorted(POSITION_TIME, times, side="right")
+        left = right - 1
+        fraction = (times - POSITION_TIME[left]) / DT
+        counts = np.bincount(
+            sample_bin[left], weights=1.0 - fraction, minlength=N_BINS
+        ) + np.bincount(sample_bin[right], weights=fraction, minlength=N_BINS)
+        rates.append(counts / exposure)
+    return np.stack(rates, axis=1)
+
+
 def poisson_log_likelihood(counts: np.ndarray, rates: np.ndarray) -> np.ndarray:
     """``sum_cells count * log(rate * dt) - rate * dt`` (no ``log count!``).
 
@@ -289,16 +316,45 @@ def sorted_kde_log_likelihoods(
         (n_time, 1) at the animal's position at each bin centre, ``no_spike``
         (n_time, 1).
     """
+    return sorted_log_likelihoods(
+        sorted_kde_rates(bin_centers, encoding_spikes, sample_weights),
+        sorted_kde_rates(
+            interpolated_position(time_centers(time_edges)),
+            encoding_spikes,
+            sample_weights,
+        ),
+        decoding_spikes,
+        time_edges,
+    )
+
+
+def sorted_log_likelihoods(
+    bin_rates: np.ndarray,
+    local_rates: np.ndarray,
+    decoding_spikes: list[np.ndarray] = SORTED_DECODING_SPIKES,
+    time_edges: np.ndarray = TIME_EDGES,
+) -> dict[str, np.ndarray]:
+    """Per-state Poisson log likelihoods of sorted spikes from given rates.
+
+    Parameters
+    ----------
+    bin_rates : np.ndarray, shape (n_bins, n_cells)
+        Rates in Hz at the bin centres.
+    local_rates : np.ndarray, shape (n_time, n_cells)
+        Rates in Hz at the animal's position in each decode bin.
+    decoding_spikes : list of np.ndarray
+    time_edges : np.ndarray, shape (n_time + 1,)
+
+    Returns
+    -------
+    dict
+        ``non_local`` (n_time, n_bins), ``local`` (n_time, 1) and ``no_spike``
+        (n_time, 1).
+    """
     counts = spike_counts(decoding_spikes, time_edges)
     n_time, n_cells = counts.shape
-    non_local_rates = sorted_kde_rates(bin_centers, encoding_spikes, sample_weights)
     non_local = poisson_log_likelihood(
-        counts, np.broadcast_to(non_local_rates, (n_time, *non_local_rates.shape))
-    )
-    local_rates = sorted_kde_rates(
-        interpolated_position(time_centers(time_edges)),
-        encoding_spikes,
-        sample_weights,
+        counts, np.broadcast_to(bin_rates, (n_time, *bin_rates.shape))
     )
     local = poisson_log_likelihood(counts, local_rates[:, None, :])
     no_spike = poisson_log_likelihood(

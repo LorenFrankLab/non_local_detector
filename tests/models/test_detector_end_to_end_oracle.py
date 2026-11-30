@@ -67,11 +67,15 @@ from tests.models._detector_reference import (
     clusterless_kde_log_likelihoods,
     environment,
     forward_backward,
+    interpolated_position,
     joint_initial,
     joint_transition,
     local_position_log_kernel,
+    pixellated_rates,
     row_normalized_random_walk,
     sorted_kde_log_likelihoods,
+    sorted_log_likelihoods,
+    time_centers,
     uniform_block,
     uniform_density_random_walk,
 )
@@ -530,4 +534,59 @@ def test_sorted_spikes_decoder_matches_reference(mode, tmp_path):
     )
     assert_matches_reference(
         results, log_likelihood, reference, [N_BINS], SORTED_TOLERANCE, mode
+    )
+
+
+# Encoding spikes for the MRF: the place cells plus a spike every fourth
+# sample, so every bin holds spikes of every cell and its unpenalized rate is
+# finite.
+MRF_ENCODING_SPIKES = [
+    np.sort(np.concatenate([spikes, POSITION_TIME[1::4] + 0.005]))
+    for spikes in SORTED_ENCODING_SPIKES
+]
+
+
+def test_non_local_detector_with_mrf_likelihood_matches_reference():
+    """The four-state detector on the MRF likelihood, unpenalized at full rank.
+
+    The fit is then each bin's spike count over its exposure, computed from
+    the documented pixellation. Non-local states score those rates at the bin
+    centres; Local interpolates them linearly between bin centres at the
+    animal's position.
+    """
+    detector = NonLocalSortedSpikesDetector(
+        environments=environment(),
+        infer_track_interior=False,
+        sampling_frequency=SAMPLING_FREQUENCY,
+        discrete_transition_type=DiscreteStationaryCustom(values=NON_LOCAL_TRANSITIONS),
+        discrete_initial_conditions=NON_LOCAL_INITIAL,
+        no_spike_rate=NO_SPIKE_RATE,
+        sorted_spikes_algorithm="sorted_spikes_mrf",
+        sorted_spikes_algorithm_params={
+            "penalty": 0.0,
+            "rank": N_BINS,
+            "disable_progress_bar": True,
+        },
+    )
+    detector.fit(POSITION_TIME, POSITION, MRF_ENCODING_SPIKES)
+    assert_environment_matches(detector)
+    results = detector.predict(
+        SORTED_DECODING_SPIKES,
+        time_edges=TIME_EDGES,
+        position=POSITION,
+        position_time=POSITION_TIME,
+        return_outputs="all",
+    )
+
+    bin_rates = pixellated_rates(MRF_ENCODING_SPIKES)
+    animal = interpolated_position(time_centers(TIME_EDGES))
+    local_rates = np.stack(
+        [np.interp(animal, BIN_CENTERS, rates) for rates in bin_rates.T], axis=1
+    )
+    initial, transition, log_likelihood, sizes = non_local_reference(
+        sorted_log_likelihoods(bin_rates, local_rates), local_position_std=None
+    )
+    reference = forward_backward(initial, transition, log_likelihood)
+    assert_matches_reference(
+        results, log_likelihood, reference, sizes, SORTED_TOLERANCE
     )
