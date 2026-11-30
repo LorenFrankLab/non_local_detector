@@ -45,7 +45,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.special import logsumexp
+from scipy.special import digamma, logsumexp
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
 
 from non_local_detector._warnings import user_stacklevel
@@ -318,6 +318,134 @@ class _WeightedBayesianGaussianMixture(BayesianGaussianMixture):  # type: ignore
         )
 
 
+class _OuterProductBayesianGaussianMixture(_WeightedBayesianGaussianMixture):
+    """Weighted variational Bayes Gaussian mixture with matrix-product updates.
+
+    The same variational updates as ``_WeightedBayesianGaussianMixture``, with
+    the two per-component loops that dominate its iterations (the expected
+    Mahalanobis distances of the E-step and the weighted covariances of the
+    M-step) computed from each sample's distinct mark products ``x_i x_j``
+    (``i <= j``). Each is then one matrix product over all components. The
+    products cost ``n_features (n_features + 1) / 2`` floats per sample, held
+    for the fit. Expanding the squares changes only the rounding. Full
+    covariances only.
+    """
+
+    def fit_weighted(
+        self, X: np.ndarray, sample_weight: np.ndarray
+    ) -> _OuterProductBayesianGaussianMixture:
+        """Fit to ``X`` with each sample counted by ``sample_weight``.
+
+        Parameters
+        ----------
+        X : np.ndarray, shape (n_samples, n_features)
+            Samples.
+        sample_weight : np.ndarray, shape (n_samples,)
+            Positive weight of each sample.
+
+        Returns
+        -------
+        self : _OuterProductBayesianGaussianMixture
+            The fitted mixture.
+        """
+        if self.covariance_type != "full":
+            msg = "_OuterProductBayesianGaussianMixture supports full covariances only"
+            raise ValueError(msg)
+        self._products_source: np.ndarray | None = None
+        self._products: np.ndarray | None = None
+        try:
+            super().fit_weighted(X, sample_weight)
+        finally:
+            self._products_source = self._products = None
+        return self
+
+    def _sample_products(self, X: np.ndarray) -> np.ndarray:
+        """Distinct products ``x_i x_j``, ``i <= j``, shape (n_samples, n_pairs).
+
+        scikit-learn passes the same validated array to every E- and M-step of
+        a fit, so the products are computed once per array.
+        """
+        if self._products is None or self._products_source is not X:
+            rows, cols = np.triu_indices(X.shape[1])
+            self._products = X[:, rows] * X[:, cols]
+            self._products_source = X
+        return self._products
+
+    def _estimate_log_prob(
+        self,
+        X: np.ndarray,
+        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
+    ) -> np.ndarray:
+        """Return each sample's expected log density under each component."""
+        n_features = X.shape[1]
+        rows, cols = np.triu_indices(n_features)
+        precision_cholesky = self.precisions_cholesky_
+        precisions = precision_cholesky @ np.swapaxes(precision_cholesky, 1, 2)
+        precision_means = np.einsum("kij,kj->ki", precisions, self.means_)
+        # (x - mu)' P (x - mu) = sum_{i<=j} c_ij P_ij x_i x_j - 2 x' P mu + mu' P mu,
+        # with c_ij = 1 on the diagonal and 2 off it.
+        pair_precisions = precisions[:, rows, cols] * np.where(rows == cols, 1.0, 2.0)
+        mahalanobis = (
+            self._sample_products(X) @ pair_precisions.T
+            - 2.0 * (X @ precision_means.T)
+            + np.einsum("ki,ki->k", self.means_, precision_means)
+        )
+        log_det = np.sum(
+            np.log(np.diagonal(precision_cholesky, axis1=1, axis2=2)), axis=1
+        )
+        # scikit-learn's BayesianGaussianMixture._estimate_log_prob from here.
+        log_gauss = (
+            -0.5 * (n_features * np.log(2 * np.pi) + mahalanobis)
+            + log_det
+            - 0.5 * n_features * np.log(self.degrees_of_freedom_)
+        )
+        log_lambda = n_features * np.log(2.0) + np.sum(
+            digamma(
+                0.5
+                * (self.degrees_of_freedom_ - np.arange(0, n_features)[:, np.newaxis])
+            ),
+            0,
+        )
+        return cast(
+            np.ndarray,
+            log_gauss + 0.5 * (log_lambda - n_features / self.mean_precision_),
+        )
+
+    def _m_step(
+        self,
+        X: np.ndarray,
+        log_resp: np.ndarray,
+        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
+    ) -> None:
+        """Weighted M-step from the summed sample products."""
+        self._n_m_step += 1
+        resp = np.exp(log_resp + np.log(self._sample_weight)[:, None])
+        n_components, n_features = resp.shape[1], X.shape[1]
+        # scikit-learn's _estimate_gaussian_parameters, with each covariance
+        # sum_n r_nk (x_n - m_k)(x_n - m_k)' / nk expanded as
+        # S_k / nk - (2 - s_k / nk) m_k m_k', where S_k = sum_n r_nk x_n x_n',
+        # s_k = sum_n r_nk and nk = s_k + 10 eps (so m_k = sum_n r_nk x_n / nk).
+        total = resp.sum(axis=0)
+        nk = total + 10 * np.finfo(resp.dtype).eps
+        means = (resp.T @ X) / nk[:, np.newaxis]
+        rows, cols = np.triu_indices(n_features)
+        pair_sums = resp.T @ self._sample_products(X)
+        second_moments = np.empty((n_components, n_features, n_features))
+        second_moments[:, rows, cols] = pair_sums
+        second_moments[:, cols, rows] = pair_sums
+        covariances = (
+            second_moments / nk[:, np.newaxis, np.newaxis]
+            - (2.0 - total / nk)[:, np.newaxis, np.newaxis]
+            * means[:, :, np.newaxis]
+            * means[:, np.newaxis, :]
+        )
+        diagonal = np.arange(n_features)
+        covariances[:, diagonal, diagonal] += self.reg_covar
+        self._estimate_weights(nk)
+        self._estimate_means(nk, means)
+        self._estimate_precisions(nk, means, covariances)
+
+
 def fit_mark_mixture(
     marks: np.ndarray,
     weights: np.ndarray,
@@ -329,6 +457,7 @@ def fit_mark_mixture(
     max_iter: int = 500,
     tol: float = 1e-4,
     random_state: int = 0,
+    outer_product_updates: bool = False,
 ) -> MarkMixture:
     """Fit a Dirichlet-process variational Bayes mixture to weighted marks.
 
@@ -358,6 +487,14 @@ def fit_mark_mixture(
         spikes, so its tolerance is ``tol`` times the fit's total weight.
     random_state : int, optional
         Seed for the subsample and the k-means initialization, by default 0.
+    outer_product_updates : bool, optional
+        Compute each variational iteration from every spike's distinct mark
+        products ``m_i m_j`` (``i <= j``), as two matrix products over all
+        components, rather than component by component, by default False.
+        The updates, initialization and stopping rule are the same, so the
+        mixtures agree to float rounding; with 20,000 spikes and 30 features
+        an iteration is several times faster. The products take
+        ``n_features (n_features + 1) / 2`` floats per spike during the fit.
 
     Returns
     -------
@@ -385,7 +522,12 @@ def fit_mark_mixture(
             means=marks,
             precisions_cholesky=np.eye(n_features)[None] / np.sqrt(reg_covar),
         )
-    model = _WeightedBayesianGaussianMixture(
+    mixture_class = (
+        _OuterProductBayesianGaussianMixture
+        if outer_product_updates
+        else _WeightedBayesianGaussianMixture
+    )
+    model = mixture_class(
         n_components=min(n_components, len(marks)),
         covariance_type="full",
         weight_concentration_prior_type="dirichlet_process",
