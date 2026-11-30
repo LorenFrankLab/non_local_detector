@@ -781,8 +781,17 @@ def _decode_whole_recording(model, inputs):
     ).acausal_posterior.values
 
 
+@pytest.fixture(scope="module")
+def structured_pickle_and_decode(inputs):
+    """The structured fit 11d9b3de pickled, and its decode of the recording."""
+    model = ClusterlessDetector.load_model(
+        BEFORE_UNIFORM_DENSITY_WALK / f"{STRUCTURED_FINE_BINS}_pickle.pkl"
+    )
+    return model, _decode_whole_recording(model, inputs)
+
+
 def test_structured_detector_pickled_before_the_uniform_density_walk_keeps_its_walk(
-    inputs,
+    structured_pickle_and_decode,
 ):
     """A plain pickle, as ``save_model`` wrote models up to 0.6.9 (which could
     not fit a structured transition), of a structured fit by 11d9b3de decodes
@@ -793,9 +802,7 @@ def test_structured_detector_pickled_before_the_uniform_density_walk_keeps_its_w
     stored one by up to 0.076 per entry and moves this decode by up to 0.092,
     far outside the tolerance.
     """
-    model = ClusterlessDetector.load_model(
-        BEFORE_UNIFORM_DENSITY_WALK / f"{STRUCTURED_FINE_BINS}_pickle.pkl"
-    )
+    model, posterior = structured_pickle_and_decode
     (block,) = [
         block
         for row in model.state_space_.transition_operator.blocks
@@ -803,8 +810,6 @@ def test_structured_detector_pickled_before_the_uniform_density_walk_keeps_its_w
         if isinstance(block, GaussianGridBlock)
     ]
     np.testing.assert_array_equal(block.column_scale, block.mask)
-
-    posterior = _decode_whole_recording(model, inputs)
 
     reference = pickle.loads(
         (BEFORE_UNIFORM_DENSITY_WALK / "predict_reference.pkl").read_bytes()
@@ -833,3 +838,40 @@ def test_saved_model_file_from_before_the_uniform_density_walk_asks_for_a_refit(
     ) as error:
         _decode_whole_recording(model, inputs)
     assert "refit the model" in str(error.value)
+
+
+def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
+    structured_pickle_and_decode,
+):
+    """11d9b3de's ``estimate_parameters`` still estimated the initial
+    conditions, so its ContFrag fit holds the fitted recording's first-bin
+    state probabilities (0.87, 0.13), not the constructor's (0.5, 0.5).
+
+    Both of its files load them, with ``initial_conditions_`` their product
+    with each state's distribution over its bins, and the pickle decodes with
+    them as 11d9b3de did. Decoding from the constructor's probabilities
+    instead moves the posterior by up to 4.3e-3.
+    """
+    pickled, posterior = structured_pickle_and_decode
+    saved = ClusterlessDetector.load_model(
+        BEFORE_UNIFORM_DENSITY_WALK / f"{STRUCTURED_FINE_BINS}_model.pkl"
+    )
+    for model in (pickled, saved):
+        assert not np.allclose(
+            model.discrete_initial_conditions_, model.discrete_initial_conditions
+        )
+        np.testing.assert_allclose(
+            model.initial_conditions_,
+            model.continuous_initial_conditions_
+            * model.discrete_initial_conditions_[model.state_ind_],
+            rtol=1e-12,
+        )
+    np.testing.assert_array_equal(
+        saved.initial_conditions_, pickled.initial_conditions_
+    )
+
+    reference = pickle.loads(
+        (BEFORE_UNIFORM_DENSITY_WALK / "predict_reference.pkl").read_bytes()
+    )[STRUCTURED_FINE_BINS]
+    # The tolerance of the walk test above, from the same decode.
+    np.testing.assert_allclose(posterior, reference, rtol=1e-6, atol=1e-5)
