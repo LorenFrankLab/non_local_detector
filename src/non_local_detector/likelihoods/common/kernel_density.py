@@ -244,7 +244,6 @@ def padded_samples(
     spike_time_order: "SpikeTimeOrder",
     samples: np.ndarray | jax.Array,
     weights: np.ndarray | jax.Array | None,
-    count: Callable[[int], int] = padded_sample_count,
 ) -> tuple[jax.Array, jax.Array]:
     """Device KDE samples and weights padded with zero-weight rows, once per prediction.
 
@@ -259,16 +258,15 @@ def padded_samples(
         Samples to pad: positions or waveform features.
     weights : array, shape (n_samples,), or None
         None means uniform weights.
-    count : callable, optional
-        Padded size for a sample count, by default ``padded_sample_count``.
 
     Returns
     -------
     samples, weights : jax.Array, shape (n_padded, n_dims) and (n_padded,)
+        ``n_padded`` is ``padded_sample_count(n_samples)``.
     """
 
     def build() -> tuple[jax.Array, jax.Array]:
-        n_samples = count(np.shape(samples)[0])
+        n_samples = padded_sample_count(np.shape(samples)[0])
         sample_weights = (
             np.ones(np.shape(samples)[0]) if weights is None else np.asarray(weights)
         )
@@ -277,9 +275,7 @@ def padded_samples(
             jnp.asarray(pad_rows(sample_weights, n_samples)),
         )
 
-    return spike_time_order.memo(
-        f"padded_samples:{count.__name__}", (samples, weights), build
-    )
+    return spike_time_order.memo("padded_samples", (samples, weights), build)
 
 
 # Up to this many evaluation blocks are traced individually: faster on CPU
