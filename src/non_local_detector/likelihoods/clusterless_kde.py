@@ -3213,6 +3213,10 @@ def compute_local_log_likelihood(
 ) -> jax.Array:
     """Compute the log likelihood at the animal's position.
 
+    Each spike's marked intensity is evaluated at the animal's position at
+    that spike's time (interpolated from ``position``), and the expected
+    count of each decoding bin at the position at the bin's center.
+
     Parameters
     ----------
     time_edges : np.ndarray, shape (n_bins + 1,)
