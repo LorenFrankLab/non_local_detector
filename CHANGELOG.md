@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### One KDE log-density path
+
+- **Changed:** `kde_log_density` evaluates a fitted `KDEModel` through the tiled pass that `kde_log_densities` already used for several models, and the clusterless KDE Local likelihood evaluates its occupancy density at the decoding spikes the same way (with the exact 1-D scale, which it did not use before). The separate single-model pass and its log-space repair are gone. Custom KDE subclasses still use their own `predict_log`.
+- CPU, occupancy density at the decode rows (140,000 samples, 233,000 points, 1-D, float32, `block_size=10_000`; main and this change alternating, three processes each, median): the first call took 3.50 s against 4.20 s before, a repeat call 3.45 s against 4.08 s. Compiled workspace at that shape: 156 MiB for the pass against 259 MiB, and at most 131 MiB for the log-space repair against 1.4 GiB. Fewer programs compile per fit and per chunked decode (simulated sorted and clusterless KDE detectors, 1-D and 2-D: 32 against 34 for a 1-D sorted fit, 88 against 92 for a 3-chunk 1-D clusterless decode, never more).
+- Results change by float32 rounding. On the occupancy case above log densities moved by at most 6.2e-5 (1.5e-5 relative); against float64 the old values were off by up to 6.2e-5 and the new ones by up to 1.1e-6. On simulated sorted and clusterless KDE detectors (1-D and 2-D, occupancy-tail rows, 3 chunks) log likelihoods moved by at most 2.1e-5 and state probabilities by at most 4.1e-6, with no change of most likely state; against a float64 run the new values are as close or closer in every output. Direct densities (integer samples, zero weights, far points) moved by at most 2.1e-7 relative; empty and zero-weight models still give `-inf`. The golden regression and stored-artifact tests pass unchanged.
+- **Removed (development):** `true_kde_log_density`, `log_space_kde_log_density`, `padded_occupancy_count` and `padded_index` in `non_local_detector.likelihoods.common`, and the private helpers of the single-model pass. Use `kde_log_density`, `kde_log_densities` or `kde_log_density_rows`.
+
 ### Sorted-spikes KDE uses one block size by default
 
 - **Changed:** `fit_sorted_spikes_kde_encoding_model` evaluates in blocks of 10,000 by default, the value a detector already used when its `sorted_spikes_algorithm_params` was None. Before, a params dict without `block_size`, or a direct call, got 100, the slowest setting on CPU. An explicit `block_size`, including one in a stored parameter row, is used as before.

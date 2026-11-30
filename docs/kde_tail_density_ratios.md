@@ -62,9 +62,8 @@ sent 25-47% of decode positions to log space for the ground-process densities of
 four electrodes, whose tails there reached 131-315 nats below the peak. The sort
 runs on the host because XLA's GPU sort took 0.7-1.6 s to compile for each array
 size between 4k and 20k elements (A100, JAX 0.9.0), and fitting compiles one
-density kernel per electrode. Occupancy at spike positions is scaled by the
-peak: in that recording the occupancy at all 350,000 decode positions stayed in
-the single pass.
+density kernel per electrode. Occupancy at spike positions takes the same pass,
+with the same exact 1D bound.
 
 For five identical position and spike samples at `x=0`, with position bandwidth
 1 and mean rate 1 Hz, the true ground intensity is 1 Hz across a `0..200` track.

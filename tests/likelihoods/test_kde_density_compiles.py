@@ -1,11 +1,14 @@
 """KDE density kernels compile a few times per fit or decode, however many models."""
 
+from collections import Counter
+
 import jax
 import numpy as np
 import pytest
 
 import non_local_detector.likelihoods.common.kernel_density as kernel_density
 from non_local_detector.environment import Environment
+from non_local_detector.likelihoods import clusterless_kde
 from non_local_detector.likelihoods.clusterless_kde import (
     fit_clusterless_kde_encoding_model,
     predict_clusterless_kde_log_likelihood,
@@ -114,10 +117,12 @@ def test_clusterless_kde_local_predict_compiles_density_kernels_independent_of_e
     assert counts[0] == counts[1] <= 4, counts
 
 
-def test_clusterless_kde_local_chunks_share_tiled_density_kernels():
+def test_clusterless_kde_local_chunks_share_tiled_density_kernels(monkeypatch):
     """Row chunks with different flagged points and models reuse the tiled
     density kernels: their log-space repair pads its blocks of flagged
-    points and its items to powers of two."""
+    points and its items to powers of two. The scaled pass compiles again
+    only for a new padded count of decoding spikes, at which the occupancy
+    density is evaluated."""
     environment, time, position, spike_times = recording(UNIT_COUNTS[1])
     rng = np.random.default_rng(UNIT_COUNTS[1])
     marks = [rng.normal(0.0, 30.0, (len(times), 2)) for times in spike_times]
@@ -133,6 +138,14 @@ def test_clusterless_kde_local_chunks_share_tiled_density_kernels():
     )
     model["mark_reference"] = fit_mark_references(marks, kernel_scale=24.0)
     edges = np.arange(0.0, 60.0 + 1e-9, 0.01)
+    spike_counts = []
+    density_rows = clusterless_kde.kde_log_density_rows
+
+    def record(models, points, **kwargs):
+        spike_counts.append(np.shape(points)[0])
+        return density_rows(models, points, **kwargs)
+
+    monkeypatch.setattr(clusterless_kde, "kde_log_density_rows", record)
     compiles = []
     jax.clear_caches()
     for start in range(0, 6_000, 500):
@@ -147,11 +160,20 @@ def test_clusterless_kde_local_chunks_share_tiled_density_kernels():
                 row_slice=slice(start, start + 500),
                 **model,
             )
-        compiles.append([name for name in compiled if "kde_log_densities" in name])
+        compiles.append(
+            Counter(name for name in compiled if "kde_log_densities" in name)
+        )
     # The first chunk compiles the scaled pass; the 11 later chunks compile
     # only a few more repair sizes (8 when each flagged set had its own).
     assert compiles[0]
-    assert sum(len(names) for names in compiles[1:]) <= 5, compiles
+    later = sum(compiles[1:], Counter())
+    assert later["jit(_paired_log_space_kde_log_densities)"] <= 5, compiles
+    new_spike_counts = set(spike_counts[1:]) - {spike_counts[0]}
+    assert later["jit(_tiled_scaled_kde_log_densities)"] == len(new_spike_counts)
+    assert set(later) <= {
+        "jit(_paired_log_space_kde_log_densities)",
+        "jit(_tiled_scaled_kde_log_densities)",
+    }
 
 
 def test_repair_evaluates_each_model_at_its_own_flagged_points(monkeypatch):
