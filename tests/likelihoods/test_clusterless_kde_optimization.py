@@ -1,23 +1,25 @@
 """Vectorized clusterless KDE kernels and reductions against direct references.
 
 ``log_kde_distance`` against scipy's normal density, the scaled
-GEMM joint-intensity reduction against a float64-kernel logsumexp oracle, and the
+GEMM joint-intensity reduction against a float64 logsumexp oracle, and the
 degeneracy rules of ``_log_joint_from_log_marginal``.
 """
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from non_local_detector.likelihoods.clusterless_kde import (
-    _estimate_with_enc_chunking,
     _log_joint_from_log_marginal,
     log_kde_distance,
 )
 from non_local_detector.likelihoods.common import EPS, LOG_EPS
 from non_local_detector.likelihoods.mark_reference import MarkReference
-from tests.likelihoods._kde_reference import reference_log_position_kernel
+from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
+from tests.likelihoods._kde_reference import (
+    reference_log_joint_mark_intensity,
+    reference_log_position_kernel,
+)
 
 
 def test_log_kde_distance_matches_scipy():
@@ -43,7 +45,8 @@ class TestScaledGemmJointIntensity:
     """The scaled-GEMM reduction matches a logsumexp oracle for any mark dimension.
 
     Each spike's term is ``logaddexp(log joint intensity, log background)``; the
-    reduction must be exact wherever the intensity can change that term.
+    reduction must be exact wherever the intensity can change that term, with
+    any tiling.
     """
 
     @staticmethod
@@ -52,108 +55,89 @@ class TestScaledGemmJointIntensity:
         reference = MarkReference(
             np.zeros(dec_wf.shape[1]), np.full(dec_wf.shape[1], 50.0)
         )
-        return jnp.asarray(LOG_EPS + reference.log_density(np.asarray(dec_wf)))
-
-    @staticmethod
-    def _gemm_terms(
-        dec_wf, enc_wf, wf_std, logK_pos, log_w, occupancy, mean_rate, background
-    ):
-        n_enc = enc_wf.shape[0]
-        log_joint = _estimate_with_enc_chunking(
-            dec_wf,
-            enc_wf,
-            wf_std,
-            occupancy,
-            mean_rate,
-            logK_pos,
-            jnp.broadcast_to(log_w, (n_enc,)),
-            n_enc,
-            None,
-            background,
-        )
-        return jnp.logaddexp(log_joint, background[:, None])
-
-    @staticmethod
-    def _logsumexp_reference(
-        dec_wf, enc_wf, wf_std, logK_pos, log_w, occupancy, mean_rate, background
-    ):
-        """Independent logsumexp oracle for the per-spike terms."""
-        # Float64 Gaussian mark kernel from each pair's feature difference,
-        # shape (n_enc, n_dec).
-        std = np.asarray(wf_std, dtype=np.float64)
-        z = (
-            np.asarray(enc_wf, dtype=np.float64)[:, None, :]
-            - np.asarray(dec_wf, dtype=np.float64)[None, :, :]
-        ) / std
-        logK_mark = jnp.asarray(
-            -0.5 * np.sum(z**2, axis=-1) - np.sum(np.log(std * np.sqrt(2 * np.pi)))
-        )
-
-        def for_one_dec(wf_col):
-            return jax.nn.logsumexp(log_w + logK_pos + wf_col[:, None], axis=0)
-
-        log_marginal = jax.vmap(for_one_dec, in_axes=1)(logK_mark)
-        log_joint = jnp.where(
-            occupancy[None, :] > 0.0,
-            jnp.log(mean_rate) + log_marginal - jnp.log(occupancy)[None, :],
-            -jnp.inf,
-        )
-        return jnp.logaddexp(log_joint, background[:, None])
+        return LOG_EPS + reference.log_density(np.asarray(dec_wf))
 
     @staticmethod
     def _make_test_data(rng, n_enc, n_dec, n_pos, n_wf):
         """Create realistic test kernels from simulated spike data."""
-        enc_wf = jnp.array(rng.standard_normal((n_enc, n_wf)) * 50)
-        dec_wf = jnp.array(rng.standard_normal((n_dec, n_wf)) * 50)
-        wf_std = jnp.full(n_wf, 24.0)
-        enc_pos = jnp.array(rng.uniform(0, 200, (n_enc, 1)))
-        eval_pos = jnp.linspace(0, 200, n_pos)[:, None]
+        enc_wf = rng.standard_normal((n_enc, n_wf)) * 50
+        dec_wf = rng.standard_normal((n_dec, n_wf)) * 50
+        enc_pos = rng.uniform(0, 200, (n_enc, 1))
+        eval_pos = np.linspace(0, 200, n_pos)[:, None]
+        occupancy = np.ones(n_pos) * 0.01
+        return dec_wf, enc_wf, enc_pos, eval_pos, occupancy
 
-        logK_pos = log_kde_distance(eval_pos, enc_pos, jnp.array([3.5]))
-        log_w = -jnp.log(float(n_enc))
-        occupancy = jnp.ones(n_pos) * 0.01
-        background = TestScaledGemmJointIntensity._background(dec_wf)
-        return dec_wf, enc_wf, wf_std, logK_pos, log_w, occupancy, background
-
-    def _assert_matches(self, rng, n_enc, n_dec, n_pos, n_wf):
-        data = self._make_test_data(rng, n_enc, n_dec, n_pos, n_wf)
-        result = self._gemm_terms(*data[:6], 5.0, data[6])
-        reference = self._logsumexp_reference(*data[:6], 5.0, data[6])
-        max_diff = float(jnp.max(jnp.abs(result - reference)))
+    def _assert_matches(self, rng, n_enc, n_dec, n_pos, n_wf, tiling):
+        dec_wf, enc_wf, enc_pos, eval_pos, occupancy = self._make_test_data(
+            rng, n_enc, n_dec, n_pos, n_wf
+        )
+        background = self._background(dec_wf)
+        wf_std, pos_std = np.full(n_wf, 24.0), np.array([3.5])
+        result = nonlocal_log_terms(
+            dec_wf.astype(np.float32),
+            enc_wf.astype(np.float32),
+            enc_pos.astype(np.float32),
+            eval_pos.astype(np.float32),
+            wf_std,
+            pos_std,
+            np.log(occupancy).astype(np.float32),
+            5.0,
+            background.astype(np.float32),
+            **tiling,
+        )
+        reference = reference_log_joint_mark_intensity(
+            dec_wf,
+            enc_wf,
+            wf_std,
+            occupancy,
+            5.0,
+            reference_log_position_kernel(eval_pos, enc_pos, pos_std),
+            log_background=background,
+        )
+        max_diff = float(np.max(np.abs(result - reference)))
         assert max_diff < 1e-4, f"max abs diff {max_diff:.2e}"
 
     # At 8 features many intensities sit far below LOG_EPS; they still count.
     # Feature count does not select an approximation: 9D is exact too.
+    @pytest.mark.parametrize("tiling", TILINGS.values(), ids=TILINGS.keys())
     @pytest.mark.parametrize(
         ("seed", "n_enc", "n_dec", "n_pos", "n_wf"),
         [(42, 500, 50, 100, 4), (42, 500, 50, 100, 8), (900, 1000, 100, 200, 9)],
         ids=["4d", "8d", "9d"],
     )
-    def test_matches_logsumexp(self, seed, n_enc, n_dec, n_pos, n_wf):
-        self._assert_matches(np.random.default_rng(seed), n_enc, n_dec, n_pos, n_wf)
+    def test_matches_logsumexp(self, seed, n_enc, n_dec, n_pos, n_wf, tiling):
+        self._assert_matches(
+            np.random.default_rng(seed), n_enc, n_dec, n_pos, n_wf, tiling
+        )
 
     def test_matches_across_multiple_seeds(self):
         for seed in range(5):
-            self._assert_matches(np.random.default_rng(seed * 100), 1000, 100, 200, 4)
+            self._assert_matches(
+                np.random.default_rng(seed * 100), 1000, 100, 200, 4, {}
+            )
 
-    def test_zero_occupancy_bins_score_the_background(self):
+    @pytest.mark.parametrize("tiling", TILINGS.values(), ids=TILINGS.keys())
+    def test_zero_occupancy_bins_score_the_background(self, tiling):
         """A bin without support has zero intensity: the background explains it."""
         rng = np.random.default_rng(42)
         n_enc, n_dec, n_pos, n_wf = 100, 10, 20, 4
-        enc_wf = jnp.array(rng.standard_normal((n_enc, n_wf)) * 50)
-        dec_wf = jnp.array(rng.standard_normal((n_dec, n_wf)) * 50)
-        occupancy = jnp.ones(n_pos).at[5].set(0.0).at[15].set(0.0) * 0.01
-        background = self._background(dec_wf)
+        enc_wf = (rng.standard_normal((n_enc, n_wf)) * 50).astype(np.float32)
+        dec_wf = (rng.standard_normal((n_dec, n_wf)) * 50).astype(np.float32)
+        log_occupancy = np.full(n_pos, np.log(0.01), np.float32)
+        log_occupancy[[5, 15]] = -np.inf
+        background = self._background(dec_wf).astype(np.float32)
 
-        result = self._gemm_terms(
+        result = nonlocal_log_terms(
             dec_wf,
             enc_wf,
-            jnp.full(n_wf, 24.0),
-            jnp.zeros((n_enc, n_pos)),
-            -jnp.log(float(n_enc)),
-            occupancy,
+            rng.uniform(0, 20, (n_enc, 1)).astype(np.float32),
+            np.arange(n_pos, dtype=np.float32)[:, None],
+            np.full(n_wf, 24.0),
+            np.array([30.0]),
+            log_occupancy,
             5.0,
             background,
+            **tiling,
         )
 
         np.testing.assert_array_equal(result[:, 5], background)

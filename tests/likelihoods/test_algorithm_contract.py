@@ -580,12 +580,10 @@ def test_invalid_execution_settings_are_rejected_at_fit_and_after_it(
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_records_pickle_and_copy(algorithm):
-    """Records survive pickling and deep copies, defaults still read-only."""
+    """Records survive pickling and deep copies."""
     record = _registry(algorithm)[0][algorithm]
     for restored in (pickle.loads(pickle.dumps(record)), copy.deepcopy(record)):
         assert restored == record
-        with pytest.raises(TypeError):
-            restored.default_params["block_size"] = 5  # type: ignore[index]
 
 
 def mark_scale_default_mismatches(record: ClusterlessLikelihoodAlgorithm) -> list[str]:

@@ -258,3 +258,19 @@ def test_clusterless_prediction_evaluates_fitted_densities_in_its_block_size(
     assert model["occupancy_model"].block_size == 10_000
     assert {gpi.block_size for gpi in model["gpi_models"]} == {10_000}
     np.testing.assert_allclose(blocked, fitted, rtol=1e-5, atol=1e-4)
+
+
+@pytest.mark.parametrize("dtype", [np.int16, np.int32, np.int64])
+def test_integer_samples_with_a_zero_weight_match_float_samples(dtype):
+    """A zero-weight sample's 1D key is inf, which the samples' integer dtype
+    cannot hold; the keys are kept in a floating dtype instead."""
+    points = np.array([[0.0], [2.0], [5.5], [100.0]], dtype=np.float32)
+    weights = np.array([1.0, 1.0, 0.0, 1.0], dtype=np.float32)
+    samples = np.array([[1], [2], [3], [10]])
+    expected = common.kde_log_density(
+        common.KDEModel(std=1.0).fit(samples.astype(np.float32), weights), points
+    )
+    actual = common.kde_log_density(
+        common.KDEModel(std=1.0).fit(samples.astype(dtype), weights), points
+    )
+    np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))

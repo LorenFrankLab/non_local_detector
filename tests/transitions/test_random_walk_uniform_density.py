@@ -7,6 +7,7 @@ equal on a grid), so a uniform density is stationary.
 """
 
 import pickle
+from itertools import pairwise
 
 import jax.numpy as jnp
 import networkx as nx
@@ -22,6 +23,7 @@ from non_local_detector.transition_operators import (
     build_transition_operator,
 )
 from tests.conftest import set_place_grid
+from tests.models._detector_reference import balanced_kernel
 
 pytestmark = pytest.mark.unit
 
@@ -138,6 +140,78 @@ def test_uniform_density_stays_uniform_on_a_track_graph_with_unequal_bins():
         probability / (widths / widths.sum()), 1.0, rtol=0, atol=1e-8
     )
     assert_uniform_density_is_stationary(transition, widths)
+
+
+# Both sides are float64. The package scales until every row sums to one
+# within 1e-12 and the reference balances to 1e-14, so entries agree to about
+# 1e-12; a different scaling (truncating and normalizing rows) moves boundary
+# entries by 1e-2.
+REFERENCE_ATOL = 1e-10
+
+
+def test_zero_mean_walk_in_a_field_with_a_hole_is_the_balanced_gaussian():
+    """``diag(d) K diag(d)`` with unit row sums, ``K`` the Gaussian density of
+    the step between the centres of bins on the track, found by Sinkhorn
+    balancing instead of the package's fixed-point scaling."""
+    env = field_with_hole()
+    interior = env.is_track_interior_flat_
+    centers = env.place_bin_centers_[interior]
+    step = centers[None, :, :] - centers[:, None, :]
+    kernel = np.prod(norm.pdf(step, scale=np.sqrt(MOVEMENT_VAR)), axis=-1)
+    expected = np.zeros((interior.size, interior.size))
+    expected[np.ix_(interior, interior)] = balanced_kernel(
+        kernel, np.ones(interior.sum())
+    )
+
+    transition = RandomWalk().make_state_transition([env])
+
+    np.testing.assert_allclose(transition, expected, rtol=0, atol=REFERENCE_ATOL)
+
+
+def _track_distances(env: Environment) -> np.ndarray:
+    """Shortest distances along the track between bin centres, from the graph.
+
+    Each bin centre is placed on its edge at its Euclidean distance from the
+    edge's first node; a graph of the nodes and centres joined in order along
+    each edge gives the distances by Dijkstra.
+    """
+    centers = env.place_bin_centers_nodes_df_
+    graph = nx.Graph()
+    for node1, node2, data in env.track_graph.edges(data=True):
+        start = np.asarray(env.track_graph.nodes[node1]["pos"])
+        on_edge = centers[centers.edge_id == data["edge_id"]]
+        offsets = np.linalg.norm(
+            on_edge[["x_position", "y_position"]].to_numpy() - start, axis=1
+        )
+        points = [node1, *[("bin", index) for index in on_edge.index], node2]
+        positions = [0.0, *offsets, data["distance"]]
+        order = np.argsort(positions, kind="stable")
+        for a, b in pairwise(order):
+            graph.add_edge(points[a], points[b], length=positions[b] - positions[a])
+    lengths = dict(nx.all_pairs_dijkstra_path_length(graph, weight="length"))
+    bins = [("bin", index) for index in centers.index]
+    return np.array([[lengths[a][b] for b in bins] for a in bins])
+
+
+def test_zero_mean_walk_on_a_track_graph_is_the_volume_balanced_gaussian():
+    """``T = diag(d) K diag(w d)`` with unit row sums, ``K`` the Gaussian
+    density of the distance along the track and ``w`` each bin's width (its
+    edge's length over its number of bins), by Sinkhorn balancing."""
+    env = y_track()
+    assert env.is_track_interior_flat_.all()
+    edge_id = env.place_bin_centers_nodes_df_.edge_id.to_numpy()
+    edge_length = {
+        data["edge_id"]: data["distance"]
+        for _, _, data in env.track_graph.edges(data=True)
+    }
+    widths = np.array([edge_length[edge] / np.sum(edge_id == edge) for edge in edge_id])
+    kernel = norm.pdf(_track_distances(env), scale=np.sqrt(MOVEMENT_VAR))
+
+    transition = RandomWalk().make_state_transition([env])
+
+    np.testing.assert_allclose(
+        transition, balanced_kernel(kernel, widths), rtol=0, atol=REFERENCE_ATOL
+    )
 
 
 def test_disconnected_tracks_keep_their_mass():

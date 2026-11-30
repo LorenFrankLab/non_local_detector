@@ -17,13 +17,16 @@ from non_local_detector.likelihoods.common import (
     EPS,
     RATE_EPS_HZ,
     KDEModel,
+    get_position_at_time,
     kde_log_density,
     poisson,
+    snap_off_track_positions,
 )
 from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
+from non_local_detector.time_edges import decode_bin_centers
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import count_compilations
 
@@ -85,6 +88,21 @@ def predict_local(model, time, position, spike_times, row_slice=None):
     )
 
 
+def compile_occupancy_density(model, time, position, row_slice=None):
+    """Evaluate the occupancy density at a prediction's rows, as it does.
+
+    The occupancy model shares the tiled density pass with the units, so a
+    prediction that follows compiles only the Local likelihood's own kernels.
+    """
+    rows = slice(0, len(time)) if row_slice is None else row_slice
+    environment = model["environment"]
+    centers = decode_bin_centers(np.arange(len(time) + 1) * DT, rows.start, rows.stop)
+    points = snap_off_track_positions(
+        get_position_at_time(time, position, centers, environment), environment
+    )
+    kde_log_density(model["occupancy_model"], points)
+
+
 def local_kernel_compiles(compiled):
     """The Local likelihood's compiled kernels, without the occupancy density."""
     return [
@@ -99,6 +117,7 @@ def test_local_kernels_compile_independent_of_unit_count():
     for n_units in (8, 40):
         model, time, position, spike_times = fit(n_units, position_std=4.0)
         jax.clear_caches()
+        compile_occupancy_density(model, time, position)
         with count_compilations() as compiled:
             predict_local(model, time, position, spike_times)
         counts.append(len(local_kernel_compiles(compiled)))
@@ -126,6 +145,8 @@ def test_local_chunks_share_compiled_kernels():
     assert any(no_tail), no_tail
 
     jax.clear_caches()
+    for chunk in chunks:
+        compile_occupancy_density(model, time, position, chunk)
     with count_compilations() as compiled:
         for chunk in chunks:
             predict_local(model, time, position, spike_times, chunk)
@@ -155,10 +176,21 @@ def test_units_never_mix_in_the_batched_local_pass(monkeypatch):
     sizes = []
     scaled_pass = kernel_density._tiled_scaled_kde_log_densities
 
-    def record_sizes(points, tile_samples, *args, rows, batch_size):
-        sizes.append((points.shape[0], tile_samples.shape[0], rows, batch_size))
+    def record_sizes(
+        points, tile_samples, tile_weights, tile_model, counts, *args, rows, batch_size
+    ):
+        # The units' pass, not the occupancy model's.
+        if counts.shape[0] == 6:
+            sizes.append((points.shape[0], tile_samples.shape[0], rows, batch_size))
         return scaled_pass(
-            points, tile_samples, *args, rows=rows, batch_size=batch_size
+            points,
+            tile_samples,
+            tile_weights,
+            tile_model,
+            counts,
+            *args,
+            rows=rows,
+            batch_size=batch_size,
         )
 
     repairs = []
@@ -172,9 +204,9 @@ def test_units_never_mix_in_the_batched_local_pass(monkeypatch):
     builds = []
     build = kernel_density._GroupTiles.build
 
-    def record_build(*args, **kwargs):
-        builds.append(1)
-        return build(*args, **kwargs)
+    def record_build(samples, *args, **kwargs):
+        builds.append(len(samples))
+        return build(samples, *args, **kwargs)
 
     monkeypatch.setattr(kernel_density._GroupTiles, "build", record_build)
     monkeypatch.setattr(
@@ -184,8 +216,8 @@ def test_units_never_mix_in_the_batched_local_pass(monkeypatch):
     sizes.clear()
     builds.clear()
     full = predict_local(model, time, position, spike_times)
-    # The tiles are built once per predict call, not once per block.
-    assert len(builds) == 1
+    # The units' tiles are built once per predict call, not once per block.
+    assert builds.count(6) == 1
     assert [n_points for n_points, *_ in sizes] == [24_960, 24_960]
     for _, n_tiles, rows, batch_size in sizes:
         assert rows == 8_320
@@ -211,8 +243,8 @@ def test_local_workspace_stays_within_the_kernel_budget(
     monkeypatch, n_dims, x64, block_size
 ):
     """Each Local block of 180 units of 14 to 42,000 samples, at the sizes a
-    prediction calls its kernels with: the density pass's, the 1-D
-    bracketing keys' and the Poisson terms' workspace, arguments and outputs
+    prediction calls its kernels with: the density pass's (with its 1-D
+    bracketing keys) and the Poisson terms' workspace, arguments and outputs
     each fit the kernel budget, and
     a full block is at most the spike-count block. At ``block_size=300`` in
     float32 the spike-count block binds (23,296 rows, less than one row per
@@ -222,7 +254,6 @@ def test_local_workspace_stays_within_the_kernel_budget(
     module_of = {
         "_tiled_scaled_kde_log_densities": kernel_density,
         "_local_kde_log_likelihood": sorted_spikes_kde,
-        "_bracketing_keys": kernel_density,
     }
 
     def capture(name, result):
@@ -251,19 +282,14 @@ def test_local_workspace_stays_within_the_kernel_budget(
         scaled = capture(
             "_tiled_scaled_kde_log_densities",
             lambda points, *args, **kwargs: (
-                jnp.zeros((len(models), points.shape[0])),
-                jnp.zeros((len(models), points.shape[0]), bool),
+                jnp.zeros((args[3].shape[0], points.shape[0])),
+                jnp.zeros((args[3].shape[0], points.shape[0]), bool),
+                jnp.zeros((), bool),
             ),
         )
         local = capture(
             "_local_kde_log_likelihood",
             lambda log_marginals, *args: jnp.zeros(log_marginals.shape[1]),
-        )
-        bracketing = capture(
-            "_bracketing_keys",
-            lambda sorted_points, order, *args: (
-                (jnp.zeros((len(models), sorted_points.shape[0])),) * 2
-            ),
         )
         environment = Environment(
             place_bin_size=5.0, position_range=((0.0, 100.0),) * n_dims
@@ -303,18 +329,22 @@ def test_local_workspace_stays_within_the_kernel_budget(
                 + analysis.output_size_in_bytes
             )
 
+        def units_pass(args):
+            """A call of the units' pass, not the occupancy model's."""
+            return args[4].shape[0] == len(models)
+
         for args, kwargs in distinct("_tiled_scaled_kde_log_densities"):
-            assert args[0].shape[0] <= count_rows
+            if units_pass(args):
+                assert args[0].shape[0] <= count_rows
             assert footprint(scaled, args, kwargs) <= _KDE_BLOCK_KERNEL_BYTES
         for args, kwargs in distinct("_local_kde_log_likelihood"):
             assert footprint(local, args, kwargs) <= _KDE_BLOCK_KERNEL_BYTES
-        if n_dims == 1:
-            for args, kwargs in distinct("_bracketing_keys"):
-                assert footprint(bracketing, args, kwargs) <= _KDE_BLOCK_KERNEL_BYTES
         if block_size == 300 and not x64:
             # Whole point blocks lose fewer rows than there are blocks.
             largest = max(
-                args[0].shape[0] for args, _ in calls["_tiled_scaled_kde_log_densities"]
+                args[0].shape[0]
+                for args, _ in calls["_tiled_scaled_kde_log_densities"]
+                if units_pass(args)
             )
             assert largest > count_rows - count_rows // 200
 
@@ -396,9 +426,9 @@ def flags_from_scaled_pass(monkeypatch, models, points, log_floor):
     original = kernel_density._tiled_scaled_kde_log_densities
 
     def record(*args, **kwargs):
-        values, needs_log_space = original(*args, **kwargs)
+        values, needs_log_space, any_needs_log_space = original(*args, **kwargs)
         flags.append(np.asarray(needs_log_space))
-        return values, needs_log_space
+        return values, needs_log_space, any_needs_log_space
 
     with monkeypatch.context() as patch:
         patch.setattr(kernel_density, "_tiled_scaled_kde_log_densities", record)

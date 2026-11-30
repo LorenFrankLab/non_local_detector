@@ -21,12 +21,11 @@ from scipy.stats import norm
 import non_local_detector
 from non_local_detector.likelihoods.clusterless_kde import (
     _add_local_terms,
+    _add_log_mark_intensities,
     _encoding_tiles,
     _local_sizes,
+    _nonlocal_sizes,
     _spike_blocks,
-    block_estimate_log_joint_mark_intensity,
-    estimate_log_joint_mark_intensity,
-    log_kde_distance,
 )
 from non_local_detector.likelihoods.common import (
     LOG_EPS,
@@ -163,7 +162,7 @@ def local_log_intensity(
     )
     n_spikes = marks.shape[0]
     block_rows, group_blocks, group_tiles = _local_sizes(
-        [n_spikes], [int(n_tiles[0])], DENSITY_ROWS, int(n_tiles[0]), []
+        [n_spikes], [int(n_tiles[0])], DENSITY_ROWS, int(n_tiles[0])
     )
     blocks, (block_positions, block_log_occupancy) = _spike_blocks(
         [(0, marks, np.asarray(log_background), np.arange(n_spikes))],
@@ -185,6 +184,71 @@ def local_log_intensity(
         jnp.asarray(position_std),
         group_blocks=group_blocks,
         group_tiles=group_tiles,
+        indices_are_sorted=True,
+    )
+
+
+def nonlocal_log_intensity(
+    marks,
+    encoding_positions,
+    encoding_marks,
+    centers,
+    position_std,
+    waveform_std,
+    log_occupancy,
+    weights,
+    scale,
+    log_background,
+    *,
+    tiled,
+):
+    """Each spike's non-local term ``logaddexp(log intensity, log background)``.
+
+    One electrode through the non-local pass, each spike in a row of its own.
+    Tiled, it streams the position kernels in groups of at most
+    ``ENCODING_TILE`` samples and ``POSITION_TILE`` bins, with blocks of at
+    most ``DECODING_TILE`` spikes; untiled, it holds the electrode's position
+    factors and reduces every spike in one block.
+    """
+    tiles, electrodes, n_tiles = _encoding_tiles(
+        SpikeTimeOrder(),
+        [encoding_marks],
+        [encoding_positions],
+        [weights],
+        waveform_std,
+    )
+    n_spikes, n_bins = marks.shape[0], centers.shape[0]
+    dtype = jnp.result_type(jnp.float32, marks, centers)
+    block_rows, group_blocks, group_tiles = _nonlocal_sizes(
+        [n_spikes],
+        [int(n_tiles[0])],
+        DECODING_TILE if tiled else 10_000,
+        n_bins,
+        jnp.dtype(dtype).itemsize,
+        int(n_tiles[0]),
+        ENCODING_TILE if tiled else None,
+    )
+    blocks, _ = _spike_blocks(
+        [(0, marks, np.asarray(log_background), np.arange(n_spikes))],
+        n_spikes,
+        [marks.shape[1]],
+        block_rows,
+        pad_with_last=True,
+    )
+    return _add_log_mark_intensities(
+        jnp.zeros((n_spikes, n_bins), dtype),
+        blocks,
+        tiles,
+        electrodes,
+        jnp.asarray([scale]),
+        jnp.asarray(position_std),
+        jnp.asarray(centers),
+        jnp.asarray(log_occupancy),
+        widest_tiles=int(n_tiles[0]),
+        group_blocks=group_blocks,
+        group_tiles=group_tiles,
+        pos_tile_size=POSITION_TILE if tiled else None,
+        stream_positions=tiled,
         indices_are_sorted=True,
     )
 
@@ -395,35 +459,23 @@ def main():
                 joint_reference = np.logaddexp(
                     np.log(intensity), log_background64[:, None]
                 )
-            joint = block_estimate_log_joint_mark_intensity(
-                jnp.asarray(values["decoded_marks"]),
-                jnp.asarray(values["encoding_marks"]),
-                jnp.asarray(values["waveform_std"]),
-                jnp.asarray(intensity_occupancy),
-                scale,
-                block_size=DECODING_TILE,
-                enc_tile_size=ENCODING_TILE,
-                pos_tile_size=POSITION_TILE,
-                use_streaming=True,
-                encoding_positions=jnp.asarray(values["encoding_position"]),
-                position_eval_points=jnp.asarray(values["centers"]),
-                position_std=jnp.asarray(values["position_std"]),
-                encoding_weights=jnp.asarray(values["encoding_weights"]),
-                log_background=log_background,
-            )
-            joint_baseline = estimate_log_joint_mark_intensity(
-                jnp.asarray(values["decoded_marks"]),
-                jnp.asarray(values["encoding_marks"]),
-                jnp.asarray(values["waveform_std"]),
-                jnp.asarray(intensity_occupancy),
-                scale,
-                log_kde_distance(
-                    jnp.asarray(values["centers"]),
-                    jnp.asarray(values["encoding_position"]),
-                    jnp.asarray(values["position_std"]),
-                ),
-                encoding_weights=jnp.asarray(values["encoding_weights"]),
-                log_background=log_background,
+            with np.errstate(divide="ignore"):
+                log_intensity_occupancy = np.log(intensity_occupancy)
+            joint, joint_baseline = (
+                nonlocal_log_intensity(
+                    values["decoded_marks"],
+                    values["encoding_position"],
+                    values["encoding_marks"],
+                    values["centers"],
+                    values["position_std"],
+                    values["waveform_std"],
+                    log_intensity_occupancy,
+                    values["encoding_weights"],
+                    scale,
+                    log_background,
+                    tiled=tiled,
+                )
+                for tiled in (True, False)
             )
             mode["finished_joint_log_intensity"] = comparison(
                 joint, joint_reference, joint_baseline

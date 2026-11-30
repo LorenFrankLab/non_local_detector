@@ -1040,6 +1040,61 @@ def _aggregate_by_position_cell(
     return mean_position, cell_counts, cell_exposure
 
 
+def _spike_cell_counts(
+    support: EncodingSupport,
+    spike_times: Sequence[ArrayLike],
+    weights: np.ndarray,
+) -> Callable[[np.ndarray, int], np.ndarray]:
+    """Each neuron's weighted events summed into position cells, from its spikes.
+
+    ``EncodingSupport.event_counts`` at the support samples, summed into
+    cells, without the dense (n_neurons, n_samples) array: each spike's
+    unit event is split between its bracketing samples, which are always
+    support samples, so the cost scales with the number of spikes.
+
+    Parameters
+    ----------
+    support : EncodingSupport
+        The encoding support.
+    spike_times : sequence of array_like, each shape (n_spikes,)
+        Spike times of each neuron, in seconds.
+    weights : np.ndarray, shape (n_time_position,)
+        Dimensionless weight per position sample.
+
+    Returns
+    -------
+    counts : callable
+        Takes each support sample's position-cell index, shape
+        (n_support_samples,), and the number of cells, and returns the
+        weighted event counts, shape (n_neurons, n_cells) (see
+        ``_aggregate_by_position_cell``).
+    """
+    support_position = np.full(len(support.time), -1)
+    support_position[support.indices] = np.arange(len(support.indices))
+    events = []
+    for neuron_spike_times in spike_times:
+        _, left, right, fraction = support.event_basis(neuron_spike_times)
+        events.append(
+            (
+                support_position[left],
+                support_position[right],
+                (1 - fraction) * weights[left],
+                fraction * weights[right],
+            )
+        )
+
+    def counts(cell: np.ndarray, n_cells: int) -> np.ndarray:
+        return np.stack(
+            [
+                np.bincount(cell[left], weights=left_share, minlength=n_cells)
+                + np.bincount(cell[right], weights=right_share, minlength=n_cells)
+                for left, right, left_share, right_share in events
+            ]
+        )
+
+    return counts
+
+
 def make_spline_predict_matrix(
     design_info: "DesignInfo | TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
     position: jax.Array | np.ndarray,
@@ -2263,29 +2318,17 @@ def fit_sorted_spikes_glm_encoding_model(
     # The spline is defined on the track's 1-D bin edges, as the KDE fits and
     # the prediction path use linear position.
     encoding_positions = environment.decoding_position(position[support.indices])
-    if len(support.indices) and len(spike_times):
-        event_counts = np.stack(
-            [
-                np.asarray(support.event_counts(neuron_spike_times, weights))[
-                    support.indices
-                ]
-                for neuron_spike_times in spike_times
-            ]
-        ).reshape(len(spike_times), -1)
-        exposure = exposure_weights[support.indices]
-    else:
-        event_counts = np.zeros((len(spike_times), 0))
-        exposure = np.zeros(0)
     emission_design_info, coefficients, interior_rates = fit_rate_maps(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        event_counts,
-        exposure,
+        _spike_cell_counts(support, spike_times, weights),
+        exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
         l2_penalty=l2_penalty,
+        n_maps=len(spike_times),
     )
     place_fields = (
         jnp.zeros((len(spike_times), is_track_interior.shape[0]))

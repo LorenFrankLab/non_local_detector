@@ -19,7 +19,7 @@ import jax.numpy as jnp
 import numpy as np
 import psutil
 
-from non_local_detector.likelihoods import clusterless_kde, common
+from non_local_detector.likelihoods import common
 
 
 def bucket_size(size, policy):
@@ -55,10 +55,9 @@ def main():
     rng = np.random.default_rng(7351)
     fixtures = []
     # Ragged sample and evaluation sizes span neighbouring bucket boundaries.
-    for samples, evaluations, marks in zip(
+    for samples, evaluations in zip(
         [0, 61, 63, 65, 127, 129, 131],
         [0, 97, 100, 103, 199, 201, 203],
-        [0, 1, 2, 3, 5, 11, 19],
         strict=True,
     ):
         fixtures.append(
@@ -66,12 +65,6 @@ def main():
                 "samples": rng.normal(size=(samples, 2)).astype(dtype),
                 "evaluations": rng.normal(size=(evaluations, 2)).astype(dtype),
                 "weights": rng.uniform(0, 2, samples).astype(dtype),
-                "encoding_marks": rng.normal(size=(samples, 4)).astype(dtype),
-                "decoding_marks": rng.normal(size=(marks, 4)).astype(dtype),
-                "log_position_kernel": np.log(
-                    rng.uniform(0, 0.4, (samples, 1024))
-                ).astype(dtype),
-                "occupancy": rng.uniform(0.02, 0.5, 1024).astype(dtype),
             }
         )
     policies = ["exact", "power2", "multiple256", "sqrt2"]
@@ -79,44 +72,19 @@ def main():
     for policy in policies:
         calls[policy], shapes[policy], input_bytes[policy] = [], [], 0
         for f in fixtures:
-            n_samples, n_eval, n_marks = map(
-                len, [f["samples"], f["evaluations"], f["decoding_marks"]]
-            )
-            ns, ne, nm = [
-                bucket_size(size, policy) for size in [n_samples, n_eval, n_marks]
-            ]
-            s, e, w, em, dm, pk, occ = (
+            n_samples, n_eval = map(len, [f["samples"], f["evaluations"]])
+            ns, ne = [bucket_size(size, policy) for size in [n_samples, n_eval]]
+            s, e, w = (
                 padded(f["samples"], ns),
                 padded(f["evaluations"], ne),
                 padded(f["weights"], ns),
-                padded(f["encoding_marks"], ns),
-                padded(f["decoding_marks"], nm),
-                padded(f["log_position_kernel"], ns),
-                jnp.asarray(f["occupancy"]),
             )
-            input_bytes[policy] += sum(x.nbytes for x in [s, e, w, em, dm, pk, occ])
-            shapes[policy].append([ns, ne, nm])
-            calls[policy].extend(
-                [
-                    lambda e=e, s=s, w=w, n=n_eval: common.kde(
-                        e, s, jnp.ones(2, dtype=dtype), w
-                    )[:n],
-                    lambda dm=dm, em=em, occ=occ, pk=pk, w=w, n=n_marks: (
-                        clusterless_kde.block_estimate_log_joint_mark_intensity(
-                            dm,
-                            em,
-                            jnp.ones(4, dtype=dtype),
-                            occ,
-                            5.0,
-                            pk,
-                            block_size=10000,
-                            encoding_weights=w,
-                            log_background=jnp.full(
-                                len(dm), common.LOG_EPS, dtype=dtype
-                            ),
-                        )[:n]
-                    ),
-                ]
+            input_bytes[policy] += sum(x.nbytes for x in [s, e, w])
+            shapes[policy].append([ns, ne])
+            calls[policy].append(
+                lambda e=e, s=s, w=w, n=n_eval: common.kde(
+                    e, s, jnp.ones(2, dtype=dtype), w
+                )[:n]
             )
     report, outputs = {}, {}
     for policy in policies:
@@ -126,9 +94,6 @@ def main():
         report[policy] = {
             "compile_plus_first_seconds": time.perf_counter() - start,
             "kde_executable_shapes": common.kde._cache_size(),
-            "marked_executable_shapes": (
-                clusterless_kde.estimate_log_joint_mark_intensity._cache_size()
-            ),
             "shapes": shapes[policy],
             "resident_input_bytes": input_bytes[policy],
             "warm_seconds": [],
@@ -153,7 +118,7 @@ def main():
         Path(module.__file__).name: hashlib.sha256(
             Path(module.__file__).read_bytes()
         ).hexdigest()
-        for module in [common, clusterless_kde]
+        for module in [common]
     }
     args.output.mkdir(parents=True, exist_ok=True)
     np.savez(

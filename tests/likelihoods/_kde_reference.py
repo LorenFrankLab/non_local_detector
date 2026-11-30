@@ -1,8 +1,8 @@
 """Float64 references for the clusterless KDE joint mark intensity.
 
 They use NumPy and SciPy only, never the package's kernels, so a test that
-compares ``estimate_log_joint_mark_intensity`` (or its blocked, tiled and
-streaming forms) against them checks the reduction itself.
+compares the non-local reduction (see ``_kde_nonlocal``), with any tiling,
+against them checks the reduction itself.
 """
 
 import numpy as np
@@ -39,11 +39,10 @@ def _log_terms(
     waveform_stds: ArrayLike,
     log_position_distance: ArrayLike,
     encoding_weights: ArrayLike | None,
-) -> tuple[NDArray[np.float64], NDArray[np.float64], NDArray[np.float64]]:
-    """Log mark kernels, weighted log position kernels and ``(m_e - m) / std**2``.
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    """Log mark kernels and weighted log position kernels.
 
-    Shapes ``(n_encoding, n_decoding)``, ``(n_encoding, n_bins)`` and
-    ``(n_encoding, n_decoding, n_features)``.
+    Shapes ``(n_encoding, n_decoding)`` and ``(n_encoding, n_bins)``.
     """
     decoding = np.asarray(decoding_features, np.float64)
     encoding = np.asarray(encoding_features, np.float64)
@@ -57,7 +56,7 @@ def _log_terms(
     with np.errstate(divide="ignore"):  # zero weights drop out as -inf
         log_weights = np.log(weights) - np.log(weights.sum() or 1.0)
     log_position = np.asarray(log_position_distance, np.float64) + log_weights[:, None]
-    return log_mark, log_position, (encoding[:, None] - decoding[None]) / stds**2
+    return log_mark, log_position
 
 
 def reference_log_joint_mark_intensity(
@@ -99,7 +98,7 @@ def reference_log_joint_mark_intensity(
     occupancy = np.asarray(occupancy, np.float64)
     log_marginal = np.full((n_decoding, occupancy.shape[0]), -np.inf)
     if np.shape(encoding_features)[0] > 0:
-        log_mark, log_position, _ = _log_terms(
+        log_mark, log_position = _log_terms(
             decoding_features,
             encoding_features,
             waveform_stds,
@@ -121,60 +120,3 @@ def reference_log_joint_mark_intensity(
     if log_background is None:
         return log_joint
     return np.logaddexp(log_joint, np.asarray(log_background, np.float64)[:, None])
-
-
-def reference_log_joint_mark_intensity_gradient(
-    decoding_features: ArrayLike,
-    encoding_features: ArrayLike,
-    waveform_stds: ArrayLike,
-    occupancy: ArrayLike,
-    mean_rate: float,
-    log_position_distance: ArrayLike,
-    *,
-    log_background: ArrayLike,
-    encoding_weights: ArrayLike | None = None,
-) -> NDArray[np.float64]:
-    """Gradient of the summed estimator output over the decoding marks.
-
-    ``d logaddexp(log I, b) / dm = I / (I + B) * d log I / dm``, where
-    ``d log I / dm`` is the posterior mean over encoding spikes of
-    ``(m_e - m) / std**2``; zero where the intensity is zero.
-
-    Parameters
-    ----------
-    Same as ``reference_log_joint_mark_intensity``; ``log_background`` is
-    required.
-
-    Returns
-    -------
-    gradient : np.ndarray, shape (n_decoding_spikes, n_features)
-    """
-    log_intensity = reference_log_joint_mark_intensity(
-        decoding_features,
-        encoding_features,
-        waveform_stds,
-        occupancy,
-        mean_rate,
-        log_position_distance,
-        encoding_weights=encoding_weights,
-    )
-    log_mark, log_position, mark_score = _log_terms(
-        decoding_features,
-        encoding_features,
-        waveform_stds,
-        log_position_distance,
-        encoding_weights,
-    )
-    # (n_encoding, n_decoding, n_bins) log terms of each intensity.
-    log_terms = log_mark[:, :, None] + log_position[:, None, :]
-    with np.errstate(invalid="ignore"):  # all -inf terms: no intensity
-        posterior = np.exp(log_terms - logsumexp(log_terms, axis=0))
-        d_log_intensity = np.einsum("erp,erd->rpd", posterior, mark_score)
-    share = np.exp(
-        log_intensity
-        - np.logaddexp(log_intensity, np.asarray(log_background, np.float64)[:, None])
-    )
-    contribution = np.where(
-        (share > 0)[..., None], share[..., None] * d_log_intensity, 0.0
-    )
-    return contribution.sum(axis=1)

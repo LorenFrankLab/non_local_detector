@@ -4,12 +4,11 @@ import copy
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, TypeVar, cast
+from typing import Any, NamedTuple, TypeVar, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.typing import NDArray
 
 from non_local_detector._jax_typing import finfo, optimization_barrier
 from non_local_detector._validation import validate_weights
@@ -17,7 +16,6 @@ from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common.numerics import LOG_EPS
 from non_local_detector.likelihoods.common.padding import (
     pad_rows,
-    padded_index,
     padded_repair_count,
     padded_sample_count,
     padded_tile_count,
@@ -240,48 +238,6 @@ def block_kde(
         for start in range(0, n_eval_points, block_size)
     ]
     return jnp.concatenate(blocks)
-
-
-def padded_samples(
-    spike_time_order: "SpikeTimeOrder",
-    samples: np.ndarray | jax.Array,
-    weights: np.ndarray | jax.Array | None,
-    count: Callable[[int], int] = padded_sample_count,
-) -> tuple[jax.Array, jax.Array]:
-    """Device KDE samples and weights padded with zero-weight rows, once per prediction.
-
-    Zero-weight samples add nothing to weighted kernel sums, so electrodes with
-    nearby encoding sizes share compiled kernels.
-
-    Parameters
-    ----------
-    spike_time_order : SpikeTimeOrder
-        The prediction's preparation cache; results are reused per source arrays.
-    samples : array, shape (n_samples, n_dims)
-        Samples to pad: positions or waveform features.
-    weights : array, shape (n_samples,), or None
-        None means uniform weights.
-    count : callable, optional
-        Padded size for a sample count, by default ``padded_sample_count``.
-
-    Returns
-    -------
-    samples, weights : jax.Array, shape (n_padded, n_dims) and (n_padded,)
-    """
-
-    def build() -> tuple[jax.Array, jax.Array]:
-        n_samples = count(np.shape(samples)[0])
-        sample_weights = (
-            np.ones(np.shape(samples)[0]) if weights is None else np.asarray(weights)
-        )
-        return (
-            jnp.asarray(pad_rows(samples, n_samples)),
-            jnp.asarray(pad_rows(sample_weights, n_samples)),
-        )
-
-    return spike_time_order.memo(
-        f"padded_samples:{count.__name__}", (samples, weights), build
-    )
 
 
 # Up to this many evaluation blocks are traced individually: faster on CPU
@@ -828,10 +784,11 @@ def kde_log_density(model: KDEModel, points: jax.Array | np.ndarray) -> jax.Arra
     No samples or zero total weight gives ``-inf`` at every point, unlike
     :func:`log_kde`, which returns the finite floor ``LOG_EPS``.
 
-    Runs outside jit. One compiled pass scales each point by an upper bound
-    on its largest log kernel, exact for 1D points; points whose pass could
-    have lost mass are then evaluated in log space (see
-    :func:`_scaled_kde_log_density`).
+    Runs outside jit, as :func:`kde_log_densities` does for one model: one
+    compiled pass scales each point by an upper bound on its largest log
+    kernel, exact for 1D points, and points whose pass could have lost mass
+    are then evaluated in log space. Custom subclasses keep their own
+    ``predict_log``.
 
     Parameters
     ----------
@@ -846,118 +803,14 @@ def kde_log_density(model: KDEModel, points: jax.Array | np.ndarray) -> jax.Arra
         Log density at each point.
     """
     if type(model) is KDEModel:
-        if model.samples_ is None:
-            msg = "This KDE instance is not fitted yet."
-            raise RuntimeError(msg)
-        assert model.weights_ is not None  # set together with samples_ in fit
-        points = jnp.asarray(points)
-        if points.ndim == 1:
-            points = points[:, None]
-        return true_kde_log_density(
-            points,
-            model.samples_,
-            as_std_array(model.std, points.shape[1]),
-            points.shape[0] if model.block_size is None else model.block_size,
-            model.weights_,
-            _sorted_sample_keys(points, model.samples_, model.weights_),
-        )
+        (values,) = kde_log_densities([model], points)
+        return values
     # Preserve custom KDE subclasses' predict_log implementations.
     values = model.predict_log(cast(jax.Array, points))
     total = jnp.sum(cast(jax.Array, model.weights_))
     return jnp.where(
         jnp.isnan(total), jnp.nan, jnp.where(total > 0.0, values, -jnp.inf)
     )
-
-
-def true_kde_log_density(
-    points: jax.Array,
-    samples: jax.Array,
-    std: jax.Array,
-    block_size: int,
-    weights: jax.Array,
-    keys: jax.Array | None = None,
-    *,
-    n_valid: int | None = None,
-) -> jax.Array:
-    """Return the true log density of fitted KDE leaves, outside jit.
-
-    One compiled scaled pass (see :func:`_scaled_kde_log_density`), then the
-    flagged points in log space. Without ``keys`` points are scaled by the
-    kernel's peak, which suits points expected near the samples.
-
-    Parameters
-    ----------
-    points : jax.Array, shape (n_points, n_dims)
-        Evaluation points.
-    samples : jax.Array, shape (n_samples, n_dims)
-        KDE sample positions.
-    std : jax.Array, shape (n_dims,)
-        Kernel bandwidth in each dimension.
-    block_size : int
-        Evaluation points per block.
-    weights : jax.Array, shape (n_samples,)
-        Sample weights.
-    keys : jax.Array, shape (n_samples,), optional
-        From :func:`_sorted_sample_keys`.
-    n_valid : int, optional
-        Number of leading rows of ``points`` that are evaluation points. The
-        rows after them are padding: they keep their scaled-pass values,
-        which may be wrong or ``-inf``, and are never re-evaluated in log
-        space. By default every row is an evaluation point.
-
-    Returns
-    -------
-    log_density : jax.Array, shape (n_points,)
-    """
-    values, needs_log_space = _compiled_scaled_kde_log_density(
-        points, samples, std, block_size, weights, keys
-    )
-    needs_log_space = np.asarray(needs_log_space)
-    if n_valid is not None:
-        needs_log_space = needs_log_space & (np.arange(needs_log_space.size) < n_valid)
-    return _repair_in_log_space(
-        values, needs_log_space, points, samples, std, block_size, weights
-    )
-
-
-def _repair_in_log_space(
-    values: jax.Array,
-    needs_log_space: NDArray[np.bool_],
-    points: jax.Array,
-    samples: jax.Array,
-    std: jax.Array,
-    block_size: int,
-    weights: jax.Array,
-) -> jax.Array:
-    """Replace the flagged points of a scaled pass with log-space values.
-
-    The flagged points are gathered and written back through an index padded
-    to few sizes (see ``padded_index``), so repairs of different numbers of
-    points share compiled kernels; the padding's writes are dropped.
-
-    Parameters
-    ----------
-    values : jax.Array, shape (n_points,)
-        Log densities from the scaled pass.
-    needs_log_space : np.ndarray of bool, shape (n_points,)
-        Points to recompute in log space.
-    points, samples, std, block_size, weights
-        The pass's inputs.
-
-    Returns
-    -------
-    log_density : jax.Array, shape (n_points,)
-    """
-    if not needs_log_space.any():
-        return values
-    index = np.flatnonzero(needs_log_space)
-    gather = padded_index(index)
-    exact = _compiled_log_space_kde_log_density(
-        points[gather], samples, std, block_size, weights
-    )
-    # Out-of-range targets drop the padding's writes.
-    scatter = np.where(np.arange(gather.size) < index.size, gather, values.shape[0])
-    return values.at[scatter].set(exact, mode="drop")
 
 
 def kde_log_densities(
@@ -970,9 +823,8 @@ def kde_log_densities(
     ``_KDE_SAMPLE_TILE`` samples (zero-weight padding rows add no mass), so
     the kernels compile for the total number of tiles, not for each model's
     sample count; flagged points are then evaluated in log space in one
-    more tiled pass (see :func:`_tiled_kde_log_densities`). Values match
-    ``kde_log_density`` to rounding. Runs outside jit; custom subclasses use
-    ``kde_log_density``.
+    more tiled pass (see :func:`_tiled_kde_log_densities`). Runs outside
+    jit; custom subclasses use their own ``predict_log``.
 
     Parameters
     ----------
@@ -1054,10 +906,10 @@ def kde_log_density_rows(
 
 
 # (model, point) arrays the tiled pass holds at once, in units of the float
-# itemsize. 1-D: the per-point scale and two more temporaries, the two
-# bracketing keys, the values and the flags (measured 6.3 on CPU in float32
-# and float64); 2-D and up: one temporary, the values and the flags
-# (measured 2.3).
+# itemsize. 1-D: the key search's counts and the two bracketing keys it
+# finds, the per-point scale and its temporaries, the values and the flags
+# (measured 6.3 on CPU in float32, 4.2 in float64); 2-D and up: one
+# temporary, the values and the flags (measured 2.3 and 2.2).
 _PASS_POINT_ARRAYS_1D = 7
 _PASS_POINT_ARRAYS = 3
 
@@ -1267,84 +1119,6 @@ def _kde_log_density_list(
     return results
 
 
-def log_space_kde_log_density(
-    points: jax.Array,
-    samples: jax.Array,
-    std: jax.Array,
-    block_size: int,
-    weights: jax.Array,
-) -> jax.Array:
-    """Return the true log density evaluated entirely in log space.
-
-    Re-evaluates the points a scaled pass flags; traced callers use it
-    directly.
-    """
-    if points.shape[0] == 0:
-        return jnp.full((0,), LOG_EPS)
-    values = _traced_block_log_kde(points, samples, std, block_size, weights)
-    total = jnp.sum(weights)
-    return jnp.where(
-        jnp.isnan(total), jnp.nan, jnp.where(total > 0.0, values, -jnp.inf)
-    )
-
-
-def _sorted_sample_keys(
-    points: jax.Array, samples: jax.Array | np.ndarray, weights: jax.Array
-) -> jax.Array | None:
-    """Sorted 1D sample positions for :func:`_kde_log_scale`, or None.
-
-    Samples without positive weight become ``inf``, which sorts last. The
-    sort runs on the host: for 4k-20k elements XLA's GPU sort took 0.7-1.6 s
-    to compile for each size (A100, JAX 0.9.0).
-
-    Parameters
-    ----------
-    points : array, shape (n_points, n_dims)
-        Evaluation points; only their dimensionality is used.
-    samples : array, shape (n_samples, n_dims)
-        KDE sample positions.
-    weights : array, shape (n_samples,)
-        Sample weights; samples without positive weight sort last.
-
-    Returns
-    -------
-    keys : jax.Array, shape (n_samples,), or None
-        None unless the points are 1D and there are samples.
-    """
-    if points.shape[1] != 1 or samples.shape[0] == 0:
-        return None
-    samples = np.asarray(samples)
-    keys = np.where(np.asarray(weights) > 0, samples[:, 0], np.inf)
-    return jnp.asarray(np.sort(keys.astype(samples.dtype, copy=False)))
-
-
-def _nearest_sample_log_kernel(
-    points: jax.Array, keys: jax.Array, std: jax.Array
-) -> jax.Array:
-    """Each 1D point's largest log kernel, at its nearest key by binary search.
-
-    Parameters
-    ----------
-    points : jax.Array, shape (n_points, 1)
-        Evaluation points.
-    keys : jax.Array, shape (n_samples,)
-        Sorted positions of the samples with positive weight, ``inf`` for
-        the rest.
-    std : jax.Array, shape (1,)
-        Kernel standard deviation.
-
-    Returns
-    -------
-    log_kernel : jax.Array, shape (n_points,)
-        ``-inf`` where no key is finite.
-    """
-    index = jnp.searchsorted(keys, points[:, 0])
-    last = keys.shape[0] - 1
-    left = keys[jnp.clip(index - 1, 0, last)]
-    right = keys[jnp.clip(index, 0, last)]
-    return _nearer_key_log_kernel(points[:, 0], left, right, std)
-
-
 def _nearer_key_log_kernel(
     points: jax.Array, left: jax.Array, right: jax.Array, std: jax.Array
 ) -> jax.Array:
@@ -1356,7 +1130,7 @@ def _nearer_key_log_kernel(
         Evaluation coordinates.
     left, right : jax.Array, shape (..., n_points)
         The keys just below and at or above each point, as
-        :func:`_nearest_sample_log_kernel` finds them; ties go left.
+        :func:`_bracketing_keys` finds them; ties go left.
     std : jax.Array, shape (1,)
         Kernel standard deviation.
 
@@ -1373,9 +1147,9 @@ def _sorted_model_keys(
 ) -> list[np.ndarray]:
     """Each model's sorted 1D keys for :func:`_bracketing_keys`, on the host.
 
-    As :func:`_sorted_sample_keys` per model, in the samples' common dtype (a
-    floating one for integer samples): samples without positive weight are
-    ``inf``.
+    In the samples' common dtype, or a floating one for integer samples,
+    which cannot hold ``inf``: samples without positive weight are ``inf``,
+    which sorts last.
 
     Parameters
     ----------
@@ -1410,7 +1184,7 @@ def _bracketing_keys(
 ) -> tuple[jax.Array, jax.Array]:
     """Each model's sorted 1D keys just below and at or above each point, on the device.
 
-    The neighbours :func:`_nearest_sample_log_kernel` finds, for several
+    The neighbours that set each point's exact 1D scale, for several
     models at once. A point's index among a model's sorted keys is the
     number of its keys below the point: a running count, over the sorted
     points, of where each key falls among them (one search per key, and an
@@ -1425,9 +1199,9 @@ def _bracketing_keys(
         The position of each sorted point among the points.
     keys : jax.Array, shape (n_keys,)
         Every model's sorted keys (see :func:`_sorted_model_keys`), model
-        after model; at least one.
+        after model, then any padding keys; at least one.
     key_model : jax.Array of int32, shape (n_keys,)
-        Each key's model.
+        Each key's model; ``n_models`` for padding keys, which are dropped.
     key_start, key_count : jax.Array of int32, shape (n_models,)
         Each model's first key and number of keys.
 
@@ -1441,7 +1215,7 @@ def _bracketing_keys(
     below = (
         jnp.zeros((n_models, n_points + 1), jnp.int32)
         .at[key_model, where]
-        .add(1, indices_are_sorted=True)
+        .add(1, indices_are_sorted=True, mode="drop")
     )
     index = jnp.cumsum(below, axis=1)[:, :n_points]
     last = (key_count - 1)[:, None]
@@ -1453,35 +1227,6 @@ def _bracketing_keys(
         return jnp.zeros_like(in_sorted_order).at[:, order].set(in_sorted_order)
 
     return neighbour(index - 1), neighbour(index)
-
-
-def _kde_log_scale(
-    points: jax.Array, std: jax.Array, keys: jax.Array | None = None
-) -> jax.Array:
-    """Per-point upper bound on the largest log kernel over positive weights.
-
-    With sorted 1D ``keys`` (:func:`_sorted_sample_keys`) the nearest
-    positive-weight sample gives the exact maximum. Otherwise, and for points
-    with no finite bound (no positive weights, infinite coordinates), the
-    bound is the kernel's peak.
-
-    Parameters
-    ----------
-    points : jax.Array, shape (n_points, n_dims)
-        Evaluation points.
-    std : jax.Array, shape (n_dims,)
-        Kernel standard deviation in each dimension.
-    keys : jax.Array, shape (n_samples,), optional
-        Sorted 1D sample keys; None bounds by the kernel's peak.
-
-    Returns
-    -------
-    log_scale : jax.Array, shape (n_points,)
-    """
-    peak = _kernel_log_peak(std)
-    if keys is None:
-        return jnp.full(points.shape[0], peak)
-    return _bounded_log_scale(_nearest_sample_log_kernel(points, keys, std), peak)
 
 
 def _kernel_log_peak(std: jax.Array) -> jax.Array:
@@ -1497,118 +1242,6 @@ def _bounded_log_scale(scale: jax.Array, peak: jax.Array) -> jax.Array:
     return jax.lax.stop_gradient(jnp.where(jnp.isfinite(scale), scale, peak))
 
 
-def _scaled_kde_log_density(
-    points: jax.Array,
-    samples: jax.Array,
-    std: jax.Array,
-    block_size: int,
-    weights: jax.Array,
-    keys: jax.Array | None = None,
-) -> tuple[jax.Array, jax.Array]:
-    """Return the true log density in one pass per block, each point scaled first.
-
-    Each point's log kernels are shifted by :func:`_kde_log_scale` before
-    exponentiating, then summed by a weighted product as the probability-space
-    KDE does. Weights enter relative to the largest, so neither weights nor
-    their sum overflow. A term is lost only if it flushes below ``tiny``;
-    points whose scaled sum is small enough for that to matter are flagged.
-    Log space (:func:`log_kde`) offsets each point by its largest weighted
-    term, which recovers what either scale loses.
-
-    Parameters
-    ----------
-    points : jax.Array, shape (n_points, n_dims)
-        Evaluation points.
-    samples : jax.Array, shape (n_samples, n_dims)
-        KDE sample positions.
-    std : jax.Array, shape (n_dims,)
-        Kernel bandwidth in each dimension.
-    block_size : int
-        Evaluation points per block.
-    weights : jax.Array, shape (n_samples,)
-        Sample weights.
-    keys : jax.Array, shape (n_samples,), optional
-        Sorted 1D keys for an exact per-point scale; None scales by the
-        kernel's peak.
-
-    Returns
-    -------
-    log_density : jax.Array, shape (n_points,)
-    needs_log_space : jax.Array, shape (n_points,)
-        The flagged points, which callers re-evaluate in log space.
-    """
-    n_points = points.shape[0]
-    if n_points == 0:
-        return jnp.full((0,), LOG_EPS), jnp.zeros((0,), bool)
-    if samples.shape[0] == 0:
-        return jnp.full(n_points, -jnp.inf), jnp.zeros(n_points, bool)
-    std = as_std_array(std, points.shape[1])
-    active = weights > 0
-    relative_weights, _, relative_total = _relative_weights(weights)
-    safe_relative_total = jnp.where(relative_total > 0, relative_total, 1.0)
-
-    scale = _kde_log_scale(points, std, keys)
-
-    def block_values(block: tuple[jax.Array, jax.Array]) -> tuple[jax.Array, jax.Array]:
-        block_points, block_scale = block
-        log_kernel = _log_kernel_matrix(block_points, samples, std)
-        scaled = jnp.matmul(
-            relative_weights,
-            jnp.exp(
-                jnp.where(active[:, None], log_kernel - block_scale[None, :], -jnp.inf)
-            ),
-            precision=jax.lax.Precision.HIGHEST,
-        )
-        # Normalize before adding the scale, as the tiled kernel does. A NaN
-        # sum (NaN points or samples) stays NaN.
-        average = scaled / safe_relative_total
-        defined = (average > 0) | jnp.isnan(average)
-        values = jnp.where(
-            defined,
-            block_scale + jnp.log(jnp.where(defined, average, 1.0)),
-            -jnp.inf,
-        )
-        lost = (
-            samples.shape[0] * finfo(scaled.dtype).tiny / (4 * finfo(scaled.dtype).eps)
-        )
-        needs_log_space = scaled < lost
-        return values, needs_log_space
-
-    rows = min(_kde_block_rows(block_size, points, samples, std, weights), n_points)
-    n_blocks = -(-n_points // rows)
-    padding = n_blocks * rows - n_points
-    # Edge padding repeats the last point, so padded rows flag nothing new.
-    values, needs_log_space = jax.lax.map(
-        block_values,
-        (
-            jnp.pad(points, ((0, padding), (0, 0)), mode="edge").reshape(
-                n_blocks, rows, -1
-            ),
-            jnp.pad(scale, (0, padding), mode="edge").reshape(n_blocks, rows),
-        ),
-    )
-    total = jnp.sum(weights)
-    values = jnp.where(
-        jnp.isnan(total),
-        jnp.nan,
-        jnp.where(total > 0.0, values.reshape(-1)[:n_points], -jnp.inf),
-    )
-    return values, needs_log_space.reshape(-1)[:n_points] & (total > 0.0)
-
-
-@partial(jax.jit, static_argnames=("block_size",))
-def _compiled_scaled_kde_log_density(
-    points: jax.Array,
-    samples: jax.Array,
-    std: jax.Array,
-    block_size: int,
-    weights: jax.Array,
-    keys: jax.Array | None,
-) -> tuple[jax.Array, jax.Array]:
-    """Compute the scaled pass for :func:`kde_log_density`, which repairs on the host."""
-    return _scaled_kde_log_density(points, samples, std, block_size, weights, keys)
-
-
 # Samples per tile of a batched pass (see kde_log_densities). Each model's
 # samples are cut into tiles of this many rows, the last padded with
 # zero-weight rows, so a pass over models of any mix of sample counts has one
@@ -1616,9 +1249,34 @@ def _compiled_scaled_kde_log_density(
 _KDE_SAMPLE_TILE = 256
 
 
+class _HostTiles(NamedTuple):
+    """Models' samples cut into tiles, on the host.
+
+    Attributes
+    ----------
+    samples : np.ndarray, shape (n_tiles, _KDE_SAMPLE_TILE, n_dims)
+    weights : np.ndarray, shape (n_tiles, _KDE_SAMPLE_TILE)
+        Zero on padding rows.
+    model : np.ndarray of int32, shape (n_tiles,)
+        The model of each tile, nondecreasing.
+    """
+
+    samples: np.ndarray
+    weights: np.ndarray
+    model: np.ndarray
+
+
+class _DeviceTiles(NamedTuple):
+    """:class:`_HostTiles` on the device, padded to a tile count."""
+
+    samples: jax.Array
+    weights: jax.Array
+    model: jax.Array
+
+
 def _sample_tiles(
     samples: Sequence[np.ndarray], weights: Sequence[np.ndarray]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> _HostTiles:
     """Cut each model's samples into zero-weight padded tiles, on the host.
 
     Parameters
@@ -1647,7 +1305,7 @@ def _sample_tiles(
         [pad_rows(w, n * size) for w, n in zip(weights, n_tiles, strict=True)]
     ).reshape(sum(n_tiles), size)
     tile_model = np.repeat(np.arange(len(samples), dtype=np.int32), n_tiles)
-    return tile_samples, tile_weights, tile_model
+    return _HostTiles(tile_samples, tile_weights, tile_model)
 
 
 def _bucketed_tiles(
@@ -1655,7 +1313,7 @@ def _bucketed_tiles(
     tile_weights: np.ndarray,
     tile_model: np.ndarray,
     n_padded: int,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> _DeviceTiles:
     """Move every model's tiles to the device, padded to ``n_padded`` tiles.
 
     Padding tiles have zero weight and the model id ``n_models``, which the
@@ -1676,7 +1334,7 @@ def _bucketed_tiles(
     """
     n_models = int(tile_model[-1]) + 1
     padding = n_padded - tile_model.size
-    return (
+    return _DeviceTiles(
         jnp.asarray(pad_rows(tile_samples, n_padded)),
         jnp.asarray(pad_rows(tile_weights, n_padded)),
         jnp.asarray(
@@ -1701,8 +1359,7 @@ def _tiled_kde_rows(
     ``_KDE_BLOCK_KERNEL_BYTES``. One step evaluates ``batch_size`` tiles at
     these points. Its kernel matrix takes at most half the budget and has no
     more entries than the widest model's own block, but at least one tile's.
-    The compiled workspace then holds a few such matrices, as a single-model
-    pass of the widest model does. The pass's
+    The compiled workspace then holds a few such matrices. The pass's
     tiles are a whole number of equal steps: a last, smaller step would
     compile a second batched program beside the first, with its own
     workspace. The steps are evened out, so this adds fewer zero-weight
@@ -1869,17 +1526,27 @@ def _tiled_scaled_kde_log_densities(
     tile_model: jax.Array,
     counts: jax.Array,
     std: jax.Array,
-    bracketing_keys: tuple[jax.Array, jax.Array] | None,
+    sorted_keys: tuple[jax.Array, ...] | None,
     log_floor: tuple[jax.Array, jax.Array] | None = None,
     *,
     rows: int,
     batch_size: int,
-) -> tuple[jax.Array, jax.Array]:
-    """Run the scaled pass of :func:`_scaled_kde_log_density` for every model by tiles.
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Return every model's true log density in one pass, each point scaled first.
 
-    Each model's weighted kernel sum adds its tiles' sums in a fixed order
-    (see :func:`_sum_over_tiles`), so it matches the single-model pass to
-    rounding.
+    Each point's log kernels are shifted by an upper bound on its largest
+    log kernel over positive weights before exponentiating, then summed by
+    a weighted product as the probability-space KDE does: with
+    ``sorted_keys`` the nearest positive-weight sample gives the exact
+    maximum; otherwise, and for points with no finite bound (no positive
+    weights, infinite coordinates), the bound is the kernel's peak. Weights
+    enter relative to each model's largest, so neither weights nor their
+    sum overflow. A term is lost only if it flushes below ``tiny``; points
+    whose scaled sum is small enough for that to matter are flagged. Log
+    space (:func:`log_kde`) offsets each point by its largest weighted
+    term, which recovers what either scale loses. Each model's weighted
+    kernel sum adds its tiles' sums in a fixed order (see
+    :func:`_sum_over_tiles`).
 
     Parameters
     ----------
@@ -1892,9 +1559,10 @@ def _tiled_scaled_kde_log_densities(
         sum.
     std : jax.Array, shape (n_dims,)
         Kernel bandwidth.
-    bracketing_keys : (left, right) of jax.Array, each shape (n_models, n_points), or None
-        From :func:`_bracketing_keys` for 1D points: the exact per-point
-        scale. None scales by the kernel's peak.
+    sorted_keys : tuple of jax.Array, or None
+        For 1D points, the arguments of :func:`_bracketing_keys`, whose
+        keys give each point's exact scale. None scales by the kernel's
+        peak.
     log_floor : (jax.Array, jax.Array), shapes (n_models,) and (n_points,), optional
         Per-model and per-point terms of a log-density floor, added. A
         flagged point is left unflagged when its true log density is
@@ -1912,13 +1580,15 @@ def _tiled_scaled_kde_log_densities(
     Returns
     -------
     log_density, needs_log_space : jax.Array, shape (n_models, n_points)
+    any_needs_log_space : jax.Array of bool, shape ()
+        Whether any point is flagged.
     """
     n_models = counts.shape[0]
     peak = _kernel_log_peak(std)
     # Without keys every point is scaled by the kernel's peak.
     scale = None
-    if bracketing_keys is not None:
-        left, right = bracketing_keys
+    if sorted_keys is not None:
+        left, right = _bracketing_keys(*sorted_keys)
         scale = _bounded_log_scale(
             _nearer_key_log_kernel(points[:, 0][None, :], left, right, std), peak
         )
@@ -1951,7 +1621,8 @@ def _tiled_scaled_kde_log_densities(
         rows,
         batch_size,
     )
-    # As _scaled_kde_log_density, per model.
+    # Normalize before adding the scale. A NaN sum (NaN points or samples)
+    # stays NaN.
     average = scaled / jnp.where(relative_total > 0, relative_total, 1.0)[:, None]
     defined = (average > 0) | jnp.isnan(average)
     values = jnp.where(
@@ -1977,7 +1648,7 @@ def _tiled_scaled_kde_log_densities(
         model_floor, point_floor = log_floor
         floor = model_floor[:, None] + point_floor[None, :]
         needs_log_space = needs_log_space & ~(upper < floor)
-    return values, needs_log_space
+    return values, needs_log_space, jnp.any(needs_log_space)
 
 
 # Points per block of a model's own flagged points in the log-space repair.
@@ -2000,7 +1671,7 @@ def _repair_sizes(
     most an eighth of ``_KDE_BLOCK_KERNEL_BYTES``, and has no more entries
     than a quarter of the widest model's own block at ``block_size`` points,
     but at least one item's: the batched repair holds about four temporaries
-    per entry, against about two in the single-model pass. A chunk's
+    per entry, against about two in the scaled pass. A chunk's
     per-item terms, two buffers of ``(chunk, _KDE_REPAIR_POINTS)``, take at
     most a sixteenth of the budget. Chunks and steps are evened out, so the
     padding is fewer items than one step per chunk, plus one step.
@@ -2010,7 +1681,7 @@ def _repair_sizes(
     n_items : int
         Items to evaluate, padding included.
     block_size : int
-        Requested points per block of the single-model pass.
+        Requested points per block of the scaled pass.
     points, std, tile_samples, tile_weights : array
         Only their dtypes are used.
     widest_tiles : int
@@ -2184,7 +1855,7 @@ class _GroupTiles:
 
     Attributes
     ----------
-    host : (np.ndarray, np.ndarray, np.ndarray)
+    host : _HostTiles
         From :func:`_sample_tiles`.
     widest : int
         Tiles of the model with the most.
@@ -2194,20 +1865,20 @@ class _GroupTiles:
         From :func:`_sorted_model_keys`, for 1D points.
     device_keys : tuple of jax.Array or None
         The keys moved to the device once, for :func:`_bracketing_keys`:
-        every model's keys in one array, each key's model, and each model's
-        first key and key count; None without keys or before first use.
+        every model's keys in one array, padded with ``inf`` keys of model
+        ``n_models`` to a size of ``padded_sample_count``, each key's model,
+        and each model's first key and key count; None without keys or
+        before first use.
     device : dict
         The tiles on the device, by padded tile count (see
         :func:`_bucketed_tiles`).
     """
 
-    host: tuple[np.ndarray, np.ndarray, np.ndarray]
+    host: _HostTiles
     widest: int
     counts: np.ndarray
     keys: list[np.ndarray] | None
-    device: dict[int, tuple[jax.Array, jax.Array, jax.Array]] = field(
-        default_factory=dict
-    )
+    device: dict[int, _DeviceTiles] = field(default_factory=dict)
     device_keys: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None = None
 
     @classmethod
@@ -2222,7 +1893,7 @@ class _GroupTiles:
         host = _sample_tiles(samples, weights)
         return cls(
             host=host,
-            widest=int(np.bincount(host[2]).max()),
+            widest=int(np.bincount(host.model).max()),
             counts=np.asarray([np.shape(s)[0] for s in samples]),
             keys=_sorted_model_keys(samples, weights) if one_dimensional else None,
         )
@@ -2233,15 +1904,24 @@ class _GroupTiles:
         if self.device_keys is None:
             count = np.asarray([k.size for k in self.keys], np.int32)
             start = np.concatenate([[0], np.cumsum(count)[:-1]]).astype(np.int32)
+            keys = np.concatenate(self.keys)
+            # Padded to few sizes, so refits with other sample counts share
+            # the pass: padding keys are inf, of no model (``n_models``).
+            padding = padded_sample_count(keys.size) - keys.size
             self.device_keys = (
-                jnp.asarray(np.concatenate(self.keys)),
-                jnp.asarray(np.repeat(np.arange(count.size, dtype=np.int32), count)),
+                jnp.asarray(np.pad(keys, (0, padding), constant_values=np.inf)),
+                jnp.asarray(
+                    np.repeat(
+                        np.arange(count.size + 1, dtype=np.int32),
+                        np.append(count, padding),
+                    )
+                ),
                 jnp.asarray(start),
                 jnp.asarray(count),
             )
         return self.device_keys
 
-    def on_device(self, n_padded: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+    def on_device(self, n_padded: int) -> _DeviceTiles:
         """Return the tiles padded to ``n_padded``, moved to the device once."""
         if n_padded not in self.device:
             self.device[n_padded] = _bucketed_tiles(*self.host, n_padded)
@@ -2290,38 +1970,35 @@ def _tiled_kde_log_densities(
     host_points = np.asarray(points)
     host_tiles = group.host
     widest = group.widest
-    n_tiles = padded_tile_count(host_tiles[2].size)
+    n_tiles = padded_tile_count(host_tiles.model.size)
     rows, batch_size, n_pass_tiles = _tiled_kde_rows(
-        block_size, points, n_tiles, std, *host_tiles[:2], widest
+        block_size, points, n_tiles, std, host_tiles.samples, host_tiles.weights, widest
     )
     tiles = group.on_device(n_pass_tiles)
-    bracketing_keys = None
-    if group.keys is not None:
-        if sum(k.size for k in group.keys) == 0:
-            no_keys = jnp.full((n_models, points.shape[0]), jnp.inf, points.dtype)
-            bracketing_keys = (no_keys, no_keys)
-        else:
-            # Sorted on the host (an XLA sort compiles slowly on GPU); the
-            # search runs on the device.
-            order = np.argsort(host_points[:, 0], kind="stable").astype(np.int32)
-            bracketing_keys = _bracketing_keys(
-                jnp.asarray(host_points[order, 0]),
-                jnp.asarray(order),
-                *group.keys_on_device(),
-            )
-    values, needs_log_space = _tiled_scaled_kde_log_densities(
+    # Models without samples have no keys and no mass: the peak scales them.
+    sorted_keys = None
+    if group.keys is not None and sum(k.size for k in group.keys) > 0:
+        # Sorted on the host (an XLA sort compiles slowly on GPU); the search
+        # runs on the device, in the pass.
+        order = np.argsort(host_points[:, 0], kind="stable").astype(np.int32)
+        sorted_keys = (
+            jnp.asarray(host_points[order, 0]),
+            jnp.asarray(order),
+            *group.keys_on_device(),
+        )
+    values, needs_log_space, any_needs_log_space = _tiled_scaled_kde_log_densities(
         points,
         *tiles,
         jnp.asarray(group.counts),
         std,
-        bracketing_keys,
+        sorted_keys,
         None
         if log_floor is None
         else (jnp.asarray(log_floor[0]), jnp.asarray(log_floor[1])),
         rows=rows,
         batch_size=batch_size,
     )
-    if not bool(jnp.any(needs_log_space)):
+    if not bool(any_needs_log_space):
         return cast(jax.Array, values)
     # Copied to the host: device indexing compiles a kernel per shape.
     values, needs_log_space = np.array(values), np.asarray(needs_log_space)
@@ -2330,7 +2007,7 @@ def _tiled_kde_log_densities(
     # item per tile and block. Blocks and items are padded to powers of two,
     # so repairs of different flagged sets (chunks, refits) share kernels.
     size = _KDE_REPAIR_POINTS
-    tile_start = np.searchsorted(host_tiles[2], np.arange(n_models + 1))
+    tile_start = np.searchsorted(host_tiles.model, np.arange(n_models + 1))
     flagged_models = np.flatnonzero(needs_log_space.any(axis=1))
     flagged_points = [np.flatnonzero(needs_log_space[m]) for m in flagged_models]
     n_model_blocks = [-(-indices.size // size) for indices in flagged_points]
@@ -2362,7 +2039,8 @@ def _tiled_kde_log_densities(
         block_size,
         host_points,
         std,
-        *host_tiles[:2],
+        host_tiles.samples,
+        host_tiles.weights,
         widest,
     )
     exact = np.asarray(
@@ -2387,11 +2065,6 @@ def _tiled_kde_log_densities(
         block_values = exact[first_block[i] : first_block[i + 1]].reshape(-1)
         values[model, indices] = block_values[: indices.size]
     return values
-
-
-_compiled_log_space_kde_log_density = jax.jit(
-    log_space_kde_log_density, static_argnames=("block_size",)
-)
 
 
 def prepared_kde_log_density(
