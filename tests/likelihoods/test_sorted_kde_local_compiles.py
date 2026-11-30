@@ -211,8 +211,8 @@ def test_local_workspace_stays_within_the_kernel_budget(
     monkeypatch, n_dims, x64, block_size
 ):
     """Each Local block of 180 units of 14 to 42,000 samples, at the sizes a
-    prediction calls its kernels with: the density pass's, the 1-D
-    bracketing keys' and the Poisson terms' workspace, arguments and outputs
+    prediction calls its kernels with: the density pass's (with its 1-D
+    bracketing keys) and the Poisson terms' workspace, arguments and outputs
     each fit the kernel budget, and
     a full block is at most the spike-count block. At ``block_size=300`` in
     float32 the spike-count block binds (23,296 rows, less than one row per
@@ -222,7 +222,6 @@ def test_local_workspace_stays_within_the_kernel_budget(
     module_of = {
         "_tiled_scaled_kde_log_densities": kernel_density,
         "_local_kde_log_likelihood": sorted_spikes_kde,
-        "_bracketing_keys": kernel_density,
     }
 
     def capture(name, result):
@@ -253,17 +252,12 @@ def test_local_workspace_stays_within_the_kernel_budget(
             lambda points, *args, **kwargs: (
                 jnp.zeros((len(models), points.shape[0])),
                 jnp.zeros((len(models), points.shape[0]), bool),
+                jnp.zeros((), bool),
             ),
         )
         local = capture(
             "_local_kde_log_likelihood",
             lambda log_marginals, *args: jnp.zeros(log_marginals.shape[1]),
-        )
-        bracketing = capture(
-            "_bracketing_keys",
-            lambda sorted_points, order, *args: (
-                (jnp.zeros((len(models), sorted_points.shape[0])),) * 2
-            ),
         )
         environment = Environment(
             place_bin_size=5.0, position_range=((0.0, 100.0),) * n_dims
@@ -308,9 +302,6 @@ def test_local_workspace_stays_within_the_kernel_budget(
             assert footprint(scaled, args, kwargs) <= _KDE_BLOCK_KERNEL_BYTES
         for args, kwargs in distinct("_local_kde_log_likelihood"):
             assert footprint(local, args, kwargs) <= _KDE_BLOCK_KERNEL_BYTES
-        if n_dims == 1:
-            for args, kwargs in distinct("_bracketing_keys"):
-                assert footprint(bracketing, args, kwargs) <= _KDE_BLOCK_KERNEL_BYTES
         if block_size == 300 and not x64:
             # Whole point blocks lose fewer rows than there are blocks.
             largest = max(
@@ -396,9 +387,9 @@ def flags_from_scaled_pass(monkeypatch, models, points, log_floor):
     original = kernel_density._tiled_scaled_kde_log_densities
 
     def record(*args, **kwargs):
-        values, needs_log_space = original(*args, **kwargs)
+        values, needs_log_space, any_needs_log_space = original(*args, **kwargs)
         flags.append(np.asarray(needs_log_space))
-        return values, needs_log_space
+        return values, needs_log_space, any_needs_log_space
 
     with monkeypatch.context() as patch:
         patch.setattr(kernel_density, "_tiled_scaled_kde_log_densities", record)

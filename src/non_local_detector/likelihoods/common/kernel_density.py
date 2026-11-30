@@ -1871,12 +1871,12 @@ def _tiled_scaled_kde_log_densities(
     tile_model: jax.Array,
     counts: jax.Array,
     std: jax.Array,
-    bracketing_keys: tuple[jax.Array, jax.Array] | None,
+    sorted_keys: tuple[jax.Array, ...] | None,
     log_floor: tuple[jax.Array, jax.Array] | None = None,
     *,
     rows: int,
     batch_size: int,
-) -> tuple[jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Run the scaled pass of :func:`_scaled_kde_log_density` for every model by tiles.
 
     Each model's weighted kernel sum adds its tiles' sums in a fixed order
@@ -1894,9 +1894,10 @@ def _tiled_scaled_kde_log_densities(
         sum.
     std : jax.Array, shape (n_dims,)
         Kernel bandwidth.
-    bracketing_keys : (left, right) of jax.Array, each shape (n_models, n_points), or None
-        From :func:`_bracketing_keys` for 1D points: the exact per-point
-        scale. None scales by the kernel's peak.
+    sorted_keys : tuple of jax.Array, or None
+        For 1D points, the arguments of :func:`_bracketing_keys`, whose
+        keys give each point's exact scale. None scales by the kernel's
+        peak.
     log_floor : (jax.Array, jax.Array), shapes (n_models,) and (n_points,), optional
         Per-model and per-point terms of a log-density floor, added. A
         flagged point is left unflagged when its true log density is
@@ -1914,13 +1915,15 @@ def _tiled_scaled_kde_log_densities(
     Returns
     -------
     log_density, needs_log_space : jax.Array, shape (n_models, n_points)
+    any_needs_log_space : jax.Array of bool, shape ()
+        Whether any point is flagged.
     """
     n_models = counts.shape[0]
     peak = _kernel_log_peak(std)
     # Without keys every point is scaled by the kernel's peak.
     scale = None
-    if bracketing_keys is not None:
-        left, right = bracketing_keys
+    if sorted_keys is not None:
+        left, right = _bracketing_keys(*sorted_keys)
         scale = _bounded_log_scale(
             _nearer_key_log_kernel(points[:, 0][None, :], left, right, std), peak
         )
@@ -1979,7 +1982,7 @@ def _tiled_scaled_kde_log_densities(
         model_floor, point_floor = log_floor
         floor = model_floor[:, None] + point_floor[None, :]
         needs_log_space = needs_log_space & ~(upper < floor)
-    return values, needs_log_space
+    return values, needs_log_space, jnp.any(needs_log_space)
 
 
 # Points per block of a model's own flagged points in the log-space repair.
@@ -2297,33 +2300,30 @@ def _tiled_kde_log_densities(
         block_size, points, n_tiles, std, *host_tiles[:2], widest
     )
     tiles = group.on_device(n_pass_tiles)
-    bracketing_keys = None
-    if group.keys is not None:
-        if sum(k.size for k in group.keys) == 0:
-            no_keys = jnp.full((n_models, points.shape[0]), jnp.inf, points.dtype)
-            bracketing_keys = (no_keys, no_keys)
-        else:
-            # Sorted on the host (an XLA sort compiles slowly on GPU); the
-            # search runs on the device.
-            order = np.argsort(host_points[:, 0], kind="stable").astype(np.int32)
-            bracketing_keys = _bracketing_keys(
-                jnp.asarray(host_points[order, 0]),
-                jnp.asarray(order),
-                *group.keys_on_device(),
-            )
-    values, needs_log_space = _tiled_scaled_kde_log_densities(
+    # Models without samples have no keys and no mass: the peak scales them.
+    sorted_keys = None
+    if group.keys is not None and sum(k.size for k in group.keys) > 0:
+        # Sorted on the host (an XLA sort compiles slowly on GPU); the search
+        # runs on the device, in the pass.
+        order = np.argsort(host_points[:, 0], kind="stable").astype(np.int32)
+        sorted_keys = (
+            jnp.asarray(host_points[order, 0]),
+            jnp.asarray(order),
+            *group.keys_on_device(),
+        )
+    values, needs_log_space, any_needs_log_space = _tiled_scaled_kde_log_densities(
         points,
         *tiles,
         jnp.asarray(group.counts),
         std,
-        bracketing_keys,
+        sorted_keys,
         None
         if log_floor is None
         else (jnp.asarray(log_floor[0]), jnp.asarray(log_floor[1])),
         rows=rows,
         batch_size=batch_size,
     )
-    if not bool(jnp.any(needs_log_space)):
+    if not bool(any_needs_log_space):
         return cast(jax.Array, values)
     # Copied to the host: device indexing compiles a kernel per shape.
     values, needs_log_space = np.array(values), np.asarray(needs_log_space)
