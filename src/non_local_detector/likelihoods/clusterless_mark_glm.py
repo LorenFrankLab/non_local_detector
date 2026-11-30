@@ -327,8 +327,11 @@ class _OuterProductBayesianGaussianMixture(_WeightedBayesianGaussianMixture):
     M-step) computed from each sample's distinct mark products ``x_i x_j``
     (``i <= j``). Each is then one matrix product over all components. The
     products cost ``n_features (n_features + 1) / 2`` floats per sample, held
-    for the fit. Expanding the squares changes only the rounding. Full
-    covariances only.
+    for the fit. The Wishart update, the precision Cholesky factors and the
+    log normalizer are batched over the components as well, so an iteration
+    makes a few dozen NumPy calls, which keeps concurrent fits in threads from
+    queuing for the GIL. Expanding the squares and batching change only the
+    rounding. Full covariances only.
     """
 
     def fit_weighted(
@@ -443,7 +446,34 @@ class _OuterProductBayesianGaussianMixture(_WeightedBayesianGaussianMixture):
         covariances[:, diagonal, diagonal] += self.reg_covar
         self._estimate_weights(nk)
         self._estimate_means(nk, means)
-        self._estimate_precisions(nk, means, covariances)
+        # scikit-learn's _estimate_wishart_full and _compute_precision_cholesky,
+        # batched over the components.
+        deviations = means - self.mean_prior_
+        self.degrees_of_freedom_ = self.degrees_of_freedom_prior_ + nk
+        self.covariances_ = (
+            self.covariance_prior_
+            + nk[:, np.newaxis, np.newaxis] * covariances
+            + (nk * self.mean_precision_prior_ / self.mean_precision_)[
+                :, np.newaxis, np.newaxis
+            ]
+            * (deviations[:, :, np.newaxis] * deviations[:, np.newaxis, :])
+        ) / self.degrees_of_freedom_[:, np.newaxis, np.newaxis]
+        self.precisions_cholesky_ = np.swapaxes(
+            np.tril(np.linalg.inv(np.linalg.cholesky(self.covariances_))), 1, 2
+        )
+
+    def _estimate_log_prob_resp(
+        self,
+        X: np.ndarray,
+        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return each sample's log normalizer and log responsibilities."""
+        weighted_log_prob = self._estimate_weighted_log_prob(X)
+        peak = weighted_log_prob.max(axis=1)
+        log_prob_norm = peak + np.log(
+            np.sum(np.exp(weighted_log_prob - peak[:, np.newaxis]), axis=1)
+        )
+        return log_prob_norm, weighted_log_prob - log_prob_norm[:, np.newaxis]
 
 
 def fit_mark_mixture(
