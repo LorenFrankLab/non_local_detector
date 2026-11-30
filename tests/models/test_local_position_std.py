@@ -14,6 +14,7 @@ import numpy as np
 import pytest
 
 from non_local_detector import time_edges_from_centers
+from non_local_detector._validation import PROBABILITY_SUM_TOLERANCE
 from non_local_detector.continuous_state_transitions import (
     Identity,
     RandomWalk,
@@ -330,6 +331,26 @@ class _RampInitialConditions:
         return ramp / ramp.sum()
 
 
+class _TiltedInitialConditions:
+    """Uniform initial conditions with one interior bin raised and one lowered.
+
+    The first interior bin is raised and the last lowered by ``departure``
+    of the uniform value, so the values still sum to 1 and their largest
+    relative departure from their mean is ``departure``.
+    """
+
+    def __init__(self, departure):
+        self.departure = departure
+
+    def make_initial_conditions(self, observation_model, environments):
+        interior = environments[0].is_track_interior_.ravel()
+        values = interior / interior.sum()
+        first, last = np.flatnonzero(interior)[[0, -1]]
+        values[first] *= 1 + self.departure
+        values[last] *= 1 - self.departure
+        return values
+
+
 def _with_block_into(detector_cls, from_state, to_state, transition):
     """Default transition types of ``detector_cls`` with one block replaced."""
     types = [list(row) for row in detector_cls().continuous_transition_types]
@@ -438,6 +459,54 @@ class TestMultiBinLocalRequiresUniformEntry:
         position = np.linspace(0, 10, 11)[:, np.newaxis]
         with pytest.raises(ValidationError, match="multi-bin Local"):
             _fit_state_space(detector, position)
+
+    @pytest.mark.parametrize(
+        ("fraction_of_tolerance", "refused"),
+        [(0.99, False), (1.01, True)],
+        ids=["just-inside", "just-outside"],
+    )
+    def test_initial_conditions_of_multibin_local_are_uniform_within_tolerance(
+        self, fraction_of_tolerance, refused
+    ):
+        """An interior value may depart from the mean by up to
+        ``PROBABILITY_SUM_TOLERANCE`` of it, relatively, and no further."""
+        initial_conditions_types = list(
+            NonLocalSortedSpikesDetector().continuous_initial_conditions_types
+        )
+        initial_conditions_types[0] = _TiltedInitialConditions(
+            fraction_of_tolerance * PROBABILITY_SUM_TOLERANCE
+        )
+        detector = NonLocalSortedSpikesDetector(
+            local_position_std=5.0,
+            continuous_initial_conditions_types=initial_conditions_types,
+        )
+        position = np.linspace(0, 10, 11)[:, np.newaxis]
+        if refused:
+            with pytest.raises(ValidationError, match="multi-bin Local"):
+                _fit_state_space(detector, position)
+        else:
+            _fit_state_space(detector, position)
+
+    def test_non_uniform_initial_conditions_of_multibin_local_of_zero_weight_accepted(
+        self,
+    ):
+        """A Local state of discrete initial probability 0 adds nothing to the
+        start, so its initial conditions are not checked for uniformity."""
+        initial_conditions_types = list(
+            NonLocalSortedSpikesDetector().continuous_initial_conditions_types
+        )
+        initial_conditions_types[0] = _RampInitialConditions()
+        detector = NonLocalSortedSpikesDetector(
+            local_position_std=5.0,
+            continuous_initial_conditions_types=initial_conditions_types,
+            discrete_initial_conditions=np.array([0.0, 1 / 3, 1 / 3, 1 / 3]),
+        )
+        position = np.linspace(0, 10, 11)[:, np.newaxis]
+        _fit_state_space(detector, position)
+
+        np.testing.assert_array_equal(
+            detector.initial_conditions_[detector.state_ind_ == 0], 0.0
+        )
 
 
 @pytest.mark.unit
