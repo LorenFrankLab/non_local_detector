@@ -240,44 +240,6 @@ def block_kde(
     return jnp.concatenate(blocks)
 
 
-def padded_samples(
-    spike_time_order: "SpikeTimeOrder",
-    samples: np.ndarray | jax.Array,
-    weights: np.ndarray | jax.Array | None,
-) -> tuple[jax.Array, jax.Array]:
-    """Device KDE samples and weights padded with zero-weight rows, once per prediction.
-
-    Zero-weight samples add nothing to weighted kernel sums, so electrodes with
-    nearby encoding sizes share compiled kernels.
-
-    Parameters
-    ----------
-    spike_time_order : SpikeTimeOrder
-        The prediction's preparation cache; results are reused per source arrays.
-    samples : array, shape (n_samples, n_dims)
-        Samples to pad: positions or waveform features.
-    weights : array, shape (n_samples,), or None
-        None means uniform weights.
-
-    Returns
-    -------
-    samples, weights : jax.Array, shape (n_padded, n_dims) and (n_padded,)
-        ``n_padded`` is ``padded_sample_count(n_samples)``.
-    """
-
-    def build() -> tuple[jax.Array, jax.Array]:
-        n_samples = padded_sample_count(np.shape(samples)[0])
-        sample_weights = (
-            np.ones(np.shape(samples)[0]) if weights is None else np.asarray(weights)
-        )
-        return (
-            jnp.asarray(pad_rows(samples, n_samples)),
-            jnp.asarray(pad_rows(sample_weights, n_samples)),
-        )
-
-    return spike_time_order.memo("padded_samples", (samples, weights), build)
-
-
 # Up to this many evaluation blocks are traced individually: faster on CPU
 # than a loop, and the compiled graph stays small.
 _UNROLLED_KDE_BLOCKS = 8
