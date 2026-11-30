@@ -10,8 +10,9 @@ then computed independently:
 - covariate discrete transitions: ``scipy.optimize`` minimizing the
   documented objective, the expected log-likelihood of each row plus the
   Dirichlet prior counted once and the L2 penalty on the slopes;
-- the encoding refit: sorted KDE place fields weighted by the Local state's
-  posterior at each position sample.
+- the encoding refit: sorted KDE place fields, or the clusterless KDE
+  marked intensity, weighted by the Local state's posterior at each position
+  sample.
 
 ``estimate_parameters(max_iter=1)`` runs one E-step, one M-step and a final
 E-step, so the detector's parameters afterwards are the first M-step's.
@@ -22,7 +23,11 @@ import pytest
 from scipy.optimize import minimize
 from scipy.special import log_softmax
 
-from non_local_detector import NonLocalSortedSpikesDetector, time_edges_from_centers
+from non_local_detector import (
+    NonLocalClusterlessDetector,
+    NonLocalSortedSpikesDetector,
+    time_edges_from_centers,
+)
 from non_local_detector.discrete_state_transitions import (
     DiscreteNonStationaryCustom,
     DiscreteStationaryCustom,
@@ -30,6 +35,9 @@ from non_local_detector.discrete_state_transitions import (
 from tests.conftest import em_stops_at_max_iter
 from tests.models._detector_reference import (
     BIN_CENTERS,
+    CLUSTERLESS_ENCODING_MARKS,
+    CLUSTERLESS_ENCODING_TIMES,
+    CLUSTERLESS_TOLERANCE,
     NO_SPIKE_RATE,
     NON_LOCAL_TRANSITIONS,
     POSITION,
@@ -37,6 +45,9 @@ from tests.models._detector_reference import (
     POSITION_TIME,
     SAMPLING_FREQUENCY,
     SORTED_ENCODING_SPIKES,
+    WAVEFORM_STD,
+    assert_matches_reference,
+    clusterless_kde_log_likelihoods,
     environment,
     expected_transitions,
     forward_backward,
@@ -69,17 +80,24 @@ COVARIATE_ATOL = 1e-5
 PLACE_FIELD_RTOL = 1e-5
 
 
+def _settings() -> dict:
+    """Detector settings shared by the sorted and clusterless fits."""
+    return {
+        "environments": environment(),
+        "infer_track_interior": False,
+        "sampling_frequency": SAMPLING_FREQUENCY,
+        "discrete_initial_conditions": np.array([0.4, 0.1, 0.2, 0.3]),
+        "discrete_transition_concentration": CONCENTRATION,
+        "discrete_transition_stickiness": STICKINESS,
+        "discrete_transition_regularization": REGULARIZATION,
+        "frozen_discrete_transition_rows": None,
+        "no_spike_rate": NO_SPIKE_RATE,
+    }
+
+
 def _detector(**kwargs) -> NonLocalSortedSpikesDetector:
     return NonLocalSortedSpikesDetector(
-        environments=environment(),
-        infer_track_interior=False,
-        sampling_frequency=SAMPLING_FREQUENCY,
-        discrete_initial_conditions=np.array([0.4, 0.1, 0.2, 0.3]),
-        discrete_transition_concentration=CONCENTRATION,
-        discrete_transition_stickiness=STICKINESS,
-        discrete_transition_regularization=REGULARIZATION,
-        frozen_discrete_transition_rows=None,
-        no_spike_rate=NO_SPIKE_RATE,
+        **_settings(),
         sorted_spikes_algorithm_params={
             "position_std": POSITION_STD,
             "disable_progress_bar": True,
@@ -99,8 +117,16 @@ def _estimate(detector, **kwargs):
     )
 
 
-def reference_e_step() -> tuple[dict, np.ndarray, list[int]]:
+def reference_e_step(
+    log_likelihoods: dict[str, np.ndarray] | None = None,
+) -> tuple[dict, np.ndarray, list[int]]:
     """Forward-backward and per-bin expected transitions under the initial model.
+
+    Parameters
+    ----------
+    log_likelihoods : dict, optional
+        Per-state log likelihoods of the 200 bins, by default the sorted KDE's
+        of the encoding spikes.
 
     Returns
     -------
@@ -109,11 +135,12 @@ def reference_e_step() -> tuple[dict, np.ndarray, list[int]]:
     responses : np.ndarray, shape (n_time - 1, n_states, n_states)
     sizes : list of int
     """
-    initial, transition, log_likelihood, sizes = non_local_reference(
-        sorted_kde_log_likelihoods(
+    if log_likelihoods is None:
+        log_likelihoods = sorted_kde_log_likelihoods(
             decoding_spikes=SORTED_ENCODING_SPIKES, time_edges=EM_TIME_EDGES
-        ),
-        local_position_std=None,
+        )
+    initial, transition, log_likelihood, sizes = non_local_reference(
+        log_likelihoods, local_position_std=None
     )
     reference = forward_backward(initial, transition, log_likelihood)
     responses = expected_transitions(transition, log_likelihood, reference, sizes)
@@ -224,3 +251,57 @@ def test_encoding_refit_is_the_local_posterior_weighted_kde():
     )
     place_fields = np.asarray(detector.encoding_model_[("", 0)]["place_fields"])
     np.testing.assert_allclose(place_fields.T, expected, rtol=PLACE_FIELD_RTOL)
+
+
+@pytest.mark.filterwarnings("ignore:Final E-step penalized log-likelihood")
+def test_clusterless_encoding_refit_is_the_local_posterior_weighted_kde():
+    """One encoding M-step of the clusterless KDE, read through the final E-step.
+
+    The Local state's smoothed posterior at each decode bin is the weight of
+    the position sample at its centre. Weighted by it are the occupancy, each
+    electrode's ground process and mean rate, and the joint mark KDE, whose
+    encoding spikes take the weight interpolated to their times and the
+    share-weighted position. The mark reference stays the initial fit's. The
+    final E-step decodes with the refit model, so its log likelihood and
+    posterior must equal the reference built from those weights (which move
+    the log likelihood by up to 0.33 nats).
+    """
+    detector = NonLocalClusterlessDetector(
+        **_settings(),
+        discrete_transition_type=DiscreteStationaryCustom(values=NON_LOCAL_TRANSITIONS),
+        clusterless_algorithm="clusterless_kde",
+        clusterless_algorithm_params={
+            "position_std": POSITION_STD,
+            "waveform_std": WAVEFORM_STD,
+            "disable_progress_bar": True,
+        },
+    )
+    results = detector.estimate_parameters(
+        POSITION_TIME,
+        POSITION,
+        CLUSTERLESS_ENCODING_TIMES,
+        CLUSTERLESS_ENCODING_MARKS,
+        time_edges=EM_TIME_EDGES,
+        max_iter=1,
+        estimate_discrete_transition=False,
+        estimate_encoding_model=True,
+        return_outputs="all",
+    )
+
+    def log_likelihoods(sample_weights=None):
+        return clusterless_kde_log_likelihoods(
+            decoding_times=CLUSTERLESS_ENCODING_TIMES,
+            decoding_marks=CLUSTERLESS_ENCODING_MARKS,
+            time_edges=EM_TIME_EDGES,
+            sample_weights=sample_weights,
+        )
+
+    e_step, _, sizes = reference_e_step(log_likelihoods())
+    assert sizes[0] == 1
+    initial, transition, log_likelihood, sizes = non_local_reference(
+        log_likelihoods(e_step["smoothed"][:, 0]), local_position_std=None
+    )
+    reference = forward_backward(initial, transition, log_likelihood)
+    assert_matches_reference(
+        results, log_likelihood, reference, sizes, CLUSTERLESS_TOLERANCE
+    )

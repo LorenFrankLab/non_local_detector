@@ -389,43 +389,90 @@ def mark_reference_log_density(electrode: int, marks: np.ndarray) -> np.ndarray:
     )
 
 
+def clusterless_encoding(
+    electrode: int, sample_weights: np.ndarray | None = None
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
+    """An electrode's encoding spikes as a weighted fit places them.
+
+    Each spike's position and weight follow ``weighted_encoding_spikes``;
+    spikes of zero weight are left out.
+
+    Returns
+    -------
+    positions : np.ndarray, shape (n_kept,)
+    marks : np.ndarray, shape (n_kept, 2)
+    weights : np.ndarray, shape (n_kept,)
+    mean_rate : float
+        Weighted spikes per second of weighted tracked time.
+    """
+    weights = np.ones(POSITION.size) if sample_weights is None else sample_weights
+    positions, spike_weights = weighted_encoding_spikes(
+        CLUSTERLESS_ENCODING_TIMES[electrode], weights
+    )
+    kept = spike_weights > 0
+    return (
+        positions[kept],
+        CLUSTERLESS_ENCODING_MARKS[electrode][kept],
+        spike_weights[kept],
+        mean_rate(spike_weights, weights),
+    )
+
+
 def _log_marked_intensity(
-    electrode: int, marks: np.ndarray, points: np.ndarray
+    electrode: int,
+    marks: np.ndarray,
+    points: np.ndarray,
+    sample_weights: np.ndarray | None = None,
 ) -> np.ndarray:
     """``log(lambda(x, m) + RATE_EPS_HZ * q(m))`` in Hz.
 
     ``lambda(x, m) = mean_rate * joint KDE(x, m) / occupancy(x)``, from
-    ``_kde_reference``. ``marks`` (n_spikes, 2) and ``points`` (n_points,)
-    give shape (n_spikes, n_points).
+    ``_kde_reference``, each part weighted by ``sample_weights`` (see
+    ``clusterless_encoding``). ``marks`` (n_spikes, 2) and ``points``
+    (n_points,) give shape (n_spikes, n_points).
     """
-    encoding_positions = interpolated_position(CLUSTERLESS_ENCODING_TIMES[electrode])
+    weights = np.ones(POSITION.size) if sample_weights is None else sample_weights
+    positions, encoding_marks, spike_weights, rate = clusterless_encoding(
+        electrode, sample_weights
+    )
     return reference_log_joint_mark_intensity(
         marks,
-        CLUSTERLESS_ENCODING_MARKS[electrode],
+        encoding_marks,
         np.full(2, WAVEFORM_STD),
-        gaussian_kde(points, POSITION),
-        mean_rate(np.ones(encoding_positions.size), np.ones(POSITION.size)),
+        gaussian_kde(points, POSITION, weights),
+        rate,
         reference_log_position_kernel(
-            points[:, None], encoding_positions[:, None], [POSITION_STD]
+            points[:, None], positions[:, None], [POSITION_STD]
         ),
+        encoding_weights=spike_weights,
         log_background=np.log(RATE_EPS_HZ)
         + mark_reference_log_density(electrode, marks),
     )
 
 
-def _ground_intensity(electrode: int, points: np.ndarray) -> np.ndarray:
-    """``mean_rate * gpi(x) / occupancy(x) + RATE_EPS_HZ`` in Hz, shape (n_points,)."""
-    encoding_positions = interpolated_position(CLUSTERLESS_ENCODING_TIMES[electrode])
+def _ground_intensity(
+    electrode: int, points: np.ndarray, sample_weights: np.ndarray | None = None
+) -> np.ndarray:
+    """``mean_rate * gpi(x) / occupancy(x) + RATE_EPS_HZ`` in Hz, shape (n_points,).
+
+    Each part is weighted by ``sample_weights`` (see ``clusterless_encoding``).
+    """
+    weights = np.ones(POSITION.size) if sample_weights is None else sample_weights
+    positions, _, spike_weights, rate = clusterless_encoding(electrode, sample_weights)
     return (
-        mean_rate(np.ones(encoding_positions.size), np.ones(POSITION.size))
-        * gaussian_kde(points, encoding_positions)
-        / gaussian_kde(points, POSITION)
+        rate
+        * gaussian_kde(points, positions, spike_weights)
+        / gaussian_kde(points, POSITION, weights)
         + RATE_EPS_HZ
     )
 
 
 def clusterless_kde_log_likelihoods(
+    bin_centers: np.ndarray = BIN_CENTERS,
+    decoding_times: list[np.ndarray] = CLUSTERLESS_DECODING_TIMES,
+    decoding_marks: list[np.ndarray] = CLUSTERLESS_DECODING_MARKS,
     time_edges: np.ndarray = TIME_EDGES,
+    sample_weights: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Per-state log likelihoods of the clusterless KDE model.
 
@@ -434,36 +481,40 @@ def clusterless_kde_log_likelihoods(
     occupancy(x) + RATE_EPS_HZ)``. The Local state scores each spike at the
     animal's position at the spike's time and its expected count at the
     position at the bin centre. No-Spike scores ``count * log(rate * dt) -
-    rate * dt`` per electrode plus ``log q(m)`` per spike.
+    rate * dt`` per electrode plus ``log q(m)`` per spike. With
+    ``sample_weights`` the encoding model is the weighted fit (see
+    ``clusterless_encoding``); the mark reference ``q`` is not weighted.
 
     Returns
     -------
     dict
-        ``non_local`` (n_time, n_bins), ``local`` (n_time, 1), ``no_spike``
-        (n_time, 1).
+        ``non_local`` (n_time, n_bins) at ``bin_centers``, ``local``
+        (n_time, 1), ``no_spike`` (n_time, 1).
     """
     n_time = time_edges.size - 1
     animal = interpolated_position(time_centers(time_edges))
-    non_local = np.zeros((n_time, N_BINS))
+    non_local = np.zeros((n_time, bin_centers.size))
     local = np.zeros(n_time)
     no_spike = np.zeros(n_time)
     for electrode, (times, marks) in enumerate(
-        zip(CLUSTERLESS_DECODING_TIMES, CLUSTERLESS_DECODING_MARKS, strict=True)
+        zip(decoding_times, decoding_marks, strict=True)
     ):
         counts = np.histogram(times, bins=time_edges)[0]
         row = np.repeat(np.arange(n_time), counts)
-        non_local -= DT * _ground_intensity(electrode, BIN_CENTERS)
+        non_local -= DT * _ground_intensity(electrode, bin_centers, sample_weights)
         np.add.at(
             non_local,
             row,
-            _log_marked_intensity(electrode, marks, BIN_CENTERS) + np.log(DT),
+            _log_marked_intensity(electrode, marks, bin_centers, sample_weights)
+            + np.log(DT),
         )
-        local -= DT * _ground_intensity(electrode, animal)
+        local -= DT * _ground_intensity(electrode, animal, sample_weights)
         at_spikes = interpolated_position(times)
         np.add.at(
             local,
             row,
-            np.diag(_log_marked_intensity(electrode, marks, at_spikes)) + np.log(DT),
+            np.diag(_log_marked_intensity(electrode, marks, at_spikes, sample_weights))
+            + np.log(DT),
         )
         no_spike += counts * np.log(NO_SPIKE_RATE * DT) - NO_SPIKE_RATE * DT
         np.add.at(no_spike, row, mark_reference_log_density(electrode, marks))
@@ -494,11 +545,26 @@ def local_position_log_kernel(time_edges: np.ndarray = TIME_EDGES) -> np.ndarray
 
 
 def gaussian_step_kernel(
-    bin_centers: np.ndarray, mean: float, variance: float
+    bin_centers: np.ndarray, mean: float, variance: float | np.ndarray
 ) -> np.ndarray:
-    """``K[i, j]``: density of the step from bin centre i to bin centre j."""
-    step = bin_centers[None, :] - bin_centers[:, None]
-    return norm.pdf(step, loc=mean, scale=np.sqrt(variance))
+    """``K[i, j]``: density of the step from bin centre i to bin centre j.
+
+    Parameters
+    ----------
+    bin_centers : np.ndarray, shape (n_bins,) or (n_bins, n_dims)
+    mean : float
+        Mean step along every axis.
+    variance : float or np.ndarray, shape (n_dims,)
+        Step variance of each axis (a diagonal covariance).
+
+    Returns
+    -------
+    kernel : np.ndarray, shape (n_bins, n_bins)
+        The product over axes of the Gaussian density of each axis's step.
+    """
+    centers = bin_centers.reshape(len(bin_centers), -1)
+    step = centers[None, :, :] - centers[:, None, :]
+    return np.prod(norm.pdf(step, loc=mean, scale=np.sqrt(variance)), axis=-1)
 
 
 def balanced_kernel(kernel: np.ndarray, volumes: np.ndarray) -> np.ndarray:
@@ -534,19 +600,22 @@ def balanced_kernel(kernel: np.ndarray, volumes: np.ndarray) -> np.ndarray:
 
 
 def uniform_density_random_walk(
-    variance: float = DEFAULT_MOVEMENT_VAR, bin_centers: np.ndarray = BIN_CENTERS
+    variance: float | np.ndarray = DEFAULT_MOVEMENT_VAR,
+    bin_centers: np.ndarray = BIN_CENTERS,
 ) -> np.ndarray:
     """A zero-mean random walk on an equal-bin grid: ``balanced_kernel`` with unit volumes."""
     return balanced_kernel(
-        gaussian_step_kernel(bin_centers, 0.0, variance), np.ones(bin_centers.size)
+        gaussian_step_kernel(bin_centers, 0.0, variance), np.ones(len(bin_centers))
     )
 
 
 def row_normalized_random_walk(
-    mean: float, variance: float = DEFAULT_MOVEMENT_VAR
+    mean: float,
+    variance: float | np.ndarray = DEFAULT_MOVEMENT_VAR,
+    bin_centers: np.ndarray = BIN_CENTERS,
 ) -> np.ndarray:
     """A random walk with a mean step: the Gaussian kernel over row sums."""
-    kernel = gaussian_step_kernel(BIN_CENTERS, mean, variance)
+    kernel = gaussian_step_kernel(bin_centers, mean, variance)
     return kernel / kernel.sum(axis=1, keepdims=True)
 
 
@@ -637,7 +706,9 @@ def forward_backward(
     Parameters
     ----------
     initial : np.ndarray, shape (n_states,)
-    transition : np.ndarray, shape (n_states, n_states)
+    transition : np.ndarray, shape (n_states, n_states) or (n_time - 1, n_states, n_states)
+        One matrix for every step, or one per step: ``transition[t]`` takes
+        bin ``t`` to bin ``t + 1``.
     log_likelihood : np.ndarray, shape (n_time, n_states)
 
     Returns
@@ -647,10 +718,12 @@ def forward_backward(
     ``enumerate_reference`` returns them, and ``log_backward`` (the
     normalized backward messages, ``(n_time, n_states)``).
     """
-    with np.errstate(divide="ignore"):
-        log_transition = np.log(transition)
-        log_initial = np.log(initial)
     n_time = log_likelihood.shape[0]
+    with np.errstate(divide="ignore"):
+        log_transition = np.log(
+            np.broadcast_to(transition, (n_time - 1, *transition.shape[-2:]))
+        )
+        log_initial = np.log(initial)
     log_predicted = np.empty_like(log_likelihood)
     log_filtered = np.empty_like(log_likelihood)
     log_evidence = 0.0
@@ -658,7 +731,7 @@ def forward_backward(
         log_predicted[t] = (
             log_initial
             if t == 0
-            else logsumexp(log_filtered[t - 1][:, None] + log_transition, axis=0)
+            else logsumexp(log_filtered[t - 1][:, None] + log_transition[t - 1], axis=0)
         )
         log_joint = log_predicted[t] + log_likelihood[t]
         # log p(y_t | y_1..t-1): the filter's normalizer.
@@ -668,7 +741,7 @@ def forward_backward(
     log_backward = np.zeros_like(log_likelihood)
     for t in range(n_time - 2, -1, -1):
         log_backward[t] = logsumexp(
-            log_transition + (log_likelihood[t + 1] + log_backward[t + 1])[None, :],
+            log_transition[t] + (log_likelihood[t + 1] + log_backward[t + 1])[None, :],
             axis=1,
         )
         log_backward[t] -= logsumexp(log_backward[t])
