@@ -867,36 +867,43 @@ class TestDenseProbeAndCandidatePruning:
         dist = np.sqrt(np.sum((pos_c[:, None, :] - pos_c[None, :, :]) ** 2, axis=-1))
         noise_cov = 20.0 * np.exp(-dist / 40.0) + 5.0 * np.eye(16)
 
+        # The mark model is the same in whitened units whatever mark_reg_covar is.
+        # Joint EM also weighs each spike against its background beta q(m), whose
+        # reference bandwidth is sqrt(mark_reg_covar) in raw units, as at
+        # prediction; so the exact comparison is of fits without joint EM.
         fits = {}
         for reg in (0.01, 25.0):
-            fits[reg] = fit_clusterless_probe_mixture_encoding_model(
-                rec["position_time"],
-                rec["position"],
-                rec["spike_times"],
-                rec["spike_waveform_features"],
-                rec["environment"],
-                contact_positions=rec["contact_positions"],
-                noise_covariances=[noise_cov],
-                max_local_channels=8,
-                covariance_rank=3,
-                n_mark_components=8,
-                mark_reg_covar=reg,
-                n_em_iterations=2,
-                em_validation_blocks=0,
-                disable_progress_bar=True,
-            )
-            mix = fits[reg]["mark_mixtures"][0]
-            assert mix is not None
-            np.testing.assert_allclose(mix.noise_variance, np.ones(16), atol=1e-12)
+            for n_em in (0, 2):
+                fits[reg, n_em] = fit_clusterless_probe_mixture_encoding_model(
+                    rec["position_time"],
+                    rec["position"],
+                    rec["spike_times"],
+                    rec["spike_waveform_features"],
+                    rec["environment"],
+                    contact_positions=rec["contact_positions"],
+                    noise_covariances=[noise_cov],
+                    max_local_channels=8,
+                    covariance_rank=3,
+                    n_mark_components=8,
+                    mark_reg_covar=reg,
+                    n_em_iterations=n_em,
+                    em_validation_blocks=0,
+                    disable_progress_bar=True,
+                )
+                mix = fits[reg, n_em]["mark_mixtures"][0]
+                assert mix is not None
+                np.testing.assert_allclose(mix.noise_variance, np.ones(16), atol=1e-12)
 
-        mix_small = fits[0.01]["mark_mixtures"][0]
-        mix_large = fits[25.0]["mark_mixtures"][0]
+        mix_small = fits[0.01, 2]["mark_mixtures"][0]
+        no_em_small = fits[0.01, 0]["mark_mixtures"][0]
+        no_em_large = fits[25.0, 0]["mark_mixtures"][0]
         assert mix_small is not None
-        assert mix_large is not None
+        assert no_em_small is not None
+        assert no_em_large is not None
         probe_marks = rec["spike_waveform_features"][0][:50]
         np.testing.assert_allclose(
-            mix_small.log_component_density(probe_marks),
-            mix_large.log_component_density(probe_marks),
+            no_em_small.log_component_density(probe_marks),
+            no_em_large.log_component_density(probe_marks),
             rtol=1e-10,
             atol=1e-10,
         )
@@ -1387,6 +1394,69 @@ class TestReviewRegressions:
         np.testing.assert_allclose(ld_g, ld_no, rtol=1e-10, atol=1e-10)
         assert ld_g[0, 0] > ld_g[1, 0] + 1000.0
 
+    def test_e_step_includes_the_background_like_prediction(self):
+        """The E-step scores a spike as prediction does, signal plus background.
+
+        A spike no component explains goes to the background and is scored at
+        the background intensity; a mark whose density overflows float32 is
+        scored at its background instead of adding nothing to the likelihood;
+        a spike with no finite intensity at all is refused.
+        """
+        from non_local_detector.likelihoods.clusterless_probe_mixture import (
+            _device_spikes,
+            _e_step_electrode,
+        )
+
+        mix = ProbeMarkMixture(
+            weights=np.array([1.0]),
+            means=np.zeros((1, 2)),
+            basis=np.zeros((1, 2, 2)),
+            basis_variances=np.ones((1, 2)),
+            support_indices=np.array([[0, 1]], dtype=np.int32),
+            support_mask=np.ones((1, 2), dtype=bool),
+            noise_variance=np.ones(2),
+            background_mean=np.zeros(2),
+            noise_whitener=None,
+            log_det_whitener=0.0,
+            contact_positions=None,
+            component_peak_channels=np.array([0], dtype=np.int32),
+        )
+        log_rate = np.log(10.0)
+        cell_log_rates = jnp.asarray([[log_rate]], jnp.float32)
+        marks = np.array([[0.5, -0.5], [10.0, 10.0], [1e20, 0.0]])
+        log_background = np.array([-50.0, -40.0, -45.0])
+        n = len(marks)
+        spikes = _device_spikes(
+            marks,
+            np.zeros(n, dtype=np.int64),
+            np.zeros(n, dtype=np.int64),
+            np.ones(n),
+            np.zeros(n),
+            log_background,
+        )
+        resp_l, _, ll = _e_step_electrode(spikes, mix, cell_log_rates)
+        resp = np.asarray(resp_l[:n, 0])
+
+        log_signal = log_rate - np.log(2.0 * np.pi) - 0.5 * np.sum(marks[:2] ** 2, 1)
+        expected = (
+            np.logaddexp(log_signal, log_background[:2]).sum() + log_background[2]
+        )
+        np.testing.assert_allclose(ll, expected, rtol=1e-5)
+        assert resp[0] == pytest.approx(1.0, abs=1e-6)
+        assert resp[1] < 1e-20
+        assert resp[2] == 0.0
+
+        no_background = _device_spikes(
+            marks[2:],
+            np.zeros(1, dtype=np.int64),
+            np.zeros(1, dtype=np.int64),
+            np.ones(1),
+            np.zeros(1),
+            np.full(1, -np.inf),
+        )
+        with pytest.raises(ValidationError, match="not finite"):
+            _e_step_electrode(no_background, mix, cell_log_rates)
+
     def test_em_uses_consistent_split_event_positions_for_midpoint_spike(self):
         """Comment 2 (P1): midpoint spike between opposing fields splits symmetrically."""
         from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -1420,6 +1490,7 @@ class TestReviewRegressions:
             np.array([1]),
             np.array([0.5]),
             np.array([0.5]),
+            np.full(1, -np.inf),
         )
         resp_l, resp_r, _ = _e_step_electrode(spikes, mix, cell_log_rates)
         resp_l, resp_r = np.asarray(resp_l[:1]), np.asarray(resp_r[:1])
@@ -1624,7 +1695,7 @@ class TestReviewRegressions:
         )
         np.testing.assert_allclose(ld_cand[0, 0] - ld_cand[1, 0], 2.0, atol=1e-4)
 
-        _, _, ll_0 = _e_step_block(
+        _, _, ll_0, _ = _e_step_block(
             feats[:1],
             means,
             basis,
@@ -1639,9 +1710,10 @@ class TestReviewRegressions:
             jnp.ones(1, dtype=jnp.float32),
             jnp.zeros(1, dtype=jnp.float32),
             jnp.asarray(0.0, dtype=jnp.float32),
+            jnp.full(1, -jnp.inf, dtype=jnp.float32),
             all_full_support=False,
         )
-        _, _, ll_1 = _e_step_block(
+        _, _, ll_1, _ = _e_step_block(
             feats[1:],
             means,
             basis,
@@ -1656,6 +1728,7 @@ class TestReviewRegressions:
             jnp.ones(1, dtype=jnp.float32),
             jnp.zeros(1, dtype=jnp.float32),
             jnp.asarray(0.0, dtype=jnp.float32),
+            jnp.full(1, -jnp.inf, dtype=jnp.float32),
             all_full_support=False,
         )
         np.testing.assert_allclose(float(ll_0) - float(ll_1), 2.0, atol=1e-4)

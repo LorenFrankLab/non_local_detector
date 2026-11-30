@@ -84,6 +84,7 @@ from non_local_detector.likelihoods.clusterless_spikes import (
 )
 from non_local_detector.likelihoods.common import (
     LOG_RATE_EPS_HZ,
+    RATE_EPS_HZ,
     SpikeTimeOrder,
     as_array,
     as_arrays,
@@ -109,7 +110,9 @@ from non_local_detector.likelihoods.common import (
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
+    background_log_intensity,
     background_rate,
+    fit_mark_references,
 )
 from non_local_detector.likelihoods.probe_geometry import (
     DEFAULT_MAX_LOCAL_CHANNELS,
@@ -1419,11 +1422,21 @@ def _e_step_block(
     left_share: jax.Array,
     right_share: jax.Array,
     log_det_whitener: jax.Array,
+    log_background: jax.Array,
     *,
     all_full_support: bool,
     tail_df: float | None = None,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Split-position responsibilities and weighted spike log-likelihood for one block."""
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Split-position responsibilities and weighted spike log-likelihood for one block.
+
+    Each spike is scored as prediction scores it, by its signal intensity
+    ``sum_k lambda_k(x) g_k(m)`` plus its background intensity ``beta q(m)``
+    (``log_background``), so the responsibilities of the components sum to the
+    signal's share and a spike no component explains goes to the background.
+    A signal intensity that is not finite (a density that overflowed float32)
+    counts as no signal. Returns the number of positive-share spikes whose
+    total intensity is still not finite, for the caller to refuse.
+    """
     dtype = features.dtype
     log_dens = _woodbury_log_density(
         features,
@@ -1444,35 +1457,34 @@ def _e_step_block(
         log_dens,
         jnp.asarray(-jnp.inf, dtype=dtype),
     )
-    joint_l = log_rates_left + log_dens
-    log_tot_l = jax.scipy.special.logsumexp(joint_l, axis=1)
-    safe_l = jnp.where(
-        jnp.isfinite(log_tot_l), log_tot_l, jnp.asarray(0.0, dtype=dtype)
-    )
-    resp_l = jnp.where(
-        jnp.isfinite(log_tot_l)[:, None],
-        jnp.exp(joint_l - safe_l[:, None]),
-        jnp.asarray(0.0, dtype=dtype),
-    )
+    log_bg = log_background.astype(dtype)
 
-    joint_r = log_rates_right + log_dens
-    log_tot_r = jax.scipy.special.logsumexp(joint_r, axis=1)
-    safe_r = jnp.where(
-        jnp.isfinite(log_tot_r), log_tot_r, jnp.asarray(0.0, dtype=dtype)
-    )
-    resp_r = jnp.where(
-        jnp.isfinite(log_tot_r)[:, None],
-        jnp.exp(joint_r - safe_r[:, None]),
-        jnp.asarray(0.0, dtype=dtype),
-    )
-
-    weighted_ll = jnp.sum(
-        jnp.where((left_share > 0) & jnp.isfinite(log_tot_l), left_share * safe_l, 0.0)
-        + jnp.where(
-            (right_share > 0) & jnp.isfinite(log_tot_r), right_share * safe_r, 0.0
+    def side(log_rates: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
+        joint = log_rates + log_dens
+        log_signal = jax.scipy.special.logsumexp(joint, axis=1)
+        log_signal = jnp.where(
+            jnp.isfinite(log_signal), log_signal, jnp.asarray(-jnp.inf, dtype=dtype)
         )
+        log_total = jnp.logaddexp(log_signal, log_bg)
+        finite = jnp.isfinite(log_total)
+        safe = jnp.where(finite, log_total, jnp.asarray(0.0, dtype=dtype))
+        resp = jnp.where(
+            finite[:, None],
+            jnp.exp(joint - safe[:, None]),
+            jnp.asarray(0.0, dtype=dtype),
+        )
+        return resp, safe, finite
+
+    resp_l, safe_l, finite_l = side(log_rates_left)
+    resp_r, safe_r, finite_r = side(log_rates_right)
+    weighted_ll = jnp.sum(
+        jnp.where((left_share > 0) & finite_l, left_share * safe_l, 0.0)
+        + jnp.where((right_share > 0) & finite_r, right_share * safe_r, 0.0)
     )
-    return resp_l, resp_r, weighted_ll
+    n_unscorable = jnp.sum((left_share > 0) & ~finite_l) + jnp.sum(
+        (right_share > 0) & ~finite_r
+    )
+    return resp_l, resp_r, weighted_ll, n_unscorable
 
 
 class _DeviceSpikes(NamedTuple):
@@ -1487,6 +1499,7 @@ class _DeviceSpikes(NamedTuple):
     cells_right: list[jax.Array]
     left_share: list[jax.Array]  # each (block,) float32
     right_share: list[jax.Array]
+    log_background: list[jax.Array]  # each (block,) float32 log beta q(m)
     n_spikes: int
 
 
@@ -1496,6 +1509,7 @@ def _device_spikes(
     cells_right: np.ndarray,
     left_share: np.ndarray,
     right_share: np.ndarray,
+    log_background: np.ndarray,
 ) -> _DeviceSpikes:
     """Upload one electrode's EM spikes once, split into E-step blocks.
 
@@ -1507,6 +1521,8 @@ def _device_spikes(
         Position cell of each spike's bracketing tracking samples.
     left_share, right_share : np.ndarray, shape (n_spikes,)
         Each spike's weight on its bracketing samples.
+    log_background : np.ndarray, shape (n_spikes,)
+        Each spike's background log intensity ``log beta + log q(m)``.
 
     Returns
     -------
@@ -1529,6 +1545,7 @@ def _device_spikes(
         cells_right=blocks(cells_right, np.int32),
         left_share=blocks(left_share, np.float32),
         right_share=blocks(right_share, np.float32),
+        log_background=blocks(log_background, np.float32),
         n_spikes=n_spikes,
     )
 
@@ -1565,9 +1582,17 @@ def _e_step_electrode(
     -------
     resp_left, resp_right : jax.Array, shape (n_padded_spikes, n_components)
         float32 responsibilities at each spike's left and right bracketing
-        sample, on the device; rows past ``spikes.n_spikes`` are padding.
+        sample, on the device; rows past ``spikes.n_spikes`` are padding. They
+        sum to each spike's signal share; the rest is the background's.
     log_likelihood : float
-        Share-weighted sum of the spikes' log mark intensities.
+        Share-weighted sum of the spikes' log mark intensities, signal plus
+        background, as prediction scores them.
+
+    Raises
+    ------
+    ValidationError
+        If a spike has neither a finite signal nor a finite background
+        intensity.
     """
     n_comp = mixture.n_components
     all_full = mixture.all_full_support
@@ -1584,20 +1609,22 @@ def _e_step_electrode(
     resp_l_blocks: list[jax.Array] = []
     resp_r_blocks: list[jax.Array] = []
     ll_blocks: list[jax.Array] = []
+    unscorable_blocks: list[jax.Array] = []
     # Dispatch every block before reading any result back, so the device
     # never waits on the host between blocks.
-    for y_blk, cells_l, cells_r, ls_blk, rs_blk in zip(
+    for y_blk, cells_l, cells_r, ls_blk, rs_blk, bg_blk in zip(
         spikes.marks,
         spikes.cells_left,
         spikes.cells_right,
         spikes.left_share,
         spikes.right_share,
+        spikes.log_background,
         strict=True,
     ):
         log_rates_l, log_rates_r = _gather_block_log_rates(
             cell_log_rates, cells_l, cells_r
         )
-        rl_blk, rr_blk, ll_blk = _e_step_block(
+        rl_blk, rr_blk, ll_blk, bad_blk = _e_step_block(
             y_blk,
             means,
             basis,
@@ -1612,12 +1639,24 @@ def _e_step_electrode(
             ls_blk,
             rs_blk,
             log_det_w,
+            bg_blk,
             all_full_support=all_full,
             tail_df=mixture.tail_df,
         )
         resp_l_blocks.append(rl_blk)
         resp_r_blocks.append(rr_blk)
         ll_blocks.append(ll_blk)
+        unscorable_blocks.append(bad_blk)
+    n_unscorable = int(np.sum(np.asarray(jnp.stack(unscorable_blocks))))
+    if n_unscorable:
+        msg = (
+            f"{n_unscorable} encoding spikes have a log intensity that is not "
+            "finite (no finite signal or background density)"
+        )
+        raise ValidationError(
+            msg,
+            hint="Check the marks for non-finite or absurd values.",
+        )
     total_ll = 0.0
     for ll_blk in np.asarray(jnp.stack(ll_blocks)):
         total_ll += float(ll_blk)
@@ -2204,8 +2243,22 @@ class _EMRun:
             [entry[2] for entry in collected],
             [entry[3] for entry in collected],
         )
+        # Each spike's background intensity beta q(m), from the same reference
+        # mark density the detector fits for No-Spike (fit_mark_references on
+        # the training marks at this algorithm's mark_reference_scale), so the
+        # EM objective is the likelihood prediction uses.
+        reference_scale = mark_reference_scale(mark_reg_covar=mark_reg_covar)
+        self.mark_reference: list[MarkReference | None] = []
+        self.log_background: list[np.ndarray] = []
         for (electrode, kept, _, _), mixture in zip(collected, initial, strict=True):
             e_marks, left, right, l_sh, r_sh, primary = kept
+            reference = fit_mark_references([e_marks], reference_scale, [l_sh + r_sh])[
+                0
+            ]
+            self.mark_reference.append(reference)
+            self.log_background.append(
+                background_log_intensity(reference, e_marks, LOG_RATE_EPS_HZ)
+            )
             self.mark_mixtures[electrode] = mixture
             self.fitted_indices.append(electrode)
             self.fitted.append(mixture)
@@ -2226,6 +2279,7 @@ class _EMRun:
                     *self._spike_cells(left, right),
                     l_sh,
                     r_sh,
+                    self.log_background[-1],
                 )
             )
 
@@ -2237,13 +2291,16 @@ class _EMRun:
         init_resp = [
             (r0, r0)
             for r0 in _map_in_threads(
-                lambda mixture, ev: (
-                    mixture.responsibilities(ev.marks_whitened)
-                    if mixture.noise_whitener is None
-                    else _responsibilities_whitened(mixture, ev.marks_whitened)
+                lambda mixture, ev, log_bg, electrode: _position_free_responsibilities(
+                    mixture,
+                    ev.marks_whitened,
+                    np.log(max(self.mean_rates[electrode], RATE_EPS_HZ)),
+                    log_bg,
                 ),
                 self.fitted,
                 self.events,
+                self.log_background,
+                self.fitted_indices,
             )
         ]
         self._fit_rate_maps(init_resp, warm_start=False, max_steps=None, warn=True)
@@ -2279,6 +2336,9 @@ class _EMRun:
                             *self._spike_cells(v_left, v_right),
                             v_l_sh,
                             v_r_sh,
+                            background_log_intensity(
+                                self.mark_reference[fit_idx], v_marks, LOG_RATE_EPS_HZ
+                            ),
                         ),
                     )
                 )
@@ -2529,16 +2589,41 @@ def _log_component_density_whitened(
     return log_dens
 
 
-def _responsibilities_whitened(
-    mixture: ProbeMarkMixture, marks_whitened: np.ndarray
+def _position_free_responsibilities(
+    mixture: ProbeMarkMixture,
+    marks_whitened: np.ndarray,
+    log_mean_rate: float,
+    log_background: np.ndarray,
 ) -> np.ndarray:
-    """Responsibilities directly from already-whitened marks (avoids re-whitening)."""
-    log_dens = _log_component_density_whitened(mixture, marks_whitened)
-    log_joint = log_dens + np.log(np.maximum(mixture.weights, 1e-300))[None, :]
-    return cast(
-        np.ndarray,
-        np.exp(log_joint - logsumexp(log_joint, axis=1, keepdims=True)),
+    """Position-free component responsibilities, sharing each spike with the background.
+
+    The signal intensity of component ``k`` without position is the electrode's
+    mean rate times ``w_k g_k(m)``, so ``r_ik = rate w_k g_k(m_i) / (rate sum_j
+    w_j g_j(m_i) + beta q(m_i))``.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        The electrode's mark mixture.
+    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
+        Marks as ``mixture.whiten_marks`` returns them.
+    log_mean_rate : float
+        Log mean rate of the electrode, in Hz.
+    log_background : np.ndarray, shape (n_spikes,)
+        Each spike's background log intensity ``log beta + log q(m)``.
+
+    Returns
+    -------
+    responsibilities : np.ndarray, shape (n_spikes, n_components)
+        Rows sum to each spike's signal share.
+    """
+    log_joint = (
+        _log_component_density_whitened(mixture, marks_whitened)
+        + np.log(np.maximum(mixture.weights, 1e-300))[None, :]
+        + log_mean_rate
     )
+    log_total = np.logaddexp(logsumexp(log_joint, axis=1), log_background)
+    return cast(np.ndarray, np.exp(log_joint - log_total[:, None]))
 
 
 class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel):
