@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Probe mixture: full-covariance mark M-step on the GPU
+
+- **Changed:** when `clusterless_probe_mixture` fits on a GPU (or other accelerator) and every electrode's mixture is full-support and full-covariance without `tail_df` (`covariance_rank=None`, or at least the channel count, with every component spanning every channel), the joint-EM mark M-step runs on the device from the E-step's resident spikes: float32 two-pass weighted moments (each component's scatter about its own mean) at highest matmul precision and one batched eigendecomposition, with the host's variance floor (1 for measured-noise-whitened marks, otherwise `mark_reg_covar`) and massless components kept. Each electrode's responsibilities are uploaded for its step, so no run holds them on the device between steps. Other configurations, and CPU, keep the float64 host M-step: on CPU the device path was slower (RS58 scale, 11 electrodes: 3.1 s per step against 0.4 to 0.6 s).
+- A100, RS58 (11 shanks of 26 to 32 contacts, K=64, full covariance, measured noise, held-out fold 0; one fit at a time, alternating, three each): the fit took 804 to 816 s against 968 to 1,011 s; peak device memory 1.0 GB against 0.9 GB.
+- Results change by float32 rounding. Against the float64 M-step on simulated data: weights 1.2e-7 relative, means 1.0e-6 (scale 9.8), covariances 5.3e-5 (scale 73). On RS58 after 100 EM iterations held-out information was 217.84 against 217.82 nats/s on fold 0 with measured noise (fold 1: 274.66 against 274.67), and 206.39 both without measured noise; repeat fits were identical.
+
 ### Wall-respecting rate maps for the clusterless GLMs in 2-D
 
 - **Changed:** `clusterless_mark_glm` and `clusterless_probe_mixture` now fit their rate maps on the environment's smoothest graph-Laplacian eigenmodes (the basis `sorted_spikes_mrf` uses) in 2-D environments without a track graph, instead of a tensor-product spline over the bounding box. The spline smoothed across walls the animal never crossed, so a field beside a wall leaked onto the far side; the eigenmodes follow the interior-bin graph and do not. Track-graph environments keep the branch splines, and 1-D environments without a track graph keep the 1-D spline: with no walls to respect, the eigenmodes (cosines along the line) tied it on simulated held-out likelihood and decoding and gave 1–4% more rate-map error.
