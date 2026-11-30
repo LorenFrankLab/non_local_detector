@@ -1,15 +1,15 @@
-"""Each likelihood algorithm's default fit parameters, and their validation.
+"""Each likelihood algorithm's fit parameters, and their validation.
 
-A detector whose ``*_algorithm_params`` is ``None`` passes its algorithm's own
-defaults to the encoding fit; a user dict replaces those defaults. Every key is
-checked against the registered fit's signature, so a misspelled or foreign
-parameter raises instead of being dropped or ignored.
+A detector whose ``*_algorithm_params`` is ``None`` passes no algorithm
+parameters, so the encoding fit uses its own defaults; a user dict is passed as
+given. Every key is checked against the registered fit's signature, so a
+misspelled or foreign parameter raises instead of being dropped or ignored.
 """
 
 import functools
 import inspect
 import pickle
-from dataclasses import FrozenInstanceError, replace
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -26,19 +26,6 @@ from non_local_detector.simulate.clusterless_simulation import make_simulated_ru
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 pytestmark = pytest.mark.unit
-
-# What reaches each fit when the user passes nothing. Bandwidths are left to
-# the fits' own defaults; sorted KDE keeps the detector's larger block size.
-EXPECTED_DEFAULTS = {
-    "sorted_spikes_glm": {},
-    "sorted_spikes_kde": {"block_size": 10_000},
-    "sorted_spikes_diffusion": {},
-    "sorted_spikes_mrf": {},
-    "clusterless_kde": {},
-    "clusterless_gmm": {},
-    "clusterless_diffusion": {},
-    "clusterless_mark_glm": {},
-}
 
 # Fit arguments the detector supplies itself, not from the algorithm params.
 _DETECTOR_SUPPLIED = {
@@ -113,26 +100,6 @@ def _record_fit_params(monkeypatch, registry, algorithm, decoder, sim):
     return {k: v for k, v in kwargs.items() if k not in _DETECTOR_SUPPLIED}
 
 
-def test_default_table_is_pinned():
-    """Every registered algorithm's defaults are pinned."""
-    assert {
-        name: dict(record.default_params)
-        for name, record in {
-            **_SORTED_SPIKES_ALGORITHMS,
-            **_CLUSTERLESS_ALGORITHMS,
-        }.items()
-    } == EXPECTED_DEFAULTS
-
-
-def test_registered_defaults_are_read_only():
-    """Neither a record nor its defaults can be changed in place."""
-    record = _SORTED_SPIKES_ALGORITHMS["sorted_spikes_kde"]
-    with pytest.raises(TypeError):
-        record.default_params["block_size"] = 5  # type: ignore[index]
-    with pytest.raises(FrozenInstanceError):
-        record.default_params = {}  # type: ignore[misc]
-
-
 @pytest.mark.parametrize(
     ("registry", "algorithm"),
     [
@@ -145,11 +112,7 @@ def test_registered_defaults_are_read_only():
 def test_default_position_bandwidth(registry, algorithm):
     """A detector's default position kernel is sqrt(12.5), the fits' default."""
     parameters = inspect.signature(registry[algorithm].fit).parameters
-    effective = {
-        **{name: p.default for name, p in parameters.items()},
-        **registry[algorithm].default_params,
-    }
-    assert effective["position_std"] == pytest.approx(np.sqrt(12.5))
+    assert parameters["position_std"].default == pytest.approx(np.sqrt(12.5))
 
 
 @pytest.mark.parametrize(
@@ -175,7 +138,7 @@ def test_sorted_defaults_reach_the_fit(monkeypatch, sim, algorithm):
     received = _record_fit_params(
         monkeypatch, _SORTED_SPIKES_ALGORITHMS, algorithm, decoder, sim
     )
-    assert received == EXPECTED_DEFAULTS[algorithm]
+    assert received == {}
 
 
 @pytest.mark.parametrize("algorithm", sorted(_CLUSTERLESS_ALGORITHMS))
@@ -184,7 +147,7 @@ def test_clusterless_defaults_reach_the_fit(monkeypatch, sim, algorithm):
     received = _record_fit_params(
         monkeypatch, _CLUSTERLESS_ALGORITHMS, algorithm, decoder, sim
     )
-    assert received == EXPECTED_DEFAULTS[algorithm]
+    assert received == {}
 
 
 def test_user_params_replace_the_defaults(monkeypatch, sim):
@@ -197,13 +160,10 @@ def test_user_params_replace_the_defaults(monkeypatch, sim):
 
 
 def test_resolved_params_are_a_fresh_copy():
-    """Mutating a resolved dict leaks into neither the table nor the user's dict."""
+    """Mutating a resolved dict leaks into neither later fits nor the user's dict."""
     decoder = _sorted_decoder("sorted_spikes_kde")
     decoder._resolve_sorted_spikes_algorithm_params()["block_size"] = 5
-    assert (
-        _SORTED_SPIKES_ALGORITHMS["sorted_spikes_kde"].default_params["block_size"]
-        == 10_000
-    )
+    assert decoder._resolve_sorted_spikes_algorithm_params() == {}
 
     params = {"position_std": 5.0}
     decoder = _clusterless_decoder("clusterless_kde", params)

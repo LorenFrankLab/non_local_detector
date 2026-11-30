@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Sorted-spikes KDE uses one block size by default
+
+- **Changed:** `fit_sorted_spikes_kde_encoding_model` evaluates in blocks of 10,000 by default, the value a detector already used when its `sorted_spikes_algorithm_params` was None. Before, a params dict without `block_size`, or a direct call, got 100, the slowest setting on CPU. An explicit `block_size`, including one in a stored parameter row, is used as before.
+- Timed on current main. CPU, simulated 180 units and 300,000 bins (two rounds): predict took 13.6 s at 10,000 against 26.5 s at 100 (18.7 s at 300); peak RSS 3.1 against 2.8 GB. A100, j16 (182 units, 709,321 bins, two alternating rounds): predict took 41.5 s at 10,000 against 45.2 s at 100, fit 11-13 s at every size, peak GPU memory 5.33 GiB at every size. The earlier slowdown of large blocks on GPU (twice as slow, 4 GiB more) went with the reworked sorted Local likelihood.
+- Results do not depend on the block size: bitwise identical on CPU across 100 to 10,000; on GPU state probabilities differ by at most 4.6e-6 (1.7e-6 between two runs of one size), with no change of most likely state.
+- **Changed (development):** `LikelihoodAlgorithm` no longer has `default_params`. A detector whose `*_algorithm_params` is None passes no algorithm parameters, so every fit uses its own defaults.
+
 ### Structured filter and smoother steps fold the rank-one transition blocks per state
 
 - **Changed:** the fused transition operator that structured EM and `predict(inference_mode="checkpointed")` use applies its rank-one blocks (uniform blocks, one-bin identity blocks, and their restrictions) as bin sums per state (one reduction over the states' bins, zero-padded to the largest state), a small (states by states) product with the blocks' normalizations and discrete weights, written as a sum of scaled rows so XLA does not fuse the bin sums into it and repeat them for each entry, and one broadcast per state. Before, each block was a full-length column and row of two matrices, so every filter and smoother step multiplied by an (n_bins, n_blocks) matrix twice. A source or destination mask that is not constant on its state's bins (an operator not restricted to the track interior) is stored once per state, however many blocks share it, and multiplied as before.
