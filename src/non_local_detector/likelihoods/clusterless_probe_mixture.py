@@ -2141,7 +2141,11 @@ def _contiguous_exposure_blocks(
 
 
 class _EMRun:
-    """Lockstep generalized-EM state for one full or inner-validation fit."""
+    """Lockstep generalized-EM state for one full or inner-validation fit.
+
+    Construction collects the run's electrodes; ``_start_runs`` then fits the
+    initial mark mixtures of several runs together and starts each run.
+    """
 
     def __init__(
         self,
@@ -2223,50 +2227,91 @@ class _EMRun:
                 continue
             self.mean_rates.append(weighted_mean_rate(raw[3] + raw[4], weight_sum))
             collected.append((electrode, raw, pos_c, noise_c))
+        self.collected = collected
+        self._init_kwargs = init_kwargs
+        self._support = support
+        self._support_position = support_position
+        self._spike_times = spike_times
+        self._spike_marks = spike_marks
+        self._validation = validation
 
-        def initialize(
-            raw: tuple[np.ndarray, ...], pos_c: Any, noise_c: Any
-        ) -> ProbeMarkMixture:
-            return _initialize_probe_mixture(
-                raw[0],
-                raw[3] + raw[4],
-                contact_positions=pos_c,
-                noise_covariance=noise_c,
-                covariance_rank=covariance_rank,
-                mark_reg_covar=mark_reg_covar,
-                **init_kwargs,
-            )
+    def fit_initial_mixture(
+        self, entry: tuple[int, tuple[np.ndarray, ...], Any, Any]
+    ) -> tuple[
+        ProbeMarkMixture, np.ndarray, np.ndarray, MarkReference | None, np.ndarray
+    ]:
+        """Fit one collected electrode's initial mark mixture.
 
-        # The electrodes' initial mixture fits are independent, so threads
-        # overlap them.
-        initial = _map_in_threads(
-            initialize,
-            [entry[1] for entry in collected],
-            [entry[2] for entry in collected],
-            [entry[3] for entry in collected],
+        Returns the mixture, the electrode's whitened marks, their
+        position-free responsibilities under the mixture (iteration 0), the
+        electrode's reference mark density and its spikes' background log
+        intensities ``log beta + log q(m)``.
+        """
+        electrode, raw, pos_c, noise_c = entry
+        mixture = _initialize_probe_mixture(
+            raw[0],
+            raw[3] + raw[4],
+            contact_positions=pos_c,
+            noise_covariance=noise_c,
+            covariance_rank=self.covariance_rank,
+            mark_reg_covar=self.mark_reg_covar,
+            **self._init_kwargs,
         )
+        marks_whitened = mixture.whiten_marks(raw[0])
         # Each spike's background intensity beta q(m), from the same reference
         # mark density the detector fits for No-Spike (fit_mark_references on
         # the training marks at this algorithm's mark_reference_scale), so the
         # EM objective is the likelihood prediction uses.
-        reference_scale = mark_reference_scale(mark_reg_covar=mark_reg_covar)
+        reference = fit_mark_references(
+            [raw[0]],
+            mark_reference_scale(mark_reg_covar=self.mark_reg_covar),
+            [raw[3] + raw[4]],
+        )[0]
+        log_background = background_log_intensity(reference, raw[0], LOG_RATE_EPS_HZ)
+        responsibilities = _position_free_responsibilities(
+            mixture,
+            marks_whitened,
+            np.log(max(self.mean_rates[electrode], RATE_EPS_HZ)),
+            log_background,
+        )
+        return mixture, marks_whitened, responsibilities, reference, log_background
+
+    def start(
+        self,
+        initial: list[
+            tuple[
+                ProbeMarkMixture,
+                np.ndarray,
+                np.ndarray,
+                MarkReference | None,
+                np.ndarray,
+            ]
+        ],
+    ) -> None:
+        """Set up the run from ``fit_initial_mixture``'s results (``collected`` order)."""
+        support = self._support
+        support_position = self._support_position
+        spike_times = self._spike_times
+        spike_marks = self._spike_marks
+        validation = self._validation
         self.mark_reference: list[MarkReference | None] = []
         self.log_background: list[np.ndarray] = []
-        for (electrode, kept, _, _), mixture in zip(collected, initial, strict=True):
-            e_marks, left, right, l_sh, r_sh, primary = kept
-            reference = fit_mark_references([e_marks], reference_scale, [l_sh + r_sh])[
-                0
-            ]
+        for (electrode, kept, _, _), (
+            mixture,
+            marks_whitened,
+            _,
+            reference,
+            log_background,
+        ) in zip(self.collected, initial, strict=True):
+            _, left, right, l_sh, r_sh, primary = kept
             self.mark_reference.append(reference)
-            self.log_background.append(
-                background_log_intensity(reference, e_marks, LOG_RATE_EPS_HZ)
-            )
+            self.log_background.append(log_background)
             self.mark_mixtures[electrode] = mixture
             self.fitted_indices.append(electrode)
             self.fitted.append(mixture)
             self.events.append(
                 _ElectrodeEvents(
-                    marks_whitened=mixture.whiten_marks(e_marks),
+                    marks_whitened=marks_whitened,
                     left=left,
                     right=right,
                     left_share=l_sh,
@@ -2290,21 +2335,7 @@ class _EMRun:
         )
         # Iteration 0: exact two-stage fit (position-free mark responsibilities,
         # identical on both bracketing endpoints).
-        init_resp = [
-            (r0, r0)
-            for r0 in _map_in_threads(
-                lambda mixture, ev, log_bg, electrode: _position_free_responsibilities(
-                    mixture,
-                    ev.marks_whitened,
-                    np.log(max(self.mean_rates[electrode], RATE_EPS_HZ)),
-                    log_bg,
-                ),
-                self.fitted,
-                self.events,
-                self.log_background,
-                self.fitted_indices,
-            )
-        ]
+        init_resp = [(r0, r0) for _, _, r0, _, _ in initial]
         self._fit_rate_maps(init_resp, warm_start=False, max_steps=None, warn=True)
         self.train_log_likelihood: list[float] = []
         self.validation_nats: list[float] = []
@@ -2498,6 +2529,25 @@ class _EMRun:
             max_steps=max_glm_steps,
             warn=warn_glm,
         )
+
+
+def _start_runs(runs: list[_EMRun]) -> None:
+    """Fit the runs' initial mark mixtures on one thread pool, then start each run.
+
+    The fits (and each electrode's iteration-0 responsibilities) are
+    independent, and each run's would be bounded by its slowest electrode's,
+    so pooling every run's electrodes overlaps the runs.
+    """
+    tasks = [(run, entry) for run in runs for entry in run.collected]
+    initial = _map_in_threads(
+        lambda run, entry: run.fit_initial_mixture(entry),
+        [run for run, _ in tasks],
+        [entry for _, entry in tasks],
+    )
+    first = 0
+    for run in runs:
+        run.start(initial[first : first + len(run.collected)])
+        first += len(run.collected)
 
 
 def _log_component_density_whitened(
@@ -2992,6 +3042,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     # Choose EM iteration count by blocked inner validation when requested.
     validation_trace: list[float] = []
     chosen_iterations = n_em_iterations
+    val_runs: list[_EMRun] = []
     if n_em_iterations > 0 and em_validation_blocks >= 2:
         block_masks = _contiguous_exposure_blocks(
             exposure_weights, em_validation_blocks
@@ -3012,49 +3063,8 @@ def fit_clusterless_probe_mixture_encoding_model(
                 )
                 for mask in block_masks
             ]
-            active_runs = [r for r in val_runs if r.fitted]
-            if active_runs:
-                for run in active_runs:
-                    run.evaluate()
-                pooled_spikes = max(
-                    sum(
-                        float(r._val_data["spikes"])
-                        for r in active_runs
-                        if r._val_data is not None
-                    ),
-                    1.0,
-                )
-                pooled0 = sum(r.validation_nats[-1] for r in active_runs)
-                validation_trace.append(pooled0 / pooled_spikes)
-                best_iter = 0
-                best_val = pooled0
-                stale = 0
-                for iteration in range(1, n_em_iterations + 1):
-                    for run in active_runs:
-                        run.step(max_glm_steps=em_glm_steps, warn_glm=False)
-                        run.evaluate()
-                    pooled = sum(r.validation_nats[-1] for r in active_runs)
-                    validation_trace.append(pooled / pooled_spikes)
-                    if pooled > best_val + 1e-9:
-                        best_val = pooled
-                        best_iter = iteration
-                        stale = 0
-                    else:
-                        stale += 1
-                    gains = [
-                        r.train_log_likelihood[-1] - r.train_log_likelihood[-2]
-                        for r in active_runs
-                        if len(r.train_log_likelihood) >= 2
-                    ]
-                    if stale >= em_patience or (
-                        gains and all(g < em_tol for g in gains)
-                    ):
-                        break
-                chosen_iterations = best_iter
-            else:
-                chosen_iterations = 0
-
-    # Full-data fit for ``chosen_iterations`` generalized-EM iterations.
+    # The full-data run, which runs for ``chosen_iterations`` generalized-EM
+    # iterations after the inner validation; all runs' initial fits overlap.
     full_run = _EMRun(
         **run_common,
         weights=weights_arr,
@@ -3062,6 +3072,48 @@ def fit_clusterless_probe_mixture_encoding_model(
         warn_empty=True,
         validation=None,
     )
+    _start_runs([*val_runs, full_run])
+    if val_runs:
+        active_runs = [r for r in val_runs if r.fitted]
+        if active_runs:
+            for run in active_runs:
+                run.evaluate()
+            pooled_spikes = max(
+                sum(
+                    float(r._val_data["spikes"])
+                    for r in active_runs
+                    if r._val_data is not None
+                ),
+                1.0,
+            )
+            pooled0 = sum(r.validation_nats[-1] for r in active_runs)
+            validation_trace.append(pooled0 / pooled_spikes)
+            best_iter = 0
+            best_val = pooled0
+            stale = 0
+            for iteration in range(1, n_em_iterations + 1):
+                for run in active_runs:
+                    run.step(max_glm_steps=em_glm_steps, warn_glm=False)
+                    run.evaluate()
+                pooled = sum(r.validation_nats[-1] for r in active_runs)
+                validation_trace.append(pooled / pooled_spikes)
+                if pooled > best_val + 1e-9:
+                    best_val = pooled
+                    best_iter = iteration
+                    stale = 0
+                else:
+                    stale += 1
+                gains = [
+                    r.train_log_likelihood[-1] - r.train_log_likelihood[-2]
+                    for r in active_runs
+                    if len(r.train_log_likelihood) >= 2
+                ]
+                if stale >= em_patience or (gains and all(g < em_tol for g in gains)):
+                    break
+            chosen_iterations = best_iter
+        else:
+            chosen_iterations = 0
+
     actual_iterations = 0
     if full_run.fitted:
         full_run.evaluate()
