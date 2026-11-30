@@ -8,8 +8,6 @@ from non_local_detector.likelihoods.common import _KDE_SAMPLE_TILE
 from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("tiling", TILINGS.values(), ids=TILINGS.keys())
 @pytest.mark.parametrize("empty_tile", [0, 1, 2, "all"])

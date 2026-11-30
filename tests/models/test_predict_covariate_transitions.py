@@ -36,7 +36,6 @@ def nonstationary_transition_artifacts():
     return transition, coefficients, design_matrix
 
 
-@pytest.mark.unit
 class TestPredictDoesNotMutateFittedState:
     """Verify that calling predict with covariate data does not overwrite fitted transitions."""
 
@@ -56,7 +55,6 @@ class TestPredictDoesNotMutateFittedState:
         np.testing.assert_array_equal(coefficients, original_coefficients)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 def test_predict_with_new_covariates_keeps_fitted_transitions(
     checkpoint_recording, family
@@ -89,7 +87,6 @@ def test_predict_with_new_covariates_keeps_fitted_transitions(
     assert not np.allclose(moving.acausal_posterior, still.acausal_posterior)
 
 
-@pytest.mark.unit
 class TestCovariateTimeLengthValidation:
     """Verify that mismatched covariate/decode time lengths are caught.
 
@@ -151,7 +148,6 @@ def _covariate_model(checkpoint_recording, family):
     return model, fit, predict
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 @pytest.mark.parametrize(
     "decode",
@@ -178,7 +174,6 @@ def test_decoding_covariate_transitions_requires_covariates(
         method(**predict, **options)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 def test_most_likely_sequence_uses_its_covariates(checkpoint_recording, family):
     """``most_likely_sequence`` evaluates the transitions on the covariates it
@@ -203,7 +198,6 @@ def _restored(model, route, tmp_path):
     return pickle.loads(pickle.dumps(model))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("route", ["saved model", "pickle"])
 @pytest.mark.parametrize("method", ["predict", "most_likely_sequence"])
 def test_a_restored_model_still_requires_covariates(
@@ -218,7 +212,6 @@ def test_a_restored_model_still_requires_covariates(
         getattr(restored, method)(**predict)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("route", ["saved model", "pickle"])
 def test_a_restored_model_finds_the_same_sequence(
     checkpoint_recording, route, tmp_path
@@ -236,7 +229,6 @@ def test_a_restored_model_finds_the_same_sequence(
     pd.testing.assert_frame_equal(actual, expected)
 
 
-@pytest.mark.unit
 @em_stops_at_max_iter  # max_iter=1
 def test_estimating_ignores_a_covariate_the_formula_does_not_read(
     checkpoint_recording,
@@ -261,7 +253,6 @@ def test_estimating_ignores_a_covariate_the_formula_does_not_read(
     assert model.discrete_state_transitions_.shape[0] == n_decode
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 def test_fitting_covariate_transitions_without_covariates_raises(
     checkpoint_recording, family
@@ -276,7 +267,6 @@ def test_fitting_covariate_transitions_without_covariates_raises(
         model.fit(**fit)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("container", [dict, pd.DataFrame])
 def test_estimating_with_covariates_off_the_decode_grid_raises(
     checkpoint_recording, container, monkeypatch

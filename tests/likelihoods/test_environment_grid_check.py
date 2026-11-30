@@ -62,7 +62,6 @@ def _refit_grid(model, place_bin_size, position_range, position):
     return model
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("name", ALGORITHMS)
 def test_grid_refit_on_shifted_positions_is_rejected(
@@ -75,7 +74,6 @@ def test_grid_refit_on_shifted_positions_is_rejected(
         _predict(predict, stale, is_clusterless, encoding_data, is_local=is_local)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 def test_grid_refit_with_other_bin_geometry_is_rejected(fitted, encoding_data, name):
     """Ten 20-cm bins over (0, 200): same interior pattern, different bins."""
@@ -85,7 +83,6 @@ def test_grid_refit_with_other_bin_geometry_is_rejected(fitted, encoding_data, n
         _predict(predict, stale, is_clusterless, encoding_data)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 def test_grid_refit_on_the_same_positions_keeps_the_model(fitted, encoding_data, name):
     """Refitting the same grid (as fit and EM do) predicts identically."""
@@ -97,7 +94,6 @@ def test_grid_refit_on_the_same_positions_keeps_the_model(fitted, encoding_data,
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 def test_grid_check_survives_pickling(fitted, encoding_data, name):
     """A pickled model predicts identically and still detects a changed grid."""
@@ -114,7 +110,6 @@ def test_grid_check_survives_pickling(fitted, encoding_data, name):
         _predict(predict, stale, is_clusterless, encoding_data)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 def test_model_without_a_grid_record_still_predicts(fitted, encoding_data, name):
     """Without the record, direct predict skips the check, as for ``rate_units``.

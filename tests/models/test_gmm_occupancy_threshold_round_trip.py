@@ -14,8 +14,6 @@ import pytest
 
 from non_local_detector import Environment, NonLocalClusterlessDetector
 
-pytestmark = pytest.mark.integration
-
 DT = 0.002
 
 

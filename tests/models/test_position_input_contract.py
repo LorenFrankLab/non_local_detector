@@ -21,8 +21,6 @@ from non_local_detector.models import base
 from non_local_detector.observation_models import ObservationModel
 from tests.conftest import em_stops_at_max_iter
 
-pytestmark = pytest.mark.unit
-
 DECODE_METHODS = ["predict", "most_likely_sequence", "compute_log_likelihood"]
 
 

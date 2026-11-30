@@ -23,8 +23,6 @@ from tests.model_format.conftest import (
 )
 from tests.model_format.test_refusals import _edit_json
 
-pytestmark = pytest.mark.integration
-
 _REQUIRED_NAMES = dict(_REQUIRED_STATE)
 
 

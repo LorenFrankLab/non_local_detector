@@ -14,8 +14,6 @@ from tests.likelihoods.conftest import (
     training_mark_references,
 )
 
-pytestmark = pytest.mark.unit
-
 WAVEFORM_STD = 0.7
 TILING_DEFAULTS = {"enc_tile_size": None, "pos_tile_size": None, "use_streaming": False}
 STREAMED_TILING = {"enc_tile_size": 4, "pos_tile_size": 5, "use_streaming": True}

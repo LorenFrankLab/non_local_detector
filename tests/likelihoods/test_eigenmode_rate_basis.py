@@ -277,7 +277,6 @@ def _clusterless_recording(u_arena):
     return time, [spike_times], [marks]
 
 
-@pytest.mark.integration
 def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena):
     environment = u_arena["environment"]
     time, spike_times, marks = _clusterless_recording(u_arena)
@@ -315,7 +314,6 @@ def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena
         assert np.all(np.isfinite(log_likelihood))
 
 
-@pytest.mark.integration
 def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
     environment = u_arena["environment"]
     time, spike_times, marks = _clusterless_recording(u_arena)

@@ -8,8 +8,6 @@ from sklearn.base import clone
 from non_local_detector import SortedSpikesDecoder, Uniform
 from non_local_detector.environment import Environment
 
-pytestmark = pytest.mark.unit
-
 CONFIG_NAMES = {
     "environment_name",
     "place_bin_size",

@@ -17,7 +17,7 @@ from non_local_detector import (
 )
 from tests.conftest import spread_over_sample_bins
 
-pytestmark = [pytest.mark.slow, pytest.mark.integration]
+pytestmark = pytest.mark.slow
 
 SAMPLING_FREQUENCY = 500.0
 TRACK_LENGTH = 180.0

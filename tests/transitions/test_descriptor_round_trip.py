@@ -31,8 +31,6 @@ from non_local_detector import (
 from non_local_detector.observation_models import ObservationModel
 from tests.conftest import spread_over_sample_bins
 
-pytestmark = pytest.mark.integration
-
 SAMPLING_FREQUENCY = 500.0
 
 

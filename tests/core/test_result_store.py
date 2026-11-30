@@ -5,8 +5,6 @@ import pytest
 
 from non_local_detector.result_store import IncrementalResultWriter, open_result_store
 
-pytestmark = pytest.mark.unit
-
 
 def test_reverse_chunk_writes_lazy_slice_and_complete_roundtrip(tmp_path):
     path = tmp_path / "result"

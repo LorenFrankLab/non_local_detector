@@ -26,8 +26,6 @@ from non_local_detector.models._input_validation import _missing_bins, _sample_l
 from tests.conftest import spread_over_sample_bins
 from tests.models._helpers import ALGORITHMS, _decoder, record_refit_weights
 
-pytestmark = pytest.mark.unit
-
 RATE = 50.0
 DURATION = 60.0
 

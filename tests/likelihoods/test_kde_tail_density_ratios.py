@@ -42,8 +42,6 @@ from tests.likelihoods.conftest import (
     training_mark_references,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def fit_clusterless_kde(
     position_time, position, spike_times, spike_waveform_features, env, **params

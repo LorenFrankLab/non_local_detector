@@ -111,7 +111,6 @@ DRIVERS = [chunked_filter_smoother, chunked_filter_smoother_covariate_dependent]
 DRIVER_IDS = ["stationary", "covariate_dependent"]
 
 
-@pytest.mark.unit
 def test_marker_is_visible_through_the_bound_method():
     """``accepts_row_slice`` must see the mark through every common wrapper.
 
@@ -152,7 +151,6 @@ def test_marker_is_visible_through_the_bound_method():
     assert not accepts_row_slice(functools.partial(unmarked_callback, np.zeros(2)))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
 def test_row_aware_callback_gets_full_time_and_tiling_rows(driver, problem):
     """A marked callback sees the whole timeline and a partition of its rows."""
@@ -167,7 +165,6 @@ def test_row_aware_callback_gets_full_time_and_tiling_rows(driver, problem):
     np.testing.assert_array_equal(rows, np.arange(N_TIME))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
 def test_unmarked_callback_is_rejected_when_evaluated_per_chunk(driver, problem):
     """Chunk-by-chunk evaluation of an unmarked callback raises before any call.
@@ -181,7 +178,6 @@ def test_unmarked_callback_is_rejected_when_evaluated_per_chunk(driver, problem)
     assert calls == []
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
 def test_unmarked_callback_is_called_once_on_the_full_time(driver, problem):
     """One chunk, or cached likelihoods, call an unmarked callback once.
@@ -209,7 +205,6 @@ def test_unmarked_callback_is_called_once_on_the_full_time(driver, problem):
     np.testing.assert_allclose(reference[2], single[2], **PARITY_KWARGS)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
 def test_row_aware_chunked_matches_unchunked(driver, problem):
     """Chunked prediction through a row-aware callback is exact."""
@@ -221,7 +216,6 @@ def test_row_aware_chunked_matches_unchunked(driver, problem):
     np.testing.assert_allclose(chunked[2], unchunked[2], **PARITY_KWARGS)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
 def test_accumulated_log_likelihoods_cover_every_row(driver, problem):
     """``accumulate_log_likelihoods`` returns all rows in global order."""
@@ -244,7 +238,6 @@ def test_accumulated_log_likelihoods_cover_every_row(driver, problem):
     np.testing.assert_allclose(accumulated[5], expected, **PARITY_KWARGS)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
 def test_requested_likelihood_retains_one_host_array(driver, monkeypatch):
     """Host storage at smoothing must not retain both chunks and their copy.
@@ -309,7 +302,6 @@ def test_requested_likelihood_retains_one_host_array(driver, monkeypatch):
     assert retained[0] < 1.5 * expected.nbytes
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
 @pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64], ids=["f32", "f64"])
 def test_positional_dtype_still_selects_the_dtype(driver, problem, dtype):
@@ -354,7 +346,6 @@ def test_positional_dtype_still_selects_the_dtype(driver, problem, dtype):
     assert result[6].dtype == dtype  # causal_posterior
 
 
-@pytest.mark.unit
 def test_checkpointed_driver_calls_callbacks_as_the_dense_drivers_do(problem):
     """``checkpointed_forward_backward`` follows the same callback contract.
 

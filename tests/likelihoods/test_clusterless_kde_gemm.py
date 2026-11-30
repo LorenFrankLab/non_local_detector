@@ -9,8 +9,6 @@ from non_local_detector.likelihoods.common import (
     compute_log_mark_kernel_gemm,
 )
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture
 def synthetic_waveform_data():

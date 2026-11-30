@@ -146,7 +146,6 @@ def _make_overlapping_marks_recording(seed: int = 3):
     return env, time, position, [t_all[order]], [m_all[order]]
 
 
-@pytest.mark.unit
 class TestProbeGeometry:
     """Validation, shank splitting, default-radius neighborhoods, and tiling."""
 
@@ -347,7 +346,6 @@ class TestProbeGeometry:
         assert np.all(mask4)
 
 
-@pytest.mark.unit
 class TestProbeMarkMixtureMath:
     """Exact Woodbury orthonormal-basis log-density vs dense SciPy oracle."""
 
@@ -545,7 +543,6 @@ class TestProbeMarkMixtureMath:
             np.testing.assert_allclose(blocked, single, rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("whitened", [True, False])
 def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened):
     """The device M-step of a full-support full-covariance mixture is the
@@ -635,7 +632,6 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     np.testing.assert_array_equal(got.basis[-1], previous.basis[-1])
 
 
-@pytest.mark.integration
 class TestNestedLimitAndJointEM:
     """Exact nested limit against mark GLM, EM monotonicity, and overlapping units."""
 
@@ -790,7 +786,6 @@ class TestNestedLimitAndJointEM:
         assert ll_joint > ll0 + 10.0
 
 
-@pytest.mark.integration
 class TestDenseProbeAndCandidatePruning:
     """High-channel probe decoding, local support bounds, and top-k candidate LUT."""
 
@@ -1044,7 +1039,6 @@ class TestDenseProbeAndCandidatePruning:
             )
 
 
-@pytest.mark.unit
 class TestEdgeCasesAndInvariants:
     """Zero-rate, single-spike, row_slice, binary weights, and mark integral."""
 
@@ -1434,7 +1428,6 @@ class TestEdgeCasesAndInvariants:
             )
 
 
-@pytest.mark.unit
 class TestReviewRegressions:
     """Targeted regression tests for PR #271 review findings."""
 
@@ -1940,7 +1933,6 @@ class TestReviewRegressions:
             np.testing.assert_allclose(ll_small, ll_large, rtol=1e-5, atol=1e-4)
 
 
-@pytest.mark.unit
 class TestHeavyTailedProbeMixture:
     """Tests for factored heavy-tailed ``tail_df`` support in ProbeMarkMixture."""
 
@@ -2312,7 +2304,6 @@ class TestHeavyTailedProbeMixture:
             np.testing.assert_allclose(ll_cand, ll_all, rtol=1e-5, atol=1e-4)
 
 
-@pytest.mark.unit
 class TestCandidateComponents:
     """``max_candidate_components`` is an approximation tied to contact geometry."""
 
@@ -2424,7 +2415,6 @@ class TestCandidateComponents:
         )
 
 
-@pytest.mark.unit
 class TestMeasuredNoiseWarning:
     """Many-channel electrodes fit without measured noise get one warning."""
 

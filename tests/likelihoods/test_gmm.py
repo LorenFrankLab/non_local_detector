@@ -24,8 +24,6 @@ from non_local_detector.likelihoods.gmm import (
     compute_precision_cholesky,
 )
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture
 def key():

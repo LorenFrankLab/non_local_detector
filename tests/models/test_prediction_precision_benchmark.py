@@ -12,7 +12,7 @@ import pytest
 from non_local_detector.core import filter, smoother
 from tests.conftest import precision_mode
 
-pytestmark = pytest.mark.integration
+pytestmark = pytest.mark.slow
 
 SCRIPT = (
     Path(__file__).resolve().parents[2] / "benchmarks" / "compare_prediction_modes.py"

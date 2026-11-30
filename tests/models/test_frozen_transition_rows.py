@@ -77,7 +77,6 @@ def em_recording():
     )
 
 
-@pytest.mark.unit
 class TestNormalizeFrozenRowsHelper:
     """Unit tests for the ``_normalize_frozen_discrete_transition_rows`` helper."""
 
@@ -149,7 +148,6 @@ class TestNormalizeFrozenRowsHelper:
             _normalize_frozen_discrete_transition_rows(np.array([[0, 1]]), NO_SPIKE_1)
 
 
-@pytest.mark.unit
 class TestDetectorConstructorPlumbing:
     """Constructor-level behavior: defaults, storage, validation."""
 
@@ -215,7 +213,6 @@ class TestDetectorConstructorPlumbing:
             NonLocalSortedSpikesDetector(frozen_discrete_transition_rows=[7])
 
 
-@pytest.mark.unit
 class TestFrozenMaskNotSerialized:
     """The derived row mask must stay out of ``vars()`` / ``get_params()``.
 
@@ -252,7 +249,6 @@ class TestFrozenMaskNotSerialized:
         assert isinstance(rebuilt, SortedSpikesDetector)
 
 
-@pytest.mark.integration
 class TestFrozenRowEndToEnd:
     """Full EM integration: frozen rows must be byte-exact after fitting."""
 
@@ -405,7 +401,6 @@ class TestFrozenRowEndToEnd:
         )
 
 
-@pytest.mark.integration
 def test_clusterless_classifier_frozen_row_unchanged_after_em(clusterless_sim):
     """A two-state clusterless classifier (no default freeze) keeps an
     explicitly frozen row at its initial value through EM, while the same

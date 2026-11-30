@@ -25,8 +25,6 @@ from non_local_detector.transition_operators import (
 )
 from tests.conftest import precision_mode, set_place_grid
 
-pytestmark = pytest.mark.unit
-
 STATE_IND = np.array([0, 0, 1, 1])
 N_BINS = STATE_IND.size
 

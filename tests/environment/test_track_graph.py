@@ -22,8 +22,6 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
 )
 from tests.models._helpers import make_two_arm_track
 
-pytestmark = pytest.mark.unit
-
 
 def make_line_graph(length=10.0, direction=(1.0, 0.0)):
     """Straight track from the origin along the unit vector ``direction``."""

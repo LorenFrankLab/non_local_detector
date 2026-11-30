@@ -2,12 +2,9 @@
 
 import numpy as np
 import pandas as pd
-import pytest
 import xarray as xr
 
 from non_local_detector.analysis import align_tracking_to_results
-
-pytestmark = pytest.mark.unit
 
 
 def _result_grid(start=0.0, stop=1.0, n_bins=500):

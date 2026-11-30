@@ -34,7 +34,6 @@ def _transition_grid(n_states):
     return [[RandomWalk() for _ in range(n_states)] for _ in range(n_states)]
 
 
-@pytest.mark.unit
 class TestInitializeEnvironments:
     """Test _initialize_environments method."""
 
@@ -124,7 +123,6 @@ class TestInitializeEnvironments:
         assert decoder.environments[1] is env2
 
 
-@pytest.mark.unit
 class TestInitializeObservationModels:
     """Test _initialize_observation_models method."""
 
@@ -256,7 +254,6 @@ class TestInitializeObservationModels:
             )
 
 
-@pytest.mark.unit
 class TestInitializeStateNames:
     """Test _initialize_state_names method."""
 
@@ -318,7 +315,6 @@ class TestInitializeStateNames:
             )
 
 
-@pytest.mark.unit
 class TestInitializeEnvironmentsFitting:
     """Test initialize_environments method (environment fitting)."""
 
@@ -455,7 +451,6 @@ def _n_state_decoder(environment, discrete_initial_conditions):
     return decoder
 
 
-@pytest.mark.unit
 class TestStateLayout:
     """Test state_layout on a decoder's fitted environments."""
 
@@ -496,7 +491,6 @@ class TestStateLayout:
         assert len(is_track_interior) == len(state_ind)
 
 
-@pytest.mark.unit
 class TestAlgorithmParamsResolution:
     """Algorithm-params dicts must be sklearn-clone-safe and never share state.
 

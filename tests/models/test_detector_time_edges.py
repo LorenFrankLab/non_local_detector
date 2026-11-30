@@ -106,7 +106,6 @@ def _coarse_edges(position_time, factor=4, n_bins=200):
 
 
 # ----------------------------------------------------------------- rows
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_predict_returns_one_row_per_bin_at_the_bin_centers(family, fitted):
     detector = fitted
@@ -120,7 +119,6 @@ def test_predict_returns_one_row_per_bin_at_the_bin_centers(family, fitted):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_most_likely_sequence_returns_one_row_per_bin(family, fitted):
     detector = fitted
@@ -132,7 +130,6 @@ def test_most_likely_sequence_returns_one_row_per_bin(family, fitted):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_sample_centered_edges_keep_one_row_per_position_sample(
     family, fitted_per_sample
@@ -174,7 +171,6 @@ _GRID_ERRORS = {
 }
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 @pytest.mark.parametrize("grid", list(_GRID_ERRORS))
 def test_invalid_edges_fail_before_state_changes(family, fitted, grid):
@@ -195,7 +191,6 @@ def test_invalid_edges_fail_before_state_changes(family, fitted, grid):
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_is_missing_must_have_one_entry_per_bin(family, fitted):
     detector = fitted
@@ -241,7 +236,6 @@ def _expected_outside_tracking(edges, position_time):
     return missing
 
 
-@pytest.mark.unit
 def test_interpolation_reads_a_nan_sample_on_a_half_open_span():
     """Pins the convention the missing-bin oracle relies on: at the lower
     neighbour's time the NaN sample still enters with weight zero, at the
@@ -258,7 +252,6 @@ def test_interpolation_reads_a_nan_sample_on_a_half_open_span():
     np.testing.assert_array_equal(np.isfinite(read), [True, False, False, False, True])
 
 
-@pytest.mark.unit
 def test_missing_bins_cover_every_time_in_the_bin():
     """Local likelihoods interpolate position at spike times, not only at bin
     centers, so a bin is missing when any time it owns reads a NaN sample. On a
@@ -279,7 +272,6 @@ def test_missing_bins_cover_every_time_in_the_bin():
     )
 
 
-@pytest.mark.unit
 def test_missing_bins_include_a_nan_read_at_the_closed_final_edge():
     """The final bin also owns ``edges[-1]``; a NaN read exactly there marks it."""
     from non_local_detector.models._input_validation import _missing_bins
@@ -293,7 +285,6 @@ def test_missing_bins_include_a_nan_read_at_the_closed_final_edge():
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", ["clusterless"], indirect=True)
 def test_spike_with_nan_position_in_a_finite_center_bin_is_missing(
     family, fitted_per_sample
@@ -329,7 +320,6 @@ def test_spike_with_nan_position_in_a_finite_center_bin_is_missing(
     assert np.all(np.isfinite(results.acausal_posterior.values))
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_bins_touched_by_nan_position_are_missing(family, fitted):
     detector = fitted
@@ -352,7 +342,6 @@ def test_bins_touched_by_nan_position_are_missing(family, fitted):
 
 
 # ----------------------------------------------------------------- EM
-@pytest.mark.integration
 # Edges offset by half a sample leave the last bin past the tracked period.
 @pytest.mark.filterwarnings(
     r"ignore:\d+ of \d+ decode bins extend more than half a position sample:UserWarning"
@@ -398,7 +387,6 @@ def test_em_encoding_weights_are_interpolated_from_bin_centers(family, monkeypat
 
 
 # ----------------------------------------------------------------- transitions
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_learned_transitions_require_the_same_bin_width(family):
     detector_cls, position_time, fit_args, _ = family
@@ -425,7 +413,6 @@ def test_learned_transitions_require_the_same_bin_width(family):
 
 
 # ----------------------------------------------------------------- callbacks
-@pytest.mark.integration
 @pytest.mark.parametrize("family", ["sorted"], indirect=True)
 def test_unmarked_callback_requires_row_slices_for_chunking(
     family, fitted, monkeypatch
@@ -459,7 +446,6 @@ def test_unmarked_callback_requires_row_slices_for_chunking(
     assert received == [len(edges)]
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_chunked_predict_matches_unchunked(family, fitted):
     detector = fitted
@@ -476,7 +462,6 @@ def test_chunked_predict_matches_unchunked(family, fitted):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", ["sorted"], indirect=True)
 @pytest.mark.parametrize("n_chunks", [1, 3])
 def test_callback_returning_the_wrong_row_count_is_rejected(
@@ -497,7 +482,6 @@ def test_callback_returning_the_wrong_row_count_is_rejected(
 
 
 # ----------------------------------------------------------------- position
-@pytest.mark.unit
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_position_must_match_position_time(family, fitted):
     detector = fitted
@@ -514,7 +498,6 @@ def test_position_must_match_position_time(family, fitted):
         )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", ["sorted"], indirect=True)
 def test_infinite_position_is_missing_like_nan(family, fitted):
     detector = fitted
@@ -536,7 +519,6 @@ def test_infinite_position_is_missing_like_nan(family, fitted):
 
 
 # ----------------------------------------------------------------- EM support
-@pytest.mark.integration
 @pytest.mark.parametrize("family", ["sorted"], indirect=True)
 def test_em_weights_are_zero_outside_the_decoded_edges(family, monkeypatch):
     """Position samples the decode grid does not cover carry no posterior."""
@@ -560,7 +542,6 @@ def test_em_weights_are_zero_outside_the_decoded_edges(family, monkeypatch):
 
 
 # ----------------------------------------------------------------- width
-@pytest.mark.integration
 @pytest.mark.parametrize("family", ["sorted"], indirect=True)
 def test_width_is_recorded_only_when_transitions_are_learned(family):
     detector_cls, position_time, fit_args, _ = family
@@ -574,7 +555,6 @@ def test_width_is_recorded_only_when_transitions_are_learned(family):
     detector.predict(**_decode_args(family, _coarse_edges(position_time, factor=4)))
 
 
-@pytest.mark.unit
 def test_equal_widths_at_different_origins_are_accepted():
     """The recorded width carries its own grid's rounding; a 2 ms grid learned
     at a Unix-epoch origin still matches a 2 ms grid at origin 0."""
@@ -593,7 +573,6 @@ def test_equal_widths_at_different_origins_are_accepted():
 
 
 @pytest.mark.filterwarnings("ignore:.*decode bins extend:UserWarning")  # the point
-@pytest.mark.unit
 @pytest.mark.parametrize("nan_index", [0, 1, 8, 9])
 def test_nan_near_the_ends_marks_extrapolated_bins_missing(nan_index):
     """Positions outside the samples are extrapolated from the end intervals,
@@ -617,7 +596,6 @@ def test_nan_near_the_ends_marks_extrapolated_bins_missing(nan_index):
 
 
 @pytest.mark.filterwarnings("ignore:.*decode bins extend:UserWarning")  # the point
-@pytest.mark.unit
 @pytest.mark.parametrize("seed", range(20))
 def test_missing_bins_match_the_interpolation_oracle(seed):
     """Random masks, edges on sample times, NaN at either end, and edges
@@ -643,7 +621,6 @@ def test_missing_bins_match_the_interpolation_oracle(seed):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_most_likely_sequence_marks_nan_position_bins_missing(
     family, fitted, monkeypatch
@@ -672,7 +649,6 @@ def test_most_likely_sequence_marks_nan_position_bins_missing(
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", ["sorted"], indirect=True)
 def test_estimate_parameters_decodes_user_missing_bins_as_missing(family):
     detector_cls, position_time, fit_args, _ = family
@@ -695,7 +671,6 @@ def test_estimate_parameters_decodes_user_missing_bins_as_missing(family):
         )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", FAMILIES, indirect=True)
 def test_unix_epoch_origin_matches_origin_zero(family):
     """Shifting every timestamp to a Unix-epoch origin keeps the decode."""
@@ -731,7 +706,6 @@ def test_unix_epoch_origin_matches_origin_zero(family):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("edge_dtype", [np.float32, np.float64])
 def test_row_aware_chunks_keep_higher_precision_spikes_in_their_bin(edge_dtype):
     """Excluding a shared chunk edge must not open a gap wider than the spike

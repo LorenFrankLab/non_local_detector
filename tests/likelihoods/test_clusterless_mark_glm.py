@@ -150,14 +150,12 @@ def _component_log_density(mixture, marks):
     return np.stack(columns, axis=-1).reshape(len(marks), -1)
 
 
-@pytest.mark.unit
 def test_registered_with_its_mark_reference_scale():
     record = _CLUSTERLESS_ALGORITHMS["clusterless_mark_glm"]
     assert record.mark_reference_scale is not None
     assert record.mark_reference_scale(mark_reg_covar=4.0) == pytest.approx(2.0)
 
 
-@pytest.mark.unit
 def test_mark_mixture_selects_the_number_of_components():
     """Three separated clusters fit with a 16-component cap keep three components."""
     rng = np.random.default_rng(1)
@@ -172,7 +170,6 @@ def test_mark_mixture_selects_the_number_of_components():
     np.testing.assert_allclose(mixture.weights.sum(), 1.0)
 
 
-@pytest.mark.unit
 def test_single_spike_mixture_is_a_regularized_gaussian_at_its_mark():
     mark = np.array([[10.0, 20.0, 30.0, 40.0]])
     mixture = fit_mark_mixture(
@@ -186,7 +183,6 @@ def test_single_spike_mixture_is_a_regularized_gaussian_at_its_mark():
     np.testing.assert_allclose(covariance, 4.0 * np.eye(4))
 
 
-@pytest.mark.unit
 def test_responsibilities_of_overlapping_components_match_scipy():
     """Two overlapping, correlated components with unequal weights: each
     responsibility is ``w_k N(m; mu_k, S_k)`` normalized over components."""
@@ -219,7 +215,6 @@ def test_responsibilities_of_overlapping_components_match_scipy():
     )
 
 
-@pytest.mark.unit
 def test_mark_mixture_spikes_count_by_their_weight():
     """Two equal-size clusters, one weighted 1/4, get mixture weights 4 : 1."""
     rng = np.random.default_rng(2)
@@ -233,7 +228,6 @@ def test_mark_mixture_spikes_count_by_their_weight():
     assert ratio == pytest.approx(4.0, rel=0.05)
 
 
-@pytest.mark.unit
 def test_integer_weights_equal_replicated_spikes():
     rng = np.random.default_rng(7)
     marks = np.concatenate(
@@ -257,7 +251,6 @@ def test_integer_weights_equal_replicated_spikes():
     )
 
 
-@pytest.mark.unit
 def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
     """scikit-learn's variational bound is a sum over samples, so the tolerance
     is scaled by the total weight: fits of any size stop at the same change
@@ -278,7 +271,6 @@ def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
         assert tol == pytest.approx(1e-4 * total_weight)
 
 
-@pytest.mark.unit
 def test_bypassed_weighted_m_step_raises(monkeypatch):
     """If scikit-learn stopped calling the weighted M-step, the fit would ignore
     the weights; it raises instead."""
@@ -292,7 +284,6 @@ def test_bypassed_weighted_m_step_raises(monkeypatch):
         fit_mark_mixture(marks, np.full(50, 0.5), n_components=2)
 
 
-@pytest.mark.unit
 @pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
 def test_weighted_bound_equals_the_bound_of_replicated_spikes():
     """Convergence uses the variational bound of the weighted spikes: with integer
@@ -320,7 +311,6 @@ def test_weighted_bound_equals_the_bound_of_replicated_spikes():
     )
 
 
-@pytest.mark.unit
 def test_negligible_weight_spikes_do_not_shape_the_priors():
     """The mean and covariance priors are weighted like the data, so spikes with
     negligible weight move neither the priors nor the fitted mixture."""
@@ -342,7 +332,6 @@ def test_negligible_weight_spikes_do_not_shape_the_priors():
     np.testing.assert_allclose(covariance(with_far), covariance(alone), rtol=1e-3)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "weights", [[1.0, 1e-20], [1.0, 1e-10], [1.0, 1e-10, 1e-10], [1.0, 1.0]]
 )
@@ -364,7 +353,6 @@ def test_mark_mixture_with_fewer_effective_spikes_than_dimensions(weights):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "weights",
     ["uniform", "fractional", "one_dominant"],
@@ -421,7 +409,6 @@ def test_outer_product_updates_match_the_component_loops(weights):
     )
 
 
-@pytest.mark.integration
 def test_rate_maps_recover_the_units_place_fields(track_1d):
     encoding = track_1d["encoding"]
     centers = track_1d["environment"].place_bin_centers_[
@@ -437,7 +424,6 @@ def test_rate_maps_recover_the_units_place_fields(track_1d):
             assert estimate[peak] == pytest.approx(truth[peak], rel=0.2)
 
 
-@pytest.mark.integration
 def test_nonlocal_matches_a_direct_computation(track_1d):
     """The compiled predict equals the intensity formula evaluated with SciPy,
     including a spike whose mark is far from every component."""
@@ -526,7 +512,6 @@ def _dwell_data(track_1d):
     return position_time, position, time_edges, spike_times, features, columns
 
 
-@pytest.mark.integration
 def test_local_equals_nonlocal_at_the_animals_bin(track_1d):
     position_time, position, time_edges, spike_times, features, columns = _dwell_data(
         track_1d
@@ -556,7 +541,6 @@ def test_local_equals_nonlocal_at_the_animals_bin(track_1d):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 def test_row_slice_equals_the_full_result_sliced(track_1d, is_local):
     position_time, position, time_edges, spike_times, features, _ = _dwell_data(
@@ -586,7 +570,6 @@ def test_row_slice_equals_the_full_result_sliced(track_1d, is_local):
     np.testing.assert_allclose(part, full[5:17], rtol=1e-6, atol=1e-5)
 
 
-@pytest.mark.integration
 def test_hard_zero_weights_equal_fitting_the_subset(track_1d):
     """Zero-weight samples and their spikes are excluded from the mark mixture
     and the rate maps alike."""
@@ -623,7 +606,6 @@ def test_hard_zero_weights_equal_fitting_the_subset(track_1d):
         )
 
 
-@pytest.mark.integration
 def test_track_graph_seam_does_not_leak_between_arms():
     """With no gap between edges in linear position, a field at the end of one arm
     stays off the start of the next arm in edge_order, which it does not touch."""
@@ -667,7 +649,6 @@ def test_track_graph_seam_does_not_leak_between_arms():
     assert ground[next_arm].max() < 0.5
 
 
-@pytest.mark.integration
 def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
     """On a 2-D random walk, each unit's maps equal the sorted-spikes GLM fit to
     that unit's spikes: separating the units by their marks loses nothing."""
@@ -713,7 +694,6 @@ def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
         np.testing.assert_allclose(estimate, expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 def test_electrode_without_encoding_spikes_is_background_only(track_1d, is_local):
     spike_times = [*track_1d["spike_times"], np.zeros(0)]
@@ -773,7 +753,6 @@ def test_electrode_without_encoding_spikes_is_background_only(track_1d, is_local
     assert np.all(difference[np.arange(10) != 2] == 0.0)
 
 
-@pytest.mark.integration
 def test_decoder_decodes_a_simulated_run():
     from non_local_detector.models import ClusterlessDecoder
     from non_local_detector.simulate.clusterless_simulation import (
@@ -807,7 +786,6 @@ def test_decoder_decodes_a_simulated_run():
 
 # max_iter is capped for speed.
 @em_stops_at_max_iter
-@pytest.mark.integration
 def test_detector_em_refits_the_encoding_with_posterior_weights(monkeypatch):
     from non_local_detector.models import NonLocalClusterlessDetector
     from non_local_detector.simulate.clusterless_simulation import (
@@ -859,7 +837,6 @@ def test_detector_em_refits_the_encoding_with_posterior_weights(monkeypatch):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("value", [1e20, 1e40])
 def test_mark_beyond_float32_range_is_background_only(track_1d, value, is_local):
@@ -897,7 +874,6 @@ def test_mark_beyond_float32_range_is_background_only(track_1d, value, is_local)
     )
 
 
-@pytest.mark.integration
 def test_local_matches_a_direct_computation_for_a_moving_animal(track_1d):
     """While the animal runs, each spike's term uses the position at its own time
     and the expected count the position at its bin's center."""
@@ -956,7 +932,6 @@ def test_local_matches_a_direct_computation_for_a_moving_animal(track_1d):
     np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-3)
 
 
-@pytest.mark.integration
 def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d):
     """Summed over an electrode's components, the soft counts at each sample are
     the weighted events ``EncodingSupport.event_counts`` assigns it."""

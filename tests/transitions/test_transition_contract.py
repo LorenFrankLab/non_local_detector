@@ -28,8 +28,6 @@ from non_local_detector.transition_operators import (
     _planned,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def _implementers(module, method):
     """Concrete classes defined in ``module`` with the interface's ``method``."""
