@@ -848,11 +848,11 @@ def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
     state probabilities (0.87, 0.13), not the constructor's (0.5, 0.5).
 
     Both of its files load them, with ``initial_conditions_`` their product
-    with each state's distribution over its bins, and the pickle decodes with
-    them as 11d9b3de did. Decoding from the constructor's probabilities
-    instead moves the posterior by up to 4.3e-3.
+    with each state's distribution over its bins. The walk test above checks
+    that the pickle decodes as 11d9b3de did; decoding from the constructor's
+    probabilities instead moves that posterior by up to 4.3e-3.
     """
-    pickled, posterior = structured_pickle_and_decode
+    pickled, _ = structured_pickle_and_decode
     saved = ClusterlessDetector.load_model(
         BEFORE_UNIFORM_DENSITY_WALK / f"{STRUCTURED_FINE_BINS}_model.pkl"
     )
@@ -869,9 +869,3 @@ def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
     np.testing.assert_array_equal(
         saved.initial_conditions_, pickled.initial_conditions_
     )
-
-    reference = pickle.loads(
-        (BEFORE_UNIFORM_DENSITY_WALK / "predict_reference.pkl").read_bytes()
-    )[STRUCTURED_FINE_BINS]
-    # The tolerance of the walk test above, from the same decode.
-    np.testing.assert_allclose(posterior, reference, rtol=1e-6, atol=1e-5)
