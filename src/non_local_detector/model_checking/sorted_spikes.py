@@ -547,9 +547,10 @@ def _warn_first_sample_spikes(n_left_out: int) -> None:
         noun = "spike" if n_left_out == 1 else "spikes"
         warnings.warn(
             f"{n_left_out} {noun} at the first sample of a run of sample times "
-            "left out of time rescaling: each lies in the interval before that "
-            "sample, outside the run. To keep them, pass time_edges whose "
-            "first bin of each run contains its first spike time.",
+            "left out of time rescaling: the run's integral starts at that "
+            "sample, so each closes no interval within the run. To keep them, "
+            "pass time_edges whose first bin of each run contains its first "
+            "spike time.",
             DataQualityWarning,
             stacklevel=user_stacklevel(),
         )
@@ -650,7 +651,7 @@ def _uniform_rescaled_ISIs(
     """Shared body of `uniform_rescaled_ISIs`; no correction when uniforms are None.
 
     Returns the uniform transform and the number of spikes left out (a spike
-    at the first sample time, with the correction).
+    at the first sample time).
     """
     if within_bin_uniforms is not None:
         q = _bin_integrated_intensity(
@@ -659,19 +660,32 @@ def _uniform_rescaled_ISIs(
             time=time,
             time_edges=time_edges,
         )
-        is_spike = np.asarray(is_spike)
         if q.ndim != 1:
             msg = "conditional_intensity must be one-dimensional, shape (n_time,)"
             raise ValueError(msg)
-        if is_spike.shape != q.shape:
-            msg = "is_spike must match conditional_intensity rows"
-            raise ValueError(msg)
-        n_left_out = 0
-        if time is not None and is_spike[0]:
-            # The first sample has no interval before it within the run.
-            is_spike = is_spike.copy()
-            is_spike[0] = 0
-            n_left_out = 1
+        rows_shape = q.shape
+    else:
+        integrated_conditional_intensity = _integrated_conditional_intensity(
+            conditional_intensity,
+            rate_units=rate_units,
+            time=time,
+            time_edges=time_edges,
+        )
+        rows_shape = integrated_conditional_intensity.shape
+    is_spike = np.asarray(is_spike)
+    if is_spike.shape != rows_shape:
+        msg = "is_spike must match conditional_intensity rows"
+        raise ValueError(msg)
+    n_left_out = 0
+    if time is not None and is_spike[0]:
+        # The first sample starts the run's integral, so a spike there closes
+        # no interval within the run: with the correction its interval lies
+        # before the run, and without it the interval has length zero.
+        is_spike = is_spike.copy()
+        is_spike[0] = 0
+        n_left_out = 1
+
+    if within_bin_uniforms is not None:
         uniform = _discrete_time_uniform_rescaled_ISIs(
             q,
             is_spike,
@@ -680,13 +694,6 @@ def _uniform_rescaled_ISIs(
         )
         return uniform, n_left_out
 
-    integrated_conditional_intensity = _integrated_conditional_intensity(
-        conditional_intensity, rate_units=rate_units, time=time, time_edges=time_edges
-    )
-    is_spike = np.asarray(is_spike)
-    if is_spike.shape != integrated_conditional_intensity.shape:
-        msg = "is_spike must match conditional_intensity rows"
-        raise ValueError(msg)
     # Rescale the ISIs to unit rate Poisson: \Lambda(spike_k) - \Lambda(spike_{k-1})
     # These should be exponentially distributed with mean 1
     rescaled_ISIs = _rescaled_ISIs(integrated_conditional_intensity, is_spike)
@@ -703,7 +710,7 @@ def _uniform_rescaled_ISIs(
     # Transform the ISIs to a uniform distribution (1 - exp(-ISI))
     return (
         cast(np.ndarray, expon.cdf(rescaled_ISIs) / max_transformed_interval),
-        0,
+        n_left_out,
     )
 
 
@@ -745,8 +752,9 @@ def uniform_rescaled_ISIs(
         Sample timestamps. Rates are integrated by trapezoids from the first
         sample. With the correction, a spike at sample ``k`` lies in
         ``(t_{k-1}, t_k]``; without it, at ``t_k``. A spike at the first
-        sample then lies before the integrated window, so it is left out,
-        with a `DataQualityWarning`.
+        sample then closes no interval in the integrated window (one before
+        it, or one of length zero), so it is left out, with a
+        `DataQualityWarning`.
     time_edges : np.ndarray, shape (n_time + 1,), optional
         Bin edges. Rates are constant within each bin, and the first ISI
         starts at the first edge. Without the correction, each spike is

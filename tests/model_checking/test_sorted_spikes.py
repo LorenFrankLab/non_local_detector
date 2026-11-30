@@ -532,6 +532,32 @@ class TestTrialGrouping:
         ).uniform_rescaled_ISIs()
         np.testing.assert_allclose(u, -np.expm1(-np.array([1.5, 0.5, 3.0])))
 
+    def test_uncorrected_spike_at_a_runs_first_sample_is_left_out(self):
+        """Without the correction, too, a run's first sample closes no interval.
+
+        5 Hz at sample times; trial 0 is interrupted by trial 1's single
+        sample, so its runs are samples 0-2 and 4-5. The spikes at samples
+        3 and 4 sit at their runs' first samples: interval zero, and with
+        the short-trial adjustment 0 / 0 for the one-sample run. They are
+        left out. The spike at sample 1 is 0.5 into a run of mass 1.0; the
+        one at sample 5 is 0.5 into a run of mass 0.5.
+        """
+        time = np.array([0.0, 0.1, 0.2, 1.0, 2.0, 2.1])
+        is_spike = np.array([False, True, False, True, True, True])
+        trial_id = np.array([0, 0, 0, 1, 0, 0])
+        check = TimeRescaling(
+            np.full(6, 5.0),
+            is_spike,
+            trial_id,
+            adjust_for_short_trials=True,
+            rate_units="Hz",
+            time=time,
+            discrete_time_correction=False,
+        )
+        with pytest.warns(DataQualityWarning, match="2 spikes"):
+            u = check.uniform_rescaled_ISIs()
+        np.testing.assert_allclose(u, [np.expm1(-0.5) / np.expm1(-1.0), 1.0])
+
     @pytest.mark.parametrize("mode", ["expected_counts", "time_edges", "time"])
     def test_each_interval_lies_within_its_own_trial(self, mode):
         """With the correction, no interval reaches into the previous trial.
