@@ -1,10 +1,9 @@
-"""Streaming position kernels in ``estimate_log_joint_mark_intensity``.
+"""Streamed position kernels of the clusterless KDE non-local pass.
 
-Streaming computes each encoding tile's position kernel on the fly instead of
-materializing the full ``(n_encoding_spikes, n_position_bins)`` matrix. Extreme
-mark distances and zero-occupancy bins must still give the joint mark
-intensity, checked against an independent float64 log-space reference, and
-missing streaming inputs are rejected. The tiling sweep is in
+Streaming forms each group of encoding tiles' position kernels where they are
+used instead of holding every tile's kernel. Extreme mark distances and
+zero-occupancy bins must still give the joint mark intensity, checked against
+an independent float64 log-space reference. The tiling sweep is in
 ``test_kde_streaming_tiles``.
 """
 
@@ -12,9 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from non_local_detector.likelihoods.clusterless_kde import (
-    estimate_log_joint_mark_intensity,
-)
+from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
@@ -85,20 +82,21 @@ def _float64_reference(inputs, log_background):
 
 
 def _streaming(inputs, log_background, **tiling):
-    """The streaming estimate over one block of decoding spikes."""
+    """The streamed estimate of every decoding spike."""
+    with np.errstate(divide="ignore"):  # zero occupancy: no intensity
+        log_occupancy = np.log(np.asarray(inputs["occupancy"]))
     return np.asarray(
-        estimate_log_joint_mark_intensity(
+        nonlocal_log_terms(
             inputs["decoding_features"],
             inputs["encoding_features"],
+            inputs["encoding_positions"],
+            inputs["position_eval_points"],
             inputs["waveform_stds"],
-            inputs["occupancy"],
+            inputs["position_std"],
+            log_occupancy,
             MEAN_RATE,
-            log_position_distance=None,
+            log_background,
             use_streaming=True,
-            encoding_positions=inputs["encoding_positions"],
-            position_eval_points=inputs["position_eval_points"],
-            position_std=inputs["position_std"],
-            log_background=log_background,
             **tiling,
         )
     )
@@ -142,37 +140,3 @@ def test_streaming_zero_occupancy_bins_score_the_background():
     np.testing.assert_allclose(
         actual[:, ~zero_occupancy], expected[:, ~zero_occupancy], **REFERENCE_TOLERANCE
     )
-
-
-def _estimate(inputs, **kwargs):
-    return estimate_log_joint_mark_intensity(
-        inputs["decoding_features"],
-        inputs["encoding_features"],
-        inputs["waveform_stds"],
-        inputs["occupancy"],
-        MEAN_RATE,
-        log_position_distance=None,
-        use_streaming=True,
-        log_background=realistic_log_background(inputs["decoding_features"]),
-        **kwargs,
-    )
-
-
-def test_streaming_requires_enc_tile_size():
-    inputs = _inputs(42, 1)
-    with pytest.raises(ValueError, match="use_streaming=True requires enc_tile_size"):
-        _estimate(
-            inputs,
-            enc_tile_size=None,
-            encoding_positions=inputs["encoding_positions"],
-            position_eval_points=inputs["position_eval_points"],
-            position_std=inputs["position_std"],
-        )
-
-
-def test_streaming_requires_position_params():
-    with pytest.raises(
-        ValueError,
-        match="use_streaming=True requires encoding_positions, position_eval_points",
-    ):
-        _estimate(_inputs(123, 1), enc_tile_size=5)

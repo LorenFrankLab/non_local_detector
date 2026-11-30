@@ -10,13 +10,11 @@ from scipy.special import logsumexp  # type: ignore[import-untyped]
 
 from non_local_detector import ClusterlessDecoder
 from non_local_detector.environment import Environment
-from non_local_detector.likelihoods.clusterless_kde import (
-    estimate_log_joint_mark_intensity,
-)
 from non_local_detector.likelihoods.common import (
     compute_log_mark_kernel_gemm,
 )
 from tests.conftest import precision_mode
+from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
     realistic_log_background,
     tolerance,
@@ -170,21 +168,18 @@ def test_mark_offsets_match_weighted_gaussian_reference_on_every_path(n_features
     if path != "full":
         policy["enc_tile_size"] = 4
     if path == "streaming":
-        policy.update(
-            use_streaming=True,
-            encoding_positions=jnp.asarray(encoding_position),
-            position_eval_points=jnp.asarray(evaluation_position),
-            position_std=jnp.asarray(position_std),
-        )
-    actual = estimate_log_joint_mark_intensity(
-        jnp.asarray(decoding),
-        jnp.asarray(encoding),
-        jnp.asarray(std),
-        jnp.asarray(occupancy),
+        policy["use_streaming"] = True
+    actual = nonlocal_log_terms(
+        decoding,
+        encoding,
+        encoding_position,
+        evaluation_position,
+        std,
+        position_std,
+        np.log(occupancy),
         mean_rate,
-        None if path == "streaming" else jnp.asarray(log_position),
-        encoding_weights=jnp.asarray(weights),
-        log_background=jnp.asarray(log_background, dtype=jnp.float32),
+        log_background.astype(np.float32),
+        encoding_weights=weights,
         **policy,
     )
     assert np.isfinite(actual).all()

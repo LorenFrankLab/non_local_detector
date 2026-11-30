@@ -14,7 +14,6 @@ from scipy.stats import norm
 from non_local_detector import time_edges_from_centers
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.clusterless_kde import (
-    _estimate_with_enc_chunking,
     compute_local_log_likelihood,
     fit_clusterless_kde_encoding_model,
 )
@@ -26,6 +25,7 @@ from non_local_detector.likelihoods.common import (
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
 )
+from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
 
 pytestmark = pytest.mark.unit
@@ -238,33 +238,29 @@ def test_scaled_gemm_marginal_propagates_nan():
     ``False``, contradicting the module's propagate-NaN contract. It must
     surface as NaN, also after the background is added.
     """
-    encoding_features = jnp.array([[0.0], [jnp.nan]])  # (n_enc=2, 1); a NaN mark
-    log_position_distance = jnp.array([[-0.1, -0.2], [-0.3, -0.4]])  # (2, n_pos=2)
-    log_w = jnp.log(jnp.array([0.5, 0.5]))  # (2,)
-    occupancy = jnp.array([1.0, 1.0])  # (n_pos=2,)
-    log_background = realistic_log_background(jnp.zeros((1, 1)))
-
-    log_joint = _estimate_with_enc_chunking(
-        jnp.zeros((1, 1)),
-        encoding_features,
-        jnp.ones(1),
-        occupancy,
+    out = nonlocal_log_terms(
+        np.zeros((1, 1), np.float32),
+        np.array([[0.0], [np.nan]], np.float32),  # a NaN mark
+        np.array([[0.0], [1.0]], np.float32),
+        np.array([[0.0], [1.0]], np.float32),
+        np.ones(1),
+        np.ones(1),
+        np.zeros(2, np.float32),
         1.0,
-        log_position_distance,
-        log_w,
-        2,
-        None,
-        log_background,
+        np.asarray(realistic_log_background(jnp.zeros((1, 1)))),
     )
-    out = jnp.logaddexp(log_joint, log_background[:, None])
     assert bool(jnp.any(jnp.isnan(out))), (
         "A NaN marginal must propagate to core.py's diagnostics, not be "
         "silently replaced by the background."
     )
 
 
-@pytest.mark.parametrize("enc_tile_size", [2, 4])
-def test_scaled_gemm_all_zero_weights_score_the_background_not_nan(enc_tile_size):
+@pytest.mark.parametrize(
+    "tiling",
+    [{}, {"enc_tile_size": 256, "use_streaming": True}],
+    ids=["held", "streamed"],
+)
+def test_scaled_gemm_all_zero_weights_score_the_background_not_nan(tiling):
     """All-zero encoding weights are a zero intensity, never NaN.
 
     When every encoding spike is de-weighted (``log_w == -inf``) a compensation
@@ -272,33 +268,23 @@ def test_scaled_gemm_all_zero_weights_score_the_background_not_nan(enc_tile_size
     encoding data" case, not a broken input: the intensity is zero (``-inf``)
     and each spike's term is its background, with one encoding tile or several.
     """
-    n_enc, n_dec, n_features, n_pos = 4, 2, 2, 3
+    n_enc, n_dec, n_features, n_pos = 600, 2, 2, 3
     rng = np.random.default_rng(0)
-    log_position_distance = jnp.asarray(-np.abs(rng.standard_normal((n_enc, n_pos))))
-    log_w = jnp.full((n_enc,), -jnp.inf)  # every encoding spike de-weighted
-    occupancy = jnp.ones((n_pos,))
-    dec_feats = jnp.asarray(rng.standard_normal((n_dec, n_features)))
-    enc_feats = jnp.asarray(rng.standard_normal((n_enc, n_features)))
-    log_background = realistic_log_background(dec_feats)
-    expected = np.broadcast_to(np.asarray(log_background)[:, None], (n_dec, n_pos))
+    dec_feats = rng.standard_normal((n_dec, n_features)).astype(np.float32)
+    log_background = np.asarray(realistic_log_background(dec_feats))
+    expected = np.broadcast_to(log_background[:, None], (n_dec, n_pos))
 
-    log_joint = np.asarray(
-        _estimate_with_enc_chunking(
-            dec_feats,
-            enc_feats,
-            jnp.ones((n_features,)),
-            occupancy,
-            1.0,
-            log_position_distance,
-            log_w,
-            enc_tile_size,
-            None,
-            log_background,
-        )
+    out = nonlocal_log_terms(
+        dec_feats,
+        rng.standard_normal((n_enc, n_features)).astype(np.float32),
+        rng.standard_normal((n_enc, 1)).astype(np.float32),
+        np.arange(n_pos, dtype=np.float32)[:, None],
+        np.ones(n_features),
+        np.ones(1),
+        np.zeros(n_pos, np.float32),
+        1.0,
+        log_background,
+        encoding_weights=np.zeros(n_enc, np.float32),  # every spike de-weighted
+        **tiling,
     )
-    assert np.all(np.isneginf(log_joint)), (
-        "All-zero weights must give zero intensity, not NaN."
-    )
-    np.testing.assert_array_equal(
-        np.logaddexp(log_joint, np.asarray(log_background)[:, None]), expected
-    )
+    np.testing.assert_array_equal(np.asarray(out), expected)

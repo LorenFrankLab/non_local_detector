@@ -78,9 +78,10 @@ detector = NonLocalClusterlessDetector(
 ```
 
 The fitted model carries these optional limits into prediction.
-`use_streaming=True` computes the position kernel for one encoding tile at a
-time instead of the full encoding × position kernel; it requires
-`enc_tile_size`. Samples and weights remain unchanged; normalization and the
+`use_streaming=True` computes the position kernel for one group of encoding
+tiles at a time instead of the full encoding × position kernel of the electrode
+with the most encoding spikes; it requires `enc_tile_size`, which caps the
+encoding samples per group. Samples and weights remain unchanged; normalization and the
 background floor apply after all encoding tiles contribute. Defaults build the
 full position kernel. Local prediction bounds its kernel workspace without
 these options. These limits bound kernel tiles; resident inputs, returned

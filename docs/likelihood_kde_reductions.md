@@ -1,7 +1,7 @@
 # Clusterless log-KDE reduction
 
-`estimate_log_joint_mark_intensity` computes, for each decoding spike `q` and
-position bin `p`,
+The clusterless KDE's non-local reduction computes, for each decoding spike `q`
+and position bin `p`,
 
 ```text
 log_joint[q, p] = max(log(mean_rate * sum_e w_e K_mark(e, q) K_pos(e, p) / occupancy[p]), LOG_EPS)
@@ -13,9 +13,8 @@ the GEMM path evaluates that sum, what it guarantees, and what it costs.
 ## Contract
 
 - The joint intensity returns values floored at `LOG_EPS`. Every caller already
-  floored them; the GEMM path now floors before returning, so
-  `block_estimate_log_joint_mark_intensity` and the default predict path no longer
-  clamp again.
+  floored them; the GEMM path now floors before returning, so the predict path
+  no longer clamps again.
 - Above the floor, the result matches a float64 brute-force logsumexp to float32
   roundoff, whatever the other decoding spikes in the call, the number of mark
   features, or the encoding and position tile sizes.
@@ -116,11 +115,11 @@ smallest workload) is the sequential encoding tiles that bound memory. After the
 floor, outputs differ from the previous reduction by at most 8.8e-5 nats on these
 fixtures, and from a float64 brute-force reduction by at most 1.4e-5 nats.
 
-## Default predict path: every electrode in one pass
+## Predict path: every electrode in one pass
 
-Without `enc_tile_size`, `predict_clusterless_kde_log_likelihood` does not call
-a kernel per electrode. Every electrode's encoding samples are cut into tiles of
-256 rows, its marks are padded with zero features to the most any electrode has
+`predict_clusterless_kde_log_likelihood` does not call a kernel per electrode.
+Every electrode's encoding samples are cut into tiles of 256 rows, its marks
+are padded with zero features to the most any electrode has
 (they add exactly zero to each squared distance, and the mark normalizer counts
 only the electrode's own features), and its decoding spikes are cut into blocks
 of one shared size. One compiled pass loops over the electrodes. For each, it
@@ -132,10 +131,15 @@ The scaled-sum bounds use the electrode's own sample count; padding rows have
 zero weight. The Local path is batched the same way, with a logsumexp over each
 electrode's tiles carried by a running maximum.
 
-The opt-in `enc_tile_size` and `use_streaming` paths still reduce one
-electrode per call, with the same per-tile steps (scaled factors, one tile's
-scaled GEMM over position tiles, one tile of the exact logsumexp, the gate and
-the repair); only the loops that drive them differ.
+The pass holds the scaled position factors of the electrode with the most
+encoding samples, `(n_encoding, n_bins)`: 2.9 GiB for 300,000 samples on 2,500
+bins. `use_streaming=True` (with `enc_tile_size`) instead forms each group of
+tiles' factors where its GEMM reads them, at `pos_tile_size` bins at a time,
+after a first pass over the electrode's tiles that finds each bin's peak; the
+workspace then stays within the kernel budget (119 MiB at that size on CPU),
+and the factors are formed again for every group of spike blocks.
+`enc_tile_size` caps the samples per GEMM and `pos_tile_size` the bins per
+GEMM; the values change only by float32 rounding.
 
 The pass compiles for the block size, the padded block count (a power of four)
 and the padded tile count (four sizes per octave), not for each electrode's

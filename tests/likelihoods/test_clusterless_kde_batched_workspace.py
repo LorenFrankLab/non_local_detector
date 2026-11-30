@@ -98,6 +98,7 @@ def test_nonlocal_pass_workspace_stays_within_the_kernel_budget(
             group_blocks=group_blocks,
             group_tiles=group_tiles,
             pos_tile_size=None,
+            stream_positions=False,
             indices_are_sorted=True,
         ).compile()
     workspace = compiled.memory_analysis().temp_size_in_bytes
@@ -105,6 +106,53 @@ def test_nonlocal_pass_workspace_stays_within_the_kernel_budget(
     assert workspace <= factors + _KDE_BLOCK_KERNEL_BYTES, (
         f"{workspace / 2**20:.1f} MiB, factors {factors / 2**20:.1f} MiB, "
         f"{rows} rows, {group_tiles} tiles per group"
+    )
+
+
+@pytest.mark.parametrize(
+    ("enc_tile_size", "pos_tile_size"),
+    [(2048, None), (512, 500)],
+    ids=["streamed", "streamed-small-tiles"],
+)
+def test_streamed_nonlocal_pass_workspace_does_not_grow_with_encoding_count(
+    enc_tile_size, pos_tile_size
+):
+    """Streamed, the non-local pass holds no electrode's position factors: an
+    electrode of 300,000 encoding samples on 2,500 bins, whose factors alone
+    would take 2.9 GiB, stays within the kernel budget (measured 119 and 105
+    MiB on CPU)."""
+    spikes, samples, n_bins, n_position_dims, n_rows = (
+        (100_000,),
+        (300_000,),
+        2_500,
+        2,
+        50_000,
+    )
+    tiles, terms, per_electrode = tiles_and_terms(samples, n_position_dims)
+    widest = max(per_electrode)
+    rows, group_blocks, group_tiles = clusterless_kde._nonlocal_sizes(
+        spikes, per_electrode, BLOCK_SIZE, n_bins, 4, widest, enc_tile_size
+    )
+    with precision_mode(False):
+        compiled = clusterless_kde._add_log_mark_intensities.lower(
+            sds(n_rows, n_bins),
+            spike_blocks(spikes, rows),
+            tiles,
+            terms,
+            sds(len(spikes)),
+            sds(n_position_dims),
+            sds(n_bins, n_position_dims),
+            sds(n_bins),
+            widest_tiles=widest,
+            group_blocks=group_blocks,
+            group_tiles=group_tiles,
+            pos_tile_size=pos_tile_size,
+            stream_positions=True,
+            indices_are_sorted=True,
+        ).compile()
+    workspace = compiled.memory_analysis().temp_size_in_bytes
+    assert workspace <= _KDE_BLOCK_KERNEL_BYTES, (
+        f"{workspace / 2**20:.1f} MiB, {rows} rows, {group_tiles} tiles per group"
     )
 
 
