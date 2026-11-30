@@ -29,6 +29,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from scipy.special import logsumexp
 
 from non_local_detector import (
     ClusterlessDecoder,
@@ -44,7 +45,10 @@ from non_local_detector import (
     transition_operators,
 )
 from non_local_detector.continuous_state_transitions import RandomWalk, Uniform
-from non_local_detector.discrete_state_transitions import DiscreteStationaryCustom
+from non_local_detector.discrete_state_transitions import (
+    DiscreteNonStationaryCustom,
+    DiscreteStationaryCustom,
+)
 from non_local_detector.observation_models import ObservationModel
 from tests.core.test_conditioning_reference import enumerate_reference
 from tests.models._detector_reference import (
@@ -138,10 +142,23 @@ def fit_and_predict(
     detector, fit_args: tuple, predict_args: tuple, mode: str, tmp_path: Path, **fit
 ):
     """Fit with the mode's transitions and predict on its driver, every output."""
-    representation, inference = MODES[mode]
+    fit_in_mode(detector, fit_args, mode, **fit)
+    return predict_in_mode(detector, predict_args, mode, tmp_path)
+
+
+def fit_in_mode(detector, fit_args: tuple, mode: str, **fit) -> None:
+    """Fit with the mode's transition representation."""
+    representation, _ = MODES[mode]
     detector.fit(*fit_args, transition_representation=representation, **fit)
     if representation == "structured":
         assert detector.state_space_.transition_operator is not None
+
+
+def predict_in_mode(
+    detector, predict_args: tuple, mode: str, tmp_path: Path, **predict
+):
+    """Predict every output on the mode's driver."""
+    _, inference = MODES[mode]
     checkpointed = (
         {
             "inference_mode": "checkpointed",
@@ -159,6 +176,7 @@ def fit_and_predict(
         position_time=POSITION_TIME,
         return_outputs="all",
         **checkpointed,
+        **predict,
     )
 
 
@@ -616,6 +634,91 @@ def test_clusterless_decoder_matches_reference(mode, tmp_path):
         clusterless_kde_log_likelihoods()["non_local"],
         CLUSTERLESS_TOLERANCE,
         mode,
+    )
+
+
+# Speed in each decode bin: it changes every bin, so each three-bin chunk of
+# the checkpointed driver, and each boundary between chunks, crosses changes.
+COVARIATE_SPEED = np.array([0.2, 1.6, 0.1, 2.0, 0.5, 1.8, 0.0, 1.2])
+# Coefficients of ``1 + speed``, each row ``i`` for moving from state ``i`` to
+# states 0-2 against the last state: intercepts from NON_LOCAL_TRANSITIONS,
+# ``log(P[i, j] / P[i, -1])``, and speed slopes.
+COVARIATE_INTERCEPTS = np.log(
+    NON_LOCAL_TRANSITIONS[:, :-1] / NON_LOCAL_TRANSITIONS[:, -1:]
+)
+COVARIATE_SLOPES = np.array(
+    [
+        [-0.8, 0.6, 0.3],
+        [0.5, -0.7, 0.9],
+        [0.4, 0.2, -1.0],
+        [-0.3, 0.8, 0.6],
+    ]
+)
+
+
+def covariate_discrete_transitions(speed: np.ndarray) -> np.ndarray:
+    """``softmax([b0 + b1 * speed, 0])`` over each row, the last state the reference.
+
+    ``b0`` is ``COVARIATE_INTERCEPTS`` and ``b1`` ``COVARIATE_SLOPES``.
+
+    Returns
+    -------
+    transitions : np.ndarray, shape (n_time, n_states, n_states)
+    """
+    logits = COVARIATE_INTERCEPTS[None] + speed[:, None, None] * COVARIATE_SLOPES[None]
+    logits = np.concatenate([logits, np.zeros((*logits.shape[:-1], 1))], axis=-1)
+    return np.exp(logits - logsumexp(logits, axis=-1, keepdims=True))
+
+
+def test_covariate_transitions_match_reference(mode, tmp_path):
+    """Discrete transitions of ``1 + speed`` with known coefficients.
+
+    The reference applies the joint matrix of bin ``t``'s discrete
+    transitions (each block times ``D_t[i, j]``) to the step from bin ``t``
+    to ``t + 1``. The speed slopes move the transitions by up to 0.5.
+    """
+    detector = NonLocalSortedSpikesDetector(
+        environments=environment(),
+        infer_track_interior=False,
+        sampling_frequency=SAMPLING_FREQUENCY,
+        discrete_transition_type=DiscreteNonStationaryCustom(
+            values=NON_LOCAL_TRANSITIONS, formula="1 + speed"
+        ),
+        discrete_initial_conditions=NON_LOCAL_INITIAL,
+        no_spike_rate=NO_SPIKE_RATE,
+        sorted_spikes_algorithm_params=_sorted_params(),
+    )
+    fit_in_mode(
+        detector,
+        (POSITION_TIME, POSITION, SORTED_ENCODING_SPIKES),
+        mode,
+        discrete_transition_covariate_data={"speed": np.linspace(0.0, 2.0, 200)},
+    )
+    detector.discrete_transition_coefficients_ = np.stack(
+        [COVARIATE_INTERCEPTS, COVARIATE_SLOPES]
+    )
+    results = predict_in_mode(
+        detector,
+        (SORTED_DECODING_SPIKES,),
+        mode,
+        tmp_path,
+        discrete_transition_covariate_data={"speed": COVARIATE_SPEED},
+    )
+
+    initial, _, log_likelihood, sizes = non_local_reference(
+        sorted_kde_log_likelihoods(), local_position_std=None
+    )
+    blocks = [[uniform_block(n_from, n_to) for n_to in sizes] for n_from in sizes]
+    blocks[2][2] = uniform_density_random_walk()
+    transitions = np.stack(
+        [
+            joint_transition(discrete, blocks)
+            for discrete in covariate_discrete_transitions(COVARIATE_SPEED[:-1])
+        ]
+    )
+    reference = forward_backward(initial, transitions, log_likelihood)
+    assert_matches_reference(
+        results, log_likelihood, reference, sizes, SORTED_TOLERANCE, mode
     )
 
 

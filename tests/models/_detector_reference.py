@@ -688,7 +688,9 @@ def forward_backward(
     Parameters
     ----------
     initial : np.ndarray, shape (n_states,)
-    transition : np.ndarray, shape (n_states, n_states)
+    transition : np.ndarray, shape (n_states, n_states) or (n_time - 1, n_states, n_states)
+        One matrix for every step, or one per step: ``transition[t]`` takes
+        bin ``t`` to bin ``t + 1``.
     log_likelihood : np.ndarray, shape (n_time, n_states)
 
     Returns
@@ -698,10 +700,12 @@ def forward_backward(
     ``enumerate_reference`` returns them, and ``log_backward`` (the
     normalized backward messages, ``(n_time, n_states)``).
     """
-    with np.errstate(divide="ignore"):
-        log_transition = np.log(transition)
-        log_initial = np.log(initial)
     n_time = log_likelihood.shape[0]
+    with np.errstate(divide="ignore"):
+        log_transition = np.log(
+            np.broadcast_to(transition, (n_time - 1, *transition.shape[-2:]))
+        )
+        log_initial = np.log(initial)
     log_predicted = np.empty_like(log_likelihood)
     log_filtered = np.empty_like(log_likelihood)
     log_evidence = 0.0
@@ -709,7 +713,7 @@ def forward_backward(
         log_predicted[t] = (
             log_initial
             if t == 0
-            else logsumexp(log_filtered[t - 1][:, None] + log_transition, axis=0)
+            else logsumexp(log_filtered[t - 1][:, None] + log_transition[t - 1], axis=0)
         )
         log_joint = log_predicted[t] + log_likelihood[t]
         # log p(y_t | y_1..t-1): the filter's normalizer.
@@ -719,7 +723,7 @@ def forward_backward(
     log_backward = np.zeros_like(log_likelihood)
     for t in range(n_time - 2, -1, -1):
         log_backward[t] = logsumexp(
-            log_transition + (log_likelihood[t + 1] + log_backward[t + 1])[None, :],
+            log_transition[t] + (log_likelihood[t + 1] + log_backward[t + 1])[None, :],
             axis=1,
         )
         log_backward[t] -= logsumexp(log_backward[t])
