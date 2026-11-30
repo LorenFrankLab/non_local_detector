@@ -10,7 +10,7 @@ Adapted from dynamax (https://github.com/probml/dynamax) with modifications.
 
 import functools
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from typing import (
     Any,
     Literal,
@@ -2784,13 +2784,12 @@ class FilterSmootherResult(NamedTuple):
         rows are 0, the neutral values the filter used.
     causal_posterior : np.ndarray or jax.Array, shape (n_time, n_state_bins), or None
         Filtered state probabilities. A JAX array with ``host_outputs=False``;
-        None with ``keep_causal_posterior=False``.
+        None when ``outputs`` leaves it out.
     predictive_posterior : np.ndarray or jax.Array, shape (n_time, n_state_bins), or None
         One-step-ahead predicted state probabilities over state bins. A JAX
-        array with ``host_outputs=False``; None with
-        ``keep_predictive_posterior=False``, or when
-        :func:`chunked_filter_smoother_covariate_dependent` was asked for
-        ``transition_responses``, which do not read it.
+        array with ``host_outputs=False``; None when ``outputs`` leaves it
+        out, or when :func:`chunked_filter_smoother_covariate_dependent` was
+        asked for ``transition_responses``, which do not read it.
     degenerate_indices : np.ndarray of int, shape (n_degenerate,)
         Increasing time indices whose log likelihoods are ``-inf`` in every
         state bin. Found during the forward pass, so they are available even
@@ -2813,6 +2812,10 @@ class FilterSmootherResult(NamedTuple):
     transition_responses: np.ndarray | None = None
 
 
+# The posteriors over state bins that the chunked drivers return only on request.
+_OPTIONAL_POSTERIORS = frozenset({"causal_posterior", "predictive_posterior"})
+
+
 def _chunked_filter_smoother(
     filter_chunk: Callable[..., tuple[Any, ...]],
     smoother_chunk: Callable[..., tuple[jax.Array, jax.Array | None]],
@@ -2830,8 +2833,7 @@ def _chunked_filter_smoother(
     dtype: DTypeLike,
     accumulate_log_likelihoods: bool,
     host_outputs: bool,
-    keep_causal_posterior: bool,
-    keep_predictive_posterior: bool,
+    outputs: Collection[str],
 ) -> FilterSmootherResult:
     """Chunked forward-backward shared by the stationary and covariate drivers.
 
@@ -2888,18 +2890,21 @@ def _chunked_filter_smoother(
     host_outputs : bool
         If True, return the posteriors as NumPy arrays; otherwise keep them on
         the device as JAX arrays.
-    keep_causal_posterior : bool
-        If False, hand each chunk's filtered rows to its smoother step
-        (which consumes them) instead of concatenating them, and return
-        ``causal_posterior`` None, so they are released during the backward
-        pass instead of held next to the smoothed posterior.
-    keep_predictive_posterior : bool
-        If False, drop each chunk's predictive posterior after its state
-        probabilities and return ``predictive_posterior`` None, so it is not
-        held through the backward pass.
+    outputs : collection of str
+        Names of the optional posteriors to return, from
+        ``_OPTIONAL_POSTERIORS``; other names are ignored. Without
+        ``"causal_posterior"``, hand each chunk's filtered rows to its
+        smoother step (which consumes them) instead of concatenating them, and
+        return ``causal_posterior`` None, so they are released during the
+        backward pass instead of held next to the smoothed posterior. Without
+        ``"predictive_posterior"``, drop each chunk's predictive posterior
+        after its state probabilities and return ``predictive_posterior``
+        None, so it is not held through the backward pass.
 
     The returns are those of :func:`chunked_filter_smoother`.
     """
+    keep_causal_posterior = "causal_posterior" in outputs
+    keep_predictive_posterior = "predictive_posterior" in outputs
     causal_posterior = []
     predictive_posterior = []
     predictive_state_probabilities = []
@@ -3156,8 +3161,7 @@ def chunked_filter_smoother(
     *,
     accumulate_log_likelihoods: bool = False,
     host_outputs: bool = True,
-    keep_causal_posterior: bool = True,
-    keep_predictive_posterior: bool = True,
+    outputs: Collection[str] = _OPTIONAL_POSTERIORS,
 ) -> FilterSmootherResult:
     """Filter and smooth the state probabilities in chunks.
 
@@ -3215,17 +3219,16 @@ def chunked_filter_smoother(
         returned are NumPy arrays. If False, they stay on the device as JAX
         arrays, so a caller that needs only some of them, or computes on them
         on the device, does not copy them all to the host.
-    keep_causal_posterior : bool, optional, keyword-only
-        If False, ``causal_posterior`` is None: the filtered rows are not
-        concatenated, and each chunk's rows are released once the smoother
-        has used them, so they are never held next to the smoothed
-        posterior. The filtered state probabilities are still returned. By
-        default True.
-    keep_predictive_posterior : bool, optional, keyword-only
-        If False, ``predictive_posterior`` is None: each chunk's predicted
+    outputs : collection of str, optional, keyword-only
+        Names of the optional posteriors to return, ``"causal_posterior"``
+        and ``"predictive_posterior"``; other names are ignored, and the
+        other results are always returned. One left out is None and is not
+        held: unrequested filtered rows are not concatenated, and each
+        chunk's rows are released once the smoother has used them, so they
+        are never held next to the smoothed posterior; unrequested predicted
         rows are released once their state probabilities are taken, so they
-        are not held through the backward pass. The predictive state
-        probabilities are still returned. By default True.
+        are not held through the backward pass. Their state probabilities
+        are still returned. By default both.
 
     Returns
     -------
@@ -3303,8 +3306,7 @@ def chunked_filter_smoother(
         dtype=dtype,
         accumulate_log_likelihoods=accumulate_log_likelihoods,
         host_outputs=host_outputs,
-        keep_causal_posterior=keep_causal_posterior,
-        keep_predictive_posterior=keep_predictive_posterior,
+        outputs=outputs,
     )
 
 
@@ -3922,8 +3924,7 @@ def chunked_filter_smoother_covariate_dependent(
     accumulate_log_likelihoods: bool = False,
     host_outputs: bool = True,
     transition_responses: bool = False,
-    keep_causal_posterior: bool = True,
-    keep_predictive_posterior: bool = True,
+    outputs: Collection[str] = _OPTIONAL_POSTERIORS,
 ) -> FilterSmootherResult:
     """Filter and smooth the state probabilities in chunks with covariate dependent transitions.
 
@@ -3995,18 +3996,17 @@ def chunked_filter_smoother_covariate_dependent(
         ``transition_responses``. They are computed in the smoother's scan
         from the filtered rows, so no posterior is read again, and
         ``predictive_posterior`` is None. By default False.
-    keep_causal_posterior : bool, optional, keyword-only
-        If False, ``causal_posterior`` is None: the filtered rows are not
-        concatenated, and each chunk's rows are released once the smoother
-        has used them, so they are never held next to the smoothed
-        posterior. The filtered state probabilities are still returned. By
-        default True.
-    keep_predictive_posterior : bool, optional, keyword-only
-        If False, ``predictive_posterior`` is None: each chunk's predicted
+    outputs : collection of str, optional, keyword-only
+        Names of the optional posteriors to return, ``"causal_posterior"``
+        and ``"predictive_posterior"``; other names are ignored, and the
+        other results are always returned. One left out is None and is not
+        held: unrequested filtered rows are not concatenated, and each
+        chunk's rows are released once the smoother has used them, so they
+        are never held next to the smoothed posterior; unrequested predicted
         rows are released once their state probabilities are taken, so they
-        are not held through the backward pass. The predictive state
-        probabilities are still returned. ``transition_responses=True`` drops
-        them whatever this is. By default True.
+        are not held through the backward pass. Their state probabilities
+        are still returned. ``transition_responses=True`` drops
+        the predictive posterior whatever this names. By default both.
 
     Returns
     -------
@@ -4105,9 +4105,9 @@ def chunked_filter_smoother_covariate_dependent(
         dtype=dtype,
         accumulate_log_likelihoods=accumulate_log_likelihoods,
         host_outputs=host_outputs,
-        keep_causal_posterior=keep_causal_posterior,
-        keep_predictive_posterior=keep_predictive_posterior
-        and not transition_responses,
+        outputs=set(outputs) - {"predictive_posterior"}
+        if transition_responses
+        else outputs,
     )
 
 

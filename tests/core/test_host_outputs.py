@@ -40,7 +40,7 @@ def model():
     }
 
 
-def _decode(model, covariate, n_chunks, host_outputs, **keep):
+def _decode(model, covariate, n_chunks, host_outputs, **kwargs):
     common = {
         "time_edges": np.arange(N_TIME + 1, dtype=float),
         "state_ind": STATE_IND,
@@ -50,7 +50,7 @@ def _decode(model, covariate, n_chunks, host_outputs, **keep):
         "n_chunks": n_chunks,
         "log_likelihoods": model["log_likelihoods"],
         "host_outputs": host_outputs,
-        **keep,
+        **kwargs,
     }
     if covariate:
         return chunked_filter_smoother_covariate_dependent(
@@ -124,22 +124,16 @@ def test_transition_counts_from_device_posteriors(model):
 @pytest.mark.parametrize("n_chunks", [1, 3])
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize(
-    "keep",
-    [
-        {"keep_causal_posterior": False},
-        {"keep_predictive_posterior": False},
-        {"keep_causal_posterior": False, "keep_predictive_posterior": False},
-    ],
+    "outputs",
+    [{"predictive_posterior"}, {"causal_posterior"}, set()],
     ids=["no-causal", "no-predictive", "neither"],
 )
 def test_posteriors_not_kept_are_none_and_the_rest_unchanged(
-    model, covariate, n_chunks, host_outputs, keep
+    model, covariate, n_chunks, host_outputs, outputs
 ):
     kept = _decode(model, covariate, n_chunks, host_outputs)
-    result = _decode(model, covariate, n_chunks, host_outputs, **keep)
-    dropped = {
-        name.removeprefix("keep_") for name, keep_it in keep.items() if not keep_it
-    }
+    result = _decode(model, covariate, n_chunks, host_outputs, outputs=outputs)
+    dropped = {"causal_posterior", "predictive_posterior"} - outputs
     for name in FilterSmootherResult._fields:
         if name in dropped or getattr(kept, name) is None:
             assert getattr(result, name) is None
