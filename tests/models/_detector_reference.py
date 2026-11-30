@@ -456,9 +456,11 @@ def balanced_kernel(kernel: np.ndarray, volumes: np.ndarray) -> np.ndarray:
     for _ in range(100_000):
         row_scale = volumes / (kernel @ column_scale)
         column_scale = volumes / (kernel.T @ row_scale)
-        balanced = row_scale[:, None] * kernel * column_scale[None, :]
-        if np.allclose(balanced.sum(axis=1), volumes, rtol=1e-14, atol=0.0):
+        # Columns now sum to ``volumes`` exactly; stop when the rows do too.
+        row_sums = row_scale * (kernel @ column_scale)
+        if np.allclose(row_sums, volumes, rtol=1e-14, atol=0.0):
             break
+    balanced = row_scale[:, None] * kernel * column_scale[None, :]
     return balanced / volumes[:, None]
 
 
