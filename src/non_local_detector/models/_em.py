@@ -793,9 +793,8 @@ class _EMMixin:
         dense constructor. When memory alone rules dense EM out, it warns:
         structured EM filters in chunks and evaluates the likelihood again in
         every E-step when the encoding model is re-estimated, or for rows that
-        fit neither its device nor its host budget. When every E-step
-        evaluated it, EM was about 9x slower per E-step than dense EM on a
-        567k-bin clusterless track decode.
+        fit neither its device nor its host budget. Evaluating the likelihood
+        in every E-step makes structured EM slower per E-step than dense EM.
 
         Parameters
         ----------

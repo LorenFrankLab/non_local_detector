@@ -702,8 +702,7 @@ def _pad_with_last_row(array: ArrayLike, n_rows: int) -> np.ndarray:
 # Float buffers per spike that one GEMM of the batched non-local pass is
 # counted as holding against _KDE_BLOCK_KERNEL_BYTES: this many per place bin
 # (numerator, marginal, joint, terms) and per encoding sample of the GEMM
-# (log mark kernel, mark factor). XLA:CPU holds about three per bin, or six
-# when the mark factor dominates, and one per sample.
+# (log mark kernel, mark factor); XLA:CPU holds fewer than that.
 _NONLOCAL_BIN_BUFFERS = 4
 _NONLOCAL_SAMPLE_BUFFERS = 2
 # Float buffers per (encoding sample, place bin) that a group of tiles is
