@@ -14,6 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Results do not depend on the block size: bitwise identical on CPU across 100 to 10,000; on GPU state probabilities differ by at most 4.6e-6 (1.7e-6 between two runs of one size), with no change of most likely state.
 - **Changed (development):** `LikelihoodAlgorithm` no longer has `default_params`. A detector whose `*_algorithm_params` is None passes no algorithm parameters, so every fit uses its own defaults.
 
+### KDE density with integer samples
+
+- **Fixed:** `kde_log_density` on 1-D points with integer samples and a sample of zero weight cast that sample's sort key, `inf`, to the integer dtype, which NumPy warns about ("invalid value encountered in cast") and leaves undefined. The keys are now in a floating dtype, as the batched `kde_log_densities` path already does. The densities were already correct, because an undefined key only changes which points are re-evaluated in log space; they now match float samples bit for bit. Float samples are unchanged.
+
 ### Sorted-spikes GLM fit sums spike counts into position cells without a per-sample array
 
 - **Changed:** `fit_sorted_spikes_glm_encoding_model` sums each neuron's weighted spike events straight into the fit's position cells from its spikes, as the clusterless mark GLM does. It no longer builds a dense `(n_neurons, n_tracking_samples)` float64 count array and a per-neuron copy of it, which together held 2 × 8 bytes per neuron and sample through the whole fit.

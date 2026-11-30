@@ -1293,8 +1293,9 @@ def _sorted_sample_keys(
 ) -> jax.Array | None:
     """Sorted 1D sample positions for :func:`_kde_log_scale`, or None.
 
-    Samples without positive weight become ``inf``, which sorts last. The
-    sort runs on the host: for 4k-20k elements XLA's GPU sort took 0.7-1.6 s
+    Samples without positive weight become ``inf``, which sorts last; the
+    keys are in the samples' dtype, or a floating one for integer samples,
+    which cannot hold ``inf``. The sort runs on the host: for 4k-20k elements XLA's GPU sort took 0.7-1.6 s
     to compile for each size (A100, JAX 0.9.0).
 
     Parameters
@@ -1315,7 +1316,8 @@ def _sorted_sample_keys(
         return None
     samples = np.asarray(samples)
     keys = np.where(np.asarray(weights) > 0, samples[:, 0], np.inf)
-    return jnp.asarray(np.sort(keys.astype(samples.dtype, copy=False)))
+    key_dtype = np.result_type(samples.dtype, np.float16)
+    return jnp.asarray(np.sort(keys.astype(key_dtype, copy=False)))
 
 
 def _nearest_sample_log_kernel(
