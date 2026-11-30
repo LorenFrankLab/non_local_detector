@@ -16,7 +16,8 @@ features so every level is one compiled, fixed-shape kernel:
   draws times the given weights.
 - **Leaves** store ``(counts + prior_strength * prior) / (weight + prior_strength)``,
   the posterior-mean class distribution under a Dirichlet prior centred on the
-  training class frequencies, so no class ever has probability zero.
+  training class frequencies (with half a pseudo-count per class), so no class
+  ever has probability zero, even one absent from training.
 - **Prediction** averages the trees' leaf distributions.
 
 The forest is an adaptive nearest-neighbour estimator: a leaf collects samples
@@ -76,7 +77,10 @@ def _smoothed_log_likelihood(
     """Dirichlet-smoothed multinomial log likelihood of class counts (last axis)."""
     smoothed = counts + pseudo_counts
     total = jnp.sum(counts, axis=-1, keepdims=True) + prior_strength
-    return jnp.sum(counts * jnp.log(smoothed / total), axis=-1)
+    # 0 * log(0) = 0: a class absent from a node contributes nothing.
+    return jnp.sum(
+        jnp.where(counts > 0, counts * jnp.log(smoothed / total), 0.0), axis=-1
+    )
 
 
 @partial(
@@ -235,7 +239,8 @@ def fit_mark_forest(
         Minimum bootstrap-weighted weight of each child of a split, by default 50.
     prior_strength : float, optional
         Weight of the Dirichlet prior (centred on the weighted training class
-        frequencies) in each leaf's distribution, by default 1.
+        frequencies plus half a pseudo-count per class) in each leaf's
+        distribution, by default 1.
     key : jax.Array or int, optional
         Random key or seed, by default 0.
 
@@ -285,7 +290,11 @@ def fit_mark_forest(
     ).T  # (n_features, n_feature_bins - 1)
     binned = _bin_features(features, edges)
 
-    class_weight = jax.ops.segment_sum(base_weights, labels_j, num_segments=n_classes)
+    # Half a pseudo-count per class keeps a class absent from training at a small
+    # positive probability.
+    class_weight = (
+        jax.ops.segment_sum(base_weights, labels_j, num_segments=n_classes) + 0.5
+    )
     prior = class_weight / jnp.sum(class_weight)
     pseudo_counts = prior_strength * prior
 

@@ -160,6 +160,21 @@ def test_matches_sklearn_random_forest_on_mark_like_data():
 
 
 @pytest.mark.unit
+def test_class_absent_from_training_still_splits_and_keeps_positive_probability():
+    """A class with no training samples must not stop splitting or get probability zero."""
+    x, labels, _ = _threshold_data(10_000, seed=11)
+    n_classes = N_CLASSES + 1  # class 4 never occurs
+    forest = fit_mark_forest(
+        x, labels, n_classes, n_trees=4, depth=4, min_leaf_weight=50.0, key=12
+    )
+    assert np.any(np.asarray(forest.split_bin) < 31)  # some node split
+    prob = np.asarray(predict_mark_forest(forest, x[:500]))
+    assert np.all(np.isfinite(prob))
+    assert np.all(prob[:, N_CLASSES] > 0.0)
+    np.testing.assert_allclose(prob.sum(axis=1), 1.0, rtol=1e-5)
+
+
+@pytest.mark.unit
 def test_rejects_labels_outside_classes():
     x, labels, _ = _threshold_data(100, seed=10)
     with pytest.raises(ValueError, match="labels"):
