@@ -27,6 +27,7 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.likelihoods.probe_geometry import (
+    DEFAULT_NEIGHBORHOOD_RADIUS_UM,
     ProbeGeometry,
     build_probe_tiles,
     compute_local_neighborhoods,
@@ -147,7 +148,7 @@ def _make_overlapping_marks_recording(seed: int = 3):
 
 @pytest.mark.unit
 class TestProbeGeometry:
-    """Validation, shank splitting, auto-pitch neighborhoods, and tiling."""
+    """Validation, shank splitting, default-radius neighborhoods, and tiling."""
 
     def test_probe_geometry_splits_by_shank_with_noise_cov(self):
         pos = np.vstack(
@@ -282,6 +283,18 @@ class TestProbeGeometry:
         assert covered == list(range(32))
         for tile, support in zip(tiles, tile_supports, strict=True):
             assert set(tile).issubset(set(support))
+
+    def test_default_radius_is_physical_not_a_multiple_of_the_pitch(self):
+        """Both pitches get the same 260 um radius, so the same footprint."""
+        for pitch in (20.0, 40.0):
+            pos = np.column_stack([np.zeros(40), pitch * np.arange(40)])
+            indices, mask, radius = compute_local_neighborhoods(
+                pos, max_local_channels=None
+            )
+            assert radius == DEFAULT_NEIGHBORHOOD_RADIUS_UM
+            center = 20
+            expected = np.flatnonzero(np.abs(pos[:, 1] - pos[center, 1]) <= radius)
+            assert sorted(indices[center][mask[center]]) == list(expected)
 
     def test_single_contact_and_coincident_contacts(self):
         idx1, mask1, _ = compute_local_neighborhoods(np.array([[0.0, 0.0]]))

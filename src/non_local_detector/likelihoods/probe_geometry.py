@@ -34,9 +34,13 @@ __all__ = [
     "validate_noise_covariance",
 ]
 
-# Default physical neighborhood radius as a multiple of median nearest-neighbor
-# contact pitch (e.g. 60 um on 20 um Neuropixels, 75 um on 25 um polymer).
-DEFAULT_PITCH_RADIUS_MULTIPLIER = 3.0
+# Default neighborhood radius in the contact positions' units (micrometers): a
+# physical distance, not a multiple of the pitch, because a unit's footprint has
+# a physical extent. On 31-contact polymer shanks (26 and 40 um pitch), the
+# no-geometry fit drew its position information from within about 130 um of each
+# component's peak and nothing beyond 260 um; 3x the pitch (78 um at 26 um) cut
+# into the footprint.
+DEFAULT_NEIGHBORHOOD_RADIUS_UM = 260.0
 # Default cap on contacts per local component neighborhood.
 DEFAULT_MAX_LOCAL_CHANNELS = 16
 # Largest accepted condition number (max / min eigenvalue) of a measured noise
@@ -461,11 +465,11 @@ def compute_local_neighborhoods(
     Parameters
     ----------
     contact_positions : array_like, shape (n_contacts, n_probe_dims)
-        Physical coordinates of each contact.
+        Physical coordinates of each contact, in micrometers.
     neighborhood_radius : float or None, optional
-        Physical radius selecting neighbor contacts. By default None, which
-        auto-infers ``3.0 * median_nearest_neighbor_pitch`` (or infinity when
-        all contacts coincide or there is a single contact).
+        Physical radius selecting neighbor contacts, in the units of
+        ``contact_positions``. By default None, which uses
+        ``DEFAULT_NEIGHBORHOOD_RADIUS_UM`` (260 um).
     max_local_channels : int or None, optional
         Maximum contacts retained per neighborhood (closest by distance), by
         default ``DEFAULT_MAX_LOCAL_CHANNELS`` (16). None keeps all contacts
@@ -489,15 +493,7 @@ def compute_local_neighborhoods(
     dist = np.sqrt(np.sum(diff * diff, axis=-1))
 
     if neighborhood_radius is None:
-        if n_contacts == 1:
-            resolved_radius = 0.0
-        else:
-            dist_no_self = np.where(np.eye(n_contacts, dtype=bool), np.inf, dist)
-            nearest = np.min(dist_no_self, axis=1)
-            pitch = float(np.median(nearest))
-            resolved_radius = (
-                DEFAULT_PITCH_RADIUS_MULTIPLIER * pitch if pitch > 0.0 else float("inf")
-            )
+        resolved_radius = DEFAULT_NEIGHBORHOOD_RADIUS_UM
     else:
         radius_val = float(neighborhood_radius)
         if not (np.isfinite(radius_val) and radius_val > 0.0):

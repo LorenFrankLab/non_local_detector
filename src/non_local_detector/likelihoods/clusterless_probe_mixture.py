@@ -2617,11 +2617,13 @@ def fit_clusterless_probe_mixture_encoding_model(
         ``(n_channels, n_probe_dims)``), a ``ProbeGeometry`` whose
         ``shank_order`` names the shank of each electrode (required for more
         than one shank), or None (dense full-group support: every component
-        spans every channel). Local supports are what keep the fit affordable
-        on very many contacts, but they cost information where full support
-        is affordable: on a 31-contact polymer shank with 26-40 um pitch and
-        measured noise covariances, full support (None) gave 9.8 nats/s more
-        held-out information than the default support of about 7 contacts.
+        spans every channel). Coordinates are in micrometers. Local supports
+        are what keep the fit affordable on very many contacts, but they cost
+        information where full support is affordable: on a 31-contact polymer
+        shank with 26-40 um pitch and measured noise covariances, full support
+        (None) scored 4.8 and 2.9 nats/s more than the default 260 um radius
+        (with the 16-contact ``max_local_channels`` cap, which bound on the
+        26 um shanks) on two held-out blocks (64 components, full covariance).
     noise_covariances : sequence of array_like or None, or None, optional
         Optional per-electrode measured channel noise covariance matrices (each
         shape ``(n_channels, n_channels)`` SPD with condition number at most
@@ -2638,10 +2640,14 @@ def fit_clusterless_probe_mixture_encoding_model(
         (``ParameterWarning``, once) when an electrode with more than 4
         channels has none.
     neighborhood_radius : float or None, optional
-        Physical contact radius for each component's local support ``S_k``.
-        By default None (auto-inferred as 3x median nearest-neighbor pitch).
-        On the 31-contact shank above, a 130 um radius recovered about half
-        of the 9.8 nats/s that full support gained over the default.
+        Physical contact radius for each component's local support ``S_k``, in
+        micrometers. By default None (260 um, ``DEFAULT_NEIGHBORHOOD_RADIUS_UM``),
+        a physical distance rather than a multiple of the pitch. On the shank
+        above, the no-geometry fit drew its position information from within
+        about 130 um of each component's peak; 3x the pitch (78 um at 26 um)
+        cost 17-22 nats/s against full support, 200 um 6-9 and 260 um 3-5
+        (``max_local_channels`` at its default of 16 contacts, which bound at
+        260 um on the 26 um shanks).
     max_local_channels : int or None, optional
         Maximum contacts in each component's local support ``S_k``, by default
         16. None keeps all contacts within ``neighborhood_radius``.
