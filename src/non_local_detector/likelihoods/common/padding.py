@@ -4,15 +4,10 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 
-def _octave_size(n: int, log2_sizes: int) -> int:
-    """Smallest of ``2**log2_sizes`` sizes per octave at least ``n`` (``n >= 1``)."""
-    step = 1 << max((n - 1).bit_length() - 1 - log2_sizes, 0)
-    return -(-n // step) * step
-
-
 def _quarter_octave(n: int) -> int:
     """Smallest of four sizes per octave that is at least ``n`` (``n >= 1``)."""
-    return _octave_size(n, 2)
+    step = 1 << max((n - 1).bit_length() - 3, 0)
+    return -(-n // step) * step
 
 
 def padded_sample_count(n_samples: int) -> int:

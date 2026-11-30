@@ -71,7 +71,6 @@ from non_local_detector.likelihoods.common.numerics import (
     log_nonnegative,
 )
 from non_local_detector.likelihoods.common.padding import (
-    _octave_size,
     _quarter_octave,
     pad_rows,
     padded_block_count,
@@ -184,7 +183,6 @@ __all__ = [
     "_log_kernel_matrix",
     "_matrix_emission_is_safe",
     "_normalized_row_ids",
-    "_octave_size",
     "_poisson_nonlocal_log_likelihood",
     "_quarter_octave",
     "_reduces_sequentially",
