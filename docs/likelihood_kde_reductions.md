@@ -42,9 +42,11 @@ and a decoding mark of 1 by 10,000 moved their log kernel from -1.41894 to
 
 Encoding samples are processed in tiles of at most 2,048 rows. Each tile is one
 matrix product over the whole decoding block and each position tile (all
-positions unless `pos_tile_size` is given), accumulated across tiles. Temporaries
-are `O(tile x (n_decoding + n_position))` plus the output, independent of the
-number of encoding samples.
+positions unless `pos_tile_size` is given), accumulated across tiles. The
+product's temporaries are `O(tile x (n_decoding + n_position))` plus the output,
+independent of the number of encoding samples; the scaled position factors it
+reads are held for a whole electrode unless they are streamed (see "Predict
+path" below).
 
 **Window.** Scale every mark factor by a peak `A` and every position factor by a
 peak `B[p]`, then shift both up by `s = -log(2 n tiny) / 2` for `n` encoding rows,
@@ -138,8 +140,9 @@ tiles' factors where its GEMM reads them, at `pos_tile_size` bins at a time,
 after a first pass over the electrode's tiles that finds each bin's peak; the
 workspace then stays within the kernel budget (119 MiB at that size on CPU),
 and the factors are formed again for every group of spike blocks.
-`enc_tile_size` caps the samples per GEMM and `pos_tile_size` the bins per
-GEMM; the values change only by float32 rounding.
+`enc_tile_size` caps the samples per GEMM, rounded down to a power of two of
+256-row tiles, and `pos_tile_size` the bins per GEMM; the values change only by
+float32 rounding.
 
 The pass compiles for the block size, the padded block count (a power of four)
 and the padded tile count (four sizes per octave), not for each electrode's

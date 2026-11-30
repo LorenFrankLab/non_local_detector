@@ -82,7 +82,7 @@ def test_nonlocal_pass_workspace_stays_within_the_kernel_budget(
     tiles, terms, per_electrode = tiles_and_terms(samples, n_position_dims)
     widest = max(per_electrode)
     rows, group_blocks, group_tiles = clusterless_kde._nonlocal_sizes(
-        spikes, per_electrode, BLOCK_SIZE, n_bins, 4, widest
+        spikes, per_electrode, BLOCK_SIZE, n_bins, 4, widest, None
     )
     with precision_mode(False):
         compiled = clusterless_kde._add_log_mark_intensities.lower(
@@ -114,7 +114,7 @@ def test_nonlocal_pass_workspace_stays_within_the_kernel_budget(
     [(2048, None), (512, 500)],
     ids=["streamed", "streamed-small-tiles"],
 )
-def test_streamed_nonlocal_pass_workspace_does_not_grow_with_encoding_count(
+def test_streamed_nonlocal_pass_workspace_stays_within_the_kernel_budget(
     enc_tile_size, pos_tile_size
 ):
     """Streamed, the non-local pass holds no electrode's position factors: an

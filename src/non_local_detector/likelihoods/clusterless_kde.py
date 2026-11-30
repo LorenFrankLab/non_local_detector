@@ -905,7 +905,7 @@ def _nonlocal_sizes(
     n_bins: int,
     itemsize: int,
     widest_tiles: int,
-    enc_tile_size: int | None = None,
+    enc_tile_size: int | None,
 ) -> tuple[int, int, int]:
     """Sizes of the batched non-local pass.
 
@@ -916,8 +916,10 @@ def _nonlocal_sizes(
     least). The GEMM's rows, at most ``block_size``, hold buffers counted as
     ``_NONLOCAL_BIN_BUFFERS`` floats per place bin and
     ``_NONLOCAL_SAMPLE_BUFFERS`` per sample of the group of tiles, within the
-    rest of the budget (16 rows at least). ``enc_tile_size`` then lowers the
-    tiles per group, not the rows, so a smaller value never holds more.
+    rest of the budget (16 rows at least). ``enc_tile_size`` then caps the
+    tiles per group at the largest power of two that fits it (one tile at
+    least; 768 samples read 2 tiles, 512 samples), not the rows, so a
+    smaller value never holds more.
 
     Parameters
     ----------
@@ -933,9 +935,9 @@ def _nonlocal_sizes(
         Bytes per float of the pass.
     widest_tiles : int
         Tiles of the electrode with the most, spikes or not.
-    enc_tile_size : int or None, optional
-        The most encoding samples one GEMM reads; None for no limit beyond
-        the budget.
+    enc_tile_size : int or None
+        The most encoding samples one GEMM reads, rounded down to a power of
+        two of tiles; None for no limit beyond the budget.
 
     Returns
     -------
@@ -2179,8 +2181,9 @@ def predict_clusterless_kde_log_likelihood(
         Most encoding samples one non-local GEMM reads. Every electrode's
         samples are cut into tiles of 256, and a GEMM reads up to 2048 of
         them, fewer when its buffers would exceed the kernel budget; a value
-        lowers that limit, to whole tiles and at least one tile. The Local
-        path ignores it. By default None.
+        lowers that limit to the largest power of two of tiles within it, at
+        least one tile (768 reads 512 samples). The Local path ignores it.
+        By default None.
     pos_tile_size : int | None, optional
         If provided, tile computation over position dimension to reduce memory.
         By default None (no tiling).
