@@ -14,6 +14,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Results do not depend on the block size: bitwise identical on CPU across 100 to 10,000; on GPU state probabilities differ by at most 4.6e-6 (1.7e-6 between two runs of one size), with no change of most likely state.
 - **Changed (development):** `LikelihoodAlgorithm` no longer has `default_params`. A detector whose `*_algorithm_params` is None passes no algorithm parameters, so every fit uses its own defaults.
 
+### Sorted-spikes GLM fit sums spike counts into position cells without a per-sample array
+
+- **Changed:** `fit_sorted_spikes_glm_encoding_model` sums each neuron's weighted spike events straight into the fit's position cells from its spikes, as the clusterless mark GLM does. It no longer builds a dense `(n_neurons, n_tracking_samples)` float64 count array and a per-neuron copy of it, which together held 2 × 8 bytes per neuron and sample through the whole fit.
+- Results are bitwise identical on CPU: coefficients and place fields of simulated 1-D, 2-D and track-graph fits, with non-uniform weights, a NaN tracking gap, an empty neuron and spikes outside the tracking support.
+- CPU, simulated 300 neurons and 700,000 position samples at 500 Hz (main and this change alternating, three processes each, repeat fits): the fit took 1.45 s, against 2.9 s before, and its peak NumPy memory was 0.13 GB, against 3.42 GB.
+
 ### Structured filter and smoother steps fold the rank-one transition blocks per state
 
 - **Changed:** the fused transition operator that structured EM and `predict(inference_mode="checkpointed")` use applies its rank-one blocks (uniform blocks, one-bin identity blocks, and their restrictions) as bin sums per state (one reduction over the states' bins, zero-padded to the largest state), a small (states by states) product with the blocks' normalizations and discrete weights, written as a sum of scaled rows so XLA does not fuse the bin sums into it and repeat them for each entry, and one broadcast per state. Before, each block was a full-length column and row of two matrices, so every filter and smoother step multiplied by an (n_bins, n_blocks) matrix twice. A source or destination mask that is not constant on its state's bins (an operator not restricted to the track interior) is stored once per state, however many blocks share it, and multiplied as before.
