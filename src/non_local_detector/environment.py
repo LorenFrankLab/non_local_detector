@@ -1984,12 +1984,14 @@ class Environment:
         return distances
 
     def get_distances_to_interior_bins(self, positions: np.ndarray) -> np.ndarray:
-        """Compute distances from each position to every interior bin center.
+        """Compute distances from each position's bin to every interior bin center.
 
-        Returns an ``(n_positions, n_interior_bins)`` matrix of distances
-        along the track manifold: on a track graph from a lazily-built dense
-        bin-distance matrix, cached on the environment, for efficient
-        ``np.ix_`` lookup; otherwise from the grid's graph distances
+        Each position is assigned to its bin (:meth:`get_bin_ind`), and the
+        distance is measured from that bin's center, not from the position
+        itself. Returns an ``(n_positions, n_interior_bins)`` matrix of
+        distances along the track manifold: on a track graph from a
+        lazily-built dense bin-distance matrix, cached on the environment,
+        for efficient ``np.ix_`` lookup; otherwise from the grid's graph distances
         (``distance_between_nodes_``). Positions that would otherwise land in
         gap bins are snapped to the nearest interior bin by
         :meth:`get_bin_ind`, so no NaN rows are produced.
@@ -2009,7 +2011,8 @@ class Environment:
         Returns
         -------
         distances : np.ndarray, shape (n_positions, n_interior_bins)
-            Distance from each position to each interior bin: inf where the
+            Distance from the center of each position's bin to each interior
+            bin center: inf where the
             bin is unreachable from the position's (another connected
             component), and never NaN, since every position is first snapped
             to an interior bin. The
