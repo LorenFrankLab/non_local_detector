@@ -11,6 +11,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fixed:** `kde_log_density` on 1-D points with integer samples and a sample of zero weight cast that sample's sort key, `inf`, to the integer dtype, which NumPy warns about ("invalid value encountered in cast") and leaves undefined. The keys are now in a floating dtype, as the batched `kde_log_densities` path already does. The densities were already correct, because an undefined key only changes which points are re-evaluated in log space; they now match float samples bit for bit. Float samples are unchanged.
 
+### Sorted-spikes GLM fit sums spike counts into position cells without a per-sample array
+
+- **Changed:** `fit_sorted_spikes_glm_encoding_model` sums each neuron's weighted spike events straight into the fit's position cells from its spikes, as the clusterless mark GLM does. It no longer builds a dense `(n_neurons, n_tracking_samples)` float64 count array and a per-neuron copy of it, which together held 2 × 8 bytes per neuron and sample through the whole fit.
+- Results are bitwise identical on CPU: coefficients and place fields of simulated 1-D, 2-D and track-graph fits, with non-uniform weights, a NaN tracking gap, an empty neuron and spikes outside the tracking support.
+- CPU, simulated 300 neurons and 700,000 position samples at 500 Hz (main and this change alternating, three processes each, repeat fits): the fit took 1.45 s, against 2.9 s before, and its peak NumPy memory was 0.13 GB, against 3.42 GB.
+
 ### Structured filter and smoother steps fold the rank-one transition blocks per state
 
 - **Changed:** the fused transition operator that structured EM and `predict(inference_mode="checkpointed")` use applies its rank-one blocks (uniform blocks, one-bin identity blocks, and their restrictions) as bin sums per state (one reduction over the states' bins, zero-padded to the largest state), a small (states by states) product with the blocks' normalizations and discrete weights, written as a sum of scaled rows so XLA does not fuse the bin sums into it and repeat them for each entry, and one broadcast per state. Before, each block was a full-length column and row of two matrices, so every filter and smoother step multiplied by an (n_bins, n_blocks) matrix twice. A source or destination mask that is not constant on its state's bins (an operator not restricted to the track interior) is stored once per state, however many blocks share it, and multiplied as before.
