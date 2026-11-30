@@ -192,11 +192,14 @@ class TimeRescaling:
         """
         if self.discrete_time_correction:
             _warn_counts_above_one(self.is_spike)
-        trial_IDs = np.unique(self.trial_id)
+        # Group the bins of each trial in one sort, in `np.unique` order, with
+        # each trial's bins in time order.
+        _, trial_index = np.unique(self.trial_id, return_inverse=True)
+        order = np.argsort(trial_index, kind="stable")
+        trial_starts = np.flatnonzero(np.diff(trial_index[order])) + 1
         uniform_rescaled_ISIs_by_trial = []
         n_left_out = 0
-        for trial in trial_IDs:
-            indices = np.flatnonzero(np.isin(self.trial_id, trial))
+        for indices in np.split(order, trial_starts):
             # Interrupted trials have separate physical observation windows.
             # Retain the existing grouping behavior for index-based callers.
             runs = (

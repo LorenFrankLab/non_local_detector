@@ -511,6 +511,27 @@ class TestTrialGrouping:
         u = tr.uniform_rescaled_ISIs()
         np.testing.assert_allclose(u, -np.expm1(-np.array([1.5, 2.0, 1.5, 2.0])))
 
+    def test_unsorted_split_trials_keep_label_and_time_order(self):
+        """Trials come in sorted-label order, each with its bins in time order.
+
+        Trial 9 holds bins 0-4 and 10-14, trial 2 bins 5-9; intensity 0.5
+        per bin. Trial 2's spike at its fourth bin gives 1.5. Trial 9's
+        spikes at its second and eighth bins give 0.5 and 3.0.
+        """
+        ci = np.full(15, 0.5)
+        is_spike = np.zeros(15, dtype=bool)
+        is_spike[[1, 8, 12]] = True
+        trial_id = np.repeat([9, 2, 9], 5)
+
+        u = TimeRescaling(
+            ci,
+            is_spike,
+            trial_id=trial_id,
+            adjust_for_short_trials=False,
+            discrete_time_correction=False,
+        ).uniform_rescaled_ISIs()
+        np.testing.assert_allclose(u, -np.expm1(-np.array([1.5, 0.5, 3.0])))
+
     @pytest.mark.parametrize("mode", ["expected_counts", "time_edges", "time"])
     def test_each_interval_lies_within_its_own_trial(self, mode):
         """With the correction, no interval reaches into the previous trial.

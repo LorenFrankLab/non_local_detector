@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### `TimeRescaling` groups trials in one pass
+
+- **Changed:** `TimeRescaling.uniform_rescaled_ISIs` (and `ks_statistic`, `rescaled_ISI_autocorrelation` and the plots, which call it) finds each trial's bins with one sort of the trial labels instead of a mask over every bin for each trial, so its time grows with the number of bins, not with trials times bins (#287). One core, Apple silicon, 200 bins per trial, best of 3: 4,000 trials (800,000 bins) took 0.058 s against 2.42 s before; 1,000 trials 0.015 s against 0.175 s. Results are identical, NaNs included, on 216 outputs (rescaled intervals, KS values and warnings) covering no, contiguous, interleaved, split-block, string and float trial labels in every input mode, with and without the discrete-time correction and the short-trial adjustment. Trials still come in `np.unique` order, each with its bins in time order.
+
 ### Structured filter and smoother steps fold the rank-one transition blocks per state
 
 - **Changed:** the fused transition operator that structured EM and `predict(inference_mode="checkpointed")` use applies its rank-one blocks (uniform blocks, one-bin identity blocks, and their restrictions) as bin sums per state (one reduction over the states' bins, zero-padded to the largest state), a small (states by states) product with the blocks' normalizations and discrete weights, written as a sum of scaled rows so XLA does not fuse the bin sums into it and repeat them for each entry, and one broadcast per state. Before, each block was a full-length column and row of two matrices, so every filter and smoother step multiplied by an (n_bins, n_blocks) matrix twice. A source or destination mask that is not constant on its state's bins (an operator not restricted to the track interior) is stored once per state, however many blocks share it, and multiplied as before.
