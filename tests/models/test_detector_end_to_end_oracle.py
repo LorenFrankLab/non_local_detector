@@ -53,6 +53,8 @@ from tests.models._detector_reference import (
     LOCAL_POSITION_STD,
     N_BINS,
     NO_SPIKE_RATE,
+    NON_LOCAL_INITIAL,
+    NON_LOCAL_TRANSITIONS,
     POSITION,
     POSITION_STD,
     POSITION_TIME,
@@ -70,7 +72,7 @@ from tests.models._detector_reference import (
     interpolated_position,
     joint_initial,
     joint_transition,
-    local_position_log_kernel,
+    non_local_reference,
     pixellated_rates,
     row_normalized_random_walk,
     sorted_kde_log_likelihoods,
@@ -82,18 +84,6 @@ from tests.models._detector_reference import (
 
 pytestmark = pytest.mark.integration
 
-# Every off-diagonal pair differs (P[i, j] != P[j, i]) and every initial
-# probability differs, so a transposed block or a permuted state changes the
-# answer.
-NON_LOCAL_TRANSITIONS = np.array(
-    [
-        [0.80, 0.03, 0.12, 0.05],
-        [0.10, 0.70, 0.04, 0.16],
-        [0.06, 0.09, 0.75, 0.10],
-        [0.15, 0.02, 0.18, 0.65],
-    ]
-)
-NON_LOCAL_INITIAL = np.array([0.4, 0.1, 0.2, 0.3])
 CONT_FRAG_TRANSITIONS = np.array([[0.85, 0.15], [0.35, 0.65]])
 CONT_FRAG_INITIAL = np.array([0.3, 0.7])
 # A non-zero mean step makes the random walk row-normalized and asymmetric.
@@ -168,56 +158,6 @@ def _clusterless_params() -> dict:
         "waveform_std": WAVEFORM_STD,
         "disable_progress_bar": True,
     }
-
-
-def non_local_reference(
-    log_likelihoods: dict[str, np.ndarray], local_position_std: float | None
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
-    """Reference inputs of the four-state detector from per-state likelihoods.
-
-    States Local, No-Spike, Non-Local Continuous and Non-Local Fragmented.
-    Entering Local or No-Spike lands on their bins uniformly (one bin each,
-    or Local's bins when it has a position kernel); Non-Local Continuous moves
-    by the random walk; every other entry into a Non-Local state is uniform.
-
-    Parameters
-    ----------
-    log_likelihoods : dict
-        ``sorted_kde_log_likelihoods()`` or ``clusterless_kde_log_likelihoods()``.
-    local_position_std : float or None
-        None for a one-bin Local state; otherwise Local spans every bin and
-        scores the Non-Local likelihood plus its position kernel.
-
-    Returns
-    -------
-    initial : np.ndarray, shape (n_state_bins,)
-    transition : np.ndarray, shape (n_state_bins, n_state_bins)
-    log_likelihood : np.ndarray, shape (n_time, n_state_bins)
-    sizes : list of int
-    """
-    local = (
-        log_likelihoods["local"]
-        if local_position_std is None
-        else log_likelihoods["non_local"] + local_position_log_kernel()
-    )
-    log_likelihood = np.concatenate(
-        [
-            local,
-            log_likelihoods["no_spike"],
-            log_likelihoods["non_local"],
-            log_likelihoods["non_local"],
-        ],
-        axis=1,
-    )
-    sizes = [local.shape[1], 1, N_BINS, N_BINS]
-    blocks = [[uniform_block(n_from, n_to) for n_to in sizes] for n_from in sizes]
-    blocks[2][2] = uniform_density_random_walk()
-    return (
-        joint_initial(NON_LOCAL_INITIAL, sizes),
-        joint_transition(NON_LOCAL_TRANSITIONS, blocks),
-        log_likelihood,
-        sizes,
-    )
 
 
 def cont_frag_reference(
