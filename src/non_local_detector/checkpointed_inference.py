@@ -211,8 +211,8 @@ def default_replay_cache_bytes() -> int:
 
 # Device memory left for the filter, smoother and likelihood workspace when
 # rows are kept on the device: the larger of this many chunks of likelihood
-# rows (structured EM on an A100 peaked at about five, 1.3 GiB for chunks of
-# 268 MB) and this fraction of the device's allocation limit.
+# rows (structured EM's transient peak is a few chunks, so eight leaves
+# headroom) and this fraction of the device's allocation limit.
 _DEVICE_WORKSPACE_CHUNKS = 8
 _DEVICE_RESERVED_FRACTION = 0.25
 
