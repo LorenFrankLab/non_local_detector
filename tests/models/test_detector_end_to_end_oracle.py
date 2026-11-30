@@ -704,6 +704,7 @@ def test_covariate_transitions_match_reference(mode, tmp_path):
         tmp_path,
         discrete_transition_covariate_data={"speed": COVARIATE_SPEED},
     )
+    assert_environment_matches(detector)
 
     initial, _, log_likelihood, sizes = non_local_reference(
         sorted_kde_log_likelihoods(), local_position_std=None

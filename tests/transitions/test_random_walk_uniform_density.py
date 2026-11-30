@@ -446,7 +446,7 @@ def test_fused_operator_on_a_grid_with_a_hole_matches_the_block_reference(
         ],
         [
             uniform,
-            on_grid(row_normalized_random_walk(FIELD_MEAN, 6.0, centers)),
+            on_grid(row_normalized_random_walk(FIELD_MEAN, MOVEMENT_VAR, centers)),
             uniform,
         ],
         [uniform, identity, uniform],
