@@ -129,7 +129,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Posterior-sized device arrays held at the peak of a CPU decode with the default outputs: 3, 3.5 and 3.25 before, 2, 1.5 and 1.25 after, for `n_chunks` 1, 2 and 4. Unchunked, the filter's own output (filtered and predicted rows together) still sets the peak.
   - EM's in-loop E-steps keep the two posteriors only for stationary transition estimates, which read them.
   - Requested outputs, and every result of `estimate_parameters`, are bit-identical on CPU.
-  - `chunked_filter_smoother`, `chunked_filter_smoother_covariate_dependent` and the detectors' private `_predict` take keyword-only `keep_causal_posterior` and `keep_predictive_posterior` (default True). Pass False to get None for that posterior and not hold it, for example when calling `_predict` repeatedly with precomputed log likelihoods.
+  - `chunked_filter_smoother`, `chunked_filter_smoother_covariate_dependent` and the detectors' private `_predict` take a keyword-only `outputs`, the names of the optional posteriors to return (by default both, `"causal_posterior"` and `"predictive_posterior"`). A posterior it leaves out is None and is not held, for example when calling `_predict` repeatedly with precomputed log likelihoods.
 
 ### Discrete states without bins
 

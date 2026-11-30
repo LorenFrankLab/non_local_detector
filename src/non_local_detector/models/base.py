@@ -23,7 +23,7 @@ import copy
 import inspect
 import textwrap
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from logging import getLogger
@@ -43,6 +43,7 @@ from non_local_detector._transition_estimation import _row_smoothness
 from non_local_detector._warnings import user_stacklevel, warn_ignored_argument
 from non_local_detector.continuous_state_transitions import TransitionContext
 from non_local_detector.core import (
+    _OPTIONAL_POSTERIORS,
     chunked_filter_smoother,
     chunked_filter_smoother_covariate_dependent,
     most_likely_sequence,
@@ -95,8 +96,8 @@ from non_local_detector.likelihoods.no_spike import (
 )
 from non_local_detector.models._checkpointed import (
     _CheckpointedPredictionMixin,
+    _driver_outputs,
     _PosteriorOutputs,
-    _posteriors_to_keep,
 )
 
 # EM looks these names up in models._em: patch them there, not here.
@@ -2221,7 +2222,6 @@ class _DetectorBase(
             )
             return results
 
-        keep_causal, keep_predictive = _posteriors_to_keep(requested_outputs)
         posterior = self._predict(
             time_edges=time_edges,
             log_likelihood_args=(
@@ -2234,8 +2234,7 @@ class _DetectorBase(
             n_chunks=n_chunks,
             discrete_state_transitions=predicted_transitions,
             accumulate_log_likelihoods=return_log_likelihood,
-            keep_causal_posterior=keep_causal,
-            keep_predictive_posterior=keep_predictive,
+            outputs=_driver_outputs(requested_outputs, spatial=True),
         )
 
         return convert_results_to_xarray(
@@ -2459,8 +2458,7 @@ class _DetectorBase(
         discrete_state_transitions: np.ndarray | None = None,
         accumulate_log_likelihoods: bool = False,
         transition_responses: bool = False,
-        keep_causal_posterior: bool = True,
-        keep_predictive_posterior: bool = True,
+        outputs: Collection[str] = _OPTIONAL_POSTERIORS,
     ) -> _PosteriorOutputs:
         """
         Compute the posterior probabilities.
@@ -2496,10 +2494,13 @@ class _DetectorBase(
             expected discrete transitions between consecutive bins (EM's
             responses). Only for covariate-dependent transitions. By default
             False.
-        keep_causal_posterior, keep_predictive_posterior : bool, optional
-            If False, that posterior over state bins is not kept (None), so
-            the driver neither concatenates nor holds it; its state
-            probabilities are still returned. By default True.
+        outputs : collection of str, optional
+            Names of the requested outputs, as ``_driver_outputs`` returns
+            them. Only ``"causal_posterior"`` and ``"predictive_posterior"``
+            are optional; every other output is computed whatever this
+            names. A posterior left out is None, so the driver neither
+            concatenates nor holds it; its state probabilities are still
+            returned. By default both posteriors, so every output.
 
         Returns
         -------
@@ -2570,8 +2571,7 @@ class _DetectorBase(
                 cache_log_likelihoods=cache_likelihood,
                 accumulate_log_likelihoods=accumulate_log_likelihoods,
                 host_outputs=False,
-                keep_causal_posterior=keep_causal_posterior,
-                keep_predictive_posterior=keep_predictive_posterior,
+                outputs=outputs,
             )
         else:
             result = chunked_filter_smoother_covariate_dependent(
@@ -2591,8 +2591,7 @@ class _DetectorBase(
                 accumulate_log_likelihoods=accumulate_log_likelihoods,
                 host_outputs=False,
                 transition_responses=transition_responses,
-                keep_causal_posterior=keep_causal_posterior,
-                keep_predictive_posterior=keep_predictive_posterior,
+                outputs=outputs,
             )
         return _PosteriorOutputs(
             marginal_log_likelihood=result.marginal_log_likelihood,
