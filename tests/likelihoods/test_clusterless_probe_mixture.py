@@ -861,34 +861,49 @@ class TestDenseProbeAndCandidatePruning:
         )
 
         # Simultaneous raw-unit rescaling m -> s*m, noise_cov -> s^2*noise_cov
-        # must shift log_component_density by exact -C * log(s).
+        # must shift log_component_density by exact -C * log(s). The float64
+        # initial fit is invariant to rounding; joint EM runs its E-step in
+        # float32, so after EM the shift holds to float32 rounding carried into
+        # the mark M-step (measured up to 2e-6 relative on x86).
         scale = 10.0
-        scaled_fit = fit_clusterless_probe_mixture_encoding_model(
-            rec["position_time"],
-            rec["position"],
-            rec["spike_times"],
-            [m * scale for m in rec["spike_waveform_features"]],
-            rec["environment"],
-            contact_positions=rec["contact_positions"],
-            noise_covariances=[noise_cov * (scale**2)],
-            max_local_channels=8,
-            covariance_rank=3,
-            n_mark_components=8,
-            mark_reg_covar=0.01,
-            n_em_iterations=2,
-            em_validation_blocks=0,
-            disable_progress_bar=True,
-        )
-        mix_scaled = scaled_fit["mark_mixtures"][0]
-        assert mix_scaled is not None
-        np.testing.assert_allclose(mix_scaled.noise_variance, np.ones(16), atol=1e-12)
-        np.testing.assert_allclose(
-            mix_scaled.log_component_density(probe_marks * scale)
-            + 16.0 * np.log(scale),
-            mix_small.log_component_density(probe_marks),
-            rtol=1e-6,
-            atol=1e-5,
-        )
+
+        def fit_mixture(marks_scale: float, n_em_iterations: int):
+            fit = fit_clusterless_probe_mixture_encoding_model(
+                rec["position_time"],
+                rec["position"],
+                rec["spike_times"],
+                [m * marks_scale for m in rec["spike_waveform_features"]],
+                rec["environment"],
+                contact_positions=rec["contact_positions"],
+                noise_covariances=[noise_cov * (marks_scale**2)],
+                max_local_channels=8,
+                covariance_rank=3,
+                n_mark_components=8,
+                mark_reg_covar=0.01,
+                n_em_iterations=n_em_iterations,
+                em_validation_blocks=0,
+                disable_progress_bar=True,
+            )
+            mixture = fit["mark_mixtures"][0]
+            assert mixture is not None
+            return mixture
+
+        unscaled_no_em = fit_mixture(1.0, 0)
+        for mix_unscaled, n_em_iterations, rtol in (
+            (unscaled_no_em, 0, 1e-10),
+            (mix_small, 2, 1e-5),
+        ):
+            mix_scaled = fit_mixture(scale, n_em_iterations)
+            np.testing.assert_allclose(
+                mix_scaled.noise_variance, np.ones(16), atol=1e-12
+            )
+            np.testing.assert_allclose(
+                mix_scaled.log_component_density(probe_marks * scale)
+                + 16.0 * np.log(scale),
+                mix_unscaled.log_component_density(probe_marks),
+                rtol=rtol,
+                atol=1e-10,
+            )
 
 
 @pytest.mark.unit
