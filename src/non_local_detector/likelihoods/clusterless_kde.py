@@ -778,18 +778,33 @@ class _SpikeBlocks(NamedTuple):
         Electrode ``e``'s blocks are ``first_block[e]`` to
         ``first_block[e + 1]``; the padding blocks after the last are never
         reduced.
-    positions : jax.Array, shape (n_blocks, block_rows, n_position_dims), or None
-        Position at each spike (the Local pass only).
-    log_occupancy : jax.Array, shape (n_blocks, block_rows), or None
-        Log occupancy density at each spike's position (the Local pass only).
     """
 
     marks: jax.Array
     log_background: jax.Array
     rows: jax.Array
     first_block: jax.Array
-    positions: jax.Array | None = None
-    log_occupancy: jax.Array | None = None
+
+
+class _LocalSpikeBlocks(NamedTuple):
+    """:class:`_SpikeBlocks` with the position and occupancy of each spike.
+
+    Attributes
+    ----------
+    marks, log_background, rows, first_block : jax.Array
+        As :class:`_SpikeBlocks`.
+    positions : jax.Array, shape (n_blocks, block_rows, n_position_dims)
+        Position at each spike.
+    log_occupancy : jax.Array, shape (n_blocks, block_rows)
+        Log occupancy density at each spike's position.
+    """
+
+    marks: jax.Array
+    log_background: jax.Array
+    rows: jax.Array
+    first_block: jax.Array
+    positions: jax.Array
+    log_occupancy: jax.Array
 
 
 def _encoding_tiles(
@@ -844,7 +859,7 @@ def _encoding_tiles(
         tile_positions, tile_weights, tile_electrode = _sample_tiles(
             [np.asarray(p) for p in encoding_positions], weights
         )
-        tile_marks, _, _ = _sample_tiles(marks, weights)
+        tile_marks = _sample_tiles(marks, weights).samples
         n_electrodes = len(n_features)
         first_tile = np.searchsorted(tile_electrode, np.arange(n_electrodes + 1))
         positions, device_weights, device_electrode = _bucketed_tiles(
@@ -1598,7 +1613,7 @@ def _add_log_mark_intensities(
 )
 def _add_local_terms(
     log_likelihood: jax.Array,
-    blocks: _SpikeBlocks,
+    blocks: _LocalSpikeBlocks,
     tiles: _EncodingTiles,
     electrodes: _ElectrodeTerms,
     scaled_rates: jax.Array,
@@ -1621,7 +1636,7 @@ def _add_local_terms(
     ----------
     log_likelihood : jax.Array, shape (n_rows,)
         Running log likelihood; donated.
-    blocks : _SpikeBlocks
+    blocks : _LocalSpikeBlocks
         Decoding spikes with ``positions`` and ``log_occupancy``; padding
         rows are zero and dropped.
     tiles : _EncodingTiles
@@ -1643,8 +1658,8 @@ def _add_local_terms(
     log_likelihood : jax.Array, shape (n_rows,)
     """
     n_electrodes = scaled_rates.shape[0]
-    positions = cast(jax.Array, blocks.positions)
-    block_log_occupancy = cast(jax.Array, blocks.log_occupancy)
+    positions = blocks.positions
+    block_log_occupancy = blocks.log_occupancy
     block_rows = blocks.marks.shape[1]
     tile_rows = tiles.weights.shape[1]
     n_features = blocks.marks.shape[2]
@@ -2651,7 +2666,8 @@ def compute_local_log_likelihood(
         )
         log_likelihood = _add_local_terms(
             log_likelihood,
-            blocks._replace(
+            _LocalSpikeBlocks(
+                *blocks,
                 positions=jnp.asarray(block_positions),
                 log_occupancy=jnp.asarray(block_log_occupancy),
             ),

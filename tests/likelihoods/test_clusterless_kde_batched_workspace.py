@@ -47,18 +47,16 @@ def tiles_and_terms(samples, n_position_dims):
 
 def spike_blocks(spikes, rows, n_position_dims=None):
     n_blocks = padded_block_count(sum(-(-n // rows) for n in spikes))
-    local = {}
-    if n_position_dims is not None:
-        local = {
-            "positions": sds(n_blocks, rows, n_position_dims),
-            "log_occupancy": sds(n_blocks, rows),
-        }
-    return clusterless_kde._SpikeBlocks(
+    fields = (
         sds(n_blocks, rows, N_FEATURES),
         sds(n_blocks, rows),
         sds(n_blocks, rows, dtype=jnp.int32),
         sds(len(spikes) + 1, dtype=jnp.int32),
-        **local,
+    )
+    if n_position_dims is None:
+        return clusterless_kde._SpikeBlocks(*fields)
+    return clusterless_kde._LocalSpikeBlocks(
+        *fields, sds(n_blocks, rows, n_position_dims), sds(n_blocks, rows)
     )
 
 
