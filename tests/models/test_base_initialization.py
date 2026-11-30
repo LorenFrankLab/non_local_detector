@@ -16,10 +16,6 @@ from non_local_detector.continuous_state_transitions import RandomWalk
 from non_local_detector.discrete_state_transitions import DiscreteStationaryDiagonal
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import (
-    _CLUSTERLESS_ALGORITHMS,
-    _SORTED_SPIKES_ALGORITHMS,
-)
 from non_local_detector.models import (
     ClusterlessDecoder,
     ContFragClusterlessClassifier,
@@ -523,21 +519,16 @@ class TestAlgorithmParamsResolution:
         assert d_cls.clusterless_algorithm_params is None
         assert d_sorted.sorted_spikes_algorithm_params is None
 
-    def test_resolver_returns_default_copy_for_none(self):
-        """The resolver returns a fresh dict equal to the module default.
+    def test_resolver_returns_empty_dict_for_none(self):
+        """The resolver returns a fresh empty dict: the fit's own defaults.
 
-        Mutating the returned dict must not change the module-level
-        default or later resolver calls.
+        Mutating the returned dict must not change later resolver calls.
         """
-        original = dict(_CLUSTERLESS_ALGORITHMS["clusterless_kde"].default_params)
         d = ClusterlessDecoder()
         resolved = d._resolve_clusterless_algorithm_params()
-        assert resolved == _CLUSTERLESS_ALGORITHMS["clusterless_kde"].default_params
-        # Fresh copy, not a reference to the module-level constant
-        assert resolved is not _CLUSTERLESS_ALGORITHMS["clusterless_kde"].default_params
+        assert resolved == {}
         resolved["block_size"] = 5
-        assert _CLUSTERLESS_ALGORITHMS["clusterless_kde"].default_params == original
-        assert d._resolve_clusterless_algorithm_params() == original
+        assert d._resolve_clusterless_algorithm_params() == {}
 
     def test_resolver_returns_distinct_dicts_across_instances(self):
         """Two ClusterlessDecoder instances' resolvers return distinct dicts."""
@@ -546,7 +537,7 @@ class TestAlgorithmParamsResolution:
         r1 = d1._resolve_clusterless_algorithm_params()
         r2 = d2._resolve_clusterless_algorithm_params()
         assert r1 is not r2
-        assert r1 == r2 == _CLUSTERLESS_ALGORITHMS["clusterless_kde"].default_params
+        assert r1 == r2 == {}
 
     def test_resolver_copies_user_dict(self):
         """A user-supplied dict is copied by the resolver, not aliased."""
@@ -559,15 +550,10 @@ class TestAlgorithmParamsResolution:
         assert resolved is not params
         assert resolved == params
 
-    def test_sorted_spikes_resolver_returns_default_copy_for_none(self):
+    def test_sorted_spikes_resolver_returns_empty_dict_for_none(self):
         """Same resolver contract for sorted-spikes params."""
         d = SortedSpikesDecoder()
-        resolved = d._resolve_sorted_spikes_algorithm_params()
-        assert resolved == _SORTED_SPIKES_ALGORITHMS["sorted_spikes_kde"].default_params
-        assert (
-            resolved
-            is not _SORTED_SPIKES_ALGORITHMS["sorted_spikes_kde"].default_params
-        )
+        assert d._resolve_sorted_spikes_algorithm_params() == {}
 
     @pytest.mark.parametrize(
         "model_cls",
@@ -582,8 +568,7 @@ class TestAlgorithmParamsResolution:
         """Clusterless subclasses inherit the same contract."""
         d = model_cls()
         assert d.clusterless_algorithm_params is None
-        resolved = d._resolve_clusterless_algorithm_params()
-        assert resolved == _CLUSTERLESS_ALGORITHMS["clusterless_kde"].default_params
+        assert d._resolve_clusterless_algorithm_params() == {}
 
     def test_sklearn_clone_roundtrips(self):
         """sklearn.clone() must round-trip without raising.

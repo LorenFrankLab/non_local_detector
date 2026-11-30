@@ -2,8 +2,7 @@
 
 import inspect
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
-from types import MappingProxyType
+from dataclasses import dataclass
 from typing import Any, Generic, Protocol, TypeVar
 
 import jax
@@ -170,7 +169,7 @@ PredictT = TypeVar("PredictT")
 
 @dataclass(frozen=True)
 class LikelihoodAlgorithm(Generic[FitT, PredictT]):
-    """A registered likelihood algorithm: its fit, predict and defaults.
+    """A registered likelihood algorithm: its fit and predict.
 
     Attributes
     ----------
@@ -187,10 +186,6 @@ class LikelihoodAlgorithm(Generic[FitT, PredictT]):
         The ``TypedDict`` that annotates ``fit``'s return and describes the
         dict it returns. It derives from ``SortedSpikesEncodingModel`` or
         ``ClusterlessEncodingModel``.
-    default_params : Mapping[str, Any]
-        The parameters ``fit`` receives when a detector's
-        ``*_algorithm_params`` is None, beyond the fit's own defaults; a user
-        dict replaces them. Stored as a read-only copy. By default empty.
     execution_settings : frozenset of str
         Fit parameters that set how ``predict`` runs (memory budgets, block
         and tile sizes, progress bars) rather than what is fitted. The fit
@@ -236,24 +231,7 @@ class LikelihoodAlgorithm(Generic[FitT, PredictT]):
     fit: FitT
     predict: PredictT
     encoding_model_type: type
-    default_params: Mapping[str, Any] = field(default_factory=dict)
     execution_settings: frozenset[str] = frozenset({"disable_progress_bar"})
-
-    def __post_init__(self) -> None:
-        # A read-only copy, so a caller can mutate neither the registered
-        # defaults nor, through them, every later fit.
-        object.__setattr__(
-            self, "default_params", MappingProxyType(dict(self.default_params))
-        )
-
-    def __getstate__(self) -> dict[str, Any]:
-        # A mapping proxy cannot be pickled, so store a plain dict;
-        # ``copy.deepcopy`` uses this too.
-        return {**vars(self), "default_params": dict(self.default_params)}
-
-    def __setstate__(self, state: dict[str, Any]) -> None:
-        vars(self).update(state)
-        self.__post_init__()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -296,8 +274,8 @@ _CLUSTERLESS_PREDICT_KEYWORDS: frozenset[str] = _PREDICT_KEYWORDS | {"mark_refer
 # fit's weighted occupancy time, for diagnostics.
 _ENCODING_MODEL_KEYS: frozenset[str] = frozenset(EncodingModel.__required_keys__)
 
-# The algorithms a detector's ``*_algorithm`` names. Only sorted KDE has default
-# params; bandwidths come from the fits (position_std sqrt(12.5)).
+# The algorithms a detector's ``*_algorithm`` names. A detector without
+# ``*_algorithm_params`` gets each fit's own defaults (position_std sqrt(12.5)).
 _SORTED_SPIKES_ALGORITHMS: dict[
     str, LikelihoodAlgorithm[SortedSpikesFit, SortedSpikesPredict]
 ] = {
@@ -310,7 +288,6 @@ _SORTED_SPIKES_ALGORITHMS: dict[
         fit_sorted_spikes_kde_encoding_model,
         predict_sorted_spikes_kde_log_likelihood,
         SortedSpikesKDEEncodingModel,
-        default_params={"block_size": 10_000},
     ),
     "sorted_spikes_diffusion": LikelihoodAlgorithm(
         fit_sorted_spikes_diffusion_encoding_model,
@@ -395,15 +372,15 @@ def _resolve_fit_params(
     algorithm : str
         A key of ``algorithms``.
     params : dict or None
-        The detector's algorithm params. None selects the algorithm's
-        defaults; a dict replaces them.
+        The detector's algorithm params. None leaves every fit parameter at
+        its default.
     params_name : str
         The detector argument ``params`` came from, for the error message.
 
     Returns
     -------
     params : dict
-        A copy, so mutating it changes neither the defaults nor the user's dict.
+        A copy, so mutating it does not change the user's dict.
 
     Raises
     ------
@@ -424,7 +401,7 @@ def _resolve_fit_params(
             got=repr(algorithm),
         )
     record = algorithms[algorithm]
-    resolved = dict(record.default_params if params is None else params)
+    resolved = {} if params is None else dict(params)
     if misplaced := sorted(set(resolved) & _DETECTOR_FIT_PARAMETERS):
         msg = (
             f"{', '.join(misplaced)} in {params_name} would be ignored: the "

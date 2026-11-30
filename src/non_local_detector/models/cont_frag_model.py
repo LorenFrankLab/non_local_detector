@@ -145,9 +145,9 @@ class ContFragSortedSpikesClassifier(_ContFragResultsMixin, SortedSpikesDetector
         ``_SORTED_SPIKES_ALGORITHMS``, by default "sorted_spikes_kde".
     sorted_spikes_algorithm_params : dict or None, optional
         Parameters for the sorted-spikes algorithm's fit. If ``None`` (the
-        default), the algorithm's registered ``default_params`` are
-        copied into a fresh dict at fit time; a user dict replaces those
-        defaults. A key the fit does not accept raises ``ValidationError``.
+        default), the fit uses its own defaults; a user dict sets the
+        parameters it names. A key the fit does not accept raises
+        ``ValidationError``.
         User-supplied dicts are stored as-is for sklearn ``clone()``
         compatibility and copied on use.
     infer_track_interior : bool, optional
@@ -296,9 +296,9 @@ class ContFragClusterlessClassifier(_ContFragResultsMixin, ClusterlessDetector):
         by default "clusterless_kde".
     clusterless_algorithm_params : dict or None, optional
         Parameters for the clusterless algorithm's fit. If ``None`` (the
-        default), the algorithm's registered ``default_params`` are
-        copied into a fresh dict at fit time; a user dict replaces those
-        defaults. A key the fit does not accept raises ``ValidationError``.
+        default), the fit uses its own defaults; a user dict sets the
+        parameters it names. A key the fit does not accept raises
+        ``ValidationError``.
         User-supplied dicts are stored as-is for sklearn ``clone()``
         compatibility and copied on use.
     infer_track_interior : bool, optional

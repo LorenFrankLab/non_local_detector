@@ -2979,10 +2979,9 @@ class ClusterlessDetector(_DetectorBase):
         clusterless_algorithm_params : dict or None, optional
             Parameters for the clusterless algorithm. Stored as-is (``None``
             stays ``None``) to keep sklearn's ``clone()`` contract intact. If
-            ``None`` (the default), the algorithm's registered
-            ``default_params`` are copied into a fresh dict **at
-            fit time**; a user-supplied dict replaces those defaults, is
-            **stored by reference** and copied on use. At fit time a key the
+            ``None`` (the default), the fit uses its own defaults; a
+            user-supplied dict sets the parameters it names, is **stored by
+            reference** and copied at fit time. At fit time a key the
             algorithm's fit does not accept raises ``ValidationError``.
             Mutations the caller makes to their own dict between construction
             and fit are therefore observed by the fit — pass
@@ -3060,8 +3059,8 @@ class ClusterlessDetector(_DetectorBase):
     def _resolve_clusterless_algorithm_params(self) -> dict[str, Any]:
         """Return a fresh, validated copy of the clusterless algorithm params.
 
-        Resolves a ``None`` user spec to the algorithm's registered
-        ``default_params``; otherwise copies the user's dict.
+        Resolves a ``None`` user spec to an empty dict (the fit's own
+        defaults); otherwise copies the user's dict.
         Raises ``ValidationError`` for a key the registered fit does not
         accept.
         """
@@ -4180,10 +4179,9 @@ class SortedSpikesDetector(_DetectorBase):
         sorted_spikes_algorithm_params : dict or None, optional
             Parameters for the sorted spikes algorithm. Stored as-is (``None``
             stays ``None``) to keep sklearn's ``clone()`` contract intact. If
-            ``None`` (the default), the algorithm's registered
-            ``default_params`` are copied into a fresh dict **at
-            fit time**; a user-supplied dict replaces those defaults, is
-            **stored by reference** and copied on use. At fit time a key the
+            ``None`` (the default), the fit uses its own defaults; a
+            user-supplied dict sets the parameters it names, is **stored by
+            reference** and copied at fit time. At fit time a key the
             algorithm's fit does not accept raises ``ValidationError``.
             Mutations the caller makes to their own dict between construction
             and fit are therefore observed by the fit — pass
@@ -4236,8 +4234,8 @@ class SortedSpikesDetector(_DetectorBase):
     def _resolve_sorted_spikes_algorithm_params(self) -> dict[str, Any]:
         """Return a fresh, validated copy of the sorted-spikes algorithm params.
 
-        Resolves a ``None`` user spec to the algorithm's registered
-        ``default_params``; otherwise copies the user's dict.
+        Resolves a ``None`` user spec to an empty dict (the fit's own
+        defaults); otherwise copies the user's dict.
         Raises ``ValidationError`` for a key the registered fit does not
         accept.
         """
