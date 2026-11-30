@@ -1241,9 +1241,9 @@ def _bracketing_keys(
         The position of each sorted point among the points.
     keys : jax.Array, shape (n_keys,)
         Every model's sorted keys (see :func:`_sorted_model_keys`), model
-        after model; at least one.
+        after model, then any padding keys; at least one.
     key_model : jax.Array of int32, shape (n_keys,)
-        Each key's model.
+        Each key's model; ``n_models`` for padding keys, which are dropped.
     key_start, key_count : jax.Array of int32, shape (n_models,)
         Each model's first key and number of keys.
 
@@ -1257,7 +1257,7 @@ def _bracketing_keys(
     below = (
         jnp.zeros((n_models, n_points + 1), jnp.int32)
         .at[key_model, where]
-        .add(1, indices_are_sorted=True)
+        .add(1, indices_are_sorted=True, mode="drop")
     )
     index = jnp.cumsum(below, axis=1)[:, :n_points]
     last = (key_count - 1)[:, None]
@@ -1882,8 +1882,10 @@ class _GroupTiles:
         From :func:`_sorted_model_keys`, for 1D points.
     device_keys : tuple of jax.Array or None
         The keys moved to the device once, for :func:`_bracketing_keys`:
-        every model's keys in one array, each key's model, and each model's
-        first key and key count; None without keys or before first use.
+        every model's keys in one array, padded with ``inf`` keys of model
+        ``n_models`` to a size of ``padded_sample_count``, each key's model,
+        and each model's first key and key count; None without keys or
+        before first use.
     device : dict
         The tiles on the device, by padded tile count (see
         :func:`_bucketed_tiles`).
@@ -1921,9 +1923,18 @@ class _GroupTiles:
         if self.device_keys is None:
             count = np.asarray([k.size for k in self.keys], np.int32)
             start = np.concatenate([[0], np.cumsum(count)[:-1]]).astype(np.int32)
+            keys = np.concatenate(self.keys)
+            # Padded to few sizes, so refits with other sample counts share
+            # the pass: padding keys are inf, of no model (``n_models``).
+            padding = padded_sample_count(keys.size) - keys.size
             self.device_keys = (
-                jnp.asarray(np.concatenate(self.keys)),
-                jnp.asarray(np.repeat(np.arange(count.size, dtype=np.int32), count)),
+                jnp.asarray(np.pad(keys, (0, padding), constant_values=np.inf)),
+                jnp.asarray(
+                    np.repeat(
+                        np.arange(count.size + 1, dtype=np.int32),
+                        np.append(count, padding),
+                    )
+                ),
                 jnp.asarray(start),
                 jnp.asarray(count),
             )
