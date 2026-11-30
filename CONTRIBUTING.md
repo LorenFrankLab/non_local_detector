@@ -25,17 +25,46 @@ uv run pre-commit install
 uv run pytest tests/test_public_api.py              # one file
 uv run pytest tests/core -m "not slow"              # one directory, skipping slow tests
 uv run pytest -k "random_walk"                      # by name
-uv run pytest -m unit                               # by marker
 ```
 
-The full suite takes a long time; during development run the tests for the code you touched, and CI runs the rest on every pull request. Markers (declared in `pyproject.toml`, and `--strict-markers` is on):
+The full suite takes a long time; during development run the tests for the code you touched, and CI runs the rest.
 
-| Marker | Meaning |
-| --- | --- |
-| `unit` | Unit tests |
-| `integration` | End-to-end and multi-component tests |
-| `property` | Property-based tests (Hypothesis) of mathematical invariants |
-| `slow` | Slow tests; deselect with `-m "not slow"` |
+### Test tiers and shards
+
+The only marker is `slow` (declared in `pyproject.toml`, and `--strict-markers` is on). It takes a test off the pull-request tier, and is for:
+
+- long statistical-recovery tests;
+- compile-count and memory/workspace-budget guards;
+- checks of the benchmark scripts;
+- the multi-device subprocess test.
+
+Everything else, including the golden regression tests and the EM monotonicity and convergence checks, runs on every pull request.
+
+| Run | Configurations | Tests |
+| --- | --- | --- |
+| Pull request | Python 3.13 (locked), lowest dependencies (Python 3.10) | `-m "not slow"` in 4 shards each |
+| Pull request labelled `full-ci` | the same | the shards, plus one `-m slow` job each |
+| Push to `main` | the same | the shards and the slow job; coverage from the Python 3.13 jobs |
+| Weekly, manual dispatch, tags | Python 3.10–3.14 (locked), lowest and latest dependencies, macOS (allowed to fail) | the shards and the slow job |
+
+Add the `full-ci` label to a pull request (before or after opening it) when it changes something the slow tier covers, such as compiled kernels or EM; every push to it then runs the slow tier too.
+
+To run a tier or a CI shard locally:
+
+```bash
+uv run pytest -m "not slow"                         # the pull-request tier
+uv run pytest -m slow                               # the slow tier
+uv run pytest -m "not slow" --shard 2/4             # what the second CI shard runs
+```
+
+`--shard I/N` (defined in `tests/conftest.py`) keeps whole test files, in collection order, cut into N runs of about equal time by the per-test seconds in `tests/shard_durations.json`. Tests missing from that file still run, counted at the mean duration. To refresh it, download the durations the weekly run's Python 3.13 jobs upload and merge them (needs the [GitHub CLI](https://cli.github.com/) and [jq](https://jqlang.org/)):
+
+```bash
+gh run download <run-id> --pattern 'shard-durations-*' --dir /tmp/shard-durations
+jq -S -s 'reduce .[] as $part ({}; . * $part)' /tmp/shard-durations/*/shard-durations.json > tests/shard_durations.json
+```
+
+`<run-id>` is a weekly or manually dispatched run of the "Test, Build, and Publish" workflow (`gh run list --workflow test_package_build.yml --event schedule`). By hand, `uv run pytest --store-shard-durations tests/shard_durations.json` writes the file from a full local run, timed on your machine instead of a CI runner.
 
 Every warning is an error in the test suite, unless a test expects it (`pytest.warns`) or marks it incidental with a reason (`pytest.mark.filterwarnings`). Tests should be deterministic (fixed seeds) and use the shared fixtures in `tests/conftest.py`. New tests should say what they verify and fail when the behavior breaks.
 

@@ -45,7 +45,7 @@ Numerical Validation Progress:
 - [ ] Capture new outputs after change
 - [ ] Compare numerical differences
 - [ ] Verify mathematical invariants
-- [ ] Run property-based tests
+- [ ] Run the reference and oracle tests
 - [ ] Run golden regression tests
 - [ ] Generate full analysis report
 - [ ] Present analysis and request approval (if differences found)
@@ -63,9 +63,13 @@ uv run pytest \
   tests/test_golden_regression.py \
   -v > /tmp/baseline_output.txt 2>&1
 
-# Run property tests
+# Run the reference and oracle tests
 uv run pytest \
-  -m property -v > /tmp/baseline_property.txt 2>&1
+  tests/core/test_conditioning_reference.py \
+  tests/models/test_em_reference.py \
+  tests/models/test_detector_end_to_end_oracle.py \
+  tests/test_oracle_correctness.py \
+  -v > /tmp/baseline_reference.txt 2>&1
 ```
 
 **Save output:** Keep baseline files for comparison
@@ -85,7 +89,11 @@ uv run pytest \
   -v > /tmp/new_output.txt 2>&1
 
 uv run pytest \
-  -m property -v > /tmp/new_property.txt 2>&1
+  tests/core/test_conditioning_reference.py \
+  tests/models/test_em_reference.py \
+  tests/models/test_detector_end_to_end_oracle.py \
+  tests/test_oracle_correctness.py \
+  -v > /tmp/new_reference.txt 2>&1
 ```
 
 ### Step 4: Compare Numerical Differences
@@ -148,21 +156,28 @@ diff /tmp/baseline_output.txt /tmp/new_output.txt
 
 **Verify these with tests or spot checks after changes.**
 
-### Step 6: Run Property-Based Tests
+### Step 6: Run the Reference and Oracle Tests
 
 ```bash
-uv run pytest -m property -v
+uv run pytest \
+  tests/core/test_conditioning_reference.py \
+  tests/models/test_em_reference.py \
+  tests/models/test_detector_end_to_end_oracle.py \
+  tests/test_oracle_correctness.py
 ```
 
-**Expected:** All property tests pass
+Also run the tests of the module you changed: they check its invariants
+(normalization, stochastic rows, finite values) directly.
 
-**Property tests verify:**
+**Expected:** All pass
 
-- Invariants hold across many random inputs (hypothesis library)
-- Edge cases are handled correctly
-- Mathematical properties are maintained
+**These tests verify:**
 
-**If failures:** Investigate why property violated - likely a bug in your change.
+- HMM conditioning and normalization in `core` against independent float64 calculations
+- One EM iteration, and a detector's `predict`, against float64 references built from their definitions
+- Decoders recover the true position on simulated data
+
+**If failures:** Investigate which reference value moved - likely a bug in your change.
 
 ### Step 7: Run Golden Regression Tests
 
@@ -211,7 +226,7 @@ Verified:
 ✓ All probabilities sum to 1.0 (max deviation: 3.4e-15)
 ✓ Transition matrices stochastic (max row sum deviation: 1.2e-14)
 ✓ No NaN or Inf values in any outputs
-✓ All property tests pass (42/42)
+✓ Reference and oracle tests pass
 ✓ Covariance matrices positive semi-definite
 ```
 
@@ -283,7 +298,7 @@ new_result = [0.342156023, 0.657843977]  # Posterior at time 10
 ```
 1. Capture baseline:
    - Run golden regression: All pass
-   - Run property tests: 42 pass
+   - Run reference and oracle tests: all pass
    - Save outputs to /tmp/baseline_*
 
 2. Make change:
@@ -301,7 +316,7 @@ new_result = [0.342156023, 0.657843977]  # Posterior at time 10
 5. Verify invariants:
    ✓ Probabilities sum to 1.0
    ✓ No NaN/Inf
-   ✓ Property tests pass
+   ✓ Reference and oracle tests pass
 
 6. Report:
    "Refactoring complete. Max numerical difference: 4.2e-15 (floating-point noise).
@@ -316,7 +331,7 @@ new_result = [0.342156023, 0.657843977]  # Posterior at time 10
 - Ignore numerical differences > 1e-14
 - Assume "small" differences don't matter
 - Regenerate golden data without analysis
-- Skip property or golden regression tests
+- Skip the reference, oracle or golden regression tests
 - Proceed with NaN/Inf in outputs
 
 **Do:**
