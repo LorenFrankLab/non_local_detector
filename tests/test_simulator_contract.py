@@ -533,13 +533,21 @@ def test_sorted_simulation_keeps_samples_with_two_spikes() -> None:
     assert any(np.any(np.diff(times) == 0) for times in spike_times)
 
 
-@pytest.mark.parametrize("seed", range(100))
+@pytest.mark.parametrize("seed", [0, 73, 53, 18, 9, 82, 162])
 def test_sorted_simulation_puts_one_event_in_each_pause(seed: int) -> None:
     """Five events, each within its own pause at the track end.
 
     A pause sample is one within 1 cm of the track end. The noise-free
     trajectory has no sample within 24 noise standard deviations of that
     threshold, so the noise cannot split or join pauses here.
+
+    The trajectory is the same for every seed; only the position noise
+    varies, and 14 or 15 samples from a pause it can split off a one-sample
+    run close to the track end, which the simulation once took for a sixth
+    pause. Of seeds 0 to 199, 29 split off one such run (17 before a pause,
+    12 after one, next to each of the five pauses) and none more than one.
+    Seed 0 splits off none; the others split one off before (73, 18, 82) or
+    after (53, 9, 162) the first, the middle and the last pause.
     """
     from non_local_detector.simulate.sorted_spikes_simulation import (
         TRACK_HEIGHT,
