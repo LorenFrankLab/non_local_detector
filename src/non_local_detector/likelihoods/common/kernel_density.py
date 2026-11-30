@@ -1055,9 +1055,8 @@ def kde_log_density_rows(
 
 # (model, point) arrays the tiled pass holds at once, in units of the float
 # itemsize. 1-D: the per-point scale and two more temporaries, the two
-# bracketing keys, the values and the flags (measured 6.3 on CPU in float32
-# and float64); 2-D and up: one temporary, the values and the flags
-# (measured 2.3).
+# bracketing keys, the values and the flags; 2-D and up: one temporary, the
+# values and the flags.
 _PASS_POINT_ARRAYS_1D = 7
 _PASS_POINT_ARRAYS = 3
 
