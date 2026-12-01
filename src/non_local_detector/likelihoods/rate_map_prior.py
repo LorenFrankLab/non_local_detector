@@ -52,17 +52,27 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 
 
 def validate_smoothness_length(value: Any) -> float:
-    """Validate a positive finite spatial smoothness length scale."""
-    if isinstance(value, (bool, np.bool_)) or not isinstance(
-        value, (int, float, np.integer, np.floating)
-    ):
+    """Validate a positive finite spatial smoothness length scale.
+
+    Parameters
+    ----------
+    value : Any
+        A real (integer or floating) scalar: a Python or NumPy number, or a
+        0-d NumPy or JAX array. Booleans are refused.
+
+    Returns
+    -------
+    length : float
+    """
+    array = np.asarray(value)
+    if array.ndim != 0 or array.dtype.kind not in "iuf":
         msg = "log_rate_smoothness_length must be a positive, finite length scale"
         raise ValidationError(
             msg,
             expected="a float > 0 (position units)",
             got=repr(value),
         )
-    ell = float(value)
+    ell = float(array)
     if not (np.isfinite(ell) and ell > 0.0):
         msg = "log_rate_smoothness_length must be a positive, finite length scale"
         raise ValidationError(

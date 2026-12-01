@@ -1460,12 +1460,13 @@ def fit_poisson_regressions(
     penalty — either ``l2_penalty`` times the sum of squared non-intercept
     coefficients (when ``penalty_matrix`` is None) or ``beta^T penalty_matrix
     beta`` (when ``penalty_matrix`` is given) — with ``lambda =
-    max(exp(design_matrix @ coefficients), rate_floor)``. With a diagonal
-    penalty this is the posterior mode under independent ``Normal(0, 1 / (2 *
-    l2_penalty))`` priors on the non-intercept coefficients, and with a general
-    symmetric positive semidefinite ``penalty_matrix`` it is the posterior mode
-    under a ``Normal(0, (2 * penalty_matrix)^-1)`` Gaussian prior, so the
-    prior's weight against the data does not grow with the exposure. The event
+    max(exp(design_matrix @ coefficients), rate_floor)``. This is the
+    posterior mode under a Gaussian prior with density proportional to
+    ``exp(-beta^T P beta)``, ``P`` the penalty matrix (``l2_penalty`` on the
+    diagonal but for the intercept, or ``penalty_matrix``); the prior is flat,
+    and so improper, along the directions ``P`` does not penalize, such as the
+    intercept. The prior's weight against the data does not grow with the
+    exposure. The event
     and exposure terms are weighted separately: ``spikes`` already carries each
     event's weight, so it is not multiplied by ``weights`` again.
 
@@ -1522,16 +1523,47 @@ def fit_poisson_regressions(
     coefficients : jax.Array, shape (n_cells, n_coefficients)
         Fitted coefficients of each cell.
     """
+    return _fit_poisson_regressions(
+        design_matrix,
+        spikes,
+        weights,
+        l2_penalty,
+        penalty_matrix=(
+            None
+            if penalty_matrix is None
+            else _validate_penalty_matrix(penalty_matrix, np.shape(design_matrix)[1])
+        ),
+        rate_floor=rate_floor,
+        initial_coefficients=initial_coefficients,
+        max_steps=max_steps,
+        warn_on_nonconvergence=warn_on_nonconvergence,
+    )
+
+
+def _fit_poisson_regressions(
+    design_matrix: np.ndarray | jax.Array,
+    spikes: np.ndarray,
+    weights: np.ndarray,
+    l2_penalty: float,
+    *,
+    penalty_matrix: np.ndarray | None,
+    rate_floor: float,
+    initial_coefficients: np.ndarray | jax.Array | None,
+    max_steps: int | None,
+    warn_on_nonconvergence: bool,
+) -> jax.Array:
+    """Fit as ``fit_poisson_regressions``, with ``penalty_matrix`` already checked.
+
+    ``penalty_matrix`` is None or a matrix ``_validate_penalty_matrix``
+    returned, so repeated fits on one penalty (generalized-EM M-steps) check
+    it once. See ``fit_poisson_regressions`` for the arguments and result.
+    """
     design_matrix = np.asarray(design_matrix, dtype=np.float32)
     spikes = np.asarray(spikes, dtype=np.float32)
     weights = np.asarray(weights, dtype=np.float32)
     n_cells = spikes.shape[0]
     n_time, n_coefficients = design_matrix.shape
-    penalty_mat = (
-        None
-        if penalty_matrix is None
-        else _validate_penalty_matrix(penalty_matrix, n_coefficients)
-    )
+    penalty_mat = penalty_matrix
 
     # Zero total exposure means no training coverage at all, so the rate is
     # unidentified and ``sum(spikes) / sum(weights)`` is 0/0. Return an
@@ -2091,6 +2123,8 @@ class PreparedRateMapBasis:
     penalty_matrix : np.ndarray, shape (n_coefficients, n_coefficients), optional
         Penalty matrix ``P`` of the smoothness prior, penalizing each map's
         ``beta^T P beta``, or None (default) for the ``l2_penalty`` ridge.
+        Symmetric positive semidefinite: ``prepare_rate_map_basis`` checks it
+        once, and ``fit_prepared_rate_maps`` uses it unchecked.
     """
 
     emission_design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis"
@@ -2285,12 +2319,15 @@ def prepare_rate_map_basis(
     )
     penalty_matrix = None
     if log_rate_smoothness_length is not None:
-        penalty_matrix = rate_map_penalty_matrix(
-            basis,
-            environment,
-            np.asarray(emission_predict_matrix),
-            log_rate_smoothness_length,
-            log_rate_prior_std,
+        penalty_matrix = _validate_penalty_matrix(
+            rate_map_penalty_matrix(
+                basis,
+                environment,
+                np.asarray(emission_predict_matrix),
+                log_rate_smoothness_length,
+                log_rate_prior_std,
+            ),
+            int(emission_predict_matrix.shape[1]),
         )
         l2_penalty = 0.0
     elif l2_penalty is None:
@@ -2347,11 +2384,12 @@ def fit_prepared_rate_maps(
     interior_rates : jax.Array, shape (n_interior_bins, n_maps)
         Floored rates in Hz at the interior bin centers.
     """
-    coefficients = fit_poisson_regressions(
+    # prepare_rate_map_basis checked the penalty matrix once.
+    coefficients = _fit_poisson_regressions(
         prepared.emission_design_matrix,
         cell_event_counts,
         prepared.cell_exposure,
-        l2_penalty=prepared.l2_penalty,
+        prepared.l2_penalty,
         penalty_matrix=prepared.penalty_matrix,
         rate_floor=RATE_EPS_HZ,
         initial_coefficients=initial_coefficients,
