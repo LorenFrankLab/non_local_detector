@@ -3457,16 +3457,10 @@ def fit_clusterless_flow_mixture_encoding_model(
         anisotropic per-channel rescaling with correlated noise rotates the ZCA
         basis.
 
-        Effectively required for multi-contact shanks. On a polymer probe with
-        11 shanks of 26-32 contacts (5 blocked folds, held-out information over
-        a frozen-mark flat model), the default fit without it gained only
-        +4.1 +/- 1.4 nats/s over ``clusterless_mark_glm``; with each shank's
-        measured noise covariance and 3.5 cm knots it gained +31.6 +/- 3.0
-        nats/s (+17.5 +/- 1.7 over the mark GLM at the same knots). Whitening
-        helps mainly in telling components apart by their marks: without it
-        the flow scored 5.5 nats/s below the mark GLM on that part. A
-        ``ParameterWarning`` is emitted once per fit when any electrode with
-        more than 4 channels (more than a tetrode) has no noise covariance.
+        Effectively required for multi-contact shanks: whitening mainly helps
+        tell components apart by their marks. A ``ParameterWarning`` is
+        emitted once per fit when any electrode with more than 4 channels
+        (more than a tetrode) has no noise covariance.
     neighborhood_radius : float or None, optional
         Physical radius for neighbor-masked coupling layers when
         ``contact_positions`` is given. None auto-infers ``3 * median_pitch``.
