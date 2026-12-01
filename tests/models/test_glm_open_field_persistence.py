@@ -127,15 +127,12 @@ def fitted(request):
     detector.fit(time, position, *spikes)
     (encoding_model,) = detector.encoding_model_.values()
     basis = encoding_model["emission_design_info"]
-    if algorithm in ("sorted_spikes_glm", "clusterless_flow_mixture") or (
-        geometry == "1d"
-    ):
+    if algorithm == "sorted_spikes_glm" or geometry == "1d":
         # The maze fills a small part of its box, so the fit drops spline columns.
         assert isinstance(basis, TensorSplineBasis)
         assert (basis.columns is not None) == (geometry == "plus-maze")
     else:
-        # In 2-D without a track graph the mark GLM and probe mixture default
-        # to eigenmodes; the flow mixture keeps the spline.
+        # In 2-D without a track graph the clusterless GLMs default to eigenmodes.
         assert isinstance(basis, EigenmodeBasis)
     end = time[N_PREDICT - 1]
     if algorithm == "sorted_spikes_glm":

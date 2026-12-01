@@ -121,8 +121,10 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
     PreparedRateMapBasis,
+    RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
+    default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
     make_spline_predict_matrix,
@@ -3411,6 +3413,8 @@ def fit_clusterless_flow_mixture_encoding_model(
     em_patience: int = 5,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    rate_map_basis: RateMapBasis | None = None,
+    n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
     random_state: int | None = 0,
@@ -3515,6 +3519,19 @@ def fit_clusterless_flow_mixture_encoding_model(
     log_rate_prior_std : float, optional
         Prior standard deviation on GLM spline coefficients, by default
         ``GLM_LOG_RATE_PRIOR_STD``.
+    rate_map_basis : {"spline", "eigenmodes"}, optional
+        The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
+        or more without a track graph and ``"spline"`` otherwise (on a track
+        graph or in 1-D). ``"eigenmodes"`` uses the environment's smoothest
+        graph-Laplacian eigenmodes, as ``sorted_spikes_mrf`` does, so maps do
+        not smooth across walls the animal never crossed; it needs an
+        environment without a track graph. ``"spline"`` is the branch spline
+        on a track graph and the tensor-product spline over the bounding box
+        otherwise.
+    n_rate_map_modes : int, optional
+        Number of eigenmode basis columns, the intercept included, by default
+        None: as many as the spline basis at ``emission_knot_spacing`` has.
+        Ignored for the spline basis.
     spike_block_size : int, optional
         Prediction spike block size (execution setting), by default 1000.
     disable_progress_bar : bool, optional
@@ -3643,6 +3660,8 @@ def fit_clusterless_flow_mixture_encoding_model(
         support_exposure,
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
+        rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
+        n_rate_map_modes=n_rate_map_modes,
     )
 
     # Precompute fold cell exposures once across all electrodes.
