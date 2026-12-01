@@ -447,6 +447,7 @@ _CHANGED_SETTINGS = {
     # Far below the dense kernel, so the kernel is built one column per tile.
     "clusterless_diffusion": {"block_size": 7, "memory_budget": 64},
     "clusterless_mark_glm": {"spike_block_size": 7},
+    "clusterless_probe_mixture": {"spike_block_size": 7},
     "clusterless_flow_mixture": {"spike_block_size": 7},
 }
 # A fit parameter that is not an execution setting, changed after fitting:
@@ -460,6 +461,7 @@ _CHANGED_FIT_PARAMETER = {
     "clusterless_gmm": {"gmm_components_joint": 2},
     "clusterless_diffusion": {"position_std": 0.3},
     "clusterless_mark_glm": {"n_mark_components": 2},
+    "clusterless_probe_mixture": {"n_mark_components": 2},
     "clusterless_flow_mixture": {"n_mark_components": 2},
 }
 # An invalid value of each algorithm's execution settings, and the start of
@@ -482,6 +484,9 @@ _INVALID_SETTINGS = {
         ({"memory_budget": 0}, "memory_budget must be a positive integer"),
     ],
     "clusterless_mark_glm": [
+        ({"spike_block_size": 0}, "spike_block_size must be a positive integer"),
+    ],
+    "clusterless_probe_mixture": [
         ({"spike_block_size": 0}, "spike_block_size must be a positive integer"),
     ],
     "clusterless_flow_mixture": [
@@ -580,12 +585,10 @@ def test_invalid_execution_settings_are_rejected_at_fit_and_after_it(
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_records_pickle_and_copy(algorithm):
-    """Records survive pickling and deep copies, defaults still read-only."""
+    """Records survive pickling and deep copies."""
     record = _registry(algorithm)[0][algorithm]
     for restored in (pickle.loads(pickle.dumps(record)), copy.deepcopy(record)):
         assert restored == record
-        with pytest.raises(TypeError):
-            restored.default_params["block_size"] = 5  # type: ignore[index]
 
 
 def mark_scale_default_mismatches(record: ClusterlessLikelihoodAlgorithm) -> list[str]:

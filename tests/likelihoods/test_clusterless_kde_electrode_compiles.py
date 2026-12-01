@@ -68,7 +68,7 @@ def marked_kernel_compiles(compiled):
     ]
 
 
-def predict(data, is_local, row_slice=None, spike_time_order=None):
+def predict(data, is_local, row_slice=None, spike_time_order=None, **policy):
     time, position, spike_times, marks, model = data
     return predict_clusterless_kde_log_likelihood(
         time,
@@ -79,7 +79,7 @@ def predict(data, is_local, row_slice=None, spike_time_order=None):
         is_local=is_local,
         row_slice=row_slice,
         _spike_time_order=spike_time_order,
-        **model,
+        **{**model, **policy},
     )
 
 
@@ -103,8 +103,16 @@ def test_marked_kernels_compile_independent_of_electrode_count(is_local):
     assert counts[0] == counts[1] <= 2, counts
 
 
-@pytest.mark.parametrize("is_local", [False, True], ids=["non-local", "local"])
-def test_row_chunks_and_repeated_decodes_reuse_marked_kernels(is_local):
+@pytest.mark.parametrize(
+    ("is_local", "policy"),
+    [
+        (False, {}),
+        (True, {}),
+        (False, {"enc_tile_size": 512, "use_streaming": True}),
+    ],
+    ids=["non-local", "local", "non-local-streamed"],
+)
+def test_row_chunks_and_repeated_decodes_reuse_marked_kernels(is_local, policy):
     """Twelve row chunks of 40 electrodes, whose spike counts per chunk vary,
     compile the marked kernels a few times in all; decoding them again
     compiles nothing. The chunks share one prediction's preparation, as a
@@ -115,14 +123,14 @@ def test_row_chunks_and_repeated_decodes_reuse_marked_kernels(is_local):
     spike_time_order = SpikeTimeOrder()
     with count_compilations() as compiled:
         for rows in chunks:
-            predict(data, is_local, rows, spike_time_order)
-    # Measured 6 on CPU: each chunk's own spikes set its block size and
-    # padded block count (both powers of four); main compiled 72 and 88. The
-    # bound leaves room for a different data mix.
+            predict(data, is_local, rows, spike_time_order, **policy)
+    # Measured 6 on CPU, streamed or not: each chunk's own spikes set its
+    # block size and padded block count (both powers of four); main compiled
+    # 72 and 88. The bound leaves room for a different data mix.
     assert 1 <= len(marked_kernel_compiles(compiled)) <= 8, compiled
     with count_compilations() as compiled:
         for rows in chunks:
-            predict(data, is_local, rows, spike_time_order)
+            predict(data, is_local, rows, spike_time_order, **policy)
     assert marked_kernel_compiles(compiled) == []
 
 

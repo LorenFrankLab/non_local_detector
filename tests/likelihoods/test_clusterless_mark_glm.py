@@ -283,7 +283,9 @@ def test_bypassed_weighted_m_step_raises(monkeypatch):
     """If scikit-learn stopped calling the weighted M-step, the fit would ignore
     the weights; it raises instead."""
     monkeypatch.setattr(
-        _WeightedBayesianGaussianMixture, "_m_step", BayesianGaussianMixture._m_step
+        clusterless_mark_glm._OuterProductBayesianGaussianMixture,
+        "_m_step",
+        BayesianGaussianMixture._m_step,
     )
     marks = np.random.default_rng(8).standard_normal((50, 2))
     with pytest.raises(RuntimeError, match="sample weights were not applied"):
@@ -359,6 +361,63 @@ def test_mark_mixture_with_fewer_effective_spikes_than_dimensions(weights):
         mixture.weights @ mixture.means,
         np.average(marks, axis=0, weights=weights),
         atol=1e-3 * np.ptp(marks),
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "weights",
+    ["uniform", "fractional", "one_dominant"],
+)
+def test_outer_product_updates_match_the_component_loops(weights):
+    """The outer-product E- and M-steps are the same variational updates, so a
+    fit takes the same iterations to the same mixture up to float rounding,
+    including components left with almost no weight."""
+    rng = np.random.default_rng(4)
+    n_features = 5
+    centers = rng.normal(0.0, 30.0, (4, n_features))
+    mixing = rng.normal(0.0, 1.5, (4, n_features, n_features))
+    labels = rng.integers(4, size=1200)
+    marks = centers[labels] + np.einsum(
+        "nij,nj->ni", mixing[labels], rng.standard_normal((1200, n_features))
+    )
+    sample_weight = {
+        "uniform": np.ones(len(marks)),
+        "fractional": rng.uniform(0.05, 2.0, len(marks)),
+        "one_dominant": np.where(np.arange(len(marks)) == 0, 1.0, 1e-9),
+    }[weights]
+    models = {}
+    for flag in (False, True):
+        mixture_class = (
+            clusterless_mark_glm._OuterProductBayesianGaussianMixture
+            if flag
+            else _WeightedBayesianGaussianMixture
+        )
+        models[flag] = mixture_class(
+            n_components=12,
+            covariance_type="full",
+            weight_concentration_prior_type="dirichlet_process",
+            reg_covar=1.0,
+            tol=1e-6 * sample_weight.sum(),
+            max_iter=500,
+            random_state=0,
+        ).fit_weighted(marks, sample_weight)
+    loops, products = models[False], models[True]
+    assert products.converged_
+    assert products.n_iter_ == loops.n_iter_
+    # Differences relative to each array's largest entry, observed up to 3.3e-12
+    # (the precision Cholesky factors with one spike carrying the weight).
+    for name in ("weights_", "means_", "precisions_cholesky_", "degrees_of_freedom_"):
+        expected = getattr(loops, name)
+        np.testing.assert_allclose(
+            getattr(products, name),
+            expected,
+            rtol=0,
+            atol=1e-9 * np.abs(expected).max(),
+        )
+    np.testing.assert_allclose(products.lower_bound_, loops.lower_bound_, rtol=1e-12)
+    np.testing.assert_allclose(
+        products.predict_proba(marks), loops.predict_proba(marks), atol=1e-9
     )
 
 
@@ -626,7 +685,12 @@ def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
     ]
     spike_times, features = _simulate(rng, time, position, units)
     encoding = fit_clusterless_mark_glm_encoding_model(
-        time, position, spike_times, features, environment
+        time,
+        position,
+        spike_times,
+        features,
+        environment,
+        rate_map_basis="spline",  # the sorted-spikes GLM's basis, so the fits can match
     )
     unit = np.argmin(
         np.linalg.norm(features[0][:, None] - np.asarray(means)[None], axis=2),

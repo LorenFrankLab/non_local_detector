@@ -28,6 +28,7 @@ import jax.numpy as jnp
 import networkx as nx
 import numpy as np
 import pytest
+import scipy.linalg
 from scipy import stats
 from scipy.integrate import trapezoid
 from scipy.spatial import cKDTree
@@ -65,7 +66,6 @@ from non_local_detector.likelihoods.diffusion import (
     FIELD_RESOLUTION,
     cached_eigenbasis,
     connected_component_labels,
-    diffuse,
     environment_graph,
     get_device_point_source_basis,
     heat_kernel_apply,
@@ -389,6 +389,41 @@ def test_predicted_intensity_integrates_over_marks_to_the_expected_count():
     )
 
 
+def _finite_volume_heat_kernel(
+    env: Environment, position_std: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Independent float64 mass kernel of a 1-D environment, from its definition.
+
+    Bin ``i`` has the volume ``m_i`` of its width, from the environment's bin
+    edges. Consecutive bins on the track exchange mass through the
+    conductance ``1 / h``, ``h`` the distance between their centres: the face
+    conductance ``A / h`` of a grid (``A = 1`` in 1-D), and also the series
+    conductance through a vertex joining two arms of a linear track, where
+    ``h`` is the sum of each end bin's distance to the vertex. Bins separated
+    by bins off the track are not joined. The masses evolve as
+    ``dp/dt = -(D - C) M^-1 p``, so the kernel is
+    ``scipy.linalg.expm(-t (D - C) M^-1)`` with ``t = position_std**2 / 2``.
+
+    Returns
+    -------
+    kernel : np.ndarray, shape (n_interior_bins, n_interior_bins)
+        Diffused masses of each source bin's unit mass, by column.
+    volumes : np.ndarray, shape (n_interior_bins,)
+        Width of each bin on the track, in flat order.
+    """
+    edges = np.asarray(env.place_bin_edges_, dtype=float).ravel()
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    on_track = np.flatnonzero(env.is_track_interior_.ravel())
+    volumes = np.diff(edges)[on_track]
+    joined = np.flatnonzero(np.diff(on_track) == 1)
+    conductance = np.zeros((on_track.size, on_track.size))
+    conductance[joined, joined + 1] = conductance[joined + 1, joined] = 1.0 / (
+        centers[on_track[joined + 1]] - centers[on_track[joined]]
+    )
+    generator = (np.diag(conductance.sum(axis=1)) - conductance) / volumes[None, :]
+    return scipy.linalg.expm(-(position_std**2) / 2.0 * generator), volumes
+
+
 def _hand_log_likelihood(
     env,
     position_time,
@@ -406,9 +441,10 @@ def _hand_log_likelihood(
     """Independent numpy non-local log-likelihood of one electrode.
 
     Implements the hand derivation in
-    :func:`test_absolute_log_likelihood_small_fixture` with the FULL heat-kernel
-    basis, so the fit it is compared with must use
-    ``heat_kernel_rank == n_interior_bins``. Position samples must be uniformly
+    :func:`test_absolute_log_likelihood_small_fixture` with the exact heat
+    kernel (``_finite_volume_heat_kernel``), so the fit it is compared with must
+    use the full basis, ``heat_kernel_rank == n_interior_bins``. Interior bins
+    are taken in flat order. Position samples must be uniformly
     spaced (each sample's exposure is ``weight * dt``), and encoding spikes should
     fall on position samples: each is binned at its interpolated position, while
     the fit splits a spike between two bracketing samples in different bins.
@@ -419,16 +455,14 @@ def _hand_log_likelihood(
     enc_bins : np.ndarray, shape (n_enc,)
         Interior-bin index of each encoding spike.
     """
-    graph, node_order, bin_sizes = environment_graph(env)
-    n_bins = node_order.shape[0]
-    dV = np.asarray(bin_sizes)
-    eigvals, eigvecs = cached_eigenbasis(env, n_bins)  # full basis
-    labels = connected_component_labels(graph)
+    heat_kernel, dV = _finite_volume_heat_kernel(env, position_std)
+    n_bins = dV.size
     exposure = weights * (position_time[1] - position_time[0])
     sum_w_pos = float(exposure.sum())
 
     # bins of encoding spikes via interpolation (independent of production internals)
-    f2l = full_to_local_index(node_order, env.is_track_interior_.ravel().shape[0])
+    is_interior = env.is_track_interior_.ravel()
+    f2l = np.where(is_interior, np.cumsum(is_interior) - 1, -1)
     enc_pos = get_position_at_time(position_time, position, enc_times, env)
     enc_bins = interior_bin_indices(env, enc_pos, f2l)
     w_enc = interpolate_weights_at_spike_times(enc_times, position_time, weights)
@@ -452,12 +486,9 @@ def _hand_log_likelihood(
     occ_bins = interior_bin_indices(env, occ_pos, f2l)
     occ_field = np.bincount(occ_bins, weights=exposure, minlength=n_bins)[:, None]
 
-    smooth = partial(
-        diffuse, eigvals, eigvecs, position_std, component_labels=labels, bin_sizes=dV
-    )
-    P = smooth(D)
-    Shat = smooth(S)
-    Ohat = smooth(occ_field)
+    P = heat_kernel @ D
+    Shat = heat_kernel @ S
+    Ohat = heat_kernel @ occ_field
 
     pi = np.clip(Ohat[:, 0] / (sum_w_pos * dV), EPS, None)
     p_e = P / (w_total * dV[:, None])
@@ -485,7 +516,8 @@ def test_absolute_log_likelihood_small_fixture():
       encoding histogram, weighted, scattered to bins b_i with weight w_i:
         D[:, j] = sum_i w_i K[i, j] onehot(b_i)
         S[b]    = sum_i w_i onehot(b_i)               (mark-marginalized)
-      heat kernel H = diffuse (mass-conserving; full rank -> H @ field):
+      heat kernel H = expm(-t (D - C) M^-1), t = POSITION_STD**2 / 2 (mass
+      kernel of the finite-volume operator; see _finite_volume_heat_kernel):
         P = H @ D ,  Shat = H @ S ,  Ohat = H @ O
       densities (divide by weighted count * dV, NOT unit-integral):
         pi          = clip(Ohat / (sum_w_pos * dV), EPS)
@@ -565,7 +597,7 @@ def test_absolute_log_likelihood_small_fixture():
     assert list(enc_bins) == [0, 2]
     assert _decode_bin(dec_times, time_edges).tolist() == [0, 1]
     assert ll.shape == expected.shape == (len(time_edges) - 1, n_bins)
-    # Measured max|diff| 4.1e-7 at |ll| ~ 6.5; a 2% dV mis-scale is ~2e-2 nats.
+    # Measured max|diff| 3.5e-7 at |ll| ~ 6.5; a 2% dV mis-scale is ~2e-2 nats.
     assert np.allclose(ll, expected, rtol=5e-6, atol=1e-5), (
         f"absolute log-likelihood mismatch: max|diff|={np.abs(ll - expected).max():.3e}"
     )
@@ -2187,7 +2219,8 @@ def test_nonuniform_dv_log_likelihood_matches_hand_computation(make_env, segment
     )
 
     assert ll.shape == expected.shape == (len(time_edges) - 1, n_bins)
-    # Measured max|diff| 2.0e-6 at |ll| ~ 22; a 2% dV mis-scale is ~2e-2 nats.
+    # Measured max|diff| 2.0e-6 (two components) and 3.1e-6 (connected) at
+    # |ll| ~ 22; a 2% dV mis-scale is ~2e-2 nats.
     assert np.allclose(ll, expected, rtol=5e-6, atol=1e-5), (
         f"non-uniform-dV log-likelihood mismatch: "
         f"max|diff|={np.abs(ll - expected).max():.3e}"
@@ -2304,8 +2337,6 @@ def test_kernel_columns_are_the_mass_kernel_on_unequal_bins(make_env):
     differ in width: an independent float64 ``expm`` of that operator, cut
     below ``FIELD_RESOLUTION`` of its peak and normalized like the columns,
     matches the float32 columns to 1e-5 of each column's peak."""
-    import scipy.linalg
-
     env = make_env()
     graph, _, bin_sizes = environment_graph(env)
     assert np.ptp(bin_sizes) > 0.05

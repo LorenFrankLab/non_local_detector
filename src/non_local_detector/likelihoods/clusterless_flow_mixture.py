@@ -119,6 +119,7 @@ from non_local_detector.likelihoods.mark_reference import (
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
+    EigenmodeBasis,
     PreparedRateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
@@ -3371,7 +3372,7 @@ def _fit_single_electrode_flow_em(
 class ClusterlessFlowMixtureEncodingModel(ClusterlessEncodingModel):
     """Encoding model returned by ``fit_clusterless_flow_mixture_encoding_model``."""
 
-    emission_design_info: TrackGraphBasis | TensorSplineBasis
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
     mark_mixtures: list[FlowMarkMixture | None]
     rate_coefficients: list[np.ndarray | jax.Array | None]
     log_rate_maps: list[np.ndarray | None]
@@ -3979,7 +3980,7 @@ def predict_clusterless_flow_mixture_log_likelihood(
     spike_waveform_features: Sequence[ArrayLike],
     *,
     environment: Environment,
-    emission_design_info: TrackGraphBasis | TensorSplineBasis,
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
     mark_mixtures: Sequence[FlowMarkMixture | None],
     rate_coefficients: Sequence[np.ndarray | jax.Array | None],
     log_rate_maps: Sequence[np.ndarray | None],
@@ -4014,8 +4015,8 @@ def predict_clusterless_flow_mixture_log_likelihood(
         Decoding waveform features per electrode, shape ``(n_spikes, n_features)``.
     environment : Environment
         Fitted environment matching the encoding fit.
-    emission_design_info : TrackGraphBasis or TensorSplineBasis
-        Fitted spatial spline basis.
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        Fitted spatial basis.
     mark_mixtures : sequence of FlowMarkMixture or None
         Fitted flow-warped mark mixtures per electrode.
     rate_coefficients : sequence of np.ndarray or None

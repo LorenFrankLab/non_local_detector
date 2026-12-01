@@ -25,7 +25,6 @@ import numpy as np
 import psutil
 
 from non_local_detector.likelihoods import (
-    clusterless_kde,
     common,
     sorted_spikes_glm,
     sorted_spikes_kde,
@@ -55,7 +54,7 @@ class SampledRSS:
 def load_baseline(directory):
     """Load frozen modules and bind their imports to frozen common helpers."""
     loaded = {}
-    for name in ["common", "sorted_spikes_kde", "sorted_spikes_glm", "clusterless_kde"]:
+    for name in ["common", "sorted_spikes_kde", "sorted_spikes_glm"]:
         path = directory / "likelihoods" / f"{name}.py"
         module_name = f"_baseline_{name}"
         spec = importlib.util.spec_from_file_location(module_name, path)
@@ -117,24 +116,7 @@ def fixture(dtype):
         )
         for count in [61, 63, 65, 127, 129, 131]
     ]
-    n_enc, n_dec, n_pos, n_marks = 1025, 513, 1024, 4
-    clusterless = {
-        "decoding_spike_waveform_features": jnp.asarray(
-            rng.normal(size=(n_dec, n_marks)).astype(dtype)
-        ),
-        "encoding_spike_waveform_features": jnp.asarray(
-            rng.normal(size=(n_enc, n_marks)).astype(dtype)
-        ),
-        "waveform_stds": jnp.ones(n_marks, dtype=dtype),
-        "occupancy": jnp.asarray(rng.uniform(0.02, 0.5, n_pos).astype(dtype)),
-        "mean_rate": 0.2,
-        "position_distance": jnp.asarray(
-            rng.uniform(0.0, 0.4, (n_enc, n_pos)).astype(dtype)
-        ),
-        "block_size": 64,
-        "encoding_weights": jnp.asarray(rng.uniform(0, 2, n_enc).astype(dtype)),
-    }
-    return kde_args, glm_args, kde_inputs, clusterless
+    return kde_args, glm_args, kde_inputs
 
 
 def synchronized(call):
@@ -220,16 +202,12 @@ def main():
     jax.config.update("jax_enable_x64", args.x64)
     dtype = np.float64 if args.x64 else np.float32
     baseline = load_baseline(args.baseline_dir)
-    kde_args, glm_args, kde_inputs, clusterless_args = fixture(dtype)
+    kde_args, glm_args, kde_inputs = fixture(dtype)
     np.savez(
         args.output_dir / "inputs.npz",
         edges=kde_args["time_edges"],
         fields=np.asarray(kde_args["place_fields"]),
         summed_rates=np.asarray(kde_args["no_spike_part_log_likelihood"]),
-        **{
-            f"clusterless_{name}": np.asarray(value)
-            for name, value in clusterless_args.items()
-        },
         **{
             f"kde_{i}_{name}": np.asarray(value)
             for i, inputs in enumerate(kde_inputs)
@@ -263,7 +241,6 @@ def main():
                 common,
                 sorted_spikes_kde,
                 sorted_spikes_glm,
-                clusterless_kde,
             )
         },
         "benchmark_source_hash": hashlib.sha256(
@@ -278,11 +255,6 @@ def main():
             "spatial_bins": 257,
             "kde_eval": 201,
             "kde_samples": [61, 63, 65, 127, 129, 131],
-            "encoding_marks": 1025,
-            "decoding_marks": 513,
-            "marked_spatial_bins": 1024,
-            "mark_features": 4,
-            "block_size": 64,
         },
     }
     results = {"metadata": metadata}
@@ -317,22 +289,6 @@ def main():
         {
             "baseline": lambda: kde_family(baseline["common"]),
             "candidate": lambda: kde_family(common),
-        },
-        args.repeats,
-        args.output_dir,
-        rng,
-    )
-    results["clusterless_blocks"] = compare(
-        "clusterless_blocks",
-        {
-            "baseline": lambda: baseline[
-                "clusterless_kde"
-            ].block_estimate_log_joint_mark_intensity(**clusterless_args),
-            "candidate": lambda: (
-                clusterless_kde.block_estimate_log_joint_mark_intensity(
-                    **clusterless_args
-                )
-            ),
         },
         args.repeats,
         args.output_dir,

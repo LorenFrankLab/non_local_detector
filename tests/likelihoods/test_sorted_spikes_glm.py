@@ -863,7 +863,9 @@ def _spy_event_counts(monkeypatch):
     aggregate = sorted_spikes_glm._aggregate_by_position_cell
 
     def spy(position, counts, exposure, *args, **kwargs):
-        captured.extend((np.asarray(row), np.asarray(exposure)) for row in counts)
+        # One cell per sample gives the per-sample counts.
+        per_sample = counts(np.arange(len(exposure)), len(exposure))
+        captured.extend((row, np.asarray(exposure)) for row in per_sample)
         return aggregate(position, counts, exposure, *args, **kwargs)
 
     monkeypatch.setattr(sorted_spikes_glm, "_aggregate_by_position_cell", spy)

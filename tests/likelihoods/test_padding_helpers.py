@@ -1,5 +1,5 @@
-"""Padded spike, sample and occupancy counts and the spike-row helpers that
-let the compiled clusterless kernels share compilations."""
+"""Padded spike and sample counts and the spike-row helpers that let the
+compiled clusterless kernels share compilations."""
 
 import numpy as np
 import pytest
@@ -7,7 +7,6 @@ import pytest
 from non_local_detector.likelihoods.common import (
     SpikeSelection,
     SpikeTimeOrder,
-    padded_occupancy_count,
     padded_sample_count,
     padded_spike_count,
     spike_row_ids,
@@ -36,13 +35,6 @@ def test_padded_sample_counts_add_at_most_a_quarter():
         assert n <= size <= 1.25 * n
     assert padded_sample_count(0) == padded_sample_count(16) == 16
     assert len({padded_sample_count(n) for n in range(1025, 2049)}) == 4
-
-
-def test_padded_occupancy_counts_add_at_most_one_sixty_fourth():
-    for n in range(1, 70000, 7):
-        size = padded_occupancy_count(n)
-        assert n <= size <= n + n / 64
-    assert len({padded_occupancy_count(n) for n in range(4097, 8193)}) == 64
 
 
 def test_spike_row_ids_normalize_invalid_rows_and_pad_with_dropped_row():

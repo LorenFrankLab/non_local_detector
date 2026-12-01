@@ -257,7 +257,7 @@ def fit_sorted_spikes_kde_encoding_model(
     weights: ArrayLike | None = None,
     *,
     position_std: float | jax.Array = np.sqrt(12.5),
-    block_size: int = 100,
+    block_size: int = 10_000,
     disable_progress_bar: bool = False,
     encoding_time_range: ArrayLike | None = None,
     valid_position_intervals: ArrayLike | None = None,
@@ -286,7 +286,7 @@ def fit_sorted_spikes_kde_encoding_model(
     position_std : float, optional
         Gaussian kernel standard deviation for position, by default sqrt(12.5).
     block_size : int, optional
-        Size of blocks for KDE computation, by default 100.
+        Size of blocks for KDE computation, by default 10,000.
     disable_progress_bar : bool, optional
         Turn off progress bar, by default False.
 

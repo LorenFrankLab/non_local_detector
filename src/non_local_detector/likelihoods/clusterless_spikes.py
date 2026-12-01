@@ -6,7 +6,7 @@ the algorithm's per-spike log intensities to the rows. This module holds that
 loop; the algorithms supply the per-electrode term.
 """
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import TypeVar
 
@@ -85,6 +85,74 @@ def add_background_only(
     )
 
 
+def electrode_spikes_in_rows(
+    spike_times: Sequence[np.ndarray | jax.Array],
+    spike_waveform_features: Sequence[np.ndarray | jax.Array],
+    mark_reference: Sequence[MarkReference | None],
+    *,
+    rows: DecodeRows,
+    log_background_floor: float,
+    desc: str,
+    disable_progress_bar: bool,
+) -> Iterator[ElectrodeSpikes]:
+    """Yield every electrode's decoding spikes in the requested rows.
+
+    For each electrode in order: select its spikes in ``rows``, select and
+    check their marks, skip the electrode if it has no spikes there and form
+    the background intensity.
+
+    Parameters
+    ----------
+    spike_times : sequence of array, each shape (n_spikes,)
+        Decoding spike times per electrode, in seconds.
+    spike_waveform_features : sequence of array, each shape (n_spikes, n_features)
+        Decoding waveform features per electrode, row-paired with the times.
+    mark_reference : sequence of MarkReference or None
+        Reference mark density per electrode (None: the bare background rate).
+    rows : DecodeRows
+        The prediction's decode grid, requested rows and spike preparation.
+    log_background_floor : float
+        Log background rate in the algorithm's intensity units.
+    desc : str
+        Progress bar label.
+    disable_progress_bar : bool
+        Whether to hide the progress bar.
+
+    Yields
+    ------
+    spikes : ElectrodeSpikes
+        One electrode's spikes, for each electrode with spikes in the rows.
+    """
+    for electrode, (times, features, reference) in enumerate(
+        tqdm(
+            zip(spike_times, spike_waveform_features, mark_reference, strict=True),
+            desc=desc,
+            unit="electrode",
+            disable=disable_progress_bar,
+            total=len(spike_times),
+        )
+    ):
+        selection = select_spikes_in_rows(
+            times,
+            rows.start,
+            rows.stop,
+            time_edges=rows.time_edges,
+            _spike_time_order=rows.spike_time_order,
+        )
+        # Checked even without spikes in the rows: the features must pair
+        # with the spike times.
+        marks = select_decode_marks(features, selection, electrode)
+        if marks.shape[0] == 0:
+            continue
+        yield ElectrodeSpikes(
+            electrode,
+            times,
+            selection,
+            marks,
+            background_log_intensity(reference, marks, log_background_floor),
+        )
+
+
 def add_electrode_spike_terms(
     log_likelihood: jax.Array,
     spike_times: Sequence[np.ndarray | jax.Array],
@@ -100,9 +168,8 @@ def add_electrode_spike_terms(
 ) -> jax.Array:
     """Add every electrode's spike terms to the log likelihood of the rows.
 
-    For each electrode in order: select its spikes in ``rows``, select and
-    check their marks, skip the electrode if it has no spikes there, form the
-    background intensity and call ``add_electrode``.
+    For each electrode with spikes in ``rows`` (see
+    ``electrode_spikes_in_rows``), in order, call ``add_electrode``.
 
     Parameters
     ----------
@@ -132,39 +199,16 @@ def add_electrode_spike_terms(
     -------
     log_likelihood : jax.Array, same shape as the input
     """
-    for electrode, (times, features, reference, model) in enumerate(
-        tqdm(
-            zip(
-                spike_times,
-                spike_waveform_features,
-                mark_reference,
-                electrode_models,
-                strict=True,
-            ),
-            desc=desc,
-            unit="electrode",
-            disable=disable_progress_bar,
-            total=len(spike_times),
-        )
+    for spikes in electrode_spikes_in_rows(
+        spike_times,
+        spike_waveform_features,
+        mark_reference,
+        rows=rows,
+        log_background_floor=log_background_floor,
+        desc=desc,
+        disable_progress_bar=disable_progress_bar,
     ):
-        selection = select_spikes_in_rows(
-            times,
-            rows.start,
-            rows.stop,
-            time_edges=rows.time_edges,
-            _spike_time_order=rows.spike_time_order,
-        )
-        # Checked even without spikes in the rows: the features must pair
-        # with the spike times.
-        marks = select_decode_marks(features, selection, electrode)
-        if marks.shape[0] == 0:
-            continue
-        log_background = background_log_intensity(
-            reference, marks, log_background_floor
-        )
         log_likelihood = add_electrode(
-            log_likelihood,
-            ElectrodeSpikes(electrode, times, selection, marks, log_background),
-            model,
+            log_likelihood, spikes, electrode_models[spikes.electrode]
         )
     return log_likelihood
