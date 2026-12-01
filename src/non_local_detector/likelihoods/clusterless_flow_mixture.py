@@ -171,8 +171,10 @@ _MIN_SPLINE_DERIVATIVE = 1e-3
 _MIN_LATENT_VARIANCE = 1e-6
 # Minimum responsibility mass before keeping previous component parameters.
 _MIN_RESPONSIBILITY_MASS = 1e-8
-# Spikes per block for host-batched E-steps and flow evaluation.
+# Spikes per block for host-batched latent densities.
 _E_STEP_BLOCK = 1024
+# Largest spikes per block for device E-steps (flow and latent mixture).
+_DEVICE_E_STEP_BLOCK = 4096
 # Default mini-batch size for optax flow optimization steps.
 DEFAULT_FLOW_BATCH_SIZE = 512
 # Module-level cache of compiled optax flow-step kernels keyed by hyperparameters.
@@ -2354,90 +2356,204 @@ def _contiguous_exposure_blocks(
     return np.searchsorted(edges, cum, side="left").astype(np.int32)
 
 
+class _DeviceFoldSpikes(NamedTuple):
+    """One fold's EM spikes on the device, in zero-padded E-step blocks.
+
+    Every block holds the same number of rows; the last is zero-padded.
+    """
+
+    u: list[jax.Array]  # each (block, n_features) float32 standardized marks
+    cells_left: list[jax.Array]  # each (block,) int32 position cell
+    cells_right: list[jax.Array]
+    n_spikes: int
+
+
+def _device_fold_spikes(
+    u: np.ndarray, cells_left: np.ndarray, cells_right: np.ndarray
+) -> _DeviceFoldSpikes:
+    """Upload one fold's EM spikes once, split into E-step blocks.
+
+    Parameters
+    ----------
+    u : np.ndarray, shape (n_spikes, n_features)
+        Standardized (Layer 0) marks.
+    cells_left, cells_right : np.ndarray, shape (n_spikes,)
+        Position cell of each spike's bracketing tracking samples.
+
+    Returns
+    -------
+    spikes : _DeviceFoldSpikes
+    """
+    n_spikes = len(u)
+    # Blocks of fewer spikes pad to a power of two, so small folds share
+    # compiled kernels.
+    block = padded_spike_count(
+        min(n_spikes, _DEVICE_E_STEP_BLOCK), _DEVICE_E_STEP_BLOCK
+    )
+
+    def blocks(values: np.ndarray, dtype: type) -> list[jax.Array]:
+        return [
+            jnp.asarray(
+                pad_rows(np.asarray(values[start : start + block], dtype), block)
+            )
+            for start in range(0, n_spikes, block)
+        ]
+
+    return _DeviceFoldSpikes(
+        u=blocks(u, np.float32),
+        cells_left=blocks(cells_left, np.int32),
+        cells_right=blocks(cells_right, np.int32),
+        n_spikes=n_spikes,
+    )
+
+
 @partial(jax.jit, static_argnames=("flow_mode", "n_bins", "bound"))
-def _evaluate_flow_block_jax(
+def _e_step_block_jax(
     u_block: jax.Array,
+    cells_left: jax.Array,
+    cells_right: jax.Array,
     flow_params: dict[str, jax.Array],
-    cond_masks: jax.Array | None,
-    cond_nbr_indices: jax.Array | None,
-    cond_nbr_masks: jax.Array | None,
-    trans_indices: jax.Array | None,
-    trans_valid: jax.Array | None,
-    cond_geom: jax.Array | None,
+    topology_arrays: dict[str, jax.Array | None],
+    means: jax.Array,
+    basis: jax.Array,
+    basis_variances: jax.Array,
+    noise_variance: jax.Array,
+    is_component: jax.Array,
+    cell_log_rates: jax.Array,
     *,
     flow_mode: str,
     n_bins: int,
     bound: float,
-) -> tuple[jax.Array, jax.Array]:
-    """Compiled static-shape forward flow evaluation for E-steps and validation."""
-    return _apply_flow_forward_jax(
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Warp one block of spikes and compute its split-position E-step.
+
+    Returns the latent marks ``z`` ``(block, n_features)``, the
+    responsibilities at each spike's left and right bracketing sample
+    ``(block, n_components)`` and the log intensities at both samples
+    ``(block,)``, without Layer 0's constant log Jacobian.
+    """
+    z, log_det_flow = _apply_flow_forward_jax(
         u_block,
         flow_params,
         flow_mode=flow_mode,
         n_bins=n_bins,
         bound=bound,
-        cond_masks=cond_masks,
-        cond_nbr_indices=cond_nbr_indices,
-        cond_nbr_masks=cond_nbr_masks,
-        trans_indices=trans_indices,
-        trans_valid=trans_valid,
-        cond_geom=cond_geom,
+        **topology_arrays,
+    )
+    log_gauss = _latent_woodbury_log_density_jax(
+        z, means, basis, basis_variances, noise_variance, is_component
     )
 
+    def side(cells: jax.Array) -> tuple[jax.Array, jax.Array]:
+        joint = cell_log_rates[cells] + log_gauss
+        log_signal = jax.nn.logsumexp(joint, axis=1)
+        return jnp.exp(joint - log_signal[:, None]), log_det_flow + log_signal
 
-def _evaluate_flow_batched(
-    u: np.ndarray,
+    resp_l, log_int_l = side(cells_left)
+    resp_r, log_int_r = side(cells_right)
+    return z, resp_l, resp_r, log_int_l, log_int_r
+
+
+def _host_rows(blocks: list[jax.Array], n_rows: int) -> np.ndarray:
+    """Concatenate device blocks on the host, dropping padding rows past ``n_rows``."""
+    return np.asarray(jnp.concatenate(blocks))[:n_rows]
+
+
+def _e_step_fold(
+    spikes: _DeviceFoldSpikes,
     flow_params: dict[str, jax.Array],
     topology: _FlowTopology,
-    *,
-    cond_masks_j: jax.Array | None = None,
-    nbr_idx_j: jax.Array | None = None,
-    nbr_mask_j: jax.Array | None = None,
-    trans_idx_j: jax.Array | None = None,
-    trans_val_j: jax.Array | None = None,
-    cond_geom_j: jax.Array | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Evaluate ``u -> (z, log_det_g)`` via compiled padded blocks."""
-    n_spikes = u.shape[0]
-    if n_spikes == 0 or topology.flow_mode == "identity":
-        return u, np.zeros((n_spikes,), dtype=np.float64)
+    topology_arrays: dict[str, jax.Array | None],
+    log_det_input: float,
+    means: np.ndarray,
+    basis: np.ndarray,
+    basis_variances: np.ndarray,
+    noise_variance: np.ndarray,
+    cell_log_rates: np.ndarray,
+) -> tuple[list[jax.Array], list[jax.Array], list[jax.Array], np.ndarray, np.ndarray]:
+    """Exact split-position E-step of one fold's spikes, in float32 on the device.
 
-    if cond_masks_j is None and topology.cond_masks is not None:
-        cond_masks_j = jnp.asarray(topology.cond_masks)
-    if nbr_idx_j is None and topology.cond_nbr_indices is not None:
-        nbr_idx_j = jnp.asarray(topology.cond_nbr_indices)
-    if nbr_mask_j is None and topology.cond_nbr_masks is not None:
-        nbr_mask_j = jnp.asarray(topology.cond_nbr_masks)
-    if trans_idx_j is None and topology.trans_indices is not None:
-        trans_idx_j = jnp.asarray(topology.trans_indices)
-    if trans_val_j is None and topology.trans_valid is not None:
-        trans_val_j = jnp.asarray(topology.trans_valid)
-    if cond_geom_j is None and topology.cond_geom is not None:
-        cond_geom_j = jnp.asarray(topology.cond_geom, dtype=jnp.float32)
+    Parameters
+    ----------
+    spikes : _DeviceFoldSpikes
+        The fold's spikes, from :func:`_device_fold_spikes`.
+    flow_params : dict of jax.Array
+        Flow parameters.
+    topology : _FlowTopology
+        The electrode's flow architecture.
+    topology_arrays : dict of jax.Array or None
+        ``topology``'s masks and indices on the device, keyed as
+        ``_apply_flow_forward_jax``'s arguments.
+    log_det_input : float
+        Layer 0's log Jacobian determinant.
+    means : np.ndarray, shape (n_components, n_features)
+        Latent component means.
+    basis : np.ndarray, shape (n_components, n_features, rank)
+        Orthonormal latent covariance eigenvectors.
+    basis_variances : np.ndarray, shape (n_components, rank)
+        Eigenvalues along ``basis``.
+    noise_variance : np.ndarray, shape (n_features,)
+        Shared latent residual variance.
+    cell_log_rates : np.ndarray, shape (n_position_cells, n_components)
+        Log rate of each component in each position cell.
 
-    z_out = np.empty_like(u, dtype=np.float64)
-    ld_out = np.empty((n_spikes,), dtype=np.float64)
-    for start in range(0, n_spikes, _E_STEP_BLOCK):
-        stop = min(start + _E_STEP_BLOCK, n_spikes)
-        n_cur = stop - start
-        n_pad = padded_spike_count(n_cur, _E_STEP_BLOCK)
-        u_blk = jnp.asarray(pad_rows(u[start:stop], n_pad), dtype=jnp.float32)
-        z_blk, ld_blk = _evaluate_flow_block_jax(
+    Returns
+    -------
+    z : list of jax.Array, each shape (block, n_features)
+        Latent marks of each block on the device (padding rows included).
+    resp_left, resp_right : list of jax.Array, each shape (block, k_pad)
+        Responsibilities at each spike's bracketing samples on the device,
+        with components padded to ``k_pad``, a power of two.
+    log_intensity_left, log_intensity_right : np.ndarray, shape (n_spikes,)
+        float64 log mark intensity of each spike at its bracketing samples.
+    """
+    n_comp = means.shape[0]
+    k_pad = _power_of_two(n_comp)
+    means_p, basis_p, var_p, nvar_p, is_comp = _pad_latent_params_for_flow(
+        means, basis, basis_variances, noise_variance, k_pad
+    )
+    log_rates_p = jnp.asarray(
+        np.pad(cell_log_rates, ((0, 0), (0, k_pad - n_comp))), dtype=jnp.float32
+    )
+    z_blocks: list[jax.Array] = []
+    resp_l_blocks: list[jax.Array] = []
+    resp_r_blocks: list[jax.Array] = []
+    log_int_l_blocks: list[jax.Array] = []
+    log_int_r_blocks: list[jax.Array] = []
+    # Dispatch every block before reading any result back, so the device
+    # never waits on the host between blocks.
+    for u_blk, cells_l, cells_r in zip(
+        spikes.u, spikes.cells_left, spikes.cells_right, strict=True
+    ):
+        z_blk, rl_blk, rr_blk, li_l, li_r = _e_step_block_jax(
             u_blk,
+            cells_l,
+            cells_r,
             flow_params,
-            cond_masks_j,
-            nbr_idx_j,
-            nbr_mask_j,
-            trans_idx_j,
-            trans_val_j,
-            cond_geom_j,
+            topology_arrays,
+            means_p,
+            basis_p,
+            var_p,
+            nvar_p,
+            is_comp,
+            log_rates_p,
             flow_mode=topology.flow_mode,
             n_bins=topology.n_spline_bins,
             bound=topology.spline_bound,
         )
-        z_out[start:stop] = np.asarray(z_blk[:n_cur], dtype=np.float64)
-        ld_out[start:stop] = np.asarray(ld_blk[:n_cur], dtype=np.float64)
-    return z_out, ld_out
+        z_blocks.append(z_blk)
+        resp_l_blocks.append(rl_blk)
+        resp_r_blocks.append(rr_blk)
+        log_int_l_blocks.append(li_l)
+        log_int_r_blocks.append(li_r)
+    # Layer 0's log Jacobian is added in float64.
+    log_int_l = log_det_input + _host_rows(log_int_l_blocks, spikes.n_spikes).astype(
+        np.float64
+    )
+    log_int_r = log_det_input + _host_rows(log_int_r_blocks, spikes.n_spikes).astype(
+        np.float64
+    )
+    return z_blocks, resp_l_blocks, resp_r_blocks, log_int_l, log_int_r
 
 
 def _position_free_responsibilities_f64(
@@ -2461,41 +2577,6 @@ def _position_free_responsibilities_f64(
         lw = log_gauss + log_w
         resp[start:stop] = np.exp(lw - logsumexp(lw, axis=1, keepdims=True))
     return resp
-
-
-def _e_step_latent_split(
-    z: np.ndarray,
-    log_det_total: np.ndarray,
-    log_rates_left: np.ndarray,
-    log_rates_right: np.ndarray,
-    means: np.ndarray,
-    basis: np.ndarray,
-    basis_variances: np.ndarray,
-    noise_variance: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute exact split-position responsibilities and log intensities ``(N, K)``/``(N,)``."""
-    n_spikes = z.shape[0]
-    n_comp = means.shape[0]
-    resp_l = np.empty((n_spikes, n_comp), dtype=np.float64)
-    resp_r = np.empty((n_spikes, n_comp), dtype=np.float64)
-    log_int_l = np.empty((n_spikes,), dtype=np.float64)
-    log_int_r = np.empty((n_spikes,), dtype=np.float64)
-    for start in range(0, n_spikes, _E_STEP_BLOCK):
-        stop = min(start + _E_STEP_BLOCK, n_spikes)
-        log_gauss = _latent_woodbury_log_density_f64(
-            z[start:stop], means, basis, basis_variances, noise_variance
-        )
-        ld_blk = log_det_total[start:stop]
-        joint_l = log_rates_left[start:stop] + log_gauss
-        lse_l = logsumexp(joint_l, axis=1)
-        resp_l[start:stop] = np.exp(joint_l - lse_l[:, None])
-        log_int_l[start:stop] = ld_blk + lse_l
-
-        joint_r = log_rates_right[start:stop] + log_gauss
-        lse_r = logsumexp(joint_r, axis=1)
-        resp_r[start:stop] = np.exp(joint_r - lse_r[:, None])
-        log_int_r[start:stop] = ld_blk + lse_r
-    return resp_l, resp_r, log_int_l, log_int_r
 
 
 def _partition_fold_shares(
@@ -2697,12 +2778,19 @@ class _ElectrodeFoldState:
         self.val_reference_log_bg = val_reference_log_bg
 
         self.u_train = _standardize_host(marks, input_mean, input_scale, noise_whitener)
-        if val_marks is not None and val_marks.shape[0] > 0:
-            self.u_val: np.ndarray | None = _standardize_host(
-                val_marks, input_mean, input_scale, noise_whitener
+        self.device_train = _device_fold_spikes(self.u_train, left_cells, right_cells)
+        self.device_val: _DeviceFoldSpikes | None = None
+        if (
+            val_marks is not None
+            and val_marks.shape[0] > 0
+            and val_left_cells is not None
+            and val_right_cells is not None
+        ):
+            self.device_val = _device_fold_spikes(
+                _standardize_host(val_marks, input_mean, input_scale, noise_whitener),
+                val_left_cells,
+                val_right_cells,
             )
-        else:
-            self.u_val = None
 
     def to_mixture(self) -> FlowMarkMixture:
         """Freeze current state into a ``FlowMarkMixture``."""
@@ -2952,6 +3040,14 @@ def _fit_single_electrode_flow_em(
         if topology.cond_geom is None
         else jnp.asarray(topology.cond_geom, dtype=jnp.float32)
     )
+    topology_arrays = {
+        "cond_masks": cond_masks_j,
+        "cond_nbr_indices": nbr_idx_j,
+        "cond_nbr_masks": nbr_mask_j,
+        "trans_indices": trans_idx_j,
+        "trans_valid": trans_val_j,
+        "cond_geom": cond_geom_j,
+    }
 
     base_seed = 0 if random_state is None else int(random_state)
 
@@ -3050,19 +3146,24 @@ def _fit_single_electrode_flow_em(
             val_reference_log_bg=val_ref_bg,
         )
 
-    def _eval_flow(
-        u_arr: np.ndarray, params: dict[str, jax.Array]
-    ) -> tuple[np.ndarray, np.ndarray]:
-        return _evaluate_flow_batched(
-            u_arr,
-            params,
+    def _e_step(
+        state: _ElectrodeFoldState,
+        spikes: _DeviceFoldSpikes,
+        cell_log_rates: np.ndarray,
+    ) -> tuple[
+        list[jax.Array], list[jax.Array], list[jax.Array], np.ndarray, np.ndarray
+    ]:
+        return _e_step_fold(
+            spikes,
+            state.flow_params,
             topology,
-            cond_masks_j=cond_masks_j,
-            nbr_idx_j=nbr_idx_j,
-            nbr_mask_j=nbr_mask_j,
-            trans_idx_j=trans_idx_j,
-            trans_val_j=trans_val_j,
-            cond_geom_j=cond_geom_j,
+            topology_arrays,
+            state.log_det_input,
+            state.means,
+            state.basis,
+            state.basis_variances,
+            state.noise_variance,
+            cell_log_rates,
         )
 
     def _score_fold_val(
@@ -3075,26 +3176,14 @@ def _fit_single_electrode_flow_em(
         expected_count = float(np.dot(gpi_cells, val_cell_exposure))
 
         if (
-            state.u_val is None
+            state.device_val is None
             or state.val_left_share is None
             or state.val_right_share is None
-            or state.val_left_cells is None
-            or state.val_right_cells is None
         ):
             return -expected_count
 
-        z_val, ld_flow = _eval_flow(state.u_val, state.flow_params)
-        log_det_tot = state.log_det_input + ld_flow
-        cell_log_rates = np.log(rates_cells)
-        _, _, log_int_l, log_int_r = _e_step_latent_split(
-            z_val,
-            log_det_tot,
-            cell_log_rates[state.val_left_cells],
-            cell_log_rates[state.val_right_cells],
-            state.means,
-            state.basis,
-            state.basis_variances,
-            state.noise_variance,
+        _, _, _, log_int_l, log_int_r = _e_step(
+            state, state.device_val, np.log(rates_cells)
         )
         if state.val_reference_log_bg is not None:
             log_int_l = np.logaddexp(log_int_l, state.val_reference_log_bg)
@@ -3114,18 +3203,8 @@ def _fit_single_electrode_flow_em(
         expected_count = float(
             np.dot(np.sum(rates_cells, axis=1), state.train_prepared.cell_exposure)
         )
-        z_tr, ld_flow = _eval_flow(state.u_train, state.flow_params)
-        log_det_tot = state.log_det_input + ld_flow
-        cell_log_rates = np.log(rates_cells)
-        _, _, log_int_l, log_int_r = _e_step_latent_split(
-            z_tr,
-            log_det_tot,
-            cell_log_rates[state.left_cells],
-            cell_log_rates[state.right_cells],
-            state.means,
-            state.basis,
-            state.basis_variances,
-            state.noise_variance,
+        _, _, _, log_int_l, log_int_r = _e_step(
+            state, state.device_train, np.log(rates_cells)
         )
         l2_term = state.train_prepared.l2_penalty * float(
             np.sum(state.coefficients[:, 1:] ** 2)
@@ -3228,18 +3307,14 @@ def _fit_single_electrode_flow_em(
             )
 
         # 2. Exact split-position E-step in updated warped coordinates z = g_theta(u).
-        z_tr, ld_flow = _eval_flow(state.u_train, state.flow_params)
-        log_det_tot = state.log_det_input + ld_flow
-        resp_l, resp_r, _, _ = _e_step_latent_split(
-            z_tr,
-            log_det_tot,
-            cell_log_rates[state.left_cells],
-            cell_log_rates[state.right_cells],
-            state.means,
-            state.basis,
-            state.basis_variances,
-            state.noise_variance,
+        n_spikes = state.device_train.n_spikes
+        z_blocks, resp_l_blocks, resp_r_blocks, _, _ = _e_step(
+            state, state.device_train, cell_log_rates
         )
+        # float32 on the host: every use below promotes them exactly to float64.
+        resp_l = _host_rows(resp_l_blocks, n_spikes)[:, :n_comp]
+        resp_r = _host_rows(resp_r_blocks, n_spikes)[:, :n_comp]
+        z_tr = _host_rows(z_blocks, n_spikes).astype(np.float64)
 
         # 3. Monotone FA-EM latent mixture M-step using exact combined shares.
         gamma = state.left_share[:, None] * resp_l + state.right_share[:, None] * resp_r
@@ -3330,23 +3405,19 @@ def _fit_single_electrode_flow_em(
 
     # Polish final GLM coefficients to convergence after flow/latent updates.
     if chosen_iterations > 0:
-        z_final, ld_flow = _eval_flow(full_state.u_train, full_state.flow_params)
         final_cell_lr = np.log(
             np.asarray(
                 glm_rates(cell_design_j, jnp.asarray(full_state.coefficients)),
                 dtype=np.float64,
             )
         )
-        resp_l_final, resp_r_final, _, _ = _e_step_latent_split(
-            z_final,
-            full_state.log_det_input + ld_flow,
-            final_cell_lr[full_state.left_cells],
-            final_cell_lr[full_state.right_cells],
-            full_state.means,
-            full_state.basis,
-            full_state.basis_variances,
-            full_state.noise_variance,
+        _, resp_l_blocks, resp_r_blocks, _, _ = _e_step(
+            full_state, full_state.device_train, final_cell_lr
         )
+        n_final = full_state.device_train.n_spikes
+        n_comp_final = full_state.means.shape[0]
+        resp_l_final = _host_rows(resp_l_blocks, n_final)[:, :n_comp_final]
+        resp_r_final = _host_rows(resp_r_blocks, n_final)[:, :n_comp_final]
         cell_counts_final = _accumulate_cell_counts(
             sample_cells,
             n_cells,

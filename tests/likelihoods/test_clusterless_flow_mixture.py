@@ -120,6 +120,57 @@ def _make_random_trained_mixture(
     )
 
 
+def _identity_flow_e_step(
+    z: np.ndarray,
+    cell_log_rates: np.ndarray,
+    cells_left: np.ndarray,
+    cells_right: np.ndarray,
+    means: np.ndarray,
+    basis: np.ndarray,
+    basis_variances: np.ndarray,
+    noise_variance: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Device E-step of latent marks ``z`` under an identity flow, on the host."""
+    from non_local_detector.likelihoods.clusterless_flow_mixture import (
+        _device_fold_spikes,
+        _e_step_fold,
+        _FlowTopology,
+        _host_rows,
+    )
+
+    topology = _FlowTopology("identity", 0, 8, 5.0, None, None, None, None, None, None)
+    arrays = dict.fromkeys(
+        (
+            "cond_masks",
+            "cond_nbr_indices",
+            "cond_nbr_masks",
+            "trans_indices",
+            "trans_valid",
+            "cond_geom",
+        )
+    )
+    spikes = _device_fold_spikes(z, cells_left, cells_right)
+    _, resp_l, resp_r, ll_l, ll_r = _e_step_fold(
+        spikes,
+        {},
+        topology,
+        arrays,
+        0.0,
+        means,
+        basis,
+        basis_variances,
+        noise_variance,
+        cell_log_rates,
+    )
+    n_comp = means.shape[0]
+    return (
+        _host_rows(resp_l, len(z))[:, :n_comp],
+        _host_rows(resp_r, len(z))[:, :n_comp],
+        ll_l,
+        ll_r,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Bijector, Jacobian, Tail, and Woodbury Exactness Tests
 # ---------------------------------------------------------------------------
@@ -1160,26 +1211,23 @@ def test_flow_split_event_em_and_single_fold_owner():
     """Split-position E-step is symmetric on midpoint spikes and folds own boundary spikes."""
     from non_local_detector.likelihoods.clusterless_flow_mixture import (
         _accumulate_cell_counts,
-        _e_step_latent_split,
         _partition_fold_shares,
     )
 
     # Midpoint spike between two cells with opposing rates, identical latent mark density.
     z = np.zeros((1, 2), dtype=np.float64)
-    ld = np.zeros((1,), dtype=np.float64)
-    lr_l = np.log(np.array([[20.0, 0.1]]))
-    lr_r = np.log(np.array([[0.1, 20.0]]))
+    cell_lr = np.log(np.array([[20.0, 0.1], [0.1, 20.0]]))
     means = np.zeros((2, 2), dtype=np.float64)
     basis = np.broadcast_to(np.eye(2)[None, :, :], (2, 2, 2)).copy()
     bvar = np.ones((2, 2), dtype=np.float64)
     nvar = np.ones((2,), dtype=np.float64)
-    resp_l, resp_r, ll_l, ll_r = _e_step_latent_split(
-        z, ld, lr_l, lr_r, means, basis, bvar, nvar
+    resp_l, resp_r, ll_l, ll_r = _identity_flow_e_step(
+        z, cell_lr, np.array([0]), np.array([1]), means, basis, bvar, nvar
     )
     assert resp_l[0, 0] > 0.99
     assert resp_r[0, 1] > 0.99
-    np.testing.assert_allclose(resp_l[0, 0], resp_r[0, 1], atol=1e-12)
-    np.testing.assert_allclose(ll_l, ll_r, atol=1e-12)
+    np.testing.assert_allclose(resp_l[0, 0], resp_r[0, 1], atol=1e-6)
+    np.testing.assert_allclose(ll_l, ll_r, atol=1e-6)
 
     counts = _accumulate_cell_counts(
         np.array([0, 1], dtype=np.int64),
@@ -1193,7 +1241,7 @@ def test_flow_split_event_em_and_single_fold_owner():
     )
     assert counts[0, 0] > 0.49
     assert counts[1, 1] > 0.49
-    np.testing.assert_allclose(counts[0, 0], counts[1, 1], atol=1e-12)
+    np.testing.assert_allclose(counts[0, 0], counts[1, 1], atol=1e-6)
 
     # Fold-boundary spike at midpoint between sample 4 (train) and sample 5 (val).
     tr_mask = np.array([True] * 5 + [False] * 5)
@@ -1276,7 +1324,6 @@ def test_flow_split_position_continuous_across_step_midpoint():
     from non_local_detector.encoding_time import prepare_encoding_support
     from non_local_detector.likelihoods.clusterless_flow_mixture import (
         _accumulate_cell_counts,
-        _e_step_latent_split,
     )
 
     # Tracking steps from 0 cm at t=0 to 20 cm at t=1.
@@ -1294,15 +1341,14 @@ def test_flow_split_position_continuous_across_step_midpoint():
     # Identical marks; cell 0 has high rate for component 0, cell 1 has much
     # lower total rate and reversed component preference so ll_l != ll_r too.
     z = np.zeros((2, 2), dtype=np.float64)
-    ld = np.zeros((2,), dtype=np.float64)
     cell_lr = np.log(np.array([[25.0, 0.1], [0.1, 2.0]]))
     means = np.zeros((2, 2), dtype=np.float64)
     basis = np.broadcast_to(np.eye(2)[None, :, :], (2, 2, 2)).copy()
     bvar = np.ones((2, 2), dtype=np.float64)
     nvar = np.ones((2,), dtype=np.float64)
 
-    resp_l, resp_r, ll_l, ll_r = _e_step_latent_split(
-        z, ld, cell_lr[l_pos], cell_lr[r_pos], means, basis, bvar, nvar
+    resp_l, resp_r, ll_l, ll_r = _identity_flow_e_step(
+        z, cell_lr, l_pos, r_pos, means, basis, bvar, nvar
     )
     combined_resp = l_sh[:, None] * resp_l + r_sh[:, None] * resp_r
     combined_ll = l_sh * ll_l + r_sh * ll_r
@@ -1491,3 +1537,99 @@ def test_pooled_initial_mixtures_match_sequential_fits(monkeypatch):
         initial = by_count[len(sp_t[electrode])]
         np.testing.assert_array_equal(mixture.means, initial[1])
         np.testing.assert_array_equal(mixture.basis_variances, initial[3])
+
+
+@pytest.mark.unit
+def test_device_e_step_matches_float64_host_e_step():
+    """The float32 device E-step matches a float64 host evaluation of the same fold.
+
+    Spikes are warped through a nonlinear local flow with measured-noise
+    whitening and span two device blocks (the second zero-padded); latent
+    marks, responsibilities and log intensities at both bracketing samples
+    must agree within float32 rounding, and padded components get none.
+    """
+    from scipy.special import logsumexp
+
+    from non_local_detector.likelihoods.clusterless_flow_mixture import (
+        _DEVICE_E_STEP_BLOCK,
+        _device_fold_spikes,
+        _e_step_fold,
+        _FlowTopology,
+        _host_rows,
+    )
+
+    n_features = 6
+    coords = np.column_stack(
+        [(np.arange(n_features) % 2) * 20.0, np.arange(n_features) * 20.0]
+    )
+    dist = np.sqrt(np.sum((coords[:, None] - coords[None]) ** 2, axis=-1))
+    noise_cov = 4.0 * np.exp(-dist / 40.0) + np.eye(n_features)
+    mix = _make_random_trained_mixture(
+        n_features, contact_positions=coords, noise_covariance=noise_cov, seed=8
+    )
+    assert mix.flow_mode == "local"
+    rng = np.random.default_rng(9)
+    n_spikes = _DEVICE_E_STEP_BLOCK + 900
+    marks = mix.input_mean + rng.normal(0.0, 6.0, size=(n_spikes, n_features))
+    n_cells = 7
+    cell_log_rates = rng.normal(0.0, 1.5, size=(n_cells, mix.n_components))
+    cells_left = rng.integers(0, n_cells, n_spikes)
+    cells_right = rng.integers(0, n_cells, n_spikes)
+
+    topology = _FlowTopology(
+        mix.flow_mode,
+        mix.n_flow_layers,
+        mix.n_spline_bins,
+        mix.spline_bound,
+        mix.cond_masks,
+        mix.cond_nbr_indices,
+        mix.cond_nbr_masks,
+        mix.trans_indices,
+        mix.trans_valid,
+        mix.cond_geom,
+    )
+    arrays = {
+        name: None if getattr(mix, name) is None else jnp.asarray(getattr(mix, name))
+        for name in (
+            "cond_masks",
+            "cond_nbr_indices",
+            "cond_nbr_masks",
+            "trans_indices",
+            "trans_valid",
+        )
+    }
+    arrays["cond_geom"] = jnp.asarray(mix.cond_geom, dtype=jnp.float32)
+    spikes = _device_fold_spikes(mix.standardize_marks(marks), cells_left, cells_right)
+    assert len(spikes.u) == 2
+    z_blocks, resp_l, resp_r, ll_l, ll_r = _e_step_fold(
+        spikes,
+        mix._jax_flow_params(jnp.float32),
+        topology,
+        arrays,
+        mix.log_det_input,
+        mix.means,
+        mix.basis,
+        mix.basis_variances,
+        mix.noise_variance,
+        cell_log_rates,
+    )
+
+    z_ref, log_det_ref = mix.forward(marks)
+    log_gauss = _latent_woodbury_log_density_f64(
+        z_ref, mix.means, mix.basis, mix.basis_variances, mix.noise_variance
+    )
+    np.testing.assert_allclose(_host_rows(z_blocks, n_spikes), z_ref, atol=2e-5)
+    n_comp = mix.n_components
+    for cells, resp_blocks, log_int in (
+        (cells_left, resp_l, ll_l),
+        (cells_right, resp_r, ll_r),
+    ):
+        joint = cell_log_rates[cells] + log_gauss
+        log_signal = logsumexp(joint, axis=1)
+        resp = _host_rows(resp_blocks, n_spikes)
+        np.testing.assert_allclose(
+            resp[:, :n_comp], np.exp(joint - log_signal[:, None]), atol=2e-5
+        )
+        assert np.all(resp[:, n_comp:] == 0.0)
+        assert log_int.dtype == np.float64
+        np.testing.assert_allclose(log_int, log_det_ref + log_signal, rtol=2e-6)
