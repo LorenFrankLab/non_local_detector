@@ -14,7 +14,7 @@ import pytest
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import sorted_spikes_glm
+from non_local_detector.likelihoods import rate_map_prior, sorted_spikes_glm
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
     predict_clusterless_mark_glm_log_likelihood,
@@ -498,10 +498,10 @@ def test_eigenmode_smoothness_penalty_is_the_dense_prior_on_the_modes(
         "single_row": _single_row_grid,
     }[grid]()
     basis = sorted_spikes_glm.make_eigenmode_basis(environment, 30)
-    diagonal = sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty(
+    diagonal = rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(
         basis, log_rate_smoothness_length
     )
-    dense = sorted_spikes_glm.log_rate_prior_smoothness_penalty(
+    dense = rate_map_prior.log_rate_prior_smoothness_penalty(
         environment, basis.modes, log_rate_smoothness_length
     )
     floor = 1e-6 * sorted_spikes_glm.log_rate_prior_l2_penalty(basis.modes)
@@ -519,9 +519,7 @@ def test_eigenmode_smoothness_penalty_leaves_the_intercept_free(u_arena):
     """The intercept is unpenalized; every mode is penalized, rougher modes
     (larger eigenvalues) more."""
     basis = sorted_spikes_glm.make_eigenmode_basis(u_arena["environment"], 30)
-    diagonal = sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty(
-        basis, 10.0
-    )
+    diagonal = rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, 10.0)
     assert diagonal[0] == 0.0
     assert np.all(diagonal[1:] > 0.0)
     assert np.all(np.diff(diagonal[1:]) >= 0.0)
@@ -531,7 +529,7 @@ def test_eigenmode_smoothness_penalty_leaves_the_intercept_free(u_arena):
 def test_eigenmode_smoothness_penalty_rejects_a_bad_length(u_arena):
     basis = sorted_spikes_glm.make_eigenmode_basis(u_arena["environment"], 10)
     with pytest.raises(ValidationError, match="log_rate_smoothness_length"):
-        sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty(basis, -1.0)
+        rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, -1.0)
 
 
 def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
@@ -555,7 +553,7 @@ def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
     np.testing.assert_array_equal(
         prepared.penalty_matrix,
         np.diag(
-            sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty(basis, 10.0)
+            rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, 10.0)
         ),
     )
     cell_counts = np.bincount(

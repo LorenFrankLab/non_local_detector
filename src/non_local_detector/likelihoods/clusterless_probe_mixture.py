@@ -3061,9 +3061,9 @@ def fit_clusterless_probe_mixture_encoding_model(
         log-rate map, with marginal SD ``log_rate_prior_std``, by default None
         (an uncoupled ridge prior). Every EM refit of the rate maps uses it and
         the EM objective subtracts it. See
-        :func:`~non_local_detector.likelihoods.sorted_spikes_glm.log_rate_prior_smoothness_penalty`
+        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_smoothness_penalty`
         (spline basis) and
-        :func:`~non_local_detector.likelihoods.sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty`
+        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty`
         (eigenmodes).
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
