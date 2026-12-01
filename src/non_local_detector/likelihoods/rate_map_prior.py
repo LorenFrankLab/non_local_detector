@@ -26,29 +26,49 @@ eigenmodes (``EigenmodeBasis``) it is diagonal in the eigenvalues.
 ``rate_map_penalty_matrix`` picks the form for a basis; ``fit_rate_maps`` and
 ``prepare_rate_map_basis`` in ``sorted_spikes_glm`` use it when
 ``log_rate_smoothness_length`` is set.
+
+``select_log_rate_prior`` chooses ``ell`` and ``sigma`` together by restricted
+maximum likelihood (a Laplace approximation, pooled over maps), with a weak
+exponential prior on ``sigma``. The encoding fits take
+``log_rate_smoothness_length="reml"`` for it. The selection describes the
+visited part of the environment; the rates it gives unvisited bins are the
+prior's extrapolation at the selected values.
 """
 
-from collections.abc import Callable
+import logging
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from itertools import product
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 import numpy as np
+import scipy.optimize
 from patsy import build_design_matrices
 from scipy.special import gamma as scipy_gamma
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
+from non_local_detector.likelihoods.common import RATE_EPS_HZ
 from non_local_detector.likelihoods.diffusion import environment_graph
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
+    PreparedRateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
     _eigenmode_eigenbasis,
+    _fit_poisson_regressions,
+    _narrowest_knot_interval,
     _spline_inner_knots,
     _validate_log_rate_prior_std,
     log_rate_prior_l2_penalty,
+    poisson_log_likelihood_and_hessian,
 )
+
+logger = logging.getLogger(__name__)
+
+# ``log_rate_smoothness_length`` value that selects the prior by REML.
+REML: Literal["reml"] = "reml"
 
 
 def validate_smoothness_length(value: Any) -> float:
@@ -83,8 +103,28 @@ def validate_smoothness_length(value: Any) -> float:
     return ell
 
 
+def is_reml(log_rate_smoothness_length: Any) -> bool:
+    """Whether ``log_rate_smoothness_length`` asks for REML selection.
+
+    Parameters
+    ----------
+    log_rate_smoothness_length : Any
+        The option's value.
+
+    Returns
+    -------
+    reml : bool
+    """
+    return isinstance(log_rate_smoothness_length, str) and (
+        log_rate_smoothness_length == REML
+    )
+
+
 def validate_penalty_options(
-    l2_penalty: float | None, log_rate_smoothness_length: float | None
+    l2_penalty: float | None,
+    log_rate_smoothness_length: float | str | None,
+    *,
+    allow_reml: bool = False,
 ) -> None:
     """Refuse both penalties at once and check the smoothness length.
 
@@ -92,8 +132,10 @@ def validate_penalty_options(
     ----------
     l2_penalty : float or None
         The ridge penalty option.
-    log_rate_smoothness_length : float or None
+    log_rate_smoothness_length : float, "reml" or None
         The smoothness prior's length scale option.
+    allow_reml : bool, optional
+        Whether ``"reml"`` is accepted, by default False.
     """
     if l2_penalty is not None and log_rate_smoothness_length is not None:
         msg = "l2_penalty and log_rate_smoothness_length cannot both be set"
@@ -109,7 +151,9 @@ def validate_penalty_options(
                 "spatial smoothness prior, or l2_penalty alone for a diagonal ridge."
             ),
         )
-    if log_rate_smoothness_length is not None:
+    if log_rate_smoothness_length is not None and not (
+        allow_reml and is_reml(log_rate_smoothness_length)
+    ):
         validate_smoothness_length(log_rate_smoothness_length)
 
 
@@ -184,9 +228,9 @@ def _interval_moments(
 def _cell_kernels(
     moments: np.ndarray,
     half_widths: np.ndarray,
-    log_rate_smoothness_length: float,
-    log_rate_prior_std: float,
-) -> np.ndarray:
+    weight_sets: Sequence[tuple[float, float, float]],
+    scale: float,
+) -> list[np.ndarray]:
     """Quadratic forms of the prior's integrand in each cell's nodal values.
 
     Parameters
@@ -196,16 +240,18 @@ def _cell_kernels(
         in the cell's local coordinates ``u = (x - center) / half_width``.
     half_widths : np.ndarray, shape (n_cells, n_dims)
         Half-widths of each cell along each axis.
-    log_rate_smoothness_length : float
-        Length scale ``ell``.
-    log_rate_prior_std : float
-        Marginal SD ``sigma``.
+    weight_sets : sequence of (float, float, float)
+        Weights of the integrals of ``f^2``, ``|grad f|^2`` and
+        ``(Delta f)^2``: ``(ell^-d, 2 ell^(2-d), ell^(4-d))`` for the prior.
+    scale : float
+        Factor on every weighted sum, the prior's constant.
 
     Returns
     -------
-    kernels : np.ndarray, shape (n_cells, 4**n_dims, 4**n_dims)
-        ``values^T kernel values`` is the prior's integral over the cell's
-        region of the polynomial taking ``values`` at the cell's nodes.
+    kernels : list of np.ndarray, each shape (n_cells, 4**n_dims, 4**n_dims)
+        One per weight set: ``values^T kernel values`` is the weighted
+        integral over the cell's region of the polynomial taking ``values``
+        at the cell's nodes.
     """
     n_dims = half_widths.shape[1]
     powers = np.array(list(product(range(_N_NODES), repeat=n_dims)))
@@ -224,8 +270,6 @@ def _cell_kernels(
     for _ in range(n_dims - 1):
         from_nodes = np.kron(from_nodes, _FROM_NODES)
     inverse_squares = half_widths**-2.0  # (n_cells, n_dims)
-    scale = _whittle_matern_scale(n_dims, log_rate_prior_std)
-    ell = log_rate_smoothness_length
     gradient = sum(
         inverse_squares[:, axis, np.newaxis, np.newaxis]
         * np.einsum("ji,cjk,kl->cil", operator, gram, operator)
@@ -235,13 +279,18 @@ def _cell_kernels(
         inverse_squares[:, axis, np.newaxis, np.newaxis] * (operator @ operator)
         for axis, operator in enumerate(derivatives)
     )
-    kernel = scale * (
-        ell ** (-n_dims) * gram
-        + 2.0 * ell ** (2 - n_dims) * gradient
-        + ell ** (4 - n_dims)
-        * np.einsum("cji,cjk,ckl->cil", laplacian, gram, laplacian)
-    )
-    return np.asarray(np.einsum("ji,cjk,kl->cil", from_nodes, kernel, from_nodes))
+    curvature = np.einsum("cji,cjk,ckl->cil", laplacian, gram, laplacian)
+    return [
+        np.asarray(
+            np.einsum(
+                "ji,cjk,kl->cil",
+                from_nodes,
+                scale * (w0 * gram + w1 * gradient + w2 * curvature),
+                from_nodes,
+            )
+        )
+        for w0, w1, w2 in weight_sets
+    ]
 
 
 def _integrate_prior(
@@ -249,10 +298,10 @@ def _integrate_prior(
     moments: np.ndarray,
     cell_values: Callable[[np.ndarray], np.ndarray],
     n_coefficients: int,
-    log_rate_smoothness_length: float,
-    log_rate_prior_std: float,
-) -> np.ndarray:
-    """Sum the prior's integral over cells into a penalty on the coefficients.
+    weight_sets: Sequence[tuple[float, float, float]],
+    scale: float,
+) -> list[np.ndarray]:
+    """Sum the prior's integral over cells into penalties on the coefficients.
 
     Parameters
     ----------
@@ -266,49 +315,50 @@ def _integrate_prior(
         n_coefficients - 1).
     n_coefficients : int
         Number of basis columns, the intercept included.
-    log_rate_smoothness_length : float
-        Length scale ``ell``.
-    log_rate_prior_std : float
-        Marginal SD ``sigma``.
+    weight_sets : sequence of (float, float, float)
+        See ``_cell_kernels``.
+    scale : float
+        See ``_cell_kernels``.
 
     Returns
     -------
-    penalty : np.ndarray, shape (n_coefficients, n_coefficients)
-        Zero in the intercept's row and column.
+    penalties : list of np.ndarray, each shape (n_coefficients, n_coefficients)
+        One per weight set, zero in the intercept's row and column.
     """
     n_cells, n_dims = half_widths.shape
-    penalty = np.zeros((n_coefficients, n_coefficients))
+    penalties = [np.zeros((n_coefficients, n_coefficients)) for _ in weight_sets]
     n_nodes = _N_NODES**n_dims
     block = max(1, _MAX_BLOCK_VALUES // (n_nodes * n_coefficients))
     for start in range(0, n_cells, block):
         cells = np.arange(start, min(start + block, n_cells))
-        kernels = _cell_kernels(
-            moments[cells],
-            half_widths[cells],
-            log_rate_smoothness_length,
-            log_rate_prior_std,
-        )
-        # kernel = R^T R with R = sqrt(eigenvalues) U^T, so the sum stays
-        # positive semidefinite in floating point.
-        eigenvalues, eigenvectors = np.linalg.eigh(
-            0.5 * (kernels + np.swapaxes(kernels, 1, 2))
-        )
-        factors = np.sqrt(np.clip(eigenvalues, 0.0, None))[
-            :, :, np.newaxis
-        ] * np.swapaxes(eigenvectors, 1, 2)
-        weighted = (factors @ cell_values(cells)).reshape(-1, n_coefficients - 1)
-        penalty[1:, 1:] += weighted.T @ weighted
-    penalty[1:, 1:] = 0.5 * (penalty[1:, 1:] + penalty[1:, 1:].T)
-    return penalty
+        values = cell_values(cells)
+        for penalty, kernels in zip(
+            penalties,
+            _cell_kernels(moments[cells], half_widths[cells], weight_sets, scale),
+            strict=True,
+        ):
+            # kernel = R^T R with R = sqrt(eigenvalues) U^T, so the sum stays
+            # positive semidefinite in floating point.
+            eigenvalues, eigenvectors = np.linalg.eigh(
+                0.5 * (kernels + np.swapaxes(kernels, 1, 2))
+            )
+            factors = np.sqrt(np.clip(eigenvalues, 0.0, None))[
+                :, :, np.newaxis
+            ] * np.swapaxes(eigenvectors, 1, 2)
+            weighted = (factors @ values).reshape(-1, n_coefficients - 1)
+            penalty[1:, 1:] += weighted.T @ weighted
+    for penalty in penalties:
+        penalty[1:, 1:] = 0.5 * (penalty[1:, 1:] + penalty[1:, 1:].T)
+    return penalties
 
 
 def _tensor_spline_prior(
     environment: Environment,
     basis: TensorSplineBasis,
-    log_rate_smoothness_length: float,
+    weight_sets: Callable[[int], list[tuple[float, float, float]]],
     log_rate_prior_std: float,
     n_coefficients: int,
-) -> np.ndarray:
+) -> list[np.ndarray]:
     """Integrate the prior on a tensor spline over the interior bins."""
     positions = np.asarray(basis.basis_positions, dtype=np.float64)
     varying, inner_knots = _spline_inner_knots(
@@ -407,16 +457,16 @@ def _tensor_spline_prior(
         region_moments,
         cell_values,
         n_coefficients,
-        log_rate_smoothness_length,
-        log_rate_prior_std,
+        weight_sets(n_dims),
+        _whittle_matern_scale(n_dims, log_rate_prior_std),
     )
 
 
 def _track_graph_prior(
     basis: TrackGraphBasis,
-    log_rate_smoothness_length: float,
+    weight_sets: Callable[[int], list[tuple[float, float, float]]],
     log_rate_prior_std: float,
-) -> np.ndarray:
+) -> list[np.ndarray]:
     """Integrate the prior on a track-graph spline along every edge."""
     starts: list[float] = []
     half_widths: list[float] = []
@@ -462,8 +512,8 @@ def _track_graph_prior(
         moments,
         cell_values,
         basis.n_columns,
-        log_rate_smoothness_length,
-        log_rate_prior_std,
+        weight_sets(1),
+        _whittle_matern_scale(1, log_rate_prior_std),
     )
 
 
@@ -520,19 +570,52 @@ def log_rate_prior_smoothness_penalty(
     """
     ell = validate_smoothness_length(log_rate_smoothness_length)
     _validate_log_rate_prior_std(log_rate_prior_std)
+
+    def weight_sets(n_dims: int) -> list[tuple[float, float, float]]:
+        return [(ell ** (-n_dims), 2.0 * ell ** (2 - n_dims), ell ** (4 - n_dims))]
+
+    return _spline_prior_terms(environment, basis, weight_sets, log_rate_prior_std)[0]
+
+
+def _spline_prior_terms(
+    environment: Environment,
+    basis: TensorSplineBasis | TrackGraphBasis,
+    weight_sets: Callable[[int], list[tuple[float, float, float]]],
+    log_rate_prior_std: float,
+) -> list[np.ndarray]:
+    """Weighted integrals of the prior's three terms on a spline basis.
+
+    Parameters
+    ----------
+    environment : Environment
+        The fitted environment the basis is defined on.
+    basis : TensorSplineBasis or TrackGraphBasis
+        The rate-map spline basis.
+    weight_sets : callable
+        Takes the number of dimensions and returns the weight sets of
+        ``_cell_kernels``.
+    log_rate_prior_std : float
+        Marginal SD ``sigma`` in the prior's constant.
+
+    Returns
+    -------
+    penalties : list of np.ndarray, each shape (n_coefficients, n_coefficients)
+        One per weight set; all zeros for an intercept-only basis.
+    """
     if isinstance(basis, TrackGraphBasis):
-        if basis.n_columns <= 1:
-            return np.zeros((basis.n_columns, basis.n_columns))
-        return _track_graph_prior(basis, ell, log_rate_prior_std)
+        n_coefficients = basis.n_columns
+        if n_coefficients <= 1:
+            return [np.zeros((n_coefficients, n_coefficients)) for _ in weight_sets(1)]
+        return _track_graph_prior(basis, weight_sets, log_rate_prior_std)
     n_coefficients = (
         len(basis.design_info.column_names)
         if basis.columns is None
         else len(basis.columns)
     )
     if n_coefficients <= 1:
-        return np.zeros((n_coefficients, n_coefficients))
+        return [np.zeros((n_coefficients, n_coefficients)) for _ in weight_sets(1)]
     return _tensor_spline_prior(
-        environment, basis, ell, log_rate_prior_std, n_coefficients
+        environment, basis, weight_sets, log_rate_prior_std, n_coefficients
     )
 
 
@@ -683,3 +766,275 @@ def rate_map_penalty_matrix(
     floor = 1e-6 * log_rate_prior_l2_penalty(predict_matrix, log_rate_prior_std)
     penalty[1:, 1:] += floor * np.eye(len(penalty) - 1)
     return penalty
+
+
+# Selecting the prior by restricted maximum likelihood.
+#
+# Under REML the prior's SD gets an exponential prior with
+# P(sigma > log_rate_prior_std) = _SIGMA_PRIOR_TAIL. Data that cover the space
+# identify (ell, sigma), but on sparsely sampled data the marginal likelihood
+# is nearly flat along sigma / ell^nu (only that combination is identified),
+# and longer lengths need larger SDs there; the exponential prior picks the
+# smallest SD the data support. Its weight does not grow with the data.
+_SIGMA_PRIOR_TAIL = 0.05
+_REML_X_TOL = 0.01  # in log(ell) and log(sigma)
+_REML_F_TOL = 0.05  # nats
+_REML_MAX_ITER = 200
+
+
+class LogRatePriorSelection(NamedTuple):
+    """The smoothness prior chosen by REML.
+
+    Attributes
+    ----------
+    log_rate_smoothness_length : float
+        Selected length scale ``ell``, in position units.
+    log_rate_prior_std : float
+        Selected marginal SD ``sigma``, in nats.
+    reml_objective : float
+        Negative restricted log likelihood at the selection, plus the SD's
+        prior term, in nats (lower is better).
+    """
+
+    log_rate_smoothness_length: float
+    log_rate_prior_std: float
+    reml_objective: float
+
+
+@dataclass(frozen=True)
+class _PriorTerms:
+    """The prior's three terms at ``sigma = 1``, to combine for any (ell, sigma).
+
+    ``terms`` are the integrals of ``f^2``, ``|grad f|^2`` and ``(Delta f)^2``
+    times the prior's constant: dense matrices, shape (n_coefficients,
+    n_coefficients), or diagonals, shape (n_coefficients,). ``floor`` is the
+    ridge floor on the non-intercept coefficients at ``sigma = 1``.
+    """
+
+    n_dims: int
+    terms: tuple[np.ndarray, np.ndarray, np.ndarray]
+    floor: float
+
+    def penalty(self, length: float, sigma: float) -> np.ndarray:
+        """Return the penalty matrix at ``(length, sigma)``.
+
+        Parameters
+        ----------
+        length : float
+            Length scale ``ell``.
+        sigma : float
+            Marginal SD.
+
+        Returns
+        -------
+        penalty : np.ndarray, shape (n_coefficients, n_coefficients)
+        """
+        d = self.n_dims
+        combined = (
+            length ** (-d) * self.terms[0]
+            + 2.0 * length ** (2 - d) * self.terms[1]
+            + length ** (4 - d) * self.terms[2]
+        )
+        penalty = np.diag(combined) if combined.ndim == 1 else combined.copy()
+        penalty[1:, 1:] += self.floor * np.eye(len(penalty) - 1)
+        return np.asarray(penalty / sigma**2)
+
+
+def _prior_terms(
+    basis: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
+    environment: Environment,
+    predict_matrix: np.ndarray,
+) -> _PriorTerms:
+    """Return the prior's terms on ``basis``, as ``rate_map_penalty_matrix`` builds it."""
+    if isinstance(basis, EigenmodeBasis):
+        n_columns = basis.modes.shape[1]
+        n_dims, effective_volumes = _varying_volumes(environment)
+        eigenvalues, _ = _eigenmode_eigenbasis(environment, n_columns)
+        _, _, bin_sizes = environment_graph(environment)
+        scaled = (
+            _whittle_matern_scale(n_dims, 1.0)
+            * float(effective_volumes[np.argmax(bin_sizes)])
+            * np.concatenate([[0.0], np.ones(n_columns - 1)])
+        )
+        lam = np.concatenate([[0.0], eigenvalues[1:n_columns]])
+        return _PriorTerms(n_dims, (scaled, scaled * lam, scaled * lam**2), 0.0)
+    recorded: list[int] = []
+
+    def unit_weights(n_dims: int) -> list[tuple[float, float, float]]:
+        recorded.append(n_dims)
+        return [(1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)]
+
+    first, second, third = _spline_prior_terms(environment, basis, unit_weights, 1.0)
+    return _PriorTerms(
+        recorded[0],
+        (first, second, third),
+        1e-6 * log_rate_prior_l2_penalty(predict_matrix, 1.0),
+    )
+
+
+def _length_bounds(
+    basis: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
+    environment: Environment,
+) -> tuple[float, float]:
+    """REML search interval for ``ell``: half the basis resolution to twice the extent."""
+    if isinstance(basis, TrackGraphBasis):
+        return 0.5 * _narrowest_knot_interval(basis), 2.0 * float(
+            np.sum(basis.edge_lengths)
+        )
+    if isinstance(basis, TensorSplineBasis):
+        positions = np.asarray(basis.basis_positions, dtype=np.float64)
+        return 0.5 * _narrowest_knot_interval(basis), 2.0 * float(
+            np.max(np.ptp(positions, axis=0))
+        )
+    n_dims, effective_volumes = _varying_volumes(environment)
+    centers = environment.place_bin_centers_[environment.is_track_interior_flat_]
+    resolution = (float(np.sum(effective_volumes)) / basis.modes.shape[1]) ** (
+        1.0 / max(n_dims, 1)
+    )
+    return 0.5 * resolution, 2.0 * float(np.max(np.ptp(centers, axis=0)))
+
+
+def select_log_rate_prior(
+    prepared: PreparedRateMapBasis,
+    environment: Environment,
+    cell_event_counts: np.ndarray,
+    log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+) -> LogRatePriorSelection:
+    """Select the smoothness prior's length and SD by restricted likelihood.
+
+    Minimizes, over ``(ell, sigma)``, the Laplace approximation to the
+    negative restricted log likelihood of the rate maps, pooled over maps
+    (one prior for all), as ``sorted_spikes_mrf`` selects its penalty::
+
+        sum_k [ -loglik_k(beta_k) + beta_k^T P beta_k
+                + 1/2 log|H_k + 2 P| ] - n_maps / 2 log|2 P_+|
+        + rate * sigma
+
+    with ``beta_k`` the penalized fit of map ``k`` at ``P = P(ell, sigma)``
+    (``rate_map_penalty_matrix``), ``H_k`` its data Hessian and ``P_+`` the
+    block of the penalized (non-intercept) coefficients. The last term is an
+    exponential prior on ``sigma`` with ``P(sigma > log_rate_prior_std) =
+    0.05``. ``log(ell)`` is searched from half the basis resolution (its
+    narrowest knot interval, or for eigenmodes the interior volume per column)
+    to twice the environment's extent, and ``log(sigma)`` from
+    ``log_rate_prior_std / 1000`` to ``100 log_rate_prior_std``: a 5 x 5 grid,
+    then Nelder-Mead from its best point, to 0.01 in each log and 0.05 nats.
+    The selection is logged at INFO level.
+
+    Parameters
+    ----------
+    prepared : PreparedRateMapBasis
+        Basis, position cells and exposure (``prepare_rate_map_basis``).
+    environment : Environment
+        The environment the basis is defined on.
+    cell_event_counts : np.ndarray, shape (n_maps, n_position_cells)
+        Weighted event counts summed into each position cell.
+    log_rate_prior_std : float, optional
+        Scale of the prior on ``sigma``, in nats, by default
+        ``GLM_LOG_RATE_PRIOR_STD``.
+
+    Returns
+    -------
+    selection : LogRatePriorSelection
+
+    Raises
+    ------
+    ValidationError
+        If no candidate gives finite, positive definite penalized Hessians.
+    """
+    _validate_log_rate_prior_std(log_rate_prior_std)
+    basis = prepared.emission_design_info
+    predict_matrix = np.asarray(prepared.emission_predict_matrix, dtype=np.float64)
+    terms = _prior_terms(basis, environment, predict_matrix)
+    design = np.asarray(prepared.emission_design_matrix, dtype=np.float32)
+    counts = np.asarray(cell_event_counts, dtype=np.float64)
+    exposure = np.asarray(prepared.cell_exposure, dtype=np.float64)
+    n_maps = counts.shape[0]
+    rate = -np.log(_SIGMA_PRIOR_TAIL) / log_rate_prior_std
+    length_bounds = np.log(_length_bounds(basis, environment))
+    sigma_bounds = np.log([log_rate_prior_std / 1000.0, 100.0 * log_rate_prior_std])
+    warm: dict[str, np.ndarray | None] = {"coefficients": None}
+
+    def objective(theta: np.ndarray) -> float:
+        length, sigma = np.exp(theta)
+        penalty = terms.penalty(float(length), float(sigma))
+        coefficients = np.asarray(
+            _fit_poisson_regressions(
+                design,
+                counts,
+                exposure,
+                0.0,
+                penalty_matrix=penalty,
+                rate_floor=RATE_EPS_HZ,
+                initial_coefficients=warm["coefficients"],
+                max_steps=None,
+                warn_on_nonconvergence=False,
+            ),
+            dtype=np.float64,
+        )
+        if not np.all(np.isfinite(coefficients)):
+            return np.inf
+        warm["coefficients"] = coefficients
+        log_likelihood, hessian = poisson_log_likelihood_and_hessian(
+            design, counts, exposure, coefficients, RATE_EPS_HZ
+        )
+        try:
+            factor = np.linalg.cholesky(hessian + 2.0 * penalty)
+            prior_factor = np.linalg.cholesky(2.0 * penalty[1:, 1:])
+        except np.linalg.LinAlgError:
+            return np.inf
+        value = (
+            float(
+                np.sum(
+                    -log_likelihood
+                    + np.einsum("kp,pq,kq->k", coefficients, penalty, coefficients)
+                )
+            )
+            + float(np.sum(np.log(np.diagonal(factor, axis1=-2, axis2=-1))))
+            - n_maps * float(np.sum(np.log(np.diag(prior_factor))))
+            + rate * float(sigma)
+        )
+        return value if np.isfinite(value) else np.inf
+
+    log_lengths = np.linspace(length_bounds[0], length_bounds[1], 7)[1:-1]
+    log_sigmas = np.log(log_rate_prior_std) + np.log(2.0) * np.arange(-3, 2)
+    grid = [
+        np.array([log_length, log_sigma])
+        for log_length in log_lengths
+        for log_sigma in log_sigmas
+    ]
+    values = [objective(theta) for theta in grid]
+    if not np.any(np.isfinite(values)):
+        msg = "REML found no smoothness prior with a finite restricted likelihood"
+        raise ValidationError(
+            msg,
+            expected="positive definite penalized Hessians for some (ell, sigma)",
+            got="non-finite objective at every starting candidate",
+        )
+    start = grid[int(np.argmin(values))]
+    # An explicit simplex half a grid step wide: the default scales with the
+    # start's coordinates and collapses along one that is 0 (sigma = 1).
+    steps = 0.5 * np.array([log_lengths[1] - log_lengths[0], np.log(2.0)])
+    result = scipy.optimize.minimize(
+        objective,
+        start,
+        method="Nelder-Mead",
+        bounds=[tuple(length_bounds), tuple(sigma_bounds)],
+        options={
+            "xatol": _REML_X_TOL,
+            "fatol": _REML_F_TOL,
+            "maxiter": _REML_MAX_ITER,
+            "initial_simplex": np.vstack([start, start + np.diag(steps)]),
+        },
+    )
+    length, sigma = (float(value) for value in np.exp(result.x))
+    selection = LogRatePriorSelection(length, sigma, float(result.fun))
+    logger.info(
+        "REML selected log_rate_smoothness_length=%.4g, log_rate_prior_std=%.4g "
+        "(objective %.6g, %d evaluations)",
+        length,
+        sigma,
+        selection.reml_objective,
+        result.nfev + len(grid),
+    )
+    return selection
