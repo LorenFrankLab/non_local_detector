@@ -545,6 +545,96 @@ class TestProbeMarkMixtureMath:
             np.testing.assert_allclose(blocked, single, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("whitened", [True, False])
+def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened):
+    """The device M-step of a full-support full-covariance mixture is the
+    float64 host M-step up to float32 rounding: same weights, means and
+    covariances with the same variance floor (1 for whitened marks, otherwise
+    ``mark_reg_covar``, which binds here), components in their own support
+    order, and a component left without mass keeps its previous parameters."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _device_spikes,
+        _mark_m_step,
+        _mark_m_step_full_device,
+    )
+
+    rng = np.random.default_rng(31)
+    n_spikes, n_ch, n_comp = 9000, 6, 5
+    centers = rng.normal(0.0, 8.0, (n_comp, n_ch))
+    labels = rng.integers(n_comp - 1, size=n_spikes)  # the last component gets no mass
+    marks = centers[labels] + rng.normal(size=(n_spikes, n_ch)) * rng.uniform(
+        0.5, 3.0, n_ch
+    )
+    resp_l = rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.3
+    resp_l[np.arange(n_spikes), labels] += 0.7
+    resp_r = np.roll(resp_l, 1, axis=0)
+    resp_l[:, -1] = 0.0
+    resp_r[:, -1] = 0.0
+    left_share = rng.uniform(0.0, 1.0, n_spikes)
+    right_share = 1.0 - left_share
+    support = np.array([rng.permutation(n_ch) for _ in range(n_comp)], dtype=np.int32)
+    previous = ProbeMarkMixture(
+        weights=np.full(n_comp, 1.0 / n_comp),
+        means=rng.normal(size=(n_comp, n_ch)),
+        basis=np.tile(np.eye(n_ch), (n_comp, 1, 1)),
+        basis_variances=np.full((n_comp, n_ch), 2.0),
+        support_indices=support,
+        support_mask=np.ones((n_comp, n_ch), dtype=bool),
+        noise_variance=np.ones(n_ch),
+        background_mean=np.zeros(n_ch),
+        noise_whitener=np.eye(n_ch) if whitened else None,
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=np.zeros(n_comp, dtype=np.int32),
+    )
+    mark_reg_covar = 2.5  # above the smallest within-component variances
+    variance_floor = 1.0 if whitened else mark_reg_covar
+
+    total = left_share + right_share
+    gamma = left_share[:, None] * resp_l + right_share[:, None] * resp_r
+    expected = _mark_m_step(
+        marks,
+        total,
+        gamma / total[:, None],
+        previous,
+        covariance_rank=None,
+        mark_reg_covar=mark_reg_covar,
+    )
+    if not whitened:
+        assert np.any(np.isclose(expected.basis_variances, mark_reg_covar))
+    spikes = _device_spikes(
+        marks,
+        np.zeros(n_spikes, dtype=np.int64),
+        np.zeros(n_spikes, dtype=np.int64),
+        left_share,
+        right_share,
+        np.zeros(n_spikes),
+    )
+    got = _mark_m_step_full_device(
+        spikes,
+        resp_l.astype(np.float32),
+        resp_r.astype(np.float32),
+        previous,
+        variance_floor=variance_floor,
+    )
+
+    def covariances(mix):
+        return np.einsum("kcr,kr,kdr->kcd", mix.basis, mix.basis_variances, mix.basis)
+
+    # Observed float32 rounding: weights 1.2e-7 relative, means 1.0e-6 (scale
+    # 9.8), covariances 5.3e-5 (scale 73), eigenvalues 1.0e-5 relative.
+    np.testing.assert_allclose(got.weights, expected.weights, rtol=1e-6)
+    np.testing.assert_allclose(got.means, expected.means, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(
+        covariances(got), covariances(expected), rtol=0, atol=5e-4
+    )
+    np.testing.assert_allclose(got.basis_variances, expected.basis_variances, rtol=1e-4)
+    # The massless component keeps its previous parameters.
+    np.testing.assert_array_equal(got.means[-1], previous.means[-1])
+    np.testing.assert_array_equal(got.basis[-1], previous.basis[-1])
+
+
 @pytest.mark.integration
 class TestNestedLimitAndJointEM:
     """Exact nested limit against mark GLM, EM monotonicity, and overlapping units."""

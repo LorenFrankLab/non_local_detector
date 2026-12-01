@@ -43,6 +43,7 @@ sub-linear scoring on Neuropixels-scale component counts.
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import warnings
 from collections.abc import Sequence
@@ -1732,6 +1733,163 @@ def _weighted_full_support_moments(
     return means, covariances
 
 
+@jax.jit
+def _full_moments_device(
+    marks: jax.Array,
+    left_share: jax.Array,
+    right_share: jax.Array,
+    resp_left: jax.Array,
+    resp_right: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Responsibility-weighted moments of every component, two-pass, on the device.
+
+    Parameters
+    ----------
+    marks : jax.Array, shape (n_blocks, block, n_channels)
+        float32 whitened marks in E-step blocks (zero-share padding rows).
+    left_share, right_share : jax.Array, shape (n_blocks, block)
+        Each spike's weight on its bracketing samples.
+    resp_left, resp_right : jax.Array, shape (n_blocks, block, n_components)
+        E-step responsibilities at the bracketing samples.
+
+    Returns
+    -------
+    mass : jax.Array, shape (n_components,)
+    means : jax.Array, shape (n_components, n_channels)
+    eigenvalues : jax.Array, shape (n_components, n_channels)
+        Ascending eigenvalues of each component's weighted covariance.
+    eigenvectors : jax.Array, shape (n_components, n_channels, n_channels)
+        Matching eigenvectors (columns), in channel order.
+    """
+    highest = jax.lax.Precision.HIGHEST
+    n_comp = resp_left.shape[2]
+    n_ch = marks.shape[2]
+
+    def gamma(i: jax.Array) -> jax.Array:
+        return (
+            left_share[i][:, None] * resp_left[i]
+            + right_share[i][:, None] * resp_right[i]
+        )
+
+    def first_pass(
+        carry: tuple[jax.Array, jax.Array], i: jax.Array
+    ) -> tuple[tuple[jax.Array, jax.Array], None]:
+        mass, first = carry
+        g = gamma(i)
+        return (
+            mass + jnp.sum(g, axis=0),
+            first + jnp.matmul(g.T, marks[i], precision=highest),
+        ), None
+
+    blocks = jnp.arange(marks.shape[0])
+    (mass, first), _ = jax.lax.scan(
+        first_pass,
+        (jnp.zeros(n_comp, marks.dtype), jnp.zeros((n_comp, n_ch), marks.dtype)),
+        blocks,
+    )
+    safe_mass = jnp.maximum(mass, jnp.asarray(1e-30, marks.dtype))
+    means = first / safe_mass[:, None]
+
+    def second_pass(scatter: jax.Array, i: jax.Array) -> tuple[jax.Array, None]:
+        # Deviations from each component's own mean: no cancellation.
+        dev = marks[i][:, None, :] - means[None, :, :]  # (block, K, C)
+        weighted = gamma(i)[:, :, None] * dev
+        return scatter + jnp.einsum(
+            "bkc,bkd->kcd", weighted, dev, precision=highest
+        ), None
+
+    scatter, _ = jax.lax.scan(
+        second_pass, jnp.zeros((n_comp, n_ch, n_ch), marks.dtype), blocks
+    )
+    cov = scatter / safe_mass[:, None, None]
+    cov = 0.5 * (cov + jnp.swapaxes(cov, 1, 2))
+    eigenvalues, eigenvectors = jnp.linalg.eigh(cov)
+    return mass, means, eigenvalues, eigenvectors
+
+
+def _mark_m_step_full_device(
+    spikes: _DeviceSpikes,
+    resp_left: np.ndarray,
+    resp_right: np.ndarray,
+    previous: ProbeMarkMixture,
+    *,
+    variance_floor: float,
+) -> ProbeMarkMixture:
+    """Mark M-step of a full-support full-covariance mixture on the device.
+
+    The same update as ``_mark_m_step`` in that case (weights, means and the
+    full covariance of each component with eigenvalues floored at
+    ``variance_floor``; a component without responsibility mass keeps its
+    previous parameters), computed from the E-step's device-resident spikes
+    and the E-step's float32 responsibilities (uploaded one electrode at a
+    time, so the device holds no run's responsibilities between steps) in
+    float32 instead of host float64.
+
+    Parameters
+    ----------
+    spikes : _DeviceSpikes
+        The electrode's E-step spikes.
+    resp_left, resp_right : np.ndarray, shape (n_spikes, n_components)
+        The E-step's responsibilities at each spike's bracketing samples.
+    previous : ProbeMarkMixture
+        The current mixture: full support, full-rank basis, no heavy tails.
+    variance_floor : float
+        Smallest covariance eigenvalue: 1 for whitened marks (the measured
+        noise), otherwise ``mark_reg_covar``, as in ``_mark_m_step``.
+
+    Returns
+    -------
+    mixture : ProbeMarkMixture
+    """
+    n_comp, n_ch = previous.n_components, previous.n_channels
+    block = spikes.marks[0].shape[0]
+    n_blocks = len(spikes.marks)
+    # Zero-share blocks pad the count to a power of two, so electrodes and
+    # runs of similar size share one compiled kernel.
+    extra = (1 << max(n_blocks - 1, 0).bit_length()) - n_blocks
+
+    def stacked(arrays: list[jax.Array]) -> jax.Array:
+        out = jnp.stack(arrays)
+        return jnp.pad(out, [(0, extra)] + [(0, 0)] * (out.ndim - 1))
+
+    def blocked(resp: np.ndarray) -> jax.Array:
+        rows = (n_blocks + extra) * block - resp.shape[0]
+        return jnp.pad(jnp.asarray(resp, jnp.float32), ((0, rows), (0, 0))).reshape(
+            n_blocks + extra, block, n_comp
+        )
+
+    mass, means, eigenvalues, eigenvectors = _full_moments_device(
+        stacked(spikes.marks),
+        stacked(spikes.left_share),
+        stacked(spikes.right_share),
+        blocked(resp_left),
+        blocked(resp_right),
+    )
+    mass = np.asarray(mass, dtype=np.float64)
+    means = np.asarray(means, dtype=np.float64)
+    eigenvalues = np.maximum(np.asarray(eigenvalues, dtype=np.float64), variance_floor)
+    eigenvectors = np.asarray(eigenvectors, dtype=np.float64)
+
+    new_means = previous.means.copy()
+    basis = previous.basis.copy()
+    basis_var = previous.basis_variances.copy()
+    for k in np.flatnonzero(mass > _MIN_RESPONSIBILITY_MASS):
+        support = previous.support_indices[k]
+        order = np.argsort(eigenvalues[k])[::-1]
+        new_means[k] = means[k, support]
+        basis[k] = eigenvectors[k][np.ix_(support, order)]
+        basis_var[k] = eigenvalues[k, order]
+    weights = np.maximum(mass, 1e-12)
+    return dataclasses.replace(
+        previous,
+        weights=weights / weights.sum(),
+        means=new_means,
+        basis=basis,
+        basis_variances=basis_var,
+        noise_variance=np.ones(n_ch, dtype=np.float64),
+    )
+
+
 def _mark_m_step(
     marks_whitened: np.ndarray,
     weights: np.ndarray,
@@ -2493,6 +2651,21 @@ class _EMRun:
                 nats / max(float(self._val_data["spikes"]), 1.0)
             )
 
+    def _device_m_step_applies(self, mixture: ProbeMarkMixture) -> bool:
+        """Whether ``_mark_m_step_full_device`` can compute this mixture's M-step.
+
+        It covers the full-support full-covariance case without heavy tails.
+        """
+        return (
+            mixture.all_full_support
+            and mixture.tail_df is None
+            and mixture.basis_rank == mixture.n_channels
+            and (
+                self.covariance_rank is None
+                or self.covariance_rank >= mixture.n_channels
+            )
+        )
+
     def step(self, *, max_glm_steps: int | None, warn_glm: bool) -> None:
         """Apply one generalized-EM M-step (marks + warm-started GLM rate maps)."""
         if not self.fitted:
@@ -2516,9 +2689,40 @@ class _EMRun:
                 mark_reg_covar=self.mark_reg_covar,
             )
 
-        self.fitted = _map_in_threads(
-            mark_step, self.events, self._responsibilities, self.fitted
+        # On CPU the threaded float64 host M-step is faster (RS58 scale, 11
+        # electrodes: 0.4-0.6 s against 3.1 s per step), so the device M-step
+        # runs only where the E-step's spikes live on an accelerator.
+        on_accelerator = all(
+            device.platform != "cpu"
+            for spikes in self.device_spikes
+            for device in spikes.marks[0].devices()
         )
+        if on_accelerator and all(
+            self._device_m_step_applies(mixture) for mixture in self.fitted
+        ):
+            self.fitted = [
+                _mark_m_step_full_device(
+                    spikes,
+                    resp_l,
+                    resp_r,
+                    mixture,
+                    variance_floor=(
+                        1.0
+                        if mixture.noise_whitener is not None
+                        else self.mark_reg_covar
+                    ),
+                )
+                for spikes, (resp_l, resp_r), mixture in zip(
+                    self.device_spikes,
+                    self._responsibilities,
+                    self.fitted,
+                    strict=True,
+                )
+            ]
+        else:
+            self.fitted = _map_in_threads(
+                mark_step, self.events, self._responsibilities, self.fitted
+            )
         for fit_idx, electrode in enumerate(self.fitted_indices):
             self.mark_mixtures[electrode] = self.fitted[fit_idx]
         self._fit_rate_maps(
