@@ -994,24 +994,38 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
 
 @pytest.mark.integration
 def test_clusterless_mark_glm_smoothness_length_roundtrip(tmp_path, track_1d):
-    """Opt-in log_rate_smoothness_length threads cleanly through mark GLM and .nld."""
+    """Opt-in log_rate_smoothness_length reaches the mark GLM's rate maps
+    (they differ from the ridge fit's) and survives an .nld round trip."""
     from non_local_detector import ClusterlessDecoder
 
     time, position = track_1d["time"], track_1d["position"]
-    dec = ClusterlessDecoder(
-        environments=track_1d["environment"],
-        clusterless_algorithm="clusterless_mark_glm",
-        clusterless_algorithm_params={
-            "n_mark_components": 8,
-            "log_rate_smoothness_length": 15.0,
-            "disable_progress_bar": True,
-        },
-    ).fit(
-        position_time=time,
-        position=position,
-        spike_times=track_1d["spike_times"],
-        spike_waveform_features=track_1d["features"],
+
+    def fit(**params):
+        return ClusterlessDecoder(
+            environments=track_1d["environment"],
+            clusterless_algorithm="clusterless_mark_glm",
+            clusterless_algorithm_params={
+                "n_mark_components": 8,
+                "disable_progress_bar": True,
+                **params,
+            },
+        ).fit(
+            position_time=time,
+            position=position,
+            spike_times=track_1d["spike_times"],
+            spike_waveform_features=track_1d["features"],
+        )
+
+    dec = fit(log_rate_smoothness_length=15.0)
+    ridge = fit()
+    smooth_maps = next(iter(dec.encoding_model_.values()))["rate_coefficients"]
+    ridge_maps = next(iter(ridge.encoding_model_.values()))["rate_coefficients"]
+    largest_change = max(
+        float(np.max(np.abs(np.asarray(a) - np.asarray(b))))
+        for a, b in zip(smooth_maps, ridge_maps, strict=True)
+        if a is not None
     )
+    assert largest_change > 1e-2
     path = tmp_path / "smooth_mark_glm.nld"
     dec.save_model(path)
     reloaded = ClusterlessDecoder.load_model(path)
