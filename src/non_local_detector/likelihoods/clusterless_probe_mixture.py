@@ -2955,12 +2955,8 @@ def fit_clusterless_probe_mixture_encoding_model(
         ``shank_order`` names the shank of each electrode (required for more
         than one shank), or None (dense full-group support: every component
         spans every channel). Coordinates are in micrometers. Local supports
-        are what keep the fit affordable on very many contacts, but they cost
-        information where full support is affordable: on a 31-contact polymer
-        shank with 26-40 um pitch and measured noise covariances, full support
-        (None) scored 4.8 and 2.9 nats/s more than the default 260 um radius
-        (with the 16-contact ``max_local_channels`` cap, which bound on the
-        26 um shanks) on two held-out blocks (64 components, full covariance).
+        keep the fit affordable on very many contacts but cost some position
+        information where full support is affordable.
     noise_covariances : sequence of array_like or None, or None, optional
         Optional per-electrode measured channel noise covariance matrices (each
         shape ``(n_channels, n_channels)`` SPD with condition number at most
@@ -2970,21 +2966,12 @@ def fit_clusterless_probe_mixture_encoding_model(
         of each referenced group or regularize the covariance. Effectively
         required for multi-contact shanks: without it the shared residual
         variance is learned from the spikes and absorbs correlated noise and
-        neighbouring units' amplitudes. On a 31-contact polymer shank the fit
-        without it lost 4.0 nats/s of held-out information to
-        ``clusterless_mark_glm``, and with covariances measured from
-        spike-free samples it gained 10.9-20.7 nats/s, so a fit warns
-        (``ParameterWarning``, once) when an electrode with more than 4
-        channels has none.
+        neighbouring units' amplitudes, so a fit warns (``ParameterWarning``,
+        once) when an electrode with more than 4 channels has none.
     neighborhood_radius : float or None, optional
         Physical contact radius for each component's local support ``S_k``, in
         micrometers. By default None (260 um, ``DEFAULT_NEIGHBORHOOD_RADIUS_UM``),
-        a physical distance rather than a multiple of the pitch. On the shank
-        above, the no-geometry fit drew its position information from within
-        about 130 um of each component's peak; 3x the pitch (78 um at 26 um)
-        cost 17-22 nats/s against full support, 200 um 6-9 and 260 um 3-5
-        (``max_local_channels`` at its default of 16 contacts, which bound at
-        260 um on the 26 um shanks).
+        a physical distance rather than a multiple of the pitch.
     max_local_channels : int or None, optional
         Maximum contacts in each component's local support ``S_k``, by default
         16. None keeps all contacts within ``neighborhood_radius``.
@@ -3008,9 +2995,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         spike collisions, and overlapping MUA, while preserving exact
         normalization and exponential ``No-Spike`` tail dominance on every
         ray. A finite scale mixture is not a Student-t: its far tails are
-        Gaussian (those of its widest scale). On real data ``tail_df=5``
-        lowered held-out information on both datasets tried (by 7.2 nats/s on
-        a 31-contact polymer probe and 2.6 nats/s on tetrodes).
+        Gaussian (those of its widest scale).
     n_mark_components : int, optional
         Initial components per electrode, by default 64. Without tiling it
         is an upper bound. With ``contact_positions`` an electrode wider than
