@@ -727,10 +727,17 @@ class TestNestedLimitAndJointEM:
         self, rate_map_basis, monkeypatch
     ):
         """The warm-started EM refits take the smoothness prior, and the EM
-        objective subtracts it, so generalized EM stays monotone."""
-        from non_local_detector.likelihoods.sorted_spikes_glm import (
-            PreparedRateMapBasis,
-        )
+        objective subtracts it, so generalized EM stays monotone.
+
+        The objective's penalty is measured, not recomputed: at the fit's final
+        coefficients, doubling the penalty matrix lowers the recorded objective
+        by exactly one more ``sum_k beta_k^T P beta_k`` per spike weight. An
+        objective that left the prior out, or used the ridge instead, would not
+        move.
+        """
+        from dataclasses import replace
+
+        from non_local_detector.likelihoods import clusterless_probe_mixture
 
         rec = _make_dense_probe_recording(
             n_channels=12, n_units=4, duration=12.0, seed=2
@@ -755,29 +762,37 @@ class TestNestedLimitAndJointEM:
             )
 
         ridge = fit()
-        penalties: list[tuple[float, float]] = []
-        coefficient_penalty = PreparedRateMapBasis.coefficient_penalty
+        runs = []
+        evaluate = clusterless_probe_mixture._EMRun.evaluate
 
-        def recorded(self, coefficients):
-            value = coefficient_penalty(self, coefficients)
-            beta = np.asarray(coefficients, dtype=np.float64)
-            assert self.penalty_matrix is not None
-            penalties.append(
-                (value, float(np.einsum("kp,pq,kq->", beta, self.penalty_matrix, beta)))
-            )
-            return value
+        def recording_evaluate(self):
+            runs.append(self)
+            evaluate(self)
 
-        monkeypatch.setattr(PreparedRateMapBasis, "coefficient_penalty", recorded)
+        monkeypatch.setattr(
+            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
+        )
         smooth = fit(log_rate_smoothness_length=30.0)
 
         trace = smooth["em_diagnostics"]["train_log_likelihood"]
         assert len(trace) == 9
         assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone EM trace: {trace}"
-        # One penalty per E-step: the prior's quadratic form at the coefficients.
-        assert len(penalties) == len(trace)
-        for value, quadratic_form in penalties:
-            assert value > 0.0
-            assert value == pytest.approx(quadratic_form, rel=1e-12)
+
+        run = runs[-1]
+        penalty_matrix = run.prepared.penalty_matrix
+        assert penalty_matrix is not None
+        beta = np.asarray(run.coefficients, dtype=np.float64)
+        quadratic_form = float(np.einsum("kp,pq,kq->", beta, penalty_matrix, beta))
+        assert quadratic_form > 0.0
+        evaluate(run)
+        objective = run.train_log_likelihood[-1]
+        run.prepared = replace(run.prepared, penalty_matrix=2.0 * penalty_matrix)
+        evaluate(run)
+        drop = objective - run.train_log_likelihood[-1]
+        np.testing.assert_allclose(
+            drop, quadratic_form / max(run.total_spike_weight, 1.0), rtol=1e-6
+        )
+
         smooth_coef = np.asarray(smooth["rate_coefficients"][0])
         ridge_coef = np.asarray(ridge["rate_coefficients"][0])
         assert (
