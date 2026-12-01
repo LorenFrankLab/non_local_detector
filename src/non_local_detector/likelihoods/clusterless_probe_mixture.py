@@ -50,7 +50,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -72,6 +72,7 @@ from non_local_detector.exceptions import (
     ParameterWarning,
     ValidationError,
 )
+from non_local_detector.likelihoods import rate_map_prior
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
@@ -129,6 +130,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
+    _validate_penalty_matrix,
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
@@ -2318,7 +2320,7 @@ class _EMRun:
         init_kwargs: dict[str, Any],
         emission_knot_spacing: float,
         log_rate_prior_std: float,
-        log_rate_smoothness_length: float | None,
+        log_rate_smoothness_length: float | Literal["reml"] | None,
         rate_map_basis: RateMapBasis,
         n_rate_map_modes: int | None,
         covariance_rank: int | None,
@@ -2330,6 +2332,9 @@ class _EMRun:
         self.covariance_rank = covariance_rank
         self.mark_reg_covar = mark_reg_covar
         weight_sum = float(exposure_weights.sum())
+        # With "reml" the prior is selected on the iteration-0 rate maps
+        # (``start``); until then the basis carries the ridge.
+        reml = rate_map_prior.is_reml(log_rate_smoothness_length)
         self.prepared = prepare_rate_map_basis(
             environment,
             environment.place_bin_edges_,
@@ -2338,9 +2343,16 @@ class _EMRun:
             exposure_weights[support.indices],
             emission_knot_spacing=emission_knot_spacing,
             log_rate_prior_std=log_rate_prior_std,
-            log_rate_smoothness_length=log_rate_smoothness_length,
+            log_rate_smoothness_length=(
+                None if reml else cast("float | None", log_rate_smoothness_length)
+            ),
             rate_map_basis=rate_map_basis,
             n_rate_map_modes=n_rate_map_modes,
+        )
+        self._environment = environment
+        self._reml_prior_std = log_rate_prior_std if reml else None
+        self.log_rate_prior_selection: rate_map_prior.LogRatePriorSelection | None = (
+            None
         )
 
         self.mark_mixtures: list[ProbeMarkMixture | None] = []
@@ -2492,6 +2504,8 @@ class _EMRun:
         # Iteration 0: exact two-stage fit (position-free mark responsibilities,
         # identical on both bracketing endpoints).
         init_resp = [(r0, r0) for _, _, r0, _, _ in initial]
+        if self._reml_prior_std is not None and self.fitted:
+            self._select_log_rate_prior(init_resp)
         self._fit_rate_maps(init_resp, warm_start=False, max_steps=None, warn=True)
         self.train_log_likelihood: list[float] = []
         self.validation_nats: list[float] = []
@@ -2554,6 +2568,43 @@ class _EMRun:
             )
         zeros = np.zeros(len(left), dtype=np.int64)
         return zeros, zeros
+
+    def _select_log_rate_prior(
+        self, responsibilities: list[tuple[np.ndarray, np.ndarray]]
+    ) -> None:
+        """Select the smoothness prior by REML and fix it for the rest of EM.
+
+        The prior is chosen once, from the soft counts of ``responsibilities``,
+        so every M-step refits under the same penalty and the generalized-EM
+        objective stays fixed.
+        """
+        cell_counts = _soft_cell_counts(
+            self.events,
+            responsibilities,
+            self.prepared.sample_cells,
+            self.prepared.n_position_cells,
+        )
+        selection = rate_map_prior.select_log_rate_prior(
+            self.prepared,
+            self._environment,
+            cell_counts,
+            cast(float, self._reml_prior_std),
+        )
+        predict_matrix = np.asarray(self.prepared.emission_predict_matrix)
+        penalty_matrix = _validate_penalty_matrix(
+            rate_map_prior.rate_map_penalty_matrix(
+                self.prepared.emission_design_info,
+                self._environment,
+                predict_matrix,
+                selection.log_rate_smoothness_length,
+                selection.log_rate_prior_std,
+            ),
+            predict_matrix.shape[1],
+        )
+        self.prepared = dataclasses.replace(
+            self.prepared, penalty_matrix=penalty_matrix, l2_penalty=0.0
+        )
+        self.log_rate_prior_selection = selection
 
     def _fit_rate_maps(
         self,
@@ -2923,7 +2974,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     em_glm_steps: int = 2,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-    log_rate_smoothness_length: float | None = None,
+    log_rate_smoothness_length: float | Literal["reml"] | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
@@ -3057,7 +3108,13 @@ def fit_clusterless_probe_mixture_encoding_model(
         2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`.
         Every EM refit of the rate maps uses it and the EM objective
-        subtracts it.
+        subtracts it. ``"reml"`` selects ``ell`` and the SD together by
+        restricted maximum likelihood, pooled over components, with
+        ``log_rate_prior_std`` the scale of an exponential prior on the SD
+        (see
+        :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`),
+        once per EM run on its iteration-0 rate maps; the selection then stays
+        fixed through EM and is recorded in ``em_diagnostics``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
         or more without a track graph and ``"spline"`` otherwise (on a track
@@ -3107,6 +3164,9 @@ def fit_clusterless_probe_mixture_encoding_model(
     validate_positive_int("em_glm_steps", em_glm_steps)
     validate_positive_int("covariance_rank", covariance_rank, allow_none=True)
     tail_df = _validate_tail_df(tail_df)
+    rate_map_prior.validate_penalty_options(
+        None, log_rate_smoothness_length, allow_reml=True
+    )
     validate_positive_int("max_local_channels", max_local_channels, allow_none=True)
     n_em_iterations = _validate_nonnegative_int("n_em_iterations", n_em_iterations)
     em_validation_blocks = _validate_nonnegative_int(
@@ -3396,6 +3456,15 @@ def fit_clusterless_probe_mixture_encoding_model(
     else:
         summed_gpi = np.zeros(len(interior_place_bin_centers), dtype=np.float32)
 
+    em_diagnostics: dict[str, Any] = {
+        "n_iterations": int(actual_iterations),
+        "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
+        "validation_log_likelihood": [float(v) for v in validation_trace],
+    }
+    if full_run.log_rate_prior_selection is not None:
+        em_diagnostics["log_rate_prior_selection"] = (
+            full_run.log_rate_prior_selection._asdict()
+        )
     return {
         "algorithm": "clusterless_probe_mixture",
         "environment": environment,
@@ -3412,11 +3481,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "disable_progress_bar": disable_progress_bar,
         "rate_units": "Hz",
         "encoding_exposure_seconds": float(exposure_weights.sum()),
-        "em_diagnostics": {
-            "n_iterations": int(actual_iterations),
-            "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
-            "validation_log_likelihood": [float(v) for v in validation_trace],
-        },
+        "em_diagnostics": em_diagnostics,
     }
 
 

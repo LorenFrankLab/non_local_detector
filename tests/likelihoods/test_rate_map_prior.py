@@ -16,7 +16,8 @@ from scipy.special import gamma, kv
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import rate_map_prior
+from non_local_detector.likelihoods import rate_map_prior, sorted_spikes_glm
+from non_local_detector.likelihoods.common import RATE_EPS_HZ
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     TensorSplineBasis,
     fit_sorted_spikes_glm_encoding_model,
@@ -423,3 +424,291 @@ def test_smoothness_length_accepts_real_scalars(value):
 def test_smoothness_length_rejects_everything_else(value):
     with pytest.raises(ValidationError, match="log_rate_smoothness_length"):
         rate_map_prior.validate_smoothness_length(value)
+
+
+# --- Selecting the prior by restricted maximum likelihood ---------------------
+
+
+def _prepared_cells(environment, position, counts, dt, knot_spacing, **kwargs):
+    """The cached basis and the counts summed into its position cells."""
+    centers = environment.place_bin_centers_[environment.is_track_interior_flat_]
+    prepared = sorted_spikes_glm.prepare_rate_map_basis(
+        environment,
+        environment.place_bin_edges_,
+        jnp.asarray(centers),
+        position,
+        np.full(len(position), dt),
+        emission_knot_spacing=knot_spacing,
+        **kwargs,
+    )
+    cell_counts = np.stack(
+        [
+            np.bincount(
+                prepared.sample_cells, weights=row, minlength=prepared.n_position_cells
+            )
+            for row in counts
+        ]
+    )
+    return prepared, cell_counts
+
+
+def _matern_fields(grid, n_fields, length, sigma, rng):
+    """Draws of a Matern field of smoothness 2 - d/2 at ``grid``."""
+    n_dims = grid.shape[1]
+    distance = np.linalg.norm(grid[:, None] - grid[None], axis=-1)
+    covariance = sigma**2 * _matern_correlation(
+        np.maximum(distance, 1e-12), 2.0 - n_dims / 2.0, length
+    )
+    covariance[distance == 0] = sigma**2
+    factor = np.linalg.cholesky(covariance + 1e-8 * np.eye(len(grid)))
+    return factor @ rng.standard_normal((len(grid), n_fields))
+
+
+@pytest.mark.integration
+def test_reml_recovers_the_smoothness_of_matern_fields():
+    """Ten cells whose log-rates are independent draws of a 1-D Matern field
+    (l = 10 cm, sigma = 1) over a 200 cm track, sampled for 600 s: REML picks
+    both parameters within 25%."""
+    rng = np.random.default_rng(0)
+    dt = 0.02
+    n_samples = 30_000
+    sweep = 100.0 - 100.0 * np.cos(2.0 * np.pi * np.arange(n_samples) * dt / 8.0)
+    position = np.clip(sweep + rng.normal(0.0, 0.5, n_samples), 0.0, 200.0)[:, None]
+    environment = _grid(200.0, 2.0)
+    grid = environment.place_bin_centers_[environment.is_track_interior_flat_]
+    fields = _matern_fields(grid, 10, 10.0, 1.0, rng)  # (n_bins, n_cells)
+    nearest = np.argmin(np.abs(position - grid[:, 0]), axis=1)
+    counts = rng.poisson(3.0 * np.exp(fields[nearest].T) * dt).astype(float)
+    prepared, cell_counts = _prepared_cells(environment, position, counts, dt, 2.5)
+
+    selection = rate_map_prior.select_log_rate_prior(prepared, environment, cell_counts)
+    assert abs(np.log(selection.log_rate_smoothness_length / 10.0)) < np.log(1.25)
+    assert abs(np.log(selection.log_rate_prior_std / 1.0)) < np.log(1.25)
+    assert np.isfinite(selection.reml_objective)
+
+
+def _box_trajectory(time):
+    """A Lissajous path over a 50 cm box that leaves most bins unvisited."""
+    return np.column_stack(
+        [
+            25.0 + 23.0 * np.sin(0.13 * time) * np.cos(0.05 * time),
+            25.0 + 23.0 * np.cos(0.11 * time) * np.sin(0.06 * time),
+        ]
+    )
+
+
+def _box_fit(environment, position, counts, prepared, cell_counts, **prior):
+    """Coefficients of each cell with the ridge or the given prior."""
+    if "log_rate_smoothness_length" not in prior:
+        penalty = None
+    else:
+        penalty = rate_map_prior.rate_map_penalty_matrix(
+            prepared.emission_design_info,
+            environment,
+            np.asarray(prepared.emission_predict_matrix),
+            prior["log_rate_smoothness_length"],
+            prior["log_rate_prior_std"],
+        )
+    return np.asarray(
+        sorted_spikes_glm.fit_poisson_regressions(
+            prepared.emission_design_matrix,
+            cell_counts,
+            prepared.cell_exposure,
+            l2_penalty=prepared.l2_penalty,
+            penalty_matrix=penalty,
+            rate_floor=RATE_EPS_HZ,
+        ),
+        dtype=np.float64,
+    )
+
+
+def _unvisited_peak(fit, length, sigma):
+    """Highest fitted rate in the unvisited bins under the given prior."""
+    environment, position, counts, prepared, cell_counts, unvisited = fit
+    coefficients = _box_fit(
+        environment,
+        position,
+        counts,
+        prepared,
+        cell_counts,
+        log_rate_smoothness_length=length,
+        log_rate_prior_std=sigma,
+    )
+    predict = np.asarray(prepared.emission_predict_matrix, dtype=np.float64)
+    return float(np.exp(predict @ coefficients[0])[unvisited].max())
+
+
+@pytest.mark.integration
+def test_reml_reduces_the_unvisited_overshoot_of_long_fixed_lengths():
+    """One 9 cm, 10 Hz field in a 50 cm box sampled for 60 s along a path that
+    misses the field's center, over ten spike draws. A fixed 60 cm length at
+    sigma = 2 puts a peak far above the field in the unvisited bins; the REML
+    choice (sigma selected with the length) puts a lower one in every draw,
+    and lower than a fixed 20 cm length's on the median. It still extrapolates
+    the field into the hole (no likelihood of the visited bins sees there), so
+    it does not reach the ridge's or a short length's peak."""
+    time = np.arange(3000) * 0.02
+    position = _box_trajectory(time)
+    environment = Environment(place_bin_size=5.0).fit_place_grid(
+        position, infer_track_interior=False
+    )
+    occupancy = np.histogramdd(position, bins=environment.edges_)[0].ravel()[
+        environment.is_track_interior_flat_
+    ]
+    unvisited = occupancy == 0
+
+    def rate(points):
+        return 10.0 * np.exp(-np.sum((points - 25.0) ** 2, axis=1) / (2 * 9.0**2)) + 0.3
+
+    peaks = []
+    for seed in range(10):
+        counts = np.random.default_rng(seed).poisson(rate(position) * 0.02)
+        counts = counts[np.newaxis].astype(float)
+        prepared, cell_counts = _prepared_cells(
+            environment, position, counts, 0.02, 7.07
+        )
+        fit = (environment, position, counts, prepared, cell_counts, unvisited)
+        selection = rate_map_prior.select_log_rate_prior(
+            prepared, environment, cell_counts
+        )
+        peaks.append(
+            [
+                _unvisited_peak(
+                    fit,
+                    selection.log_rate_smoothness_length,
+                    selection.log_rate_prior_std,
+                ),
+                _unvisited_peak(fit, 20.0, 2.0),
+                _unvisited_peak(fit, 60.0, 2.0),
+            ]
+        )
+    reml, fixed_20, fixed_60 = np.asarray(peaks).T
+    assert np.all(reml < fixed_60)
+    assert np.median(reml) < np.median(fixed_20)
+
+
+@pytest.mark.integration
+def test_reml_predicts_held_out_spikes_better_than_fixed_choices():
+    """Ten cells with 9 cm fields in the sparsely sampled 50 cm box: the REML
+    choice predicts a second 60 s of the path at least as well as the ridge and
+    a fixed 20 cm, sigma = 2 prior."""
+    rng = np.random.default_rng(5)
+    time = np.arange(3000) * 0.02
+    position = _box_trajectory(time)
+    environment = Environment(place_bin_size=5.0).fit_place_grid(
+        position, infer_track_interior=False
+    )
+    centers = rng.uniform(8.0, 42.0, (10, 2))
+
+    def rate(points):
+        distance2 = np.sum((points[:, None] - centers[None]) ** 2, axis=-1)
+        return 10.0 * np.exp(-distance2 / (2 * 9.0**2)) + 0.3
+
+    counts = rng.poisson(rate(position) * 0.02).T.astype(float)
+    held_out_position = _box_trajectory(time + 7.3)
+    held_out_counts = rng.poisson(rate(held_out_position) * 0.02).T
+    prepared, cell_counts = _prepared_cells(environment, position, counts, 0.02, 7.07)
+    held_out_design = np.asarray(
+        make_spline_predict_matrix(prepared.emission_design_info, held_out_position),
+        dtype=np.float64,
+    )
+
+    def held_out_log_likelihood(**prior):
+        coefficients = _box_fit(
+            environment, position, counts, prepared, cell_counts, **prior
+        )
+        rates = np.exp(coefficients @ held_out_design.T)
+        return float(np.sum(held_out_counts * np.log(rates) - 0.02 * rates))
+
+    selection = rate_map_prior.select_log_rate_prior(prepared, environment, cell_counts)
+    reml = held_out_log_likelihood(
+        log_rate_smoothness_length=selection.log_rate_smoothness_length,
+        log_rate_prior_std=selection.log_rate_prior_std,
+    )
+    assert reml >= held_out_log_likelihood()
+    assert reml >= held_out_log_likelihood(
+        log_rate_smoothness_length=20.0, log_rate_prior_std=2.0
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("model", ["sorted_spikes_glm", "clusterless_mark_glm"])
+def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
+    """``log_rate_smoothness_length="reml"`` fits exactly what passing the
+    selected length and SD does."""
+    from non_local_detector.likelihoods.clusterless_mark_glm import (
+        fit_clusterless_mark_glm_encoding_model,
+    )
+
+    time, position, spike_times, _ = _fine_knot_recording()
+    environment = Environment(
+        place_bin_size=2.5, position_range=((0.0, 100.0),)
+    ).fit_place_grid(position, infer_track_interior=False)
+    selections = []
+    select = rate_map_prior.select_log_rate_prior
+
+    def recorded(*args, **kwargs):
+        selections.append(select(*args, **kwargs))
+        return selections[-1]
+
+    monkeypatch.setattr(rate_map_prior, "select_log_rate_prior", recorded)
+
+    def fit(**prior):
+        if model == "sorted_spikes_glm":
+            encoding = fit_sorted_spikes_glm_encoding_model(
+                time,
+                position,
+                spike_times,
+                environment,
+                emission_knot_spacing=5.0,
+                disable_progress_bar=True,
+                **prior,
+            )
+            return [np.asarray(encoding["coefficients"])]
+        marks = [np.random.default_rng(2).normal(60.0, 5.0, (len(spike_times[0]), 4))]
+        encoding = fit_clusterless_mark_glm_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            environment,
+            n_mark_components=2,
+            emission_knot_spacing=5.0,
+            disable_progress_bar=True,
+            **prior,
+        )
+        return [np.asarray(c) for c in encoding["rate_coefficients"] if c is not None]
+
+    reml = fit(log_rate_smoothness_length="reml")
+    (selection,) = selections
+    explicit = fit(
+        log_rate_smoothness_length=selection.log_rate_smoothness_length,
+        log_rate_prior_std=selection.log_rate_prior_std,
+    )
+    for a, b in zip(reml, explicit, strict=True):
+        np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.unit
+def test_reml_option_is_checked():
+    environment = _grid(100.0, 5.0)
+    position = np.linspace(0.0, 100.0, 200)[:, np.newaxis]
+    with pytest.raises(ValidationError, match="cannot both be set"):
+        fit_sorted_spikes_glm_encoding_model(
+            np.arange(200) * 0.02,
+            position,
+            [np.array([0.5, 1.0])],
+            environment,
+            l2_penalty=1.0,
+            log_rate_smoothness_length="reml",
+            disable_progress_bar=True,
+        )
+    with pytest.raises(ValidationError, match="log_rate_smoothness_length"):
+        fit_sorted_spikes_glm_encoding_model(
+            np.arange(200) * 0.02,
+            position,
+            [np.array([0.5, 1.0])],
+            environment,
+            log_rate_smoothness_length="REML",
+            disable_progress_bar=True,
+        )

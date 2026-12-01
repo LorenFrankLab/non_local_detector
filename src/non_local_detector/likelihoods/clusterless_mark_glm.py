@@ -39,7 +39,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, NamedTuple, TypeAlias, cast
+from typing import Any, Literal, NamedTuple, TypeAlias, cast
 
 import jax
 import jax.numpy as jnp
@@ -98,6 +98,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
+    _select_log_rate_prior,
     default_rate_map_basis,
     fit_rate_maps,
     glm_rates,
@@ -628,7 +629,7 @@ def fit_clusterless_mark_glm_encoding_model(
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
-    log_rate_smoothness_length: float | None = None,
+    log_rate_smoothness_length: float | Literal["reml"] | None = None,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
     encoding_time_range: ArrayLike | None = None,
@@ -704,6 +705,11 @@ def fit_clusterless_mark_glm_encoding_model(
         ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
         2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        ``"reml"`` selects ``ell`` and the SD together by restricted maximum
+        likelihood, pooled over components, with ``log_rate_prior_std`` the
+        scale of an exponential prior on the SD (see
+        :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`);
+        the fit is then the one at the selected values, which are logged.
     spike_block_size : int, optional
         Decode spikes scored per block at predict, by default 1000. Stored in
         the encoding model.
@@ -842,19 +848,37 @@ def fit_clusterless_mark_glm_encoding_model(
             )
         )
 
+    event_counts = _soft_cell_counts(spike_events)
+    n_maps = sum(event[0].n_components for event in spike_events)
+    basis_name = default_rate_map_basis(rate_map_basis, environment)
+    if isinstance(log_rate_smoothness_length, str):
+        log_rate_smoothness_length, log_rate_prior_std = _select_log_rate_prior(
+            environment,
+            interior_place_bin_centers,
+            encoding_positions,
+            event_counts,
+            exposure_weights[support.indices],
+            emission_knot_spacing=emission_knot_spacing,
+            log_rate_prior_std=log_rate_prior_std,
+            l2_penalty=None,
+            log_rate_smoothness_length=log_rate_smoothness_length,
+            n_maps=n_maps,
+            rate_map_basis=basis_name,
+            n_rate_map_modes=n_rate_map_modes,
+        )
     emission_design_info, coefficients, interior_rates = fit_rate_maps(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        _soft_cell_counts(spike_events),
+        event_counts,
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
-        rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
+        rate_map_basis=basis_name,
         n_rate_map_modes=n_rate_map_modes,
         log_rate_smoothness_length=log_rate_smoothness_length,
-        n_maps=sum(event[0].n_components for event in spike_events),
+        n_maps=n_maps,
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
     interior_rates = np.asarray(interior_rates)  # type: ignore[assignment]  # name reused for the host copy

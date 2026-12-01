@@ -800,6 +800,75 @@ class TestNestedLimitAndJointEM:
             or np.max(np.abs(smooth_coef - ridge_coef)) > 1e-2
         )
 
+    @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
+    def test_em_with_reml_prior_selects_once_and_stays_monotone(
+        self, rate_map_basis, monkeypatch
+    ):
+        """``log_rate_smoothness_length="reml"`` selects the prior once, on the
+        iteration-0 rate maps, and keeps it through EM: the EM objective is
+        then fixed, so it stays monotone, and every refit uses the selected
+        penalty."""
+        from non_local_detector.likelihoods import (
+            clusterless_probe_mixture,
+            rate_map_prior,
+        )
+
+        rec = _make_dense_probe_recording(
+            n_channels=12, n_units=4, duration=12.0, seed=2
+        )
+        selections = []
+        select = rate_map_prior.select_log_rate_prior
+
+        def recorded(*args, **kwargs):
+            selections.append(select(*args, **kwargs))
+            return selections[-1]
+
+        monkeypatch.setattr(rate_map_prior, "select_log_rate_prior", recorded)
+        runs = []
+        evaluate = clusterless_probe_mixture._EMRun.evaluate
+
+        def recording_evaluate(self):
+            runs.append(self)
+            evaluate(self)
+
+        monkeypatch.setattr(
+            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
+        )
+        model = fit_clusterless_probe_mixture_encoding_model(
+            rec["position_time"],
+            rec["position"],
+            rec["spike_times"],
+            rec["spike_waveform_features"],
+            rec["environment"],
+            n_mark_components=6,
+            covariance_rank=3,
+            max_local_channels=8,
+            n_em_iterations=8,
+            em_validation_blocks=0,
+            em_tol=-np.inf,
+            rate_map_basis=rate_map_basis,
+            log_rate_smoothness_length="reml",
+            disable_progress_bar=True,
+        )
+        (selection,) = selections
+        trace = model["em_diagnostics"]["train_log_likelihood"]
+        assert len(trace) == 9
+        assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone EM trace: {trace}"
+        assert model["em_diagnostics"]["log_rate_prior_selection"] == {
+            "log_rate_smoothness_length": selection.log_rate_smoothness_length,
+            "log_rate_prior_std": selection.log_rate_prior_std,
+            "reml_objective": selection.reml_objective,
+        }
+        prepared = runs[-1].prepared
+        expected = rate_map_prior.rate_map_penalty_matrix(
+            prepared.emission_design_info,
+            rec["environment"],
+            np.asarray(prepared.emission_predict_matrix),
+            selection.log_rate_smoothness_length,
+            selection.log_rate_prior_std,
+        )
+        np.testing.assert_allclose(prepared.penalty_matrix, expected, rtol=1e-12)
+
     def test_joint_em_improves_held_out_likelihood_for_overlapping_marks(self):
         env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)
         split = len(time) // 2

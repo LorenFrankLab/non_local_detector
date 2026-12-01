@@ -1441,6 +1441,92 @@ def _poisson_data_change_sums(
     )
 
 
+def _row_blocks(
+    design_matrix: np.ndarray, spikes: np.ndarray, weights: np.ndarray
+) -> tuple[jax.Array, jax.Array, jax.Array, int]:
+    """Pad the rows to whole blocks for ``_poisson_regression_sums``.
+
+    Parameters
+    ----------
+    design_matrix : np.ndarray, shape (n_time, n_coefficients)
+        float32 design.
+    spikes : np.ndarray, shape (n_cells, n_time)
+        float32 event mass per row and cell.
+    weights : np.ndarray, shape (n_time,)
+        float32 exposure per row.
+
+    Returns
+    -------
+    design : jax.Array, shape (n_padded, n_coefficients)
+    counts : jax.Array, shape (n_cells, n_padded)
+    exposure : jax.Array, shape (n_padded,)
+        The inputs with zero padding rows.
+    block_rows : int
+        Rows per block; bounds the per-block Hessian product.
+    """
+    n_cells = spikes.shape[0]
+    n_time, n_coefficients = design_matrix.shape
+    block_rows = int(
+        np.clip(_GLM_BLOCK_BYTES // (4 * max(n_cells, 1) * n_coefficients), 1, n_time)
+    )
+    n_padded = -(-n_time // block_rows) * block_rows
+    padding = n_padded - n_time
+    design = jnp.asarray(np.pad(design_matrix, ((0, padding), (0, 0))))
+    counts = jnp.asarray(np.pad(spikes, ((0, 0), (0, padding))))
+    exposure = jnp.asarray(np.pad(weights, (0, padding)))
+    return design, counts, exposure, block_rows
+
+
+def poisson_log_likelihood_and_hessian(
+    design_matrix: np.ndarray | jax.Array,
+    spikes: np.ndarray,
+    weights: np.ndarray,
+    coefficients: np.ndarray | jax.Array,
+    rate_floor: float = EPS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Each cell's Poisson log likelihood and its negated Hessian.
+
+    The data term and curvature ``fit_poisson_regressions`` optimizes, at
+    ``coefficients``, summed over rows on the device in float32.
+
+    Parameters
+    ----------
+    design_matrix : np.ndarray, shape (n_time, n_coefficients)
+        Design matrix shared by all cells.
+    spikes : np.ndarray, shape (n_cells, n_time)
+        Event mass per row and cell.
+    weights : np.ndarray, shape (n_time,)
+        Per-row exposure weight.
+    coefficients : np.ndarray, shape (n_cells, n_coefficients)
+        Coefficients of each cell.
+    rate_floor : float, optional
+        Lower bound on the rate, by default ``EPS``.
+
+    Returns
+    -------
+    log_likelihood : np.ndarray, shape (n_cells,)
+        ``sum_i [spikes_i * log(rate_i) - weights_i * rate_i]``, in float64.
+    hessian : np.ndarray, shape (n_cells, n_coefficients, n_coefficients)
+        ``sum_i weights_i * rate_i * x_i x_i^T`` over rows above the floor,
+        in float64.
+    """
+    spikes = np.asarray(spikes, dtype=np.float32)
+    design, counts, exposure, block_rows = _row_blocks(
+        np.asarray(design_matrix, dtype=np.float32),
+        spikes,
+        np.asarray(weights, dtype=np.float32),
+    )
+    data, _, hessian = _poisson_regression_sums(
+        design,
+        counts,
+        exposure,
+        jnp.asarray(coefficients, dtype=jnp.float32),
+        rate_floor,
+        block_rows=block_rows,
+    )
+    return np.asarray(data, dtype=np.float64), np.asarray(hessian, dtype=np.float64)
+
+
 def fit_poisson_regressions(
     design_matrix: np.ndarray | jax.Array,
     spikes: np.ndarray,
@@ -1562,7 +1648,7 @@ def _fit_poisson_regressions(
     spikes = np.asarray(spikes, dtype=np.float32)
     weights = np.asarray(weights, dtype=np.float32)
     n_cells = spikes.shape[0]
-    n_time, n_coefficients = design_matrix.shape
+    n_coefficients = design_matrix.shape[1]
     penalty_mat = penalty_matrix
 
     # Zero total exposure means no training coverage at all, so the rate is
@@ -1597,14 +1683,7 @@ def _fit_poisson_regressions(
             raise ValidationError(msg)
         coefficients = init.astype(np.float32).astype(np.float64)
 
-    block_rows = int(
-        np.clip(_GLM_BLOCK_BYTES // (4 * max(n_cells, 1) * n_coefficients), 1, n_time)
-    )
-    n_padded = -(-n_time // block_rows) * block_rows
-    padding = n_padded - n_time
-    design = jnp.asarray(np.pad(design_matrix, ((0, padding), (0, 0))))
-    counts = jnp.asarray(np.pad(spikes, ((0, 0), (0, padding))))
-    exposure = jnp.asarray(np.pad(weights, (0, padding)))
+    design, counts, exposure, block_rows = _row_blocks(design_matrix, spikes, weights)
     penalized = np.ones(n_coefficients)
     penalized[0] = 0.0
 
@@ -2400,6 +2479,98 @@ def fit_prepared_rate_maps(
     return coefficients, interior_rates
 
 
+def _select_log_rate_prior(
+    environment: Environment,
+    interior_place_bin_centers: jax.Array,
+    encoding_positions: np.ndarray,
+    event_counts: np.ndarray | Callable[[np.ndarray, int], np.ndarray],
+    exposure: np.ndarray,
+    *,
+    emission_knot_spacing: float,
+    log_rate_prior_std: float,
+    l2_penalty: float | None,
+    log_rate_smoothness_length: str,
+    n_maps: int,
+    rate_map_basis: RateMapBasis = "spline",
+    n_rate_map_modes: int | None = None,
+) -> tuple[float, float]:
+    """Resolve ``log_rate_smoothness_length="reml"`` before a rate-map fit.
+
+    Builds the fit's basis and position cells with ``prepare_rate_map_basis``
+    and selects the prior with
+    :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`.
+
+    Parameters
+    ----------
+    environment : Environment
+        The environment of the fit.
+    interior_place_bin_centers : jax.Array, shape (n_interior_bins, n_position_dims)
+        Centers of the interior place bins.
+    encoding_positions : np.ndarray, shape (n_samples, n_position_dims)
+        Position of each encoding sample; linear position on a track graph.
+    event_counts : np.ndarray, shape (n_maps, n_samples), or callable
+        As ``fit_rate_maps`` takes it.
+    exposure : np.ndarray, shape (n_samples,)
+        Weighted exposure of each sample, in seconds.
+    emission_knot_spacing : float
+        Spacing of the spline knots in position units.
+    log_rate_prior_std : float
+        Scale of the prior on the SD, in nats.
+    l2_penalty : float or None
+        Must be None.
+    log_rate_smoothness_length : str
+        ``"reml"``.
+    n_maps : int
+        Number of rate maps.
+    rate_map_basis : {"spline", "eigenmodes"}, optional
+        The log-rate basis, by default ``"spline"``.
+    n_rate_map_modes : int, optional
+        Number of eigenmode columns, by default as many as the spline basis has.
+
+    Returns
+    -------
+    log_rate_smoothness_length : float
+        Selected length scale, in position units.
+    log_rate_prior_std : float
+        Selected marginal SD, in nats.
+    """
+    # Imported here: rate_map_prior imports the basis classes from this module.
+    from non_local_detector.likelihoods import rate_map_prior
+
+    rate_map_prior.validate_penalty_options(
+        l2_penalty, log_rate_smoothness_length, allow_reml=True
+    )
+    prepared = prepare_rate_map_basis(
+        environment,
+        environment.place_bin_edges_,
+        interior_place_bin_centers,
+        encoding_positions,
+        exposure,
+        emission_knot_spacing=emission_knot_spacing,
+        rate_map_basis=rate_map_basis,
+        n_rate_map_modes=n_rate_map_modes,
+    )
+    if not n_maps:
+        cell_counts = np.zeros((0, prepared.n_position_cells))
+    elif callable(event_counts):
+        cell_counts = event_counts(prepared.sample_cells, prepared.n_position_cells)
+    else:
+        cell_counts = np.stack(
+            [
+                np.bincount(
+                    prepared.sample_cells,
+                    weights=row,
+                    minlength=prepared.n_position_cells,
+                )
+                for row in event_counts
+            ]
+        )
+    selection = rate_map_prior.select_log_rate_prior(
+        prepared, environment, cell_counts, log_rate_prior_std
+    )
+    return selection.log_rate_smoothness_length, selection.log_rate_prior_std
+
+
 class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
     """The encoding model ``fit_sorted_spikes_glm_encoding_model`` returns.
 
@@ -2424,7 +2595,7 @@ def fit_sorted_spikes_glm_encoding_model(
     l2_penalty: float | None = None,
     disable_progress_bar: bool = False,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-    log_rate_smoothness_length: float | None = None,
+    log_rate_smoothness_length: float | Literal["reml"] | None = None,
     encoding_time_range: ArrayLike | None = None,
     valid_position_intervals: ArrayLike | None = None,
     _encoding_support: EncodingSupport | None = None,
@@ -2490,6 +2661,11 @@ def fit_sorted_spikes_glm_encoding_model(
         ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
         2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        ``"reml"`` selects ``ell`` and the SD together by restricted maximum
+        likelihood, pooled over neurons, with ``log_rate_prior_std`` the scale
+        of an exponential prior on the SD (see
+        :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`);
+        the fit is then the one at the selected values, which are logged.
         Mutually exclusive with ``l2_penalty``.
     encoding_time_range : array_like, shape (2,), optional
         Acquisition start/stop in seconds, replacing the outer bounds of the
@@ -2555,12 +2731,26 @@ def fit_sorted_spikes_glm_encoding_model(
     # The spline is defined on the track's 1-D bin edges, as the KDE fits and
     # the prediction path use linear position.
     encoding_positions = environment.decoding_position(position[support.indices])
+    event_counts = _spike_cell_counts(support, spike_times, weights)
+    if isinstance(log_rate_smoothness_length, str):
+        log_rate_smoothness_length, log_rate_prior_std = _select_log_rate_prior(
+            environment,
+            interior_place_bin_centers,
+            encoding_positions,
+            event_counts,
+            exposure_weights[support.indices],
+            emission_knot_spacing=emission_knot_spacing,
+            log_rate_prior_std=log_rate_prior_std,
+            l2_penalty=l2_penalty,
+            log_rate_smoothness_length=log_rate_smoothness_length,
+            n_maps=len(spike_times),
+        )
     emission_design_info, coefficients, interior_rates = fit_rate_maps(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        _spike_cell_counts(support, spike_times, weights),
+        event_counts,
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
