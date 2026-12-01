@@ -61,6 +61,7 @@ from typing import Any, Literal, NamedTuple, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
+import scipy.sparse
 from numpy.typing import ArrayLike
 from scipy.special import logsumexp
 
@@ -3035,28 +3036,23 @@ def _accumulate_cell_counts(
 ) -> np.ndarray:
     """Accumulate split-position soft spike counts onto cells, shape ``(K, n_cells)``."""
     resp_r = resp_left if resp_right is None else resp_right
-    n_comp = resp_left.shape[1]
-    counts = np.zeros((n_comp, n_cells), dtype=np.float64)
-    if resp_left.shape[0] == 0:
-        return counts
-    l_ok = (left_pos >= 0) & (left_share > 0.0)
-    r_ok = (right_pos >= 0) & (right_share > 0.0)
-    left_cells = sample_cells[left_pos[l_ok]]
-    right_cells = sample_cells[right_pos[r_ok]]
-    ls = left_share[l_ok]
-    rs = right_share[r_ok]
-    for k in range(n_comp):
-        c_k = np.zeros(n_cells, dtype=np.float64)
-        if left_cells.size:
-            c_k += np.bincount(
-                left_cells, weights=ls * resp_left[l_ok, k], minlength=n_cells
-            )
-        if right_cells.size:
-            c_k += np.bincount(
-                right_cells, weights=rs * resp_r[r_ok, k], minlength=n_cells
-            )
-        counts[k] = c_k
-    return counts
+    n_spikes, n_comp = resp_left.shape
+    counts = np.zeros((n_cells, n_comp), dtype=np.float64)
+    for pos, share, resp in (
+        (left_pos, left_share, resp_left),
+        (right_pos, right_share, resp_r),
+    ):
+        inside = (pos >= 0) & (share > 0.0)
+        if not np.any(inside):
+            continue
+        # Sparse (n_cells, n_spikes) share matrix: one product sums every
+        # component's responsibility-weighted shares per cell.
+        spread = scipy.sparse.csr_matrix(
+            (share[inside], (sample_cells[pos[inside]], np.flatnonzero(inside))),
+            shape=(n_cells, n_spikes),
+        )
+        counts += spread @ resp
+    return counts.T
 
 
 def _fold_training_spikes(
