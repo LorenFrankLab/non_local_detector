@@ -2318,6 +2318,7 @@ class _EMRun:
         init_kwargs: dict[str, Any],
         emission_knot_spacing: float,
         log_rate_prior_std: float,
+        log_rate_smoothness_length: float | None,
         rate_map_basis: RateMapBasis,
         n_rate_map_modes: int | None,
         covariance_rank: int | None,
@@ -2337,6 +2338,7 @@ class _EMRun:
             exposure_weights[support.indices],
             emission_knot_spacing=emission_knot_spacing,
             log_rate_prior_std=log_rate_prior_std,
+            log_rate_smoothness_length=log_rate_smoothness_length,
             rate_map_basis=rate_map_basis,
             n_rate_map_modes=n_rate_map_modes,
         )
@@ -2624,10 +2626,8 @@ class _EMRun:
             np.asarray(self.cell_rates, dtype=np.float64).sum(axis=1)
             @ np.asarray(self.prepared.cell_exposure, dtype=np.float64)
         )
-        l2_term = self.prepared.l2_penalty * float(
-            np.sum(np.asarray(self.coefficients[:, 1:], dtype=np.float64) ** 2)
-        )
-        penalized_ll = spike_ll - expected_count - l2_term
+        penalty = self.prepared.coefficient_penalty(self.coefficients)
+        penalized_ll = spike_ll - expected_count - penalty
         self.train_log_likelihood.append(
             penalized_ll / max(self.total_spike_weight, 1.0)
         )
@@ -2923,6 +2923,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     em_glm_steps: int = 2,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    log_rate_smoothness_length: float | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
@@ -3047,6 +3048,16 @@ def fit_clusterless_probe_mixture_encoding_model(
     log_rate_prior_std : float, optional
         Prior SD (nats) of each component's log-rate deviation from baseline,
         by default ``GLM_LOG_RATE_PRIOR_STD``.
+    log_rate_smoothness_length : float, optional
+        Spatial correlation length scale, in position units, of a
+        Whittle-Matern graph-Laplacian smoothness prior on each component's
+        log-rate map, with marginal SD ``log_rate_prior_std``, by default None
+        (an uncoupled ridge prior). Every EM refit of the rate maps uses it and
+        the EM objective subtracts it. See
+        :func:`~non_local_detector.likelihoods.sorted_spikes_glm.log_rate_prior_smoothness_penalty`
+        (spline basis) and
+        :func:`~non_local_detector.likelihoods.sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty`
+        (eigenmodes).
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
         or more without a track graph and ``"spline"`` otherwise (on a track
@@ -3217,6 +3228,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "init_kwargs": init_kwargs,
         "emission_knot_spacing": emission_knot_spacing,
         "log_rate_prior_std": log_rate_prior_std,
+        "log_rate_smoothness_length": log_rate_smoothness_length,
         "rate_map_basis": default_rate_map_basis(rate_map_basis, environment),
         "n_rate_map_modes": n_rate_map_modes,
         "covariance_rank": covariance_rank,
