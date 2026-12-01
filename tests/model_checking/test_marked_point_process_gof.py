@@ -8,6 +8,7 @@ the rate or the marks are misspecified. The simulators compute the model's
 intensities independently of the code under test.
 """
 
+import dataclasses
 import functools
 import re
 
@@ -20,7 +21,10 @@ from scipy.special import logsumexp
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import fit_clusterless_kde_encoding_model
+from non_local_detector.likelihoods import (
+    _CLUSTERLESS_ALGORITHMS,
+    fit_clusterless_kde_encoding_model,
+)
 from non_local_detector.likelihoods.clusterless_diffusion import (
     fit_clusterless_diffusion_encoding_model,
     spatial_kernel_columns,
@@ -408,12 +412,17 @@ def test_transforms_reject_an_unknown_algorithm(transform, recorded):
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(
-    "algorithm", ["clusterless_mark_glm", "clusterless_probe_mixture"]
-)
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
-def test_transforms_name_an_unsupported_clusterless_algorithm(transform, algorithm):
+def test_transforms_name_an_unsupported_clusterless_algorithm(monkeypatch, transform):
     """A registered clusterless algorithm without transforms says so, up front."""
+    algorithm = "clusterless_kde"
+    monkeypatch.setitem(
+        _CLUSTERLESS_ALGORITHMS,
+        algorithm,
+        dataclasses.replace(
+            _CLUSTERLESS_ALGORITHMS[algorithm], electrode_intensity=None
+        ),
+    )
     time = np.linspace(0.0, 1.0, 11)
     with pytest.raises(
         ValueError, match=f"model checking does not support '{algorithm}'"

@@ -343,15 +343,14 @@ _CLUSTERLESS_ALGORITHMS: dict[str, ClusterlessLikelihoodAlgorithm] = {
         mark_reference_scale=clusterless_diffusion.mark_reference_scale,
         electrode_intensity="DiffusionElectrode",
     ),
-    # Model checking does not implement the mark GLM's intensity.
     "clusterless_mark_glm": ClusterlessLikelihoodAlgorithm(
         fit_clusterless_mark_glm_encoding_model,
         predict_clusterless_mark_glm_log_likelihood,
         ClusterlessMarkGLMEncodingModel,
         execution_settings=frozenset({"spike_block_size", "disable_progress_bar"}),
         mark_reference_scale=clusterless_mark_glm.mark_reference_scale,
+        electrode_intensity="MarkGLMElectrode",
     ),
-    # Model checking does not implement the probe mixture's intensity.
     # ``max_candidate_components`` is not an execution setting: below an
     # electrode's component count it changes the log likelihood.
     "clusterless_probe_mixture": ClusterlessLikelihoodAlgorithm(
@@ -360,6 +359,7 @@ _CLUSTERLESS_ALGORITHMS: dict[str, ClusterlessLikelihoodAlgorithm] = {
         ClusterlessProbeMixtureEncodingModel,
         execution_settings=frozenset({"spike_block_size", "disable_progress_bar"}),
         mark_reference_scale=clusterless_probe_mixture.mark_reference_scale,
+        electrode_intensity="ProbeMixtureElectrode",
     ),
 }
 

@@ -16,7 +16,10 @@ where ``Lambda(x)`` is the ground intensity in Hz at position ``x`` and
   spatial kernel ``H[x, b_i]`` from the spike's bin (clipped, cut and
   normalized heat-kernel columns) and zero where the decoder treats the
   occupancy as unresolved;
-- clusterless GMM: the joint mixture's components conditioned on ``x``.
+- clusterless GMM: the joint mixture's components conditioned on ``x``;
+- clusterless mark GLM and probe mixture: the mark mixture's components
+  weighted by their Poisson GLM rate maps at ``x``, ``sum_k lambda_k(x)
+  g_k(m)``.
 
 The goodness-of-fit transforms only need the operations below, evaluated with
 the decoder's own definitions. Each algorithm's registry record names its
@@ -27,24 +30,37 @@ the non-local likelihood does.
 """
 
 from collections.abc import Sequence
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 from numpy.typing import ArrayLike
 from scipy.special import logsumexp
 
 from non_local_detector.environment import Environment
+from non_local_detector.exceptions import ValidationError
+from non_local_detector.likelihoods.clusterless_mark_glm import MarkMixture
+from non_local_detector.likelihoods.clusterless_probe_mixture import (
+    ProbeMarkMixture,
+    _tail_scale_quadrature,
+)
 from non_local_detector.likelihoods.common import (
+    LOG_RATE_EPS_HZ,
     KDEModel,
     full_to_local_index,
     interior_bin_indices,
     kde_log_density,
+    snap_off_track_positions,
+)
+from non_local_detector.likelihoods.sorted_spikes_glm import (
+    make_spline_predict_matrix,
 )
 from non_local_detector.model_checking.conditional_marks import (
     GaussianMixtureConditionalCDF,
 )
 
 _BATCH = 512
+# Positions whose rate-map design rows are formed at once.
+_RATE_BLOCK = 1 << 16
 
 
 def _gaussian_log_kernel(
@@ -533,6 +549,237 @@ class GMMElectrode:
             "full",
             marks,
             feature_order,
+        )
+
+
+class ComponentGaussians(NamedTuple):
+    """Gaussians in raw mark units whose mixtures are the mark components.
+
+    Gaussian ``j`` belongs to mark component ``component[j]`` with weight
+    ``exp(log_weights[j])``; each component's weights sum to one.
+
+    Attributes
+    ----------
+    component : np.ndarray of int, shape (n_gaussians,)
+    log_weights : np.ndarray, shape (n_gaussians,)
+    means : np.ndarray, shape (n_gaussians, n_features)
+    covariances : np.ndarray, shape (n_gaussians, n_features, n_features)
+    """
+
+    component: np.ndarray
+    log_weights: np.ndarray
+    means: np.ndarray
+    covariances: np.ndarray
+
+
+class _RateMapMixtureElectrode:
+    """Shared machinery for mark mixtures with a Poisson GLM rate map per component.
+
+    The intensity is ``lambda(x, m) = sum_k lambda_k(x) g_k(m)`` and the
+    ground intensity ``Lambda(x) = sum_k lambda_k(x)``. At a position the rate
+    of component ``k`` is ``exp(B(x) beta_k)``, floored at the decoder's rate
+    floor, with ``B`` the fit's rate-map basis at ``x`` after moving
+    positions off the interior to the nearest interior bin center, as the
+    local likelihood evaluates it; at the interior bins it is the fit's
+    stored ``log_rate_maps``, which the non-local likelihood reads. Mark
+    densities ``g_k`` come from the fitted mixture's own float64
+    ``log_component_density``; the mark CDFs use the same components as
+    ``component_gaussians``. Subclasses build those Gaussians.
+
+    The background ``beta q(m)`` the decoder adds to every spike's intensity
+    is not part of the checked model, as for the other algorithms.
+    """
+
+    mixture: Any
+
+    def __init__(self, model: dict[str, Any], electrode: int) -> None:
+        mixture = model["mark_mixtures"][electrode]
+        if mixture is None:
+            msg = f"electrode {electrode} has no fitted encoding spikes"
+            raise ValueError(msg)
+        self.mixture = mixture
+        self.environment = model["environment"]
+        self.design_info = model["emission_design_info"]
+        # (n_components, n_basis)
+        self.coefficients = np.asarray(model["rate_coefficients"][electrode], float)
+        # (n_interior_bins, n_components)
+        self.log_rate_maps = np.asarray(model["log_rate_maps"][electrode], float)
+        self.bin_centers, self.full_to_local = _interior_bins(self.environment)
+        self.n_bins = len(self.bin_centers)
+        self.component_gaussians = self._component_gaussians()
+        self._conditional_cdf = GaussianMixtureConditionalCDF(
+            np.ones(len(self.component_gaussians.component)),
+            self.component_gaussians.means,
+            self.component_gaussians.covariances,
+            "full",
+        )
+
+    def _component_gaussians(self) -> ComponentGaussians:
+        raise NotImplementedError
+
+    def _log_rates(self, positions: np.ndarray) -> np.ndarray:
+        """Log rate of every component in Hz, shape (n_positions, n_components)."""
+        positions = snap_off_track_positions(positions, self.environment)
+        log_rates = np.empty((len(positions), len(self.coefficients)))
+        for first in range(0, len(positions), _RATE_BLOCK):
+            design = np.asarray(
+                make_spline_predict_matrix(
+                    self.design_info, positions[first : first + _RATE_BLOCK]
+                ),
+                float,
+            )
+            log_rates[first : first + _RATE_BLOCK] = design @ self.coefficients.T
+        return np.maximum(log_rates, LOG_RATE_EPS_HZ)
+
+    def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
+        return cast(np.ndarray, np.exp(self._log_rates(positions)).sum(axis=1))
+
+    def conditional_mark_cdf(
+        self,
+        positions: np.ndarray,
+        marks: np.ndarray,
+        feature_order: Sequence[int] | np.ndarray | None,
+    ) -> np.ndarray:
+        gaussians = self.component_gaussians
+        log_rates = self._log_rates(positions)
+
+        def log_weights(first: int, last: int) -> np.ndarray:
+            return cast(
+                np.ndarray,
+                log_rates[first:last][:, gaussians.component]
+                + gaussians.log_weights[None],
+            )
+
+        return self._conditional_cdf.transform(
+            marks, feature_order=feature_order, component_log_weights=log_weights
+        )
+
+    def bin_indices(self, positions: np.ndarray) -> np.ndarray:
+        return _require_interior_bins(self.environment, positions, self.full_to_local)
+
+    def log_intensity_at_bins(self, marks: np.ndarray) -> np.ndarray:
+        """``log sum_k lambda_k(b) g_k(m_i)``, shape (n_bins, n_marks)."""
+        return _log_matmul_exp(
+            self.log_rate_maps,
+            np.asarray(self.mixture.log_component_density(marks), float).T,
+        )
+
+    def time_integrated_mark_cdf(
+        self,
+        time_in_bins: np.ndarray,
+        marks: np.ndarray,
+        feature_order: Sequence[int] | np.ndarray | None,
+    ) -> np.ndarray:
+        """CDFs of ``Gamma(m) = sum_k (sum_b time(b) lambda_k(b)) g_k(m)``."""
+        gaussians = self.component_gaussians
+        with np.errstate(divide="ignore"):
+            log_time = np.log(time_in_bins)
+        log_mass = logsumexp(log_time[:, None] + self.log_rate_maps, axis=0)
+        return _log_weighted_mixture_cdf(
+            log_mass[gaussians.component] + gaussians.log_weights,
+            gaussians.means,
+            gaussians.covariances,
+            "full",
+            marks,
+            feature_order,
+        )
+
+
+class MarkGLMElectrode(_RateMapMixtureElectrode):
+    """Clusterless mark GLM: dense Gaussian mark components with GLM rate maps."""
+
+    mixture: MarkMixture
+
+    def _component_gaussians(self) -> ComponentGaussians:
+        # (m - mu) @ L is standard normal, so Sigma = (L L^T)^-1 = L^-T L^-1.
+        inverse = np.linalg.inv(np.asarray(self.mixture.precisions_cholesky, float))
+        covariances = np.swapaxes(inverse, 1, 2) @ inverse
+        n_components = self.mixture.n_components
+        return ComponentGaussians(
+            np.arange(n_components),
+            np.zeros(n_components),
+            np.asarray(self.mixture.means, float),
+            0.5 * (covariances + np.swapaxes(covariances, 1, 2)),
+        )
+
+
+class ProbeMixtureElectrode(_RateMapMixtureElectrode):
+    """Clusterless probe mixture: probe-localized components with GLM rate maps.
+
+    Component ``k`` is Gaussian in the noise-whitened coordinates
+    ``y = m W`` (``y = m`` without a whitener): on its contact support ``S_k``
+    with the fitted mean and covariance, and on every other channel
+    independent around ``background_mean`` with variance ``noise_variance``.
+    In raw mark units it is therefore one full-covariance Gaussian, with mean
+    ``mu_y W^-1`` and covariance ``W^-T Sigma_y W^-1``; its density includes
+    the whitener's Jacobian ``|det W|``, as the decoder's does.
+
+    With ``tail_df`` each component is a five-point Gaussian scale mixture,
+    exact as a Gaussian mixture only when the support spans every channel;
+    heavy tails on local supports scale each off-support channel
+    independently, so their mark CDFs are not available.
+
+    The transforms score every component: the fit's
+    ``max_candidate_components``, an approximation the decoder may apply,
+    gives an intensity whose mark integral is not the ground intensity, so it
+    has no marked point process to check.
+    """
+
+    mixture: ProbeMarkMixture
+
+    def _component_gaussians(self) -> ComponentGaussians:
+        mixture = self.mixture
+        if mixture.tail_df is not None and not mixture.all_full_support:
+            msg = (
+                "model checking does not support heavy-tailed probe mixture "
+                "components (tail_df) on local contact supports: each "
+                "off-support channel has its own scale mixture, so the "
+                "components have no Gaussian-mixture mark CDF"
+            )
+            raise ValidationError(
+                msg,
+                expected="tail_df=None, or every component spanning every channel",
+                got=f"tail_df={mixture.tail_df!r} with local contact supports",
+                hint="Refit with tail_df=None, or without contact_positions.",
+            )
+        n_components, n_channels = mixture.n_components, mixture.n_channels
+        std = np.sqrt(np.asarray(mixture.noise_variance, float))
+        means = np.tile(np.asarray(mixture.background_mean, float), (n_components, 1))
+        covariances = np.zeros((n_components, n_channels, n_channels))
+        covariances[:, np.arange(n_channels), np.arange(n_channels)] = std**2
+        for k in range(n_components):
+            on_support = mixture.support_mask[k]
+            channels = mixture.support_indices[k, on_support]
+            basis = np.asarray(mixture.basis[k, on_support], float)
+            # Standardized covariance (I - Q Q^T) + Q diag(lam) Q^T on S_k.
+            local = (
+                np.eye(channels.size)
+                + (basis * (np.asarray(mixture.basis_variances[k], float) - 1.0))
+                @ basis.T
+            )
+            means[k, channels] = mixture.means[k, on_support]
+            covariances[k][np.ix_(channels, channels)] = (
+                std[channels, None] * local * std[None, channels]
+            )
+        if mixture.noise_whitener is not None:
+            unwhitener = np.linalg.inv(np.asarray(mixture.noise_whitener, float))
+            means = means @ unwhitener
+            covariances = unwhitener.T @ covariances @ unwhitener
+        component = np.arange(n_components)
+        log_weights = np.zeros(n_components)
+        if mixture.tail_df is not None:
+            log_scale_weights, scales = _tail_scale_quadrature(mixture.tail_df)
+            component = np.repeat(component, scales.size)
+            log_weights = np.tile(log_scale_weights, n_components)
+            means = means[component]
+            covariances = (
+                covariances[component] / np.tile(scales, n_components)[:, None, None]
+            )
+        return ComponentGaussians(
+            component,
+            log_weights,
+            means,
+            0.5 * (covariances + np.swapaxes(covariances, 1, 2)),
         )
 
 
