@@ -161,8 +161,6 @@ _CANDIDATE_GATHER_ELEMENTS = 1 << 22
 # Minimum responsibility mass before a component keeps its previous parameters
 # during intermediate EM iterations.
 _MIN_RESPONSIBILITY_MASS = 1e-8
-# Default low-rank covariance rank per component on local support.
-DEFAULT_COVARIANCE_RANK = 4
 # Electrodes with more channels than this get a warning when fit without
 # measured noise covariances. On tetrodes (4 channels) every component's full
 # covariance spans all channels and the fit matched the mark GLM (j16: 87.3
@@ -2909,9 +2907,9 @@ def fit_clusterless_probe_mixture_encoding_model(
     noise_covariances: Sequence[ArrayLike | None] | None = None,
     neighborhood_radius: float | None = None,
     max_local_channels: int | None = DEFAULT_MAX_LOCAL_CHANNELS,
-    covariance_rank: int | None = DEFAULT_COVARIANCE_RANK,
+    covariance_rank: int | None = None,
     tail_df: float | None = None,
-    n_mark_components: int = 32,
+    n_mark_components: int = 64,
     mark_weight_concentration: float | None = None,
     mark_reg_covar: float = DEFAULT_GMM_REG_COVAR,
     mark_fit_max_spikes: int = 20_000,
@@ -2991,17 +2989,19 @@ def fit_clusterless_probe_mixture_encoding_model(
         Maximum contacts in each component's local support ``S_k``, by default
         16. None keeps all contacts within ``neighborhood_radius``.
     covariance_rank : int or None, optional
-        Low-rank factor dimension ``r`` per component on ``S_k``, by default 4.
-        An integer keeps the factor-analysis form ``Sigma_k = Psi + U_k
-        U_k^T`` with rank ``min(r, len(S_k))``, so on ``S_k`` the covariance
-        is never below the shared residual variance ``Psi``. None gives each
-        component an unconstrained full covariance on ``S_k``, floored only at
-        ``mark_reg_covar`` (1.0 in whitened units). The two agree when every
-        component spans every channel (no ``contact_positions``, or a
-        tetrode) and ``r`` is at least the channel count: both then fit the
-        unconstrained full covariance. On local supports, ``r >= len(S_k)``
-        keeps all ``len(S_k)`` factors but also the ``Psi`` floor, so it does
-        not behave like None.
+        None (the default) gives each component an unconstrained full
+        covariance on ``S_k``, floored only at ``mark_reg_covar`` (1.0 in
+        whitened units). An integer ``r`` keeps the factor-analysis form
+        ``Sigma_k = Psi + U_k U_k^T`` with rank ``min(r, len(S_k))``, so on
+        ``S_k`` the covariance is never below the shared residual variance
+        ``Psi``. On a 31-contact polymer probe with measured noise (five
+        held-out folds, 64 components) full covariance scored 3.4 to 4.6
+        nats/s above rank 12 and 4.4 to 7.6 above rank 8 on every fold. The
+        two agree when every component spans every channel (no
+        ``contact_positions``, or a tetrode) and ``r`` is at least the
+        channel count: both then fit the unconstrained full covariance. On
+        local supports, ``r >= len(S_k)`` keeps all ``len(S_k)`` factors but
+        also the ``Psi`` floor, so it does not behave like None.
     tail_df : float or None, optional
         Experimental. Heavy-tail degrees of freedom (must be strictly
         ``> 3.0`` when set, e.g. ``4.0``-``8.0``). When None (default), uses
@@ -3015,13 +3015,17 @@ def fit_clusterless_probe_mixture_encoding_model(
         lowered held-out information on both datasets tried (by 7.2 nats/s on
         a 31-contact polymer probe and 2.6 nats/s on tetrodes).
     n_mark_components : int, optional
-        Initial components per electrode, by default 32. Without tiling it
-        is an upper bound. With ``contact_positions`` an electrode wider than
-        one local neighborhood is split into probe tiles, and the components
-        are distributed across the tiles with spikes in proportion to their
-        spike weight, with at least 1 per tile, so an electrode with more
-        active tiles than ``n_mark_components`` starts with one component per
-        tile, more than ``n_mark_components``.
+        Initial components per electrode, by default 64. Without tiling it
+        is an upper bound. On a 31-contact polymer probe, 64 components with
+        full covariance scored 240.5 +/- 11.5 nats/s of held-out information
+        against 210.3 +/- 9.9 for 32 at rank 4 (higher on all five folds);
+        128 added 2.2 on two folds. On tetrodes 64 scored 0.8 nats/s above 32
+        (higher on three of five folds). With ``contact_positions`` an
+        electrode wider than one local neighborhood is split into probe
+        tiles, and the components are distributed across the tiles with
+        spikes in proportion to their spike weight, with at least 1 per tile,
+        so an electrode with more active tiles than ``n_mark_components``
+        starts with one component per tile, more than ``n_mark_components``.
     mark_weight_concentration : float or None, optional
         Dirichlet-process concentration for initialization, by default None.
     mark_reg_covar : float, optional
