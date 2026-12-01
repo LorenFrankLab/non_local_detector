@@ -82,7 +82,10 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     MarkMixture,
     fit_mark_mixture,
 )
-from non_local_detector.likelihoods.clusterless_probe_mixture import _map_in_threads
+from non_local_detector.likelihoods.clusterless_probe_mixture import (
+    _full_moments_device,
+    _map_in_threads,
+)
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
     add_background_only,
@@ -1193,6 +1196,89 @@ def _latent_mark_m_step(
         covariances, noise_variance, rank=covariance_rank
     )
     return weights, means, basis, basis_variances, noise_variance
+
+
+def _latent_mark_m_step_full_device(
+    spikes: _DeviceFoldSpikes,
+    z: list[jax.Array],
+    resp_left: list[jax.Array],
+    resp_right: list[jax.Array],
+    prev_means: np.ndarray,
+    prev_basis: np.ndarray,
+    prev_basis_variances: np.ndarray,
+    noise_variance: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Full-covariance latent mark M-step on the device.
+
+    The same update as ``_latent_mark_m_step`` with full covariance (weights,
+    means, and each component's covariance in ``noise_variance``-standardized
+    coordinates with eigenvalues clamped at 1; a component without
+    responsibility mass keeps its previous parameters), computed in float32
+    from the E-step's device-resident latent marks and responsibilities
+    instead of host float64.
+
+    Parameters
+    ----------
+    spikes : _DeviceFoldSpikes
+        The fold's E-step spikes (for their shares).
+    z : list of jax.Array, each shape (block, n_features)
+        The E-step's latent marks.
+    resp_left, resp_right : list of jax.Array, each shape (block, k_pad)
+        The E-step's responsibilities at each spike's bracketing samples.
+    prev_means : np.ndarray, shape (n_components, n_features)
+        Current component means.
+    prev_basis : np.ndarray, shape (n_components, n_features, n_features)
+        Current full-rank eigenvectors.
+    prev_basis_variances : np.ndarray, shape (n_components, n_features)
+        Current eigenvalues.
+    noise_variance : np.ndarray, shape (n_features,)
+        The latent variance floor, which is also the current
+        ``noise_variance`` of a full-covariance mixture.
+
+    Returns
+    -------
+    weights, means, basis, basis_variances, noise_variance : np.ndarray
+        The updated latent mixture, shaped as the inputs.
+    """
+    n_comp = prev_means.shape[0]
+    n_blocks = len(z)
+    # Zero-share blocks pad the count to a power of two, so folds and
+    # electrodes of similar size share one compiled kernel.
+    extra = (1 << max(n_blocks - 1, 0).bit_length()) - n_blocks
+
+    def stacked(arrays: list[jax.Array]) -> jax.Array:
+        out = jnp.stack(arrays)
+        return jnp.pad(out, [(0, extra)] + [(0, 0)] * (out.ndim - 1))
+
+    inv_sqrt_psi = jnp.asarray(1.0 / np.sqrt(noise_variance), dtype=jnp.float32)
+    mass, means_std, eigenvalues, eigenvectors = _full_moments_device(
+        stacked(z) * inv_sqrt_psi,
+        stacked(spikes.left_share),
+        stacked(spikes.right_share),
+        stacked(resp_left),
+        stacked(resp_right),
+    )
+    mass = np.asarray(mass, dtype=np.float64)[:n_comp]
+    means_std = np.asarray(means_std, dtype=np.float64)[:n_comp]
+    eigenvalues = np.asarray(eigenvalues, dtype=np.float64)[:n_comp]
+    eigenvectors = np.asarray(eigenvectors, dtype=np.float64)[:n_comp]
+
+    means = prev_means.copy()
+    basis = prev_basis.copy()
+    basis_variances = prev_basis_variances.copy()
+    sqrt_psi = np.sqrt(noise_variance)
+    for k in np.flatnonzero(mass > _MIN_RESPONSIBILITY_MASS):
+        order = np.argsort(eigenvalues[k])[::-1]
+        means[k] = means_std[k] * sqrt_psi
+        basis[k] = eigenvectors[k][:, order]
+        basis_variances[k] = np.maximum(eigenvalues[k, order], 1.0)
+    total_mass = float(np.sum(mass))
+    weights = (
+        mass / total_mass
+        if total_mass > 0.0
+        else np.full(n_comp, 1.0 / n_comp, dtype=np.float64)
+    )
+    return weights, means, basis, basis_variances, noise_variance.copy()
 
 
 # ---------------------------------------------------------------------------
@@ -2365,11 +2451,17 @@ class _DeviceFoldSpikes(NamedTuple):
     u: list[jax.Array]  # each (block, n_features) float32 standardized marks
     cells_left: list[jax.Array]  # each (block,) int32 position cell
     cells_right: list[jax.Array]
+    left_share: list[jax.Array]  # each (block,) float32, zero on padding rows
+    right_share: list[jax.Array]
     n_spikes: int
 
 
 def _device_fold_spikes(
-    u: np.ndarray, cells_left: np.ndarray, cells_right: np.ndarray
+    u: np.ndarray,
+    cells_left: np.ndarray,
+    cells_right: np.ndarray,
+    left_share: np.ndarray,
+    right_share: np.ndarray,
 ) -> _DeviceFoldSpikes:
     """Upload one fold's EM spikes once, split into E-step blocks.
 
@@ -2379,6 +2471,8 @@ def _device_fold_spikes(
         Standardized (Layer 0) marks.
     cells_left, cells_right : np.ndarray, shape (n_spikes,)
         Position cell of each spike's bracketing tracking samples.
+    left_share, right_share : np.ndarray, shape (n_spikes,)
+        Each spike's weight on its bracketing samples.
 
     Returns
     -------
@@ -2403,6 +2497,8 @@ def _device_fold_spikes(
         u=blocks(u, np.float32),
         cells_left=blocks(cells_left, np.int32),
         cells_right=blocks(cells_right, np.int32),
+        left_share=blocks(left_share, np.float32),
+        right_share=blocks(right_share, np.float32),
         n_spikes=n_spikes,
     )
 
@@ -2778,18 +2874,24 @@ class _ElectrodeFoldState:
         self.val_reference_log_bg = val_reference_log_bg
 
         self.u_train = _standardize_host(marks, input_mean, input_scale, noise_whitener)
-        self.device_train = _device_fold_spikes(self.u_train, left_cells, right_cells)
+        self.device_train = _device_fold_spikes(
+            self.u_train, left_cells, right_cells, left_share, right_share
+        )
         self.device_val: _DeviceFoldSpikes | None = None
         if (
             val_marks is not None
             and val_marks.shape[0] > 0
             and val_left_cells is not None
             and val_right_cells is not None
+            and val_left_share is not None
+            and val_right_share is not None
         ):
             self.device_val = _device_fold_spikes(
                 _standardize_host(val_marks, input_mean, input_scale, noise_whitener),
                 val_left_cells,
                 val_right_cells,
+                val_left_share,
+                val_right_share,
             )
 
     def to_mixture(self) -> FlowMarkMixture:
@@ -3050,6 +3152,7 @@ def _fit_single_electrode_flow_em(
     }
 
     base_seed = 0 if random_state is None else int(random_state)
+    is_full_covariance = covariance_rank is None or covariance_rank >= n_features
 
     def _build_fold_state(
         fold: _FoldTrainingSpikes,
@@ -3314,28 +3417,47 @@ def _fit_single_electrode_flow_em(
         # float32 on the host: every use below promotes them exactly to float64.
         resp_l = _host_rows(resp_l_blocks, n_spikes)[:, :n_comp]
         resp_r = _host_rows(resp_r_blocks, n_spikes)[:, :n_comp]
-        z_tr = _host_rows(z_blocks, n_spikes).astype(np.float64)
 
         # 3. Monotone FA-EM latent mixture M-step using exact combined shares.
-        gamma = state.left_share[:, None] * resp_l + state.right_share[:, None] * resp_r
-        resp_mark = gamma / np.maximum(state.spike_weights[:, None], 1e-300)
+        # On CPU the float64 host M-step is faster, so the full-covariance
+        # M-step runs on the device only where the spikes live on an
+        # accelerator.
+        on_accelerator = all(
+            device.platform != "cpu" for device in state.device_train.u[0].devices()
+        )
+        if on_accelerator and is_full_covariance:
+            new_mixture = _latent_mark_m_step_full_device(
+                state.device_train,
+                z_blocks,
+                resp_l_blocks,
+                resp_r_blocks,
+                state.means,
+                state.basis,
+                state.basis_variances,
+                state.min_latent_var,
+            )
+        else:
+            gamma = (
+                state.left_share[:, None] * resp_l + state.right_share[:, None] * resp_r
+            )
+            new_mixture = _latent_mark_m_step(
+                _host_rows(z_blocks, n_spikes).astype(np.float64),
+                gamma / np.maximum(state.spike_weights[:, None], 1e-300),
+                state.spike_weights,
+                state.means,
+                state.basis,
+                state.basis_variances,
+                state.noise_variance,
+                covariance_rank=covariance_rank,
+                min_noise_variance=state.min_latent_var,
+            )
         (
             state.weights,
             state.means,
             state.basis,
             state.basis_variances,
             state.noise_variance,
-        ) = _latent_mark_m_step(
-            z_tr,
-            resp_mark,
-            state.spike_weights,
-            state.means,
-            state.basis,
-            state.basis_variances,
-            state.noise_variance,
-            covariance_rank=covariance_rank,
-            min_noise_variance=state.min_latent_var,
-        )
+        ) = new_mixture
 
         # 4. Warm-started damped Newton spatial rate-map M-step.
         cell_counts = _accumulate_cell_counts(

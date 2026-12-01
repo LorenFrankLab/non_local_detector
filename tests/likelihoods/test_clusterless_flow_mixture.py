@@ -149,7 +149,8 @@ def _identity_flow_e_step(
             "cond_geom",
         )
     )
-    spikes = _device_fold_spikes(z, cells_left, cells_right)
+    ones = np.ones(len(z))
+    spikes = _device_fold_spikes(z, cells_left, cells_right, ones, ones)
     _, resp_l, resp_r, ll_l, ll_r = _e_step_fold(
         spikes,
         {},
@@ -1599,7 +1600,10 @@ def test_device_e_step_matches_float64_host_e_step():
         )
     }
     arrays["cond_geom"] = jnp.asarray(mix.cond_geom, dtype=jnp.float32)
-    spikes = _device_fold_spikes(mix.standardize_marks(marks), cells_left, cells_right)
+    shares = np.full(n_spikes, 0.5)
+    spikes = _device_fold_spikes(
+        mix.standardize_marks(marks), cells_left, cells_right, shares, shares
+    )
     assert len(spikes.u) == 2
     z_blocks, resp_l, resp_r, ll_l, ll_r = _e_step_fold(
         spikes,
@@ -1633,3 +1637,112 @@ def test_device_e_step_matches_float64_host_e_step():
         assert np.all(resp[:, n_comp:] == 0.0)
         assert log_int.dtype == np.float64
         np.testing.assert_allclose(log_int, log_det_ref + log_signal, rtol=2e-6)
+
+
+@pytest.mark.unit
+def test_device_full_covariance_m_step_matches_float64_host_m_step():
+    """The float32 device M-step gives the float64 host M-step's full-covariance mixture.
+
+    Weights, means and covariances (with the variance floor binding along one
+    direction of one component) agree within float32 rounding, and a
+    component without responsibility mass keeps its parameters exactly.
+    """
+    from non_local_detector.likelihoods.clusterless_flow_mixture import (
+        _device_fold_spikes,
+        _latent_mark_m_step,
+        _latent_mark_m_step_full_device,
+        _power_of_two,
+    )
+    from non_local_detector.likelihoods.common import pad_rows
+
+    rng = np.random.default_rng(12)
+    n_spikes, n_dims, n_comp = 5000, 6, 5
+    min_var = rng.uniform(0.02, 0.1, size=n_dims)
+    centers = rng.normal(0.0, 4.0, size=(n_comp, n_dims))
+    labels = rng.integers(0, n_comp - 1, n_spikes)
+    z = centers[labels] + rng.normal(0.0, 1.5, size=(n_spikes, n_dims))
+    # Component 0's spikes barely vary along the first dimension, so its
+    # standardized covariance eigenvalue there is clamped at the floor.
+    z[labels == 0, 0] = centers[0, 0] + rng.normal(0.0, 0.01, np.sum(labels == 0))
+    z = z.astype(np.float32).astype(np.float64)
+    left_share = rng.uniform(0.0, 1.0, n_spikes)
+    right_share = 1.0 - left_share
+    k_pad = _power_of_two(n_comp)
+    resp_l = np.zeros((n_spikes, k_pad))
+    resp_r = np.zeros((n_spikes, k_pad))
+    # The last component gets no responsibility.
+    resp_l[:, : n_comp - 1] = rng.dirichlet(np.ones(n_comp - 1), n_spikes)
+    resp_r[:, : n_comp - 1] = rng.dirichlet(np.ones(n_comp - 1), n_spikes)
+    resp_l[np.arange(n_spikes), labels] += 1e4
+    resp_r[np.arange(n_spikes), labels] += 1e4
+    resp_l /= resp_l.sum(axis=1, keepdims=True)
+    resp_r /= resp_r.sum(axis=1, keepdims=True)
+    resp_l = resp_l.astype(np.float32)
+    resp_r = resp_r.astype(np.float32)
+
+    prev_means = rng.normal(size=(n_comp, n_dims))
+    prev_basis = np.stack(
+        [np.linalg.qr(rng.normal(size=(n_dims, n_dims)))[0] for _ in range(n_comp)]
+    )
+    prev_var = rng.uniform(1.0, 5.0, size=(n_comp, n_dims))
+
+    spikes = _device_fold_spikes(
+        np.zeros((n_spikes, n_dims)),
+        np.zeros(n_spikes),
+        np.zeros(n_spikes),
+        left_share,
+        right_share,
+    )
+    assert spikes.u[0].shape[0] < n_spikes
+
+    def blocks(values: np.ndarray) -> list[jax.Array]:
+        n_rows = spikes.u[0].shape[0]
+        return [
+            jnp.asarray(pad_rows(values[s : s + n_rows], n_rows), dtype=jnp.float32)
+            for s in range(0, n_spikes, n_rows)
+        ]
+
+    device = _latent_mark_m_step_full_device(
+        spikes,
+        blocks(z),
+        blocks(resp_l),
+        blocks(resp_r),
+        prev_means,
+        prev_basis,
+        prev_var,
+        min_var,
+    )
+    weights_sum = left_share + right_share
+    gamma = (
+        left_share[:, None] * resp_l[:, :n_comp]
+        + right_share[:, None] * resp_r[:, :n_comp]
+    )
+    host = _latent_mark_m_step(
+        z,
+        gamma / weights_sum[:, None],
+        weights_sum,
+        prev_means,
+        prev_basis,
+        prev_var,
+        min_var,
+        covariance_rank=None,
+        min_noise_variance=min_var,
+    )
+
+    def covariances(basis: np.ndarray, variances: np.ndarray) -> np.ndarray:
+        sqrt_psi = np.sqrt(min_var)
+        c_std = np.einsum("kdr,kr,ker->kde", basis, variances, basis)
+        return c_std * sqrt_psi[None, :, None] * sqrt_psi[None, None, :]
+
+    np.testing.assert_allclose(device[0], host[0], rtol=1e-5)
+    np.testing.assert_allclose(device[1], host[1], atol=1e-4)
+    np.testing.assert_allclose(
+        covariances(device[2], device[3]), covariances(host[2], host[3]), atol=1e-4
+    )
+    np.testing.assert_array_equal(device[4], min_var)
+    assert np.min(device[3][0]) == 1.0
+    assert np.min(host[3][0]) == 1.0
+    # The massless component keeps its parameters.
+    np.testing.assert_array_equal(device[1][-1], prev_means[-1])
+    np.testing.assert_array_equal(device[2][-1], prev_basis[-1])
+    np.testing.assert_array_equal(device[3][-1], prev_var[-1])
