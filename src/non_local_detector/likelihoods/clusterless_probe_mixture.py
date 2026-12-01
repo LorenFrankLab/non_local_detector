@@ -2994,10 +2994,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         whitened units). An integer ``r`` keeps the factor-analysis form
         ``Sigma_k = Psi + U_k U_k^T`` with rank ``min(r, len(S_k))``, so on
         ``S_k`` the covariance is never below the shared residual variance
-        ``Psi``. On a 31-contact polymer probe with measured noise (five
-        held-out folds, 64 components) full covariance scored 3.4 to 4.6
-        nats/s above rank 12 and 4.4 to 7.6 above rank 8 on every fold. The
-        two agree when every component spans every channel (no
+        ``Psi``. The two agree when every component spans every channel (no
         ``contact_positions``, or a tetrode) and ``r`` is at least the
         channel count: both then fit the unconstrained full covariance. On
         local supports, ``r >= len(S_k)`` keeps all ``len(S_k)`` factors but
@@ -3016,16 +3013,12 @@ def fit_clusterless_probe_mixture_encoding_model(
         a 31-contact polymer probe and 2.6 nats/s on tetrodes).
     n_mark_components : int, optional
         Initial components per electrode, by default 64. Without tiling it
-        is an upper bound. On a 31-contact polymer probe, 64 components with
-        full covariance scored 240.5 +/- 11.5 nats/s of held-out information
-        against 210.3 +/- 9.9 for 32 at rank 4 (higher on all five folds);
-        128 added 2.2 on two folds. On tetrodes 64 scored 0.8 nats/s above 32
-        (higher on three of five folds). With ``contact_positions`` an
-        electrode wider than one local neighborhood is split into probe
-        tiles, and the components are distributed across the tiles with
-        spikes in proportion to their spike weight, with at least 1 per tile,
-        so an electrode with more active tiles than ``n_mark_components``
-        starts with one component per tile, more than ``n_mark_components``.
+        is an upper bound. With ``contact_positions`` an electrode wider than
+        one local neighborhood is split into probe tiles, and the components
+        are distributed across the tiles with spikes in proportion to their
+        spike weight, with at least 1 per tile, so an electrode with more
+        active tiles than ``n_mark_components`` starts with one component per
+        tile, more than ``n_mark_components``.
     mark_weight_concentration : float or None, optional
         Dirichlet-process concentration for initialization, by default None.
     mark_reg_covar : float, optional
