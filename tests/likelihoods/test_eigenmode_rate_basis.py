@@ -480,12 +480,13 @@ def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
         rate_map_basis="eigenmodes",
         log_rate_smoothness_length=10.0,
     )
-    np.testing.assert_array_equal(
-        prepared.penalty_matrix,
-        np.diag(
-            rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, 10.0)
-        ),
+    expected = np.diag(
+        rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, 10.0)
     )
+    expected[1:, 1:] += sorted_spikes_glm.log_rate_prior_l2_penalty(
+        np.asarray(prepared.emission_predict_matrix)
+    ) * np.eye(len(expected) - 1)
+    np.testing.assert_array_equal(prepared.penalty_matrix, expected)
     cell_counts = np.bincount(
         prepared.sample_cells,
         weights=u_arena["counts"][0],

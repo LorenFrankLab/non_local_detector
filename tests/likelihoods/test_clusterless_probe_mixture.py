@@ -856,16 +856,18 @@ class TestNestedLimitAndJointEM:
         assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone EM trace: {trace}"
         assert model["em_diagnostics"]["log_rate_prior_selection"] == {
             "log_rate_smoothness_length": selection.log_rate_smoothness_length,
-            "log_rate_prior_std": selection.log_rate_prior_std,
+            "log_rate_smoothness_std": selection.log_rate_smoothness_std,
             "reml_objective": selection.reml_objective,
         }
+        # The fixed ridge at the default SD plus the selected Whittle-Matern term.
         prepared = runs[-1].prepared
         expected = rate_map_prior.rate_map_penalty_matrix(
             prepared.emission_design_info,
             rec["environment"],
             np.asarray(prepared.emission_predict_matrix),
             selection.log_rate_smoothness_length,
-            selection.log_rate_prior_std,
+            2.0,
+            selection.log_rate_smoothness_std,
         )
         np.testing.assert_allclose(prepared.penalty_matrix, expected, rtol=1e-12)
 

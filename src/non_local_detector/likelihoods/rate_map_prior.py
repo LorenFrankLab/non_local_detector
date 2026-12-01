@@ -14,11 +14,18 @@ in ``d`` dimensions. Its negative log density is
     + \ell^{4-d} (\Delta f)^2\right) dx
 
 over the environment's interior ``Omega``. Far from its boundary, ``f`` has
-marginal SD ``sigma = log_rate_prior_std`` and the Matern correlation of
-smoothness ``nu`` and range parameter ``ell``: the correlation falls to about
-0.13 at ``sqrt(8 nu) * ell`` (``3.5 ell`` in 1-D, ``2.8 ell`` in 2-D). The
-integral has no boundary term, so near walls and track ends, in corners and in
-corridors narrower than ``ell`` the marginal SD is larger than ``sigma``.
+marginal SD ``sigma`` and the Matern correlation of smoothness ``nu`` and range
+parameter ``ell``: the correlation falls to about 0.13 at ``sqrt(8 nu) * ell``
+(``3.5 ell`` in 1-D, ``2.8 ell`` in 2-D). The integral has no boundary term, so
+near walls and track ends, in corners and in corridors narrower than ``ell``
+the marginal SD is larger than ``sigma``.
+
+The fits add this to the ridge they use without it
+(``log_rate_prior_l2_penalty`` from ``log_rate_prior_std``), with ``sigma =
+log_rate_smoothness_std`` (by default ``log_rate_prior_std``). The precisions
+add, so the combined prior's SD is below either term's. The Whittle-Matern
+term alone extends nearby fields smoothly into bins no data constrain; the
+ridge pulls them back toward the map's baseline.
 
 On a spline basis (``TensorSplineBasis``, ``TrackGraphBasis``) the penalty is
 dense, integrated with the spline's exact derivatives. On the graph-Laplacian
@@ -28,11 +35,9 @@ eigenmodes (``EigenmodeBasis``) it is diagonal in the eigenvalues.
 ``log_rate_smoothness_length`` is set.
 
 ``select_log_rate_prior`` chooses ``ell`` and ``sigma`` together by restricted
-maximum likelihood (a Laplace approximation, pooled over maps), with a weak
-exponential prior on ``sigma``. The encoding fits take
-``log_rate_smoothness_length="reml"`` for it. The selection describes the
-visited part of the environment; the rates it gives unvisited bins are the
-prior's extrapolation at the selected values.
+maximum likelihood (a Laplace approximation, pooled over maps), with the ridge
+fixed and a weak exponential prior on ``sigma``. The encoding fits take
+``log_rate_smoothness_length="reml"`` for it.
 """
 
 import logging
@@ -125,8 +130,9 @@ def validate_penalty_options(
     log_rate_smoothness_length: float | str | None,
     *,
     allow_reml: bool = False,
+    log_rate_smoothness_std: float | None = None,
 ) -> None:
-    """Refuse both penalties at once and check the smoothness length.
+    """Refuse both penalties at once and check the smoothness options.
 
     Parameters
     ----------
@@ -136,6 +142,8 @@ def validate_penalty_options(
         The smoothness prior's length scale option.
     allow_reml : bool, optional
         Whether ``"reml"`` is accepted, by default False.
+    log_rate_smoothness_std : float or None, optional
+        The Whittle-Matern term's SD option, by default None.
     """
     if l2_penalty is not None and log_rate_smoothness_length is not None:
         msg = "l2_penalty and log_rate_smoothness_length cannot both be set"
@@ -155,6 +163,26 @@ def validate_penalty_options(
         allow_reml and is_reml(log_rate_smoothness_length)
     ):
         validate_smoothness_length(log_rate_smoothness_length)
+    if log_rate_smoothness_std is not None:
+        if log_rate_smoothness_length is None or is_reml(log_rate_smoothness_length):
+            msg = "log_rate_smoothness_std needs a numeric log_rate_smoothness_length"
+            raise ValidationError(
+                msg,
+                got=(
+                    f"log_rate_smoothness_length={log_rate_smoothness_length!r}, "
+                    f"log_rate_smoothness_std={log_rate_smoothness_std!r}"
+                ),
+                hint='With "reml" the SD is selected; leave log_rate_smoothness_std unset.',
+            )
+        if not (np.isfinite(log_rate_smoothness_std) and log_rate_smoothness_std > 0):
+            msg = (
+                "log_rate_smoothness_std must be a positive, finite standard deviation"
+            )
+            raise ValidationError(
+                msg,
+                expected="a float > 0 (nats of log-rate)",
+                got=repr(log_rate_smoothness_std),
+            )
 
 
 def _check_n_dims(n_dims: int) -> None:
@@ -726,14 +754,19 @@ def rate_map_penalty_matrix(
     predict_matrix: np.ndarray,
     log_rate_smoothness_length: float,
     log_rate_prior_std: float,
+    log_rate_smoothness_std: float | None = None,
 ) -> np.ndarray:
     """Build the smoothness prior's penalty matrix for a rate-map basis.
 
-    Diagonal for an ``EigenmodeBasis``. On a spline basis, the dense
-    :func:`log_rate_prior_smoothness_penalty` plus a ridge of ``1e-6`` times
-    ``log_rate_prior_l2_penalty`` on the non-intercept coefficients, which
-    keeps the fit's Newton systems definite for a spline column that is zero
-    over the whole interior.
+    The ridge the fits use without a smoothness prior,
+    ``log_rate_prior_l2_penalty(predict_matrix, log_rate_prior_std)`` on every
+    non-intercept coefficient, plus the Whittle-Matern penalty with marginal
+    SD ``log_rate_smoothness_std``: dense on a spline basis
+    (:func:`log_rate_prior_smoothness_penalty`), diagonal on an
+    ``EigenmodeBasis`` (:func:`log_rate_prior_eigenmode_smoothness_penalty`).
+    The ridge pulls a map back toward its baseline where no data constrain
+    it, as the fit without the smoothness prior does, instead of leaving it
+    to the Whittle-Matern prior's smooth continuation of nearby fields.
 
     Parameters
     ----------
@@ -746,35 +779,45 @@ def rate_map_penalty_matrix(
     log_rate_smoothness_length : float
         Length scale ``ell`` in position units.
     log_rate_prior_std : float
-        Marginal prior SD of the log-rate deviation, in nats.
+        Prior SD, in nats, that sets the ridge.
+    log_rate_smoothness_std : float, optional
+        Marginal SD of the Whittle-Matern term, in nats, by default
+        ``log_rate_prior_std``.
 
     Returns
     -------
     penalty_matrix : np.ndarray, shape (n_coefficients, n_coefficients)
-        Symmetric positive semidefinite penalty against the total log
-        likelihood, zero in the intercept's row and column.
+        Symmetric positive definite on the non-intercept coefficients, zero
+        in the intercept's row and column; against the total log likelihood.
     """
+    smoothness_std = (
+        log_rate_prior_std
+        if log_rate_smoothness_std is None
+        else log_rate_smoothness_std
+    )
     if isinstance(basis, EigenmodeBasis):
-        return np.diag(
+        penalty = np.diag(
             log_rate_prior_eigenmode_smoothness_penalty(
-                basis, log_rate_smoothness_length, log_rate_prior_std
+                basis, log_rate_smoothness_length, smoothness_std
             )
         )
-    penalty = log_rate_prior_smoothness_penalty(
-        environment, basis, log_rate_smoothness_length, log_rate_prior_std
-    )
-    floor = 1e-6 * log_rate_prior_l2_penalty(predict_matrix, log_rate_prior_std)
-    penalty[1:, 1:] += floor * np.eye(len(penalty) - 1)
+    else:
+        penalty = log_rate_prior_smoothness_penalty(
+            environment, basis, log_rate_smoothness_length, smoothness_std
+        )
+    ridge = log_rate_prior_l2_penalty(predict_matrix, log_rate_prior_std)
+    penalty[1:, 1:] += ridge * np.eye(len(penalty) - 1)
     return penalty
 
 
 # Selecting the prior by restricted maximum likelihood.
 #
-# Under REML the prior's SD gets an exponential prior with
+# Under REML the Whittle-Matern SD gets an exponential prior with
 # P(sigma > log_rate_prior_std) = _SIGMA_PRIOR_TAIL. Data that cover the space
 # identify (ell, sigma), but on sparsely sampled data the marginal likelihood
-# is nearly flat along sigma / ell^nu (only that combination is identified),
-# and longer lengths need larger SDs there; the exponential prior picks the
+# is nearly flat along sigma / ell^nu (only that combination is identified):
+# without the prior the selection drifts along it, toward long lengths and
+# large SDs where the term is a pure curvature penalty. The prior picks the
 # smallest SD the data support. Its weight does not grow with the data.
 _SIGMA_PRIOR_TAIL = 0.05
 _REML_X_TOL = 0.01  # in log(ell) and log(sigma)
@@ -789,31 +832,31 @@ class LogRatePriorSelection(NamedTuple):
     ----------
     log_rate_smoothness_length : float
         Selected length scale ``ell``, in position units.
-    log_rate_prior_std : float
-        Selected marginal SD ``sigma``, in nats.
+    log_rate_smoothness_std : float
+        Selected marginal SD of the Whittle-Matern term, in nats.
     reml_objective : float
         Negative restricted log likelihood at the selection, plus the SD's
         prior term, in nats (lower is better).
     """
 
     log_rate_smoothness_length: float
-    log_rate_prior_std: float
+    log_rate_smoothness_std: float
     reml_objective: float
 
 
 @dataclass(frozen=True)
 class _PriorTerms:
-    """The prior's three terms at ``sigma = 1``, to combine for any (ell, sigma).
+    """The prior's terms, to combine for any (ell, sigma).
 
     ``terms`` are the integrals of ``f^2``, ``|grad f|^2`` and ``(Delta f)^2``
-    times the prior's constant: dense matrices, shape (n_coefficients,
-    n_coefficients), or diagonals, shape (n_coefficients,). ``floor`` is the
-    ridge floor on the non-intercept coefficients at ``sigma = 1``.
+    times the Whittle-Matern constant at ``sigma = 1``: dense matrices, shape
+    (n_coefficients, n_coefficients), or diagonals, shape (n_coefficients,).
+    ``ridge`` is the fixed ridge on the non-intercept coefficients.
     """
 
     n_dims: int
     terms: tuple[np.ndarray, np.ndarray, np.ndarray]
-    floor: float
+    ridge: float
 
     def penalty(self, length: float, sigma: float) -> np.ndarray:
         """Return the penalty matrix at ``(length, sigma)``.
@@ -823,7 +866,7 @@ class _PriorTerms:
         length : float
             Length scale ``ell``.
         sigma : float
-            Marginal SD.
+            Marginal SD of the Whittle-Matern term.
 
         Returns
         -------
@@ -834,16 +877,17 @@ class _PriorTerms:
             length ** (-d) * self.terms[0]
             + 2.0 * length ** (2 - d) * self.terms[1]
             + length ** (4 - d) * self.terms[2]
-        )
+        ) / sigma**2
         penalty = np.diag(combined) if combined.ndim == 1 else combined.copy()
-        penalty[1:, 1:] += self.floor * np.eye(len(penalty) - 1)
-        return np.asarray(penalty / sigma**2)
+        penalty[1:, 1:] += self.ridge * np.eye(len(penalty) - 1)
+        return np.asarray(penalty)
 
 
 def _prior_terms(
     basis: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
     environment: Environment,
     predict_matrix: np.ndarray,
+    log_rate_prior_std: float,
 ) -> _PriorTerms:
     """Return the prior's terms on ``basis``, as ``rate_map_penalty_matrix`` builds it."""
     if isinstance(basis, EigenmodeBasis):
@@ -857,7 +901,11 @@ def _prior_terms(
             * np.concatenate([[0.0], np.ones(n_columns - 1)])
         )
         lam = np.concatenate([[0.0], eigenvalues[1:n_columns]])
-        return _PriorTerms(n_dims, (scaled, scaled * lam, scaled * lam**2), 0.0)
+        return _PriorTerms(
+            n_dims,
+            (scaled, scaled * lam, scaled * lam**2),
+            log_rate_prior_l2_penalty(predict_matrix, log_rate_prior_std),
+        )
     recorded: list[int] = []
 
     def unit_weights(n_dims: int) -> list[tuple[float, float, float]]:
@@ -868,7 +916,7 @@ def _prior_terms(
     return _PriorTerms(
         recorded[0],
         (first, second, third),
-        1e-6 * log_rate_prior_l2_penalty(predict_matrix, 1.0),
+        log_rate_prior_l2_penalty(predict_matrix, log_rate_prior_std),
     )
 
 
@@ -910,11 +958,12 @@ def select_log_rate_prior(
                 + 1/2 log|H_k + 2 P| ] - n_maps / 2 log|2 P_+|
         + rate * sigma
 
-    with ``beta_k`` the penalized fit of map ``k`` at ``P = P(ell, sigma)``
-    (``rate_map_penalty_matrix``), ``H_k`` its data Hessian and ``P_+`` the
-    block of the penalized (non-intercept) coefficients. The last term is an
-    exponential prior on ``sigma`` with ``P(sigma > log_rate_prior_std) =
-    0.05``. ``log(ell)`` is searched from half the basis resolution (its
+    with ``beta_k`` the penalized fit of map ``k`` at ``P =
+    rate_map_penalty_matrix(ell, log_rate_prior_std, sigma)`` (the fixed
+    ridge from ``log_rate_prior_std`` plus the Whittle-Matern term with SD
+    ``sigma``), ``H_k`` its data Hessian and ``P_+`` the block of the
+    penalized (non-intercept) coefficients. The last term is an exponential
+    prior on ``sigma`` with ``P(sigma > log_rate_prior_std) = 0.05``. ``log(ell)`` is searched from half the basis resolution (its
     narrowest knot interval, or for eigenmodes the interior volume per column)
     to twice the environment's extent, and ``log(sigma)`` from
     ``log_rate_prior_std / 1000`` to ``100 log_rate_prior_std``: a 5 x 5 grid,
@@ -930,8 +979,8 @@ def select_log_rate_prior(
     cell_event_counts : np.ndarray, shape (n_maps, n_position_cells)
         Weighted event counts summed into each position cell.
     log_rate_prior_std : float, optional
-        Scale of the prior on ``sigma``, in nats, by default
-        ``GLM_LOG_RATE_PRIOR_STD``.
+        Prior SD that sets the ridge and the scale of the prior on
+        ``sigma``, in nats, by default ``GLM_LOG_RATE_PRIOR_STD``.
 
     Returns
     -------
@@ -945,7 +994,7 @@ def select_log_rate_prior(
     _validate_log_rate_prior_std(log_rate_prior_std)
     basis = prepared.emission_design_info
     predict_matrix = np.asarray(prepared.emission_predict_matrix, dtype=np.float64)
-    terms = _prior_terms(basis, environment, predict_matrix)
+    terms = _prior_terms(basis, environment, predict_matrix, log_rate_prior_std)
     design = np.asarray(prepared.emission_design_matrix, dtype=np.float32)
     counts = np.asarray(cell_event_counts, dtype=np.float64)
     exposure = np.asarray(prepared.cell_exposure, dtype=np.float64)
@@ -1030,7 +1079,7 @@ def select_log_rate_prior(
     length, sigma = (float(value) for value in np.exp(result.x))
     selection = LogRatePriorSelection(length, sigma, float(result.fun))
     logger.info(
-        "REML selected log_rate_smoothness_length=%.4g, log_rate_prior_std=%.4g "
+        "REML selected log_rate_smoothness_length=%.4g, log_rate_smoothness_std=%.4g "
         "(objective %.6g, %d evaluations)",
         length,
         sigma,

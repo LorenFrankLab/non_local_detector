@@ -2321,6 +2321,7 @@ class _EMRun:
         emission_knot_spacing: float,
         log_rate_prior_std: float,
         log_rate_smoothness_length: float | Literal["reml"] | None,
+        log_rate_smoothness_std: float | None,
         rate_map_basis: RateMapBasis,
         n_rate_map_modes: int | None,
         covariance_rank: int | None,
@@ -2346,6 +2347,7 @@ class _EMRun:
             log_rate_smoothness_length=(
                 None if reml else cast("float | None", log_rate_smoothness_length)
             ),
+            log_rate_smoothness_std=log_rate_smoothness_std,
             rate_map_basis=rate_map_basis,
             n_rate_map_modes=n_rate_map_modes,
         )
@@ -2597,7 +2599,8 @@ class _EMRun:
                 self._environment,
                 predict_matrix,
                 selection.log_rate_smoothness_length,
-                selection.log_rate_prior_std,
+                cast(float, self._reml_prior_std),
+                selection.log_rate_smoothness_std,
             ),
             predict_matrix.shape[1],
         )
@@ -2975,6 +2978,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
@@ -3101,20 +3105,26 @@ def fit_clusterless_probe_mixture_encoding_model(
         by default ``GLM_LOG_RATE_PRIOR_STD``.
     log_rate_smoothness_length : float, optional
         Length scale ``ell``, in position units, of a Whittle-Matern smoothness
-        prior on each component's log-rate map, in place of the uncoupled ridge, by
-        default None (the ridge). Far from walls and track ends its marginal SD is
-        ``log_rate_prior_std`` and its correlation falls to about 0.13 at
-        ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
-        2-D); see
+        prior on each component's log-rate map, added to the ridge the fit uses
+        without it, by default None (the ridge alone). The ridge, set by
+        ``log_rate_prior_std``, pulls a map toward its baseline where no data
+        constrain it; the Whittle-Matern term, with marginal SD
+        ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
+        about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
+        ``ell`` in 2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`.
         Every EM refit of the rate maps uses it and the EM objective
-        subtracts it. ``"reml"`` selects ``ell`` and the SD together by
+        subtracts it. ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by
         restricted maximum likelihood, pooled over components, with
         ``log_rate_prior_std`` the scale of an exponential prior on the SD
         (see
         :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`),
         once per EM run on its iteration-0 rate maps; the selection then stays
         fixed through EM and is recorded in ``em_diagnostics``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
         or more without a track graph and ``"spline"`` otherwise (on a track
@@ -3165,7 +3175,10 @@ def fit_clusterless_probe_mixture_encoding_model(
     validate_positive_int("covariance_rank", covariance_rank, allow_none=True)
     tail_df = _validate_tail_df(tail_df)
     rate_map_prior.validate_penalty_options(
-        None, log_rate_smoothness_length, allow_reml=True
+        None,
+        log_rate_smoothness_length,
+        allow_reml=True,
+        log_rate_smoothness_std=log_rate_smoothness_std,
     )
     validate_positive_int("max_local_channels", max_local_channels, allow_none=True)
     n_em_iterations = _validate_nonnegative_int("n_em_iterations", n_em_iterations)
@@ -3289,6 +3302,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "emission_knot_spacing": emission_knot_spacing,
         "log_rate_prior_std": log_rate_prior_std,
         "log_rate_smoothness_length": log_rate_smoothness_length,
+        "log_rate_smoothness_std": log_rate_smoothness_std,
         "rate_map_basis": default_rate_map_basis(rate_map_basis, environment),
         "n_rate_map_modes": n_rate_map_modes,
         "covariance_rank": covariance_rank,
