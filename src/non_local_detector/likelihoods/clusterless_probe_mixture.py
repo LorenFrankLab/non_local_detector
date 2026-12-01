@@ -899,7 +899,6 @@ def _initialize_probe_mixture(
             max_iter=mark_max_iter,
             tol=mark_tol,
             random_state=mark_random_state,
-            outer_product_updates=True,
         )
         peaks = np.argmax(np.abs(base_mixture.means - init_bg[None, :]), axis=1).astype(
             np.int32
@@ -979,7 +978,6 @@ def _initialize_probe_mixture(
             max_iter=mark_max_iter,
             tol=mark_tol,
             random_state=mark_random_state + tile_idx,
-            outer_product_updates=True,
         )
         # Map tile-support index -> channel index, and look up permanent S_k.
         support_lookup = {int(ch): pos for pos, ch in enumerate(support_ch)}

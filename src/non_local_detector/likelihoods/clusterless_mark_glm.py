@@ -487,7 +487,6 @@ def fit_mark_mixture(
     max_iter: int = 500,
     tol: float = 1e-4,
     random_state: int = 0,
-    outer_product_updates: bool = False,
 ) -> MarkMixture:
     """Fit a Dirichlet-process variational Bayes mixture to weighted marks.
 
@@ -517,14 +516,6 @@ def fit_mark_mixture(
         spikes, so its tolerance is ``tol`` times the fit's total weight.
     random_state : int, optional
         Seed for the subsample and the k-means initialization, by default 0.
-    outer_product_updates : bool, optional
-        Compute each variational iteration from every spike's distinct mark
-        products ``m_i m_j`` (``i <= j``), as two matrix products over all
-        components, rather than component by component, by default False.
-        The updates, initialization and stopping rule are the same, so the
-        mixtures agree to float rounding; with 20,000 spikes and 30 features
-        an iteration is several times faster. The products take
-        ``n_features (n_features + 1) / 2`` floats per spike during the fit.
 
     Returns
     -------
@@ -533,6 +524,16 @@ def fit_mark_mixture(
         supported one if none is), with their weights renormalized. A single
         spike gives one component centred on its mark with covariance
         ``reg_covar`` times the identity, as the clusterless GMM fits it.
+
+    Notes
+    -----
+    scikit-learn's variational updates, initialization and stopping rule,
+    with each iteration's E- and M-step computed from every spike's distinct
+    mark products ``m_i m_j`` (``i <= j``) as matrix products over all
+    components instead of component by component: the mixtures agree with
+    scikit-learn's to float rounding, and with 20,000 spikes and 30 features
+    an iteration is several times faster. The products take
+    ``n_features (n_features + 1) / 2`` floats per spike during the fit.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -552,12 +553,7 @@ def fit_mark_mixture(
             means=marks,
             precisions_cholesky=np.eye(n_features)[None] / np.sqrt(reg_covar),
         )
-    mixture_class = (
-        _OuterProductBayesianGaussianMixture
-        if outer_product_updates
-        else _WeightedBayesianGaussianMixture
-    )
-    model = mixture_class(
+    model = _OuterProductBayesianGaussianMixture(
         n_components=min(n_components, len(marks)),
         covariance_type="full",
         weight_concentration_prior_type="dirichlet_process",
