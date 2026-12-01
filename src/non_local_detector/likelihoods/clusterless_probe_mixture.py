@@ -3056,15 +3056,15 @@ def fit_clusterless_probe_mixture_encoding_model(
         Prior SD (nats) of each component's log-rate deviation from baseline,
         by default ``GLM_LOG_RATE_PRIOR_STD``.
     log_rate_smoothness_length : float, optional
-        Spatial correlation length scale, in position units, of a
-        Whittle-Matern graph-Laplacian smoothness prior on each component's
-        log-rate map, with marginal SD ``log_rate_prior_std``, by default None
-        (an uncoupled ridge prior). Every EM refit of the rate maps uses it and
-        the EM objective subtracts it. See
-        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_smoothness_penalty`
-        (spline basis) and
-        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty`
-        (eigenmodes).
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each component's log-rate map, in place of the uncoupled ridge, by
+        default None (the ridge). Far from walls and track ends its marginal SD is
+        ``log_rate_prior_std`` and its correlation falls to about 0.13 at
+        ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
+        2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        Every EM refit of the rate maps uses it and the EM objective
+        subtracts it.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
         or more without a track graph and ``"spline"`` otherwise (on a track

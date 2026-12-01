@@ -699,13 +699,13 @@ def fit_clusterless_mark_glm_encoding_model(
         None: as many as the spline basis at ``emission_knot_spacing`` has.
         Ignored for the spline basis.
     log_rate_smoothness_length : float, optional
-        Optional positive spatial correlation length scale (in position units)
-        for a Whittle-Matern graph-Laplacian smoothness prior on each
-        component's log-rate map, with marginal SD ``log_rate_prior_std`` (see
-        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_smoothness_penalty`
-        for the spline basis and
-        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty`
-        for the eigenmodes). By default None (uncoupled diagonal ridge prior).
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each component's log-rate map, in place of the uncoupled ridge, by
+        default None (the ridge). Far from walls and track ends its marginal SD is
+        ``log_rate_prior_std`` and its correlation falls to about 0.13 at
+        ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
+        2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
     spike_block_size : int, optional
         Decode spikes scored per block at predict, by default 1000. Stored in
         the encoding model.

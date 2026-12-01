@@ -1450,7 +1450,7 @@ class TestSpatialSmoothnessPenalty:
                     knot_spacing=ks,
                 )
             B = np.asarray(make_spline_predict_matrix(design_info, centers))
-            P = rate_map_prior.log_rate_prior_smoothness_penalty(env, B, 12.0)
+            P = rate_map_prior.log_rate_prior_smoothness_penalty(env, design_info, 12.0)
             assert P.shape == (B.shape[1], B.shape[1])
             np.testing.assert_allclose(P, P.T, atol=1e-12)
             np.testing.assert_array_equal(P[0, :], 0.0)
@@ -1459,8 +1459,14 @@ class TestSpatialSmoothnessPenalty:
             assert float(eigs.min()) > 0.0
 
         # Intercept-only basis gives zero penalty
+        intercept_only = sorted_spikes_glm.TensorSplineBasis(
+            basis_positions=env1.place_bin_centers_,
+            place_bin_edges=env1.place_bin_edges_,
+            knot_spacing=15.0,
+            columns=np.array([0]),
+        )
         P_int = rate_map_prior.log_rate_prior_smoothness_penalty(
-            env1, np.ones((int(env1.is_track_interior_flat_.sum()), 1)), 10.0
+            env1, intercept_only, 10.0
         )
         np.testing.assert_array_equal(P_int, [[0.0]])
 
@@ -1526,18 +1532,26 @@ class TestSpatialSmoothnessPenalty:
         # Only a single constant y-slice is interior, matching the 1-D bins.
         assert np.ptp(c2[:, 1]) == 0.0
         np.testing.assert_allclose(c2[:, 0], c1[:, 0], atol=1e-12)
-        b1 = np.asarray(
-            make_spline_predict_matrix(
-                sorted_spikes_glm.TensorSplineBasis(c1, env1.place_bin_edges_, 10.0),
-                c1,
-            )
+        b1 = sorted_spikes_glm.TensorSplineBasis(c1, env1.place_bin_edges_, 10.0)
+        # The same knots along x: the 2-D grid's edges also cover its
+        # boundary bins, so give the basis the 1-D extent.
+        edges2 = np.column_stack(
+            [env1.place_bin_edges_[:, 0], np.full(len(env1.place_bin_edges_), 1.85)]
         )
+        b2 = sorted_spikes_glm.TensorSplineBasis(c2, edges2, 10.0)
         p1 = rate_map_prior.log_rate_prior_smoothness_penalty(env1, b1, 15.0)
-        p2 = rate_map_prior.log_rate_prior_smoothness_penalty(env2_deg, b1, 15.0)
+        p2 = rate_map_prior.log_rate_prior_smoothness_penalty(env2_deg, b2, 15.0)
         np.testing.assert_allclose(p2, p1, rtol=1e-12, atol=1e-12)
 
-    def test_larger_smoothness_length_reduces_dirichlet_roughness(self):
-        from non_local_detector.likelihoods.diffusion import cached_laplacian
+    def test_smoothness_prior_reduces_curvature_roughness(self):
+        """Every smoothness length fits a less curved log-rate map than the
+        ridge. (Not monotone in the length: at a fixed marginal SD a longer
+        length weakens the amplitude term, so a map's gradient energy can
+        grow with it.)"""
+        from non_local_detector.likelihoods.diffusion import (
+            build_laplacian,
+            environment_graph,
+        )
 
         rng = np.random.default_rng(23)
         t = np.arange(3000) * 0.02
@@ -1553,9 +1567,10 @@ class TestSpatialSmoothnessPenalty:
         rate = 10.0 * np.exp(-np.sum((pos - 25.0) ** 2, axis=1) / (2.0 * 9.0**2)) + 0.3
         sp = [t[rng.random(t.size) < rate * 0.02]]
 
-        lap, _, bin_sizes = cached_laplacian(env)
+        graph, _, bin_sizes = environment_graph(env)
+        lap = build_laplacian(graph)
         roughness = []
-        for ell in [5.0, 20.0, 60.0]:
+        for ell in [None, 5.0, 20.0, 60.0]:
             enc = fit_sorted_spikes_glm_encoding_model(
                 t,
                 pos,
@@ -1566,9 +1581,9 @@ class TestSpatialSmoothnessPenalty:
                 disable_progress_bar=True,
             )
             f = np.log(np.asarray(enc["place_fields"][0, env.is_track_interior_flat_]))
-            wf = np.sqrt(bin_sizes) * f
-            roughness.append(float(wf @ (lap @ wf)))
-        assert roughness[0] > roughness[1] > roughness[2]
+            curvature = lap @ (np.sqrt(bin_sizes) * f)
+            roughness.append(float(curvature @ curvature))
+        assert max(roughness[1:]) < 0.5 * roughness[0]
 
     def test_sparse_2d_open_field_held_out_ll_improves_at_default_knots(self):
         rng = np.random.default_rng(31)
@@ -1731,8 +1746,12 @@ class TestSmoothnessPriorOnPreparedBasis:
             knot_spacing,
             log_rate_smoothness_length=length,
         )
-        expected_penalty = rate_map_prior.log_rate_prior_smoothness_penalty(
-            env, np.asarray(prepared.emission_predict_matrix), length
+        expected_penalty = rate_map_prior.rate_map_penalty_matrix(
+            prepared.emission_design_info,
+            env,
+            np.asarray(prepared.emission_predict_matrix),
+            length,
+            sorted_spikes_glm.GLM_LOG_RATE_PRIOR_STD,
         )
         np.testing.assert_array_equal(prepared.penalty_matrix, expected_penalty)
         np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
