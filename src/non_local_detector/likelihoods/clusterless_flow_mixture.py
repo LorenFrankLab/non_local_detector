@@ -118,7 +118,9 @@ from non_local_detector.likelihoods.common import (
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
+    background_log_intensity,
     background_rate,
+    fit_mark_reference,
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
@@ -2091,6 +2093,7 @@ def _make_flow_step_kernel(
         u_batches: jax.Array,
         w_batches: jax.Array,
         log_weight_batches: jax.Array,
+        log_background_batches: jax.Array,
         means: jax.Array,
         basis: jax.Array,
         basis_variances: jax.Array,
@@ -2108,6 +2111,7 @@ def _make_flow_step_kernel(
             u_b: jax.Array,
             w_b: jax.Array,
             lw_b: jax.Array,
+            bg_b: jax.Array,
         ) -> jax.Array:
             z, log_det = _apply_flow_forward_jax(
                 u_b,
@@ -2129,7 +2133,8 @@ def _make_flow_step_kernel(
             # Zero out padded components before logsumexp.
             log_terms = jnp.where(is_component[None, :], lw_b + log_gauss, -jnp.inf)
             log_mix = jax.nn.logsumexp(log_terms, axis=1)
-            per_spike = log_det + log_mix
+            # Signal plus background, as the E-step and prediction score spikes.
+            per_spike = jnp.logaddexp(log_det + log_mix, bg_b)
             # Guard padded rows (weight == 0) so -inf * 0 never yields NaN.
             safe_per_spike = jnp.where(w_b > 0.0, per_spike, 0.0)
             denom = jnp.maximum(jnp.sum(w_b), 1e-12)
@@ -2139,11 +2144,11 @@ def _make_flow_step_kernel(
 
         def _scan_body(
             carry: tuple[dict[str, jax.Array], Any],
-            batch: tuple[jax.Array, jax.Array, jax.Array],
+            batch: tuple[jax.Array, jax.Array, jax.Array, jax.Array],
         ) -> tuple[tuple[dict[str, jax.Array], Any], None]:
             cur_params, cur_opt = carry
-            u_b, w_b, lw_b = batch
-            _, grads = val_and_grad(cur_params, u_b, w_b, lw_b)
+            u_b, w_b, lw_b, bg_b = batch
+            _, grads = val_and_grad(cur_params, u_b, w_b, lw_b, bg_b)
             # Guard any non-finite gradient step by skipping its update.
             grad_finite = jnp.all(
                 jnp.asarray([jnp.all(jnp.isfinite(g)) for g in jax.tree.leaves(grads)])
@@ -2161,7 +2166,7 @@ def _make_flow_step_kernel(
         (final_params, final_opt), _ = jax.lax.scan(
             _scan_body,
             (params, opt_state),
-            (u_batches, w_batches, log_weight_batches),
+            (u_batches, w_batches, log_weight_batches, log_background_batches),
         )
         return final_params, final_opt
 
@@ -2453,6 +2458,8 @@ class _DeviceFoldSpikes(NamedTuple):
     cells_right: list[jax.Array]
     left_share: list[jax.Array]  # each (block,) float32, zero on padding rows
     right_share: list[jax.Array]
+    # each (block,) float32 log beta + log q(m), less Layer 0's log Jacobian
+    log_background: list[jax.Array]
     n_spikes: int
 
 
@@ -2462,6 +2469,8 @@ def _device_fold_spikes(
     cells_right: np.ndarray,
     left_share: np.ndarray,
     right_share: np.ndarray,
+    log_background: np.ndarray,
+    log_det_input: float,
 ) -> _DeviceFoldSpikes:
     """Upload one fold's EM spikes once, split into E-step blocks.
 
@@ -2473,6 +2482,12 @@ def _device_fold_spikes(
         Position cell of each spike's bracketing tracking samples.
     left_share, right_share : np.ndarray, shape (n_spikes,)
         Each spike's weight on its bracketing samples.
+    log_background : np.ndarray, shape (n_spikes,)
+        Each spike's background log intensity ``log beta + log q(m)``.
+    log_det_input : float
+        Layer 0's log Jacobian determinant, subtracted from
+        ``log_background`` in float64 so the device compares it with signal
+        intensities that leave it out.
 
     Returns
     -------
@@ -2499,6 +2514,7 @@ def _device_fold_spikes(
         cells_right=blocks(cells_right, np.int32),
         left_share=blocks(left_share, np.float32),
         right_share=blocks(right_share, np.float32),
+        log_background=blocks(log_background - log_det_input, np.float32),
         n_spikes=n_spikes,
     )
 
@@ -2508,6 +2524,7 @@ def _e_step_block_jax(
     u_block: jax.Array,
     cells_left: jax.Array,
     cells_right: jax.Array,
+    log_background: jax.Array,
     flow_params: dict[str, jax.Array],
     topology_arrays: dict[str, jax.Array | None],
     means: jax.Array,
@@ -2523,10 +2540,16 @@ def _e_step_block_jax(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Warp one block of spikes and compute its split-position E-step.
 
+    Each spike is scored as prediction scores it, by its signal intensity
+    ``|det J| sum_k lambda_k(x) N(z; k)`` plus its background intensity
+    ``beta q(m)``, so the responsibilities sum to the signal's share. A signal
+    intensity that is not finite counts as no signal.
+
     Returns the latent marks ``z`` ``(block, n_features)``, the
     responsibilities at each spike's left and right bracketing sample
-    ``(block, n_components)`` and the log intensities at both samples
-    ``(block,)``, without Layer 0's constant log Jacobian.
+    ``(block, n_components)``, and the log intensities at both samples
+    ``(block,)`` (not finite where neither signal nor background is), all
+    without Layer 0's constant log Jacobian.
     """
     z, log_det_flow = _apply_flow_forward_jax(
         u_block,
@@ -2536,14 +2559,20 @@ def _e_step_block_jax(
         bound=bound,
         **topology_arrays,
     )
-    log_gauss = _latent_woodbury_log_density_jax(
+    log_dens = log_det_flow[:, None] + _latent_woodbury_log_density_jax(
         z, means, basis, basis_variances, noise_variance, is_component
     )
+    log_dens = jnp.where(jnp.isfinite(log_dens), log_dens, -jnp.inf)
 
     def side(cells: jax.Array) -> tuple[jax.Array, jax.Array]:
-        joint = cell_log_rates[cells] + log_gauss
+        joint = cell_log_rates[cells] + log_dens
         log_signal = jax.nn.logsumexp(joint, axis=1)
-        return jnp.exp(joint - log_signal[:, None]), log_det_flow + log_signal
+        log_signal = jnp.where(jnp.isfinite(log_signal), log_signal, -jnp.inf)
+        log_total = jnp.logaddexp(log_signal, log_background)
+        finite = jnp.isfinite(log_total)
+        safe = jnp.where(finite, log_total, 0.0)
+        resp = jnp.where(finite[:, None], jnp.exp(joint - safe[:, None]), 0.0)
+        return resp, log_total
 
     resp_l, log_int_l = side(cells_left)
     resp_r, log_int_r = side(cells_right)
@@ -2568,6 +2597,9 @@ def _e_step_fold(
     cell_log_rates: np.ndarray,
 ) -> tuple[list[jax.Array], list[jax.Array], list[jax.Array], np.ndarray, np.ndarray]:
     """Exact split-position E-step of one fold's spikes, in float32 on the device.
+
+    Each spike is weighed against its background ``beta q(m)``, as
+    prediction weighs it.
 
     Parameters
     ----------
@@ -2599,9 +2631,17 @@ def _e_step_fold(
         Latent marks of each block on the device (padding rows included).
     resp_left, resp_right : list of jax.Array, each shape (block, k_pad)
         Responsibilities at each spike's bracketing samples on the device,
-        with components padded to ``k_pad``, a power of two.
+        with components padded to ``k_pad``, a power of two. They sum to each
+        spike's signal share; the rest is the background's.
     log_intensity_left, log_intensity_right : np.ndarray, shape (n_spikes,)
-        float64 log mark intensity of each spike at its bracketing samples.
+        float64 log mark intensity of each spike at its bracketing samples,
+        signal plus background, as prediction scores them.
+
+    Raises
+    ------
+    ValidationError
+        If a spike with a positive share has neither a finite signal nor a
+        finite background intensity.
     """
     n_comp = means.shape[0]
     k_pad = _power_of_two(n_comp)
@@ -2618,13 +2658,18 @@ def _e_step_fold(
     log_int_r_blocks: list[jax.Array] = []
     # Dispatch every block before reading any result back, so the device
     # never waits on the host between blocks.
-    for u_blk, cells_l, cells_r in zip(
-        spikes.u, spikes.cells_left, spikes.cells_right, strict=True
+    for u_blk, cells_l, cells_r, bg_blk in zip(
+        spikes.u,
+        spikes.cells_left,
+        spikes.cells_right,
+        spikes.log_background,
+        strict=True,
     ):
         z_blk, rl_blk, rr_blk, li_l, li_r = _e_step_block_jax(
             u_blk,
             cells_l,
             cells_r,
+            bg_blk,
             flow_params,
             topology_arrays,
             means_p,
@@ -2649,6 +2694,20 @@ def _e_step_fold(
     log_int_r = log_det_input + _host_rows(log_int_r_blocks, spikes.n_spikes).astype(
         np.float64
     )
+    left_share = _host_rows(spikes.left_share, spikes.n_spikes)
+    right_share = _host_rows(spikes.right_share, spikes.n_spikes)
+    n_unscorable = int(
+        np.sum((left_share > 0) & ~np.isfinite(log_int_l))
+        + np.sum((right_share > 0) & ~np.isfinite(log_int_r))
+    )
+    if n_unscorable:
+        msg = (
+            f"{n_unscorable} encoding spikes have a log intensity that is not "
+            "finite (no finite signal or background density)"
+        )
+        raise ValidationError(
+            msg, hint="Check the marks for non-finite or absurd values."
+        )
     return z_blocks, resp_l_blocks, resp_r_blocks, log_int_l, log_int_r
 
 
@@ -2659,19 +2718,53 @@ def _position_free_responsibilities_f64(
     basis: np.ndarray,
     basis_variances: np.ndarray,
     noise_variance: np.ndarray,
+    log_signal_scale: float,
+    log_background: np.ndarray,
 ) -> np.ndarray:
-    """Compute initial position-free responsibilities ``(N, K)`` in bounded blocks."""
+    """Position-free responsibilities, sharing each spike with the background.
+
+    The signal intensity of component ``k`` without position is the
+    electrode's mean rate times ``w_k`` times its mark density, so
+    ``r_ik = c w_k N(z_i; k) / (c sum_j w_j N(z_i; j) + beta q(m_i))``, with
+    ``c`` the mean rate times the Jacobian of the map from marks to ``z``.
+
+    Parameters
+    ----------
+    z : np.ndarray, shape (n_spikes, n_features)
+        Latent marks.
+    weights : np.ndarray, shape (n_components,)
+        Component weights.
+    means : np.ndarray, shape (n_components, n_features)
+        Latent component means.
+    basis : np.ndarray, shape (n_components, n_features, rank)
+        Orthonormal latent covariance eigenvectors.
+    basis_variances : np.ndarray, shape (n_components, rank)
+        Eigenvalues along ``basis``.
+    noise_variance : np.ndarray, shape (n_features,)
+        Shared latent residual variance.
+    log_signal_scale : float
+        ``log c``: log mean rate plus the log Jacobian determinant.
+    log_background : np.ndarray, shape (n_spikes,)
+        Each spike's background log intensity ``log beta + log q(m)``.
+
+    Returns
+    -------
+    responsibilities : np.ndarray, shape (n_spikes, n_components)
+        Rows sum to each spike's signal share. Computed in blocks of
+        ``_E_STEP_BLOCK`` spikes.
+    """
     n_spikes = z.shape[0]
     n_comp = means.shape[0]
     resp = np.empty((n_spikes, n_comp), dtype=np.float64)
-    log_w = np.log(np.maximum(weights, 1e-300))[None, :]
+    log_w = np.log(np.maximum(weights, 1e-300))[None, :] + log_signal_scale
     for start in range(0, n_spikes, _E_STEP_BLOCK):
         stop = min(start + _E_STEP_BLOCK, n_spikes)
         log_gauss = _latent_woodbury_log_density_f64(
             z[start:stop], means, basis, basis_variances, noise_variance
         )
         lw = log_gauss + log_w
-        resp[start:stop] = np.exp(lw - logsumexp(lw, axis=1, keepdims=True))
+        log_total = np.logaddexp(logsumexp(lw, axis=1), log_background[start:stop])
+        resp[start:stop] = np.exp(lw - log_total[:, None])
     return resp
 
 
@@ -2710,18 +2803,22 @@ def _sample_flow_batches(
     u: np.ndarray,
     spike_weights: np.ndarray,
     log_comp_weights: np.ndarray,
+    log_background: np.ndarray,
     *,
     n_steps: int,
     batch_size: int,
     k_pad: int,
     rng: np.random.Generator,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Build static-shape ``(n_steps, b_pad, ...)`` batches for optax scan.
 
     When mini-batching (``n_spikes > batch_size``), draws indices proportionally
     to ``spike_weights`` and assigns uniform unit batch weights so the
     per-batch mean in ``_loss`` is an exact unbiased estimator of the
     weight-normalized objective at every ``batch_size >= 1``.
+    ``log_background`` ``(n_spikes,)`` is each spike's background log
+    intensity on the scale of the loss's signal term; padding rows get
+    ``-1e30`` (no background).
     """
     n_spikes, n_dims = u.shape
     n_comp = log_comp_weights.shape[1]
@@ -2738,10 +2835,13 @@ def _sample_flow_batches(
         w_one[:n_spikes] = spike_weights.astype(np.float32)
         lw_one = np.full((b_pad, k_pad), -1e30, dtype=np.float32)
         lw_one[:n_spikes] = lw_padded
+        bg_one = np.full((b_pad,), -1e30, dtype=np.float32)
+        bg_one[:n_spikes] = log_background.astype(np.float32)
         return (
             jnp.broadcast_to(jnp.asarray(u_one)[None, :, :], (n_steps, b_pad, n_dims)),
             jnp.broadcast_to(jnp.asarray(w_one)[None, :], (n_steps, b_pad)),
             jnp.broadcast_to(jnp.asarray(lw_one)[None, :, :], (n_steps, b_pad, k_pad)),
+            jnp.broadcast_to(jnp.asarray(bg_one)[None, :], (n_steps, b_pad)),
         )
 
     w_pos = np.maximum(np.asarray(spike_weights, dtype=np.float64), 0.0)
@@ -2751,6 +2851,7 @@ def _sample_flow_batches(
             jnp.zeros((n_steps, b_pad, n_dims), dtype=jnp.float32),
             jnp.zeros((n_steps, b_pad), dtype=jnp.float32),
             jnp.full((n_steps, b_pad, k_pad), -1e30, dtype=jnp.float32),
+            jnp.full((n_steps, b_pad), -1e30, dtype=jnp.float32),
         )
     cdf = np.cumsum(w_pos[nz])
     cdf /= cdf[-1]
@@ -2762,6 +2863,7 @@ def _sample_flow_batches(
         jnp.asarray(u_f32[idx]),
         jnp.ones((n_steps, b_pad), dtype=jnp.float32),
         jnp.asarray(lw_padded[idx]),
+        jnp.asarray(log_background.astype(np.float32)[idx]),
     )
 
 
@@ -2836,12 +2938,13 @@ class _ElectrodeFoldState:
         basis_variances: np.ndarray,
         noise_variance: np.ndarray,
         coefficients: np.ndarray,
+        log_background: np.ndarray,
         val_marks: np.ndarray | None = None,
         val_left_share: np.ndarray | None = None,
         val_right_share: np.ndarray | None = None,
         val_left_cells: np.ndarray | None = None,
         val_right_cells: np.ndarray | None = None,
-        val_reference_log_bg: np.ndarray | None = None,
+        val_log_background: np.ndarray | None = None,
     ) -> None:
         self.marks = marks
         self.spike_weights = spike_weights
@@ -2866,16 +2969,22 @@ class _ElectrodeFoldState:
         self.basis_variances = basis_variances
         self.noise_variance = noise_variance
         self.coefficients = coefficients  # shape (K, n_basis)
+        self.log_background = log_background  # (n_spikes,) log beta + log q(m)
         self.val_marks = val_marks
         self.val_left_share = val_left_share
         self.val_right_share = val_right_share
         self.val_left_cells = val_left_cells
         self.val_right_cells = val_right_cells
-        self.val_reference_log_bg = val_reference_log_bg
 
         self.u_train = _standardize_host(marks, input_mean, input_scale, noise_whitener)
         self.device_train = _device_fold_spikes(
-            self.u_train, left_cells, right_cells, left_share, right_share
+            self.u_train,
+            left_cells,
+            right_cells,
+            left_share,
+            right_share,
+            log_background,
+            log_det_input,
         )
         self.device_val: _DeviceFoldSpikes | None = None
         if (
@@ -2885,6 +2994,7 @@ class _ElectrodeFoldState:
             and val_right_cells is not None
             and val_left_share is not None
             and val_right_share is not None
+            and val_log_background is not None
         ):
             self.device_val = _device_fold_spikes(
                 _standardize_host(val_marks, input_mean, input_scale, noise_whitener),
@@ -2892,6 +3002,8 @@ class _ElectrodeFoldState:
                 val_right_cells,
                 val_left_share,
                 val_right_share,
+                val_log_background,
+                log_det_input,
             )
 
     def to_mixture(self) -> FlowMarkMixture:
@@ -2909,16 +3021,6 @@ class _ElectrodeFoldState:
             topology=self.topology,
             flow_params=self.flow_params,
         )
-
-
-def _fold_mark_reference(
-    marks: np.ndarray, weights: np.ndarray, mark_reg_covar: float
-) -> MarkReference:
-    """Fit a training-fold Student-t mark reference for validation background."""
-    norm_w = weights / float(np.sum(weights))
-    loc = norm_w @ marks
-    var = norm_w @ ((marks - loc[None, :]) ** 2)
-    return MarkReference(loc, np.sqrt(var + float(mark_reg_covar)))
 
 
 def _accumulate_cell_counts(
@@ -3180,10 +3282,29 @@ def _fit_single_electrode_flow_em(
             optimizer.init(flow_params_0) if topology.flow_mode != "identity" else None
         )
 
+        # Each spike's background intensity beta q(m), from the reference mark
+        # density the detector fits for No-Spike (on the fold's training marks
+        # at this algorithm's mark_reference_scale), so the EM objective is
+        # the likelihood prediction uses.
+        reference = fit_mark_reference(
+            fold_marks, fold_w, mark_reference_scale(mark_reg_covar=mark_reg_covar)
+        )
+        log_bg = background_log_intensity(reference, fold_marks, LOG_RATE_EPS_HZ)
+
         # Initial position-free responsibilities at identity flow (iteration 0),
         # evaluated in bounded ``_E_STEP_BLOCK`` chunks to avoid full (N, K, D) RAM spikes.
+        mean_rate = weighted_mean_rate(
+            fold_w, float(np.sum(train_prepared.cell_exposure))
+        )
         resp_0 = _position_free_responsibilities_f64(
-            u_tr, weights_0, means_0, basis_0, bvar_0, nvar_0
+            u_tr,
+            weights_0,
+            means_0,
+            basis_0,
+            bvar_0,
+            nvar_0,
+            np.log(max(mean_rate, RATE_EPS_HZ)) + fold.log_det_input,
+            log_bg,
         )
 
         cell_counts_0 = _accumulate_cell_counts(
@@ -3203,7 +3324,7 @@ def _fit_single_electrode_flow_em(
         )
         coeffs_0 = np.asarray(coeffs_0_j, dtype=np.float64)
 
-        val_m = val_ls = val_rs = val_lc = val_rc = val_ref_bg = None
+        val_m = val_ls = val_rs = val_lc = val_rc = val_bg = None
         if val_mask_sup is not None:
             sp_val, v_ls, v_rs = _partition_fold_shares(
                 left_pos, right_pos, left_share, right_share, val_mask_sup
@@ -3214,8 +3335,7 @@ def _fit_single_electrode_flow_em(
                 val_rs = v_rs
                 val_lc = sample_cells[np.maximum(left_pos[sp_val], 0)]
                 val_rc = sample_cells[np.maximum(right_pos[sp_val], 0)]
-                val_ref = _fold_mark_reference(fold_marks, fold_w, mark_reg_covar)
-                val_ref_bg = LOG_RATE_EPS_HZ + val_ref.log_density(val_m)
+                val_bg = background_log_intensity(reference, val_m, LOG_RATE_EPS_HZ)
 
         return _ElectrodeFoldState(
             marks=fold_marks,
@@ -3241,12 +3361,13 @@ def _fit_single_electrode_flow_em(
             basis_variances=bvar_0,
             noise_variance=nvar_0,
             coefficients=coeffs_0,
+            log_background=log_bg,
             val_marks=val_m,
             val_left_share=val_ls,
             val_right_share=val_rs,
             val_left_cells=val_lc,
             val_right_cells=val_rc,
-            val_reference_log_bg=val_ref_bg,
+            val_log_background=val_bg,
         )
 
     def _e_step(
@@ -3288,9 +3409,6 @@ def _fit_single_electrode_flow_em(
         _, _, _, log_int_l, log_int_r = _e_step(
             state, state.device_val, np.log(rates_cells)
         )
-        if state.val_reference_log_bg is not None:
-            log_int_l = np.logaddexp(log_int_l, state.val_reference_log_bg)
-            log_int_r = np.logaddexp(log_int_r, state.val_reference_log_bg)
         return (
             float(
                 np.dot(state.val_left_share, log_int_l)
@@ -3367,6 +3485,11 @@ def _fit_single_electrode_flow_em(
                     ],
                     axis=0,
                 )
+                # The loss leaves out Layer 0's constant log Jacobian.
+                log_bg = state.log_background - state.log_det_input
+                log_bg_flow = np.concatenate(
+                    [log_bg[same_cell], log_bg[has_l], log_bg[has_r]]
+                )
             else:
                 u_flow = state.u_train
                 w_flow = state.spike_weights
@@ -3374,10 +3497,13 @@ def _fit_single_electrode_flow_em(
                 log_comp_w = np.broadcast_to(
                     log_pi[None, :], (state.u_train.shape[0], n_comp)
                 )
-            u_b, w_b, lw_b = _sample_flow_batches(
+                # The position-free mark density has no background.
+                log_bg_flow = np.full(state.u_train.shape[0], -1e30)
+            u_b, w_b, lw_b, bg_b = _sample_flow_batches(
                 u_flow,
                 w_flow,
                 log_comp_w,
+                log_bg_flow,
                 n_steps=flow_steps_per_em,
                 batch_size=flow_batch_size,
                 k_pad=k_pad,
@@ -3396,6 +3522,7 @@ def _fit_single_electrode_flow_em(
                 u_b,
                 w_b,
                 lw_b,
+                bg_b,
                 m_p,
                 b_p,
                 v_p,
@@ -3689,7 +3816,9 @@ def fit_clusterless_flow_mixture_encoding_model(
         weight-shared local coupling mode), by default 64.
     flow_objective : {"joint", "marginal"}, optional
         ``"joint"`` (default) trains the flow on the marked Poisson spatial-mark
-        log-likelihood; ``"marginal"`` trains it on position-free mark density.
+        log-likelihood, scoring each spike as prediction does, signal plus
+        the background ``beta q(m)``; ``"marginal"`` trains it on
+        position-free mark density.
     n_em_iterations : int, optional
         Maximum alternating Flow-EM outer iterations (0 = identity flow), by
         default 30. On the 26-32-contact shanks above, inner validation chose

@@ -150,7 +150,10 @@ def _identity_flow_e_step(
         )
     )
     ones = np.ones(len(z))
-    spikes = _device_fold_spikes(z, cells_left, cells_right, ones, ones)
+    no_background = np.full(len(z), -np.inf)
+    spikes = _device_fold_spikes(
+        z, cells_left, cells_right, ones, ones, no_background, 0.0
+    )
     _, resp_l, resp_r, ll_l, ll_r = _e_step_fold(
         spikes,
         {},
@@ -1399,8 +1402,8 @@ def test_flow_minibatch_sampling_unbiased_for_unequal_spike_weights():
     lw = np.zeros((n_tot, 2), dtype=np.float64)
 
     rng = np.random.default_rng(7)
-    u_b, w_b, _ = _sample_flow_batches(
-        u, w, lw, n_steps=4000, batch_size=1, k_pad=2, rng=rng
+    u_b, w_b, _, _ = _sample_flow_batches(
+        u, w, lw, np.zeros(n_tot), n_steps=4000, batch_size=1, k_pad=2, rng=rng
     )
     u_vals = np.asarray(u_b[:, 0, 0], dtype=np.float64)
     w_vals = np.asarray(w_b[:, 0], dtype=np.float64)
@@ -1458,7 +1461,9 @@ def test_position_free_responsibilities_blocked_parity_and_bounded_chunks(monkey
         return orig_fn(z_blk, *args, **kwargs)
 
     monkeypatch.setattr(cfm, "_latent_woodbury_log_density_f64", spy_density)
-    resp = cfm._position_free_responsibilities_f64(z, weights, means, basis, bvar, nvar)
+    resp = cfm._position_free_responsibilities_f64(
+        z, weights, means, basis, bvar, nvar, 0.0, np.full(n_sp, -np.inf)
+    )
     np.testing.assert_allclose(resp, resp_ref, rtol=1e-12, atol=1e-12)
     assert len(seen_chunks) == 3  # 1024 + 1024 + 452
     assert max(seen_chunks) <= cfm._E_STEP_BLOCK
@@ -1602,7 +1607,13 @@ def test_device_e_step_matches_float64_host_e_step():
     arrays["cond_geom"] = jnp.asarray(mix.cond_geom, dtype=jnp.float32)
     shares = np.full(n_spikes, 0.5)
     spikes = _device_fold_spikes(
-        mix.standardize_marks(marks), cells_left, cells_right, shares, shares
+        mix.standardize_marks(marks),
+        cells_left,
+        cells_right,
+        shares,
+        shares,
+        np.full(n_spikes, -np.inf),
+        mix.log_det_input,
     )
     assert len(spikes.u) == 2
     z_blocks, resp_l, resp_r, ll_l, ll_r = _e_step_fold(
@@ -1692,6 +1703,8 @@ def test_device_full_covariance_m_step_matches_float64_host_m_step():
         np.zeros(n_spikes),
         left_share,
         right_share,
+        np.full(n_spikes, -np.inf),
+        0.0,
     )
     assert spikes.u[0].shape[0] < n_spikes
 
@@ -1746,3 +1759,155 @@ def test_device_full_covariance_m_step_matches_float64_host_m_step():
     np.testing.assert_array_equal(device[1][-1], prev_means[-1])
     np.testing.assert_array_equal(device[2][-1], prev_basis[-1])
     np.testing.assert_array_equal(device[3][-1], prev_var[-1])
+
+
+@pytest.mark.unit
+def test_em_scores_spikes_with_the_background_like_prediction():
+    """EM weighs every spike against its background beta q(m), as prediction does.
+
+    In the E-step a spike no component explains goes to the background and is
+    scored at the background intensity, a mark whose density overflows
+    float32 is scored at its background, and a spike with no finite
+    intensity is refused. The initial position-free responsibilities share
+    each spike with the background, and the joint flow objective does too: a
+    batch the background explains gives the flow no gradient.
+    """
+    import optax
+
+    from non_local_detector.likelihoods.clusterless_flow_mixture import (
+        _device_fold_spikes,
+        _e_step_fold,
+        _FlowTopology,
+        _host_rows,
+        _make_flow_step_kernel,
+        _pad_latent_params_for_flow,
+        _position_free_responsibilities_f64,
+    )
+
+    means = np.zeros((1, 2))
+    basis = np.eye(2)[None]
+    bvar = np.ones((1, 2))
+    nvar = np.ones(2)
+    log_rate = np.log(10.0)
+    cell_log_rates = np.array([[log_rate]])
+    z = np.array([[0.5, -0.5], [10.0, 10.0], [1e20, 0.0]])
+    log_background = np.array([-50.0, -40.0, -45.0])
+    n = len(z)
+    cells = np.zeros(n, dtype=np.int64)
+
+    topology = _FlowTopology("identity", 0, 8, 5.0, None, None, None, None, None, None)
+    arrays = dict.fromkeys(
+        (
+            "cond_masks",
+            "cond_nbr_indices",
+            "cond_nbr_masks",
+            "trans_indices",
+            "trans_valid",
+            "cond_geom",
+        )
+    )
+    log_det_input = -1.5
+
+    def e_step(z_in, background):
+        spikes = _device_fold_spikes(
+            z_in,
+            cells[: len(z_in)],
+            cells[: len(z_in)],
+            np.ones(len(z_in)),
+            np.zeros(len(z_in)),
+            background,
+            log_det_input,
+        )
+        return _e_step_fold(
+            spikes,
+            {},
+            topology,
+            arrays,
+            log_det_input,
+            means,
+            basis,
+            bvar,
+            nvar,
+            cell_log_rates,
+        )
+
+    _, resp_l, _, ll_l, _ = e_step(z, log_background)
+    resp = _host_rows(resp_l, n)[:, 0]
+    log_signal = (
+        log_det_input + log_rate - np.log(2.0 * np.pi) - 0.5 * np.sum(z[:2] ** 2, 1)
+    )
+    np.testing.assert_allclose(
+        ll_l[:2], np.logaddexp(log_signal, log_background[:2]), rtol=1e-6
+    )
+    np.testing.assert_allclose(ll_l[2], log_background[2], rtol=1e-6)
+    assert resp[0] == pytest.approx(
+        1.0 / (1.0 + np.exp(log_background[0] - log_signal[0]))
+    )
+    assert resp[1] < 1e-20
+    assert resp[2] == 0.0
+    with pytest.raises(ValidationError, match="not finite"):
+        e_step(z[2:], np.full(1, -np.inf))
+
+    # Position-free responsibilities: rows sum to each spike's signal share.
+    log_scale = np.log(3.0) + log_det_input
+    resp_0 = _position_free_responsibilities_f64(
+        z[:2], np.ones(1), means, basis, bvar, nvar, log_scale, log_background[:2]
+    )
+    signal_0 = log_scale - np.log(2.0 * np.pi) - 0.5 * np.sum(z[:2] ** 2, 1)
+    np.testing.assert_allclose(
+        resp_0[:, 0], 1.0 / (1.0 + np.exp(log_background[:2] - signal_0)), rtol=1e-12
+    )
+
+    # Joint flow objective: an overwhelming background removes the gradient.
+    flow_topology = _build_flow_topology(
+        2,
+        None,
+        n_flow_layers=1,
+        n_spline_bins=4,
+        spline_bound=5.0,
+        neighborhood_radius=None,
+        max_local_channels=None,
+    )
+    params = {
+        k: jnp.asarray(v) + 0.1
+        for k, v in _init_identity_flow_params(
+            flow_topology, 2, 8, np.random.default_rng(0)
+        ).items()
+    }
+    optimizer = optax.sgd(1e-2)
+    kernel = _make_flow_step_kernel(
+        optimizer,
+        flow_mode=flow_topology.flow_mode,
+        n_bins=flow_topology.n_spline_bins,
+        bound=flow_topology.spline_bound,
+    )
+    rng = np.random.default_rng(1)
+    u = jnp.asarray(rng.normal(size=(1, 16, 2)), jnp.float32)
+    w = jnp.ones((1, 16), jnp.float32)
+    lw = jnp.zeros((1, 16, 1), jnp.float32)
+    latent = _pad_latent_params_for_flow(means, basis, bvar, nvar, 1)
+    topo = (
+        jnp.asarray(flow_topology.cond_masks),
+        None,
+        None,
+        None,
+        None,
+        None,
+    )
+    moved = {}
+    for name, background in (("none", -1e30), ("dominant", 1e3)):
+        new_params, _ = kernel(
+            params,
+            optimizer.init(params),
+            u,
+            w,
+            lw,
+            jnp.full((1, 16), background, jnp.float32),
+            *latent,
+            *topo,
+        )
+        moved[name] = max(
+            float(jnp.max(jnp.abs(new_params[k] - params[k]))) for k in params
+        )
+    assert moved["none"] > 1e-4
+    assert moved["dominant"] == 0.0
