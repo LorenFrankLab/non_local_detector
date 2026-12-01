@@ -1415,3 +1415,79 @@ def test_position_free_responsibilities_blocked_parity_and_bounded_chunks(monkey
     np.testing.assert_allclose(resp, resp_ref, rtol=1e-12, atol=1e-12)
     assert len(seen_chunks) == 3  # 1024 + 1024 + 452
     assert max(seen_chunks) <= cfm._E_STEP_BLOCK
+
+
+@pytest.mark.unit
+def test_pooled_initial_mixtures_match_sequential_fits(monkeypatch):
+    """Every electrode's and fold's initial mixture fit on one pool equals a lone fit.
+
+    The fits run concurrently across electrodes and inner-validation folds;
+    each must be bitwise the fit of its own fold's spikes run alone, and the
+    full fit of each electrode must start from its own electrode's mixture.
+    """
+    from threadpoolctl import threadpool_limits
+
+    from non_local_detector.likelihoods import clusterless_flow_mixture as cfm
+
+    env, time, pos, sp_t, sp_m = _simulate_curved_banana_session(seed=3, n_time=800)
+    rng = np.random.default_rng(4)
+    sp_t = [*sp_t, np.sort(rng.uniform(time[0], time[-1], 300))]
+    sp_m = [*sp_m, rng.normal(3.0, 1.5, size=(300, 2))]
+
+    calls: list[tuple[np.ndarray, np.ndarray, np.ndarray, int, tuple]] = []
+    original = cfm._initialize_latent_mixture
+
+    def recording(u_train, spike_weights, **kwargs):
+        result = original(u_train, spike_weights, **kwargs)
+        calls.append(
+            (
+                u_train,
+                spike_weights,
+                kwargs["min_latent_var"],
+                kwargs["random_state"],
+                result,
+            )
+        )
+        return result
+
+    monkeypatch.setattr(cfm, "_initialize_latent_mixture", recording)
+    common = {
+        "n_mark_components": 3,
+        "covariance_rank": None,
+        "n_flow_layers": 1,
+        "flow_steps_per_em": 2,
+        "disable_progress_bar": True,
+        "random_state": 0,
+    }
+    cfm.fit_clusterless_flow_mixture_encoding_model(
+        time, pos, sp_t, sp_m, env, n_em_iterations=1, em_validation_blocks=3, **common
+    )
+    # Two electrodes, each with its full fit and three inner-validation folds.
+    assert len(calls) == 8
+    with threadpool_limits(limits=1, user_api="blas"):
+        for u_train, weights, min_var, seed, pooled in calls:
+            alone = original(
+                u_train,
+                weights,
+                n_mark_components=3,
+                covariance_rank=None,
+                min_latent_var=min_var,
+                random_state=seed,
+            )
+            for got, want in zip(pooled, alone, strict=True):
+                np.testing.assert_array_equal(got, want)
+
+    # Without EM iterations each electrode's fitted mixture is its full-fit
+    # initial mixture.
+    calls.clear()
+    model = cfm.fit_clusterless_flow_mixture_encoding_model(
+        time, pos, sp_t, sp_m, env, n_em_iterations=0, **common
+    )
+    assert len(calls) == 2
+    by_count = {len(c[0]): c[4] for c in calls}
+    assert len(by_count) == 2
+    for electrode, mixture in enumerate(model["mark_mixtures"]):
+        assert mixture is not None
+        initial = by_count[len(sp_t[electrode])]
+        np.testing.assert_array_equal(mixture.means, initial[1])
+        np.testing.assert_array_equal(mixture.basis_variances, initial[3])

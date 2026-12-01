@@ -54,7 +54,6 @@ from __future__ import annotations
 import importlib
 import warnings
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal, NamedTuple, cast
@@ -83,6 +82,7 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     MarkMixture,
     fit_mark_mixture,
 )
+from non_local_detector.likelihoods.clusterless_probe_mixture import _map_in_threads
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
     add_background_only,
@@ -2767,6 +2767,84 @@ def _accumulate_cell_counts(
     return counts
 
 
+def _fold_training_spikes(
+    fold_idx: int,
+    train_mask_sup: np.ndarray,
+    train_prepared: PreparedRateMapBasis,
+    *,
+    electrode: int,
+    marks_eff: np.ndarray,
+    left_pos: np.ndarray,
+    right_pos: np.ndarray,
+    left_share: np.ndarray,
+    right_share: np.ndarray,
+    mark_reg_covar: float,
+    noise_covariance: np.ndarray | None,
+    base_seed: int,
+) -> _FoldTrainingSpikes | None:
+    """Collect one electrode's training spikes for one fold and standardize them.
+
+    Parameters
+    ----------
+    fold_idx : int
+        0 for the full fit, ``f + 1`` for inner-validation fold ``f``; seeds
+        the fold's initialization.
+    train_mask_sup : np.ndarray, shape (n_support_samples,)
+        Training tracking samples of the fold.
+    train_prepared : PreparedRateMapBasis
+        Rate-map basis with the fold's training cell exposure.
+    electrode : int
+        Electrode index; seeds the fold's initialization.
+    marks_eff : np.ndarray, shape (n_spikes, n_features)
+        The electrode's positive-weight encoding marks.
+    left_pos, right_pos : np.ndarray, shape (n_spikes,)
+        Support index of each spike's bracketing tracking samples.
+    left_share, right_share : np.ndarray, shape (n_spikes,)
+        Each spike's weight on its bracketing samples.
+    mark_reg_covar : float
+        Covariance regularization floor in squared mark units.
+    noise_covariance : np.ndarray or None, shape (n_features, n_features)
+        Measured channel noise covariance for ZCA whitening.
+    base_seed : int
+        Random seed of the fit.
+
+    Returns
+    -------
+    fold : _FoldTrainingSpikes or None
+        None when the fold has no training spike or no training exposure.
+    """
+    sp_train, fold_ls, fold_rs = _partition_fold_shares(
+        left_pos, right_pos, left_share, right_share, train_mask_sup
+    )
+    fold_w = fold_ls + fold_rs
+    if not np.any(sp_train) or float(np.sum(train_prepared.cell_exposure)) <= 0.0:
+        return None
+
+    fold_marks = marks_eff[sp_train]
+    in_mean, in_scale, whitener, ld_in, min_lvar = _fit_input_standardization(
+        fold_marks,
+        fold_w,
+        mark_reg_covar=mark_reg_covar,
+        noise_covariance=noise_covariance,
+    )
+    rng_init = np.random.default_rng(base_seed * 1009 + electrode * 37 + fold_idx)
+    return _FoldTrainingSpikes(
+        spikes=sp_train,
+        left_share=fold_ls,
+        right_share=fold_rs,
+        weights=fold_w,
+        marks=fold_marks,
+        input_mean=in_mean,
+        input_scale=in_scale,
+        noise_whitener=whitener,
+        log_det_input=ld_in,
+        min_latent_var=min_lvar,
+        u=_standardize_host(fold_marks, in_mean, in_scale, whitener),
+        rng=rng_init,
+        mixture_seed=int(rng_init.integers(0, 2**31 - 1)),
+    )
+
+
 def _fit_single_electrode_flow_em(
     *,
     electrode: int,
@@ -2775,12 +2853,16 @@ def _fit_single_electrode_flow_em(
     right_pos: np.ndarray,
     left_share: np.ndarray,
     right_share: np.ndarray,
-    encoding_positions: np.ndarray,
     full_prepared: PreparedRateMapBasis,
-    fold_specs: list[tuple[np.ndarray, np.ndarray, PreparedRateMapBasis, np.ndarray]],
+    full_fold: _FoldTrainingSpikes,
+    val_folds: list[
+        tuple[_FoldTrainingSpikes, np.ndarray, PreparedRateMapBasis, np.ndarray]
+    ],
+    initial_mixtures: list[
+        tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+    ],
+    run_validation: bool,
     contact_positions: np.ndarray | None,
-    noise_covariance: np.ndarray | None,
-    n_mark_components: int,
     covariance_rank: int | None,
     mark_reg_covar: float,
     n_flow_layers: int,
@@ -2801,7 +2883,12 @@ def _fit_single_electrode_flow_em(
     optax_mod: Any,
     flow_kernel_cache: dict[tuple[Any, ...], Any],
 ) -> tuple[FlowMarkMixture, np.ndarray, np.ndarray, dict[str, Any]]:
-    """Fit one active electrode's ``FlowMarkMixture``, GLM coefficients, and log rates."""
+    """Fit one active electrode's ``FlowMarkMixture``, GLM coefficients, and log rates.
+
+    ``initial_mixtures`` holds the latent mixtures fitted to ``full_fold`` and
+    then to each of ``val_folds``, in order. Without ``run_validation`` the
+    full fit runs all ``n_em_iterations``.
+    """
     n_features = marks_eff.shape[1]
     sample_cells = full_prepared.sample_cells
     n_cells = full_prepared.n_position_cells
@@ -2867,54 +2954,6 @@ def _fit_single_electrode_flow_em(
     )
 
     base_seed = 0 if random_state is None else int(random_state)
-
-    def _fold_training_spikes(
-        fold_idx: int,
-        train_mask_sup: np.ndarray,
-        train_prepared: PreparedRateMapBasis,
-    ) -> _FoldTrainingSpikes | None:
-        sp_train, fold_ls, fold_rs = _partition_fold_shares(
-            left_pos, right_pos, left_share, right_share, train_mask_sup
-        )
-        fold_w = fold_ls + fold_rs
-        if not np.any(sp_train) or float(np.sum(train_prepared.cell_exposure)) <= 0.0:
-            return None
-
-        fold_marks = marks_eff[sp_train]
-        in_mean, in_scale, whitener, ld_in, min_lvar = _fit_input_standardization(
-            fold_marks,
-            fold_w,
-            mark_reg_covar=mark_reg_covar,
-            noise_covariance=noise_covariance,
-        )
-        rng_init = np.random.default_rng(base_seed * 1009 + electrode * 37 + fold_idx)
-        return _FoldTrainingSpikes(
-            spikes=sp_train,
-            left_share=fold_ls,
-            right_share=fold_rs,
-            weights=fold_w,
-            marks=fold_marks,
-            input_mean=in_mean,
-            input_scale=in_scale,
-            noise_whitener=whitener,
-            log_det_input=ld_in,
-            min_latent_var=min_lvar,
-            u=_standardize_host(fold_marks, in_mean, in_scale, whitener),
-            rng=rng_init,
-            mixture_seed=int(rng_init.integers(0, 2**31 - 1)),
-        )
-
-    def _initial_mixture(
-        fold: _FoldTrainingSpikes,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-        return _initialize_latent_mixture(
-            fold.u,
-            fold.weights,
-            n_mark_components=n_mark_components,
-            covariance_rank=covariance_rank,
-            min_latent_var=fold.min_latent_var,
-            random_state=fold.mixture_seed,
-        )
 
     def _build_fold_state(
         fold: _FoldTrainingSpikes,
@@ -3242,29 +3281,6 @@ def _fit_single_electrode_flow_em(
             warn_on_nonconvergence=False,
         )
         state.coefficients = np.asarray(coeffs_j, dtype=np.float64)
-
-    # Training spikes of the full fit and, with inner validation, of each fold.
-    all_sup_mask = np.ones(len(encoding_positions), dtype=bool)
-    full_fold = _fold_training_spikes(0, all_sup_mask, full_prepared)
-    assert full_fold is not None
-    run_validation = (
-        n_em_iterations > 0 and bool(fold_specs) and marks_eff.shape[0] >= 4
-    )
-    val_folds: list[
-        tuple[_FoldTrainingSpikes, np.ndarray, PreparedRateMapBasis, np.ndarray]
-    ] = []
-    if run_validation:
-        for f_idx, (tr_mask, val_mask, tr_prep, val_cell_exp) in enumerate(fold_specs):
-            fold = _fold_training_spikes(f_idx + 1, tr_mask, tr_prep)
-            if fold is not None:
-                val_folds.append((fold, val_mask, tr_prep, val_cell_exp))
-
-    # Each initial mixture is an independent scikit-learn fit on its own
-    # training spikes with its own seed; NumPy releases the GIL in its array
-    # work, so fitting them concurrently gives the same mixtures sooner.
-    init_folds = [full_fold] + [fold for fold, _, _, _ in val_folds]
-    with ThreadPoolExecutor(max_workers=len(init_folds)) as pool:
-        initial_mixtures = list(pool.map(_initial_mixture, init_folds))
 
     # Determine iteration count via blocked inner validation (when requested).
     val_trace: list[float] = []
@@ -3698,9 +3714,17 @@ def fit_clusterless_flow_mixture_encoding_model(
     rate_coefficients: list[np.ndarray | jax.Array | None] = [None] * n_electrodes
     log_rate_maps: list[np.ndarray | None] = [None] * n_electrodes
     summed_gpi = np.zeros(n_interior, dtype=np.float64)
-    per_electrode_diag: list[dict[str, Any]] = []
+    per_electrode_diag: list[dict[str, Any]] = [
+        {"n_iterations": 0, "train_log_likelihood": [], "validation_log_likelihood": []}
+        for _ in range(n_electrodes)
+    ]
     flow_kernel_cache = _FLOW_STEP_KERNEL_CACHE
+    base_seed = 0 if random_state is None else int(random_state)
+    all_support_samples = np.ones(len(encoding_positions), dtype=bool)
 
+    # Collect every active electrode's encoding spikes and the training spikes
+    # of its full fit and inner-validation folds.
+    active: list[dict[str, Any]] = []
     for electrode, (t_e, m_e) in enumerate(
         zip(spike_times_arr, marks_arr, strict=True)
     ):
@@ -3721,30 +3745,88 @@ def fit_clusterless_flow_mixture_encoding_model(
                 DataQualityWarning,
                 stacklevel=user_stacklevel(),
             )
-            per_electrode_diag.append(
-                {
-                    "n_iterations": 0,
-                    "train_log_likelihood": [],
-                    "validation_log_likelihood": [],
-                }
-            )
             continue
 
         mean_rates[electrode] = weighted_mean_rate(spike_weight, weight_sum)
-        marks_eff = m_np[spike_index[positive]]
+        spikes: dict[str, Any] = {
+            "electrode": electrode,
+            "marks_eff": m_np[spike_index[positive]],
+            "left_pos": support_position[left[positive]],
+            "right_pos": support_position[right[positive]],
+            "left_share": left_share[positive],
+            "right_share": right_share[positive],
+        }
+
+        fold_kwargs: dict[str, Any] = {
+            "mark_reg_covar": mark_reg_covar,
+            "noise_covariance": resolved_cov[electrode],
+            "base_seed": base_seed,
+            **spikes,
+        }
+        full_fold = _fold_training_spikes(
+            0, all_support_samples, full_prepared, **fold_kwargs
+        )
+        assert full_fold is not None
+        run_validation = (
+            n_em_iterations > 0 and bool(fold_specs) and len(spikes["marks_eff"]) >= 4
+        )
+        val_folds: list[
+            tuple[_FoldTrainingSpikes, np.ndarray, PreparedRateMapBasis, np.ndarray]
+        ] = []
+        if run_validation:
+            for f_idx, (tr_mask, val_mask, tr_prep, val_exp) in enumerate(fold_specs):
+                val_fold = _fold_training_spikes(
+                    f_idx + 1, tr_mask, tr_prep, **fold_kwargs
+                )
+                if val_fold is not None:
+                    val_folds.append((val_fold, val_mask, tr_prep, val_exp))
+        active.append(
+            {
+                **spikes,
+                "full_fold": full_fold,
+                "val_folds": val_folds,
+                "run_validation": run_validation,
+            }
+        )
+
+    # Each initial mixture is an independent fit on its own fold's training
+    # spikes with its own seed, so every electrode's and fold's fits share one
+    # thread pool (single-threaded BLAS keeps them deterministic) instead of
+    # each electrode's slowest fit bounding it in turn.
+    init_folds = [
+        fold
+        for entry in active
+        for fold in [entry["full_fold"]] + [f for f, _, _, _ in entry["val_folds"]]
+    ]
+    initial_mixtures = _map_in_threads(
+        lambda fold: _initialize_latent_mixture(
+            fold.u,
+            fold.weights,
+            n_mark_components=n_mark_components,
+            covariance_rank=covariance_rank,
+            min_latent_var=fold.min_latent_var,
+            random_state=fold.mixture_seed,
+        ),
+        init_folds,
+    )
+
+    first = 0
+    for entry in active:
+        electrode = entry["electrode"]
+        n_init = 1 + len(entry["val_folds"])
         mixture, coeffs, interior_rates, diag = _fit_single_electrode_flow_em(
             electrode=electrode,
-            marks_eff=marks_eff,
-            left_pos=support_position[left[positive]],
-            right_pos=support_position[right[positive]],
-            left_share=left_share[positive],
-            right_share=right_share[positive],
-            encoding_positions=encoding_positions,
+            marks_eff=entry["marks_eff"],
+            left_pos=entry["left_pos"],
+            right_pos=entry["right_pos"],
+            left_share=entry["left_share"],
+            right_share=entry["right_share"],
             full_prepared=full_prepared,
-            fold_specs=fold_specs,
+            full_fold=entry["full_fold"],
+            val_folds=entry["val_folds"],
+            initial_mixtures=initial_mixtures[first : first + n_init],
+            run_validation=entry["run_validation"],
             contact_positions=resolved_pos[electrode],
-            noise_covariance=resolved_cov[electrode],
-            n_mark_components=n_mark_components,
             covariance_rank=covariance_rank,
             mark_reg_covar=mark_reg_covar,
             n_flow_layers=n_flow_layers,
@@ -3769,7 +3851,8 @@ def fit_clusterless_flow_mixture_encoding_model(
         rate_coefficients[electrode] = coeffs
         log_rate_maps[electrode] = np.log(interior_rates)
         summed_gpi += np.sum(interior_rates, axis=1)
-        per_electrode_diag.append(diag)
+        per_electrode_diag[electrode] = diag
+        first += n_init
 
     max_chosen = max((d["n_iterations"] for d in per_electrode_diag), default=0)
     em_diagnostics: dict[str, Any] = {
