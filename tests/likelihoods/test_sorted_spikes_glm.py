@@ -13,7 +13,7 @@ import pytest
 from non_local_detector import time_edges_from_centers
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import sorted_spikes_glm
+from non_local_detector.likelihoods import rate_map_prior, sorted_spikes_glm
 from non_local_detector.likelihoods.common import EPS
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     fit_poisson_regression,
@@ -1450,7 +1450,7 @@ class TestSpatialSmoothnessPenalty:
                     knot_spacing=ks,
                 )
             B = np.asarray(make_spline_predict_matrix(design_info, centers))
-            P = sorted_spikes_glm.log_rate_prior_smoothness_penalty(env, B, 12.0)
+            P = rate_map_prior.log_rate_prior_smoothness_penalty(env, B, 12.0)
             assert P.shape == (B.shape[1], B.shape[1])
             np.testing.assert_allclose(P, P.T, atol=1e-12)
             np.testing.assert_array_equal(P[0, :], 0.0)
@@ -1459,7 +1459,7 @@ class TestSpatialSmoothnessPenalty:
             assert float(eigs.min()) > 0.0
 
         # Intercept-only basis gives zero penalty
-        P_int = sorted_spikes_glm.log_rate_prior_smoothness_penalty(
+        P_int = rate_map_prior.log_rate_prior_smoothness_penalty(
             env1, np.ones((int(env1.is_track_interior_flat_.sum()), 1)), 10.0
         )
         np.testing.assert_array_equal(P_int, [[0.0]])
@@ -1532,8 +1532,8 @@ class TestSpatialSmoothnessPenalty:
                 c1,
             )
         )
-        p1 = sorted_spikes_glm.log_rate_prior_smoothness_penalty(env1, b1, 15.0)
-        p2 = sorted_spikes_glm.log_rate_prior_smoothness_penalty(env2_deg, b1, 15.0)
+        p1 = rate_map_prior.log_rate_prior_smoothness_penalty(env1, b1, 15.0)
+        p2 = rate_map_prior.log_rate_prior_smoothness_penalty(env2_deg, b1, 15.0)
         np.testing.assert_allclose(p2, p1, rtol=1e-12, atol=1e-12)
 
     def test_larger_smoothness_length_reduces_dirichlet_roughness(self):
@@ -1731,7 +1731,7 @@ class TestSmoothnessPriorOnPreparedBasis:
             knot_spacing,
             log_rate_smoothness_length=length,
         )
-        expected_penalty = sorted_spikes_glm.log_rate_prior_smoothness_penalty(
+        expected_penalty = rate_map_prior.log_rate_prior_smoothness_penalty(
             env, np.asarray(prepared.emission_predict_matrix), length
         )
         np.testing.assert_array_equal(prepared.penalty_matrix, expected_penalty)
