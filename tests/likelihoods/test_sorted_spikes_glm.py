@@ -1770,6 +1770,48 @@ class TestSmoothnessPriorOnPreparedBasis:
             np.asarray(prepared.emission_predict_matrix)
         )
 
+    def test_penalty_matrix_is_checked_once_not_per_refit(
+        self, line_env_100cm, simple_spike_data, monkeypatch
+    ):
+        """The EM's repeated refits reuse the matrix prepare_rate_map_basis
+        checked, instead of re-checking it (an eigendecomposition) each time."""
+        positions = np.asarray(simple_spike_data["position"])
+        counts = np.random.default_rng(5).uniform(0.0, 0.2, size=(2, len(positions)))
+        checks = []
+        check = sorted_spikes_glm._validate_penalty_matrix
+
+        def counted(*args, **kwargs):
+            checks.append(1)
+            return check(*args, **kwargs)
+
+        monkeypatch.setattr(sorted_spikes_glm, "_validate_penalty_matrix", counted)
+        env = line_env_100cm
+        prepared = sorted_spikes_glm.prepare_rate_map_basis(
+            env,
+            env.place_bin_edges_,
+            jnp.asarray(env.place_bin_centers_[env.is_track_interior_flat_]),
+            positions,
+            np.full(len(positions), 0.002),
+            emission_knot_spacing=20.0,
+            log_rate_smoothness_length=25.0,
+        )
+        cell_counts = np.stack(
+            [
+                np.bincount(
+                    prepared.sample_cells,
+                    weights=row,
+                    minlength=prepared.n_position_cells,
+                )
+                for row in counts
+            ]
+        )
+        coefficients = None
+        for _ in range(3):
+            coefficients, _ = sorted_spikes_glm.fit_prepared_rate_maps(
+                prepared, cell_counts, initial_coefficients=coefficients
+            )
+        assert len(checks) == 1
+
     def test_prepared_basis_refuses_both_penalties(
         self, line_env_100cm, simple_spike_data
     ):

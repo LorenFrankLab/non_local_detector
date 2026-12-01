@@ -7,6 +7,7 @@ not depend on the place-bin size, and penalize every coefficient direction even
 when the knots are finer than the bins.
 """
 
+import jax.numpy as jnp
 import networkx as nx
 import numpy as np
 import pytest
@@ -14,6 +15,7 @@ from patsy import build_design_matrices
 from scipy.special import gamma, kv
 
 from non_local_detector.environment import Environment
+from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods import rate_map_prior
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     TensorSplineBasis,
@@ -400,3 +402,24 @@ def test_penalty_ignores_bins_outside_the_interior():
     gap = np.linalg.eigvalsh(p_full[1:, 1:] - p_half[1:, 1:])
     assert gap.min() > -1e-9 * np.max(np.abs(p_full))
     assert gap.max() > 0.1 * np.max(np.abs(p_full))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value",
+    [5, 5.0, np.float32(5.0), np.int64(5), np.array(5.0), jnp.asarray(5.0)],
+    ids=["int", "float", "np.float32", "np.int64", "0-d ndarray", "0-d jax"],
+)
+def test_smoothness_length_accepts_real_scalars(value):
+    assert rate_map_prior.validate_smoothness_length(value) == 5.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "value",
+    [True, np.array(True), "5", np.array([5.0]), 0.0, -1.0, np.inf, np.nan],
+    ids=["bool", "0-d bool", "str", "1-d array", "zero", "negative", "inf", "nan"],
+)
+def test_smoothness_length_rejects_everything_else(value):
+    with pytest.raises(ValidationError, match="log_rate_smoothness_length"):
+        rate_map_prior.validate_smoothness_length(value)
