@@ -11,6 +11,7 @@ import pickle
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.special import gamma
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
@@ -23,6 +24,7 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
     fit_clusterless_probe_mixture_encoding_model,
     predict_clusterless_probe_mixture_log_likelihood,
 )
+from non_local_detector.likelihoods.diffusion import build_laplacian, environment_graph
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     EigenmodeBasis,
@@ -373,6 +375,36 @@ def _single_row_grid():
     )
 
 
+def _finite_volume_prior(environment, values, length, sigma=2.0):
+    """The Whittle-Matern quadratic form on the interior-bin graph.
+
+    ``c_d (l^-d f^T M f + 2 l^(2-d) f^T K f + l^(4-d) f^T K M^-1 K f)`` for
+    columns ``f`` of ``values`` at the interior bins, with ``K = D - C`` the
+    graph's conductance Laplacian and ``M`` the bin volumes over the varying
+    axes.
+    """
+    graph, node_order, volumes = environment_graph(environment)
+    laplacian = build_laplacian(graph)  # M^-1/2 K M^-1/2
+    centers = environment.place_bin_centers_[environment.is_track_interior_flat_]
+    varying = np.ptp(centers, axis=0) > 0
+    n_dims = int(varying.sum())
+    # A bin's volume over the varying axes: drop its widths along the others.
+    indices = np.unravel_index(node_order, environment.centers_shape_)
+    effective = np.asarray(volumes, dtype=float).copy()
+    for axis in np.flatnonzero(~varying):
+        effective /= np.diff(environment.edges_[axis])[indices[axis]]
+    weighted = np.sqrt(effective)[:, np.newaxis] * values
+    applied = laplacian @ weighted
+    constant = gamma(2.0 - n_dims / 2.0) / (
+        2.0 * (4.0 * np.pi) ** (n_dims / 2.0) * sigma**2
+    )
+    return constant * (
+        length ** (-n_dims) * weighted.T @ weighted
+        + 2.0 * length ** (2 - n_dims) * weighted.T @ applied
+        + length ** (4 - n_dims) * applied.T @ applied
+    )
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("log_rate_smoothness_length", [3.0, 15.0])
 @pytest.mark.parametrize(
@@ -383,13 +415,13 @@ def test_eigenmode_smoothness_penalty_is_the_dense_prior_on_the_modes(
 ):
     """On the eigenmodes the Whittle-Matern prior's quadratic form is diagonal.
 
-    The dense prior evaluated through the modes (their values at the bin
-    centers) equals the diagonal penalty plus the dense form's ridge floor, to
-    float64 rounding: the Laplacian maps the span of the retained eigenvectors
-    to itself, so truncating the basis loses nothing. The wall arena keeps 30
-    of its interior bins' modes (a truncated eigensolve); the two-width grid
-    has unequal bin areas, the two-room grid two null modes, and the one-row
-    grid a single varying dimension.
+    The finite-volume form of the prior on the interior-bin graph, evaluated
+    through the modes (their values at the bin centers), equals the diagonal
+    penalty to float64 rounding: the Laplacian maps the span of the retained
+    eigenvectors to itself, so truncating the basis loses nothing. The wall
+    arena keeps 30 of its interior bins' modes (a truncated eigensolve); the
+    two-width grid has unequal bin areas, the two-room grid two null modes,
+    and the one-row grid a single varying dimension.
     """
     environment = {
         "wall_arena": lambda: u_arena["environment"],
@@ -401,16 +433,14 @@ def test_eigenmode_smoothness_penalty_is_the_dense_prior_on_the_modes(
     diagonal = rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(
         basis, log_rate_smoothness_length
     )
-    dense = rate_map_prior.log_rate_prior_smoothness_penalty(
-        environment, basis.modes, log_rate_smoothness_length
+    dense = _finite_volume_prior(
+        environment, basis.modes[:, 1:], log_rate_smoothness_length
     )
-    floor = 1e-6 * sorted_spikes_glm.log_rate_prior_l2_penalty(basis.modes)
-    expected = np.diag(diagonal)
-    expected[1:, 1:] += floor * np.eye(len(diagonal) - 1)
 
     assert diagonal.shape == (basis.modes.shape[1],)
+    assert diagonal[0] == 0.0
     np.testing.assert_allclose(
-        dense, expected, rtol=0, atol=1e-10 * float(np.max(diagonal))
+        dense, np.diag(diagonal[1:]), rtol=0, atol=1e-10 * float(np.max(diagonal))
     )
 
 

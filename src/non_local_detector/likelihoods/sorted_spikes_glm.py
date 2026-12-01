@@ -1895,15 +1895,18 @@ def fit_rate_maps(
         (derived from ``log_rate_prior_std``). Mutually exclusive with
         ``log_rate_smoothness_length``.
     log_rate_smoothness_length : float, optional
-        Optional positive spatial correlation length scale (in position units)
-        for a Whittle-Matern graph-Laplacian smoothness prior on the log-rate
-        map: the dense
-        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_smoothness_penalty`
-        on a spline basis, the diagonal
-        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty`
-        on the eigenmodes. When None (default), uses the uncoupled ridge penalty from
-        ``l2_penalty`` or ``log_rate_prior_std``. Mutually exclusive with
-        ``l2_penalty``.
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each map's log-rate, in place of the uncoupled ridge, by default
+        None (the ridge). Far from walls and track ends its marginal SD is
+        ``log_rate_prior_std`` and its correlation falls to about 0.13 at
+        ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
+        2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        Dense on a spline basis
+        (:func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_smoothness_penalty`),
+        diagonal on the eigenmodes
+        (:func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty`).
+        Mutually exclusive with ``l2_penalty``.
     n_maps : int, optional
         Number of rate maps; required when ``event_counts`` is callable.
     rate_map_basis : {"spline", "eigenmodes"}, optional
@@ -2165,10 +2168,9 @@ def prepare_rate_map_basis(
         (derived from ``log_rate_prior_std``). Mutually exclusive with
         ``log_rate_smoothness_length``.
     log_rate_smoothness_length : float, optional
-        Spatial correlation length scale, in position units, of a
-        Whittle-Matern smoothness prior on the log-rate maps, by default None
-        (the ridge); see :func:`fit_rate_maps`. Mutually exclusive with
-        ``l2_penalty``.
+        Length scale ``ell``, in position units, of a Whittle-Matern
+        smoothness prior on the log-rate maps, by default None (the ridge);
+        see :func:`fit_rate_maps`. Mutually exclusive with ``l2_penalty``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The log-rate basis, by default ``"spline"``; see :func:`fit_rate_maps`.
     n_rate_map_modes : int, optional
@@ -2443,16 +2445,14 @@ def fit_sorted_spikes_glm_encoding_model(
         ratio of ``exp(6)``, about 400). Ignored when ``l2_penalty`` is
         given.
     log_rate_smoothness_length : float, optional
-        Optional positive spatial correlation length scale (in position units)
-        for a Whittle-Matern graph-Laplacian smoothness prior on each neuron's
-        log-rate map (see
-        :func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_smoothness_penalty`).
-        Couples
-        neighboring spline basis functions across the environment's interior
-        graph so fine 2-D tensor-spline grids do not overfit sparsely sampled
-        regions, while respecting walls, track-graph junctions, and bin sizes.
-        By default None (uncoupled diagonal ridge prior). Mutually exclusive
-        with ``l2_penalty``.
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each neuron's log-rate map, in place of the uncoupled ridge, by
+        default None (the ridge). Far from walls and track ends its marginal SD is
+        ``log_rate_prior_std`` and its correlation falls to about 0.13 at
+        ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
+        2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        Mutually exclusive with ``l2_penalty``.
     encoding_time_range : array_like, shape (2,), optional
         Acquisition start/stop in seconds, replacing the outer bounds of the
         encoding support. A range inside the samples clips it, using the
