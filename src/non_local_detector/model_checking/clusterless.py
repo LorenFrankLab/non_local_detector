@@ -356,10 +356,11 @@ def ircm_transform(
     ----------
     encoding_model : dict
         A fitted clusterless encoding model, as stored in a detector's
-        ``encoding_model_``. The algorithm it records must be
-        ``"clusterless_kde"``, ``"clusterless_gmm"`` or
-        ``"clusterless_diffusion"``; ``"clusterless_mark_glm"`` and
-        ``"clusterless_probe_mixture"`` are not supported.
+        ``encoding_model_``, fitted by a registered clusterless algorithm
+        (``"clusterless_kde"``, ``"clusterless_gmm"``,
+        ``"clusterless_diffusion"``, ``"clusterless_mark_glm"`` or
+        ``"clusterless_probe_mixture"``). A probe mixture with ``tail_df``
+        must have every component spanning every channel.
     electrode : int
         Index of the electrode in the encoding model.
     position_time : np.ndarray, shape (n_time,)
@@ -388,7 +389,10 @@ def ircm_transform(
     The ground intensity is evaluated at the position samples and integrated
     as a piecewise-linear function of time. For clusterless diffusion the
     model, and so ``Lambda`` and ``f(m | x)``, is defined on the interior bins
-    and read at the bin containing the position.
+    and read at the bin containing the position. For the mark GLM and the
+    probe mixture each component's rate map is evaluated at the position, as
+    the local likelihood evaluates it (a position off the interior moves to
+    the nearest interior bin center).
     """
     electrode_intensity = _electrode_intensity(encoding_model)
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
@@ -489,10 +493,11 @@ def mdci_transform(
     ----------
     encoding_model : dict
         A fitted clusterless encoding model, as stored in a detector's
-        ``encoding_model_``. The algorithm it records must be
-        ``"clusterless_kde"``, ``"clusterless_gmm"`` or
-        ``"clusterless_diffusion"``; ``"clusterless_mark_glm"`` and
-        ``"clusterless_probe_mixture"`` are not supported.
+        ``encoding_model_``, fitted by a registered clusterless algorithm
+        (``"clusterless_kde"``, ``"clusterless_gmm"``,
+        ``"clusterless_diffusion"``, ``"clusterless_mark_glm"`` or
+        ``"clusterless_probe_mixture"``). A probe mixture with ``tail_df``
+        must have every component spanning every channel.
     electrode : int
         Index of the electrode in the encoding model.
     position_time : np.ndarray, shape (n_time,)
