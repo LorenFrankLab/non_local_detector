@@ -73,6 +73,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
+import scipy.sparse
 import scipy.spatial
 from numpy.typing import ArrayLike
 from patsy import build_design_matrices, dmatrix
@@ -1039,6 +1040,34 @@ def combine_stencil(
     return values
 
 
+def _eigenmode_eigenbasis(
+    environment: Environment, n_columns: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the cached Laplacian eigenbasis an ``n_columns`` eigenmode basis uses.
+
+    ``cached_eigenbasis`` keeps every connected component's null mode, so it
+    needs at least as many modes as components.
+
+    Parameters
+    ----------
+    environment : Environment
+        A fitted environment without a track graph.
+    n_columns : int
+        Number of basis columns, the intercept included; at most the number of
+        interior bins.
+
+    Returns
+    -------
+    eigenvalues : np.ndarray, shape (n_modes,)
+        Ascending Laplacian eigenvalues, ``n_modes >= n_columns``.
+    eigenvectors : np.ndarray, shape (n_interior, n_modes)
+        Orthonormal eigenvectors of the symmetric Laplacian.
+    """
+    return cached_eigenbasis(
+        environment, max(n_columns, n_connected_components(environment))
+    )
+
+
 def make_eigenmode_basis(environment: Environment, n_columns: int) -> EigenmodeBasis:
     """Build the eigenmode rate-map basis with ``n_columns`` columns.
 
@@ -1056,11 +1085,7 @@ def make_eigenmode_basis(environment: Environment, n_columns: int) -> EigenmodeB
     """
     _, node_order, bin_sizes = environment_graph(environment)
     n_columns = min(n_columns, node_order.shape[0])
-    # cached_eigenbasis keeps every connected component's null mode, so it
-    # needs at least as many modes as components.
-    _, eigenvectors = cached_eigenbasis(
-        environment, max(n_columns, n_connected_components(environment))
-    )
+    _, eigenvectors = _eigenmode_eigenbasis(environment, n_columns)
     # As in sorted_spikes_mrf: sqrt(max(m) / m) * q makes the null mode a
     # constant log-rate. The smallest mode is a null mode; the intercept takes
     # its place, which leaves the span unchanged (the constant is in the null
@@ -1330,6 +1355,18 @@ def make_spline_predict_matrix(
 GLM_LOG_RATE_PRIOR_STD = 2.0
 
 
+def _validate_log_rate_prior_std(log_rate_prior_std: float) -> None:
+    """Refuse a log-rate prior SD that is not positive and finite."""
+    if not (np.isfinite(log_rate_prior_std) and log_rate_prior_std > 0):
+        msg = "log_rate_prior_std must be a positive, finite standard deviation"
+        raise ValidationError(
+            msg,
+            expected="a float > 0 (nats of log-rate)",
+            got=repr(log_rate_prior_std),
+            hint=f"The default is {GLM_LOG_RATE_PRIOR_STD}.",
+        )
+
+
 def log_rate_prior_l2_penalty(
     predict_matrix: np.ndarray, log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD
 ) -> float:
@@ -1360,14 +1397,7 @@ def log_rate_prior_l2_penalty(
         total log likelihood, as ``fit_poisson_regressions`` takes it; 0.0
         for an intercept-only basis.
     """
-    if not (np.isfinite(log_rate_prior_std) and log_rate_prior_std > 0):
-        msg = "log_rate_prior_std must be a positive, finite standard deviation"
-        raise ValidationError(
-            msg,
-            expected="a float > 0 (nats of log-rate)",
-            got=repr(log_rate_prior_std),
-            hint=f"The default is {GLM_LOG_RATE_PRIOR_STD}.",
-        )
+    _validate_log_rate_prior_std(log_rate_prior_std)
     spline = np.asarray(predict_matrix, dtype=np.float64)[:, 1:]
     if spline.shape[1] == 0:
         return 0.0
@@ -1433,6 +1463,114 @@ def _validate_penalty_matrix(
                 got=f"minimum eigenvalue {min_eig:.3e}",
             )
     return sym
+
+
+def _validate_penalty_options(
+    l2_penalty: float | None, log_rate_smoothness_length: float | None
+) -> None:
+    """Refuse both penalties at once and check the smoothness length.
+
+    Parameters
+    ----------
+    l2_penalty : float or None
+        The ridge penalty option.
+    log_rate_smoothness_length : float or None
+        The smoothness prior's length scale option.
+    """
+    if l2_penalty is not None and log_rate_smoothness_length is not None:
+        msg = "l2_penalty and log_rate_smoothness_length cannot both be set"
+        raise ValidationError(
+            msg,
+            expected="at most one of l2_penalty or log_rate_smoothness_length",
+            got=(
+                f"l2_penalty={l2_penalty!r}, "
+                f"log_rate_smoothness_length={log_rate_smoothness_length!r}"
+            ),
+            hint=(
+                "Pass log_rate_smoothness_length with log_rate_prior_std for a "
+                "spatial smoothness prior, or l2_penalty alone for a diagonal ridge."
+            ),
+        )
+    if log_rate_smoothness_length is not None:
+        _validate_smoothness_length(log_rate_smoothness_length)
+
+
+def _whittle_matern_geometry(
+    environment: Environment,
+) -> tuple[int, scipy.sparse.csr_matrix, np.ndarray]:
+    """Dimension, Laplacian and integration volumes of the smoothness prior.
+
+    Parameters
+    ----------
+    environment : Environment
+        A fitted environment.
+
+    Returns
+    -------
+    n_dims : int
+        Number of spatial dimensions the interior varies along: 1 on a track
+        graph, otherwise the axes whose interior bin centers are not all equal.
+    laplacian : scipy.sparse.csr_matrix, shape (n_interior, n_interior)
+        The symmetric finite-volume operator ``M^{-1/2} (D - C) M^{-1/2}``.
+    effective_volumes : np.ndarray, shape (n_interior,)
+        Each interior bin's volume over the varying axes only: its graph
+        volume divided by its widths along the non-varying axes.
+
+    Raises
+    ------
+    ValidationError
+        If the interior varies along more than three axes.
+    """
+    laplacian, node_order, bin_sizes = cached_laplacian(environment)
+    effective_volumes = np.asarray(bin_sizes, dtype=np.float64)
+    if environment.track_graph is not None:
+        return 1, laplacian, effective_volumes
+    interior_centers = np.asarray(
+        environment.place_bin_centers_[environment.is_track_interior_flat_],
+        dtype=np.float64,
+    )
+    varying = np.ptp(interior_centers, axis=0) > 0
+    n_dims = int(np.sum(varying))
+    if n_dims > 3:
+        msg = (
+            "Whittle-Matern smoothness penalty is only defined for spatial "
+            "dimensions 1, 2, or 3"
+        )
+        raise ValidationError(
+            msg,
+            expected="1 <= n_varying_dims <= 3",
+            got=f"{n_dims} varying spatial dimensions",
+        )
+    if not np.all(varying):
+        widths = [np.diff(edge) for edge in environment.edges_]
+        interior_indices = np.unravel_index(node_order, environment.centers_shape_)
+        non_varying_scale = np.ones_like(effective_volumes)
+        for axis, is_var in enumerate(varying):
+            if not is_var:
+                non_varying_scale = (
+                    non_varying_scale * widths[axis][interior_indices[axis]]
+                )
+        effective_volumes = effective_volumes / non_varying_scale
+    return n_dims, laplacian, effective_volumes
+
+
+def _whittle_matern_scale(n_dims: int, log_rate_prior_std: float) -> float:
+    """Return the smoothness prior's constant ``Gamma(2 - d/2) / (2 (4 pi)^(d/2) sigma^2)``.
+
+    Parameters
+    ----------
+    n_dims : int
+        Number of varying spatial dimensions ``d``, 1 to 3.
+    log_rate_prior_std : float
+        Marginal prior SD ``sigma`` of the log-rate deviation, in nats.
+
+    Returns
+    -------
+    scale : float
+    """
+    return float(scipy_gamma(2.0 - 0.5 * n_dims)) / float(
+        2.0 * ((4.0 * np.pi) ** (0.5 * n_dims)) * (float(log_rate_prior_std) ** 2)
+    )
 
 
 def log_rate_prior_smoothness_penalty(
@@ -1501,49 +1639,16 @@ def log_rate_prior_smoothness_penalty(
     if n_coefficients <= 1:
         return penalty
 
-    laplacian, node_order, bin_sizes = cached_laplacian(environment)
-    if n_interior != len(bin_sizes):
+    n_dims, laplacian, eff_bin_sizes = _whittle_matern_geometry(environment)
+    if n_interior != len(eff_bin_sizes):
         msg = "predict_matrix rows do not match the environment's interior bins"
         raise ValidationError(
             msg,
-            expected=f"{len(bin_sizes)} rows (interior bins)",
+            expected=f"{len(eff_bin_sizes)} rows (interior bins)",
             got=f"{n_interior} rows",
         )
-
-    if environment.track_graph is not None:
-        n_dims = 1
-        eff_bin_sizes = np.asarray(bin_sizes, dtype=np.float64)
-    else:
-        interior_centers = np.asarray(
-            environment.place_bin_centers_[environment.is_track_interior_flat_],
-            dtype=np.float64,
-        )
-        varying = np.ptp(interior_centers, axis=0) > 0
-        n_dims = int(np.sum(varying))
-        eff_bin_sizes = np.asarray(bin_sizes, dtype=np.float64)
-        if not np.all(varying):
-            widths = [np.diff(edge) for edge in environment.edges_]
-            interior_indices = np.unravel_index(node_order, environment.centers_shape_)
-            non_varying_scale = np.ones_like(eff_bin_sizes)
-            for axis, is_var in enumerate(varying):
-                if not is_var:
-                    non_varying_scale = (
-                        non_varying_scale * widths[axis][interior_indices[axis]]
-                    )
-            eff_bin_sizes = eff_bin_sizes / non_varying_scale
-
     if n_dims == 0:
         return penalty
-    if n_dims > 3:
-        msg = (
-            "Whittle-Matern smoothness penalty is only defined for spatial "
-            "dimensions 1, 2, or 3"
-        )
-        raise ValidationError(
-            msg,
-            expected="1 <= n_varying_dims <= 3",
-            got=f"{n_dims} varying spatial dimensions",
-        )
 
     spline = basis[:, 1:]
     weighted_spline = np.sqrt(eff_bin_sizes)[:, None] * spline
@@ -1552,9 +1657,7 @@ def log_rate_prior_smoothness_penalty(
     m1 = weighted_spline.T @ lap_weighted
     m2 = lap_weighted.T @ lap_weighted
 
-    scale = float(scipy_gamma(2.0 - 0.5 * n_dims)) / (
-        2.0 * ((4.0 * np.pi) ** (0.5 * n_dims)) * (float(log_rate_prior_std) ** 2)
-    )
+    scale = _whittle_matern_scale(n_dims, log_rate_prior_std)
     p_spline = scale * (
         (ell ** (-n_dims)) * m0
         + 2.0 * (ell ** (2 - n_dims)) * m1
@@ -1564,6 +1667,115 @@ def log_rate_prior_smoothness_penalty(
     p_spline[np.diag_indices_from(p_spline)] += 1e-6 * ridge_scale
     penalty[1:, 1:] = p_spline
     return penalty
+
+
+def log_rate_prior_eigenmode_smoothness_penalty(
+    basis: EigenmodeBasis,
+    log_rate_smoothness_length: float,
+    log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+) -> np.ndarray:
+    r"""Whittle-Matern smoothness penalty on eigenmode coefficients, a diagonal.
+
+    The prior of :func:`log_rate_prior_smoothness_penalty` on the log-rate
+    ``f = B[:, 1:] @ gamma`` of an ``EigenmodeBasis``. Mode ``j`` is
+    ``sqrt(max(m) / m) * q_j`` with ``q_j`` an orthonormal eigenvector of the
+    environment's symmetric Laplacian ``L = M^{-1/2} (D - C) M^{-1/2}`` (bin
+    volumes ``m``) and eigenvalue ``lambda_j``, so the three integrals of the
+    prior are ``V |gamma|^2``, ``V gamma^T Lambda gamma`` and ``V gamma^T
+    Lambda^2 gamma``, with ``V`` the volume of the largest bin over the
+    varying axes (``max(m)`` when every axis varies). The quadratic form is
+    then diagonal:
+
+    .. math::
+
+        \gamma^\top P \gamma
+        = \frac{\Gamma(2 - d/2)}{2 (4\pi)^{d/2} \sigma^2}\, V\, \ell^{-d}
+          \sum_{j \ge 1} \left(1 + \ell^2 \lambda_j\right)^2 \gamma_j^2
+
+    It equals the dense form evaluated through the modes at the bin centers,
+    without that form's ridge floor: every mode's penalty is already positive.
+
+    Parameters
+    ----------
+    basis : EigenmodeBasis
+        The eigenmode rate-map basis; column 0 is the unpenalized intercept.
+    log_rate_smoothness_length : float
+        Positive finite spatial correlation length scale ``ell`` in position
+        units. Larger values enforce smoother log-rate maps.
+    log_rate_prior_std : float, optional
+        Marginal prior SD of the log-rate deviation, in nats, by default
+        ``GLM_LOG_RATE_PRIOR_STD``.
+
+    Returns
+    -------
+    penalty : np.ndarray, shape (n_columns,)
+        Diagonal of the penalty matrix against the total log likelihood; 0 for
+        the intercept, and all zeros for an intercept-only basis or an
+        environment with a single interior bin.
+    """
+    ell = _validate_smoothness_length(log_rate_smoothness_length)
+    _validate_log_rate_prior_std(log_rate_prior_std)
+    n_columns = basis.modes.shape[1]
+    penalty = np.zeros(n_columns)
+    if n_columns <= 1:
+        return penalty
+    environment = basis.environment
+    n_dims, _, effective_volumes = _whittle_matern_geometry(environment)
+    if n_dims == 0:
+        return penalty
+    eigenvalues, _ = _eigenmode_eigenbasis(environment, n_columns)
+    _, _, bin_sizes = environment_graph(environment)
+    # sqrt(m_eff) * mode_j = sqrt(max(m) * m_eff / m) * q_j, and m_eff / m is the
+    # same for every bin (the reciprocal widths along the non-varying axes).
+    volume = float(effective_volumes[np.argmax(bin_sizes)])
+    penalty[1:] = (
+        _whittle_matern_scale(n_dims, log_rate_prior_std)
+        * volume
+        * ell ** (-n_dims)
+        * (1.0 + ell**2 * eigenvalues[1:n_columns]) ** 2
+    )
+    return penalty
+
+
+def _rate_map_penalty_matrix(
+    basis: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
+    environment: Environment,
+    predict_matrix: np.ndarray,
+    log_rate_smoothness_length: float,
+    log_rate_prior_std: float,
+) -> np.ndarray:
+    """Build the smoothness prior's penalty matrix for a rate-map basis.
+
+    Diagonal for an ``EigenmodeBasis``, dense on a spline basis.
+
+    Parameters
+    ----------
+    basis : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        The rate-map basis.
+    environment : Environment
+        The environment the basis is defined on.
+    predict_matrix : np.ndarray, shape (n_interior_bins, n_coefficients)
+        The basis at the interior bin centers.
+    log_rate_smoothness_length : float
+        Spatial correlation length scale in position units.
+    log_rate_prior_std : float
+        Marginal prior SD of the log-rate deviation, in nats.
+
+    Returns
+    -------
+    penalty_matrix : np.ndarray, shape (n_coefficients, n_coefficients)
+        Symmetric positive semidefinite penalty against the total log
+        likelihood, zero in the intercept's row and column.
+    """
+    if isinstance(basis, EigenmodeBasis):
+        return np.diag(
+            log_rate_prior_eigenmode_smoothness_penalty(
+                basis, log_rate_smoothness_length, log_rate_prior_std
+            )
+        )
+    return log_rate_prior_smoothness_penalty(
+        environment, predict_matrix, log_rate_smoothness_length, log_rate_prior_std
+    )
 
 
 # Gradient inf-norm above which a fit is treated as genuinely non-converged.
@@ -2193,9 +2405,12 @@ def fit_rate_maps(
     log_rate_smoothness_length : float, optional
         Optional positive spatial correlation length scale (in position units)
         for a Whittle-Matern graph-Laplacian smoothness prior on the log-rate
-        map (see :func:`log_rate_prior_smoothness_penalty`). When None
-        (default), uses the uncoupled ridge penalty from ``l2_penalty`` or
-        ``log_rate_prior_std``. Mutually exclusive with ``l2_penalty``.
+        map: the dense :func:`log_rate_prior_smoothness_penalty` on a spline
+        basis, the diagonal
+        :func:`log_rate_prior_eigenmode_smoothness_penalty` on the eigenmodes.
+        When None (default), uses the uncoupled ridge penalty from
+        ``l2_penalty`` or ``log_rate_prior_std``. Mutually exclusive with
+        ``l2_penalty``.
     n_maps : int, optional
         Number of rate maps; required when ``event_counts`` is callable.
     rate_map_basis : {"spline", "eigenmodes"}, optional
@@ -2216,22 +2431,7 @@ def fit_rate_maps(
         Floored rates in Hz at the interior bin centers.
     """
     _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
-    if l2_penalty is not None and log_rate_smoothness_length is not None:
-        msg = "l2_penalty and log_rate_smoothness_length cannot both be set"
-        raise ValidationError(
-            msg,
-            expected="at most one of l2_penalty or log_rate_smoothness_length",
-            got=(
-                f"l2_penalty={l2_penalty!r}, "
-                f"log_rate_smoothness_length={log_rate_smoothness_length!r}"
-            ),
-            hint=(
-                "Pass log_rate_smoothness_length with log_rate_prior_std for a "
-                "spatial smoothness prior, or l2_penalty alone for a diagonal ridge."
-            ),
-        )
-    if log_rate_smoothness_length is not None:
-        _validate_smoothness_length(log_rate_smoothness_length)
+    _validate_penalty_options(l2_penalty, log_rate_smoothness_length)
     # Define the spline on the environment, not on the tracking: interior bin
     # centers plus the physical edge extrema of each varying dimension, so the
     # natural-spline boundaries sit at the track ends. Bins the animal never
@@ -2326,11 +2526,12 @@ def fit_rate_maps(
             cast(TrackGraphBasis, basis).design_matrix(fit_positions, edge=fit_edges)
         )
     if log_rate_smoothness_length is not None:
-        penalty_matrix = log_rate_prior_smoothness_penalty(
+        penalty_matrix = _rate_map_penalty_matrix(
+            basis,
             environment,
             np.asarray(emission_predict_matrix),
             log_rate_smoothness_length,
-            log_rate_prior_std=log_rate_prior_std,
+            log_rate_prior_std,
         )
         coefficients = fit_poisson_regressions(
             emission_design_matrix,
@@ -2383,7 +2584,11 @@ class PreparedRateMapBasis:
     emission_predict_matrix : jax.Array, shape (n_interior_bins, n_coefficients)
         Spline design evaluated at the interior place bin centers.
     l2_penalty : float
-        Penalty on the squared non-intercept coefficients.
+        Penalty on the squared non-intercept coefficients; 0.0, and unused,
+        when ``penalty_matrix`` is given.
+    penalty_matrix : np.ndarray, shape (n_coefficients, n_coefficients), optional
+        Penalty matrix ``P`` of the smoothness prior, penalizing each map's
+        ``beta^T P beta``, or None (default) for the ``l2_penalty`` ridge.
     """
 
     emission_design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis"
@@ -2393,6 +2598,29 @@ class PreparedRateMapBasis:
     emission_design_matrix: jax.Array
     emission_predict_matrix: jax.Array
     l2_penalty: float
+    penalty_matrix: np.ndarray | None = None
+
+    def coefficient_penalty(self, coefficients: np.ndarray) -> float:
+        """Total coefficient penalty of the maps, as the fit subtracts it.
+
+        Parameters
+        ----------
+        coefficients : np.ndarray, shape (n_maps, n_coefficients)
+            Coefficients of each map.
+
+        Returns
+        -------
+        penalty : float
+            ``sum_k beta_k^T P beta_k`` with ``penalty_matrix``, otherwise
+            ``l2_penalty`` times the sum of the squared non-intercept
+            coefficients, in nats against the total log likelihood.
+        """
+        if self.penalty_matrix is None:
+            return self.l2_penalty * float(
+                np.sum(np.asarray(coefficients[:, 1:], dtype=np.float64) ** 2)
+            )
+        beta = np.asarray(coefficients, dtype=np.float64)
+        return float(np.sum(beta * (beta @ self.penalty_matrix)))
 
 
 def prepare_rate_map_basis(
@@ -2405,6 +2633,7 @@ def prepare_rate_map_basis(
     emission_knot_spacing: float,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     l2_penalty: float | None = None,
+    log_rate_smoothness_length: float | None = None,
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
 ) -> PreparedRateMapBasis:
@@ -2434,7 +2663,13 @@ def prepare_rate_map_basis(
         given.
     l2_penalty : float, optional
         Penalty on the squared non-intercept coefficients, by default None
-        (derived from ``log_rate_prior_std``).
+        (derived from ``log_rate_prior_std``). Mutually exclusive with
+        ``log_rate_smoothness_length``.
+    log_rate_smoothness_length : float, optional
+        Spatial correlation length scale, in position units, of a
+        Whittle-Matern smoothness prior on the log-rate maps, by default None
+        (the ridge); see :func:`fit_rate_maps`. Mutually exclusive with
+        ``l2_penalty``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The log-rate basis, by default ``"spline"``; see :func:`fit_rate_maps`.
     n_rate_map_modes : int, optional
@@ -2447,6 +2682,7 @@ def prepare_rate_map_basis(
         Cached basis, cell assignment, cell exposure, design matrices, and penalty.
     """
     _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
+    _validate_penalty_options(l2_penalty, log_rate_smoothness_length)
     if environment.track_graph is not None:
         emission_design_info: TrackGraphBasis | TensorSplineBasis = (
             make_track_graph_basis(environment, knot_spacing=emission_knot_spacing)
@@ -2540,7 +2776,17 @@ def prepare_rate_map_basis(
     emission_predict_matrix = jnp.asarray(
         make_spline_predict_matrix(basis, interior_place_bin_centers)
     )
-    if l2_penalty is None:
+    penalty_matrix = None
+    if log_rate_smoothness_length is not None:
+        penalty_matrix = _rate_map_penalty_matrix(
+            basis,
+            environment,
+            np.asarray(emission_predict_matrix),
+            log_rate_smoothness_length,
+            log_rate_prior_std,
+        )
+        l2_penalty = 0.0
+    elif l2_penalty is None:
         l2_penalty = log_rate_prior_l2_penalty(
             np.asarray(emission_predict_matrix), log_rate_prior_std
         )
@@ -2560,6 +2806,7 @@ def prepare_rate_map_basis(
         emission_design_matrix=emission_design_matrix,
         emission_predict_matrix=emission_predict_matrix,
         l2_penalty=float(l2_penalty),
+        penalty_matrix=penalty_matrix,
     )
 
 
@@ -2598,6 +2845,7 @@ def fit_prepared_rate_maps(
         cell_event_counts,
         prepared.cell_exposure,
         l2_penalty=prepared.l2_penalty,
+        penalty_matrix=prepared.penalty_matrix,
         rate_floor=RATE_EPS_HZ,
         initial_coefficients=initial_coefficients,
         max_steps=max_steps,

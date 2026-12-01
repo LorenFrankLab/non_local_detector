@@ -1664,3 +1664,137 @@ class TestSpatialSmoothnessPenalty:
         np.testing.assert_allclose(
             r1.acausal_posterior.values, r2.acausal_posterior.values, rtol=0, atol=0
         )
+
+
+def _prepared_and_direct_fits(env, positions, counts, exposure, knot_spacing, **kw):
+    """Fit the same maps with fit_rate_maps and with the cached basis."""
+    centers = jnp.asarray(env.place_bin_centers_[env.is_track_interior_flat_])
+    direct = sorted_spikes_glm.fit_rate_maps(
+        env,
+        env.place_bin_edges_,
+        centers,
+        positions,
+        counts,
+        exposure,
+        emission_knot_spacing=knot_spacing,
+        **kw,
+    )
+    prepared = sorted_spikes_glm.prepare_rate_map_basis(
+        env,
+        env.place_bin_edges_,
+        centers,
+        positions,
+        exposure,
+        emission_knot_spacing=knot_spacing,
+        **kw,
+    )
+    cell_counts = np.stack(
+        [
+            np.bincount(
+                prepared.sample_cells, weights=row, minlength=prepared.n_position_cells
+            )
+            for row in counts
+        ]
+    )
+    return (
+        direct,
+        prepared,
+        sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts),
+    )
+
+
+@pytest.mark.unit
+class TestSmoothnessPriorOnPreparedBasis:
+    """The cached basis the EM refits use carries the smoothness prior."""
+
+    @pytest.mark.parametrize("track", ["line", "graph"])
+    def test_prepared_basis_matches_fit_rate_maps_with_smoothness(
+        self, track, line_env_100cm, simple_spike_data
+    ):
+        rng = np.random.default_rng(11)
+        if track == "line":
+            env = line_env_100cm
+            positions = np.asarray(simple_spike_data["position"])
+            exposure = np.full(len(positions), 0.002)
+            knot_spacing, length = 20.0, 25.0
+        else:
+            env, _, position, _, _ = _corner_track_data(environment_name="g")
+            positions = env.decoding_position(position)
+            exposure = np.full(len(positions), 0.01)
+            knot_spacing, length = 4.0, 4.0
+        counts = rng.uniform(0.0, 0.2, size=(3, len(positions)))
+        (_, coef_ref, rates_ref), prepared, (coef, rates) = _prepared_and_direct_fits(
+            env,
+            positions,
+            counts,
+            exposure,
+            knot_spacing,
+            log_rate_smoothness_length=length,
+        )
+        expected_penalty = sorted_spikes_glm.log_rate_prior_smoothness_penalty(
+            env, np.asarray(prepared.emission_predict_matrix), length
+        )
+        np.testing.assert_array_equal(prepared.penalty_matrix, expected_penalty)
+        np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
+        np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
+
+    def test_prepared_basis_without_smoothness_keeps_the_ridge(
+        self, line_env_100cm, simple_spike_data
+    ):
+        positions = np.asarray(simple_spike_data["position"])
+        counts = np.random.default_rng(3).uniform(0.0, 0.2, size=(2, len(positions)))
+        _, prepared, _ = _prepared_and_direct_fits(
+            line_env_100cm, positions, counts, np.full(len(positions), 0.002), 20.0
+        )
+        assert prepared.penalty_matrix is None
+        assert prepared.l2_penalty == sorted_spikes_glm.log_rate_prior_l2_penalty(
+            np.asarray(prepared.emission_predict_matrix)
+        )
+
+    def test_prepared_basis_refuses_both_penalties(
+        self, line_env_100cm, simple_spike_data
+    ):
+        positions = np.asarray(simple_spike_data["position"])
+        env = line_env_100cm
+        with pytest.raises(ValidationError, match="cannot both be set"):
+            sorted_spikes_glm.prepare_rate_map_basis(
+                env,
+                env.place_bin_edges_,
+                jnp.asarray(env.place_bin_centers_[env.is_track_interior_flat_]),
+                positions,
+                np.full(len(positions), 0.002),
+                emission_knot_spacing=20.0,
+                l2_penalty=1.0,
+                log_rate_smoothness_length=10.0,
+            )
+
+    def test_coefficient_penalty_is_the_fit_objectives_penalty(
+        self, line_env_100cm, simple_spike_data
+    ):
+        """``coefficient_penalty`` sums each map's ``beta^T P beta``, or with no
+        matrix the ridge on the non-intercept coefficients."""
+        positions = np.asarray(simple_spike_data["position"])
+        counts = np.random.default_rng(5).uniform(0.0, 0.2, size=(2, len(positions)))
+        exposure = np.full(len(positions), 0.002)
+        _, ridge, (ridge_coef, _) = _prepared_and_direct_fits(
+            line_env_100cm, positions, counts, exposure, 20.0
+        )
+        _, smooth, (smooth_coef, _) = _prepared_and_direct_fits(
+            line_env_100cm,
+            positions,
+            counts,
+            exposure,
+            20.0,
+            log_rate_smoothness_length=25.0,
+        )
+        ridge_coef = np.asarray(ridge_coef, dtype=np.float64)
+        smooth_coef = np.asarray(smooth_coef, dtype=np.float64)
+        assert ridge.coefficient_penalty(ridge_coef) == ridge.l2_penalty * float(
+            np.sum(ridge_coef[:, 1:] ** 2)
+        )
+        np.testing.assert_allclose(
+            smooth.coefficient_penalty(smooth_coef),
+            np.einsum("kp,pq,kq->", smooth_coef, smooth.penalty_matrix, smooth_coef),
+            rtol=1e-12,
+        )
+        assert smooth.coefficient_penalty(smooth_coef) > 0.0

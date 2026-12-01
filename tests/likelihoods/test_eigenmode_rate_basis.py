@@ -449,3 +449,148 @@ def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
             )
         )
         assert np.all(np.isfinite(log_likelihood))
+
+
+def _two_width_grid():
+    """A 2-D grid of 2 cm then 1 cm wide columns, so bin areas are unequal."""
+    x_edges = np.r_[np.arange(0.0, 20.0 + 1e-9, 2.0), np.arange(21.0, 30.0 + 1e-9)]
+    y_edges = np.arange(0.0, 20.0 + 1e-9, 2.0)
+    return Environment().fit_place_grid_from_edges([x_edges, y_edges])
+
+
+def _two_room_grid():
+    """Two rooms with no interior bin between them: two connected components."""
+    edges = [np.arange(0.0, 40.0 + 1e-9, 2.0), np.arange(0.0, 20.0 + 1e-9, 2.0)]
+    is_interior = np.ones((20, 10), dtype=bool)
+    is_interior[9:11] = False
+    return Environment().fit_place_grid_from_edges(edges, is_interior)
+
+
+def _single_row_grid():
+    """A 2-D grid one bin tall: the prior is 1-D along the varying axis."""
+    return Environment().fit_place_grid_from_edges(
+        [np.arange(0.0, 40.0 + 1e-9, 2.0), np.array([0.0, 3.0])]
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("log_rate_smoothness_length", [3.0, 15.0])
+@pytest.mark.parametrize(
+    "grid", ["wall_arena", "two_widths", "two_rooms", "single_row"]
+)
+def test_eigenmode_smoothness_penalty_is_the_dense_prior_on_the_modes(
+    u_arena, grid, log_rate_smoothness_length
+):
+    """On the eigenmodes the Whittle-Matern prior's quadratic form is diagonal.
+
+    The dense prior evaluated through the modes (their values at the bin
+    centers) equals the diagonal penalty plus the dense form's ridge floor, to
+    float64 rounding: the Laplacian maps the span of the retained eigenvectors
+    to itself, so truncating the basis loses nothing. The wall arena keeps 30
+    of its interior bins' modes (a truncated eigensolve); the two-width grid
+    has unequal bin areas, the two-room grid two null modes, and the one-row
+    grid a single varying dimension.
+    """
+    environment = {
+        "wall_arena": lambda: u_arena["environment"],
+        "two_widths": _two_width_grid,
+        "two_rooms": _two_room_grid,
+        "single_row": _single_row_grid,
+    }[grid]()
+    basis = sorted_spikes_glm.make_eigenmode_basis(environment, 30)
+    diagonal = sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty(
+        basis, log_rate_smoothness_length
+    )
+    dense = sorted_spikes_glm.log_rate_prior_smoothness_penalty(
+        environment, basis.modes, log_rate_smoothness_length
+    )
+    floor = 1e-6 * sorted_spikes_glm.log_rate_prior_l2_penalty(basis.modes)
+    expected = np.diag(diagonal)
+    expected[1:, 1:] += floor * np.eye(len(diagonal) - 1)
+
+    assert diagonal.shape == (basis.modes.shape[1],)
+    np.testing.assert_allclose(
+        dense, expected, rtol=0, atol=1e-10 * float(np.max(diagonal))
+    )
+
+
+@pytest.mark.unit
+def test_eigenmode_smoothness_penalty_leaves_the_intercept_free(u_arena):
+    """The intercept is unpenalized; every mode is penalized, rougher modes
+    (larger eigenvalues) more."""
+    basis = sorted_spikes_glm.make_eigenmode_basis(u_arena["environment"], 30)
+    diagonal = sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty(
+        basis, 10.0
+    )
+    assert diagonal[0] == 0.0
+    assert np.all(diagonal[1:] > 0.0)
+    assert np.all(np.diff(diagonal[1:]) >= 0.0)
+
+
+@pytest.mark.unit
+def test_eigenmode_smoothness_penalty_rejects_a_bad_length(u_arena):
+    basis = sorted_spikes_glm.make_eigenmode_basis(u_arena["environment"], 10)
+    with pytest.raises(ValidationError, match="log_rate_smoothness_length"):
+        sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty(basis, -1.0)
+
+
+def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
+    """fit_rate_maps and the cached basis both fit eigenmode maps under the
+    diagonal smoothness prior, identically, and it changes the fit."""
+    environment = u_arena["environment"]
+    _, coef_ridge, _ = _fit(u_arena, "eigenmodes")
+    basis, coef_ref, rates_ref = _fit(
+        u_arena, "eigenmodes", log_rate_smoothness_length=10.0
+    )
+    prepared = sorted_spikes_glm.prepare_rate_map_basis(
+        environment,
+        environment.place_bin_edges_,
+        _interior_centers(environment),
+        u_arena["position"],
+        np.full(len(u_arena["position"]), DT),
+        emission_knot_spacing=KNOT_SPACING,
+        rate_map_basis="eigenmodes",
+        log_rate_smoothness_length=10.0,
+    )
+    np.testing.assert_array_equal(
+        prepared.penalty_matrix,
+        np.diag(
+            sorted_spikes_glm.log_rate_prior_eigenmode_smoothness_penalty(basis, 10.0)
+        ),
+    )
+    cell_counts = np.bincount(
+        prepared.sample_cells,
+        weights=u_arena["counts"][0],
+        minlength=prepared.n_position_cells,
+    )[np.newaxis]
+    coef, rates = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
+    np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
+    assert np.max(np.abs(np.asarray(coef_ref) - np.asarray(coef_ridge))) > 1e-3
+
+
+@pytest.mark.integration
+def test_mark_glm_smoothness_prior_on_default_eigenmodes(u_arena):
+    """The mark GLM's default 2-D basis takes the smoothness prior."""
+    time, spike_times, marks = _clusterless_recording(u_arena)
+
+    def fit(**kwargs):
+        return fit_clusterless_mark_glm_encoding_model(
+            time,
+            u_arena["position"],
+            spike_times,
+            marks,
+            u_arena["environment"],
+            n_mark_components=2,
+            emission_knot_spacing=KNOT_SPACING,
+            disable_progress_bar=True,
+            **kwargs,
+        )
+
+    ridge = fit()
+    smooth = fit(log_rate_smoothness_length=10.0)
+    assert isinstance(smooth["emission_design_info"], EigenmodeBasis)
+    assert np.all(np.isfinite(smooth["log_rate_maps"][0]))
+    ridge_coef = np.asarray(ridge["rate_coefficients"][0])
+    smooth_coef = np.asarray(smooth["rate_coefficients"][0])
+    assert np.max(np.abs(smooth_coef - ridge_coef)) > 1e-2
