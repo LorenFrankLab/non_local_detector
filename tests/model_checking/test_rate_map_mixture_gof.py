@@ -37,6 +37,7 @@ from non_local_detector.likelihoods.common import (
     get_position_at_time,
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
+    EigenmodeBasis,
     make_spline_predict_matrix,
 )
 from non_local_detector.model_checking import _clusterless_models
@@ -482,3 +483,115 @@ def test_an_electrode_without_a_mixture_is_refused(fitted):
             np.array([0.5]),
             np.zeros((1, N_CHANNELS)),
         )
+
+
+def _open_field_recording():
+    """A 2-D run over a 100 x 100 cm box and three units with 2-D place fields."""
+    rng = np.random.default_rng(2)
+    time = np.arange(0.0, 300.0, 1.0 / SAMPLING_FREQUENCY)
+    position = np.column_stack(
+        (
+            50.0 + 40.0 * np.sin(2 * np.pi * time / 23.0),
+            50.0 + 40.0 * np.sin(2 * np.pi * time / 31.0 + 0.7),
+        )
+    )
+    environment = Environment(place_bin_size=5.0).fit_place_grid(
+        position, infer_track_interior=True
+    )
+    unit_depth = np.array([20.0, 50.0, 80.0])
+    templates = 100.0 * np.exp(
+        -0.5 * (np.subtract.outer(unit_depth, CONTACTS[:, 1]) / 25.0) ** 2
+    )
+    noise = np.linalg.cholesky(NOISE_COVARIANCE)
+    spike_times, marks = [], []
+    for template, center in zip(
+        templates, ((30.0, 30.0), (50.0, 70.0), (70.0, 40.0)), strict=True
+    ):
+        distance2 = np.sum((position - np.asarray(center)) ** 2, axis=1)
+        rate = 20.0 * np.exp(-0.5 * distance2 / 10.0**2) + 0.5
+        counts = rng.poisson(rate / SAMPLING_FREQUENCY)
+        times = np.repeat(time, counts) + rng.uniform(
+            0, 1 / SAMPLING_FREQUENCY, counts.sum()
+        )
+        spike_times.append(times)
+        marks.append(template + rng.standard_normal((times.size, N_CHANNELS)) @ noise.T)
+    order = np.argsort(np.concatenate(spike_times))
+    return (
+        environment,
+        time,
+        position,
+        np.concatenate(spike_times)[order],
+        np.concatenate(marks)[order],
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "algorithm", ["clusterless_probe_mixture", "clusterless_mark_glm"]
+)
+def test_2d_eigenmode_rate_maps_are_the_predict_intensity(algorithm):
+    """On their default 2-D eigenmode rate maps, the model-checking intensity at
+    bins is the non-local predict's, and the rates at positions are the local
+    predict's."""
+    environment, time, position, spike_times, marks = _open_field_recording()
+    with warnings.catch_warnings():
+        # Probe mixtures on 6 channels without measured noise warn.
+        warnings.simplefilter("ignore", UserWarning)
+        if algorithm == "clusterless_mark_glm":
+            model = fit_clusterless_mark_glm_encoding_model(
+                time,
+                position,
+                [spike_times],
+                [marks],
+                environment,
+                n_mark_components=4,
+                disable_progress_bar=True,
+            )
+        else:
+            model = fit_clusterless_probe_mixture_encoding_model(
+                time,
+                position,
+                [spike_times],
+                [marks],
+                environment,
+                n_mark_components=4,
+                n_em_iterations=2,
+                em_validation_blocks=0,
+                disable_progress_bar=True,
+            )
+    assert isinstance(model["emission_design_info"], EigenmodeBasis)
+    electrode = _electrode(model)
+    # One held-out spike per 1 s bin, at the bin's center.
+    n_spikes = 40
+    held_out_times = 0.5 + np.arange(n_spikes, dtype=float)
+    held_out_marks = marks[:n_spikes]
+
+    spike_terms, _ = _spike_terms(
+        model, time, position, held_out_times, held_out_marks, is_local=False
+    )
+    expected = np.logaddexp(
+        electrode.log_intensity_at_bins(held_out_marks).T, LOG_RATE_EPS_HZ
+    )
+    # Float32 predict, as in the 1-D tests.
+    np.testing.assert_allclose(spike_terms, expected, rtol=0, atol=5e-5)
+
+    spike_terms, silent = _spike_terms(
+        model, time, position, held_out_times, held_out_marks, is_local=True
+    )
+    centers = np.asarray(
+        get_position_at_time(time, position, held_out_times, environment), float
+    )
+    np.testing.assert_allclose(
+        -silent[:, 0] - RATE_EPS_HZ, electrode.ground_intensity(centers), rtol=2e-6
+    )
+    log_intensity = logsumexp(
+        electrode._log_rates(centers)
+        + electrode.mixture.log_component_density(held_out_marks),
+        axis=1,
+    )
+    np.testing.assert_allclose(
+        spike_terms[:, 0],
+        np.logaddexp(log_intensity, LOG_RATE_EPS_HZ),
+        rtol=0,
+        atol=5e-5,
+    )
