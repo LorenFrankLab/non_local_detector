@@ -467,8 +467,11 @@ def _matern_fields(grid, n_fields, length, sigma, rng):
 @pytest.mark.integration
 def test_reml_recovers_the_smoothness_of_matern_fields():
     """Ten cells whose log-rates are independent draws of a 1-D Matern field
-    (l = 10 cm, sigma = 1) over a 200 cm track, sampled for 600 s: REML picks
-    both parameters within 25%."""
+    (l = 10 cm, sigma = 1) over a 200 cm track, sampled for 600 s: with the
+    ridge made negligible (``log_rate_prior_std = 32``), REML picks both
+    Whittle-Matern parameters within 25%. (At the default ridge the fields'
+    amplitude is shared with the ridge, and REML picks a longer length and
+    larger SD for the Whittle-Matern term.)"""
     rng = np.random.default_rng(0)
     dt = 0.02
     n_samples = 30_000
@@ -481,9 +484,11 @@ def test_reml_recovers_the_smoothness_of_matern_fields():
     counts = rng.poisson(3.0 * np.exp(fields[nearest].T) * dt).astype(float)
     prepared, cell_counts = _prepared_cells(environment, position, counts, dt, 2.5)
 
-    selection = rate_map_prior.select_log_rate_prior(prepared, environment, cell_counts)
+    selection = rate_map_prior.select_log_rate_prior(
+        prepared, environment, cell_counts, log_rate_prior_std=32.0
+    )
     assert abs(np.log(selection.log_rate_smoothness_length / 10.0)) < np.log(1.25)
-    assert abs(np.log(selection.log_rate_prior_std / 1.0)) < np.log(1.25)
+    assert abs(np.log(selection.log_rate_smoothness_std / 1.0)) < np.log(1.25)
     assert np.isfinite(selection.reml_objective)
 
 
@@ -498,7 +503,7 @@ def _box_trajectory(time):
 
 
 def _box_fit(environment, position, counts, prepared, cell_counts, **prior):
-    """Coefficients of each cell with the ridge or the given prior."""
+    """Coefficients of each cell with the ridge alone or the given prior."""
     if "log_rate_smoothness_length" not in prior:
         penalty = None
     else:
@@ -507,7 +512,8 @@ def _box_fit(environment, position, counts, prepared, cell_counts, **prior):
             environment,
             np.asarray(prepared.emission_predict_matrix),
             prior["log_rate_smoothness_length"],
-            prior["log_rate_prior_std"],
+            prior.get("log_rate_prior_std", sorted_spikes_glm.GLM_LOG_RATE_PRIOR_STD),
+            prior.get("log_rate_smoothness_std"),
         )
     return np.asarray(
         sorted_spikes_glm.fit_poisson_regressions(
@@ -522,31 +528,34 @@ def _box_fit(environment, position, counts, prepared, cell_counts, **prior):
     )
 
 
-def _unvisited_peak(fit, length, sigma):
-    """Highest fitted rate in the unvisited bins under the given prior."""
+def _unvisited_peak(fit, length=None, smoothness_std=None):
+    """Highest fitted rate in the unvisited bins: the ridge alone without a
+    length, else the default ridge plus the smoothness prior."""
     environment, position, counts, prepared, cell_counts, unvisited = fit
+    prior = (
+        {}
+        if length is None
+        else {
+            "log_rate_smoothness_length": length,
+            "log_rate_smoothness_std": smoothness_std,
+        }
+    )
     coefficients = _box_fit(
-        environment,
-        position,
-        counts,
-        prepared,
-        cell_counts,
-        log_rate_smoothness_length=length,
-        log_rate_prior_std=sigma,
+        environment, position, counts, prepared, cell_counts, **prior
     )
     predict = np.asarray(prepared.emission_predict_matrix, dtype=np.float64)
     return float(np.exp(predict @ coefficients[0])[unvisited].max())
 
 
 @pytest.mark.integration
-def test_reml_reduces_the_unvisited_overshoot_of_long_fixed_lengths():
+@pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
+def test_unvisited_bins_stay_near_the_ridge_fit(rate_map_basis):
     """One 9 cm, 10 Hz field in a 50 cm box sampled for 60 s along a path that
-    misses the field's center, over ten spike draws. A fixed 60 cm length at
-    sigma = 2 puts a peak far above the field in the unvisited bins; the REML
-    choice (sigma selected with the length) puts a lower one in every draw,
-    and lower than a fixed 20 cm length's on the median. It still extrapolates
-    the field into the hole (no likelihood of the visited bins sees there), so
-    it does not reach the ridge's or a short length's peak."""
+    misses the field's center, over ten spike draws. With the ridge in the
+    prior, the REML fit's peak in the unvisited bins stays within 1.5 times
+    the true rate there in every draw, and on the median within 1.25 times
+    the ridge fit's (or the truth's, if higher): unvisited bins return toward
+    the baseline instead of carrying the field further."""
     time = np.arange(3000) * 0.02
     position = _box_trajectory(time)
     environment = Environment(place_bin_size=5.0).fit_place_grid(
@@ -556,16 +565,18 @@ def test_reml_reduces_the_unvisited_overshoot_of_long_fixed_lengths():
         environment.is_track_interior_flat_
     ]
     unvisited = occupancy == 0
+    grid = environment.place_bin_centers_[environment.is_track_interior_flat_]
 
     def rate(points):
         return 10.0 * np.exp(-np.sum((points - 25.0) ** 2, axis=1) / (2 * 9.0**2)) + 0.3
 
+    true_peak = float(rate(grid[unvisited]).max())
     peaks = []
     for seed in range(10):
         counts = np.random.default_rng(seed).poisson(rate(position) * 0.02)
         counts = counts[np.newaxis].astype(float)
         prepared, cell_counts = _prepared_cells(
-            environment, position, counts, 0.02, 7.07
+            environment, position, counts, 0.02, 7.07, rate_map_basis=rate_map_basis
         )
         fit = (environment, position, counts, prepared, cell_counts, unvisited)
         selection = rate_map_prior.select_log_rate_prior(
@@ -576,15 +587,14 @@ def test_reml_reduces_the_unvisited_overshoot_of_long_fixed_lengths():
                 _unvisited_peak(
                     fit,
                     selection.log_rate_smoothness_length,
-                    selection.log_rate_prior_std,
+                    selection.log_rate_smoothness_std,
                 ),
-                _unvisited_peak(fit, 20.0, 2.0),
-                _unvisited_peak(fit, 60.0, 2.0),
+                _unvisited_peak(fit),
             ]
         )
-    reml, fixed_20, fixed_60 = np.asarray(peaks).T
-    assert np.all(reml < fixed_60)
-    assert np.median(reml) < np.median(fixed_20)
+    reml, ridge = np.asarray(peaks).T
+    assert np.all(reml < 1.5 * true_peak)
+    assert np.median(reml) < 1.25 * max(float(np.median(ridge)), true_peak)
 
 
 @pytest.mark.integration
@@ -623,7 +633,7 @@ def test_reml_predicts_held_out_spikes_better_than_fixed_choices():
     selection = rate_map_prior.select_log_rate_prior(prepared, environment, cell_counts)
     reml = held_out_log_likelihood(
         log_rate_smoothness_length=selection.log_rate_smoothness_length,
-        log_rate_prior_std=selection.log_rate_prior_std,
+        log_rate_smoothness_std=selection.log_rate_smoothness_std,
     )
     assert reml >= held_out_log_likelihood()
     assert reml >= held_out_log_likelihood(
@@ -683,7 +693,7 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
     (selection,) = selections
     explicit = fit(
         log_rate_smoothness_length=selection.log_rate_smoothness_length,
-        log_rate_prior_std=selection.log_rate_prior_std,
+        log_rate_smoothness_std=selection.log_rate_smoothness_std,
     )
     for a, b in zip(reml, explicit, strict=True):
         np.testing.assert_array_equal(a, b)
@@ -712,3 +722,48 @@ def test_reml_option_is_checked():
             log_rate_smoothness_length="REML",
             disable_progress_bar=True,
         )
+    for length, std in [(None, 1.0), ("reml", 1.0), (10.0, 0.0), (10.0, np.nan)]:
+        with pytest.raises(ValidationError, match="log_rate_smoothness_std"):
+            fit_sorted_spikes_glm_encoding_model(
+                np.arange(200) * 0.02,
+                position,
+                [np.array([0.5, 1.0])],
+                environment,
+                log_rate_smoothness_length=length,
+                log_rate_smoothness_std=std,
+                disable_progress_bar=True,
+            )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("basis_kind", ["spline", "eigenmodes"])
+def test_penalty_is_the_ridge_plus_the_smoothness_prior(basis_kind):
+    """The fits' penalty is the ridge they use without the smoothness prior,
+    on every non-intercept coefficient, plus the Whittle-Matern term at its
+    own SD: dense on a spline basis, still diagonal on the eigenmodes."""
+    environment = _grid(60.0, 2.0, n_dims=2)
+    if basis_kind == "spline":
+        basis = _spline_basis(environment, 7.07)
+        predict = _design(
+            basis, environment.place_bin_centers_[environment.is_track_interior_flat_]
+        )
+        smoothness = rate_map_prior.log_rate_prior_smoothness_penalty(
+            environment, basis, 12.0, 0.7
+        )
+    else:
+        basis = sorted_spikes_glm.make_eigenmode_basis(environment, 30)
+        predict = basis.modes
+        smoothness = np.diag(
+            rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, 12.0, 0.7)
+        )
+    penalty = rate_map_prior.rate_map_penalty_matrix(
+        basis, environment, predict, 12.0, 2.0, 0.7
+    )
+    ridge = sorted_spikes_glm.log_rate_prior_l2_penalty(predict, 2.0)
+    expected = smoothness.copy()
+    expected[1:, 1:] += ridge * np.eye(len(expected) - 1)
+    np.testing.assert_allclose(penalty, expected, rtol=1e-12, atol=0)
+    np.testing.assert_array_equal(penalty[0], 0.0)
+    np.testing.assert_array_equal(penalty[:, 0], 0.0)
+    if basis_kind == "eigenmodes":
+        np.testing.assert_array_equal(penalty, np.diag(np.diag(penalty)))

@@ -2137,6 +2137,7 @@ def fit_rate_maps(
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     l2_penalty: float | None = None,
     log_rate_smoothness_length: float | None = None,
+    log_rate_smoothness_std: float | None = None,
     n_maps: int | None = None,
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
@@ -2177,17 +2178,22 @@ def fit_rate_maps(
         ``log_rate_smoothness_length``.
     log_rate_smoothness_length : float, optional
         Length scale ``ell``, in position units, of a Whittle-Matern smoothness
-        prior on each map's log-rate, in place of the uncoupled ridge, by default
-        None (the ridge). Far from walls and track ends its marginal SD is
-        ``log_rate_prior_std`` and its correlation falls to about 0.13 at
-        ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
-        2-D); see
+        prior on each map's log-rate, added to the ridge the fit uses without it, by
+        default None (the ridge alone). The ridge, set by ``log_rate_prior_std``,
+        pulls a map toward its baseline where no data constrain it; the
+        Whittle-Matern term, with marginal SD ``log_rate_smoothness_std`` far from
+        walls, correlates the log-rate over about ``sqrt(8 nu) * ell``
+        (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in 2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`.
         Dense on a spline basis
         (:func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_smoothness_penalty`),
         diagonal on the eigenmodes
         (:func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty`).
         Mutually exclusive with ``l2_penalty``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     n_maps : int, optional
         Number of rate maps; required when ``event_counts`` is callable.
     rate_map_basis : {"spline", "eigenmodes"}, optional
@@ -2214,7 +2220,11 @@ def fit_rate_maps(
     )
 
     _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
-    validate_penalty_options(l2_penalty, log_rate_smoothness_length)
+    validate_penalty_options(
+        l2_penalty,
+        log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
+    )
     # Define the spline on the environment, not on the tracking: interior bin
     # centers plus the physical edge extrema of each varying dimension, so the
     # natural-spline boundaries sit at the track ends. Bins the animal never
@@ -2315,6 +2325,7 @@ def fit_rate_maps(
             np.asarray(emission_predict_matrix),
             log_rate_smoothness_length,
             log_rate_prior_std,
+            log_rate_smoothness_std,
         )
         coefficients = fit_poisson_regressions(
             emission_design_matrix,
@@ -2419,6 +2430,7 @@ def prepare_rate_map_basis(
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     l2_penalty: float | None = None,
     log_rate_smoothness_length: float | None = None,
+    log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
 ) -> PreparedRateMapBasis:
@@ -2454,6 +2466,10 @@ def prepare_rate_map_basis(
         Length scale ``ell``, in position units, of a Whittle-Matern
         smoothness prior on the log-rate maps, by default None (the ridge);
         see :func:`fit_rate_maps`. Mutually exclusive with ``l2_penalty``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The log-rate basis, by default ``"spline"``; see :func:`fit_rate_maps`.
     n_rate_map_modes : int, optional
@@ -2472,7 +2488,11 @@ def prepare_rate_map_basis(
     )
 
     _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
-    validate_penalty_options(l2_penalty, log_rate_smoothness_length)
+    validate_penalty_options(
+        l2_penalty,
+        log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
+    )
     if environment.track_graph is not None:
         emission_design_info: TrackGraphBasis | TensorSplineBasis = (
             make_track_graph_basis(environment, knot_spacing=emission_knot_spacing)
@@ -2575,6 +2595,7 @@ def prepare_rate_map_basis(
                 np.asarray(emission_predict_matrix),
                 log_rate_smoothness_length,
                 log_rate_prior_std,
+                log_rate_smoothness_std,
             ),
             int(emission_predict_matrix.shape[1]),
         )
@@ -2663,6 +2684,7 @@ def _select_log_rate_prior(
     n_maps: int,
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
+    log_rate_smoothness_std: float | None = None,
 ) -> tuple[float, float]:
     """Resolve ``log_rate_smoothness_length="reml"`` before a rate-map fit.
 
@@ -2696,19 +2718,24 @@ def _select_log_rate_prior(
         The log-rate basis, by default ``"spline"``.
     n_rate_map_modes : int, optional
         Number of eigenmode columns, by default as many as the spline basis has.
+    log_rate_smoothness_std : float, optional
+        Must be None: the SD is selected.
 
     Returns
     -------
     log_rate_smoothness_length : float
         Selected length scale, in position units.
-    log_rate_prior_std : float
-        Selected marginal SD, in nats.
+    log_rate_smoothness_std : float
+        Selected marginal SD of the Whittle-Matern term, in nats.
     """
     # Imported here: rate_map_prior imports the basis classes from this module.
     from non_local_detector.likelihoods import rate_map_prior
 
     rate_map_prior.validate_penalty_options(
-        l2_penalty, log_rate_smoothness_length, allow_reml=True
+        l2_penalty,
+        log_rate_smoothness_length,
+        allow_reml=True,
+        log_rate_smoothness_std=log_rate_smoothness_std,
     )
     prepared = prepare_rate_map_basis(
         environment,
@@ -2738,7 +2765,7 @@ def _select_log_rate_prior(
     selection = rate_map_prior.select_log_rate_prior(
         prepared, environment, cell_counts, log_rate_prior_std
     )
-    return selection.log_rate_smoothness_length, selection.log_rate_prior_std
+    return selection.log_rate_smoothness_length, selection.log_rate_smoothness_std
 
 
 class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
@@ -2766,6 +2793,7 @@ def fit_sorted_spikes_glm_encoding_model(
     disable_progress_bar: bool = False,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_std: float | None = None,
     encoding_time_range: ArrayLike | None = None,
     valid_position_intervals: ArrayLike | None = None,
     _encoding_support: EncodingSupport | None = None,
@@ -2825,18 +2853,24 @@ def fit_sorted_spikes_glm_encoding_model(
         given.
     log_rate_smoothness_length : float, optional
         Length scale ``ell``, in position units, of a Whittle-Matern smoothness
-        prior on each neuron's log-rate map, in place of the uncoupled ridge, by
-        default None (the ridge). Far from walls and track ends its marginal SD is
-        ``log_rate_prior_std`` and its correlation falls to about 0.13 at
-        ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
-        2-D); see
+        prior on each neuron's log-rate map, added to the ridge the fit uses without
+        it, by default None (the ridge alone). The ridge, set by
+        ``log_rate_prior_std``, pulls a map toward its baseline where no data
+        constrain it; the Whittle-Matern term, with marginal SD
+        ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
+        about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
+        ``ell`` in 2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`.
-        ``"reml"`` selects ``ell`` and the SD together by restricted maximum
+        ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by restricted maximum
         likelihood, pooled over neurons, with ``log_rate_prior_std`` the scale
-        of an exponential prior on the SD (see
+        of an exponential prior on that SD (see
         :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`);
         the fit is then the one at the selected values, which are logged.
         Mutually exclusive with ``l2_penalty``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     encoding_time_range : array_like, shape (2,), optional
         Acquisition start/stop in seconds, replacing the outer bounds of the
         encoding support. A range inside the samples clips it, using the
@@ -2903,7 +2937,7 @@ def fit_sorted_spikes_glm_encoding_model(
     encoding_positions = environment.decoding_position(position[support.indices])
     event_counts = _spike_cell_counts(support, spike_times, weights)
     if isinstance(log_rate_smoothness_length, str):
-        log_rate_smoothness_length, log_rate_prior_std = _select_log_rate_prior(
+        log_rate_smoothness_length, log_rate_smoothness_std = _select_log_rate_prior(
             environment,
             interior_place_bin_centers,
             encoding_positions,
@@ -2914,6 +2948,7 @@ def fit_sorted_spikes_glm_encoding_model(
             l2_penalty=l2_penalty,
             log_rate_smoothness_length=log_rate_smoothness_length,
             n_maps=len(spike_times),
+            log_rate_smoothness_std=log_rate_smoothness_std,
         )
     emission_design_info, coefficients, interior_rates = fit_rate_maps(
         environment,
@@ -2927,6 +2962,7 @@ def fit_sorted_spikes_glm_encoding_model(
         l2_penalty=l2_penalty,
         n_maps=len(spike_times),
         log_rate_smoothness_length=log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
     )
     place_fields = (
         jnp.zeros((len(spike_times), is_track_interior.shape[0]))

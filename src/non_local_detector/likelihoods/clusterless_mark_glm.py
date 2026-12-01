@@ -632,6 +632,7 @@ def fit_clusterless_mark_glm_encoding_model(
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
     log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_std: float | None = None,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
     encoding_time_range: ArrayLike | None = None,
@@ -701,17 +702,23 @@ def fit_clusterless_mark_glm_encoding_model(
         Ignored for the spline basis.
     log_rate_smoothness_length : float, optional
         Length scale ``ell``, in position units, of a Whittle-Matern smoothness
-        prior on each component's log-rate map, in place of the uncoupled ridge, by
-        default None (the ridge). Far from walls and track ends its marginal SD is
-        ``log_rate_prior_std`` and its correlation falls to about 0.13 at
-        ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in
-        2-D); see
+        prior on each component's log-rate map, added to the ridge the fit uses
+        without it, by default None (the ridge alone). The ridge, set by
+        ``log_rate_prior_std``, pulls a map toward its baseline where no data
+        constrain it; the Whittle-Matern term, with marginal SD
+        ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
+        about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
+        ``ell`` in 2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`.
-        ``"reml"`` selects ``ell`` and the SD together by restricted maximum
+        ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by restricted maximum
         likelihood, pooled over components, with ``log_rate_prior_std`` the
         scale of an exponential prior on the SD (see
         :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`);
         the fit is then the one at the selected values, which are logged.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     spike_block_size : int, optional
         Decode spikes scored per block at predict, by default 1000. Stored in
         the encoding model.
@@ -854,7 +861,7 @@ def fit_clusterless_mark_glm_encoding_model(
     n_maps = sum(event[0].n_components for event in spike_events)
     basis_name = default_rate_map_basis(rate_map_basis, environment)
     if isinstance(log_rate_smoothness_length, str):
-        log_rate_smoothness_length, log_rate_prior_std = _select_log_rate_prior(
+        log_rate_smoothness_length, log_rate_smoothness_std = _select_log_rate_prior(
             environment,
             interior_place_bin_centers,
             encoding_positions,
@@ -867,6 +874,7 @@ def fit_clusterless_mark_glm_encoding_model(
             n_maps=n_maps,
             rate_map_basis=basis_name,
             n_rate_map_modes=n_rate_map_modes,
+            log_rate_smoothness_std=log_rate_smoothness_std,
         )
     emission_design_info, coefficients, interior_rates = fit_rate_maps(
         environment,
@@ -880,6 +888,7 @@ def fit_clusterless_mark_glm_encoding_model(
         rate_map_basis=basis_name,
         n_rate_map_modes=n_rate_map_modes,
         log_rate_smoothness_length=log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
         n_maps=n_maps,
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
