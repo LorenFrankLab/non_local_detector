@@ -15,6 +15,10 @@ import pytest
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods import sorted_spikes_glm
+from non_local_detector.likelihoods.clusterless_flow_mixture import (
+    fit_clusterless_flow_mixture_encoding_model,
+    predict_clusterless_flow_mixture_log_likelihood,
+)
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
     predict_clusterless_mark_glm_log_likelihood,
@@ -349,3 +353,90 @@ def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
             )
         )
         assert np.all(np.isfinite(log_likelihood))
+
+
+# Small flow settings: the basis, not the flow, is under test.
+_FLOW_PARAMS = {
+    "n_mark_components": 2,
+    "n_flow_layers": 2,
+    "n_em_iterations": 2,
+    "flow_steps_per_em": 5,
+    "em_validation_blocks": 0,
+    "emission_knot_spacing": KNOT_SPACING,
+    "disable_progress_bar": True,
+}
+
+
+@pytest.mark.integration
+def test_flow_mixture_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena):
+    environment = u_arena["environment"]
+    time, spike_times, marks = _clusterless_recording(u_arena)
+    position = u_arena["position"]
+    encoding = fit_clusterless_flow_mixture_encoding_model(
+        time, position, spike_times, marks, environment, **_FLOW_PARAMS
+    )
+    assert isinstance(encoding["emission_design_info"], EigenmodeBasis)
+    rates = np.exp(np.asarray(encoding["log_rate_maps"][0])).sum(axis=1)
+    centers = np.asarray(_interior_centers(environment))
+    mirror = rates[np.argmin(np.linalg.norm(centers - MIRROR, axis=1))]
+    assert abs(np.log(mirror / float(_field_rate(MIRROR[np.newaxis])[0]))) < np.log(1.3)
+
+    edges = time_edges_from_centers(time[:2000])
+    for is_local in (False, True):
+        log_likelihood = np.asarray(
+            predict_clusterless_flow_mixture_log_likelihood(
+                time,
+                position,
+                spike_times,
+                marks,
+                time_edges=edges,
+                mark_reference=fit_mark_references(marks, kernel_scale=1.0),
+                is_local=is_local,
+                **encoding,
+            )
+        )
+        assert np.all(np.isfinite(log_likelihood))
+
+
+@pytest.mark.integration
+def test_flow_mixture_rate_map_basis_options(u_arena):
+    """An explicit spline basis and an explicit eigenmode count are honoured."""
+    environment = u_arena["environment"]
+    time, spike_times, marks = _clusterless_recording(u_arena)
+    position = u_arena["position"]
+    spline = fit_clusterless_flow_mixture_encoding_model(
+        time,
+        position,
+        spike_times,
+        marks,
+        environment,
+        rate_map_basis="spline",
+        **_FLOW_PARAMS,
+    )
+    assert isinstance(spline["emission_design_info"], TensorSplineBasis)
+    modes = fit_clusterless_flow_mixture_encoding_model(
+        time,
+        position,
+        spike_times,
+        marks,
+        environment,
+        rate_map_basis="eigenmodes",
+        n_rate_map_modes=12,
+        **_FLOW_PARAMS,
+    )
+    assert modes["emission_design_info"].modes.shape[1] == 12
+
+
+def test_flow_mixture_eigenmodes_on_a_track_graph_raise():
+    environment, position = _track_graph_environment()
+    time = np.arange(len(position)) * DT
+    with pytest.raises(ValidationError, match="track graph"):
+        fit_clusterless_flow_mixture_encoding_model(
+            time,
+            position,
+            [time[::10]],
+            [np.ones((len(time[::10]), 4))],
+            environment,
+            rate_map_basis="eigenmodes",
+            **_FLOW_PARAMS,
+        )

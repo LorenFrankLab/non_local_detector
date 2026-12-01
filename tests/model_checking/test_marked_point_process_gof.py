@@ -409,7 +409,8 @@ def test_transforms_reject_an_unknown_algorithm(transform, recorded):
 
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "algorithm", ["clusterless_mark_glm", "clusterless_probe_mixture"]
+    "algorithm",
+    ["clusterless_mark_glm", "clusterless_probe_mixture", "clusterless_flow_mixture"],
 )
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
 def test_transforms_name_an_unsupported_clusterless_algorithm(transform, algorithm):

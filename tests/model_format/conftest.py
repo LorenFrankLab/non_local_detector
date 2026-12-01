@@ -64,6 +64,13 @@ def algorithm_params(algorithm):
         params.update(gmm_components_occupancy=4, gmm_components_joint=4)
     if algorithm == "clusterless_probe_mixture":
         params.update(n_em_iterations=2, em_validation_blocks=0)
+    if algorithm == "clusterless_flow_mixture":
+        params.update(
+            n_flow_layers=2,
+            n_em_iterations=2,
+            flow_steps_per_em=5,
+            em_validation_blocks=0,
+        )
     return params
 
 

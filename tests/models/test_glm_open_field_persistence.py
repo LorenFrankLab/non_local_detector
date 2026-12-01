@@ -88,6 +88,7 @@ def _recording(geometry, seed=0):
             "sorted_spikes_glm",
             "clusterless_mark_glm",
             "clusterless_probe_mixture",
+            "clusterless_flow_mixture",
         )
         for geometry in ("1d", "2d", "plus-maze")
     ],

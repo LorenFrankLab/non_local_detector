@@ -448,6 +448,7 @@ _CHANGED_SETTINGS = {
     "clusterless_diffusion": {"block_size": 7, "memory_budget": 64},
     "clusterless_mark_glm": {"spike_block_size": 7},
     "clusterless_probe_mixture": {"spike_block_size": 7},
+    "clusterless_flow_mixture": {"spike_block_size": 7},
 }
 # A fit parameter that is not an execution setting, changed after fitting:
 # prediction must ignore it until the next fit.
@@ -461,6 +462,7 @@ _CHANGED_FIT_PARAMETER = {
     "clusterless_diffusion": {"position_std": 0.3},
     "clusterless_mark_glm": {"n_mark_components": 2},
     "clusterless_probe_mixture": {"n_mark_components": 2},
+    "clusterless_flow_mixture": {"n_mark_components": 2},
 }
 # An invalid value of each algorithm's execution settings, and the start of
 # the message it raises.
@@ -485,6 +487,9 @@ _INVALID_SETTINGS = {
         ({"spike_block_size": 0}, "spike_block_size must be a positive integer"),
     ],
     "clusterless_probe_mixture": [
+        ({"spike_block_size": 0}, "spike_block_size must be a positive integer"),
+    ],
+    "clusterless_flow_mixture": [
         ({"spike_block_size": 0}, "spike_block_size must be a positive integer"),
     ],
 }

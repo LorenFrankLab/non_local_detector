@@ -31,6 +31,7 @@ POSITION_FREE_ALGORITHMS = [
     "clusterless_kde",
     "clusterless_mark_glm",
     "clusterless_probe_mixture",
+    "clusterless_flow_mixture",
 ]
 N_DECODE = 400
 

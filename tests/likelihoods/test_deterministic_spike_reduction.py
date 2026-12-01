@@ -405,6 +405,7 @@ CLUSTERLESS_ALGORITHMS = [
     "clusterless_diffusion",
     "clusterless_mark_glm",
     "clusterless_probe_mixture",
+    "clusterless_flow_mixture",
 ]
 
 
