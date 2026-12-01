@@ -1,10 +1,10 @@
 """Detectors fitted with a GLM likelihood without a track graph can be saved.
 
-The open-field spline basis of ``sorted_spikes_glm`` and
-``clusterless_mark_glm`` is a patsy design, which patsy cannot pickle. These
-tests save, pickle and deep-copy fitted 1-D (no graph) and 2-D detectors,
-including a 2-D maze whose fit drops spline columns, and require the copies to
-decode exactly as the original does.
+The open-field spline basis is a patsy design, which patsy cannot pickle; in 2-D
+the clusterless GLMs store an eigenmode basis instead, which holds its
+environment. These tests save, pickle and deep-copy fitted 1-D (no graph)
+and 2-D detectors, including a 2-D maze whose spline fit drops columns, and
+require the copies to decode exactly as the original does.
 """
 
 import copy
@@ -19,6 +19,10 @@ from non_local_detector import (
     NonLocalClusterlessDetector,
     NonLocalSortedSpikesDetector,
     time_edges_from_centers,
+)
+from non_local_detector.likelihoods.sorted_spikes_glm import (
+    EigenmodeBasis,
+    TensorSplineBasis,
 )
 
 pytestmark = pytest.mark.integration
@@ -80,10 +84,14 @@ def _recording(geometry, seed=0):
     scope="module",
     params=[
         (algorithm, geometry)
-        for algorithm in ("sorted_spikes_glm", "clusterless_mark_glm")
+        for algorithm in (
+            "sorted_spikes_glm",
+            "clusterless_mark_glm",
+            "clusterless_probe_mixture",
+        )
         for geometry in ("1d", "2d", "plus-maze")
     ],
-    ids=lambda param: f"{param[0].split('_')[0]}-{param[1]}",
+    ids=lambda param: f"{param[0]}-{param[1]}",
 )
 def fitted(request):
     """A fitted non-local detector, its spike data, and predict arguments."""
@@ -117,9 +125,14 @@ def fitted(request):
         spikes = ([electrode_times[order]], [features[order]])
     detector.fit(time, position, *spikes)
     (encoding_model,) = detector.encoding_model_.values()
-    # The maze fills a small part of its box, so the fit drops spline columns.
-    dropped_columns = encoding_model["emission_design_info"].columns is not None
-    assert dropped_columns == (geometry == "plus-maze")
+    basis = encoding_model["emission_design_info"]
+    if algorithm == "sorted_spikes_glm" or geometry == "1d":
+        # The maze fills a small part of its box, so the fit drops spline columns.
+        assert isinstance(basis, TensorSplineBasis)
+        assert (basis.columns is not None) == (geometry == "plus-maze")
+    else:
+        # In 2-D without a track graph the clusterless GLMs default to eigenmodes.
+        assert isinstance(basis, EigenmodeBasis)
     end = time[N_PREDICT - 1]
     if algorithm == "sorted_spikes_glm":
         predict_spikes = ([times[times < end] for times in spikes[0]],)

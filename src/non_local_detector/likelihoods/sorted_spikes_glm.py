@@ -66,12 +66,14 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from typing import Any, cast
+from typing import Any, Literal, cast, get_args
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
+import scipy.interpolate
+import scipy.spatial
 from numpy.typing import ArrayLike
 from patsy import build_design_matrices, dmatrix
 from patsy.design_info import DesignInfo
@@ -103,7 +105,16 @@ from non_local_detector.likelihoods.common import (
     validate_encoding_contract,
     validate_population_lengths,
 )
+from non_local_detector.likelihoods.diffusion import (
+    cached_eigenbasis,
+    environment_graph,
+    n_connected_components,
+)
 from non_local_detector.likelihoods.encoding_model import SortedSpikesEncodingModel
+from non_local_detector.likelihoods.sorted_spikes_diffusion import (
+    _grid_axes,
+    _linear_interpolation_safe_mask,
+)
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
     decode_bin_centers,
@@ -740,6 +751,172 @@ def make_track_graph_basis(
     )
 
 
+RateMapBasis = Literal["spline", "eigenmodes"]
+
+
+def default_rate_map_basis(
+    rate_map_basis: RateMapBasis | None, environment: Environment
+) -> RateMapBasis:
+    """Return ``rate_map_basis``, or for None the default rate-map basis.
+
+    The default is ``"eigenmodes"`` in 2-D or more without a track graph
+    (graph-Laplacian modes that do not smooth across walls the animal never
+    crossed) and ``"spline"`` otherwise: branch splines that follow a track
+    graph's topology, or the 1-D spline, where there are no walls to respect.
+    """
+    if rate_map_basis is not None:
+        return rate_map_basis
+    is_open_field = (
+        environment.track_graph is None and environment.place_bin_centers_.shape[1] >= 2
+    )
+    return "eigenmodes" if is_open_field else "spline"
+
+
+def _validate_rate_map_basis(
+    rate_map_basis: str,
+    environment: Environment,
+    n_rate_map_modes: int | None,
+) -> None:
+    """Check the rate-map basis name, its environment, and its mode count."""
+    if rate_map_basis not in get_args(RateMapBasis):
+        msg = f"rate_map_basis must be one of {get_args(RateMapBasis)}"
+        raise ValidationError(msg, got=repr(rate_map_basis))
+    if rate_map_basis == "eigenmodes" and environment.track_graph is not None:
+        msg = (
+            'rate_map_basis="eigenmodes" needs an environment without a track '
+            "graph: on a track graph the branch splines already follow its topology"
+        )
+        raise ValidationError(msg, hint='Use rate_map_basis="spline".')
+    if n_rate_map_modes is not None and n_rate_map_modes < 1:
+        msg = "n_rate_map_modes must be a positive integer or None"
+        raise ValidationError(msg, got=repr(n_rate_map_modes))
+
+
+@dataclass(frozen=True, eq=False)
+class EigenmodeBasis:
+    """Log-rate basis of the environment's smoothest graph-Laplacian eigenmodes.
+
+    Column 0 is the intercept, a constant 1. The other columns are the next
+    smoothest eigenmodes of the interior-bin graph Laplacian that
+    ``sorted_spikes_mrf`` uses, scaled the same way, so a rate map's smoothing
+    follows the environment's connectivity: it does not reach across a wall or
+    gap the animal never crossed, as a tensor-product spline over the bounding
+    box does. A position whose interpolation stencil is interior and connected
+    takes the multilinear interpolation of its bins' values; any other
+    position takes its nearest interior bin's.
+
+    Attributes
+    ----------
+    environment : Environment
+        The fitted environment the modes are defined on.
+    modes : np.ndarray, shape (n_interior_bins, n_columns)
+        Basis values at the interior bin centers, in interior flat-bin order.
+    """
+
+    environment: Environment
+    modes: np.ndarray
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "modes", _read_only_copy(self.modes))
+
+    def design_matrix(self, position: ArrayLike) -> np.ndarray:
+        """Evaluate the basis at positions.
+
+        Parameters
+        ----------
+        position : array_like, shape (n_positions, n_position_dims)
+            Positions in the environment's coordinates.
+
+        Returns
+        -------
+        design : np.ndarray, shape (n_positions, n_columns)
+            Rows with a NaN position are NaN.
+        """
+        environment = self.environment
+        position = np.asarray(position, dtype=float)
+        position = position.reshape(
+            len(position), environment.place_bin_centers_.shape[1]
+        )
+        is_nan = np.any(np.isnan(position), axis=1)
+        position = np.where(is_nan[:, np.newaxis], 0.0, position)
+        _, node_order, _ = environment_graph(environment)
+        nearest = (
+            scipy.spatial.cKDTree(environment.place_bin_centers_[node_order])
+            .query(position)[1]
+            .astype(np.int64)
+        )
+        design = self.modes[nearest]
+
+        axes = _grid_axes(environment)
+        is_interior = np.asarray(environment.is_track_interior_, dtype=bool).ravel()
+        full_grid = np.zeros((is_interior.size, self.modes.shape[1]))
+        full_grid[node_order] = self.modes
+        interpolated = scipy.interpolate.interpn(
+            axes,
+            full_grid.reshape(*[axis.size for axis in axes], -1),
+            position,
+            method="linear",
+            bounds_error=False,
+            fill_value=np.nan,
+        )
+        use_interpolation = _linear_interpolation_safe_mask(
+            environment, position, is_interior, node_order, axes
+        ) & np.all(np.isfinite(interpolated), axis=1)
+        design = np.where(use_interpolation[:, np.newaxis], interpolated, design)
+        design[is_nan] = np.nan
+        return np.asarray(design, dtype=np.float64)
+
+
+def make_eigenmode_basis(environment: Environment, n_columns: int) -> EigenmodeBasis:
+    """Build the eigenmode rate-map basis with ``n_columns`` columns.
+
+    Parameters
+    ----------
+    environment : Environment
+        A fitted environment without a track graph.
+    n_columns : int
+        Number of columns, the intercept included; at most the number of
+        interior bins.
+
+    Returns
+    -------
+    basis : EigenmodeBasis
+    """
+    _, node_order, bin_sizes = environment_graph(environment)
+    n_columns = min(n_columns, node_order.shape[0])
+    # cached_eigenbasis keeps every connected component's null mode, so it
+    # needs at least as many modes as components.
+    _, eigenvectors = cached_eigenbasis(
+        environment, max(n_columns, n_connected_components(environment))
+    )
+    # As in sorted_spikes_mrf: sqrt(max(m) / m) * q makes the null mode a
+    # constant log-rate. The smallest mode is a null mode; the intercept takes
+    # its place, which leaves the span unchanged (the constant is in the null
+    # space, and with several components the remaining null modes complete it).
+    scaled = eigenvectors * np.sqrt(np.max(bin_sizes) / bin_sizes)[:, np.newaxis]
+    modes = np.column_stack([np.ones(len(scaled)), scaled[:, 1:n_columns]])
+    return EigenmodeBasis(environment=environment, modes=modes)
+
+
+def _rate_map_basis_of(
+    rate_map_basis: RateMapBasis,
+    spline_basis: "TensorSplineBasis | TrackGraphBasis",
+    environment: Environment,
+    interior_place_bin_centers: jax.Array,
+    n_rate_map_modes: int | None,
+) -> "TensorSplineBasis | TrackGraphBasis | EigenmodeBasis":
+    """Return the spline basis, or an eigenmode basis with as many columns by default."""
+    if rate_map_basis == "spline":
+        return spline_basis
+    if n_rate_map_modes is None:
+        n_rate_map_modes = int(
+            make_spline_predict_matrix(
+                spline_basis, np.asarray(interior_place_bin_centers)[:1]
+            ).shape[1]
+        )
+    return make_eigenmode_basis(environment, n_rate_map_modes)
+
+
 # Spline columns whose largest absolute value is at most this at every interior
 # bin center and every fit position are dropped: an environment that fills a
 # small part of its bounding box (a maze) leaves most tensor-product columns with
@@ -919,17 +1096,17 @@ def _spike_cell_counts(
 
 
 def make_spline_predict_matrix(
-    design_info: "DesignInfo | TrackGraphBasis | TensorSplineBasis",
+    design_info: "DesignInfo | TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
     position: jax.Array | np.ndarray,
 ) -> jax.Array:
-    """Create a prediction matrix for a spline basis.
+    """Create a prediction matrix for a rate-map basis.
 
     Parameters
     ----------
-    design_info : patsy.design_info.DesignInfo, TrackGraphBasis or TensorSplineBasis
+    design_info : patsy.design_info.DesignInfo, TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
         Description of the basis: the encoding model's ``emission_design_info``
-        (a ``TrackGraphBasis`` or ``TensorSplineBasis``), or the design of a
-        ``make_spline_design_matrix`` result.
+        (a ``TrackGraphBasis``, ``TensorSplineBasis`` or ``EigenmodeBasis``),
+        or the design of a ``make_spline_design_matrix`` result.
     position : jax.Array, shape (n_position_bins, n_position_dims)
         Positions; linear positions, shape ``(n_position_bins, 1)``, for a
         ``TrackGraphBasis``.
@@ -939,6 +1116,8 @@ def make_spline_predict_matrix(
     predict_matrix : jax.Array, shape (n_position_bins, n_spline_basis)
         Basis evaluated at ``position``; rows with a NaN position are NaN.
     """
+    if isinstance(design_info, EigenmodeBasis):
+        return jnp.asarray(design_info.design_matrix(position))
     if isinstance(design_info, TensorSplineBasis):
         full = make_spline_predict_matrix(design_info.design_info, position)
         if design_info.columns is None:
@@ -1202,6 +1381,9 @@ def fit_poisson_regressions(
     l2_penalty: float = 1e-7,
     *,
     rate_floor: float = EPS,
+    initial_coefficients: np.ndarray | jax.Array | None = None,
+    max_steps: int | None = None,
+    warn_on_nonconvergence: bool = True,
 ) -> jax.Array:
     """Fit weighted Poisson regressions for many cells sharing one design.
 
@@ -1248,6 +1430,16 @@ def fit_poisson_regressions(
         default 1e-7.
     rate_floor : float, optional
         Lower bound on the fitted rate, by default ``EPS``.
+    initial_coefficients : np.ndarray or jax.Array, shape (n_cells, n_coefficients), optional
+        Starting coefficients for warm-started damped Newton steps (e.g. inside
+        generalized EM). By default None (intercept-only initialization at each
+        cell's mean rate).
+    max_steps : int, optional
+        Maximum damped Newton steps, by default ``GLM_MAX_NEWTON_STEPS``.
+    warn_on_nonconvergence : bool, optional
+        If True (default), emit a ``NumericalWarning`` when a cell finishes
+        with gradient norm above ``GLM_CONVERGENCE_GRAD_TOL``. Set False for
+        capped intermediate generalized-EM steps.
 
     Returns
     -------
@@ -1266,13 +1458,31 @@ def fit_poisson_regressions(
     # with real exposure but no spikes gets from the initial condition below.
     # A small-but-positive exposure (a low-mass EM update) still fits normally.
     total_exposure = float(np.sum(weights, dtype=np.float64))
-    coefficients = np.zeros((n_cells, n_coefficients))
     if total_exposure <= 0.0:
+        coefficients = np.zeros((n_cells, n_coefficients))
         coefficients[:, 0] = np.log(rate_floor)
         return jnp.asarray(coefficients)
     weight_sum = max(total_exposure, EPS)
+    cold_coefficients = np.zeros((n_cells, n_coefficients))
     average_rate = np.sum(spikes, axis=1, dtype=np.float64) / total_exposure
-    coefficients[:, 0] = np.log(np.maximum(average_rate, rate_floor)).astype(np.float32)
+    cold_coefficients[:, 0] = np.log(np.maximum(average_rate, rate_floor)).astype(
+        np.float32
+    )
+    if initial_coefficients is None:
+        coefficients = cold_coefficients
+    else:
+        init = np.asarray(initial_coefficients, dtype=np.float64)
+        if init.shape != (n_cells, n_coefficients):
+            msg = "initial_coefficients shape does not match (n_cells, n_coefficients)"
+            raise ValidationError(
+                msg,
+                expected=f"shape {(n_cells, n_coefficients)}",
+                got=f"shape {init.shape}",
+            )
+        if not np.all(np.isfinite(init)):
+            msg = "initial_coefficients must contain only finite values"
+            raise ValidationError(msg)
+        coefficients = init.astype(np.float32).astype(np.float64)
 
     block_rows = int(
         np.clip(_GLM_BLOCK_BYTES // (4 * max(n_cells, 1) * n_coefficients), 1, n_time)
@@ -1368,7 +1578,37 @@ def fit_poisson_regressions(
     loss, gradient, hessian = evaluate(coefficients)
     active = np.ones(n_cells, dtype=bool)
     singular_cells: set[int] = set()
-    for _ in range(GLM_MAX_NEWTON_STEPS):
+    n_steps = GLM_MAX_NEWTON_STEPS if max_steps is None else max_steps
+    if initial_coefficients is not None and n_steps > 0:
+        # Warm-starting a cell whose previous fit sat at the rate floor (e.g. a
+        # zero-spike EM component with beta = [log(rate_floor), 0, ...]) places
+        # exp(eta) <= rate_floor where the clipped data gradient is identically
+        # zero. Falling back to the intercept-only cold start whenever it
+        # strictly lowers the penalized objective unblocks such cells while
+        # guaranteeing monotonic non-increase of the objective.
+        cold_rate = np.maximum(np.exp(cold_coefficients[:, 0]), rate_floor)
+        spike_sum = np.sum(spikes, axis=1, dtype=np.float64)
+        cold_data = (
+            np.where(spike_sum > 0.0, spike_sum * np.log(cold_rate), 0.0)
+            - total_exposure * cold_rate
+        )
+        cold_loss_est = -cold_data / weight_sum
+        maybe_reset = np.any(coefficients != cold_coefficients, axis=1) & (
+            (~np.isfinite(loss)) | (cold_loss_est < loss)
+        )
+        if np.any(maybe_reset):
+            cold_loss, cold_grad, cold_hess = evaluate(cold_coefficients)
+            do_reset = (
+                maybe_reset
+                & np.isfinite(cold_loss)
+                & ((~np.isfinite(loss)) | (cold_loss < loss))
+            )
+            if np.any(do_reset):
+                coefficients[do_reset] = cold_coefficients[do_reset]
+                loss[do_reset] = cold_loss[do_reset]
+                gradient[do_reset] = cold_grad[do_reset]
+                hessian[do_reset] = cold_hess[do_reset]
+    for _ in range(n_steps):
         gradient_norm = np.max(np.abs(gradient), axis=1)
         active &= np.isfinite(loss) & (gradient_norm > GLM_GRADIENT_TOL)
         if not active.any():
@@ -1445,7 +1685,7 @@ def fit_poisson_regressions(
         | ~np.isfinite(loss)
         | (gradient_norm > GLM_CONVERGENCE_GRAD_TOL)
     )
-    if unconverged.any():
+    if warn_on_nonconvergence and unconverged.any():
         worst = float(
             np.max(
                 np.where(np.isfinite(gradient_norm), gradient_norm, np.inf)[unconverged]
@@ -1518,7 +1758,11 @@ def fit_rate_maps(
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     l2_penalty: float | None = None,
     n_maps: int | None = None,
-) -> tuple["TrackGraphBasis | TensorSplineBasis", jax.Array, jax.Array]:
+    rate_map_basis: RateMapBasis = "spline",
+    n_rate_map_modes: int | None = None,
+) -> tuple[
+    "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis", jax.Array, jax.Array
+]:
     """Penalized Poisson GLM rate maps on the environment's spline basis.
 
     Shared by the sorted-spikes GLM (one map per neuron) and the clusterless
@@ -1552,14 +1796,24 @@ def fit_rate_maps(
         (derived from ``log_rate_prior_std``).
     n_maps : int, optional
         Number of rate maps; required when ``event_counts`` is callable.
+    rate_map_basis : {"spline", "eigenmodes"}, optional
+        The log-rate basis, by default ``"spline"``. ``"eigenmodes"`` uses the
+        environment's smoothest graph-Laplacian eigenmodes (see
+        ``EigenmodeBasis``) instead of the tensor-product spline, so maps do
+        not smooth across walls; it needs an environment without a track graph.
+    n_rate_map_modes : int, optional
+        Number of eigenmode columns, the intercept included, by default None:
+        as many as the spline basis at ``emission_knot_spacing`` has. Ignored
+        for the spline basis.
 
     Returns
     -------
-    emission_design_info : TrackGraphBasis or TensorSplineBasis
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
     coefficients : jax.Array, shape (n_maps, n_coefficients)
     interior_rates : jax.Array, shape (n_interior_bins, n_maps)
         Floored rates in Hz at the interior bin centers.
     """
+    _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
     # Define the spline on the environment, not on the tracking: interior bin
     # centers plus the physical edge extrema of each varying dimension, so the
     # natural-spline boundaries sit at the track ends. Bins the animal never
@@ -1635,24 +1889,27 @@ def fit_rate_maps(
                 [np.asarray(interior_place_bin_centers), np.asarray(fit_positions)]
             ),
         )
+    basis = _rate_map_basis_of(
+        rate_map_basis,
+        emission_design_info,
+        environment,
+        interior_place_bin_centers,
+        n_rate_map_modes,
+    )
     emission_predict_matrix = make_spline_predict_matrix(
-        emission_design_info, interior_place_bin_centers
+        basis, interior_place_bin_centers
     )
     if l2_penalty is None:
         l2_penalty = log_rate_prior_l2_penalty(
             np.asarray(emission_predict_matrix), log_rate_prior_std
         )
     if fit_edges is None:
-        emission_design_matrix = make_spline_predict_matrix(
-            emission_design_info, fit_positions
-        )
+        emission_design_matrix = make_spline_predict_matrix(basis, fit_positions)
     else:
         # A cell's mean position can round past its edge's end; with no gap
         # that is the next edge, so each cell keeps the edge it was built on.
         emission_design_matrix = jnp.asarray(
-            cast(TrackGraphBasis, emission_design_info).design_matrix(
-                fit_positions, edge=fit_edges
-            )
+            cast(TrackGraphBasis, basis).design_matrix(fit_positions, edge=fit_edges)
         )
     coefficients = fit_poisson_regressions(
         emission_design_matrix,
@@ -1664,7 +1921,256 @@ def fit_rate_maps(
     interior_rates = glm_rates(
         jnp.asarray(emission_predict_matrix), jnp.asarray(coefficients)
     )  # (n_interior_bins, n_maps)
-    return emission_design_info, coefficients, interior_rates
+    return basis, coefficients, interior_rates
+
+
+@dataclass(frozen=True, eq=False)
+class PreparedRateMapBasis:
+    """Cached spatial basis, position cells, and design matrices for repeated GLM fits.
+
+    Iterative EM algorithms refit Poisson GLM rate maps many times on the same
+    tracking trajectory and exposure while only the soft spike counts change.
+    Precomputing the spline basis, position-cell assignment, cell exposure,
+    design matrices, and prior penalty avoids rebuilding them each iteration.
+
+    Attributes
+    ----------
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        Fitted spatial basis.
+    sample_cells : np.ndarray, shape (n_samples,)
+        Position-cell index of each support sample (empty when exposure is empty).
+    n_position_cells : int
+        Number of position cells.
+    cell_exposure : np.ndarray, shape (n_position_cells,)
+        Weighted exposure summed into each position cell, in seconds.
+    emission_design_matrix : jax.Array, shape (n_fit_rows, n_coefficients)
+        Spline design evaluated at each occupied position cell (or interior bin
+        centers when exposure is empty).
+    emission_predict_matrix : jax.Array, shape (n_interior_bins, n_coefficients)
+        Spline design evaluated at the interior place bin centers.
+    l2_penalty : float
+        Penalty on the squared non-intercept coefficients.
+    """
+
+    emission_design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis"
+    sample_cells: np.ndarray
+    n_position_cells: int
+    cell_exposure: np.ndarray
+    emission_design_matrix: jax.Array
+    emission_predict_matrix: jax.Array
+    l2_penalty: float
+
+
+def prepare_rate_map_basis(
+    environment: Environment,
+    place_bin_edges: np.ndarray,
+    interior_place_bin_centers: jax.Array,
+    encoding_positions: np.ndarray,
+    exposure: np.ndarray,
+    *,
+    emission_knot_spacing: float,
+    log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    l2_penalty: float | None = None,
+    rate_map_basis: RateMapBasis = "spline",
+    n_rate_map_modes: int | None = None,
+) -> PreparedRateMapBasis:
+    """Build and cache the spatial basis and position-cell aggregation once.
+
+    Matches :func:`fit_rate_maps` exactly so repeated EM M-steps can call
+    :func:`fit_prepared_rate_maps` with updated per-cell counts and warm-started
+    coefficients.
+
+    Parameters
+    ----------
+    environment : Environment
+        Environment whose track graph or grid defines the spline basis.
+    place_bin_edges : np.ndarray, shape (n_edge_points, n_position_dims)
+        Place-bin edge coordinates (``environment.place_bin_edges_``).
+    interior_place_bin_centers : jax.Array, shape (n_interior_bins, n_position_dims)
+        Centers of the interior place bins.
+    encoding_positions : np.ndarray, shape (n_samples, n_position_dims)
+        Position of each encoding sample; linear position on a track graph.
+    exposure : np.ndarray, shape (n_samples,)
+        Weighted exposure of each sample, in seconds.
+    emission_knot_spacing : float
+        Spacing of the spline knots in position units.
+    log_rate_prior_std : float, optional
+        Prior SD, in nats, of each map's log-rate deviation from its baseline,
+        by default ``GLM_LOG_RATE_PRIOR_STD``. Ignored when ``l2_penalty`` is
+        given.
+    l2_penalty : float, optional
+        Penalty on the squared non-intercept coefficients, by default None
+        (derived from ``log_rate_prior_std``).
+    rate_map_basis : {"spline", "eigenmodes"}, optional
+        The log-rate basis, by default ``"spline"``; see :func:`fit_rate_maps`.
+    n_rate_map_modes : int, optional
+        Number of eigenmode columns, by default as many as the spline basis
+        has; see :func:`fit_rate_maps`.
+
+    Returns
+    -------
+    prepared : PreparedRateMapBasis
+        Cached basis, cell assignment, cell exposure, design matrices, and penalty.
+    """
+    _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
+    if environment.track_graph is not None:
+        emission_design_info: TrackGraphBasis | TensorSplineBasis = (
+            make_track_graph_basis(environment, knot_spacing=emission_knot_spacing)
+        )
+    else:
+        basis_positions = np.asarray(interior_place_bin_centers)
+        varying_dimensions = np.ptp(basis_positions, axis=0) > 0
+        if np.any(varying_dimensions):
+            boundary_positions = np.tile(basis_positions[0], (2, 1))
+            boundary_positions[:, varying_dimensions] = np.vstack(
+                (np.min(place_bin_edges, axis=0), np.max(place_bin_edges, axis=0))
+            )[:, varying_dimensions]
+            basis_positions = np.vstack((basis_positions, boundary_positions))
+        emission_design_info = TensorSplineBasis(
+            basis_positions=basis_positions,
+            place_bin_edges=place_bin_edges,
+            knot_spacing=emission_knot_spacing,
+        )
+
+    fit_edges = None
+    if exposure.size:
+        cell_size = _GLM_FIT_CELL_FRACTION * min(
+            emission_knot_spacing,
+            _narrowest_knot_interval(emission_design_info),
+        )
+        if isinstance(emission_design_info, TrackGraphBasis):
+            linear = np.asarray(encoding_positions, dtype=float).reshape(-1)
+            edge = emission_design_info.edge_index(linear)
+            offset = linear - emission_design_info.edge_starts[edge]
+            pos_arr = np.column_stack([offset, edge])
+            region: np.ndarray | None = edge
+        else:
+            pos_arr = np.asarray(encoding_positions, dtype=float).reshape(
+                len(exposure), -1
+            )
+            region = None
+        key = np.floor(pos_arr / cell_size).astype(np.int64)
+        if region is not None:
+            key = np.column_stack([np.asarray(region, dtype=np.int64), key])
+        _, cell = np.unique(key, axis=0, return_inverse=True)
+        sample_cells = cell.ravel()
+        n_position_cells = int(sample_cells.max()) + 1 if sample_cells.size else 0
+        cell_exposure: np.ndarray = np.bincount(
+            sample_cells, weights=exposure, minlength=n_position_cells
+        )
+        weight = np.where(cell_exposure[sample_cells] > 0, exposure, 1.0)
+        weight_sum = np.bincount(
+            sample_cells, weights=weight, minlength=n_position_cells
+        )
+        mean_position = (
+            np.stack(
+                [
+                    np.bincount(
+                        sample_cells,
+                        weights=weight * pos_arr[:, dim],
+                        minlength=n_position_cells,
+                    )
+                    for dim in range(pos_arr.shape[1])
+                ],
+                axis=1,
+            )
+            / weight_sum[:, None]
+        )
+        if isinstance(emission_design_info, TrackGraphBasis):
+            fit_edges = np.rint(mean_position[:, 1]).astype(int)
+            fit_positions: np.ndarray = (
+                emission_design_info.edge_starts[fit_edges] + mean_position[:, 0]
+            )[:, None]
+        else:
+            fit_positions = mean_position
+    else:
+        sample_cells = np.zeros(0, dtype=np.int64)
+        fit_positions = np.asarray(interior_place_bin_centers)
+        n_position_cells = len(fit_positions)
+        cell_exposure = np.zeros(n_position_cells)
+
+    if not isinstance(emission_design_info, TrackGraphBasis):
+        emission_design_info = _select_supported_columns(
+            emission_design_info,
+            np.vstack(
+                [np.asarray(interior_place_bin_centers), np.asarray(fit_positions)]
+            ),
+        )
+    basis = _rate_map_basis_of(
+        rate_map_basis,
+        emission_design_info,
+        environment,
+        interior_place_bin_centers,
+        n_rate_map_modes,
+    )
+    emission_predict_matrix = jnp.asarray(
+        make_spline_predict_matrix(basis, interior_place_bin_centers)
+    )
+    if l2_penalty is None:
+        l2_penalty = log_rate_prior_l2_penalty(
+            np.asarray(emission_predict_matrix), log_rate_prior_std
+        )
+    if fit_edges is None:
+        emission_design_matrix = jnp.asarray(
+            make_spline_predict_matrix(basis, fit_positions)
+        )
+    else:
+        emission_design_matrix = jnp.asarray(
+            cast(TrackGraphBasis, basis).design_matrix(fit_positions, edge=fit_edges)
+        )
+    return PreparedRateMapBasis(
+        emission_design_info=basis,
+        sample_cells=sample_cells,
+        n_position_cells=n_position_cells,
+        cell_exposure=cell_exposure,
+        emission_design_matrix=emission_design_matrix,
+        emission_predict_matrix=emission_predict_matrix,
+        l2_penalty=float(l2_penalty),
+    )
+
+
+def fit_prepared_rate_maps(
+    prepared: PreparedRateMapBasis,
+    cell_event_counts: np.ndarray,
+    *,
+    initial_coefficients: np.ndarray | jax.Array | None = None,
+    max_steps: int | None = None,
+    warn_on_nonconvergence: bool = True,
+) -> tuple[jax.Array, jax.Array]:
+    """Fit penalized Poisson GLM rate maps on a cached ``PreparedRateMapBasis``.
+
+    Parameters
+    ----------
+    prepared : PreparedRateMapBasis
+        Basis and position-cell exposure returned by :func:`prepare_rate_map_basis`.
+    cell_event_counts : np.ndarray, shape (n_maps, n_position_cells)
+        Weighted soft event counts summed into each position cell.
+    initial_coefficients : np.ndarray or jax.Array, shape (n_maps, n_coefficients), optional
+        Optional warm-start coefficients from a previous EM iteration.
+    max_steps : int, optional
+        Maximum damped Newton steps, by default ``GLM_MAX_NEWTON_STEPS``.
+    warn_on_nonconvergence : bool, optional
+        Whether to warn if final gradient exceeds ``GLM_CONVERGENCE_GRAD_TOL``.
+
+    Returns
+    -------
+    coefficients : jax.Array, shape (n_maps, n_coefficients)
+        Fitted coefficients.
+    interior_rates : jax.Array, shape (n_interior_bins, n_maps)
+        Floored rates in Hz at the interior bin centers.
+    """
+    coefficients = fit_poisson_regressions(
+        prepared.emission_design_matrix,
+        cell_event_counts,
+        prepared.cell_exposure,
+        l2_penalty=prepared.l2_penalty,
+        rate_floor=RATE_EPS_HZ,
+        initial_coefficients=initial_coefficients,
+        max_steps=max_steps,
+        warn_on_nonconvergence=warn_on_nonconvergence,
+    )
+    interior_rates = glm_rates(prepared.emission_predict_matrix, coefficients)
+    return coefficients, interior_rates
 
 
 class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
@@ -1675,7 +2181,7 @@ class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
     """
 
     coefficients: jax.Array
-    emission_design_info: "TrackGraphBasis | TensorSplineBasis"
+    emission_design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis"
     no_spike_part_log_likelihood: jax.Array
     is_track_interior: np.ndarray
 
@@ -1836,7 +2342,10 @@ def fit_sorted_spikes_glm_encoding_model(
         "environment": environment,
         "environment_grid": environment_grid_fingerprint(environment),
         "coefficients": coefficients,
-        "emission_design_info": emission_design_info,
+        # The sorted-spikes fit always uses the spline basis.
+        "emission_design_info": cast(
+            "TrackGraphBasis | TensorSplineBasis", emission_design_info
+        ),
         "place_fields": place_fields,
         "no_spike_part_log_likelihood": no_spike_part_log_likelihood,
         "is_track_interior": is_track_interior,
@@ -1854,7 +2363,7 @@ def predict_sorted_spikes_glm_log_likelihood(
     *,
     environment: Environment,
     coefficients: jax.Array,
-    emission_design_info: "TrackGraphBasis | TensorSplineBasis",
+    emission_design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
     place_fields: jax.Array,
     no_spike_part_log_likelihood: jax.Array,
     is_track_interior: jax.Array,
@@ -1889,9 +2398,11 @@ def predict_sorted_spikes_glm_log_likelihood(
         The spatial environment object containing track geometry information.
     coefficients : jax.Array, shape (n_neurons, n_coefficients)
         Fitted GLM coefficients for each neuron.
-    emission_design_info : TrackGraphBasis or TensorSplineBasis
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
         The encoding fit's basis (a ``TensorSplineBasis``, or a
-        ``TrackGraphBasis`` on a track graph), needed for prediction.
+        ``TrackGraphBasis`` on a track graph), needed for prediction. The
+        sorted-spikes fit never stores an ``EigenmodeBasis``; prediction
+        accepts one because the clusterless GLMs share this key.
     place_fields : jax.Array, shape (n_neurons, n_position_bins)
         Expected firing rate in Hz for each neuron in each position bin, derived
         from the fitted GLM (`exp(predict_matrix @ coefficients)`).

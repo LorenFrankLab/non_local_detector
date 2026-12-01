@@ -45,7 +45,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.special import logsumexp
+from scipy.special import digamma, logsumexp
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
 
 from non_local_detector._warnings import user_stacklevel
@@ -94,8 +94,11 @@ from non_local_detector.likelihoods.mark_reference import (
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
+    EigenmodeBasis,
+    RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
+    default_rate_map_basis,
     fit_rate_maps,
     glm_rates,
     make_spline_predict_matrix,
@@ -315,6 +318,164 @@ class _WeightedBayesianGaussianMixture(BayesianGaussianMixture):  # type: ignore
         )
 
 
+class _OuterProductBayesianGaussianMixture(_WeightedBayesianGaussianMixture):
+    """Weighted variational Bayes Gaussian mixture with matrix-product updates.
+
+    The same variational updates as ``_WeightedBayesianGaussianMixture``, with
+    the two per-component loops that dominate its iterations (the expected
+    Mahalanobis distances of the E-step and the weighted covariances of the
+    M-step) computed from each sample's distinct mark products ``x_i x_j``
+    (``i <= j``). Each is then one matrix product over all components. The
+    products cost ``n_features (n_features + 1) / 2`` floats per sample, held
+    for the fit. The Wishart update, the precision Cholesky factors and the
+    log normalizer are batched over the components as well, so an iteration
+    makes a few dozen NumPy calls, which keeps concurrent fits in threads from
+    queuing for the GIL. Expanding the squares and batching change only the
+    rounding. Full covariances only.
+    """
+
+    def fit_weighted(
+        self, X: np.ndarray, sample_weight: np.ndarray
+    ) -> _OuterProductBayesianGaussianMixture:
+        """Fit to ``X`` with each sample counted by ``sample_weight``.
+
+        Parameters
+        ----------
+        X : np.ndarray, shape (n_samples, n_features)
+            Samples.
+        sample_weight : np.ndarray, shape (n_samples,)
+            Positive weight of each sample.
+
+        Returns
+        -------
+        self : _OuterProductBayesianGaussianMixture
+            The fitted mixture.
+        """
+        if self.covariance_type != "full":
+            msg = "_OuterProductBayesianGaussianMixture supports full covariances only"
+            raise ValueError(msg)
+        self._products_source: np.ndarray | None = None
+        self._products: np.ndarray | None = None
+        try:
+            super().fit_weighted(X, sample_weight)
+        finally:
+            self._products_source = self._products = None
+        return self
+
+    def _sample_products(self, X: np.ndarray) -> np.ndarray:
+        """Distinct products ``x_i x_j``, ``i <= j``, shape (n_samples, n_pairs).
+
+        scikit-learn passes the same validated array to every E- and M-step of
+        a fit, so the products are computed once per array.
+        """
+        if self._products is None or self._products_source is not X:
+            rows, cols = np.triu_indices(X.shape[1])
+            self._products = X[:, rows] * X[:, cols]
+            self._products_source = X
+        return self._products
+
+    def _estimate_log_prob(
+        self,
+        X: np.ndarray,
+        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
+    ) -> np.ndarray:
+        """Return each sample's expected log density under each component."""
+        n_features = X.shape[1]
+        rows, cols = np.triu_indices(n_features)
+        precision_cholesky = self.precisions_cholesky_
+        precisions = precision_cholesky @ np.swapaxes(precision_cholesky, 1, 2)
+        precision_means = np.einsum("kij,kj->ki", precisions, self.means_)
+        # (x - mu)' P (x - mu) = sum_{i<=j} c_ij P_ij x_i x_j - 2 x' P mu + mu' P mu,
+        # with c_ij = 1 on the diagonal and 2 off it.
+        pair_precisions = precisions[:, rows, cols] * np.where(rows == cols, 1.0, 2.0)
+        mahalanobis = (
+            self._sample_products(X) @ pair_precisions.T
+            - 2.0 * (X @ precision_means.T)
+            + np.einsum("ki,ki->k", self.means_, precision_means)
+        )
+        log_det = np.sum(
+            np.log(np.diagonal(precision_cholesky, axis1=1, axis2=2)), axis=1
+        )
+        # scikit-learn's BayesianGaussianMixture._estimate_log_prob from here.
+        log_gauss = (
+            -0.5 * (n_features * np.log(2 * np.pi) + mahalanobis)
+            + log_det
+            - 0.5 * n_features * np.log(self.degrees_of_freedom_)
+        )
+        log_lambda = n_features * np.log(2.0) + np.sum(
+            digamma(
+                0.5
+                * (self.degrees_of_freedom_ - np.arange(0, n_features)[:, np.newaxis])
+            ),
+            0,
+        )
+        return cast(
+            np.ndarray,
+            log_gauss + 0.5 * (log_lambda - n_features / self.mean_precision_),
+        )
+
+    def _m_step(
+        self,
+        X: np.ndarray,
+        log_resp: np.ndarray,
+        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
+    ) -> None:
+        """Weighted M-step from the summed sample products."""
+        self._n_m_step += 1
+        resp = np.exp(log_resp + np.log(self._sample_weight)[:, None])
+        n_components, n_features = resp.shape[1], X.shape[1]
+        # scikit-learn's _estimate_gaussian_parameters, with each covariance
+        # sum_n r_nk (x_n - m_k)(x_n - m_k)' / nk expanded as
+        # S_k / nk - (2 - s_k / nk) m_k m_k', where S_k = sum_n r_nk x_n x_n',
+        # s_k = sum_n r_nk and nk = s_k + 10 eps (so m_k = sum_n r_nk x_n / nk).
+        total = resp.sum(axis=0)
+        nk = total + 10 * np.finfo(resp.dtype).eps
+        means = (resp.T @ X) / nk[:, np.newaxis]
+        rows, cols = np.triu_indices(n_features)
+        pair_sums = resp.T @ self._sample_products(X)
+        second_moments = np.empty((n_components, n_features, n_features))
+        second_moments[:, rows, cols] = pair_sums
+        second_moments[:, cols, rows] = pair_sums
+        covariances = (
+            second_moments / nk[:, np.newaxis, np.newaxis]
+            - (2.0 - total / nk)[:, np.newaxis, np.newaxis]
+            * means[:, :, np.newaxis]
+            * means[:, np.newaxis, :]
+        )
+        diagonal = np.arange(n_features)
+        covariances[:, diagonal, diagonal] += self.reg_covar
+        self._estimate_weights(nk)
+        self._estimate_means(nk, means)
+        # scikit-learn's _estimate_wishart_full and _compute_precision_cholesky,
+        # batched over the components.
+        deviations = means - self.mean_prior_
+        self.degrees_of_freedom_ = self.degrees_of_freedom_prior_ + nk
+        self.covariances_ = (
+            self.covariance_prior_
+            + nk[:, np.newaxis, np.newaxis] * covariances
+            + (nk * self.mean_precision_prior_ / self.mean_precision_)[
+                :, np.newaxis, np.newaxis
+            ]
+            * (deviations[:, :, np.newaxis] * deviations[:, np.newaxis, :])
+        ) / self.degrees_of_freedom_[:, np.newaxis, np.newaxis]
+        self.precisions_cholesky_ = np.swapaxes(
+            np.tril(np.linalg.inv(np.linalg.cholesky(self.covariances_))), 1, 2
+        )
+
+    def _estimate_log_prob_resp(
+        self,
+        X: np.ndarray,
+        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return each sample's log normalizer and log responsibilities."""
+        weighted_log_prob = self._estimate_weighted_log_prob(X)
+        peak = weighted_log_prob.max(axis=1)
+        log_prob_norm = peak + np.log(
+            np.sum(np.exp(weighted_log_prob - peak[:, np.newaxis]), axis=1)
+        )
+        return log_prob_norm, weighted_log_prob - log_prob_norm[:, np.newaxis]
+
+
 def fit_mark_mixture(
     marks: np.ndarray,
     weights: np.ndarray,
@@ -326,6 +487,7 @@ def fit_mark_mixture(
     max_iter: int = 500,
     tol: float = 1e-4,
     random_state: int = 0,
+    outer_product_updates: bool = False,
 ) -> MarkMixture:
     """Fit a Dirichlet-process variational Bayes mixture to weighted marks.
 
@@ -355,6 +517,14 @@ def fit_mark_mixture(
         spikes, so its tolerance is ``tol`` times the fit's total weight.
     random_state : int, optional
         Seed for the subsample and the k-means initialization, by default 0.
+    outer_product_updates : bool, optional
+        Compute each variational iteration from every spike's distinct mark
+        products ``m_i m_j`` (``i <= j``), as two matrix products over all
+        components, rather than component by component, by default False.
+        The updates, initialization and stopping rule are the same, so the
+        mixtures agree to float rounding; with 20,000 spikes and 30 features
+        an iteration is several times faster. The products take
+        ``n_features (n_features + 1) / 2`` floats per spike during the fit.
 
     Returns
     -------
@@ -382,7 +552,12 @@ def fit_mark_mixture(
             means=marks,
             precisions_cholesky=np.eye(n_features)[None] / np.sqrt(reg_covar),
         )
-    model = _WeightedBayesianGaussianMixture(
+    mixture_class = (
+        _OuterProductBayesianGaussianMixture
+        if outer_product_updates
+        else _WeightedBayesianGaussianMixture
+    )
+    model = mixture_class(
         n_components=min(n_components, len(marks)),
         covariance_type="full",
         weight_concentration_prior_type="dirichlet_process",
@@ -430,7 +605,7 @@ class ClusterlessMarkGLMEncodingModel(ClusterlessEncodingModel):
     ``predict_clusterless_mark_glm_log_likelihood``, documented there.
     """
 
-    emission_design_info: TrackGraphBasis | TensorSplineBasis
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
     mark_mixtures: list[MarkMixture | None]
     rate_coefficients: list[np.ndarray | jax.Array | None]
     log_rate_maps: list[np.ndarray | None]
@@ -455,6 +630,8 @@ def fit_clusterless_mark_glm_encoding_model(
     mark_random_state: int = 0,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    rate_map_basis: RateMapBasis | None = None,
+    n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
     encoding_time_range: ArrayLike | None = None,
@@ -509,6 +686,19 @@ def fit_clusterless_mark_glm_encoding_model(
         Prior SD, in nats, of each component's log-rate deviation from its
         baseline across the interior bins, by default
         ``GLM_LOG_RATE_PRIOR_STD``.
+    rate_map_basis : {"spline", "eigenmodes"}, optional
+        The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
+        or more without a track graph and ``"spline"`` otherwise (on a track
+        graph or in 1-D). ``"eigenmodes"`` uses the
+        environment's smoothest graph-Laplacian eigenmodes, as
+        ``sorted_spikes_mrf`` does, so maps do not smooth across walls the
+        animal never crossed; it needs an environment without a track graph.
+        ``"spline"`` is the branch spline on a track graph and the
+        tensor-product spline over the bounding box otherwise.
+    n_rate_map_modes : int, optional
+        Number of eigenmode basis columns, the intercept included, by default
+        None: as many as the spline basis at ``emission_knot_spacing`` has.
+        Ignored for the spline basis.
     spike_block_size : int, optional
         Decode spikes scored per block at predict, by default 1000. Stored in
         the encoding model.
@@ -534,7 +724,7 @@ def fit_clusterless_mark_glm_encoding_model(
         Keys ``algorithm`` (``"clusterless_mark_glm"``), ``environment`` and
         ``environment_grid``, and:
 
-        emission_design_info : TrackGraphBasis or TensorSplineBasis
+        emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
             The rate maps' spline basis.
         mark_mixtures : list of MarkMixture or None
             Per electrode; None for a zero-rate electrode (no positive-weight
@@ -656,6 +846,8 @@ def fit_clusterless_mark_glm_encoding_model(
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
+        rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
+        n_rate_map_modes=n_rate_map_modes,
         n_maps=sum(event[0].n_components for event in spike_events),
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
@@ -983,7 +1175,7 @@ def predict_clusterless_mark_glm_log_likelihood(
     spike_waveform_features: Sequence[ArrayLike],
     *,
     environment: Environment,
-    emission_design_info: TrackGraphBasis | TensorSplineBasis,
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
     mark_mixtures: list[MarkMixture | None],
     rate_coefficients: list[np.ndarray | None],
     log_rate_maps: list[np.ndarray | None],
@@ -1019,7 +1211,7 @@ def predict_clusterless_mark_glm_log_likelihood(
         Decoding spike marks per electrode.
     environment : Environment
         The environment the model was fit on.
-    emission_design_info : TrackGraphBasis or TensorSplineBasis
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
         The rate maps' spline basis, from the fit.
     mark_mixtures : list of MarkMixture or None
         Per electrode, from the fit; None for a zero-rate electrode.
