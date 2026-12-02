@@ -17,6 +17,7 @@ References
    https://doi.org/10.1162/neco_a_01321
 """
 
+import operator
 from collections.abc import Callable, Sequence
 from functools import partial
 from typing import Any, NamedTuple, cast
@@ -653,7 +654,9 @@ def pearson_chi_squared_test(
     Only occupied sub-cubes are counted, so memory scales with the number of
     points, not of sub-cubes. With fewer than five expected points per
     sub-cube, as in many dimensions, the chi-square approximation of the
-    null distribution is poor.
+    null distribution fails: once no two points share a sub-cube the
+    statistic is about ``M - n`` and ``p`` about 0.5 whatever the points,
+    and a few shared sub-cubes drive ``p`` toward zero.
     """
     samples = _unit_cube_samples(samples)
     n_samples, n_dims = samples.shape
@@ -661,8 +664,13 @@ def pearson_chi_squared_test(
         n_bins_per_dim = max(2, int(np.floor((n_samples / 5.0) ** (1.0 / n_dims))))
         while n_bins_per_dim > 2 and n_samples / n_bins_per_dim**n_dims < 5.0:
             n_bins_per_dim -= 1
+    msg = "n_bins_per_dim must be a positive integer"
+    try:
+        # A Python integer: a NumPy one would wrap around in many dimensions.
+        n_bins_per_dim = operator.index(n_bins_per_dim)
+    except TypeError as exc:
+        raise ValueError(msg) from exc
     if n_bins_per_dim < 1:
-        msg = "n_bins_per_dim must be a positive integer"
         raise ValueError(msg)
     n_cells = n_bins_per_dim**n_dims
     cell = np.minimum(np.floor(samples * n_bins_per_dim), n_bins_per_dim - 1)

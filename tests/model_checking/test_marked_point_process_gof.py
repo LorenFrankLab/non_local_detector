@@ -517,6 +517,8 @@ def test_pearson_chi_squared_counts_occupied_cells_in_many_dimensions():
         (300 * (1 - expected) ** 2 + (n_cells - 300) * expected**2) / expected
     )
     assert result.degrees_of_freedom == n_cells - 1
+    # A NumPy integer bin count gives the same exact cell count.
+    assert pearson_chi_squared_test(samples, n_bins_per_dim=np.int64(2)) == result
 
 
 @pytest.mark.unit
