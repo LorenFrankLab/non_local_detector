@@ -396,7 +396,10 @@ def ircm_transform(
     and read at the bin containing the position. For the mark GLM and the
     probe mixture each component's rate map is evaluated at the position, as
     the local likelihood evaluates it (a position off the interior moves to
-    the nearest interior bin center).
+    the nearest interior bin center). The mark CDFs are computed in float64
+    with JAX on its default device (a GPU when one is available), whatever
+    JAX's 64-bit mode; a KDE's ground intensity follows that mode, as in
+    decoding.
     """
     electrode_intensity = _electrode_intensity(encoding_model)
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
@@ -532,7 +535,9 @@ def mdci_transform(
     the non-local likelihood does: the position at each sample is assigned to
     its bin, and the integrand is interpolated linearly in time between
     samples. The approximation error shrinks with the bin size relative to the
-    position bandwidth.
+    position bandwidth. The mark CDFs and the KDE's bin kernels are computed
+    in float64 with JAX on its default device (a GPU when one is available),
+    whatever JAX's 64-bit mode.
     """
     electrode_intensity = _electrode_intensity(encoding_model)
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
