@@ -799,13 +799,17 @@ def separated():
             waveform_std=1.0,
             disable_progress_bar=True,
         )
+    occupancy = _hand_built_gmm([[0.0]])
+    centers = environment.place_bin_centers_[environment.is_track_interior_.ravel()]
     models["clusterless_gmm"] = {
         "algorithm": "clusterless_gmm",
         "environment": environment,
         "mean_rates": [1.0],
         "joint_models": [_hand_built_gmm([[0.0, 0.0, 0.0], [40.0, 40.0, 40.0]])],
         "gpi_models": [_hand_built_gmm([[0.0], [40.0]])],
-        "occupancy_model": _hand_built_gmm([[0.0]]),
+        "occupancy_model": occupancy,
+        "interior_place_bin_centers": centers,
+        "log_occupancy": np.asarray(occupancy.score_samples(centers)),
     }
     return environment, models
 
@@ -1028,3 +1032,56 @@ def test_kde_ircm_evaluates_off_track_positions_at_the_nearest_interior_bin():
     )
     np.testing.assert_array_equal(u, expected_u)
     np.testing.assert_array_equal(v, expected_v)
+
+
+@pytest.mark.unit
+def test_kde_ircm_scores_a_mark_no_encoding_spike_explains_by_the_background():
+    """After a first mark far from every encoding spike, the background's
+    polynomial tails outweigh every Gaussian kernel, so the second feature
+    follows the background, as the decoder scores the spike; without it the
+    second feature follows the nearest kernels."""
+    from scipy.stats import t as student_t
+
+    from non_local_detector.likelihoods import clusterless_kde
+    from non_local_detector.likelihoods.common import RATE_EPS_HZ
+    from non_local_detector.likelihoods.mark_reference import MarkReference
+
+    time = np.linspace(0.0, 10.0, 101)
+    position = np.linspace(0.0, 10.0, 101)[:, None]
+    environment = Environment(place_bin_size=1.0).fit_place_grid(
+        position, infer_track_interior=False
+    )
+    model = fit_clusterless_kde_encoding_model(
+        time,
+        position,
+        [np.array([2.0, 5.0, 8.0])],
+        [np.array([[0.0, 0.0], [1.0, 1.0], [2.0, -1.0]])],
+        environment,
+        position_std=2.0,
+        waveform_std=0.5,
+        disable_progress_bar=True,
+    )
+    reference = MarkReference(np.array([1.0, 0.0]), np.array([3.0, 2.0]))
+    position_time = np.array([0.0, 1.0])
+    trajectory = np.array([[5.0], [5.0]])
+    spike_times, marks = np.array([0.5]), np.array([[-400.0, 1.5]])
+    _, without = ircm_transform(model, 0, position_time, trajectory, spike_times, marks)
+    u, v = ircm_transform(
+        model,
+        0,
+        position_time,
+        trajectory,
+        spike_times,
+        marks,
+        mark_reference=reference,
+    )
+    ground = clusterless_kde.electrode_ground_intensity(model, 0, [[5.0]])[0]
+    ratio = RATE_EPS_HZ / ground
+    z = (marks[0] - reference.location) / reference.scale
+    np.testing.assert_allclose(
+        v[0, 0], ratio * student_t.cdf(z[0], 3.0) / (1 + ratio), rtol=1e-6
+    )
+    np.testing.assert_allclose(v[0, 1], student_t.cdf(z[1], 3.0), rtol=1e-12)
+    assert abs(without[0, 1] - student_t.cdf(z[1], 3.0)) > 0.1
+    # The ground intensity gains the background rate.
+    np.testing.assert_allclose(u, 1 - np.exp(-0.5 * (ground + RATE_EPS_HZ)), rtol=1e-6)

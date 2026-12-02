@@ -32,6 +32,7 @@ from scipy.special import logsumexp
 from non_local_detector.discrete_state_transitions import _float64_jax
 from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
 from non_local_detector.likelihoods.common import get_position_at_time
+from non_local_detector.likelihoods.mark_reference import MarkReference
 from non_local_detector.model_checking import _clusterless_models
 from non_local_detector.model_checking.conditional_marks import (
     GaussianMixtureConditionalCDF as GaussianMixtureConditionalCDF,
@@ -252,7 +253,7 @@ def _prepare_inputs(
 
 def _electrode_intensity(
     encoding_model: dict[str, Any],
-) -> Callable[[dict[str, Any], int], Any]:
+) -> Callable[[dict[str, Any], int, MarkReference | None], Any]:
     """Return the registered intensity builder of the algorithm that fitted the model."""
     supported = sorted(
         name
@@ -275,7 +276,7 @@ def _electrode_intensity(
         )
         raise ValueError(msg)
     return cast(
-        "Callable[[dict[str, Any], int], Any]",
+        "Callable[[dict[str, Any], int, MarkReference | None], Any]",
         getattr(_clusterless_models, record.electrode_intensity),
     )
 
@@ -322,9 +323,11 @@ def _refuse_unresolved_spikes(
             "occupancy density is below the encoding model's "
             "log_occupancy_threshold (1e-6 of its maximum over the place bins): "
             "the occupancy mixture does not resolve them, so the model gives "
-            "those spikes zero place intensity and no probability. Exclude "
-            "those spikes, or the periods when the animal was outside the "
-            "positions the encoding data covered, before testing the fit."
+            "those spikes zero place intensity and no probability. Pass the "
+            "detector's mark_reference to check the decoder's intensity, "
+            "whose background gives them probability, or exclude those "
+            "spikes, or the periods when the animal was outside the positions "
+            "the encoding data covered."
         )
         raise ValueError(msg)
 
@@ -338,6 +341,7 @@ def ircm_transform(
     spike_waveform_features: np.ndarray,
     *,
     feature_order: Sequence[int] | None = None,
+    mark_reference: MarkReference | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Interval-rescaling conditional mark distribution (IRCM) transform [1]_.
 
@@ -381,6 +385,13 @@ def ircm_transform(
     feature_order : sequence of int, optional
         The order in which mark features are conditioned; identity by default.
         Any order gives uniform points for the correct model.
+    mark_reference : MarkReference, optional
+        The electrode's background mark density, the detector's
+        ``mark_reference_[electrode]``. With it the checked intensity is the
+        decoder's, ``lambda(x, m) + beta q(m)`` with ``beta = RATE_EPS_HZ``,
+        and its ground intensity ``Lambda(x) + beta``. Without it the
+        background is left out, and spikes where the model's intensity is zero
+        are refused.
 
     Returns
     -------
@@ -406,8 +417,9 @@ def ircm_transform(
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
         encoding_model, position_time, position, spike_times, spike_waveform_features
     )
-    model = electrode_intensity(encoding_model, electrode)
-    _refuse_unresolved_spikes(model, spike_positions, binned=False)
+    model = electrode_intensity(encoding_model, electrode, mark_reference)
+    if mark_reference is None:
+        _refuse_unresolved_spikes(model, spike_positions, binned=False)
     ground = model.ground_intensity(positions)
     ground_at_spikes = model.ground_intensity(spike_positions)
     if not np.all(np.isfinite(ground_at_spikes) & (ground_at_spikes > 0)):
@@ -479,6 +491,7 @@ def mdci_transform(
     spike_waveform_features: np.ndarray,
     *,
     feature_order: Sequence[int] | None = None,
+    mark_reference: MarkReference | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Mark density conditional intensity (MDCI) transform [1]_.
 
@@ -521,6 +534,12 @@ def mdci_transform(
         The spikes' marks.
     feature_order : sequence of int, optional
         The order in which mark features are conditioned; identity by default.
+    mark_reference : MarkReference, optional
+        The electrode's background mark density, the detector's
+        ``mark_reference_[electrode]``. With it the checked intensity is the
+        decoder's, ``lambda(x, m) + beta q(m)`` with ``beta = RATE_EPS_HZ``.
+        Without it the background is left out, and spikes where the model's
+        intensity is zero are refused.
 
     Returns
     -------
@@ -544,8 +563,9 @@ def mdci_transform(
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
         encoding_model, position_time, position, spike_times, spike_waveform_features
     )
-    model = electrode_intensity(encoding_model, electrode)
-    _refuse_unresolved_spikes(model, spike_positions, binned=True)
+    model = electrode_intensity(encoding_model, electrode, mark_reference)
+    if mark_reference is None:
+        _refuse_unresolved_spikes(model, spike_positions, binned=True)
     sample_bins = model.bin_indices(positions)
     total_time = _time_in_bins(time, sample_bins, model.n_bins, time[-1:])[0]
     with np.errstate(divide="ignore"):
