@@ -50,6 +50,7 @@ from non_local_detector.discrete_state_transitions import _float64_jax
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods import (
+    clusterless_diffusion,
     clusterless_gmm,
     clusterless_kde,
     clusterless_mark_glm,
@@ -356,7 +357,11 @@ class DiffusionElectrode(_MarkKernelMixture):
 
     The model diffuses every source bin with one fixed, normalized spatial
     kernel, so its intensity is exactly this mixture of encoding-spike mark
-    kernels weighted by the kernel's columns.
+    kernels weighted by the kernel's columns. Ground intensities and
+    intensities at the bins are the clusterless diffusion likelihood's
+    (``clusterless_diffusion.electrode_ground_intensity`` and
+    ``electrode_spike_log_intensities``), read at the interior bin containing
+    each position.
     """
 
     def __init__(
@@ -373,6 +378,8 @@ class DiffusionElectrode(_MarkKernelMixture):
 
         # The kernel columns below are rebuilt from the environment.
         check_diffusion_operator(model.get("diffusion_operator"))
+        self.model = model
+        self.electrode = electrode
         self.environment = model["environment"]
         self.mean_rate = float(model["mean_rates"][electrode])
         self.weight_total = float(model["weight_total"][electrode])
@@ -392,12 +399,6 @@ class DiffusionElectrode(_MarkKernelMixture):
         )
         bins = np.asarray(model["encoding_bin_indices"][electrode])
         self.sources, self.source_index = np.unique(bins, return_inverse=True)
-        # Encoding spikes grouped by source bin, for per-source reductions.
-        self._by_source = np.argsort(self.source_index, kind="stable")
-        self._sorted_source_index = self.source_index[self._by_source]
-        self._source_starts = np.searchsorted(
-            self._sorted_source_index, np.arange(self.sources.size)
-        )
         rank = int(model["resolved_rank"])
         position_std = float(np.asarray(model["position_std"]))
         with np.errstate(divide="ignore"):
@@ -421,19 +422,18 @@ class DiffusionElectrode(_MarkKernelMixture):
             ),
             float,
         )
-        spike_field = np.bincount(bins, weights=self.weights, minlength=self.n_bins)
-        self._ground_at_bins = np.exp(self._log_bin_scale) * (
-            np.exp(self.log_heat) @ spike_field[self.sources]
-        )
 
     def bin_indices(self, positions: np.ndarray) -> np.ndarray:
         return _require_interior_bins(self.environment, positions, self.full_to_local)
 
-    def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
-        return cast(
-            np.ndarray,
-            self._ground_at_bins[self.bin_indices(positions)] + self.background_rate,
+    def _model_ground(self, positions: np.ndarray) -> np.ndarray:
+        # In JAX's working precision, as the fit forms the ground intensity.
+        return clusterless_diffusion.electrode_ground_intensity(
+            self.model, self.electrode, positions
         )
+
+    def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
+        return self._model_ground(positions) + self.background_rate
 
     def conditional_mark_cdf(
         self,
@@ -459,36 +459,17 @@ class DiffusionElectrode(_MarkKernelMixture):
             feature_order=feature_order,
             component_log_weights=log_weights,
             background=self.reference,
-            background_log_ratio=self._background_log_ratio(self._ground_at_bins[bins]),
+            background_log_ratio=self._background_log_ratio(
+                self._model_ground(positions)
+            ),
         )
 
     def log_intensity_at_bins(self, marks: np.ndarray) -> np.ndarray:
         """``log(lambda(b, m_i) + beta q(m_i))``, shape (n_bins, n_marks)."""
-        with np.errstate(divide="ignore"):
-            log_weights = np.log(self.weights)
-        # log sum_{j in source} w_j K_m(m_i - m_j), shape (n_sources, n_marks),
-        # shifted per source so that no source's sum underflows.
-        mark = (
-            np.asarray(_gaussian_log_kernel(self.marks, marks, self.waveform_std))
-            + log_weights[:, None]
-        )[self._by_source]
-        shift = np.maximum.reduceat(mark, self._source_starts, axis=0)
-        shift = np.where(np.isfinite(shift), shift, 0.0)
-        by_source = np.add.reduceat(
-            np.exp(mark - shift[self._sorted_source_index]),
-            self._source_starts,
-            axis=0,
-        )
-        with np.errstate(divide="ignore"):
-            log_by_source = np.log(by_source) + shift
-        return cast(
-            np.ndarray,
-            np.logaddexp(
-                _log_matmul_exp(self.log_heat, log_by_source)
-                + self._log_bin_scale[:, None],
-                self._log_background(marks)[None],
-            ),
-        )
+        with _float64_jax():
+            return clusterless_diffusion.electrode_spike_log_intensities(
+                self.model, self.electrode, marks, self._log_background(marks)
+            ).T
 
     def time_integrated_mark_cdf(
         self,
@@ -956,79 +937,3 @@ def _log_weighted_mixture_cdf(
         background=background,
         background_log_ratio=log_background_mass - logsumexp(log_weights),
     )
-
-
-@jax.jit
-def _shifted_log_matmul_exp(
-    log_a: jax.Array, log_b: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """``log(exp(log_a) @ exp(log_b))`` by a product of shifted exponentials.
-
-    Returns the logarithm and the shifted product, whose entries below 1e-250
-    may have lost terms to underflow.
-    """
-    row_shift = jnp.max(log_a, axis=1)
-    row_shift = jnp.where(jnp.isfinite(row_shift), row_shift, 0.0)
-    column_shift = jnp.max(log_b, axis=0)
-    column_shift = jnp.where(jnp.isfinite(column_shift), column_shift, 0.0)
-    product = jnp.matmul(
-        jnp.exp(log_a - row_shift[:, None]),
-        jnp.exp(log_b - column_shift[None]),
-        precision=jax.lax.Precision.HIGHEST,
-    )
-    return jnp.log(product) + row_shift[:, None] + column_shift[None], product
-
-
-@jax.jit
-def _log_matmul_exp_entries(
-    log_a: jax.Array, log_b: jax.Array, rows: jax.Array, columns: jax.Array
-) -> jax.Array:
-    """``log sum_j exp(log_a[r, j] + log_b[j, c])`` at index pairs (r, c)."""
-    return jax.nn.logsumexp(log_a[rows] + log_b[:, columns].T, axis=1)
-
-
-def _log_matmul_exp(log_a: ArrayLike, log_b: ArrayLike) -> np.ndarray:
-    """``log(exp(log_a) @ exp(log_b))`` in float64 on JAX's default device.
-
-    Rows of ``log_a`` and columns of ``log_b`` are shifted by their maxima
-    for a matrix product. An entry whose terms are all small relative to
-    both shifts underflows there, so entries whose shifted product is below
-    1e-250 are recomputed with log-sum-exp. Above it, terms lost to
-    underflow are below 1e-58 of the entry.
-
-    Parameters
-    ----------
-    log_a : array_like, shape (n_rows, n_inner)
-        Logarithm of the left factor.
-    log_b : array_like, shape (n_inner, n_columns)
-        Logarithm of the right factor.
-
-    Returns
-    -------
-    log_product : np.ndarray, shape (n_rows, n_columns)
-    """
-    with _float64_jax():
-        log_a, log_b = jnp.asarray(log_a), jnp.asarray(log_b)
-        log_product, product = _shifted_log_matmul_exp(log_a, log_b)
-        result = np.array(log_product)
-        rows, columns = np.nonzero(np.asarray(product) < 1e-250)
-        if rows.size:
-            # Fixed power-of-two blocks, padded with the last entry, bound the
-            # compiled shapes.
-            block = min(
-                max(1, _BLOCK_ELEMENTS // max(log_a.shape[1], 1)),
-                1 << int(np.ceil(np.log2(rows.size))),
-            )
-            for first in range(0, rows.size, block):
-                index = np.minimum(np.arange(first, first + block), rows.size - 1)
-                values = np.asarray(
-                    _log_matmul_exp_entries(
-                        log_a,
-                        log_b,
-                        jnp.asarray(rows[index]),
-                        jnp.asarray(columns[index]),
-                    )
-                )
-                last = min(first + block, rows.size)
-                result[rows[first:last], columns[first:last]] = values[: last - first]
-    return result

@@ -18,7 +18,6 @@ import numpy as np
 import pytest
 from scipy import stats
 from scipy.integrate import trapezoid
-from scipy.special import logsumexp
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import DataQualityWarning, ValidationError
@@ -39,7 +38,6 @@ from non_local_detector.likelihoods.gmm import (
 )
 from non_local_detector.model_checking._clusterless_models import (
     _gaussian_log_kernel,
-    _log_matmul_exp,
 )
 from non_local_detector.model_checking.clusterless import (
     _multivariate_ks_statistic,
@@ -875,16 +873,6 @@ def test_transforms_reject_missing_positions(separated, algorithm, transform):
             np.array([0.2, 0.5]),
             np.zeros((2, 2)),
         )
-
-
-@pytest.mark.unit
-def test_log_matmul_exp_keeps_products_of_separated_factors():
-    """Each factor's large entry meets the other's small one."""
-    log_a = np.array([[0.0, -1000.0], [0.0, -1.0]])
-    log_b = np.array([[-1000.0, 0.0], [0.0, -2.0]])
-    expected = logsumexp(log_a[:, :, None] + log_b[None], axis=1)
-    np.testing.assert_allclose(_log_matmul_exp(log_a, log_b), expected, rtol=1e-14)
-    np.testing.assert_allclose(expected[0, 0], -1000.0 + np.log(2.0), rtol=1e-14)
 
 
 @pytest.mark.unit
