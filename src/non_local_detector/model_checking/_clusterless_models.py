@@ -32,10 +32,13 @@ the non-local likelihood does.
 from collections.abc import Sequence
 from typing import Any, NamedTuple, cast
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike
 from scipy.special import logsumexp
 
+from non_local_detector.discrete_state_transitions import _float64_jax
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.clusterless_mark_glm import MarkMixture
@@ -46,6 +49,7 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
 from non_local_detector.likelihoods.common import (
     LOG_RATE_EPS_HZ,
     KDEModel,
+    compute_log_mark_kernel_gemm,
     full_to_local_index,
     interior_bin_indices,
     kde_log_density,
@@ -66,41 +70,33 @@ _RATE_BLOCK = 1 << 16
 _BLOCK_ELEMENTS = 1 << 22
 
 
+_log_kernel = jax.jit(compute_log_mark_kernel_gemm)
+
+
 def _gaussian_log_kernel(
-    points: ArrayLike,
-    centers: ArrayLike,
-    std: ArrayLike,
-    block_elements: int = 2**18,
-) -> np.ndarray:
+    points: ArrayLike, centers: ArrayLike, std: ArrayLike
+) -> jax.Array:
     """``log N(points_i; centers_j, diag(std**2))``, shape (n_points, n_centers).
 
-    Each coordinate is subtracted before it is squared, so a large common
-    offset cannot cancel nearby differences. Rows are processed in blocks of
-    about ``block_elements`` entries, updated in place, so the work stays in
-    cache and no temporary is larger than a block.
+    The likelihoods' ``compute_log_mark_kernel_gemm`` in float64, on JAX's
+    default device: each coordinate is subtracted before it is squared, so a
+    large common offset cannot cancel nearby differences.
     """
-    points = np.asarray(points, float)
-    centers = np.asarray(centers, float)
-    std = np.broadcast_to(np.asarray(std, float), (points.shape[1],))
-    scale = -0.5 / std**2
-    result = np.empty((len(points), len(centers)))
-    step = max(1, block_elements // max(len(centers), 1))
-    work = np.empty((min(step, len(points)), len(centers)))
-    for first in range(0, len(points), step):
-        out = result[first : first + step]
-        block = work[: len(out)]
-        for dim in range(points.shape[1]):
-            np.subtract.outer(
-                points[first : first + step, dim], centers[:, dim], out=block
-            )
-            np.multiply(block, block, out=block)
-            if dim == 0:
-                np.multiply(block, scale[dim], out=out)
-            else:
-                block *= scale[dim]
-                out += block
-    result -= np.sum(np.log(np.sqrt(2 * np.pi) * std))
-    return result
+    with _float64_jax():
+        return cast(
+            jax.Array,
+            _log_kernel(
+                jnp.asarray(centers, dtype=float),
+                jnp.asarray(points, dtype=float),
+                jnp.asarray(std, dtype=float),
+            ),
+        )
+
+
+@jax.jit
+def _log_sum_exp_columns(row_terms: jax.Array, matrix: jax.Array) -> jax.Array:
+    """``log sum_b exp(row_terms_b + matrix_bj)``, shape (n_columns,)."""
+    return jax.nn.logsumexp(row_terms[:, None] + matrix, axis=0)
 
 
 def _interior_bins(environment: Environment) -> tuple[np.ndarray, np.ndarray]:
@@ -161,15 +157,15 @@ class _MarkKernelMixture:
             feature_order,
         )
 
-    def _log_mark_kernel(self, marks: np.ndarray) -> np.ndarray:
-        """``log w_j + log K_m(m_i - m_j)``, shape (n_encoding, n_marks)."""
+    def _log_mark_kernel(self, marks: np.ndarray) -> jax.Array:
+        """``log w_j + log K_m(m_i - m_j)``, shape (n_encoding, n_marks), float64."""
         with np.errstate(divide="ignore"):
             log_weights = np.log(self.weights)
-        return cast(
-            np.ndarray,
-            _gaussian_log_kernel(marks, self.marks, self.waveform_std).T
-            + log_weights[:, None],
-        )
+        with _float64_jax():
+            return (
+                _gaussian_log_kernel(self.marks, marks, self.waveform_std)
+                + jnp.asarray(log_weights)[:, None]
+            )
 
 
 class KDEElectrode(_MarkKernelMixture):
@@ -210,6 +206,7 @@ class KDEElectrode(_MarkKernelMixture):
         self._log_occupancy_at_bins = np.asarray(
             kde_log_density(self.occupancy_model, self.bin_centers), float
         )
+        self._position_kernel_at_bins: jax.Array | None = None
 
     def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
         log_ratio = np.asarray(
@@ -230,16 +227,26 @@ class KDEElectrode(_MarkKernelMixture):
     def bin_indices(self, positions: np.ndarray) -> np.ndarray:
         return _require_interior_bins(self.environment, positions, self.full_to_local)
 
-    def _log_position_kernel_at_bins(self) -> np.ndarray:
-        return _gaussian_log_kernel(self.bin_centers, self.positions, self.position_std)
+    def _log_position_kernel_at_bins(self) -> jax.Array:
+        """``log K_x(b - x_j)``, shape (n_bins, n_encoding), float64.
+
+        Built once per electrode model, on JAX's default device; use it
+        inside ``_float64_jax()``.
+        """
+        if self._position_kernel_at_bins is None:
+            self._position_kernel_at_bins = _gaussian_log_kernel(
+                self.bin_centers, self.positions, self.position_std
+            )
+        return self._position_kernel_at_bins
 
     def log_intensity_at_bins(self, marks: np.ndarray) -> np.ndarray:
         """``log lambda(b, m_i)``, shape (n_bins, n_marks)."""
-        position = self._log_position_kernel_at_bins()  # (n_bins, n_encoding)
         offset = np.log(self.mean_rate) - np.log(self.weights.sum())
         return cast(
             np.ndarray,
-            _log_matmul_exp(position, self._log_mark_kernel(marks))
+            _log_matmul_exp(
+                self._log_position_kernel_at_bins(), self._log_mark_kernel(marks)
+            )
             + offset
             - self._log_occupancy_at_bins[:, None],
         )
@@ -253,11 +260,13 @@ class KDEElectrode(_MarkKernelMixture):
         """CDFs of ``Gamma(m) / integral(Gamma)``, ``Gamma(m) = int lambda dt``."""
         with np.errstate(divide="ignore"):
             log_time = np.log(time_in_bins)
-        log_mass = logsumexp(
-            (log_time - self._log_occupancy_at_bins)[:, None]
-            + self._log_position_kernel_at_bins(),
-            axis=0,
-        )
+        with _float64_jax():
+            log_mass = np.asarray(
+                _log_sum_exp_columns(
+                    jnp.asarray(log_time - self._log_occupancy_at_bins),
+                    self._log_position_kernel_at_bins(),
+                )
+            )
         return self._time_integrated_cdf(log_mass, marks, feature_order)
 
 
@@ -357,7 +366,7 @@ class DiffusionElectrode(_MarkKernelMixture):
         """``log lambda(b, m_i)``, shape (n_bins, n_marks)."""
         # log sum_{j in source} w_j K_m(m_i - m_j), shape (n_sources, n_marks),
         # shifted per source so that no source's sum underflows.
-        mark = self._log_mark_kernel(marks)[self._by_source]
+        mark = np.asarray(self._log_mark_kernel(marks))[self._by_source]
         shift = np.maximum.reduceat(mark, self._source_starts, axis=0)
         shift = np.where(np.isfinite(shift), shift, 0.0)
         by_source = np.add.reduceat(
@@ -815,25 +824,77 @@ def _log_weighted_mixture_cdf(
     )
 
 
-def _log_matmul_exp(log_a: np.ndarray, log_b: np.ndarray) -> np.ndarray:
-    """``log(exp(log_a) @ exp(log_b))`` in float64.
+@jax.jit
+def _shifted_log_matmul_exp(
+    log_a: jax.Array, log_b: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """``log(exp(log_a) @ exp(log_b))`` by a product of shifted exponentials.
+
+    Returns the logarithm and the shifted product, whose entries below 1e-250
+    may have lost terms to underflow.
+    """
+    row_shift = jnp.max(log_a, axis=1)
+    row_shift = jnp.where(jnp.isfinite(row_shift), row_shift, 0.0)
+    column_shift = jnp.max(log_b, axis=0)
+    column_shift = jnp.where(jnp.isfinite(column_shift), column_shift, 0.0)
+    product = jnp.matmul(
+        jnp.exp(log_a - row_shift[:, None]),
+        jnp.exp(log_b - column_shift[None]),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    return jnp.log(product) + row_shift[:, None] + column_shift[None], product
+
+
+@jax.jit
+def _log_matmul_exp_entries(
+    log_a: jax.Array, log_b: jax.Array, rows: jax.Array, columns: jax.Array
+) -> jax.Array:
+    """``log sum_j exp(log_a[r, j] + log_b[j, c])`` at index pairs (r, c)."""
+    return jax.nn.logsumexp(log_a[rows] + log_b[:, columns].T, axis=1)
+
+
+def _log_matmul_exp(log_a: ArrayLike, log_b: ArrayLike) -> np.ndarray:
+    """``log(exp(log_a) @ exp(log_b))`` in float64 on JAX's default device.
 
     Rows of ``log_a`` and columns of ``log_b`` are shifted by their maxima
     for a matrix product. An entry whose terms are all small relative to
     both shifts underflows there, so entries whose shifted product is below
     1e-250 are recomputed with log-sum-exp. Above it, terms lost to
     underflow are below 1e-58 of the entry.
+
+    Parameters
+    ----------
+    log_a : array_like, shape (n_rows, n_inner)
+        Logarithm of the left factor.
+    log_b : array_like, shape (n_inner, n_columns)
+        Logarithm of the right factor.
+
+    Returns
+    -------
+    log_product : np.ndarray, shape (n_rows, n_columns)
     """
-    row_shift = log_a.max(axis=1)
-    row_shift = np.where(np.isfinite(row_shift), row_shift, 0.0)
-    column_shift = log_b.max(axis=0)
-    column_shift = np.where(np.isfinite(column_shift), column_shift, 0.0)
-    product = np.exp(log_a - row_shift[:, None]) @ np.exp(log_b - column_shift[None])
-    with np.errstate(divide="ignore"):
-        result = np.log(product) + row_shift[:, None] + column_shift[None]
-    rows, columns = np.nonzero(product < 1e-250)
-    block = max(1, 2**20 // max(log_a.shape[1], 1))
-    for first in range(0, rows.size, block):
-        row, column = rows[first : first + block], columns[first : first + block]
-        result[row, column] = logsumexp(log_a[row] + log_b[:, column].T, axis=1)
-    return cast(np.ndarray, result)
+    with _float64_jax():
+        log_a, log_b = jnp.asarray(log_a), jnp.asarray(log_b)
+        log_product, product = _shifted_log_matmul_exp(log_a, log_b)
+        result = np.array(log_product)
+        rows, columns = np.nonzero(np.asarray(product) < 1e-250)
+        if rows.size:
+            # Fixed power-of-two blocks, padded with the last entry, bound the
+            # compiled shapes.
+            block = min(
+                max(1, _BLOCK_ELEMENTS // max(log_a.shape[1], 1)),
+                1 << int(np.ceil(np.log2(rows.size))),
+            )
+            for first in range(0, rows.size, block):
+                index = np.minimum(np.arange(first, first + block), rows.size - 1)
+                values = np.asarray(
+                    _log_matmul_exp_entries(
+                        log_a,
+                        log_b,
+                        jnp.asarray(rows[index]),
+                        jnp.asarray(columns[index]),
+                    )
+                )
+                last = min(first + block, rows.size)
+                result[rows[first:last], columns[first:last]] = values[: last - first]
+    return result
