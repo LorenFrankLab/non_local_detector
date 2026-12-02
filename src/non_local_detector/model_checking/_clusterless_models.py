@@ -828,12 +828,15 @@ def _log_weighted_mixture_cdf(
     keep = ~np.isneginf(log_weights)
     log_weights = log_weights[keep]
     n_components = log_weights.size
+    # Full covariances regress on every coordinate: a block holds rows x
+    # components x coordinates residuals.
+    per_row = n_components * (means.shape[1] if covariance_type == "full" else 1)
     mixture = GaussianMixtureConditionalCDF(
         np.ones(n_components),
         means[keep],
         covariances[keep],
         covariance_type,
-        batch_size=max(1, min(128, _BLOCK_ELEMENTS // max(n_components, 1))),
+        batch_size=max(1, min(128, _BLOCK_ELEMENTS // max(per_row, 1))),
     )
     return mixture.transform(
         marks, feature_order=feature_order, component_log_weights=log_weights

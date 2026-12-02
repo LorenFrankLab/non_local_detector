@@ -4,7 +4,9 @@ The sequential transform conditions component responsibilities and Gaussian
 parameters on observed position and preceding marks. Query marks never fit a
 distribution or empirical CDF. The sequential CDFs run as one compiled float64
 JAX pass per block of query rows, on the default device; temporary arrays
-scale with the block size times the number of components.
+scale with the block size times the number of components, and full
+covariances add a regression gain of components times coordinates per mark
+feature.
 """
 
 from collections.abc import Callable, Sequence
