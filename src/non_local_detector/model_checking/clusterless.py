@@ -18,13 +18,17 @@ References
 """
 
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any, NamedTuple, cast
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import scipy
 from numpy.typing import ArrayLike
 from scipy.special import logsumexp
 
+from non_local_detector.discrete_state_transitions import _float64_jax
 from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
 from non_local_detector.likelihoods.common import get_position_at_time
 from non_local_detector.model_checking import _clusterless_models
@@ -683,24 +687,59 @@ class MultivariateKSResult(NamedTuple):
     n_simulations: int
 
 
+@partial(jax.jit, static_argnames="block_size")
+def _dominance_counts(
+    samples: jax.Array, block_size: int
+) -> tuple[jax.Array, jax.Array]:
+    """Points at or below, and strictly below, each point in every coordinate.
+
+    Parameters
+    ----------
+    samples : jax.Array, shape (n_samples, n_dims)
+        Points to compare.
+    block_size : int
+        Points compared with every point at once.
+
+    Returns
+    -------
+    at_or_below : jax.Array of int, shape (n_samples,)
+    below : jax.Array of int, shape (n_samples,)
+    """
+    n_samples = samples.shape[0]
+    n_blocks = -(-n_samples // block_size)
+    # Padding repeats the last point; its counts are discarded.
+    index = jnp.minimum(jnp.arange(n_blocks * block_size), n_samples - 1)
+    blocks = samples[index].reshape(n_blocks, block_size, samples.shape[1])
+
+    def count(points: jax.Array) -> tuple[jax.Array, jax.Array]:
+        at_or_below = jnp.sum(jnp.all(samples[None] <= points[:, None], axis=2), axis=1)
+        below = jnp.sum(jnp.all(samples[None] < points[:, None], axis=2), axis=1)
+        return at_or_below, below
+
+    at_or_below, below = jax.lax.map(count, blocks)
+    return at_or_below.reshape(-1)[:n_samples], below.reshape(-1)[:n_samples]
+
+
 def _multivariate_ks_statistic(samples: np.ndarray, block_size: int = 256) -> float:
     """Largest gap between the empirical and the uniform CDF at the samples.
 
     Evaluated at every sample point and just below it, where the empirical
     CDF jumps (Justel, Pena and Zamar 1997; Yousefi et al. 2020, Table 2).
+    The empirical CDF counts are compared in float64 on JAX's default
+    device.
     """
-    statistic = 0.0
-    for first in range(0, len(samples), block_size):
-        points = samples[first : first + block_size]
-        below_or_at = np.all(samples[None] <= points[:, None], axis=2).mean(axis=1)
-        below = np.all(samples[None] < points[:, None], axis=2).mean(axis=1)
-        uniform = np.prod(points, axis=1)
-        statistic = max(
-            statistic,
-            float(np.max(np.abs(below_or_at - uniform))),
-            float(np.max(np.abs(below - uniform))),
+    with _float64_jax():
+        at_or_below, below = _dominance_counts(
+            jnp.asarray(samples, dtype=float), min(block_size, len(samples))
         )
-    return statistic
+    n_samples = len(samples)
+    uniform = np.prod(samples, axis=1)
+    return float(
+        max(
+            np.max(np.abs(np.asarray(at_or_below) / n_samples - uniform)),
+            np.max(np.abs(np.asarray(below) / n_samples - uniform)),
+        )
+    )
 
 
 def multivariate_ks_test(
