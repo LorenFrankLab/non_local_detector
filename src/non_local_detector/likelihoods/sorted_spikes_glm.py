@@ -62,6 +62,7 @@ context and uses common helper functions for spike counting and position
 interpolation.
 """
 
+import itertools
 import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -72,7 +73,6 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
-import scipy.interpolate
 import scipy.spatial
 from numpy.typing import ArrayLike
 from patsy import build_design_matrices, dmatrix
@@ -819,6 +819,101 @@ class EigenmodeBasis:
     def __post_init__(self) -> None:
         object.__setattr__(self, "modes", _read_only_copy(self.modes))
 
+    def grid_values(self) -> np.ndarray:
+        """Basis values on the environment's full place grid.
+
+        Returns
+        -------
+        values : np.ndarray, shape (n_grid_bins, n_columns)
+            The modes at the interior bins, in full flat-bin order; zero at
+            the other bins.
+        """
+        _, node_order, _ = environment_graph(self.environment)
+        n_grid_bins = np.asarray(self.environment.is_track_interior_).size
+        values = np.zeros((n_grid_bins, self.modes.shape[1]))
+        values[node_order] = self.modes
+        return values
+
+    def interpolation_stencil(
+        self, position: ArrayLike
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Grid bins and weights whose weighted sum is the basis at each position.
+
+        The basis at a position is ``sum_c weights[:, c] * values[indices[:, c]]``
+        with ``values = grid_values()``, summed in column order. A position
+        whose interpolation stencil is interior and connected takes the
+        multilinear interpolation weights of its grid cell's corners, as
+        ``scipy.interpolate.interpn``; any other position takes weight one on
+        its nearest interior bin (column 0) and zero on the others. Any
+        linear function of the basis, such as rate maps, is then evaluated
+        once per grid bin and combined with these weights.
+
+        Parameters
+        ----------
+        position : array_like, shape (n_positions, n_position_dims)
+            Positions in the environment's coordinates.
+
+        Returns
+        -------
+        indices : np.ndarray of int, shape (n_positions, 2**n_position_dims)
+            Full flat grid bins.
+        weights : np.ndarray, shape (n_positions, 2**n_position_dims)
+            NaN for a position with a NaN coordinate.
+        """
+        environment = self.environment
+        position = np.asarray(position, dtype=float)
+        position = position.reshape(
+            len(position), environment.place_bin_centers_.shape[1]
+        )
+        is_nan = np.any(np.isnan(position), axis=1)
+        position = np.where(is_nan[:, np.newaxis], 0.0, position)
+        _, node_order, _ = environment_graph(environment)
+        nearest = node_order[
+            scipy.spatial.cKDTree(environment.place_bin_centers_[node_order])
+            .query(position)[1]
+            .astype(np.int64)
+        ]
+        axes = _grid_axes(environment)
+        is_interior = np.asarray(environment.is_track_interior_, dtype=bool).ravel()
+        # Each dimension's lower grid node and fractional distance to the next,
+        # and the corners' weights as products in RegularGridInterpolator's
+        # order, so the interpolated basis is the one interpn returns.
+        lower, fraction = [], []
+        for dim, axis in enumerate(axes):
+            index = np.clip(
+                np.searchsorted(axis, position[:, dim], side="right") - 1,
+                0,
+                axis.size - 2,
+            )
+            lower.append(index)
+            fraction.append(
+                (position[:, dim] - axis[index]) / (axis[index + 1] - axis[index])
+            )
+        indices, weights = [], []
+        for corner in itertools.product(
+            *[((i, 1 - y), (i + 1, y)) for i, y in zip(lower, fraction, strict=True)]
+        ):
+            corner_indices, corner_weights = zip(*corner, strict=True)
+            weight = np.ones(len(position))
+            for factor in corner_weights:
+                weight = weight * factor
+            indices.append(
+                np.ravel_multi_index(corner_indices, [axis.size for axis in axes])
+            )
+            weights.append(weight)
+        use_interpolation = _linear_interpolation_safe_mask(
+            environment, position, is_interior, node_order, axes
+        )[:, np.newaxis]
+        on_nearest = (np.arange(len(indices)) == 0).astype(float)
+        stencil_indices = np.where(
+            use_interpolation, np.stack(indices, axis=1), nearest[:, np.newaxis]
+        )
+        stencil_weights = np.where(
+            use_interpolation, np.stack(weights, axis=1), on_nearest[np.newaxis]
+        )
+        stencil_weights[is_nan] = np.nan
+        return stencil_indices, stencil_weights
+
     def design_matrix(self, position: ArrayLike) -> np.ndarray:
         """Evaluate the basis at positions.
 
@@ -832,39 +927,36 @@ class EigenmodeBasis:
         design : np.ndarray, shape (n_positions, n_columns)
             Rows with a NaN position are NaN.
         """
-        environment = self.environment
-        position = np.asarray(position, dtype=float)
-        position = position.reshape(
-            len(position), environment.place_bin_centers_.shape[1]
-        )
-        is_nan = np.any(np.isnan(position), axis=1)
-        position = np.where(is_nan[:, np.newaxis], 0.0, position)
-        _, node_order, _ = environment_graph(environment)
-        nearest = (
-            scipy.spatial.cKDTree(environment.place_bin_centers_[node_order])
-            .query(position)[1]
-            .astype(np.int64)
-        )
-        design = self.modes[nearest]
+        indices, weights = self.interpolation_stencil(position)
+        return combine_stencil(self.grid_values(), indices, weights)
 
-        axes = _grid_axes(environment)
-        is_interior = np.asarray(environment.is_track_interior_, dtype=bool).ravel()
-        full_grid = np.zeros((is_interior.size, self.modes.shape[1]))
-        full_grid[node_order] = self.modes
-        interpolated = scipy.interpolate.interpn(
-            axes,
-            full_grid.reshape(*[axis.size for axis in axes], -1),
-            position,
-            method="linear",
-            bounds_error=False,
-            fill_value=np.nan,
-        )
-        use_interpolation = _linear_interpolation_safe_mask(
-            environment, position, is_interior, node_order, axes
-        ) & np.all(np.isfinite(interpolated), axis=1)
-        design = np.where(use_interpolation[:, np.newaxis], interpolated, design)
-        design[is_nan] = np.nan
-        return np.asarray(design, dtype=np.float64)
+
+def combine_stencil(
+    grid_values: np.ndarray, indices: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Weighted sum of grid rows at each position's stencil.
+
+    Parameters
+    ----------
+    grid_values : np.ndarray, shape (n_grid_bins, n_columns)
+        Values at the full grid bins, such as ``EigenmodeBasis.grid_values()``
+        or a linear function of it.
+    indices : np.ndarray of int, shape (n_positions, n_corners)
+        Grid bins of each position's stencil, from
+        ``EigenmodeBasis.interpolation_stencil``.
+    weights : np.ndarray, shape (n_positions, n_corners)
+        Their weights, from ``EigenmodeBasis.interpolation_stencil``.
+
+    Returns
+    -------
+    values : np.ndarray, shape (n_positions, n_columns)
+        ``sum_c weights[:, c] * grid_values[indices[:, c]]``, summed in
+        corner order from zero.
+    """
+    values = np.zeros((len(indices), grid_values.shape[1]))
+    for corner in range(indices.shape[1]):
+        values = values + grid_values[indices[:, corner]] * weights[:, corner, None]
+    return values
 
 
 def make_eigenmode_basis(environment: Environment, n_columns: int) -> EigenmodeBasis:
