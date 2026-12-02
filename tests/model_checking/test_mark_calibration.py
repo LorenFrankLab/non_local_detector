@@ -484,3 +484,57 @@ def test_rows_without_conditioning_mass_raise():
             np.zeros((2, 1)),
             component_log_weights=lambda first, last: log_weights[first:last],
         )
+
+
+@pytest.mark.unit
+def test_background_reference_mixes_into_the_sequential_cdfs():
+    """A Student-t background with mass ratio r mixes as (f + r q) / (1 + r)."""
+    from scipy.stats import t as student_t
+
+    from non_local_detector.likelihoods.mark_reference import MarkReference
+    from non_local_detector.model_checking.clusterless import (
+        GaussianMixtureConditionalCDF,
+    )
+
+    rng = np.random.default_rng(14)
+    weights = np.array([0.2, 0.5, 0.3])
+    means = rng.normal(0.0, 2.0, (3, 2))
+    variances = rng.uniform(0.5, 2.0, (3, 2))
+    reference = MarkReference(np.array([0.5, -1.0]), np.array([3.0, 2.0]), 3.0)
+    marks = rng.normal(0.0, 3.0, (8, 2))
+    marks[0] = [40.0, -35.0]  # far from every component
+    log_ratio = rng.normal(-2.0, 3.0, 8)
+    fitted = GaussianMixtureConditionalCDF(weights, means, variances, "diag")
+    actual = fitted.transform(
+        marks, background=reference, background_log_ratio=log_ratio
+    )
+
+    def background(feature, x):
+        z = (x - reference.location[feature]) / reference.scale[feature]
+        return student_t.pdf(z, 3.0) / reference.scale[feature], student_t.cdf(z, 3.0)
+
+    expected = np.empty(marks.shape)
+    for row, mark in enumerate(marks):
+        component = weights.copy()
+        other = np.exp(log_ratio[row])
+        for feature in range(2):
+            std = np.sqrt(variances[:, feature])
+            density, cdf = background(feature, mark[feature])
+            expected[row, feature] = (
+                np.sum(component * norm.cdf(mark[feature], means[:, feature], std))
+                + other * cdf
+            ) / (component.sum() + other)
+            component = component * norm.pdf(mark[feature], means[:, feature], std)
+            other = other * density
+    assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
+    alone = fitted.transform(marks, background=reference, background_log_ratio=np.inf)
+    assert_allclose(
+        alone,
+        student_t.cdf((marks - reference.location) / reference.scale, 3.0),
+        rtol=1e-12,
+        atol=1e-14,
+    )
+    np.testing.assert_array_equal(
+        fitted.transform(marks, background=reference, background_log_ratio=-np.inf),
+        fitted.transform(marks),
+    )
