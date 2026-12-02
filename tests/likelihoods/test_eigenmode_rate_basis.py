@@ -179,6 +179,62 @@ def test_design_interpolates_only_between_connected_bins(u_arena):
     assert np.all(np.isnan(design[2]))
 
 
+def test_design_is_interpn_on_safe_stencils_and_the_nearest_row_elsewhere(u_arena):
+    """The stencil combination is scipy's multilinear interpolation of the
+    modes on the full grid where the stencil is interior and connected, and
+    the nearest interior bin's row elsewhere: on the walls, off the arena and
+    on bin centers."""
+    import scipy.interpolate
+    import scipy.spatial
+
+    from non_local_detector.likelihoods.sorted_spikes_diffusion import (
+        _grid_axes,
+        _linear_interpolation_safe_mask,
+    )
+
+    environment = u_arena["environment"]
+    basis, coefficients, _ = _fit(u_arena, "eigenmodes")
+    rng = np.random.default_rng(2)
+    positions = np.vstack(
+        [
+            u_arena["position"][:2000],
+            rng.uniform(-5.0, 45.0, size=(2000, 2)),
+            environment.place_bin_centers_,
+        ]
+    )
+    _, node_order, _ = sorted_spikes_glm.environment_graph(environment)
+    axes = _grid_axes(environment)
+    is_interior = np.asarray(environment.is_track_interior_, dtype=bool).ravel()
+    grid = basis.grid_values().reshape(*[axis.size for axis in axes], -1)
+    interpolated = scipy.interpolate.interpn(
+        axes, grid, positions, bounds_error=False, fill_value=np.nan
+    )
+    nearest = basis.modes[
+        scipy.spatial.cKDTree(environment.place_bin_centers_[node_order]).query(
+            positions
+        )[1]
+    ]
+    safe = _linear_interpolation_safe_mask(
+        environment, positions, is_interior, node_order, axes
+    )
+    assert 0 < safe.sum() < len(positions)
+    expected = np.where(safe[:, np.newaxis], interpolated, nearest)
+    np.testing.assert_allclose(
+        basis.design_matrix(positions), expected, rtol=1e-14, atol=1e-15
+    )
+    # Any linear function of the basis, such as rate maps, can be evaluated
+    # at the grid bins and combined with the same stencil.
+    indices, weights = basis.interpolation_stencil(positions)
+    np.testing.assert_allclose(
+        sorted_spikes_glm.combine_stencil(
+            basis.grid_values() @ np.asarray(coefficients).T, indices, weights
+        ),
+        expected @ np.asarray(coefficients).T,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
 def test_prepared_basis_matches_fit_rate_maps(u_arena):
     """The probe mixture's cached basis fits the same maps as fit_rate_maps."""
     environment = u_arena["environment"]
