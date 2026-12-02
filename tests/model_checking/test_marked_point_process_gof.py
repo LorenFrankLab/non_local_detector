@@ -489,6 +489,36 @@ def test_pearson_chi_squared_counts_equal_volume_cells():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("n_dims", "n_bins_per_dim"), [(1, 7), (3, 4), (5, 2)])
+def test_pearson_chi_squared_equals_the_sum_over_every_cell(n_dims, n_bins_per_dim):
+    samples = np.random.default_rng(4).beta(2.0, 3.0, size=(500, n_dims))
+    cells = np.minimum(np.floor(samples * n_bins_per_dim), n_bins_per_dim - 1)
+    counts = np.bincount(
+        np.ravel_multi_index(cells.astype(int).T, (n_bins_per_dim,) * n_dims),
+        minlength=n_bins_per_dim**n_dims,
+    )
+    expected = len(samples) / n_bins_per_dim**n_dims
+    result = pearson_chi_squared_test(samples, n_bins_per_dim=n_bins_per_dim)
+    assert result.statistic == pytest.approx(
+        np.sum((counts - expected) ** 2) / expected, rel=1e-13
+    )
+
+
+@pytest.mark.unit
+def test_pearson_chi_squared_counts_occupied_cells_in_many_dimensions():
+    """2**40 cells would need 8.8 TB of counters; the occupied ones suffice."""
+    samples = np.random.default_rng(5).uniform(size=(300, 40))
+    result = pearson_chi_squared_test(samples, n_bins_per_dim=2)
+    n_cells = 2**40
+    expected = 300 / n_cells
+    # Every point falls in its own cell.
+    assert result.statistic == pytest.approx(
+        (300 * (1 - expected) ** 2 + (n_cells - 300) * expected**2) / expected
+    )
+    assert result.degrees_of_freedom == n_cells - 1
+
+
+@pytest.mark.unit
 def test_ks_uniformity_test_reports_each_coordinate():
     rng = np.random.default_rng(3)
     samples = np.column_stack((rng.uniform(size=2000), rng.beta(2, 2, size=2000)))

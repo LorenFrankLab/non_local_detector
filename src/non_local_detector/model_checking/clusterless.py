@@ -638,6 +638,13 @@ def pearson_chi_squared_test(
     result : ChiSquaredUniformityResult
         Named tuple with the chi-square ``statistic``, its ``p_value``, the
         ``degrees_of_freedom`` and the ``n_bins_per_dim`` used.
+
+    Notes
+    -----
+    Only occupied sub-cubes are counted, so memory scales with the number of
+    points, not of sub-cubes. With fewer than five expected points per
+    sub-cube, as in many dimensions, the chi-square approximation of the
+    null distribution is poor.
     """
     samples = _unit_cube_samples(samples)
     n_samples, n_dims = samples.shape
@@ -650,10 +657,14 @@ def pearson_chi_squared_test(
         raise ValueError(msg)
     n_cells = n_bins_per_dim**n_dims
     cell = np.minimum(np.floor(samples * n_bins_per_dim), n_bins_per_dim - 1)
-    flat = np.ravel_multi_index(cell.astype(int).T, (n_bins_per_dim,) * n_dims)
-    counts = np.bincount(flat, minlength=n_cells)
+    # Count only the occupied cells: there can be far more cells than points
+    # (2**32 at two bins per axis in 32 dimensions).
+    counts = np.unique(cell.astype(int), axis=0, return_counts=True)[1]
     expected = n_samples / n_cells
-    statistic = float(np.sum((counts - expected) ** 2) / expected)
+    statistic = float(
+        (np.sum((counts - expected) ** 2) + (n_cells - counts.size) * expected**2)
+        / expected
+    )
     degrees_of_freedom = n_cells - 1
     return ChiSquaredUniformityResult(
         statistic,
