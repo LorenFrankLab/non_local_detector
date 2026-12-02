@@ -19,8 +19,6 @@ from non_local_detector.discrete_state_transitions import (
 )
 from tests.conftest import em_stops_at_max_iter
 
-pytestmark = pytest.mark.unit
-
 DIAGONAL = np.array([0.75, 0.85, 0.9, 0.95])
 
 

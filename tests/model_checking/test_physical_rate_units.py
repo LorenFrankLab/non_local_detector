@@ -18,7 +18,6 @@ from non_local_detector.model_checking.sorted_spikes import (
 )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("frequency", [30, 500])
 def test_clusterless_hz_rescaling_is_independent_of_tracking_frequency(frequency):
     time = np.arange(frequency + 1) / frequency
@@ -35,7 +34,6 @@ def test_clusterless_hz_rescaling_is_independent_of_tracking_frequency(frequency
     np.testing.assert_allclose(uniform, -np.expm1(-1.0))
 
 
-@pytest.mark.unit
 def test_clusterless_irregular_time_integrates_hz_over_seconds():
     time = np.array([0.0, 0.1, 0.4, 0.7, 1.0])
     rate = 2.0 + 4.0 * time
@@ -45,7 +43,6 @@ def test_clusterless_irregular_time_integrates_hz_over_seconds():
     np.testing.assert_allclose(_compute_rescaled_isi(rate, spikes, time), expected)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("duration", [1e-200, 1e200])
 def test_linear_rate_integral_preserves_mass_when_time_units_are_scaled(duration):
     rate = np.array([1.0, 3.0]) / duration
@@ -57,7 +54,6 @@ def test_linear_rate_integral_preserves_mass_when_time_units_are_scaled(duration
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("checker", ["clusterless", "sorted"])
 @pytest.mark.parametrize(
     "rate",
@@ -87,7 +83,6 @@ def test_hz_quadrature_promotes_rates_before_addition_or_subtraction(rate, check
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("frequency", [30, 500])
 def test_sorted_sampled_hz_rescaling_uses_physical_time(frequency):
     time = np.arange(frequency + 1) / frequency
@@ -113,7 +108,6 @@ def test_sorted_sampled_hz_rescaling_uses_physical_time(frequency):
     )
 
 
-@pytest.mark.unit
 def test_sorted_irregular_bins_integrate_rate_times_each_duration():
     edges = np.array([1.0, 1.1, 1.4, 1.6, 2.0])
     rate = np.array([2.0, 3.0, 4.0, 5.0])
@@ -139,7 +133,6 @@ def test_sorted_irregular_bins_integrate_rate_times_each_duration():
     )
 
 
-@pytest.mark.unit
 def test_time_rescaling_trials_do_not_integrate_across_other_trials():
     time = np.array([0.0, 0.1, 1.0, 1.1, 2.0, 2.1])
     rate = np.full(6, 5.0)
@@ -157,7 +150,6 @@ def test_time_rescaling_trials_do_not_integrate_across_other_trials():
     np.testing.assert_allclose(result, -np.expm1(-0.5))
 
 
-@pytest.mark.unit
 def test_expected_counts_integrate_a_linear_count_exactly():
     """Per-bin expected counts ``a + b * i`` integrate analytically: the
     trapezoid integral from bin 0 to bin ``i`` is ``a * i + b * i**2 / 2``,
@@ -185,13 +177,11 @@ def test_expected_counts_integrate_a_linear_count_exactly():
     )
 
 
-@pytest.mark.unit
 def test_legacy_empty_rescaling_can_still_be_constructed_and_count_spikes():
     rescaling = TimeRescaling(np.array([]), np.array([], dtype=bool))
     assert rescaling.n_spikes == 0
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "checker", [uniform_rescaled_ISIs, point_process_residuals, TimeRescaling]
 )
@@ -200,7 +190,6 @@ def test_sorted_hz_requires_an_explicit_physical_grid(checker):
         checker(np.ones(3), np.zeros(3, dtype=bool), rate_units="Hz")
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "checker", [uniform_rescaled_ISIs, point_process_residuals, TimeRescaling]
 )
@@ -224,7 +213,6 @@ def test_sorted_unit_boundary_rejects_ambiguous_or_invalid_grids(
         checker(np.ones(3), np.zeros(3, dtype=bool), **kwargs)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("bad_spikes", [[-0.1], [1.1], [0.7, 0.2], [np.nan]])
 def test_clusterless_rejects_events_outside_or_invalid_for_sampled_support(bad_spikes):
     with pytest.raises(ValueError, match="spike_times"):
@@ -233,7 +221,6 @@ def test_clusterless_rejects_events_outside_or_invalid_for_sampled_support(bad_s
         )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("frequency", [30, 500])
 @pytest.mark.parametrize(
     "algorithm",

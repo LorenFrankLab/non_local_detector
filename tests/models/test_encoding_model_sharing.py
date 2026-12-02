@@ -18,7 +18,6 @@ calls to the registered fit function.
 from dataclasses import replace
 
 import numpy as np
-import pytest
 
 from non_local_detector import (
     ClusterlessDecoder,
@@ -49,7 +48,6 @@ def _count_fits(monkeypatch, registry, name):
     return calls
 
 
-@pytest.mark.unit
 def test_default_nonlocal_obs_models_expand_under_unique():
     """The default non-local config triggers the duplicate-key scenario.
 
@@ -73,7 +71,6 @@ def test_default_nonlocal_obs_models_expand_under_unique():
     assert n_keys == 1
 
 
-@pytest.mark.unit
 def test_nonlocal_clusterless_fits_one_encoding_model_per_env_group(
     monkeypatch, clusterless_two_run_sim
 ):
@@ -99,7 +96,6 @@ def test_nonlocal_clusterless_fits_one_encoding_model_per_env_group(
     assert set(detector.encoding_model_) == expected_keys
 
 
-@pytest.mark.unit
 def test_distinct_encoding_groups_fit_separate_models(clusterless_two_run_sim):
     """Two distinct encoding groups produce two separate encoding models.
 
@@ -146,7 +142,6 @@ def test_distinct_encoding_groups_fit_separate_models(clusterless_two_run_sim):
     assert detector.encoding_model_[("", 1)] is not None
 
 
-@pytest.mark.unit
 def test_nonlocal_sorted_spikes_fits_one_encoding_model_per_env_group(
     monkeypatch, sorted_sim
 ):

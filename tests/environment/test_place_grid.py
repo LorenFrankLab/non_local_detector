@@ -25,8 +25,6 @@ from non_local_detector.exceptions import (
 )
 from non_local_detector.graph_distances import LazyGraphDistances
 
-pytestmark = pytest.mark.unit
-
 POSITION = np.random.default_rng(0).uniform(0.0, 20.0, size=(500, 2))
 FITTED_ATTRIBUTES = (
     "edges_",

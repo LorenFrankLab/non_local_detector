@@ -28,8 +28,6 @@ from non_local_detector.exceptions import DataError, ValidationError
 from non_local_detector.likelihoods import _SORTED_SPIKES_ALGORITHMS
 from tests.models._helpers import SORTED_SIM_RATE, _assert_unchanged, _snapshot
 
-pytestmark = pytest.mark.unit
-
 _ALGORITHM = "sorted_spikes_kde"
 _FIT_PARAMS = {"disable_progress_bar": True}
 

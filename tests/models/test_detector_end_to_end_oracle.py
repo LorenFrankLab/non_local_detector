@@ -91,8 +91,6 @@ from tests.models._detector_reference import (
     uniform_density_random_walk,
 )
 
-pytestmark = pytest.mark.integration
-
 CONT_FRAG_TRANSITIONS = np.array([[0.85, 0.15], [0.35, 0.65]])
 CONT_FRAG_INITIAL = np.array([0.3, 0.7])
 # A non-zero mean step makes the random walk row-normalized and asymmetric.

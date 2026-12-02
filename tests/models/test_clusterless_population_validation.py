@@ -58,7 +58,6 @@ def _mismatched_populations(sim):
     return [(times, features[:-1]), (times[:-1], features)]
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize(
     "detector_cls", [ClusterlessDecoder, NonLocalClusterlessDetector]
@@ -71,7 +70,6 @@ def test_fit_rejects_electrode_count_mismatch(sim, algorithm, detector_cls):
         assert not hasattr(detector, "encoding_model_")
 
 
-@pytest.mark.unit
 def test_fit_rejects_removed_log_kde_name_with_a_hint(sim):
     """The removed ``clusterless_kde_log`` name points to ``clusterless_kde``.
 
@@ -90,7 +88,6 @@ def test_fit_rejects_removed_log_kde_name_with_a_hint(sim):
     assert not hasattr(detector, "encoding_model_")
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_fit_rejects_per_electrode_row_mismatch(sim, algorithm):
     features = list(sim.spike_waveform_features)
@@ -100,7 +97,6 @@ def test_fit_rejects_per_electrode_row_mismatch(sim, algorithm):
         detector.fit(sim.position_time, sim.position, sim.spike_times, features)
 
 
-@pytest.mark.unit
 def test_predict_rejects_electrode_count_mismatch(fitted_decoder, sim):
     """Public prediction and a direct predictor call both raise the package error."""
     time_edges = time_edges_from_centers(sim.position_time[:N_DECODE])
@@ -122,7 +118,6 @@ def test_predict_rejects_electrode_count_mismatch(fitted_decoder, sim):
             )
 
 
-@pytest.mark.unit
 def test_refit_with_mismatch_leaves_fitted_state_unchanged(sim):
     """Validation runs before ``fit`` (or ``estimate_parameters``) rebuilds the
     environments and transitions of an already-fitted detector."""
@@ -179,7 +174,6 @@ def _direct_predict(decoder, sim, features, time_edges, is_local):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("value", [np.nan, np.inf])
 @pytest.mark.parametrize("is_local", [False, True], ids=["non_local", "local"])
 def test_predict_rejects_nonfinite_decode_mark(fitted_decoder, sim, is_local, value):
@@ -196,7 +190,6 @@ def test_predict_rejects_nonfinite_decode_mark(fitted_decoder, sim, is_local, va
         fitted_decoder.predict(sim.spike_times, features, time_edges=time_edges)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [False, True], ids=["non_local", "local"])
 def test_predict_ignores_nonfinite_mark_outside_decoding_window(
     fitted_decoder, sim, is_local
@@ -214,7 +207,6 @@ def test_predict_ignores_nonfinite_mark_outside_decoding_window(
     np.testing.assert_array_equal(np.asarray(corrupted), np.asarray(clean))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_fit_rejects_nonfinite_encoding_mark(sim, algorithm):
     features = _with_nonfinite_mark(sim, before_time=sim.position_time[-1])
@@ -223,7 +215,6 @@ def test_fit_rejects_nonfinite_encoding_mark(sim, algorithm):
         detector.fit(sim.position_time, sim.position, sim.spike_times, features)
 
 
-@pytest.mark.unit
 def test_mark_reference_likelihood_rejects_nonfinite_decode_mark(fitted_decoder, sim):
     """No-Spike scores marks with the reference density alone; it checks them too."""
     time_edges = time_edges_from_centers(sim.position_time[:N_DECODE])

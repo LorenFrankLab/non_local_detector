@@ -16,7 +16,6 @@ from non_local_detector.transition_operators import (
 )
 
 
-@pytest.mark.unit
 class TestExceptionHierarchy:
     """Test that exception inheritance works correctly."""
 
@@ -53,7 +52,6 @@ class TestExceptionHierarchy:
         assert issubclass(exc_cls, builtin)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("exc_cls", [ValidationError, ConfigurationError, DataError])
 def test_constructors_take_expected_got_hint_as_keywords(exc_cls):
     """Every structured exception formats expected, got and hint the same way,
@@ -64,7 +62,6 @@ def test_constructors_take_expected_got_hint_as_keywords(exc_cls):
         exc_cls("Problem", "a")
 
 
-@pytest.mark.unit
 class TestCommonMessageFormatting:
     """Test message formatting shared by every exception class."""
 
@@ -128,7 +125,6 @@ class TestCommonMessageFormatting:
             assert line in msg
 
 
-@pytest.mark.unit
 class TestExceptionIntegration:
     """Test that exceptions work correctly in actual validation scenarios."""
 

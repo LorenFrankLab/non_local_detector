@@ -530,7 +530,6 @@ def _response_from_post(post):
     )
 
 
-@pytest.mark.unit
 class TestExpandedDiscreteTransitionCounts:
     """Test exact discrete transition counts from expanded-bin posteriors."""
 
@@ -1015,7 +1014,6 @@ class TestExpandedDiscreteTransitionCounts:
         )
 
 
-@pytest.mark.integration
 class TestExpandedTransitionMstepEndToEnd:
     """Detector-level tests for exact expanded-state transition learning."""
 
@@ -1580,7 +1578,6 @@ def _em_estimate(
 
 
 @pytest.mark.slow
-@pytest.mark.integration
 class TestEMConvergesToMaximumLikelihood:
     """Iterated EM reaches the maximum-likelihood transition matrix.
 
@@ -1619,7 +1616,6 @@ class TestEMConvergesToMaximumLikelihood:
 
 
 @pytest.mark.slow
-@pytest.mark.integration
 class TestEMConvergesToMapEstimate:
     """With a fixed Dirichlet prior and a frozen row, iterated EM reaches the
     maximum of marginal log-likelihood + log prior over the free rows.
@@ -1676,7 +1672,6 @@ class TestEMConvergesToMapEstimate:
         np.testing.assert_allclose(estimates[0], estimates[1], atol=5e-3)
 
 
-@pytest.mark.unit
 class TestEstimateNonStationaryStateTransition:
     """Test non-stationary state transition estimation (EM algorithm)."""
 
@@ -2033,7 +2028,6 @@ def _sampled_transition_responses(
     return np.eye(transition.shape[-1])[next_state]
 
 
-@pytest.mark.unit
 class TestNonStationaryPriorAndConvergence:
     """The covariate M-step's prior counts once per row, as for stationary
     transitions, and its optimizer reaches the optimum on long recordings."""
@@ -2267,7 +2261,6 @@ def _closed_form_stationary_map(joint_sum, concentration, stickiness, prior_weig
     return unnormalized / unnormalized.sum(axis=1, keepdims=True)
 
 
-@pytest.mark.unit
 class TestEstimateStationaryStateTransition:
     """Test stationary state transition estimation."""
 
@@ -2375,7 +2368,6 @@ class TestEstimateStationaryStateTransition:
             )
 
 
-@pytest.mark.unit
 class TestPriorWeightScaling:
     """Test data-adaptive prior weight for stationary transition estimation."""
 
@@ -2567,7 +2559,6 @@ class TestPriorWeightScaling:
             )
 
 
-@pytest.mark.unit
 class TestDiscreteTransitionMStep:
     """The EM discrete M-step: the transition update from the expected
     statistics of the expanded posteriors."""
@@ -2696,7 +2687,6 @@ def _random_stochastic(rng: np.random.Generator, n_states: int) -> np.ndarray:
     return matrix / matrix.sum(axis=1, keepdims=True)
 
 
-@pytest.mark.unit
 class TestTransitionLogPrior:
     """``_transition_log_prior`` is the penalty the discrete M-step maximizes.
 
@@ -2872,7 +2862,6 @@ class TestTransitionLogPrior:
         assert uniform_prior == -np.inf
 
 
-@pytest.mark.unit
 def test_factorized_counts_keep_a_declared_state_without_bins():
     """The counts take the number of states from the discrete matrix.
 

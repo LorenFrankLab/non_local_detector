@@ -14,8 +14,6 @@ import pytest
 
 from non_local_detector.environment import Environment
 
-pytestmark = pytest.mark.unit
-
 POSITION_RANGE = ((0.0, 5.0), (0.0, 5.0))
 
 

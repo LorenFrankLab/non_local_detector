@@ -23,7 +23,7 @@ Task-specific combinations:
 - **Modify an algorithm**: `scientific-tdd` to implement with tests, then `numerical-validation` to verify invariants.
 - **Optimize or debug JAX**: `jax` skill for the approach, then `numerical-validation` to confirm numerical equivalence.
 - **Upgrade dependencies**: run the full test suite and numerical validation, and check for deprecation warnings and behavioral changes.
-- **Add tests**: follow the patterns in `tests/`, use `conftest.py` fixtures, and tag with the `unit` / `integration` / `property` / `slow` markers.
+- **Add tests**: follow the patterns in `tests/`, use `conftest.py` fixtures, and mark `slow` only what CONTRIBUTING.md's slow tier lists.
 
 ### Environment Rules
 
@@ -87,7 +87,7 @@ Run numerical validation (use `numerical-validation` skill) when modifying:
 
 Tolerance thresholds by change type, the five mathematical invariants that must always
 hold (probability normalization, stochastic transition matrices, finite log-probabilities,
-positive semi-definite covariances, non-negative likelihoods), and the property /
+positive semi-definite covariances, non-negative likelihoods), and the reference, oracle and
 golden-regression commands to run are in
 `.claude/skills/numerical-validation/SKILL.md` (Steps 4-7).
 

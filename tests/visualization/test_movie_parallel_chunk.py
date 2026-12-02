@@ -53,7 +53,6 @@ def _make_frame_data(n_time: int = 100, sampling_frequency: float = 500.0) -> di
     }
 
 
-@pytest.mark.unit
 def test_bottom_axis_limits_set_on_worker_first_frame_not_global_frame_zero():
     """A worker whose chunk starts at a non-zero frame must still set ax1 limits.
 
@@ -86,7 +85,6 @@ def test_bottom_axis_limits_set_on_worker_first_frame_not_global_frame_zero():
         plt.close(fig)
 
 
-@pytest.mark.unit
 def test_worker_first_frame_draws_its_own_posterior():
     """The mesh a worker builds on its first frame shows that frame's posterior.
 
@@ -127,7 +125,6 @@ def test_worker_first_frame_draws_its_own_posterior():
         plt.close(fig)
 
 
-@pytest.mark.unit
 def test_ax1_limits_set_once_per_worker():
     """Limits are initialized once; later frames in the same worker do not reset them.
 
@@ -208,7 +205,6 @@ def _movie_frame_data(monkeypatch, n_results, n_position, time_slice):
     return captured
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("time_slice", "frame_idx", "row", "first_row", "last_row"),
     [
@@ -254,7 +250,6 @@ def test_movie_rate_window_is_centred_on_frame_and_cut_at_recording_edges(
         plt.close(fig)
 
 
-@pytest.mark.unit
 def test_movie_refuses_position_rows_that_differ_from_result_times(monkeypatch):
     from non_local_detector.exceptions import ValidationError
 
@@ -262,7 +257,6 @@ def test_movie_refuses_position_rows_that_differ_from_result_times(monkeypatch):
         _movie_frame_data(monkeypatch, 500, 1000, slice(250, 500))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "time_slice",
     [slice(250, 250), slice(600, 700), slice(300, 200)],

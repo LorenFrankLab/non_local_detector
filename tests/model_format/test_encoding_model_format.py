@@ -16,8 +16,6 @@ from non_local_detector.model_format import read_model_summary
 from tests.model_format.conftest import SORTED_RATE, algorithm_params, decode
 from tests.model_format.test_refusals import _edit_json
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture(scope="module")
 def sorted_file(sorted_recording, tmp_path_factory):

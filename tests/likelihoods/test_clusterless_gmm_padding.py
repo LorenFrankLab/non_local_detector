@@ -32,8 +32,6 @@ from tests.likelihoods.conftest import (
     training_mark_references,
 )
 
-pytestmark = pytest.mark.unit
-
 # float32 bound for the padded kernels against the per-electrode formulation.
 PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
 
@@ -271,6 +269,7 @@ def test_fine_padded_spike_counts_add_at_most_a_quarter():
     assert padded_spike_count(16, 1000, fine=True) == 16
 
 
+@pytest.mark.slow
 def test_electrodes_with_nearby_spike_counts_share_compiled_kernels():
     rng = np.random.default_rng(22)
     env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))

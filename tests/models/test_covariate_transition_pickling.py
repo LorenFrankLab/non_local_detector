@@ -23,10 +23,7 @@ from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_
 from tests.conftest import em_stops_at_max_iter
 from tests.models._helpers import SORTED_SIM_RATE
 
-pytestmark = [
-    pytest.mark.integration,
-    em_stops_at_max_iter,
-]
+pytestmark = em_stops_at_max_iter
 
 N_PREDICT = 2_001
 

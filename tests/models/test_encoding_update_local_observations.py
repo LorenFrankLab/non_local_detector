@@ -7,10 +7,7 @@ from non_local_detector import Environment, SortedSpikesDecoder
 from tests.conftest import em_stops_at_max_iter
 from tests.models._helpers import record_refit_weights
 
-pytestmark = [
-    pytest.mark.unit,
-    em_stops_at_max_iter,
-]
+pytestmark = em_stops_at_max_iter
 
 
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])

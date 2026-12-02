@@ -30,8 +30,6 @@ from non_local_detector.exceptions import ValidationError
 from non_local_detector.models._results import state_bin_positions
 from tests.conftest import em_stops_at_max_iter
 
-pytestmark = pytest.mark.integration
-
 _TIME = np.linspace(0, 2, 61)
 _POSITION = np.column_stack((5 + 4 * np.sin(_TIME), 5 + 4 * np.cos(_TIME)))
 _SPIKES = [np.array([0.1, 0.3, 0.8, 1.2, 1.9])]

@@ -10,8 +10,6 @@ import pytest
 import non_local_detector.visualization as viz
 from non_local_detector.exceptions import ValidationError
 
-pytestmark = pytest.mark.unit
-
 
 def _load_figurl_2d_with_stub_sortingview(monkeypatch):
     """Execute a private copy of ``figurl_2D`` against a stub ``sortingview``."""

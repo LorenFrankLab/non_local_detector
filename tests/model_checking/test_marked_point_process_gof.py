@@ -309,7 +309,6 @@ def simulate(recording, fitted):
     return simulate
 
 
-@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
@@ -333,7 +332,6 @@ def test_transforms_are_uniform_for_data_from_the_fitted_model(
     assert result.p_value.min() > 1e-3, result
 
 
-@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
@@ -352,7 +350,6 @@ def test_transforms_reject_shifted_marks(simulate, fitted, algorithm, transform)
     assert ks_uniformity_test(v).p_value[0] < 1e-6
 
 
-@pytest.mark.integration
 @pytest.mark.slow
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_ircm_rejects_a_doubled_rate(simulate, fitted, algorithm):
@@ -368,7 +365,6 @@ def test_ircm_rejects_a_doubled_rate(simulate, fitted, algorithm):
     assert ks_uniformity_test(u[:, None]).p_value[0] < 1e-6
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_feature_order_reorders_the_sequential_conditionals(
     simulate, fitted, algorithm
@@ -390,7 +386,6 @@ def test_feature_order_reorders_the_sequential_conditionals(
     assert np.all((backward >= 0) & (backward <= 1))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
 @pytest.mark.parametrize("recorded", [{}, {"algorithm": "sorted_spikes_kde"}])
 def test_transforms_reject_an_unknown_algorithm(transform, recorded):
@@ -407,7 +402,6 @@ def test_transforms_reject_an_unknown_algorithm(transform, recorded):
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "algorithm", ["clusterless_mark_glm", "clusterless_probe_mixture"]
 )
@@ -433,7 +427,6 @@ def test_transforms_name_an_unsupported_clusterless_algorithm(transform, algorit
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n_dims", [1, 3])
 def test_uniformity_tests_accept_uniform_samples(n_dims):
     samples = np.random.default_rng(0).uniform(size=(800, n_dims))
@@ -445,7 +438,6 @@ def test_uniformity_tests_accept_uniform_samples(n_dims):
     assert result.p_value > 0.01
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n_dims", [1, 3])
 def test_uniformity_tests_reject_nonuniform_samples(n_dims):
     samples = np.random.default_rng(0).beta(2.0, 2.0, size=(800, n_dims))
@@ -457,7 +449,6 @@ def test_uniformity_tests_reject_nonuniform_samples(n_dims):
     assert result.p_value <= 0.01
 
 
-@pytest.mark.unit
 def test_multivariate_ks_detects_dependence_with_uniform_marginals():
     """Coordinates that are each uniform but dependent are not uniform jointly."""
     rng = np.random.default_rng(2)
@@ -468,7 +459,6 @@ def test_multivariate_ks_detects_dependence_with_uniform_marginals():
     assert result.p_value <= 0.01
 
 
-@pytest.mark.unit
 def test_pearson_chi_squared_counts_equal_volume_cells():
     """Cells are equal sub-cubes, and the expected count per cell is n / M."""
     samples = np.array([[0.1, 0.1], [0.1, 0.9], [0.9, 0.1], [0.9, 0.9]] * 10)
@@ -479,7 +469,6 @@ def test_pearson_chi_squared_counts_equal_volume_cells():
     assert skewed.statistic == pytest.approx(120.0)
 
 
-@pytest.mark.unit
 def test_ks_uniformity_test_reports_each_coordinate():
     rng = np.random.default_rng(3)
     samples = np.column_stack((rng.uniform(size=2000), rng.beta(2, 2, size=2000)))
@@ -493,7 +482,6 @@ def test_ks_uniformity_test_reports_each_coordinate():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "bad", [np.array([[0.5, 1.2]]), np.array([[np.nan, 0.5]]), np.ones(3)]
 )
@@ -560,7 +548,6 @@ def _expected_conditional_cdfs(algorithm, model, environment, positions, marks):
     return _mixture_cdfs(weights, centers, covariances, marks)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_ircm_mark_cdfs_equal_the_models_conditional_mixture(
     recording, fitted, algorithm
@@ -595,7 +582,6 @@ def _reference_rescaled_intervals(position_time, ground, spike_times):
     return -np.expm1(-np.asarray(integrals))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("algorithm", "atol"),
     [
@@ -638,7 +624,6 @@ def _ground_and_components_at_bins(algorithm, model, environment, bin_centers):
     return ground, weights, centers, covs
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_mdci_equals_a_direct_sum_over_bins(recording, fitted, algorithm):
     """u and v from lambda(b, m) = Lambda(b) f(m | b) summed over visited bins.
@@ -753,7 +738,6 @@ def separated():
     return environment, models
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_mdci_in_one_bin_equals_the_conditional_at_that_bin(separated, algorithm):
     """With all time in one bin, f(m) is f(m | bin) and u is the elapsed fraction.
@@ -778,7 +762,6 @@ def test_mdci_in_one_bin_equals_the_conditional_at_that_bin(separated, algorithm
     np.testing.assert_allclose(v, expected_v, rtol=1e-9, atol=1e-12)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_transforms_reject_missing_positions(separated, algorithm, transform):
@@ -798,7 +781,6 @@ def test_transforms_reject_missing_positions(separated, algorithm, transform):
         )
 
 
-@pytest.mark.unit
 def test_log_matmul_exp_keeps_products_of_separated_factors():
     """Each factor's large entry meets the other's small one."""
     log_a = np.array([[0.0, -1000.0], [0.0, -1.0]])
@@ -808,7 +790,6 @@ def test_log_matmul_exp_keeps_products_of_separated_factors():
     np.testing.assert_allclose(expected[0, 0], -1000.0 + np.log(2.0), rtol=1e-14)
 
 
-@pytest.mark.unit
 def test_diffusion_mdci_keeps_marks_far_from_every_reachable_spike():
     """Heat is exactly zero between the two segments of this track.
 
@@ -848,7 +829,6 @@ def test_diffusion_mdci_keeps_marks_far_from_every_reachable_spike():
     np.testing.assert_allclose(v, expected_v, rtol=1e-9, atol=1e-12)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
 def test_diffusion_model_without_its_operator_asks_for_a_refit(transform):
     """Model checking rebuilds the diffusion kernel from the environment, so a
@@ -874,7 +854,6 @@ def test_diffusion_model_without_its_operator_asks_for_a_refit(transform):
         transform(model, 0, time, position, np.array([5.0]), np.zeros((1, 1)))
 
 
-@pytest.mark.unit
 def test_gaussian_log_kernel_subtracts_before_squaring():
     """A common offset of 1e8 leaves log kernels unchanged.
 
@@ -897,7 +876,6 @@ def test_gaussian_log_kernel_subtracts_before_squaring():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
 def test_kde_transforms_are_invariant_to_a_common_mark_offset(transform):
     """Translating every mark by 1e8 does not change the model or the points.

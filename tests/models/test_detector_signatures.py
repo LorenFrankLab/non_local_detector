@@ -8,8 +8,6 @@ import pytest
 from non_local_detector import NonLocalSortedSpikesDetector
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
 
-pytestmark = pytest.mark.unit
-
 # The data arrays each family takes positionally, in order.
 _DATA_ARGUMENTS = {
     SortedSpikesDetector: ("position_time", "position", "spike_times"),

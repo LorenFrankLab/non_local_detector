@@ -8,7 +8,6 @@ from scipy.stats import kstest, norm
 from non_local_detector.model_checking.clusterless import interval_rescaling_transform
 
 
-@pytest.mark.unit
 def test_observed_marks_use_fixed_cdf_and_wrong_model_is_rejected():
     rng = np.random.default_rng(10)
     marks = rng.normal(size=(4000, 1))
@@ -27,7 +26,6 @@ def test_observed_marks_use_fixed_cdf_and_wrong_model_is_rejected():
     assert kstest(wrong[:, 0], "uniform").pvalue < 1e-100
 
 
-@pytest.mark.unit
 def test_correlated_gaussian_uses_sequential_conditionals():
     from non_local_detector.model_checking.clusterless import (
         GaussianMixtureConditionalCDF,
@@ -56,7 +54,6 @@ def test_correlated_gaussian_uses_sequential_conditionals():
     assert np.corrcoef(misspecified.T)[0, 1] > 0.7
 
 
-@pytest.mark.unit
 def test_position_conditioning_matches_known_gaussian():
     from non_local_detector.model_checking.clusterless import (
         GaussianMixtureConditionalCDF,
@@ -79,7 +76,6 @@ def test_position_conditioning_matches_known_gaussian():
     )
 
 
-@pytest.mark.unit
 def test_mixture_responsibilities_condition_on_prior_features_and_order():
     from scipy.special import logsumexp
 
@@ -114,7 +110,6 @@ def test_mixture_responsibilities_condition_on_prior_features_and_order():
     assert_allclose(callback_result, reversed_result, atol=1e-12)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("covariance_type", ["full", "tied", "diag", "spherical"])
 def test_gmm_wrapper_snapshots_fitted_parameters_and_batches(covariance_type):
     from non_local_detector.likelihoods.gmm import (
@@ -147,7 +142,6 @@ def test_gmm_wrapper_snapshots_fitted_parameters_and_batches(covariance_type):
     assert not fitted.means.flags.writeable
 
 
-@pytest.mark.unit
 def test_kde_position_weights_and_excluded_components():
     from non_local_detector.model_checking.clusterless import (
         GaussianMixtureConditionalCDF,
@@ -183,7 +177,6 @@ def test_kde_position_weights_and_excluded_components():
     assert len(fitted.weights) == 2
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "cdf",
     [
@@ -204,7 +197,6 @@ def test_invalid_fitted_cdf_outputs_raise(cdf):
         )
 
 
-@pytest.mark.unit
 def test_zero_weight_component_parameters_do_not_enter_fitted_cdf():
     from non_local_detector.model_checking.clusterless import (
         GaussianMixtureConditionalCDF,
@@ -217,7 +209,6 @@ def test_zero_weight_component_parameters_do_not_enter_fitted_cdf():
     assert_allclose(fitted.transform(marks), norm.cdf(marks), atol=1e-12)
 
 
-@pytest.mark.unit
 def test_mixture_utility_matches_reusable_conditional_cdf():
     from non_local_detector.model_checking.clusterless import (
         GaussianMixtureConditionalCDF,
@@ -236,7 +227,6 @@ def test_mixture_utility_matches_reusable_conditional_cdf():
     assert_allclose(actual, expected, atol=1e-12)
 
 
-@pytest.mark.unit
 def test_permutation_conditioning_cache_remains_bounded():
     from itertools import permutations
 
@@ -254,7 +244,6 @@ def test_permutation_conditioning_cache_remains_bounded():
         assert len(fitted._recipes) == 1
 
 
-@pytest.mark.unit
 def test_full_covariance_mixture_conditioned_on_position_matches_quadrature():
     """Three correlated components given 2-D positions, against quadrature.
 
@@ -296,7 +285,6 @@ def test_full_covariance_mixture_conditioned_on_position_matches_quadrature():
         assert_allclose(actual[row], [first, second], atol=1e-7)
 
 
-@pytest.mark.unit
 def test_component_log_weights_condition_a_mark_mixture():
     """Per-query log weights reproduce the position-conditioned KDE mixture."""
     from non_local_detector.model_checking.clusterless import (
@@ -327,7 +315,6 @@ def test_component_log_weights_condition_a_mark_mixture():
     assert_allclose(actual, expected, atol=1e-12)
 
 
-@pytest.mark.unit
 def test_covariances_symmetric_to_rounding_are_accepted():
     from non_local_detector.model_checking.clusterless import (
         GaussianMixtureConditionalCDF,

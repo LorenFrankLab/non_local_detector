@@ -2,14 +2,11 @@
 
 import matplotlib as mpl
 import numpy as np
-import pytest
 
 from non_local_detector.environment import Environment
 
 mpl.use("Agg")
 import matplotlib.pyplot as plt
-
-pytestmark = pytest.mark.unit
 
 
 def test_fit_place_grid_accepts_1d_position_and_matches_column_position():

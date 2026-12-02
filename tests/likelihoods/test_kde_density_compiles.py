@@ -25,8 +25,6 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
 )
 from tests.likelihoods.conftest import count_compilations
 
-pytestmark = pytest.mark.unit
-
 UNIT_COUNTS = (8, 40)
 
 
@@ -66,6 +64,7 @@ def test_recording_spike_counts_span_many_padded_sizes():
     assert len({padded_sample_count(len(times)) for times in spike_times}) >= 20
 
 
+@pytest.mark.slow
 def test_sorted_kde_fit_compiles_density_kernels_independent_of_unit_count():
     counts = []
     for n_units in UNIT_COUNTS:
@@ -84,6 +83,7 @@ def test_sorted_kde_fit_compiles_density_kernels_independent_of_unit_count():
     assert counts[0] == counts[1] <= 3, counts
 
 
+@pytest.mark.slow
 def test_clusterless_kde_local_predict_compiles_density_kernels_independent_of_electrode_count():
     counts = []
     for n_electrodes in UNIT_COUNTS:
@@ -117,6 +117,7 @@ def test_clusterless_kde_local_predict_compiles_density_kernels_independent_of_e
     assert counts[0] == counts[1] <= 4, counts
 
 
+@pytest.mark.slow
 def test_clusterless_kde_local_chunks_share_tiled_density_kernels(monkeypatch):
     """Row chunks with different flagged points and models reuse the tiled
     density kernels: their log-space repair pads its blocks of flagged

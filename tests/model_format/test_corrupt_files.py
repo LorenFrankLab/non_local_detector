@@ -21,8 +21,6 @@ from non_local_detector.model_format._codec import Decoder
 from tests.model_format.conftest import algorithm_params
 from tests.model_format.test_refusals import _edit_json, _rewrite
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture
 def saved(sorted_recording, tmp_path):

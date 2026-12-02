@@ -3,10 +3,7 @@
 import subprocess
 import sys
 
-import pytest
 
-
-@pytest.mark.unit
 def test_import_leaves_sklearn_config_unchanged():
     code = (
         "import sklearn\n"

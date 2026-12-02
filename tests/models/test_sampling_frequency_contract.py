@@ -62,7 +62,6 @@ def fitted():
     return {start: _decoder().fit(*_recording(start)) for start in (0.0, 1e5, 1e6)}
 
 
-@pytest.mark.unit
 # max_iter=1 is a speed cap, so EM stops before convergence.
 @em_stops_at_max_iter
 @pytest.mark.parametrize("method", METHODS)
@@ -73,7 +72,6 @@ def test_calculate_time_edges_match_at_large_origins(fitted, method, start):
     _decode(detector, method, edges, start)
 
 
-@pytest.mark.unit
 @em_stops_at_max_iter
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("start", [0.0, 1e5, 1e6])
@@ -83,7 +81,6 @@ def test_hand_built_edges_at_the_rate_match(fitted, method, start):
     _decode(detector, method, edges, start)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", METHODS)
 def test_edges_at_another_rate_raise(fitted, method):
     """Edges at 250 Hz on a 500 Hz detector are twice the transitions' bin."""
@@ -97,7 +94,6 @@ def test_edges_at_another_rate_raise(fitted, method):
     assert "sampling_frequency=250" in message
 
 
-@pytest.mark.unit
 @em_stops_at_max_iter
 @pytest.mark.parametrize("method", METHODS)
 def test_relative_difference_within_the_uniformity_tolerance_passes(fitted, method):
@@ -107,7 +103,6 @@ def test_relative_difference_within_the_uniformity_tolerance_passes(fitted, meth
     _decode(detector, method, edges)
 
 
-@pytest.mark.unit
 def test_rate_mismatch_beyond_the_tolerance_raises(fitted):
     """Just above a thousandth of the width is a different rate."""
     detector = fitted[0.0].copy()
@@ -115,7 +110,6 @@ def test_rate_mismatch_beyond_the_tolerance_raises(fitted):
         _decode(detector, "predict", np.arange(41) * 0.002 * (1 + 2e-3))
 
 
-@pytest.mark.unit
 def test_detector_at_the_edges_rate_decodes_them():
     time, position, spike_times = _recording()
     edges = np.arange(21) / 250.0
@@ -123,14 +117,12 @@ def test_detector_at_the_edges_rate_decodes_them():
     detector.predict(spike_times, time_edges=edges)
 
 
-@pytest.mark.unit
 def test_rate_mismatch_hint_offers_set_params(fitted):
     detector = fitted[0.0].copy()
     with pytest.raises(ValidationError, match=r"set_params\(sampling_frequency=250"):
         _decode(detector, "predict", np.arange(21) / 250.0)
 
 
-@pytest.mark.unit
 def test_set_params_rate_decodes_without_refitting(fitted):
     """The fix the hint offers: set_params keeps the fitted state, and the
     detector then decodes the other rate as one fitted at it."""
@@ -149,7 +141,6 @@ def test_set_params_rate_decodes_without_refitting(fitted):
     np.testing.assert_array_equal(result.acausal_posterior, expected.acausal_posterior)
 
 
-@pytest.mark.unit
 def test_missing_time_edges_hint_names_the_detector_rate(fitted):
     """The TypeError for the old one-row-per-sample call says the detector
     must decode at the samples' rate."""

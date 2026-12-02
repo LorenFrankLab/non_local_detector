@@ -26,8 +26,6 @@ POSITION_TOLERANCE = 10.0
 # Measured top-1 accuracy is 0.98; decoding against shuffled time gives 0.12.
 TOP1_ACCURACY_THRESHOLD = 0.90
 
-pytestmark = pytest.mark.integration
-
 
 def compute_top_k_accuracy(
     true_positions: npt.NDArray[np.floating],

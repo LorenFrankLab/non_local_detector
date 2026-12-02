@@ -55,14 +55,12 @@ def _public_module_names() -> list[str]:
 PUBLIC_MODULES = _public_module_names()
 
 
-@pytest.mark.unit
 def test_public_modules_are_discovered():
     assert "non_local_detector.models.base" in PUBLIC_MODULES
     assert _is_internal("non_local_detector.likelihoods.common.kernel_density")
     assert not any("._" in name for name in PUBLIC_MODULES)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("module_name", PUBLIC_MODULES)
 def test_every_name_in_all_exists(module_name):
     module = importlib.import_module(module_name)
@@ -103,14 +101,12 @@ SPYGLASS_IMPORTS = {
 }
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("module_name", sorted(SPYGLASS_IMPORTS))
 def test_spyglass_imports_are_listed(module_name):
     module = importlib.import_module(module_name)
     assert set(SPYGLASS_IMPORTS[module_name]) <= set(module.__all__)
 
 
-@pytest.mark.unit
 def test_detector_constructor_types_are_top_level():
     """The types a detector's constructor takes import from the package root."""
     from non_local_detector.environment import Environment

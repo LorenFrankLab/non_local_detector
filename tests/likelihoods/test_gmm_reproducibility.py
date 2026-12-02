@@ -12,7 +12,6 @@ import warnings
 
 import jax
 import numpy as np
-import pytest
 
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.clusterless_gmm import (
@@ -22,8 +21,6 @@ from non_local_detector.likelihoods.clusterless_gmm import (
 )
 from non_local_detector.likelihoods.gmm import GaussianMixtureModel
 from tests.likelihoods.conftest import training_mark_references
-
-pytestmark = pytest.mark.unit
 
 N_REFITS = 5
 

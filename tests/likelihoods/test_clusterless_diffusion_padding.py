@@ -18,8 +18,6 @@ from non_local_detector.likelihoods.common import (
 )
 from tests.likelihoods.conftest import training_mark_references
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture(scope="module")
 def nearby_sizes_recording():
@@ -59,6 +57,7 @@ def nearby_sizes_recording():
     )
 
 
+@pytest.mark.slow
 def test_electrodes_with_nearby_sizes_share_compiled_kernels(nearby_sizes_recording):
     (
         position_time,
