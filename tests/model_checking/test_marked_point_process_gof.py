@@ -11,6 +11,7 @@ intensities independently of the code under test.
 import dataclasses
 import functools
 import re
+import warnings
 
 import jax.numpy as jnp
 import numpy as np
@@ -20,7 +21,7 @@ from scipy.integrate import trapezoid
 from scipy.special import logsumexp
 
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import DataQualityWarning, ValidationError
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     fit_clusterless_kde_encoding_model,
@@ -509,7 +510,8 @@ def test_pearson_chi_squared_equals_the_sum_over_every_cell(n_dims, n_bins_per_d
 def test_pearson_chi_squared_counts_occupied_cells_in_many_dimensions():
     """2**40 cells would need 8.8 TB of counters; the occupied ones suffice."""
     samples = np.random.default_rng(5).uniform(size=(300, 40))
-    result = pearson_chi_squared_test(samples, n_bins_per_dim=2)
+    with pytest.warns(DataQualityWarning, match="no power"):
+        result = pearson_chi_squared_test(samples, n_bins_per_dim=2)
     n_cells = 2**40
     expected = 300 / n_cells
     # Every point falls in its own cell.
@@ -518,7 +520,23 @@ def test_pearson_chi_squared_counts_occupied_cells_in_many_dimensions():
     )
     assert result.degrees_of_freedom == n_cells - 1
     # A NumPy integer bin count gives the same exact cell count.
-    assert pearson_chi_squared_test(samples, n_bins_per_dim=np.int64(2)) == result
+    with pytest.warns(DataQualityWarning, match="no power"):
+        assert pearson_chi_squared_test(samples, n_bins_per_dim=np.int64(2)) == result
+
+
+@pytest.mark.unit
+def test_pearson_chi_squared_warns_below_one_expected_point_per_cell():
+    """At most one point per sub-cube leaves the statistic at M - n."""
+    samples = np.random.default_rng(7).uniform(size=(50, 12))
+    cells = np.floor(samples * 3)
+    assert len(np.unique(cells, axis=0)) == 50  # no two points share a cell
+    with pytest.warns(DataQualityWarning, match="nearly fixed"):
+        sparse = pearson_chi_squared_test(samples, n_bins_per_dim=3)
+    assert sparse.statistic == pytest.approx(3**12 - 50, rel=1e-9)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DataQualityWarning)
+        # 50 points in 32 sub-cubes: no warning.
+        pearson_chi_squared_test(samples[:, :5], n_bins_per_dim=2)
 
 
 @pytest.mark.unit
