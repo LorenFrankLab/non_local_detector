@@ -16,10 +16,11 @@ from typing import Any, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
-from jax.scipy.special import ndtr
+from jax.scipy.special import betainc, gammaln, ndtr
 from numpy.typing import ArrayLike
 
 from non_local_detector.discrete_state_transitions import _float64_jax
+from non_local_detector.likelihoods.mark_reference import MarkReference
 
 __all__ = [
     "GaussianMixtureConditionalCDF",
@@ -409,6 +410,8 @@ class GaussianMixtureConditionalCDF:
         component_log_weights: Callable[[int, int], np.ndarray]
         | ArrayLike
         | None = None,
+        background: MarkReference | None = None,
+        background_log_ratio: ArrayLike = -np.inf,
     ) -> np.ndarray:
         """Evaluate sequential fitted CDFs in the requested conditioning order.
 
@@ -433,6 +436,17 @@ class GaussianMixtureConditionalCDF:
             ``(last - first, n_components)``, or an array of shape
             ``(n_components,)`` applied to every row. Columns follow the
             components passed to the constructor, including zero-weight ones.
+        background : MarkReference, optional
+            A mark density outside the fitted mixture, such as the decoder's
+            background ``q(m)``, mixed with it: each row's distribution is
+            ``(f(m | x) + r q(m)) / (1 + r)``, with ``f`` the fitted mixture
+            conditioned on the position and weighted by
+            ``component_log_weights``, and ``r`` the row's
+            ``exp(background_log_ratio)``. Its features are independent
+            Student-t variables, so its own conditionals are their CDFs.
+        background_log_ratio : float or array_like, shape (n_queries,)
+            ``log r``, by default ``-inf`` (no background); ``+inf`` leaves the
+            background alone, for a row where the fitted mixture has no mass.
 
         Returns
         -------
@@ -473,6 +487,25 @@ class GaussianMixtureConditionalCDF:
             log_weights = log_weights + given[self._kept_components]
         values = np.concatenate((positions, marks[:, order]), axis=1)
         n_rows = len(values)
+        log_ratio = np.broadcast_to(
+            np.asarray(background_log_ratio, dtype=float), (n_rows,)
+        )
+        if background is None:
+            log_ratio = np.full(n_rows, -np.inf)
+            # Any finite Student-t: its weight is zero.
+            reference = (np.zeros(self.n_features), np.ones(self.n_features), 1.0)
+        else:
+            if background.location.shape != (self.n_features,):
+                msg = "background must have one location per mark feature"
+                raise ValueError(msg)
+            reference = (
+                background.location[order],
+                background.scale[order],
+                background.degrees_of_freedom,
+            )
+        if np.any(np.isnan(log_ratio)):
+            msg = "background_log_ratio must not be NaN"
+            raise ValueError(msg)
         if n_rows == 0:
             return np.empty((0, self.n_features))
         # A power of two at most batch_size: few distinct compiled shapes.
@@ -497,6 +530,7 @@ class GaussianMixtureConditionalCDF:
                 ),
             )
             fixed_log_weights = jnp.asarray(log_weights)
+            reference_parameters = tuple(jnp.asarray(r, dtype=float) for r in reference)
             for first in range(0, n_rows, block):
                 last = min(first + block, n_rows)
                 # Pad the last block with copies of its last row, so every
@@ -511,7 +545,11 @@ class GaussianMixtureConditionalCDF:
                 blocks.append(
                     (
                         _sequential_cdf_block(
-                            jnp.asarray(values[rows]), block_log_weights, *parameters
+                            jnp.asarray(values[rows]),
+                            block_log_weights,
+                            *parameters,
+                            jnp.asarray(log_ratio[rows]),
+                            *reference_parameters,
                         ),
                         last - first,
                     )
@@ -549,6 +587,22 @@ class GaussianMixtureConditionalCDF:
 _HALF_LOG_2PI = 0.5 * float(np.log(2 * np.pi))
 
 
+def _student_t_cdf(z: jax.Array, dof: jax.Array) -> jax.Array:
+    """Evaluate the standard Student-t CDF with the regularized incomplete beta."""
+    tail = 0.5 * betainc(0.5 * dof, 0.5, dof / (dof + z * z))
+    return jnp.where(z < 0, tail, 1.0 - tail)
+
+
+def _student_t_log_pdf(z: jax.Array, dof: jax.Array) -> jax.Array:
+    """Evaluate the standard Student-t log density, as ``MarkReference.log_density``."""
+    return (
+        gammaln(0.5 * (dof + 1.0))
+        - gammaln(0.5 * dof)
+        - 0.5 * jnp.log(dof * jnp.pi)
+        - 0.5 * (dof + 1.0) * jnp.log1p(z * z / dof)
+    )
+
+
 @jax.jit
 def _sequential_cdf_block(
     values: jax.Array,
@@ -559,6 +613,10 @@ def _sequential_cdf_block(
     position_variance: jax.Array | None,
     position_precision: jax.Array | None,
     position_log_normalizer: jax.Array | None,
+    background_log_ratio: jax.Array,
+    background_location: jax.Array,
+    background_scale: jax.Array,
+    background_dof: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
     """Sequential conditional CDFs of one block of query rows.
 
@@ -585,6 +643,13 @@ def _sequential_cdf_block(
     position_log_normalizer : jax.Array or None
         Shape ``(n_components,)``: log normalizer of each position Gaussian,
         with ``position_precision``.
+    background_log_ratio : jax.Array, shape (n_rows,)
+        Log mass of the background relative to the mixture's after the
+        position: ``-inf`` for none, ``+inf`` for the background alone.
+    background_location, background_scale : jax.Array, shape (n_features,)
+        The background's Student-t centres and scales in conditioning order.
+    background_dof : jax.Array, scalar
+        Its degrees of freedom.
 
     Returns
     -------
@@ -624,31 +689,66 @@ def _sequential_cdf_block(
     # Residuals of every coordinate, which full covariances regress on.
     full_residual = None if gain is None else values[:, None, :] - means[None]
 
+    # The background's log mass, relative to the mixture's after the position;
+    # +inf removes the mixture.
+    background_only = jnp.isposinf(background_log_ratio)
+    log_background = jnp.where(
+        background_only,
+        0.0,
+        jax.nn.logsumexp(log_responsibility, axis=1) + background_log_ratio,
+    )
+    log_responsibility = (
+        log_responsibility + jnp.where(background_only, -jnp.inf, 0.0)[:, None]
+    )
+
     def condition(
-        log_responsibility: jax.Array,
-        feature: tuple[jax.Array, jax.Array, jax.Array, jax.Array | None],
-    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
-        observed, mean, feature_std, feature_gain = feature
+        carry: tuple[jax.Array, jax.Array],
+        feature: tuple[
+            jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array, jax.Array
+        ],
+    ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
+        log_responsibility, log_background = carry
+        observed, mean, feature_std, feature_gain, location, scale = feature
         mean = mean[None]
         if feature_gain is not None:
             assert full_residual is not None  # set whenever gain is
             mean = mean + jnp.sum(full_residual * feature_gain[None], axis=2)
         z = (observed[:, None] - mean) / feature_std[None]
-        log_normalizer = jax.nn.logsumexp(log_responsibility, axis=1)
+        background_z = (observed - location) / scale
+        log_normalizer = jnp.logaddexp(
+            jax.nn.logsumexp(log_responsibility, axis=1), log_background
+        )
         responsibility = jnp.exp(log_responsibility - log_normalizer[:, None])
-        cdf = jnp.sum(responsibility * ndtr(z), axis=1)
+        cdf = jnp.sum(responsibility * ndtr(z), axis=1) + jnp.exp(
+            log_background - log_normalizer
+        ) * _student_t_cdf(background_z, background_dof)
         log_responsibility = (
             log_responsibility
             - 0.5 * z * z
             - jnp.log(feature_std)[None]
             - _HALF_LOG_2PI
         )
-        return log_responsibility, (cdf, jnp.isfinite(log_normalizer))
+        log_background = (
+            log_background
+            + _student_t_log_pdf(background_z, background_dof)
+            - jnp.log(scale)
+        )
+        return (log_responsibility, log_background), (
+            cdf,
+            jnp.isfinite(log_normalizer),
+        )
 
     _, (cdf, finite) = jax.lax.scan(
         condition,
-        log_responsibility,
-        (values[:, n_position_dims:].T, means[:, n_position_dims:].T, std, gain),
+        (log_responsibility, log_background),
+        (
+            values[:, n_position_dims:].T,
+            means[:, n_position_dims:].T,
+            std,
+            gain,
+            background_location,
+            background_scale,
+        ),
     )
     return cdf.T, jnp.all(finite, axis=0)
 
