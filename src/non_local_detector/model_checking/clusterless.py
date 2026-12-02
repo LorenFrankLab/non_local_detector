@@ -408,13 +408,17 @@ def ircm_transform(
     The ground intensity is evaluated at the position samples and integrated
     as a piecewise-linear function of time. For clusterless diffusion the
     model, and so ``Lambda`` and ``f(m | x)``, is defined on the interior bins
-    and read at the bin containing the position. For the KDE, the mark GLM and
-    the probe mixture the intensity is evaluated at the position, as the local
-    likelihood evaluates it (a position off the interior moves to the nearest
-    interior bin center). The mark CDFs are computed in float64
+    and read at the bin containing the position. For the KDE, the GMM, the
+    mark GLM and the probe mixture the intensity is evaluated at the position,
+    as the local likelihood evaluates it (a position off the interior moves to
+    the nearest interior bin center). Ground intensities and component rates
+    come from the likelihood modules' own functions
+    (``electrode_ground_intensity``, ``electrode_component_log_rates``), in
+    float64 except where decoding fixes the precision (a KDE's and the
+    diffusion's ground intensity follow JAX's 64-bit mode, the probe
+    mixture's kernels are float32). The mark CDFs are computed in float64
     with JAX on its default device (a GPU when one is available), whatever
-    JAX's 64-bit mode; a KDE's ground intensity follows that mode, as in
-    decoding.
+    JAX's 64-bit mode.
     """
     electrode_intensity = _electrode_intensity(encoding_model)
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
@@ -558,9 +562,12 @@ def mdci_transform(
     the non-local likelihood does: the position at each sample is assigned to
     its bin, and the integrand is interpolated linearly in time between
     samples. The approximation error shrinks with the bin size relative to the
-    position bandwidth. The mark CDFs and the KDE's bin kernels are computed
-    in float64 with JAX on its default device (a GPU when one is available),
-    whatever JAX's 64-bit mode.
+    position bandwidth. The intensities at the bins are the non-local
+    likelihood's (``electrode_spike_log_intensities``); without
+    ``mark_reference`` a KDE's are repaired exactly in log space for every
+    spike, which is slower, since no background bounds the precision they
+    need. The mark CDFs are computed in float64 with JAX on its default device
+    (a GPU when one is available), whatever JAX's 64-bit mode.
     """
     electrode_intensity = _electrode_intensity(encoding_model)
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
