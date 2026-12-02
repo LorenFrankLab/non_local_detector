@@ -56,6 +56,8 @@ from non_local_detector.likelihoods.common import (
     snap_off_track_positions,
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
+    EigenmodeBasis,
+    combine_stencil,
     make_spline_predict_matrix,
 )
 from non_local_detector.model_checking.conditional_marks import (
@@ -619,6 +621,8 @@ class _RateMapMixtureElectrode:
         self.bin_centers, self.full_to_local = _interior_bins(self.environment)
         self.n_bins = len(self.bin_centers)
         self.component_gaussians = self._component_gaussians()
+        # (n_grid_bins, n_components), for an eigenmode basis.
+        self._grid_log_rates: np.ndarray | None = None
         self._conditional_cdf = GaussianMixtureConditionalCDF(
             np.ones(len(self.component_gaussians.component)),
             self.component_gaussians.means,
@@ -630,8 +634,20 @@ class _RateMapMixtureElectrode:
         raise NotImplementedError
 
     def _log_rates(self, positions: np.ndarray) -> np.ndarray:
-        """Log rate of every component in Hz, shape (n_positions, n_components)."""
+        """Log rate of every component in Hz, shape (n_positions, n_components).
+
+        With an eigenmode basis the rate maps are evaluated once at the grid
+        bins and combined with each position's interpolation stencil.
+        """
         positions = snap_off_track_positions(positions, self.environment)
+        if isinstance(self.design_info, EigenmodeBasis):
+            if self._grid_log_rates is None:
+                self._grid_log_rates = (
+                    self.design_info.grid_values() @ self.coefficients.T
+                )
+            indices, weights = self.design_info.interpolation_stencil(positions)
+            log_rates = combine_stencil(self._grid_log_rates, indices, weights)
+            return cast(np.ndarray, np.maximum(log_rates, LOG_RATE_EPS_HZ))
         log_rates = np.empty((len(positions), len(self.coefficients)))
         for first in range(0, len(positions), _RATE_BLOCK):
             design = np.asarray(
