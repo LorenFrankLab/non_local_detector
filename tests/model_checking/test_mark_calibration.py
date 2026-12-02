@@ -340,3 +340,134 @@ def test_covariances_symmetric_to_rounding_are_accepted():
         GaussianMixtureConditionalCDF(
             [1.0], [[0.0, 0.0]], np.array([[[2.0, 0.5], [0.6, 1.0]]])
         )
+
+
+def _direct_sequential_cdfs(weights, means, covariances, marks, positions, order):
+    """Sequential conditional CDFs of a full-covariance mixture, one row at a time.
+
+    Conditions each component's Gaussian on the position and the earlier
+    features in ``order`` by the Schur complement, in NumPy float64.
+    """
+    from scipy.special import logsumexp
+    from scipy.stats import multivariate_normal
+
+    n_position_dims = positions.shape[1]
+    result = np.empty(marks.shape)
+    for row, (x, m) in enumerate(zip(positions, marks, strict=True)):
+        values = np.concatenate((x, m))
+        prefix = list(range(n_position_dims))
+        for feature, coordinate in enumerate(n_position_dims + np.asarray(order)):
+            log_weights, cdfs = [], []
+            for w, mean, cov in zip(weights, means, covariances, strict=True):
+                if prefix:
+                    log_density = multivariate_normal.logpdf(
+                        values[prefix], mean[prefix], cov[np.ix_(prefix, prefix)]
+                    )
+                    gain = np.linalg.solve(
+                        cov[np.ix_(prefix, prefix)], cov[prefix, coordinate]
+                    )
+                    conditional_mean = mean[coordinate] + gain @ (
+                        values[prefix] - mean[prefix]
+                    )
+                    variance = (
+                        cov[coordinate, coordinate] - gain @ cov[prefix, coordinate]
+                    )
+                else:
+                    log_density = 0.0
+                    conditional_mean = mean[coordinate]
+                    variance = cov[coordinate, coordinate]
+                log_weights.append(np.log(w) + log_density)
+                cdfs.append(
+                    norm.cdf(values[coordinate], conditional_mean, np.sqrt(variance))
+                )
+            log_weights = np.asarray(log_weights)
+            result[row, feature] = np.sum(
+                np.exp(log_weights - logsumexp(log_weights)) * np.asarray(cdfs)
+            )
+            prefix.append(int(coordinate))
+    return result
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("covariance_type", ["full", "diag"])
+@pytest.mark.parametrize("batch_size", [1, 7, 64])
+def test_sequential_cdfs_equal_a_direct_evaluation(covariance_type, batch_size):
+    """The compiled blocks equal a row-by-row NumPy evaluation of the mixture.
+
+    Queries far from every component (relative weights below 1e-200 after a
+    few features) exercise the log-space normalization.
+    """
+    from non_local_detector.model_checking.clusterless import (
+        GaussianMixtureConditionalCDF,
+    )
+
+    rng = np.random.default_rng(12)
+    n_components, n_position_dims, n_features = 9, 2, 4
+    n_dims = n_position_dims + n_features
+    weights = rng.uniform(0.1, 1.0, n_components)
+    means = rng.normal(0.0, 2.0, (n_components, n_dims))
+    if covariance_type == "full":
+        factors = rng.normal(size=(n_components, n_dims, n_dims))
+        covariances = factors @ factors.transpose(0, 2, 1) + 0.5 * np.eye(n_dims)
+        fitted_covariances = covariances
+    else:
+        fitted_covariances = rng.uniform(0.3, 2.0, (n_components, n_dims))
+        covariances = np.stack([np.diag(c) for c in fitted_covariances])
+    positions = rng.normal(0.0, 2.0, (23, n_position_dims))
+    marks = rng.normal(0.0, 2.0, (23, n_features))
+    marks[:3] += 40.0
+    order = np.array([2, 0, 3, 1])
+    fitted = GaussianMixtureConditionalCDF(
+        weights,
+        means,
+        fitted_covariances,
+        covariance_type,
+        n_position_dims=n_position_dims,
+        batch_size=batch_size,
+    )
+    actual = fitted.transform(marks, feature_order=order, given_positions=positions)
+    expected = _direct_sequential_cdfs(
+        weights / weights.sum(), means, covariances, marks, positions, order
+    )
+    assert_allclose(actual, expected, rtol=1e-12, atol=1e-13)
+
+
+@pytest.mark.unit
+def test_array_component_log_weights_apply_to_every_row():
+    from non_local_detector.model_checking.clusterless import (
+        GaussianMixtureConditionalCDF,
+    )
+
+    rng = np.random.default_rng(13)
+    marks = rng.normal(size=(6, 2))
+    log_weights = rng.normal(0.0, 30.0, 6)
+    fitted = GaussianMixtureConditionalCDF(
+        np.ones(6), marks, np.full(marks.shape, 0.7**2), "diag", batch_size=4
+    )
+    queries = rng.normal(size=(9, 2))
+    expected = fitted.transform(
+        queries,
+        component_log_weights=lambda first, last: np.broadcast_to(
+            log_weights, (last - first, 6)
+        ),
+    )
+    actual = fitted.transform(queries, component_log_weights=log_weights)
+    assert_allclose(actual, expected, rtol=1e-14, atol=1e-15)
+
+
+@pytest.mark.unit
+def test_rows_without_conditioning_mass_raise():
+    """A row whose every component has zero weight has no conditional CDF."""
+    from non_local_detector.model_checking.clusterless import (
+        GaussianMixtureConditionalCDF,
+    )
+
+    fitted = GaussianMixtureConditionalCDF(
+        [1.0, 1.0], [[0.0], [1.0]], [[1.0], [1.0]], "diag"
+    )
+    log_weights = np.array([[0.0, 0.0], [-np.inf, -np.inf]])
+    with pytest.raises(ValueError, match="float64 numerical range"):
+        fitted.transform(
+            np.zeros((2, 1)),
+            component_log_weights=lambda first, last: log_weights[first:last],
+        )

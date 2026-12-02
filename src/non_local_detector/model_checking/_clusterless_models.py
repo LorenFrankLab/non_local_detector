@@ -61,6 +61,9 @@ from non_local_detector.model_checking.conditional_marks import (
 _BATCH = 512
 # Positions whose rate-map design rows are formed at once.
 _RATE_BLOCK = 1 << 16
+# Query rows times mixture components evaluated together by the sequential
+# CDFs of a mixture with many components.
+_BLOCK_ELEMENTS = 1 << 22
 
 
 def _gaussian_log_kernel(
@@ -805,14 +808,10 @@ def _log_weighted_mixture_cdf(
         means[keep],
         covariances[keep],
         covariance_type,
-        batch_size=max(1, min(128, 2**20 // max(n_components, 1))),
+        batch_size=max(1, min(128, _BLOCK_ELEMENTS // max(n_components, 1))),
     )
     return mixture.transform(
-        marks,
-        feature_order=feature_order,
-        component_log_weights=lambda first, last: np.broadcast_to(
-            log_weights, (last - first, n_components)
-        ),
+        marks, feature_order=feature_order, component_log_weights=log_weights
     )
 
 
