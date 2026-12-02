@@ -82,7 +82,8 @@ jobs:
   # files balanced by tests/shard_durations.json (pytest --shard, defined in
   # tests/conftest.py), and the slow tier (pytest -m slow) in one more job:
   # - pull requests: Python 3.13 locked and the lowest dependencies, the four
-  #   shards only; the full-ci label adds the slow job;
+  #   shards only, with coverage from the Python 3.13 jobs; the full-ci label
+  #   adds the slow job;
   # - pushes to main and maint/*: the same two configurations with the slow
   #   job, and coverage from every Python 3.13 job on main;
   # - the weekly schedule, a manual dispatch and tags: every configuration
@@ -221,7 +222,8 @@ jobs:
         env:
           PART: ${{ matrix.part }}
           COVERAGE: >-
-            ${{ github.event_name == 'push' && github.ref == 'refs/heads/main'
+            ${{ (github.event_name == 'pull_request'
+            || github.event_name == 'push' && github.ref == 'refs/heads/main')
             && matrix.config.deps == 'locked' && matrix.config.python == '3.13'
             && matrix.config.os == 'ubuntu-latest' }}
           STORE_DURATIONS: >-
@@ -276,7 +278,8 @@ jobs:
       # Codecov merges the uploads of a commit's shards.
       - name: Upload coverage to Codecov
         if: >-
-          github.event_name == 'push' && github.ref == 'refs/heads/main'
+          (github.event_name == 'pull_request'
+          || github.event_name == 'push' && github.ref == 'refs/heads/main')
           && matrix.config.deps == 'locked' && matrix.config.python == '3.13'
           && matrix.config.os == 'ubuntu-latest'
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

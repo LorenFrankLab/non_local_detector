@@ -42,7 +42,7 @@ Everything else, including the golden regression tests and the EM monotonicity a
 
 | Run | Configurations | Tests |
 | --- | --- | --- |
-| Pull request | Python 3.13 (locked), lowest dependencies (Python 3.10) | `-m "not slow"` in 4 shards each |
+| Pull request | Python 3.13 (locked), lowest dependencies (Python 3.10) | `-m "not slow"` in 4 shards each; coverage from the Python 3.13 shards |
 | Pull request labelled `full-ci` | the same | the shards, plus one `-m slow` job each |
 | Push to `main` | the same | the shards and the slow job; coverage from the Python 3.13 jobs |
 | Weekly, manual dispatch, tags | Python 3.10–3.14 (locked), lowest and latest dependencies, macOS (allowed to fail) | the shards and the slow job |
