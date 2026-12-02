@@ -394,10 +394,10 @@ def ircm_transform(
     The ground intensity is evaluated at the position samples and integrated
     as a piecewise-linear function of time. For clusterless diffusion the
     model, and so ``Lambda`` and ``f(m | x)``, is defined on the interior bins
-    and read at the bin containing the position. For the mark GLM and the
-    probe mixture each component's rate map is evaluated at the position, as
-    the local likelihood evaluates it (a position off the interior moves to
-    the nearest interior bin center). The mark CDFs are computed in float64
+    and read at the bin containing the position. For the KDE, the mark GLM and
+    the probe mixture the intensity is evaluated at the position, as the local
+    likelihood evaluates it (a position off the interior moves to the nearest
+    interior bin center). The mark CDFs are computed in float64
     with JAX on its default device (a GPU when one is available), whatever
     JAX's 64-bit mode; a KDE's ground intensity follows that mode, as in
     decoding.
