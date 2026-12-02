@@ -18,6 +18,7 @@ References
 """
 
 import operator
+import warnings
 from collections.abc import Callable, Sequence
 from functools import partial
 from typing import Any, NamedTuple, cast
@@ -29,7 +30,9 @@ import scipy
 from numpy.typing import ArrayLike
 from scipy.special import logsumexp
 
+from non_local_detector._warnings import user_stacklevel
 from non_local_detector.discrete_state_transitions import _float64_jax
+from non_local_detector.exceptions import DataQualityWarning
 from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
 from non_local_detector.likelihoods.common import get_position_at_time
 from non_local_detector.likelihoods.mark_reference import MarkReference
@@ -676,7 +679,8 @@ def pearson_chi_squared_test(
     sub-cube, as in many dimensions, the chi-square approximation of the
     null distribution fails: once no two points share a sub-cube the
     statistic is about ``M - n`` and ``p`` about 0.5 whatever the points,
-    and a few shared sub-cubes drive ``p`` toward zero.
+    and a few shared sub-cubes drive ``p`` toward zero. Below one expected
+    point per sub-cube it warns (``DataQualityWarning``).
     """
     samples = _unit_cube_samples(samples)
     n_samples, n_dims = samples.shape
@@ -698,6 +702,16 @@ def pearson_chi_squared_test(
     # (2**32 at two bins per axis in 32 dimensions).
     counts = np.unique(cell.astype(int), axis=0, return_counts=True)[1]
     expected = n_samples / n_cells
+    if expected < 1.0:
+        warnings.warn(
+            f"{n_samples} points in {float(n_cells):.3g} sub-cubes, "
+            f"{expected:.2g} expected per sub-cube: the chi-square statistic is "
+            "then nearly fixed (M - n once no two points share a sub-cube) and "
+            "the test has no power. Test fewer coordinates at a time, or use "
+            "ks_uniformity_test.",
+            DataQualityWarning,
+            stacklevel=user_stacklevel(),
+        )
     statistic = float(
         (np.sum((counts - expected) ** 2) + (n_cells - counts.size) * expected**2)
         / expected
