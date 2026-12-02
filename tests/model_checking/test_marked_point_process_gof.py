@@ -41,6 +41,7 @@ from non_local_detector.model_checking._clusterless_models import (
     _log_matmul_exp,
 )
 from non_local_detector.model_checking.clusterless import (
+    _multivariate_ks_statistic,
     ircm_transform,
     ks_uniformity_test,
     mdci_transform,
@@ -516,6 +517,21 @@ def test_pearson_chi_squared_counts_occupied_cells_in_many_dimensions():
         (300 * (1 - expected) ** 2 + (n_cells - 300) * expected**2) / expected
     )
     assert result.degrees_of_freedom == n_cells - 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("n_samples", "n_dims"), [(1, 3), (300, 2), (517, 6)])
+def test_multivariate_ks_statistic_equals_its_definition(n_samples, n_dims):
+    """At and just below each point, the empirical CDF against the uniform's."""
+    samples = np.random.default_rng(6).beta(2.0, 2.0, size=(n_samples, n_dims))
+    samples[n_samples // 2 :, 0] = samples[0, 0]  # ties in one coordinate
+    at_or_below = np.all(samples[None] <= samples[:, None], axis=2).mean(axis=1)
+    below = np.all(samples[None] < samples[:, None], axis=2).mean(axis=1)
+    uniform = np.prod(samples, axis=1)
+    expected = max(
+        np.max(np.abs(at_or_below - uniform)), np.max(np.abs(below - uniform))
+    )
+    assert _multivariate_ks_statistic(samples, block_size=64) == expected
 
 
 @pytest.mark.unit
