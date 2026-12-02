@@ -992,3 +992,39 @@ def test_kde_transforms_are_invariant_to_a_common_mark_offset(transform):
     (u, v), (shifted_u, shifted_v) = results
     np.testing.assert_allclose(shifted_u, u, atol=1e-12)
     np.testing.assert_allclose(shifted_v, v, atol=1e-12)
+
+
+@pytest.mark.unit
+def test_kde_ircm_evaluates_off_track_positions_at_the_nearest_interior_bin():
+    """As the local likelihood does, a position in the gap between two track
+    segments is read at the nearest interior bin center."""
+    from non_local_detector.likelihoods.common import snap_off_track_positions
+
+    time = np.linspace(0.0, 10.0, 202)
+    position = np.concatenate(
+        (np.linspace(0.0, 10.0, 101), np.linspace(30.0, 40.0, 101))
+    )[:, None]
+    environment = Environment(place_bin_size=1.0).fit_place_grid(
+        position, infer_track_interior=True
+    )
+    model = fit_clusterless_kde_encoding_model(
+        time,
+        position,
+        [np.array([1.0, 3.0, 8.0])],
+        [np.array([[0.0], [1.0], [2.0]])],
+        environment,
+        position_std=20.0,  # the largest tracking step
+        waveform_std=1.0,
+        disable_progress_bar=True,
+    )
+    position_time = np.linspace(0.0, 1.0, 11)
+    off_track = np.full((11, 1), 13.0)
+    snapped = np.asarray(snap_off_track_positions(off_track, environment))
+    assert np.all(snapped < 11.0)
+    spike_times, marks = np.array([0.5]), np.array([[0.7]])
+    u, v = ircm_transform(model, 0, position_time, off_track, spike_times, marks)
+    expected_u, expected_v = ircm_transform(
+        model, 0, position_time, snapped, spike_times, marks
+    )
+    np.testing.assert_array_equal(u, expected_u)
+    np.testing.assert_array_equal(v, expected_v)

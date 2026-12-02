@@ -171,7 +171,11 @@ class _MarkKernelMixture:
 
 
 class KDEElectrode(_MarkKernelMixture):
-    """Clusterless KDE: Gaussian position and mark kernels on encoding spikes."""
+    """Clusterless KDE: Gaussian position and mark kernels on encoding spikes.
+
+    At positions the intensity is evaluated as the local likelihood evaluates
+    it: a position off the interior moves to the nearest interior bin center.
+    """
 
     def __init__(self, model: dict[str, Any], electrode: int) -> None:
         self.environment = model["environment"]
@@ -211,6 +215,7 @@ class KDEElectrode(_MarkKernelMixture):
         self._position_kernel_at_bins: jax.Array | None = None
 
     def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
+        positions = snap_off_track_positions(positions, self.environment)
         log_ratio = np.asarray(
             kde_log_density(self.gpi_model, positions), float
         ) - np.asarray(kde_log_density(self.occupancy_model, positions), float)
@@ -223,7 +228,9 @@ class KDEElectrode(_MarkKernelMixture):
         feature_order: Sequence[int] | np.ndarray | None,
     ) -> np.ndarray:
         return self.conditional_cdf.transform(
-            marks, feature_order=feature_order, given_positions=positions
+            marks,
+            feature_order=feature_order,
+            given_positions=snap_off_track_positions(positions, self.environment),
         )
 
     def bin_indices(self, positions: np.ndarray) -> np.ndarray:
