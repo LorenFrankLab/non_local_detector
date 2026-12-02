@@ -473,7 +473,8 @@ class GaussianMixtureConditionalCDF:
         n_rows = len(values)
         if n_rows == 0:
             return np.empty((0, self.n_features))
-        block = min(self.batch_size, n_rows)
+        # A power of two at most batch_size: few distinct compiled shapes.
+        block = min(self.batch_size, 1 << int(np.ceil(np.log2(n_rows))))
         position_variance = position_precision = position_log_normalizer = None
         if self.n_position_dims and self.variances is not None:
             position_variance = self.variances[:, : self.n_position_dims]
