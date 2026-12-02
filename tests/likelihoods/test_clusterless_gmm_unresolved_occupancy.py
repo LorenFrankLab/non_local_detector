@@ -33,6 +33,7 @@ from non_local_detector.model_checking.clusterless import (
     mdci_transform,
 )
 from non_local_detector.time_edges import time_edges_from_centers
+from tests.conftest import precision_mode
 
 pytestmark = pytest.mark.unit
 
@@ -414,18 +415,24 @@ def test_model_checking_intensity_applies_the_decoder_threshold(coverage):
     )
     assert np.all(ground[unresolved] == 0.0)
     old = _encoding_without_threshold(encoding)
-    log_occupancy = np.asarray(encoding["log_occupancy"], float)
     for e, electrode in enumerate(electrodes):
         log_intensity = electrode.log_intensity_at_bins(data["decode_marks"][e][:3])
         assert np.all(np.isneginf(log_intensity[unresolved]))
         assert np.all(np.isfinite(log_intensity[~unresolved]))
         with np.errstate(over="ignore"):  # the unthresholded ratio overflows far out
             old_ground = GMMElectrode(old, e).ground_intensity(bins)
-            unthresholded = np.exp(
-                np.log(float(encoding["mean_rates"][e]))
-                + np.asarray(encoding["gpi_models"][e].score_samples(bins), float)
-                - log_occupancy
-            )
+            # Model checking evaluates the fitted mixtures in JAX float64
+            # (which flushes subnormal results to zero, as here).
+            with precision_mode(True):
+                unthresholded = jnp.exp(
+                    np.log(float(encoding["mean_rates"][e]))
+                    + (
+                        np.asarray(encoding["gpi_models"][e].score_samples(bins), float)
+                        - np.asarray(
+                            encoding["occupancy_model"].score_samples(bins), float
+                        )
+                    )
+                )
         new_ground = electrode.ground_intensity(bins)
         np.testing.assert_allclose(old_ground, unthresholded, rtol=1e-12)
         np.testing.assert_array_equal(old_ground[~unresolved], new_ground[~unresolved])
@@ -489,3 +496,38 @@ def test_transforms_accept_an_encoding_model_without_threshold(coverage, transfo
 
     assert np.all(np.isfinite(u))
     assert np.all(np.isfinite(v))
+
+
+@pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
+def test_transforms_with_the_background_score_spikes_at_unresolved_positions(
+    coverage, transform
+):
+    """With the mark reference the checked intensity is the decoder's, whose
+    background gives every spike probability, so no spike is refused. At an
+    unresolved position IRCM's marks follow the background alone."""
+    arguments, spike_position, _ = _edge_crossing(coverage)
+    reference = coverage["mark_reference"][0]
+    with np.errstate(over="ignore", under="ignore"):
+        u, v = transform(coverage["encoding"], 0, *arguments, mark_reference=reference)
+    assert np.all(np.isfinite(u) & (u >= 0) & (u <= 1))
+    assert np.all(np.isfinite(v) & (v >= 0) & (v <= 1))
+    if transform is ircm_transform:
+        log_occupancy = np.asarray(
+            coverage["encoding"]["occupancy_model"].score_samples(
+                jnp.asarray(spike_position)
+            )
+        )
+        unresolved = log_occupancy < coverage["encoding"]["log_occupancy_threshold"]
+        assert unresolved.any()
+        marks = arguments[3]
+        np.testing.assert_allclose(
+            v[unresolved],
+            scipy.stats.t.cdf(
+                marks[unresolved],
+                reference.degrees_of_freedom,
+                loc=reference.location,
+                scale=reference.scale,
+            ),
+            rtol=1e-12,
+            atol=1e-15,
+        )
