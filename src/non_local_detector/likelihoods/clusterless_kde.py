@@ -61,6 +61,7 @@ from non_local_detector.likelihoods.common import (
     log_nonnegative,
     masked_logaddexp,
     masked_logsumexp,
+    own_rows,
     pad_rows,
     padded_block_count,
     padded_spike_count,
@@ -70,6 +71,7 @@ from non_local_detector.likelihoods.common import (
     prepare_decode_rows,
     prepare_kde_local_inputs,
     prepared_kde_log_densities,
+    prepared_kde_log_density,
     require_position,
     select_decode_marks,
     select_spike_rows,
@@ -2690,3 +2692,209 @@ def compute_local_log_likelihood(
         summed_expected_counts + background_rate(len(spike_times))
     )
     return cast(jax.Array, log_likelihood[:, jnp.newaxis])
+
+
+def _electrode_samples(
+    encoding_model: dict[str, Any], electrode: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None, float]:
+    """One electrode's encoding marks, positions, weights and mean rate."""
+    mean_rate = float(encoding_model["mean_rates"][electrode])
+    weights = encoding_model["encoding_weights"][electrode]
+    if mean_rate <= 0 or (weights is not None and not np.any(np.asarray(weights) > 0)):
+        msg = f"electrode {electrode} has no fitted encoding spikes"
+        raise ValueError(msg)
+    return (
+        np.asarray(encoding_model["encoding_spike_waveform_features"][electrode]),
+        np.asarray(encoding_model["encoding_positions"][electrode]),
+        None if weights is None else np.asarray(weights),
+        mean_rate,
+    )
+
+
+def electrode_ground_intensity(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """One electrode's expected spike rate at positions, as the local likelihood.
+
+    ``mean_rate * p_gpi(x) / p_occupancy(x)`` (``log_density_intensity``) at
+    the positions moved onto the track, with the fit's density models
+    evaluated in its ``block_size`` blocks, as
+    ``compute_local_log_likelihood`` evaluates its expected counts; without
+    the background rate. Computes in JAX's default float type.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless KDE encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions.
+
+    Returns
+    -------
+    ground_intensity : np.ndarray, shape (n_positions,)
+        Hz.
+    """
+    _, _, _, mean_rate = _electrode_samples(encoding_model, electrode)
+    order = SpikeTimeOrder()
+    block_size = encoding_model.get("block_size", 10_000)
+    points = snap_off_track_positions(
+        np.asarray(positions), encoding_model["environment"]
+    )
+    log_occupancy = prepared_kde_log_density(
+        kde_model_with_block_size(encoding_model["occupancy_model"], block_size, order),
+        points,
+        order,
+    )
+    (log_gpi,) = prepared_kde_log_densities(
+        [
+            kde_model_with_block_size(
+                encoding_model["gpi_models"][electrode], block_size, order
+            )
+        ],
+        points,
+        order,
+    )
+    return np.asarray(
+        jnp.exp(log_density_intensity(jnp.asarray(mean_rate), log_gpi, log_occupancy))
+    )
+
+
+def electrode_spike_log_intensities(
+    encoding_model: dict[str, Any],
+    electrode: int,
+    marks: ArrayLike,
+    log_background: ArrayLike,
+    positions: ArrayLike | None = None,
+) -> np.ndarray:
+    """Each spike's log marked intensity plus its background, as predict scores it.
+
+    ``log(lambda(x, m) + exp(log_background))``, ``lambda`` the joint KDE over
+    occupancy times the mean rate: at each spike's position, moved onto the
+    track (the local likelihood's spike term, ``_add_local_terms``), or at
+    every interior bin (the non-local one, ``_add_log_mark_intensities``),
+    from the same compiled passes as ``predict_clusterless_kde_log_likelihood``
+    run on this electrode alone.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless KDE encoding model.
+    electrode : int
+        Electrode index.
+    marks : array_like, shape (n_spikes, n_features)
+        Waveform features of the spikes.
+    log_background : array_like, shape (n_spikes,)
+        Log background intensity of each spike in Hz, ``-inf`` for none
+        (predict uses ``background_log_intensity`` with ``RATE_EPS_HZ``).
+    positions : array_like, shape (n_spikes, n_position_dims), optional
+        Each spike's position for the local term. None for every interior
+        bin.
+
+    Returns
+    -------
+    log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
+        Hz.
+    """
+    encoding_marks, encoding_positions, weights, mean_rate = _electrode_samples(
+        encoding_model, electrode
+    )
+    marks = np.asarray(marks)
+    n_spikes = len(marks)
+    # The passes score in units of RATE_REFERENCE_SECONDS.
+    log_reference = float(np.log(RATE_REFERENCE_SECONDS))
+    log_background = np.asarray(log_background, dtype=float) + log_reference
+    block_size = int(encoding_model.get("block_size", 10_000))
+    order = SpikeTimeOrder()
+    tiles, electrodes, n_tiles = _encoding_tiles(
+        order,
+        [encoding_marks],
+        [encoding_positions],
+        [weights],
+        encoding_model["waveform_std"],
+    )
+    rate = jnp.asarray([mean_rate * RATE_REFERENCE_SECONDS])
+    position_std = jnp.asarray(encoding_model["position_std"])
+    spikes = [(0, marks, log_background, own_rows(n_spikes, n_spikes))]
+    if positions is not None:
+        points = np.asarray(
+            snap_off_track_positions(
+                np.asarray(positions), encoding_model["environment"]
+            )
+        )
+        occupancy_model = kde_model_with_block_size(
+            encoding_model["occupancy_model"], block_size, order
+        )
+        (log_occupancy,) = _log_occupancy_at_spikes(
+            [points], occupancy_model, block_size, {}
+        )
+        block_rows, group_blocks, group_tiles = _local_sizes(
+            [n_spikes], [int(n_tiles[0])], block_size, int(n_tiles.max())
+        )
+        blocks, (block_positions, block_log_occupancy) = _spike_blocks(
+            spikes,
+            n_spikes,
+            [encoding_marks.shape[1]],
+            block_rows,
+            pad_with_last=False,
+            per_spike=([points], [log_occupancy]),
+        )
+        log_intensity = _add_local_terms(
+            jnp.zeros((n_spikes,)),
+            _LocalSpikeBlocks(
+                *blocks,
+                positions=jnp.asarray(block_positions),
+                log_occupancy=jnp.asarray(block_log_occupancy),
+            ),
+            tiles,
+            electrodes,
+            rate,
+            position_std,
+            group_blocks=group_blocks,
+            group_tiles=group_tiles,
+            indices_are_sorted=True,
+        )
+        return np.asarray(log_intensity) - log_reference
+    environment = encoding_model["environment"]
+    bin_centers = np.asarray(environment.place_bin_centers_)[
+        environment.is_track_interior_.ravel()
+    ]
+    bin_log_occupancy = encoding_model.get("log_occupancy")
+    if bin_log_occupancy is None:
+        bin_log_occupancy = kde_log_density(
+            kde_model_with_block_size(
+                encoding_model["occupancy_model"], block_size, order
+            ),
+            bin_centers,
+        )
+    total = jnp.zeros((n_spikes, bin_centers.shape[0]))
+    block_rows, group_blocks, group_tiles = _nonlocal_sizes(
+        [n_spikes],
+        [int(n_tiles[0])],
+        block_size,
+        bin_centers.shape[0],
+        total.dtype.itemsize,
+        int(n_tiles.max()),
+        encoding_model.get("enc_tile_size"),
+    )
+    blocks, _ = _spike_blocks(
+        spikes, n_spikes, [encoding_marks.shape[1]], block_rows, pad_with_last=True
+    )
+    log_intensity = _add_log_mark_intensities(
+        total,
+        blocks,
+        tiles,
+        electrodes,
+        rate,
+        position_std,
+        jnp.asarray(bin_centers),
+        jnp.asarray(bin_log_occupancy),
+        widest_tiles=int(n_tiles.max()),
+        group_blocks=group_blocks,
+        group_tiles=group_tiles,
+        pos_tile_size=encoding_model.get("pos_tile_size"),
+        stream_positions=bool(encoding_model.get("use_streaming", False)),
+        indices_are_sorted=True,
+    )
+    return np.asarray(log_intensity) - log_reference
