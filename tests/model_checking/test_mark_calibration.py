@@ -441,8 +441,11 @@ def test_array_component_log_weights_apply_to_every_row():
     rng = np.random.default_rng(13)
     marks = rng.normal(size=(6, 2))
     log_weights = rng.normal(0.0, 30.0, 6)
+    # Zero-weight components are dropped; the log weights still index the
+    # components passed to the constructor.
+    weights = np.array([1.0, 0.0, 1.0, 1.0, 0.0, 1.0])
     fitted = GaussianMixtureConditionalCDF(
-        np.ones(6), marks, np.full(marks.shape, 0.7**2), "diag", batch_size=4
+        weights, marks, np.full(marks.shape, 0.7**2), "diag", batch_size=4
     )
     queries = rng.normal(size=(9, 2))
     expected = fitted.transform(
@@ -453,6 +456,16 @@ def test_array_component_log_weights_apply_to_every_row():
     )
     actual = fitted.transform(queries, component_log_weights=log_weights)
     assert_allclose(actual, expected, rtol=1e-14, atol=1e-15)
+    kept = weights > 0
+    direct = GaussianMixtureConditionalCDF(
+        np.exp(log_weights[kept] - log_weights[kept].max()),
+        marks[kept],
+        np.full((kept.sum(), 2), 0.7**2),
+        "diag",
+    ).transform(queries)
+    assert_allclose(actual, direct, rtol=1e-12, atol=1e-13)
+    with pytest.raises(ValueError, match="one log weight per component"):
+        fitted.transform(queries, component_log_weights=log_weights[:5])
 
 
 @pytest.mark.unit

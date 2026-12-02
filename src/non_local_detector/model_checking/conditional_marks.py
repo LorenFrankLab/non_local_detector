@@ -99,6 +99,7 @@ class GaussianMixtureConditionalCDF:
             msg = "n_position_dims must leave at least one mark feature"
             raise ValueError(msg)
         n_components, n_dims = means.shape
+        self._n_given_components: int = n_components
         if covariance_type == "full":
             expected = (n_components, n_dims, n_dims)
         elif covariance_type == "tied":
@@ -464,7 +465,7 @@ class GaussianMixtureConditionalCDF:
             row_log_weights = component_log_weights
         elif component_log_weights is not None:
             given = np.asarray(component_log_weights, dtype=float)
-            if given.ndim != 1:
+            if given.shape != (self._n_given_components,):
                 msg = "component_log_weights must give one log weight per component"
                 raise ValueError(msg)
             log_weights = log_weights + given[self._kept_components]
