@@ -205,7 +205,10 @@ def test_design_is_interpn_on_safe_stencils_and_the_nearest_row_elsewhere(u_aren
     _, node_order, _ = sorted_spikes_glm.environment_graph(environment)
     axes = _grid_axes(environment)
     is_interior = np.asarray(environment.is_track_interior_, dtype=bool).ravel()
-    grid = basis.grid_values().reshape(*[axis.size for axis in axes], -1)
+    grid = np.zeros((is_interior.size, basis.modes.shape[1]))
+    grid[node_order] = basis.modes
+    np.testing.assert_array_equal(basis.grid_values(), grid)
+    grid = grid.reshape(*[axis.size for axis in axes], -1)
     interpolated = scipy.interpolate.interpn(
         axes, grid, positions, bounds_error=False, fill_value=np.nan
     )
