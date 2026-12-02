@@ -7,6 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Faster clusterless model checking, on the GPU when there is one
+
+- **Changed:** the clusterless goodness-of-fit computations that were single-threaded float64 NumPy now run as compiled JAX on JAX's default device (a GPU when one is available, otherwise the CPU), in float64 whatever JAX's 64-bit mode:
+  - the sequential (Rosenblatt) mark CDFs of `GaussianMixtureConditionalCDF.transform`, used by `ircm_transform` and `mdci_transform` for every algorithm;
+  - the KDE's MDCI bin kernels, whose `(n_bins, n_encoding)` position kernel is now built once per electrode instead of for every 512 spikes;
+  - the empirical-CDF counts of `multivariate_ks_test`, whose statistic and p-value are bitwise unchanged.
+- **Changed:** for the mark GLM and the probe mixture on eigenmode rate maps, the rates at the trajectory samples are each electrode's rate maps at the grid bins combined with each position's interpolation stencil, instead of a design matrix per call. `EigenmodeBasis` gains `grid_values()` and `interpolation_stencil()`, with `combine_stencil`; its `design_matrix` is their combination, bitwise equal to the earlier `interpn` evaluation.
+- **Changed:** `pearson_chi_squared_test` counts only the occupied sub-cubes, so it runs on 30+-dimensional points (2**32 sub-cubes needed 34 GB of counters). The statistic is unchanged. With fewer than five expected points per sub-cube its p-value is not meaningful (see its Notes).
+- **Fixed:** the clusterless KDE's IRCM evaluates a position off the track interior at the nearest interior bin center, as its local likelihood does (the mark GLM and the probe mixture already did). On the pilot shanks this moved 2 of 41,757 held-out spikes and no trajectory samples.
+- **Added:** `GaussianMixtureConditionalCDF.transform`'s `component_log_weights` also accepts one array of shape `(n_components,)` for every row.
+- Results, on real shanks (RS58 31-channel probe; J16 tetrodes; clusterless KDE, mark GLM and probe mixture; 1,000 held-out spikes each):
+  - KDE IRCM and MDCI and mixture MDCI uniforms match the NumPy code to 1.4e-14.
+  - Mixture IRCM moves by up to 1.9e-8. The earlier design matrix passed through a float32 `jnp.asarray` under JAX's default mode.
+  - On a GPU, a KDE's position densities, which follow JAX's 64-bit mode as in decoding, differ from the CPU's in float32: the ground intensity moves IRCM `u` by up to 1.0e-5, and the occupancy at the bins moves MDCI by up to 8.4e-8.
+  - No KS decision at alpha = 0.05 changed.
+  - Running the new kernels in float32 on the GPU instead would move `v` by up to 5.2e-6 for no speed gain, so they stay float64.
+- Speed and memory, breeze (8 cores, shared host; median of 3 alternating runs; A100 for the GPU column), 1,000 held-out spikes, before / after on CPU / after on GPU:
+  - KDE IRCM: RS58 shank 0 (31 features, 19,818 encoding spikes) 65.9 / 37.7 / 9.4 s; J16 thr60 shank 0 (4 features, 172,704 encoding spikes) 109.7 / 54.4 / 11.2 s.
+  - KDE MDCI: RS58 29.7 / 12.8 / 7.2 s; J16 thr60 65.0 / 21.6 / 8.8 s, with peak memory 11.9 GB / 6.1 GB / 5.0 GB on the device.
+  - Mark GLM and probe mixture IRCM: 2.4-6.1 / 0.9-1.2 / 1.6-2.4 s, peak memory 1.6-3.7 / 0.9-1.3 GB.
+  - Mark GLM and probe mixture MDCI: 0.2-0.5 / 0.9-1.0 / 1.8-2.6 s. These short runs are mostly JAX's start-up and compilation (once per process and per number of components).
+  - `multivariate_ks_test` (2,000 points, 200 simulations): 12.0-17.0 / 0.5-2.1 / 0.13-0.66 s.
+  - All held-out spikes, GPU: J16 thr60 shank 0 (41,757 spikes) KDE IRCM 13.2 s and MDCI 18.7 s (about 3,780 s and 1,810 s before, extrapolated); RS58 shank 0 (6,624 spikes) 9.3 s and 8.1 s (333 s and 203 s before). Within the IRCM, the mark CDFs of all 41,757 spikes take 2.3 s once compiled.
+  - Projected over the fold-0 pass of a 72-fit clusterless benchmark (three datasets, every shank, IRCM, MDCI and the multivariate KS for six models, one process; fitted to the runs above): about 1,000 h uncapped and 89 h with 5,000 spikes per shank before; 218 h and 22 h after on CPU; 5.7 h and 3.3 h after on one A100, of which 1.4 h is loading the fits.
+
 ### Model checking for the mark GLM and the probe mixture
 
 - **Added:** `ircm_transform` and `mdci_transform` now accept encoding models fitted by `clusterless_mark_glm` and `clusterless_probe_mixture`, which they used to refuse. Both have the intensity `sum_k lambda_k(x) g_k(m)`: each Gaussian mark component weighted by its Poisson GLM rate map, evaluated at the position as the local likelihood evaluates it, and at the interior bins as the fit stores it for MDCI. A probe mixture component (its contact support, the noise completion on the other channels, and the whitener) is one full-covariance Gaussian in raw mark units, whose density includes the whitener's Jacobian.
