@@ -920,6 +920,28 @@ class TestNestedLimitAndJointEM:
         # the final full-convergence step.
         assert 20 <= accelerated["em_diagnostics"]["n_map_evaluations"] <= 23
 
+    def test_em_validation_runs_limits_inner_validation_fits(self):
+        rec = _make_dense_probe_recording(
+            n_channels=12, n_units=4, duration=12.0, seed=2
+        )
+        model = fit_clusterless_probe_mixture_encoding_model(
+            rec["position_time"],
+            rec["position"],
+            rec["spike_times"],
+            rec["spike_waveform_features"],
+            rec["environment"],
+            n_mark_components=6,
+            n_em_iterations=4,
+            em_validation_blocks=4,
+            em_validation_runs=1,
+            disable_progress_bar=True,
+        )
+        diagnostics = model["em_diagnostics"]
+        assert len(diagnostics["validation_runs"]) == 1
+        assert len(diagnostics["validation_log_likelihood"]) == len(
+            diagnostics["validation_runs"][0]["validation_log_likelihood"]
+        )
+
     def test_parameter_vector_round_trip_preserves_mark_densities(self):
         rec = _make_dense_probe_recording(
             n_channels=12, n_units=4, duration=12.0, seed=2
