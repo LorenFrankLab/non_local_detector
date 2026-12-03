@@ -635,6 +635,119 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     np.testing.assert_array_equal(got.basis[-1], previous.basis[-1])
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize("n_spikes", [300, 9000])
+def test_device_cell_counts_match_the_host_counts(n_spikes):
+    """The device E-step's float64 position-cell counts and component masses
+    are the host's sums up to float64 rounding: spikes outside the support and
+    zero-share sides add nothing, and neither do the padded E-step rows, whose
+    responsibilities are not zero. 300 spikes make one short block (one
+    count chunk); 9000 make three 4096-spike blocks padded to four."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _cell_counts_device,
+        _count_layout,
+        _device_spikes,
+        _ElectrodeEvents,
+        _soft_cell_counts,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(17)
+    n_samples, n_cells, n_comp = 2000, 37, 5
+    sample_cells = rng.integers(n_cells, size=n_samples)
+    left = np.sort(rng.integers(-1, n_samples - 1, size=n_spikes))
+    right = np.where(left >= 0, left + 1, -1)
+    right[rng.uniform(size=n_spikes) < 0.05] = -1  # right sample outside the support
+    left_share = rng.uniform(0.0, 1.0, n_spikes)
+    left_share[rng.uniform(size=n_spikes) < 0.1] = 0.0
+    right_share = rng.uniform(0.0, 1.0, n_spikes)
+    resp_l = (rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.9).astype(np.float32)
+    resp_r = (rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.9).astype(np.float32)
+    events = _ElectrodeEvents(
+        marks_whitened=np.zeros((n_spikes, 2)),
+        left=left,
+        right=right,
+        left_share=left_share,
+        right_share=right_share,
+        total_weight=left_share + right_share,
+        primary_sample=left,
+    )
+    spikes = _device_spikes(
+        np.zeros((n_spikes, 2)),
+        sample_cells[np.maximum(left, 0)],
+        sample_cells[np.maximum(right, 0)],
+        left_share,
+        right_share,
+        np.zeros(n_spikes),
+    )
+    n_blocks, block = spikes.left_share.shape
+    n_rows = n_blocks * block
+
+    def padded(resp):
+        return jnp.asarray(
+            np.pad(resp, ((0, n_rows - n_spikes), (0, 0)), constant_values=0.5)
+        )
+
+    with _float64_context():
+        layout = _count_layout(events, sample_cells, n_cells, n_rows, block)
+        counts, mass = _cell_counts_device(
+            padded(resp_l), padded(resp_r), layout, n_cells=n_cells
+        )
+        counts, mass = np.asarray(counts), np.asarray(mass)
+    assert counts.dtype == np.float64
+    expected = _soft_cell_counts([events], [(resp_l, resp_r)], sample_cells, n_cells).T
+    np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(
+        mass, left_share @ resp_l + right_share @ resp_r, rtol=1e-12
+    )
+
+
+@pytest.mark.integration
+def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch):
+    """With the M-step statistics computed on the device (forced here on the
+    CPU), EM follows the host EM up to the float32 rounding of the device
+    mark M-step."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)
+
+    def fit():
+        return fit_clusterless_probe_mixture_encoding_model(
+            time,
+            pos,
+            spikes,
+            marks,
+            env,
+            n_mark_components=2,
+            covariance_rank=None,
+            n_em_iterations=5,
+            em_validation_blocks=0,
+            em_tol=-np.inf,
+            disable_progress_bar=True,
+        )
+
+    host = fit()
+    calls = []
+    original = cpm._cell_counts_device
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda device_spikes: True)
+    monkeypatch.setattr(cpm, "_cell_counts_device", counted)
+    device = fit()
+    assert len(calls) == 6  # one per E-step: iteration 0 and five more
+    np.testing.assert_allclose(
+        device["em_diagnostics"]["train_log_likelihood"],
+        host["em_diagnostics"]["train_log_likelihood"],
+        rtol=1e-6,
+    )
+    np.testing.assert_allclose(
+        device["log_rate_maps"][0], host["log_rate_maps"][0], rtol=0, atol=1e-3
+    )
+
+
 @pytest.mark.integration
 class TestNestedLimitAndJointEM:
     """Exact nested limit against mark GLM, EM monotonicity, and overlapping units."""
