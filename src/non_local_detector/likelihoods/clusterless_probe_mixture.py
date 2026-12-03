@@ -1493,16 +1493,18 @@ def _e_step_block(
 class _DeviceSpikes(NamedTuple):
     """One electrode's EM spikes on the device, in zero-padded E-step blocks.
 
-    Every block holds ``block`` rows; the last is zero-padded (padded rows
-    have zero shares, so they add nothing to the log likelihood).
+    Every block holds ``block`` rows, and the number of blocks is a power of
+    two, so electrodes and runs of similar size share compiled kernels; the
+    rows past ``n_spikes`` are zero-padded (zero shares, so they add nothing
+    to the log likelihood or the M-step).
     """
 
-    marks: list[jax.Array]  # each (block, n_channels) float32, noise-whitened
-    cells_left: list[jax.Array]  # each (block,) int32 position cell
-    cells_right: list[jax.Array]
-    left_share: list[jax.Array]  # each (block,) float32
-    right_share: list[jax.Array]
-    log_background: list[jax.Array]  # each (block,) float32 log beta q(m)
+    marks: jax.Array  # (n_blocks, block, n_channels) float32, noise-whitened
+    cells_left: jax.Array  # (n_blocks, block) int32 position cell
+    cells_right: jax.Array
+    left_share: jax.Array  # (n_blocks, block) float32
+    right_share: jax.Array
+    log_background: jax.Array  # (n_blocks, block) float32 log beta q(m)
     n_spikes: int
 
 
@@ -1533,14 +1535,11 @@ def _device_spikes(
     """
     n_spikes = len(marks_whitened)
     block = min(_E_STEP_BLOCK, max(n_spikes, 1))
+    n_blocks = _power_of_two(-(-n_spikes // block))
 
-    def blocks(values: np.ndarray, dtype: type) -> list[jax.Array]:
-        return [
-            jnp.asarray(
-                pad_rows(np.asarray(values[start : start + block], dtype), block)
-            )
-            for start in range(0, n_spikes, block)
-        ]
+    def blocks(values: np.ndarray, dtype: type) -> jax.Array:
+        padded = pad_rows(np.asarray(values, dtype), n_blocks * block)
+        return jnp.asarray(padded.reshape(n_blocks, block, *padded.shape[1:]))
 
     return _DeviceSpikes(
         marks=blocks(marks_whitened, np.float32),
@@ -1553,16 +1552,71 @@ def _device_spikes(
     )
 
 
-@jax.jit
-def _gather_block_log_rates(
-    cell_log_rates: jax.Array, cells_left: jax.Array, cells_right: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """Log rates ``(block, n_components)`` at a block's left and right cells.
+@partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
+def _e_step_blocks(
+    spikes: _DeviceSpikes,
+    cell_log_rates: jax.Array,
+    means: jax.Array,
+    basis: jax.Array,
+    basis_variances: jax.Array,
+    support_indices: jax.Array,
+    support_mask: jax.Array,
+    noise_variance: jax.Array,
+    background_mean: jax.Array,
+    is_component: jax.Array,
+    log_det_whitener: jax.Array,
+    *,
+    all_full_support: bool,
+    tail_df: float | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``_e_step_block`` over every block of one electrode, in one compiled call.
 
-    One compiled call per block: indexing a device array from Python costs
-    more than the gather itself.
+    Returns
+    -------
+    resp_left, resp_right : jax.Array, shape (n_blocks, block, n_components)
+    log_likelihood : jax.Array, shape (n_blocks,)
+    n_unscorable : jax.Array, shape (n_blocks,)
     """
-    return cell_log_rates[cells_left], cell_log_rates[cells_right]
+
+    def one_block(
+        block: tuple[jax.Array, ...],
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        marks, cells_left, cells_right, left_share, right_share, log_bg = block
+        out: tuple[jax.Array, jax.Array, jax.Array, jax.Array] = _e_step_block(
+            marks,
+            means,
+            basis,
+            basis_variances,
+            support_indices,
+            support_mask,
+            noise_variance,
+            background_mean,
+            is_component,
+            cell_log_rates[cells_left],
+            cell_log_rates[cells_right],
+            left_share,
+            right_share,
+            log_det_whitener,
+            log_bg,
+            all_full_support=all_full_support,
+            tail_df=tail_df,
+        )
+        return out
+
+    return cast(
+        tuple[jax.Array, jax.Array, jax.Array, jax.Array],
+        jax.lax.map(
+            one_block,
+            (
+                spikes.marks,
+                spikes.cells_left,
+                spikes.cells_right,
+                spikes.left_share,
+                spikes.right_share,
+                spikes.log_background,
+            ),
+        ),
+    )
 
 
 def _e_step_electrode(
@@ -1609,48 +1663,22 @@ def _e_step_electrode(
     is_comp = jnp.ones((n_comp,), dtype=bool)
     log_det_w = jnp.asarray(mixture.log_det_whitener, dtype=jnp.float32)
 
-    resp_l_blocks: list[jax.Array] = []
-    resp_r_blocks: list[jax.Array] = []
-    ll_blocks: list[jax.Array] = []
-    unscorable_blocks: list[jax.Array] = []
-    # Dispatch every block before reading any result back, so the device
-    # never waits on the host between blocks.
-    for y_blk, cells_l, cells_r, ls_blk, rs_blk, bg_blk in zip(
-        spikes.marks,
-        spikes.cells_left,
-        spikes.cells_right,
-        spikes.left_share,
-        spikes.right_share,
-        spikes.log_background,
-        strict=True,
-    ):
-        log_rates_l, log_rates_r = _gather_block_log_rates(
-            cell_log_rates, cells_l, cells_r
-        )
-        rl_blk, rr_blk, ll_blk, bad_blk = _e_step_block(
-            y_blk,
-            means,
-            basis,
-            basis_var,
-            sup_idx,
-            sup_mask,
-            noise_var,
-            bg_mean,
-            is_comp,
-            log_rates_l,
-            log_rates_r,
-            ls_blk,
-            rs_blk,
-            log_det_w,
-            bg_blk,
-            all_full_support=all_full,
-            tail_df=mixture.tail_df,
-        )
-        resp_l_blocks.append(rl_blk)
-        resp_r_blocks.append(rr_blk)
-        ll_blocks.append(ll_blk)
-        unscorable_blocks.append(bad_blk)
-    n_unscorable = int(np.sum(np.asarray(jnp.stack(unscorable_blocks))))
+    resp_l, resp_r, ll_blocks, unscorable_blocks = _e_step_blocks(
+        spikes,
+        cell_log_rates,
+        means,
+        basis,
+        basis_var,
+        sup_idx,
+        sup_mask,
+        noise_var,
+        bg_mean,
+        is_comp,
+        log_det_w,
+        all_full_support=all_full,
+        tail_df=mixture.tail_df,
+    )
+    n_unscorable = int(np.sum(np.asarray(unscorable_blocks)))
     if n_unscorable:
         msg = (
             f"{n_unscorable} encoding spikes have a log intensity that is not "
@@ -1661,9 +1689,9 @@ def _e_step_electrode(
             hint="Check the marks for non-finite or absurd values.",
         )
     total_ll = 0.0
-    for ll_blk in np.asarray(jnp.stack(ll_blocks)):
+    for ll_blk in np.asarray(ll_blocks):
         total_ll += float(ll_blk)
-    return jnp.concatenate(resp_l_blocks), jnp.concatenate(resp_r_blocks), total_ll
+    return resp_l.reshape(-1, n_comp), resp_r.reshape(-1, n_comp), total_ll
 
 
 def _weighted_full_support_moments(
@@ -1844,26 +1872,18 @@ def _mark_m_step_full_device(
     mixture : ProbeMarkMixture
     """
     n_comp, n_ch = previous.n_components, previous.n_channels
-    block = spikes.marks[0].shape[0]
-    n_blocks = len(spikes.marks)
-    # Zero-share blocks pad the count to a power of two, so electrodes and
-    # runs of similar size share one compiled kernel.
-    extra = (1 << max(n_blocks - 1, 0).bit_length()) - n_blocks
-
-    def stacked(arrays: list[jax.Array]) -> jax.Array:
-        out = jnp.stack(arrays)
-        return jnp.pad(out, [(0, extra)] + [(0, 0)] * (out.ndim - 1))
+    n_blocks, block = spikes.left_share.shape
 
     def blocked(resp: np.ndarray) -> jax.Array:
-        rows = (n_blocks + extra) * block - resp.shape[0]
+        rows = n_blocks * block - resp.shape[0]
         return jnp.pad(jnp.asarray(resp, jnp.float32), ((0, rows), (0, 0))).reshape(
-            n_blocks + extra, block, n_comp
+            n_blocks, block, n_comp
         )
 
     mass, means, eigenvalues, eigenvectors = _full_moments_device(
-        stacked(spikes.marks),
-        stacked(spikes.left_share),
-        stacked(spikes.right_share),
+        spikes.marks,
+        spikes.left_share,
+        spikes.right_share,
         blocked(resp_left),
         blocked(resp_right),
     )
@@ -2749,7 +2769,7 @@ class _EMRun:
         on_accelerator = all(
             device.platform != "cpu"
             for spikes in self.device_spikes
-            for device in spikes.marks[0].devices()
+            for device in spikes.marks.devices()
         )
         if on_accelerator and all(
             self._device_m_step_applies(mixture) for mixture in self.fitted
