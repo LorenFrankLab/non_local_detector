@@ -16,12 +16,15 @@ from non_local_detector.exceptions import (
     ValidationError,
 )
 from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
+from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
     predict_clusterless_mark_glm_log_likelihood,
 )
 from non_local_detector.likelihoods.clusterless_probe_mixture import (
     ProbeMarkMixture,
+    _mixture_to_vector,
+    _vector_to_mixture,
     fit_clusterless_probe_mixture_encoding_model,
     predict_clusterless_probe_mixture_log_likelihood,
 )
@@ -882,6 +885,74 @@ class TestNestedLimitAndJointEM:
         assert len(trace) >= 2
         diffs = np.diff(trace)
         assert np.all(diffs >= -1e-4), f"Non-monotone EM trace: {trace}"
+
+    @pytest.mark.parametrize("use_noise_cov", [False, True])
+    def test_squarem_is_monotone_and_reaches_plain_em_objective(self, use_noise_cov):
+        rec = _make_dense_probe_recording(
+            n_channels=12, n_units=4, duration=12.0, seed=2
+        )
+        common = {
+            "contact_positions": rec["contact_positions"],
+            "noise_covariances": [np.eye(12) * 25.0] if use_noise_cov else None,
+            "n_mark_components": 6,
+            "covariance_rank": 3,
+            "max_local_channels": 8,
+            "n_em_iterations": 20,
+            "em_validation_blocks": 0,
+            "em_tol": -np.inf,
+            "disable_progress_bar": True,
+        }
+        data = (
+            rec["position_time"],
+            rec["position"],
+            rec["spike_times"],
+            rec["spike_waveform_features"],
+            rec["environment"],
+        )
+        plain = fit_clusterless_probe_mixture_encoding_model(*data, **common)
+        accelerated = fit_clusterless_probe_mixture_encoding_model(
+            *data, **common, em_acceleration="squarem"
+        )
+        trace = accelerated["em_diagnostics"]["train_log_likelihood"]
+        assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone SQUAREM trace: {trace}"
+        assert trace[-1] >= plain["em_diagnostics"]["train_log_likelihood"][-1] - 1e-4
+        # Cycles stop at 20 map evaluations (a cycle uses at most 3), plus
+        # the final full-convergence step.
+        assert 20 <= accelerated["em_diagnostics"]["n_map_evaluations"] <= 23
+
+    def test_parameter_vector_round_trip_preserves_mark_densities(self):
+        rec = _make_dense_probe_recording(
+            n_channels=12, n_units=4, duration=12.0, seed=2
+        )
+        model = fit_clusterless_probe_mixture_encoding_model(
+            rec["position_time"],
+            rec["position"],
+            rec["spike_times"],
+            rec["spike_waveform_features"],
+            rec["environment"],
+            contact_positions=rec["contact_positions"],
+            n_mark_components=6,
+            covariance_rank=3,
+            max_local_channels=8,
+            n_em_iterations=3,
+            em_validation_blocks=0,
+            disable_progress_bar=True,
+        )
+        mixture = model["mark_mixtures"][0]
+        rebuilt = _vector_to_mixture(
+            _mixture_to_vector(mixture),
+            mixture,
+            covariance_rank=3,
+            mark_reg_covar=DEFAULT_GMM_REG_COVAR,
+        )
+        marks = rec["spike_waveform_features"][0][:500]
+        np.testing.assert_allclose(
+            rebuilt.log_component_density(marks),
+            mixture.log_component_density(marks),
+            rtol=1e-10,
+            atol=1e-8,
+        )
+        np.testing.assert_allclose(rebuilt.weights, mixture.weights, rtol=1e-12)
 
     def test_joint_em_improves_held_out_likelihood_for_overlapping_marks(self):
         env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)
