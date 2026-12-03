@@ -65,7 +65,7 @@ import logging
 import warnings
 from collections.abc import Callable, Sequence
 from functools import partial
-from typing import Any, TypedDict, cast
+from typing import Any, NamedTuple, TypedDict, cast
 
 import jax
 import jax.numpy as jnp
@@ -107,6 +107,7 @@ from non_local_detector.likelihoods.common import (
     log_nonnegative,
     masked_logaddexp,
     masked_logsumexp,
+    own_rows,
     pad_rows,
     padded_sample_count,
     padded_spike_count,
@@ -550,8 +551,8 @@ def fit_clusterless_diffusion_encoding_model(
     for mean_rate, w_total in zip(mean_rates, weight_total, strict=True):
         if w_total == 0:
             continue
-        summed_ground_process_intensity += next(spike_fields_hat) * np.exp(
-            np.asarray(log_intensity_scale(occupancy, bin_sizes, mean_rate, w_total))
+        summed_ground_process_intensity += _ground_at_bins(
+            next(spike_fields_hat), occupancy, bin_sizes, mean_rate, w_total
         )
 
     return {
@@ -785,6 +786,39 @@ def _diffuse_fields(
         )[:, : chunk.size]
         out += columns @ fields[chunk]
     return out
+
+
+def _ground_at_bins(
+    diffused_field: np.ndarray,
+    occupancy: np.ndarray,
+    bin_sizes: np.ndarray,
+    mean_rate: float,
+    weight_total: float,
+) -> np.ndarray:
+    """One electrode's ground intensity at the interior bins, in Hz.
+
+    Parameters
+    ----------
+    diffused_field : np.ndarray, shape (n_bins,)
+        The electrode's diffused encoding-weight field (``_diffuse_fields``).
+    occupancy, bin_sizes : np.ndarray, shape (n_bins,)
+        The fit's occupancy and bin sizes.
+    mean_rate, weight_total : float
+        The electrode's mean rate and total encoding weight, positive.
+
+    Returns
+    -------
+    ground_intensity : np.ndarray, shape (n_bins,)
+    """
+    return cast(
+        np.ndarray,
+        diffused_field
+        * np.exp(
+            np.asarray(
+                log_intensity_scale(occupancy, bin_sizes, mean_rate, weight_total)
+            )
+        ),
+    )
 
 
 def log_intensity_scale(
@@ -1285,6 +1319,230 @@ def _add_electrode_diffusion_terms(
     return cast(jax.Array, jax.lax.fori_loop(0, n_blocks, add_block, total))
 
 
+class _DiffusionSetup(NamedTuple):
+    """One prediction's heat-kernel basis, dense kernel and repair bounds."""
+
+    environment: Environment
+    occupancy: jax.Array
+    bin_sizes: jax.Array
+    position_std: float
+    block_size: int
+    memory_budget: int
+    n_bins: int
+    eigvals: jax.Array
+    eigvecs: jax.Array
+    labels: jax.Array
+    n_components: int
+    tile_budget: int
+    dense: bool
+    kernel: jax.Array | None
+    kernel_gain: jax.Array
+    kernel_floor: jax.Array
+    spike_time_order: SpikeTimeOrder
+
+
+def _diffusion_setup(
+    environment: Environment,
+    occupancy: jax.Array,
+    fitted_occupancy: Any,
+    bin_sizes: jax.Array,
+    resolved_rank: int,
+    position_std: float,
+    block_size: int,
+    memory_budget: int,
+    spike_time_order: SpikeTimeOrder,
+) -> _DiffusionSetup:
+    """Build the heat-kernel terms every electrode of a prediction shares.
+
+    The kernel and its bounds are kept in ``spike_time_order``, once per
+    prediction.
+    """
+    n_bins = occupancy.shape[0]
+
+    eigvals, eigvecs, labels, n_components = get_device_point_source_basis(
+        environment, resolved_rank
+    )
+    tile_budget = _source_tile_size(memory_budget, n_bins, resolved_rank)
+    dense = _dense_kernel_fits(n_bins, memory_budget)
+    every_bin_host, every_bin_tile = _dense_sources(n_bins, tile_budget)
+    every_bin = jnp.asarray(every_bin_host)
+    basis_static: dict[str, Any] = {
+        "position_std": position_std,
+        "n_components": n_components,
+    }
+    # One kernel per prediction, shared by every electrode, state and chunk.
+    kernel = (
+        spike_time_order.memo(
+            f"diffusion_kernel:{position_std!r}:{every_bin_tile}",
+            (eigvecs, labels),
+            partial(
+                _dense_kernel,
+                eigvals,
+                eigvecs,
+                labels,
+                every_bin,
+                tile=every_bin_tile,
+                **basis_static,
+            ),
+        )
+        if dense
+        else None
+    )
+    # Every bin's repair-gate bounds for a unit rate and weight, once per model.
+    kernel_gain, kernel_floor = spike_time_order.memo(
+        f"diffusion_kernel_bounds:{position_std!r}:{every_bin_tile}:{dense}",
+        (eigvecs, labels, fitted_occupancy),
+        lambda: _kernel_bounds(
+            eigvals,
+            eigvecs,
+            labels,
+            kernel,
+            every_bin,
+            log_intensity_scale(occupancy, bin_sizes, 1.0, 1.0),
+            tile=every_bin_tile,
+            **basis_static,
+        ),
+    )
+    return _DiffusionSetup(
+        environment,
+        occupancy,
+        bin_sizes,
+        position_std,
+        block_size,
+        memory_budget,
+        n_bins,
+        eigvals,
+        eigvecs,
+        labels,
+        n_components,
+        tile_budget,
+        dense,
+        kernel,
+        kernel_gain,
+        kernel_floor,
+        spike_time_order,
+    )
+
+
+def _add_electrode_spikes(
+    setup: _DiffusionSetup,
+    total: jax.Array,
+    marks: np.ndarray,
+    row_ids: Callable[[int], np.ndarray],
+    spike_bins: np.ndarray | None,
+    log_background: np.ndarray,
+    model: tuple[Any, Any, Any, Any, Any],
+    waveform_std: Any,
+    *,
+    indices_are_sorted: bool,
+) -> jax.Array:
+    """Add one fitted electrode's spike log intensities to their rows.
+
+    Parameters
+    ----------
+    setup : _DiffusionSetup
+        The prediction's shared terms.
+    total : jax.Array, shape (n_rows, n_bins), or (n_rows,) when local
+        Running sum.
+    marks : np.ndarray, shape (n_spikes, n_features)
+        The spikes' waveform features.
+    row_ids : callable
+        ``row_ids(n_padded)``: the spikes' rows padded to ``n_padded`` with a
+        dropped row.
+    spike_bins : np.ndarray of int, shape (n_spikes,), or None
+        The animal's interior bin at each spike for the local term; None for
+        every bin.
+    log_background : np.ndarray, shape (n_spikes,)
+        Log background intensity of each spike, in Hz.
+    model : tuple
+        The electrode's encoding bins, marks, weights, weight total and mean
+        rate; the weight total is positive.
+    waveform_std : float or array
+        Mark-kernel bandwidth.
+    indices_are_sorted : bool
+        Whether the rows are nondecreasing.
+
+    Returns
+    -------
+    total : jax.Array
+    """
+    (
+        electrode_bins,
+        electrode_marks,
+        electrode_weights,
+        electrode_weight_total,
+        electrode_mean_rate,
+    ) = model
+    n_bins, tile_budget, dense = setup.n_bins, setup.tile_budget, setup.dense
+    enc_marks, enc_weights, sources, source_index, tile = setup.spike_time_order.memo(
+        f"diffusion_electrode_layout:{n_bins}:{tile_budget}:{dense}",
+        (electrode_bins, electrode_marks, electrode_weights),
+        partial(
+            _electrode_layout,
+            electrode_bins,
+            electrode_marks,
+            electrode_weights,
+            n_bins,
+            tile_budget,
+            dense=dense,
+        ),
+    )
+    effective_block = _effective_block(
+        setup.memory_budget,
+        enc_marks.shape[0],
+        sources.shape[0],
+        n_bins,
+        setup.block_size,
+    )
+    logger.debug(
+        "clusterless_diffusion predict: effective_block=%d "
+        "(requested block_size=%d, memory_budget=%d bytes, n_enc=%d, "
+        "n_sources=%d, tile=%d, n_bins=%d)",
+        effective_block,
+        setup.block_size,
+        setup.memory_budget,
+        enc_marks.shape[0],
+        sources.shape[0],
+        tile,
+        n_bins,
+    )
+    # Padded spikes (dropped from the row sums) let chunks with nearby
+    # spike counts share one compiled kernel.
+    n_padded = padded_spike_count(len(marks), effective_block)
+    rate_offset = float(np.log(electrode_mean_rate / electrode_weight_total))
+    return cast(
+        jax.Array,
+        _add_electrode_diffusion_terms(
+            total,
+            jnp.asarray(pad_rows(marks, n_padded)),
+            jnp.asarray(row_ids(n_padded)),
+            None if spike_bins is None else jnp.asarray(pad_rows(spike_bins, n_padded)),
+            enc_marks,
+            enc_weights,
+            source_index,
+            sources,
+            as_std_array(waveform_std, enc_marks.shape[1]),
+            setup.eigvals,
+            setup.eigvecs,
+            setup.labels,
+            setup.kernel,
+            log_intensity_scale(
+                setup.occupancy,
+                setup.bin_sizes,
+                electrode_mean_rate,
+                electrode_weight_total,
+            ),
+            (setup.kernel_gain[sources] + rate_offset, setup.kernel_floor[sources]),
+            jnp.asarray(pad_rows(log_background, n_padded)),
+            tile=tile,
+            block_size=min(effective_block, n_padded),
+            indices_are_sorted=indices_are_sorted,
+            position_std=setup.position_std,
+            n_components=setup.n_components,
+        ),
+    )
+
+
 @requires_time_edges
 def predict_clusterless_diffusion_log_likelihood(
     position_time: ArrayLike | None,
@@ -1462,51 +1720,16 @@ def predict_clusterless_diffusion_log_likelihood(
         mark_reference=mark_reference,
     )
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
-    n_bins = occupancy.shape[0]
-
-    eigvals, eigvecs, labels, n_components = get_device_point_source_basis(
-        environment, resolved_rank
-    )
-    tile_budget = _source_tile_size(memory_budget, n_bins, resolved_rank)
-    dense = _dense_kernel_fits(n_bins, memory_budget)
-    every_bin_host, every_bin_tile = _dense_sources(n_bins, tile_budget)
-    every_bin = jnp.asarray(every_bin_host)
-    basis_static: dict[str, Any] = {
-        "position_std": position_std,
-        "n_components": n_components,
-    }
-    # One kernel per prediction, shared by every electrode, state and chunk.
-    kernel = (
-        rows.spike_time_order.memo(
-            f"diffusion_kernel:{position_std!r}:{every_bin_tile}",
-            (eigvecs, labels),
-            partial(
-                _dense_kernel,
-                eigvals,
-                eigvecs,
-                labels,
-                every_bin,
-                tile=every_bin_tile,
-                **basis_static,
-            ),
-        )
-        if dense
-        else None
-    )
-    # Every bin's repair-gate bounds for a unit rate and weight, once per model.
-    kernel_gain, kernel_floor = rows.spike_time_order.memo(
-        f"diffusion_kernel_bounds:{position_std!r}:{every_bin_tile}:{dense}",
-        (eigvecs, labels, fitted_occupancy),
-        lambda: _kernel_bounds(
-            eigvals,
-            eigvecs,
-            labels,
-            kernel,
-            every_bin,
-            log_intensity_scale(occupancy, bin_sizes, 1.0, 1.0),
-            tile=every_bin_tile,
-            **basis_static,
-        ),
+    setup = _diffusion_setup(
+        environment,
+        occupancy,
+        fitted_occupancy,
+        bin_sizes,
+        resolved_rank,
+        position_std,
+        block_size,
+        memory_budget,
+        rows.spike_time_order,
     )
 
     durations = jnp.asarray(rows.durations())
@@ -1543,20 +1766,16 @@ def predict_clusterless_diffusion_log_likelihood(
         log_likelihood = -durations[:, None] * summed_ground_process_intensity[None, :]
     # Kernel outputs are committed to the basis's device; committing the
     # starting sum too lets every electrode reuse one executable.
-    log_likelihood = cast(jax.Array, jax.device_put(log_likelihood, eigvecs.sharding))
+    log_likelihood = cast(
+        jax.Array, jax.device_put(log_likelihood, setup.eigvecs.sharding)
+    )
 
     def add_electrode(
         log_likelihood: jax.Array,
         spikes: ElectrodeSpikes,
         model: tuple[Any, Any, Any, Any, Any],
     ) -> jax.Array:
-        (
-            electrode_bins,
-            electrode_marks,
-            electrode_weights,
-            electrode_weight_total,
-            electrode_mean_rate,
-        ) = model
+        electrode_weight_total = model[3]
         # Zero-rate electrode: the background explains every observed spike,
         # BEFORE any division (D_e == 0 and P_e / weight_total_e is 0/0). Its
         # contribution is identical across bins -- accumulate it per time bin
@@ -1564,85 +1783,30 @@ def predict_clusterless_diffusion_log_likelihood(
         if electrode_weight_total == 0:
             return add_background_only(log_likelihood, spikes)
 
-        enc_marks, enc_weights, sources, source_index, tile = (
-            rows.spike_time_order.memo(
-                f"diffusion_electrode_layout:{n_bins}:{tile_budget}:{dense}",
-                (electrode_bins, electrode_marks, electrode_weights),
-                partial(
-                    _electrode_layout,
-                    electrode_bins,
-                    electrode_marks,
-                    electrode_weights,
-                    n_bins,
-                    tile_budget,
-                    dense=dense,
-                ),
-            )
-        )
-        effective_block = _effective_block(
-            memory_budget, enc_marks.shape[0], sources.shape[0], n_bins, block_size
-        )
-        logger.debug(
-            "clusterless_diffusion predict: effective_block=%d "
-            "(requested block_size=%d, memory_budget=%d bytes, n_enc=%d, "
-            "n_sources=%d, tile=%d, n_bins=%d)",
-            effective_block,
-            block_size,
-            memory_budget,
-            enc_marks.shape[0],
-            sources.shape[0],
-            tile,
-            n_bins,
-        )
-        # Padded spikes (dropped from the row sums) let chunks with nearby
-        # spike counts share one compiled kernel.
-        n_padded = padded_spike_count(spikes.n_spikes, effective_block)
         spike_bins = None
         if is_local:
             # The animal's interior bin at each decode spike's own time
             # (nearest-bin interpolation).
-            spike_bins = jnp.asarray(
-                pad_rows(
-                    interior_bin_indices(
-                        environment,
-                        get_position_at_time(
-                            local_position_time,
-                            local_position,
-                            select_spike_rows(spikes.times, spikes.selection),
-                            environment,
-                        ),
-                        full_to_local,
-                    ),
-                    n_padded,
-                )
-            )
-        rate_offset = float(np.log(electrode_mean_rate / electrode_weight_total))
-        return cast(
-            jax.Array,
-            _add_electrode_diffusion_terms(
-                log_likelihood,
-                jnp.asarray(pad_rows(spikes.marks, n_padded)),
-                jnp.asarray(spike_row_ids(spikes.selection, n_padded)),
-                spike_bins,
-                enc_marks,
-                enc_weights,
-                source_index,
-                sources,
-                as_std_array(waveform_std, enc_marks.shape[1]),
-                eigvals,
-                eigvecs,
-                labels,
-                kernel,
-                log_intensity_scale(
-                    occupancy, bin_sizes, electrode_mean_rate, electrode_weight_total
+            spike_bins = interior_bin_indices(
+                environment,
+                get_position_at_time(
+                    local_position_time,
+                    local_position,
+                    select_spike_rows(spikes.times, spikes.selection),
+                    environment,
                 ),
-                (kernel_gain[sources] + rate_offset, kernel_floor[sources]),
-                jnp.asarray(pad_rows(spikes.log_background, n_padded)),
-                tile=tile,
-                block_size=min(effective_block, n_padded),
-                indices_are_sorted=spikes.selection.indices_are_sorted,
-                **basis_static,
-            ),
+                full_to_local,
+            )
+        return _add_electrode_spikes(
+            setup,
+            log_likelihood,
+            spikes.marks,
+            partial(spike_row_ids, spikes.selection),
+            spike_bins,
+            spikes.log_background,
+            model,
+            waveform_std,
+            indices_are_sorted=spikes.selection.indices_are_sorted,
         )
 
     log_likelihood = add_electrode_spike_terms(
@@ -1677,3 +1841,158 @@ def predict_clusterless_diffusion_log_likelihood(
     if is_local:
         return (log_likelihood + evidence)[:, None]
     return log_likelihood + evidence[:, None]
+
+
+def _electrode_model(
+    encoding_model: dict[str, Any], electrode: int
+) -> tuple[Any, Any, Any, float, float]:
+    """One electrode's encoding bins, marks, weights, weight total and mean rate."""
+    weight_total = float(encoding_model["weight_total"][electrode])
+    mean_rate = float(encoding_model["mean_rates"][electrode])
+    if weight_total <= 0 or mean_rate <= 0:
+        msg = f"electrode {electrode} has no fitted encoding spikes"
+        raise ValueError(msg)
+    return (
+        encoding_model["encoding_bin_indices"][electrode],
+        encoding_model["encoding_marks"][electrode],
+        encoding_model["encoding_weights"][electrode],
+        weight_total,
+        mean_rate,
+    )
+
+
+def _interior_bins_of(
+    encoding_model: dict[str, Any], positions: ArrayLike
+) -> np.ndarray:
+    """Return the interior bin of each position, as the local likelihood reads it."""
+    environment = encoding_model["environment"]
+    full_to_local = full_to_local_index(
+        np.asarray(encoding_model["node_order"]),
+        environment.is_track_interior_.ravel().shape[0],
+    )
+    bins = interior_bin_indices(environment, np.asarray(positions), full_to_local)
+    if np.any(bins < 0):
+        msg = "positions must lie in interior bins of the environment"
+        raise ValueError(msg)
+    return bins
+
+
+def electrode_ground_intensity(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """One electrode's expected spike rate at positions, as the local likelihood.
+
+    The electrode's encoding-weight field diffused by the fit's heat kernel
+    (``_diffuse_fields``) and scaled by ``log_intensity_scale``, as the fit
+    forms ``summed_ground_process_intensity``, read at the interior bin
+    containing each position; without the background rate.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless diffusion encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions in interior bins.
+
+    Returns
+    -------
+    ground_intensity : np.ndarray, shape (n_positions,)
+        Hz.
+    """
+    check_diffusion_operator(encoding_model.get("diffusion_operator"))
+    bins, _, weights, weight_total, mean_rate = _electrode_model(
+        encoding_model, electrode
+    )
+    occupancy = np.asarray(encoding_model["occupancy"])
+    field = np.bincount(
+        np.asarray(bins), weights=np.asarray(weights), minlength=occupancy.shape[0]
+    )
+    diffused = _diffuse_fields(
+        field[:, None],
+        encoding_model["environment"],
+        int(encoding_model["resolved_rank"]),
+        float(encoding_model["position_std"]),
+        int(encoding_model["memory_budget"]),
+    )[:, 0]
+    ground = _ground_at_bins(
+        diffused,
+        occupancy,
+        np.asarray(encoding_model["bin_sizes"]),
+        mean_rate,
+        weight_total,
+    )
+    return cast(np.ndarray, ground[_interior_bins_of(encoding_model, positions)])
+
+
+def electrode_spike_log_intensities(
+    encoding_model: dict[str, Any],
+    electrode: int,
+    marks: ArrayLike,
+    log_background: ArrayLike,
+    positions: ArrayLike | None = None,
+) -> np.ndarray:
+    """Each spike's log marked intensity plus its background, as predict scores it.
+
+    ``log(lambda(x, m) + exp(log_background))``, ``lambda`` the electrode's
+    diffused marked field times ``log_intensity_scale``: at the interior bin
+    containing each spike's position (the local likelihood's spike term) or
+    at every interior bin (the non-local one), from the same compiled kernel
+    as ``predict_clusterless_diffusion_log_likelihood``.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless diffusion encoding model.
+    electrode : int
+        Electrode index.
+    marks : array_like, shape (n_spikes, n_features)
+        Waveform features of the spikes.
+    log_background : array_like, shape (n_spikes,)
+        Log background intensity of each spike in Hz, ``-inf`` for none
+        (predict uses ``background_log_intensity`` with ``LOG_RATE_EPS_HZ``).
+    positions : array_like, shape (n_spikes, n_position_dims), optional
+        Each spike's position, in an interior bin, for the local term. None
+        for every interior bin.
+
+    Returns
+    -------
+    log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
+        Hz.
+    """
+    check_diffusion_operator(encoding_model.get("diffusion_operator"))
+    model = _electrode_model(encoding_model, electrode)
+    setup = _diffusion_setup(
+        encoding_model["environment"],
+        jnp.asarray(encoding_model["occupancy"]),
+        encoding_model["occupancy"],
+        jnp.asarray(encoding_model["bin_sizes"]),
+        int(encoding_model["resolved_rank"]),
+        float(encoding_model["position_std"]),
+        int(encoding_model["block_size"]),
+        int(encoding_model["memory_budget"]),
+        SpikeTimeOrder(),
+    )
+    marks = np.asarray(marks)
+    n_spikes = len(marks)
+    spike_bins = None
+    if positions is None:
+        total = jnp.zeros((n_spikes, setup.n_bins))
+    else:
+        total = jnp.zeros((n_spikes,))
+        spike_bins = _interior_bins_of(encoding_model, positions)
+    total = cast(jax.Array, jax.device_put(total, setup.eigvecs.sharding))
+    return np.asarray(
+        _add_electrode_spikes(
+            setup,
+            total,
+            marks,
+            partial(own_rows, n_spikes),
+            spike_bins,
+            np.asarray(log_background, dtype=float),
+            model,
+            encoding_model["waveform_std"],
+            indices_are_sorted=True,
+        )
+    )

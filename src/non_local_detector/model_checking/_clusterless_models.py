@@ -21,23 +21,41 @@ where ``Lambda(x)`` is the ground intensity in Hz at position ``x`` and
   weighted by their Poisson GLM rate maps at ``x``, ``sum_k lambda_k(x)
   g_k(m)``.
 
-The goodness-of-fit transforms only need the operations below, evaluated with
-the decoder's own definitions. Each algorithm's registry record names its
-class here (``ClusterlessLikelihoodAlgorithm.electrode_intensity``), by name so
-that the likelihoods do not import this package. Time
-integrals for the MDCI transform use the environment's interior place bins, as
-the non-local likelihood does.
+With the detector's mark reference the checked intensity is the decoder's,
+``lambda(x, m) + beta q(m)`` (``beta = RATE_EPS_HZ``, ``q`` the reference's
+Student-t density), with ground intensity ``Lambda(x) + beta``.
+
+The intensities, ground intensities and component rates come from the
+likelihood modules' own per-electrode functions (``electrode_ground_intensity``,
+``electrode_spike_log_intensities``, ``electrode_component_log_rates``), which
+run the compiled kernels of their predict functions. This package adds what
+decoding does not compute: the sequential mark CDFs from the fitted
+parameters, and the time-integrated component masses of the MDCI transform.
+Each algorithm's registry record names its class here
+(``ClusterlessLikelihoodAlgorithm.electrode_intensity``), by name so that the
+likelihoods do not import this package. Time integrals for the MDCI transform
+use the environment's interior place bins, as the non-local likelihood does.
 """
 
 from collections.abc import Sequence
 from typing import Any, NamedTuple, cast
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike
 from scipy.special import logsumexp
 
+from non_local_detector.discrete_state_transitions import _float64_jax
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
+from non_local_detector.likelihoods import (
+    clusterless_diffusion,
+    clusterless_gmm,
+    clusterless_kde,
+    clusterless_mark_glm,
+    clusterless_probe_mixture,
+)
 from non_local_detector.likelihoods.clusterless_mark_glm import MarkMixture
 from non_local_detector.likelihoods.clusterless_probe_mixture import (
     ProbeMarkMixture,
@@ -45,59 +63,56 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
 )
 from non_local_detector.likelihoods.common import (
     LOG_RATE_EPS_HZ,
+    RATE_EPS_HZ,
     KDEModel,
+    compute_log_mark_kernel_gemm,
     full_to_local_index,
     interior_bin_indices,
     kde_log_density,
     snap_off_track_positions,
 )
-from non_local_detector.likelihoods.sorted_spikes_glm import (
-    make_spline_predict_matrix,
+from non_local_detector.likelihoods.mark_reference import (
+    MarkReference,
+    background_log_intensity,
 )
 from non_local_detector.model_checking.conditional_marks import (
     GaussianMixtureConditionalCDF,
 )
 
-_BATCH = 512
-# Positions whose rate-map design rows are formed at once.
-_RATE_BLOCK = 1 << 16
+# Positions whose ground intensity is evaluated at once.
+_POSITION_BLOCK = 1 << 16
+# Query rows times mixture components evaluated together by the sequential
+# CDFs of a mixture with many components.
+_BLOCK_ELEMENTS = 1 << 22
+
+
+_log_kernel = jax.jit(compute_log_mark_kernel_gemm)
 
 
 def _gaussian_log_kernel(
-    points: ArrayLike,
-    centers: ArrayLike,
-    std: ArrayLike,
-    block_elements: int = 2**18,
-) -> np.ndarray:
+    points: ArrayLike, centers: ArrayLike, std: ArrayLike
+) -> jax.Array:
     """``log N(points_i; centers_j, diag(std**2))``, shape (n_points, n_centers).
 
-    Each coordinate is subtracted before it is squared, so a large common
-    offset cannot cancel nearby differences. Rows are processed in blocks of
-    about ``block_elements`` entries, updated in place, so the work stays in
-    cache and no temporary is larger than a block.
+    The likelihoods' ``compute_log_mark_kernel_gemm`` in float64, on JAX's
+    default device: each coordinate is subtracted before it is squared, so a
+    large common offset cannot cancel nearby differences.
     """
-    points = np.asarray(points, float)
-    centers = np.asarray(centers, float)
-    std = np.broadcast_to(np.asarray(std, float), (points.shape[1],))
-    scale = -0.5 / std**2
-    result = np.empty((len(points), len(centers)))
-    step = max(1, block_elements // max(len(centers), 1))
-    work = np.empty((min(step, len(points)), len(centers)))
-    for first in range(0, len(points), step):
-        out = result[first : first + step]
-        block = work[: len(out)]
-        for dim in range(points.shape[1]):
-            np.subtract.outer(
-                points[first : first + step, dim], centers[:, dim], out=block
-            )
-            np.multiply(block, block, out=block)
-            if dim == 0:
-                np.multiply(block, scale[dim], out=out)
-            else:
-                block *= scale[dim]
-                out += block
-    result -= np.sum(np.log(np.sqrt(2 * np.pi) * std))
-    return result
+    with _float64_jax():
+        return cast(
+            jax.Array,
+            _log_kernel(
+                jnp.asarray(centers, dtype=float),
+                jnp.asarray(points, dtype=float),
+                jnp.asarray(std, dtype=float),
+            ),
+        )
+
+
+@jax.jit
+def _log_sum_exp_columns(row_terms: jax.Array, matrix: jax.Array) -> jax.Array:
+    """``log sum_b exp(row_terms_b + matrix_bj)``, shape (n_columns,)."""
+    return jax.nn.logsumexp(row_terms[:, None] + matrix, axis=0)
 
 
 def _interior_bins(environment: Environment) -> tuple[np.ndarray, np.ndarray]:
@@ -118,11 +133,66 @@ def _require_interior_bins(
     return bins
 
 
-class _MarkKernelMixture:
+def _in_blocks(
+    function: Any, positions: np.ndarray, block: int = _POSITION_BLOCK
+) -> np.ndarray:
+    """``function(positions)`` evaluated ``block`` positions at a time."""
+    return np.concatenate(
+        [
+            np.asarray(function(positions[first : first + block]), float)
+            for first in range(0, len(positions), block)
+        ]
+        or [np.empty(0)]
+    )
+
+
+class _Background:
+    """The decoder's background ``beta q(m)`` of one electrode, if checked.
+
+    Without a mark reference the checked intensity leaves the background out.
+    """
+
+    reference: MarkReference | None
+
+    def _set_reference(self, reference: MarkReference | None, n_features: int) -> None:
+        if reference is not None and reference.location.shape != (n_features,):
+            msg = (
+                f"mark_reference has {reference.location.shape[0]} features; "
+                f"the electrode's marks have {n_features}"
+            )
+            raise ValueError(msg)
+        self.reference = reference
+
+    @property
+    def background_rate(self) -> float:
+        """``beta`` in Hz, or zero without a reference."""
+        return RATE_EPS_HZ if self.reference is not None else 0.0
+
+    def _log_background(self, marks: np.ndarray) -> np.ndarray:
+        """``log(beta q(m))`` of each mark in Hz, ``-inf`` without a reference."""
+        if self.reference is None:
+            return np.full(len(marks), -np.inf)
+        return background_log_intensity(self.reference, marks, LOG_RATE_EPS_HZ)
+
+    def _background_log_ratio(self, ground: np.ndarray) -> np.ndarray:
+        """``log(beta / Lambda(x))`` at each row, ``+inf`` where ``Lambda`` is zero."""
+        if self.reference is None:
+            return np.full(len(ground), -np.inf)
+        with np.errstate(divide="ignore"):
+            return cast(np.ndarray, LOG_RATE_EPS_HZ - np.log(ground))
+
+    def _time_integrated_background(
+        self, time_in_bins: np.ndarray
+    ) -> tuple[MarkReference | None, float]:
+        """Return the background and its log mass ``log(beta T)`` over the period."""
+        if self.reference is None:
+            return None, -np.inf
+        return self.reference, float(LOG_RATE_EPS_HZ + np.log(np.sum(time_in_bins)))
+
+
+class _MarkKernelMixture(_Background):
     """Shared machinery for models whose components are encoding spikes.
 
-    Subclasses provide ``_log_position_weights(bins_or_positions)`` giving the
-    log position weight of every encoding spike, and the per-bin normalizer.
     Marks use Gaussian kernels of bandwidth ``waveform_std``.
     """
 
@@ -131,24 +201,21 @@ class _MarkKernelMixture:
     waveform_std: np.ndarray
     n_bins: int
 
-    def _mark_cdf(self) -> GaussianMixtureConditionalCDF:
-        return GaussianMixtureConditionalCDF(
-            self.weights,
-            self.marks,
-            np.broadcast_to(self.waveform_std**2, self.marks.shape),
-            "diag",
-            batch_size=128,
-        )
-
     def _time_integrated_cdf(
         self,
         log_mass: np.ndarray,
+        time_in_bins: np.ndarray,
         marks: np.ndarray,
         feature_order: Sequence[int] | np.ndarray | None,
     ) -> np.ndarray:
-        """CDFs of the mark mixture with component weights ``w_j exp(log_mass_j)``."""
+        """CDFs of the mark mixture with component masses ``w_j exp(log_mass_j)``.
+
+        ``log_mass`` is in Hz times seconds per unit encoding weight, so that
+        the background's mass ``beta T`` is on the same scale.
+        """
         with np.errstate(divide="ignore"):
             log_weights = np.log(self.weights) + log_mass
+        background, log_background_mass = self._time_integrated_background(time_in_bins)
         return _log_weighted_mixture_cdf(
             log_weights,
             self.marks,
@@ -156,27 +223,32 @@ class _MarkKernelMixture:
             "diag",
             marks,
             feature_order,
-        )
-
-    def _log_mark_kernel(self, marks: np.ndarray) -> np.ndarray:
-        """``log w_j + log K_m(m_i - m_j)``, shape (n_encoding, n_marks)."""
-        with np.errstate(divide="ignore"):
-            log_weights = np.log(self.weights)
-        return cast(
-            np.ndarray,
-            _gaussian_log_kernel(marks, self.marks, self.waveform_std).T
-            + log_weights[:, None],
+            background,
+            log_background_mass,
         )
 
 
 class KDEElectrode(_MarkKernelMixture):
-    """Clusterless KDE: Gaussian position and mark kernels on encoding spikes."""
+    """Clusterless KDE: Gaussian position and mark kernels on encoding spikes.
 
-    def __init__(self, model: dict[str, Any], electrode: int) -> None:
+    Ground intensities and intensities at the bins are the clusterless KDE
+    likelihood's (``clusterless_kde.electrode_ground_intensity`` and
+    ``electrode_spike_log_intensities``); at positions the mark CDFs condition
+    on the position moved onto the track, as the local likelihood evaluates
+    it.
+    """
+
+    def __init__(
+        self,
+        model: dict[str, Any],
+        electrode: int,
+        mark_reference: MarkReference | None = None,
+    ) -> None:
+        self.model = model
+        self.electrode = electrode
         self.environment = model["environment"]
         self.mean_rate = float(model["mean_rates"][electrode])
         self.occupancy_model: KDEModel = model["occupancy_model"]
-        self.gpi_model: KDEModel = model["gpi_models"][electrode]
         self.positions = np.asarray(model["encoding_positions"][electrode], float)
         self.marks = np.asarray(
             model["encoding_spike_waveform_features"][electrode], float
@@ -188,6 +260,7 @@ class KDEElectrode(_MarkKernelMixture):
         if self.mean_rate <= 0 or not np.any(self.weights > 0):
             msg = f"electrode {electrode} has no fitted encoding spikes"
             raise ValueError(msg)
+        self._set_reference(mark_reference, self.marks.shape[1])
         n_position_dims = self.positions.shape[1]
         self.position_std = np.broadcast_to(
             np.asarray(model["position_std"], float), (n_position_dims,)
@@ -207,12 +280,18 @@ class KDEElectrode(_MarkKernelMixture):
         self._log_occupancy_at_bins = np.asarray(
             kde_log_density(self.occupancy_model, self.bin_centers), float
         )
+        self._position_kernel_at_bins: jax.Array | None = None
+
+    def _model_ground(self, positions: np.ndarray) -> np.ndarray:
+        return _in_blocks(
+            lambda block: clusterless_kde.electrode_ground_intensity(
+                self.model, self.electrode, block
+            ),
+            positions,
+        )
 
     def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
-        log_ratio = np.asarray(
-            kde_log_density(self.gpi_model, positions), float
-        ) - np.asarray(kde_log_density(self.occupancy_model, positions), float)
-        return cast(np.ndarray, self.mean_rate * np.exp(log_ratio))
+        return self._model_ground(positions) + self.background_rate
 
     def conditional_mark_cdf(
         self,
@@ -221,25 +300,36 @@ class KDEElectrode(_MarkKernelMixture):
         feature_order: Sequence[int] | np.ndarray | None,
     ) -> np.ndarray:
         return self.conditional_cdf.transform(
-            marks, feature_order=feature_order, given_positions=positions
+            marks,
+            feature_order=feature_order,
+            given_positions=snap_off_track_positions(positions, self.environment),
+            background=self.reference,
+            background_log_ratio=self._background_log_ratio(
+                self._model_ground(positions)
+            ),
         )
 
     def bin_indices(self, positions: np.ndarray) -> np.ndarray:
         return _require_interior_bins(self.environment, positions, self.full_to_local)
 
-    def _log_position_kernel_at_bins(self) -> np.ndarray:
-        return _gaussian_log_kernel(self.bin_centers, self.positions, self.position_std)
+    def _log_position_kernel_at_bins(self) -> jax.Array:
+        """``log K_x(b - x_j)``, shape (n_bins, n_encoding), float64.
+
+        Built once per electrode model, on JAX's default device; use it
+        inside ``_float64_jax()``.
+        """
+        if self._position_kernel_at_bins is None:
+            self._position_kernel_at_bins = _gaussian_log_kernel(
+                self.bin_centers, self.positions, self.position_std
+            )
+        return self._position_kernel_at_bins
 
     def log_intensity_at_bins(self, marks: np.ndarray) -> np.ndarray:
-        """``log lambda(b, m_i)``, shape (n_bins, n_marks)."""
-        position = self._log_position_kernel_at_bins()  # (n_bins, n_encoding)
-        offset = np.log(self.mean_rate) - np.log(self.weights.sum())
-        return cast(
-            np.ndarray,
-            _log_matmul_exp(position, self._log_mark_kernel(marks))
-            + offset
-            - self._log_occupancy_at_bins[:, None],
-        )
+        """``log(lambda(b, m_i) + beta q(m_i))``, shape (n_bins, n_marks)."""
+        with _float64_jax():
+            return clusterless_kde.electrode_spike_log_intensities(
+                self.model, self.electrode, marks, self._log_background(marks)
+            ).T
 
     def time_integrated_mark_cdf(
         self,
@@ -250,12 +340,16 @@ class KDEElectrode(_MarkKernelMixture):
         """CDFs of ``Gamma(m) / integral(Gamma)``, ``Gamma(m) = int lambda dt``."""
         with np.errstate(divide="ignore"):
             log_time = np.log(time_in_bins)
-        log_mass = logsumexp(
-            (log_time - self._log_occupancy_at_bins)[:, None]
-            + self._log_position_kernel_at_bins(),
-            axis=0,
-        )
-        return self._time_integrated_cdf(log_mass, marks, feature_order)
+        with _float64_jax():
+            log_mass = np.asarray(
+                _log_sum_exp_columns(
+                    jnp.asarray(log_time - self._log_occupancy_at_bins),
+                    self._log_position_kernel_at_bins(),
+                )
+            )
+        # lambda(b, m) = mean_rate / (W occupancy(b)) sum_j w_j K_x K_m.
+        log_mass = log_mass + np.log(self.mean_rate) - np.log(self.weights.sum())
+        return self._time_integrated_cdf(log_mass, time_in_bins, marks, feature_order)
 
 
 class DiffusionElectrode(_MarkKernelMixture):
@@ -263,10 +357,19 @@ class DiffusionElectrode(_MarkKernelMixture):
 
     The model diffuses every source bin with one fixed, normalized spatial
     kernel, so its intensity is exactly this mixture of encoding-spike mark
-    kernels weighted by the kernel's columns.
+    kernels weighted by the kernel's columns. Ground intensities and
+    intensities at the bins are the clusterless diffusion likelihood's
+    (``clusterless_diffusion.electrode_ground_intensity`` and
+    ``electrode_spike_log_intensities``), read at the interior bin containing
+    each position.
     """
 
-    def __init__(self, model: dict[str, Any], electrode: int) -> None:
+    def __init__(
+        self,
+        model: dict[str, Any],
+        electrode: int,
+        mark_reference: MarkReference | None = None,
+    ) -> None:
         from non_local_detector.likelihoods.clusterless_diffusion import (
             log_intensity_scale,
             spatial_kernel_columns,
@@ -275,6 +378,8 @@ class DiffusionElectrode(_MarkKernelMixture):
 
         # The kernel columns below are rebuilt from the environment.
         check_diffusion_operator(model.get("diffusion_operator"))
+        self.model = model
+        self.electrode = electrode
         self.environment = model["environment"]
         self.mean_rate = float(model["mean_rates"][electrode])
         self.weight_total = float(model["weight_total"][electrode])
@@ -288,17 +393,12 @@ class DiffusionElectrode(_MarkKernelMixture):
         )
         self.marks = np.asarray(model["encoding_marks"][electrode], float)
         self.weights = np.asarray(model["encoding_weights"][electrode], float)
+        self._set_reference(mark_reference, self.marks.shape[1])
         self.waveform_std = np.broadcast_to(
             np.asarray(model["waveform_std"], float), (self.marks.shape[1],)
         )
         bins = np.asarray(model["encoding_bin_indices"][electrode])
         self.sources, self.source_index = np.unique(bins, return_inverse=True)
-        # Encoding spikes grouped by source bin, for per-source reductions.
-        self._by_source = np.argsort(self.source_index, kind="stable")
-        self._sorted_source_index = self.source_index[self._by_source]
-        self._source_starts = np.searchsorted(
-            self._sorted_source_index, np.arange(self.sources.size)
-        )
         rank = int(model["resolved_rank"])
         position_std = float(np.asarray(model["position_std"]))
         with np.errstate(divide="ignore"):
@@ -322,16 +422,18 @@ class DiffusionElectrode(_MarkKernelMixture):
             ),
             float,
         )
-        spike_field = np.bincount(bins, weights=self.weights, minlength=self.n_bins)
-        self._ground_at_bins = np.exp(self._log_bin_scale) * (
-            np.exp(self.log_heat) @ spike_field[self.sources]
-        )
 
     def bin_indices(self, positions: np.ndarray) -> np.ndarray:
         return _require_interior_bins(self.environment, positions, self.full_to_local)
 
+    def _model_ground(self, positions: np.ndarray) -> np.ndarray:
+        # In JAX's working precision, as the fit forms the ground intensity.
+        return clusterless_diffusion.electrode_ground_intensity(
+            self.model, self.electrode, positions
+        )
+
     def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
-        return cast(np.ndarray, self._ground_at_bins[self.bin_indices(positions)])
+        return self._model_ground(positions) + self.background_rate
 
     def conditional_mark_cdf(
         self,
@@ -346,29 +448,28 @@ class DiffusionElectrode(_MarkKernelMixture):
                 np.ndarray, self.log_heat[bins[first:last]][:, self.source_index]
             )
 
-        return self._mark_cdf().transform(
-            marks, feature_order=feature_order, component_log_weights=log_weights
+        return GaussianMixtureConditionalCDF(
+            self.weights,
+            self.marks,
+            np.broadcast_to(self.waveform_std**2, self.marks.shape),
+            "diag",
+            batch_size=128,
+        ).transform(
+            marks,
+            feature_order=feature_order,
+            component_log_weights=log_weights,
+            background=self.reference,
+            background_log_ratio=self._background_log_ratio(
+                self._model_ground(positions)
+            ),
         )
 
     def log_intensity_at_bins(self, marks: np.ndarray) -> np.ndarray:
-        """``log lambda(b, m_i)``, shape (n_bins, n_marks)."""
-        # log sum_{j in source} w_j K_m(m_i - m_j), shape (n_sources, n_marks),
-        # shifted per source so that no source's sum underflows.
-        mark = self._log_mark_kernel(marks)[self._by_source]
-        shift = np.maximum.reduceat(mark, self._source_starts, axis=0)
-        shift = np.where(np.isfinite(shift), shift, 0.0)
-        by_source = np.add.reduceat(
-            np.exp(mark - shift[self._sorted_source_index]),
-            self._source_starts,
-            axis=0,
-        )
-        with np.errstate(divide="ignore"):
-            log_by_source = np.log(by_source) + shift
-        return cast(
-            np.ndarray,
-            _log_matmul_exp(self.log_heat, log_by_source)
-            + self._log_bin_scale[:, None],
-        )
+        """``log(lambda(b, m_i) + beta q(m_i))``, shape (n_bins, n_marks)."""
+        with _float64_jax():
+            return clusterless_diffusion.electrode_spike_log_intensities(
+                self.model, self.electrode, marks, self._log_background(marks)
+            ).T
 
     def time_integrated_mark_cdf(
         self,
@@ -381,7 +482,7 @@ class DiffusionElectrode(_MarkKernelMixture):
         log_mass = logsumexp(
             (log_time + self._log_bin_scale)[:, None] + self.log_heat, axis=0
         )[self.source_index]
-        return self._time_integrated_cdf(log_mass, marks, feature_order)
+        return self._time_integrated_cdf(log_mass, time_in_bins, marks, feature_order)
 
 
 def _full_covariances(model: Any) -> np.ndarray:
@@ -397,7 +498,7 @@ def _full_covariances(model: Any) -> np.ndarray:
     return np.stack([np.eye(n_dims) * c for c in covariances])
 
 
-class GMMElectrode:
+class GMMElectrode(_Background):
     """Clusterless GMM: the ground-process mixture and the joint conditional.
 
     Fits store the joint mixture's position marginal as ``p_gpi``, so
@@ -405,23 +506,31 @@ class GMMElectrode:
     The transforms use ``lambda(x, m) = mu p_joint(x, m) / p_occ(x)`` and
     the joint mixture's conditional mark density. Both are zero where the
     occupancy density is below the fit's ``log_occupancy_threshold``, as in
-    decoding; a model stored without one has no threshold.
+    decoding; a model stored without one has no threshold. Ground
+    intensities, occupancies and intensities at the bins are the clusterless
+    GMM likelihood's (``clusterless_gmm.electrode_ground_intensity``,
+    ``electrode_log_occupancy`` and ``electrode_spike_log_intensities``), at
+    positions moved onto the track.
     """
 
-    def __init__(self, model: dict[str, Any], electrode: int) -> None:
+    def __init__(
+        self,
+        model: dict[str, Any],
+        electrode: int,
+        mark_reference: MarkReference | None = None,
+    ) -> None:
         self.joint = model["joint_models"][electrode]
         if self.joint is None:
             msg = f"electrode {electrode} has no fitted encoding spikes"
             raise ValueError(msg)
+        self.model = model
+        self.electrode = electrode
         self.environment = model["environment"]
         self.mean_rate = float(model["mean_rates"][electrode])
-        self.gpi = model["gpi_models"][electrode]
-        self.occupancy = model["occupancy_model"]
-        threshold = model.get("log_occupancy_threshold")
-        self._log_occupancy_threshold = -np.inf if threshold is None else threshold
         self.bin_centers, self.full_to_local = _interior_bins(self.environment)
         self.n_bins = len(self.bin_centers)
         p = self.n_position_dims = self.bin_centers.shape[1]
+        self._set_reference(mark_reference, np.shape(self.joint.means_)[1] - p)
         self.conditional_cdf = GaussianMixtureConditionalCDF.from_gmm(
             self.joint, n_position_dims=p
         )
@@ -440,30 +549,17 @@ class GMMElectrode:
             - np.log(np.diagonal(chol, axis1=1, axis2=2)).sum(axis=1)[None]
             - 0.5 * p * np.log(2 * np.pi)
         )
-        self._log_rate_over_occupancy_at_bins = np.log(
-            self.mean_rate
-        ) - self._place_log_occupancy(self.bin_centers)
-
-    @staticmethod
-    def _score(model: Any, points: ArrayLike) -> np.ndarray:
-        return np.asarray(model.score_samples(np.asarray(points)), float)
-
-    def _place_log_occupancy(self, points: ArrayLike) -> np.ndarray:
-        """Log occupancy density, ``+inf`` where it is unresolved.
-
-        The decoder's rule (``clusterless_gmm._place_log_occupancy``): every
-        place ratio over an infinite occupancy is zero. A NaN stays NaN.
-        """
-        log_occupancy = self._score(self.occupancy, points)
-        return np.where(
-            log_occupancy < self._log_occupancy_threshold, np.inf, log_occupancy
-        )
+        with _float64_jax():
+            self._log_rate_over_occupancy_at_bins = np.log(
+                self.mean_rate
+            ) - clusterless_gmm.electrode_log_occupancy(model, self.bin_centers)
 
     def unresolved_positions(self, positions: np.ndarray) -> np.ndarray:
         """Whether each position's occupancy is below the fit's threshold.
 
-        The place intensity is zero there, so the model gives a spike at such
-        a position no probability. The transforms refuse those spikes.
+        The place intensity is zero there, so without the background the model
+        gives a spike at such a position no probability; the transforms then
+        refuse those spikes.
 
         Parameters
         ----------
@@ -474,18 +570,25 @@ class GMMElectrode:
         -------
         unresolved : np.ndarray of bool, shape (n_positions,)
         """
-        return cast(np.ndarray, np.isposinf(self._place_log_occupancy(positions)))
+        with _float64_jax():
+            return cast(
+                np.ndarray,
+                np.isposinf(
+                    clusterless_gmm.electrode_log_occupancy(self.model, positions)
+                ),
+            )
 
-    def _log_ground(self, positions: np.ndarray) -> np.ndarray:
-        return cast(
-            np.ndarray,
-            np.log(self.mean_rate)
-            + self._score(self.gpi, positions)
-            - self._place_log_occupancy(positions),
-        )
+    def _model_ground(self, positions: np.ndarray) -> np.ndarray:
+        with _float64_jax():
+            return _in_blocks(
+                lambda block: clusterless_gmm.electrode_ground_intensity(
+                    self.model, self.electrode, block
+                ),
+                positions,
+            )
 
     def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
-        return cast(np.ndarray, np.exp(self._log_ground(positions)))
+        return self._model_ground(positions) + self.background_rate
 
     def conditional_mark_cdf(
         self,
@@ -494,28 +597,24 @@ class GMMElectrode:
         feature_order: Sequence[int] | np.ndarray | None,
     ) -> np.ndarray:
         return self.conditional_cdf.transform(
-            marks, feature_order=feature_order, given_positions=positions
+            marks,
+            feature_order=feature_order,
+            given_positions=snap_off_track_positions(positions, self.environment),
+            background=self.reference,
+            background_log_ratio=self._background_log_ratio(
+                self._model_ground(positions)
+            ),
         )
 
     def bin_indices(self, positions: np.ndarray) -> np.ndarray:
         return _require_interior_bins(self.environment, positions, self.full_to_local)
 
     def log_intensity_at_bins(self, marks: np.ndarray) -> np.ndarray:
-        """``log mu + log p_joint(b, m_i) - log p_occ(b)``, (n_bins, n)."""
-        result = np.empty((self.n_bins, len(marks)))
-        for first in range(0, len(marks), _BATCH):
-            block = marks[first : first + _BATCH]
-            points = np.concatenate(
-                (
-                    np.repeat(self.bin_centers, len(block), axis=0),
-                    np.tile(block, (self.n_bins, 1)),
-                ),
-                axis=1,
-            )
-            result[:, first : first + len(block)] = self._score(
-                self.joint, points
-            ).reshape(self.n_bins, len(block))
-        return cast(np.ndarray, result + self._log_rate_over_occupancy_at_bins[:, None])
+        """``log(lambda(b, m_i) + beta q(m_i))``, shape (n_bins, n_marks)."""
+        with _float64_jax():
+            return clusterless_gmm.electrode_spike_log_intensities(
+                self.model, self.electrode, marks, self._log_background(marks)
+            ).T
 
     def time_integrated_mark_cdf(
         self,
@@ -542,6 +641,7 @@ class GMMElectrode:
         conditional_means = self._means[components, p:] + np.einsum(
             "nij,nj->ni", gain[components], residual
         )
+        background, log_background_mass = self._time_integrated_background(time_in_bins)
         return _log_weighted_mixture_cdf(
             log_weight[bins, components],
             conditional_means,
@@ -549,6 +649,8 @@ class GMMElectrode:
             "full",
             marks,
             feature_order,
+            background,
+            log_background_mass,
         )
 
 
@@ -572,41 +674,42 @@ class ComponentGaussians(NamedTuple):
     covariances: np.ndarray
 
 
-class _RateMapMixtureElectrode:
+class _RateMapMixtureElectrode(_Background):
     """Shared machinery for mark mixtures with a Poisson GLM rate map per component.
 
     The intensity is ``lambda(x, m) = sum_k lambda_k(x) g_k(m)`` and the
-    ground intensity ``Lambda(x) = sum_k lambda_k(x)``. At a position the rate
-    of component ``k`` is ``exp(B(x) beta_k)``, floored at the decoder's rate
-    floor, with ``B`` the fit's rate-map basis at ``x`` after moving
-    positions off the interior to the nearest interior bin center, as the
-    local likelihood evaluates it; at the interior bins it is the fit's
-    stored ``log_rate_maps``, which the non-local likelihood reads. Mark
-    densities ``g_k`` come from the fitted mixture's own float64
-    ``log_component_density``; the mark CDFs use the same components as
-    ``component_gaussians``. Subclasses build those Gaussians.
-
-    The background ``beta q(m)`` the decoder adds to every spike's intensity
-    is not part of the checked model, as for the other algorithms.
+    ground intensity ``Lambda(x) = sum_k lambda_k(x)``. Component rates and
+    ground intensities at positions, and intensities at the interior bins,
+    are the likelihood's (``electrode_component_log_rates``,
+    ``electrode_ground_intensity`` and ``electrode_spike_log_intensities`` of
+    the algorithm's module): floored GLM rates at positions moved onto the
+    track, and the fit's stored ``log_rate_maps`` at the bins. The mark CDFs
+    use the components as ``component_gaussians``, which subclasses build.
     """
 
     mixture: Any
+    _likelihood: Any
 
-    def __init__(self, model: dict[str, Any], electrode: int) -> None:
+    def __init__(
+        self,
+        model: dict[str, Any],
+        electrode: int,
+        mark_reference: MarkReference | None = None,
+    ) -> None:
         mixture = model["mark_mixtures"][electrode]
         if mixture is None:
             msg = f"electrode {electrode} has no fitted encoding spikes"
             raise ValueError(msg)
+        self.model = model
+        self.electrode = electrode
         self.mixture = mixture
         self.environment = model["environment"]
-        self.design_info = model["emission_design_info"]
-        # (n_components, n_basis)
-        self.coefficients = np.asarray(model["rate_coefficients"][electrode], float)
         # (n_interior_bins, n_components)
         self.log_rate_maps = np.asarray(model["log_rate_maps"][electrode], float)
         self.bin_centers, self.full_to_local = _interior_bins(self.environment)
         self.n_bins = len(self.bin_centers)
         self.component_gaussians = self._component_gaussians()
+        self._set_reference(mark_reference, self.component_gaussians.means.shape[1])
         self._conditional_cdf = GaussianMixtureConditionalCDF(
             np.ones(len(self.component_gaussians.component)),
             self.component_gaussians.means,
@@ -617,22 +720,15 @@ class _RateMapMixtureElectrode:
     def _component_gaussians(self) -> ComponentGaussians:
         raise NotImplementedError
 
-    def _log_rates(self, positions: np.ndarray) -> np.ndarray:
-        """Log rate of every component in Hz, shape (n_positions, n_components)."""
-        positions = snap_off_track_positions(positions, self.environment)
-        log_rates = np.empty((len(positions), len(self.coefficients)))
-        for first in range(0, len(positions), _RATE_BLOCK):
-            design = np.asarray(
-                make_spline_predict_matrix(
-                    self.design_info, positions[first : first + _RATE_BLOCK]
-                ),
-                float,
-            )
-            log_rates[first : first + _RATE_BLOCK] = design @ self.coefficients.T
-        return np.maximum(log_rates, LOG_RATE_EPS_HZ)
-
     def ground_intensity(self, positions: np.ndarray) -> np.ndarray:
-        return cast(np.ndarray, np.exp(self._log_rates(positions)).sum(axis=1))
+        with _float64_jax():
+            ground = _in_blocks(
+                lambda block: self._likelihood.electrode_ground_intensity(
+                    self.model, self.electrode, block
+                ),
+                positions,
+            )
+        return ground + self.background_rate
 
     def conditional_mark_cdf(
         self,
@@ -641,7 +737,13 @@ class _RateMapMixtureElectrode:
         feature_order: Sequence[int] | np.ndarray | None,
     ) -> np.ndarray:
         gaussians = self.component_gaussians
-        log_rates = self._log_rates(positions)
+        with _float64_jax():
+            log_rates = np.asarray(
+                self._likelihood.electrode_component_log_rates(
+                    self.model, self.electrode, positions
+                ),
+                float,
+            )
 
         def log_weights(first: int, last: int) -> np.ndarray:
             return cast(
@@ -651,18 +753,27 @@ class _RateMapMixtureElectrode:
             )
 
         return self._conditional_cdf.transform(
-            marks, feature_order=feature_order, component_log_weights=log_weights
+            marks,
+            feature_order=feature_order,
+            component_log_weights=log_weights,
+            background=self.reference,
+            background_log_ratio=self._background_log_ratio(
+                np.exp(logsumexp(log_rates, axis=1))
+            ),
         )
 
     def bin_indices(self, positions: np.ndarray) -> np.ndarray:
         return _require_interior_bins(self.environment, positions, self.full_to_local)
 
     def log_intensity_at_bins(self, marks: np.ndarray) -> np.ndarray:
-        """``log sum_k lambda_k(b) g_k(m_i)``, shape (n_bins, n_marks)."""
-        return _log_matmul_exp(
-            self.log_rate_maps,
-            np.asarray(self.mixture.log_component_density(marks), float).T,
-        )
+        """``log(sum_k lambda_k(b) g_k(m_i) + beta q(m_i))``, shape (n_bins, n_marks)."""
+        with _float64_jax():
+            return cast(
+                np.ndarray,
+                self._likelihood.electrode_spike_log_intensities(
+                    self.model, self.electrode, marks, self._log_background(marks)
+                ).T,
+            )
 
     def time_integrated_mark_cdf(
         self,
@@ -675,6 +786,7 @@ class _RateMapMixtureElectrode:
         with np.errstate(divide="ignore"):
             log_time = np.log(time_in_bins)
         log_mass = logsumexp(log_time[:, None] + self.log_rate_maps, axis=0)
+        background, log_background_mass = self._time_integrated_background(time_in_bins)
         return _log_weighted_mixture_cdf(
             log_mass[gaussians.component] + gaussians.log_weights,
             gaussians.means,
@@ -682,6 +794,8 @@ class _RateMapMixtureElectrode:
             "full",
             marks,
             feature_order,
+            background,
+            log_background_mass,
         )
 
 
@@ -689,6 +803,7 @@ class MarkGLMElectrode(_RateMapMixtureElectrode):
     """Clusterless mark GLM: dense Gaussian mark components with GLM rate maps."""
 
     mixture: MarkMixture
+    _likelihood = clusterless_mark_glm
 
     def _component_gaussians(self) -> ComponentGaussians:
         # (m - mu) @ L is standard normal, so Sigma = (L L^T)^-1 = L^-T L^-1.
@@ -726,6 +841,7 @@ class ProbeMixtureElectrode(_RateMapMixtureElectrode):
     """
 
     mixture: ProbeMarkMixture
+    _likelihood = clusterless_probe_mixture
 
     def _component_gaussians(self) -> ComponentGaussians:
         mixture = self.mixture
@@ -790,51 +906,34 @@ def _log_weighted_mixture_cdf(
     covariance_type: str,
     marks: np.ndarray,
     feature_order: Sequence[int] | np.ndarray | None,
+    background: MarkReference | None = None,
+    log_background_mass: float = -np.inf,
 ) -> np.ndarray:
-    """Sequential CDFs of a mixture whose component weights are given as logs.
+    """Sequential CDFs of a mixture whose component masses are given as logs.
 
-    The weights stay in log space while the mixture is conditioned on each
-    mark. A component of tiny weight can dominate once the first marks are
-    observed, so only components of zero weight are dropped.
+    The masses stay in log space while the mixture is conditioned on each
+    mark. A component of tiny mass can dominate once the first marks are
+    observed, so only components of zero mass are dropped. A ``background``
+    density with log mass ``log_background_mass``, on the components' scale,
+    joins the mixture.
     """
     keep = ~np.isneginf(log_weights)
     log_weights = log_weights[keep]
     n_components = log_weights.size
+    # Full covariances regress on every coordinate: a block holds rows x
+    # components x coordinates residuals.
+    per_row = n_components * (means.shape[1] if covariance_type == "full" else 1)
     mixture = GaussianMixtureConditionalCDF(
         np.ones(n_components),
         means[keep],
         covariances[keep],
         covariance_type,
-        batch_size=max(1, min(128, 2**20 // max(n_components, 1))),
+        batch_size=max(1, min(128, _BLOCK_ELEMENTS // max(per_row, 1))),
     )
     return mixture.transform(
         marks,
         feature_order=feature_order,
-        component_log_weights=lambda first, last: np.broadcast_to(
-            log_weights, (last - first, n_components)
-        ),
+        component_log_weights=log_weights,
+        background=background,
+        background_log_ratio=log_background_mass - logsumexp(log_weights),
     )
-
-
-def _log_matmul_exp(log_a: np.ndarray, log_b: np.ndarray) -> np.ndarray:
-    """``log(exp(log_a) @ exp(log_b))`` in float64.
-
-    Rows of ``log_a`` and columns of ``log_b`` are shifted by their maxima
-    for a matrix product. An entry whose terms are all small relative to
-    both shifts underflows there, so entries whose shifted product is below
-    1e-250 are recomputed with log-sum-exp. Above it, terms lost to
-    underflow are below 1e-58 of the entry.
-    """
-    row_shift = log_a.max(axis=1)
-    row_shift = np.where(np.isfinite(row_shift), row_shift, 0.0)
-    column_shift = log_b.max(axis=0)
-    column_shift = np.where(np.isfinite(column_shift), column_shift, 0.0)
-    product = np.exp(log_a - row_shift[:, None]) @ np.exp(log_b - column_shift[None])
-    with np.errstate(divide="ignore"):
-        result = np.log(product) + row_shift[:, None] + column_shift[None]
-    rows, columns = np.nonzero(product < 1e-250)
-    block = max(1, 2**20 // max(log_a.shape[1], 1))
-    for first in range(0, rows.size, block):
-        row, column = rows[first : first + block], columns[first : first + block]
-        result[row, column] = logsumexp(log_a[row] + log_b[:, column].T, axis=1)
-    return cast(np.ndarray, result)

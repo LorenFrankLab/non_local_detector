@@ -17,16 +17,25 @@ References
    https://doi.org/10.1162/neco_a_01321
 """
 
+import operator
+import warnings
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any, NamedTuple, cast
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import scipy
 from numpy.typing import ArrayLike
 from scipy.special import logsumexp
 
+from non_local_detector._warnings import user_stacklevel
+from non_local_detector.discrete_state_transitions import _float64_jax
+from non_local_detector.exceptions import DataQualityWarning
 from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
 from non_local_detector.likelihoods.common import get_position_at_time
+from non_local_detector.likelihoods.mark_reference import MarkReference
 from non_local_detector.model_checking import _clusterless_models
 from non_local_detector.model_checking.conditional_marks import (
     GaussianMixtureConditionalCDF as GaussianMixtureConditionalCDF,
@@ -247,7 +256,7 @@ def _prepare_inputs(
 
 def _electrode_intensity(
     encoding_model: dict[str, Any],
-) -> Callable[[dict[str, Any], int], Any]:
+) -> Callable[[dict[str, Any], int, MarkReference | None], Any]:
     """Return the registered intensity builder of the algorithm that fitted the model."""
     supported = sorted(
         name
@@ -270,7 +279,7 @@ def _electrode_intensity(
         )
         raise ValueError(msg)
     return cast(
-        "Callable[[dict[str, Any], int], Any]",
+        "Callable[[dict[str, Any], int, MarkReference | None], Any]",
         getattr(_clusterless_models, record.electrode_intensity),
     )
 
@@ -317,9 +326,11 @@ def _refuse_unresolved_spikes(
             "occupancy density is below the encoding model's "
             "log_occupancy_threshold (1e-6 of its maximum over the place bins): "
             "the occupancy mixture does not resolve them, so the model gives "
-            "those spikes zero place intensity and no probability. Exclude "
-            "those spikes, or the periods when the animal was outside the "
-            "positions the encoding data covered, before testing the fit."
+            "those spikes zero place intensity and no probability. Pass the "
+            "detector's mark_reference to check the decoder's intensity, "
+            "whose background gives them probability, or exclude those "
+            "spikes, or the periods when the animal was outside the positions "
+            "the encoding data covered."
         )
         raise ValueError(msg)
 
@@ -333,6 +344,7 @@ def ircm_transform(
     spike_waveform_features: np.ndarray,
     *,
     feature_order: Sequence[int] | None = None,
+    mark_reference: MarkReference | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Interval-rescaling conditional mark distribution (IRCM) transform [1]_.
 
@@ -376,6 +388,13 @@ def ircm_transform(
     feature_order : sequence of int, optional
         The order in which mark features are conditioned; identity by default.
         Any order gives uniform points for the correct model.
+    mark_reference : MarkReference, optional
+        The electrode's background mark density, the detector's
+        ``mark_reference_[electrode]``. With it the checked intensity is the
+        decoder's, ``lambda(x, m) + beta q(m)`` with ``beta = RATE_EPS_HZ``,
+        and its ground intensity ``Lambda(x) + beta``. Without it the
+        background is left out, and spikes where the model's intensity is zero
+        are refused.
 
     Returns
     -------
@@ -389,17 +408,25 @@ def ircm_transform(
     The ground intensity is evaluated at the position samples and integrated
     as a piecewise-linear function of time. For clusterless diffusion the
     model, and so ``Lambda`` and ``f(m | x)``, is defined on the interior bins
-    and read at the bin containing the position. For the mark GLM and the
-    probe mixture each component's rate map is evaluated at the position, as
-    the local likelihood evaluates it (a position off the interior moves to
-    the nearest interior bin center).
+    and read at the bin containing the position. For the KDE, the GMM, the
+    mark GLM and the probe mixture the intensity is evaluated at the position,
+    as the local likelihood evaluates it (a position off the interior moves to
+    the nearest interior bin center). Ground intensities and component rates
+    come from the likelihood modules' own functions
+    (``electrode_ground_intensity``, ``electrode_component_log_rates``), in
+    float64 except where decoding fixes the precision (a KDE's and the
+    diffusion's ground intensity follow JAX's 64-bit mode, the probe
+    mixture's kernels are float32). The mark CDFs are computed in float64
+    with JAX on its default device (a GPU when one is available), whatever
+    JAX's 64-bit mode.
     """
     electrode_intensity = _electrode_intensity(encoding_model)
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
         encoding_model, position_time, position, spike_times, spike_waveform_features
     )
-    model = electrode_intensity(encoding_model, electrode)
-    _refuse_unresolved_spikes(model, spike_positions, binned=False)
+    model = electrode_intensity(encoding_model, electrode, mark_reference)
+    if mark_reference is None:
+        _refuse_unresolved_spikes(model, spike_positions, binned=False)
     ground = model.ground_intensity(positions)
     ground_at_spikes = model.ground_intensity(spike_positions)
     if not np.all(np.isfinite(ground_at_spikes) & (ground_at_spikes > 0)):
@@ -471,6 +498,7 @@ def mdci_transform(
     spike_waveform_features: np.ndarray,
     *,
     feature_order: Sequence[int] | None = None,
+    mark_reference: MarkReference | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Mark density conditional intensity (MDCI) transform [1]_.
 
@@ -513,6 +541,12 @@ def mdci_transform(
         The spikes' marks.
     feature_order : sequence of int, optional
         The order in which mark features are conditioned; identity by default.
+    mark_reference : MarkReference, optional
+        The electrode's background mark density, the detector's
+        ``mark_reference_[electrode]``. With it the checked intensity is the
+        decoder's, ``lambda(x, m) + beta q(m)`` with ``beta = RATE_EPS_HZ``.
+        Without it the background is left out, and spikes where the model's
+        intensity is zero are refused.
 
     Returns
     -------
@@ -528,14 +562,20 @@ def mdci_transform(
     the non-local likelihood does: the position at each sample is assigned to
     its bin, and the integrand is interpolated linearly in time between
     samples. The approximation error shrinks with the bin size relative to the
-    position bandwidth.
+    position bandwidth. The intensities at the bins are the non-local
+    likelihood's (``electrode_spike_log_intensities``); without
+    ``mark_reference`` a KDE's are repaired exactly in log space for every
+    spike, which is slower, since no background bounds the precision they
+    need. The mark CDFs are computed in float64 with JAX on its default device
+    (a GPU when one is available), whatever JAX's 64-bit mode.
     """
     electrode_intensity = _electrode_intensity(encoding_model)
     time, positions, spike_times, spike_positions, marks = _prepare_inputs(
         encoding_model, position_time, position, spike_times, spike_waveform_features
     )
-    model = electrode_intensity(encoding_model, electrode)
-    _refuse_unresolved_spikes(model, spike_positions, binned=True)
+    model = electrode_intensity(encoding_model, electrode, mark_reference)
+    if mark_reference is None:
+        _refuse_unresolved_spikes(model, spike_positions, binned=True)
     sample_bins = model.bin_indices(positions)
     total_time = _time_in_bins(time, sample_bins, model.n_bins, time[-1:])[0]
     with np.errstate(divide="ignore"):
@@ -638,6 +678,16 @@ def pearson_chi_squared_test(
     result : ChiSquaredUniformityResult
         Named tuple with the chi-square ``statistic``, its ``p_value``, the
         ``degrees_of_freedom`` and the ``n_bins_per_dim`` used.
+
+    Notes
+    -----
+    Only occupied sub-cubes are counted, so memory scales with the number of
+    points, not of sub-cubes. With fewer than five expected points per
+    sub-cube, as in many dimensions, the chi-square approximation of the
+    null distribution fails: once no two points share a sub-cube the
+    statistic is about ``M - n`` and ``p`` about 0.5 whatever the points,
+    and a few shared sub-cubes drive ``p`` toward zero. Below one expected
+    point per sub-cube it warns (``DataQualityWarning``).
     """
     samples = _unit_cube_samples(samples)
     n_samples, n_dims = samples.shape
@@ -645,15 +695,34 @@ def pearson_chi_squared_test(
         n_bins_per_dim = max(2, int(np.floor((n_samples / 5.0) ** (1.0 / n_dims))))
         while n_bins_per_dim > 2 and n_samples / n_bins_per_dim**n_dims < 5.0:
             n_bins_per_dim -= 1
+    msg = "n_bins_per_dim must be a positive integer"
+    try:
+        # A Python integer: a NumPy one would wrap around in many dimensions.
+        n_bins_per_dim = operator.index(n_bins_per_dim)
+    except TypeError as exc:
+        raise ValueError(msg) from exc
     if n_bins_per_dim < 1:
-        msg = "n_bins_per_dim must be a positive integer"
         raise ValueError(msg)
     n_cells = n_bins_per_dim**n_dims
     cell = np.minimum(np.floor(samples * n_bins_per_dim), n_bins_per_dim - 1)
-    flat = np.ravel_multi_index(cell.astype(int).T, (n_bins_per_dim,) * n_dims)
-    counts = np.bincount(flat, minlength=n_cells)
+    # Count only the occupied cells: there can be far more cells than points
+    # (2**32 at two bins per axis in 32 dimensions).
+    counts = np.unique(cell.astype(int), axis=0, return_counts=True)[1]
     expected = n_samples / n_cells
-    statistic = float(np.sum((counts - expected) ** 2) / expected)
+    if expected < 1.0:
+        warnings.warn(
+            f"{n_samples} points in {float(n_cells):.3g} sub-cubes, "
+            f"{expected:.2g} expected per sub-cube: the chi-square statistic is "
+            "then nearly fixed (M - n once no two points share a sub-cube) and "
+            "the test has no power. Test fewer coordinates at a time, or use "
+            "ks_uniformity_test.",
+            DataQualityWarning,
+            stacklevel=user_stacklevel(),
+        )
+    statistic = float(
+        (np.sum((counts - expected) ** 2) + (n_cells - counts.size) * expected**2)
+        / expected
+    )
     degrees_of_freedom = n_cells - 1
     return ChiSquaredUniformityResult(
         statistic,
@@ -672,24 +741,59 @@ class MultivariateKSResult(NamedTuple):
     n_simulations: int
 
 
+@partial(jax.jit, static_argnames="block_size")
+def _dominance_counts(
+    samples: jax.Array, block_size: int
+) -> tuple[jax.Array, jax.Array]:
+    """Points at or below, and strictly below, each point in every coordinate.
+
+    Parameters
+    ----------
+    samples : jax.Array, shape (n_samples, n_dims)
+        Points to compare.
+    block_size : int
+        Points compared with every point at once.
+
+    Returns
+    -------
+    at_or_below : jax.Array of int, shape (n_samples,)
+    below : jax.Array of int, shape (n_samples,)
+    """
+    n_samples = samples.shape[0]
+    n_blocks = -(-n_samples // block_size)
+    # Padding repeats the last point; its counts are discarded.
+    index = jnp.minimum(jnp.arange(n_blocks * block_size), n_samples - 1)
+    blocks = samples[index].reshape(n_blocks, block_size, samples.shape[1])
+
+    def count(points: jax.Array) -> tuple[jax.Array, jax.Array]:
+        at_or_below = jnp.sum(jnp.all(samples[None] <= points[:, None], axis=2), axis=1)
+        below = jnp.sum(jnp.all(samples[None] < points[:, None], axis=2), axis=1)
+        return at_or_below, below
+
+    at_or_below, below = jax.lax.map(count, blocks)
+    return at_or_below.reshape(-1)[:n_samples], below.reshape(-1)[:n_samples]
+
+
 def _multivariate_ks_statistic(samples: np.ndarray, block_size: int = 256) -> float:
     """Largest gap between the empirical and the uniform CDF at the samples.
 
     Evaluated at every sample point and just below it, where the empirical
     CDF jumps (Justel, Pena and Zamar 1997; Yousefi et al. 2020, Table 2).
+    The empirical CDF counts are compared in float64 on JAX's default
+    device.
     """
-    statistic = 0.0
-    for first in range(0, len(samples), block_size):
-        points = samples[first : first + block_size]
-        below_or_at = np.all(samples[None] <= points[:, None], axis=2).mean(axis=1)
-        below = np.all(samples[None] < points[:, None], axis=2).mean(axis=1)
-        uniform = np.prod(points, axis=1)
-        statistic = max(
-            statistic,
-            float(np.max(np.abs(below_or_at - uniform))),
-            float(np.max(np.abs(below - uniform))),
+    with _float64_jax():
+        at_or_below, below = _dominance_counts(
+            jnp.asarray(samples, dtype=float), min(block_size, len(samples))
         )
-    return statistic
+    n_samples = len(samples)
+    uniform = np.prod(samples, axis=1)
+    return float(
+        max(
+            np.max(np.abs(np.asarray(at_or_below) / n_samples - uniform)),
+            np.max(np.abs(np.asarray(below) / n_samples - uniform)),
+        )
+    )
 
 
 def multivariate_ks_test(

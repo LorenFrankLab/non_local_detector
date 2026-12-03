@@ -27,6 +27,7 @@ u, v = ircm_transform(
     held_out_position,
     held_out_spike_times[electrode],
     held_out_spike_waveform_features[electrode],
+    mark_reference=detector.mark_reference_[electrode],
 )
 points = np.column_stack((u, v))
 ks_uniformity_test(points).p_value  # one p-value per coordinate
@@ -79,12 +80,17 @@ at position `x`, and `f(m | x)` is a Gaussian mixture over marks:
   defines no marked point process to test.
 
 The transforms read which algorithm fitted the encoding model from its
-`algorithm` entry. The checked intensity is the encoding model's: it leaves
-out the background `beta q(m)` that the decoder adds to every spike's
-intensity (`beta = RATE_EPS_HZ`, a fixed floor of 5e-13 Hz).
+`algorithm` entry. With `mark_reference` (the detector's
+`mark_reference_[electrode]`) the checked intensity is the decoder's: the
+encoding model's plus the background `beta q(m)` that the decoder adds to
+every spike's intensity (`beta = RATE_EPS_HZ`, a fixed floor of 5e-13 Hz,
+and `q` the reference mark density). Without it the background is left out
+and the encoding model's own intensity is checked; spikes where that
+intensity is zero, such as a GMM's unresolved positions, then raise.
 
-All intensities and CDFs come from the stored encoding model, in float64
-NumPy and log space. Mixture weights stay in log space while the mixture is
+The intensities come from the likelihood modules' own functions, as decoding
+computes them; the mark CDFs are computed from the stored encoding model in
+float64 and log space. Mixture weights stay in log space while the mixture is
 conditioned on each mark, so a component that is unlikely at a position
 still counts when the observed marks favor it. Positions are interpolated to
 the spike times and linearized for track graphs as during fitting.
