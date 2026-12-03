@@ -1499,6 +1499,7 @@ def fit_poisson_regressions(
     exposure = jnp.asarray(np.pad(weights, (0, padding)))
     penalized = np.ones(n_coefficients)
     penalized[0] = 0.0
+    diagonal = np.arange(n_coefficients)
 
     def evaluate(
         coefficients: np.ndarray, *, with_hessian: bool = True
@@ -1544,10 +1545,11 @@ def fit_poisson_regressions(
         ) / weight_sum
         if data_hessian is None:
             return loss, gradient, None
-        hessian = (
-            np.asarray(data_hessian, dtype=np.float64)
-            + 2 * l2_penalty * np.diag(penalized)
-        ) / weight_sum
+        # In place: the (n_cells, n_coefficients, n_coefficients) arrays are
+        # the largest of the fit, and the penalty touches only the diagonal.
+        hessian = np.asarray(data_hessian, dtype=np.float64)
+        hessian[:, diagonal, diagonal] += 2 * l2_penalty * penalized
+        hessian /= weight_sum
         return loss, gradient, hessian
 
     def loss_change(coefficients: np.ndarray, step: np.ndarray) -> np.ndarray:
@@ -1632,7 +1634,9 @@ def fit_poisson_regressions(
             break
         hessian = cast(np.ndarray, hessian)  # summed whenever a step remains
         try:
-            direction = -np.linalg.solve(hessian[active], gradient[active][..., None])[
+            # Without a copy of the Hessian when every cell is still active.
+            active_hessian = hessian if active.all() else hessian[active]
+            direction = -np.linalg.solve(active_hessian, gradient[active][..., None])[
                 ..., 0
             ]
         except np.linalg.LinAlgError:
