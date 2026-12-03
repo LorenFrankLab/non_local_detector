@@ -152,6 +152,9 @@ __all__ = [
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
+# Spikes per block of the device position-free responsibilities (bounds the
+# float64 (block, n_components, n_channels) workspace).
+_POSITION_FREE_BLOCK = 8192
 # Spikes per chunk of the device position-cell counts: each chunk's
 # responsibilities are summed into its own few cells with a one-hot product.
 _COUNT_CHUNK = 512
@@ -3181,7 +3184,17 @@ def _position_free_responsibilities(
     -------
     responsibilities : np.ndarray, shape (n_spikes, n_components)
         Rows sum to each spike's signal share.
+
+    Notes
+    -----
+    On an accelerator the densities are computed there, in float64 as on the
+    host (``_position_free_responsibilities_device``); the two agree to
+    float64 rounding.
     """
+    if _default_device_is_accelerator():
+        return _position_free_responsibilities_device(
+            mixture, marks_whitened, log_mean_rate, log_background
+        )
     log_joint = (
         _log_component_density_whitened(mixture, marks_whitened)
         + np.log(np.maximum(mixture.weights, 1e-300))[None, :]
@@ -3189,6 +3202,119 @@ def _position_free_responsibilities(
     )
     log_total = np.logaddexp(logsumexp(log_joint, axis=1), log_background)
     return cast(np.ndarray, np.exp(log_joint - log_total[:, None]))
+
+
+def _default_device_is_accelerator() -> bool:
+    """Whether JAX's default device is an accelerator."""
+    return bool(jax.devices()[0].platform != "cpu")
+
+
+@partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
+def _position_free_responsibilities_block(
+    marks: jax.Array,
+    means: jax.Array,
+    basis: jax.Array,
+    basis_variances: jax.Array,
+    support_indices: jax.Array,
+    support_mask: jax.Array,
+    noise_variance: jax.Array,
+    background_mean: jax.Array,
+    log_det_whitener: jax.Array,
+    log_weights: jax.Array,
+    log_mean_rate: jax.Array,
+    log_background: jax.Array,
+    *,
+    all_full_support: bool,
+    tail_df: float | None,
+) -> jax.Array:
+    """Compute one block of ``_position_free_responsibilities``.
+
+    In float64 when called inside ``_float64_context()`` with float64 inputs.
+    """
+    log_density = _woodbury_log_density(
+        marks,
+        means,
+        basis,
+        basis_variances,
+        support_indices,
+        support_mask,
+        noise_variance,
+        background_mean,
+        jnp.ones(means.shape[0], dtype=bool),
+        all_full_support=all_full_support,
+        tail_df=tail_df,
+    )
+    log_joint = log_density + log_det_whitener + log_weights[None, :] + log_mean_rate
+    log_total = jnp.logaddexp(
+        jax.scipy.special.logsumexp(log_joint, axis=1), log_background
+    )
+    return jnp.exp(log_joint - log_total[:, None])
+
+
+def _position_free_responsibilities_device(
+    mixture: ProbeMarkMixture,
+    marks_whitened: np.ndarray,
+    log_mean_rate: float,
+    log_background: np.ndarray,
+) -> np.ndarray:
+    """``_position_free_responsibilities`` computed in float64 on the device.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        The electrode's mark mixture.
+    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
+        Marks as ``mixture.whiten_marks`` returns them.
+    log_mean_rate : float
+        Log mean rate of the electrode, in Hz.
+    log_background : np.ndarray, shape (n_spikes,)
+        Each spike's background log intensity ``log beta + log q(m)``.
+
+    Returns
+    -------
+    responsibilities : np.ndarray, shape (n_spikes, n_components)
+    """
+    n_spikes = len(marks_whitened)
+    block = min(_POSITION_FREE_BLOCK, max(n_spikes, 1))
+    n_padded = -(-n_spikes // block) * block
+    with _float64_context():
+        parameters = [
+            jnp.asarray(value, dtype=jnp.float64)
+            for value in (
+                mixture.means,
+                mixture.basis,
+                mixture.basis_variances,
+            )
+        ]
+        support = (
+            jnp.asarray(mixture.support_indices, dtype=jnp.int32),
+            jnp.asarray(mixture.support_mask),
+        )
+        noise = [
+            jnp.asarray(value, dtype=jnp.float64)
+            for value in (
+                mixture.noise_variance,
+                mixture.background_mean,
+                mixture.log_det_whitener,
+                np.log(np.maximum(mixture.weights, 1e-300)),
+                log_mean_rate,
+            )
+        ]
+        marks = pad_rows(np.asarray(marks_whitened, dtype=np.float64), n_padded)
+        background = pad_rows(np.asarray(log_background, dtype=np.float64), n_padded)
+        parts = [
+            _position_free_responsibilities_block(
+                jnp.asarray(marks[start : start + block]),
+                *parameters,
+                *support,
+                *noise,
+                jnp.asarray(background[start : start + block]),
+                all_full_support=mixture.all_full_support,
+                tail_df=mixture.tail_df,
+            )
+            for start in range(0, n_padded, block)
+        ]
+        return np.concatenate([np.asarray(part) for part in parts])[:n_spikes]
 
 
 class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel):
