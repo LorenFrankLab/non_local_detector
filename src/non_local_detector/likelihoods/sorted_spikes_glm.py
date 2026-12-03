@@ -1216,7 +1216,7 @@ _GLM_MAX_STEP_HALVINGS = 30
 _GLM_BLOCK_BYTES = 256 * 2**20
 
 
-@partial(jax.jit, static_argnames=("block_rows",))
+@partial(jax.jit, static_argnames=("block_rows", "with_hessian"))
 def _poisson_regression_sums(
     design_matrix: jax.Array,
     spikes: jax.Array,
@@ -1225,7 +1225,8 @@ def _poisson_regression_sums(
     rate_floor: float | jax.Array,
     *,
     block_rows: int,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+    with_hessian: bool = True,
+) -> tuple[jax.Array, jax.Array, jax.Array | None]:
     """Per-cell sums over rows of the Poisson data term and its derivatives.
 
     Parameters
@@ -1243,6 +1244,9 @@ def _poisson_regression_sums(
         Lower bound applied to the rate ``exp(design_matrix @ coefficients)``.
     block_rows : int
         Number of rows processed per block.
+    with_hessian : bool, optional
+        Whether to sum the Hessian too, by default True. Without it, the
+        returned Hessian is None.
 
     Returns
     -------
@@ -1251,16 +1255,16 @@ def _poisson_regression_sums(
         ``rate = max(exp(design_matrix @ coefficients), rate_floor)``.
     gradient : jax.Array, shape (n_cells, n_coefficients)
         Gradient of the data term.
-    hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+    hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients), or None
         ``sum_i weights_i * rate_i * x_i x_i^T`` over unfloored rows, the
-        negated Hessian of the data term.
+        negated Hessian of the data term; None without ``with_hessian``.
     """
     highest = jax.lax.Precision.HIGHEST
     n_cells, n_coefficients = coefficients.shape
 
     def add_block(
-        block: jax.Array, sums: tuple[jax.Array, jax.Array, jax.Array]
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        block: jax.Array, sums: tuple[jax.Array, ...]
+    ) -> tuple[jax.Array, ...]:
         start = block * block_rows
         X = jax.lax.dynamic_slice_in_dim(design_matrix, start, block_rows)
         y = jax.lax.dynamic_slice_in_dim(spikes, start, block_rows, axis=1)
@@ -1270,23 +1274,24 @@ def _poisson_regression_sums(
         rate = jnp.where(above_floor, unfloored, rate_floor)
         data = jnp.sum(jax.scipy.special.xlogy(y, rate) - w * rate, axis=1)
         residual = jnp.where(above_floor, y - w * rate, 0.0)
+        new = (sums[0] + data, sums[1] + jnp.matmul(residual, X, precision=highest))
+        if not with_hessian:
+            return new
         curvature = jnp.where(above_floor, w * rate, 0.0)
         return (
-            sums[0] + data,
-            sums[1] + jnp.matmul(residual, X, precision=highest),
+            *new,
             sums[2] + jnp.einsum("cb,bp,bq->cpq", curvature, X, X, precision=highest),
         )
 
     dtype = design_matrix.dtype
-    sums = (
+    sums: tuple[jax.Array, ...] = (
         jnp.zeros(n_cells, dtype),
         jnp.zeros((n_cells, n_coefficients), dtype),
-        jnp.zeros((n_cells, n_coefficients, n_coefficients), dtype),
     )
-    return cast(
-        tuple[jax.Array, jax.Array, jax.Array],
-        jax.lax.fori_loop(0, design_matrix.shape[0] // block_rows, add_block, sums),
-    )
+    if with_hessian:
+        sums = (*sums, jnp.zeros((n_cells, n_coefficients, n_coefficients), dtype))
+    sums = jax.lax.fori_loop(0, design_matrix.shape[0] // block_rows, add_block, sums)
+    return sums[0], sums[1], sums[2] if with_hessian else None
 
 
 @partial(jax.jit, static_argnames=("block_rows",))
@@ -1496,14 +1501,16 @@ def fit_poisson_regressions(
     penalized[0] = 0.0
 
     def evaluate(
-        coefficients: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        coefficients: np.ndarray, *, with_hessian: bool = True
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
         """Evaluate the penalized negative log likelihood and its derivatives.
 
         Parameters
         ----------
         coefficients : np.ndarray, shape (n_cells, n_coefficients)
             Coefficients at which to evaluate.
+        with_hessian : bool, optional
+            Whether to compute the Hessian, by default True.
 
         Returns
         -------
@@ -1511,30 +1518,36 @@ def fit_poisson_regressions(
             Penalized negative log likelihood per unit of total weight.
         gradient : np.ndarray, shape (n_cells, n_coefficients)
             Its gradient, per unit of total weight.
-        hessian : np.ndarray, shape (n_cells, n_coefficients, n_coefficients)
-            Its Hessian, per unit of total weight.
+        hessian : np.ndarray, shape (n_cells, n_coefficients, n_coefficients), or None
+            Its Hessian, per unit of total weight; None without
+            ``with_hessian``.
         """
-        data, data_gradient, data_hessian = (
-            np.asarray(value, dtype=np.float64)
-            for value in _poisson_regression_sums(
-                design,
-                counts,
-                exposure,
-                jnp.asarray(coefficients, dtype=jnp.float32),
-                rate_floor,
-                block_rows=block_rows,
-            )
+        data, data_gradient, data_hessian = _poisson_regression_sums(
+            design,
+            counts,
+            exposure,
+            jnp.asarray(coefficients, dtype=jnp.float32),
+            rate_floor,
+            block_rows=block_rows,
+            with_hessian=with_hessian,
         )
         # The penalty is on the total log likelihood, so its weight against the
         # data does not grow with the exposure. Dividing both by the exposure
         # keeps the gradient tolerances per second of exposure.
         loss = (
-            -data + l2_penalty * np.sum(penalized * coefficients**2, axis=1)
+            -np.asarray(data, dtype=np.float64)
+            + l2_penalty * np.sum(penalized * coefficients**2, axis=1)
         ) / weight_sum
         gradient = (
-            -data_gradient + 2 * l2_penalty * penalized * coefficients
+            -np.asarray(data_gradient, dtype=np.float64)
+            + 2 * l2_penalty * penalized * coefficients
         ) / weight_sum
-        hessian = (data_hessian + 2 * l2_penalty * np.diag(penalized)) / weight_sum
+        if data_hessian is None:
+            return loss, gradient, None
+        hessian = (
+            np.asarray(data_hessian, dtype=np.float64)
+            + 2 * l2_penalty * np.diag(penalized)
+        ) / weight_sum
         return loss, gradient, hessian
 
     def loss_change(coefficients: np.ndarray, step: np.ndarray) -> np.ndarray:
@@ -1575,10 +1588,12 @@ def fit_poisson_regressions(
         )
         return cast(np.ndarray, (-data_change + penalty_change) / weight_sum)
 
-    loss, gradient, hessian = evaluate(coefficients)
+    n_steps = GLM_MAX_NEWTON_STEPS if max_steps is None else max_steps
+    # A Hessian is summed only where a Newton step may follow: the last
+    # evaluation's would never be used.
+    loss, gradient, hessian = evaluate(coefficients, with_hessian=n_steps > 0)
     active = np.ones(n_cells, dtype=bool)
     singular_cells: set[int] = set()
-    n_steps = GLM_MAX_NEWTON_STEPS if max_steps is None else max_steps
     if initial_coefficients is not None and n_steps > 0:
         # Warm-starting a cell whose previous fit sat at the rate floor (e.g. a
         # zero-spike EM component with beta = [log(rate_floor), 0, ...]) places
@@ -1607,12 +1622,15 @@ def fit_poisson_regressions(
                 coefficients[do_reset] = cold_coefficients[do_reset]
                 loss[do_reset] = cold_loss[do_reset]
                 gradient[do_reset] = cold_grad[do_reset]
-                hessian[do_reset] = cold_hess[do_reset]
-    for _ in range(n_steps):
+                cast(np.ndarray, hessian)[do_reset] = cast(np.ndarray, cold_hess)[
+                    do_reset
+                ]
+    for step_index in range(n_steps):
         gradient_norm = np.max(np.abs(gradient), axis=1)
         active &= np.isfinite(loss) & (gradient_norm > GLM_GRADIENT_TOL)
         if not active.any():
             break
+        hessian = cast(np.ndarray, hessian)  # summed whenever a step remains
         try:
             direction = -np.linalg.solve(hessian[active], gradient[active][..., None])[
                 ..., 0
@@ -1660,7 +1678,9 @@ def fit_poisson_regressions(
             step[~accepted] *= 0.5
         # A cell no step can improve has reached the precision limit.
         active[np.flatnonzero(active)[~accepted]] = False
-        loss, gradient, hessian = evaluate(coefficients)
+        loss, gradient, hessian = evaluate(
+            coefficients, with_hessian=step_index + 1 < n_steps
+        )
 
     if singular_cells:
         cells = sorted(singular_cells)
