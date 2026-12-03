@@ -128,13 +128,14 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
     RateMapBasis,
+    StencilDesign,
     TensorSplineBasis,
     TrackGraphBasis,
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
-    make_spline_predict_matrix,
     prepare_rate_map_basis,
+    rate_map_design,
 )
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
@@ -3520,13 +3521,15 @@ def _padded_probe_electrode(
     )
 
 
-def _expected_rate(design: jax.Array, model: _PaddedProbeElectrode) -> jax.Array:
+def _expected_rate(
+    design: jax.Array | StencilDesign, model: _PaddedProbeElectrode
+) -> jax.Array:
     """Sum the floored component rates at each design row, in Hz.
 
     Parameters
     ----------
-    design : jax.Array, shape (n_rows, n_basis)
-        Rate-map basis at the positions, float32.
+    design : jax.Array, shape (n_rows, n_basis), or StencilDesign
+        Rate-map basis at the positions (``rate_map_design``), float32.
     model : _PaddedProbeElectrode
         The electrode's padded terms.
 
@@ -3534,10 +3537,8 @@ def _expected_rate(design: jax.Array, model: _PaddedProbeElectrode) -> jax.Array
     -------
     rate : jax.Array, shape (n_rows,)
     """
-    return cast(
-        jax.Array,
-        glm_rates(design, model.coefficients) @ model.is_component.astype(design.dtype),
-    )
+    rates = glm_rates(design, model.coefficients)
+    return cast(jax.Array, rates @ model.is_component.astype(rates.dtype))
 
 
 def _local_log_rates(
@@ -3571,14 +3572,10 @@ def _local_log_rates(
     """
     return jnp.log(
         glm_rates(
-            jnp.asarray(
-                pad_rows(
-                    make_spline_predict_matrix(
-                        emission_design_info,
-                        snap_off_track_positions(positions, environment),
-                    ),
-                    n_rows,
-                ),
+            rate_map_design(
+                emission_design_info,
+                snap_off_track_positions(positions, environment),
+                n_rows,
                 dtype=jnp.float32,
             ),
             model.coefficients,
@@ -4038,9 +4035,8 @@ def predict_clusterless_probe_mixture_log_likelihood(
             ),
             environment,
         )
-        row_design = jnp.asarray(
-            make_spline_predict_matrix(emission_design_info, row_position),
-            dtype=jnp.float32,
+        row_design = rate_map_design(
+            emission_design_info, row_position, dtype=jnp.float32
         )
         expected_rate = jnp.zeros((n_rows,), dtype=jnp.float32)
         log_likelihood = jnp.zeros((n_rows,), dtype=jnp.float32)
@@ -4336,11 +4332,12 @@ def electrode_ground_intensity(
         Hz.
     """
     model, _ = _electrode_model(encoding_model, electrode)
-    design = make_spline_predict_matrix(
+    design = rate_map_design(
         encoding_model["emission_design_info"],
         snap_off_track_positions(np.asarray(positions), encoding_model["environment"]),
+        dtype=jnp.float32,
     )
-    return np.asarray(_expected_rate(jnp.asarray(design, dtype=jnp.float32), model))
+    return np.asarray(_expected_rate(design, model))
 
 
 def electrode_component_log_rates(
