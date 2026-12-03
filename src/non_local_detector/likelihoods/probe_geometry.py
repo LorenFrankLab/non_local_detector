@@ -151,10 +151,7 @@ def validate_noise_covariance(
     referenced recording (whose channels sum to zero), would make the
     likelihood depend on rounding noise, so the condition number (largest
     over smallest eigenvalue) must be at most ``MAX_NOISE_CONDITION_NUMBER``
-    (1e6). Measured single-reference covariances of 26-32-contact shanks have
-    condition numbers of 127-874. At 1e6, rounding the marks to float32 moves
-    a whitened Gaussian log density by at most about 7e-4 nats per spike in
-    simulation.
+    (1e6).
 
     Parameters
     ----------

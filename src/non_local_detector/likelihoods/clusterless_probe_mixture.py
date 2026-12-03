@@ -50,7 +50,7 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -72,6 +72,7 @@ from non_local_detector.exceptions import (
     ParameterWarning,
     ValidationError,
 )
+from non_local_detector.likelihoods import rate_map_prior
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
@@ -129,6 +130,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
+    _validate_penalty_matrix,
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
@@ -161,8 +163,6 @@ _CANDIDATE_GATHER_ELEMENTS = 1 << 22
 # Minimum responsibility mass before a component keeps its previous parameters
 # during intermediate EM iterations.
 _MIN_RESPONSIBILITY_MASS = 1e-8
-# Default low-rank covariance rank per component on local support.
-DEFAULT_COVARIANCE_RANK = 4
 # Electrodes with more channels than this get a warning when fit without
 # measured noise covariances. On tetrodes (4 channels) every component's full
 # covariance spans all channels and the fit matched the mark GLM (j16: 87.3
@@ -2320,6 +2320,8 @@ class _EMRun:
         init_kwargs: dict[str, Any],
         emission_knot_spacing: float,
         log_rate_prior_std: float,
+        log_rate_smoothness_length: float | Literal["reml"] | None,
+        log_rate_smoothness_std: float | None,
         rate_map_basis: RateMapBasis,
         n_rate_map_modes: int | None,
         covariance_rank: int | None,
@@ -2331,6 +2333,9 @@ class _EMRun:
         self.covariance_rank = covariance_rank
         self.mark_reg_covar = mark_reg_covar
         weight_sum = float(exposure_weights.sum())
+        # With "reml" the prior is selected on the iteration-0 rate maps
+        # (``start``); until then the basis carries the ridge.
+        reml = rate_map_prior.is_reml(log_rate_smoothness_length)
         self.prepared = prepare_rate_map_basis(
             environment,
             environment.place_bin_edges_,
@@ -2339,8 +2344,17 @@ class _EMRun:
             exposure_weights[support.indices],
             emission_knot_spacing=emission_knot_spacing,
             log_rate_prior_std=log_rate_prior_std,
+            log_rate_smoothness_length=(
+                None if reml else cast("float | None", log_rate_smoothness_length)
+            ),
+            log_rate_smoothness_std=log_rate_smoothness_std,
             rate_map_basis=rate_map_basis,
             n_rate_map_modes=n_rate_map_modes,
+        )
+        self._environment = environment
+        self._reml_prior_std = log_rate_prior_std if reml else None
+        self.log_rate_prior_selection: rate_map_prior.LogRatePriorSelection | None = (
+            None
         )
 
         self.mark_mixtures: list[ProbeMarkMixture | None] = []
@@ -2492,6 +2506,8 @@ class _EMRun:
         # Iteration 0: exact two-stage fit (position-free mark responsibilities,
         # identical on both bracketing endpoints).
         init_resp = [(r0, r0) for _, _, r0, _, _ in initial]
+        if self._reml_prior_std is not None and self.fitted:
+            self._select_log_rate_prior(init_resp)
         self._fit_rate_maps(init_resp, warm_start=False, max_steps=None, warn=True)
         self.train_log_likelihood: list[float] = []
         self.validation_nats: list[float] = []
@@ -2554,6 +2570,44 @@ class _EMRun:
             )
         zeros = np.zeros(len(left), dtype=np.int64)
         return zeros, zeros
+
+    def _select_log_rate_prior(
+        self, responsibilities: list[tuple[np.ndarray, np.ndarray]]
+    ) -> None:
+        """Select the smoothness prior by REML and fix it for the rest of EM.
+
+        The prior is chosen once, from the soft counts of ``responsibilities``,
+        so every M-step refits under the same penalty and the generalized-EM
+        objective stays fixed.
+        """
+        cell_counts = _soft_cell_counts(
+            self.events,
+            responsibilities,
+            self.prepared.sample_cells,
+            self.prepared.n_position_cells,
+        )
+        selection = rate_map_prior.select_log_rate_prior(
+            self.prepared,
+            self._environment,
+            cell_counts,
+            cast(float, self._reml_prior_std),
+        )
+        predict_matrix = np.asarray(self.prepared.emission_predict_matrix)
+        penalty_matrix = _validate_penalty_matrix(
+            rate_map_prior.rate_map_penalty_matrix(
+                self.prepared.emission_design_info,
+                self._environment,
+                predict_matrix,
+                selection.log_rate_smoothness_length,
+                cast(float, self._reml_prior_std),
+                selection.log_rate_smoothness_std,
+            ),
+            predict_matrix.shape[1],
+        )
+        self.prepared = dataclasses.replace(
+            self.prepared, penalty_matrix=penalty_matrix, l2_penalty=0.0
+        )
+        self.log_rate_prior_selection = selection
 
     def _fit_rate_maps(
         self,
@@ -2626,10 +2680,8 @@ class _EMRun:
             np.asarray(self.cell_rates, dtype=np.float64).sum(axis=1)
             @ np.asarray(self.prepared.cell_exposure, dtype=np.float64)
         )
-        l2_term = self.prepared.l2_penalty * float(
-            np.sum(np.asarray(self.coefficients[:, 1:], dtype=np.float64) ** 2)
-        )
-        penalized_ll = spike_ll - expected_count - l2_term
+        penalty = self.prepared.coefficient_penalty(self.coefficients)
+        penalized_ll = spike_ll - expected_count - penalty
         self.train_log_likelihood.append(
             penalized_ll / max(self.total_spike_weight, 1.0)
         )
@@ -2909,9 +2961,9 @@ def fit_clusterless_probe_mixture_encoding_model(
     noise_covariances: Sequence[ArrayLike | None] | None = None,
     neighborhood_radius: float | None = None,
     max_local_channels: int | None = DEFAULT_MAX_LOCAL_CHANNELS,
-    covariance_rank: int | None = DEFAULT_COVARIANCE_RANK,
+    covariance_rank: int | None = None,
     tail_df: float | None = None,
-    n_mark_components: int = 32,
+    n_mark_components: int = 64,
     mark_weight_concentration: float | None = None,
     mark_reg_covar: float = DEFAULT_GMM_REG_COVAR,
     mark_fit_max_spikes: int = 20_000,
@@ -2925,6 +2977,8 @@ def fit_clusterless_probe_mixture_encoding_model(
     em_glm_steps: int = 2,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
@@ -2957,12 +3011,8 @@ def fit_clusterless_probe_mixture_encoding_model(
         ``shank_order`` names the shank of each electrode (required for more
         than one shank), or None (dense full-group support: every component
         spans every channel). Coordinates are in micrometers. Local supports
-        are what keep the fit affordable on very many contacts, but they cost
-        information where full support is affordable: on a 31-contact polymer
-        shank with 26-40 um pitch and measured noise covariances, full support
-        (None) scored 4.8 and 2.9 nats/s more than the default 260 um radius
-        (with the 16-contact ``max_local_channels`` cap, which bound on the
-        26 um shanks) on two held-out blocks (64 components, full covariance).
+        keep the fit affordable on very many contacts but cost some position
+        information where full support is affordable.
     noise_covariances : sequence of array_like or None, or None, optional
         Optional per-electrode measured channel noise covariance matrices (each
         shape ``(n_channels, n_channels)`` SPD with condition number at most
@@ -2972,36 +3022,26 @@ def fit_clusterless_probe_mixture_encoding_model(
         of each referenced group or regularize the covariance. Effectively
         required for multi-contact shanks: without it the shared residual
         variance is learned from the spikes and absorbs correlated noise and
-        neighbouring units' amplitudes. On a 31-contact polymer shank the fit
-        without it lost 4.0 nats/s of held-out information to
-        ``clusterless_mark_glm``, and with covariances measured from
-        spike-free samples it gained 10.9-20.7 nats/s, so a fit warns
-        (``ParameterWarning``, once) when an electrode with more than 4
-        channels has none.
+        neighbouring units' amplitudes, so a fit warns (``ParameterWarning``,
+        once) when an electrode with more than 4 channels has none.
     neighborhood_radius : float or None, optional
         Physical contact radius for each component's local support ``S_k``, in
         micrometers. By default None (260 um, ``DEFAULT_NEIGHBORHOOD_RADIUS_UM``),
-        a physical distance rather than a multiple of the pitch. On the shank
-        above, the no-geometry fit drew its position information from within
-        about 130 um of each component's peak; 3x the pitch (78 um at 26 um)
-        cost 17-22 nats/s against full support, 200 um 6-9 and 260 um 3-5
-        (``max_local_channels`` at its default of 16 contacts, which bound at
-        260 um on the 26 um shanks).
+        a physical distance rather than a multiple of the pitch.
     max_local_channels : int or None, optional
         Maximum contacts in each component's local support ``S_k``, by default
         16. None keeps all contacts within ``neighborhood_radius``.
     covariance_rank : int or None, optional
-        Low-rank factor dimension ``r`` per component on ``S_k``, by default 4.
-        An integer keeps the factor-analysis form ``Sigma_k = Psi + U_k
-        U_k^T`` with rank ``min(r, len(S_k))``, so on ``S_k`` the covariance
-        is never below the shared residual variance ``Psi``. None gives each
-        component an unconstrained full covariance on ``S_k``, floored only at
-        ``mark_reg_covar`` (1.0 in whitened units). The two agree when every
-        component spans every channel (no ``contact_positions``, or a
-        tetrode) and ``r`` is at least the channel count: both then fit the
-        unconstrained full covariance. On local supports, ``r >= len(S_k)``
-        keeps all ``len(S_k)`` factors but also the ``Psi`` floor, so it does
-        not behave like None.
+        None (the default) gives each component an unconstrained full
+        covariance on ``S_k``, floored only at ``mark_reg_covar`` (1.0 in
+        whitened units). An integer ``r`` keeps the factor-analysis form
+        ``Sigma_k = Psi + U_k U_k^T`` with rank ``min(r, len(S_k))``, so on
+        ``S_k`` the covariance is never below the shared residual variance
+        ``Psi``. The two agree when every component spans every channel (no
+        ``contact_positions``, or a tetrode) and ``r`` is at least the
+        channel count: both then fit the unconstrained full covariance. On
+        local supports, ``r >= len(S_k)`` keeps all ``len(S_k)`` factors but
+        also the ``Psi`` floor, so it does not behave like None.
     tail_df : float or None, optional
         Experimental. Heavy-tail degrees of freedom (must be strictly
         ``> 3.0`` when set, e.g. ``4.0``-``8.0``). When None (default), uses
@@ -3011,11 +3051,9 @@ def fit_clusterless_probe_mixture_encoding_model(
         spike collisions, and overlapping MUA, while preserving exact
         normalization and exponential ``No-Spike`` tail dominance on every
         ray. A finite scale mixture is not a Student-t: its far tails are
-        Gaussian (those of its widest scale). On real data ``tail_df=5``
-        lowered held-out information on both datasets tried (by 7.2 nats/s on
-        a 31-contact polymer probe and 2.6 nats/s on tetrodes).
+        Gaussian (those of its widest scale).
     n_mark_components : int, optional
-        Initial components per electrode, by default 32. Without tiling it
+        Initial components per electrode, by default 64. Without tiling it
         is an upper bound. With ``contact_positions`` an electrode wider than
         one local neighborhood is split into probe tiles, and the components
         are distributed across the tiles with spikes in proportion to their
@@ -3065,6 +3103,28 @@ def fit_clusterless_probe_mixture_encoding_model(
     log_rate_prior_std : float, optional
         Prior SD (nats) of each component's log-rate deviation from baseline,
         by default ``GLM_LOG_RATE_PRIOR_STD``.
+    log_rate_smoothness_length : float, optional
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each component's log-rate map, added to the ridge the fit uses
+        without it, by default None (the ridge alone). The ridge, set by
+        ``log_rate_prior_std``, pulls a map toward its baseline where no data
+        constrain it; the Whittle-Matern term, with marginal SD
+        ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
+        about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
+        ``ell`` in 2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        Every EM refit of the rate maps uses it and the EM objective
+        subtracts it. ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by
+        restricted maximum likelihood, pooled over components, with
+        ``log_rate_prior_std`` the scale of an exponential prior on the SD
+        (see
+        :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`),
+        once per EM run on its iteration-0 rate maps; the selection then stays
+        fixed through EM and is recorded in ``em_diagnostics``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
         or more without a track graph and ``"spline"`` otherwise (on a track
@@ -3114,6 +3174,12 @@ def fit_clusterless_probe_mixture_encoding_model(
     validate_positive_int("em_glm_steps", em_glm_steps)
     validate_positive_int("covariance_rank", covariance_rank, allow_none=True)
     tail_df = _validate_tail_df(tail_df)
+    rate_map_prior.validate_penalty_options(
+        None,
+        log_rate_smoothness_length,
+        allow_reml=True,
+        log_rate_smoothness_std=log_rate_smoothness_std,
+    )
     validate_positive_int("max_local_channels", max_local_channels, allow_none=True)
     n_em_iterations = _validate_nonnegative_int("n_em_iterations", n_em_iterations)
     em_validation_blocks = _validate_nonnegative_int(
@@ -3235,6 +3301,8 @@ def fit_clusterless_probe_mixture_encoding_model(
         "init_kwargs": init_kwargs,
         "emission_knot_spacing": emission_knot_spacing,
         "log_rate_prior_std": log_rate_prior_std,
+        "log_rate_smoothness_length": log_rate_smoothness_length,
+        "log_rate_smoothness_std": log_rate_smoothness_std,
         "rate_map_basis": default_rate_map_basis(rate_map_basis, environment),
         "n_rate_map_modes": n_rate_map_modes,
         "covariance_rank": covariance_rank,
@@ -3402,6 +3470,15 @@ def fit_clusterless_probe_mixture_encoding_model(
     else:
         summed_gpi = np.zeros(len(interior_place_bin_centers), dtype=np.float32)
 
+    em_diagnostics: dict[str, Any] = {
+        "n_iterations": int(actual_iterations),
+        "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
+        "validation_log_likelihood": [float(v) for v in validation_trace],
+    }
+    if full_run.log_rate_prior_selection is not None:
+        em_diagnostics["log_rate_prior_selection"] = (
+            full_run.log_rate_prior_selection._asdict()
+        )
     return {
         "algorithm": "clusterless_probe_mixture",
         "environment": environment,
@@ -3418,11 +3495,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "disable_progress_bar": disable_progress_bar,
         "rate_units": "Hz",
         "encoding_exposure_seconds": float(exposure_weights.sum()),
-        "em_diagnostics": {
-            "n_iterations": int(actual_iterations),
-            "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
-            "validation_log_likelihood": [float(v) for v in validation_trace],
-        },
+        "em_diagnostics": em_diagnostics,
     }
 
 

@@ -13,7 +13,7 @@ import pytest
 from non_local_detector import time_edges_from_centers
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import sorted_spikes_glm
+from non_local_detector.likelihoods import rate_map_prior, sorted_spikes_glm
 from non_local_detector.likelihoods.common import EPS
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     fit_poisson_regression,
@@ -1316,3 +1316,546 @@ class TestWarmStartAndPreparedRateMaps:
         assert type(g_prepared.emission_design_info) is type(g_basis_ref)
         np.testing.assert_array_equal(np.asarray(g_coef_new), np.asarray(g_coef_ref))
         np.testing.assert_array_equal(np.asarray(g_rates_new), np.asarray(g_rates_ref))
+
+
+@pytest.mark.unit
+class TestSpatialSmoothnessPenalty:
+    """Whittle-Matern graph-Laplacian smoothness prior and matrix penalty."""
+
+    def test_penalty_matrix_matches_scalar_l2_penalty(self):
+        rng = np.random.default_rng(7)
+        n_time, n_coef, n_cells = 80, 6, 3
+        X = np.column_stack([np.ones(n_time), rng.normal(size=(n_time, n_coef - 1))])
+        weights = rng.uniform(0.05, 0.2, size=n_time)
+        true_beta = rng.normal(0.0, 0.4, size=(n_cells, n_coef))
+        rates = np.exp(X @ true_beta.T)
+        spikes = rng.poisson(weights[:, None] * rates).T.astype(float)
+
+        lam = 0.25
+        P = np.diag([0.0] + [lam] * (n_coef - 1))
+        coef_scalar = fit_poisson_regressions(X, spikes, weights, l2_penalty=lam)
+        coef_matrix = fit_poisson_regressions(
+            X, spikes, weights, l2_penalty=999.0, penalty_matrix=P
+        )
+        np.testing.assert_allclose(coef_matrix, coef_scalar, rtol=1e-5, atol=1e-6)
+
+        single_scalar = fit_poisson_regression(X, spikes[0], weights, l2_penalty=lam)
+        single_matrix = fit_poisson_regression(
+            X, spikes[0], weights, l2_penalty=999.0, penalty_matrix=P
+        )
+        np.testing.assert_allclose(single_matrix, single_scalar, rtol=1e-5, atol=1e-6)
+
+    def test_matrix_penalty_satisfies_kkt_optimality_and_spike_conservation(self):
+        rng = np.random.default_rng(11)
+        n_time, n_coef = 120, 7
+        X = np.column_stack(
+            [np.ones(n_time), rng.normal(0, 0.5, size=(n_time, n_coef - 1))]
+        )
+        weights = rng.uniform(0.02, 0.1, size=n_time)
+        spikes = rng.poisson(weights * 5.0, size=(2, n_time)).astype(float)
+        # Non-diagonal SPD penalty on non-intercept block (1-D second-difference + ridge)
+        A = rng.normal(size=(n_coef - 1, n_coef - 1))
+        P = np.zeros((n_coef, n_coef), dtype=np.float64)
+        P[1:, 1:] = 0.2 * (A.T @ A) + 0.1 * np.eye(n_coef - 1)
+
+        coef = np.asarray(
+            fit_poisson_regressions(X, spikes, weights, penalty_matrix=P),
+            dtype=np.float64,
+        )
+        rates = np.exp(coef @ X.T)
+        # First-order KKT optimality: -(y - w*rate) @ X + 2 * coef @ P == 0
+        grad = -((spikes - weights[None, :] * rates) @ X) + 2.0 * (coef @ P)
+        np.testing.assert_allclose(grad / weights.sum(), 0.0, atol=1e-4)
+        # Unpenalized intercept conserves total expected spike count exactly
+        np.testing.assert_allclose(
+            (weights[None, :] * rates).sum(axis=1), spikes.sum(axis=1), rtol=1e-4
+        )
+
+    @pytest.mark.parametrize(
+        ("bad_matrix", "match"),
+        [
+            (np.eye(3), "shape"),
+            (np.full((4, 4), np.nan), "finite"),
+            (
+                np.array([[0, 1, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1.0]]),
+                "symmetric",
+            ),
+            (np.diag([0.0, 1.0, -0.5, 1.0]), "positive semidefinite"),
+        ],
+    )
+    def test_invalid_penalty_matrix_raises_even_with_zero_exposure(
+        self, bad_matrix, match
+    ):
+        X = np.ones((5, 4))
+        spikes = np.zeros((1, 5))
+        weights = np.zeros(5)
+        with pytest.raises(ValidationError, match=match):
+            fit_poisson_regressions(X, spikes, weights, penalty_matrix=bad_matrix)
+
+    @pytest.mark.parametrize("bad_ell", [0.0, -5.0, np.inf, np.nan, True, "10"])
+    def test_invalid_smoothness_length_raises(
+        self, line_env_100cm, simple_spike_data, bad_ell
+    ):
+        with pytest.raises(ValidationError, match="log_rate_smoothness_length"):
+            _fit_encoding(
+                line_env_100cm,
+                simple_spike_data,
+                log_rate_smoothness_length=bad_ell,
+            )
+
+    def test_l2_penalty_and_smoothness_length_are_mutually_exclusive(
+        self, line_env_100cm, simple_spike_data
+    ):
+        with pytest.raises(ValidationError, match="cannot both be set"):
+            _fit_encoding(
+                line_env_100cm,
+                simple_spike_data,
+                l2_penalty=0.1,
+                log_rate_smoothness_length=15.0,
+            )
+
+    def test_smoothness_penalty_matrix_properties_1d_2d_3d_and_track_graph(self):
+        # 1-D grid
+        env1 = Environment(place_bin_size=5.0).fit_place_grid(
+            np.linspace(0.0, 100.0, 50)[:, None], infer_track_interior=False
+        )
+        # 2-D grid
+        gx, gy = np.meshgrid(np.linspace(0.0, 40.0, 10), np.linspace(0.0, 40.0, 10))
+        env2 = Environment(place_bin_size=5.0).fit_place_grid(
+            np.column_stack([gx.ravel(), gy.ravel()]), infer_track_interior=False
+        )
+        # 3-D grid
+        x3, y3, z3 = np.meshgrid(
+            np.linspace(0.0, 15.0, 4),
+            np.linspace(0.0, 15.0, 4),
+            np.linspace(0.0, 15.0, 4),
+        )
+        env3 = Environment(place_bin_size=5.0).fit_place_grid(
+            np.column_stack([x3.ravel(), y3.ravel(), z3.ravel()]),
+            infer_track_interior=False,
+        )
+        # Track graph
+        env_tg, _, _, _, _ = _corner_track_data()
+
+        for env, ks in [(env1, 15.0), (env2, 15.0), (env3, 10.0), (env_tg, 3.0)]:
+            centers = env.place_bin_centers_[env.is_track_interior_flat_]
+            if env.track_graph is not None:
+                design_info = sorted_spikes_glm.make_track_graph_basis(
+                    env, knot_spacing=ks
+                )
+            else:
+                design_info = sorted_spikes_glm.TensorSplineBasis(
+                    basis_positions=centers,
+                    place_bin_edges=env.place_bin_edges_,
+                    knot_spacing=ks,
+                )
+            B = np.asarray(make_spline_predict_matrix(design_info, centers))
+            P = rate_map_prior.log_rate_prior_smoothness_penalty(env, design_info, 12.0)
+            assert P.shape == (B.shape[1], B.shape[1])
+            np.testing.assert_allclose(P, P.T, atol=1e-12)
+            np.testing.assert_array_equal(P[0, :], 0.0)
+            np.testing.assert_array_equal(P[:, 0], 0.0)
+            eigs = np.linalg.eigvalsh(P[1:, 1:])
+            assert float(eigs.min()) > 0.0
+
+        # Intercept-only basis gives zero penalty
+        intercept_only = sorted_spikes_glm.TensorSplineBasis(
+            basis_positions=env1.place_bin_centers_,
+            place_bin_edges=env1.place_bin_edges_,
+            knot_spacing=15.0,
+            columns=np.array([0]),
+        )
+        P_int = rate_map_prior.log_rate_prior_smoothness_penalty(
+            env1, intercept_only, 10.0
+        )
+        np.testing.assert_array_equal(P_int, [[0.0]])
+
+    def test_coordinate_rescaling_invariance_cm_vs_meters(self):
+        rng = np.random.default_rng(19)
+        t = np.arange(3000) * 0.02
+        pos_cm = np.column_stack(
+            [
+                25.0 + 22.0 * np.sin(0.11 * t) * np.cos(0.03 * t),
+                25.0 + 22.0 * np.cos(0.09 * t) * np.sin(0.04 * t),
+            ]
+        )
+        rate = (
+            15.0 * np.exp(-np.sum((pos_cm - 25.0) ** 2, axis=1) / (2.0 * 8.0**2)) + 0.5
+        )
+        sp = [t[rng.random(t.size) < rate * 0.02]]
+
+        env_cm = Environment(place_bin_size=5.0).fit_place_grid(
+            pos_cm, infer_track_interior=False
+        )
+        env_m = Environment(place_bin_size=0.05).fit_place_grid(
+            pos_cm * 0.01, infer_track_interior=False
+        )
+
+        enc_cm = fit_sorted_spikes_glm_encoding_model(
+            t,
+            pos_cm,
+            sp,
+            env_cm,
+            emission_knot_spacing=10.0,
+            log_rate_smoothness_length=20.0,
+            disable_progress_bar=True,
+        )
+        enc_m = fit_sorted_spikes_glm_encoding_model(
+            t,
+            pos_cm * 0.01,
+            sp,
+            env_m,
+            emission_knot_spacing=0.10,
+            log_rate_smoothness_length=0.20,
+            disable_progress_bar=True,
+        )
+        np.testing.assert_allclose(
+            enc_cm["place_fields"], enc_m["place_fields"], rtol=1e-4, atol=1e-5
+        )
+
+    def test_degenerate_constant_axis_2d_grid_matches_1d_penalty(self):
+        x = np.linspace(2.5, 47.5, 30)
+        env1 = Environment(
+            place_bin_size=5.0, position_range=((0.0, 50.0),)
+        ).fit_place_grid(x[:, None], infer_track_interior=False)
+        env2_deg = Environment(
+            place_bin_size=(5.0, 3.7),
+            position_range=((0.0, 50.0), (0.0, 3.7)),
+            dilate=False,
+            fill_holes=False,
+        ).fit_place_grid(
+            np.column_stack([x, np.full_like(x, 1.85)]),
+            infer_track_interior=True,
+        )
+        c1 = env1.place_bin_centers_[env1.is_track_interior_flat_]
+        c2 = env2_deg.place_bin_centers_[env2_deg.is_track_interior_flat_]
+        # Only a single constant y-slice is interior, matching the 1-D bins.
+        assert np.ptp(c2[:, 1]) == 0.0
+        np.testing.assert_allclose(c2[:, 0], c1[:, 0], atol=1e-12)
+        b1 = sorted_spikes_glm.TensorSplineBasis(c1, env1.place_bin_edges_, 10.0)
+        # The same knots along x: the 2-D grid's edges also cover its
+        # boundary bins, so give the basis the 1-D extent.
+        edges2 = np.column_stack(
+            [env1.place_bin_edges_[:, 0], np.full(len(env1.place_bin_edges_), 1.85)]
+        )
+        b2 = sorted_spikes_glm.TensorSplineBasis(c2, edges2, 10.0)
+        p1 = rate_map_prior.log_rate_prior_smoothness_penalty(env1, b1, 15.0)
+        p2 = rate_map_prior.log_rate_prior_smoothness_penalty(env2_deg, b2, 15.0)
+        np.testing.assert_allclose(p2, p1, rtol=1e-12, atol=1e-12)
+
+    def test_smoothness_prior_reduces_curvature_roughness(self):
+        """Every smoothness length fits a less curved log-rate map than the
+        ridge. (Not monotone in the length: at a fixed marginal SD a longer
+        length weakens the amplitude term, so a map's gradient energy can
+        grow with it.)"""
+        from non_local_detector.likelihoods.diffusion import (
+            build_laplacian,
+            environment_graph,
+        )
+
+        rng = np.random.default_rng(23)
+        t = np.arange(3000) * 0.02
+        pos = np.column_stack(
+            [
+                25.0 + 23.0 * np.sin(0.13 * t) * np.cos(0.05 * t),
+                25.0 + 23.0 * np.cos(0.11 * t) * np.sin(0.06 * t),
+            ]
+        )
+        env = Environment(place_bin_size=5.0).fit_place_grid(
+            pos, infer_track_interior=False
+        )
+        rate = 10.0 * np.exp(-np.sum((pos - 25.0) ** 2, axis=1) / (2.0 * 9.0**2)) + 0.3
+        sp = [t[rng.random(t.size) < rate * 0.02]]
+
+        graph, _, bin_sizes = environment_graph(env)
+        lap = build_laplacian(graph)
+        roughness = []
+        for ell in [None, 5.0, 20.0, 60.0]:
+            enc = fit_sorted_spikes_glm_encoding_model(
+                t,
+                pos,
+                sp,
+                env,
+                emission_knot_spacing=7.07,
+                log_rate_smoothness_length=ell,
+                disable_progress_bar=True,
+            )
+            f = np.log(np.asarray(enc["place_fields"][0, env.is_track_interior_flat_]))
+            curvature = lap @ (np.sqrt(bin_sizes) * f)
+            roughness.append(float(curvature @ curvature))
+        assert max(roughness[1:]) < 0.5 * roughness[0]
+
+    def test_sparse_2d_open_field_held_out_ll_improves_at_default_knots(self):
+        rng = np.random.default_rng(31)
+        dt = 0.02
+        n_time, split = 6000, 4000
+        t = np.arange(n_time) * dt
+        # Sparse Lissajous-like 2-D trajectory over 100x100 cm arena
+        pos = np.column_stack(
+            [
+                50.0 + 44.0 * np.sin(0.17 * t + 0.2) * np.cos(0.043 * t),
+                50.0 + 44.0 * np.cos(0.13 * t + 0.7) * np.sin(0.051 * t),
+            ]
+        )
+        env = Environment(place_bin_size=5.0).fit_place_grid(
+            pos, infer_track_interior=False
+        )
+        centers = rng.uniform(15.0, 85.0, size=(10, 2))
+        tr_sp, te_sp = [], []
+        cut = float(t[split])
+        for c in centers:
+            d2 = np.sum((pos - c[None, :]) ** 2, axis=1)
+            rate = 18.0 * np.exp(-0.5 * d2 / (12.0**2)) + 0.2
+            st = t[rng.random(n_time) < rate * dt]
+            tr_sp.append(st[st < cut])
+            te_sp.append(st[st >= cut])
+
+        te_edges = time_edges_from_centers(t[split:])
+        m_ridge = fit_sorted_spikes_glm_encoding_model(
+            t[:split], pos[:split], tr_sp, env, disable_progress_bar=True
+        )
+        m_smooth = fit_sorted_spikes_glm_encoding_model(
+            t[:split],
+            pos[:split],
+            tr_sp,
+            env,
+            log_rate_smoothness_length=25.0,
+            disable_progress_bar=True,
+        )
+        ll_ridge = float(
+            np.sum(
+                predict_sorted_spikes_glm_log_likelihood(
+                    t[split:],
+                    pos[split:],
+                    te_sp,
+                    time_edges=te_edges,
+                    is_local=True,
+                    **m_ridge,
+                )
+            )
+        )
+        ll_smooth = float(
+            np.sum(
+                predict_sorted_spikes_glm_log_likelihood(
+                    t[split:],
+                    pos[split:],
+                    te_sp,
+                    time_edges=te_edges,
+                    is_local=True,
+                    **m_smooth,
+                )
+            )
+        )
+        assert ll_smooth > ll_ridge + 50.0
+
+    def test_track_graph_and_nld_roundtrip_with_smoothness(self, tmp_path):
+        from non_local_detector import SortedSpikesDecoder
+
+        env, time, position, spike_times, place_centers = _corner_track_data(
+            environment_name=""
+        )
+        dec = SortedSpikesDecoder(
+            environments=env,
+            sorted_spikes_algorithm="sorted_spikes_glm",
+            sorted_spikes_algorithm_params={
+                "emission_knot_spacing": 2.0,
+                "log_rate_smoothness_length": 4.0,
+                "disable_progress_bar": True,
+            },
+        ).fit(position_time=time, position=position, spike_times=spike_times)
+        enc = next(iter(dec.encoding_model_.values()))
+        pf = np.asarray(enc["place_fields"])
+        linear_centers = dec.environments_[0].place_bin_centers_.ravel()
+        assert np.all(np.isfinite(pf))
+        for center, field in zip(place_centers, pf, strict=True):
+            assert abs(linear_centers[np.argmax(field)] - center) < 2.0
+
+        path = tmp_path / "smooth_glm.nld"
+        dec.save_model(path)
+        reloaded = SortedSpikesDecoder.load_model(path)
+        edges = dec.calculate_time_edges([float(time[0]), float(time[199])])
+        r1 = dec.predict(spike_times, time_edges=edges)
+        r2 = reloaded.predict(spike_times, time_edges=edges)
+        np.testing.assert_allclose(
+            r1.acausal_posterior.values, r2.acausal_posterior.values, rtol=0, atol=0
+        )
+
+
+def _prepared_and_direct_fits(env, positions, counts, exposure, knot_spacing, **kw):
+    """Fit the same maps with fit_rate_maps and with the cached basis."""
+    centers = jnp.asarray(env.place_bin_centers_[env.is_track_interior_flat_])
+    direct = sorted_spikes_glm.fit_rate_maps(
+        env,
+        env.place_bin_edges_,
+        centers,
+        positions,
+        counts,
+        exposure,
+        emission_knot_spacing=knot_spacing,
+        **kw,
+    )
+    prepared = sorted_spikes_glm.prepare_rate_map_basis(
+        env,
+        env.place_bin_edges_,
+        centers,
+        positions,
+        exposure,
+        emission_knot_spacing=knot_spacing,
+        **kw,
+    )
+    cell_counts = np.stack(
+        [
+            np.bincount(
+                prepared.sample_cells, weights=row, minlength=prepared.n_position_cells
+            )
+            for row in counts
+        ]
+    )
+    return (
+        direct,
+        prepared,
+        sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts),
+    )
+
+
+@pytest.mark.unit
+class TestSmoothnessPriorOnPreparedBasis:
+    """The cached basis the EM refits use carries the smoothness prior."""
+
+    @pytest.mark.parametrize("track", ["line", "graph"])
+    def test_prepared_basis_matches_fit_rate_maps_with_smoothness(
+        self, track, line_env_100cm, simple_spike_data
+    ):
+        rng = np.random.default_rng(11)
+        if track == "line":
+            env = line_env_100cm
+            positions = np.asarray(simple_spike_data["position"])
+            exposure = np.full(len(positions), 0.002)
+            knot_spacing, length = 20.0, 25.0
+        else:
+            env, _, position, _, _ = _corner_track_data(environment_name="g")
+            positions = env.decoding_position(position)
+            exposure = np.full(len(positions), 0.01)
+            knot_spacing, length = 4.0, 4.0
+        counts = rng.uniform(0.0, 0.2, size=(3, len(positions)))
+        (_, coef_ref, rates_ref), prepared, (coef, rates) = _prepared_and_direct_fits(
+            env,
+            positions,
+            counts,
+            exposure,
+            knot_spacing,
+            log_rate_smoothness_length=length,
+        )
+        expected_penalty = rate_map_prior.rate_map_penalty_matrix(
+            prepared.emission_design_info,
+            env,
+            np.asarray(prepared.emission_predict_matrix),
+            length,
+            sorted_spikes_glm.GLM_LOG_RATE_PRIOR_STD,
+        )
+        np.testing.assert_array_equal(prepared.penalty_matrix, expected_penalty)
+        np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
+        np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
+
+    def test_prepared_basis_without_smoothness_keeps_the_ridge(
+        self, line_env_100cm, simple_spike_data
+    ):
+        positions = np.asarray(simple_spike_data["position"])
+        counts = np.random.default_rng(3).uniform(0.0, 0.2, size=(2, len(positions)))
+        _, prepared, _ = _prepared_and_direct_fits(
+            line_env_100cm, positions, counts, np.full(len(positions), 0.002), 20.0
+        )
+        assert prepared.penalty_matrix is None
+        assert prepared.l2_penalty == sorted_spikes_glm.log_rate_prior_l2_penalty(
+            np.asarray(prepared.emission_predict_matrix)
+        )
+
+    def test_penalty_matrix_is_checked_once_not_per_refit(
+        self, line_env_100cm, simple_spike_data, monkeypatch
+    ):
+        """The EM's repeated refits reuse the matrix prepare_rate_map_basis
+        checked, instead of re-checking it (an eigendecomposition) each time."""
+        positions = np.asarray(simple_spike_data["position"])
+        counts = np.random.default_rng(5).uniform(0.0, 0.2, size=(2, len(positions)))
+        checks = []
+        check = sorted_spikes_glm._validate_penalty_matrix
+
+        def counted(*args, **kwargs):
+            checks.append(1)
+            return check(*args, **kwargs)
+
+        monkeypatch.setattr(sorted_spikes_glm, "_validate_penalty_matrix", counted)
+        env = line_env_100cm
+        prepared = sorted_spikes_glm.prepare_rate_map_basis(
+            env,
+            env.place_bin_edges_,
+            jnp.asarray(env.place_bin_centers_[env.is_track_interior_flat_]),
+            positions,
+            np.full(len(positions), 0.002),
+            emission_knot_spacing=20.0,
+            log_rate_smoothness_length=25.0,
+        )
+        cell_counts = np.stack(
+            [
+                np.bincount(
+                    prepared.sample_cells,
+                    weights=row,
+                    minlength=prepared.n_position_cells,
+                )
+                for row in counts
+            ]
+        )
+        coefficients = None
+        for _ in range(3):
+            coefficients, _ = sorted_spikes_glm.fit_prepared_rate_maps(
+                prepared, cell_counts, initial_coefficients=coefficients
+            )
+        assert len(checks) == 1
+
+    def test_prepared_basis_refuses_both_penalties(
+        self, line_env_100cm, simple_spike_data
+    ):
+        positions = np.asarray(simple_spike_data["position"])
+        env = line_env_100cm
+        with pytest.raises(ValidationError, match="cannot both be set"):
+            sorted_spikes_glm.prepare_rate_map_basis(
+                env,
+                env.place_bin_edges_,
+                jnp.asarray(env.place_bin_centers_[env.is_track_interior_flat_]),
+                positions,
+                np.full(len(positions), 0.002),
+                emission_knot_spacing=20.0,
+                l2_penalty=1.0,
+                log_rate_smoothness_length=10.0,
+            )
+
+    def test_coefficient_penalty_is_the_fit_objectives_penalty(
+        self, line_env_100cm, simple_spike_data
+    ):
+        """``coefficient_penalty`` sums each map's ``beta^T P beta``, or with no
+        matrix the ridge on the non-intercept coefficients."""
+        positions = np.asarray(simple_spike_data["position"])
+        counts = np.random.default_rng(5).uniform(0.0, 0.2, size=(2, len(positions)))
+        exposure = np.full(len(positions), 0.002)
+        _, ridge, (ridge_coef, _) = _prepared_and_direct_fits(
+            line_env_100cm, positions, counts, exposure, 20.0
+        )
+        _, smooth, (smooth_coef, _) = _prepared_and_direct_fits(
+            line_env_100cm,
+            positions,
+            counts,
+            exposure,
+            20.0,
+            log_rate_smoothness_length=25.0,
+        )
+        ridge_coef = np.asarray(ridge_coef, dtype=np.float64)
+        smooth_coef = np.asarray(smooth_coef, dtype=np.float64)
+        assert ridge.coefficient_penalty(ridge_coef) == ridge.l2_penalty * float(
+            np.sum(ridge_coef[:, 1:] ** 2)
+        )
+        np.testing.assert_allclose(
+            smooth.coefficient_penalty(smooth_coef),
+            np.einsum("kp,pq,kq->", smooth_coef, smooth.penalty_matrix, smooth_coef),
+            rtol=1e-12,
+        )
+        assert smooth.coefficient_penalty(smooth_coef) > 0.0

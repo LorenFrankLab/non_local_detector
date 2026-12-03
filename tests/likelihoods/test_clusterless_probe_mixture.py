@@ -722,6 +722,155 @@ class TestNestedLimitAndJointEM:
         diffs = np.diff(trace)
         assert np.all(diffs >= -1e-4), f"Non-monotone EM trace: {trace}"
 
+    @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
+    def test_em_with_smoothness_prior_is_monotone_and_penalized(
+        self, rate_map_basis, monkeypatch
+    ):
+        """The warm-started EM refits take the smoothness prior, and the EM
+        objective subtracts it, so generalized EM stays monotone.
+
+        The objective's penalty is measured, not recomputed: at the fit's final
+        coefficients, doubling the penalty matrix lowers the recorded objective
+        by exactly one more ``sum_k beta_k^T P beta_k`` per spike weight. An
+        objective that left the prior out, or used the ridge instead, would not
+        move.
+        """
+        from dataclasses import replace
+
+        from non_local_detector.likelihoods import clusterless_probe_mixture
+
+        rec = _make_dense_probe_recording(
+            n_channels=12, n_units=4, duration=12.0, seed=2
+        )
+
+        def fit(**kwargs):
+            return fit_clusterless_probe_mixture_encoding_model(
+                rec["position_time"],
+                rec["position"],
+                rec["spike_times"],
+                rec["spike_waveform_features"],
+                rec["environment"],
+                n_mark_components=6,
+                covariance_rank=3,
+                max_local_channels=8,
+                n_em_iterations=8,
+                em_validation_blocks=0,
+                em_tol=-np.inf,
+                rate_map_basis=rate_map_basis,
+                disable_progress_bar=True,
+                **kwargs,
+            )
+
+        ridge = fit()
+        runs = []
+        evaluate = clusterless_probe_mixture._EMRun.evaluate
+
+        def recording_evaluate(self):
+            runs.append(self)
+            evaluate(self)
+
+        monkeypatch.setattr(
+            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
+        )
+        smooth = fit(log_rate_smoothness_length=30.0)
+
+        trace = smooth["em_diagnostics"]["train_log_likelihood"]
+        assert len(trace) == 9
+        assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone EM trace: {trace}"
+
+        run = runs[-1]
+        penalty_matrix = run.prepared.penalty_matrix
+        assert penalty_matrix is not None
+        beta = np.asarray(run.coefficients, dtype=np.float64)
+        quadratic_form = float(np.einsum("kp,pq,kq->", beta, penalty_matrix, beta))
+        assert quadratic_form > 0.0
+        evaluate(run)
+        objective = run.train_log_likelihood[-1]
+        run.prepared = replace(run.prepared, penalty_matrix=2.0 * penalty_matrix)
+        evaluate(run)
+        drop = objective - run.train_log_likelihood[-1]
+        np.testing.assert_allclose(
+            drop, quadratic_form / max(run.total_spike_weight, 1.0), rtol=1e-6
+        )
+
+        smooth_coef = np.asarray(smooth["rate_coefficients"][0])
+        ridge_coef = np.asarray(ridge["rate_coefficients"][0])
+        assert (
+            smooth_coef.shape != ridge_coef.shape
+            or np.max(np.abs(smooth_coef - ridge_coef)) > 1e-2
+        )
+
+    @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
+    def test_em_with_reml_prior_selects_once_and_stays_monotone(
+        self, rate_map_basis, monkeypatch
+    ):
+        """``log_rate_smoothness_length="reml"`` selects the prior once, on the
+        iteration-0 rate maps, and keeps it through EM: the EM objective is
+        then fixed, so it stays monotone, and every refit uses the selected
+        penalty."""
+        from non_local_detector.likelihoods import (
+            clusterless_probe_mixture,
+            rate_map_prior,
+        )
+
+        rec = _make_dense_probe_recording(
+            n_channels=12, n_units=4, duration=12.0, seed=2
+        )
+        selections = []
+        select = rate_map_prior.select_log_rate_prior
+
+        def recorded(*args, **kwargs):
+            selections.append(select(*args, **kwargs))
+            return selections[-1]
+
+        monkeypatch.setattr(rate_map_prior, "select_log_rate_prior", recorded)
+        runs = []
+        evaluate = clusterless_probe_mixture._EMRun.evaluate
+
+        def recording_evaluate(self):
+            runs.append(self)
+            evaluate(self)
+
+        monkeypatch.setattr(
+            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
+        )
+        model = fit_clusterless_probe_mixture_encoding_model(
+            rec["position_time"],
+            rec["position"],
+            rec["spike_times"],
+            rec["spike_waveform_features"],
+            rec["environment"],
+            n_mark_components=6,
+            covariance_rank=3,
+            max_local_channels=8,
+            n_em_iterations=8,
+            em_validation_blocks=0,
+            em_tol=-np.inf,
+            rate_map_basis=rate_map_basis,
+            log_rate_smoothness_length="reml",
+            disable_progress_bar=True,
+        )
+        (selection,) = selections
+        trace = model["em_diagnostics"]["train_log_likelihood"]
+        assert len(trace) == 9
+        assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone EM trace: {trace}"
+        assert model["em_diagnostics"]["log_rate_prior_selection"] == {
+            "log_rate_smoothness_length": selection.log_rate_smoothness_length,
+            "log_rate_smoothness_std": selection.log_rate_smoothness_std,
+            "reml_objective": selection.reml_objective,
+        }
+        # The fixed ridge at the default SD plus the selected Whittle-Matern term.
+        prepared = runs[-1].prepared
+        expected = rate_map_prior.rate_map_penalty_matrix(
+            prepared.emission_design_info,
+            rec["environment"],
+            np.asarray(prepared.emission_predict_matrix),
+            selection.log_rate_smoothness_length,
+            2.0,
+            selection.log_rate_smoothness_std,
+        )
+        np.testing.assert_allclose(prepared.penalty_matrix, expected, rtol=1e-12)
+
     def test_joint_em_improves_held_out_likelihood_for_overlapping_marks(self):
         env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)
         split = len(time) // 2
