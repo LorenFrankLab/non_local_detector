@@ -702,6 +702,54 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     )
 
 
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("use_geometry", "covariance_rank", "tail_df"),
+    [(False, None, None), (True, 3, None), (True, 3, 8.0)],
+)
+def test_device_position_free_responsibilities_match_the_host(
+    use_geometry, covariance_rank, tail_df
+):
+    """The accelerator's float64 position-free responsibilities (iteration 0)
+    are the host's up to float64 rounding: full support, local supports with
+    a factor-analysis rank, and heavy tails."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _initialize_probe_mixture,
+        _position_free_responsibilities,
+        _position_free_responsibilities_device,
+    )
+
+    rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=12.0, seed=2)
+    marks = rec["spike_waveform_features"][0]
+    mixture = _initialize_probe_mixture(
+        marks,
+        np.ones(len(marks)),
+        contact_positions=rec["contact_positions"][0] if use_geometry else None,
+        noise_covariance=None,
+        neighborhood_radius=None,
+        max_local_channels=8,
+        covariance_rank=covariance_rank,
+        n_mark_components=6,
+        mark_weight_concentration=None,
+        mark_reg_covar=1.0,
+        mark_fit_max_spikes=20_000,
+        mark_max_iter=100,
+        mark_tol=1e-4,
+        mark_random_state=0,
+        tail_df=tail_df,
+    )
+    whitened = mixture.whiten_marks(marks)
+    log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
+    host = _position_free_responsibilities(
+        mixture, whitened, np.log(12.0), log_background
+    )
+    device = _position_free_responsibilities_device(
+        mixture, whitened, np.log(12.0), log_background
+    )
+    assert device.dtype == np.float64
+    np.testing.assert_allclose(device, host, rtol=1e-9, atol=1e-300)
+
+
 @pytest.mark.integration
 def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch):
     """With the M-step statistics computed on the device (forced here on the
