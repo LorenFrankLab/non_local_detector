@@ -3646,6 +3646,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     mark_random_state: int = 0,
     n_em_iterations: int = 100,
     em_validation_blocks: int = 4,
+    em_validation_runs: int | None = None,
     em_patience: int = 5,
     em_tol: float = 1e-4,
     em_glm_steps: int = 2,
@@ -3767,6 +3768,12 @@ def fit_clusterless_probe_mixture_encoding_model(
         training gain per spike falls below ``em_tol``. With 1, or too little
         exposure to form 2 blocks, there is no inner validation either, and
         EM runs all ``n_em_iterations`` without early stopping.
+    em_validation_runs : int or None, optional
+        Experimental. Hold out only the first ``em_validation_runs`` of the
+        ``em_validation_blocks`` blocks, one inner-validation fit each, by
+        default None (every block). Each validation fit costs about one
+        full-data fit, so 1 cuts the inner validation's cost by
+        ``em_validation_blocks`` at the price of a noisier stopping choice.
     em_patience : int, optional
         Stop inner validation after this many consecutive iterations without
         validation improvement, by default 5.
@@ -3879,6 +3886,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     em_validation_blocks = _validate_nonnegative_int(
         "em_validation_blocks", em_validation_blocks
     )
+    validate_positive_int("em_validation_runs", em_validation_runs, allow_none=True)
     if not (np.isfinite(mark_reg_covar) and mark_reg_covar > 0.0):
         msg = "mark_reg_covar must be finite and positive"
         raise ValidationError(msg, expected="> 0", got=repr(mark_reg_covar))
@@ -4018,6 +4026,7 @@ def fit_clusterless_probe_mixture_encoding_model(
             exposure_weights, em_validation_blocks
         )
         if len(block_masks) >= 2:
+            block_masks = block_masks[:em_validation_runs]
             val_runs = [
                 _EMRun(
                     **run_common,
