@@ -1451,7 +1451,9 @@ GLM_CONVERGENCE_GRAD_TOL = 1e-3
 GLM_GRADIENT_TOL = 1e-5
 GLM_MAX_NEWTON_STEPS = 50
 _GLM_MAX_STEP_HALVINGS = 30
-# Bounds the per-block (n_cells, block_rows, n_coefficients) Hessian product.
+# Bounds the (n_cells, block_rows) rate blocks of the data and gradient sums
+# (sized for n_coefficients columns) and the (cells_per_chunk, n_rows,
+# n_coefficients) product of each chunk of the Hessian sums.
 _GLM_BLOCK_BYTES = 256 * 2**20
 # Bounds the float64 (n_cells, n_coefficients, n_coefficients) Hessians of one
 # chunk of the device Newton solve.
@@ -1518,7 +1520,7 @@ def _newton_directions_float64(
     return cast(jax.Array, -jnp.linalg.solve(hessian, gradient[..., None])[..., 0])
 
 
-@partial(jax.jit, static_argnames=("block_rows", "with_hessian"))
+@partial(jax.jit, static_argnames=("block_rows",))
 def _poisson_regression_sums(
     design_matrix: jax.Array,
     spikes: jax.Array,
@@ -1527,9 +1529,8 @@ def _poisson_regression_sums(
     rate_floor: float | jax.Array,
     *,
     block_rows: int,
-    with_hessian: bool = True,
-) -> tuple[jax.Array, jax.Array, jax.Array | None]:
-    """Per-cell sums over rows of the Poisson data term and its derivatives.
+) -> tuple[jax.Array, jax.Array]:
+    """Per-cell sums over rows of the Poisson data term and its gradient.
 
     Parameters
     ----------
@@ -1546,9 +1547,6 @@ def _poisson_regression_sums(
         Lower bound applied to the rate ``exp(design_matrix @ coefficients)``.
     block_rows : int
         Number of rows processed per block.
-    with_hessian : bool, optional
-        Whether to sum the Hessian too, by default True. Without it, the
-        returned Hessian is None.
 
     Returns
     -------
@@ -1557,16 +1555,13 @@ def _poisson_regression_sums(
         ``rate = max(exp(design_matrix @ coefficients), rate_floor)``.
     gradient : jax.Array, shape (n_cells, n_coefficients)
         Gradient of the data term.
-    hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients), or None
-        ``sum_i weights_i * rate_i * x_i x_i^T`` over unfloored rows, the
-        negated Hessian of the data term; None without ``with_hessian``.
     """
     highest = jax.lax.Precision.HIGHEST
     n_cells, n_coefficients = coefficients.shape
 
     def add_block(
-        block: jax.Array, sums: tuple[jax.Array, ...]
-    ) -> tuple[jax.Array, ...]:
+        block: jax.Array, sums: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
         start = block * block_rows
         X = jax.lax.dynamic_slice_in_dim(design_matrix, start, block_rows)
         y = jax.lax.dynamic_slice_in_dim(spikes, start, block_rows, axis=1)
@@ -1576,24 +1571,77 @@ def _poisson_regression_sums(
         rate = jnp.where(above_floor, unfloored, rate_floor)
         data = jnp.sum(jax.scipy.special.xlogy(y, rate) - w * rate, axis=1)
         residual = jnp.where(above_floor, y - w * rate, 0.0)
-        new = (sums[0] + data, sums[1] + jnp.matmul(residual, X, precision=highest))
-        if not with_hessian:
-            return new
-        curvature = jnp.where(above_floor, w * rate, 0.0)
         return (
-            *new,
-            sums[2] + jnp.einsum("cb,bp,bq->cpq", curvature, X, X, precision=highest),
+            sums[0] + data,
+            sums[1] + jnp.matmul(residual, X, precision=highest),
         )
 
     dtype = design_matrix.dtype
-    sums: tuple[jax.Array, ...] = (
-        jnp.zeros(n_cells, dtype),
-        jnp.zeros((n_cells, n_coefficients), dtype),
+    return cast(
+        tuple[jax.Array, jax.Array],
+        jax.lax.fori_loop(
+            0,
+            design_matrix.shape[0] // block_rows,
+            add_block,
+            (jnp.zeros(n_cells, dtype), jnp.zeros((n_cells, n_coefficients), dtype)),
+        ),
     )
-    if with_hessian:
-        sums = (*sums, jnp.zeros((n_cells, n_coefficients, n_coefficients), dtype))
-    sums = jax.lax.fori_loop(0, design_matrix.shape[0] // block_rows, add_block, sums)
-    return sums[0], sums[1], sums[2] if with_hessian else None
+
+
+@partial(jax.jit, static_argnames=("cells_per_chunk",))
+def _poisson_hessian_sums(
+    design_matrix: jax.Array,
+    weights: jax.Array,
+    coefficients: jax.Array,
+    rate_floor: float | jax.Array,
+    *,
+    cells_per_chunk: int,
+) -> jax.Array:
+    """Per-cell negated Hessian of the Poisson data term.
+
+    Each chunk of cells sums over all rows at once, a single product with a
+    long contraction, instead of accumulating a (n_cells, n_coefficients,
+    n_coefficients) total over row blocks, which re-reads and rewrites it once
+    per block.
+
+    Parameters
+    ----------
+    design_matrix : jax.Array, shape (n_rows, n_coefficients)
+        Padding rows have zero weight.
+    weights : jax.Array, shape (n_rows,)
+        Exposure of each row, which multiplies the rate.
+    coefficients : jax.Array, shape (n_cells, n_coefficients)
+        GLM coefficients of each cell; ``n_cells`` is a multiple of
+        ``cells_per_chunk``.
+    rate_floor : float
+        Lower bound applied to the rate ``exp(design_matrix @ coefficients)``.
+    cells_per_chunk : int
+        Number of cells summed together.
+
+    Returns
+    -------
+    hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+        ``sum_i weights_i * rate_i * x_i x_i^T`` over unfloored rows.
+    """
+    highest = jax.lax.Precision.HIGHEST
+    n_cells, n_coefficients = coefficients.shape
+
+    def chunk_hessian(chunk_coefficients: jax.Array) -> jax.Array:
+        unfloored = jnp.exp(
+            jnp.matmul(chunk_coefficients, design_matrix.T, precision=highest)
+        )
+        curvature = jnp.where(unfloored > rate_floor, weights * unfloored, 0.0)
+        return jnp.einsum(
+            "cb,bp,bq->cpq", curvature, design_matrix, design_matrix, precision=highest
+        )
+
+    return cast(
+        jax.Array,
+        jax.lax.map(
+            chunk_hessian,
+            coefficients.reshape(-1, cells_per_chunk, n_coefficients),
+        ),
+    ).reshape(n_cells, n_coefficients, n_coefficients)
 
 
 @partial(jax.jit, static_argnames=("block_rows",))
@@ -1702,7 +1750,7 @@ def _row_blocks(
     exposure : jax.Array, shape (n_padded,)
         The inputs with zero padding rows.
     block_rows : int
-        Rows per block; bounds the per-block Hessian product.
+        Rows per block; bounds the per-block products.
     """
     n_cells = spikes.shape[0]
     n_time, n_coefficients = design_matrix.shape
@@ -1715,6 +1763,14 @@ def _row_blocks(
     counts = jnp.asarray(np.pad(spikes, ((0, 0), (0, padding))))
     exposure = jnp.asarray(np.pad(weights, (0, padding)))
     return design, counts, exposure, block_rows
+
+
+def _hessian_cells_per_chunk(n_cells: int, n_rows: int, n_coefficients: int) -> int:
+    """Cells per chunk of ``_poisson_hessian_sums`` over ``n_rows`` padded rows.
+
+    Bounds each chunk's ``(n_chunk, n_rows)`` rate product.
+    """
+    return int(np.clip(_GLM_BLOCK_BYTES // (4 * n_rows * n_coefficients), 1, n_cells))
 
 
 def poisson_log_likelihood_and_hessian(
@@ -1751,19 +1807,30 @@ def poisson_log_likelihood_and_hessian(
         in float64.
     """
     spikes = np.asarray(spikes, dtype=np.float32)
+    n_cells = spikes.shape[0]
     design, counts, exposure, block_rows = _row_blocks(
         np.asarray(design_matrix, dtype=np.float32),
         spikes,
         np.asarray(weights, dtype=np.float32),
     )
-    data, _, hessian = _poisson_regression_sums(
+    cells_per_chunk = _hessian_cells_per_chunk(n_cells, *design.shape)
+    padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
+    device_coefficients = jnp.asarray(coefficients, dtype=jnp.float32)
+    data, _ = _poisson_regression_sums(
         design,
         counts,
         exposure,
-        jnp.asarray(coefficients, dtype=jnp.float32),
+        device_coefficients,
         rate_floor,
         block_rows=block_rows,
     )
+    hessian = _poisson_hessian_sums(
+        design,
+        exposure,
+        jnp.pad(device_coefficients, ((0, padded_cells - n_cells), (0, 0))),
+        rate_floor,
+        cells_per_chunk=cells_per_chunk,
+    )[:n_cells]
     return np.asarray(data, dtype=np.float64), np.asarray(hessian, dtype=np.float64)
 
 
@@ -1925,6 +1992,8 @@ def _fit_poisson_regressions(
         coefficients = init.astype(np.float32).astype(np.float64)
 
     design, counts, exposure, block_rows = _row_blocks(design_matrix, spikes, weights)
+    cells_per_chunk = _hessian_cells_per_chunk(n_cells, *design.shape)
+    padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
     penalized = np.ones(n_coefficients)
     penalized[0] = 0.0
     diagonal = np.arange(n_coefficients)
@@ -1954,14 +2023,25 @@ def _fit_poisson_regressions(
             (``newton_directions`` adds the penalty and scales it); None
             without ``with_hessian``.
         """
-        data, data_gradient, data_hessian = _poisson_regression_sums(
+        device_coefficients = jnp.asarray(coefficients, dtype=jnp.float32)
+        data, data_gradient = _poisson_regression_sums(
             design,
             counts,
             exposure,
-            jnp.asarray(coefficients, dtype=jnp.float32),
+            device_coefficients,
             rate_floor,
             block_rows=block_rows,
-            with_hessian=with_hessian,
+        )
+        data_hessian = (
+            _poisson_hessian_sums(
+                design,
+                exposure,
+                jnp.pad(device_coefficients, ((0, padded_cells - n_cells), (0, 0))),
+                rate_floor,
+                cells_per_chunk=cells_per_chunk,
+            )[:n_cells]
+            if with_hessian
+            else None
         )
         # The penalty is on the total log likelihood, so its weight against the
         # data does not grow with the exposure. Dividing both by the exposure
