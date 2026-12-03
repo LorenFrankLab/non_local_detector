@@ -26,10 +26,14 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     EigenmodeBasis,
+    StencilDesign,
     TensorSplineBasis,
+    glm_rates,
     make_spline_predict_matrix,
+    rate_map_design,
 )
 from non_local_detector.time_edges import time_edges_from_centers
+from tests.conftest import precision_mode
 
 DT = 0.1
 BASELINE = 0.5
@@ -236,6 +240,43 @@ def test_design_is_interpn_on_safe_stencils_and_the_nearest_row_elsewhere(u_aren
         rtol=1e-12,
         atol=1e-12,
     )
+
+
+@pytest.mark.parametrize("x64", [True, False], ids=["float64", "float32"])
+def test_stencil_rates_equal_the_design_product_to_rounding(u_arena, x64):
+    """``glm_rates`` on an eigenmode basis's stencils (the grid bins' linear
+    predictors combined with each position's stencil) equals it on the design
+    matrix, to the rounding of a dot product: the sums are reordered, so each
+    log rate may differ by a few units in the last place of
+    ``sum_j |basis_j(x) coef_j|`` (8 allowed). Padded rows are zero, rate 1."""
+    environment = u_arena["environment"]
+    basis = sorted_spikes_glm.make_eigenmode_basis(environment, 60)
+    rng = np.random.default_rng(3)
+    positions = np.vstack(
+        [
+            u_arena["position"][:2000],
+            rng.uniform(-5.0, 45.0, size=(2000, 2)),
+            environment.place_bin_centers_,
+        ]
+    )
+    coefficients = rng.normal(0.0, 0.5, size=(16, basis.modes.shape[1]))
+    n_rows = len(positions) + 7
+    with precision_mode(x64):
+        dtype = jnp.float64 if x64 else jnp.float32
+        stencil = rate_map_design(basis, positions, n_rows, dtype=dtype)
+        assert isinstance(stencil, StencilDesign)
+        gathered = np.asarray(glm_rates(stencil, jnp.asarray(coefficients, dtype)))
+        design = jnp.asarray(make_spline_predict_matrix(basis, positions), dtype)
+        expected = np.asarray(glm_rates(design, jnp.asarray(coefficients, dtype)))
+    assert gathered.dtype == expected.dtype == dtype
+    np.testing.assert_array_equal(gathered[len(positions) :], 1.0)
+    design64 = basis.design_matrix(positions)
+    scale = np.abs(design64) @ np.abs(coefficients).T
+    ulp = np.spacing(scale.astype(dtype)).astype(float)
+    difference = np.abs(
+        np.log(gathered[: len(positions)].astype(float)) - np.log(expected)
+    )
+    assert np.all(difference <= 8 * ulp)
 
 
 def test_prepared_basis_matches_fit_rate_maps(u_arena):
