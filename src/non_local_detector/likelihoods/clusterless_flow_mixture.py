@@ -116,6 +116,7 @@ from non_local_detector.likelihoods.common import (
     validate_spike_feature_pair,
     weighted_mean_rate,
 )
+from non_local_detector.likelihoods import rate_map_prior
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
@@ -3423,9 +3424,7 @@ def _fit_single_electrode_flow_em(
         _, _, _, log_int_l, log_int_r = _e_step(
             state, state.device_train, np.log(rates_cells)
         )
-        l2_term = state.train_prepared.l2_penalty * float(
-            np.sum(state.coefficients[:, 1:] ** 2)
-        )
+        l2_term = state.train_prepared.coefficient_penalty(state.coefficients)
         return (
             float(
                 np.dot(state.left_share, log_int_l)
@@ -3745,6 +3744,8 @@ def fit_clusterless_flow_mixture_encoding_model(
     em_patience: int = 5,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    log_rate_smoothness_length: float | None = None,
+    log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
@@ -3847,6 +3848,15 @@ def fit_clusterless_flow_mixture_encoding_model(
     log_rate_prior_std : float, optional
         Prior standard deviation on GLM spline coefficients, by default
         ``GLM_LOG_RATE_PRIOR_STD``.
+    log_rate_smoothness_length : float, optional
+        Correlation length (position units) of a Whittle-Matern smoothness
+        prior on each component's log-rate map, as in
+        ``clusterless_probe_mixture``; by default None (the ridge only). Every
+        rate-map fit uses it, including the inner-validation folds, and the EM
+        objective subtracts it. A fixed length only (no ``"reml"``).
+    log_rate_smoothness_std : float, optional
+        Marginal standard deviation of the smoothness prior, by default None
+        (``log_rate_prior_std``). Needs ``log_rate_smoothness_length``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
         or more without a track graph and ``"spline"`` otherwise (on a track
@@ -3921,6 +3931,11 @@ def fit_clusterless_flow_mixture_encoding_model(
     log_rate_prior_std = _validate_positive_float(
         "log_rate_prior_std", log_rate_prior_std
     )
+    rate_map_prior.validate_penalty_options(
+        None,
+        log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
+    )
     validate_positive_int("spike_block_size", spike_block_size)
 
     position_time_arr = as_array(position_time)
@@ -3988,6 +4003,8 @@ def fit_clusterless_flow_mixture_encoding_model(
         support_exposure,
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
+        log_rate_smoothness_length=log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
         rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
         n_rate_map_modes=n_rate_map_modes,
     )
@@ -4020,6 +4037,7 @@ def fit_clusterless_flow_mixture_encoding_model(
                     emission_design_matrix=full_prepared.emission_design_matrix,
                     emission_predict_matrix=full_prepared.emission_predict_matrix,
                     l2_penalty=full_prepared.l2_penalty,
+                    penalty_matrix=full_prepared.penalty_matrix,
                 )
                 fold_specs.append((train_mask, val_mask, tr_prep, val_cell_exp))
 
