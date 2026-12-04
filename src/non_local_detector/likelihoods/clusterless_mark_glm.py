@@ -99,9 +99,10 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     TensorSplineBasis,
     TrackGraphBasis,
     default_rate_map_basis,
-    fit_rate_maps,
+    fit_prepared_rate_maps,
     glm_rates,
     make_spline_predict_matrix,
+    prepare_rate_map_basis,
 )
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
@@ -833,18 +834,23 @@ def fit_clusterless_mark_glm_encoding_model(
             )
         )
 
-    emission_design_info, coefficients, interior_rates = fit_rate_maps(
+    prepared = prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        _soft_cell_counts(spike_events),
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
         rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
         n_rate_map_modes=n_rate_map_modes,
-        n_maps=sum(event[0].n_components for event in spike_events),
+    )
+    emission_design_info = prepared.emission_design_info
+    coefficients, interior_rates = fit_prepared_rate_maps(
+        prepared,
+        _soft_cell_counts(spike_events)(
+            prepared.sample_cells, prepared.n_position_cells
+        ),
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
     interior_rates = np.asarray(interior_rates)  # type: ignore[assignment]  # name reused for the host copy
