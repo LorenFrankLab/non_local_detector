@@ -442,6 +442,8 @@ def test_flow_mixture_eigenmodes_on_a_track_graph_raise():
             rate_map_basis="eigenmodes",
             **_FLOW_PARAMS,
         )
+
+
 def _two_width_grid():
     """A 2-D grid of 2 cm then 1 cm wide columns, so bin areas are unequal."""
     x_edges = np.r_[np.arange(0.0, 20.0 + 1e-9, 2.0), np.arange(21.0, 30.0 + 1e-9)]

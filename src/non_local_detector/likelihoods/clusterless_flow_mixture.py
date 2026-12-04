@@ -127,15 +127,19 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
+    LogRateCapsKey,
     PreparedRateMapBasis,
     RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
+    capped_rates,
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
     make_spline_predict_matrix,
+    pad_log_rate_caps,
     prepare_rate_map_basis,
+    training_log_rate_caps,
 )
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
@@ -3702,8 +3706,12 @@ def _fit_single_electrode_flow_em(
 # ---------------------------------------------------------------------------
 
 
-class ClusterlessFlowMixtureEncodingModel(ClusterlessEncodingModel):
-    """Encoding model returned by ``fit_clusterless_flow_mixture_encoding_model``."""
+class ClusterlessFlowMixtureEncodingModel(ClusterlessEncodingModel, LogRateCapsKey):
+    """Encoding model returned by ``fit_clusterless_flow_mixture_encoding_model``.
+
+    Every fit stores ``log_rate_caps``; a model stored without it decodes
+    without a rate cap, as it was fitted.
+    """
 
     emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
     mark_mixtures: list[FlowMarkMixture | None]
@@ -4049,6 +4057,7 @@ def fit_clusterless_flow_mixture_encoding_model(
     mark_mixtures: list[FlowMarkMixture | None] = [None] * n_electrodes
     rate_coefficients: list[np.ndarray | jax.Array | None] = [None] * n_electrodes
     log_rate_maps: list[np.ndarray | None] = [None] * n_electrodes
+    log_rate_caps: list[np.ndarray | None] = [None] * n_electrodes
     summed_gpi = np.zeros(n_interior, dtype=np.float64)
     per_electrode_diag: list[dict[str, Any]] = [
         {"n_iterations": 0, "train_log_likelihood": [], "validation_log_likelihood": []}
@@ -4183,9 +4192,14 @@ def fit_clusterless_flow_mixture_encoding_model(
             optax_mod=optax_mod,
             flow_kernel_cache=flow_kernel_cache,
         )
+        # Each map is clamped at its largest rate over the training positions,
+        # so no map extrapolates above it where the fit had no data.
+        caps = training_log_rate_caps(full_prepared, coeffs)
+        interior_rates = np.minimum(interior_rates, np.exp(caps.astype(np.float64)))
         mark_mixtures[electrode] = mixture
         rate_coefficients[electrode] = coeffs
         log_rate_maps[electrode] = np.log(interior_rates)
+        log_rate_caps[electrode] = caps
         summed_gpi += np.sum(interior_rates, axis=1)
         per_electrode_diag[electrode] = diag
         first += n_init
@@ -4205,6 +4219,7 @@ def fit_clusterless_flow_mixture_encoding_model(
         "mark_mixtures": mark_mixtures,
         "rate_coefficients": rate_coefficients,
         "log_rate_maps": log_rate_maps,
+        "log_rate_caps": log_rate_caps,
         "summed_ground_process_intensity": summed_gpi,
         "mean_rates": mean_rates,
         "mark_dimensions": mark_dimensions,
@@ -4420,6 +4435,7 @@ def predict_clusterless_flow_mixture_log_likelihood(
     mean_rates: ArrayLike,
     mark_dimensions: Sequence[int],
     mark_reference: Sequence[MarkReference | None],
+    log_rate_caps: Sequence[np.ndarray | None] | None = None,
     time_edges: ArrayLike | None = None,
     is_local: bool = False,
     spike_block_size: int = 1000,
@@ -4463,6 +4479,11 @@ def predict_clusterless_flow_mixture_log_likelihood(
         Expected mark feature count per electrode.
     mark_reference : sequence of MarkReference or None, length n_electrodes
         Normalized Student-t reference mark densities per electrode.
+    log_rate_caps : sequence of np.ndarray or None, optional
+        Per electrode, shape ``(K,)``, from the fit: the Local state's rates at
+        the animal's position are clamped at them (``log_rate_maps`` already
+        are). By default None, as models fit before caps were stored have it:
+        no clamp.
     time_edges : array_like, shape (n_time + 1,), optional
         Decoding time-bin edges in seconds.
     is_local : bool, optional
@@ -4575,11 +4596,16 @@ def predict_clusterless_flow_mixture_log_likelihood(
             jax.Array,
             jax.Array | None,
             jax.Array | None,
+            jax.Array | None,
         ]
         | None
     ] = []
-    for mixture, coeffs, lr_map in zip(
-        mark_mixtures, rate_coefficients, log_rate_maps, strict=True
+    for mixture, coeffs, lr_map, caps in zip(
+        mark_mixtures,
+        rate_coefficients,
+        log_rate_maps,
+        log_rate_caps or [None] * len(mark_mixtures),
+        strict=True,
     ):
         if mixture is None or coeffs is None:
             padded_models.append(None)
@@ -4587,9 +4613,10 @@ def predict_clusterless_flow_mixture_log_likelihood(
         means_j, basis_j, var_j, nvar_j, is_c, coeffs_p, scaled_r_j, lr_scale_j = (
             _pad_mixture_for_predict(mixture, coeffs, lr_map, k_pad)
         )
+        caps_p = pad_log_rate_caps(caps, k_pad)
         if is_local:
-            expected_rate = expected_rate + glm_rates(
-                row_design, coeffs_p
+            expected_rate = expected_rate + capped_rates(
+                glm_rates(row_design, coeffs_p), caps_p
             ) @ is_c.astype(row_design.dtype)
         padded_models.append(
             (
@@ -4602,6 +4629,7 @@ def predict_clusterless_flow_mixture_log_likelihood(
                 coeffs_p,
                 scaled_r_j,
                 lr_scale_j,
+                caps_p,
             )
         )
 
@@ -4616,6 +4644,7 @@ def predict_clusterless_flow_mixture_log_likelihood(
             jax.Array,
             jax.Array,
             jax.Array,
+            jax.Array | None,
             jax.Array | None,
             jax.Array | None,
         ]
@@ -4634,6 +4663,7 @@ def predict_clusterless_flow_mixture_log_likelihood(
             coeffs_p,
             scaled_r_j,
             lr_scale_j,
+            caps_p,
         ) = model
 
         # Standardize in float64 on host so large offsets never lose digits
@@ -4714,7 +4744,7 @@ def predict_clusterless_flow_mixture_log_likelihood(
                     ),
                     dtype=jnp.float32,
                 )
-                lr_blk = jnp.log(glm_rates(blk_design, coeffs_p))
+                lr_blk = jnp.log(capped_rates(glm_rates(blk_design, coeffs_p), caps_p))
                 terms = _predict_local_block_jax(
                     u_blk,
                     bg_blk,

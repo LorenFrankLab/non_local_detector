@@ -12,6 +12,10 @@ import numpy as np
 import pytest
 
 from non_local_detector.environment import Environment
+from non_local_detector.likelihoods.clusterless_flow_mixture import (
+    fit_clusterless_flow_mixture_encoding_model,
+    predict_clusterless_flow_mixture_log_likelihood,
+)
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
     predict_clusterless_mark_glm_log_likelihood,
@@ -32,6 +36,18 @@ DT = 0.004
 HOLE = (18.0, 42.0)  # the unvisited square, in cm, on both axes
 
 ALGORITHMS = {
+    "clusterless_flow_mixture": (
+        fit_clusterless_flow_mixture_encoding_model,
+        predict_clusterless_flow_mixture_log_likelihood,
+        {
+            "n_mark_components": 4,
+            "n_flow_layers": 2,
+            "n_em_iterations": 2,
+            "flow_steps_per_em": 5,
+            "em_validation_blocks": 0,
+            "random_state": 0,
+        },
+    ),
     "clusterless_mark_glm": (
         fit_clusterless_mark_glm_encoding_model,
         predict_clusterless_mark_glm_log_likelihood,
@@ -108,12 +124,14 @@ def hole_fit(request):
     )
     centers = environment.place_bin_centers_[environment.is_track_interior_.ravel()]
     coefficients = np.asarray(encoding["rate_coefficients"][0])
+    # In the stored maps' precision, as each fit takes the log of its rates.
     uncapped_log_rates = np.log(
         np.asarray(
             glm_rates(
                 make_spline_predict_matrix(encoding["emission_design_info"], centers),
                 coefficients,
-            )
+            ),
+            dtype=np.asarray(encoding["log_rate_maps"][0]).dtype,
         )
     )
     return {
