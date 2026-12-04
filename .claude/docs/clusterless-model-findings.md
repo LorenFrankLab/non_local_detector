@@ -17,6 +17,36 @@
   - **64 components:** beat 32 by about +30 together with full covariance. 128 adds only +2.2, so capacity saturates near 64.
 - **Tetrodes (j16):** inner validation picks 0 EM iterations, so the probe mixture equals the two-stage mark GLM (about 87). At 64 components it gains +0.8. RS58's big levers (joint EM, more components, finer knots) do not transfer.
 
+## The whole picture (2026-12-04): what structure the marks have and what information they carry
+
+The goal behind the benchmark is to understand the mark structure and the information in it, not only to rank models. Reading all results together (three sessions, 2-D, 2 ms bins; mostly fold 0 for diagnostics; full agent reports in `clusterless-benchmark-reports/`):
+
+**1. Two kinds of evidence, with different robustness.** The Local-state score splits exactly into identity evidence (which component a spike belongs to, i.e. its mark) and multi-unit evidence (how many spikes; the expected-count term). With the prior (probe + ℓ=10, pca16, folds 0/2/4):
+
+| | Local | identity | multi-unit | identity share | identity nats/spike (100 → 60 µV) |
+|---|---|---|---|---|---|
+| RS58 100 / 60 µV | 189 / 388 | 139 / 276 | 50 / 113 | 73% / 71% | 0.165 → 0.099 |
+| SFA03 100 / 60 µV | 62 / 124 | 53 / 112 | 9 / 12 | 86% / 90% | 0.175 → 0.078 |
+| j16 100 / 60 µV | 66 / 202 | 39 / 141 | 28 / 61 | 58% / 70% | 0.137 → 0.170 |
+
+Marks carry most of the position evidence on probes; tetrodes lean more on rate. The identity channel is the robust one. The count channel is fragile: without the prior it is the term that goes catastrophic (RS58 multi-unit −335 to −11,670 nats/s from rate-map extrapolation), and it is what the shared population gain corrupts.
+
+**2. Lowering the threshold dilutes probes but not tetrodes.** On probes, per-spike identity information halves from 100 to 60 µV, but there are 3.3–4.7× more spikes, so the total doubles. On j16 it does not fall (0.137 → 0.170): the extra tetrode spikes are as informative as the large ones. Unexplained; a hypothesis is that tetrode near-threshold spikes come from fewer, nearer cells.
+
+**3. Who carries the information.** 60 µV-only spikes (68–82% of spikes) are distant-neuron "hash": place-modulated as a population, modelled as 43–46 of 64 small components per shank, carrying 55–74% of Local evidence at ~60% of a large spike's information each. Wide (pyramidal-like) components are 19% of RS58 spikes but carry most per-component identity information (0.56 nats/spike; wide components with a back-propagation-like lag along the shank 0.7–0.8). Very narrow spikes (27–39%) look worthless per component (0.01 nats/spike) yet removing them costs 92 of 215 nats/s on RS58: their information is population-level (rate and non-local), not identity.
+
+**4. Which mark dimensions carry it.** The amplitude vector across contacts lies near a low-dimensional family (source position along the shank plus a scale; decay to ~10% at 50 µm; 88–98% of component means explained), which is why location or width alone do not beat amplitudes: they discard scale and shape, which carry identity. Waveform shape adds most where amplitudes are near noise: pca16 over amplitudes is +5 to +34 at 100 µV but +30 to +146 at 60 µV. Within a unit, the dominant variation beyond noise is amplitude scaling along its own template (|cos| 0.86; burst attenuation of ~9% within 5 ms; slow gain drift on tetrodes), then ~11% depth jitter. Feature combinations and local-neighbourhood representations are being tested (`features2/`).
+
+**5. Noise structure matters more than kernel shape.** Channel noise is 10–12 µV and strongly correlated (0.53–0.69), 40% of its running excess is common-mode, and it varies with state (+14% running). Whitening by measured noise is worth +12–16 in the mixtures, and whitened KDE beats an unwhitened 24 µV kernel in 5 of 6 cells (including both tetrode cells: −3.6 and −8.1 nats/s). Kernel or covariance width beyond that trades information against calibration.
+
+**6. Marks are not Gaussian clusters, and that now matters.** Gaussian components leave 8–41× too many tail spikes; half of RS58 spikes have a same-shank neighbour within 1 ms, and subtracting the neighbour's template halves the tail (7.7% → 4.2%). Flow's learned warp, once rate maps are regularized, beats the Gaussian mixture by +8 to +34 on the probes. What the warp captures (amplitude-scaling curvature, collisions, skew) has not been examined.
+
+**7. The bottleneck is how evidence combines, not what one spike says.** Per-spike position evidence is calibrated; the posterior is calibrated before a bin's spikes and 2.7–3.4 nats over-confident after them at 60 µV. Spikes are not conditionally independent given position: same-shank spikes within ~2 ms give correlated evidence (0.73–0.81), all shanks share a fast gain (pairwise r up to 0.56 over 25–250 ms), rates depend on running (+11–39%) and theta phase. The count part (~0.8 nats) can be removed only at a cost in held-out information; the identity part (~2.6 nats) is untouched by anything tried.
+
+**8. What is general and what is one recording.** General across the three sessions: 60 µV > 100 µV, shape > amplitudes, the prior helps, mixtures > KDE on probes and tie on tetrodes. Session-specific: SFA03's head-motion components (5–7% of every model's score), line pickup and double detections; j16's drift and low-rate attractor; RS58's unvisited bins.
+
+**Open questions about mark information:** what the flow warp learns; why tetrode near-threshold spikes keep their per-spike information; a model-free estimate of I(position; mark) by amplitude and feature to check the model-based numbers; whether 40–50 µV adds more; how to model correlated identity evidence; whether theta/speed-dependent rates change which marks are informative.
+
 ## Cross-dataset pilot and diagnostics (2026-12-03)
 
 **Data and protocol.** Benchmark pilot (plan: `plans/clusterless-cross-dataset-benchmark/`) on three sessions: RS58 and SFA03 CA1 (31-contact probes, 11 and 14 shanks) and j16 (15 kept tetrodes). Own detection at 60 and 100 µV; features `amp` (per-contact peak amplitude) and `pca16` (16 space-time waveform PCs, no amplitudes); 2-D decoding on a 3 cm grid, 2 ms bins, blocked folds 0/2/4; information against each model's own flat (frozen-mark flat for mixtures). Diagnostics are mostly fold 0. Tables: `python3 pilot_tables.py runs` in `/cumulus/edeno/lowocc/benchmark/pilot/`; PILOT.md there once written.
@@ -90,7 +120,7 @@ Measured levers so far, in held-out nats/s: threshold 60 vs 100 µV +100 to +500
 5. **Seed ensembles of flow + ℓ=10:** known moderate gain, now affordable after the EM speed-ups.
 6. **Artifact-aware fitting/decoding:** 5–7% on artifact-heavy sessions; matters more for trustworthy non-local detection than for the score.
 
-Stop pursuing: mark-density refinements whose fit gains don't reach decoding (burst, footprint, collisions, drift, noise-by-state, far-field background), KDE bandwidth tuning, per-shank gain, shrinkage beyond the prior and cap.
+**Parked, not rejected (user, 2026-12-04):** burst attenuation, footprint structure, collisions, drift and state-dependent noise are real structure in the marks. They gave no decoding gain here, but the tests were post-hoc corrections on models already fitted to 20–60 min sessions, which had absorbed the structure. Keep them in mind for longer and chronic recordings, where drift and changing units are expected (already visible within one session: j16 amplitude drift up to 7.6%, SFA03 channel-noise steps of 2.2–2.7×, units silent for ~10 min). Closed: KDE bandwidth tuning, per-shank gain, a position-free far-field background, shrinkage beyond the prior and cap.
 
 ### Next steps as of 2026-12-03 (superseded by the ranking above; kept for the record)
 
