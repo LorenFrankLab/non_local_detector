@@ -1,0 +1,254 @@
+# What we know about building a better clusterless model
+
+**Status: 2026-12-03.** The section "Cross-dataset pilot and diagnostics (2026-12-03)" below adds a three-dataset 2-D pilot and 17 diagnostic investigations; where it conflicts with older sections, it wins. The older sections are findings from real-data evaluations through PRs #271, #272, #275, #300, #302 and #303 and follow-up experiments. Read this before starting new clusterless-likelihood work. It complements [the research roadmap](plans/clusterless-research-roadmap/PLAN.md), which plans the work as of 2026-10, and [the mark-model options](clusterless-mark-model-options.md), the design space for high-channel-count marks.
+
+**How to read the numbers.** Unless noted, each score is held-out information in nats/s against the **frozen-mark flat** (the same fitted mixture with every component's rate map replaced by its training-trajectory mean rate). The data are RS58: a 31-contact polymer probe with 11 shanks, CA1, a W-track, 2 ms bins and 5 blocked folds, decoded in 1-D on the track graph unless marked 2-D. "j16" means 22 tetrodes.
+
+**Noise.** Fits are deterministic at a fixed seed: a repeat 2-D probe fit reproduced 225.55 exactly. The relevant noise is the seed spread, about 1.1–1.3 nats/s on RS58, so compare models paired by fold and seed.
+
+## Where we stand
+
+- **The best model on main** is `clusterless_probe_mixture`, with defaults K=64 and `covariance_rank=None` (full covariance) set in 55737bc5. It needs measured-noise whitening (`noise_covariances`). On amplitude marks, RS58 mean: **240.5** (folds 217.1 / 274.5 / 235.1 / 259.4 / 216.4), against 191.1 for the mark GLM at the same settings.
+- **The best result so far** is the flow mixture (#272) on SNR-ranked waveform features: **270.2** (5 folds), against 261.6 for the probe mixture on the same features and 240.8 for the probe mixture on amplitudes.
+- **Where the probe mixture's gain comes from.** On all 5 folds, the probe mixture with EM and measured noise switched off scores exactly the same as the mark GLM, so the components below can be separated:
+  - **Joint generalized EM: +38**, by far the largest component. EM is position-aware: responsibilities are proportional to λ_k(x)·g_k(m).
+  - **Measured-noise ZCA whitening: +12** (9–15 by fold).
+  - **Full covariance:** beats rank 12 by 3.4–4.6 and rank 8 by 4.4–7.6, on every fold.
+  - **64 components:** beat 32 by about +30 together with full covariance. 128 adds only +2.2, so capacity saturates near 64.
+- **Tetrodes (j16):** inner validation picks 0 EM iterations, so the probe mixture equals the two-stage mark GLM (about 87). At 64 components it gains +0.8. RS58's big levers (joint EM, more components, finer knots) do not transfer.
+
+## Cross-dataset pilot and diagnostics (2026-12-03)
+
+**Data and protocol.** Benchmark pilot (plan: `plans/clusterless-cross-dataset-benchmark/`) on three sessions: RS58 and SFA03 CA1 (31-contact probes, 11 and 14 shanks) and j16 (15 kept tetrodes). Own detection at 60 and 100 µV; features `amp` (per-contact peak amplitude) and `pca16` (16 space-time waveform PCs, no amplitudes); 2-D decoding on a 3 cm grid, 2 ms bins, blocked folds 0/2/4; information against each model's own flat (frozen-mark flat for mixtures). Diagnostics are mostly fold 0. Tables: `python3 pilot_tables.py runs` in `/cumulus/edeno/lowocc/benchmark/pilot/`; PILOT.md there once written.
+
+### Model ranking
+
+- **Probe mixture is best or tied everywhere**, and its lead grows with channel count and lower threshold: +24 to +161 over the mark GLM and +37 to +218 over KDE on the 31-channel probes. On j16 every model is within a few nats/s; the mark GLM (about 1 min) is as good as any and best-calibrated.
+- **ℓ = 10 cm prior:** probe +7 to +21 on RS58, ties elsewhere; better Local and coverage, wider posterior (RS58 100 µV pca16: HPD +47 ± 13 cm², coverage 0.738 → 0.765). The prior earns information by being less overconfident.
+- **Flow ties the probe mixture** at the same fit time: RS58 100 µV pca16 +3.7 ± 2.7 (2/3), j16 100 µV amp +2.6 ± 2.3. Flow's Local at rest is weak (−15 vs +50). Flow + ℓ=10 needed a ~40-line change (local branch `bench/flow-l10`, 229e9e90); its 12 fits and the remaining 60 µV flow fits wait on a GPU pause.
+- **pca16 beats amplitudes** almost everywhere (+5 to +34 at 100 µV, +30 to +146 at 60 µV). On RS58 it beat snr8 (+9), and width / loc / amploc were at or below amplitudes.
+- **60 vs 100 µV:** 2–3× the information, lower error on j16, but 95% coverage falls by 0.05–0.26 (0.51–0.70 on the probes). The extra spikes are not noise (≈170 Hz/shank vs <1 Hz expected false crossings): they are distant-neuron "hash", population-place-modulated, modelled as many small components, and carry 55–74% of the Local evidence at 60 µV.
+- **KDE is probably mis-bandwidthed.** The pilot KDE used a 3σ kernel on noise-whitened marks; its joint tests say the density is ~3× too wide (median ratio 0.27–0.32 ≈ 1/√10). Channel noise SD is 10–12 µV, so the user's historical 24 µV raw kernel is ~2.1–2.3σ per channel; with channel noise correlation 0.53–0.69 it is ~1.3σ along common mode and ~3σ along between-channel differences. Untested: a 1–2σ sweep.
+
+### The main problem: over-counting when spikes are combined
+
+- Per-spike position evidence is nearly calibrated (speed-conditional PIT mean u 0.51–0.60); the combined posterior is not.
+- **Sequential within-bin filter** (`priors/incremental_info/`): the one-step predictive posterior is calibrated (gap −0.16 to 0.32 nats); after the bin's spikes the gap is 2.7 (RS58 60 µV), 2.25 (SFA03 60 µV), 1.0 (RS58 100 µV), 0.23 (j16), growing with spikes per bin. Every spike class is over-counted; no class beyond controls holds more than 15% of the excess.
+- **Same-shank short lag** is the strongest specific effect: a spike 1–2 samples after another on the same shank is −1.6 to −2.1 below matched controls (fading by ~2 ms); consecutive same-shank updates correlate 0.73–0.81. Close spikes on *different* shanks are not over-counted. Second spikes of true two-unit overlaps are over-counted as much as any spike at the same lag (lag matters, not duplicate status).
+- **Shared population gain** (`checks/CHECKS.md`): within running, after speed and place, shank counts are 1.7–5.6× Poisson variance and 72–85% of the excess is shared (pairwise r 0.56 RS58, 0.34 SFA03, 0.17 j16, 25–250 ms windows). Low population rate drives far errors; high rate sharpens and then misses (SFA03, j16). **j16 fold-2 attractor at (35, 135) cm:** a high-still-occupancy, lowest-rate place; far blocks have the population 10–20% below the maps on 13–14 of 15 tetrodes, and the expected-count term pulls the posterior there.
+- **Slow gain doesn't matter** (`priors/rate_stability/`): rates are non-stationary unit by unit (24–72% of components), but even an oracle per-component gain adds only +2.9 nats/s (constant gains cancel in the posterior). Running vs still: every component fires 11–39% more while running than its place map predicts.
+- **What-if re-decodes** (log score at the animal's bin): global likelihood power α = 0.5 gives +0.66 (RS58 60 µV) / +0.49 (SFA03) but hurts j16 and cuts P(non-local) at likely replay from 0.88 to 0.64; a soft same-shank lag kernel gives +0.13 / +0.34 with less non-local cost. No fix moves the MAP. Tempering, prior, shrinkage and noise-floor width all trade information for calibration the same way.
+- **Theta:** misses vary 1.4–1.8× with LFP theta phase in every cell; consistent with theta sequences, not shown to be misfit. Ripple power: little effect.
+- **60 µV-only spikes** carry ~60% of a large spike's isolated *and* incremental information (unlike Ghahari & Eden 2025, arXiv 2512.06280: "less isolated, similar incremental") and are more over-counted, on a smooth amplitude gradient. Narrow spikes are over-counted; wide (pyramidal-like) spikes are about calibrated.
+
+### Fixes that work
+
+- **Rate cap at each component's training maximum** (`priors/rate_range/`): no component exceeds 4.5 kHz at any training position; every rate >10⁴ Hz is extrapolation at bin centres the fit never saw (347 of 366 in unvisited bins, the rest in edge bins; j16's 694 kHz is 275 Hz at training positions in the same bin). Capping log rate at the component's max over training positions: +4.1 ± 1.0 nats/s, 11/11 cells, every catastrophic Local fold repaired (e.g. RS58 mark GLM 60 µV f4: −34,740 → +246), coverage 0 to +0.018, non-local events 98–100% kept. Free at predict time, no refit. Physiological caps are not separable from real fields (peak/mean up to ~9,800). The pilot's `catastrophic` flag reads bin centres, so it measures extrapolation.
+- **Line-noise flag** in the extraction gate (`extract/line_noise.py`, `panel/gate.py`; flag only). Only SFA03 flags: sg14/sg15 strong mains pickup (60–780 Hz, depth 0.62–0.78), sg12 mild, sg0–9 and PFC sg16–23 300 Hz only. Removing sg14+15 *as whole electrodes* lowers MAP error by 0.26–0.64 cm with Local unchanged, while removing comparable shanks raises it (3/4 cells). Removing only their spikes is wrong: the model reads their silence as evidence.
+- **Double detections** (`priors/superposition/`): SFA03's detector double-detects (lag-1 excess 4.9× chance at 60 µV, 10.9× at 100 µV; 71% of lag 1–2 pairs are one event twice). Dropping only those beats random removal (SFA03 3-shank refit: coverage 0.892 → 0.920, error 25.2 → 22.0 cm, vs 0.903 / 23.2), but lowers ripple P(non-local) more than random (0.72 vs 0.76): check decoded content before putting a merge into extraction. Close spikes can be two neurons; never merge those.
+- **Probe EM speed** (local branches, not pushed): `perf/probe-mixture-em-cost` (d1d1bf971) 2.8× faster fits with identical decoding (RS58 2,733 → 984 s; j16 54 → 8.2 s per EM step; peak GPU memory ~2×); the GPU was idle 88% before. SQUAREM (`perf/probe-mixture-squarem*`, matches R `SQUAREM` exactly) reaches plain EM's likelihood in ~40% fewer updates, but the extra iterations don't move decoding; 4-block inner validation is 78% of EM time, and dropping it is unsafe (17/39 pilot fits stopped early for real), so one validation block (`em_validation_runs`) is being tested. On a 3-shank RS58 subset, information rises steeply to ~40 maps then saturates (163.8 / 171.9 / 177.8 / 182.2 / 184.2 nats/s at 5 / 10 / 20 / 40 / 150 plain maps); SQUAREM reaches plain-40 quality at ~20–30 maps; validation LL never peaks on RS58 (but dropped for real in 3 pilot fits: j16 thr60 amp f2, SFA03 thr60 amp f4, SFA03 thr60 pca16 f4). A training-LL tolerance never stops within 100 maps. Proposed default, pending queued GPU runs (`squarem/runs/`, `table.py`): SQUAREM + `em_validation_runs=1` + a 40–50 map cap (~5× less EM time; multiplies with the per-map speed-up).
+
+### Artifacts
+
+- **SFA03 probe mixture learned head-motion artifacts as place-tuned components** (`priors/locality/`): 12 of 893 components have 75–100% of spikes within ±20 ms of accelerometer jerks and look highly informative (2.8–5.9 bits/spike). Making them position-free costs −14.9 nats/s (11% of SFA03's score). At their spikes the decoder is non-local 99% of the time. SFA03 scores carry this caveat.
+- Common-mode signal is artifact-specific on SFA03 (79% of its top 0.1% near jerks vs 3.7% base, not ripple-enriched); breadth alone also flags ripple spikes (3.6–11×) and must not drive robustness. Injected broad cross-shank artifacts make 26–56% of events spuriously non-local; dropping cross-shank-coincident spikes removes that cheaply. Compute artifact scores against state-dependent noise.
+
+### Real in the data but no decoding gain (don't pursue for decoding)
+
+| Idea | What's real | Decoding result | Dir (`/cumulus/edeno/lowocc/benchmark/priors/`) |
+|---|---|---|---|
+| Burst amplitude decline | gain 0.913 at 1.5–5 ms, recovers by 100 ms | full-fold re-decodes −2.0 to +0.2, 0/5 folds ≥ +1 | `burst_attenuation/` |
+| Footprint physics | generalized decay (not monopole) explains 88–98% of means; a(50 µm)/a(0) ≈ 0.1 | soft footprint covariance prior +0.08 nats/spike mark density, ±0.5 nats/s decoding | `footprint/` |
+| Axonal signals | ~1 classic axon component; 27–39% very narrow spikes | they carry real information (RS58 −92 nats/s if removed) | `axonal/` |
+| Slow rate drift / recruitment | 24–72% of components non-stationary | oracle gain +2.9 nats/s | `rate_stability/` |
+| Far-field background | near-threshold hash is place-modulated | a broad background gets ≤0.3% weight; β was fixed at `RATE_EPS_HZ`, never fitted | `farfield_background/` |
+| State-dependent noise | RS58 +14% running, −7% quiet; tracks MUA (ρ ≈ 0.79) | matched noise worsens Local at rest, coverage unchanged | `noise_state/` |
+| Collision-aware likelihood | peeling fixes collided marks (pca16 tail ~halves) | no decoding gain, fixed model or refit | `superposition/` |
+| Probe drift | RS58/SFA03 motion SD 0.3–0.5 µm (pitch 26 µm) | none on probes; j16 amplitude drift up to 7.6%, correcting on the fixed model −4 to −8 | `drift/` |
+| 60 Hz / LFP leakage | SFA03 only (see line-noise flag) | data hygiene, not a model term | `line_lfp_leak/` |
+
+Lesson: per-component information scores undervalue weak components (narrow spikes look worthless per component but carry 92 nats/s on RS58); use removal tests with count-matched random controls.
+
+### Most promising next steps (as of 2026-12-03)
+
+1. **Negative-binomial shared gain per bin** (gamma gain integrated out: expected-count term −(a+N_t)·log(1+Δt·Λ(x)/b)) plus a position-free **same-shank short-lag** background term; re-decode against a global α chosen on training data, scoring log score, coverage and ripple-time P(non-local).
+2. **Rate cap at training max** into the package (probe mixture, mark GLM); check on all pilot fits.
+3. **KDE kernel sweep** (1, 1.5, 2, 3σ whitened; 24 µV raw).
+4. **Artifact term** driven by common-mode / cross-shank coincidence / motion, fitted in EM, so artifacts stay out of place-tuned components.
+5. **Running/still (then speed) rate covariate**; **rate-map uncertainty** (Laplace-predictive) in the likelihood.
+6. Extraction: exclude strong line-noise shanks; merge proven double detections after a ripple-content check.
+
+## What helps (measured)
+
+| Change | Gain | Notes |
+|---|---|---|
+| **Waveform shape:** amplitudes + 8 SNR-ranked residual waveform directions, with a measured space-time noise model | **+20.8 ± 0.8 (5/5 folds)**, 261.6 vs 240.8 | Robust (see below). Almost all identity information; concentrated in running. |
+| **Flow mixture on those features** (K=64 full, same noise model) | **+8.7 ± 0.75 over the probe mixture (5/5)**, 270.2 | All identity information (+6.0 ± 1.5; rate −0.2). Fit about 21 min, close to the probe mixture's 19–20. |
+| **#275 smoothness prior, 2-D** (probe mixture) | **ℓ=5: +7.9 (5/5); ℓ=10: +7.7 (5/5)**; REML +7.0 (4/5) | Fixes rate-map blow-ups in sparse 2-D bins. No gain in 1-D (see below). |
+| Seed ensembles (concatenate components, rate maps scaled 1/B) | B=3: +6–7; B=5: **+8–9** over the mean single fit | Costs B fits. Bagged members (70% of data each) are worse: only +1 to +3 over a single full-data fit. |
+| Measured noise covariance | +12–16 | Essential once marks gain dimensions. Without it, added shape features *hurt* (about −26). |
+| Device E-step and M-step, pooled initial fits | Flow fit 2.4× faster side by side (about 4.5× on full RS58); probe-mixture fit −18% (#302) | Scores unchanged within float32 rounding. |
+
+**Waveform-feature details** (`/cumulus/edeno/lowocc/pr271/wfprobe/`, follow-ups in `wfprobe/fu/`, table in `fu/RESULTS_fu.txt`):
+
+- **The features.** The residual is the snippet minus its least-squares prediction from that spike's amplitudes. The directions are the residual's noise-whitened PCA, so they are ranked by SNR. Both the predictor and the PCA are fitted on training spikes only, with no position input.
+- **Robustness** (paired vs k=8 directions):
+  - k=4: −6.3 (0/4 folds); k=12: +1.6 ± 1.2 (3/4); k=16: +1.6 ± 0.3 (3/3). The gain saturates around k=8–12.
+  - Noise cutoff ×10 (fewer noise dimensions kept): −4.1 (0/3); ÷10: −1.5 (1/3).
+  - Removing each spike's own template-derivative (sub-sample timing) directions: +0.15 ± 0.03 (3/3). The gain is shape, not small timing jitter. Integer-sample misalignment is not tested.
+- **Where it shows up:** +31 nats per running second (>10 cm/s, mark +33.7) against +3.8 per still second (<2 cm/s). Rate information drops slightly (−1.5 to −2.7) in every waveform arm.
+- **What failed:**
+  - plain residual PCs are 35–93% noise and give only +5–7;
+  - `pca12` without a noise model gives +1.2 ± 1.5 over no-noise amplitudes, and does not carry over from the mark GLM's earlier +5.8;
+  - any shape features without a noise model cost about −26.
+- **j16:** shape adds +4–5 (5/5 folds) in no-noise arms. The noise-modelled j16 arms are confounded by fold 2 (see "Evaluation" below).
+- **Space-time noise:** a 28-sample covariance was estimated from spike-free samples with the same exclusion rules as the channel noise. Its lag-0 block matches the channel covariance within 1–9%. Files: `wfprobe/noise/{rs58,j16}_noise_st.npz`.
+- **Clips:** see the RS58 clip files in `/cumulus/edeno/lowocc/waveforms/` (README there).
+
+**Flow caveat.** The flow stops EM per electrode by inner validation (about 3 iterations on some electrodes, 78–100 on others); the probe mixture always ran 100. Part of the +8.7 may come from that difference rather than the warp. Not separated.
+
+**#275 in 2-D** (`pr271/geo275/`, eigenmode rate maps, 5 folds):
+
+| | Probe mixture K=64 | Mark GLM |
+|---|---|---|
+| ℓ=5 | +7.9 (5/5) | — |
+| ℓ=10 | +7.7 (5/5) | +1.3 (3/5) |
+| REML | +7.0 (4/5) | +1.4 (3/5) |
+| Local score | better on every fold and setting | better on every fold |
+| Catastrophic Local folds | fold 4: −31 → +164 to +202 | fold 4: −10,893 → +81 (ℓ=10) / −0.4 (REML); fold 2: 47 → about 170 |
+
+- **Mechanism:** without the prior, 2–4 rarely visited interior bins get summed rates of 10⁴ to 5×10⁷ Hz (median about 1,200 Hz). The prior brings those peaks to about 10⁴–2×10⁵ Hz.
+- **Fixed ℓ vs REML:** REML picks ℓ ≈ 10–14 cm, adds nothing over a fixed ℓ of 5–10, and makes fits 3–5× (probe) to 8–10× (mark GLM) slower.
+- **REML search:** 750–778 objective evaluations per selection, against the "about 60" in #275's changelog; it appears to stop at Nelder–Mead's iteration cap, not its tolerance. Check before merging #275.
+- **Not fully fixed:** mark GLM fold 4 Local (−0.4 / 81) stays well below its other folds.
+- **2-D baselines** (probe K=64, no prior, folds 0–4): 225.6 / 315.5 / 265.7 / 306.2 / 255.0.
+
+## What does not help (null or negative)
+
+- **Normalizing-flow marks on amplitudes** (`clusterless_flow_mixture`, #272): at matched capacity the flow scores 238.6 against 240.5 in 1-D, lower on 4 of 5 folds. In 2-D, without the smoothness prior: 215.9 vs 225.5 (fold 0) and 262.7 vs 265.7 (fold 2) for the probe mixture without the prior. The warp only pays on the waveform features.
+- **Other mark estimators:**
+  - random-forest p(x|m): −50 to −65;
+  - density ratio: +7 on RS58, −7 on j16;
+  - whitened KDE: about the random forest's level;
+  - MDN: +26 over the *mark GLM* at 6–10× cost, never compared with the K=64 probe mixture.
+- **Rate-map priors and shrinkage in 1-D:**
+  - coupling maps by mark overlap, pooled shrinkage toward the shank's summed map, a soft distance prior on covariances, per-electrode K: all null;
+  - **blanket log-rate shrinkage toward each map's own mean:** lowers the full-detector score on every fold (0.9: −6.7; 0.8: −16.4);
+  - **shrinking only within duplicate groups,** with summed maps held fixed: also lowers it;
+  - **#275's smoothness prior in 1-D:** ℓ = 5 gives +2.4 / −2.2 (folds 0 / 1), ℓ = 10 gives 0 / −7.2, ℓ = 20 gives −5 / −17, REML gives +0.7 / −5.4. It helps only in sparse 2-D (above).
+- **Heavy-tailed marks** (`tail_df=5`): −7.2 on RS58, −2.6 on j16.
+- **More capacity:** K=128 adds only +2.2.
+- **Local contact supports** (`pr271/ladder/`, 2 folds × 3 seeds; change vs dense):
+
+| Radius | Crop a dense fit | Crop, then refit | Fit local from scratch |
+|---|---|---|---|
+| 260 µm | −4.0 ± 0.1 | −4.0 ± 1.0 | −4.0 ± 0.3 |
+| 130 µm | −11.5 ± 0.4 | −9.3 ± 1.5 | −13.5 ± 0.6 |
+| 78 µm (3× pitch) | −19 / −22 | — | −17 to −22 |
+
+What the locality ladder shows:
+
+- At 260 µm the crop alone produces the whole loss; refitting and fitting from scratch recover none of it, so initialization and covariance re-estimation are not the cause.
+- The loss is in the non-local part of the score (−4.8), while the Local-state score *rises* (+0.8, all identity). That reconciles the earlier "+1.7 at 260 µm", which measured identity information only. Non-Local Continuous occupancy falls from 0.422 (dense) to 0.405 (260 µm) and 0.392 (130 µm).
+- At 130 µm initialization matters: fitting from scratch is 4.2 ± 1.1 worse than cropping and refitting.
+- The default cap of 16 contacts per component makes no difference at 260 µm (+0.06 ± 0.28).
+- Why cropping costs non-local information is not established, and whether the lost evidence was real replay content is not shown.
+- **Conclusion:** keep dense components on RS58.
+
+## Diagnostics: why the obvious fixes fail
+
+- **Sharp vs smooth rate maps** (the key methodological finding):
+  - Flattening or smoothing maps raises the Local-state score but lowers the full-detector score in 1-D. That holds for blanket shrinkage, duplicate-only shrinkage and #275's prior alike.
+  - The full detector prefers sharp maps even without EM (j16 at 0 EM iterations; RS58 two-stage fits).
+  - **The Local score's preference comes from fast running, not immobility.** During immobility the Local score prefers sharp maps.
+  - **The cause:** during running, the represented position wanders a few cm (σ ≈ 2–4 cm) around the tracked one, holding an offset for about 20–50 ms. That is consistent with theta sweeps, which other analyses put at 1–5 cm, but it has not been tied to theta phase (LFP needed).
+    - Allowing that offset in the Local score (a fixed Gaussian prior over offsets, shared within windows) raises the baseline by about +90 nats/s and removes most of the smoother maps' advantage (#275 ℓ = 10: from +38.7 to +1.7 / +7.8).
+    - A fixed time or distance lag does not: the best fixed lag is +10 to +30 ms (spikes lead), and it gains at most 4.5.
+  - **Conclusion:** keep the sharp maps in 1-D. Local-at-the-tracked-position is a biased score during running. In sparse 2-D the smoothness prior is worth it, because there it removes blow-ups rather than sharpness.
+- **The held-out-shank score** log p(y_e | y_−e) depends on the judge: each judge model favours decoders as smooth as itself. Under every judge the baseline is never more than 2.7 behind the best decoder. On its own it cannot settle sharp vs smooth.
+- **The 273 net-negative components** (fold 0: −15 of 93 nats/s of identity information; −71 over 5 folds):
+  - They are weakly tuned (53% of the negative mass) or near-duplicates split by position, with jagged complementary maps (49%; the two classes overlap).
+  - Spike count, small-sample covariance, drift, episodic firing and bursts do **not** separate them.
+  - No tested no-refit counterfactual on them improves the full detector.
+  - Results: `/cumulus/edeno/lowocc/pr271/diag2/` and `rescore2/`.
+- **Burst attenuation is real.** Same-unit gain is 0.92 within 5 ms and recovers over about 100 ms. It replicates on every fold and shank, is from the same source (gain 1.00 after a *different* nearby unit's spike), and changes shape too, with distal contacts attenuating more.
+  - It explains why isotropic heavy tails hurt.
+  - The scoring upside is probably small, because mark-density gains cancel against the frozen flat. Only attenuated spikes migrating between components can move the score.
+- **Whitening spreads locality.** Symmetric ZCA (neighbouring contacts' noise correlates at about 0.73) moves about 7.8% of a local spike's squared SNR beyond 65 µm, 2.8% beyond 130 µm and 1.2% beyond 260 µm. Supports are imposed in *whitened* coordinates. That likely hurt tight supports and the soft distance prior, but it does not explain the 260 µm loss.
+- **EM converges slowly.** On RS58 the 100-iteration cap binds. Gains decay only about 0.98–0.998 per iteration, all from the mark mixtures (overlapping components trading spikes); the rate maps have settled.
+- **What the models decode, seen in 2-D movies** (RS58 folds 0 and 2, `pr271/movie2d/`):
+  - While running, every model's non-local position sits a median 7–8 cm from the animal, more like short sweeps than remote replay. KDE and diffusion send about twice as much of it more than 25 cm away (9–10%, against 4–6% for the mixture models).
+  - P(non-local) shows no clear 8 Hz peak in any model (coarse 2 Hz resolution; flipping between Local and non-local is expected with theta sequences). Theta-phase locking needs the LFP.
+  - On remote events the models often agree on *when* but not *where*: on fold 0 they split between opposite arm ends; on fold 2 they mostly agree.
+  - The longest periods every model calls non-local while the animal is still were a steady few-cm offset beside the animal, not remote content.
+
+## Evaluation lessons
+
+- **Score against the frozen-mark flat.** A separately refitted flat inflated one comparison by about 57.
+- **Don't compare models by absolute held-out marginal likelihood.** It is dominated by mark-density quality, which cancels in the position posterior. In 2-D the mark GLM beats the KDE by about 15,300 nats/s in absolute likelihood, almost all in the mark density (their flats differ by the same amount); by absolute likelihood the amplitude flow would also "beat" the probe mixture while carrying 24 nats/s less position information. Compare position information (each model against its own no-position version).
+  - On position information in 2-D, the mark GLM (ℓ=10) beats the KDE by +14.5 on average (4/5 folds), consistent with 1-D (+8.7). Fold 0 is the exception (−13.7).
+  - To put raw-mark and whitened-mark models on one likelihood scale, add ½·log det Σₑ per held-out spike (`pr271/movie2d/common_scale.py`).
+- **Check the flat is constant at every held-out position.** For an `EigenmodeBasis`, a least-squares "ones" fitted on training positions drifted to about 5.8 at held-out positions. The harness now uses the basis's constant column.
+- **Read both the full-detector and the Local score.** For a better local measure during running, marginalize a small wandering position offset.
+- **Use log `info_vs_frozen_flat_per_s`.** With current packages, the harness log's "vs-flat" field is wrong.
+- **Drifting tetrodes:** inner validation can choose EM iterations that improve its own score but hurt held-out data (j16 fold 2). Treat EM iteration choice on drifting data with suspicion.
+- **Timing:** time runs side by side under the same load. The GPU hosts' load swings timings 3–4×.
+- **Non-local time while running is not a score.** Theta sequences make some of it legitimate; judge what is decoded (distance from the animal, phase structure), not how much.
+
+## Most promising directions
+
+As of 2026-12-01; superseded by "Most promising next steps (as of 2026-12-03)" above. Since then: flow ties the probe mixture on pca16 in the 2-D pilot, the flow + ℓ=10 branch exists, theta-phase LFP is extracted (`checks/out/lfp/`), and SQUAREM speeds EM without changing decoding.
+
+1. **Waveform features + flow, made real.**
+   - Separate the flow's warp from its per-electrode EM stopping (run the probe mixture with the same per-electrode stopping, or the flow with a fixed 100).
+   - Check whether the flow's lead survives seed ensembles on both models.
+   - Replicate on another high-density recording.
+   - Then move feature construction (clips plus a space-time noise covariance) into the extraction pipeline, probably Spyglass, rather than this package.
+2. **#275 for 2-D:** fix or document the REML iteration count, then recommend a fixed ℓ ≈ 5–10 cm for 2-D open fields. Bring the prior to the flow mixture (it lives on a separate branch).
+3. **Theta phase:** lock the Local / non-local alternation and the wandering offset to LFP theta (needs RS58 LFP).
+4. **EM convergence:** mark-only inner sweeps per iteration, now cheap on the GPU, or acceleration.
+5. **History-dependent marks:** a gain shift by time since the same unit's last spike. Real but probably a small lever; parked.
+
+**Not worth more effort:** blanket shrinkage or temperature, rate-map coupling across components, discriminative p(x|m) estimators, flows on amplitude marks, isotropic heavy tails, local contact supports (in whitened coordinates).
+
+## Where things live (GPU hosts `breeze` and `zephyr`, shared `/cumulus`)
+
+- **Harness:** `/cumulus/edeno/lowocc/pr271/detsel_rs58.py`
+  - Frozen-flat scoring env: `SKIP_OWN_FLAT=1 SKIP_REFIT_FLAT=1 FROZEN_FLAT=1`.
+  - `show_frozen.py` prints the "frozen" column, which is `info_vs_frozen_flat_per_s`.
+  - `decompose_information` splits identity, multiunit and flat.
+  - j16 harness: `detsel_j16probe.py`; waveform-feature harness (RS58 and j16, 1-D or 2-D): `wfprobe/wf_probe3.py`.
+- **Saved RS58 fits:** `pr271/exp/rs58_f*_probe_64_nogeom_full_none_100_..._model.pkl`; #275 1-D variants in `pr271/wm2/` and `wm3/`; 2-D in `geo275/`, `geo/`, `geofix/`; waveform fits in `wfprobe/fu/runs/`.
+- **Analyses:**
+
+| Topic | Directory (under `pr271/`) |
+|---|---|
+| Component and burst diagnostics | `diag2/` |
+| Shrinkage counterfactuals | `rescore2/`, `rs58-rate-rescore-hZXybZG3/verified/` |
+| Held-out-shank test | `heldshank/` |
+| Lag sweep | `lagsweep/` |
+| Waveform features and flow on them | `wfprobe/`, `wfprobe/fu/` |
+| Locality ladder | `ladder/` (`summary.txt`) |
+| #275 on 2-D | `geo275/` (`aggregate275.py`) |
+| 2-D eigenmode rescoring | `geofix/` |
+| 2-D decoding movies, posterior saving, common likelihood scale | `movie2d/` (`render_movie2d.py`, `detsel_movie.py`, `wf_movie.py`, `common_scale.py`); j16 in `movie2d/j16/` |
+
+- **Clips:** `/cumulus/edeno/lowocc/waveforms/`, with all-channel and peak-centred 9-channel snippets, `pca12`, and channel noise.
+- **Cross-dataset benchmark (2026-12-03):** `/cumulus/edeno/lowocc/benchmark/`
+  - `extract/` (read-only extraction; `line_noise.py` gate flag), `data/<session>/` (caches, features, noise, clips, `gate.json`), `eval/` (runner `run_queue.sh`, `MAX_GPUS`, `PAUSE`).
+  - `pilot/` (`evaluate2.py`, `pilot_tables.py`, `runs/<dataset>/`, `gof/` goodness-of-fit reports).
+  - `checks/` (`CHECKS.md`; `scripts/decodelib.py` = CPU re-decode of saved fits, reproduces the GPU pilot exactly; LFP in `out/lfp/`).
+  - `priors/<idea>/` for the 15 diagnostic investigations (most reports are in the agents' handbacks, summarized above; `REPORT.md` where written).
+  - `emcost/`, `squarem/` (EM speed work; branches in `/cumulus/edeno/nld-emcost`, `/cumulus/edeno/nld-squarem`), `speed_locks/` (separate GPU cap for speed work).
+
+## Open questions
+
+- Does the flow's +8.7 on waveform features come from the warp or from per-electrode EM stopping?
+- Does it survive seed ensembles, and does it replicate on a second high-density recording?
+- Theta-phase locking of the wandering offset and of Local / non-local alternation (needs RS58 LFP).
+- Why cropping supports costs non-local information, and whether that information was real.
+- j16 in 2-D: whether the model ranking (and #275) carries over to tetrodes (fits running in `movie2d/j16/`). Pilot answer (2026-12-03): all models tie on j16; the mark GLM is as good as any.
+- Does a negative-binomial shared gain fix the within-bin over-counting without discounting replay?
+- Does a 1–2σ KDE kernel close KDE's gap on probes?
+- Does flow + ℓ=10 beat probe + ℓ=10, and does flow help more at 60 µV?
+- Do the pilot findings hold on the other 8 panel sessions (incl. PFC and the Berke lab)?
