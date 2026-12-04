@@ -27,11 +27,11 @@ The goal behind the benchmark is to understand the mark structure and the inform
 |---|---|---|---|---|---|
 | RS58 100 / 60 µV | 189 / 388 | 139 / 276 | 50 / 113 | 73% / 71% | 0.165 → 0.099 |
 | SFA03 100 / 60 µV | 62 / 124 | 53 / 112 | 9 / 12 | 86% / 90% | 0.175 → 0.078 |
-| j16 100 / 60 µV | 66 / 202 | 39 / 141 | 28 / 61 | 58% / 70% | 0.137 → 0.170 |
+| j16 100 / 60 µV | 66 / 202 | 39 / 141 | 28 / 61 | 58% / 70% | 0.136 → 0.170 (best cell; amplitudes fall 4–21%) |
 
 Marks carry most of the position evidence on probes; tetrodes lean more on rate. The identity channel is the robust one. The count channel is fragile: without the prior it is the term that goes catastrophic (RS58 multi-unit −335 to −11,670 nats/s from rate-map extrapolation), and it is what the shared population gain corrupts.
 
-**2. Lowering the threshold dilutes probes but not tetrodes.** On probes, per-spike identity information halves from 100 to 60 µV, but there are 3.3–4.7× more spikes, so the total doubles. On j16 it does not fall (0.137 → 0.170): the extra tetrode spikes are as informative as the large ones. Unexplained; a hypothesis is that tetrode near-threshold spikes come from fewer, nearer cells.
+**2. Lowering the threshold dilutes probe spikes much more than tetrode spikes.** From 100 to 60 µV, per-spike identity information falls 38–67% on the probes (RS58, SFA03; every model and feature), while there are 3.3–4.7× more spikes, so the total still doubles. On j16 it changes only −21% to +25%: on pca16 the probe and flow mixtures gain (probe + ℓ=10 0.136 → 0.170), the mark GLM is flat, and on amplitudes every model falls 4–21%. So tetrode near-threshold spikes keep most of their per-spike information; the earlier "does not fall on tetrodes" was the most favourable cell (corrected after the PILOT.md review). Why tetrodes differ is unexplained; a hypothesis is that their near-threshold spikes come from fewer, nearer cells.
 
 **3. Who carries the information.** 60 µV-only spikes (68–82% of spikes) are distant-neuron "hash": place-modulated as a population, modelled as 43–46 of 64 small components per shank, carrying 55–74% of Local evidence at ~60% of a large spike's information each. Wide (pyramidal-like) components are 19% of RS58 spikes but carry most per-component identity information (0.56 nats/spike; wide components with a back-propagation-like lag along the shank 0.7–0.8). Very narrow spikes (27–39%) look worthless per component (0.01 nats/spike) yet removing them costs 92 of 215 nats/s on RS58: their information is population-level (rate and non-local), not identity.
 
@@ -45,7 +45,7 @@ Marks carry most of the position evidence on probes; tetrodes lean more on rate.
 
 **8. What is general and what is one recording.** General across the three sessions: 60 µV > 100 µV, shape > amplitudes, the prior helps, mixtures > KDE on probes; on tetrodes the mixtures tie with each other and KDE trails at 60 µV. Session-specific: SFA03's head-motion components (5–7% of every model's score), line pickup and double detections; j16's drift and low-rate attractor; RS58's unvisited bins.
 
-**Open questions about mark information:** what the flow warp learns; why tetrode near-threshold spikes keep their per-spike information; a model-free estimate of I(position; mark) by amplitude and feature to check the model-based numbers; whether 40–50 µV adds more; how to model correlated identity evidence; whether theta/speed-dependent rates change which marks are informative.
+**Open questions about mark information:** what the flow warp learns; why tetrode near-threshold spikes keep most of their per-spike information; a model-free estimate of I(position; mark) by amplitude and feature to check the model-based numbers; whether 40–50 µV adds more; how to model correlated identity evidence; whether theta/speed-dependent rates change which marks are informative.
 
 ### Corrections and cautions from two independent evaluations (2026-12-04)
 
