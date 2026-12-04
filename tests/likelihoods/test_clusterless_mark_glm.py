@@ -963,13 +963,13 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
     time, position = track_1d["time"], track_1d["position"]
     weights = np.random.default_rng(10).uniform(0.2, 1.0, time.size)
     captured = {}
-    original = clusterless_mark_glm.fit_rate_maps
+    original = clusterless_mark_glm._soft_cell_counts
 
-    def spy(*args, **kwargs):
-        captured["counts"], captured["n_maps"] = args[4], kwargs["n_maps"]
-        return original(*args, **kwargs)
+    def spy(spike_events):
+        captured["counts"] = original(spike_events)
+        return captured["counts"]
 
-    monkeypatch.setattr(clusterless_mark_glm, "fit_rate_maps", spy)
+    monkeypatch.setattr(clusterless_mark_glm, "_soft_cell_counts", spy)
     encoding = fit_clusterless_mark_glm_encoding_model(
         time,
         position,
@@ -981,7 +981,8 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
     support, sample_weights, _, _ = prepare_encoding_support(time, position, weights)
     n_support = len(support.indices)
     counts = captured["counts"](np.arange(n_support), n_support)
-    assert counts.shape == (captured["n_maps"], n_support)
+    n_maps = sum(mixture.n_components for mixture in encoding["mark_mixtures"])
+    assert counts.shape == (n_maps, n_support)
     first = 0
     for electrode, mixture in enumerate(encoding["mark_mixtures"]):
         electrode_counts = counts[first : first + mixture.n_components].sum(axis=0)

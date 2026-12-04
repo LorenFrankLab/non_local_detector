@@ -1,0 +1,357 @@
+"""The mark-mixture likelihoods cap each component's rate at its training maximum.
+
+A component's log-rate map is a basis expansion; at positions the fit never
+saw (an unvisited region inside the environment) it can extrapolate far above
+any rate the data supported. The fit stores, per component, the largest fitted
+log rate over the position cells with training exposure, and every rate the
+model reports (the bin-center maps and the Local state's rates at the animal's
+position) is clamped to it.
+"""
+
+import numpy as np
+import pytest
+
+from non_local_detector.environment import Environment
+from non_local_detector.likelihoods.clusterless_mark_glm import (
+    fit_clusterless_mark_glm_encoding_model,
+    predict_clusterless_mark_glm_log_likelihood,
+)
+from non_local_detector.likelihoods.clusterless_probe_mixture import (
+    fit_clusterless_probe_mixture_encoding_model,
+    predict_clusterless_probe_mixture_log_likelihood,
+)
+from non_local_detector.likelihoods.sorted_spikes_glm import (
+    glm_rates,
+    make_spline_predict_matrix,
+)
+from tests.likelihoods.conftest import training_mark_references
+
+pytestmark = pytest.mark.integration
+
+DT = 0.004
+HOLE = (18.0, 42.0)  # the unvisited square, in cm, on both axes
+
+ALGORITHMS = {
+    "clusterless_mark_glm": (
+        fit_clusterless_mark_glm_encoding_model,
+        predict_clusterless_mark_glm_log_likelihood,
+        {},
+    ),
+    "clusterless_probe_mixture": (
+        fit_clusterless_probe_mixture_encoding_model,
+        predict_clusterless_probe_mixture_log_likelihood,
+        {"n_em_iterations": 2, "em_validation_blocks": 0},
+    ),
+}
+
+
+def _in_hole(position: np.ndarray) -> np.ndarray:
+    return np.all((position > HOLE[0]) & (position < HOLE[1]), axis=1)
+
+
+def _walk_around_a_hole(rng: np.random.Generator, n_samples: int) -> np.ndarray:
+    """A smooth random walk in a 60 cm box that never enters the central square."""
+    position = np.empty((n_samples, 2))
+    current = np.array([5.0, 5.0])
+    velocity = np.zeros(2)
+    for sample in range(n_samples):
+        velocity = 0.9 * velocity + rng.normal(0.0, 0.6, 2)
+        proposal = current + velocity
+        for dim in range(2):
+            if not 1.0 < proposal[dim] < 59.0:
+                velocity[dim] *= -1.0
+                proposal[dim] = current[dim] + velocity[dim]
+        if _in_hole(proposal[None])[0]:
+            velocity *= -1.0
+            proposal = current + velocity
+            if _in_hole(proposal[None])[0]:
+                proposal = current
+        current = proposal
+        position[sample] = current
+    return position
+
+
+@pytest.fixture(scope="module", params=sorted(ALGORITHMS))
+def hole_fit(request):
+    """One tetrode with two units whose rates rise steeply toward the unvisited
+    square, one of them sparse.
+
+    A weak log-rate prior lets the basis carry that rise into the square, far
+    above any rate on the trajectory.
+    """
+    fit, predict, fit_kwargs = ALGORITHMS[request.param]
+    rng = np.random.default_rng(2)
+    time = np.arange(0.0, 120.0, DT)
+    position = _walk_around_a_hole(rng, time.size)
+    outside = np.maximum(np.maximum(HOLE[0] - position, position - HOLE[1]), 0.0)
+    ramp = np.exp(-np.linalg.norm(outside, axis=1) / 3.0)
+    unit_times, unit_marks = [], []
+    for mark_mean, peak in ((100.0, 60.0), (60.0, 4.0)):
+        is_spike = rng.random(time.size) < (0.2 + peak * ramp) * DT
+        unit_times.append(time[is_spike] + rng.uniform(-DT / 2, DT / 2, is_spike.sum()))
+        unit_marks.append(mark_mean + 4.0 * rng.standard_normal((is_spike.sum(), 4)))
+    order = np.argsort(np.concatenate(unit_times))
+    spike_times = [np.concatenate(unit_times)[order]]
+    features = [np.concatenate(unit_marks)[order]]
+    environment = Environment(
+        place_bin_size=3.0, position_range=((0, 60), (0, 60))
+    ).fit_place_grid(position, infer_track_interior=False)
+    encoding = fit(
+        time,
+        position,
+        spike_times,
+        features,
+        environment,
+        log_rate_prior_std=10.0,
+        disable_progress_bar=True,
+        **fit_kwargs,
+    )
+    centers = environment.place_bin_centers_[environment.is_track_interior_.ravel()]
+    coefficients = np.asarray(encoding["rate_coefficients"][0])
+    uncapped_log_rates = np.log(
+        np.asarray(
+            glm_rates(
+                make_spline_predict_matrix(encoding["emission_design_info"], centers),
+                coefficients,
+            )
+        )
+    )
+    return {
+        "fit": lambda *a, **k: fit(
+            *a, log_rate_prior_std=10.0, disable_progress_bar=True, **fit_kwargs, **k
+        ),
+        "environment": environment,
+        "predict": predict,
+        "time": time,
+        "position": position,
+        "spike_times": spike_times,
+        "features": features,
+        "encoding": encoding,
+        "centers": centers,
+        "uncapped_log_rates": uncapped_log_rates,  # (n_interior_bins, n_components)
+        "mark_reference": training_mark_references(time, spike_times, features, 1.0),
+    }
+
+
+def _without_caps(encoding: dict, log_rate_maps: list) -> dict:
+    """``encoding`` as a fit that stored no caps: these maps, unclamped."""
+    old = {key: value for key, value in encoding.items() if key != "log_rate_caps"}
+    old["log_rate_maps"] = log_rate_maps
+    old["summed_ground_process_intensity"] = np.sum(
+        np.exp(log_rate_maps[0]), axis=1
+    ).astype(np.float32)
+    return old
+
+
+def _dwell(hole_fit, columns):
+    """The animal sits at the given bin centers for whole decoding bins.
+
+    Returns position_time, position, time_edges (only even rows are dwells),
+    spike_times and features (three training spikes per dwell).
+    """
+    rng = np.random.default_rng(1)
+    samples_per_dwell = 20
+    position = np.repeat(hole_fit["centers"][columns], samples_per_dwell, axis=0)
+    position_time = 500.0 + np.arange(len(position)) * DT
+    dwell_start = position_time[::samples_per_dwell]
+    time_edges = np.empty(2 * len(columns))
+    time_edges[0::2] = dwell_start + 2 * DT
+    time_edges[1::2] = dwell_start + (samples_per_dwell - 3) * DT
+    spike_times = [
+        np.sort(
+            np.concatenate(
+                [
+                    rng.uniform(lo, hi, 3)
+                    for lo, hi in zip(time_edges[0::2], time_edges[1::2], strict=True)
+                ]
+            )
+        )
+    ]
+    features = [np.asarray(hole_fit["features"][0][: spike_times[0].size])]
+    return position_time, position, time_edges, spike_times, features
+
+
+def _predict(hole_fit, encoding, position_time, position, time_edges, spikes, marks):
+    return [
+        np.asarray(
+            hole_fit["predict"](
+                position_time,
+                position,
+                spikes,
+                marks,
+                time_edges=time_edges,
+                mark_reference=hole_fit["mark_reference"],
+                is_local=is_local,
+                **encoding,
+            )
+        )
+        for is_local in (False, True)
+    ]
+
+
+def test_cap_binds_in_the_unvisited_region_only(hole_fit):
+    encoding = hole_fit["encoding"]
+    caps = np.asarray(encoding["log_rate_caps"][0])
+    uncapped = hole_fit["uncapped_log_rates"]
+    hole = _in_hole(hole_fit["centers"])
+    assert caps.shape == (uncapped.shape[1],)
+
+    # The basis extrapolates into the unvisited square, beyond 10x the cap.
+    assert np.max(uncapped[hole] - caps) > np.log(10.0)
+
+    # The stored maps are clamped at the cap: they reach it inside the square
+    # and are the fitted rates, bit for bit, wherever the cap does not bind.
+    stored = np.asarray(encoding["log_rate_maps"][0])
+    binds = uncapped > caps
+    np.testing.assert_allclose(
+        stored[binds], np.broadcast_to(caps, stored.shape)[binds], rtol=0, atol=1e-5
+    )
+    np.testing.assert_array_equal(stored[~binds], uncapped[~binds])
+    np.testing.assert_allclose(
+        encoding["summed_ground_process_intensity"],
+        np.exp(stored.astype(float)).sum(axis=1),
+        rtol=1e-6,
+    )
+
+    # On the training trajectory the cap binds only by the rate's variation
+    # within one fit cell (1/16 of the knot spacing), which the cap's fit-cell
+    # means average over: measured 0.067 nats on these steep, weakly
+    # regularized maps, against more than log(10) inside the square.
+    trajectory = np.log(
+        np.asarray(
+            glm_rates(
+                make_spline_predict_matrix(
+                    encoding["emission_design_info"], hole_fit["position"]
+                ),
+                np.asarray(encoding["rate_coefficients"][0]),
+            )
+        )
+    )
+    assert np.max(trajectory - caps) < 0.1
+
+
+def test_local_state_uses_the_capped_rates(hole_fit):
+    """Dwelling at a bin center, the Local likelihood equals that bin's non-local
+    one, also where the cap binds."""
+    binding_columns = np.argsort(
+        np.max(
+            hole_fit["uncapped_log_rates"] - hole_fit["encoding"]["log_rate_caps"][0],
+            axis=1,
+        )
+    )[-4:]
+    visited_columns = np.flatnonzero(~_in_hole(hole_fit["centers"]))[:4]
+    columns = np.concatenate([binding_columns, visited_columns])
+    position_time, position, time_edges, spikes, marks = _dwell(hole_fit, columns)
+    nonlocal_ll, local_ll = _predict(
+        hole_fit,
+        hole_fit["encoding"],
+        position_time,
+        position,
+        time_edges,
+        spikes,
+        marks,
+    )
+    dwell_rows = np.arange(0, len(time_edges) - 1, 2)
+    np.testing.assert_allclose(
+        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
+    )
+
+
+def test_caps_that_bind_nowhere_change_no_prediction(hole_fit):
+    encoding = hole_fit["encoding"]
+    position_time, position, time_edges, spikes, marks = _dwell(
+        hole_fit, np.arange(0, len(hole_fit["centers"]), 25)
+    )
+    unbound = dict(
+        encoding,
+        log_rate_caps=[np.full_like(np.asarray(encoding["log_rate_caps"][0]), np.inf)],
+    )
+    without = _without_caps(encoding, encoding["log_rate_maps"])
+    without["summed_ground_process_intensity"] = encoding[
+        "summed_ground_process_intensity"
+    ]
+    for capped, uncapped in zip(
+        _predict(hole_fit, unbound, position_time, position, time_edges, spikes, marks),
+        _predict(hole_fit, without, position_time, position, time_edges, spikes, marks),
+        strict=True,
+    ):
+        np.testing.assert_array_equal(capped, uncapped)
+
+
+def test_model_without_caps_is_not_clamped(hole_fit):
+    """An encoding model fit before caps were stored decodes with its unclamped
+    rates, at the Local state too."""
+    uncapped = hole_fit["uncapped_log_rates"]
+    old = _without_caps(hole_fit["encoding"], [uncapped.astype(np.float32)])
+    column = int(
+        np.argmax(np.max(uncapped - hole_fit["encoding"]["log_rate_caps"][0], axis=1))
+    )
+    position_time, position, time_edges, spikes, marks = _dwell(
+        hole_fit, np.array([column])
+    )
+    nonlocal_ll, local_ll = _predict(
+        hole_fit, old, position_time, position, time_edges, spikes, marks
+    )
+    np.testing.assert_allclose(
+        local_ll[0, 0], nonlocal_ll[0, column], rtol=1e-5, atol=1e-3
+    )
+    capped_nonlocal, _ = _predict(
+        hole_fit,
+        hole_fit["encoding"],
+        position_time,
+        position,
+        time_edges,
+        spikes,
+        marks,
+    )
+    # The extrapolated rate's expected count makes the unclamped bin far less likely.
+    assert nonlocal_ll[0, column] < capped_nonlocal[0, column] - 1.0
+
+
+@pytest.mark.filterwarnings("ignore:.*no effective encoding spikes")
+def test_each_electrode_gets_its_own_caps(hole_fit):
+    """Caps follow each electrode's components, with None for a zero-rate one,
+    and the Local state clamps every electrode with its own caps."""
+    spikes, marks = hole_fit["spike_times"][0], hole_fit["features"][0]
+    dense = marks[:, 0] > 80.0  # the dense unit's spikes alone
+    spike_times = [spikes, np.zeros(0), spikes[dense]]
+    features = [marks, np.zeros((0, 4)), marks[dense]]
+    encoding = hole_fit["fit"](
+        hole_fit["time"],
+        hole_fit["position"],
+        spike_times,
+        features,
+        hole_fit["environment"],
+    )
+    caps = encoding["log_rate_caps"]
+    assert caps[1] is None
+    for electrode in (0, 2):
+        n_components = np.asarray(encoding["rate_coefficients"][electrode]).shape[0]
+        assert np.shape(caps[electrode]) == (n_components,)
+        assert np.all(
+            np.asarray(encoding["log_rate_maps"][electrode])
+            <= np.asarray(caps[electrode]) + 1e-5
+        )
+    multi = dict(
+        hole_fit,
+        spike_times=spike_times,
+        features=features,
+        mark_reference=training_mark_references(
+            hole_fit["time"], spike_times, features, 1.0
+        ),
+    )
+    binding = _in_hole(hole_fit["centers"])
+    columns = np.flatnonzero(binding)[:: max(1, binding.sum() // 4)]
+    position_time, position, time_edges, _, _ = _dwell(hole_fit, columns)
+    rng = np.random.default_rng(3)
+    dwell_spikes = [
+        np.sort(rng.uniform(time_edges[0], time_edges[-1], n)) for n in (12, 0, 12)
+    ]
+    dwell_marks = [features[0][:12], np.zeros((0, 4)), features[2][:12]]
+    nonlocal_ll, local_ll = _predict(
+        multi, encoding, position_time, position, time_edges, dwell_spikes, dwell_marks
+    )
+    dwell_rows = np.arange(0, len(time_edges) - 1, 2)
+    np.testing.assert_allclose(
+        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
+    )
