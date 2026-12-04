@@ -575,8 +575,10 @@ def test_current_encoding_models_add_only_known_keys_to_the_saved_ones(algorithm
     Since they were saved, the types gained only ``algorithm`` and, for
     clusterless KDE and diffusion, ``mark_dimensions``, both restored on
     load; for clusterless diffusion ``diffusion_operator``, whose absence
-    asks for a refit; and for clusterless GMM ``log_occupancy_threshold``,
-    whose absence predict reads as no threshold. A further key needs a
+    asks for a refit; for clusterless GMM ``log_occupancy_threshold``,
+    whose absence predict reads as no threshold; and for the clusterless mark
+    GLM ``log_rate_caps``, whose absence predict reads as no rate cap. A
+    further key needs a
     load-time default for saved models (and listing here), not an edit of the
     saved key sets.
     """
@@ -590,4 +592,6 @@ def test_current_encoding_models_add_only_known_keys_to_the_saved_ones(algorithm
         added |= {"diffusion_operator"}
     if algorithm == "clusterless_gmm":
         added |= {"log_occupancy_threshold"}
+    if algorithm == "clusterless_mark_glm":
+        added |= {"log_rate_caps"}
     assert current - _PRE_ALGORITHM_ENCODING_KEYS[algorithm] == added
