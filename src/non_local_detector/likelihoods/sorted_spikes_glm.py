@@ -62,8 +62,10 @@ context and uses common helper functions for spike counting and position
 interpolation.
 """
 
+import importlib
 import warnings
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
 from typing import Any, Literal, cast, get_args
@@ -1212,8 +1214,74 @@ GLM_CONVERGENCE_GRAD_TOL = 1e-3
 GLM_GRADIENT_TOL = 1e-5
 GLM_MAX_NEWTON_STEPS = 50
 _GLM_MAX_STEP_HALVINGS = 30
-# Bounds the per-block (n_cells, block_rows, n_coefficients) Hessian product.
+# Bounds the (n_cells, block_rows) rate blocks of the data and gradient sums
+# (sized for n_coefficients columns) and the (cells_per_chunk, n_rows,
+# n_coefficients) product of each chunk of the Hessian sums.
 _GLM_BLOCK_BYTES = 256 * 2**20
+# Bounds the float64 (n_cells, n_coefficients, n_coefficients) Hessians of one
+# chunk of the device Newton solve.
+_GLM_SOLVE_CHUNK_BYTES = 256 * 2**20
+
+
+def _float64_context() -> AbstractContextManager[Any]:
+    """Context in which JAX arrays and computations may be float64.
+
+    ``jax.enable_x64`` from JAX 0.8 on, ``jax.experimental.enable_x64`` before.
+    """
+    enable_x64 = getattr(jax, "enable_x64", None)
+    if enable_x64 is not None:
+        return cast(AbstractContextManager[Any], enable_x64(True))  # noqa: FBT003
+    return cast(
+        AbstractContextManager[Any],
+        importlib.import_module("jax.experimental").enable_x64(),
+    )
+
+
+def _solves_on_device(array: jax.Array) -> bool:
+    """Whether ``fit_poisson_regressions`` solves its Newton systems on the device.
+
+    On an accelerator, which then keeps the Hessians; on the CPU the host
+    solve is the same computation without the float64 device context.
+    """
+    return any(device.platform != "cpu" for device in array.devices())
+
+
+@jax.jit
+def _newton_directions_float64(
+    data_hessian: jax.Array,
+    cells: jax.Array,
+    gradient: jax.Array,
+    diagonal_penalty: jax.Array,
+    weight_sum: jax.Array,
+) -> jax.Array:
+    """Newton directions of some cells, solved in float64 on the device.
+
+    Call inside ``_float64_context()``. The penalized Hessian is assembled
+    exactly as ``fit_poisson_regressions`` does on the host.
+
+    Parameters
+    ----------
+    data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+        float32 negated Hessian of the data term, from ``_poisson_regression_sums``.
+    cells : jax.Array, shape (n_chunk,)
+        Cells to solve.
+    gradient : jax.Array, shape (n_chunk, n_coefficients)
+        float64 gradient of each of those cells' loss, per unit of total weight.
+    diagonal_penalty : jax.Array, shape (n_coefficients,)
+        float64 ``2 * l2_penalty`` on penalized coefficients, 0 on the intercept.
+    weight_sum : jax.Array, shape ()
+        float64 total weight the loss is divided by.
+
+    Returns
+    -------
+    direction : jax.Array, shape (n_chunk, n_coefficients)
+        float64 ``-hessian^-1 @ gradient`` of each cell; not finite where the
+        Hessian is singular.
+    """
+    hessian = (
+        data_hessian[cells].astype(jnp.float64) + jnp.diag(diagonal_penalty)
+    ) / weight_sum
+    return cast(jax.Array, -jnp.linalg.solve(hessian, gradient[..., None])[..., 0])
 
 
 @partial(jax.jit, static_argnames=("block_rows",))
@@ -1225,8 +1293,8 @@ def _poisson_regression_sums(
     rate_floor: float | jax.Array,
     *,
     block_rows: int,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Per-cell sums over rows of the Poisson data term and its derivatives.
+) -> tuple[jax.Array, jax.Array]:
+    """Per-cell sums over rows of the Poisson data term and its gradient.
 
     Parameters
     ----------
@@ -1251,16 +1319,13 @@ def _poisson_regression_sums(
         ``rate = max(exp(design_matrix @ coefficients), rate_floor)``.
     gradient : jax.Array, shape (n_cells, n_coefficients)
         Gradient of the data term.
-    hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
-        ``sum_i weights_i * rate_i * x_i x_i^T`` over unfloored rows, the
-        negated Hessian of the data term.
     """
     highest = jax.lax.Precision.HIGHEST
     n_cells, n_coefficients = coefficients.shape
 
     def add_block(
-        block: jax.Array, sums: tuple[jax.Array, jax.Array, jax.Array]
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        block: jax.Array, sums: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
         start = block * block_rows
         X = jax.lax.dynamic_slice_in_dim(design_matrix, start, block_rows)
         y = jax.lax.dynamic_slice_in_dim(spikes, start, block_rows, axis=1)
@@ -1270,23 +1335,77 @@ def _poisson_regression_sums(
         rate = jnp.where(above_floor, unfloored, rate_floor)
         data = jnp.sum(jax.scipy.special.xlogy(y, rate) - w * rate, axis=1)
         residual = jnp.where(above_floor, y - w * rate, 0.0)
-        curvature = jnp.where(above_floor, w * rate, 0.0)
         return (
             sums[0] + data,
             sums[1] + jnp.matmul(residual, X, precision=highest),
-            sums[2] + jnp.einsum("cb,bp,bq->cpq", curvature, X, X, precision=highest),
         )
 
     dtype = design_matrix.dtype
-    sums = (
-        jnp.zeros(n_cells, dtype),
-        jnp.zeros((n_cells, n_coefficients), dtype),
-        jnp.zeros((n_cells, n_coefficients, n_coefficients), dtype),
-    )
     return cast(
-        tuple[jax.Array, jax.Array, jax.Array],
-        jax.lax.fori_loop(0, design_matrix.shape[0] // block_rows, add_block, sums),
+        tuple[jax.Array, jax.Array],
+        jax.lax.fori_loop(
+            0,
+            design_matrix.shape[0] // block_rows,
+            add_block,
+            (jnp.zeros(n_cells, dtype), jnp.zeros((n_cells, n_coefficients), dtype)),
+        ),
     )
+
+
+@partial(jax.jit, static_argnames=("cells_per_chunk",))
+def _poisson_hessian_sums(
+    design_matrix: jax.Array,
+    weights: jax.Array,
+    coefficients: jax.Array,
+    rate_floor: float | jax.Array,
+    *,
+    cells_per_chunk: int,
+) -> jax.Array:
+    """Per-cell negated Hessian of the Poisson data term.
+
+    Each chunk of cells sums over all rows at once, a single product with a
+    long contraction, instead of accumulating a (n_cells, n_coefficients,
+    n_coefficients) total over row blocks, which re-reads and rewrites it once
+    per block.
+
+    Parameters
+    ----------
+    design_matrix : jax.Array, shape (n_rows, n_coefficients)
+        Padding rows have zero weight.
+    weights : jax.Array, shape (n_rows,)
+        Exposure of each row, which multiplies the rate.
+    coefficients : jax.Array, shape (n_cells, n_coefficients)
+        GLM coefficients of each cell; ``n_cells`` is a multiple of
+        ``cells_per_chunk``.
+    rate_floor : float
+        Lower bound applied to the rate ``exp(design_matrix @ coefficients)``.
+    cells_per_chunk : int
+        Number of cells summed together.
+
+    Returns
+    -------
+    hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+        ``sum_i weights_i * rate_i * x_i x_i^T`` over unfloored rows.
+    """
+    highest = jax.lax.Precision.HIGHEST
+    n_cells, n_coefficients = coefficients.shape
+
+    def chunk_hessian(chunk_coefficients: jax.Array) -> jax.Array:
+        unfloored = jnp.exp(
+            jnp.matmul(chunk_coefficients, design_matrix.T, precision=highest)
+        )
+        curvature = jnp.where(unfloored > rate_floor, weights * unfloored, 0.0)
+        return jnp.einsum(
+            "cb,bp,bq->cpq", curvature, design_matrix, design_matrix, precision=highest
+        )
+
+    return cast(
+        jax.Array,
+        jax.lax.map(
+            chunk_hessian,
+            coefficients.reshape(-1, cells_per_chunk, n_coefficients),
+        ),
+    ).reshape(n_cells, n_coefficients, n_coefficients)
 
 
 @partial(jax.jit, static_argnames=("block_rows",))
@@ -1399,7 +1518,8 @@ def fit_poisson_regressions(
 
     All cells take damped Newton steps together. The sums over rows run
     compiled on the device in row blocks; each cell's small Newton system is
-    solved in float64 on the host, so basis functions with almost no weighted
+    solved in float64 (on an accelerator, there, so the Hessians never leave
+    it; on the CPU, by NumPy), so basis functions with almost no weighted
     support are not moved by float32 rounding. The optimizer works on the
     penalized objective divided by ``sum(weights)``, so the gradient
     tolerances are per second of exposure. A cell stops once that gradient's
@@ -1492,18 +1612,27 @@ def fit_poisson_regressions(
     design = jnp.asarray(np.pad(design_matrix, ((0, padding), (0, 0))))
     counts = jnp.asarray(np.pad(spikes, ((0, 0), (0, padding))))
     exposure = jnp.asarray(np.pad(weights, (0, padding)))
+    cells_per_chunk = int(
+        np.clip(_GLM_BLOCK_BYTES // (4 * n_padded * n_coefficients), 1, n_cells)
+    )
+    padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
     penalized = np.ones(n_coefficients)
     penalized[0] = 0.0
+    diagonal = np.arange(n_coefficients)
+    on_accelerator = _solves_on_device(design)
+    singular_cells: set[int] = set()
 
     def evaluate(
-        coefficients: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        coefficients: np.ndarray, *, with_hessian: bool = True
+    ) -> tuple[np.ndarray, np.ndarray, jax.Array | None]:
         """Evaluate the penalized negative log likelihood and its derivatives.
 
         Parameters
         ----------
         coefficients : np.ndarray, shape (n_cells, n_coefficients)
             Coefficients at which to evaluate.
+        with_hessian : bool, optional
+            Whether to compute the Hessian, by default True.
 
         Returns
         -------
@@ -1511,31 +1640,159 @@ def fit_poisson_regressions(
             Penalized negative log likelihood per unit of total weight.
         gradient : np.ndarray, shape (n_cells, n_coefficients)
             Its gradient, per unit of total weight.
-        hessian : np.ndarray, shape (n_cells, n_coefficients, n_coefficients)
-            Its Hessian, per unit of total weight.
+        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients), or None
+            float32 negated Hessian of the data term, left on the device
+            (``newton_directions`` adds the penalty and scales it); None
+            without ``with_hessian``.
         """
-        data, data_gradient, data_hessian = (
-            np.asarray(value, dtype=np.float64)
-            for value in _poisson_regression_sums(
+        device_coefficients = jnp.asarray(coefficients, dtype=jnp.float32)
+        data, data_gradient = _poisson_regression_sums(
+            design,
+            counts,
+            exposure,
+            device_coefficients,
+            rate_floor,
+            block_rows=block_rows,
+        )
+        data_hessian = (
+            _poisson_hessian_sums(
                 design,
-                counts,
                 exposure,
-                jnp.asarray(coefficients, dtype=jnp.float32),
+                jnp.pad(device_coefficients, ((0, padded_cells - n_cells), (0, 0))),
                 rate_floor,
-                block_rows=block_rows,
-            )
+                cells_per_chunk=cells_per_chunk,
+            )[:n_cells]
+            if with_hessian
+            else None
         )
         # The penalty is on the total log likelihood, so its weight against the
         # data does not grow with the exposure. Dividing both by the exposure
         # keeps the gradient tolerances per second of exposure.
         loss = (
-            -data + l2_penalty * np.sum(penalized * coefficients**2, axis=1)
+            -np.asarray(data, dtype=np.float64)
+            + l2_penalty * np.sum(penalized * coefficients**2, axis=1)
         ) / weight_sum
         gradient = (
-            -data_gradient + 2 * l2_penalty * penalized * coefficients
+            -np.asarray(data_gradient, dtype=np.float64)
+            + 2 * l2_penalty * penalized * coefficients
         ) / weight_sum
-        hessian = (data_hessian + 2 * l2_penalty * np.diag(penalized)) / weight_sum
-        return loss, gradient, hessian
+        return loss, gradient, data_hessian
+
+    def host_hessian(data_hessian: jax.Array, cells: np.ndarray) -> np.ndarray:
+        """Penalized Hessian of some cells, per unit of total weight, on the host.
+
+        Parameters
+        ----------
+        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+            Negated Hessian of the data term, as ``evaluate`` returns it.
+        cells : np.ndarray, shape (n_chosen,)
+            Cells to assemble.
+
+        Returns
+        -------
+        hessian : np.ndarray, shape (n_chosen, n_coefficients, n_coefficients)
+        """
+        # In place: these are the fit's largest arrays, and the penalty
+        # touches only the diagonal.
+        hessian = np.asarray(
+            data_hessian if len(cells) == n_cells else data_hessian[cells],
+            dtype=np.float64,
+        )
+        hessian[:, diagonal, diagonal] += 2 * l2_penalty * penalized
+        hessian /= weight_sum
+        return hessian
+
+    def host_directions(
+        data_hessian: jax.Array, gradient: np.ndarray, cells: np.ndarray
+    ) -> np.ndarray:
+        """Newton directions of some cells, solved in float64 on the host.
+
+        Parameters
+        ----------
+        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+            Negated Hessian of the data term, as ``evaluate`` returns it.
+        gradient : np.ndarray, shape (n_cells, n_coefficients)
+            Gradient of every cell's loss.
+        cells : np.ndarray, shape (n_chosen,)
+            Cells to solve.
+
+        Returns
+        -------
+        direction : np.ndarray, shape (n_chosen, n_coefficients)
+        """
+        hessian = host_hessian(data_hessian, cells)
+        try:
+            return cast(
+                np.ndarray,
+                -np.linalg.solve(hessian, gradient[cells][..., None])[..., 0],
+            )
+        except np.linalg.LinAlgError:
+            # Solve cell by cell so only the singular systems use least squares.
+            direction = np.empty((len(cells), n_coefficients))
+            for index, (cell, h, g) in enumerate(
+                zip(cells, hessian, gradient[cells], strict=True)
+            ):
+                try:
+                    direction[index] = -np.linalg.solve(h, g)
+                except np.linalg.LinAlgError:
+                    singular_cells.add(int(cell))
+                    direction[index] = -np.linalg.lstsq(h, g, rcond=None)[0]
+            return direction
+
+    def newton_directions(
+        data_hessian: jax.Array, gradient: np.ndarray, cells: np.ndarray
+    ) -> np.ndarray:
+        """Newton directions of some cells.
+
+        On an accelerator the Hessians stay on the device and are solved
+        there in float64, in chunks of a fixed size (one compiled solve),
+        so only the directions come back; a cell whose device solve is not
+        finite (a singular Hessian) is solved on the host instead, as on
+        the CPU, where every cell is.
+
+        Parameters
+        ----------
+        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+            Negated Hessian of the data term, as ``evaluate`` returns it.
+        gradient : np.ndarray, shape (n_cells, n_coefficients)
+            Gradient of every cell's loss.
+        cells : np.ndarray, shape (n_chosen,)
+            Cells to solve.
+
+        Returns
+        -------
+        direction : np.ndarray, shape (n_chosen, n_coefficients)
+        """
+        if not on_accelerator:
+            return host_directions(data_hessian, gradient, cells)
+        chunk = 1 << max(
+            int(np.log2(max(_GLM_SOLVE_CHUNK_BYTES // (8 * n_coefficients**2), 1))),
+            0,
+        )
+        chunk = min(chunk, 1 << int(np.ceil(np.log2(max(len(cells), 1)))))
+        n_padded_cells = -(-len(cells) // chunk) * chunk
+        padded_cells = np.pad(cells, (0, n_padded_cells - len(cells)), mode="edge")
+        with _float64_context():
+            diagonal_penalty = jnp.asarray(2 * l2_penalty * penalized)
+            total = jnp.asarray(weight_sum, dtype=jnp.float64)
+            parts = [
+                _newton_directions_float64(
+                    data_hessian,
+                    jnp.asarray(padded_cells[start : start + chunk]),
+                    jnp.asarray(gradient[padded_cells[start : start + chunk]]),
+                    diagonal_penalty,
+                    total,
+                )
+                for start in range(0, n_padded_cells, chunk)
+            ]
+            direction = np.concatenate([np.asarray(part) for part in parts])
+        direction = direction[: len(cells)]
+        unsolved = ~np.all(np.isfinite(direction), axis=1)
+        if np.any(unsolved):
+            direction[unsolved] = host_directions(
+                data_hessian, gradient, cells[unsolved]
+            )
+        return direction
 
     def loss_change(coefficients: np.ndarray, step: np.ndarray) -> np.ndarray:
         """Change of the loss from ``coefficients`` to ``coefficients + step``.
@@ -1575,10 +1832,11 @@ def fit_poisson_regressions(
         )
         return cast(np.ndarray, (-data_change + penalty_change) / weight_sum)
 
-    loss, gradient, hessian = evaluate(coefficients)
-    active = np.ones(n_cells, dtype=bool)
-    singular_cells: set[int] = set()
     n_steps = GLM_MAX_NEWTON_STEPS if max_steps is None else max_steps
+    # A Hessian is summed only where a Newton step may follow: the last
+    # evaluation's would never be used.
+    loss, gradient, hessian = evaluate(coefficients, with_hessian=n_steps > 0)
+    active = np.ones(n_cells, dtype=bool)
     if initial_coefficients is not None and n_steps > 0:
         # Warm-starting a cell whose previous fit sat at the rate floor (e.g. a
         # zero-spike EM component with beta = [log(rate_floor), 0, ...]) places
@@ -1607,32 +1865,20 @@ def fit_poisson_regressions(
                 coefficients[do_reset] = cold_coefficients[do_reset]
                 loss[do_reset] = cold_loss[do_reset]
                 gradient[do_reset] = cold_grad[do_reset]
-                hessian[do_reset] = cold_hess[do_reset]
-    for _ in range(n_steps):
+                hessian = cast(
+                    jax.Array,
+                    jnp.where(jnp.asarray(do_reset)[:, None, None], cold_hess, hessian),
+                )
+    for step_index in range(n_steps):
         gradient_norm = np.max(np.abs(gradient), axis=1)
         active &= np.isfinite(loss) & (gradient_norm > GLM_GRADIENT_TOL)
         if not active.any():
             break
-        try:
-            direction = -np.linalg.solve(hessian[active], gradient[active][..., None])[
-                ..., 0
-            ]
-        except np.linalg.LinAlgError:
-            # Solve cell by cell so only the singular systems use least squares.
-            direction = np.empty((int(active.sum()), n_coefficients))
-            for index, (cell, h, g) in enumerate(
-                zip(
-                    np.flatnonzero(active),
-                    hessian[active],
-                    gradient[active],
-                    strict=True,
-                )
-            ):
-                try:
-                    direction[index] = -np.linalg.solve(h, g)
-                except np.linalg.LinAlgError:
-                    singular_cells.add(int(cell))
-                    direction[index] = -np.linalg.lstsq(h, g, rcond=None)[0]
+        direction = newton_directions(
+            cast(jax.Array, hessian),  # summed whenever a step remains
+            gradient,
+            np.flatnonzero(active),
+        )
         slope = np.sum(gradient[active] * direction, axis=1)
         step = np.ones(direction.shape[0])
         accepted = np.zeros(direction.shape[0], dtype=bool)
@@ -1660,7 +1906,9 @@ def fit_poisson_regressions(
             step[~accepted] *= 0.5
         # A cell no step can improve has reached the precision limit.
         active[np.flatnonzero(active)[~accepted]] = False
-        loss, gradient, hessian = evaluate(coefficients)
+        loss, gradient, hessian = evaluate(
+            coefficients, with_hessian=step_index + 1 < n_steps
+        )
 
     if singular_cells:
         cells = sorted(singular_cells)

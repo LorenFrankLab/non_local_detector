@@ -681,6 +681,41 @@ class TestBatchedPoissonRegression:
             atol=1e-7,
         )
 
+    @pytest.mark.parametrize(
+        ("l2_penalty", "unsupported_column"), [(1e-3, False), (0.0, True)]
+    )
+    def test_device_newton_solve_takes_the_host_steps(
+        self, problem, monkeypatch, l2_penalty, unsupported_column
+    ):
+        """On an accelerator the Newton systems are solved in float64 on the
+        device, and a singular one goes back to the host's least squares; the
+        fit is the host fit's. Forced on the CPU here.
+        """
+        design_matrix, spikes, weights = problem
+        if unsupported_column:  # every Hessian exactly singular
+            design_matrix = np.column_stack(
+                [design_matrix, np.where(weights == 0.0, 1.0, 0.0)]
+            )
+
+        def fit():
+            with warnings.catch_warnings(record=True) as record:
+                warnings.simplefilter("always")
+                coefficients = np.asarray(
+                    fit_poisson_regressions(design_matrix, spikes, weights, l2_penalty)
+                )
+            return coefficients, [
+                str(w.message) for w in record if "singular" in str(w.message)
+            ]
+
+        host, host_singular = fit()
+        monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
+        device, device_singular = fit()
+        # The solves differ at most by float64 rounding, a few float32 ulps of
+        # the coefficients after the Newton steps.
+        np.testing.assert_allclose(device, host, rtol=0, atol=1e-5)
+        assert device_singular == host_singular
+        assert bool(host_singular) == unsupported_column
+
 
 def _fit_encoding(env, data, **kwargs):
     return fit_sorted_spikes_glm_encoding_model(
