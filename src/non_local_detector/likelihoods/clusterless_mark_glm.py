@@ -95,6 +95,7 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
+    LogRateCapsKey,
     RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
@@ -598,18 +599,19 @@ def mark_reference_scale(
     return float(np.sqrt(mark_reg_covar))
 
 
-class ClusterlessMarkGLMEncodingModel(ClusterlessEncodingModel):
+class ClusterlessMarkGLMEncodingModel(ClusterlessEncodingModel, LogRateCapsKey):
     """The encoding model ``fit_clusterless_mark_glm_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
-    ``predict_clusterless_mark_glm_log_likelihood``, documented there.
+    ``predict_clusterless_mark_glm_log_likelihood``, documented there. Every fit
+    stores ``log_rate_caps``; a model stored without it decodes without a
+    rate cap, as it was fitted.
     """
 
     emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
     mark_mixtures: list[MarkMixture | None]
     rate_coefficients: list[np.ndarray | jax.Array | None]
     log_rate_maps: list[np.ndarray | None]
-    log_rate_caps: list[np.ndarray | None]
     summed_ground_process_intensity: np.ndarray
     spike_block_size: int
 
@@ -738,9 +740,10 @@ def fit_clusterless_mark_glm_encoding_model(
             ``log_rate_caps``.
         log_rate_caps : list of np.ndarray or None
             Per electrode, shape (n_components,): each component's largest
-            fitted log rate in Hz over the training positions. Every rate the
-            model reports is clamped at it, so a map does not extrapolate
-            above the range its data reached where the animal never went.
+            fitted log rate in Hz over the fit's position cells with training
+            exposure. Every rate the model reports is clamped at it, so a map
+            does not extrapolate above the range its data reached where the
+            animal never went.
         summed_ground_process_intensity : jax.Array, shape (n_interior_bins,)
             Sum of every component's (clamped) rate, in Hz.
         mean_rates : jax.Array, shape (n_electrodes,)

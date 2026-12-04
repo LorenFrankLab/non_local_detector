@@ -66,7 +66,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from typing import Any, Literal, cast, get_args
+from typing import Any, Literal, TypedDict, cast, get_args
 
 import jax
 import jax.numpy as jnp
@@ -2203,6 +2203,16 @@ def training_log_rate_caps(
     )
     # Rates are floored at RATE_EPS_HZ, so a fit without exposure caps at it.
     return np.asarray(jnp.log(jnp.max(cell_rates, axis=0, initial=RATE_EPS_HZ)))
+
+
+class LogRateCapsKey(TypedDict, total=False):
+    """The rate-cap key of mark-mixture encoding models.
+
+    Every fit stores it; models stored by earlier versions lack it and decode
+    without a cap, as they were fitted.
+    """
+
+    log_rate_caps: list[np.ndarray | None]
 
 
 def capped_rates(rates: jax.Array, log_rate_caps: jax.Array | None) -> jax.Array:

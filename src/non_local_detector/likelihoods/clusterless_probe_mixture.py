@@ -126,6 +126,7 @@ from non_local_detector.likelihoods.probe_geometry import (
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
+    LogRateCapsKey,
     RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
@@ -2881,18 +2882,19 @@ def _position_free_responsibilities(
     return cast(np.ndarray, np.exp(log_joint - log_total[:, None]))
 
 
-class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel):
+class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel, LogRateCapsKey):
     """The encoding model ``fit_clusterless_probe_mixture_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
-    ``predict_clusterless_probe_mixture_log_likelihood``, documented there.
+    ``predict_clusterless_probe_mixture_log_likelihood``, documented there. Every fit
+    stores ``log_rate_caps``; a model stored without it decodes without a
+    rate cap, as it was fitted.
     """
 
     emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
     mark_mixtures: list[ProbeMarkMixture | None]
     rate_coefficients: list[np.ndarray | jax.Array | None]
     log_rate_maps: list[np.ndarray | None]
-    log_rate_caps: list[np.ndarray | None]
     summed_ground_process_intensity: np.ndarray
     spike_block_size: int
     max_candidate_components: int | None

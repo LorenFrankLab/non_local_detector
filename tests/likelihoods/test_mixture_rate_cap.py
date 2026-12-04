@@ -26,6 +26,8 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 )
 from tests.likelihoods.conftest import training_mark_references
 
+pytestmark = pytest.mark.integration
+
 DT = 0.004
 HOLE = (18.0, 42.0)  # the unvisited square, in cm, on both axes
 
@@ -115,6 +117,10 @@ def hole_fit(request):
         )
     )
     return {
+        "fit": lambda *a, **k: fit(
+            *a, log_rate_prior_std=10.0, disable_progress_bar=True, **fit_kwargs, **k
+        ),
+        "environment": environment,
         "predict": predict,
         "time": time,
         "position": position,
@@ -300,3 +306,52 @@ def test_model_without_caps_is_not_clamped(hole_fit):
     )
     # The extrapolated rate's expected count makes the unclamped bin far less likely.
     assert nonlocal_ll[0, column] < capped_nonlocal[0, column] - 1.0
+
+
+@pytest.mark.filterwarnings("ignore:.*no effective encoding spikes")
+def test_each_electrode_gets_its_own_caps(hole_fit):
+    """Caps follow each electrode's components, with None for a zero-rate one,
+    and the Local state clamps every electrode with its own caps."""
+    spikes, marks = hole_fit["spike_times"][0], hole_fit["features"][0]
+    dense = marks[:, 0] > 80.0  # the dense unit's spikes alone
+    spike_times = [spikes, np.zeros(0), spikes[dense]]
+    features = [marks, np.zeros((0, 4)), marks[dense]]
+    encoding = hole_fit["fit"](
+        hole_fit["time"],
+        hole_fit["position"],
+        spike_times,
+        features,
+        hole_fit["environment"],
+    )
+    caps = encoding["log_rate_caps"]
+    assert caps[1] is None
+    for electrode in (0, 2):
+        n_components = np.asarray(encoding["rate_coefficients"][electrode]).shape[0]
+        assert np.shape(caps[electrode]) == (n_components,)
+        assert np.all(
+            np.asarray(encoding["log_rate_maps"][electrode])
+            <= np.asarray(caps[electrode]) + 1e-5
+        )
+    multi = dict(
+        hole_fit,
+        spike_times=spike_times,
+        features=features,
+        mark_reference=training_mark_references(
+            hole_fit["time"], spike_times, features, 1.0
+        ),
+    )
+    binding = _in_hole(hole_fit["centers"])
+    columns = np.flatnonzero(binding)[:: max(1, binding.sum() // 4)]
+    position_time, position, time_edges, _, _ = _dwell(hole_fit, columns)
+    rng = np.random.default_rng(3)
+    dwell_spikes = [
+        np.sort(rng.uniform(time_edges[0], time_edges[-1], n)) for n in (12, 0, 12)
+    ]
+    dwell_marks = [features[0][:12], np.zeros((0, 4)), features[2][:12]]
+    nonlocal_ll, local_ll = _predict(
+        multi, encoding, position_time, position, time_edges, dwell_spikes, dwell_marks
+    )
+    dwell_rows = np.arange(0, len(time_edges) - 1, 2)
+    np.testing.assert_allclose(
+        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
+    )
