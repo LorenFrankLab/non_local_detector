@@ -12,11 +12,12 @@ import pytest
 
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.sorted_spikes_glm import (
-    _aggregate_by_position_cell,
     fit_poisson_regressions,
     fit_sorted_spikes_glm_encoding_model,
     log_rate_prior_l2_penalty,
     make_spline_predict_matrix,
+    make_track_graph_basis,
+    prepare_rate_map_basis,
 )
 
 pytestmark = pytest.mark.unit
@@ -24,33 +25,81 @@ pytestmark = pytest.mark.unit
 
 def test_aggregation_preserves_totals_and_weights_positions():
     rng = np.random.default_rng(0)
-    position = rng.uniform(0.0, 10.0, size=(1000, 2))
-    exposure = rng.uniform(0.0, 2.0, size=1000)
-    counts = rng.poisson(1.0, size=(3, 1000)).astype(float)
-    mean_position, cell_counts, cell_exposure = _aggregate_by_position_cell(
-        position, counts, exposure, cell_size=2.5
+    # Tight clusters of samples, so each occupied cell holds many of them.
+    clusters = rng.uniform(1.0, 9.0, size=(20, 2))
+    position = clusters[rng.integers(0, 20, 1000)] + rng.uniform(
+        -0.01, 0.01, size=(1000, 2)
     )
-    np.testing.assert_allclose(cell_counts.sum(axis=1), counts.sum(axis=1))
-    np.testing.assert_allclose(cell_exposure.sum(), exposure.sum())
-    assert mean_position.shape == (cell_exposure.size, 2)
-    # Each cell's position is the exposure-weighted mean of its samples.
-    key = np.floor(position / 2.5)
-    first = np.all(key == key[0], axis=1)
+    exposure = rng.uniform(0.0, 2.0, size=1000)
+    env = Environment(
+        place_bin_size=1.0, position_range=((0, 10), (0, 10))
+    ).fit_place_grid(position, infer_track_interior=False)
+    centers = env.place_bin_centers_[env.is_track_interior_.ravel()]
+    knot_spacing = 2.5
+    prepared = prepare_rate_map_basis(
+        env,
+        env.place_bin_edges_,
+        centers,
+        position,
+        exposure,
+        emission_knot_spacing=knot_spacing,
+    )
+    cell = prepared.sample_cells
+    np.testing.assert_allclose(prepared.cell_exposure.sum(), exposure.sum())
+    assert prepared.emission_design_matrix.shape[0] == prepared.cell_exposure.size
+    # Cells are square and at most 1/16 of the knot spacing wide.
+    for index in np.unique(cell):
+        assert np.all(np.ptp(position[cell == index], axis=0) < knot_spacing / 16)
+    # Each cell's basis row is evaluated at the exposure-weighted mean of its
+    # samples.
+    first = cell == cell[0]
+    assert first.sum() > 10
     expected = np.average(position[first], axis=0, weights=exposure[first])
-    match = np.flatnonzero(np.all(np.floor(mean_position / 2.5) == key[0], axis=1))
-    np.testing.assert_allclose(mean_position[match[0]], expected)
+    np.testing.assert_allclose(
+        np.asarray(prepared.emission_design_matrix)[cell[0]],
+        np.asarray(
+            make_spline_predict_matrix(prepared.emission_design_info, expected[None])
+        )[0],
+        atol=1e-6,
+    )
 
 
 def test_aggregation_never_mixes_regions():
-    """Samples in different regions (track-graph edges) never share a cell, even
-    when their positions fall in the same cell."""
-    position = np.array([[4.9], [5.1], [5.0], [5.05]])
-    region = np.array([0, 1, 0, 1])
-    mean_position, _cell_counts, cell_exposure = _aggregate_by_position_cell(
-        position, np.ones((1, 4)), np.ones(4), cell_size=10.0, region=region
+    """Samples on different track-graph edges never share a cell, even at the
+    same offset along their edges."""
+    import networkx as nx
+
+    graph = nx.Graph()
+    graph.add_node(0, pos=(0.0, 0.0))
+    graph.add_node(1, pos=(20.0, 0.0))
+    graph.add_node(2, pos=(20.0, 20.0))
+    graph.add_edge(0, 1, distance=20.0, edge_id=0)
+    graph.add_edge(1, 2, distance=20.0, edge_id=1)
+    env = Environment(
+        place_bin_size=1.0,
+        track_graph=graph,
+        edge_order=[(0, 1), (1, 2)],
+        edge_spacing=0.0,
+    ).fit_place_grid()
+    basis = make_track_graph_basis(env, knot_spacing=10.0)
+    # Two samples on each edge, all at offsets in one 0.625 cm cell (1/16 of
+    # the 10 cm knot interval).
+    offset = np.array([5.10, 5.11, 5.105, 5.115])
+    edge = np.array([0, 0, 1, 1])
+    linear = (basis.edge_starts[edge] + offset)[:, None]
+    prepared = prepare_rate_map_basis(
+        env,
+        env.place_bin_edges_,
+        env.place_bin_centers_[env.is_track_interior_flat_],
+        linear,
+        np.ones(4),
+        emission_knot_spacing=10.0,
     )
-    assert cell_exposure.size == 2
-    np.testing.assert_allclose(np.sort(mean_position.ravel()), [4.95, 5.075])
+    cell = prepared.sample_cells
+    assert prepared.n_position_cells == 2
+    assert cell[0] == cell[1]
+    assert cell[2] == cell[3]
+    assert cell[0] != cell[2]
 
 
 def test_binned_fit_is_as_close_to_the_truth_as_the_per_sample_fit():
