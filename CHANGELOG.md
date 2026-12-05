@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Sorted-spikes GLM rate maps capped at their training range
+
+- **Changed:** `sorted_spikes_glm` now stores `log_rate_caps`, shape `(n_neurons,)`: each neuron's largest fitted log rate over the GLM's position cells with positive training exposure, as the mark-mixture likelihoods do (below). Every rate the model reports is clamped at it: the bin-center `place_fields` (and so `no_spike_part_log_likelihood`) at fit, and the Local state's rates at the animal's position at predict. A neuron's log-rate map is a spline expansion, and at positions the fit never saw (unvisited bins, the centers of edge bins) it could extrapolate far above anything its spikes supported.
+  - The cap is applied after the fit, so fitted coefficients are unchanged; it covers every fit (1-D track-graph and N-D tensor-spline bases, weighted fits, and the encoding refits of EM, which call the same fit). Where a cap does not bind, place fields and predictions are bit-identical to before. As for the mixtures, the cap is the maximum at the position cells' exposure-weighted mean positions, so on the raw trajectory a steep map can exceed it by a few hundredths of a nat, and a neuron without spikes (rates at the floor everywhere) is capped at the floor, whose float32 log rounds its floored rates down by up to about 1e-6 relative.
+  - Encoding models fit before this change (pickles, `.nld` files, Spyglass rows) have no `log_rate_caps` and decode exactly as before; refit to get the cap.
+  - `fit_sorted_spikes_glm_encoding_model` now fits its rate maps through `prepare_rate_map_basis` / `fit_prepared_rate_maps`, as the mark mixtures do; its fitted coefficients, place fields and predictions are bit-identical.
+
 ### Mark-mixture rate maps capped at their training range
 
 - **Changed:** `clusterless_mark_glm` and `clusterless_probe_mixture` now store, per component, `log_rate_caps`: the largest fitted log rate over the GLM's position cells with positive training exposure. Every rate the model reports is clamped at it: the bin-center `log_rate_maps` (and so the summed ground-process intensity) at fit, and the Local state's rates at the animal's position at predict. A component's log-rate map is a basis expansion, and at positions the fit never saw (unvisited bins, the centers of edge bins) it extrapolated far above anything the data supported.

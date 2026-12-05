@@ -99,7 +99,7 @@ def test_compiled_local_glm_matches_per_neuron_rates_and_gradient(x64):
 
         def candidate(coefs):
             return sorted_spikes_glm._local_glm_log_likelihood(
-                design, coefs, counts, durations
+                design, coefs, counts, durations, None
             )
 
         np.testing.assert_allclose(
@@ -115,7 +115,11 @@ def test_compiled_local_glm_matches_per_neuron_rates_and_gradient(x64):
 
 def test_compiled_local_glm_empty_population_keeps_zero_likelihood():
     result = sorted_spikes_glm._local_glm_log_likelihood(
-        jnp.ones((17, 9)), jnp.asarray([]), jnp.zeros((17, 0)), jnp.full(17, 0.002)
+        jnp.ones((17, 9)),
+        jnp.asarray([]),
+        jnp.zeros((17, 0)),
+        jnp.full(17, 0.002),
+        None,
     )
     np.testing.assert_array_equal(result, np.zeros(17))
 

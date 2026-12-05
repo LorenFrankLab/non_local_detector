@@ -364,6 +364,9 @@ _PER_ALGORITHM_KEY_TYPES = {
     # (it rejects per-dimension values).
     "position_std",
     "waveform_std",
+    # Rate caps: one array of per-neuron caps for the sorted-spikes GLM, a
+    # per-electrode list of per-component caps for the mark mixtures.
+    "log_rate_caps",
 }
 
 

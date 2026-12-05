@@ -154,14 +154,20 @@ def glm_rates(design: jax.Array, coefficients: jax.Array) -> jax.Array:
 
 @jax.jit
 def _local_glm_log_likelihood(
-    design: jax.Array, coefficients: jax.Array, counts: jax.Array, durations: jax.Array
+    design: jax.Array,
+    coefficients: jax.Array,
+    counts: jax.Array,
+    durations: jax.Array,
+    log_rate_caps: jax.Array | None,
 ) -> jax.Array:
     if counts.shape[1] == 0:
         return jnp.zeros((counts.shape[0],))
     rate = optimization_barrier(
         jnp.exp(jnp.matmul(design, coefficients.T, precision=jax.lax.Precision.HIGHEST))
     )
-    rate = optimization_barrier(jnp.clip(rate, min=RATE_EPS_HZ, max=None))
+    rate = optimization_barrier(
+        capped_rates(jnp.clip(rate, min=RATE_EPS_HZ, max=None), log_rate_caps)
+    )
     expected = optimization_barrier(rate * durations[:, None])
     return cast(jax.Array, poisson_row_log_likelihood(counts, expected))
 
@@ -2260,11 +2266,19 @@ def pad_log_rate_caps(log_rate_caps: ArrayLike | None, n_maps: int) -> jax.Array
     )
 
 
-class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
+class _NeuronLogRateCaps(TypedDict, total=False):
+    """Keys that encoding models stored by earlier versions lack."""
+
+    log_rate_caps: np.ndarray
+
+
+class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel, _NeuronLogRateCaps):
     """The encoding model ``fit_sorted_spikes_glm_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
-    ``predict_sorted_spikes_glm_log_likelihood``, documented there.
+    ``predict_sorted_spikes_glm_log_likelihood``, documented there. Every fit
+    stores ``log_rate_caps``; a model stored without it decodes without a
+    rate cap, as it was fitted.
     """
 
     coefficients: jax.Array
@@ -2369,9 +2383,16 @@ def fit_sorted_spikes_glm_encoding_model(
         emission_design_info : TrackGraphBasis or TensorSplineBasis
             The spline basis, or on a track graph the basis along the track.
         place_fields : jax.Array, shape (n_neurons, n_bins)
-            Spatial firing rates in Hz for each neuron.
+            Spatial firing rates in Hz for each neuron, clamped at
+            ``log_rate_caps``.
+        log_rate_caps : np.ndarray, shape (n_neurons,)
+            Each neuron's largest fitted log rate in Hz over the fit's position
+            cells with training exposure. Every rate the model reports is
+            clamped at it, so a place field does not extrapolate above the
+            range its data reached where the animal never went.
         no_spike_part_log_likelihood : jax.Array, shape (n_bins,)
-            Sum of Hz rates across neurons; multiply by duration before scoring.
+            Sum of (clamped) Hz rates across neurons; multiply by duration
+            before scoring.
         is_track_interior : jax.Array, shape (n_bins,)
             Boolean array indicating track interior.
         disable_progress_bar : bool
@@ -2422,6 +2443,10 @@ def fit_sorted_spikes_glm_encoding_model(
             prepared.sample_cells, prepared.n_position_cells
         ),
     )
+    # Each neuron's map is clamped at its largest rate over the training
+    # positions, so no map extrapolates above it where the fit had no data.
+    log_rate_caps = training_log_rate_caps(prepared, coefficients)
+    interior_rates = capped_rates(interior_rates, jnp.asarray(log_rate_caps))
     place_fields = (
         jnp.zeros((len(spike_times), is_track_interior.shape[0]))
         .at[:, is_track_interior]
@@ -2439,6 +2464,7 @@ def fit_sorted_spikes_glm_encoding_model(
             "TrackGraphBasis | TensorSplineBasis", emission_design_info
         ),
         "place_fields": place_fields,
+        "log_rate_caps": log_rate_caps,
         "no_spike_part_log_likelihood": no_spike_part_log_likelihood,
         "is_track_interior": is_track_interior,
         "disable_progress_bar": disable_progress_bar,
@@ -2459,6 +2485,7 @@ def predict_sorted_spikes_glm_log_likelihood(
     place_fields: jax.Array,
     no_spike_part_log_likelihood: jax.Array,
     is_track_interior: jax.Array,
+    log_rate_caps: np.ndarray | None = None,
     disable_progress_bar: bool = False,
     is_local: bool = False,
     row_slice: slice | None = None,
@@ -2497,7 +2524,8 @@ def predict_sorted_spikes_glm_log_likelihood(
         accepts one because the clusterless GLMs share this key.
     place_fields : jax.Array, shape (n_neurons, n_position_bins)
         Expected firing rate in Hz for each neuron in each position bin, derived
-        from the fitted GLM (`exp(predict_matrix @ coefficients)`).
+        from the fitted GLM (`exp(predict_matrix @ coefficients)`, clamped at
+        ``log_rate_caps``).
     no_spike_part_log_likelihood : jax.Array, shape (n_position_bins,)
         Sum of Hz rates across neurons (`sum(place_fields)`), despite the
         historical key name. Multiply by bin duration and subtract to score
@@ -2505,6 +2533,10 @@ def predict_sorted_spikes_glm_log_likelihood(
     is_track_interior : jax.Array, shape (n_position_bins,)
         Boolean array indicating which position bins are part of the valid
         track area.
+    log_rate_caps : np.ndarray, shape (n_neurons,), optional
+        From the fit: the Local state's rates at the animal's position are
+        clamped at them (``place_fields`` already are). By default None, as
+        models fit before caps were stored have it: no clamp.
     disable_progress_bar : bool, optional
         If True, suppresses the progress bar display. By default False.
     is_local : bool, optional
@@ -2579,6 +2611,7 @@ def predict_sorted_spikes_glm_log_likelihood(
         )
         design = jnp.asarray(emission_predict_matrix)
         coefficients = jnp.asarray(coefficients)
+        caps = None if log_rate_caps is None else jnp.asarray(log_rate_caps)
 
         def evaluate(start: int, stop: int) -> jax.Array:
             block = slice(start - rows.start, stop - rows.start)
@@ -2593,7 +2626,11 @@ def predict_sorted_spikes_glm_log_likelihood(
             return cast(
                 jax.Array,
                 _local_glm_log_likelihood(
-                    design[block], coefficients, jnp.asarray(counts), durations[block]
+                    design[block],
+                    coefficients,
+                    jnp.asarray(counts),
+                    durations[block],
+                    caps,
                 ),
             )
 

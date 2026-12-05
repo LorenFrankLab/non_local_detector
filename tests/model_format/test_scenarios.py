@@ -447,3 +447,17 @@ def test_mixture_model_saved_without_rate_caps(
 
     loaded = _assert_round_trip(detector, tmp_path, time, position, spikes)
     assert all("log_rate_caps" not in m for m in loaded.encoding_model_.values())
+
+
+def test_sorted_glm_model_saved_without_rate_caps(sorted_recording, tmp_path):
+    """A sorted-spikes GLM model fit before rate caps were stored loads and decodes."""
+    time, position, spike_times = sorted_recording
+    spikes = {"spike_times": spike_times}
+    detector = make_detector(nld.SortedSpikesDecoder, "sorted_spikes_glm").fit(
+        time, position, **spikes
+    )
+    for model in detector.encoding_model_.values():
+        del model["log_rate_caps"]
+
+    loaded = _assert_round_trip(detector, tmp_path, time, position, spikes)
+    assert all("log_rate_caps" not in m for m in loaded.encoding_model_.values())
