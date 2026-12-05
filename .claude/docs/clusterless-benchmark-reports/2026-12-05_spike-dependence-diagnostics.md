@@ -238,3 +238,145 @@ Outputs, in `out/`:
 - `coinc__*.json`, `selfexc__*_A.npy`, `redecode__*.json`.
 
 **Disk.** `out/` holds 7.3 GB, almost all of it the saved package log likelihoods (`*__ll.npy`) and log mark densities (`*Lbg.npy`). Only the re-decodes and self-excitation fits need them; the tables do not. They can be deleted when no further re-decodes are planned.
+
+
+---
+
+## Follow-up 2026-12-05: referencing vs neural synchrony, and a population-driven additive term
+
+- Same rules as above: breeze cores 92-95, `nice 19` / `ionice -c3`, CPU only.
+- tmux session `dependence`; it has exited.
+- About 1 CPU-hour.
+- New scripts: `sync2_v2.py`, `selfexc_pop.py`, `redecode_pop.py`, and queues q11-q13. In q11, two steps failed: the 100 µV cell (rc=1) and the sg0-3-only SFA03 split (rc=1). Both were divide-by-zero on empty classes, and both are rerun in q13.
+- Outputs: `out/sync2__*.json`, `out/selfexc_pop__rs58_thr60_fit0.npy`, `out/redecode__*selfexc_pop*`.
+
+### Answer
+
+1. **The referencing artefact is real but carries almost none of the evidence excess.**
+   - The artefact is confirmed: on RS58, near-threshold, same-probe cross-shank pairs at lag 0-1 samples are 1.61× the jitter null, and they ride a reference excursion about twice the size of other spikes of the same amplitude.
+   - Those pairs hold **0.8% of the 60 µV ≤ 2 ms excess** (1.3% of its cross-shank part).
+   - The rest of the cross-shank excess sits at lags of 2 samples to 2 ms, and 67% of it is between shanks on *different* probes, which share no reference.
+   - A generous upper bound on everything attributable to the shared reference is 5% of the ≤ 2 ms excess.
+   - SFA03 has no software reference. Its cross-shank excess has the same lag profile and falls off with shank distance, including after the copied-contact shanks are removed. So the bulk of the synchrony looks neural, or at least is not a referencing artefact.
+2. **The population-driven additive term helps a lot, but mostly by flattening.**
+   - An additive term driven by recent spikes on any shank (τ = 0.5 and 2 ms) removes 81% of the in-sample gap (1.61 → 0.31 nats). It also improves held-out likelihood (+0.16 nats/spike at the tracked position, +124 nats/s HMM marginal).
+   - But the matched time-constant control already reaches 0.49. **The history removes only 0.18 nats (11% of the gap) beyond the control.**
+   - Most of the gain comes from moving about half of the intensity into a position-free term. That flattens every spike's likelihood.
+
+### 1. Cross-shank coincidences split by probe, lag and amplitude
+
+Method (`sync2_v2.py`):
+- Running anchors.
+- Cross-shank spike pairs with |lag| ≤ 2 ms, against a null that jitters every shank's spike times by ±25 ms. Each spike keeps its evidence and amplitude.
+- **Probe** for RS58: streams 0-3 (sg0-3, reference electrode 65), 4-6 (sg4-6, electrode 160), 7-10 (sg8-11, electrode 321).
+- **Amplitude** is the cache peak amplitude.
+- **Evidence excess** = Σ f_i f_j (observed − jittered, counted in both orders) ÷ the Poisson variance Σ f². Contrast is ref (8 far bins pooled); post is in the JSON files.
+- This jitter-null total for cross-shank pairs within 2 ms (0.85-0.88) is consistent with the matched-position estimate in Table 2 above, which gives about 1.0 for other-shank pairs within 2 ms.
+
+**RS58 60 µV, in-sample span f2.** Ratio to jitter null (pairs with evidence excess in brackets):
+
+| relation | amplitude class | lag 0-1 samples | 2 samples-1 ms | 1-2 ms |
+|---|---|---|---|---|
+| same probe | both < 100 µV | **1.61** (+0.011) | 1.13 (+0.078) | 1.08 (+0.045) |
+| same probe | mixed | 1.24 (+0.005) | 1.14 (+0.071) | 1.08 (+0.042) |
+| same probe | both ≥ 100 µV | 1.12 (+0.001) | 1.15 (+0.016) | 1.07 (+0.011) |
+| different probe | both < 100 µV | 1.01 (+0.003) | 1.09 (+0.133) | 1.08 (+0.123) |
+| different probe | mixed | 1.02 (+0.003) | 1.10 (+0.128) | 1.08 (+0.118) |
+| different probe | both ≥ 100 µV | 1.02 (+0.001) | 1.12 (+0.033) | 1.09 (+0.026) |
+
+**Shares of the cross-shank ≤ 2 ms evidence excess** (total 0.848 ref; held-out span f0 total 0.882, with shares within 1 point):
+
+| split | shares |
+|---|---|
+| probe | same probe 33%, different probe 67% |
+| lag | 0-1 samples 3%, 2 samples-1 ms 54%, 1-2 ms 43% |
+| amplitude | both < 100 µV 46%, mixed 43%, both ≥ 100 µV 10% |
+
+- **Share asked for:** same-probe, both < 100 µV, lag 0-1 samples is +0.011.
+  - That is 1.3% of the cross-shank ≤ 2 ms excess, and 0.8% of the whole ≤ 2 ms excess (VIF(≤ 2 ms) − 1 = 1.36).
+  - On the post contrast: 0.020, which is 1.1% and 0.6%.
+- **Same pattern at 100 µV** (span f2; all spikes are ≥ 100 µV):
+  - same probe: 1.12 / 1.15 / 1.08;
+  - different probe: 1.03 / 1.11 / 1.09;
+  - total cross-shank excess 0.155.
+- **Upper bound on the reference share.**
+  - Method: take the same-probe excess that exceeds the different-probe ratio at the same lag and amplitude. It is an upper bound because same-probe shanks are also physically closer, and SFA03 shows synchrony rising with proximity without any software reference.
+  - Result: 0.067 = 8% of the cross-shank part and 5% of all ≤ 2 ms excess.
+  - Where it sits: a quarter (0.017) is the lag-0-1 pairs; three quarters (0.050) are same-probe pairs at 2 samples to 1 ms (ratio 1.13-1.14 vs 1.09-1.10).
+
+**Reference value at spike time** (the spike's own probe reference, 600-6000 Hz, µV; span f2):
+
+| spike amplitude | same-probe partner at lag ≤ 1 sample | different-probe partner at lag ≤ 1 | no same-probe partner at lag ≤ 1 | SD |
+|---|---|---|---|---|
+| 60-70 µV | 12.4 (n 27,988) | 5.9 | 5.3 (n 201,910) | 12.5 |
+| 70-80 µV | 11.9 | 5.0 | 4.3 | 12.6 |
+| 80-100 µV | 10.4 | 3.5 | 2.8 | 12.9 |
+| 100-150 µV | 7.5 | 2.0 | 1.4 | 11.7 |
+| 150-300 µV | 5.4 | 1.9 | 1.3 | 11.0 |
+| > 300 µV | 2.3 | 0.4 | −0.2 | 10.3 |
+
+- Spikes with a same-probe zero-lag partner ride an extra 6-7 µV of reference (about 0.5 SD) at 60-100 µV.
+- Different-probe zero-lag partners show no extra excursion.
+- Span f0 agrees to within 0.7 µV.
+
+**SFA03 60 µV (in-sample span f2, 300 s; no software reference): ratio to jitter by shank-index distance, both < 100 µV**
+
+| shanks kept | lag 0-1 samples (distance 1 / 2-3 / ≥ 4) | 2 samples-1 ms | 1-2 ms | cross-shank ≤ 2 ms excess (ref) | share at lag 0-1 |
+|---|---|---|---|---|---|
+| all 14 | 3.61 / 1.61 / 1.29 | 1.40 / 1.18 / 1.11 | 1.05 / 1.06 / 1.05 | 0.381 | 23% |
+| without the heavily copied sg11, 12, 14, 15 | 2.44 / 1.50 / 1.51 | 1.39 / 1.19 / 1.16 | 1.06 / 1.06 / 1.05 | 0.362 | 22% |
+| only sg0-3 (no flagged copies) | 2.37 / 1.88 / - | 1.33 / 1.23 / - | 1.07 / 1.10 / - | 0.110 | 13% |
+
+- The copied contacts in `copy_pairs.json` are all within-shank pairs (sg14 29, sg15 23, sg12 13, sg11 9, sg7 5, the rest ≤ 4, sg0-3 none). So "excluding copied-contact shanks" means dropping whole shanks.
+- Removing them changes the cross-shank excess little.
+- Without any software reference, SFA03 still has a zero-lag near-threshold excess, strongest between neighbouring shanks (2.4× on the clean shanks). Its share of the evidence excess is larger than on RS58 (13-23% vs 3%).
+- The bulk is still at 2 samples to 2 ms. There the ratio falls with distance (1.33-1.40 for neighbours, 1.11-1.16 at ≥ 4), and the values at distance ≥ 4 match RS58's different-probe ratios (1.09-1.12).
+
+**Inferred.**
+- RS58's reference produces a real but small zero-lag same-probe coincidence excess: 3% of the cross-shank evidence excess, against 13-23% for SFA03's zero-lag pairs, which have no software reference.
+- The cross-shank synchrony that carries the evidence excess is spread over 0.07-2 ms and falls with distance on a probe without software referencing. That is what synchrony between nearby neurons would look like.
+- Removing the reference (re-referencing to a common average, or the common-mode term) would remove at most 5% of the short-lag excess.
+
+### 2. Population-driven additive term (RS58 60 µV, fit f0)
+
+The model is the same as section 5 above, with one change: the drive is h_τ(t) = Σ_{j: t_j < t, any shank} exp(−(t − t_j)/τ)/τ. That is one scalar, shared by all components, with e_k(t) = Σ_τ α_kτ h_τ(t). The drive is still position-free.
+- **Compensator:** α_kτ per driving spike.
+- **Flat model:** rebuilt with c_k × the training-mean λ_k and the same drive.
+- **Fit:** on the training span by EM.
+- **Constant control:** e_k = α_k times the mean all-shank spike rate, with no time structure.
+- **Convergence:** 31 of the 33 per-shank EM runs stopped at the 300-iteration cap, so the fitted gains are lower bounds.
+
+| τ (ms) | offspring share (0.5 / 2) | spike-weighted c | Δ log L / spike, training | Δ log L / spike, held-out | held-out info vs own flat (base 0.064) |
+|---|---|---|---|---|---|
+| 0.5 | 0.37 | 0.62 | +0.080 | +0.136 | 0.065 |
+| 2 | 0.50 | 0.50 | +0.086 | +0.156 | 0.061 |
+| 0.5 + 2 | 0.15 / 0.35 | 0.50 | +0.093 | +0.164 | 0.062 |
+| per-component self-excitation, 1 + 10 (for comparison) | 0.04 / 0.12 | 0.84 | +0.088 | +0.141 | 0.047 |
+
+Decodes with τ = 0.5 + 2 ms, running rows, acausal p(x | non-local):
+
+| span | model | gap | cov95 | cov50 | log p(x_true) | P(non-local) running | HMM marginal log L vs base |
+|---|---|---|---|---|---|---|---|
+| in-sample f2 | base | 1.61 | 0.749 | - | −4.316 | 0.44 | 0 |
+| in-sample f2 | population drive | **0.31 [0.19, 0.43]** | 0.881 | 0.512 | −4.171 | 0.17 | +20,400 nats (+84 nats/s) |
+| in-sample f2 | constant control | **0.49 [0.38, 0.63]** | 0.861 | 0.480 | −4.147 | 0.21 | **−72,000 nats** |
+| in-sample f2 | per-component self-excitation (above) | 0.97 | 0.818 | 0.412 | −4.263 | 0.32 | +35,200 nats |
+| in-sample f2 | ÷ 2 tempering (above) | −0.13 | 0.908 | 0.617 | −4.229 | 0.14 | - |
+| held-out f0 | base | 3.06 | 0.594 | - | −5.499 | 0.79 | 0 |
+| held-out f0 | population drive | 1.67 [1.21, 2.18] | 0.728 | 0.298 | −4.899 | 0.46 | +30,100 nats (+124 nats/s) |
+
+**Beyond the constant control.**
+- The gap goes 0.49 → 0.31: **0.18 nats**, 11% of the 1.61 in-sample gap. The difference between the two runs was not tested paired; their CIs touch.
+- The constant control does 1.12 of the 1.30 nats removed.
+- The control lowers the HMM likelihood by 72,000 nats; the history version raises it by 20,000.
+- For the per-component version the same split was 0.20 nats from history and 0.44 from flattening.
+
+**Inferred.**
+- An additive term driven by recent population spikes is a better tracked-position model than the per-component self-term: held-out +0.164 vs +0.141 nats/spike, and it keeps more information per spike vs its own flat (0.062 vs 0.047).
+- It improves the HMM marginal less (+20,000 vs +35,000 nats in-sample).
+- Its large gap reduction comes mainly from assigning about half of all intensity to a position-free source. That works like tempering, without the spike-by-spike timing.
+- The timing-specific part removes about 0.2 nats in both versions, so a history term alone is unlikely to remove the remaining over-confidence.
+
+**Unknown, and the cheapest next test.**
+- Not tested: a term that is symmetric in time (or acausal within ±1 ms) for synchronous pairs, the population and per-component terms combined, the 100 µV and SFA03 versions, and a refit of the rate maps jointly with the term (here λ_k is fixed up to c_k).
+- The cheapest next test: the combined per-component + population fit, with its constant control, on the in-sample span (about 15 CPU-min). Paired per-row gap differences against the constant control would turn the 0.18 nats into an interval.
