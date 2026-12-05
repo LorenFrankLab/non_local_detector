@@ -42,9 +42,10 @@ Key functionalities include:
     - `fit_sorted_spikes_glm_encoding_model`: Orchestrates the fitting process
       for *all neurons*: it builds every neuron's weighted spike counts, sums
       them and the exposure over position cells a sixteenth of the knot
-      spacing wide (`_aggregate_by_position_cell`), calls
-      `fit_poisson_regressions` once on the cells, and computes the resulting
-      place fields (expected firing rate across space).
+      spacing wide (`prepare_rate_map_basis`), calls
+      `fit_poisson_regressions` once on the cells (`fit_prepared_rate_maps`),
+      and computes the resulting place fields (expected firing rate across
+      space).
 
 3.  **Likelihood Prediction:**
     - `predict_sorted_spikes_glm_log_likelihood`: Calculates the log-likelihood
@@ -153,14 +154,20 @@ def glm_rates(design: jax.Array, coefficients: jax.Array) -> jax.Array:
 
 @jax.jit
 def _local_glm_log_likelihood(
-    design: jax.Array, coefficients: jax.Array, counts: jax.Array, durations: jax.Array
+    design: jax.Array,
+    coefficients: jax.Array,
+    counts: jax.Array,
+    durations: jax.Array,
+    log_rate_caps: jax.Array | None,
 ) -> jax.Array:
     if counts.shape[1] == 0:
         return jnp.zeros((counts.shape[0],))
     rate = optimization_barrier(
         jnp.exp(jnp.matmul(design, coefficients.T, precision=jax.lax.Precision.HIGHEST))
     )
-    rate = optimization_barrier(jnp.clip(rate, min=RATE_EPS_HZ, max=None))
+    rate = optimization_barrier(
+        capped_rates(jnp.clip(rate, min=RATE_EPS_HZ, max=None), log_rate_caps)
+    )
     expected = optimization_barrier(rate * durations[:, None])
     return cast(jax.Array, poisson_row_log_likelihood(counts, expected))
 
@@ -966,80 +973,6 @@ def _select_supported_columns(
 _GLM_FIT_CELL_FRACTION = 1.0 / 16.0
 
 
-def _aggregate_by_position_cell(
-    position: np.ndarray,
-    counts: np.ndarray | Callable[[np.ndarray, int], np.ndarray],
-    exposure: np.ndarray,
-    cell_size: float,
-    region: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Sum counts and exposure over square position cells.
-
-    The Poisson log likelihood ``sum_t [counts_t * log(rate(x_t)) - exposure_t *
-    rate(x_t)]`` depends on position only through the rate, so samples in a small
-    cell can share one rate, evaluated at their exposure-weighted mean position
-    (the plain mean for a cell without exposure). Samples with different
-    ``region`` labels never share a cell.
-
-    Parameters
-    ----------
-    position : np.ndarray, shape (n_samples, n_position_dims)
-        Position of each sample.
-    counts : np.ndarray, shape (n_cells, n_samples), or callable
-        Event mass of each cell (neuron) at each sample. A callable instead
-        takes each sample's position-cell index, shape (n_samples,), and the
-        number of position cells, and returns the summed counts, shape
-        (n_cells, n_position_cells); it avoids a dense per-sample array when
-        the events are sparse.
-    exposure : np.ndarray, shape (n_samples,)
-        Exposure (time) of each sample.
-    cell_size : float
-        Width of the position cells.
-    region : np.ndarray, shape (n_samples,), optional
-        Integer label (e.g. the track-graph edge) that cells may not cross.
-
-    Returns
-    -------
-    mean_position : np.ndarray, shape (n_position_cells, n_position_dims)
-    cell_counts : np.ndarray, shape (n_cells, n_position_cells)
-    cell_exposure : np.ndarray, shape (n_position_cells,)
-    """
-    position = np.asarray(position, dtype=float).reshape(len(exposure), -1)
-    key = np.floor(position / cell_size).astype(np.int64)
-    if region is not None:
-        key = np.column_stack([np.asarray(region, dtype=np.int64), key])
-    _, cell = np.unique(key, axis=0, return_inverse=True)
-    cell = cell.ravel()
-    n_position_cells = int(cell.max()) + 1 if cell.size else 0
-    cell_exposure = np.bincount(cell, weights=exposure, minlength=n_position_cells)
-    weight = np.where(cell_exposure[cell] > 0, exposure, 1.0)
-    weight_sum = np.bincount(cell, weights=weight, minlength=n_position_cells)
-    mean_position = (
-        np.stack(
-            [
-                np.bincount(
-                    cell, weights=weight * position[:, dim], minlength=n_position_cells
-                )
-                for dim in range(position.shape[1])
-            ],
-            axis=1,
-        )
-        / weight_sum[:, None]
-    )
-    if callable(counts):
-        cell_counts = counts(cell, n_position_cells)
-    elif len(counts):
-        cell_counts = np.stack(
-            [
-                np.bincount(cell, weights=row, minlength=n_position_cells)
-                for row in counts
-            ]
-        )
-    else:
-        cell_counts = np.zeros((0, n_position_cells))
-    return mean_position, cell_counts, cell_exposure
-
-
 def _spike_cell_counts(
     support: EncodingSupport,
     spike_times: Sequence[ArrayLike],
@@ -1067,7 +1000,7 @@ def _spike_cell_counts(
         Takes each support sample's position-cell index, shape
         (n_support_samples,), and the number of cells, and returns the
         weighted event counts, shape (n_neurons, n_cells) (see
-        ``_aggregate_by_position_cell``).
+        ``prepare_rate_map_basis``).
     """
     support_position = np.full(len(support.time), -1)
     support_position[support.indices] = np.arange(len(support.indices))
@@ -1084,6 +1017,8 @@ def _spike_cell_counts(
         )
 
     def counts(cell: np.ndarray, n_cells: int) -> np.ndarray:
+        if not events:
+            return np.zeros((0, n_cells))
         return np.stack(
             [
                 np.bincount(cell[left], weights=left_share, minlength=n_cells)
@@ -1746,184 +1681,6 @@ def fit_poisson_regression(
     )[0]
 
 
-def fit_rate_maps(
-    environment: Environment,
-    place_bin_edges: np.ndarray,
-    interior_place_bin_centers: jax.Array,
-    encoding_positions: np.ndarray,
-    event_counts: np.ndarray | Callable[[np.ndarray, int], np.ndarray],
-    exposure: np.ndarray,
-    *,
-    emission_knot_spacing: float,
-    log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-    l2_penalty: float | None = None,
-    n_maps: int | None = None,
-    rate_map_basis: RateMapBasis = "spline",
-    n_rate_map_modes: int | None = None,
-) -> tuple[
-    "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis", jax.Array, jax.Array
-]:
-    """Penalized Poisson GLM rate maps on the environment's spline basis.
-
-    Shared by the sorted-spikes GLM (one map per neuron) and the clusterless
-    mark-mixture GLM (one map per mark component). See
-    ``fit_sorted_spikes_glm_encoding_model`` for the basis, the position-cell
-    sums the fit uses and the log-rate prior.
-
-    Parameters
-    ----------
-    environment : Environment
-        Environment whose track graph or grid defines the spline basis.
-    place_bin_edges : np.ndarray, shape (n_edge_points, n_position_dims)
-        Place-bin edge coordinates (``environment.place_bin_edges_``).
-    interior_place_bin_centers : jax.Array, shape (n_interior_bins, n_position_dims)
-        Centers of the interior place bins, where rates are reported.
-    encoding_positions : np.ndarray, shape (n_samples, n_position_dims)
-        Position of each encoding sample; linear position on a track graph.
-    event_counts : np.ndarray, shape (n_maps, n_samples), or callable
-        Weighted events assigned to each sample, or a callable that sums them
-        into position cells (see ``_aggregate_by_position_cell``).
-    exposure : np.ndarray, shape (n_samples,)
-        Weighted exposure of each sample, in seconds.
-    emission_knot_spacing : float
-        Spacing of the spline knots in position units.
-    log_rate_prior_std : float, optional
-        Prior SD, in nats, of each map's log-rate deviation from its baseline,
-        by default ``GLM_LOG_RATE_PRIOR_STD``. Ignored when ``l2_penalty`` is
-        given.
-    l2_penalty : float, optional
-        Penalty on the squared non-intercept coefficients, by default None
-        (derived from ``log_rate_prior_std``).
-    n_maps : int, optional
-        Number of rate maps; required when ``event_counts`` is callable.
-    rate_map_basis : {"spline", "eigenmodes"}, optional
-        The log-rate basis, by default ``"spline"``. ``"eigenmodes"`` uses the
-        environment's smoothest graph-Laplacian eigenmodes (see
-        ``EigenmodeBasis``) instead of the tensor-product spline, so maps do
-        not smooth across walls; it needs an environment without a track graph.
-    n_rate_map_modes : int, optional
-        Number of eigenmode columns, the intercept included, by default None:
-        as many as the spline basis at ``emission_knot_spacing`` has. Ignored
-        for the spline basis.
-
-    Returns
-    -------
-    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-    coefficients : jax.Array, shape (n_maps, n_coefficients)
-    interior_rates : jax.Array, shape (n_interior_bins, n_maps)
-        Floored rates in Hz at the interior bin centers.
-    """
-    _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
-    # Define the spline on the environment, not on the tracking: interior bin
-    # centers plus the physical edge extrema of each varying dimension, so the
-    # natural-spline boundaries sit at the track ends. Bins the animal never
-    # visited are then set by the penalty, near the map's baseline, instead
-    # of a linear extrapolation of log-rate. A one-center dimension adds no
-    # spline; a one-center grid is intercept-only.
-    if environment.track_graph is not None:
-        # Splines along the track's branches: one spline over linear position
-        # would join segments that are only neighbors in edge_order.
-        emission_design_info: TrackGraphBasis | TensorSplineBasis = (
-            make_track_graph_basis(environment, knot_spacing=emission_knot_spacing)
-        )
-    else:
-        basis_positions = np.asarray(interior_place_bin_centers)
-        varying_dimensions = np.ptp(basis_positions, axis=0) > 0
-        if np.any(varying_dimensions):
-            boundary_positions = np.tile(basis_positions[0], (2, 1))
-            boundary_positions[:, varying_dimensions] = np.vstack(
-                (np.min(place_bin_edges, axis=0), np.max(place_bin_edges, axis=0))
-            )[:, varying_dimensions]
-            basis_positions = np.vstack((basis_positions, boundary_positions))
-        # The basis keeps read-only copies, so it stays the fitted one if the
-        # caller later changes the environment's arrays.
-        emission_design_info = TensorSplineBasis(
-            basis_positions=basis_positions,
-            place_bin_edges=place_bin_edges,
-            knot_spacing=emission_knot_spacing,
-        )
-
-    if n_maps is None:
-        n_maps = cast(np.ndarray, event_counts).shape[0]
-    fit_edges = None
-    if exposure.size and n_maps:
-        # Fit on sums over small position cells. On a track graph the cells are
-        # laid out along each edge from its first node, so they do not depend on
-        # the linear layout (edge_order spacing) and never span two edges. The
-        # cells are also bounded by the basis's actual knots, which can be closer
-        # together than the requested spacing (an environment narrower than it).
-        cell_size = _GLM_FIT_CELL_FRACTION * min(
-            emission_knot_spacing,
-            _narrowest_knot_interval(emission_design_info),
-        )
-        if isinstance(emission_design_info, TrackGraphBasis):
-            linear = np.asarray(encoding_positions, dtype=float).reshape(-1)
-            edge = emission_design_info.edge_index(linear)
-            offset = linear - emission_design_info.edge_starts[edge]
-            cell_offset_edge, event_counts, exposure = _aggregate_by_position_cell(
-                np.column_stack([offset, edge]),
-                event_counts,
-                exposure,
-                cell_size=cell_size,
-                region=edge,
-            )
-            fit_edges = np.rint(cell_offset_edge[:, 1]).astype(int)
-            fit_positions = (
-                emission_design_info.edge_starts[fit_edges] + cell_offset_edge[:, 0]
-            )[:, None]
-        else:
-            fit_positions, event_counts, exposure = _aggregate_by_position_cell(
-                np.asarray(encoding_positions), event_counts, exposure, cell_size
-            )
-    else:
-        fit_positions = interior_place_bin_centers
-        event_counts = np.zeros((n_maps, len(fit_positions)))
-        exposure = np.zeros(len(fit_positions))
-    if not isinstance(emission_design_info, TrackGraphBasis):
-        # Support is checked where the fit evaluates the basis, not only at bin
-        # centers: with knots closer than the bins, a column can vanish at every
-        # center and still carry a field between them.
-        emission_design_info = _select_supported_columns(
-            emission_design_info,
-            np.vstack(
-                [np.asarray(interior_place_bin_centers), np.asarray(fit_positions)]
-            ),
-        )
-    basis = _rate_map_basis_of(
-        rate_map_basis,
-        emission_design_info,
-        environment,
-        interior_place_bin_centers,
-        n_rate_map_modes,
-    )
-    emission_predict_matrix = make_spline_predict_matrix(
-        basis, interior_place_bin_centers
-    )
-    if l2_penalty is None:
-        l2_penalty = log_rate_prior_l2_penalty(
-            np.asarray(emission_predict_matrix), log_rate_prior_std
-        )
-    if fit_edges is None:
-        emission_design_matrix = make_spline_predict_matrix(basis, fit_positions)
-    else:
-        # A cell's mean position can round past its edge's end; with no gap
-        # that is the next edge, so each cell keeps the edge it was built on.
-        emission_design_matrix = jnp.asarray(
-            cast(TrackGraphBasis, basis).design_matrix(fit_positions, edge=fit_edges)
-        )
-    coefficients = fit_poisson_regressions(
-        emission_design_matrix,
-        event_counts,
-        exposure,
-        l2_penalty=l2_penalty,
-        rate_floor=RATE_EPS_HZ,
-    )
-    interior_rates = glm_rates(
-        jnp.asarray(emission_predict_matrix), jnp.asarray(coefficients)
-    )  # (n_interior_bins, n_maps)
-    return basis, coefficients, interior_rates
-
-
 @dataclass(frozen=True, eq=False)
 class PreparedRateMapBasis:
     """Cached spatial basis, position cells, and design matrices for repeated GLM fits.
@@ -1976,9 +1733,18 @@ def prepare_rate_map_basis(
 ) -> PreparedRateMapBasis:
     """Build and cache the spatial basis and position-cell aggregation once.
 
-    Matches :func:`fit_rate_maps` exactly so repeated EM M-steps can call
-    :func:`fit_prepared_rate_maps` with updated per-cell counts and warm-started
-    coefficients.
+    Shared by the sorted-spikes GLM (one map per neuron) and the clusterless
+    mark-mixture GLM and probe mixture (one map per mark component); see
+    ``fit_sorted_spikes_glm_encoding_model`` for the basis and the log-rate
+    prior. :func:`fit_prepared_rate_maps` then fits the maps from per-cell
+    counts, repeatedly in an EM loop, with warm-started coefficients.
+
+    The Poisson log likelihood ``sum_t [counts_t * log(rate(x_t)) - exposure_t *
+    rate(x_t)]`` depends on position only through the rate, so samples in a
+    small square cell share one rate, evaluated at their exposure-weighted mean
+    position (the plain mean for a cell without exposure). On a track graph the
+    cells are laid out along each edge from its first node, so they do not
+    depend on the linear layout and never span two edges.
 
     Parameters
     ----------
@@ -2002,10 +1768,14 @@ def prepare_rate_map_basis(
         Penalty on the squared non-intercept coefficients, by default None
         (derived from ``log_rate_prior_std``).
     rate_map_basis : {"spline", "eigenmodes"}, optional
-        The log-rate basis, by default ``"spline"``; see :func:`fit_rate_maps`.
+        The log-rate basis, by default ``"spline"``. ``"eigenmodes"`` uses the
+        environment's smoothest graph-Laplacian eigenmodes (see
+        ``EigenmodeBasis``) instead of the tensor-product spline, so maps do
+        not smooth across walls; it needs an environment without a track graph.
     n_rate_map_modes : int, optional
-        Number of eigenmode columns, by default as many as the spline basis
-        has; see :func:`fit_rate_maps`.
+        Number of eigenmode columns, the intercept included, by default None:
+        as many as the spline basis at ``emission_knot_spacing`` has. Ignored
+        for the spline basis.
 
     Returns
     -------
@@ -2013,7 +1783,15 @@ def prepare_rate_map_basis(
         Cached basis, cell assignment, cell exposure, design matrices, and penalty.
     """
     _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
+    # Define the spline on the environment, not on the tracking: interior bin
+    # centers plus the physical edge extrema of each varying dimension, so the
+    # natural-spline boundaries sit at the track ends. Bins the animal never
+    # visited are then set by the penalty, near the map's baseline, instead
+    # of a linear extrapolation of log-rate. A one-center dimension adds no
+    # spline; a one-center grid is intercept-only.
     if environment.track_graph is not None:
+        # Splines along the track's branches: one spline over linear position
+        # would join segments that are only neighbors in edge_order.
         emission_design_info: TrackGraphBasis | TensorSplineBasis = (
             make_track_graph_basis(environment, knot_spacing=emission_knot_spacing)
         )
@@ -2026,6 +1804,8 @@ def prepare_rate_map_basis(
                 (np.min(place_bin_edges, axis=0), np.max(place_bin_edges, axis=0))
             )[:, varying_dimensions]
             basis_positions = np.vstack((basis_positions, boundary_positions))
+        # The basis keeps read-only copies, so it stays the fitted one if the
+        # caller later changes the environment's arrays.
         emission_design_info = TensorSplineBasis(
             basis_positions=basis_positions,
             place_bin_edges=place_bin_edges,
@@ -2034,6 +1814,8 @@ def prepare_rate_map_basis(
 
     fit_edges = None
     if exposure.size:
+        # The cells are bounded by the basis's actual knots, which can be closer
+        # together than the requested spacing (an environment narrower than it).
         cell_size = _GLM_FIT_CELL_FRACTION * min(
             emission_knot_spacing,
             _narrowest_knot_interval(emission_design_info),
@@ -2090,6 +1872,9 @@ def prepare_rate_map_basis(
         cell_exposure = np.zeros(n_position_cells)
 
     if not isinstance(emission_design_info, TrackGraphBasis):
+        # Support is checked where the fit evaluates the basis, not only at bin
+        # centers: with knots closer than the bins, a column can vanish at every
+        # center and still carry a field between them.
         emission_design_info = _select_supported_columns(
             emission_design_info,
             np.vstack(
@@ -2115,6 +1900,8 @@ def prepare_rate_map_basis(
             make_spline_predict_matrix(basis, fit_positions)
         )
     else:
+        # A cell's mean position can round past its edge's end; with no gap
+        # that is the next edge, so each cell keeps the edge it was built on.
         emission_design_matrix = jnp.asarray(
             cast(TrackGraphBasis, basis).design_matrix(fit_positions, edge=fit_edges)
         )
@@ -2257,11 +2044,19 @@ def pad_log_rate_caps(log_rate_caps: ArrayLike | None, n_maps: int) -> jax.Array
     )
 
 
-class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
+class _NeuronLogRateCaps(TypedDict, total=False):
+    """Keys that encoding models stored by earlier versions lack."""
+
+    log_rate_caps: np.ndarray
+
+
+class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel, _NeuronLogRateCaps):
     """The encoding model ``fit_sorted_spikes_glm_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
-    ``predict_sorted_spikes_glm_log_likelihood``, documented there.
+    ``predict_sorted_spikes_glm_log_likelihood``, documented there. Every fit
+    stores ``log_rate_caps``; a model stored without it decodes without a
+    rate cap, as it was fitted.
     """
 
     coefficients: jax.Array
@@ -2366,9 +2161,16 @@ def fit_sorted_spikes_glm_encoding_model(
         emission_design_info : TrackGraphBasis or TensorSplineBasis
             The spline basis, or on a track graph the basis along the track.
         place_fields : jax.Array, shape (n_neurons, n_bins)
-            Spatial firing rates in Hz for each neuron.
+            Spatial firing rates in Hz for each neuron, clamped at
+            ``log_rate_caps``.
+        log_rate_caps : np.ndarray, shape (n_neurons,)
+            Each neuron's largest fitted log rate in Hz over the fit's position
+            cells with training exposure. Every rate the model reports is
+            clamped at it, so a place field does not extrapolate above the
+            range its data reached where the animal never went.
         no_spike_part_log_likelihood : jax.Array, shape (n_bins,)
-            Sum of Hz rates across neurons; multiply by duration before scoring.
+            Sum of (clamped) Hz rates across neurons; multiply by duration
+            before scoring.
         is_track_interior : jax.Array, shape (n_bins,)
             Boolean array indicating track interior.
         disable_progress_bar : bool
@@ -2402,18 +2204,27 @@ def fit_sorted_spikes_glm_encoding_model(
     # The spline is defined on the track's 1-D bin edges, as the KDE fits and
     # the prediction path use linear position.
     encoding_positions = environment.decoding_position(position[support.indices])
-    emission_design_info, coefficients, interior_rates = fit_rate_maps(
+    prepared = prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        _spike_cell_counts(support, spike_times, weights),
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
         l2_penalty=l2_penalty,
-        n_maps=len(spike_times),
     )
+    emission_design_info = prepared.emission_design_info
+    coefficients, interior_rates = fit_prepared_rate_maps(
+        prepared,
+        _spike_cell_counts(support, spike_times, weights)(
+            prepared.sample_cells, prepared.n_position_cells
+        ),
+    )
+    # Each neuron's map is clamped at its largest rate over the training
+    # positions, so no map extrapolates above it where the fit had no data.
+    log_rate_caps = training_log_rate_caps(prepared, coefficients)
+    interior_rates = capped_rates(interior_rates, jnp.asarray(log_rate_caps))
     place_fields = (
         jnp.zeros((len(spike_times), is_track_interior.shape[0]))
         .at[:, is_track_interior]
@@ -2431,6 +2242,7 @@ def fit_sorted_spikes_glm_encoding_model(
             "TrackGraphBasis | TensorSplineBasis", emission_design_info
         ),
         "place_fields": place_fields,
+        "log_rate_caps": log_rate_caps,
         "no_spike_part_log_likelihood": no_spike_part_log_likelihood,
         "is_track_interior": is_track_interior,
         "disable_progress_bar": disable_progress_bar,
@@ -2451,6 +2263,7 @@ def predict_sorted_spikes_glm_log_likelihood(
     place_fields: jax.Array,
     no_spike_part_log_likelihood: jax.Array,
     is_track_interior: jax.Array,
+    log_rate_caps: np.ndarray | None = None,
     disable_progress_bar: bool = False,
     is_local: bool = False,
     row_slice: slice | None = None,
@@ -2489,7 +2302,8 @@ def predict_sorted_spikes_glm_log_likelihood(
         accepts one because the clusterless GLMs share this key.
     place_fields : jax.Array, shape (n_neurons, n_position_bins)
         Expected firing rate in Hz for each neuron in each position bin, derived
-        from the fitted GLM (`exp(predict_matrix @ coefficients)`).
+        from the fitted GLM (`exp(predict_matrix @ coefficients)`, clamped at
+        ``log_rate_caps``).
     no_spike_part_log_likelihood : jax.Array, shape (n_position_bins,)
         Sum of Hz rates across neurons (`sum(place_fields)`), despite the
         historical key name. Multiply by bin duration and subtract to score
@@ -2497,6 +2311,10 @@ def predict_sorted_spikes_glm_log_likelihood(
     is_track_interior : jax.Array, shape (n_position_bins,)
         Boolean array indicating which position bins are part of the valid
         track area.
+    log_rate_caps : np.ndarray, shape (n_neurons,), optional
+        From the fit: the Local state's rates at the animal's position are
+        clamped at them (``place_fields`` already are). By default None, as
+        models fit before caps were stored have it: no clamp.
     disable_progress_bar : bool, optional
         If True, suppresses the progress bar display. By default False.
     is_local : bool, optional
@@ -2571,6 +2389,7 @@ def predict_sorted_spikes_glm_log_likelihood(
         )
         design = jnp.asarray(emission_predict_matrix)
         coefficients = jnp.asarray(coefficients)
+        caps = None if log_rate_caps is None else jnp.asarray(log_rate_caps)
 
         def evaluate(start: int, stop: int) -> jax.Array:
             block = slice(start - rows.start, stop - rows.start)
@@ -2585,7 +2404,11 @@ def predict_sorted_spikes_glm_log_likelihood(
             return cast(
                 jax.Array,
                 _local_glm_log_likelihood(
-                    design[block], coefficients, jnp.asarray(counts), durations[block]
+                    design[block],
+                    coefficients,
+                    jnp.asarray(counts),
+                    durations[block],
+                    caps,
                 ),
             )
 

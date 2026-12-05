@@ -860,15 +860,24 @@ def _spy_event_counts(monkeypatch):
     """Record the per-sample (event counts, exposure) pairs of the GLM fit,
     before they are summed over position cells for the optimizer."""
     captured = []
-    aggregate = sorted_spikes_glm._aggregate_by_position_cell
+    exposures = []
+    prepare = sorted_spikes_glm.prepare_rate_map_basis
+    cell_counts = sorted_spikes_glm._spike_cell_counts
 
-    def spy(position, counts, exposure, *args, **kwargs):
+    def spy_prepare(*args, **kwargs):
+        exposures.append(np.asarray(args[4]))
+        return prepare(*args, **kwargs)
+
+    def spy_counts(support, spike_times, weights):
+        counts = cell_counts(support, spike_times, weights)
         # One cell per sample gives the per-sample counts.
-        per_sample = counts(np.arange(len(exposure)), len(exposure))
-        captured.extend((row, np.asarray(exposure)) for row in per_sample)
-        return aggregate(position, counts, exposure, *args, **kwargs)
+        n_samples = len(support.indices)
+        per_sample = counts(np.arange(n_samples), n_samples)
+        captured.extend((row, exposures[-1]) for row in per_sample)
+        return counts
 
-    monkeypatch.setattr(sorted_spikes_glm, "_aggregate_by_position_cell", spy)
+    monkeypatch.setattr(sorted_spikes_glm, "prepare_rate_map_basis", spy_prepare)
+    monkeypatch.setattr(sorted_spikes_glm, "_spike_cell_counts", spy_counts)
     return captured
 
 
@@ -1228,91 +1237,3 @@ class TestWarmStartAndPreparedRateMaps:
             fit_poisson_regressions(design, counts_next, exp_multi, l2_penalty=0.05)
         )
         np.testing.assert_allclose(warm_multi, cold_multi, rtol=1e-4, atol=1e-4)
-
-    def test_prepared_rate_map_basis_matches_fit_rate_maps_open_and_graph(
-        self, line_env_100cm, simple_spike_data
-    ):
-        # Open 1-D environment
-        env = line_env_100cm
-        pos = np.asarray(simple_spike_data["position"])
-        exposure = np.full(len(pos), 0.002)
-        rng = np.random.default_rng(11)
-        soft_counts = rng.uniform(0.0, 0.2, size=(3, len(pos)))
-        is_interior = env.is_track_interior_flat_
-        interior_centers = jnp.asarray(env.place_bin_centers_[is_interior])
-
-        basis_ref, coef_ref, rates_ref = sorted_spikes_glm.fit_rate_maps(
-            env,
-            env.place_bin_edges_,
-            interior_centers,
-            pos,
-            soft_counts,
-            exposure,
-            emission_knot_spacing=20.0,
-        )
-        prepared = sorted_spikes_glm.prepare_rate_map_basis(
-            env,
-            env.place_bin_edges_,
-            interior_centers,
-            pos,
-            exposure,
-            emission_knot_spacing=20.0,
-        )
-        cell_counts = np.stack(
-            [
-                np.bincount(
-                    prepared.sample_cells,
-                    weights=row,
-                    minlength=prepared.n_position_cells,
-                )
-                for row in soft_counts
-            ]
-        )
-        coef_new, rates_new = sorted_spikes_glm.fit_prepared_rate_maps(
-            prepared, cell_counts
-        )
-        assert type(prepared.emission_design_info) is type(basis_ref)
-        np.testing.assert_array_equal(np.asarray(coef_new), np.asarray(coef_ref))
-        np.testing.assert_array_equal(np.asarray(rates_new), np.asarray(rates_ref))
-
-        # Track-graph environment
-        graph_env, _, graph_pos, _, _ = _corner_track_data(environment_name="g")
-        graph_pos_1d = graph_env.decoding_position(graph_pos)
-        graph_exp = np.full(len(graph_pos_1d), 0.01)
-        graph_counts = rng.uniform(0.0, 0.1, size=(2, len(graph_pos_1d)))
-        graph_centers = jnp.asarray(
-            graph_env.place_bin_centers_[graph_env.is_track_interior_flat_]
-        )
-        g_basis_ref, g_coef_ref, g_rates_ref = sorted_spikes_glm.fit_rate_maps(
-            graph_env,
-            graph_env.place_bin_edges_,
-            graph_centers,
-            graph_pos_1d,
-            graph_counts,
-            graph_exp,
-            emission_knot_spacing=4.0,
-        )
-        g_prepared = sorted_spikes_glm.prepare_rate_map_basis(
-            graph_env,
-            graph_env.place_bin_edges_,
-            graph_centers,
-            graph_pos_1d,
-            graph_exp,
-            emission_knot_spacing=4.0,
-        )
-        g_cell_counts = np.stack(
-            [
-                np.bincount(
-                    g_prepared.sample_cells,
-                    weights=row,
-                    minlength=g_prepared.n_position_cells,
-                )
-                for row in graph_counts
-            ]
-        )
-        g_coef_new, g_rates_new = sorted_spikes_glm.fit_prepared_rate_maps(
-            g_prepared, g_cell_counts
-        )
-        assert type(g_prepared.emission_design_info) is type(g_basis_ref)
-        np.testing.assert_array_equal(np.asarray(g_coef_new), np.asarray(g_coef_ref))
-        np.testing.assert_array_equal(np.asarray(g_rates_new), np.asarray(g_rates_ref))

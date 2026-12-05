@@ -81,18 +81,27 @@ def _interior_centers(environment):
 
 
 def _fit(u_arena, rate_map_basis, **kwargs):
+    """``(basis, coefficients, interior_rates)`` of the arena's rate map."""
     environment = u_arena["environment"]
-    return sorted_spikes_glm.fit_rate_maps(
+    prepared = sorted_spikes_glm.prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
         _interior_centers(environment),
         u_arena["position"],
-        u_arena["counts"],
         np.full(len(u_arena["position"]), DT),
         emission_knot_spacing=KNOT_SPACING,
         rate_map_basis=rate_map_basis,
         **kwargs,
     )
+    cell_counts = np.bincount(
+        prepared.sample_cells,
+        weights=u_arena["counts"][0],
+        minlength=prepared.n_position_cells,
+    )[np.newaxis]
+    coefficients, rates = sorted_spikes_glm.fit_prepared_rate_maps(
+        prepared, cell_counts
+    )
+    return prepared.emission_design_info, coefficients, rates
 
 
 def _rate_at(environment, rates, point):
@@ -179,32 +188,6 @@ def test_design_interpolates_only_between_connected_bins(u_arena):
     assert np.all(np.isnan(design[2]))
 
 
-def test_prepared_basis_matches_fit_rate_maps(u_arena):
-    """The probe mixture's cached basis fits the same maps as fit_rate_maps."""
-    environment = u_arena["environment"]
-    exposure = np.full(len(u_arena["position"]), DT)
-    basis_ref, coef_ref, rates_ref = _fit(u_arena, "eigenmodes")
-    prepared = sorted_spikes_glm.prepare_rate_map_basis(
-        environment,
-        environment.place_bin_edges_,
-        _interior_centers(environment),
-        u_arena["position"],
-        exposure,
-        emission_knot_spacing=KNOT_SPACING,
-        rate_map_basis="eigenmodes",
-    )
-    cell_counts = np.bincount(
-        prepared.sample_cells,
-        weights=u_arena["counts"][0],
-        minlength=prepared.n_position_cells,
-    )[np.newaxis]
-    coef, rates = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
-    assert isinstance(prepared.emission_design_info, EigenmodeBasis)
-    np.testing.assert_array_equal(prepared.emission_design_info.modes, basis_ref.modes)
-    np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
-    np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
-
-
 def test_basis_survives_pickling(u_arena):
     basis, _, _ = _fit(u_arena, "eigenmodes")
     points = u_arena["position"][:500]
@@ -256,12 +239,11 @@ def test_track_graph_environment_raises():
     """A track graph's branch splines already follow its topology."""
     environment, position = _track_graph_environment()
     with pytest.raises(ValidationError, match="track graph"):
-        sorted_spikes_glm.fit_rate_maps(
+        sorted_spikes_glm.prepare_rate_map_basis(
             environment,
             environment.place_bin_edges_,
             _interior_centers(environment),
             position,
-            np.ones((1, len(position))),
             np.full(len(position), DT),
             emission_knot_spacing=KNOT_SPACING,
             rate_map_basis="eigenmodes",
