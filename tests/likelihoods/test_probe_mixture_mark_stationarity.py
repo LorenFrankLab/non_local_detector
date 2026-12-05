@@ -1,0 +1,396 @@
+"""The position-free check for transient mark spans at the end of a probe-mixture fit."""
+
+from __future__ import annotations
+
+import warnings
+from typing import Any
+
+import numpy as np
+import pytest
+from scipy.stats import binom
+
+from non_local_detector import Environment, time_edges_from_centers
+from non_local_detector.exceptions import DataQualityWarning
+from non_local_detector.likelihoods import clusterless_probe_mixture
+from non_local_detector.likelihoods._mark_stationarity import (
+    BLOCK_SECONDS,
+    TransientMarkBlock,
+    transient_mark_blocks,
+)
+from non_local_detector.likelihoods.clusterless_probe_mixture import (
+    ProbeMarkMixture,
+    fit_clusterless_probe_mixture_encoding_model,
+    predict_clusterless_probe_mixture_log_likelihood,
+)
+from non_local_detector.likelihoods.mark_reference import fit_mark_references
+
+_DURATION = 900.0  # 15 blocks of 60 s
+_POSITION_RATE = 30.0  # Hz
+_BAD_START = 300.0  # the planted minute starts 5 minutes in
+_N_UNITS = 3
+
+
+def _simulate_tetrodes(
+    *,
+    seed: int = 0,
+    duration: float = _DURATION,
+    unit_peak_rate: float = 21.0,
+    unit_base_rate: float = 0.5,
+    n_planted: int = 0,
+    gain_drift: float = 0.0,
+) -> dict[str, Any]:
+    """Two 4-channel groups of three units on a 1-D track.
+
+    Each unit's mark is its template times a gain near 1 plus channel noise
+    (SD 5). ``gain_drift`` raises every gain linearly over the recording, by
+    that fraction at the end. ``n_planted`` adds that many spikes to group 0
+    between ``_BAD_START`` and ``_BAD_START + 60`` s with marks drawn from a
+    broad Gaussian (SD 60) around the group's mean template, far from every
+    unit.
+    """
+    rng = np.random.default_rng(seed)
+    time = np.arange(int(duration * _POSITION_RATE)) / _POSITION_RATE
+    position = (50.0 + 45.0 * np.sin(2.0 * np.pi * time / 20.0))[:, None]
+    spike_times, spike_marks = [], []
+    for group in range(2):
+        templates = rng.uniform(40.0, 120.0, size=(_N_UNITS, 4))
+        place_means = rng.uniform(10.0, 90.0, size=_N_UNITS)
+        times, marks = [], []
+        for unit in range(_N_UNITS):
+            rate = unit_base_rate + unit_peak_rate * np.exp(
+                -0.5 * ((position[:, 0] - place_means[unit]) / 10.0) ** 2
+            )
+            counts = rng.poisson(rate / _POSITION_RATE)
+            t = np.repeat(time, counts) + rng.uniform(
+                -0.5 / _POSITION_RATE, 0.5 / _POSITION_RATE, counts.sum()
+            )
+            gain = (
+                1.0
+                + rng.normal(0.0, 0.08, size=(len(t), 1))
+                + gain_drift * t[:, None] / duration
+            )
+            times.append(t)
+            marks.append(
+                gain * templates[unit] + rng.normal(0.0, 5.0, size=(len(t), 4))
+            )
+        if group == 0 and n_planted:
+            times.append(rng.uniform(_BAD_START, _BAD_START + 60.0, n_planted))
+            marks.append(templates.mean(axis=0) + rng.normal(0.0, 60.0, (n_planted, 4)))
+        t = np.concatenate(times)
+        order = np.argsort(t)
+        spike_times.append(np.clip(t[order], time[0], time[-1]))
+        spike_marks.append(np.concatenate(marks)[order])
+    return {
+        "position_time": time,
+        "position": position,
+        "spike_times": spike_times,
+        "spike_waveform_features": spike_marks,
+        "environment": Environment(place_bin_size=5.0).fit_place_grid(position),
+    }
+
+
+def _fit(
+    recording: dict[str, Any], weights: np.ndarray | None = None
+) -> tuple[dict[str, Any], list[Warning]]:
+    """Fit the probe mixture with one component per simulated unit.
+
+    With as many components as units, the mixture has no component to spare
+    for the planted minute, which a dedicated component would absorb.
+    Returns the encoding model and the warnings the fit raised.
+    """
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model = fit_clusterless_probe_mixture_encoding_model(
+            recording["position_time"],
+            recording["position"],
+            recording["spike_times"],
+            recording["spike_waveform_features"],
+            recording["environment"],
+            weights=weights,
+            n_mark_components=_N_UNITS,
+            n_em_iterations=3,
+            em_validation_blocks=0,
+            disable_progress_bar=True,
+        )
+    return model, [w.message for w in caught]
+
+
+def _stationarity_warnings(caught: list[Warning]) -> list[str]:
+    return [
+        str(w)
+        for w in caught
+        if isinstance(w, DataQualityWarning) and "mark-stationarity" in str(w)
+    ]
+
+
+@pytest.fixture(scope="module")
+def planted_recording() -> dict[str, Any]:
+    return _simulate_tetrodes(n_planted=60)
+
+
+@pytest.fixture(scope="module")
+def planted_fit(planted_recording) -> tuple[dict[str, Any], list[Warning]]:
+    return _fit(planted_recording)
+
+
+@pytest.mark.integration
+def test_planted_bad_minute_warns_once_naming_its_group_and_minute(planted_fit):
+    _, caught = planted_fit
+    messages = _stationarity_warnings(caught)
+    assert len(messages) == 1
+    message = messages[0]
+    assert "electrode 0:" in message
+    assert "electrode 1" not in message
+    # The fit's time support starts half a position sample before 0 s, so the
+    # sixth 60 s block holds the planted minute.
+    assert message.count("between") == 1
+    assert "between 5:00 and 6:00 from the start of the training data" in message
+    origin = -0.5 / _POSITION_RATE
+    assert f"t = {origin + 300.0:.1f} to {origin + 360.0:.1f} s" in message
+    assert "does not use position and does not change the fit" in message
+
+
+@pytest.mark.integration
+def test_soft_training_weights_skip_the_check(planted_recording):
+    # A state probability as weights (as the detector's EM refits pass): every
+    # spike still has positive weight, but the check was not calibrated there.
+    weights = np.full(len(planted_recording["position_time"]), 0.9)
+    _, caught = _fit(planted_recording, weights)
+    assert _stationarity_warnings(caught) == []
+
+
+@pytest.mark.integration
+def test_hard_training_mask_keeping_the_bad_minute_still_warns(planted_recording):
+    # A 0/1 training mask that leaves out the last two minutes.
+    weights = (planted_recording["position_time"] < _DURATION - 120.0).astype(float)
+    _, caught = _fit(planted_recording, weights)
+    messages = _stationarity_warnings(caught)
+    assert len(messages) == 1
+    assert "electrode 0:" in messages[0]
+    assert "electrode 1" not in messages[0]
+    assert "between 5:00 and 6:00" in messages[0]
+
+
+@pytest.mark.integration
+def test_clean_recording_does_not_warn():
+    _, caught = _fit(_simulate_tetrodes())
+    assert _stationarity_warnings(caught) == []
+
+
+@pytest.mark.integration
+def test_slow_drift_the_mixture_follows_does_not_warn():
+    # Every unit's amplitude grows by 40% over the 15 minutes; each component's
+    # covariance spreads along its template to cover it.
+    _, caught = _fit(_simulate_tetrodes(gain_drift=0.4))
+    assert _stationarity_warnings(caught) == []
+
+
+@pytest.mark.integration
+def test_groups_with_few_spikes_per_block_neither_warn_nor_fail():
+    # 40 minutes at 0.45 Hz per group: blocks hold about 27 spikes, many under
+    # the 30 a block needs, and with about 1,100 spikes in a group only one
+    # lies beyond its cut, so even the 20 planted distant spikes cannot flag.
+    recording = _simulate_tetrodes(
+        duration=2400.0, unit_peak_rate=0.0, unit_base_rate=0.15, n_planted=20
+    )
+    model, caught = _fit(recording)
+    assert _stationarity_warnings(caught) == []
+    assert all(mixture is not None for mixture in model["mark_mixtures"])
+
+
+def _assert_identical(left: Any, right: Any, path: str = "model") -> None:
+    """Bitwise equality of nested encoding-model values."""
+    if isinstance(left, dict):
+        assert left.keys() == right.keys(), path
+        for key in left:
+            _assert_identical(left[key], right[key], f"{path}[{key!r}]")
+    elif isinstance(left, (list, tuple)):
+        assert len(left) == len(right), path
+        for i, (a, b) in enumerate(zip(left, right, strict=True)):
+            _assert_identical(a, b, f"{path}[{i}]")
+    elif isinstance(left, ProbeMarkMixture):
+        for field in left.__dataclass_fields__:
+            _assert_identical(
+                getattr(left, field), getattr(right, field), f"{path}.{field}"
+            )
+    elif isinstance(left, np.ndarray) or hasattr(left, "__array__"):
+        a, b = np.asarray(left), np.asarray(right)
+        assert a.dtype == b.dtype, path
+        assert a.shape == b.shape, path
+        assert np.array_equal(a, b, equal_nan=True), path
+    elif isinstance(left, (int, float, str, bool, type(None))):
+        assert left == right or (left != left and right != right), path
+
+
+@pytest.mark.integration
+def test_fit_and_prediction_are_bitwise_identical_with_the_check(
+    planted_recording, planted_fit, monkeypatch
+):
+    checked, caught = planted_fit
+    assert len(_stationarity_warnings(caught)) == 1
+    monkeypatch.setattr(
+        clusterless_probe_mixture,
+        "warn_on_transient_mark_blocks",
+        lambda *args, **kwargs: None,
+    )
+    unchecked, caught_unchecked = _fit(planted_recording)
+    assert _stationarity_warnings(caught_unchecked) == []
+
+    skipped = {"environment", "emission_design_info"}
+    _assert_identical(
+        {k: v for k, v in checked.items() if k not in skipped},
+        {k: v for k, v in unchecked.items() if k not in skipped},
+    )
+    decode_time = planted_recording["position_time"][::30]
+    kwargs = {
+        "position_time": planted_recording["position_time"],
+        "position": planted_recording["position"],
+        "spike_times": planted_recording["spike_times"],
+        "spike_waveform_features": planted_recording["spike_waveform_features"],
+        "time_edges": time_edges_from_centers(decode_time),
+        "mark_reference": fit_mark_references(
+            planted_recording["spike_waveform_features"], kernel_scale=1.0
+        ),
+        "is_local": False,
+    }
+    predicted = [
+        np.asarray(predict_clusterless_probe_mixture_log_likelihood(**kwargs, **m))
+        for m in (checked, unchecked)
+    ]
+    assert np.all(np.isfinite(predicted[0]))
+    assert np.array_equal(predicted[0], predicted[1])
+
+
+def _unit_gaussian_mixture() -> ProbeMarkMixture:
+    """One standard-normal component on two channels: the distance is ``|m|^2``."""
+    return ProbeMarkMixture(
+        weights=np.array([1.0]),
+        means=np.zeros((1, 2)),
+        basis=np.eye(2)[None],
+        basis_variances=np.ones((1, 2)),
+        support_indices=np.array([[0, 1]], dtype=np.int32),
+        support_mask=np.ones((1, 2), dtype=bool),
+        noise_variance=np.ones(2),
+        background_mean=np.zeros(2),
+        noise_whitener=None,
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=np.zeros(1, dtype=np.int32),
+    )
+
+
+def _marks_at_distances(rng: np.random.Generator, d2: np.ndarray) -> np.ndarray:
+    """Two-channel marks whose squared norms are ``d2``."""
+    angle = rng.uniform(0.0, 2.0 * np.pi, len(d2))
+    return np.sqrt(d2)[:, None] * np.column_stack([np.cos(angle), np.sin(angle)])
+
+
+def _clean_blocks(
+    rng: np.random.Generator, n_blocks: int, per_block: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Spike times filling ``n_blocks`` blocks and distances below 10."""
+    times = np.concatenate(
+        [
+            b * BLOCK_SECONDS + rng.uniform(0.0, BLOCK_SECONDS, per_block)
+            for b in range(n_blocks)
+        ]
+    )
+    return times, rng.uniform(0.0, 10.0, len(times))
+
+
+def _blocks(
+    rng: np.random.Generator,
+    times: np.ndarray,
+    d2: np.ndarray,
+    training_seconds: np.ndarray,
+) -> list[TransientMarkBlock]:
+    order = np.argsort(times)
+    return transient_mark_blocks(
+        times[order],
+        _marks_at_distances(rng, d2[order]),
+        _unit_gaussian_mixture(),
+        training_seconds,
+    )
+
+
+@pytest.mark.unit
+def test_block_counts_and_tail_probabilities_match_the_binomial():
+    rng = np.random.default_rng(1)
+    # 500 spikes per 30 s, under the 600 scored per 30 s: every spike counts.
+    times, d2 = _clean_blocks(rng, 12, 1000)
+    # Block 3 gets 20 extra spikes at distances above every clean one.
+    times = np.concatenate([times, 3 * BLOCK_SECONDS + rng.uniform(0, 60, 20)])
+    d2 = np.concatenate([d2, 1e4 + np.arange(20.0)])
+
+    blocks = _blocks(rng, times, d2, np.full(12, BLOCK_SECONDS))
+
+    # Of 12,020 distances the cut is the 12,008th smallest (the first whose
+    # cumulative count reaches 0.999 of the total), so the 12 largest, all
+    # planted in block 3, lie beyond it.
+    n_beyond = len(d2) - int(np.ceil(0.999 * len(d2)))
+    assert n_beyond == 12
+    assert blocks == [
+        TransientMarkBlock(
+            start=3 * BLOCK_SECONDS,
+            stop=4 * BLOCK_SECONDS,
+            n_scored=1020,
+            n_beyond=12,
+            expected=pytest.approx(1020 * 0.001, rel=1e-12),
+            tail_probability=pytest.approx(binom.sf(11, 1020, 0.001), rel=1e-12),
+        )
+    ]
+    assert blocks[0].tail_probability < 1e-8
+
+    # The same block with under half its time in training is not scored.
+    training_seconds = np.full(12, BLOCK_SECONDS)
+    training_seconds[3] = 25.0
+    assert _blocks(rng, times, d2, training_seconds) == []
+
+
+@pytest.mark.unit
+def test_blocks_with_under_30_spikes_are_not_scored():
+    rng = np.random.default_rng(2)
+    times, d2 = _clean_blocks(rng, 11, 1000)
+    # Block 11 holds only 25 spikes, all beyond every clean distance: the
+    # spikes beyond the cut are all there, but the block is too small to test.
+    times = np.concatenate([times, 11 * BLOCK_SECONDS + rng.uniform(0, 60, 25)])
+    d2 = np.concatenate([d2, 1e4 + np.arange(25.0)])
+    assert _blocks(rng, times, d2, np.full(12, BLOCK_SECONDS)) == []
+
+
+@pytest.mark.unit
+def test_groups_with_under_1000_training_spikes_are_not_scored():
+    rng = np.random.default_rng(3)
+    times, d2 = _clean_blocks(rng, 3, 300)
+    times = np.concatenate([times, rng.uniform(0, 60, 40)])
+    d2 = np.concatenate([d2, 1e4 + np.arange(40.0)])
+    assert len(times) < 1000
+    assert _blocks(rng, times, d2, np.full(3, BLOCK_SECONDS)) == []
+
+
+@pytest.mark.unit
+def test_busy_blocks_score_at_most_600_spikes_per_30_s():
+    rng = np.random.default_rng(4)
+    times, d2 = _clean_blocks(rng, 30, 1000)
+    # Block 5 holds 2,000 spikes, 60 of them distant; 1,200 are scored. With
+    # 31,000 spikes in all, about 31 (by subsampling weight) lie beyond the
+    # cut, enough to flag a block of 1,200.
+    times = np.concatenate(
+        [
+            times,
+            5 * BLOCK_SECONDS + rng.uniform(0, 60, 940),
+            5 * BLOCK_SECONDS + rng.uniform(0, 60, 60),
+        ]
+    )
+    d2 = np.concatenate([d2, rng.uniform(0.0, 10.0, 940), 1e4 + np.arange(60.0)])
+
+    blocks = _blocks(rng, times, d2, np.full(30, BLOCK_SECONDS))
+
+    assert len(blocks) == 1
+    block = blocks[0]
+    assert (block.start, block.n_scored) == (5 * BLOCK_SECONDS, 1200)
+    assert block.expected == pytest.approx(1.2, rel=1e-12)
+    assert block.n_beyond > 0
+    assert block.tail_probability == pytest.approx(
+        binom.sf(block.n_beyond - 1, 1200, 0.001), rel=1e-12
+    )

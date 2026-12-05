@@ -1,0 +1,315 @@
+"""Position-free check of a probe mixture's training marks for transient spans.
+
+At the end of a ``clusterless_probe_mixture`` fit, each electrode's own
+training spikes are scored against its fitted mark mixture: a 60 s block is
+reported when too many of its spikes lie farther from their best component
+than the electrode's in-sample 99.9th percentile of that distance. Only the
+marks, the spike times and the fitted mixture enter the statistic, never
+position or any other covariate, so non-local activity cannot trigger it.
+"""
+
+from __future__ import annotations
+
+import warnings
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, NamedTuple
+
+import numpy as np
+from numpy.typing import NDArray
+from scipy.stats import binom
+
+from non_local_detector._warnings import user_stacklevel
+from non_local_detector.exceptions import DataQualityWarning
+
+if TYPE_CHECKING:
+    from non_local_detector.encoding_time import EncodingSupport
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        ProbeMarkMixture,
+    )
+
+# The rule and its constants were calibrated on real recordings (16-dimensional
+# waveform-PCA marks, 20-60 minute sessions, full-support full-covariance
+# Gaussian mixtures): 60 s blocks resolve a one-minute event (300 s blocks
+# diluted it away); the 99.9th percentile defines a 0.001 base rate of
+# outlying spikes; and a binomial upper-tail probability of 1e-8 against that
+# rate flagged no clean block, with a margin of several orders of magnitude.
+BLOCK_SECONDS = 60.0
+OUTLIER_QUANTILE = 0.999
+TAIL_PROBABILITY = 1e-8
+# Calibrated scoring details: at most 600 randomly chosen spikes in each 30 s
+# of training time are scored (each weighted by its 30 s's spikes per scored
+# spike), so a block is tested on at most 1,200 spikes; a block is tested only
+# with at least 30 scored spikes and half its time in training, and an
+# electrode only with at least 1,000 training spikes.
+_SCORING_SECONDS = 30.0
+_MAX_SCORED_PER_SCORING_SPAN = 600
+_MIN_SCORED_PER_BLOCK = 30
+_MIN_BLOCK_TRAINING_FRACTION = 0.5
+_MIN_TRAINING_SPIKES = 1000
+# A weight farther than this from both 0 and 1 makes the training weights soft
+# (a state probability, as in the detector's EM refits), which the rule was not
+# calibrated on; the check is then skipped. Exact 0/1 weights cannot round past
+# it, and it is far above float32 rounding of a value near 1.
+_HARD_WEIGHT_TOLERANCE = 1e-6
+# Spikes per host log-density evaluation, bounding its (spikes, components)
+# float64 workspace.
+_SCORE_CHUNK = 20_000
+
+
+class TransientMarkBlock(NamedTuple):
+    """One flagged block of an electrode's training spikes.
+
+    Attributes
+    ----------
+    start, stop : float
+        Block bounds in seconds from the block origin.
+    n_scored : int
+        Training spikes scored in the block.
+    n_beyond : int
+        Scored spikes beyond the electrode's cut (the subsampling-weighted
+        share beyond it times ``n_scored``, rounded).
+    expected : float
+        ``(1 - OUTLIER_QUANTILE) * n_scored``.
+    tail_probability : float
+        Binomial probability of at least ``n_beyond`` of ``n_scored`` spikes
+        beyond the cut at rate ``1 - OUTLIER_QUANTILE``.
+    """
+
+    start: float
+    stop: float
+    n_scored: int
+    n_beyond: int
+    expected: float
+    tail_probability: float
+
+
+def _best_component_distance(
+    mixture: ProbeMarkMixture, marks: np.ndarray
+) -> NDArray[np.float64]:
+    """Squared Mahalanobis distance of each mark to its best component.
+
+    The best component maximizes ``log w_k + log g_k(m)``. Each component is a
+    Gaussian over all channels (its local covariance on its support, the
+    background mean and noise variance off it), so its log density is
+    ``log_norm - (log det of its standardized covariance + d2) / 2`` and the
+    full-channel distance ``d2`` follows from the float64 host density.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        A Gaussian mixture (``tail_df`` None).
+    marks : np.ndarray, shape (n_spikes, n_channels)
+        Marks in original units.
+
+    Returns
+    -------
+    d2 : np.ndarray, shape (n_spikes,)
+        Squared distance of each mark to its best component.
+    """
+    n_channels = mixture.n_channels
+    log_norm = (
+        -0.5
+        * (n_channels * np.log(2.0 * np.pi) + np.sum(np.log(mixture.noise_variance)))
+        + mixture.log_det_whitener
+    )
+    log_det_basis = np.sum(np.log(mixture.basis_variances), axis=1)
+    log_weights = np.log(np.maximum(mixture.weights, 1e-300))
+    d2 = np.empty(len(marks), dtype=np.float64)
+    for start in range(0, len(marks), _SCORE_CHUNK):
+        chunk = slice(start, start + _SCORE_CHUNK)
+        log_density = mixture.log_component_density(marks[chunk])
+        best = np.argmax(log_density + log_weights, axis=1)
+        log_best = np.take_along_axis(log_density, best[:, None], axis=1)[:, 0]
+        d2[chunk] = -2.0 * (log_best - log_norm) - log_det_basis[best]
+    return d2
+
+
+def _weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
+    """Return the first sorted value whose cumulative weight reaches ``q`` of the total."""
+    order = np.argsort(values)
+    cumulative = np.cumsum(weights[order])
+    return float(values[order][np.searchsorted(cumulative, q * cumulative[-1])])
+
+
+def transient_mark_blocks(
+    spike_times: np.ndarray,
+    marks: np.ndarray,
+    mixture: ProbeMarkMixture,
+    block_training_seconds: np.ndarray,
+) -> list[TransientMarkBlock]:
+    """Find the blocks of one electrode's training spikes whose marks do not fit the rest.
+
+    Time is cut into ``BLOCK_SECONDS`` blocks from the block origin (time 0).
+    Up to 600 spikes of each 30 s are scored, chosen at random with a fixed
+    seed, each weighted by its 30 s's spikes per scored spike. A scored spike
+    lies beyond the cut when its squared Mahalanobis distance to its best
+    component (largest weighted component density) exceeds the electrode's
+    weighted ``OUTLIER_QUANTILE`` of that distance over all scored spikes. A
+    block with at least 30 scored spikes and at least half its time in
+    training is flagged when the binomial upper-tail probability of its count
+    beyond the cut, at rate ``1 - OUTLIER_QUANTILE``, is at most
+    ``TAIL_PROBABILITY``.
+
+    The electrode is not checked (no blocks are returned) when it has fewer
+    than 1,000 training spikes or its mixture has ``tail_df`` set: a scale
+    mixture's log density does not give the Gaussian distance.
+
+    Parameters
+    ----------
+    spike_times : np.ndarray, shape (n_spikes,)
+        Training spike times in seconds from the block origin, nonnegative.
+    marks : np.ndarray, shape (n_spikes, n_channels)
+        The spikes' marks in original units.
+    mixture : ProbeMarkMixture
+        The electrode's fitted mark mixture.
+    block_training_seconds : np.ndarray, shape (n_blocks,)
+        Training time in each block, in seconds; blocks past its end have none.
+
+    Returns
+    -------
+    blocks : list of TransientMarkBlock
+        The flagged blocks in time order.
+    """
+    if mixture.tail_df is not None or len(spike_times) < _MIN_TRAINING_SPIKES:
+        return []
+    span = np.floor(spike_times / _SCORING_SECONDS).astype(np.int64)
+    # Keep the first spikes of each 30 s in a random order: a uniform sample
+    # without replacement of min(600, count) spikes.
+    rng = np.random.default_rng(0)
+    order = np.lexsort((rng.random(len(span)), span))
+    span_sorted = span[order]
+    first = np.searchsorted(span_sorted, span_sorted, side="left")
+    rank = np.arange(len(span_sorted)) - first
+    scored = np.sort(order[rank < _MAX_SCORED_PER_SCORING_SPAN])
+    span_counts = np.bincount(span)
+    span_scored = np.minimum(span_counts, _MAX_SCORED_PER_SCORING_SPAN)
+    weight = span_counts[span[scored]] / span_scored[span[scored]]
+
+    d2 = _best_component_distance(mixture, marks[scored])
+    beyond = d2 > _weighted_quantile(d2, weight, OUTLIER_QUANTILE)
+
+    spans_per_block = round(BLOCK_SECONDS / _SCORING_SECONDS)
+    block = span[scored] // spans_per_block
+    n_blocks = int(block.max()) + 1
+    n_scored = np.bincount(block, minlength=n_blocks)
+    weight_sum = np.bincount(block, weights=weight, minlength=n_blocks)
+    beyond_weight = np.bincount(block, weights=weight * beyond, minlength=n_blocks)
+    coverage = np.zeros(n_blocks)
+    available = min(n_blocks, len(block_training_seconds))
+    coverage[:available] = block_training_seconds[:available] / BLOCK_SECONDS
+
+    rate = 1.0 - OUTLIER_QUANTILE
+    flagged = []
+    for b in np.flatnonzero(
+        (n_scored >= _MIN_SCORED_PER_BLOCK) & (coverage >= _MIN_BLOCK_TRAINING_FRACTION)
+    ):
+        n = int(n_scored[b])
+        k = round(beyond_weight[b] / weight_sum[b] * n)
+        if k == 0:
+            continue
+        log_p = float(binom.logsf(k - 1, n, rate))
+        if log_p <= np.log(TAIL_PROBABILITY):
+            flagged.append(
+                TransientMarkBlock(
+                    start=float(b * BLOCK_SECONDS),
+                    stop=float((b + 1) * BLOCK_SECONDS),
+                    n_scored=n,
+                    n_beyond=k,
+                    expected=rate * n,
+                    tail_probability=float(np.exp(log_p)),
+                )
+            )
+    return flagged
+
+
+def _clock(seconds: float) -> str:
+    """``m:ss`` from seconds."""
+    minutes, rest = divmod(round(seconds), 60)
+    return f"{minutes}:{rest:02d}"
+
+
+def warn_on_transient_mark_blocks(
+    support: EncodingSupport,
+    weights: np.ndarray,
+    spike_times: Sequence[np.ndarray],
+    spike_marks: Sequence[np.ndarray],
+    mark_mixtures: Sequence[ProbeMarkMixture | None],
+) -> None:
+    """Warn once if any electrode's training marks have a transient span.
+
+    Nothing is checked when the weights are soft: when any weight lies
+    strictly between 0 and 1 (by more than 1e-6 from both). Otherwise each
+    electrode's training spikes are those with positive weight, as the fit
+    counts them (their weights are not otherwise used), and a block's training
+    time is the exposure of its samples with positive weight. Blocks start at
+    the start of the fit's time support. See
+    `transient_mark_blocks` for the statistic and when an electrode is
+    skipped.
+
+    Parameters
+    ----------
+    support : EncodingSupport
+        The fit's encoding support.
+    weights : np.ndarray, shape (n_samples,)
+        The fit's validated sample weights.
+    spike_times : sequence of np.ndarray, each shape (n_spikes,)
+        Every spike time per electrode, in seconds.
+    spike_marks : sequence of np.ndarray, each shape (n_spikes, n_channels)
+        Every spike's marks per electrode.
+    mark_mixtures : sequence of ProbeMarkMixture or None
+        The fitted mixture per electrode, None for an electrode without one.
+
+    Warns
+    -----
+    DataQualityWarning
+        Naming each flagged electrode and block.
+    """
+    if np.any(
+        (weights > _HARD_WEIGHT_TOLERANCE) & (weights < 1.0 - _HARD_WEIGHT_TOLERANCE)
+    ):
+        return
+    origin = float(support.bounds[0])
+    sample_block = np.floor(
+        np.maximum(support.time - origin, 0.0) / BLOCK_SECONDS
+    ).astype(np.int64)
+    block_training_seconds = np.bincount(
+        sample_block, weights=np.where(weights > 0.0, support.exposure, 0.0)
+    )
+    lines: list[str] = []
+    for electrode, (times, marks, mixture) in enumerate(
+        zip(spike_times, spike_marks, mark_mixtures, strict=True)
+    ):
+        if mixture is None:
+            continue
+        spike_index, left, right, fraction = support.event_basis(times)
+        spike_weight = (1.0 - fraction) * weights[left] + fraction * weights[right]
+        training = spike_index[spike_weight > 0.0]
+        lines.extend(
+            f"- electrode {electrode}: {block.n_beyond:,} of "
+            f"{block.n_scored:,} scored spikes between {_clock(block.start)} "
+            f"and {_clock(block.stop)} from the start of the training data "
+            f"(t = {origin + block.start:.1f} to {origin + block.stop:.1f} s) "
+            "lie beyond the fitted mixture's 99.9th-percentile distance "
+            f"({block.expected:.1f} expected, p = "
+            f"{max(block.tail_probability, 1e-300):.0e});"
+            for block in transient_mark_blocks(
+                times[training] - origin,
+                marks[training],
+                mixture,
+                block_training_seconds,
+            )
+        )
+    if lines:
+        warnings.warn(
+            "Clusterless probe mixture: mark-stationarity check (position-free, "
+            "on the training spikes):\n"
+            + "\n".join(lines)
+            + "\nSpans whose marks do not fit the rest of the recording (noise or "
+            "reference changes, settling, artifacts) can raise held-out "
+            "information while degrading decoding. Consider inspecting these "
+            "electrodes and times before interpreting the results. This is a "
+            "check of the marks only; it does not use position and does not "
+            "change the fit.",
+            DataQualityWarning,
+            stacklevel=user_stacklevel(),
+        )
