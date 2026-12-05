@@ -3111,7 +3111,10 @@ def fit_clusterless_probe_mixture_encoding_model(
         electrode's 99.9th percentile of that distance, at rate 0.001, is at
         most 1e-8. Electrodes with fewer than 1,000 training spikes are not
         checked, nor are fits with ``tail_df`` set, whose densities are not
-        Gaussian. The check does not change the fit.
+        Gaussian, nor fits with soft ``weights`` (any weight strictly between
+        0 and 1, by more than 1e-6 from both, such as a state probability);
+        ``weights=None`` and a 0/1 training mask are checked. The check does
+        not change the fit.
     """
     _validate_predict_options(spike_block_size, max_candidate_components)
     validate_positive_int("n_mark_components", n_mark_components)

@@ -89,7 +89,9 @@ def _simulate_tetrodes(
     }
 
 
-def _fit(recording: dict[str, Any]) -> tuple[dict[str, Any], list[Warning]]:
+def _fit(
+    recording: dict[str, Any], weights: np.ndarray | None = None
+) -> tuple[dict[str, Any], list[Warning]]:
     """Fit the probe mixture with one component per simulated unit.
 
     With as many components as units, the mixture has no component to spare
@@ -104,6 +106,7 @@ def _fit(recording: dict[str, Any]) -> tuple[dict[str, Any], list[Warning]]:
             recording["spike_times"],
             recording["spike_waveform_features"],
             recording["environment"],
+            weights=weights,
             n_mark_components=_N_UNITS,
             n_em_iterations=3,
             em_validation_blocks=0,
@@ -145,6 +148,27 @@ def test_planted_bad_minute_warns_once_naming_its_group_and_minute(planted_fit):
     origin = -0.5 / _POSITION_RATE
     assert f"t = {origin + 300.0:.1f} to {origin + 360.0:.1f} s" in message
     assert "does not use position and does not change the fit" in message
+
+
+@pytest.mark.integration
+def test_soft_training_weights_skip_the_check(planted_recording):
+    # A state probability as weights (as the detector's EM refits pass): every
+    # spike still has positive weight, but the check was not calibrated there.
+    weights = np.full(len(planted_recording["position_time"]), 0.9)
+    _, caught = _fit(planted_recording, weights)
+    assert _stationarity_warnings(caught) == []
+
+
+@pytest.mark.integration
+def test_hard_training_mask_keeping_the_bad_minute_still_warns(planted_recording):
+    # A 0/1 training mask that leaves out the last two minutes.
+    weights = (planted_recording["position_time"] < _DURATION - 120.0).astype(float)
+    _, caught = _fit(planted_recording, weights)
+    messages = _stationarity_warnings(caught)
+    assert len(messages) == 1
+    assert "electrode 0:" in messages[0]
+    assert "electrode 1" not in messages[0]
+    assert "between 5:00 and 6:00" in messages[0]
 
 
 @pytest.mark.integration

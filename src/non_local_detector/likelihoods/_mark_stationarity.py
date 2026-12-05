@@ -46,6 +46,11 @@ _MAX_SCORED_PER_SCORING_SPAN = 600
 _MIN_SCORED_PER_BLOCK = 30
 _MIN_BLOCK_TRAINING_FRACTION = 0.5
 _MIN_TRAINING_SPIKES = 1000
+# A weight farther than this from both 0 and 1 makes the training weights soft
+# (a state probability, as in the detector's EM refits), which the rule was not
+# calibrated on; the check is then skipped. Exact 0/1 weights cannot round past
+# it, and it is far above float32 rounding of a value near 1.
+_HARD_WEIGHT_TOLERANCE = 1e-6
 # Spikes per host log-density evaluation, bounding its (spikes, components)
 # float64 workspace.
 _SCORE_CHUNK = 20_000
@@ -232,10 +237,12 @@ def warn_on_transient_mark_blocks(
 ) -> None:
     """Warn once if any electrode's training marks have a transient span.
 
-    Each electrode's training spikes are those with positive weight, as the
-    fit counts them (their weights are not otherwise used), and a block's
-    training time is the exposure of its samples with positive weight. Blocks
-    start at the start of the fit's time support. See
+    Nothing is checked when the weights are soft: when any weight lies
+    strictly between 0 and 1 (by more than 1e-6 from both). Otherwise each
+    electrode's training spikes are those with positive weight, as the fit
+    counts them (their weights are not otherwise used), and a block's training
+    time is the exposure of its samples with positive weight. Blocks start at
+    the start of the fit's time support. See
     `transient_mark_blocks` for the statistic and when an electrode is
     skipped.
 
@@ -257,6 +264,10 @@ def warn_on_transient_mark_blocks(
     DataQualityWarning
         Naming each flagged electrode and block.
     """
+    if np.any(
+        (weights > _HARD_WEIGHT_TOLERANCE) & (weights < 1.0 - _HARD_WEIGHT_TOLERANCE)
+    ):
+        return
     origin = float(support.bounds[0])
     sample_block = np.floor(
         np.maximum(support.time - origin, 0.0) / BLOCK_SECONDS
