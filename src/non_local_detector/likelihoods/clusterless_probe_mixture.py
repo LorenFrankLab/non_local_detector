@@ -72,6 +72,9 @@ from non_local_detector.exceptions import (
     ParameterWarning,
     ValidationError,
 )
+from non_local_detector.likelihoods._mark_stationarity import (
+    warn_on_transient_mark_blocks,
+)
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
@@ -3087,6 +3090,28 @@ def fit_clusterless_probe_mixture_encoding_model(
     encoding_model : ClusterlessProbeMixtureEncodingModel
         Fitted encoding model dict accepted by
         :func:`predict_clusterless_probe_mixture_log_likelihood`.
+
+    Warns
+    -----
+    ParameterWarning
+        Once, when an electrode with more than 4 channels has no
+        ``noise_covariances``.
+    DataQualityWarning
+        For an electrode with no positive-weight encoding spikes. Also once,
+        at the end of the fit, when an electrode's training marks have a
+        transient span that does not fit the rest of the recording. This check
+        uses each electrode's spikes with positive weight (counted once each),
+        their times and marks, and its fitted mark mixture, never position. It
+        cuts time into 60 s blocks from the start of the fit's time support,
+        scores up to 600 random spikes (fixed seed) in each 30 s, and takes
+        each scored spike's squared Mahalanobis distance, over all channels, to
+        its best component (largest weighted density). A block with at least
+        30 scored spikes and at least half its time in training is flagged
+        when the binomial upper-tail probability of its count beyond the
+        electrode's 99.9th percentile of that distance, at rate 0.001, is at
+        most 1e-8. Electrodes with fewer than 1,000 training spikes are not
+        checked, nor are fits with ``tail_df`` set, whose densities are not
+        Gaussian. The check does not change the fit.
     """
     _validate_predict_options(spike_block_size, max_candidate_components)
     validate_positive_int("n_mark_components", n_mark_components)
@@ -3375,6 +3400,12 @@ def fit_clusterless_probe_mixture_encoding_model(
         final_mixtures.append(mixture)
         rate_coefficients.append(np.asarray(coef_e))
         log_rate_maps.append(np.log(np.asarray(rates_e)))
+
+    # Position-free check of each electrode's training marks for transient
+    # spans; it only warns.
+    warn_on_transient_mark_blocks(
+        support, weights_arr, host_times, host_marks, final_mixtures
+    )
 
     kept_rate_arrays = [
         np.exp(lr) for lr in log_rate_maps if lr is not None and lr.size
