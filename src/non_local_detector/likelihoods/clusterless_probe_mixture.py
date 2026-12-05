@@ -3112,7 +3112,10 @@ def fit_clusterless_probe_mixture_encoding_model(
         ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
         about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
         ``ell`` in 2-D); see
-        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`. ``ell`` is in
+        the units of the position data. About 10 cm (``10.0`` for positions in
+        cm, ``0.1`` in metres) is a reasonable starting value on 2-D
+        environments with sparse coverage.
         Every EM refit of the rate maps uses it and the EM objective
         subtracts it. ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by
         restricted maximum likelihood, pooled over components, with
