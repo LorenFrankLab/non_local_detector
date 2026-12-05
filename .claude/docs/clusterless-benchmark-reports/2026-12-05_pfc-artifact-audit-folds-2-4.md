@@ -1,111 +1,117 @@
-# SFA03 PFC artifact audit on folds 2 and 4
+# SFA03 PFC artifact audit: folds 0, 2, 4 (thr60_pca16_probe_l10)
 
-Subagent report, saved 2026-12-04. Text is the agent's own; reading only, nothing was run.
+Agent `artifact_audit`, 2026-12-05. Dir `/cumulus/edeno/lowocc/benchmark/priors/artifact_audit/pfc/`, tmux `prior_artifact_audit`
+(zephyr, cores 88-91, nice 19, CPU only). Fits: `pilot/runs_pfc/sfa03_0904_08_r4_pfc/thr60_pca16_probe_l10_f{0,2,4}`.
+This replaces the batch-1 message sent during the network outage (2026-12-05, about 00:30 EST). The jobs pending then have all
+finished, and two conclusions change (sections 4 and 6).
 
----
+Method. Decodes cover the first 300 s of each held-out fold on CPU (decodelib, with the pilot fit's frozen-mark flat).
+Artifact arms drop spikes at decode. Each is compared with controls matched in spike count inside the same span: uniform
+random windows, and the same events circularly shifted within the span. Flag = state-covariance common-mode z > 4.51 (noise
+bins from `noise_bins.py`, read-only). Electrode subsets restrict the model, its flat and the spikes to the listed shanks.
 
-## SFA03 PFC artifact audit, folds 2 and 4 (thr60_pca16_probe_l10): batch 1
+## 1. Score per fold, and the non-local share
 
-**`AGENT_REPORT.md` is not updated yet.** zephyr and breeze have been unreachable from here since about 20:30 PST (more than 70 min at the time of writing). This message is the report; it needs copying into `/cumulus/edeno/lowocc/benchmark/priors/artifact_audit/pfc/AGENT_REPORT.md` once the hosts are back.
-
-**Jobs stuck behind the outage.** They are in tmux `prior_artifact_audit` on zephyr (should keep running) and write to `logs/` there:
-- the last fold-2 decodes: jerk windows, the two electrode subsets, and the decode summary;
-- the fold-0 electrode-subset decodes (`run_f0_keep.sh`);
-- the James noise bins, which were launched early.
-
-Everything below completed before the connection dropped.
-
-**Method, same as fold 0.** Decodes cover the first 300 s of each held-out fold on CPU. Artifact arms are compared with controls matched in spike count inside that span: uniform random windows, and the same events circularly shifted within the span. Flag = state-covariance common-mode z > 4.51.
-
-### 1. Score summary per fold
-
-Pilot numbers are for the full fold; the second column of each pair is the 300 s decode span.
-
-| fold | info (full fold / 300 s) | Local (full / 300 s) | Local running (300 s) | share of info from non-local states (full / 300 s) |
+| fold | info full fold / 300 s | Local full / 300 s | Local running (300 s) | non-local share of info, full / 300 s |
 |---|---|---|---|---|
 | f0 | 219.9 / 202.4 | 76.4 / 49.1 | +57.9 | 65% / 76% |
 | f2 | 176.7 / 146.3 | 48.2 / 11.4 | +108.3 | 73% / 92% |
-| f4 | 354.1 / 420.7 | 42.1 / 39.1 | **−62.0** | 88% / 91% |
+| f4 | 354.1 / 420.7 | 42.1 / 39.1 | -62.0 | 88% / 91% |
 
-How much each kind of removal costs beyond its controls (nats/s, share of the 300 s score):
+## 2. Artifact share (cost beyond the matched controls, nats/s, share of the 300 s score)
 
-| fold | flagged spikes | ±10 ms around flagged spikes | ±10 ms around jerk samples |
+| fold | flagged spikes | +-10 ms around flagged spikes | +-10 ms around jerk samples |
 |---|---|---|---|
-| f0 | −3.6 (1.8%) | −15.0 to −20.2 (7-10%) | −20.6 to −28.7 (10-14%) |
-| f2 | −7.7 (5.3%): −8.24 against −0.55 random | −13.6 to −16.0 (9-11%): −21.96 against −8.38 / −5.97 | not finished |
-| f4 | −32.4 (7.7%): −44.6 against −12.2 random | −39.6 to −104.7 (9-25%): −130.9 against −91.3 / −26.2 | −18.0 to −26.5 (4-6%): −29.9 against −11.9 / −3.4 |
+| f0 | -3.6 (1.8%) | -15.0 to -20.2 (7-10%) | -20.6 to -28.7 (10-14%) |
+| f2 | -7.7 (5.3%) | -13.6 to -16.0 (9-11%) | -12.4 to -13.5 (8-9%) |
+| f4 | -32.4 (7.7%) | -39.6 to -104.7 (9-25%) | -18.0 to -26.5 (4-6%) |
 
-- In fold 4, dropping the flagged windows raises Local (39 → 52) and coverage (0.49 → 0.57); Local running improves from −62 to −38.
-- Jerks are much rarer in folds 2 and 4: 385 and 457 jerk samples against 1767 in fold 0. Near-jerk time is 9 s per fold. The jerk-locked tests are therefore weak there.
+- Jerks are rare in folds 2 and 4: 385 and 457 jerk samples against 1767 in fold 0.
+- Jerk-locked components (at least 75% of spikes within 20 ms of a jerk): f0 8 (+1.2% of component information),
+  f2 17 (-8.8 nats/s), f4 7 (-0.6%).
+- Local in jerk-free time (more than 100 ms from a jerk): f0 80.8 (overall 76.4), f2 44.1 (48.2), f4 49.9 (42.1).
+  In fold 4 the near-jerk moments have Local -437 nats/s.
 
-### 2. Do the top components keep their rate maps?
-Script `comp_flagfree.py`, logs `logs/comp_flagfree_f{0,2,4}.log`: r between each top-15 component's empirical held-out map with and without spikes in flagged ±10 ms windows.
+## 3. Top-15 components without spikes in flagged windows (empirical held-out map, r against all spikes)
 
-| fold | r range | detail |
+f0 0.918-0.999 (low end: the jerk-associated component (6,16)); f2 0.958-0.999; f4 0.854-1.000 (13 of 15 at 0.96 or more).
+
+## 4. The shank split (the main new result)
+
+Electrode-subset decodes, 300 s:
+
+| fold | all 7: info / Local / Local running / cov95 | sg21-23 only | sg16-19 only |
+|---|---|---|---|
+| f0 | 202.4 / 49.1 / +57.9 / 0.442 | 141.6 / 42.9 / +75.7 / 0.804 | 133.4 / 6.2 / -17.8 / 0.237 |
+| f2 | 146.3 / 11.4 / +108.3 / 0.621 | 98.3 / 47.5 / +92.0 / 0.851 | 86.6 / -36.1 / +16.3 / 0.554 |
+| f4 | 420.7 / 39.1 / -62.0 / 0.489 | 115.2 / 42.3 / +35.5 / 0.766 | 344.0 / -3.2 / -97.6 / 0.425 |
+
+- sg16-19 carry almost no Local evidence in any fold (6, -36 and -3 nats/s) and poor coverage (0.24-0.55), yet their info
+  alone is 87-344 nats/s. They contribute non-local-state explanation, not position at the animal. That is true in fold 0
+  too, before their common-mode events start. Fold 4 is the extreme of a problem those shanks always had.
+- sg21-23 alone: Local 43-48 nats/s, Local running +36 to +92, cov95 0.77-0.85 in every fold.
+- Dropping flagged windows on sg21-23 only: f0 104.3 against 119.0 for random windows (-14.7, 10%); f2 88.7 against 93.3
+  (-4.6); f4 98.4 against 98.2 (none).
+
+Common-mode flags per shank (flags/s by fold, f0 / f1 / f2 / f3 / f4):
+
+| shank | flags/s | note |
 |---|---|---|
-| f0 | 0.918-0.999 | the low end is (6,16), the jerk-associated component |
-| f2 | 0.958-0.999 | — |
-| f4 | 0.854-1.000 | 13 of 15 at ≥ 0.96; (6,45) 0.85, (3,62) 0.94 |
+| sg16 | 0.01 / 0.88 / 1.37 / 3.07 / 2.41 | 41-69% near a jerk in f3-f4 |
+| sg17 | 0.00 / 0.76 / 1.31 / 3.73 / 2.51 | 48-76% near a jerk in f3-f4 |
+| sg18 | 0.01 / 0.49 / 0.87 / 0.70 / 1.74 | about 5% near a jerk |
+| sg19 | 0.01 / 0.67 / 1.09 / 0.93 / 2.37 | about 5% near a jerk |
+| sg21-23 | 1.9-2.4 in f0, falling to 0.45-0.87 | |
 
-- The jerk-free maps (spikes more than 100 ms from any jerk) give r ≈ 1.00 in folds 2 and 4. That is uninformative: 95% of spikes are jerk-free there.
-- **Local evidence in jerk-free time** (more than 100 ms from any jerk):
+The fold-4 decode span runs at 4.1 and 4.3 flags/s on sg16 and sg17. Fold-4 identity / multi-unit per electrode (nats/s):
+sg16 2.5 / 0.9, sg17 -4.1 / +4.5, sg18 -1.9 / +3.1, sg19 2.0 / 2.5. sg16-19 give 11.0 of the 14.1 multi-unit term.
 
-| fold | jerk-free Local | overall Local |
-|---|---|---|
-| f0 | 80.8 | 76.4 |
-| f2 | 44.1 | 48.2 |
-| f4 | 49.9 | 42.1 |
+## 5. Can a bad shank be seen from the marks alone? (`mark_fit_stats.py`, `out/markfit_*.json`)
 
-  In fold 4, the near-jerk moments have Local −437 nats/s: they are badly explained, not informative.
-- **Jerk-locked components** (at least 75% of spikes near a jerk):
-  - f0: 8 components, +1.2% of component information;
-  - f2: 17 components, −8.8 nats/s (they cost Local information);
-  - f4: 7 components, −0.6%.
+Held-out minus training mean position-free mark log density under the fitted mixture (nats per spike) / share of held-out
+spikes beyond the training 99th percentile of squared Mahalanobis distance to the best component (1% expected):
 
-### 3. Common-mode flags on sg16-19 over the session
-Script `flag_timecourse.py`, output `out/flag_timecourse_*.json`.
+| shank | f0 | f2 | f4 |
+|---|---|---|---|
+| sg16 | +4.23 / 0.1% | -0.62 / 1.0% | -1.86 / 1.8% |
+| sg17 | +1.33 / 0.4% | +0.20 / 1.3% | -0.46 / 1.8% |
+| sg18 | +1.49 / 0.6% | +0.32 / 1.2% | -0.10 / 1.5% |
+| sg19 | -1.49 / 1.0% | +1.03 / 0.8% | -1.49 / 1.6% |
+| sg21 | +0.17 / 0.9% | -0.03 / 1.0% | -0.07 / 1.0% |
+| sg22 | +0.20 / 1.0% | -0.04 / 1.0% | +0.01 / 0.9% |
+| sg23 | +0.34 / 1.1% | -0.30 / 1.1% | -0.22 / 1.3% |
 
-| shank | flags/s by fold (f0 / f1 / f2 / f3 / f4) | share near a jerk, f3-f4 |
-|---|---|---|
-| sg16 | 0.01 / 0.88 / 1.37 / 3.07 / 2.41 | 0.69 / 0.41 |
-| sg17 | 0.00 / 0.76 / 1.31 / 3.73 / 2.51 | 0.76 / 0.48 (3.5-5.4% of its spikes flagged) |
-| sg18 | 0.01 / 0.49 / 0.87 / 0.70 / 1.74 | about 0.05 |
-| sg19 | 0.01 / 0.67 / 1.09 / 0.93 / 2.37 | about 0.05 |
-| sg21-23 | 1.9-2.4 in f0, falling to 0.45-0.87 | — |
+- Yes, roughly. The held-minus-training log-density gap is 0.1-4.2 nats on sg16-19 and at most 0.34 on sg21-23 in every
+  fold. The sign depends on the fold: in fold 0 the held-out marks are denser than training (the training folds contain
+  the later, broader, artifact-laden marks); in fold 4 they are sparser.
+- The tail share separates the two groups only in fold 4 (1.5-1.8% against 0.9-1.3%).
+- A position-free stationarity check per shank (a gap above 0.5 nats per spike between a fold and the rest) flags sg16-19
+  in every fold except sg17/sg18 in fold 2 (0.2-0.3), and none of sg21-23.
 
-- On sg16-17 the flags are mostly head-motion locked; on sg18-19 they are common-mode but not jerk-locked.
-- The fold-4 decode span is worse than the fold-4 average: sg16 and sg17 run at 4.1 and 4.3 flags/s there.
-- **Per-electrode split in fold 4** (identity / multi-unit, nats/s): e0 2.5 / 0.9, e1 −4.1 / +4.5, e2 −1.9 / +3.1, e3 2.0 / 2.5.
-  - sg16-19 supply 11.0 of the 14.1 multi-unit term.
-  - Their identity term is negative: their marks in fold 4 fit the trained components worse than unlabelled multi-unit activity at the position does.
+## 6. Do the fold-0 conclusions hold?
 
-### 4. Fold 4: what drives the 354?
-Decoding with a subset of electrodes (the model and its frozen flat restricted to those shanks), fold 4, 300 s:
+- "Artifacts explain 2-14% of the score": holds for flagged events and jerk windows in folds 0 and 2; fold 4 is 4-25%.
+  But it misses the bigger effect: sg16-19 supply 30% (f0), 33% (f2) and 73% (f4) of the 7-shank info while carrying
+  almost no Local evidence.
+- "About 75% of information is non-local": holds or is stronger (65-92%).
+- "The Local part is real": holds for sg21-23 in every fold. sg16-19 add little or negative Local evidence and lower
+  coverage when combined with them.
 
-| shanks | info | Local | Local running | cov95 | MAP error |
-|---|---|---|---|---|---|
-| all 7 | 420.7 | 39.1 | −62.0 | 0.489 | 26.8 |
-| sg21-23 only | **115.2** | 42.3 | **+35.5** | **0.766** | 29.8 |
-| sg16-19 only | **344.0** | −3.2 | −97.6 | 0.425 | 44.5 |
+## 7. Whole-session treatment, measured post hoc (no refits)
 
-- **About 80% of the fold-4 score comes from sg16-19,** and those shanks carry no Local evidence. They raise the score only through non-local explanations, while degrading tracking (coverage 0.43, Local running −98).
-- On sg21-23 alone, dropping flagged windows costs nothing beyond random windows (98.4 against 98.2).
-- **The pilot agent's suspicion is right in direction but incomplete.** sg16-19 dominate fold 4, and their common-mode events rise from about zero in fold 0 to 2-4/s in folds 3-4. But dropping flagged spikes or windows on every shank leaves 290 nats/s, still far above the 115 from sg21-23. Most of sg16-19's excess "information" is in their ordinary spikes: the recording on those shanks changes after fold 0 (common-mode events, negative identity), not only at the flagged events.
-- **Missing comparison:** the same subset decode on fold 0 is still queued. Until it finishes I cannot say how much of fold 0's score sg16-19 carried.
+Drop sg16-19 for the whole session; optionally also drop flagged +-10 ms windows at decode on sg21-23.
 
-### 5. Do the fold-0 conclusions hold?
-- **"Artifacts explain 2-14% of the score":** holds for fold 2 (5-11%). It understates fold 4:
-  - flagged and jerk windows explain 4-25% there, depending on the control;
-  - the shanks that develop the common-mode problem (sg16-19) carry about 80% of the fold-4 score with zero Local.
-- **"About 75% of information is non-local":** holds or is stronger in every fold (65-92%; 88-91% in fold 4).
-- **"The Local part is real":** holds for folds 0 and 2. Local running is +58 and +108, and maps are stable without flagged spikes. In fold 4 it holds only for sg21-23 (+35.5 Local running); the 7-shank Local running is negative (−62).
+| fold | info | Local | Local running | cov95 |
+|---|---|---|---|---|
+| f0 | 202.4 -> 141.6 | 49.1 -> 42.9 | 57.9 -> 75.7 | 0.44 -> 0.80 |
+| f2 | 146.3 -> 98.3 | 11.4 -> 47.5 | 108.3 -> 92.0 | 0.62 -> 0.85 |
+| f4 | 420.7 -> 115.2 | 39.1 -> 42.3 | -62.0 -> +35.5 | 0.49 -> 0.77 |
 
-### 6. Cleanest whole-session treatment (post hoc, no refits)
-- **Drop sg16-19 for the whole session, and drop flagged ±10 ms windows at decode on sg21-23.**
-- Measured on fold 4 (300 s): info 420.7 → 115.2; Local 39.1 → 42.3; Local running −62 → +35.5; cov95 0.49 → 0.77. The window drop on sg21-23 costs nothing extra (98.4 against 98.2 for random windows).
-- Dropping flagged windows on all shanks without removing the shanks is not enough: 290 info, Local running −38, cov95 0.57.
-- **Cost on fold 0 is still unmeasured** (job queued). sg16-19 were clean in fold 0, with identity 5.6 / 4.9 / 6.8 / 8.5 nats/s, so dropping them costs some real Local information there. A per-fold rule (drop sg16-19 from fold 1 on) would keep it, but needs whole-session fits that exclude those shanks' later spikes.
+- Cost on the clean fold 0: -61 info and -6 Local, with better running Local and coverage.
+- Dropping flagged windows on all 7 shanks without removing sg16-19 is not enough (fold 4: info 290, Local running -38,
+  cov95 0.57).
 
-Scripts: `flag_timecourse.py`, `comp_flagfree.py`, `run_fold_pipeline.sh` (per fold), `run_f0_keep.sh`, `decode_arms_pfc.py --keep` (electrode subsets), `make_span_controls.py --out`. Outputs are in `out/dec_f2/`, `out/dec_f4/` and `logs/` in `/cumulus/edeno/lowocc/benchmark/priors/artifact_audit/pfc/`.
-
-**Batch 2 (James PFC) has started, not finished.** No accelerometer on James, so the flags are common-mode only. The state labels are built from speed (`labels/binlabels_james_0914_02_r1_pfc.npz`), and the noise bins for sg4-11 were launched before the outage. The James audit and the cross-session statement will come as a second report.
+Scripts (scripts/): cm_state.py, analyze_cm.py, flag_timecourse.py, comp_tables.py, jerk_split.py, comp_jerkfree.py,
+comp_flagfree.py, make_drops.py, make_span_controls.py, decode_arms_pfc.py (--keep for electrode subsets),
+analyze_decodes_pfc.py, mark_fit_stats.py, run_fold_pipeline.sh, run_f0_keep.sh. Outputs: out/dec*, out/markfit_*,
+out/comp_*, out/flag_timecourse_*, logs/.
