@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Probe mixture: warning for contacts that carry the same signal
+
+- **Added:** `find_copied_contacts` (`non_local_detector.likelihoods.probe_geometry`) flags pairs of contacts more than 100 µm apart whose spike-free noise is the same signal, as from a channel-map error or bridged contacts. It removes the shank-average (uniform) mode from the noise covariance (`P Sigma P` with `P = I - 1 1^T / n`), so a shared reference or common pickup does not count, converts the remainder to correlations, and returns the pairs above 0.5 with their correlation and distance. It takes any channel noise covariance and contact positions, whatever mark features are then fitted.
+- `clusterless_probe_mixture` runs it at fit for every electrode given both `noise_covariances` and `contact_positions`, and warns once per fit (`DataQualityWarning`) naming the electrodes and contact pairs: a mark mixture treats the copy as real far-field structure of every unit. Nothing else changes; fitted and predicted values are identical with and without the check. Without both inputs there is no check. `clusterless_mark_glm` takes neither input and is unchanged.
+- On two probe recordings 6 of 4,160 and 94 of 5,592 contact pairs were flagged, at residual correlations of 0.66 to 0.94; a tetrode recording had none. On a clean probe recording the residual correlation beyond 100 µm had median -0.02 to -0.12 and 99th percentile 0.22 to 0.32 per shank.
+
 ### Probe mixture: full-covariance mark M-step on the GPU
 
 - **Changed:** when `clusterless_probe_mixture` fits on a GPU (or other accelerator) and every electrode's mixture is full-support and full-covariance without `tail_df` (`covariance_rank=None`, or at least the channel count, with every component spanning every channel), the joint-EM mark M-step runs on the device from the E-step's resident spikes: float32 two-pass weighted moments (each component's scatter about its own mean) at highest matmul precision and one batched eigendecomposition, with the host's variance floor (1 for measured-noise-whitened marks, otherwise `mark_reg_covar`) and massless components kept. Each electrode's responsibilities are uploaded for its step, so no run holds them on the device between steps. Other configurations, and CPU, keep the float64 host M-step: on CPU the device path was slower (RS58 scale, 11 electrodes: 3.1 s per step against 0.4 to 0.6 s).

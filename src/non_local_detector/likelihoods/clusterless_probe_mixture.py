@@ -116,11 +116,14 @@ from non_local_detector.likelihoods.mark_reference import (
     fit_mark_references,
 )
 from non_local_detector.likelihoods.probe_geometry import (
+    COPIED_CONTACT_MIN_CORRELATION,
+    COPIED_CONTACT_MIN_DISTANCE_UM,
     DEFAULT_MAX_LOCAL_CHANNELS,
     ProbeGeometry,
     build_probe_tiles,
     compute_local_neighborhoods,
     compute_zca_whitener,
+    find_copied_contacts,
     resolve_probe_geometry,
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
@@ -2967,7 +2970,11 @@ def fit_clusterless_probe_mixture_encoding_model(
         required for multi-contact shanks: without it the shared residual
         variance is learned from the spikes and absorbs correlated noise and
         neighbouring units' amplitudes, so a fit warns (``ParameterWarning``,
-        once) when an electrode with more than 4 channels has none.
+        once) when an electrode with more than 4 channels has none. When an
+        electrode has both a noise covariance and ``contact_positions``, the
+        fit also warns (``DataQualityWarning``, once per fit) if contacts far
+        apart carry the same signal; see
+        :func:`~non_local_detector.likelihoods.probe_geometry.find_copied_contacts`.
     neighborhood_radius : float or None, optional
         Physical contact radius for each component's local support ``S_k``, in
         micrometers. By default None (260 um, ``DEFAULT_NEIGHBORHOOD_RADIUS_UM``),
@@ -3181,6 +3188,34 @@ def fit_clusterless_probe_mixture_encoding_model(
             "Pass measured noise covariances (from spike-free samples of the "
             "same recording) for multi-contact shanks.",
             ParameterWarning,
+            stacklevel=user_stacklevel(),
+        )
+    # resolve_probe_geometry matched each electrode's contact positions to its
+    # mark columns, so every covariance with positions is over the contacts.
+    copied_contacts = []
+    for electrode, (positions, covariance) in enumerate(
+        zip(resolved_positions, resolved_covariances, strict=True)
+    ):
+        if positions is None or covariance is None:
+            continue
+        pairs, correlations, distances = find_copied_contacts(covariance, positions)
+        if len(pairs):
+            listed = ", ".join(
+                f"{i} and {j} (r={r:.2f}, {d:.0f} um)"
+                for (i, j), r, d in zip(pairs, correlations, distances, strict=True)
+            )
+            copied_contacts.append(f"electrode {electrode}: contacts {listed}")
+    if copied_contacts:
+        warnings.warn(
+            "Clusterless probe mixture: contacts more than "
+            f"{COPIED_CONTACT_MIN_DISTANCE_UM:.0f} um apart carry the same signal "
+            "(noise correlation above "
+            f"{COPIED_CONTACT_MIN_CORRELATION} after removing the shank "
+            f"average): {'; '.join(copied_contacts)}. This usually means a "
+            "channel-map error or bridged contacts. If it is not fixed, the "
+            "mixture will treat the copy as real far-field structure of every "
+            "unit. Check the channel map, or drop one contact of each pair.",
+            DataQualityWarning,
             stacklevel=user_stacklevel(),
         )
 

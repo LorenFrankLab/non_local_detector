@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 
 import jax.numpy as jnp
@@ -15,7 +16,11 @@ from non_local_detector.exceptions import (
     ParameterWarning,
     ValidationError,
 )
-from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
+from non_local_detector.likelihoods import (
+    _CLUSTERLESS_ALGORITHMS,
+    clusterless_probe_mixture,
+    probe_geometry,
+)
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
     predict_clusterless_mark_glm_log_likelihood,
@@ -27,10 +32,13 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.likelihoods.probe_geometry import (
+    COPIED_CONTACT_MIN_CORRELATION,
+    COPIED_CONTACT_MIN_DISTANCE_UM,
     DEFAULT_NEIGHBORHOOD_RADIUS_UM,
     ProbeGeometry,
     build_probe_tiles,
     compute_local_neighborhoods,
+    find_copied_contacts,
 )
 
 # The simulated shanks here (8-32 channels) are mostly fit without measured
@@ -2464,3 +2472,209 @@ class TestMeasuredNoiseWarning:
             self._fit(rec, noise_covariances=[25.0 * np.eye(8)])
             rec["spike_waveform_features"] = [rec["spike_waveform_features"][0][:, :4]]
             self._fit(rec)
+
+
+def _contact_distances(contact_positions: np.ndarray) -> np.ndarray:
+    """Euclidean distances between contacts, shape (n_contacts, n_contacts)."""
+    diff = contact_positions[:, None, :] - contact_positions[None, :, :]
+    return np.sqrt(np.sum(diff**2, axis=-1))
+
+
+def _spatial_noise_covariance(contact_positions: np.ndarray) -> np.ndarray:
+    """Noise correlated between near contacts, decaying with distance (40 um)."""
+    n_contacts = len(contact_positions)
+    return 20.0 * np.exp(-_contact_distances(contact_positions) / 40.0) + 5.0 * (
+        np.eye(n_contacts)
+    )
+
+
+def _copy_contact(covariance: np.ndarray, source: int, copy: int) -> np.ndarray:
+    """Make contact ``copy`` carry contact ``source``'s signal plus unit noise."""
+    mixing = np.eye(len(covariance))
+    mixing[copy] = 0.0
+    mixing[copy, source] = 1.0
+    return mixing @ covariance @ mixing.T + np.eye(len(covariance))
+
+
+@pytest.mark.unit
+class TestFindCopiedContacts:
+    """Far-apart contacts with the same noise, after removing the uniform mode."""
+
+    positions = _make_two_column_probe(32, pitch=20.0)
+
+    def test_flags_only_the_planted_far_pair(self):
+        distances = _contact_distances(self.positions)
+        assert distances[3, 28] > COPIED_CONTACT_MIN_DISTANCE_UM
+        covariance = _copy_contact(_spatial_noise_covariance(self.positions), 3, 28)
+
+        pairs, correlations, pair_distances = find_copied_contacts(
+            covariance, self.positions
+        )
+
+        np.testing.assert_array_equal(pairs, [[3, 28]])
+        assert correlations.shape == (1,)
+        assert correlations[0] > 0.9
+        np.testing.assert_allclose(pair_distances, [distances[3, 28]])
+
+    def test_shared_reference_alone_flags_nothing_and_does_not_hide_a_copy(self):
+        clean = _spatial_noise_covariance(self.positions)
+        shared_reference = 100.0 * np.ones((32, 32))
+        far = _contact_distances(self.positions) > COPIED_CONTACT_MIN_DISTANCE_UM
+        raw_sd = np.sqrt(np.diag(clean + shared_reference))
+        raw_correlation = (clean + shared_reference) / np.outer(raw_sd, raw_sd)
+        # Without removing the uniform mode, every far pair would be flagged.
+        assert np.all(raw_correlation[far] > COPIED_CONTACT_MIN_CORRELATION)
+
+        pairs, correlations, distances = find_copied_contacts(
+            clean + shared_reference, self.positions
+        )
+        assert pairs.shape == (0, 2)
+        assert correlations.shape == (0,)
+        assert distances.shape == (0,)
+
+        copied = _copy_contact(clean, 3, 28) + shared_reference
+        pairs, _, _ = find_copied_contacts(copied, self.positions)
+        np.testing.assert_array_equal(pairs, [[3, 28]])
+
+    def test_near_neighbours_with_high_correlation_are_not_flagged(self, monkeypatch):
+        distances = _contact_distances(self.positions)
+        assert distances[3, 5] <= COPIED_CONTACT_MIN_DISTANCE_UM
+        covariance = _copy_contact(_spatial_noise_covariance(self.positions), 3, 5)
+
+        pairs, correlations, _ = find_copied_contacts(covariance, self.positions)
+
+        assert pairs.shape == (0, 2)
+        assert correlations.shape == (0,)
+        # Their correlation is above the threshold: only the distance spares them.
+        monkeypatch.setattr(probe_geometry, "COPIED_CONTACT_MIN_DISTANCE_UM", 0.0)
+        pairs, _, _ = find_copied_contacts(covariance, self.positions)
+        assert [3, 5] in pairs.tolist()
+
+    def test_zero_residual_variance_flags_nothing(self):
+        # A purely uniform covariance has no residual after removing the
+        # uniform mode; the correlations are undefined and must not be flagged.
+        pairs, correlations, distances = find_copied_contacts(
+            np.ones((32, 32)), self.positions
+        )
+        assert pairs.shape == (0, 2)
+        assert correlations.shape == (0,)
+        assert distances.shape == (0,)
+
+
+@pytest.mark.integration
+class TestCopiedContactWarning:
+    """The probe mixture fit warns once per fit about copied contacts."""
+
+    def _fit(self, rec, noise_covariances, **params):
+        return fit_clusterless_probe_mixture_encoding_model(
+            rec["position_time"],
+            rec["position"],
+            rec["spike_times"],
+            rec["spike_waveform_features"],
+            rec["environment"],
+            **{
+                "contact_positions": rec["contact_positions"],
+                "noise_covariances": noise_covariances,
+                "n_mark_components": 2,
+                "n_em_iterations": 0,
+                "disable_progress_bar": True,
+                **params,
+            },
+        )
+
+    def _two_electrode_recording(self):
+        rec = _make_dense_probe_recording(n_channels=16, n_units=2, duration=6.0)
+        positions = rec["contact_positions"][0]
+        assert _contact_distances(positions)[0, 15] > COPIED_CONTACT_MIN_DISTANCE_UM
+        rec["spike_times"] = rec["spike_times"] * 2
+        rec["spike_waveform_features"] = rec["spike_waveform_features"] * 2
+        rec["contact_positions"] = [positions, positions]
+        clean = _spatial_noise_covariance(positions)
+        return rec, clean, _copy_contact(clean, 0, 15)
+
+    def test_one_warning_per_fit_names_the_electrode_and_pair(self):
+        rec, clean, copied = self._two_electrode_recording()
+        with pytest.warns(DataQualityWarning, match="same signal") as record:
+            # Inner validation builds several fits; the warning is per call.
+            self._fit(rec, [clean, copied], n_em_iterations=1, em_validation_blocks=2)
+        messages = [
+            str(w.message) for w in record if issubclass(w.category, DataQualityWarning)
+        ]
+        assert len(messages) == 1
+        assert "electrode 1: contacts 0 and 15" in messages[0]
+        assert "electrode 0" not in messages[0]
+        assert "real far-field structure" in messages[0]
+
+    def test_no_warning_for_clean_covariances(self):
+        rec, clean, _ = self._two_electrode_recording()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DataQualityWarning)
+            self._fit(rec, [clean, clean])
+
+    def test_no_warning_without_contact_positions(self):
+        rec, _, copied = self._two_electrode_recording()
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DataQualityWarning)
+            self._fit(rec, [copied, copied], contact_positions=None)
+
+    def test_fit_and_prediction_are_identical_with_the_check(self, monkeypatch):
+        rec, _, copied = self._two_electrode_recording()
+        params = {"n_em_iterations": 2, "em_validation_blocks": 0}
+        with pytest.warns(DataQualityWarning, match="same signal"):
+            checked = self._fit(rec, [copied, copied], **params)
+
+        def no_copies(noise_covariance, contact_positions):
+            return np.empty((0, 2), dtype=np.int64), np.empty(0), np.empty(0)
+
+        monkeypatch.setattr(
+            clusterless_probe_mixture, "find_copied_contacts", no_copies
+        )
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", DataQualityWarning)
+            unchecked = self._fit(rec, [copied, copied], **params)
+
+        for mix_checked, mix_unchecked in zip(
+            checked["mark_mixtures"], unchecked["mark_mixtures"], strict=True
+        ):
+            assert mix_checked is not None
+            assert mix_unchecked is not None
+            for field in dataclasses.fields(ProbeMarkMixture):
+                np.testing.assert_array_equal(
+                    getattr(mix_checked, field.name),
+                    getattr(mix_unchecked, field.name),
+                    err_msg=field.name,
+                )
+        for name in ("log_rate_maps", "rate_coefficients"):
+            for a, b in zip(checked[name], unchecked[name], strict=True):
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+        np.testing.assert_array_equal(
+            checked["summed_ground_process_intensity"],
+            unchecked["summed_ground_process_intensity"],
+        )
+        np.testing.assert_array_equal(
+            checked["em_diagnostics"]["train_log_likelihood"],
+            unchecked["em_diagnostics"]["train_log_likelihood"],
+        )
+
+        time = rec["position_time"]
+        edges = time_edges_from_centers(time)
+        reference = fit_mark_references(
+            rec["spike_waveform_features"], kernel_scale=1.0
+        )
+        log_likelihoods = [
+            np.asarray(
+                predict_clusterless_probe_mixture_log_likelihood(
+                    time,
+                    rec["position"],
+                    rec["spike_times"],
+                    rec["spike_waveform_features"],
+                    time_edges=edges,
+                    mark_reference=reference,
+                    is_local=False,
+                    **model,
+                )
+            )
+            for model in (checked, unchecked)
+        ]
+        assert np.all(np.isfinite(log_likelihoods[0]))
+        np.testing.assert_array_equal(log_likelihoods[0], log_likelihoods[1])
