@@ -709,7 +709,9 @@ def fit_clusterless_mark_glm_encoding_model(
         ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
         about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
         ``ell`` in 2-D); see
-        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`. ``ell`` is in
+        the units of the position data (centimetres give ``10.0``, metres
+        ``0.1`` for 10 cm).
         ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by restricted maximum
         likelihood, pooled over components, with ``log_rate_prior_std`` the
         scale of an exponential prior on the SD (see
