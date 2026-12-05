@@ -42,9 +42,10 @@ Key functionalities include:
     - `fit_sorted_spikes_glm_encoding_model`: Orchestrates the fitting process
       for *all neurons*: it builds every neuron's weighted spike counts, sums
       them and the exposure over position cells a sixteenth of the knot
-      spacing wide (`_aggregate_by_position_cell`), calls
-      `fit_poisson_regressions` once on the cells, and computes the resulting
-      place fields (expected firing rate across space).
+      spacing wide (`prepare_rate_map_basis`), calls
+      `fit_poisson_regressions` once on the cells (`fit_prepared_rate_maps`),
+      and computes the resulting place fields (expected firing rate across
+      space).
 
 3.  **Likelihood Prediction:**
     - `predict_sorted_spikes_glm_log_likelihood`: Calculates the log-likelihood
@@ -1084,6 +1085,8 @@ def _spike_cell_counts(
         )
 
     def counts(cell: np.ndarray, n_cells: int) -> np.ndarray:
+        if not events:
+            return np.zeros((0, n_cells))
         return np.stack(
             [
                 np.bincount(cell[left], weights=left_share, minlength=n_cells)
@@ -2402,17 +2405,22 @@ def fit_sorted_spikes_glm_encoding_model(
     # The spline is defined on the track's 1-D bin edges, as the KDE fits and
     # the prediction path use linear position.
     encoding_positions = environment.decoding_position(position[support.indices])
-    emission_design_info, coefficients, interior_rates = fit_rate_maps(
+    prepared = prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        _spike_cell_counts(support, spike_times, weights),
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
         l2_penalty=l2_penalty,
-        n_maps=len(spike_times),
+    )
+    emission_design_info = prepared.emission_design_info
+    coefficients, interior_rates = fit_prepared_rate_maps(
+        prepared,
+        _spike_cell_counts(support, spike_times, weights)(
+            prepared.sample_cells, prepared.n_position_cells
+        ),
     )
     place_fields = (
         jnp.zeros((len(spike_times), is_track_interior.shape[0]))

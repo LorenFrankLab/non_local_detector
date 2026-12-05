@@ -860,15 +860,24 @@ def _spy_event_counts(monkeypatch):
     """Record the per-sample (event counts, exposure) pairs of the GLM fit,
     before they are summed over position cells for the optimizer."""
     captured = []
-    aggregate = sorted_spikes_glm._aggregate_by_position_cell
+    exposures = []
+    prepare = sorted_spikes_glm.prepare_rate_map_basis
+    cell_counts = sorted_spikes_glm._spike_cell_counts
 
-    def spy(position, counts, exposure, *args, **kwargs):
+    def spy_prepare(*args, **kwargs):
+        exposures.append(np.asarray(args[4]))
+        return prepare(*args, **kwargs)
+
+    def spy_counts(support, spike_times, weights):
+        counts = cell_counts(support, spike_times, weights)
         # One cell per sample gives the per-sample counts.
-        per_sample = counts(np.arange(len(exposure)), len(exposure))
-        captured.extend((row, np.asarray(exposure)) for row in per_sample)
-        return aggregate(position, counts, exposure, *args, **kwargs)
+        n_samples = len(support.indices)
+        per_sample = counts(np.arange(n_samples), n_samples)
+        captured.extend((row, exposures[-1]) for row in per_sample)
+        return counts
 
-    monkeypatch.setattr(sorted_spikes_glm, "_aggregate_by_position_cell", spy)
+    monkeypatch.setattr(sorted_spikes_glm, "prepare_rate_map_basis", spy_prepare)
+    monkeypatch.setattr(sorted_spikes_glm, "_spike_cell_counts", spy_counts)
     return captured
 
 
