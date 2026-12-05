@@ -115,3 +115,112 @@ Scripts (scripts/): cm_state.py, analyze_cm.py, flag_timecourse.py, comp_tables.
 comp_flagfree.py, make_drops.py, make_span_controls.py, decode_arms_pfc.py (--keep for electrode subsets),
 analyze_decodes_pfc.py, mark_fit_stats.py, run_fold_pipeline.sh, run_f0_keep.sh. Outputs: out/dec*, out/markfit_*,
 out/comp_*, out/flag_timecourse_*, logs/.
+
+---
+
+# Batch 2: James PFC (james_0914_02_r1_pfc, thr60_pca16_probe_l10, folds 0 / 2 / 4) and the cross-session statement
+
+2026-12-05. Run on breeze (cores 88-91, nice 19) after zephyr's load reached ~150.
+
+- James has no headstage accelerometer and no hippocampal LFP. Flags are therefore common-mode only (state covariance,
+  z > 4.51), with speed-only state labels (`labels/binlabels_james_0914_02_r1_pfc.npz`). No jerk or ripple classes.
+- Decodes cover the whole held-out fold (about 242 s) and apply the run's union-of-shanks artifact masking.
+  decodelib omits that masking by default; my scripts now add it when the run JSON says so.
+
+## 1. Score per fold, artifact share, non-local share
+
+| fold | info | Local | Local running | cov95 | non-local share of info |
+|---|---|---|---|---|---|
+| f0 | 123.9 | 3.6 | -8.1 | 0.50 | 97% |
+| f2 | 46.9 | 14.9 | +13.4 | 0.86 | 68% |
+| f4 | 46.2 | 27.4 | +29.0 | 0.89 | 41% |
+
+Cost beyond matched controls (nats/s, share of score):
+
+| fold | flagged spikes | +-10 ms around flagged spikes | +-10 ms around extreme-amplitude spikes (> q99.9) |
+|---|---|---|---|
+| f0 | -8.0 (6.5%) | -13.8 to -21.3 (11-17%) | -0.7 (0.6%) |
+| f2 | -0.1 (0%) | +1.5 to -1.3 (about 0) | about 0 |
+| f4 | -0.4 (1%) | -1.4 to -2.5 (3-5%) | -0.3 |
+
+- In fold 0, dropping the flagged windows removes info but does not raise Local (-2.2 against +0.2 for random windows).
+- Top-15 rate maps without spikes in flagged windows: r = 0.81-1.00 (f0), 0.93-1.00 (f2), 0.73-1.00 (f4). The low ends
+  are single components with many flagged spikes, e.g. f0 (7,16) has 20% flagged spikes and r = 0.81.
+- Common-mode flags per shank (flags/s, f0 to f4): sg10 3.3 / 1.5 / 1.0 / 1.2 / 0.45 (11% of its spikes flagged in f0),
+  sg11 2.9-3.9 throughout, the others 0.3-1.6 and steady.
+- Without an accelerometer, these flags cannot be validated as head-motion artifacts; confidence that they are artifacts
+  is low.
+- Hemisphere subsets (info / Local / Local running / cov95): no hemisphere dominates the way sg16-19 dominate SFA03.
+
+| fold | left (sg4-7) | right (sg8-11) |
+|---|---|---|
+| f0 | 40.8 / 2.1 / -3.6 / 0.64 | 68.0 / 1.5 / -4.5 / 0.60 |
+| f2 | 20.7 / 11.5 / +11.0 / 0.92 | 24.7 / 3.4 / +2.5 / 0.92 |
+| f4 | 19.7 / 14.4 / +15.9 / 0.96 | 24.8 / 13.0 / +13.1 / 0.92 |
+
+## 2. Why James fold 0 is weak: the first ~2 minutes of the session
+
+Fold-0 Local per 20 s block (nats/s): -21, -55, -7, -16, -18, -13, then +25, +24, +58, +8, +45, -7, +80.
+Fold 4 blocks are all +18 to +48. Each candidate explanation:
+
+- **Training coverage: not the cause.** Early fold-0 rows are negative in every class of training occupancy at the
+  animal's 6 cm bin: >= 5 s -14.9, 1-5 s -30.0, < 1 s -16.1 nats/s. Late fold-0 rows in well-visited bins are +27,
+  like fold 4 (+30) and fold 2 (+17). Fold 0 has no more unvisited-bin time than the other folds: 14.8% of its time is in
+  bins the training folds visited for < 1 s, against 18.6% for fold 1 and 2.6-10.6% for folds 2-4
+  (`fold_diag.py`, `local_by_coverage.py`).
+- **Behaviour: a minor factor.** Fold 0 is 71% running against 57-64%, and the first 2 minutes are 77-86% running at
+  similar speeds. Running is not otherwise Local-negative (fold 4 running Local +29).
+- **Recording changes at session start: yes.** In the first 120 s, every shank's marks deviate from the rest of the
+  session (`mark_fit_stats.py --early-s 120`):
+  - median log-density shift -0.04 to -0.66 nats/spike, against -0.19 to +0.37 in the rest of fold 0;
+  - 0.4-5.0% of spikes beyond the training 99.9th Mahalanobis percentile (0.1% expected), against 0.07-0.4% later;
+  - large-amplitude events (|peak| > q99.9) up to 24/s per 20 s block early, against at most 1.3/s later; fold 0 has
+    714 such spikes against 171-179 in folds 2 and 4;
+  - common-mode flags 10-42/s early, against 2-16/s later;
+  - 11 s of the union artifact mask falls in the first 2 minutes (13.2 s masked in all of fold 0, at most 4 s elsewhere).
+  - Noise RMS is only slightly higher in fold 0 (+0.2 to +0.9 uV), and spike rates are stable.
+- **Residual artifacts after masking: they add non-local info, but they are not why Local is negative.** The flagged
+  windows carry 11-17% of fold-0 info, but dropping them or the extreme-amplitude windows leaves Local unchanged or lower.
+- **Conclusion.** Fold 0 is weak because the session's first ~2 minutes record marks and firing that the models trained on
+  the later folds do not explain: the recording had not settled, possibly together with a distinct state at session
+  start. Late fold 0 behaves like the other folds.
+- **The bad segment is detectable without position** by the per-shank mark outlier share and the event rates.
+- **Pilot pattern confirmed** (all models weak in fold 0; KDE and amplitude models Local-negative): KDE, which uses the
+  marks most directly, suffers most from out-of-distribution marks (thr100 pca16 kde Local -44.1).
+
+## 3. Cross-session statement (SFA03 PFC and James PFC, folds 0 / 2 / 4; pilot run JSONs plus the audits above)
+
+**Stable across both animals and every fold:**
+- A large share of info vs flat comes from the non-local states (thr60 probe_l10: SFA03 65-88% full fold, James
+  41-97%). The share is highest exactly where Local is weakest.
+- Local is small for PFC mixtures and positive on clean data: SFA03 sg21-23 alone 43-48; James folds 2 / 4 15-27;
+  compare CA1 thr60 probe_l10 Local 206. It collapses (near 0 or negative) on non-stationary data (SFA03 sg16-19, James
+  first 2 minutes).
+- KDE is the most fragile: pca16 KDE goes Local-negative on the bad data in both sessions (SFA03 thr60 -15 / -178 in
+  f2 / f4; James f0 -29 / -44 at thr60 / thr100).
+- Common-mode or jerk-locked artifact windows explain at most ~15% of info in the clean folds. The exceptions are the
+  bad segments: SFA03 f4 up to 25%, James f0 11-17%.
+- Top components keep their rate maps without flagged spikes; r is at least about 0.93 for most of the top 15 in
+  every fold.
+- The bad data can be detected from marks alone (position-free mark density / outlier share, noise RMS, rates):
+  - SFA03 sg16-19: |mark log-density shift| 0.1-4.2 nats against <= 0.34 for sg21-23; noise up 15-25% after fold 0.
+  - James first 2 minutes: outlier share 4-50x the training rate.
+
+**Not stable:**
+- Coverage at 60 uV: about 0.5 in SFA03 every fold (0.44-0.62, all models) and in James fold 0 (0.50), but 0.79-0.92
+  in James folds 2 and 4. "Coverage about 0.5 at 60 uV" is a property of contaminated or non-stationary data, not of PFC.
+- Where the problem sits: SFA03 is a shank-level, whole-session problem (sg16-19, noisier after fold 0, little Local
+  evidence in any fold). James is a time-level problem (the first 2 minutes, all shanks).
+- Size of the score: James info is 46-124 at thr60 and 8-20 at thr100; SFA03 is 124-420 at thr60. Raw info is not
+  comparable across sessions or folds without the non-local share and the Local / coverage numbers next to it.
+
+**Recommendation for PFC in the benchmark:**
+1. Before decoding, run a position-free stationarity QC per shank and per time block: mark log density under a
+   model fitted elsewhere, outlier share, noise RMS, rate. Exclude bad shanks or blocks; for SFA03, drop sg16-19 and
+   the James session start.
+2. Drop common-mode flagged +-10 ms windows at decode.
+3. Report Local, Local running and coverage next to info vs flat.
+
+New scripts: make_binlabels.py, save_jerk_events.py, fold_diag.py, fold_blocks.py, local_by_coverage.py,
+local_by_artifact_time.py, make_xwin.py, run_james*.sh. Outputs: out/james_dec_f*/, out/markfit_james_*, out/fold_diag_*,
+logs/james_*, logs/fold_blocks_james_f*.log, logs/local_by_cov_james_f*.log.
