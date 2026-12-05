@@ -261,63 +261,157 @@ Columns:
 | j16 | thr60 | ptp4 | markglm_l10 | 0,2,4 | 223.9 | -15.8 ± 2.1 (0/3) | +26.3 ± 3.6 (3/3) | -31.4 ± 12.4 (0/3) | – | 183.8 | -11.4 ± 1.3 (0/3) | -2.7 ± 3.0 (1/3) | 0.854 (+0.009 (3)) | 8.7 (+0.476 (3)) | 0.222 (+0.010 (3)) | 4601 (+933.1 ± 172.1 (3/3)) | 0 | 87 | runs_panel |
 | j16 | thr60 | ptplag8 | markglm_l10 | 0,2,4 | 191.6 | -48.1 ± 5.0 (0/3) | -6.0 ± 1.6 (0/3) | -63.8 ± 13.9 (0/3) | – | 150.1 | -58.1 ± 5.0 (0/3) | -17.8 ± 5.5 (0/3) | 0.861 (+0.016 (3)) | 10.0 (+1.762 (3)) | 0.259 (+0.047 (3)) | 5346 (+1678.4 ± 260.0 (3/3)) | 0 | 90 | runs_panel |
 
-# Tier 2 results (2026-12-05)
+# Tier 2 report (2026-12-05): feature panel, matched-capacity control, caveats
 
-thr100 unless noted, folds 0/2/4. Fold-paired Δ info vs the same model on pca16, mean ± SE (folds better). Runs: `pilot/runs_panel_std/`, `pilot/runs_k128/`.
+**Setup.** thr100 unless noted, folds 0/2/4.
+- Differences are fold-paired, mean ± SE (folds better / 3), always against the model's own frozen flat.
+- Fits: `pilot/runs_panel_std/` and `pilot/runs_k128/`, package pr275_emcost 9494f08f. The K = 64 pca16 rows are pr275; parity between the two is ~1e-4 nats/s.
+- Scripts in this directory: `scripts/feat_table.py`, `scripts/k128_table.py`. Output: `summaries/k128_table.txt`.
 
-## probe_l10
+## Headline
 
-| arm (dims) | RS58 Δ vs pca16 | RS58 Δ vs amp | SFA03 Δ vs pca16 | SFA03 Δ vs amp | note |
+**bychan is a capacity result on RS58, and an untrustworthy small gain on SFA03.**
+
+- **RS58.** pca16 at K = 128 reaches what bychan reached at K = 64. At matched K = 128, bychan − pca16 = −2.6 ± 3.8 (1/3).
+- **SFA03.** bychan keeps +2.8 ± 1.5 (3/3) at matched K. But the gain comes with:
+  - lower Local (−3.6 ± 0.8);
+  - lower coverage (−0.024);
+  - a much sharper non-local posterior (HPD −580 cm² of ~2,200);
+  - all inside SFA03's artifact caveat (artifacts are 3.5–7% of every SFA03 score, i.e. 4–8 nats/s at thr100).
+- **No (b) flow fits proposed.** RS58 bychan fails the matched-K rule. SFA03 bychan's +2.8 is not a clean gain (below). Nothing else qualifies.
+
+## Matched-capacity control (probe_l10)
+
+| difference | RS58 info | RS58 Local / Local run | RS58 cov95, HPD cm², err cm | SFA03 info | SFA03 Local / Local run | SFA03 cov95, HPD cm², err cm |
+|---|---|---|---|---|---|---|
+| pca16 K128 − K64 | **+9.9 ± 0.8 (3/3)** | +11.7 / +17.5 | +0.002, −21, −0.21 | +0.5 ± 1.1 (2/3) | +2.8 / +3.5 | +0.001, −12, −0.40 |
+| bychan K128 − K64 | −1.5 ± 2.1 (2/3) | +2.0 / −4.8 | +0.001, −12, −0.18 | −4.4 ± 1.1 (0/3) | −1.1 / +0.7 | +0.014, +111, −0.95 |
+| bychan − pca16 at K64 | +8.9 ± 1.4 (3/3) | +9.4 / +9.1 | +0.003, −18, −0.17 | +7.7 ± 2.3 (3/3) | +0.2 / −2.6 | −0.037, −703, +0.04 |
+| **bychan − pca16 at K128** | **−2.6 ± 3.8 (1/3)** | −0.4 / **−13.3** | +0.002, −9, −0.13 | **+2.8 ± 1.5 (3/3)** | **−3.6** / −5.5 | −0.024, −580, −0.51 |
+| bychan K64 − pca16 K128 | −1.0 ± 2.0 (1/3) | −2.3 / −8.5 | +0.001, +3, +0.04 | +7.2 ± 1.2 (3/3) | −2.5 / −6.2 | −0.038, −691, +0.44 |
+
+Absolute info:
+
+| | pca16 K64 | pca16 K128 | bychan K64 | bychan K128 |
+|---|---|---|---|---|
+| RS58 | 270.8 | 280.7 | 279.7 | 278.1 |
+| SFA03 | 114.6 | 115.1 | 122.3 | 117.9 |
+
+Reading:
+- **RS58.** Doubling components on pca16 buys +9.9; giving K = 64 components the richer per-contact description buys +8.9; doing both buys nothing more.
+  - The two routes reach the same ceiling (~280). bychan substitutes for components; it adds no position information.
+  - At matched K it is worse while running (Local run −13.3).
+- **SFA03.** Capacity does not bind at 100 µV (+0.5).
+  - bychan's gain shrinks from +7.7 to +2.8 when both models get K = 128. Its own K = 128 fit is worse than its K = 64 fit (−4.4, 0/3).
+  - Throughout, the gain sits in the non-Local part: Local and coverage fall, and the posterior narrows by about a quarter.
+  - SFA03's per-contact waveforms include head-motion artifacts, sg14/15 mains pickup and copied contacts (below). That is the pattern expected if bychan models artifact or non-neural structure more sharply.
+  - I would not call it a feature gain without an artifact-controlled check. The cheap version is CPU: re-decode the SFA03 bychan and pca16 K128 fits with the artifact audit's decode-time ±10 ms drop around flagged spikes.
+- **Fit time** (EM-cost snapshot): bychan K128 costs ~1,000 s more per fold than pca16 K128.
+
+## Other tier-2 arms (probe_l10, K = 64; Δ vs pca16, Δ vs amp)
+
+| arm (dims) | RS58 vs pca16 | RS58 vs amp | SFA03 vs pca16 | SFA03 vs amp | capacity tag |
 |---|---|---|---|---|---|
-| per-contact temporal PCs, `bychan` (62 / 64) | **+8.9 ± 1.4 (3/3)** | +29.2 ± 2.4 | **+7.7 ± 2.3 (3/3)** | +14.7 ± 0.8 | RS58: Local running +9.1, HPD −18 cm², MAP error −0.17 cm. SFA03: HPD −703 cm², coverage −0.037 |
-| amp + pca16, `amppca16` (47 / 48) | +5.8 ± 1.2 (3/3) | +26.1 ± 2.1 | −0.6 ± 0.5 (1/3) | +6.4 ± 2.1 | SFA03: possibly capacity-limited, unresolved |
-| pca32, `pcawide32` | +1.3 ± 1.1 (2/3) | +21.6 ± 1.1 | −1.4 ± 0.7 (1/3) | +5.6 ± 2.8 | |
-| peak-to-peak, `ptp` (31 / 32) | −18.4 ± 1.6 | +1.9 ± 0.6 (3/3) | −3.7 ± 2.6 | +3.2 ± 2.1 (2/3) | |
-| 9-contact peak-window shape, no location, `peakninemono12` | −7.7 ± 1.1 | +12.6 ± 1.2 | – | – | |
-| thr60 amp + width, `ampwidth3` | −74.1 ± 7.3 | **+9.1 ± 3.8 (3/3)** | – | – | coverage +0.041 |
+| amp + pca16 (47 / 48) | +5.8 ± 1.2 (3/3) | +26.1 | −0.6 ± 0.5 | +6.4 | RS58: within capacity range (≤ 10), unresolved. SFA03: possibly capacity-limited, unresolved |
+| pca32 | +1.3 ± 1.1 | +21.6 | −1.4 ± 0.7 | +5.6 | tie |
+| peak-to-peak (31 / 32) | −18.4 | +1.9 ± 0.6 (3/3) | −3.7 | +3.2 (2/3) | |
+| peak-window shape, no location (RS58) | −7.7 ± 1.1 | +12.6 | – | – | |
+| thr60 amp + width | −74.1 | **+9.1 ± 3.8 (3/3)** | – | – | |
 
-## markglm_l10 (Δ vs markglm pca16)
+The mark GLM loses with dimension (bychan −26 on RS58, ptp −28.5), unlike the probe mixture.
 
-| arm | RS58 | SFA03 |
-|---|---|---|
-| bychan | −26.1 | −4.9 |
-| amppca16 | −4.6 | −3.2 |
-| pcawide32 | +2.0 ± 1.8 | +1.1 ± 1.0 |
-| ptp | −28.5 | −7.6 |
+### Which conclusions survive the capacity control
 
-The mark GLM loses with every added dimension, unlike the probe mixture.
+- **Survives, compared at equal K:**
+  - Location features (monopole, centre of mass) cost information: probe −3 to −7, flow −5 to −18, mark GLM −5 to −15; all 17–22 dims.
+  - Width adds information to amplitudes: +7.3 at 100 µV, +9.1 at 60 µV (RS58), +2.0 on SFA03; 34 dims vs 31.
+  - Peak-to-peak beats detection-sample amplitude slightly: +1.9 / +3.2.
+  - Dropping absolute contact identity (peak-window shape) costs −7.7.
+- **Does not survive:** bychan's RS58 gain, which was capacity.
+- **Unresolved:** amp + pca16 on RS58 (+5.8, inside what capacity moves; not rerun at K = 128 as agreed). SFA03 bychan +2.8 at K = 128, untrustworthy for the reasons above.
+- **Gaps:** K = 128 was tested only at 100 µV on RS58/SFA03. The pilot's 60 µV K = 128 test (+41 RS58, +10 SFA03) means every 60 µV comparison at K = 64 is capacity-limited too.
 
-## Capacity control
+## Caveats
 
-RS58 thr100 pca16 probe_l10 at K = 128 vs K = 64: +8.7 / +9.7 / +11.5 = **+9.9 ± 0.8 (3/3)**. Fit times: ~890 s per fold at K = 128, vs ~760 s for bychan at K = 64 on the EM-cost snapshot.
+### Fixed-target vs own-flat score
+From the checks2 final report: on a fixed-target score (what the decoder adds beyond the tracked position, judged on the same held-out-shank spikes), pca16 vs amplitudes reverses relative to the own-flat score on both probes:
+- RS58 60 µV: −1.4 (identity while running −7.7) against own-flat +77.
+- SFA03 60 µV: +16.0 against own-flat −42.
 
-bychan at K = 64 vs pca16 at K = 128: +3.0 / −2.6 / −3.5 (mean −1.0).
+Every ranking in this panel uses the own-flat score. Statements like "pca16 beats amp + X" or "bychan beats pca16" are therefore rankings on that score only. They may not hold on a fixed-target score, and they should not be used alone to choose features.
 
-So bychan's RS58 gain is the same size as the gain from doubling components on pca16. Whether it is a feature effect or a capacity effect is unresolved. Resolving it needs bychan at K = 128, and the SFA03 pair at K = 128.
+### Copied contacts
+Far-field report: RS58 has 6 copied pairs, SFA03 94, all > 100 µm apart. Exposure measured at thr100 (`scripts/copy_exposure.py`, `summaries/copy_exposure.txt`) for RS58's 6 pairs and SFA03's 10 strongest, with contact indices as cache columns.
 
-## Physical plausibility, tier 2
+**In the spikes, the copies are real.**
+- On spikes peaking at a copied contact, the partner's amplitude ratio is 0.95–0.99.
+- The detection peak is ambiguous (|Δamp| < 2 noise SD) for 99.6–100% of them.
+- Affected spike shares:
 
-All tier-2 arms are linear in the clip, so their noise is propagated exactly from cov_st (`summaries/tier2_noise.txt`, median per column):
+| shank, pair | share of shank's spikes |
+|---|---|
+| RS58 sg6 c23/c27 | 4.7% |
+| RS58 sg3 c12/c20 | 3.6% |
+| SFA03 sg12 c20/c24 | 40% |
+| SFA03 sg12 c17/c24 | 8.7% |
+| SFA03 sg15 c17/c21 | 21% |
+| SFA03 sg8 c23/c31 | 6.6% |
+
+**The monopole is the most exposed feature.** Its location lands nearer the partner contact than the peak contact for:
+- RS58 sg6: 48% of affected spikes;
+- SFA03 sg15: 33%;
+- SFA03 sg8: 47%;
+- control (other contacts vs a contact at the same offset): 0.00–0.07%.
+
+A single unit's location therefore jumps by 104–208 µm between two contacts. That is plausibly part of SFA03's 22% of monopole component weight spanning more than 100 µm in z.
+
+**Centre of mass** is exposed through peak-contact choice: 1–32% of affected spikes move nearer the partner; the largest is SFA03 sg12 c17/c24 at 32%. Its 75 µm window never contains a > 100 µm partner, so the exposure comes only from which of the two contacts is called the peak.
+
+**Linear per-contact features** (amplitudes, ptp, per-contact PCs, pca16) are not biased by copies.
+- A copied contact duplicates a column.
+- The measured noise carries the copy's spike-free correlation (0.95), so after whitening the duplicate adds almost nothing.
+- Noise correlation condition numbers stayed ≤ 5.5e3.
+- For per-contact PCs on SFA03, the copies and the sg14/15 chains add several duplicated, partly noise-driven dimensions. They are one more reason not to trust the SFA03 bychan gain.
+
+### Single-electrode reference (RS58)
+Each RS58 probe is referenced to one electrode. Any spike-locked signal at the reference appears with the same sign on every contact of the probe. Two consequences, inferred and not measured here:
+- It would add a shank-wide component to amplitudes and per-contact PCs. That matches the dense fits' far-contact mean of 2.7 µV and shared excess covariance beyond 260 µm.
+- It would bias location estimates toward the shank's centre of mass of that common component. The monopole and centre of mass assume the far contacts are ~0.
+
+A reference-free variant (subtract the shank's median per sample before features) would test this. Not built.
+
+## Noise-whitened per-contact PCA (described, not built)
+
+The plain per-contact PCs used here have noise SD 22 / 33 / 20 µV per PC (RS58 / SFA03 / j16) against data SD 27 / 40 / 45 µV. They rank directions by total variance, so their leading directions include the smooth, low-frequency noise that dominates each contact's 28-sample variance.
+
+The physically better version: whiten each contact's 28-sample waveform by that contact's own temporal noise covariance (the c-th 28 × 28 diagonal block of cov_st), then do the PCA.
+- Directions are then ranked by signal-to-noise per contact, as `pca` does for the whole clip.
+- Each PC's noise is exactly 1 in its own units.
+- The cross-contact noise is still propagated exactly from cov_st.
+
+It keeps bychan's per-contact time course (propagation and shape differences along the shank) without spending components on noise directions. That may matter given the capacity result. A rank by noise-whitened variance with a fixed SNR cut, rather than a fixed 2 per contact, would also let quiet contacts contribute nothing.
+
+## Tier-2 physical plausibility
+
+All tier-2 arms are linear in the clip, with exact noise:
 
 | column | RS58 | SFA03 | j16 |
 |---|---|---|---|
-| bychan noise SD (µV per PC) | 22 | 33 | 20 |
-| bychan data SD (µV per PC) | 27 | 40 | 45 |
-| ptp noise SD (µV per contact) | 13.2 | 12.8 | 13.8 |
-| amp noise SD (µV), for reference | 10.6 | 11.1 | 9.7 |
-| ptp–amp noise correlation | −0.06 | −0.11 | −0.68 |
+| per-contact PC noise SD (µV) | 22 | 33 | 20 |
+| peak-to-peak noise SD (µV per contact) | 13.2 | 12.8 | 13.8 |
+| amplitude noise SD (µV), for reference | 10.6 | 11.1 | 9.7 |
 
-- The per-contact PCs are plain PCA, not noise-whitened. Their top directions align with smooth (low-frequency) noise, so their noise exceeds the channel noise.
-- On the probes most contacts' PCs are mostly noise: data SD is 1.2× noise.
-- The model's floor Σ_k ≥ N is the measured µV noise in each column, so the smoothing is physically sensible for every tier-2 arm.
+- The model floor Σ_k ≥ N is the measured µV noise in every column, so mark-space smoothing is physically sensible for every tier-2 arm.
+- The exposures are SNR-independent noise models for linear features, which is correct for linear features.
+- The copied contacts above are a data problem, not a smoothing problem.
 
-## Conclusions so far
+## SNR-dependent noise
 
-- **Probes, 100 µV.**
-  - Plain per-contact temporal PCs over all contacts (dense, no locality) are the only features that beat pca16: +8 to +9 nats/s on both probes. RS58 has better Local running and sharper posteriors; SFA03 has slightly lower coverage.
-  - The gain equals the K = 64 → 128 gain on pca16, so it is not yet attributable to the features.
-  - amp + pca16 helps on RS58 only.
-  - Location and width add nothing beyond pca16.
-  - Width adds to amplitudes at both thresholds: RS58 +7.3 at 100 µV, +9.1 at 60 µV.
-- **Tetrodes (j16, mark GLM).** Per-contact temporal PCs are the only gain at 60 µV (+7.1); everything else ties or loses.
-- **Biophysical sense.** Per-contact temporal PCs keep each contact's own waveform time course, i.e. propagation and shape differences across the probe. The model sees them under exact µV noise. Location summaries (monopole, centre of mass) compress the same amplitudes through non-physical fits (grid floor, quantization) with SNR-dependent noise, and lose information. The consistent pattern is that richer linear waveform descriptions with exact noise help, and nonlinear summaries with averaged noise hurt.
+As in the tier-1 section above, the nonlinear features would need per-spike (SNR-dependent) noise to be modelled correctly. My expectation is that this could recover location to a tie, not a gain. The copied-contact exposure adds a second reason location features are fragile on these probes.
+
+## Recommendation
+
+- Keep pca16 as the probe feature.
+- If more capacity is affordable, it buys more than any feature change at 100 µV on RS58: K = 128 gives +9.9. At 60 µV the pilot measured +41 (RS58) and +10 (SFA03).
+- Next feature test, if any: noise-whitened per-contact PCs at matched K, plus a reference-free variant, on RS58 thr100 probe_l10 (about 1 GPU-h each).
+- First, the CPU artifact-drop re-decode of the SFA03 bychan vs pca16 K128 fits, to settle whether SFA03's +2.8 is neural.
