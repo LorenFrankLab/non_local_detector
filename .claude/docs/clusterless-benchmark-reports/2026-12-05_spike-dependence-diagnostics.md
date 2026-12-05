@@ -380,3 +380,97 @@ Decodes with τ = 0.5 + 2 ms, running rows, acausal p(x | non-local):
 **Unknown, and the cheapest next test.**
 - Not tested: a term that is symmetric in time (or acausal within ±1 ms) for synchronous pairs, the population and per-component terms combined, the 100 µV and SFA03 versions, and a refit of the rate maps jointly with the term (here λ_k is fixed up to c_k).
 - The cheapest next test: the combined per-component + population fit, with its constant control, on the in-sample span (about 15 CPU-min). Paired per-row gap differences against the constant control would turn the 0.18 nats into an interval.
+
+---
+
+## Follow-up 2026-12-05 (2): the history terms on the deciding score
+
+Run details:
+- Same rules as before: breeze cores 92-95, nice 19, CPU only. tmux session `dependence`, now exited.
+- About 1 CPU-hour, double the 30 CPU-minutes asked. Cut nothing; the overrun is the 14 HMM decodes plus the combined fit.
+- Scripts:
+  - `scripts/selfexc_comb.py`: the combined per-component + population fit.
+  - `scripts/infoflat.py`: model and own-flat marginals, calibration, events, and paired gaps.
+  - `scripts/infotab.py`: tables.
+- Outputs: `out/selfexc_comb__rs58_thr60_fit0.npy`, `out/infoflat__rs58_thr60_fit0_span{0,2}.{json,npz}`.
+- Queues: q14, q15.
+
+### Method
+
+- **Score.** Held-out information = (HMM marginal log likelihood of the model − that of its own flat) / observed seconds.
+- **Model marginal.** The fit's own predict, with the modified log likelihood injected.
+- **Running/immobile split.** Uses per-row one-step normalizers. Their sum matches the package marginal to within 0.002 nats.
+- **Each flat.** c_k × the frozen-flat rate of component k, with the **same** history or constant term and the same compensator.
+- **Flat marginal.** A flat's per-row likelihood is identical in every spatial bin and in Local, so its marginal is a forward pass over the 4 discrete states, using the fitted transition matrix and initial state masses.
+- **Validation on the base model** (held-out span):
+  - info 727.64 nats/s against the pilot's 727.67;
+  - Local 259.29 against 259.31;
+  - flat marginal within 0.17 nats of the pilot's.
+- **Ripple proxy and events.** As in the common-mode report:
+  - ripple rows are still rows with ripple-band amplitude z > 3;
+  - events are runs of P(non-local) > 0.8 lasting at least 40 ms;
+  - "kept" counts base events overlapped by an event of the variant.
+- **Variants.**
+  - **perc:** per-component self-excitation, τ = 1 + 10 ms.
+  - **pop:** population drive, τ = 0.5 + 2 ms.
+  - **comb:** both, fitted jointly. Training +0.157 and held-out +0.258 nats/spike at the tracked position. All 11 shank fits stopped at the 300-iteration cap.
+  - **_c:** each variant's time-constant control.
+
+### Held-out span (fit f0, span f0)
+
+Information is in nats/s. "Events kept" is out of 540 base events, with the variant's own event count in brackets.
+
+| variant | info vs own flat | running | immobile | Local | Local running | Local immobile | gap | cov50 | cov95 | MAP error running (cm) | P(non-local) running | ripple-proxy P(non-local) | events kept |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| base | **727.6** | 1067.5 | 524.1 | 259.3 | 739.9 | −28.6 | 3.06 | 0.201 | 0.594 | 5.94 | 0.78 | 0.839 | 540 (540) |
+| per-component | 486.3 (−33%) | 682.5 | 368.8 | 212.4 | 511.9 | 33.0 | 2.23 | 0.242 | 0.678 | 6.19 | 0.66 | 0.793 | 420 (456) |
+| per-component, constant | 634.1 (−13%) | 962.8 | 437.2 | 328.7 | 749.6 | 76.6 | 2.54 | 0.224 | 0.639 | 5.93 | 0.69 | 0.806 | 428 (488) |
+| population | **415.7 (−43%)** | 663.1 | 267.5 | 257.7 | 556.4 | 78.7 | 1.67 | 0.298 | 0.728 | 6.70 | 0.46 | 0.689 | **308 (356)** |
+| population, constant | 476.3 (−35%) | 803.0 | 280.6 | 307.6 | 677.8 | 85.9 | 1.84 | 0.278 | 0.705 | 6.54 | 0.51 | 0.724 | 322 (461) |
+| combined | 298.5 (−59%) | 459.6 | 202.1 | 206.4 | 400.8 | 89.9 | 1.05 | 0.367 | 0.802 | 7.20 | 0.36 | 0.590 | 244 (259) |
+| combined, constant | 438.5 (−40%) | 754.8 | 249.0 | 323.7 | 661.1 | 121.6 | 1.51 | 0.308 | 0.740 | 6.69 | 0.46 | 0.704 | 294 (407) |
+
+### In-sample span (fit f0, span f2)
+
+"Events kept" is out of 392 base events.
+
+| variant | info vs own flat | running | immobile | Local | Local running | Local immobile | gap | cov50 | cov95 | MAP error (cm) | P(non-local) running | ripple-proxy P(non-local) | events kept |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| base | 932.3 | 1110.4 | 754.6 | 770.9 | 941.5 | 600.6 | 1.61 | 0.352 | 0.749 | 4.52 | 0.44 | 0.505 | 392 (392) |
+| per-component | 660.1 | 751.4 | 568.9 | 582.8 | 665.1 | 500.7 | 0.97 | 0.412 | 0.818 | 5.06 | 0.32 | 0.435 | 280 (295) |
+| per-component, constant | 822.7 | 1011.6 | 634.2 | 727.8 | 904.6 | 551.3 | 1.17 | 0.392 | 0.793 | 4.66 | 0.36 | 0.416 | 292 (308) |
+| population | 575.4 | 748.6 | 402.5 | 552.6 | 718.8 | 386.7 | 0.31 | 0.512 | 0.881 | 5.61 | 0.17 | 0.333 | 139 (144) |
+| population, constant | 637.7 | 862.5 | 413.4 | 606.6 | 822.2 | 391.4 | 0.49 | 0.480 | 0.861 | 5.38 | 0.21 | 0.359 | 161 (174) |
+| combined | 425.7 | 535.6 | 316.0 | 415.2 | 517.2 | 313.4 | −0.12 | 0.592 | 0.927 | 6.34 | 0.13 | 0.253 | 97 (103) |
+| combined, constant | 582.8 | 806.9 | 359.1 | 560.5 | 772.3 | 349.2 | 0.30 | 0.515 | 0.882 | 5.48 | 0.20 | 0.360 | 156 (168) |
+
+### Paired per-row gap difference, history minus its constant control
+
+Running rows; 10 s block bootstrap, 95% interval.
+
+| pair | held-out | in-sample |
+|---|---|---|
+| per-component − constant | −0.30 [−0.37, −0.23] | −0.20 [−0.24, −0.16] |
+| population − constant | −0.17 [−0.22, −0.11] | −0.19 [−0.22, −0.16] |
+| combined − constant | −0.46 [−0.55, −0.35] | −0.42 [−0.46, −0.37] |
+| population − per-component | −0.56 [−0.74, −0.40] | −0.67 [−0.78, −0.56] |
+
+**Measured.**
+- **Every history term, and every constant control, lowers held-out information against its own flat:**
+  - per-component: −13% (constant) to −33% (history);
+  - population: −35% to −43%;
+  - combined: −40% to −59%.
+- **All of them absorb non-local content.**
+  - Events kept: 78% (per-component), 57% (population), 45% (combined).
+  - Ripple-proxy P(non-local) falls from 0.84 to 0.79, 0.69 and 0.59.
+- **The history versions are worse than their constant controls** on both information and events, although their own marginal likelihood is higher.
+  - Reason: each one's own flat gains even more from the same history term. Population example: flat marginal +105,600 nats, model +30,100.
+- **The only part that holds up is the Local information in the population variant** (257.7 vs 259.3 held out). Even there, its running part falls 740 → 556 nats/s. The immobile part rises (−29 → +79) because the flattening repairs the still-period miscalibration.
+
+### Verdict (two sentences)
+
+The population term fails the user's test. It improves calibration (held-out gap 3.06 → 1.67, cov95 0.59 → 0.73), but it loses 43% of held-out information against its own flat (728 → 416 nats/s) and keeps only 57% of the non-local events (ripple-proxy P(non-local) 0.84 → 0.69); the per-component and combined terms fail the same way.
+
+The constant control explains why. It already buys most of the calibration by moving intensity into a position-free term, which costs information much as tempering does. The timing-specific part (paired −0.17 [−0.22, −0.11] nats held out) costs further information and events, because recent-spike history explains the fast co-firing that the HMM otherwise attributes to non-local spatial content.
+
+**Inferred.** An additive history term in this form cannot meet the user's criterion. Position-free intensity mass, whether constant or history-driven, trades information and non-local content for calibration. A term that is to keep the information would have to discount only spikes redundant *given the latent position*, not the animal's position. That would need the history inside the latent-state likelihood, for example evidence discounted by coincidence with spikes whose marks predict the same position. This is untested.
