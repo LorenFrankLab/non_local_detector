@@ -57,6 +57,7 @@ import jax.numpy as jnp
 import numpy as np
 import scipy.sparse
 from numpy.typing import ArrayLike
+from scipy.optimize import minimize
 from scipy.special import gammaincinv, logsumexp
 from threadpoolctl import threadpool_limits
 
@@ -142,11 +143,13 @@ from non_local_detector.time_edges import (
 )
 
 __all__ = [
+    "BiophysicalCovariance",
     "ClusterlessProbeMixtureEncodingModel",
     "ProbeGeometry",
     "ProbeMarkMixture",
     "fit_clusterless_probe_mixture_encoding_model",
     "predict_clusterless_probe_mixture_log_likelihood",
+    "waveform_feature_time_derivative",
 ]
 
 # Spikes processed per block during EM E-steps to bound device workspace.
@@ -177,6 +180,11 @@ _TAIL_QUADRATURE_EDGES = np.array([0.0, 0.02, 0.10, 0.35, 0.70, 1.0], dtype=np.f
 # heavy-tail parameterization stays strictly lighter-tailed than the No-Spike
 # reference in both the biophysical regime and the asymptotic tails.
 _MIN_TAIL_DF = 3.0
+# Covariance structures of the components (``covariance_structure``).
+_COVARIANCE_STRUCTURES = ("unstructured", "biophysical")
+# Half-width, in prior standard deviations, of the box the biophysical log
+# standard deviations are searched in (keeps the line search off overflow).
+_BIOPHYSICAL_SEARCH_HALF_WIDTH = 8.0
 
 
 def _validate_tail_df(tail_df: Any) -> float | None:
@@ -237,6 +245,135 @@ def _gsm_expected_scale(
     return num / den
 
 
+def _validate_covariance_structure(
+    covariance_structure: Any,
+    covariance_rank: Any,
+    zero_waveform_marks: Any,
+    mark_time_derivatives: Any,
+    gain_cv_prior: Any,
+    jitter_std_prior: Any,
+    prior_log_std: Any,
+) -> bool:
+    """Validate the covariance options; return whether the structure is biophysical."""
+    if covariance_structure not in _COVARIANCE_STRUCTURES:
+        msg = "covariance_structure must be 'unstructured' or 'biophysical'"
+        raise ValidationError(
+            msg, expected=repr(_COVARIANCE_STRUCTURES), got=repr(covariance_structure)
+        )
+    if covariance_structure == "unstructured":
+        validate_positive_int("covariance_rank", covariance_rank, allow_none=True)
+        if zero_waveform_marks is not None or mark_time_derivatives is not None:
+            msg = (
+                "zero_waveform_marks and mark_time_derivatives are used only "
+                "with covariance_structure='biophysical'"
+            )
+            raise ValidationError(
+                msg,
+                expected="None for both",
+                got="a value",
+                hint="Set covariance_structure='biophysical', or drop them.",
+            )
+        return False
+    if (
+        isinstance(covariance_rank, (bool, np.bool_))
+        or not isinstance(covariance_rank, (int, np.integer))
+        or covariance_rank < 0
+    ):
+        msg = (
+            "covariance_structure='biophysical' needs covariance_rank, the rank "
+            "of each component's free covariance factor, as an integer >= 0"
+        )
+        raise ValidationError(
+            msg,
+            expected="int >= 0",
+            got=repr(covariance_rank),
+            hint="covariance_rank=0 fits gain and jitter only; a small rank "
+            "(e.g. 2) adds free directions beyond them.",
+        )
+    for name, value in (
+        ("gain_cv_prior", gain_cv_prior),
+        ("jitter_std_prior", jitter_std_prior),
+        ("biophysical_prior_log_std", prior_log_std),
+    ):
+        if isinstance(value, (bool, np.bool_)) or not (
+            isinstance(value, (int, float, np.integer, np.floating))
+            and np.isfinite(value)
+            and value > 0
+        ):
+            msg = f"{name} must be finite and positive"
+            raise ValidationError(msg, expected="> 0", got=repr(value))
+    return True
+
+
+def _biophysical_settings(
+    mark_dimensions: list[int],
+    noise_covariances: list[np.ndarray | None],
+    zero_waveform_marks: Sequence[ArrayLike | None] | None,
+    mark_time_derivatives: Sequence[ArrayLike | None] | None,
+    *,
+    free_rank: int,
+    gain_cv_prior: float,
+    jitter_std_prior: float,
+    prior_log_std: float,
+) -> _BiophysicalSettings:
+    """Check the per-electrode biophysical inputs and collect the settings.
+
+    Raises
+    ------
+    ValidationError
+        If an electrode has no measured noise covariance, or a per-electrode
+        list has the wrong length or an entry the wrong shape or non-finite.
+    """
+    missing_noise = [e for e, cov in enumerate(noise_covariances) if cov is None]
+    if missing_noise:
+        msg = (
+            "covariance_structure='biophysical' builds each covariance on the "
+            "measured recording noise, so every electrode needs noise_covariances"
+        )
+        raise ValidationError(
+            msg,
+            expected="a noise covariance for every electrode",
+            got=f"none for electrodes {missing_noise}",
+        )
+    n_electrodes = len(mark_dimensions)
+    validate_population_lengths(
+        "electrode",
+        spike_waveform_features=mark_dimensions,
+        zero_waveform_marks=zero_waveform_marks,
+        mark_time_derivatives=mark_time_derivatives,
+    )
+
+    def per_electrode(
+        name: str, values: Sequence[ArrayLike | None] | None, ndim: int
+    ) -> list[np.ndarray | None]:
+        out: list[np.ndarray | None] = []
+        for electrode in range(n_electrodes):
+            value = None if values is None else values[electrode]
+            if value is None:
+                out.append(None)
+                continue
+            arr = np.asarray(value, dtype=np.float64)
+            shape = (mark_dimensions[electrode],) * ndim
+            if arr.shape != shape or not np.all(np.isfinite(arr)):
+                msg = f"{name}[{electrode}] must be finite with shape {shape}"
+                raise ValidationError(msg, expected=str(shape), got=str(arr.shape))
+            out.append(arr)
+        return out
+
+    return _BiophysicalSettings(
+        zero_waveform_marks=per_electrode(
+            "zero_waveform_marks", zero_waveform_marks, 1
+        ),
+        time_derivatives=per_electrode(
+            "mark_time_derivatives", mark_time_derivatives, 2
+        ),
+        free_rank=int(free_rank),
+        gain_cv_prior=float(gain_cv_prior),
+        jitter_std_prior=float(jitter_std_prior),
+        prior_log_std=float(prior_log_std),
+    )
+
+
 def _power_of_two(n: int) -> int:
     """Smallest power of two >= max(n, 1)."""
     n = max(int(n), 1)
@@ -285,6 +422,433 @@ def mark_reference_scale(
     return float(np.sqrt(mark_reg_covar))
 
 
+def _clip_time_derivative(clips: np.ndarray, sampling_frequency: float) -> np.ndarray:
+    """Time derivative of clips along their last (sample) axis, per second.
+
+    Fourth-order central differences in the interior and second-order
+    one-sided differences at the two samples at each end.
+    """
+    deriv = np.gradient(clips, axis=-1, edge_order=2)
+    if clips.shape[-1] >= 5:
+        deriv[..., 2:-2] = (
+            clips[..., :-4]
+            - 8.0 * clips[..., 1:-3]
+            + 8.0 * clips[..., 3:-1]
+            - clips[..., 4:]
+        ) / 12.0
+    return cast(np.ndarray, deriv * sampling_frequency)
+
+
+def waveform_feature_time_derivative(
+    feature_map: ArrayLike, sampling_frequency: float
+) -> np.ndarray:
+    """Operator giving the features of a waveform's time derivative from its features.
+
+    For marks that are a linear map of each spike's clip, ``m = F w + m0``
+    (PCA projections, with ``m0`` the marks of a flat clip), a sub-sample
+    shift ``delta`` of the clip moves its marks by ``-delta * F dw/dt`` to
+    first order. The clip is reconstructed from its marks as the
+    minimum-norm ``w = F^+ (m - m0)``, so the derivative's marks are
+    ``(m - m0) @ D`` with ``D = (F (d/dt) F^+)^T``. Pass ``D`` per electrode as
+    ``mark_time_derivatives`` of ``fit_clusterless_probe_mixture_encoding_model``
+    with ``covariance_structure="biophysical"``.
+
+    Parameters
+    ----------
+    feature_map : array_like, shape (n_features, n_clip_channels, n_samples)
+        The linear map from a clip to its marks: mark ``i`` is ``sum_{c, t}
+        feature_map[i, c, t] * clip[c, t]`` plus a constant. For PCA features
+        these are the components, reshaped to the clip's layout; for PCA of
+        noise-whitened clips, the components in whitened-clip space (whitening
+        by a time-stationary noise covariance commutes with time shifts away
+        from the clip's ends).
+    sampling_frequency : float
+        Clip sampling rate in Hz.
+
+    Returns
+    -------
+    time_derivative : np.ndarray, shape (n_features, n_features)
+        ``D`` in units of 1/s: the marks of ``dw/dt`` are ``(m - m0) @ D``.
+
+    Raises
+    ------
+    ValidationError
+        If ``feature_map`` is not a finite 3-D array with at least 3 samples,
+        or ``sampling_frequency`` is not finite and positive.
+    """
+    fmap = np.asarray(feature_map, dtype=np.float64)
+    if fmap.ndim != 3 or fmap.shape[2] < 3 or not np.all(np.isfinite(fmap)):
+        msg = "feature_map must be a finite (n_features, n_clip_channels, n_samples) array with at least 3 samples"
+        raise ValidationError(
+            msg,
+            expected="shape (n_features, n_clip_channels, n_samples >= 3)",
+            got=f"shape {fmap.shape}",
+        )
+    if not (np.isfinite(sampling_frequency) and sampling_frequency > 0.0):
+        msg = "sampling_frequency must be finite and positive"
+        raise ValidationError(msg, expected="> 0 Hz", got=repr(sampling_frequency))
+    n_features = fmap.shape[0]
+    flat = fmap.reshape(n_features, -1)
+    reconstruction = np.linalg.pinv(flat)  # (n_flat, n_features)
+    # Row j: the time derivative of the clip reconstructed from feature j.
+    derivatives = _clip_time_derivative(
+        reconstruction.T.reshape(fmap.shape), float(sampling_frequency)
+    ).reshape(n_features, -1)
+    return derivatives @ flat.T
+
+
+@dataclass(frozen=True, eq=False)
+class BiophysicalCovariance:
+    """Physically parameterized component covariances of a ``ProbeMarkMixture``.
+
+    In the mixture's noise-whitened coordinates, component ``k``'s covariance
+    on its support ``S_k`` is
+
+        Sigma_k = I + s_k^2 a_k a_k^T + tau_k^2 d_k d_k^T + L_k L_k^T,
+
+    where ``I`` is the measured recording noise, ``a_k = mu_k -
+    zero_waveform_marks`` is the component's mean waveform (a per-spike gain
+    with coefficient of variation ``s_k`` scales it), ``d_k = a_k @
+    time_derivative`` is the marks of its time derivative (a sub-sample
+    alignment jitter with standard deviation ``tau_k`` seconds moves the
+    marks along it, to first order), and ``L_k`` is a free factor of rank
+    ``free_rank``. ``mu_k`` is the component's mean on ``S_k`` and the
+    mixture's ``background_mean`` off it. The mixture's ``basis`` and
+    ``basis_variances`` hold ``Sigma_k`` itself; these fields hold its
+    parameters and the priors they were fit under.
+
+    Attributes
+    ----------
+    gain_cv : np.ndarray, shape (n_components,)
+        Fitted gain coefficient of variation ``s_k`` (dimensionless).
+    jitter_std : np.ndarray or None, shape (n_components,)
+        Fitted jitter standard deviation ``tau_k`` in seconds, or None when
+        the marks have no ``time_derivative`` (no jitter term).
+    zero_waveform_marks : np.ndarray, shape (n_channels,)
+        Marks of a flat (zero) clip, in the mixture's whitened coordinates.
+    time_derivative : np.ndarray or None, shape (n_channels, n_channels)
+        Time-derivative operator in whitened coordinates, in 1/s, or None.
+    free_rank : int
+        Rank of the free factor ``L_k`` (0 for gain and jitter only).
+    gain_cv_prior : float
+        Centre of the log-normal prior on ``s_k`` (dimensionless).
+    jitter_std_prior : float
+        Centre of the log-normal prior on ``tau_k``, in seconds.
+    prior_log_std : float
+        Standard deviation of both priors in natural-log units.
+    """
+
+    gain_cv: np.ndarray
+    jitter_std: np.ndarray | None
+    zero_waveform_marks: np.ndarray
+    time_derivative: np.ndarray | None
+    free_rank: int
+    gain_cv_prior: float
+    jitter_std_prior: float
+    prior_log_std: float
+
+    @property
+    def n_directions(self) -> int:
+        """Number of physical directions: 1 (gain), or 2 with jitter."""
+        return 1 if self.time_derivative is None else 2
+
+    @property
+    def stored_rank(self) -> int:
+        """Rank of ``Sigma_k - I`` before truncation to the support width."""
+        return self.n_directions + self.free_rank
+
+    def log_prior_centre(self) -> np.ndarray:
+        """Log prior centres of the physical standard deviations, ``(n_directions,)``."""
+        return np.log([self.gain_cv_prior, self.jitter_std_prior][: self.n_directions])
+
+    def stds(self) -> np.ndarray:
+        """Fitted physical standard deviations ``(n_components, n_directions)``."""
+        if self.jitter_std is None:
+            return self.gain_cv[:, None].copy()
+        return np.column_stack([self.gain_cv, self.jitter_std])
+
+    def directions(self, full_mean: np.ndarray) -> np.ndarray:
+        """Physical directions of a component: its gain, then its jitter.
+
+        Parameters
+        ----------
+        full_mean : np.ndarray, shape (n_channels,)
+            The component's whitened mean on every channel.
+
+        Returns
+        -------
+        directions : np.ndarray, shape (n_channels, n_directions)
+            ``a = full_mean - zero_waveform_marks`` and, with a time
+            derivative, ``a @ time_derivative`` (whitened mark units, and per
+            second for the second).
+        """
+        gain = full_mean - self.zero_waveform_marks
+        if self.time_derivative is None:
+            return cast(np.ndarray, gain[:, None])
+        return np.column_stack([gain, gain @ self.time_derivative])
+
+
+def _biophysical_objective(
+    log_std: np.ndarray,
+    cov: np.ndarray,
+    n_spikes: float,
+    directions: np.ndarray,
+    free_rank: int,
+    prior_centre: np.ndarray,
+    prior_log_std: float,
+) -> tuple[float, np.ndarray, np.ndarray]:
+    """Negative profile log posterior of a biophysical covariance, over ``n + 1``.
+
+    With ``B = I + V diag(theta) V^T`` (``theta = exp(2 log_std)``), the
+    free factor maximizing the Gaussian log likelihood of sample covariance
+    ``C`` over ``n`` spikes is closed form: with ``lambda_j`` the eigenvalues
+    of ``B^{-1/2} C B^{-1/2}`` (descending, eigenvectors ``U``), ``L =
+    B^{1/2} U_r diag(sqrt(max(lambda_j - 1, 0)))``. The negative profile log
+    posterior is (constants dropped)
+
+        n / 2 * (log|B| + sum_j log lambda'_j + sum_j lambda_j / lambda'_j)
+        + sum_i (log_std_i - centre_i)^2 / (2 rho^2),
+
+    with ``lambda'_j = max(lambda_j, 1)`` for the top ``r`` and 1 otherwise.
+    Its gradient (envelope theorem) is ``n theta_i (v_i^T P v_i - v_i^T P C
+    P v_i) + (log_std_i - centre_i) / rho^2`` with ``P = Sigma^{-1}``. Both
+    are divided by ``n + 1`` so they stay of order one at any mass.
+
+    Parameters
+    ----------
+    log_std : np.ndarray, shape (n_directions,)
+        Natural logs of the physical standard deviations.
+    cov : np.ndarray, shape (m, m)
+        Weighted sample covariance about the component mean (whitened).
+    n_spikes : float
+        Responsibility mass of the component.
+    directions : np.ndarray, shape (m, n_directions)
+        Physical directions ``V`` (whitened).
+    free_rank : int
+        Rank ``r`` of the free factor.
+    prior_centre : np.ndarray, shape (n_directions,)
+        Log-normal prior centres (natural log).
+    prior_log_std : float
+        Prior standard deviation ``rho`` in natural-log units.
+
+    Returns
+    -------
+    value : float
+    gradient : np.ndarray, shape (n_directions,)
+    sigma : np.ndarray, shape (m, m)
+        The covariance ``B + L L^T`` at ``log_std``.
+    """
+    m = cov.shape[0]
+    theta = np.exp(2.0 * log_std)
+    b = np.eye(m) + (directions * theta[None, :]) @ directions.T
+    b_vals, b_vecs = np.linalg.eigh(0.5 * (b + b.T))
+    b_inv_sqrt = (b_vecs / np.sqrt(b_vals)[None, :]) @ b_vecs.T
+    c_tilde = b_inv_sqrt @ cov @ b_inv_sqrt
+    lam, u = np.linalg.eigh(0.5 * (c_tilde + c_tilde.T))
+    lam_free = np.ones(m)
+    if free_rank > 0:
+        top = np.argsort(lam)[::-1][:free_rank]
+        lam_free[top] = np.maximum(lam[top], 1.0)
+    offset = log_std - prior_centre
+    data_weight = n_spikes / (n_spikes + 1.0)
+    prior_weight = 1.0 / (prior_log_std**2 * (n_spikes + 1.0))
+    value = 0.5 * data_weight * float(
+        np.sum(np.log(b_vals)) + np.sum(np.log(lam_free)) + np.sum(lam / lam_free)
+    ) + 0.5 * prior_weight * float(offset @ offset)
+    b_sqrt = (b_vecs * np.sqrt(b_vals)[None, :]) @ b_vecs.T
+    inner = (u * lam_free[None, :]) @ u.T
+    sigma = b_sqrt @ inner @ b_sqrt
+    precision = b_inv_sqrt @ ((u / lam_free[None, :]) @ u.T) @ b_inv_sqrt
+    pv = precision @ directions
+    gradient = (
+        data_weight
+        * theta
+        * (np.sum(directions * pv, axis=0) - np.sum(pv * (cov @ pv), axis=0))
+        + prior_weight * offset
+    )
+    return value, gradient, 0.5 * (sigma + sigma.T)
+
+
+def _fit_biophysical_covariance(
+    cov: np.ndarray,
+    n_spikes: float,
+    directions: np.ndarray,
+    free_rank: int,
+    prior_centre: np.ndarray,
+    prior_log_std: float,
+    start: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Maximize the profile posterior of one component's biophysical covariance.
+
+    L-BFGS-B over the log standard deviations from ``start`` (the previous
+    fit), within ``prior_centre +- 8 prior_log_std``, with the free factor
+    profiled out in closed form (see ``_biophysical_objective``).
+
+    Parameters
+    ----------
+    cov : np.ndarray, shape (m, m)
+        Weighted sample covariance about the component mean (whitened).
+    n_spikes : float
+        Responsibility mass of the component.
+    directions : np.ndarray, shape (m, n_directions)
+        Physical directions (whitened).
+    free_rank : int
+        Rank of the free factor.
+    prior_centre : np.ndarray, shape (n_directions,)
+        Natural-log prior centres.
+    prior_log_std : float
+        Prior standard deviation in natural-log units.
+    start : np.ndarray, shape (n_directions,)
+        Starting log standard deviations.
+
+    Returns
+    -------
+    sigma : np.ndarray, shape (m, m)
+        Fitted covariance (``>= I``).
+    stds : np.ndarray, shape (n_directions,)
+        Fitted physical standard deviations.
+    value : float
+        The minimized ``_biophysical_objective``.
+    """
+    half_width = _BIOPHYSICAL_SEARCH_HALF_WIDTH * prior_log_std
+    lower = prior_centre - half_width
+    upper = prior_centre + half_width
+    result = minimize(
+        lambda x: _biophysical_objective(
+            x, cov, n_spikes, directions, free_rank, prior_centre, prior_log_std
+        )[:2],
+        np.clip(start, lower, upper),
+        jac=True,
+        method="L-BFGS-B",
+        bounds=list(zip(lower, upper, strict=True)),
+        options={"ftol": 1e-12, "gtol": 1e-9},
+    )
+    value, _, sigma = _biophysical_objective(
+        result.x, cov, n_spikes, directions, free_rank, prior_centre, prior_log_std
+    )
+    return sigma, np.exp(result.x), value
+
+
+def _covariance_objective(
+    sigma: np.ndarray,
+    cov: np.ndarray,
+    n_spikes: float,
+    log_std: np.ndarray,
+    prior_centre: np.ndarray,
+    prior_log_std: float,
+) -> float:
+    """``_biophysical_objective``'s value for a given covariance ``sigma``.
+
+    ``(n / 2 (log|sigma| + tr(sigma^{-1} C)) + |log_std - centre|^2 / (2
+    rho^2)) / (n + 1)``, with ``sigma`` and ``C`` of shape ``(m, m)``.
+    """
+    log_det = float(np.linalg.slogdet(sigma)[1])
+    offset = log_std - prior_centre
+    return (
+        0.5 * n_spikes * (log_det + float(np.trace(np.linalg.solve(sigma, cov))))
+        + 0.5 * float(offset @ offset) / prior_log_std**2
+    ) / (n_spikes + 1.0)
+
+
+def _fit_biophysical_components(
+    mixture: ProbeMarkMixture,
+    sample_covs: Sequence[np.ndarray | None],
+    comp_mass: np.ndarray,
+    *,
+    keep_better_previous: bool,
+) -> ProbeMarkMixture:
+    """Fit every component's biophysical covariance to its sample covariance.
+
+    The directions follow each component's current mean, so the fitted
+    covariance can score below the previous one on the same statistics. With
+    ``keep_better_previous`` a component then keeps its previous covariance
+    and parameters, which can only score at least as well with the updated
+    mean as with the previous one, so the update never lowers a component's
+    expected complete-data log posterior (a generalized EM step). A component without a sample
+    covariance keeps its covariance and parameters.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        Mixture with ``biophysical`` set, measured-noise whitening and the
+        means the covariances are taken about.
+    sample_covs : sequence of np.ndarray or None
+        Per component, the weighted sample covariance on its valid support
+        channels, shape ``(m_k, m_k)``, or None.
+    comp_mass : np.ndarray, shape (n_components,)
+        Responsibility mass of each component.
+    keep_better_previous : bool
+        Whether a component keeps its previous covariance when that scores
+        better (EM steps), rather than always taking the fitted one (the
+        projection of an unstructured initial mixture).
+
+    Returns
+    -------
+    mixture : ProbeMarkMixture
+    """
+    bio = mixture.biophysical
+    assert bio is not None
+    n_comp = mixture.n_components
+    rank = min(bio.stored_rank, mixture.local_width)
+    basis = np.zeros((n_comp, mixture.local_width, rank), dtype=np.float64)
+    basis_var = np.ones((n_comp, rank), dtype=np.float64)
+    stds = bio.stds()
+    centre = bio.log_prior_centre()
+    for k in range(n_comp):
+        cov = sample_covs[k]
+        if cov is None:
+            basis[k] = mixture.basis[k]
+            basis_var[k] = mixture.basis_variances[k]
+            continue
+        mask_k = mixture.support_mask[k]
+        ch_k = mixture.support_indices[k, mask_k]
+        full_mean = mixture.background_mean.copy()
+        full_mean[ch_k] = mixture.means[k, mask_k]
+        previous_log_std = np.log(stds[k])
+        sigma, fitted, value = _fit_biophysical_covariance(
+            cov,
+            float(comp_mass[k]),
+            bio.directions(full_mean)[ch_k],
+            bio.free_rank,
+            centre,
+            bio.prior_log_std,
+            previous_log_std,
+        )
+        if keep_better_previous:
+            q = mixture.basis[k, mask_k, :]
+            previous = (
+                np.eye(len(ch_k))
+                + (q * (mixture.basis_variances[k] - 1.0)[None, :]) @ q.T
+            )
+            if value > _covariance_objective(
+                previous,
+                cov,
+                float(comp_mass[k]),
+                previous_log_std,
+                centre,
+                bio.prior_log_std,
+            ):
+                basis[k] = mixture.basis[k]
+                basis_var[k] = mixture.basis_variances[k]
+                continue
+        stds[k] = fitted
+        vals, vecs = np.linalg.eigh(sigma)
+        r_k = min(rank, len(ch_k))
+        top = np.argsort(vals)[::-1][:r_k]
+        basis[k, mask_k, :r_k] = vecs[:, top]
+        basis_var[k, :r_k] = np.maximum(vals[top], 1.0)
+    return dataclasses.replace(
+        mixture,
+        basis=basis,
+        basis_variances=basis_var,
+        biophysical=dataclasses.replace(
+            bio,
+            gain_cv=stds[:, 0],
+            jitter_std=None if bio.jitter_std is None else stds[:, 1],
+        ),
+    )
+
+
 @dataclass(frozen=True, eq=False)
 class ProbeMarkMixture:
     """A fitted probe-localized low-rank-plus-noise Gaussian mark mixture.
@@ -331,6 +895,11 @@ class ProbeMarkMixture:
         local support ``S_k`` and independently on each off-support channel
         outside ``S_k``, preserving exact normalization and exponential
         ``No-Spike`` tail dominance on every ray.
+    biophysical : BiophysicalCovariance or None, optional
+        Parameters of physically structured component covariances (gain,
+        jitter, free factor over the measured noise), or None (default) for
+        unstructured covariances. ``basis`` and ``basis_variances`` hold the
+        covariances either way.
     """
 
     weights: np.ndarray
@@ -346,6 +915,7 @@ class ProbeMarkMixture:
     contact_positions: np.ndarray | None
     component_peak_channels: np.ndarray
     tail_df: float | None = None
+    biophysical: BiophysicalCovariance | None = None
 
     @property
     def n_components(self) -> int:
@@ -1903,6 +2473,9 @@ def _mark_m_step(
     diagonal noise ``Psi`` (when ``noise_whitener`` is None, via exact
     constrained FA-EM), and orthonormal basis factors ``(Q_k, lam_k)`` via
     Tipping-Bishop eigendecomposition (or full covariance when unconstrained).
+    A mixture with ``biophysical`` set instead fits each component's
+    structured covariance to its sample covariance about the updated mean
+    (``_fit_biophysical_components``; ``covariance_rank`` is then unused).
     """
     n_comp = previous.n_components
     n_ch = previous.n_channels
@@ -2014,6 +2587,17 @@ def _mark_m_step(
             diff = y_k - mu_k[None, :]
             cov_k = (diff * g_k[:, None]).T @ diff / n_k
         sample_covs.append(0.5 * (cov_k + cov_k.T))
+
+    # Biophysical covariances, about the updated means (measured noise fixed).
+    if previous.biophysical is not None:
+        return _fit_biophysical_components(
+            dataclasses.replace(
+                previous, weights=new_weights, means=means, background_mean=bg_mean
+            ),
+            sample_covs,
+            comp_mass,
+            keep_better_previous=True,
+        )
 
     # 3. Unconstrained full-covariance case (all channels, full rank).
     effective_reg = 1.0 if previous.noise_whitener is not None else mark_reg_covar
@@ -2296,6 +2880,82 @@ def _contiguous_exposure_blocks(
     return masks if len(masks) >= 2 else []
 
 
+class _BiophysicalSettings(NamedTuple):
+    """Fit options of biophysical covariances (raw mark units, per electrode)."""
+
+    zero_waveform_marks: list[np.ndarray | None]
+    time_derivatives: list[np.ndarray | None]
+    free_rank: int
+    gain_cv_prior: float
+    jitter_std_prior: float
+    prior_log_std: float
+
+
+def _with_biophysical_covariance(
+    mixture: ProbeMarkMixture,
+    settings: _BiophysicalSettings,
+    electrode: int,
+    total_weight: float,
+) -> ProbeMarkMixture:
+    """Project an initial mixture's covariances onto the biophysical family.
+
+    Each component's structured covariance is fit to its initial covariance,
+    as if that were its sample covariance over its share of ``total_weight``,
+    starting at the prior centres. The raw-unit zero-waveform marks ``m0`` and
+    time-derivative operator ``D`` are carried into the whitened coordinates
+    ``y = m W`` as ``m0 W`` and ``W^{-1} D W``.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        Initial mixture fit with measured-noise whitening.
+    settings : _BiophysicalSettings
+        The fit's biophysical options.
+    electrode : int
+        Index of the mixture's electrode in ``settings``' lists.
+    total_weight : float
+        Total spike weight the mixture was fit to.
+
+    Returns
+    -------
+    mixture : ProbeMarkMixture
+    """
+    whitener = mixture.noise_whitener
+    assert whitener is not None
+    n_comp, n_ch = mixture.n_components, mixture.n_channels
+    zero = settings.zero_waveform_marks[electrode]
+    derivative = settings.time_derivatives[electrode]
+    bio = BiophysicalCovariance(
+        gain_cv=np.full(n_comp, settings.gain_cv_prior),
+        jitter_std=(
+            None if derivative is None else np.full(n_comp, settings.jitter_std_prior)
+        ),
+        zero_waveform_marks=(
+            np.zeros(n_ch) if zero is None else np.asarray(zero @ whitener)
+        ),
+        time_derivative=(
+            None
+            if derivative is None
+            else np.linalg.solve(whitener, derivative @ whitener)
+        ),
+        free_rank=settings.free_rank,
+        gain_cv_prior=settings.gain_cv_prior,
+        jitter_std_prior=settings.jitter_std_prior,
+        prior_log_std=settings.prior_log_std,
+    )
+    covs: list[np.ndarray | None] = []
+    for k in range(n_comp):
+        q = mixture.basis[k, mixture.support_mask[k], :]
+        lam = mixture.basis_variances[k]
+        covs.append(np.eye(len(q)) + (q * (lam - 1.0)[None, :]) @ q.T)
+    return _fit_biophysical_components(
+        dataclasses.replace(mixture, biophysical=bio),
+        covs,
+        mixture.weights * total_weight,
+        keep_better_previous=False,
+    )
+
+
 class _EMRun:
     """Lockstep generalized-EM state for one full or inner-validation fit.
 
@@ -2325,11 +2985,13 @@ class _EMRun:
         covariance_rank: int | None,
         mark_reg_covar: float,
         warn_empty: bool,
+        biophysical: _BiophysicalSettings | None = None,
         train_sample_mask: np.ndarray | None = None,
         validation: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
     ) -> None:
         self.covariance_rank = covariance_rank
         self.mark_reg_covar = mark_reg_covar
+        self.biophysical = biophysical
         weight_sum = float(exposure_weights.sum())
         self.prepared = prepare_rate_map_basis(
             environment,
@@ -2413,6 +3075,13 @@ class _EMRun:
             mark_reg_covar=self.mark_reg_covar,
             **self._init_kwargs,
         )
+        if self.biophysical is not None:
+            mixture = _with_biophysical_covariance(
+                mixture,
+                self.biophysical,
+                electrode,
+                float(np.sum(raw[3] + raw[4])),
+            )
         marks_whitened = mixture.whiten_marks(raw[0])
         # Each spike's background intensity beta q(m), from the same reference
         # mark density the detector fits for No-Spike (fit_mark_references on
@@ -2654,11 +3323,13 @@ class _EMRun:
     def _device_m_step_applies(self, mixture: ProbeMarkMixture) -> bool:
         """Whether ``_mark_m_step_full_device`` can compute this mixture's M-step.
 
-        It covers the full-support full-covariance case without heavy tails.
+        It covers the full-support full-covariance case without heavy tails
+        or biophysical structure.
         """
         return (
             mixture.all_full_support
             and mixture.tail_df is None
+            and mixture.biophysical is None
             and mixture.basis_rank == mixture.n_channels
             and (
                 self.covariance_rank is None
@@ -2910,6 +3581,12 @@ def fit_clusterless_probe_mixture_encoding_model(
     neighborhood_radius: float | None = None,
     max_local_channels: int | None = DEFAULT_MAX_LOCAL_CHANNELS,
     covariance_rank: int | None = None,
+    covariance_structure: str = "unstructured",
+    zero_waveform_marks: Sequence[ArrayLike | None] | None = None,
+    mark_time_derivatives: Sequence[ArrayLike | None] | None = None,
+    gain_cv_prior: float = 0.2,
+    jitter_std_prior: float = 15e-6,
+    biophysical_prior_log_std: float = 1.0,
     tail_df: float | None = None,
     n_mark_components: int = 64,
     mark_weight_concentration: float | None = None,
@@ -2987,7 +3664,56 @@ def fit_clusterless_probe_mixture_encoding_model(
         ``contact_positions``, or a tetrode) and ``r`` is at least the
         channel count: both then fit the unconstrained full covariance. On
         local supports, ``r >= len(S_k)`` keeps all ``len(S_k)`` factors but
-        also the ``Psi`` floor, so it does not behave like None.
+        also the ``Psi`` floor, so it does not behave like None. With
+        ``covariance_structure="biophysical"`` it is the rank of the free
+        factor ``L_k`` instead and must be an integer ``>= 0``.
+    covariance_structure : {"unstructured", "biophysical"}, optional
+        ``"unstructured"`` (the default) fits covariances as
+        ``covariance_rank`` describes. ``"biophysical"`` parameterizes each
+        component's covariance on ``S_k`` by how a unit's spikes vary, in
+        measured-noise-whitened coordinates: ``Sigma_k = I + s_k^2 a_k a_k^T
+        + tau_k^2 d_k d_k^T + L_k L_k^T``, with ``I`` the measured noise,
+        ``a_k`` the component mean minus ``zero_waveform_marks`` (a per-spike
+        gain with coefficient of variation ``s_k``), ``d_k`` the marks of its
+        time derivative (a sub-sample alignment jitter with standard
+        deviation ``tau_k`` seconds; only with ``mark_time_derivatives``) and
+        ``L_k`` a free factor of rank ``covariance_rank``. It needs
+        ``noise_covariances`` for every electrode. Each EM mark M-step takes
+        the weighted means, then maximizes the log likelihood of each
+        component's weighted sample covariance plus log-normal priors on
+        ``s_k`` and ``tau_k`` over ``(log s_k, log tau_k)`` by L-BFGS-B, with
+        ``L_k`` in closed form (the factor-analysis solution in the
+        coordinates whitened by ``I + s^2 a a^T + tau^2 d d^T``). Because
+        ``a_k`` and ``d_k`` follow the mean, the refit can score below the
+        previous covariance on the same statistics; the component then keeps
+        its previous covariance, so the update never lowers a component's
+        expected complete-data log posterior (a generalized EM step). The
+        initial covariances are projected
+        onto the same family. The fitted values are in each mixture's
+        ``biophysical`` (``BiophysicalCovariance``).
+    zero_waveform_marks : sequence of array_like or None, or None, optional
+        Per electrode, the marks of a flat (zero) clip, shape
+        ``(n_channels,)`` in mark units, for ``"biophysical"``: the origin
+        the gain scales from. By default None (zero for every electrode, as
+        for amplitudes or uncentred projections; for mean-centred PCA it is
+        minus the projected mean clip).
+    mark_time_derivatives : sequence of array_like or None, or None, optional
+        Per electrode, the operator ``D`` of shape ``(n_channels,
+        n_channels)``, in 1/s, with which the marks of a waveform's time
+        derivative are ``(m - m0) @ D`` (``waveform_feature_time_derivative``
+        builds it for linear clip features such as PCA projections), or
+        None for no jitter term on that electrode. Peak amplitudes have no
+        such operator (their first-order change under a shift is zero), so
+        they get the gain term only. By default None.
+    gain_cv_prior : float, optional
+        Centre of the log-normal prior on each component's gain coefficient of
+        variation ``s_k`` (dimensionless), by default 0.2.
+    jitter_std_prior : float, optional
+        Centre of the log-normal prior on each component's jitter standard
+        deviation ``tau_k``, in seconds, by default 15e-6 (15 µs).
+    biophysical_prior_log_std : float, optional
+        Standard deviation of both log-normal priors in natural-log units, by
+        default 1.0 (a factor of e either way at one standard deviation).
     tail_df : float or None, optional
         Experimental. Heavy-tail degrees of freedom (must be strictly
         ``> 3.0`` when set, e.g. ``4.0``-``8.0``). When None (default), uses
@@ -3101,7 +3827,15 @@ def fit_clusterless_probe_mixture_encoding_model(
     validate_positive_int("mark_max_iter", mark_max_iter)
     validate_positive_int("em_patience", em_patience)
     validate_positive_int("em_glm_steps", em_glm_steps)
-    validate_positive_int("covariance_rank", covariance_rank, allow_none=True)
+    biophysical = _validate_covariance_structure(
+        covariance_structure,
+        covariance_rank,
+        zero_waveform_marks,
+        mark_time_derivatives,
+        gain_cv_prior,
+        jitter_std_prior,
+        biophysical_prior_log_std,
+    )
     tail_df = _validate_tail_df(tail_df)
     validate_positive_int("max_local_channels", max_local_channels, allow_none=True)
     n_em_iterations = _validate_nonnegative_int("n_em_iterations", n_em_iterations)
@@ -3179,6 +3913,20 @@ def fit_clusterless_probe_mixture_encoding_model(
         )
         if covariance is None and n_channels > _MAX_CHANNELS_WITHOUT_NOISE
     ]
+    biophysical_settings = (
+        _biophysical_settings(
+            mark_dimensions,
+            resolved_covariances,
+            zero_waveform_marks,
+            mark_time_derivatives,
+            free_rank=cast(int, covariance_rank),
+            gain_cv_prior=gain_cv_prior,
+            jitter_std_prior=jitter_std_prior,
+            prior_log_std=biophysical_prior_log_std,
+        )
+        if biophysical
+        else None
+    )
     if unmeasured_noise:
         warnings.warn(
             f"Clusterless probe mixture: electrodes {unmeasured_noise} have more "
@@ -3226,8 +3974,10 @@ def fit_clusterless_probe_mixture_encoding_model(
         "log_rate_prior_std": log_rate_prior_std,
         "rate_map_basis": default_rate_map_basis(rate_map_basis, environment),
         "n_rate_map_modes": n_rate_map_modes,
-        "covariance_rank": covariance_rank,
+        # Biophysical fits start from full covariances, then project them.
+        "covariance_rank": None if biophysical else covariance_rank,
         "mark_reg_covar": mark_reg_covar,
+        "biophysical": biophysical_settings,
     }
 
     # Choose EM iteration count by blocked inner validation when requested.
@@ -3359,20 +4109,23 @@ def fit_clusterless_probe_mixture_encoding_model(
         if not np.all(keep):
             w_kept = mixture.weights[keep]
             w_kept = w_kept / np.sum(w_kept)
-            mixture = ProbeMarkMixture(
+            bio = mixture.biophysical
+            if bio is not None:
+                bio = dataclasses.replace(
+                    bio,
+                    gain_cv=bio.gain_cv[keep],
+                    jitter_std=None if bio.jitter_std is None else bio.jitter_std[keep],
+                )
+            mixture = dataclasses.replace(
+                mixture,
                 weights=w_kept,
                 means=mixture.means[keep],
                 basis=mixture.basis[keep],
                 basis_variances=mixture.basis_variances[keep],
                 support_indices=mixture.support_indices[keep],
                 support_mask=mixture.support_mask[keep],
-                noise_variance=mixture.noise_variance,
-                background_mean=mixture.background_mean,
-                noise_whitener=mixture.noise_whitener,
-                log_det_whitener=mixture.log_det_whitener,
-                contact_positions=mixture.contact_positions,
                 component_peak_channels=mixture.component_peak_channels[keep],
-                tail_df=mixture.tail_df,
+                biophysical=bio,
             )
             coef_e = full_run.coefficients[maps][keep]
             rates_e = full_run.interior_rates[:, maps][:, keep]

@@ -94,6 +94,7 @@ def builtin_types() -> list[BuiltinType]:
     from non_local_detector.initial_conditions import UniformInitialConditions
     from non_local_detector.likelihoods.clusterless_mark_glm import MarkMixture
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        BiophysicalCovariance,
         ProbeMarkMixture,
     )
     from non_local_detector.likelihoods.common.kernel_density import KDEModel
@@ -157,6 +158,7 @@ def builtin_types() -> list[BuiltinType]:
         GaussianMixtureModel: "nld.GaussianMixtureModel",
         MarkMixture: "nld.MarkMixture",
         ProbeMarkMixture: "nld.ProbeMarkMixture",
+        BiophysicalCovariance: "nld.BiophysicalCovariance",
         ProbeGeometry: "nld.ProbeGeometry",
         MarkReference: "nld.MarkReference",
         TrackGraphBasis: "nld.TrackGraphBasis",
@@ -252,6 +254,21 @@ def builtin_types() -> list[BuiltinType]:
                 "contact_positions",
                 "component_peak_channels",
                 "tail_df",
+                "biophysical",
+            ),
+            {"defaults": {"biophysical": None}},
+        ),
+        (
+            BiophysicalCovariance,
+            (
+                "gain_cv",
+                "jitter_std",
+                "zero_waveform_marks",
+                "time_derivative",
+                "free_rank",
+                "gain_cv_prior",
+                "jitter_std_prior",
+                "prior_log_std",
             ),
             {},
         ),
