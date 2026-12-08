@@ -751,10 +751,15 @@ def test_device_position_free_responsibilities_match_the_host(
 
 
 @pytest.mark.integration
-def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch):
+@pytest.mark.parametrize(
+    "smoothness_length",
+    [None, 10.0, "reml"],
+    ids=["ridge", "smoothness_prior", "reml_smoothness_prior"],
+)
+def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_length):
     """With the M-step statistics computed on the device (forced here on the
     CPU), EM follows the host EM up to the float32 rounding of the device
-    mark M-step."""
+    mark M-step, with or without the rate-map smoothness prior."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)
@@ -771,6 +776,7 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch):
             n_em_iterations=5,
             em_validation_blocks=0,
             em_tol=-np.inf,
+            log_rate_smoothness_length=smoothness_length,
             disable_progress_bar=True,
         )
 
