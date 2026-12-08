@@ -81,15 +81,18 @@ jobs:
   # Each configuration runs the not-slow tests in four shards of whole test
   # files balanced by tests/shard_durations.json (pytest --shard, defined in
   # tests/conftest.py), and the slow tier (pytest -m slow) in one more job:
-  # - pull requests: Python 3.13 locked and the lowest dependencies, the four
-  #   shards only, with coverage from the Python 3.13 jobs; the full-ci label
-  #   adds the slow job;
-  # - pushes to main and maint/*: the same two configurations with the slow
-  #   job, and coverage from every Python 3.13 job on main;
+  # - pull requests: Python 3.13 locked, the lowest dependencies and the
+  #   latest dependencies, the four shards only, with coverage from the
+  #   Python 3.13 locked jobs; the full-ci label adds the slow job;
+  # - pushes to main and maint/*: the same three configurations with the slow
+  #   job, and coverage from every Python 3.13 locked job on main;
   # - the weekly schedule, a manual dispatch and tags: every configuration
   #   below with the slow job, macOS allowed to fail.
-  # Version-specific failures outside the two pull-request configurations show
-  # up after merge, in the weekly run.
+  # The latest dependencies run on pull requests because CI resolves newer
+  # releases (JAX above all) than the lock developers test with, and those
+  # have broken code that passes with the lock. Version-specific failures
+  # outside the three pull-request configurations show up after merge, in the
+  # weekly run.
   test:
     name: Test ${{ matrix.config.name }} (${{ matrix.part }})
     if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
@@ -113,12 +116,13 @@ jobs:
           {"name": "Python 3.13", "deps": "locked", "python": "3.13", "os": "ubuntu-latest", "cache": true},
           {"name": "Python 3.14", "deps": "locked", "python": "3.14", "os": "ubuntu-latest", "cache": false},
           {"name": "lowest dependencies", "deps": "lowest", "python": "3.10", "os": "ubuntu-latest", "cache": true},
-          {"name": "latest dependencies", "deps": "latest", "python": "3.13", "os": "ubuntu-latest", "cache": false},
+          {"name": "latest dependencies", "deps": "latest", "python": "3.13", "os": "ubuntu-latest", "cache": true},
           {"name": "Python 3.13 macOS", "deps": "locked", "python": "3.13", "os": "macos-latest", "cache": false}
           ]'
           || '[
           {"name": "Python 3.13", "deps": "locked", "python": "3.13", "os": "ubuntu-latest", "cache": true},
-          {"name": "lowest dependencies", "deps": "lowest", "python": "3.10", "os": "ubuntu-latest", "cache": true}
+          {"name": "lowest dependencies", "deps": "lowest", "python": "3.10", "os": "ubuntu-latest", "cache": true},
+          {"name": "latest dependencies", "deps": "latest", "python": "3.13", "os": "ubuntu-latest", "cache": true}
           ]') }}
         # Shards of the not-slow tier (pytest --shard I/N), and the slow tier
         # everywhere except a pull request without the full-ci label.

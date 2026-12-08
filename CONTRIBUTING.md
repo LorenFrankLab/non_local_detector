@@ -42,10 +42,12 @@ Everything else, including the golden regression tests and the EM monotonicity a
 
 | Run | Configurations | Tests |
 | --- | --- | --- |
-| Pull request | Python 3.13 (locked), lowest dependencies (Python 3.10) | `-m "not slow"` in 4 shards each; coverage from the Python 3.13 shards |
+| Pull request | Python 3.13 (locked), lowest dependencies (Python 3.10), latest dependencies (Python 3.13) | `-m "not slow"` in 4 shards each; coverage from the Python 3.13 locked shards |
 | Pull request labelled `full-ci` | the same | the shards, plus one `-m slow` job each |
-| Push to `main` | the same | the shards and the slow job; coverage from the Python 3.13 jobs |
+| Push to `main` | the same | the shards and the slow job; coverage from the Python 3.13 locked jobs |
 | Weekly, manual dispatch, tags | Python 3.10–3.14 (locked), lowest and latest dependencies, macOS (allowed to fail) | the shards and the slow job |
+
+The latest dependencies run on pull requests because CI resolves the newest releases (JAX above all) while the lock developers test with stays behind; new releases have broken code that passes with the lock.
 
 Add the `full-ci` label to a pull request (before or after opening it) when it changes something the slow tier covers, such as compiled kernels or EM; every push to it then runs the slow tier too.
 
