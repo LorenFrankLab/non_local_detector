@@ -237,6 +237,40 @@ def _gsm_expected_scale(
     return num / den
 
 
+def _validate_adaptive_components(
+    concentration: Any, merge_noise_sd: Any, min_spikes: Any
+) -> _AdaptiveComponents:
+    """Validate the ``adaptive_components`` settings.
+
+    Parameters
+    ----------
+    concentration : float or None
+        ``component_weight_concentration``: None or finite.
+    merge_noise_sd : float
+        ``component_merge_noise_sd``: finite and nonnegative.
+    min_spikes : float
+        ``min_component_spikes``: finite and positive.
+
+    Returns
+    -------
+    adaptive : _AdaptiveComponents
+    """
+    if concentration is not None and not np.isfinite(concentration):
+        msg = "component_weight_concentration must be None or finite"
+        raise ValidationError(msg, expected="None or finite", got=repr(concentration))
+    if not (np.isfinite(merge_noise_sd) and merge_noise_sd >= 0.0):
+        msg = "component_merge_noise_sd must be finite and nonnegative"
+        raise ValidationError(msg, expected=">= 0", got=repr(merge_noise_sd))
+    if not (np.isfinite(min_spikes) and min_spikes > 0.0):
+        msg = "min_component_spikes must be finite and positive"
+        raise ValidationError(msg, expected="> 0", got=repr(min_spikes))
+    return _AdaptiveComponents(
+        concentration=None if concentration is None else float(concentration),
+        merge_noise_sd=float(merge_noise_sd),
+        min_spikes=float(min_spikes),
+    )
+
+
 def _power_of_two(n: int) -> int:
     """Smallest power of two >= max(n, 1)."""
     n = max(int(n), 1)
@@ -1565,6 +1599,7 @@ def _e_step_electrode(
     spikes: _DeviceSpikes,
     mixture: ProbeMarkMixture,
     cell_log_rates: jax.Array,
+    is_component: np.ndarray | None = None,
 ) -> tuple[jax.Array, jax.Array, float]:
     """Compute exact split-position responsibilities and weighted spike LL.
 
@@ -1576,6 +1611,10 @@ def _e_step_electrode(
         The electrode's mark mixture.
     cell_log_rates : jax.Array, shape (n_position_cells, n_components)
         float32 log rate of each component in each position cell.
+    is_component : np.ndarray of bool, shape (n_components,), optional
+        Components in the model; the others get no responsibility. By
+        default None (all of them). A mask keeps the compiled E-step's shapes
+        when components are removed during the fit.
 
     Returns
     -------
@@ -1602,7 +1641,11 @@ def _e_step_electrode(
     sup_mask = jnp.asarray(mixture.support_mask)
     noise_var = jnp.asarray(mixture.noise_variance, dtype=jnp.float32)
     bg_mean = jnp.asarray(mixture.background_mean, dtype=jnp.float32)
-    is_comp = jnp.ones((n_comp,), dtype=bool)
+    is_comp = (
+        jnp.ones((n_comp,), dtype=bool)
+        if is_component is None
+        else jnp.asarray(is_component, dtype=bool)
+    )
     log_det_w = jnp.asarray(mixture.log_det_whitener, dtype=jnp.float32)
 
     resp_l_blocks: list[jax.Array] = []
@@ -2275,6 +2318,378 @@ def _soft_cell_counts(
     return np.concatenate(rows, axis=0) if rows else np.zeros((0, n_cells))
 
 
+class _AdaptiveComponents(NamedTuple):
+    """Settings of per-electrode component selection (``adaptive_components``)."""
+
+    concentration: float | None  # Dirichlet alpha; None: 1 - (mark parameters) / 2
+    merge_noise_sd: float  # merge means closer than this many noise SDs
+    min_spikes: float  # prune below this many spikes after the prior
+
+
+def _mark_parameter_counts(
+    mixture: ProbeMarkMixture, covariance_rank: int | None
+) -> np.ndarray:
+    """Free parameters of each component's mark density: mean plus covariance.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        The electrode's mark mixture.
+    covariance_rank : int or None
+        The fit's ``covariance_rank``.
+
+    Returns
+    -------
+    counts : np.ndarray, shape (n_components,)
+        ``m + m r - r (r - 1) / 2`` for a component on ``m`` contacts with a
+        rank-``r`` covariance factor (``r = m``, a full covariance, when
+        ``covariance_rank`` is None). The shared residual variance is not
+        counted: no single component owns it.
+    """
+    m = np.sum(mixture.support_mask, axis=1).astype(np.float64)
+    r = m if covariance_rank is None else np.minimum(float(covariance_rank), m)
+    return cast(np.ndarray, m + m * r - r * (r - 1.0) / 2.0)
+
+
+def _prune_components(
+    responsibilities: tuple[np.ndarray, np.ndarray],
+    left_share: np.ndarray,
+    right_share: np.ndarray,
+    alive: np.ndarray,
+    *,
+    concentration: np.ndarray,
+    min_spikes: float,
+) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray], list[dict[str, Any]]]:
+    """Prune components whose prior-shrunk spike count falls below ``min_spikes``.
+
+    Under a Dirichlet(``concentration``) prior on the component weights, the
+    MAP expected spike count of component ``k`` is ``N_k + alpha_k - 1``.
+    Components are removed one at a time, weakest first; each removal
+    reassigns its spikes as an E-step without it would, ``r_ij / (1 - r_ik)``
+    for every other component ``j`` (the background keeps its share
+    likewise), before the next weakest is judged. The strongest component
+    is always kept.
+
+    Parameters
+    ----------
+    responsibilities : tuple of np.ndarray, each shape (n_spikes, n_components)
+        Responsibilities at each spike's left and right bracketing sample.
+        Not modified.
+    left_share, right_share : np.ndarray, shape (n_spikes,)
+        Each spike's weight on its bracketing samples.
+    alive : np.ndarray of bool, shape (n_components,)
+        Components still in the model.
+    concentration : np.ndarray, shape (n_components,)
+        Dirichlet concentration ``alpha_k`` of each component's weight.
+    min_spikes : float
+        Smallest MAP expected spike count a component keeps.
+
+    Returns
+    -------
+    alive : np.ndarray of bool, shape (n_components,)
+    responsibilities : tuple of np.ndarray, each shape (n_spikes, n_components)
+        With the pruned components' responsibilities reassigned.
+    pruned : list of dict
+        ``{"component": k, "spikes": N_k}`` per pruned component, in order.
+    """
+    resp_l = np.array(responsibilities[0], copy=True)
+    resp_r = np.array(responsibilities[1], copy=True)
+    alive = alive.copy()
+    mass = left_share @ resp_l + right_share @ resp_r
+    pruned: list[dict[str, Any]] = []
+    while np.count_nonzero(alive) > 1:
+        map_count = np.where(alive, mass + concentration - 1.0, np.inf)
+        k = int(np.argmin(map_count))
+        if map_count[k] >= min_spikes:
+            break
+        pruned.append({"component": k, "spikes": float(mass[k])})
+        alive[k] = False
+        for resp, share in ((resp_l, left_share), (resp_r, right_share)):
+            r_k = resp[:, k].astype(np.float64)
+            rows = np.flatnonzero(r_k > 0.0)
+            if not rows.size:
+                continue
+            remaining = 1.0 - r_k[rows]
+            # A spike only component k explained (to float precision) goes
+            # to the background.
+            scale = np.where(
+                remaining > 0.0, 1.0 / np.where(remaining > 0.0, remaining, 1.0), 0.0
+            )
+            block = resp[rows]
+            mass -= share[rows] @ block
+            block = block * scale[:, None]
+            block[:, k] = 0.0
+            resp[rows] = block
+            mass += share[rows] @ resp[rows]
+        mass[k] = 0.0
+    return alive, (resp_l, resp_r), pruned
+
+
+def _full_channel_means(mixture: ProbeMarkMixture) -> np.ndarray:
+    """Component means over all channels: local on ``S_k``, background elsewhere.
+
+    Returns
+    -------
+    means : np.ndarray, shape (n_components, n_channels)
+        In noise-whitened coordinates.
+    """
+    means = np.tile(mixture.background_mean, (mixture.n_components, 1))
+    rows, slots = np.nonzero(mixture.support_mask)
+    means[rows, mixture.support_indices[rows, slots]] = mixture.means[rows, slots]
+    return means
+
+
+def _full_channel_covariance(mixture: ProbeMarkMixture, k: int) -> np.ndarray:
+    """Covariance of component ``k`` over all channels, in whitened coordinates.
+
+    On ``S_k`` it is ``D ((I - Q Q^T) + Q diag(lam) Q^T) D`` with ``D =
+    diag(sqrt(noise_variance))``; off ``S_k`` it is ``diag(noise_variance)``.
+
+    Returns
+    -------
+    covariance : np.ndarray, shape (n_channels, n_channels)
+    """
+    mask = mixture.support_mask[k]
+    channels = mixture.support_indices[k, mask]
+    q = mixture.basis[k, mask, :]
+    lam = mixture.basis_variances[k]
+    standardized = np.eye(len(channels)) - q @ q.T + (q * lam[None, :]) @ q.T
+    sd = np.sqrt(mixture.noise_variance[channels])
+    covariance = np.diag(mixture.noise_variance).astype(np.float64)
+    covariance[np.ix_(channels, channels)] = sd[:, None] * standardized * sd[None, :]
+    return covariance
+
+
+def _merge_close_components(
+    mixture: ProbeMarkMixture,
+    mass: np.ndarray,
+    alive: np.ndarray,
+    *,
+    merge_noise_sd: float,
+    covariance_rank: int | None,
+    mark_reg_covar: float,
+) -> tuple[ProbeMarkMixture, np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    """Merge components whose means are closer than ``merge_noise_sd`` noise SDs.
+
+    The separation of two components is the Mahalanobis length of their
+    mean difference over all channels under the noise covariance: Euclidean
+    in whitened coordinates with measured noise; otherwise scaled by the
+    residual variance ``noise_variance``, or by ``mark_reg_covar`` where every
+    component has an unconstrained full covariance (no residual variance is
+    modelled there). The closest pair is merged first, repeatedly, until no
+    pair is closer than the threshold. A merge replaces the pair with the
+    moment-matched Gaussian of their mark densities, weighted by their spike
+    counts, ``mu = sum_i p_i mu_i`` and ``Sigma = sum_i p_i (Sigma_i + (mu_i -
+    mu)(mu_i - mu)^T)``, kept in the slot (and on the local support) of the
+    component with more spikes and refactored as the M-step factors a
+    covariance. The other slot is removed.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        The electrode's mark mixture.
+    mass : np.ndarray, shape (n_components,)
+        Weighted spike count of each component.
+    alive : np.ndarray of bool, shape (n_components,)
+        Components still in the model; only these merge.
+    merge_noise_sd : float
+        Merge threshold in noise standard deviations; 0 merges nothing.
+    covariance_rank : int or None
+        The fit's ``covariance_rank``.
+    mark_reg_covar : float
+        The fit's ``mark_reg_covar``.
+
+    Returns
+    -------
+    mixture : ProbeMarkMixture
+        With merged components in the surviving slots (weights unchanged).
+    alive : np.ndarray of bool, shape (n_components,)
+    destination : np.ndarray of int, shape (n_components,)
+        The slot each component's spikes now belong to: itself for a kept
+        component, the survivor for an absorbed one, -1 for one not alive.
+    merges : list of dict
+        Per merge, in order: ``kept`` and ``absorbed`` slots, their spike
+        counts ``spikes_kept`` and ``spikes_absorbed``, and the separation of
+        their means in noise SDs (``separation_noise_sd``) and as the
+        Euclidean length of the mean difference in the marks' own units
+        (``separation_mark_units``, e.g. µV).
+    """
+    n_comp = mixture.n_components
+    alive = alive.copy()
+    destination = np.where(alive, np.arange(n_comp), -1)
+    merges: list[dict[str, Any]] = []
+    if merge_noise_sd <= 0.0 or np.count_nonzero(alive) < 2:
+        return mixture, alive, destination, merges
+
+    n_ch = mixture.n_channels
+    is_unconstrained_full = mixture.all_full_support and (
+        covariance_rank is None or covariance_rank >= n_ch
+    )
+    if mixture.noise_whitener is None and is_unconstrained_full:
+        separation_variance = np.full(n_ch, mark_reg_covar, dtype=np.float64)
+    else:
+        separation_variance = mixture.noise_variance
+    inv_sd = 1.0 / np.sqrt(separation_variance)
+    effective_reg = 1.0 if mixture.noise_whitener is not None else mark_reg_covar
+    full_floor = effective_reg if covariance_rank is None else None
+
+    work = dataclasses.replace(
+        mixture,
+        means=mixture.means.copy(),
+        basis=mixture.basis.copy(),
+        basis_variances=mixture.basis_variances.copy(),
+    )
+    mass = np.asarray(mass, dtype=np.float64).copy()
+    full_means = _full_channel_means(work)
+    scaled = full_means * inv_sd[None, :]
+    d2 = np.sum((scaled[:, None, :] - scaled[None, :, :]) ** 2, axis=-1)
+    d2[~(alive[:, None] & alive[None, :])] = np.inf
+    np.fill_diagonal(d2, np.inf)
+    threshold2 = float(merge_noise_sd) ** 2
+
+    while True:
+        first, second = np.unravel_index(int(np.argmin(d2)), d2.shape)
+        if not d2[first, second] < threshold2:
+            break
+        a, b = int(first), int(second)
+        if mass[b] > mass[a]:
+            a, b = b, a
+        total = float(mass[a] + mass[b])
+        p_a = mass[a] / total if total > 0.0 else 0.5
+        p_b = 1.0 - p_a
+        mean = p_a * full_means[a] + p_b * full_means[b]
+        dev_a = full_means[a] - mean
+        dev_b = full_means[b] - mean
+        covariance = p_a * (
+            _full_channel_covariance(work, a) + np.outer(dev_a, dev_a)
+        ) + p_b * (_full_channel_covariance(work, b) + np.outer(dev_b, dev_b))
+        covariance = 0.5 * (covariance + covariance.T)
+
+        mean_difference = full_means[a] - full_means[b]
+        if mixture.noise_whitener is not None:
+            # y = m @ W, so a whitened difference d is the mark difference
+            # solving W^T x = d.
+            mean_difference = np.linalg.solve(mixture.noise_whitener.T, mean_difference)
+        merges.append(
+            {
+                "kept": a,
+                "absorbed": b,
+                "spikes_kept": float(mass[a]),
+                "spikes_absorbed": float(mass[b]),
+                "separation_noise_sd": float(np.sqrt(d2[a, b])),
+                "separation_mark_units": float(np.linalg.norm(mean_difference)),
+            }
+        )
+
+        mask = work.support_mask[a]
+        channels = work.support_indices[a, mask]
+        local = covariance[np.ix_(channels, channels)]
+        if is_unconstrained_full:
+            q, lam = _eigendecompose_local_covariance(
+                local,
+                np.ones(len(channels), dtype=np.float64),
+                covariance_rank=None,
+                max_rank=work.basis_rank,
+                full_rank_floor=effective_reg,
+            )
+        else:
+            q, lam = _eigendecompose_local_covariance(
+                local,
+                work.noise_variance[channels],
+                covariance_rank=covariance_rank,
+                max_rank=work.basis_rank,
+                full_rank_floor=full_floor,
+            )
+        work.means[a, mask] = mean[channels]
+        work.basis[a] = 0.0
+        work.basis[a, mask, :] = q
+        work.basis_variances[a] = lam
+
+        alive[b] = False
+        destination[destination == b] = a
+        mass[a] = total
+        mass[b] = 0.0
+        full_means[a] = _full_channel_means(work)[a]
+        scaled[a] = full_means[a] * inv_sd
+        row = np.sum((scaled - scaled[a][None, :]) ** 2, axis=-1)
+        row[~alive] = np.inf
+        row[a] = np.inf
+        d2[a, :] = row
+        d2[:, a] = row
+        d2[b, :] = np.inf
+        d2[:, b] = np.inf
+    return work, alive, destination, merges
+
+
+def _transfer_responsibilities(
+    responsibilities: np.ndarray, destination: np.ndarray
+) -> np.ndarray:
+    """Move each component's responsibilities to its ``destination`` slot.
+
+    Parameters
+    ----------
+    responsibilities : np.ndarray, shape (n_spikes, n_components)
+        Responsibilities at one bracketing sample of each spike.
+    destination : np.ndarray of int, shape (n_components,)
+        As :func:`_merge_close_components` returns it.
+
+    Returns
+    -------
+    responsibilities : np.ndarray, shape (n_spikes, n_components)
+        A merged slot holds the sum of its components' responsibilities;
+        absorbed and removed slots hold zero.
+    """
+    out = np.array(responsibilities, copy=True)
+    for k in np.flatnonzero(destination != np.arange(len(destination))):
+        if destination[k] >= 0:
+            out[:, destination[k]] += responsibilities[:, k]
+        out[:, k] = 0.0
+    return out
+
+
+def _merged_rate_coefficients(
+    coefficients: np.ndarray,
+    expected_counts: np.ndarray,
+    destination: np.ndarray,
+    *,
+    rate_floor: float,
+) -> np.ndarray:
+    """Rate-map coefficients after merges, conserving the summed intensity.
+
+    Intensities add, so a merged component's expected spike count is the sum
+    of its parts'. The survivor keeps its own map's shape, with its intercept
+    raised so its expected count is that sum; the next GLM fit refits the
+    shape to the merged spike counts. Absorbed and removed slots get the
+    intercept-only map at ``rate_floor``.
+
+    Parameters
+    ----------
+    coefficients : np.ndarray, shape (n_components, n_coefficients)
+        Rate-map coefficients; column 0 is the intercept.
+    expected_counts : np.ndarray, shape (n_components,)
+        Each map's expected spike count over the fit's exposure (positive).
+    destination : np.ndarray of int, shape (n_components,)
+        As :func:`_merge_close_components` returns it.
+    rate_floor : float
+        Rate floor of the GLM fit, in Hz.
+
+    Returns
+    -------
+    coefficients : np.ndarray, shape (n_components, n_coefficients)
+    """
+    coefficients = np.array(coefficients, dtype=np.float64, copy=True)
+    n_comp = len(destination)
+    totals = np.zeros(n_comp, dtype=np.float64)
+    moved = destination >= 0
+    np.add.at(totals, destination[moved], expected_counts[moved])
+    survivor = destination == np.arange(n_comp)
+    grown = survivor & (totals > expected_counts)
+    coefficients[grown, 0] += np.log(totals[grown] / expected_counts[grown])
+    coefficients[~survivor] = 0.0
+    coefficients[~survivor, 0] = np.log(rate_floor)
+    return coefficients
+
+
 def _contiguous_exposure_blocks(
     exposure_weights: np.ndarray, n_blocks: int
 ) -> list[np.ndarray]:
@@ -2327,9 +2742,15 @@ class _EMRun:
         warn_empty: bool,
         train_sample_mask: np.ndarray | None = None,
         validation: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
+        adaptive: _AdaptiveComponents | None = None,
     ) -> None:
         self.covariance_rank = covariance_rank
         self.mark_reg_covar = mark_reg_covar
+        self.adaptive = adaptive
+        # Whether the last step pruned or merged components (its change of
+        # the objective then says nothing about convergence).
+        self.structure_changed = False
+        self.iteration = 0
         weight_sum = float(exposure_weights.sum())
         self.prepared = prepare_rate_map_basis(
             environment,
@@ -2491,12 +2912,31 @@ class _EMRun:
         )
         # Iteration 0: exact two-stage fit (position-free mark responsibilities,
         # identical on both bracketing endpoints).
-        init_resp = [(r0, r0) for _, _, r0, _, _ in initial]
-        self._fit_rate_maps(init_resp, warm_start=False, max_steps=None, warn=True)
+        self._responsibilities: list[tuple[np.ndarray, np.ndarray]] = [
+            (r0, r0) for _, _, r0, _, _ in initial
+        ]
+        if self.adaptive is not None:
+            # Components are removed by masking them (``alive``), so every
+            # array keeps its shape and nothing recompiles; the fit drops them
+            # at the end.
+            self.alive = [np.ones(m.n_components, dtype=bool) for m in self.fitted]
+            self.concentration = [
+                1.0 - 0.5 * _mark_parameter_counts(m, self.covariance_rank)
+                if self.adaptive.concentration is None
+                else np.full(m.n_components, self.adaptive.concentration)
+                for m in self.fitted
+            ]
+            self.adaptive_records: list[dict[str, Any]] = [
+                {"n_initial_components": m.n_components, "merges": [], "pruned": []}
+                for m in self.fitted
+            ]
+            self._select_components(self.adaptive)
+        self._fit_rate_maps(
+            self._responsibilities, warm_start=False, max_steps=None, warn=True
+        )
         self.train_log_likelihood: list[float] = []
         self.validation_nats: list[float] = []
         self.validation_log_likelihood: list[float] = []
-        self._responsibilities: list[tuple[np.ndarray, np.ndarray]] = init_resp
 
         # Prepare validation spikes & validation cell exposure if requested.
         self._val_data: dict[str, Any] | None = None
@@ -2562,6 +3002,7 @@ class _EMRun:
         warm_start: bool,
         max_steps: int | None,
         warn: bool,
+        apply_prior: bool = True,
     ) -> None:
         if not self.fitted:
             n_coef = int(self.prepared.emission_predict_matrix.shape[1])
@@ -2591,13 +3032,149 @@ class _EMRun:
         self.cell_rates = np.asarray(
             glm_rates(self.prepared.emission_design_matrix, coef)
         )
+        if self.adaptive is not None:
+            self._apply_weight_prior(
+                np.asarray(np.sum(cell_counts, axis=1, dtype=np.float64)),
+                shrink=apply_prior,
+            )
+
+    def _apply_weight_prior(self, spike_counts: np.ndarray, *, shrink: bool) -> None:
+        """Set each rate map's expected count to its MAP value under the prior.
+
+        With the Dirichlet(``alpha``) prior on the component weights, the
+        intercept that maximizes the posterior for a given map shape makes the
+        map's expected spike count ``N_k + alpha_k - 1``, the MAP weight times
+        the total (the shape is the GLM's fit without the prior). The
+        strongest component, kept even below that, stays as fitted. Removed
+        components get rate 0 and the intercept-only coefficients at the rate
+        floor.
+
+        Parameters
+        ----------
+        spike_counts : np.ndarray, shape (n_components_total,)
+            The GLM fit's weighted spike count of each map.
+        shrink : bool
+            Whether to apply the prior; False only zeroes removed components.
+        """
+        alive = np.concatenate(self.alive)
+        coefficients = np.array(self.coefficients, dtype=np.float64)
+        if shrink:
+            expected = np.asarray(self.cell_rates, dtype=np.float64).T @ np.asarray(
+                self.prepared.cell_exposure, dtype=np.float64
+            )
+            target = spike_counts + np.concatenate(self.concentration) - 1.0
+            scaled = alive & (target > 0.0) & (expected > 0.0)
+            coefficients[scaled, 0] += np.log(target[scaled] / expected[scaled])
+        coefficients[~alive] = 0.0
+        coefficients[~alive, 0] = np.log(RATE_EPS_HZ)
+        self.coefficients = coefficients.astype(np.float32)
+        self.interior_rates = np.where(
+            alive[None, :],
+            np.asarray(
+                glm_rates(self.prepared.emission_predict_matrix, self.coefficients)
+            ),
+            0.0,
+        ).astype(np.float32)
+        self.cell_rates = np.where(
+            alive[None, :],
+            np.asarray(
+                glm_rates(self.prepared.emission_design_matrix, self.coefficients)
+            ),
+            0.0,
+        ).astype(np.float32)
+
+    def _select_components(self, adaptive: _AdaptiveComponents) -> None:
+        """Prune and merge each electrode's components (``adaptive_components``).
+
+        Prunes under the sparse weight prior (:func:`_prune_components`), then
+        merges components the noise cannot tell apart
+        (:func:`_merge_close_components`) and moves the merged components'
+        responsibilities to the survivor, so the rate-map fit that follows
+        sees the merged spike counts. Mixture weights become the MAP weights,
+        proportional to ``max(0, N_k + alpha_k - 1)``.
+
+        Parameters
+        ----------
+        adaptive : _AdaptiveComponents
+            The run's settings (``self.adaptive``).
+        """
+        changed = False
+        destinations: list[np.ndarray] = []
+        for index, (events, responsibilities, mixture) in enumerate(
+            zip(self.events, self._responsibilities, self.fitted, strict=True)
+        ):
+            alive, (resp_l, resp_r), pruned = _prune_components(
+                responsibilities,
+                events.left_share,
+                events.right_share,
+                self.alive[index],
+                concentration=self.concentration[index],
+                min_spikes=adaptive.min_spikes,
+            )
+            mass = events.left_share @ resp_l + events.right_share @ resp_r
+            mixture, alive, destination, merges = _merge_close_components(
+                mixture,
+                mass,
+                alive,
+                merge_noise_sd=adaptive.merge_noise_sd,
+                covariance_rank=self.covariance_rank,
+                mark_reg_covar=self.mark_reg_covar,
+            )
+            if merges:
+                resp_l = _transfer_responsibilities(resp_l, destination)
+                resp_r = _transfer_responsibilities(resp_r, destination)
+                mass = events.left_share @ resp_l + events.right_share @ resp_r
+            weights = np.where(
+                alive, np.maximum(mass + self.concentration[index] - 1.0, 0.0), 0.0
+            )
+            if not np.sum(weights) > 0.0:
+                weights = alive.astype(np.float64)
+            mixture = dataclasses.replace(mixture, weights=weights / np.sum(weights))
+            records = self.adaptive_records[index]
+            records["pruned"].extend(
+                {"iteration": self.iteration, **entry} for entry in pruned
+            )
+            records["merges"].extend(
+                {"iteration": self.iteration, **entry} for entry in merges
+            )
+            changed = changed or bool(pruned or merges)
+            self.alive[index] = alive
+            self.fitted[index] = mixture
+            self.mark_mixtures[self.fitted_indices[index]] = mixture
+            self._responsibilities[index] = (resp_l, resp_r)
+            destinations.append(destination)
+        self.structure_changed = changed
+        if changed and hasattr(self, "coefficients"):
+            # Warm start for the next rate-map fit: merged maps carry the sum
+            # of their parts' intensities.
+            offsets = np.cumsum([0] + [len(d) for d in destinations[:-1]])
+            destination = np.concatenate(
+                [
+                    np.where(d >= 0, d + offset, -1)
+                    for d, offset in zip(destinations, offsets, strict=True)
+                ]
+            )
+            expected = np.asarray(self.cell_rates, dtype=np.float64).T @ np.asarray(
+                self.prepared.cell_exposure, dtype=np.float64
+            )
+            self.coefficients = _merged_rate_coefficients(
+                self.coefficients,
+                np.maximum(expected, RATE_EPS_HZ),
+                destination,
+                rate_floor=RATE_EPS_HZ,
+            ).astype(np.float32)
 
     def evaluate(self) -> None:
         """Run exact split-position E-step and record penalized & validation LL."""
         if not self.fitted:
             return
         # float32 log rates on the device, gathered there per spike block.
-        cell_log_rates = jnp.asarray(np.log(self.cell_rates))  # (n_cells, total_K)
+        # Removed components (adaptive_components) have rate 0.
+        with np.errstate(divide="ignore"):
+            cell_log_rates = jnp.asarray(np.log(self.cell_rates))  # (n_cells, total_K)
+        alive: list[np.ndarray | None] = (
+            list(self.alive) if self.adaptive is not None else [None] * len(self.fitted)
+        )
         offsets: list[slice] = []
         offset = 0
         for mixture in self.fitted:
@@ -2605,11 +3182,11 @@ class _EMRun:
             offset += mixture.n_components
         responsibilities: list[tuple[np.ndarray, np.ndarray]] = []
         spike_ll = 0.0
-        for mixture, spikes, maps in zip(
-            self.fitted, self.device_spikes, offsets, strict=True
+        for mixture, spikes, maps, is_component in zip(
+            self.fitted, self.device_spikes, offsets, alive, strict=True
         ):
             resp_l, resp_r, e_ll = _e_step_electrode(
-                spikes, mixture, cell_log_rates[:, maps]
+                spikes, mixture, cell_log_rates[:, maps], is_component
             )
             # Kept as float32 on the host: every use promotes them exactly to
             # float64, and converting first would double the transfer's cost.
@@ -2638,7 +3215,10 @@ class _EMRun:
             val_ll = 0.0
             for fit_idx, spikes in self._val_data["events"]:
                 _, _, e_vll = _e_step_electrode(
-                    spikes, self.fitted[fit_idx], cell_log_rates[:, offsets[fit_idx]]
+                    spikes,
+                    self.fitted[fit_idx],
+                    cell_log_rates[:, offsets[fit_idx]],
+                    alive[fit_idx],
                 )
                 val_ll += e_vll
             val_expected = float(
@@ -2725,6 +3305,9 @@ class _EMRun:
             )
         for fit_idx, electrode in enumerate(self.fitted_indices):
             self.mark_mixtures[electrode] = self.fitted[fit_idx]
+        self.iteration += 1
+        if self.adaptive is not None:
+            self._select_components(self.adaptive)
         self._fit_rate_maps(
             self._responsibilities,
             warm_start=True,
@@ -2912,6 +3495,10 @@ def fit_clusterless_probe_mixture_encoding_model(
     covariance_rank: int | None = None,
     tail_df: float | None = None,
     n_mark_components: int = 64,
+    adaptive_components: bool = False,
+    component_weight_concentration: float | None = None,
+    component_merge_noise_sd: float = 2.0,
+    min_component_spikes: float = 1.0,
     mark_weight_concentration: float | None = None,
     mark_reg_covar: float = DEFAULT_GMM_REG_COVAR,
     mark_fit_max_spikes: int = 20_000,
@@ -3010,7 +3597,64 @@ def fit_clusterless_probe_mixture_encoding_model(
         all at low detection thresholds, where there are many more spikes; on
         tetrodes 64 is enough. Fit time and memory grow roughly in proportion
         to the number of components, and components that no spikes claim are
-        left near-empty.
+        left near-empty. With ``adaptive_components`` it is the starting
+        number, which the fit only lowers.
+    adaptive_components : bool, optional
+        Choose each electrode's number of components from its marks, without
+        position, by default False (keep every component supported by at
+        least one spike). When True, after the initial fit and after every EM
+        iteration, each electrode (a) prunes components under a sparse
+        Dirichlet prior on its component weights
+        (``component_weight_concentration``, ``min_component_spikes``) and
+        (b) merges components whose means are closer than
+        ``component_merge_noise_sd`` noise standard deviations. A merge
+        replaces two components by the moment-matched Gaussian of their mark
+        densities and gives it the sum of their spike counts, whose rate map
+        the next GLM fit refits (intensities add, so the merged expected
+        count is the sum of the two). Spikes are never merged or dropped. The
+        prior only selects components: after EM the kept components' rate
+        maps are refit without it, so each map's expected count is its spike
+        count. Start from a larger ``n_mark_components`` than a fixed-K fit
+        would use. The
+        fit records the outcome in ``em_diagnostics["adaptive_components"]``:
+        per electrode, the initial and final number of components
+        (``n_initial_components``, ``n_components``; 0 for an electrode
+        without encoding spikes), the initial index of each final component
+        (``component_slots``), and the ``pruned`` components and ``merges``
+        (with their EM iteration, 0 for the initial fit, spike counts and
+        mean separations in noise SDs and in mark units) in order. The
+        training log likelihood is not monotone at iterations that prune or
+        merge, so the EM stopping rules skip those iterations.
+    component_weight_concentration : float or None, optional
+        Concentration ``alpha`` of the symmetric Dirichlet prior on each
+        electrode's component weights, used with ``adaptive_components``. The
+        MAP weight of component ``k`` is proportional to ``max(0, N_k + alpha
+        - 1)`` for its ``N_k`` spikes, so ``alpha < 1`` shrinks every
+        component by ``1 - alpha`` spikes each iteration and starves the
+        weakest; ``alpha = 1`` is no prior. By default None: ``alpha_k = 1 -
+        T_k / 2`` for the ``T_k`` free parameters of component ``k``'s mark
+        density (mean and covariance on its local support), the minimum
+        message length choice of Figueiredo & Jain (2002), under which a
+        component is kept only while it explains more spikes than half its
+        parameter count (an improper prior when ``T_k >= 2``; e.g. 76 spikes
+        for a full covariance on 16 contacts, 7 on a tetrode).
+    component_merge_noise_sd : float, optional
+        Merge threshold of ``adaptive_components``, in noise standard
+        deviations, by default 2.0; 0 disables merging. The separation of two
+        components is the length of their mean difference over all channels
+        in units of the recording noise: the Mahalanobis distance under the
+        measured ``noise_covariances`` when given (otherwise under the fitted
+        residual variance, or ``mark_reg_covar`` where components have
+        unconstrained full covariances and no residual variance is fitted).
+        Two noise-width clusters 2 SDs apart sum to a single-peaked density,
+        and a spike from one is closer to the other's mean about 16% of the
+        time, so the noise alone cannot show them as two units.
+    min_component_spikes : float, optional
+        Pruning threshold of ``adaptive_components``: a component is removed
+        once its MAP expected spike count ``N_k + alpha_k - 1`` falls below
+        this, by default 1.0. Components are removed weakest first, each
+        one's spikes reassigned before the next is judged, and every electrode
+        with encoding spikes keeps at least one component.
     mark_weight_concentration : float or None, optional
         Dirichlet-process concentration for initialization, by default None.
     mark_reg_covar : float, optional
@@ -3117,6 +3761,15 @@ def fit_clusterless_probe_mixture_encoding_model(
     if np.isnan(em_tol):
         msg = "em_tol must not be NaN"
         raise ValidationError(msg, got=repr(em_tol))
+    adaptive = (
+        _validate_adaptive_components(
+            component_weight_concentration,
+            component_merge_noise_sd,
+            min_component_spikes,
+        )
+        if adaptive_components
+        else None
+    )
 
     position_time = as_array(position_time)
     spike_times_raw = as_arrays(spike_times)
@@ -3228,6 +3881,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "n_rate_map_modes": n_rate_map_modes,
         "covariance_rank": covariance_rank,
         "mark_reg_covar": mark_reg_covar,
+        "adaptive": adaptive,
     }
 
     # Choose EM iteration count by blocked inner validation when requested.
@@ -3297,7 +3951,7 @@ def fit_clusterless_probe_mixture_encoding_model(
                 gains = [
                     r.train_log_likelihood[-1] - r.train_log_likelihood[-2]
                     for r in active_runs
-                    if len(r.train_log_likelihood) >= 2
+                    if len(r.train_log_likelihood) >= 2 and not r.structure_changed
                 ]
                 if stale >= em_patience or (gains and all(g < em_tol for g in gains)):
                     break
@@ -3318,6 +3972,7 @@ def fit_clusterless_probe_mixture_encoding_model(
             actual_iterations = iteration
             if (
                 em_validation_blocks == 0
+                and not full_run.structure_changed
                 and len(full_run.train_log_likelihood) >= 2
                 and (
                     full_run.train_log_likelihood[-1]
@@ -3335,11 +3990,24 @@ def fit_clusterless_probe_mixture_encoding_model(
                     )
                 break
 
+    if adaptive is not None and full_run.fitted:
+        # The prior chooses the components; the fitted rate maps are then the
+        # GLM's own fit to each kept component's spikes, so each map's expected
+        # count is its spike count and the summed intensity matches the data.
+        full_run._fit_rate_maps(
+            full_run._responsibilities,
+            warm_start=True,
+            max_steps=None,
+            warn=True,
+            apply_prior=False,
+        )
+
     # Prune dead components supported by fewer than _MIN_COMPONENT_SPIKES
     # (always retaining at least the strongest component per non-empty electrode).
     final_mixtures: list[ProbeMarkMixture | None] = []
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
+    component_slots: list[list[int]] = []
     first = 0
     fit_pos = 0
     for mixture in full_run.mark_mixtures:
@@ -3347,6 +4015,7 @@ def fit_clusterless_probe_mixture_encoding_model(
             final_mixtures.append(None)
             rate_coefficients.append(None)
             log_rate_maps.append(None)
+            component_slots.append([])
             continue
         k_count = mixture.n_components
         maps = slice(first, first + k_count)
@@ -3356,6 +4025,9 @@ def fit_clusterless_probe_mixture_encoding_model(
         fit_pos += 1
         counts = ev.left_share @ resp_l + ev.right_share @ resp_r
         keep = counts >= min(_MIN_COMPONENT_SPIKES, float(np.max(counts)))
+        if adaptive is not None:
+            keep &= full_run.alive[fit_pos - 1]
+        component_slots.append(np.flatnonzero(keep).tolist())
         if not np.all(keep):
             w_kept = mixture.weights[keep]
             w_kept = w_kept / np.sum(w_kept)
@@ -3391,6 +4063,28 @@ def fit_clusterless_probe_mixture_encoding_model(
     else:
         summed_gpi = np.zeros(len(interior_place_bin_centers), dtype=np.float32)
 
+    em_diagnostics: dict[str, Any] = {
+        "n_iterations": int(actual_iterations),
+        "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
+        "validation_log_likelihood": [float(v) for v in validation_trace],
+    }
+    if adaptive is not None:
+        records: list[dict[str, Any]] = [
+            {"n_initial_components": 0, "merges": [], "pruned": []}
+            for _ in final_mixtures
+        ]
+        for fit_idx, electrode in enumerate(full_run.fitted_indices):
+            records[electrode] = full_run.adaptive_records[fit_idx]
+        em_diagnostics["adaptive_components"] = {
+            "n_initial_components": [r["n_initial_components"] for r in records],
+            "n_components": [
+                0 if m is None else m.n_components for m in final_mixtures
+            ],
+            "component_slots": component_slots,
+            "pruned": [r["pruned"] for r in records],
+            "merges": [r["merges"] for r in records],
+        }
+
     return {
         "algorithm": "clusterless_probe_mixture",
         "environment": environment,
@@ -3407,11 +4101,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "disable_progress_bar": disable_progress_bar,
         "rate_units": "Hz",
         "encoding_exposure_seconds": float(exposure_weights.sum()),
-        "em_diagnostics": {
-            "n_iterations": int(actual_iterations),
-            "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
-            "validation_log_likelihood": [float(v) for v in validation_trace],
-        },
+        "em_diagnostics": em_diagnostics,
     }
 
 
