@@ -1044,8 +1044,13 @@ class TestNestedLimitAndJointEM:
         )
         np.testing.assert_allclose(prepared.penalty_matrix, expected, rtol=1e-12)
 
-    @pytest.mark.parametrize("use_noise_cov", [False, True])
-    def test_squarem_is_monotone_and_reaches_plain_em_objective(self, use_noise_cov):
+    @pytest.mark.parametrize(
+        ("use_noise_cov", "smoothness_length"),
+        [(False, None), (True, None), (False, 30.0)],
+    )
+    def test_squarem_is_monotone_and_reaches_plain_em_objective(
+        self, use_noise_cov, smoothness_length
+    ):
         rec = _make_dense_probe_recording(
             n_channels=12, n_units=4, duration=12.0, seed=2
         )
@@ -1058,6 +1063,7 @@ class TestNestedLimitAndJointEM:
             "n_em_iterations": 20,
             "em_validation_blocks": 0,
             "em_tol": -np.inf,
+            "log_rate_smoothness_length": smoothness_length,
             "disable_progress_bar": True,
         }
         data = (
