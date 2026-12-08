@@ -59,11 +59,29 @@ at position `x`, and `f(m | x)` is a Gaussian mixture over marks:
   intensity `mean_rate * p_gpi(x) / p_occupancy(x)` is the mark integral of
   `mean_rate * p_joint(x, m) / p_occupancy(x)`. The transforms test that process.
   Refit models trained before this correction to use a consistent process.
+- `clusterless_mark_glm` and `clusterless_probe_mixture`:
+  `lambda(x, m) = sum_k lambda_k(x) g_k(m)`, one Gaussian mark component
+  `g_k` per Poisson GLM rate map `lambda_k`, so `Lambda(x) = sum_k lambda_k(x)`
+  and `f(m | x)` weights the components by their rates at `x`. The rate maps
+  are evaluated at the position as the local likelihood evaluates them, and
+  for MDCI at the interior bins as stored by the fit. A probe mixture
+  component is Gaussian in the noise-whitened marks: on its contact support
+  with the fitted covariance, and around the silent-channel mean with the
+  shared noise variance on every other channel. In raw mark units that is one
+  full-covariance Gaussian, whose density includes the whitener's Jacobian, as
+  the decoder's does. With `tail_df` each component is a five-point Gaussian
+  scale mixture; the transforms support it only when every component spans
+  every channel (no `contact_positions`, or supports covering the shank), and
+  raise `ValidationError` otherwise, because heavy tails on local supports
+  scale each off-support channel separately and have no Gaussian-mixture CDF.
+  The transforms score every component: the fit's `max_candidate_components`
+  approximation does not integrate over marks to the ground intensity, so it
+  defines no marked point process to test.
 
 The transforms read which algorithm fitted the encoding model from its
-`algorithm` entry. `clusterless_mark_glm` and `clusterless_probe_mixture` are
-not supported: the transforms raise `ValueError` for them before reading the
-rest of the encoding model.
+`algorithm` entry. The checked intensity is the encoding model's: it leaves
+out the background `beta q(m)` that the decoder adds to every spike's
+intensity (`beta = RATE_EPS_HZ`, a fixed floor of 5e-13 Hz).
 
 All intensities and CDFs come from the stored encoding model, in float64
 NumPy and log space. Mixture weights stay in log space while the mixture is
@@ -312,6 +330,19 @@ from each fitted model with an independent implementation of its intensity.
   over bins. The tolerance is 5e-5 relative for the two KDE backends, whose
   stored occupancy is float32 with up to 2.9e-5 relative error, and 1e-6
   otherwise.
+- **Mark mixtures with GLM rate maps.**
+  `tests/model_checking/test_rate_map_mixture_gof.py` fits
+  `clusterless_mark_glm` and five `clusterless_probe_mixture` configurations
+  (unwhitened and whitened, with every component on all six channels and on
+  25 µm local supports, and with `tail_df=6`) on a simulated six-contact
+  shank. The model-checking intensity is each predict's: its component
+  Gaussians reproduce the mixture's float64 component log densities (relative
+  tolerance 1e-12), its bin intensities equal the non-local predict's spike
+  terms, and its rates at positions the local predict's (float32: absolute
+  tolerance 5e-5 in log intensity, relative 2e-6 in rate). Held-out spikes
+  drawn from the stored component parameters give every per-coordinate KS
+  p-value above 1e-3 under IRCM and MDCI; marks shifted by one noise standard
+  deviation and doubled rates give p < 1e-6.
 - **Conditioning.** `tests/model_checking/test_mark_calibration.py` checks the
   conditional mixture CDFs against closed forms and numerical quadrature,
   including a three-component full-covariance mixture over two position and
