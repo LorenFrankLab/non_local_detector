@@ -78,12 +78,68 @@ jobs:
           advanced-security: false
           annotations: true
 
+  # Whether the test matrix includes the slow tier: always outside pull
+  # requests; on a pull request with the full-ci label, or one that changes
+  # the numerical code listed below. A pull request's checkout is GitHub's
+  # merge of it into the base branch, so the merge commit's first parent is
+  # the base and the diff between them is what the pull request changes.
+  tiers:
+    name: Choose the test tiers
+    if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      slow: ${{ steps.choose.outputs.slow }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Choose whether the slow tier runs
+        id: choose
+        env:
+          EVENT: ${{ github.event_name }}
+          FULL_CI: ${{ contains(github.event.pull_request.labels.*.name, 'full-ci') }}
+        run: |
+          set -euo pipefail
+          # The modules CLAUDE.md lists under "When Numerical Validation is
+          # Required", the HMM modules beside core.py, and model checking.
+          numerical=(
+            src/non_local_detector/likelihoods/
+            src/non_local_detector/core.py
+            src/non_local_detector/checkpointed_inference.py
+            src/non_local_detector/transition_operators.py
+            src/non_local_detector/continuous_state_transitions.py
+            src/non_local_detector/discrete_state_transitions.py
+            src/non_local_detector/_transition_estimation.py
+            src/non_local_detector/initial_conditions.py
+            src/non_local_detector/model_checking/
+          )
+          if [ "$EVENT" != pull_request ]; then
+            slow=true reason="not a pull request"
+          elif [ "$FULL_CI" = true ]; then
+            slow=true reason="the full-ci label"
+          else
+            status=0
+            git diff --quiet HEAD^1 HEAD -- "${numerical[@]}" || status=$?
+            case "$status" in
+              0) slow=false reason="no numerical code changed" ;;
+              1) slow=true reason="numerical code changed" ;;
+              *) exit "$status" ;;
+            esac
+            git diff --name-only HEAD^1 HEAD -- "${numerical[@]}"
+          fi
+          echo "slow=${slow}" >> "$GITHUB_OUTPUT"
+          echo "Slow tier: ${slow} (${reason})" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # Each configuration runs the not-slow tests in four shards of whole test
   # files balanced by tests/shard_durations.json (pytest --shard, defined in
   # tests/conftest.py), and the slow tier (pytest -m slow) in one more job:
   # - pull requests: Python 3.13 locked, the lowest dependencies and the
   #   latest dependencies, the four shards only, with coverage from the
-  #   Python 3.13 locked jobs; the full-ci label adds the slow job;
+  #   Python 3.13 locked jobs; the full-ci label, or a change to numerical
+  #   code (the tiers job), adds the slow job;
   # - pushes to main and maint/*: the same three configurations with the slow
   #   job, and coverage from every Python 3.13 locked job on main;
   # - the weekly schedule, a manual dispatch and tags: every configuration
@@ -95,6 +151,7 @@ jobs:
   # weekly run.
   test:
     name: Test ${{ matrix.config.name }} (${{ matrix.part }})
+    needs: [tiers]
     if: github.event.action != 'labeled' || github.event.label.name == 'full-ci'
     runs-on: ${{ matrix.config.os }}
     timeout-minutes: 60
@@ -125,11 +182,10 @@ jobs:
           {"name": "latest dependencies", "deps": "latest", "python": "3.13", "os": "ubuntu-latest", "cache": true}
           ]') }}
         # Shards of the not-slow tier (pytest --shard I/N), and the slow tier
-        # everywhere except a pull request without the full-ci label.
+        # when the tiers job says so.
         part: >-
           ${{ fromJSON(
-          (github.event_name != 'pull_request'
-          || contains(github.event.pull_request.labels.*.name, 'full-ci'))
+          needs.tiers.outputs.slow == 'true'
           && '["1/4", "2/4", "3/4", "4/4", "slow"]'
           || '["1/4", "2/4", "3/4", "4/4"]') }}
     steps:

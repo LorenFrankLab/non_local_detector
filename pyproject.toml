@@ -240,9 +240,9 @@ filterwarnings = [
 # Per-test limit from pytest-timeout (in the test dependency group), locally and in CI.
 timeout = 900
 
-# Pull-request CI runs -m "not slow"; pushes to main, the weekly run and a
-# pull request labelled full-ci run everything too (CONTRIBUTING.md, "Test
-# tiers and shards").
+# Pull-request CI runs -m "not slow"; pushes to main, the weekly run, a pull
+# request labelled full-ci and one that changes numerical code run everything
+# too (CONTRIBUTING.md, "Test tiers and shards").
 markers = [
     "slow: off the pull-request tier: long statistical-recovery tests, compile-count and memory/workspace-budget guards, checks of the benchmark scripts, and the multi-device subprocess test. Deselect with -m \"not slow\".",
 ]
