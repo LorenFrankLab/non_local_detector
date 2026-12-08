@@ -150,3 +150,38 @@ computes this in `niresults.py`.
 - `out/sim/`: the simulation JSONs.
 - `out/runs`, `out/ce`, `out/params`: smoke outputs (tags `smoke`, `smoke_runner`).
 - `STOP_RULE.md`, `STATUS.md`.
+
+
+## Real-data verdict (added 2026-12-08, from the runner's scripted `out/RESULTS_DRAFT.md`, generated 08:26 PST)
+
+### Common-events and content tables
+
+nats/s, acausal, both split directions summed, probe_l10 judge; fixed reference = the stored A-restricted thr100 pca16 probe_l10 frozen-mark flat. Pooled = mean over available folds (95% interval: 10 s block bootstrap). 'ni' = the neural intensity; K=64 / K=128 = the stored pca16 probe_l10 fits at face value.
+
+### RS58 — ni_F2 (folds [0])
+
+| decoder | identity running | identity still | rate-adjusted full | rate-adj. full, running | raw full | count part |
+|---|---|---|---|---|---|---|
+| K=64 | 34.7 [22.2, 46.4] | 118.5 [82.5, 156.7] | 101.1 [70.1, 138.1] | 46.5 [32.6, 61.4] | 133.9 [92.9, 183.5] | 66.3 [48.5, 88.3] |
+| ni | 7.8 [-6.5, 21.5] | 111.0 [73.5, 150.9] | 84.1 [51.6, 122.6] | 18.9 [3.5, 36.0] | 110.6 [71.6, 157.3] | 60.2 [45.6, 78.5] |
+| K=128 | 37.5 [24.0, 49.9] | 122.5 [85.1, 162.1] | 104.4 [73.0, 141.9] | 49.4 [35.0, 65.0] | 137.3 [95.5, 188.7] | 66.3 [48.4, 88.4] |
+| **ni − K=64** | -26.9 [-32.8, -21.7] | -7.5 [-11.0, -3.9] | -17.0 [-21.0, -13.3] | -27.6 [-33.4, -22.4] | -23.3 [-28.4, -18.5] | -6.1 [-10.4, -2.4] |
+| **ni − K=128** | -29.7 [-35.7, -24.2] | -11.5 [-14.5, -8.4] | -20.3 [-24.5, -16.4] | -30.4 [-36.2, -25.1] | -26.7 [-32.8, -20.9] | -6.1 [-10.6, -2.4] |
+| K=128 − K=64 | +2.7 [-0.1, +5.6] | +4.0 [+2.0, +6.2] | +3.3 [+1.3, +5.4] | +2.8 [-0.1, +5.7] | +3.5 [+1.4, +5.6] | +0.0 [-0.5, +0.6] |
+
+Non-local content of the A-restricted decodes (K=64 events; support = B identity under K=64's posterior minus Local at the tracked position; churn = K=128 vs K=64):
+
+| decoder | P(NL) running | P(NL) still | P(NL) ripple | K=64 events | kept | lost supported | of which K=64 beats on B identity | lost unsupported | support lost (share) | NL MAP within 10 cm (median shift cm) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| ni | 0.762 | 0.484 | 0.821 | 953 | 898 (94.2%) | 23 | 19 | 32 | 146 (0.8%) | 57.9% (6.7) |
+| churn K=128 | 0.656 | 0.423 | 0.774 | 953 | 875 (91.8%) | 29 | 19 | 49 | 189 (1.0%) | 81.3% (3.0) |
+| K=64 | 0.647 | 0.431 | 0.776 | 953 | 953 (100.0%) | 0 | 0 | 0 | 0 (0.0%) | – |
+
+All-shank held-out decode, fold 0 (report only): info vs the K=64 frozen-mark flat 1438.4 (running 1974.8, still 1117.1); Local 709.6 (running 1352.5); cov95 0.535; MAP error 6.39 cm; P(NL) running 0.848, still 0.580.
+
+
+
+### Verdict against STOP_RULE.md (computed)
+
+- RS58 (folds [0]): identity running ni − K64 -26.9 [-32.8, -21.7]; rate-adjusted full -17.0 [-21.0, -13.3]; lost supported events 23 (churn 29), support share lost 0.8% (churn 1.0%). Conditions 1-4: False, False, False, True -> **FAIL**.
+- SFA03 CA1: not run.
