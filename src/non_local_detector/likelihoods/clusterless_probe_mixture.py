@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import time
 import warnings
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -60,6 +61,7 @@ from numpy.typing import ArrayLike
 from scipy.special import gammaincinv, logsumexp
 from threadpoolctl import threadpool_limits
 
+from non_local_detector._squarem import SquaremSteplength, squarem_cycle
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.encoding_time import (
     EncodingSupport,
@@ -2541,6 +2543,120 @@ def _contiguous_exposure_blocks(
     return masks if len(masks) >= 2 else []
 
 
+def _local_covariances(mixture: ProbeMarkMixture) -> np.ndarray:
+    """Each component's covariance on its padded local support, whitened units.
+
+    Returns
+    -------
+    covariances : np.ndarray, shape (n_components, c_loc, c_loc)
+        ``Psi^{1/2} ((I - Q Q^T) + Q diag(lam) Q^T) Psi^{1/2}`` on the valid
+        channels and the identity on padded slots.
+    """
+    basis = mixture.basis  # (K, c_loc, R); 0 on padded rows
+    standardized = np.einsum(
+        "kcr,kr,kdr->kcd", basis, mixture.basis_variances - 1.0, basis
+    ) + np.eye(mixture.local_width)
+    scale = np.where(
+        mixture.support_mask,
+        np.sqrt(mixture.noise_variance[mixture.support_indices]),
+        1.0,
+    )
+    return cast(np.ndarray, scale[:, :, None] * standardized * scale[:, None, :])
+
+
+def _mixture_vector_size(mixture: ProbeMarkMixture) -> int:
+    k, c_loc, c = mixture.n_components, mixture.local_width, mixture.n_channels
+    return k + k * c_loc + k * c_loc * (c_loc + 1) // 2 + 2 * c
+
+
+def _mixture_to_vector(mixture: ProbeMarkMixture) -> np.ndarray:
+    """Unconstrained coordinates of a mixture's fitted parameters.
+
+    Log weights, means, the log-Cholesky factor (log diagonal, strict lower
+    triangle) of each local covariance, log residual variances and the
+    silent-channel means.
+    """
+    chol = np.linalg.cholesky(_local_covariances(mixture))
+    rows, cols = np.tril_indices(mixture.local_width)
+    lower = chol[:, rows, cols]
+    on_diagonal = rows == cols
+    lower[:, on_diagonal] = np.log(lower[:, on_diagonal])
+    return np.concatenate(
+        [
+            np.log(mixture.weights),
+            mixture.means.ravel(),
+            lower.ravel(),
+            np.log(mixture.noise_variance),
+            mixture.background_mean,
+        ]
+    )
+
+
+def _vector_to_mixture(
+    vector: np.ndarray,
+    template: ProbeMarkMixture,
+    *,
+    covariance_rank: int | None,
+    mark_reg_covar: float,
+) -> ProbeMarkMixture:
+    """Inverse of ``_mixture_to_vector``, projected onto the model's constraints.
+
+    The weights are renormalized, the residual variances floored at
+    ``mark_reg_covar`` (without a noise whitener) and each covariance
+    re-factored by ``_eigendecompose_local_covariance`` with the mark M-step's
+    floor and rank, so any vector maps to a valid mixture.
+    """
+    k, c_loc, c = template.n_components, template.local_width, template.n_channels
+    n_tri = c_loc * (c_loc + 1) // 2
+    parts = np.split(
+        vector, np.cumsum([k, k * c_loc, k * n_tri, c])
+    )  # log weights, means, Cholesky, log psi, background mean
+    log_weights = parts[0] - np.max(parts[0])
+    weights = np.exp(log_weights) / np.sum(np.exp(log_weights))
+    is_unconstrained_full = template.all_full_support and (
+        covariance_rank is None or covariance_rank >= c
+    )
+    effective_reg = 1.0 if template.noise_whitener is not None else mark_reg_covar
+    if is_unconstrained_full:
+        # The mark M-step fixes Psi = I here (the floor sits on the covariance).
+        noise_variance = np.ones(c)
+    elif template.noise_whitener is None:
+        noise_variance = np.maximum(np.exp(parts[3]), mark_reg_covar)
+    else:
+        noise_variance = np.exp(parts[3])
+    rows, cols = np.tril_indices(c_loc)
+    lower = parts[2].reshape(k, n_tri).copy()
+    on_diagonal = rows == cols
+    lower[:, on_diagonal] = np.exp(lower[:, on_diagonal])
+    chol = np.zeros((k, c_loc, c_loc))
+    chol[:, rows, cols] = lower
+    covariances = chol @ np.swapaxes(chol, 1, 2)
+    floor = effective_reg if is_unconstrained_full or covariance_rank is None else None
+    basis = np.zeros_like(template.basis)
+    basis_variances = np.ones_like(template.basis_variances)
+    for comp in range(k):
+        mask = template.support_mask[comp]
+        channels = template.support_indices[comp, mask]
+        q_k, lam_k = _eigendecompose_local_covariance(
+            covariances[comp][np.ix_(mask, mask)],
+            noise_variance[channels],
+            covariance_rank=covariance_rank,
+            max_rank=template.basis_rank,
+            full_rank_floor=floor,
+        )
+        basis[comp, mask, :] = q_k
+        basis_variances[comp] = lam_k
+    return dataclasses.replace(
+        template,
+        weights=weights,
+        means=parts[1].reshape(k, c_loc),
+        basis=basis,
+        basis_variances=basis_variances,
+        noise_variance=noise_variance,
+        background_mean=parts[4],
+    )
+
+
 class _EMRun:
     """Lockstep generalized-EM state for one full or inner-validation fit.
 
@@ -2577,6 +2693,15 @@ class _EMRun:
     ) -> None:
         self.covariance_rank = covariance_rank
         self.mark_reg_covar = mark_reg_covar
+        # Generalized-EM / SQUAREM bookkeeping: the E-step (responsibilities,
+        # penalized LL) is valid until the parameters change.
+        self._e_step_valid = False
+        self._current_vector: np.ndarray | None = None
+        self._snapshots: list[tuple[np.ndarray, list[ProbeMarkMixture], Any]] = []
+        self._steplength = SquaremSteplength()
+        self.n_map_evaluations = 0
+        self.squarem_steplengths: list[float] = []
+        self.squarem_fallbacks = 0
         weight_sum = float(exposure_weights.sum())
         # With "reml" the prior is selected on the iteration-0 rate maps
         # (``start``); until then the basis carries the ridge.
@@ -2933,9 +3058,37 @@ class _EMRun:
         )
 
     def evaluate(self) -> None:
-        """Run exact split-position E-step and record penalized & validation LL."""
+        """Record the penalized & validation LL at the current parameters.
+
+        Runs the exact split-position E-step unless it already ran at them.
+        """
         if not self.fitted:
             return
+        if not self._e_step_valid:
+            self._e_step()
+        self.train_log_likelihood.append(
+            self._penalized_ll / max(self.total_spike_weight, 1.0)
+        )
+        if self._val_data is not None:
+            cell_log_rates, offsets = self._cell_log_rates
+            val_ll = 0.0
+            for fit_idx, spikes in self._val_data["events"]:
+                _, _, e_vll = _e_step_electrode(
+                    spikes, self.fitted[fit_idx], cell_log_rates[:, offsets[fit_idx]]
+                )
+                val_ll += e_vll
+            val_expected = float(
+                np.asarray(self.cell_rates, dtype=np.float64).sum(axis=1)
+                @ np.asarray(self._val_data["cell_exposure"], dtype=np.float64)
+            )
+            nats = val_ll - val_expected
+            self.validation_nats.append(nats)
+            self.validation_log_likelihood.append(
+                nats / max(float(self._val_data["spikes"]), 1.0)
+            )
+
+    def _e_step(self) -> None:
+        """Exact split-position E-step: responsibilities and penalized LL (nats)."""
         # float32 log rates on the device, gathered there per spike block.
         cell_log_rates = jnp.asarray(np.log(self.cell_rates))  # (n_cells, total_K)
         offsets: list[slice] = []
@@ -2996,27 +3149,103 @@ class _EMRun:
             @ np.asarray(self.prepared.cell_exposure, dtype=np.float64)
         )
         penalty = self.prepared.coefficient_penalty(self.coefficients)
-        penalized_ll = spike_ll - expected_count - penalty
-        self.train_log_likelihood.append(
-            penalized_ll / max(self.total_spike_weight, 1.0)
-        )
+        self._penalized_ll = spike_ll - expected_count - penalty
+        self._cell_log_rates = (cell_log_rates, offsets)
+        self._e_step_valid = True
 
-        if self._val_data is not None:
-            val_ll = 0.0
-            for fit_idx, spikes in self._val_data["events"]:
-                _, _, e_vll = _e_step_electrode(
-                    spikes, self.fitted[fit_idx], cell_log_rates[:, offsets[fit_idx]]
+    def parameters(self) -> np.ndarray:
+        """Return the run's parameters as one unconstrained float64 vector.
+
+        Each electrode's mixture (log weights, means, log-Cholesky factors of
+        the local covariances, log residual variances, silent-channel means)
+        followed by the rate-map coefficients. The vector of the current
+        state is cached, and the last few vectors' states are kept so that
+        ``set_parameters`` restores them exactly.
+        """
+        if self._current_vector is None:
+            vector = np.concatenate(
+                [_mixture_to_vector(m) for m in self.fitted]
+                + [np.asarray(self.coefficients, dtype=np.float64).ravel()]
+            )
+            self._current_vector = vector
+            self._snapshots = [
+                *self._snapshots[-2:],
+                (vector, list(self.fitted), self.coefficients),
+            ]
+        return self._current_vector
+
+    def set_parameters(self, vector: np.ndarray) -> None:
+        """Set the state from a ``parameters`` vector (e.g. an extrapolated one).
+
+        Covariances are projected onto the model's constraint set exactly as
+        the mark M-step does (eigenvalue floor or factor-analysis rank).
+        """
+        saved = next((s for s in self._snapshots if s[0] is vector), None)
+        if saved is not None:
+            _, fitted, coefficients = saved
+        else:
+            fitted = []
+            start = 0
+            for mixture in self.fitted:
+                size = _mixture_vector_size(mixture)
+                fitted.append(
+                    _vector_to_mixture(
+                        vector[start : start + size],
+                        mixture,
+                        covariance_rank=self.covariance_rank,
+                        mark_reg_covar=self.mark_reg_covar,
+                    )
                 )
-                val_ll += e_vll
-            val_expected = float(
-                np.asarray(self.cell_rates, dtype=np.float64).sum(axis=1)
-                @ np.asarray(self._val_data["cell_exposure"], dtype=np.float64)
-            )
-            nats = val_ll - val_expected
-            self.validation_nats.append(nats)
-            self.validation_log_likelihood.append(
-                nats / max(float(self._val_data["spikes"]), 1.0)
-            )
+                start += size
+            coefficients = vector[start:].reshape(self.coefficients.shape)
+            coefficients = coefficients.astype(self.coefficients.dtype)
+        self.fitted = fitted
+        for fit_idx, electrode in enumerate(self.fitted_indices):
+            self.mark_mixtures[electrode] = fitted[fit_idx]
+        self.coefficients = coefficients
+        coef = jnp.asarray(coefficients)
+        self.cell_rates = np.asarray(
+            glm_rates(self.prepared.emission_design_matrix, coef)
+        )
+        self.interior_rates = np.asarray(
+            glm_rates(self.prepared.emission_predict_matrix, coef)
+        )
+        self._current_vector = vector
+        self._e_step_valid = False
+
+    def _e_step_at(self, vector: np.ndarray) -> float:
+        """Penalized LL (nats) at ``vector``, leaving the state there, E-step done."""
+        if vector is not self._current_vector:
+            self.set_parameters(vector)
+        if not self._e_step_valid:
+            self._e_step()
+        return self._penalized_ll
+
+    def squarem_step(self, *, max_glm_steps: int) -> None:
+        """One SQUAREM cycle of the generalized-EM map, leaving the E-step done.
+
+        The map is ``step`` (warm-started, ``max_glm_steps`` GLM steps) from the
+        E-step at its input; the objective is the penalized training LL, which
+        the next map evaluation's E-step reuses.
+        """
+
+        def em_map(vector: np.ndarray) -> np.ndarray:
+            self._e_step_at(vector)
+            self.step(max_glm_steps=max_glm_steps, warn_glm=False)
+            return self.parameters()
+
+        start = self.parameters()
+        cycle = squarem_cycle(
+            start,
+            self._e_step_at(start),
+            em_map,
+            self._e_step_at,
+            self._steplength,
+            tol=0.0,
+        )
+        self._e_step_at(cycle.parameters)
+        self.squarem_steplengths.append(cycle.steplength)
+        self.squarem_fallbacks += int(not cycle.extrapolated)
 
     def _variance_floor(self, mixture: ProbeMarkMixture) -> float:
         """Smallest covariance eigenvalue of the device mark M-step."""
@@ -3102,6 +3331,9 @@ class _EMRun:
             max_steps=max_glm_steps,
             warn=warn_glm,
         )
+        self.n_map_evaluations += 1
+        self._current_vector = None
+        self._e_step_valid = False
 
 
 def _start_runs(runs: list[_EMRun]) -> None:
@@ -3414,9 +3646,11 @@ def fit_clusterless_probe_mixture_encoding_model(
     mark_random_state: int = 0,
     n_em_iterations: int = 100,
     em_validation_blocks: int = 4,
+    em_validation_runs: int | None = None,
     em_patience: int = 5,
     em_tol: float = 1e-4,
     em_glm_steps: int = 2,
+    em_acceleration: str | None = None,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     log_rate_smoothness_length: float | Literal["reml"] | None = None,
@@ -3534,6 +3768,12 @@ def fit_clusterless_probe_mixture_encoding_model(
         training gain per spike falls below ``em_tol``. With 1, or too little
         exposure to form 2 blocks, there is no inner validation either, and
         EM runs all ``n_em_iterations`` without early stopping.
+    em_validation_runs : int or None, optional
+        Experimental. Hold out only the first ``em_validation_runs`` of the
+        ``em_validation_blocks`` blocks, one inner-validation fit each, by
+        default None (every block). Each validation fit costs about one
+        full-data fit, so 1 cuts the inner validation's cost by
+        ``em_validation_blocks`` at the price of a noisier stopping choice.
     em_patience : int, optional
         Stop inner validation after this many consecutive iterations without
         validation improvement, by default 5.
@@ -3544,6 +3784,17 @@ def fit_clusterless_probe_mixture_encoding_model(
         Warm-started damped Newton steps per intermediate EM iteration, by
         default 2. Iteration 0 and the final EM iteration solve to full GLM
         convergence.
+    em_acceleration : {None, "squarem"}, optional
+        Experimental. None (default) runs plain generalized EM. ``"squarem"``
+        replaces each EM iteration by one SQUAREM cycle (Varadhan & Roland,
+        2008; S3 steplength with the R ``SQUAREM`` package's monotonicity
+        safeguard): two EM map evaluations, an extrapolation in unconstrained
+        coordinates (log weights, log-Cholesky covariances, log residual
+        variances, rate-map coefficients) projected onto the model's
+        constraints, and one stabilizing map evaluation. Inner validation and
+        ``em_tol`` then count cycles, ``n_em_iterations`` bounds each run's
+        map evaluations, and the full-data run ends with one EM step that
+        solves the rate maps to full GLM convergence.
     emission_knot_spacing : float, optional
         Requested spacing of rate-map spline knots in position units, by
         default ``sqrt(12.5) * 2``.
@@ -3635,6 +3886,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     em_validation_blocks = _validate_nonnegative_int(
         "em_validation_blocks", em_validation_blocks
     )
+    validate_positive_int("em_validation_runs", em_validation_runs, allow_none=True)
     if not (np.isfinite(mark_reg_covar) and mark_reg_covar > 0.0):
         msg = "mark_reg_covar must be finite and positive"
         raise ValidationError(msg, expected="> 0", got=repr(mark_reg_covar))
@@ -3644,6 +3896,12 @@ def fit_clusterless_probe_mixture_encoding_model(
     if np.isnan(em_tol):
         msg = "em_tol must not be NaN"
         raise ValidationError(msg, got=repr(em_tol))
+    if em_acceleration not in (None, "squarem"):
+        msg = "em_acceleration must be None or 'squarem'"
+        raise ValidationError(
+            msg, expected="None or 'squarem'", got=repr(em_acceleration)
+        )
+    accelerate = em_acceleration == "squarem"
 
     position_time = as_array(position_time)
     spike_times_raw = as_arrays(spike_times)
@@ -3768,6 +4026,7 @@ def fit_clusterless_probe_mixture_encoding_model(
             exposure_weights, em_validation_blocks
         )
         if len(block_masks) >= 2:
+            block_masks = block_masks[:em_validation_runs]
             val_runs = [
                 _EMRun(
                     **run_common,
@@ -3793,6 +4052,9 @@ def fit_clusterless_probe_mixture_encoding_model(
         validation=None,
     )
     _start_runs([*val_runs, full_run])
+    em_start = time.perf_counter()
+    validation_seconds: list[float] = []
+    active_runs: list[_EMRun] = []
     if val_runs:
         active_runs = [r for r in val_runs if r.fitted]
         if active_runs:
@@ -3808,15 +4070,25 @@ def fit_clusterless_probe_mixture_encoding_model(
             )
             pooled0 = sum(r.validation_nats[-1] for r in active_runs)
             validation_trace.append(pooled0 / pooled_spikes)
+            validation_seconds.append(time.perf_counter() - em_start)
             best_iter = 0
             best_val = pooled0
             stale = 0
             for iteration in range(1, n_em_iterations + 1):
+                if (
+                    accelerate
+                    and max(r.n_map_evaluations for r in active_runs) >= n_em_iterations
+                ):
+                    break
                 for run in active_runs:
-                    run.step(max_glm_steps=em_glm_steps, warn_glm=False)
+                    if accelerate:
+                        run.squarem_step(max_glm_steps=em_glm_steps)
+                    else:
+                        run.step(max_glm_steps=em_glm_steps, warn_glm=False)
                     run.evaluate()
                 pooled = sum(r.validation_nats[-1] for r in active_runs)
                 validation_trace.append(pooled / pooled_spikes)
+                validation_seconds.append(time.perf_counter() - em_start)
                 if pooled > best_val + 1e-9:
                     best_val = pooled
                     best_iter = iteration
@@ -3835,8 +4107,35 @@ def fit_clusterless_probe_mixture_encoding_model(
             chosen_iterations = 0
 
     actual_iterations = 0
-    if full_run.fitted:
+    full_start = time.perf_counter()
+    train_seconds: list[float] = []
+    if full_run.fitted and accelerate:
         full_run.evaluate()
+        train_seconds.append(time.perf_counter() - full_start)
+        while (
+            actual_iterations < chosen_iterations
+            if val_runs
+            else full_run.n_map_evaluations < n_em_iterations
+        ):
+            full_run.squarem_step(max_glm_steps=em_glm_steps)
+            full_run.evaluate()
+            train_seconds.append(time.perf_counter() - full_start)
+            actual_iterations += 1
+            if (
+                em_validation_blocks == 0
+                and full_run.train_log_likelihood[-1]
+                - full_run.train_log_likelihood[-2]
+                < em_tol
+            ):
+                break
+        if actual_iterations > 0:
+            # Solve the rate maps to full GLM convergence at the final E-step.
+            full_run.step(max_glm_steps=None, warn_glm=True)
+            full_run.evaluate()
+            train_seconds.append(time.perf_counter() - full_start)
+    elif full_run.fitted:
+        full_run.evaluate()
+        train_seconds.append(time.perf_counter() - full_start)
         for iteration in range(1, chosen_iterations + 1):
             is_last = iteration == chosen_iterations
             full_run.step(
@@ -3844,6 +4143,7 @@ def fit_clusterless_probe_mixture_encoding_model(
                 warn_glm=is_last,
             )
             full_run.evaluate()
+            train_seconds.append(time.perf_counter() - full_start)
             actual_iterations = iteration
             if (
                 em_validation_blocks == 0
@@ -3922,6 +4222,24 @@ def fit_clusterless_probe_mixture_encoding_model(
         "n_iterations": int(actual_iterations),
         "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
         "validation_log_likelihood": [float(v) for v in validation_trace],
+        "acceleration": em_acceleration,
+        "n_map_evaluations": int(full_run.n_map_evaluations),
+        "train_seconds": train_seconds,
+        "validation_seconds": validation_seconds,
+        "validation_runs": [
+            {
+                "n_map_evaluations": int(r.n_map_evaluations),
+                "train_log_likelihood": [float(v) for v in r.train_log_likelihood],
+                "validation_log_likelihood": [
+                    float(v) for v in r.validation_log_likelihood
+                ],
+                "squarem_steplengths": r.squarem_steplengths,
+                "squarem_fallbacks": r.squarem_fallbacks,
+            }
+            for r in active_runs
+        ],
+        "squarem_steplengths": full_run.squarem_steplengths,
+        "squarem_fallbacks": full_run.squarem_fallbacks,
     }
     if full_run.log_rate_prior_selection is not None:
         em_diagnostics["log_rate_prior_selection"] = (
