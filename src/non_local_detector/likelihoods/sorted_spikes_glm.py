@@ -67,7 +67,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from typing import Any, Literal, cast, get_args
+from typing import Any, Literal, NamedTuple, cast, get_args
 
 import jax
 import jax.numpy as jnp
@@ -97,6 +97,7 @@ from non_local_detector.likelihoods.common import (
     concatenate_row_blocks,
     environment_grid_fingerprint,
     get_position_at_time,
+    pad_rows,
     poisson_row_log_likelihood,
     prepare_decode_rows,
     require_position,
@@ -128,27 +129,104 @@ __all__ = [
 ]
 
 
+class StencilDesign(NamedTuple):
+    """An eigenmode basis at positions, as grid values and interpolation stencils.
+
+    Stands in for the design matrix ``combine_stencil(grid_values, indices,
+    weights)`` without forming it: a linear function of the basis is evaluated
+    at the grid bins and combined with each position's stencil.
+
+    Attributes
+    ----------
+    grid_values : jax.Array, shape (n_grid_bins, n_basis)
+        ``EigenmodeBasis.grid_values()``.
+    indices : jax.Array of int, shape (n_rows, n_corners)
+        Full flat grid bins of each position's stencil.
+    weights : jax.Array, shape (n_rows, n_corners)
+        Their weights; zero on padded rows.
+    """
+
+    grid_values: jax.Array
+    indices: jax.Array
+    weights: jax.Array
+
+
+def rate_map_design(
+    design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
+    position: np.ndarray,
+    n_rows: int | None = None,
+    dtype: Any = None,
+) -> "jax.Array | StencilDesign":
+    """Evaluate the rate-map basis at positions, for ``glm_rates``.
+
+    An eigenmode basis gives its grid values and the positions' interpolation
+    stencils; any other basis gives its design matrix,
+    ``make_spline_predict_matrix``.
+
+    Parameters
+    ----------
+    design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        The encoding model's ``emission_design_info``.
+    position : np.ndarray, shape (n_positions, n_position_dims)
+        Positions.
+    n_rows : int, optional
+        Rows of the result, at least ``n_positions``; rows past the positions
+        are zero, so their linear predictor is zero. Default ``n_positions``.
+    dtype : dtype, optional
+        Float type of the values; JAX's default float type by default.
+
+    Returns
+    -------
+    design : jax.Array, shape (n_rows, n_basis), or StencilDesign
+    """
+    n_rows = len(position) if n_rows is None else n_rows
+    if isinstance(design_info, EigenmodeBasis):
+        indices, weights = design_info.interpolation_stencil(position)
+        return StencilDesign(
+            jnp.asarray(design_info.grid_values(), dtype=dtype),
+            jnp.asarray(pad_rows(indices, n_rows)),
+            jnp.asarray(pad_rows(weights, n_rows), dtype=dtype),
+        )
+    return jnp.asarray(
+        pad_rows(make_spline_predict_matrix(design_info, position), n_rows),
+        dtype=dtype,
+    )
+
+
 @jax.jit
-def glm_rates(design: jax.Array, coefficients: jax.Array) -> jax.Array:
+def glm_rates(
+    design: "jax.Array | StencilDesign", coefficients: jax.Array
+) -> jax.Array:
     """Floored rates at each design row, as the local likelihood computes them.
 
     Parameters
     ----------
-    design : jax.Array, shape (n_rows, n_basis)
-        Design matrix.
+    design : jax.Array, shape (n_rows, n_basis), or StencilDesign
+        Design matrix, or an eigenmode basis at the rows' positions
+        (``rate_map_design``), whose linear predictor is the grid bins'
+        combined with each row's stencil in corner order.
     coefficients : jax.Array, shape (n_cells, n_basis)
         Fitted GLM coefficients for each cell.
 
     Returns
     -------
     rates : jax.Array, shape (n_rows, n_cells)
-        Hz. The product requests HIGHEST precision, so CUDA does not use TF32
+        Hz. The products request HIGHEST precision, so CUDA does not use TF32
         and non-local place fields agree with the local rates.
     """
-    rate = jnp.exp(
-        jnp.matmul(design, coefficients.T, precision=jax.lax.Precision.HIGHEST)
-    )
-    return jnp.clip(rate, min=RATE_EPS_HZ, max=None)
+    if isinstance(design, StencilDesign):
+        grid = jnp.matmul(
+            design.grid_values, coefficients.T, precision=jax.lax.Precision.HIGHEST
+        )
+        linear = jnp.zeros((design.indices.shape[0], grid.shape[1]), grid.dtype)
+        for corner in range(design.indices.shape[1]):
+            linear = (
+                linear
+                + grid[design.indices[:, corner]] * design.weights[:, corner, None]
+            )
+    else:
+        linear = jnp.matmul(design, coefficients.T, precision=jax.lax.Precision.HIGHEST)
+    return jnp.clip(jnp.exp(linear), min=RATE_EPS_HZ, max=None)
 
 
 @jax.jit
