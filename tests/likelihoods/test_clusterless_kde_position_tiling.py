@@ -10,8 +10,6 @@ from tests.likelihoods._kde_reference import (
 )
 from tests.likelihoods.conftest import realistic_log_background
 
-pytestmark = pytest.mark.unit
-
 POSITION_STD = np.array([3.0])
 
 

@@ -21,8 +21,6 @@ from non_local_detector.likelihoods.clusterless_gmm import (
 )
 from tests.likelihoods.conftest import training_mark_references
 
-pytestmark = pytest.mark.unit
-
 
 def _mark_reference(position_time, spike_times, spike_features, weights=None):
     """Mark references from the training spikes, as a detector fits them."""

@@ -48,7 +48,6 @@ def fitted_local():
     return _local_detector().fit(time, position, spike_times), time, position
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", ["fit", "fit_encoding_model"])
 @pytest.mark.parametrize(
     "is_training",
@@ -71,7 +70,6 @@ def test_malformed_is_training_is_rejected(method, is_training):
         getattr(detector, method)(time, position, spike_times, is_training=is_training)
 
 
-@pytest.mark.unit
 def test_column_is_training_hint_suggests_ravel():
     time, position, spike_times = toy_recording()
     with pytest.raises(ValidationError, match=r"ravel"):
@@ -83,7 +81,6 @@ def test_column_is_training_hint_suggests_ravel():
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("dtype", [np.int64, np.uint8])
 def test_zero_one_integer_is_training_matches_boolean(dtype):
     time, position, spike_times = toy_recording()
@@ -97,7 +94,6 @@ def test_zero_one_integer_is_training_matches_boolean(dtype):
     np.testing.assert_array_equal(int_model["place_fields"], bool_model["place_fields"])
 
 
-@pytest.mark.unit
 def test_list_is_training_matches_array():
     time, position, spike_times = toy_recording()
     mask = np.arange(TOY_N_TIME) < TOY_N_TIME // 2
@@ -112,7 +108,6 @@ def test_list_is_training_matches_array():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("name", "labels", "match"),
     [
@@ -137,7 +132,6 @@ def test_malformed_labels_are_rejected_before_fitting(name, labels, match):
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.unit
 def test_list_environment_labels_match_array():
     time, position, spike_times = toy_recording()
     labels = [""] * TOY_N_TIME
@@ -154,14 +148,12 @@ def test_list_environment_labels_match_array():
     )
 
 
-@pytest.mark.unit
 def test_fit_rejects_position_without_one_row_per_sample():
     time, position, spike_times = toy_recording()
     with pytest.raises(ValidationError, match="one row per position_time sample"):
         toy_sorted_decoder().fit(time, position[:-1], spike_times)
 
 
-@pytest.mark.unit
 def test_fit_accepts_list_position():
     time, position, spike_times = toy_recording()
     from_array = toy_sorted_decoder().fit(time, position, spike_times)
@@ -173,7 +165,6 @@ def test_fit_accepts_list_position():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", ["predict", "most_likely_sequence"])
 def test_decode_accepts_list_position(fitted_local, method):
     detector, time, position = fitted_local
@@ -196,7 +187,6 @@ def test_decode_accepts_list_position(fitted_local, method):
         pd.testing.assert_frame_equal(actual, expected)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", ["predict", "most_likely_sequence"])
 def test_decode_requires_position_time_with_position(fitted_local, method):
     detector, _, position = fitted_local
@@ -205,7 +195,6 @@ def test_decode_requires_position_time_with_position(fitted_local, method):
         getattr(detector, method)(spike_times, time_edges=EDGES, position=position)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", ["predict", "most_likely_sequence"])
 def test_decode_rejects_position_without_one_row_per_sample(fitted_local, method):
     detector, time, position = fitted_local
@@ -216,7 +205,6 @@ def test_decode_rejects_position_without_one_row_per_sample(fitted_local, method
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("string", "expected"),
     [
@@ -236,7 +224,6 @@ def test_return_outputs_string_and_list_forms_agree(string, expected):
     assert _normalize_return_outputs({string}) == expected
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("arguments", "message"),
     [
@@ -273,7 +260,6 @@ def test_inference_argument_conflicts_raise_validation_error(arguments, message)
         _validate_inference_arguments(**settings)
 
 
-@pytest.mark.unit
 def test_direct_log_likelihood_accepts_list_position(fitted_local):
     detector, time, position = fitted_local
     _, _, spike_times = toy_recording()
@@ -286,7 +272,6 @@ def test_direct_log_likelihood_accepts_list_position(fitted_local):
     np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
 
 
-@pytest.mark.unit
 def test_direct_log_likelihood_rejects_position_without_position_time(fitted_local):
     detector, _, position = fitted_local
     _, _, spike_times = toy_recording()
@@ -309,7 +294,6 @@ def _clusterless_decoder():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", ["fit", "fit_encoding_model"])
 @pytest.mark.parametrize(
     ("name", "value", "match"),
@@ -337,7 +321,6 @@ def test_clusterless_fit_rejects_malformed_inputs(method, name, value, match):
         _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.unit
 def test_clusterless_fit_accepts_list_inputs():
     time, position, spike_times, features = _clusterless_recording()
     mask = np.arange(TOY_N_TIME) < TOY_N_TIME // 2
@@ -359,7 +342,6 @@ def test_clusterless_fit_accepts_list_inputs():
     )
 
 
-@pytest.mark.unit
 def test_estimate_parameters_rejects_malformed_inputs_before_fitting(monkeypatch):
     time, position, spike_times = toy_recording()
     detector = toy_sorted_decoder().fit(time, position, spike_times)
@@ -383,7 +365,6 @@ def test_estimate_parameters_rejects_malformed_inputs_before_fitting(monkeypatch
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.unit
 # max_iter=1 is a speed cap, so EM stops before convergence.
 @em_stops_at_max_iter
 def test_estimate_parameters_accepts_list_inputs():
@@ -405,7 +386,6 @@ def test_estimate_parameters_accepts_list_inputs():
 N_BINS = len(EDGES) - 1
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "method",
     [
@@ -446,7 +426,6 @@ def test_malformed_is_missing_is_rejected(fitted_local, method, is_missing):
         getattr(detector, method)(*call, **arguments)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", ["predict", "compute_log_likelihood"])
 def test_zero_one_integer_is_missing_matches_boolean(fitted_local, method):
     detector, time, position = fitted_local

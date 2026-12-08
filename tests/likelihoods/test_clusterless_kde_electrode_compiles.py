@@ -16,8 +16,6 @@ from non_local_detector.likelihoods.common import (
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from tests.likelihoods.conftest import count_compilations
 
-pytestmark = pytest.mark.unit
-
 ELECTRODE_COUNTS = (8, 40)
 
 
@@ -83,12 +81,14 @@ def predict(data, is_local, row_slice=None, spike_time_order=None, **policy):
     )
 
 
+@pytest.mark.slow
 def test_recording_electrodes_span_many_padded_sizes():
     _, _, spike_times, marks, _ = recording(ELECTRODE_COUNTS[-1])
     assert len({padded_sample_count(len(times)) for times in spike_times}) >= 20
     assert {m.shape[1] for m in marks} == {2, 4}
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("is_local", [False, True], ids=["non-local", "local"])
 def test_marked_kernels_compile_independent_of_electrode_count(is_local):
     """A decode compiles its marked kernels the same few times for 8 and 40
@@ -103,6 +103,7 @@ def test_marked_kernels_compile_independent_of_electrode_count(is_local):
     assert counts[0] == counts[1] <= 2, counts
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize(
     ("is_local", "policy"),
     [

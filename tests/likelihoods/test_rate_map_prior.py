@@ -72,7 +72,6 @@ def _penalty_of(function, basis, environment, points, length):
     return float(coefficients @ penalty @ coefficients)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n_dims", [1, 2])
 def test_linear_function_penalty_matches_closed_form(n_dims):
     """For f = x / L on [0, L]^d the spline part is f - 1/2 (the columns are
@@ -97,7 +96,6 @@ def test_linear_function_penalty_matches_closed_form(n_dims):
     np.testing.assert_allclose(measured, expected, rtol=1e-8)
 
 
-@pytest.mark.unit
 def test_penalty_matches_brute_force_quadrature_1d():
     """Against finite-difference derivatives and the trapezoid rule on a
     0.0005 cm grid (accurate to about 1e-7 here), the 1-D tensor-spline
@@ -146,7 +144,6 @@ def _corner_track(bin_size):
     ).fit_place_grid()
 
 
-@pytest.mark.unit
 def test_track_graph_penalty_sums_each_edge_brute_force():
     """On a track graph the penalty integrates along every edge (a junction
     shares the value, not the derivatives, of the branches meeting there)."""
@@ -185,7 +182,6 @@ _FUNCTIONS_1D = {
 }
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("name", list(_FUNCTIONS_1D))
 def test_penalty_does_not_depend_on_bin_size_1d(name):
     """The penalty of a fixed function changes by less than 1e-3 between
@@ -201,7 +197,6 @@ def test_penalty_does_not_depend_on_bin_size_1d(name):
     np.testing.assert_allclose(penalties, penalties[0], rtol=1e-3)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "function",
     [
@@ -221,7 +216,6 @@ def test_penalty_does_not_depend_on_bin_size_2d(function):
     np.testing.assert_allclose(penalties, penalties[0], rtol=1e-3)
 
 
-@pytest.mark.unit
 def test_track_graph_penalty_does_not_depend_on_bin_size():
     penalties = [
         rate_map_prior.log_rate_prior_smoothness_penalty(
@@ -237,7 +231,6 @@ def _matern_correlation(distance, nu, length):
     return 2.0 ** (1.0 - nu) / gamma(nu) * scaled**nu * kv(nu, scaled)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("n_dims", "extent", "knot_spacing", "length", "x", "y", "rtol"),
     [
@@ -285,7 +278,6 @@ def _fine_knot_recording():
     return time, position[:, np.newaxis], spike_times, rate
 
 
-@pytest.mark.integration
 def test_knots_finer_than_bins_stay_bounded():
     """With 1.5 cm knots and 5 cm bins (67 coefficients, 20 bins) the prior
     still reaches the spline between bin centers: coefficients stay as small
@@ -328,7 +320,6 @@ def test_knots_finer_than_bins_stay_bounded():
         assert np.max(error) < 2.0
 
 
-@pytest.mark.integration
 def test_field_at_a_track_end_does_not_depend_on_bin_size():
     """A field peaked just past a track end fits the same rates with 4 cm and
     0.25 cm bins under the prior."""
@@ -363,7 +354,6 @@ def test_field_at_a_track_end_does_not_depend_on_bin_size():
     np.testing.assert_allclose(rates[1], rates[0], rtol=1e-3)
 
 
-@pytest.mark.unit
 def test_penalty_is_unit_invariant():
     """Rescaling positions and the length scale together leaves the penalty
     unchanged (cm against m)."""
@@ -382,7 +372,6 @@ def test_penalty_is_unit_invariant():
     )
 
 
-@pytest.mark.unit
 def test_penalty_ignores_bins_outside_the_interior():
     """The integral covers only interior bins: removing half of the arena
     from the interior removes its part of the penalty."""
@@ -405,7 +394,6 @@ def test_penalty_ignores_bins_outside_the_interior():
     assert gap.max() > 0.1 * np.max(np.abs(p_full))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "value",
     [5, 5.0, np.float32(5.0), np.int64(5), np.array(5.0), jnp.asarray(5.0)],
@@ -415,7 +403,6 @@ def test_smoothness_length_accepts_real_scalars(value):
     assert rate_map_prior.validate_smoothness_length(value) == 5.0
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "value",
     [True, np.array(True), "5", np.array([5.0]), 0.0, -1.0, np.inf, np.nan],
@@ -464,7 +451,6 @@ def _matern_fields(grid, n_fields, length, sigma, rng):
     return factor @ rng.standard_normal((len(grid), n_fields))
 
 
-@pytest.mark.integration
 def test_reml_recovers_the_smoothness_of_matern_fields():
     """Ten cells whose log-rates are independent draws of a 1-D Matern field
     (l = 10 cm, sigma = 1) over a 200 cm track, sampled for 600 s: with the
@@ -547,7 +533,6 @@ def _unvisited_peak(fit, length=None, smoothness_std=None):
     return float(np.exp(predict @ coefficients[0])[unvisited].max())
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
 def test_unvisited_bins_stay_near_the_ridge_fit(rate_map_basis):
     """One 9 cm, 10 Hz field in a 50 cm box sampled for 60 s along a path that
@@ -597,7 +582,6 @@ def test_unvisited_bins_stay_near_the_ridge_fit(rate_map_basis):
     assert np.median(reml) < 1.25 * max(float(np.median(ridge)), true_peak)
 
 
-@pytest.mark.integration
 def test_reml_predicts_held_out_spikes_better_than_fixed_choices():
     """Ten cells with 9 cm fields in the sparsely sampled 50 cm box: the REML
     choice predicts a second 60 s of the path at least as well as the ridge and
@@ -641,7 +625,6 @@ def test_reml_predicts_held_out_spikes_better_than_fixed_choices():
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("model", ["sorted_spikes_glm", "clusterless_mark_glm"])
 def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
     """``log_rate_smoothness_length="reml"`` fits exactly what passing the
@@ -699,7 +682,6 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
         np.testing.assert_array_equal(a, b)
 
 
-@pytest.mark.unit
 def test_reml_option_is_checked():
     environment = _grid(100.0, 5.0)
     position = np.linspace(0.0, 100.0, 200)[:, np.newaxis]
@@ -735,7 +717,6 @@ def test_reml_option_is_checked():
             )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("basis_kind", ["spline", "eigenmodes"])
 def test_penalty_is_the_ridge_plus_the_smoothness_prior(basis_kind):
     """The fits' penalty is the ridge they use without the smoothness prior,

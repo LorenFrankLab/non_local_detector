@@ -49,7 +49,6 @@ from non_local_detector.models.base import ClusterlessDetector
 from tests.models._helpers import ALGORITHMS, _decoder, type_violations
 
 pytestmark = [
-    pytest.mark.unit,
     # The mark GLM initializes its mixture with k-means, which can find fewer
     # distinct points than components on the tiny recording.
     pytest.mark.filterwarnings(

@@ -39,7 +39,6 @@ ALL_MODEL_CLASSES = [
 ]
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("model_cls", ALL_MODEL_CLASSES, ids=lambda c: c.__name__)
 def test_default_initial_conditions_are_positive_distributions(model_cls):
     initial_conditions = model_cls().discrete_initial_conditions
@@ -47,7 +46,6 @@ def test_default_initial_conditions_are_positive_distributions(model_cls):
     np.testing.assert_allclose(initial_conditions.sum(), 1.0, rtol=1e-12)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "model_cls",
     [
@@ -68,7 +66,6 @@ def test_default_starts_one_transition_after_nominal_start(model_cls):
     )
 
 
-@pytest.mark.integration
 def test_default_conditional_non_local_posterior_is_finite(sorted_sim):
     """With no zero-probability start state, the posterior given a non-local
     state is defined at the first bin too."""
@@ -86,7 +83,6 @@ def test_default_conditional_non_local_posterior_is_finite(sorted_sim):
     np.testing.assert_allclose(posterior.sum(axis=1), 1.0, rtol=1e-5)
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 def test_em_keeps_the_default_start(sorted_sim):
     """EM does not estimate the starting probabilities, so every state keeps

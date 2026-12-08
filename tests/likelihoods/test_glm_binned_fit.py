@@ -19,8 +19,6 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def test_aggregation_preserves_totals_and_weights_positions():
     rng = np.random.default_rng(0)
@@ -53,6 +51,7 @@ def test_aggregation_never_mixes_regions():
     np.testing.assert_allclose(np.sort(mean_position.ravel()), [4.95, 5.075])
 
 
+@pytest.mark.slow
 def test_binned_fit_is_as_close_to_the_truth_as_the_per_sample_fit():
     rng = np.random.default_rng(0)
     dt, n_time, span = 0.002, 75_000, 78.0

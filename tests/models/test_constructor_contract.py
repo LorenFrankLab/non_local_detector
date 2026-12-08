@@ -21,21 +21,18 @@ REFERENCE = Path(__file__).parent / "data" / "default_get_params_reference.json"
 ALL_MODELS = [getattr(models, name) for name in models.__all__]
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("model_cls", ALL_MODELS, ids=lambda cls: cls.__name__)
 def test_positional_construction_raises(model_cls):
     with pytest.raises(TypeError, match="positional"):
         model_cls(None)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("model_cls", ALL_MODELS, ids=lambda cls: cls.__name__)
 def test_default_model_repr_lists_no_parameters(model_cls):
     """The resolved default states and transitions are not shown as changes."""
     assert repr(model_cls()) == f"{model_cls.__name__}()"
 
 
-@pytest.mark.unit
 def test_repr_lists_only_changed_parameters():
     detector = NonLocalSortedSpikesDetector(
         sampling_frequency=1500.0, no_spike_rate=1e-8
@@ -45,7 +42,6 @@ def test_repr_lists_only_changed_parameters():
     )
 
 
-@pytest.mark.unit
 def test_long_repr_puts_one_parameter_per_line():
     environment = Environment(place_bin_size=5.0)
     detector = NonLocalSortedSpikesDetector(
@@ -59,7 +55,6 @@ def test_long_repr_puts_one_parameter_per_line():
     )
 
 
-@pytest.mark.unit
 def test_repr_of_a_model_with_required_parameters_shows_them():
     """A family base class has no defaults for its state space: every
     required parameter is shown, and an optional one only when changed."""
@@ -70,12 +65,10 @@ def test_repr_of_a_model_with_required_parameters_shows_them():
     assert "no_spike_rate=" not in repr(_base_detector())
 
 
-@pytest.mark.unit
 def test_discrete_repr_has_no_address():
     assert repr(Discrete()) == "Discrete()"
 
 
-@pytest.mark.unit
 def test_base_detectors_are_keyword_only():
     from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
 
@@ -92,7 +85,6 @@ def _simulated_data():
     return time, position, spike_times
 
 
-@pytest.mark.unit
 class TestSetParams:
     def test_single_environment_is_normalized_and_fits(self):
         time, position, spike_times = _simulated_data()
@@ -207,7 +199,6 @@ class TestSetParams:
         assert model.get_params(deep=False).keys() == original.keys()
 
 
-@pytest.mark.unit
 def test_multi_environment_classifier_normalizes_environments_to_a_tuple():
     environments = [
         Environment(environment_name="env1"),
@@ -263,7 +254,6 @@ def _config_repr(value):
     return repr(value)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("model_cls", ALL_MODELS, ids=lambda cls: cls.__name__)
 def test_default_get_params_matches_reference(model_cls):
     """Spyglass stores ``get_params(deep=False)``: keep keys and resolved values.

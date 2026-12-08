@@ -86,7 +86,6 @@ def _assert_initial_conditions_as_fitted(em, fit):
     np.testing.assert_array_equal(em.initial_conditions_, fit.initial_conditions_)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     "representation",
     [
@@ -121,7 +120,6 @@ def test_every_em_path_leaves_the_initial_conditions_as_fit_set_them(
     np.testing.assert_allclose(initial.sum(dtype=np.float64), 1.0, rtol=1e-6)
 
 
-@pytest.mark.integration
 def test_non_local_states_stay_reachable_at_the_start_of_a_decode(recording):
     """After a long EM every state can still start a decode, so the posterior
     given a non-local state is defined from the first bin of any window.
@@ -145,7 +143,6 @@ def test_non_local_states_stay_reachable_at_the_start_of_a_decode(recording):
         assert np.all(np.isfinite(conditional))
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("cls", "kwargs"),
     [
@@ -177,7 +174,6 @@ def test_detector_after_em_decodes_another_window_as_after_fit(recording, cls, k
     np.testing.assert_allclose(actual.values, expected.values, rtol=0, atol=1e-6)
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 @pytest.mark.parametrize("value", [True, False])
 def test_estimate_initial_conditions_warns_and_changes_nothing(recording, value):
@@ -219,7 +215,6 @@ def test_estimate_initial_conditions_warns_and_changes_nothing(recording, value)
     )
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 def test_clusterless_estimate_initial_conditions_warns_and_changes_nothing(
     checkpoint_recording,

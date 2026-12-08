@@ -3,11 +3,7 @@
 import logging
 import subprocess
 
-import pytest
-
 from non_local_detector.visualization import _parallel_video_writer as writer
-
-pytestmark = pytest.mark.unit
 
 
 def test_ffmpeg_command_is_logged_not_printed(monkeypatch, caplog, capsys):

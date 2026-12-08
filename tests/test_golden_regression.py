@@ -49,8 +49,6 @@ from non_local_detector.simulate.clusterless_simulation import make_simulated_ru
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from non_local_detector.time_edges import time_edges_from_centers
 
-pytestmark = pytest.mark.integration
-
 GOLDEN_DIR = Path(__file__).parent / "golden_data"
 REGENERATE_ENV_VAR = "NLD_REGENERATE_GOLDEN"
 
@@ -234,7 +232,6 @@ def _predict_clusterless_decoder(
     )
 
 
-@pytest.mark.slow
 @pytest.mark.parametrize(
     ("name", "seed", "decoder_kwargs"),
     [
@@ -289,7 +286,6 @@ def test_clusterless_decoder_golden_regression(
     )
 
 
-@pytest.mark.slow
 def test_sorted_spikes_decoder_golden_regression(golden_path: Path) -> None:
     """SortedSpikesDecoder on pinned inputs must produce pinned outputs."""
     inputs = load_or_create_sorted_spikes_inputs(
@@ -330,7 +326,6 @@ def test_sorted_spikes_decoder_golden_regression(golden_path: Path) -> None:
     )
 
 
-@pytest.mark.slow
 def test_nonlocal_detector_golden_regression(golden_path: Path) -> None:
     """NonLocalClusterlessDetector on pinned inputs must produce pinned outputs."""
     inputs = load_or_create_clusterless_inputs(

@@ -39,7 +39,6 @@ def _grids(t0, dt, n):
 
 
 # --------------------------------------------------------------- validation
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "edges",
     [np.array([]), np.array([1.0]), np.zeros((3, 2)), np.array(["a", "b"])],
@@ -50,7 +49,6 @@ def test_malformed_edges_are_rejected(edges):
         validate_time_edges(edges)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "edges",
     [
@@ -66,7 +64,6 @@ def test_invalid_edge_values_are_rejected(edges):
         validate_time_edges(edges)
 
 
-@pytest.mark.unit
 def test_single_bin_and_integer_edges_are_valid():
     np.testing.assert_array_equal(validate_time_edges(np.array([0, 1])), [0.0, 1.0])
     assert validate_time_edges(np.array([0, 1])).dtype == np.float64
@@ -74,7 +71,6 @@ def test_single_bin_and_integer_edges_are_valid():
     np.testing.assert_array_equal(validate_time_edges(edges), edges)
 
 
-@pytest.mark.unit
 def test_array_likes_are_accepted():
     """Sequences and pandas indexes (e.g. a position index) are converted."""
     np.testing.assert_array_equal(validate_time_edges([0.0, 0.5, 1.0]), [0, 0.5, 1])
@@ -83,7 +79,6 @@ def test_array_likes_are_accepted():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("t0", "dt"),
     [(1.7e9, 0.002), (0.0, 0.002), (0.0, 0.02)],
@@ -98,7 +93,6 @@ def test_edges_that_cannot_resolve_their_bins_fail_with_a_precision_error(t0, dt
 
 
 # --------------------------------------------------------------- uniformity
-@pytest.mark.unit
 @pytest.mark.parametrize("t0", ORIGINS)
 @pytest.mark.parametrize("dt", WIDTHS)
 @pytest.mark.parametrize("n", [1, 10, 1000])
@@ -108,14 +102,12 @@ def test_uniform_grids_are_accepted_at_any_origin(t0, dt, n):
         assert width == pytest.approx(dt, rel=1e-3), name
 
 
-@pytest.mark.unit
 def test_long_epoch_grid_is_accepted():
     """1.8 million 2 ms bins at a Unix-epoch origin."""
     edges = 1.7e9 + np.arange(1_800_001) * 0.002
     assert uniform_time_bin_width(edges) == pytest.approx(0.002, rel=1e-6)
 
 
-@pytest.mark.unit
 def test_irregular_grids_are_rejected_with_the_transition_reason():
     ten_then_fifty = np.concatenate(
         [np.arange(0, 1, 0.01), 1 + np.arange(0, 1.0001, 0.05)]
@@ -124,7 +116,6 @@ def test_irregular_grids_are_rejected_with_the_transition_reason():
         uniform_time_bin_width(ten_then_fifty)
 
 
-@pytest.mark.unit
 def test_small_displacement_is_detected_at_epoch_origin():
     """One edge moved by 2e-3 of a 2 ms bin is detected at 1.7e9."""
     edges = 1.7e9 + np.arange(100_001) * 0.002
@@ -133,7 +124,6 @@ def test_small_displacement_is_detected_at_epoch_origin():
         uniform_time_bin_width(edges)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "make_edges",
     [
@@ -155,7 +145,6 @@ def test_inherited_rounding_below_a_thousandth_of_a_bin_is_accepted(make_edges):
     assert uniform_time_bin_width(edges) == pytest.approx(width)
 
 
-@pytest.mark.unit
 def test_irregularity_above_a_thousandth_of_a_bin_is_rejected():
     edges = np.arange(1001) * 0.002
     edges[500] += 1.5e-3 * 0.002
@@ -164,7 +153,6 @@ def test_irregularity_above_a_thousandth_of_a_bin_is_rejected():
 
 
 # --------------------------------------------------------- grid construction
-@pytest.mark.unit
 @pytest.mark.parametrize("t0", [0.0, 1.7e9])
 def test_edges_from_centers_are_centered_on_the_samples(t0):
     centers = t0 + np.arange(1000) * 0.002
@@ -176,7 +164,6 @@ def test_edges_from_centers_are_centered_on_the_samples(t0):
     assert uniform_time_bin_width(edges) == pytest.approx(0.002, rel=1e-6)
 
 
-@pytest.mark.unit
 def test_edges_from_centers_rejects_ambiguous_input():
     with pytest.raises(ValidationError, match="duration"):
         time_edges_from_centers(np.array([1.0]))
@@ -184,7 +171,6 @@ def test_edges_from_centers_rejects_ambiguous_input():
         time_edges_from_centers(np.array([0.0, 1.0, 3.0]))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("t0", [0.0, 1.7e9])
 def test_calculate_time_edges_is_origin_independent(t0):
     """0.7 s at 500 Hz is 350 bins at any origin (the old helper gave 351 at
@@ -196,7 +182,6 @@ def test_calculate_time_edges_is_origin_independent(t0):
     assert uniform_time_bin_width(edges) == pytest.approx(0.002, rel=1e-6)
 
 
-@pytest.mark.unit
 def test_calculate_time_edges_rejects_partial_bins_unless_trimmed():
     detector = NonLocalSortedSpikesDetector(sampling_frequency=500)
     with pytest.raises(ValidationError, match="whole number"):
@@ -208,7 +193,6 @@ def test_calculate_time_edges_rejects_partial_bins_unless_trimmed():
         detector.calculate_time_edges(np.array([0.0, 0.001]), trim=True)
 
 
-@pytest.mark.unit
 def test_uniform_float32_grids_keep_their_dtype_and_tolerance():
     """float32 edges that resolve their bins are judged in float32 ulps.
 
@@ -224,7 +208,6 @@ def test_uniform_float32_grids_keep_their_dtype_and_tolerance():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("sampling_frequency", [0.0, -500.0, np.nan, np.inf])
 def test_calculate_time_edges_rejects_invalid_sampling_frequency(sampling_frequency):
     from non_local_detector.time_edges import calculate_time_edges
@@ -233,7 +216,6 @@ def test_calculate_time_edges_rejects_invalid_sampling_frequency(sampling_freque
         calculate_time_edges(np.array([0.0, 1.0]), sampling_frequency)
 
 
-@pytest.mark.unit
 def test_uniform_time_edges_returns_float_edges_and_width():
     """One validation pass yields both the float edges and the bin width."""
     from non_local_detector.time_edges import uniform_time_edges
@@ -245,7 +227,6 @@ def test_uniform_time_edges_returns_float_edges_and_width():
     assert width == uniform_time_bin_width(np.array([0, 2, 4, 6]))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("frequency", [2e6, 1e7])
 def test_grid_generator_rejects_unresolvable_requested_width_before_allocation(
     frequency, monkeypatch
@@ -266,7 +247,6 @@ def test_grid_generator_rejects_unresolvable_requested_width_before_allocation(
     assert not allocations
 
 
-@pytest.mark.unit
 def test_finite_edges_with_overflowed_duration_are_rejected():
     """Finite endpoints must still describe a finite physical duration."""
     extreme = np.finfo(np.float64).max
@@ -274,7 +254,6 @@ def test_finite_edges_with_overflowed_duration_are_rejected():
         uniform_time_bin_width(np.array([-extreme, extreme]))
 
 
-@pytest.mark.unit
 def test_center_conversion_validates_outer_edge_precision():
     """An outer half-cell can cross a float exponent boundary and double its ulp."""
     centers = 2.0**31 - np.array(

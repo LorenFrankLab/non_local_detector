@@ -23,8 +23,6 @@ from tests.conftest import em_stops_at_max_iter
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 
-@pytest.mark.slow
-@pytest.mark.integration
 class TestEstimateParametersPredictConsistency:
     """estimate_parameters must return the posterior of the final params."""
 
@@ -90,7 +88,6 @@ class TestEstimateParametersPredictConsistency:
         )
 
 
-@pytest.mark.unit
 class TestEstimationKeepsNoInputData:
     """estimate_parameters keeps no reference to the recording's arrays.
 
@@ -228,7 +225,6 @@ def ic_estimated_classifier(small_clusterless_sim):
     return _fit_cont_frag(small_clusterless_sim, max_iter=2)
 
 
-@pytest.mark.integration
 class TestDiscreteInitialConditionsSpecPreserved:
     """EM leaves the constructor argument (the sklearn ``get_params`` spec)
     unchanged and reports the same values on

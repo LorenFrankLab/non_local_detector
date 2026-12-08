@@ -157,7 +157,6 @@ def fitted(recording):
     return models
 
 
-@pytest.mark.unit
 def test_configurations_cover_whitening_and_local_supports(fitted):
     """The fits have the structure their names promise."""
     for name in ("probe", "probe_whitened", "probe_tail_df"):
@@ -334,7 +333,6 @@ def _spike_terms(model, position_time, position, spike_times, marks, is_local):
     return with_spikes - silent, silent
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("name", CONFIGURATIONS)
 def test_component_gaussians_are_the_fitted_mark_densities(simulate, fitted, name):
     """The Gaussians the mark CDFs use reproduce each component's density.
@@ -369,7 +367,6 @@ def test_component_gaussians_are_the_fitted_mark_densities(simulate, fitted, nam
     np.testing.assert_allclose(log_density, expected, rtol=1e-12)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("name", CONFIGURATIONS)
 def test_intensity_at_bins_is_the_nonlocal_predict_intensity(simulate, fitted, name):
     """log lambda(b, m) is what the non-local predict adds for a spike in bin b.
@@ -389,7 +386,6 @@ def test_intensity_at_bins_is_the_nonlocal_predict_intensity(simulate, fitted, n
     np.testing.assert_allclose(spike_terms, expected, rtol=0, atol=5e-5)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("name", CONFIGURATIONS)
 def test_rates_at_positions_are_the_local_predict_rates(
     simulate, fitted, recording, name
@@ -417,7 +413,6 @@ def test_rates_at_positions_are_the_local_predict_rates(
     _check_local_spike_terms(model, centers, marks, spike_terms)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", CONFIGURATIONS)
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
 def test_transforms_are_uniform_for_data_from_the_fitted_model(
@@ -432,7 +427,6 @@ def test_transforms_are_uniform_for_data_from_the_fitted_model(
     assert result.p_value.min() > 1e-3, result
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
 def test_transforms_reject_shifted_marks(simulate, fitted, name, transform):
@@ -446,7 +440,6 @@ def test_transforms_reject_shifted_marks(simulate, fitted, name, transform):
     assert ks_uniformity_test(v).p_value[0] < 1e-6
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
 def test_ircm_rejects_a_doubled_rate(simulate, fitted, name):
     """Rescaled intervals detect rate maps twice the data's."""
@@ -464,7 +457,6 @@ def test_ircm_rejects_a_doubled_rate(simulate, fitted, name):
     assert ks_uniformity_test(u[:, None]).p_value[0] < 1e-6
 
 
-@pytest.mark.unit
 def test_heavy_tails_on_local_supports_are_refused(recording):
     """Heavy-tailed components with off-support channels have no Gaussian form."""
     environment, time, position, spike_times, marks = recording
@@ -490,7 +482,6 @@ def test_heavy_tails_on_local_supports_are_refused(recording):
             transform(model, 0, time[:100], position[:100], time[10:12], marks[:2])
 
 
-@pytest.mark.unit
 def test_an_electrode_without_a_mixture_is_refused(fitted):
     """A zero-rate electrode has no encoding model to check."""
     model = fitted["probe"]
@@ -552,7 +543,6 @@ def _open_field_recording():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "algorithm", ["clusterless_probe_mixture", "clusterless_mark_glm"]
 )

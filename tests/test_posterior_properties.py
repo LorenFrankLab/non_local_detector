@@ -21,8 +21,6 @@ NORMALIZATION_RTOL = 1e-5
 NORMALIZATION_ATOL = 1e-8
 SIMULATION_SEED = 200
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture(scope="module")
 def decoder_with_results() -> dict[str, Any]:

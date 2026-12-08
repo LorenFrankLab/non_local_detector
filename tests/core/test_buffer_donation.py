@@ -7,7 +7,6 @@ import pytest
 from non_local_detector import core
 
 pytestmark = [
-    pytest.mark.unit,
     # The suite ignores this warning globally; here it is the failure.
     pytest.mark.filterwarnings("error:Some donated buffers were not usable"),
 ]

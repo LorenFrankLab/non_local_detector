@@ -9,7 +9,6 @@ an independent float64 log-space reference. The tiling sweep is in
 
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
@@ -17,8 +16,6 @@ from tests.likelihoods._kde_reference import (
     reference_log_position_kernel,
 )
 from tests.likelihoods.conftest import realistic_log_background
-
-pytestmark = pytest.mark.unit
 
 MEAN_RATE = 2.5
 N_ENCODING_SPIKES = 50

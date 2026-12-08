@@ -5,8 +5,6 @@ import pytest
 
 from non_local_detector.simulate import simulate_position_with_pauses
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("sampling_frequency", [50, 500])
 def test_one_pause_per_arrival_at_track_end(sampling_frequency):

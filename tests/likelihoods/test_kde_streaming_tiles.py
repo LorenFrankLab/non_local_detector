@@ -16,8 +16,6 @@ from tests.likelihoods.conftest import (
     tolerance,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def weights_for(n_samples, kind):
     if kind == "none":

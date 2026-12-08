@@ -35,8 +35,6 @@ from non_local_detector.observation_models import ObservationModel
 from non_local_detector.time_edges import time_edges_from_centers
 from tests.conftest import make_state_bins_results
 
-pytestmark = pytest.mark.unit
-
 DEFAULT_NAMES = [
     "Local",
     "No-Spike",
@@ -300,7 +298,6 @@ class TestPositionTimeValidation:
             )
 
 
-@pytest.mark.unit
 def test_non_local_states_of_two_environments_are_not_summed():
     grid = np.arange(3.0)
     index = pd.MultiIndex.from_arrays(

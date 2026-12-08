@@ -9,11 +9,7 @@ import inspect
 import types
 import typing
 
-import pytest
-
 from non_local_detector import models
-
-pytestmark = pytest.mark.unit
 
 
 def test_public_method_type_hints_resolve():

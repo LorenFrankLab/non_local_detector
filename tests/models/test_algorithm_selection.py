@@ -37,8 +37,6 @@ from tests.models._helpers import (
     _decoder,
 )
 
-pytestmark = pytest.mark.unit
-
 _N_DECODE = 200
 
 

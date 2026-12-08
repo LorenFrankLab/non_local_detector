@@ -52,7 +52,6 @@ def environment(shape=(5, 7), name="", holes=True):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("direction", [None, "outward"])
 def test_auto_manifold_fallback_preserves_deferred_topology(direction):
     kwargs = {"place_bin_size": 1.0, "position_range": ((0.0, 5.0), (0.0, 6.0))}
@@ -84,7 +83,6 @@ def test_auto_manifold_fallback_preserves_deferred_topology(direction):
     assert isinstance(lazy.distance_between_nodes_, LazyGraphDistances)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("direction", [None, "outward"])
 def test_dense_manifold_random_walk_uses_deferred_graph_distances(direction):
     """Deferred distances give the graph-distance walk, never the Euclidean one."""
@@ -117,7 +115,6 @@ def test_dense_manifold_random_walk_uses_deferred_graph_distances(direction):
     assert not np.allclose(lazy, euclidean)
 
 
-@pytest.mark.unit
 def test_manifold_fallback_cumulative_distance_and_block_budget_preflight(monkeypatch):
     position = np.array([[0.0, 0.0], [3.0, 4.0]])
     env = Environment(place_bin_size=1.0).fit_place_grid(
@@ -139,7 +136,6 @@ def test_manifold_fallback_cumulative_distance_and_block_budget_preflight(monkey
     assert calls == []
 
 
-@pytest.mark.unit
 def test_invalid_scalar_gaussian_shape_is_rejected_before_dense_allocation(monkeypatch):
     env = environment((3, 4))
 
@@ -157,7 +153,6 @@ def test_invalid_scalar_gaussian_shape_is_rejected_before_dense_allocation(monke
         )
 
 
-@pytest.mark.unit
 def test_opaque_custom_fallback_with_deferred_distances_has_explicit_limit():
     class Custom:
         environment_name = ""
@@ -177,7 +172,6 @@ def test_opaque_custom_fallback_with_deferred_distances_has_explicit_limit():
         )
 
 
-@pytest.mark.unit
 def test_slotted_custom_transition_preserves_explicit_eager_dense_fallback():
     class Custom:
         __slots__ = ()
@@ -193,7 +187,6 @@ def test_slotted_custom_transition_preserves_explicit_eager_dense_fallback():
     np.testing.assert_array_equal(np.asarray(LazyDenseTransition(operator)), np.eye(12))
 
 
-@pytest.mark.unit
 def test_slotted_custom_never_receives_a_temporary_dense_environment():
     class Custom:
         __slots__ = ("environment",)
@@ -220,7 +213,6 @@ def test_slotted_custom_never_receives_a_temporary_dense_environment():
     assert isinstance(env.distance_between_nodes_, LazyGraphDistances)
 
 
-@pytest.mark.unit
 def test_gaussian_forward_large_finite_input_with_disjoint_axis_mask():
     env = set_place_grid(
         environment((2, 2), holes=False),
@@ -236,7 +228,6 @@ def test_gaussian_forward_large_finite_input_with_disjoint_axis_mask():
     np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=0)
 
 
-@pytest.mark.unit
 def test_gaussian_backward_tiny_finite_input_with_disjoint_axis_mask():
     env = set_place_grid(
         environment((2, 2), holes=False),
@@ -250,7 +241,6 @@ def test_gaussian_backward_tiny_finite_input_with_disjoint_axis_mask():
     np.testing.assert_allclose(operator.backward(values), expected, rtol=1e-6, atol=0)
 
 
-@pytest.mark.unit
 def test_scaled_subnormal_valid_terms_reject_before_their_row_sum_underflows():
     # All original nearest valid PDFs are normal float64. The projected axis
     # maxima lie in holes, leaving individually subnormal float32 terms even
@@ -276,7 +266,6 @@ def test_scaled_subnormal_valid_terms_reject_before_their_row_sum_underflows():
         )
 
 
-@pytest.mark.unit
 def test_original_float64_pdf_overflow_is_rejected_or_preserved_by_dense_fallback():
     env = environment((2, 2), holes=False)
     transition = RandomWalk(movement_var=1e-310)
@@ -324,7 +313,6 @@ def default_layout(local_std=None):
     return env, observations, transitions, sizes, mask
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("allow_dense_fallback", [False, True])
 def test_scalar_to_spatial_transition_without_environment_is_rejected(
     allow_dense_fallback,
@@ -344,7 +332,6 @@ def test_scalar_to_spatial_transition_without_environment_is_rejected(
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "transitions",
     [
@@ -364,7 +351,6 @@ def test_unknown_environment_name_lists_available_names(transitions):
         build_transition_operator(transitions, [env], sizes)
 
 
-@pytest.mark.unit
 def test_custom_transition_without_context_gets_a_migration_hint():
     """A transition written before ``context`` existed fails with a hint."""
 
@@ -384,7 +370,6 @@ def test_custom_transition_without_context_gets_a_migration_hint():
         )
 
 
-@pytest.mark.unit
 def test_cross_environment_discrete_with_multibin_local_is_rejected():
     """Dense and structured construction share the multi-bin Local rule."""
     env1, env2 = environment((5,), "one"), environment((5,), "two")
@@ -454,7 +439,6 @@ def product_operator(operator, fused):
     return operator.fused() if fused else operator
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("kind", [Uniform, Identity, Discrete])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_simple_exact_products(kind, dtype):
@@ -469,7 +453,6 @@ def test_simple_exact_products(kind, dtype):
         np.testing.assert_array_equal(np.asarray(LazyDenseTransition(operator)), dense)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("shape", [(7,), (5, 7), (4, 3, 2)])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_separable_gaussian_products_with_holes_nonzero_mean_and_diagonal_covariance(
@@ -489,7 +472,6 @@ def test_separable_gaussian_products_with_holes_nonzero_mean_and_diagonal_covari
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("kind", [Uniform, Identity, RandomWalk])
 def test_empty_destination_and_gaussian_underflow_preserve_zero_rows(kind):
     env = environment((4, 5))
@@ -509,7 +491,6 @@ def test_empty_destination_and_gaussian_underflow_preserve_zero_rows(kind):
         np.testing.assert_array_equal(np.asarray(LazyDenseTransition(operator)), dense)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("local_std", [None, 2.0])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_default_four_state_and_multibin_local_match_original_masks_and_rectangular_blocks(
@@ -556,7 +537,6 @@ def pair_reference(continuous, state_ind, weights, filtered, ratio):
     return weights * (onehot.T @ xi @ onehot)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("local_std", [None, 2.0])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("fused", [False, True])
@@ -616,7 +596,6 @@ def test_pair_products_aggregate_each_state_pair(local_std, dtype, fused):
             np.testing.assert_allclose(actual, expected, **tolerance)
 
 
-@pytest.mark.unit
 def test_rectangular_multienvironment_uniform_blocks():
     env1, env2 = environment((4, 3), "one"), environment((3, 5), "two")
     transitions = [
@@ -632,7 +611,6 @@ def test_rectangular_multienvironment_uniform_blocks():
     assert_products(operator, dense, np.float32)
 
 
-@pytest.mark.unit
 def test_scalar_source_uses_the_destination_states_environment():
     """From a one-bin state in "one", Uniform("one", "two") into a state in
     "two" is uniform over "two"'s interior (not "one"'s), dense and
@@ -650,7 +628,6 @@ def test_scalar_source_uses_the_destination_states_environment():
     np.testing.assert_array_equal(np.asarray(LazyDenseTransition(operator)), dense)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "transition",
     [
@@ -665,7 +642,6 @@ def test_unsupported_capabilities_fail_explicitly(transition):
         build_transition_operator([[transition]], [environment((4, 5))], (20,))
 
 
-@pytest.mark.unit
 def test_dense_fallback_budget_is_cumulative_and_checked_before_any_dense_call(
     monkeypatch,
 ):
@@ -686,7 +662,6 @@ def test_dense_fallback_budget_is_cumulative_and_checked_before_any_dense_call(
         )
 
 
-@pytest.mark.unit
 def test_explicit_full_covariance_fallback_preserves_model_and_reports_storage():
     env = environment((4, 5))
     transition = RandomWalk(movement_var=np.array([[1.0, 0.2], [0.2, 1.0]]))
@@ -702,7 +677,6 @@ def test_explicit_full_covariance_fallback_preserves_model_and_reports_storage()
     assert operator.dense_fallback_nbytes == dense.nbytes
 
 
-@pytest.mark.unit
 def test_supported_construction_and_pickle_never_call_dense_builders(monkeypatch):
     env = environment((182, 182), holes=False)
     count = len(env.place_bin_centers_)
@@ -737,7 +711,6 @@ def test_supported_construction_and_pickle_never_call_dense_builders(monkeypatch
     np.testing.assert_array_equal(small[mask], np.asarray(small)[mask])
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "key",
     [
@@ -764,7 +737,6 @@ def test_lazy_dense_indexing_matches_numpy(key):
     np.testing.assert_array_equal(selected, expected)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("fused", [False, True])
 def test_runtime_products_and_discrete_weights_have_correct_gradients(fused):
     with precision_mode(True):
@@ -798,7 +770,6 @@ def test_runtime_products_and_discrete_weights_have_correct_gradients(fused):
             np.testing.assert_allclose(left, right, rtol=1e-12, atol=1e-13)
 
 
-@pytest.mark.unit
 def test_float32_gaussian_preserves_float64_normalized_rows_when_raw_pdf_is_tiny():
     env = environment((20,), holes=False)
     transitions = [[RandomWalk(movement_mean=30.0, movement_var=0.8)]]
@@ -807,7 +778,6 @@ def test_float32_gaussian_preserves_float64_normalized_rows_when_raw_pdf_is_tiny
     assert_products(operator, dense, np.float32)
 
 
-@pytest.mark.unit
 def test_subnormal_gaussian_normalization_is_explicitly_unsupported_or_budgeted():
     env = environment((2,), holes=False)
     transition = RandomWalk(movement_mean=39.0, movement_var=1.0)
@@ -820,7 +790,6 @@ def test_subnormal_gaussian_normalization_is_explicitly_unsupported_or_budgeted(
     np.testing.assert_array_equal(np.asarray(LazyDenseTransition(operator)), dense)
 
 
-@pytest.mark.unit
 def test_fallback_receives_original_empirical_context_and_defaults():
     env = environment((5,), holes=False)
     env.position_range = ((-0.5, 4.5),)
@@ -857,7 +826,6 @@ def test_fallback_receives_original_empirical_context_and_defaults():
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n_bins", [5, 8], ids=["no_holes", "holes"])
 def test_empirical_movement_scalar_blocks_match_dense_constructor(n_bins):
     """Scalar-to-spatial and spatial-to-scalar EmpiricalMovement blocks agree."""
@@ -884,7 +852,6 @@ def test_empirical_movement_scalar_blocks_match_dense_constructor(n_bins):
     np.testing.assert_array_equal(dense[1:, 0], np.ones(n_bins))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("kind", [Uniform, RandomWalk])
 def test_large_finite_backward_values_do_not_overflow_before_normalization(kind):
     env = environment((5, 7), holes=False)
@@ -900,7 +867,6 @@ def test_large_finite_backward_values_do_not_overflow_before_normalization(kind)
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize(
@@ -1004,7 +970,6 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
             np.testing.assert_allclose(left, right, equal_nan=True, **tolerance)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("fused", [False, True])
 def test_hmm_gradients_through_nonuniform_prior_likelihood_and_discrete_parameters(
     fused,
@@ -1055,7 +1020,6 @@ def test_hmm_gradients_through_nonuniform_prior_likelihood_and_discrete_paramete
             np.testing.assert_allclose(left, right, rtol=1e-12, atol=1e-13)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("all_impossible", [False, True])
 @pytest.mark.parametrize("fused", [False, True])
 def test_hmm_boundary_gradients_match_dense_reference(all_impossible, fused):
@@ -1103,7 +1067,6 @@ def test_hmm_boundary_gradients_match_dense_reference(all_impossible, fused):
             np.testing.assert_allclose(left, right, rtol=1e-12, atol=1e-13)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("dense_gaussian_bytes", [None, 0])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_fused_gaussian_blocks_within_budget_are_dense(
@@ -1143,7 +1106,6 @@ def test_fused_gaussian_blocks_within_budget_are_dense(
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n_dense", [0, 2, 4])
 def test_dense_gaussian_blocks_count_against_the_dense_budget(n_dense):
     """Gaussian blocks stored dense are retained dense matrices, so together
@@ -1173,7 +1135,6 @@ def test_dense_gaussian_blocks_count_against_the_dense_budget(n_dense):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("max_dense_bytes", [0, DEFAULT_MAX_DENSE_BYTES])
 def test_backward_and_pairs_matches_separate_products(max_dense_bytes):
     """The smoother's combined product reuses each block's backward product
@@ -1268,7 +1229,6 @@ RANK_ONE_WEIGHTS = np.array(
 )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("restricted", [False, True])
 @pytest.mark.parametrize("per_step", [False, True])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
@@ -1330,7 +1290,6 @@ def test_fused_rank_one_blocks_match_the_dense_matrix(restricted, per_step, dtyp
             )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("restricted", "source_states", "destination_states"),
     [
@@ -1363,7 +1322,6 @@ def test_fused_rank_one_blocks_keep_one_factor_per_distinct_mask(
     assert len(fused.blocks) == n_dense + 1
 
 
-@pytest.mark.unit
 def test_unsupported_transition_error_names_the_representation_setting():
     """A transition without a structured operator points at the user setting
     that permits its dense block."""
@@ -1373,7 +1331,6 @@ def test_unsupported_transition_error_names_the_representation_setting():
         build_transition_operator([[EmpiricalMovement()]], [environment((4, 5))], (20,))
 
 
-@pytest.mark.unit
 def test_dense_budget_error_names_the_budget_setting():
     """Exceeding the dense fallback budget names max_dense_transition_bytes."""
     transition = RandomWalk(movement_var=np.array([[1.0, 0.2], [0.2, 1.0]]))
@@ -1387,7 +1344,6 @@ def test_dense_budget_error_names_the_budget_setting():
         )
 
 
-@pytest.mark.unit
 def test_opaque_custom_error_names_the_dense_representation():
     """An opaque custom transition on deferred distances points at
     transition_representation="dense"."""
@@ -1425,7 +1381,6 @@ def _custom_returning(matrix):
     return Custom()
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("matrix", "match"),
     [
@@ -1450,7 +1405,6 @@ def test_invalid_custom_block_is_rejected_in_dense_and_operator_paths(matrix, ma
         )
 
 
-@pytest.mark.unit
 def test_custom_block_with_empty_rows_is_accepted():
     """Rows summing to 0 (bins nothing can leave) are valid."""
     matrix = np.eye(12)
@@ -1464,7 +1418,6 @@ def test_custom_block_with_empty_rows_is_accepted():
     np.testing.assert_array_equal(np.asarray(LazyDenseTransition(operator)), matrix)
 
 
-@pytest.mark.unit
 def test_spatial_discrete_block_is_rejected_instead_of_broadcast():
     """A one-bin Discrete block between two spatial states is not broadcast
     into a matrix of ones."""
@@ -1479,7 +1432,6 @@ def test_spatial_discrete_block_is_rejected_instead_of_broadcast():
             )
 
 
-@pytest.mark.unit
 def test_transition_without_environment_name_is_rejected():
     """A continuous transition must declare environment_name."""
 
@@ -1496,7 +1448,6 @@ def test_transition_without_environment_name_is_rejected():
         )
 
 
-@pytest.mark.unit
 def test_custom_transition_opts_into_a_structured_block():
     """A custom class implementing SupportsStructuredBlock gets its block
     without a dense constructor, even with no dense fallback allowed."""
@@ -1531,7 +1482,6 @@ def test_custom_transition_opts_into_a_structured_block():
     )
 
 
-@pytest.mark.unit
 def test_custom_structured_block_rows_are_checked_before_inference():
     """A custom structured block's rows meet the dense probability contract.
 
@@ -1576,7 +1526,6 @@ def test_custom_structured_block_rows_are_checked_before_inference():
     assert calls == []
 
 
-@pytest.mark.unit
 def test_subclass_overriding_make_state_transition_falls_back_to_dense():
     """A RandomWalk subclass with its own make_state_transition does not
     inherit the Gaussian structured block."""
@@ -1594,7 +1543,6 @@ def test_subclass_overriding_make_state_transition_falls_back_to_dense():
     np.testing.assert_array_equal(np.asarray(LazyDenseTransition(operator)), np.eye(12))
 
 
-@pytest.mark.unit
 def test_empirical_movement_with_speedup_leaking_mass_is_accepted():
     """``EmpiricalMovement(speedup=2)`` squares a matrix with an empty row
     (the last sample's bin, never left), so a row that reaches that bin sums
@@ -1624,7 +1572,6 @@ def test_empirical_movement_with_speedup_leaking_mass_is_accepted():
     np.testing.assert_array_equal(np.asarray(LazyDenseTransition(operator)), expected)
 
 
-@pytest.mark.unit
 def test_block_with_rows_above_one_is_rejected():
     """Row sums above 1 beyond the probability tolerance are rejected; the
     hint does not tell the user to renormalize a package transition."""
@@ -1640,7 +1587,6 @@ def test_block_with_rows_above_one_is_rejected():
     assert "Normalize" not in str(error.value)
 
 
-@pytest.mark.unit
 def test_subclass_overriding_a_helper_falls_back_to_dense():
     """A RandomWalk subclass that changes a helper of make_state_transition
     is planned as a custom transition, not given RandomWalk's Gaussian
@@ -1671,7 +1617,6 @@ def test_subclass_overriding_a_helper_falls_back_to_dense():
     )
 
 
-@pytest.mark.unit
 def test_subclass_defining_structured_block_uses_it():
     """A subclass opts in again by defining structured_block itself."""
     from dataclasses import dataclass
@@ -1691,7 +1636,6 @@ def test_subclass_defining_structured_block_uses_it():
     assert isinstance(operator.blocks[0][0], IdentityBlock)
 
 
-@pytest.mark.unit
 def test_instance_assigned_make_state_transition_is_custom():
     """A make_state_transition assigned on the instance replaces the class's
     matrix, so the class's structured block no longer describes it."""
@@ -1718,7 +1662,6 @@ def _local_and_two_environments():
     return envs, observations, (1, 25, 15)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "transitions",
     [
@@ -1763,7 +1706,6 @@ def test_one_bin_blocks_match_dense_across_environments(
     np.testing.assert_array_equal(dense[np.ix_(state_ind != 0, state_ind == 0)], 1.0)
 
 
-@pytest.mark.unit
 def test_discrete_from_a_one_bin_state_into_another_environment_is_rejected():
     """Discrete names no environment, so it cannot set a block from a
     one-bin state to a spatial state, dense or structured."""
@@ -1800,7 +1742,6 @@ class _CustomInA:
         raise AssertionError(msg)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "transition",
     [
@@ -1838,7 +1779,6 @@ def test_one_bin_block_into_another_environment_must_declare_it(transition):
     assert str(dense_error.value) == str(structured_error.value)
 
 
-@pytest.mark.unit
 def test_random_walk_into_a_smaller_environment_must_declare_it():
     """RandomWalk("A") from a one-bin state into a 3-bin B state is rejected
     by name, not built over B."""
@@ -1854,7 +1794,6 @@ def test_random_walk_into_a_smaller_environment_must_declare_it():
         )
 
 
-@pytest.mark.unit
 def test_spatial_block_must_declare_its_source_environment():
     """A spatial block between two B states built from A's environment is
     rejected even when A and B have the same number of bins."""
@@ -1870,7 +1809,6 @@ def test_spatial_block_must_declare_its_source_environment():
         )
 
 
-@pytest.mark.unit
 def test_one_bin_block_uses_the_declared_destination_without_observation_models():
     """Called without observation models, build_transition_operator takes a
     one-bin block's destination from the transition's declared destination,

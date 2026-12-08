@@ -254,7 +254,6 @@ def _float64_negative_reml(
     return total
 
 
-@pytest.mark.unit
 def test_reml_objective_and_selected_penalty_match_a_float64_reference():
     """The REML score at several ``log(lambda)`` and its minimizer equal a float64
     computation from the definition."""
@@ -340,7 +339,6 @@ def test_population_recovers_distinct_place_fields():
         np.testing.assert_allclose(coeffs[:, neuron], expected, atol=1e-4)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("stage", ["newton", "reml"])
 def test_fit_contractions_request_highest_precision(stage):
     """Every MRF fit and REML contraction requests HIGHEST precision.
@@ -405,7 +403,6 @@ def test_reml_robust_to_ill_conditioned_hessian():
     assert 0.0 < penalty < np.inf
 
 
-@pytest.mark.unit
 def test_fit_reaches_the_mle_beside_a_bin_at_the_rate_clip():
     """A bin whose fitted rate reaches the clip must not stop the other bins short.
 
@@ -428,7 +425,6 @@ def test_fit_reaches_the_mle_beside_a_bin_at_the_rate_clip():
     assert eta[1, 0] == pytest.approx(0.0, abs=1e-2)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("penalty_weights", [[0.0, 1.0], [1.0, 1.0]])
 def test_fit_returns_from_past_the_clip_to_an_mle_inside_it(penalty_weights):
     """A bin whose maximum-likelihood log-rate is just inside the clip ends there.
@@ -452,7 +448,6 @@ def test_fit_returns_from_past_the_clip_to_an_mle_inside_it(penalty_weights):
     assert eta[1, 0] == pytest.approx(0.0, abs=1e-2)
 
 
-@pytest.mark.unit
 def test_nearly_unpenalized_fit_matches_per_bin_mle_with_tiny_occupancy_bins():
     """A full-rank, nearly unpenalized fit gives each bin with spikes its own
     maximum-likelihood log-rate ``log(counts / occupancy)``, including bins of
@@ -485,7 +480,6 @@ def test_nearly_unpenalized_fit_matches_per_bin_mle_with_tiny_occupancy_bins():
     np.testing.assert_allclose(eta[has_spikes], mle, atol=1e-3)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("counts", "occupancy", "penalty_weights", "rate_scale"),
     [
@@ -523,7 +517,6 @@ def test_fit_converges_when_a_bin_mle_is_just_inside_the_clip(
     assert eta[1, 0] == pytest.approx(0.0, abs=1e-2)
 
 
-@pytest.mark.unit
 def test_fit_keeps_coefficients_of_a_neuron_whose_step_is_not_finite():
     """A neuron whose Newton step is NaN keeps its coefficients, not NaN ones.
 
@@ -1050,7 +1043,6 @@ def _fit_two_rooms_with_right_room_weights(right_room_weights):
     return encoding, right_bins
 
 
-@pytest.mark.unit
 # default rank cap is incidental here.
 @pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
 def test_unoccupied_component_returns_eps_place_fields_and_warns():
@@ -1079,7 +1071,6 @@ def test_unoccupied_component_returns_eps_place_fields_and_warns():
     assert np.any(coefficients[~right_modes] != 0.0)
 
 
-@pytest.mark.unit
 # default rank cap is incidental here.
 @pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
 def test_spike_counts_in_unoccupied_component_are_ignored(monkeypatch):
@@ -1121,7 +1112,6 @@ def test_spike_counts_in_unoccupied_component_are_ignored(monkeypatch):
 
 # default rank cap is incidental here.
 @pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
-@pytest.mark.unit
 def test_component_with_any_exposure_is_fit_not_floored():
     """'Unoccupied' means exactly zero exposure: one exposed right-room sample with
     the neurons' spikes is information, so that component is fit, not EPS-floored,
@@ -1139,7 +1129,6 @@ def test_component_with_any_exposure_is_fit_not_floored():
     assert np.all(place_fields[:, right_bins] > 1e3 * RATE_EPS_HZ)
 
 
-@pytest.mark.unit
 def test_uniform_rate_is_recovered_under_sparse_tracking():
     """A 10 Hz neuron tracked 2 bins per sample fits ~10 Hz in every bin.
 

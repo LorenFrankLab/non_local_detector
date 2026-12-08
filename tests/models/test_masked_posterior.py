@@ -5,8 +5,6 @@ import pytest
 
 from non_local_detector.models import _results
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("n_time", [0, 1, 7, 37])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])

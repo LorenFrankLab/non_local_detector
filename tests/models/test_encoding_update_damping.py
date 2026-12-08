@@ -68,7 +68,6 @@ def fitted_clusterless(clusterless_inputs):
     return _fit(NonLocalClusterlessDetector(), clusterless_inputs)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("damping", REJECTED_DAMPING)
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 def test_nonzero_damping_is_rejected_before_mutation(request, family, damping):
@@ -88,7 +87,6 @@ def test_nonzero_damping_is_rejected_before_mutation(request, family, damping):
     assert set(vars(detector)) == state_before
 
 
-@pytest.mark.unit
 def test_zero_damping_is_accepted(sorted_inputs):
     """An explicit zero is accepted and matches EM run without the argument."""
     results = [

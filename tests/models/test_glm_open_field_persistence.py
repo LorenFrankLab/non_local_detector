@@ -25,8 +25,6 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     TensorSplineBasis,
 )
 
-pytestmark = pytest.mark.integration
-
 SAMPLING_FREQUENCY = 500.0
 N_FIT = 10_000
 N_PREDICT = 1_000

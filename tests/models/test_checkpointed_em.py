@@ -15,10 +15,7 @@ from non_local_detector.core import row_slice_aware
 from non_local_detector.exceptions import ValidationError
 from tests.conftest import em_stops_at_max_iter
 
-pytestmark = [
-    pytest.mark.integration,
-    em_stops_at_max_iter,
-]
+pytestmark = em_stops_at_max_iter
 
 N_BINS = 300
 # Decode bins are 20 ms wide.

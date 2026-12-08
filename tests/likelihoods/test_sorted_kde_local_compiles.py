@@ -30,8 +30,6 @@ from non_local_detector.time_edges import decode_bin_centers
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import count_compilations
 
-pytestmark = pytest.mark.unit
-
 DT = 0.01
 
 
@@ -112,6 +110,7 @@ def local_kernel_compiles(compiled):
     ]
 
 
+@pytest.mark.slow
 def test_local_kernels_compile_independent_of_unit_count():
     counts = []
     for n_units in (8, 40):
@@ -125,6 +124,7 @@ def test_local_kernels_compile_independent_of_unit_count():
     assert counts[0] == counts[1] <= 3, counts
 
 
+@pytest.mark.slow
 def test_local_chunks_share_compiled_kernels():
     """Twelve detector-like chunks of 500 rows and a ragged last chunk of
     200, with and without occupancy-tail rows, reuse a few kernels."""
@@ -236,6 +236,7 @@ def test_units_never_mix_in_the_batched_local_pass(monkeypatch):
     np.testing.assert_allclose(full, expected, rtol=1e-6, atol=1e-5)
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("block_size", [300, 10_000])
 @pytest.mark.parametrize("x64", [False, True])
 @pytest.mark.parametrize("n_dims", [1, 2])
@@ -390,6 +391,7 @@ def lowered_op_count(function, args, kwargs):
     return len(re.findall(r"stablehlo\.\w+", function.lower(*args, **kwargs).as_text()))
 
 
+@pytest.mark.slow
 def test_local_kernel_graphs_do_not_grow_with_unit_count(monkeypatch):
     """The Local kernels lower to the same program for 8 and 40 units of
     spike counts spread over seven octaves. Before, the Local kernel held an

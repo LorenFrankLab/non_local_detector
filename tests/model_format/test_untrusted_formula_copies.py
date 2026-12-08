@@ -24,8 +24,6 @@ from non_local_detector._formula_grammar import LoadedFormula, UntrustedFormula
 from non_local_detector.exceptions import ParameterWarning, ValidationError
 from tests.model_format.conftest import SORTED_RATE, algorithm_params, decode
 
-pytestmark = pytest.mark.integration
-
 SENTINELS = [
     "1 + speed + nld_formula_sentinel(speed)",
     "1 + speed + __import__('builtins').nld_formula_sentinel(speed)",

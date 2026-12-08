@@ -19,8 +19,6 @@ from non_local_detector.exceptions import DataError
 from non_local_detector.result_store import open_result_store
 from tests._transition_statistics import expanded_counts, expanded_responses
 
-pytestmark = pytest.mark.unit
-
 
 def problem(covariate=False, n_time=13):
     rng = np.random.default_rng(812)

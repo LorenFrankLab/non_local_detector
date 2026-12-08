@@ -201,7 +201,6 @@ def test_fit_densities_are_finite_and_nonnegative():
         assert np.all(density >= 0.0), key
 
 
-@pytest.mark.unit
 def test_fit_does_not_depend_on_the_position_units():
     """Rescaling positions, bins and ``position_std`` together leaves the fit.
 
@@ -272,7 +271,6 @@ def test_fit_does_not_depend_on_the_position_units():
 # ----------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(("n_features", "offset"), [(4, 7.2), (16, 3.0)])
 def test_diffused_field_keeps_each_spike_scale_in_any_units(n_features, offset):
     """Microvolts against millivolts, several bandwidths from every training mark.
@@ -344,7 +342,6 @@ def test_diffused_field_keeps_each_spike_scale_in_any_units(n_features, offset):
     )
 
 
-@pytest.mark.integration
 def test_predicted_intensity_integrates_over_marks_to_the_expected_count():
     """The spike term and the compensator describe one marked process.
 
@@ -1501,7 +1498,6 @@ def _median_per_timebin_spearman(ll_a, ll_b):
     return float(np.nanmedian(rhos))
 
 
-@pytest.mark.integration
 def test_agreement_with_kde_simple_geometry():
     """On barrier-free geometry the decoded non-local posterior of
     clusterless_diffusion tracks clusterless_kde by per-time-bin rank correlation.
@@ -1564,7 +1560,6 @@ def test_agreement_with_kde_simple_geometry():
 
 # synthetic tracking jumps are incidental to this test.
 @pytest.mark.filterwarnings("ignore:Tracking moves up to:UserWarning")
-@pytest.mark.integration
 def test_geometry_no_barrier_leak():
     """THE headline geometry test: a decode spike's mark evidence must not cross an
     impassable barrier.
@@ -1665,7 +1660,6 @@ def _decode_diffusion_posterior(env, position, position_std, seed=5):
     return post, centers
 
 
-@pytest.mark.integration
 def test_spike_term_is_the_background_where_the_exact_intensity_is_zero():
     """The marked intensity is the process the expected count describes.
 
@@ -1710,7 +1704,6 @@ def test_spike_term_is_the_background_where_the_exact_intensity_is_zero():
     assert term[~right_room].max() > term[right_room][0] + 10.0
 
 
-@pytest.mark.integration
 def test_a_far_weak_source_alone_in_its_component_is_not_lost():
     """Per-spike scaling must not erase the only source reaching a component.
 
@@ -1817,7 +1810,6 @@ def _oracle_terms(env, enc, reference, decode_marks, position_std):
     return np.asarray(terms)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("weak_nats", [72.0, 76.0, 79.0])
 def test_a_weak_source_whose_kernel_tail_underflows_is_not_lost(weak_nats):
     """A source within the scaled product's range can still underflow there.
@@ -1860,7 +1852,6 @@ def test_a_weak_source_whose_kernel_tail_underflows_is_not_lost(weak_nats):
 @pytest.mark.filterwarnings(
     "ignore:\\d+ position\\(s\\) snapped to the nearest interior bin:UserWarning"
 )
-@pytest.mark.integration
 @pytest.mark.parametrize("n_flagged", [3, 40])
 @pytest.mark.parametrize("streamed", [False, True], ids=["dense", "streamed"])
 @pytest.mark.parametrize("is_local", [False, True])
@@ -1920,7 +1911,6 @@ def test_exact_repair_scores_flagged_spikes_among_others(n_flagged, streamed, is
     np.testing.assert_allclose(terms, oracle, atol=1e-3, rtol=1e-5)
 
 
-@pytest.mark.unit
 def test_dense_scorer_stays_within_its_memory_budget():
     """The dense kernel is an input; the exact repair reduces it in tiles, so
     the scorer's own workspace fits the budget."""
@@ -1965,7 +1955,6 @@ def test_dense_scorer_stays_within_its_memory_budget():
     assert workspace <= budget, f"{workspace / 2**20:.0f} MiB"
 
 
-@pytest.mark.unit
 def test_scorer_workspace_does_not_grow_with_the_square_of_the_bins():
     """A 20,000-bin grid compiles within a bounded workspace.
 
@@ -2022,7 +2011,6 @@ def test_scorer_workspace_does_not_grow_with_the_square_of_the_bins():
     assert workspace < 256 * 2**20, f"{workspace / 2**20:.0f} MiB"
 
 
-@pytest.mark.integration
 def test_grid_independence():
     """A physical ``position_std`` makes the decoded posterior stable across bin sizes.
 
@@ -2227,7 +2215,6 @@ def test_nonuniform_dv_log_likelihood_matches_hand_computation(make_env, segment
     )
 
 
-@pytest.mark.unit
 def test_encoding_spikes_are_bin_sorted_and_legacy_unsorted_models_still_predict(
     reduction_path,
 ):
@@ -2257,7 +2244,6 @@ def test_encoding_spikes_are_bin_sorted_and_legacy_unsorted_models_still_predict
         )
 
 
-@pytest.mark.unit
 def test_uniform_rate_is_recovered_under_sparse_tracking():
     """A uniform-rate electrode tracked 2 bins per sample has a uniform ground process.
 

@@ -35,7 +35,6 @@ def run_data():
     return time, position, spike_times, marks
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("disable", [True, False])
 def test_direct_call_honors_disable_progress_bar(capfd, run_data, disable):
     time, _, spike_times, _ = run_data
@@ -47,7 +46,6 @@ def test_direct_call_honors_disable_progress_bar(capfd, run_data, disable):
     assert (BAR_DESC in capfd.readouterr().err) is not disable
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("clusterless", [False, True])
 def test_detector_setting_disables_no_spike_bar(capfd, run_data, clusterless):
     """``disable_progress_bar`` in the algorithm params silences No-Spike too."""

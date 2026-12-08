@@ -37,7 +37,6 @@ def fitted():
 # -- unfitted state ----------------------------------------------------------
 
 
-@pytest.mark.unit
 def test_predict_before_fit_raises_not_fitted_error():
     time, _, spike_times = toy_recording()
     with pytest.raises(NotFittedError, match="not fitted") as info:
@@ -47,7 +46,6 @@ def test_predict_before_fit_raises_not_fitted_error():
     assert isinstance(info.value, ConfigurationError)
 
 
-@pytest.mark.unit
 def test_transition_intervals_without_covariates_raises_configuration_error(fitted):
     detector, _, _ = fitted
     with pytest.raises(ConfigurationError, match="do not depend on covariates") as info:
@@ -55,7 +53,6 @@ def test_transition_intervals_without_covariates_raises_configuration_error(fitt
     assert not isinstance(info.value, NotFittedError)
 
 
-@pytest.mark.unit
 def test_transition_intervals_before_em_raises_not_fitted_error(fitted):
     detector, _, _ = fitted
     # Pretend the transition is covariate dependent but EM has not run.
@@ -77,7 +74,6 @@ def _shallow_copy_with(detector, **attributes):
     return clone
 
 
-@pytest.mark.unit
 def test_covariate_data_without_coefficients_raises_configuration_error(fitted):
     detector, time, spike_times = fitted
     with pytest.raises(ConfigurationError, match="discrete_transition_coefficients_"):
@@ -91,7 +87,6 @@ def test_covariate_data_without_coefficients_raises_configuration_error(fitted):
 # -- bad option values -------------------------------------------------------
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("frozen_rows", "message"),
     [
@@ -111,13 +106,11 @@ def test_frozen_rows_errors_are_validation_errors(frozen_rows, message):
         )
 
 
-@pytest.mark.unit
 def test_covariate_length_mismatch_is_a_validation_error():
     with pytest.raises(ValidationError, match="time steps"):
         _validate_covariate_time_length(np.zeros((10, 2, 2)), np.arange(15))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "classifier", [ContFragSortedSpikesClassifier, ContFragClusterlessClassifier]
 )
@@ -139,7 +132,6 @@ def test_cont_frag_posterior_without_position_dim_is_a_data_error(classifier):
 # -- return_outputs collections ---------------------------------------------
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("container", [list, tuple, set, frozenset])
 def test_return_outputs_accepts_any_collection(container):
     names = container(["filter", "log_likelihood"])
@@ -149,7 +141,6 @@ def test_return_outputs_accepts_any_collection(container):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("bad", "message"),
     [

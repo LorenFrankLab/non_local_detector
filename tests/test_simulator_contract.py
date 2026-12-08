@@ -11,8 +11,6 @@ import pytest
 from non_local_detector.simulate import simulate_poisson_spikes
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 
-pytestmark = pytest.mark.unit
-
 
 def test_shapes_and_lengths_per_electrode() -> None:
     """Verify output shapes and per-electrode array lengths match."""

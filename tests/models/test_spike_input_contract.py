@@ -88,7 +88,6 @@ def _call(detector, method, spike_data, **extra):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", FIT_METHODS)
 @pytest.mark.parametrize(
     "spike_times",
@@ -108,7 +107,6 @@ def test_sorted_fit_checks_spike_structure_like_predict(fitted, method, spike_ti
         detector.predict(spike_times, time_edges=EDGES)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", FIT_METHODS)
 def test_sorted_spike_structure_is_checked_before_fitting(monkeypatch, method):
     detector = _sorted_decoder()
@@ -121,7 +119,6 @@ def test_sorted_spike_structure_is_checked_before_fitting(monkeypatch, method):
         _call(detector, method, (SPIKE_TIMES[0],))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", FIT_METHODS + DECODE_METHODS)
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 @pytest.mark.parametrize("bad_value", [np.nan, np.inf], ids=["nan", "inf"])
@@ -140,7 +137,6 @@ def test_non_finite_spike_times_raise(fitted, method, family, bad_value):
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.unit
 # max_iter=1 is a speed cap, so EM stops before convergence.
 @em_stops_at_max_iter
 # With no spikes in range the EM objective is about 0, so the relative
@@ -159,7 +155,6 @@ def test_spikes_all_outside_position_time_warn_at_fit(fitted, method, family):
         _call(detector, method, on_epoch)
 
 
-@pytest.mark.unit
 def test_spikes_in_ms_warn_at_fit():
     """Spike times in ms of a recording that starts at 100 s lie about 1e5 s
     after its position_time span."""
@@ -181,7 +176,6 @@ SESSION_TIME = np.arange(0, 60, 0.02)
 SESSION_POSITION = (50 + 8 * np.sin(SESSION_TIME))[:, None]
 
 
-@pytest.mark.unit
 def test_spikes_in_ms_of_a_recording_from_0_warn_at_fit():
     """Spike times in ms of a recording starting at 0 overlap its position_time
     span, so the far-away check misses them, but only ~0.1% fall inside it and
@@ -191,7 +185,6 @@ def test_spikes_in_ms_of_a_recording_from_0_warn_at_fit():
         _sorted_decoder().fit(SESSION_TIME, SESSION_POSITION, spikes_ms)
 
 
-@pytest.mark.unit
 def test_spikes_of_a_longer_recording_than_position_do_not_warn():
     """Spikes of a 12-minute recording with position for its first minute: ~8%
     of the spikes lie inside the span, which is data, not a unit mismatch."""
@@ -204,7 +197,6 @@ def test_spikes_of_a_longer_recording_than_position_do_not_warn():
         detector.predict(spikes, time_edges=edges)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", DECODE_METHODS)
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 def test_spikes_all_outside_time_edges_warn_at_decode(fitted, method, family):
@@ -227,7 +219,6 @@ def _warns_out_of_range(spike_times, time_range):
     return any("None of the" in str(warning.message) for warning in caught)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("spike_times", "time_range", "warns"),
     [
@@ -251,7 +242,6 @@ def test_out_of_range_warning_needs_a_gap_larger_than_the_spike_span(
     assert _warns_out_of_range(spike_times, time_range) is warns
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", ["fit", "predict"])
 def test_one_silent_neuron_does_not_warn(fitted, method):
     """Only a recording with no spike in range warns; a neuron whose spikes
@@ -263,7 +253,6 @@ def test_one_silent_neuron_does_not_warn(fitted, method):
         _call(detector, method, (spike_times,))
 
 
-@pytest.mark.unit
 def test_quiet_window_between_spikes_does_not_warn(fitted):
     """A decode window with spikes before and after it but none in it is a
     quiet period, not a clock mismatch."""
@@ -273,7 +262,6 @@ def test_quiet_window_between_spikes_does_not_warn(fitted):
         fitted["sorted"].predict(spike_times, time_edges=EDGES[10:20])
 
 
-@pytest.mark.unit
 def test_no_spikes_does_not_warn(fitted):
     detector = fitted["sorted"].copy()
     empty = [np.array([]), np.array([])]
@@ -291,7 +279,6 @@ def _column_container(family):
     return column, [row[np.newaxis] for row in FEATURES[0]]
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", FIT_METHODS + DECODE_METHODS)
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 def test_numeric_2d_spike_times_container_raises(fitted, method, family):
@@ -304,7 +291,6 @@ def test_numeric_2d_spike_times_container_raises(fitted, method, family):
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "container",
     [tuple, lambda times: np.array(times, dtype=object)],
@@ -323,7 +309,6 @@ EQUAL_LENGTH_SPIKES = [
 ]
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "container",
     [
@@ -347,7 +332,6 @@ def test_object_dtype_spike_times_match_float_arrays(fitted, container, method):
     np.testing.assert_array_equal(np.asarray(result), np.asarray(expected))
 
 
-@pytest.mark.unit
 def test_single_unit_object_array_matches_float_array(fitted):
     detector = fitted["sorted"]
     one_unit = [EQUAL_LENGTH_SPIKES[0], np.array([])]
@@ -357,7 +341,6 @@ def test_single_unit_object_array_matches_float_array(fitted):
     np.testing.assert_array_equal(result, expected)
 
 
-@pytest.mark.unit
 def test_non_numeric_object_spike_times_raise(fitted):
     with pytest.raises(ValidationError, match="must be numeric"):
         fitted["sorted"].predict(
@@ -401,7 +384,6 @@ OBJECT_FORMS = {
 }
 
 
-@pytest.mark.unit
 @em_stops_at_max_iter
 @pytest.mark.parametrize("form", list(OBJECT_FORMS))
 @pytest.mark.parametrize("method", FIT_METHODS)
@@ -432,7 +414,6 @@ def test_object_dtype_spike_times_fit_like_float_arrays(method, family, form):
     _assert_same_encoding_model(actual.encoding_model_, expected.encoding_model_)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("method", FIT_METHODS)
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 def test_non_numeric_object_spike_times_raise_at_fit(method, family):

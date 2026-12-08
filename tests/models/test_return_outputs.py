@@ -40,7 +40,6 @@ def simple_fitted_detector(sorted_sim):
     return detector, spike_times, time, position
 
 
-@pytest.mark.integration
 class TestReturnOutputsParameter:
     """Test the return_outputs parameter with various inputs.
 
@@ -339,7 +338,6 @@ def _rows_held_per_chunk(detector, spike_times, time, position, monkeypatch, **k
     return readings, results
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_chunks", [1, 2])
 def test_unrequested_posteriors_are_not_held(
     simple_fitted_detector, monkeypatch, n_chunks

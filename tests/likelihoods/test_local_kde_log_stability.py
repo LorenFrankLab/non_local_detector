@@ -28,8 +28,6 @@ from non_local_detector.likelihoods.mark_reference import (
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture
 def extreme_feature_data():

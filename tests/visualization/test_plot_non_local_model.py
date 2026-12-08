@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import matplotlib as mpl
 import numpy as np
-import pytest
 
 from non_local_detector import NonLocalSortedSpikesDetector, time_edges_from_centers
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
@@ -15,8 +14,6 @@ from tests.models._helpers import SORTED_SIM_RATE
 
 mpl.use("Agg")
 import matplotlib.pyplot as plt
-
-pytestmark = pytest.mark.integration
 
 
 def test_posterior_panel_uses_non_local_states_whatever_their_names():
@@ -76,7 +73,6 @@ def _env(name, centers):
     )
 
 
-@pytest.mark.unit
 def test_unit_order_uses_observation_model_key_and_environment():
     """Neurons sort by place-field peak, using the named environment and
     encoding group of the first non-No-Spike observation model."""
@@ -99,7 +95,6 @@ def test_unit_order_uses_observation_model_key_and_environment():
     assert label == "Neuron"
 
 
-@pytest.mark.unit
 def test_unit_order_clusterless_keeps_electrode_order():
     detector = _stub_detector(
         ClusterlessDetector, [ObservationModel()], [_env("", [0.0, 1.0])]
@@ -109,7 +104,6 @@ def test_unit_order_clusterless_keeps_electrode_order():
     assert label == "Electrode\nGroup"
 
 
-@pytest.mark.unit
 def test_unit_order_sorted_with_only_no_spike_models_falls_back():
     detector = _stub_detector(
         SortedSpikesDetector, [ObservationModel(is_no_spike=True)], []
