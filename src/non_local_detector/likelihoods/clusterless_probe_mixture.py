@@ -3003,7 +3003,12 @@ def fit_clusterless_probe_mixture_encoding_model(
         are distributed across the tiles with spikes in proportion to their
         spike weight, with at least 1 per tile, so an electrode with more
         active tiles than ``n_mark_components`` starts with one component per
-        tile, more than ``n_mark_components``.
+        tile, more than ``n_mark_components``. On multi-contact probe shanks
+        with waveform-PCA marks, 128 components can be worth trying, most of
+        all at low detection thresholds, where there are many more spikes; on
+        tetrodes 64 is enough. Fit time and memory grow roughly in proportion
+        to the number of components, and components that no spikes claim are
+        left near-empty.
     mark_weight_concentration : float or None, optional
         Dirichlet-process concentration for initialization, by default None.
     mark_reg_covar : float, optional
