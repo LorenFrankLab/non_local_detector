@@ -293,10 +293,12 @@ jobs:
             && matrix.config.os == 'ubuntu-latest' }}
         run: |
           set -euo pipefail
+          # List the 25 slowest tests that took over 2 s.
+          args=(--durations=25 --durations-min=2)
           if [ "$PART" = slow ]; then
-            args=(-m slow)
+            args+=(-m slow)
           else
-            args=(-m "not slow" --shard "$PART")
+            args+=(-m "not slow" --shard "$PART")
           fi
           if [ "$COVERAGE" = true ]; then
             args+=(--cov=non_local_detector --cov-report=xml)

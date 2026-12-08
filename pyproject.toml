@@ -213,8 +213,6 @@ addopts = [
     "--tb=short",
     "--strict-config",
     "--strict-markers",
-    "--durations=25",
-    "--durations-min=2",
 ]
 xfail_strict = true
 log_level = "INFO"
