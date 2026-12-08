@@ -11,16 +11,16 @@ intensities independently of the code under test.
 import dataclasses
 import functools
 import re
+import warnings
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 from scipy import stats
 from scipy.integrate import trapezoid
-from scipy.special import logsumexp
 
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import DataQualityWarning, ValidationError
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     fit_clusterless_kde_encoding_model,
@@ -38,9 +38,9 @@ from non_local_detector.likelihoods.gmm import (
 )
 from non_local_detector.model_checking._clusterless_models import (
     _gaussian_log_kernel,
-    _log_matmul_exp,
 )
 from non_local_detector.model_checking.clusterless import (
+    _multivariate_ks_statistic,
     ircm_transform,
     ks_uniformity_test,
     mdci_transform,
@@ -489,6 +489,70 @@ def test_pearson_chi_squared_counts_equal_volume_cells():
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize(("n_dims", "n_bins_per_dim"), [(1, 7), (3, 4), (5, 2)])
+def test_pearson_chi_squared_equals_the_sum_over_every_cell(n_dims, n_bins_per_dim):
+    samples = np.random.default_rng(4).beta(2.0, 3.0, size=(500, n_dims))
+    cells = np.minimum(np.floor(samples * n_bins_per_dim), n_bins_per_dim - 1)
+    counts = np.bincount(
+        np.ravel_multi_index(cells.astype(int).T, (n_bins_per_dim,) * n_dims),
+        minlength=n_bins_per_dim**n_dims,
+    )
+    expected = len(samples) / n_bins_per_dim**n_dims
+    result = pearson_chi_squared_test(samples, n_bins_per_dim=n_bins_per_dim)
+    assert result.statistic == pytest.approx(
+        np.sum((counts - expected) ** 2) / expected, rel=1e-13
+    )
+
+
+@pytest.mark.unit
+def test_pearson_chi_squared_counts_occupied_cells_in_many_dimensions():
+    """2**40 cells would need 8.8 TB of counters; the occupied ones suffice."""
+    samples = np.random.default_rng(5).uniform(size=(300, 40))
+    with pytest.warns(DataQualityWarning, match="no power"):
+        result = pearson_chi_squared_test(samples, n_bins_per_dim=2)
+    n_cells = 2**40
+    expected = 300 / n_cells
+    # Every point falls in its own cell.
+    assert result.statistic == pytest.approx(
+        (300 * (1 - expected) ** 2 + (n_cells - 300) * expected**2) / expected
+    )
+    assert result.degrees_of_freedom == n_cells - 1
+    # A NumPy integer bin count gives the same exact cell count.
+    with pytest.warns(DataQualityWarning, match="no power"):
+        assert pearson_chi_squared_test(samples, n_bins_per_dim=np.int64(2)) == result
+
+
+@pytest.mark.unit
+def test_pearson_chi_squared_warns_below_one_expected_point_per_cell():
+    """At most one point per sub-cube leaves the statistic at M - n."""
+    samples = np.random.default_rng(7).uniform(size=(50, 12))
+    cells = np.floor(samples * 3)
+    assert len(np.unique(cells, axis=0)) == 50  # no two points share a cell
+    with pytest.warns(DataQualityWarning, match="nearly fixed"):
+        sparse = pearson_chi_squared_test(samples, n_bins_per_dim=3)
+    assert sparse.statistic == pytest.approx(3**12 - 50, rel=1e-9)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", DataQualityWarning)
+        # 50 points in 32 sub-cubes: no warning.
+        pearson_chi_squared_test(samples[:, :5], n_bins_per_dim=2)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(("n_samples", "n_dims"), [(1, 3), (300, 2), (517, 6)])
+def test_multivariate_ks_statistic_equals_its_definition(n_samples, n_dims):
+    """At and just below each point, the empirical CDF against the uniform's."""
+    samples = np.random.default_rng(6).beta(2.0, 2.0, size=(n_samples, n_dims))
+    samples[n_samples // 2 :, 0] = samples[0, 0]  # ties in one coordinate
+    at_or_below = np.all(samples[None] <= samples[:, None], axis=2).mean(axis=1)
+    below = np.all(samples[None] < samples[:, None], axis=2).mean(axis=1)
+    uniform = np.prod(samples, axis=1)
+    expected = max(
+        np.max(np.abs(at_or_below - uniform)), np.max(np.abs(below - uniform))
+    )
+    assert _multivariate_ks_statistic(samples, block_size=64) == expected
+
+
+@pytest.mark.unit
 def test_ks_uniformity_test_reports_each_coordinate():
     rng = np.random.default_rng(3)
     samples = np.column_stack((rng.uniform(size=2000), rng.beta(2, 2, size=2000)))
@@ -751,13 +815,17 @@ def separated():
             waveform_std=1.0,
             disable_progress_bar=True,
         )
+    occupancy = _hand_built_gmm([[0.0]])
+    centers = environment.place_bin_centers_[environment.is_track_interior_.ravel()]
     models["clusterless_gmm"] = {
         "algorithm": "clusterless_gmm",
         "environment": environment,
         "mean_rates": [1.0],
         "joint_models": [_hand_built_gmm([[0.0, 0.0, 0.0], [40.0, 40.0, 40.0]])],
         "gpi_models": [_hand_built_gmm([[0.0], [40.0]])],
-        "occupancy_model": _hand_built_gmm([[0.0]]),
+        "occupancy_model": occupancy,
+        "interior_place_bin_centers": centers,
+        "log_occupancy": np.asarray(occupancy.score_samples(centers)),
     }
     return environment, models
 
@@ -805,16 +873,6 @@ def test_transforms_reject_missing_positions(separated, algorithm, transform):
             np.array([0.2, 0.5]),
             np.zeros((2, 2)),
         )
-
-
-@pytest.mark.unit
-def test_log_matmul_exp_keeps_products_of_separated_factors():
-    """Each factor's large entry meets the other's small one."""
-    log_a = np.array([[0.0, -1000.0], [0.0, -1.0]])
-    log_b = np.array([[-1000.0, 0.0], [0.0, -2.0]])
-    expected = logsumexp(log_a[:, :, None] + log_b[None], axis=1)
-    np.testing.assert_allclose(_log_matmul_exp(log_a, log_b), expected, rtol=1e-14)
-    np.testing.assert_allclose(expected[0, 0], -1000.0 + np.log(2.0), rtol=1e-14)
 
 
 @pytest.mark.unit
@@ -944,3 +1002,92 @@ def test_kde_transforms_are_invariant_to_a_common_mark_offset(transform):
     (u, v), (shifted_u, shifted_v) = results
     np.testing.assert_allclose(shifted_u, u, atol=1e-12)
     np.testing.assert_allclose(shifted_v, v, atol=1e-12)
+
+
+@pytest.mark.unit
+def test_kde_ircm_evaluates_off_track_positions_at_the_nearest_interior_bin():
+    """As the local likelihood does, a position in the gap between two track
+    segments is read at the nearest interior bin center."""
+    from non_local_detector.likelihoods.common import snap_off_track_positions
+
+    time = np.linspace(0.0, 10.0, 202)
+    position = np.concatenate(
+        (np.linspace(0.0, 10.0, 101), np.linspace(30.0, 40.0, 101))
+    )[:, None]
+    environment = Environment(place_bin_size=1.0).fit_place_grid(
+        position, infer_track_interior=True
+    )
+    model = fit_clusterless_kde_encoding_model(
+        time,
+        position,
+        [np.array([1.0, 3.0, 8.0])],
+        [np.array([[0.0], [1.0], [2.0]])],
+        environment,
+        position_std=20.0,  # the largest tracking step
+        waveform_std=1.0,
+        disable_progress_bar=True,
+    )
+    position_time = np.linspace(0.0, 1.0, 11)
+    off_track = np.full((11, 1), 13.0)
+    snapped = np.asarray(snap_off_track_positions(off_track, environment))
+    assert np.all(snapped < 11.0)
+    spike_times, marks = np.array([0.5]), np.array([[0.7]])
+    u, v = ircm_transform(model, 0, position_time, off_track, spike_times, marks)
+    expected_u, expected_v = ircm_transform(
+        model, 0, position_time, snapped, spike_times, marks
+    )
+    np.testing.assert_array_equal(u, expected_u)
+    np.testing.assert_array_equal(v, expected_v)
+
+
+@pytest.mark.unit
+def test_kde_ircm_scores_a_mark_no_encoding_spike_explains_by_the_background():
+    """After a first mark far from every encoding spike, the background's
+    polynomial tails outweigh every Gaussian kernel, so the second feature
+    follows the background, as the decoder scores the spike; without it the
+    second feature follows the nearest kernels."""
+    from scipy.stats import t as student_t
+
+    from non_local_detector.likelihoods import clusterless_kde
+    from non_local_detector.likelihoods.common import RATE_EPS_HZ
+    from non_local_detector.likelihoods.mark_reference import MarkReference
+
+    time = np.linspace(0.0, 10.0, 101)
+    position = np.linspace(0.0, 10.0, 101)[:, None]
+    environment = Environment(place_bin_size=1.0).fit_place_grid(
+        position, infer_track_interior=False
+    )
+    model = fit_clusterless_kde_encoding_model(
+        time,
+        position,
+        [np.array([2.0, 5.0, 8.0])],
+        [np.array([[0.0, 0.0], [1.0, 1.0], [2.0, -1.0]])],
+        environment,
+        position_std=2.0,
+        waveform_std=0.5,
+        disable_progress_bar=True,
+    )
+    reference = MarkReference(np.array([1.0, 0.0]), np.array([3.0, 2.0]))
+    position_time = np.array([0.0, 1.0])
+    trajectory = np.array([[5.0], [5.0]])
+    spike_times, marks = np.array([0.5]), np.array([[-400.0, 1.5]])
+    _, without = ircm_transform(model, 0, position_time, trajectory, spike_times, marks)
+    u, v = ircm_transform(
+        model,
+        0,
+        position_time,
+        trajectory,
+        spike_times,
+        marks,
+        mark_reference=reference,
+    )
+    ground = clusterless_kde.electrode_ground_intensity(model, 0, [[5.0]])[0]
+    ratio = RATE_EPS_HZ / ground
+    z = (marks[0] - reference.location) / reference.scale
+    np.testing.assert_allclose(
+        v[0, 0], ratio * student_t.cdf(z[0], 3.0) / (1 + ratio), rtol=1e-6
+    )
+    np.testing.assert_allclose(v[0, 1], student_t.cdf(z[1], 3.0), rtol=1e-12)
+    assert abs(without[0, 1] - student_t.cdf(z[1], 3.0)) > 0.1
+    # The ground intensity gains the background rate.
+    np.testing.assert_allclose(u, 1 - np.exp(-0.5 * (ground + RATE_EPS_HZ)), rtol=1e-6)

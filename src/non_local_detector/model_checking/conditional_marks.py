@@ -2,16 +2,25 @@
 
 The sequential transform conditions component responsibilities and Gaussian
 parameters on observed position and preceding marks. Query marks never fit a
-distribution or empirical CDF. Temporary query arrays scale with batch size.
+distribution or empirical CDF. The sequential CDFs run as one compiled float64
+JAX pass per block of query rows, on the default device; temporary arrays
+scale with the block size times the number of components, and full
+covariances add a regression gain of components times coordinates per mark
+feature.
 """
 
 from collections.abc import Callable, Sequence
 from numbers import Integral
 from typing import Any, cast
 
+import jax
+import jax.numpy as jnp
 import numpy as np
+from jax.scipy.special import betainc, gammaln, ndtr
 from numpy.typing import ArrayLike
-from scipy.special import logsumexp, ndtr
+
+from non_local_detector.discrete_state_transitions import _float64_jax
+from non_local_detector.likelihoods.mark_reference import MarkReference
 
 __all__ = [
     "GaussianMixtureConditionalCDF",
@@ -93,6 +102,7 @@ class GaussianMixtureConditionalCDF:
             msg = "n_position_dims must leave at least one mark feature"
             raise ValueError(msg)
         n_components, n_dims = means.shape
+        self._n_given_components: int = n_components
         if covariance_type == "full":
             expected = (n_components, n_dims, n_dims)
         elif covariance_type == "tied":
@@ -356,29 +366,40 @@ class GaussianMixtureConditionalCDF:
             self._recipes[key] = recipes
         return self._recipes[key]
 
-    def _position_log_density(self, positions: np.ndarray) -> np.ndarray:
-        if self.n_position_dims == 0:
-            return np.zeros((len(positions), len(self.weights)))
-        residual = positions[:, None, :] - self.means[None, :, : self.n_position_dims]
-        if self.variances is not None:
-            variance = self.variances[:, : self.n_position_dims]
-            return cast(
-                np.ndarray,
-                -0.5
-                * np.sum(
-                    residual**2 / variance[None] + np.log(2 * np.pi * variance)[None],
-                    axis=2,
-                ),
-            )
-        # Both are set in the constructor whenever it models position with full
-        # covariances, the only case that reaches here.
-        assert self._position_precision is not None
-        assert self._position_log_normalizer is not None
-        whitened = np.einsum("bkp,kpq->bkq", residual, self._position_precision)
-        return cast(
-            np.ndarray,
-            -0.5 * np.sum(whitened**2, axis=2) - self._position_log_normalizer[None],
+    def _ordered_parameters(
+        self, order: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+        """Component parameters with the mark features in conditioning order.
+
+        Parameters
+        ----------
+        order : np.ndarray, shape (n_features,)
+            Conditioning order of the mark features.
+
+        Returns
+        -------
+        means : np.ndarray, shape (n_components, n_position_dims + n_features)
+            Position coordinates, then the mark features in ``order``.
+        std : np.ndarray, shape (n_features, n_components)
+            Each feature's standard deviation given the coordinates before it.
+        gain : np.ndarray or None
+            Shape ``(n_features, n_components, n_position_dims + n_features)``:
+            each feature's regression on the coordinates before it in the
+            order of ``means``, zero on the others. None for diagonal
+            covariances, whose features are independent given the component.
+        """
+        recipes = self._conditional_recipes(order)
+        columns = np.concatenate(
+            (np.arange(self.n_position_dims), self.n_position_dims + order)
         )
+        means = self.means[:, columns]
+        std = np.stack([feature_std for _, _, feature_std in recipes])
+        if self.variances is not None:
+            return means, std, None
+        gain = np.zeros((self.n_features, *means.shape))
+        for feature, (_, feature_gain, _) in enumerate(recipes):
+            gain[feature, :, : feature_gain.shape[1]] = feature_gain
+        return means, std, gain
 
     def transform(
         self,
@@ -386,9 +407,17 @@ class GaussianMixtureConditionalCDF:
         *,
         feature_order: Sequence[int] | np.ndarray | None = None,
         given_positions: ArrayLike | None = None,
-        component_log_weights: Callable[[int, int], np.ndarray] | None = None,
+        component_log_weights: Callable[[int, int], np.ndarray]
+        | ArrayLike
+        | None = None,
+        background: MarkReference | None = None,
+        background_log_ratio: ArrayLike = -np.inf,
     ) -> np.ndarray:
         """Evaluate sequential fitted CDFs in the requested conditioning order.
+
+        Blocks of ``batch_size`` query rows run as one compiled float64 JAX
+        pass each, on JAX's default device, whatever JAX's global 64-bit
+        mode.
 
         Parameters
         ----------
@@ -398,13 +427,26 @@ class GaussianMixtureConditionalCDF:
             Conditioning order of the mark features; identity by default.
         given_positions : array_like, shape (n_queries, n_position_dims), optional
             Positions conditioning the mixture when it models position.
-        component_log_weights : callable, optional
-            ``component_log_weights(first, last)`` returns the log weight of
-            every fitted component, shape ``(last - first, n_components)``,
-            for query rows ``first:last``; it multiplies the fitted weights.
-            This conditions a mark-only mixture on something other than a
-            Gaussian position, such as a heat kernel. Columns follow the
+        component_log_weights : callable or array_like, optional
+            Log weights multiplying the fitted weights of the components,
+            which condition a mark-only mixture on something other than a
+            Gaussian position, such as a heat kernel. Either a callable
+            ``component_log_weights(first, last)`` returning the log weight of
+            every component for query rows ``first:last``, shape
+            ``(last - first, n_components)``, or an array of shape
+            ``(n_components,)`` applied to every row. Columns follow the
             components passed to the constructor, including zero-weight ones.
+        background : MarkReference, optional
+            A mark density outside the fitted mixture, such as the decoder's
+            background ``q(m)``, mixed with it: each row's distribution is
+            ``(f(m | x) + r q(m)) / (1 + r)``, with ``f`` the fitted mixture
+            conditioned on the position and weighted by
+            ``component_log_weights``, and ``r`` the row's
+            ``exp(background_log_ratio)``. Its features are independent
+            Student-t variables, so its own conditionals are their CDFs.
+        background_log_ratio : float or array_like, shape (n_queries,)
+            ``log r``, by default ``-inf`` (no background); ``+inf`` leaves the
+            background alone, for a row where the fitted mixture has no mass.
 
         Returns
         -------
@@ -432,46 +474,96 @@ class GaussianMixtureConditionalCDF:
             msg = "given_positions must be finite and match query rows and fitted position dimensions"
             raise ValueError(msg)
         order = self._feature_order(feature_order)
-        recipes = self._conditional_recipes(order)
-        result = np.empty(marks.shape, dtype=float)
-        for first in range(0, len(marks), self.batch_size):
-            last = min(first + self.batch_size, len(marks))
-            values = np.concatenate((positions[first:last], marks[first:last]), axis=1)
-            log_responsibility = np.log(self.weights)[
-                None
-            ] + self._position_log_density(positions[first:last])
-            if component_log_weights is not None:
-                given = np.asarray(component_log_weights(first, last), dtype=float)
-                log_responsibility = (
-                    log_responsibility + given[:, self._kept_components]
+        means, std, gain = self._ordered_parameters(order)
+        log_weights = np.log(self.weights)[None]
+        row_log_weights = None
+        if callable(component_log_weights):
+            row_log_weights = component_log_weights
+        elif component_log_weights is not None:
+            given = np.asarray(component_log_weights, dtype=float)
+            if given.shape != (self._n_given_components,):
+                msg = "component_log_weights must give one log weight per component"
+                raise ValueError(msg)
+            log_weights = log_weights + given[self._kept_components]
+        values = np.concatenate((positions, marks[:, order]), axis=1)
+        n_rows = len(values)
+        log_ratio = np.broadcast_to(
+            np.asarray(background_log_ratio, dtype=float), (n_rows,)
+        )
+        if background is None:
+            log_ratio = np.full(n_rows, -np.inf)
+            # Any finite Student-t: its weight is zero.
+            reference = (np.zeros(self.n_features), np.ones(self.n_features), 1.0)
+        else:
+            if background.location.shape != (self.n_features,):
+                msg = "background must have one location per mark feature"
+                raise ValueError(msg)
+            reference = (
+                background.location[order],
+                background.scale[order],
+                background.degrees_of_freedom,
+            )
+        if np.any(np.isnan(log_ratio)):
+            msg = "background_log_ratio must not be NaN"
+            raise ValueError(msg)
+        if n_rows == 0:
+            return np.empty((0, self.n_features))
+        # A power of two at most batch_size: few distinct compiled shapes.
+        block = min(self.batch_size, 1 << int(np.ceil(np.log2(n_rows))))
+        position_variance = position_precision = position_log_normalizer = None
+        if self.n_position_dims and self.variances is not None:
+            position_variance = self.variances[:, : self.n_position_dims]
+        elif self.n_position_dims:
+            position_precision = self._position_precision
+            position_log_normalizer = self._position_log_normalizer
+        blocks = []
+        with _float64_jax():
+            parameters = jax.tree_util.tree_map(
+                jnp.asarray,
+                (
+                    means,
+                    std,
+                    gain,
+                    position_variance,
+                    position_precision,
+                    position_log_normalizer,
+                ),
+            )
+            fixed_log_weights = jnp.asarray(log_weights)
+            reference_parameters = tuple(jnp.asarray(r, dtype=float) for r in reference)
+            for first in range(0, n_rows, block):
+                last = min(first + block, n_rows)
+                # Pad the last block with copies of its last row, so every
+                # block has the same shape and compiles once.
+                rows = np.minimum(np.arange(first, first + block), last - 1)
+                block_log_weights = fixed_log_weights
+                if row_log_weights is not None:
+                    given = np.asarray(row_log_weights(first, last), dtype=float)
+                    block_log_weights = fixed_log_weights + jnp.asarray(
+                        given[rows - first][:, self._kept_components]
+                    )
+                blocks.append(
+                    (
+                        _sequential_cdf_block(
+                            jnp.asarray(values[rows]),
+                            block_log_weights,
+                            *parameters,
+                            jnp.asarray(log_ratio[rows]),
+                            *reference_parameters,
+                        ),
+                        last - first,
+                    )
                 )
-            for feature, coordinate in enumerate(self.n_position_dims + order):
-                prefix, gain, std = recipes[feature]
-                if self.variances is not None:
-                    mean = self.means[None, :, coordinate]
-                else:
-                    mean = self.means[None, :, coordinate] + np.sum(
-                        (values[:, None, prefix] - self.means[None, :, prefix])
-                        * gain[None],
-                        axis=2,
-                    )
-                z = (values[:, coordinate, None] - mean) / std[None]
-                log_normalizer = logsumexp(log_responsibility, axis=1)
-                if not np.isfinite(log_normalizer).all():
-                    msg = "conditioning density is outside the float64 numerical range"
-                    raise ValueError(msg)
-                responsibility = np.exp(log_responsibility - log_normalizer[:, None])
-                result[first:last, feature] = np.sum(responsibility * ndtr(z), axis=1)
-                if feature + 1 < self.n_features:
-                    log_responsibility = (
-                        log_responsibility
-                        - 0.5 * z * z
-                        - np.log(std)[None]
-                        - 0.5 * np.log(2 * np.pi)
-                    )
+            result = np.concatenate(
+                [np.asarray(cdf, dtype=float)[:n] for (cdf, _), n in blocks]
+            )
+            finite = np.concatenate([np.asarray(ok)[:n] for (_, ok), n in blocks])
+        if not finite.all():
+            msg = "conditioning density is outside the float64 numerical range"
+            raise ValueError(msg)
         # Summing normalized positive component probabilities can stray a few
         # ulps beyond a CDF endpoint. Restore the mathematical [0, 1] bounds.
-        return np.clip(result, 0.0, 1.0)
+        return cast(np.ndarray, np.clip(result, 0.0, 1.0))
 
     def __call__(
         self, times: np.ndarray, observed_marks: np.ndarray, feature_order: np.ndarray
@@ -490,6 +582,175 @@ class GaussianMixtureConditionalCDF:
         return self.transform(
             observed_marks, feature_order=feature_order, given_positions=positions
         )
+
+
+_HALF_LOG_2PI = 0.5 * float(np.log(2 * np.pi))
+
+
+def _student_t_cdf(z: jax.Array, dof: jax.Array) -> jax.Array:
+    """Evaluate the standard Student-t CDF with the regularized incomplete beta."""
+    tail = 0.5 * betainc(0.5 * dof, 0.5, dof / (dof + z * z))
+    return jnp.where(z < 0, tail, 1.0 - tail)
+
+
+def _student_t_log_pdf(z: jax.Array, dof: jax.Array) -> jax.Array:
+    """Evaluate the standard Student-t log density, as ``MarkReference.log_density``."""
+    return (
+        gammaln(0.5 * (dof + 1.0))
+        - gammaln(0.5 * dof)
+        - 0.5 * jnp.log(dof * jnp.pi)
+        - 0.5 * (dof + 1.0) * jnp.log1p(z * z / dof)
+    )
+
+
+@jax.jit
+def _sequential_cdf_block(
+    values: jax.Array,
+    log_weights: jax.Array,
+    means: jax.Array,
+    std: jax.Array,
+    gain: jax.Array | None,
+    position_variance: jax.Array | None,
+    position_precision: jax.Array | None,
+    position_log_normalizer: jax.Array | None,
+    background_log_ratio: jax.Array,
+    background_location: jax.Array,
+    background_scale: jax.Array,
+    background_dof: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Sequential conditional CDFs of one block of query rows.
+
+    Parameters
+    ----------
+    values : jax.Array, shape (n_rows, n_position_dims + n_features)
+        Each row's position, then its marks in conditioning order.
+    log_weights : jax.Array, shape (n_rows, n_components) or (1, n_components)
+        Log component weights before conditioning on position or marks.
+    means : jax.Array, shape (n_components, n_position_dims + n_features)
+        Component means in the order of ``values``.
+    std : jax.Array, shape (n_features, n_components)
+        Each feature's standard deviation given the coordinates before it.
+    gain : jax.Array or None
+        Shape ``(n_features, n_components, n_position_dims + n_features)``:
+        each feature's regression on the coordinates before it, zero on the
+        others; None when the features are independent given the component.
+    position_variance : jax.Array or None
+        Shape ``(n_components, n_position_dims)``: diagonal position
+        covariances, or None.
+    position_precision : jax.Array or None
+        Shape ``(n_components, n_position_dims, n_position_dims)``: transposed
+        inverse Cholesky factor of each position covariance, or None.
+    position_log_normalizer : jax.Array or None
+        Shape ``(n_components,)``: log normalizer of each position Gaussian,
+        with ``position_precision``.
+    background_log_ratio : jax.Array, shape (n_rows,)
+        Log mass of the background relative to the mixture's after the
+        position: ``-inf`` for none, ``+inf`` for the background alone.
+    background_location, background_scale : jax.Array, shape (n_features,)
+        The background's Student-t centres and scales in conditioning order.
+    background_dof : jax.Array, scalar
+        Its degrees of freedom.
+
+    Returns
+    -------
+    cdf : jax.Array, shape (n_rows, n_features)
+        Conditional CDF of each feature given the position and the features
+        before it, not clipped to ``[0, 1]``.
+    finite : jax.Array of bool, shape (n_rows,)
+        Whether every conditioning normalizer of the row is finite.
+    """
+    n_features = std.shape[0]
+    n_position_dims = values.shape[1] - n_features
+    log_responsibility = jnp.broadcast_to(
+        log_weights, (values.shape[0], means.shape[0])
+    )
+    if n_position_dims:
+        residual = values[:, None, :n_position_dims] - means[None, :, :n_position_dims]
+        if position_variance is not None:
+            log_responsibility = log_responsibility - 0.5 * jnp.sum(
+                residual**2 / position_variance[None]
+                + jnp.log(2 * jnp.pi * position_variance)[None],
+                axis=2,
+            )
+        else:
+            assert position_precision is not None  # set with full covariances
+            assert position_log_normalizer is not None
+            whitened = jnp.einsum(
+                "bkp,kpq->bkq",
+                residual,
+                position_precision,
+                precision=jax.lax.Precision.HIGHEST,
+            )
+            log_responsibility = (
+                log_responsibility
+                - 0.5 * jnp.sum(whitened**2, axis=2)
+                - position_log_normalizer[None]
+            )
+    # Residuals of every coordinate, which full covariances regress on.
+    full_residual = None if gain is None else values[:, None, :] - means[None]
+
+    # The background's log mass, relative to the mixture's after the position;
+    # +inf removes the mixture.
+    background_only = jnp.isposinf(background_log_ratio)
+    log_background = jnp.where(
+        background_only,
+        0.0,
+        jax.nn.logsumexp(log_responsibility, axis=1) + background_log_ratio,
+    )
+    log_responsibility = (
+        log_responsibility + jnp.where(background_only, -jnp.inf, 0.0)[:, None]
+    )
+
+    def condition(
+        carry: tuple[jax.Array, jax.Array],
+        feature: tuple[
+            jax.Array, jax.Array, jax.Array, jax.Array | None, jax.Array, jax.Array
+        ],
+    ) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array]]:
+        log_responsibility, log_background = carry
+        observed, mean, feature_std, feature_gain, location, scale = feature
+        mean = mean[None]
+        if feature_gain is not None:
+            assert full_residual is not None  # set whenever gain is
+            mean = mean + jnp.sum(full_residual * feature_gain[None], axis=2)
+        z = (observed[:, None] - mean) / feature_std[None]
+        background_z = (observed - location) / scale
+        log_normalizer = jnp.logaddexp(
+            jax.nn.logsumexp(log_responsibility, axis=1), log_background
+        )
+        responsibility = jnp.exp(log_responsibility - log_normalizer[:, None])
+        cdf = jnp.sum(responsibility * ndtr(z), axis=1) + jnp.exp(
+            log_background - log_normalizer
+        ) * _student_t_cdf(background_z, background_dof)
+        log_responsibility = (
+            log_responsibility
+            - 0.5 * z * z
+            - jnp.log(feature_std)[None]
+            - _HALF_LOG_2PI
+        )
+        log_background = (
+            log_background
+            + _student_t_log_pdf(background_z, background_dof)
+            - jnp.log(scale)
+        )
+        return (log_responsibility, log_background), (
+            cdf,
+            jnp.isfinite(log_normalizer),
+        )
+
+    _, (cdf, finite) = jax.lax.scan(
+        condition,
+        (log_responsibility, log_background),
+        (
+            values[:, n_position_dims:].T,
+            means[:, n_position_dims:].T,
+            std,
+            gain,
+            background_location,
+            background_scale,
+        ),
+    )
+    return cdf.T, jnp.all(finite, axis=0)
 
 
 def gaussian_mixture_rosenblatt_transform(

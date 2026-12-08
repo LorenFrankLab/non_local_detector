@@ -22,7 +22,11 @@ from scipy.special import logsumexp
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
+from non_local_detector.likelihoods import (
+    _CLUSTERLESS_ALGORITHMS,
+    clusterless_mark_glm,
+    clusterless_probe_mixture,
+)
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
 )
@@ -252,6 +256,39 @@ def _electrode(model):
     return getattr(_clusterless_models, name)(model, 0)
 
 
+_LIKELIHOODS = {
+    "clusterless_mark_glm": clusterless_mark_glm,
+    "clusterless_probe_mixture": clusterless_probe_mixture,
+}
+
+
+def _check_local_spike_terms(model, centers, marks, spike_terms):
+    """The likelihood's per-spike terms, and their split into component rates
+    and mark densities, are the local predict's spike terms."""
+    likelihood = _LIKELIHOODS[model["algorithm"]]
+    background = np.full(len(marks), LOG_RATE_EPS_HZ)
+    # Float32. Observed: up to 5.3e-6.
+    np.testing.assert_allclose(
+        spike_terms[:, 0],
+        likelihood.electrode_spike_log_intensities(
+            model, 0, marks, background, positions=centers
+        ),
+        rtol=0,
+        atol=5e-5,
+    )
+    log_intensity = logsumexp(
+        likelihood.electrode_component_log_rates(model, 0, centers)
+        + model["mark_mixtures"][0].log_component_density(marks),
+        axis=1,
+    )
+    np.testing.assert_allclose(
+        spike_terms[:, 0],
+        np.logaddexp(log_intensity, LOG_RATE_EPS_HZ),
+        rtol=0,
+        atol=5e-5,
+    )
+
+
 def _one_spike_per_bin(simulate, name, n_spikes=40):
     """Held-out spikes moved to the centers of their own 1 s bins."""
     position_time, position, _, marks = simulate(name, 31)
@@ -377,17 +414,7 @@ def test_rates_at_positions_are_the_local_predict_rates(
     ground = electrode.ground_intensity(centers)
     # Float32. Observed: up to 3.2e-7 relative.
     np.testing.assert_allclose(-silent[:, 0] - RATE_EPS_HZ, ground, rtol=2e-6)
-    log_intensity = logsumexp(
-        electrode._log_rates(centers) + electrode.mixture.log_component_density(marks),
-        axis=1,
-    )
-    # Float32. Observed: up to 5.3e-6.
-    np.testing.assert_allclose(
-        spike_terms[:, 0],
-        np.logaddexp(log_intensity, LOG_RATE_EPS_HZ),
-        rtol=0,
-        atol=5e-5,
-    )
+    _check_local_spike_terms(model, centers, marks, spike_terms)
 
 
 @pytest.mark.integration
@@ -584,14 +611,4 @@ def test_2d_eigenmode_rate_maps_are_the_predict_intensity(algorithm):
     np.testing.assert_allclose(
         -silent[:, 0] - RATE_EPS_HZ, electrode.ground_intensity(centers), rtol=2e-6
     )
-    log_intensity = logsumexp(
-        electrode._log_rates(centers)
-        + electrode.mixture.log_component_density(held_out_marks),
-        axis=1,
-    )
-    np.testing.assert_allclose(
-        spike_terms[:, 0],
-        np.logaddexp(log_intensity, LOG_RATE_EPS_HZ),
-        rtol=0,
-        atol=5e-5,
-    )
+    _check_local_spike_terms(model, centers, held_out_marks, spike_terms)

@@ -600,6 +600,7 @@ for name, (algorithm, params) in clusterless_configs.items():
                 position[is_test_sample],
                 test_tetrode_spike_times[tetrode],
                 test_tetrode_features[tetrode],
+                mark_reference=decoder.mark_reference_[tetrode],
             )
         )
         for tetrode in range(n_tetrodes)

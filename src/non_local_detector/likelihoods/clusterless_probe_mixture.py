@@ -94,6 +94,7 @@ from non_local_detector.likelihoods.common import (
     environment_grid_fingerprint,
     get_position_at_time,
     log_bin_duration_evidence,
+    own_rows,
     pad_rows,
     padded_spike_count,
     prepare_decode_rows,
@@ -3471,6 +3472,141 @@ def _pad_probe_mixture(
     )
 
 
+def _probe_paddings(
+    mark_mixtures: Sequence[ProbeMarkMixture | None],
+) -> tuple[int, int, int]:
+    """Components, local channels and basis rank every electrode is padded to."""
+    fitted = [m for m in mark_mixtures if m is not None]
+    return (
+        _power_of_two(max((m.n_components for m in fitted), default=1)),
+        _power_of_two(max((m.local_width for m in fitted), default=1)),
+        _power_of_two(max((m.basis_rank for m in fitted), default=1)),
+    )
+
+
+def _padded_probe_electrode(
+    mixture: ProbeMarkMixture,
+    coefficients: np.ndarray,
+    log_rates: np.ndarray | None,
+    paddings: tuple[int, int, int],
+) -> _PaddedProbeElectrode:
+    """One fitted electrode's terms, padded to ``paddings`` (see ``_probe_paddings``)."""
+    (
+        means,
+        basis,
+        basis_var,
+        sup_idx,
+        sup_mask,
+        noise_var,
+        bg_mean,
+        is_comp,
+    ) = _pad_probe_mixture(mixture, *paddings)
+    return _PaddedProbeElectrode(
+        mixture=mixture,
+        means=means,
+        basis=basis,
+        basis_variances=basis_var,
+        support_indices=sup_idx,
+        support_mask=sup_mask,
+        noise_variance=noise_var,
+        background_mean=bg_mean,
+        is_component=is_comp,
+        coefficients=jnp.asarray(
+            pad_rows(coefficients, paddings[0]), dtype=jnp.float32
+        ),
+        log_rates=log_rates,
+        n_components=mixture.n_components,
+        all_full_support=mixture.all_full_support,
+    )
+
+
+def _expected_rate(design: jax.Array, model: _PaddedProbeElectrode) -> jax.Array:
+    """Sum the floored component rates at each design row, in Hz.
+
+    Parameters
+    ----------
+    design : jax.Array, shape (n_rows, n_basis)
+        Rate-map basis at the positions, float32.
+    model : _PaddedProbeElectrode
+        The electrode's padded terms.
+
+    Returns
+    -------
+    rate : jax.Array, shape (n_rows,)
+    """
+    return cast(
+        jax.Array,
+        glm_rates(design, model.coefficients) @ model.is_component.astype(design.dtype),
+    )
+
+
+def _local_log_rates(
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
+    environment: Environment,
+    positions: np.ndarray,
+    model: _PaddedProbeElectrode,
+    n_rows: int,
+) -> jax.Array:
+    """Log floored rate of every padded component at positions, in Hz, float32.
+
+    Positions off the track are moved to the nearest interior bin center, as
+    the local likelihood evaluates them.
+
+    Parameters
+    ----------
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        The rate maps' basis.
+    environment : Environment
+        The fitted environment.
+    positions : np.ndarray, shape (n_positions, n_position_dims)
+        Positions, at most ``n_rows``.
+    model : _PaddedProbeElectrode
+        The electrode's padded terms.
+    n_rows : int
+        Rows of the result; rows past the positions are padding.
+
+    Returns
+    -------
+    log_rates : jax.Array, shape (n_rows, n_padded_components)
+    """
+    return jnp.log(
+        glm_rates(
+            jnp.asarray(
+                pad_rows(
+                    make_spline_predict_matrix(
+                        emission_design_info,
+                        snap_off_track_positions(positions, environment),
+                    ),
+                    n_rows,
+                ),
+                dtype=jnp.float32,
+            ),
+            model.coefficients,
+        )
+    )
+
+
+def _scaled_bin_rates(
+    model: _PaddedProbeElectrode, n_comp_pad: int
+) -> tuple[jax.Array, jax.Array]:
+    """Bin rates scaled by their largest component, for the non-local GEMM.
+
+    Returns
+    -------
+    scaled_rates : jax.Array, shape (n_comp_pad, n_bins)
+        ``exp(log lambda_k(x) - b(x))``; zero for padded components.
+    log_rate_scale : jax.Array, shape (n_bins,)
+        ``b(x) = max_k log lambda_k(x)``.
+    """
+    log_rates = jnp.asarray(model.log_rates, dtype=jnp.float32)
+    log_rate_scale = jnp.max(log_rates, axis=1)
+    scaled_rates = jnp.pad(
+        jnp.exp(log_rates - log_rate_scale[:, None]).T,
+        ((0, n_comp_pad - model.n_components), (0, 0)),
+    )
+    return scaled_rates, log_rate_scale
+
+
 def _device_marks(marks: np.ndarray, n_rows: int) -> jax.Array:
     """Pad marks to ``n_rows`` on device in float32, ignoring float32 overflow."""
     with np.errstate(over="ignore"):
@@ -3914,12 +4050,8 @@ def predict_clusterless_probe_mixture_log_likelihood(
             + background_rate(len(spike_times))
         )
 
-    fitted_mixtures = [m for m in mark_mixtures if m is not None]
-    n_comp_pad = _power_of_two(
-        max((m.n_components for m in fitted_mixtures), default=1)
-    )
-    c_loc_pad = _power_of_two(max((m.local_width for m in fitted_mixtures), default=1))
-    rank_pad = _power_of_two(max((m.basis_rank for m in fitted_mixtures), default=1))
+    paddings = _probe_paddings(mark_mixtures)
+    n_comp_pad = paddings[0]
 
     electrode_models: list[_PaddedProbeElectrode | None] = []
     for mixture, coefficients, log_rates in zip(
@@ -3928,40 +4060,12 @@ def predict_clusterless_probe_mixture_log_likelihood(
         if mixture is None:
             electrode_models.append(None)
             continue
-        (
-            means,
-            basis,
-            basis_var,
-            sup_idx,
-            sup_mask,
-            noise_var,
-            bg_mean,
-            is_comp,
-        ) = _pad_probe_mixture(mixture, n_comp_pad, c_loc_pad, rank_pad)
-        padded_coef = jnp.asarray(
-            pad_rows(cast(np.ndarray, coefficients), n_comp_pad), dtype=jnp.float32
+        model = _padded_probe_electrode(
+            mixture, cast(np.ndarray, coefficients), log_rates, paddings
         )
         if is_local:
-            expected_rate = expected_rate + glm_rates(
-                row_design, padded_coef
-            ) @ is_comp.astype(row_design.dtype)
-        electrode_models.append(
-            _PaddedProbeElectrode(
-                mixture=mixture,
-                means=means,
-                basis=basis,
-                basis_variances=basis_var,
-                support_indices=sup_idx,
-                support_mask=sup_mask,
-                noise_variance=noise_var,
-                background_mean=bg_mean,
-                is_component=is_comp,
-                coefficients=padded_coef,
-                log_rates=log_rates,
-                n_components=mixture.n_components,
-                all_full_support=mixture.all_full_support,
-            )
-        )
+            expected_rate = expected_rate + _expected_rate(row_design, model)
+        electrode_models.append(model)
 
     def add_electrode(
         ll: jax.Array,
@@ -3992,28 +4096,17 @@ def predict_clusterless_probe_mixture_log_likelihood(
                 stop = min(start + spike_block_size, spikes.n_spikes)
                 n_cur = stop - start
                 n_pad = padded_spike_count(n_cur, spike_block_size)
-                blk_position = snap_off_track_positions(
+                blk_log_rates = _local_log_rates(
+                    emission_design_info,
+                    environment,
                     get_position_at_time(
                         local_position_time,
                         local_position,
                         selected_times[start:stop],
                         environment,
                     ),
-                    environment,
-                )
-                blk_log_rates = jnp.log(
-                    glm_rates(
-                        jnp.asarray(
-                            pad_rows(
-                                make_spline_predict_matrix(
-                                    emission_design_info, blk_position
-                                ),
-                                n_pad,
-                            ),
-                            dtype=jnp.float32,
-                        ),
-                        model.coefficients,
-                    )
+                    model,
+                    n_pad,
                 )
                 blk_marks = _device_marks(whitened_marks[start:stop], n_pad)
                 blk_ids_host = np.full((n_pad,), n_rows, dtype=raw_row_ids.dtype)
@@ -4086,17 +4179,12 @@ def predict_clusterless_probe_mixture_log_likelihood(
                     )
             return ll
 
-        log_rates = jnp.asarray(model.log_rates, dtype=jnp.float32)
-        log_rate_scale = jnp.max(log_rates, axis=1)
-        scaled_rates = jnp.pad(
-            jnp.exp(log_rates - log_rate_scale[:, None]).T,
-            ((0, n_comp_pad - model.n_components), (0, 0)),
-        )
+        scaled_rates, log_rate_scale = _scaled_bin_rates(model, n_comp_pad)
         if use_candidates:
             assert max_candidate_components is not None
             cand_tbl, cand_msk = model.mixture.candidate_table(max_candidate_components)
             k_cand = cand_tbl.shape[1]
-            n_bins = int(log_rates.shape[0])
+            n_bins = int(scaled_rates.shape[1])
             eff_block = max(
                 1,
                 min(
@@ -4201,3 +4289,187 @@ def predict_clusterless_probe_mixture_log_likelihood(
         )
         return (log_likelihood + duration_evidence)[:, None]
     return log_likelihood + duration_evidence[:, None]
+
+
+def _electrode_model(
+    encoding_model: dict[str, Any], electrode: int
+) -> tuple[_PaddedProbeElectrode, int]:
+    """One electrode's padded terms, padded as predict pads every electrode."""
+    mixtures = encoding_model["mark_mixtures"]
+    mixture = mixtures[electrode]
+    if mixture is None:
+        msg = f"electrode {electrode} has no fitted encoding spikes"
+        raise ValueError(msg)
+    paddings = _probe_paddings(mixtures)
+    return (
+        _padded_probe_electrode(
+            mixture,
+            np.asarray(encoding_model["rate_coefficients"][electrode]),
+            encoding_model["log_rate_maps"][electrode],
+            paddings,
+        ),
+        paddings[0],
+    )
+
+
+def electrode_ground_intensity(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """One electrode's expected spike rate at positions, as the local likelihood.
+
+    The sum of its components' floored GLM rates at the positions, moved onto
+    the track as ``predict_clusterless_probe_mixture_log_likelihood`` moves
+    them, without the background rate; float32, as predict.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted probe mixture encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions.
+
+    Returns
+    -------
+    ground_intensity : np.ndarray, shape (n_positions,)
+        Hz.
+    """
+    model, _ = _electrode_model(encoding_model, electrode)
+    design = make_spline_predict_matrix(
+        encoding_model["emission_design_info"],
+        snap_off_track_positions(np.asarray(positions), encoding_model["environment"]),
+    )
+    return np.asarray(_expected_rate(jnp.asarray(design, dtype=jnp.float32), model))
+
+
+def electrode_component_log_rates(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """Log rate of each of an electrode's components at positions, as the local likelihood.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted probe mixture encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions; off-track positions move to the nearest interior bin center.
+
+    Returns
+    -------
+    log_rates : np.ndarray, shape (n_positions, n_components)
+        Floored log rates in Hz, float32, in the order of the mixture's
+        components.
+    """
+    positions = np.asarray(positions)
+    model, _ = _electrode_model(encoding_model, electrode)
+    log_rates = _local_log_rates(
+        encoding_model["emission_design_info"],
+        encoding_model["environment"],
+        positions,
+        model,
+        len(positions),
+    )
+    return np.asarray(log_rates)[:, : model.n_components]
+
+
+def electrode_spike_log_intensities(
+    encoding_model: dict[str, Any],
+    electrode: int,
+    marks: ArrayLike,
+    log_background: ArrayLike,
+    positions: ArrayLike | None = None,
+) -> np.ndarray:
+    """Each spike's log marked intensity plus its background, as predict scores it.
+
+    ``log(lambda(x, m) + exp(log_background))`` with ``lambda(x, m) = sum_k
+    lambda_k(x) g_k(m)`` over every component: at each spike's position (the
+    local likelihood's spike term) or at every interior bin (the non-local
+    one), from the same compiled float32 kernels as
+    ``predict_clusterless_probe_mixture_log_likelihood`` without
+    ``max_candidate_components``.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted probe mixture encoding model.
+    electrode : int
+        Electrode index.
+    marks : array_like, shape (n_spikes, n_features)
+        Waveform features of the spikes, in raw (unwhitened) units.
+    log_background : array_like, shape (n_spikes,)
+        Log background intensity of each spike in Hz, ``-inf`` for none
+        (predict uses ``background_log_intensity`` with ``LOG_RATE_EPS_HZ``).
+    positions : array_like, shape (n_spikes, n_position_dims), optional
+        Each spike's position for the local term; off-track positions move to
+        the nearest interior bin center. None for every interior bin.
+
+    Returns
+    -------
+    log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
+        Hz.
+    """
+    model, n_comp_pad = _electrode_model(encoding_model, electrode)
+    mixture = model.mixture
+    with np.errstate(over="ignore", invalid="ignore"):
+        whitened_marks = mixture.whiten_marks(np.asarray(marks))
+    log_det_w = jnp.asarray(mixture.log_det_whitener, dtype=jnp.float32)
+    log_background = np.asarray(log_background, dtype=float)
+    n_spikes = len(whitened_marks)
+    block_size = int(encoding_model.get("spike_block_size", 1000))
+    if positions is not None:
+        n_padded = padded_spike_count(n_spikes, block_size)
+        return np.asarray(
+            _add_electrode_local_terms(
+                jnp.zeros((n_spikes,), dtype=jnp.float32),
+                _device_marks(whitened_marks, n_padded),
+                jnp.asarray(own_rows(n_spikes, n_padded)),
+                model.means,
+                model.basis,
+                model.basis_variances,
+                model.support_indices,
+                model.support_mask,
+                model.noise_variance,
+                model.background_mean,
+                model.is_component,
+                log_det_w,
+                _local_log_rates(
+                    encoding_model["emission_design_info"],
+                    encoding_model["environment"],
+                    np.asarray(positions),
+                    model,
+                    n_padded,
+                ),
+                jnp.asarray(pad_rows(log_background, n_padded), dtype=jnp.float32),
+                indices_are_sorted=True,
+                all_full_support=model.all_full_support,
+                tail_df=mixture.tail_df,
+            )
+        )
+    n_padded = padded_spike_count(n_spikes, block_size, fine=True)
+    scaled_rates, log_rate_scale = _scaled_bin_rates(model, n_comp_pad)
+    return np.asarray(
+        _add_electrode_intensities(
+            jnp.zeros((n_spikes, scaled_rates.shape[1]), dtype=jnp.float32),
+            _device_marks(whitened_marks, n_padded),
+            jnp.asarray(own_rows(n_spikes, n_padded)),
+            model.means,
+            model.basis,
+            model.basis_variances,
+            model.support_indices,
+            model.support_mask,
+            model.noise_variance,
+            model.background_mean,
+            model.is_component,
+            log_det_w,
+            scaled_rates,
+            log_rate_scale,
+            jnp.asarray(pad_rows(log_background, n_padded), dtype=jnp.float32),
+            block_size=min(block_size, n_padded),
+            indices_are_sorted=True,
+            all_full_support=model.all_full_support,
+            tail_df=mixture.tail_df,
+        )
+    )
