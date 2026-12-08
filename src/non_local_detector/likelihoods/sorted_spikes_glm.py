@@ -66,7 +66,7 @@ import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from typing import Any, Literal, cast, get_args
+from typing import Any, Literal, TypedDict, cast, get_args
 
 import jax
 import jax.numpy as jnp
@@ -2171,6 +2171,90 @@ def fit_prepared_rate_maps(
     )
     interior_rates = glm_rates(prepared.emission_predict_matrix, coefficients)
     return coefficients, interior_rates
+
+
+def training_log_rate_caps(
+    prepared: PreparedRateMapBasis, coefficients: jax.typing.ArrayLike
+) -> np.ndarray:
+    """Each rate map's largest fitted log rate where the fit had exposure.
+
+    A log-rate map is a basis expansion, so at positions the training data
+    never reached (an unvisited region, an edge bin's center) it can
+    extrapolate beyond any rate the data support. Clamping a map at this cap
+    limits it to the range it reached over the training positions.
+
+    Parameters
+    ----------
+    prepared : PreparedRateMapBasis
+        Basis and position cells the maps were fit on.
+    coefficients : jax.typing.ArrayLike, shape (n_maps, n_coefficients)
+        Fitted coefficients of the maps.
+
+    Returns
+    -------
+    log_rate_caps : np.ndarray, shape (n_maps,)
+        Maximum over the position cells with positive exposure of each map's
+        floored log rate in Hz (the log of :func:`glm_rates`); the floor's log
+        when no cell has exposure.
+    """
+    exposed = np.asarray(prepared.cell_exposure) > 0
+    cell_rates = glm_rates(
+        prepared.emission_design_matrix[exposed], jnp.asarray(coefficients)
+    )
+    # Rates are floored at RATE_EPS_HZ, so a fit without exposure caps at it.
+    return np.asarray(jnp.log(jnp.max(cell_rates, axis=0, initial=RATE_EPS_HZ)))
+
+
+class LogRateCapsKey(TypedDict, total=False):
+    """The rate-cap key of mark-mixture encoding models.
+
+    Every fit stores it; models stored by earlier versions lack it and decode
+    without a cap, as they were fitted.
+    """
+
+    log_rate_caps: list[np.ndarray | None]
+
+
+def capped_rates(rates: jax.Array, log_rate_caps: jax.Array | None) -> jax.Array:
+    """Clamp rates at ``exp(log_rate_caps)``; no clamp for None.
+
+    Parameters
+    ----------
+    rates : jax.Array, shape (n_rows, n_maps)
+        Rates in Hz, as :func:`glm_rates` returns them.
+    log_rate_caps : jax.Array or None, shape (n_maps,)
+        Each map's cap (see :func:`training_log_rate_caps`); None for a model
+        fit before caps were stored.
+
+    Returns
+    -------
+    rates : jax.Array, shape (n_rows, n_maps)
+    """
+    if log_rate_caps is None:
+        return rates
+    return jnp.minimum(rates, jnp.exp(log_rate_caps).astype(rates.dtype)[None])
+
+
+def pad_log_rate_caps(log_rate_caps: ArrayLike | None, n_maps: int) -> jax.Array | None:
+    """Pad caps to ``n_maps`` with ``inf`` (no clamp) for padded maps.
+
+    Parameters
+    ----------
+    log_rate_caps : array_like or None, shape (n_fitted_maps,)
+        Caps of the fitted maps; None for a model fit before caps were stored.
+    n_maps : int
+        Padded number of maps, at least ``n_fitted_maps``.
+
+    Returns
+    -------
+    log_rate_caps : jax.Array or None, shape (n_maps,)
+    """
+    if log_rate_caps is None:
+        return None
+    caps = np.asarray(log_rate_caps)
+    return jnp.asarray(
+        np.concatenate([caps, np.full(n_maps - caps.size, np.inf, caps.dtype)])
+    )
 
 
 class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
