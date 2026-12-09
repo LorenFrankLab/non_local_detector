@@ -172,10 +172,15 @@ class MarkMixture:
             Log density of each mark under each component.
         """
         marks = np.asarray(marks, dtype=float)
-        # (m - mu) @ L, subtracting first so a large common offset cancels.
-        standardized = np.einsum(
-            "nkd,kde->nke", marks[:, None] - self.means[None], self.precisions_cholesky
-        )
+        # |(m - mu) @ L|^2 one component at a time (a matrix product each,
+        # without an (n_spikes, n_components, n_features) temporary),
+        # subtracting first so a large common offset cancels.
+        squared_distance = np.empty((len(marks), self.n_components))
+        for component, (mean, factor) in enumerate(
+            zip(self.means, self.precisions_cholesky, strict=True)
+        ):
+            standardized = (marks - mean) @ factor
+            squared_distance[:, component] = np.sum(standardized**2, axis=1)
         log_det = np.sum(
             np.log(np.diagonal(self.precisions_cholesky, axis1=1, axis2=2)), axis=1
         )
@@ -183,7 +188,7 @@ class MarkMixture:
             np.ndarray,
             log_det[None]
             - 0.5 * marks.shape[1] * np.log(2.0 * np.pi)
-            - 0.5 * np.sum(standardized**2, axis=2),
+            - 0.5 * squared_distance,
         )
 
     def responsibilities(self, marks: np.ndarray) -> np.ndarray:
