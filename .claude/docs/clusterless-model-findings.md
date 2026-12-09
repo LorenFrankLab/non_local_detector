@@ -262,6 +262,8 @@ Scores are held-out information over the model's own flat (nats/s), fold-paired 
 
 - **Panel verdict (2026-12-09 ~09:50 PST; `clusterless-benchmark-reports/2026-12-09_panel-kde-churn.md`): the probe mixture K=64 leads the KDE GENERALLY — 5 of 6 sessions (SC104, IM-1871, RS45, IM-1994, RS58; ID +13 to +142, RA +5 to +110 nats/s), SFA03 a pooled tie (+1.0 / −0.2), KDE leads nowhere.** The SFA03 fold-0 KDE win does not hold pooled. Content: K=128 loses more supported events than the seed refit on all 6 sessions (e.g. 118 vs 92), so K=128 changes replay content beyond refit noise despite its +2–3 score gain.
 
+- **PCA-8 control (2026-12-09; `clusterless-benchmark-reports/2026-12-09_c3po-pca8-control.md`): dimension reduction, not C3PO, explains z's gain.** Per-shank PCA-8 of the same amplitudes (searched width 1/2 SD) beats per-shank z (ID −15.5, RA −14.1 for z) and the amp KDE (+45.4 / +18.0), content within churn. It still trails probe K64 by 36 / 19 on RS58 fold 0 — but that is much closer than the benchmark pca16 KDE (−117 pooled), suggesting the benchmark KDE baseline is weak (fixed 3-noise-SD width in high-D). Untested: direct P8SH vs pca16 KDE, and SFA03.
+
 ### Where improvement could be large (as of 2026-12-04)
 
 Measured levers so far, in held-out nats/s: threshold 60 vs 100 µV +100 to +500 (2–3×); flow + ℓ=10 vs probe mixture +15 to +49 on probes; pca16 vs amplitudes +5 to +146; ℓ=10 prior +7 to +21 on RS58; seed ensembles of 5 +8–9 (RS58, earlier); rate cap +1.3 overall (robustness: catastrophic folds 22 → 0). Ranked candidates for further large gains:
