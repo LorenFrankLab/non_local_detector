@@ -146,9 +146,12 @@ def predictive_scores(
     if observed.sum() < 2:
         return scores
     mu = means[:, observed]
-    precision = np.linalg.inv(covariances[:, observed][:, :, observed])
+    block = covariances[:, observed][:, :, observed]
+    precision = np.linalg.inv(block)
     precision = 0.5 * (precision + np.swapaxes(precision, 1, 2))
-    log_det_precision = np.linalg.slogdet(precision)[1]
+    log_det_precision = -2.0 * np.sum(
+        np.log(np.diagonal(np.linalg.cholesky(block), axis1=1, axis2=2)), axis=1
+    )
     diagonal = np.diagonal(precision, axis1=1, axis2=2)  # (J, d)
     log_sd = -0.5 * np.log(diagonal)
     n_observed = mu.shape[1]
@@ -156,7 +159,7 @@ def predictive_scores(
     for first in range(0, marks.shape[0], _BLOCK_SPIKES):
         x = x_all[first : first + _BLOCK_SPIKES]
         delta = x[:, None, :] - mu[None]  # (n, J, d)
-        gradient = np.einsum("njd,jde->nje", delta, precision)
+        gradient = np.swapaxes(np.swapaxes(delta, 0, 1) @ precision, 0, 1)
         log_density = (
             0.5 * log_det_precision[None]
             - 0.5 * n_observed * np.log(2.0 * np.pi)
