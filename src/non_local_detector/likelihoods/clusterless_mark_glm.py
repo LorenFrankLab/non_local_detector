@@ -503,13 +503,19 @@ def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
     fit differ from run to run. And scikit-learn's k-means limits BLAS to one
     thread while it runs and then restores the limit it found, which
     concurrent fits would interleave, leaving the process limited.
+
+    At most one thread per CPU the process may run on: more only queue, and
+    their working sets compete for the caches.
     """
     items = list(zip(*iterables, strict=True))
+    n_cpus = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else os.cpu_count() or 1
+    )
     with (
         threadpool_limits(limits=1, user_api="blas"),
-        ThreadPoolExecutor(
-            max_workers=max(1, min(len(items), os.cpu_count() or 1))
-        ) as pool,
+        ThreadPoolExecutor(max_workers=max(1, min(len(items), n_cpus))) as pool,
     ):
         return list(pool.map(lambda args: function(*args), items))
 
