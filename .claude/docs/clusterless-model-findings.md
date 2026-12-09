@@ -268,6 +268,8 @@ Scores are held-out information over the model's own flat (nats/s), fold-paired 
 
 - **KDE baseline check (2026-12-09; `clusterless-benchmark-reports/2026-12-09_kde-baseline-check.md`): session-dependent.** RS58 fold 0: per-shank 8-D KDEs beat the benchmark pca16 KDE by +67 to +81 ID and the probe's lead shrinks 117 → 36 (still a clear lead). SFA03: the benchmark KDE is already the best KDE (8-D arms −16 to −20). All KDE arms lose far more replay events than seed churn. The inner-fold width search on a feature-SD grid is unsafe: at tiny widths every spike hits the background floor and the KDE becomes mark-blind while scoring well vs flat.
 
+- **Caveat on every "supported events lost" number (2026-12-09, user question): there is no ground truth.** Events come from the K=64 probe decode; "supported" = B-shank spikes, scored by a judge model, favour the decoded non-local content over the tracked position; "lost" = no overlapping event in the variant. It never counts supported events a variant finds that K=64 misses, so it favours the reference — read KDE "losses" as disagreement with K=64. Symmetric version (lost + gained, vs seed churn) running in `priors/content_symmetric/`.
+
 ### Where improvement could be large (as of 2026-12-04)
 
 Measured levers so far, in held-out nats/s: threshold 60 vs 100 µV +100 to +500 (2–3×); flow + ℓ=10 vs probe mixture +15 to +49 on probes; pca16 vs amplitudes +5 to +146; ℓ=10 prior +7 to +21 on RS58; seed ensembles of 5 +8–9 (RS58, earlier); rate cap +1.3 overall (robustness: catastrophic folds 22 → 0). Ranked candidates for further large gains:
