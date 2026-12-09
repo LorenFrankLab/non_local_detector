@@ -799,6 +799,72 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
     )
 
 
+def test_full_rank_e_step_densities_match_the_exact_gaussians():
+    """The E-step's single-product densities for full-support, full-rank
+    components are as close to the exact Gaussian log densities as the
+    Woodbury densities: permuted supports, unequal noise variances, and marks
+    far from the origin, where the float32 marks themselves are rounded to
+    ~2e-4 (uncentred products would be about three times further off)."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _full_rank_log_density,
+        _full_rank_projection,
+        _woodbury_log_density,
+    )
+
+    rng = np.random.default_rng(4)
+    n_ch, n_comp, n_spikes, offset = 6, 4, 400, 3000.0
+    noise_var = rng.uniform(0.5, 2.0, n_ch)
+    basis = np.stack(
+        [np.linalg.qr(rng.normal(size=(n_ch, n_ch)))[0] for _ in range(n_comp)]
+    )
+    basis_var = rng.uniform(0.5, 20.0, (n_comp, n_ch))
+    support = np.stack([rng.permutation(n_ch) for _ in range(n_comp)]).astype(np.int32)
+    means = offset + rng.normal(scale=5.0, size=(n_comp, n_ch))  # support order
+    owner = rng.integers(n_comp, size=n_spikes)
+    features = np.empty((n_spikes, n_ch))
+    features[np.arange(n_spikes)[:, None], support[owner]] = means[owner] + rng.normal(
+        scale=3.0, size=(n_spikes, n_ch)
+    )
+
+    exact = np.empty((n_spikes, n_comp))
+    for k in range(n_comp):
+        local_std = np.sqrt(noise_var[support[k]])
+        cov = (local_std[:, None] * (basis[k] * basis_var[k]) @ basis[k].T) * (
+            local_std[None, :]
+        )
+        exact[:, k] = multivariate_normal(means[k], cov).logpdf(features[:, support[k]])
+
+    f32 = {
+        "features": jnp.asarray(features, jnp.float32),
+        "means": jnp.asarray(means, jnp.float32),
+        "basis": jnp.asarray(basis, jnp.float32),
+        "basis_variances": jnp.asarray(basis_var, jnp.float32),
+        "support_indices": jnp.asarray(support),
+        "noise_variance": jnp.asarray(noise_var, jnp.float32),
+    }
+    projection = _full_rank_projection(
+        f32["means"],
+        f32["basis"],
+        f32["basis_variances"],
+        f32["support_indices"],
+        f32["noise_variance"],
+        jnp.asarray(np.median(features, axis=0), jnp.float32),
+    )
+    full_rank = np.asarray(_full_rank_log_density(f32["features"], projection))
+    woodbury = np.asarray(
+        _woodbury_log_density(
+            **f32,
+            support_mask=jnp.ones((n_comp, n_ch), dtype=bool),
+            background_mean=jnp.zeros(n_ch, jnp.float32),
+            is_component=jnp.ones(n_comp, dtype=bool),
+            all_full_support=True,
+        )
+    )
+    woodbury_error = np.max(np.abs(woodbury - exact))
+    assert woodbury_error < 1e-2
+    assert np.max(np.abs(full_rank - exact)) <= 1.5 * woodbury_error
+
+
 class TestNestedLimitAndJointEM:
     """Exact nested limit against mark GLM, EM monotonicity, and overlapping units."""
 

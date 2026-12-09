@@ -1416,6 +1416,118 @@ def _woodbury_candidate_log_density(
     )
 
 
+class _FullRankProjection(NamedTuple):
+    """Per-electrode terms of ``_full_rank_log_density``, computed once per E-step.
+
+    For components that span every channel with a square orthonormal basis
+    and no heavy tails: the Woodbury residual is then zero, and the
+    Mahalanobis distance of a mark ``y`` from component ``k`` is ``sum_r
+    proj_r**2 / basis_variances_r`` with ``proj = (y - mu_k)
+    diag(noise_variance)**-0.5 Q_k``.
+    """
+
+    pivot: jax.Array  # (n_channels,) centring point, in channel order
+    # (n_channels, n_components * rank) noise-scaled bases, channel order
+    bases: jax.Array
+    mean_projection: jax.Array  # (n_components, rank) (mu_k - pivot) scaled Q_k
+    inverse_variances: jax.Array  # (n_components, rank)
+    log_norm: jax.Array  # (n_components,) log normalizer of each component
+
+
+def _full_rank_projection(
+    means: jax.Array,
+    basis: jax.Array,
+    basis_variances: jax.Array,
+    support_indices: jax.Array,
+    noise_variance: jax.Array,
+    pivot: jax.Array,
+) -> _FullRankProjection:
+    """Terms of ``_full_rank_log_density`` for full-support, full-rank components.
+
+    Parameters
+    ----------
+    means : jax.Array, shape (n_components, n_channels)
+        In each component's support order (``support_indices``).
+    basis : jax.Array, shape (n_components, n_channels, n_channels)
+        Orthonormal columns, rows in support order.
+    basis_variances : jax.Array, shape (n_components, n_channels)
+        Variance along each basis column.
+    support_indices : jax.Array, shape (n_components, n_channels)
+        Each component's channels, a permutation of all channels.
+    noise_variance : jax.Array, shape (n_channels,)
+        Per-channel noise variance that scales the marks.
+    pivot : jax.Array, shape (n_channels,)
+        Centring point near the marks, in channel order.
+
+    Returns
+    -------
+    projection : _FullRankProjection
+    """
+    dtype = means.dtype
+    n_comp, n_ch, rank = basis.shape
+    rows = jnp.arange(n_comp)[:, None]
+    # Means and bases in channel order (a permutation: no arithmetic), with
+    # the noise scaling folded into the bases.
+    channel_means = jnp.zeros_like(means).at[rows, support_indices].set(means)
+    channel_basis = jnp.zeros_like(basis).at[rows, support_indices].set(basis)
+    scaled_basis = (
+        channel_basis * jnp.reciprocal(jnp.sqrt(noise_variance))[None, :, None]
+    )
+    log_norm = (
+        jnp.asarray(-0.5 * n_ch * np.log(2.0 * np.pi), dtype=dtype)
+        - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
+        - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(basis_variances), axis=1)
+    )
+    return _FullRankProjection(
+        pivot=pivot,
+        bases=jnp.transpose(scaled_basis, (1, 0, 2)).reshape(n_ch, n_comp * rank),
+        mean_projection=jnp.einsum(
+            "kc,kcr->kr",
+            channel_means - pivot[None, :],
+            scaled_basis,
+            precision=jax.lax.Precision.HIGHEST,
+        ),
+        inverse_variances=jnp.reciprocal(basis_variances),
+        log_norm=log_norm,
+    )
+
+
+def _full_rank_log_density(
+    features: jax.Array, projection: _FullRankProjection
+) -> jax.Array:
+    """Component log densities when every component spans every channel with a square basis.
+
+    The same Gaussian densities as ``_woodbury_log_density`` without heavy
+    tails (see ``_FullRankProjection``). The projections of every component
+    are one matrix product of the features with all the bases, minus each
+    mean's projection; both sides are centred on ``projection.pivot``, a
+    point near the marks, so the subtraction cancels no large common offset.
+
+    Parameters
+    ----------
+    features : jax.Array, shape (n_spikes, n_channels)
+        Marks, in channel order.
+    projection : _FullRankProjection
+        From ``_full_rank_projection``.
+
+    Returns
+    -------
+    log_density : jax.Array, shape (n_spikes, n_components)
+        Log density without ``log_det_whitener``.
+    """
+    n_comp, rank = projection.mean_projection.shape
+    proj = (
+        jnp.matmul(
+            features - projection.pivot[None, :],
+            projection.bases,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(-1, n_comp, rank)
+        - projection.mean_projection[None]
+    )
+    d2 = jnp.sum((proj * proj) * projection.inverse_variances[None], axis=2)
+    return projection.log_norm[None, :] - jnp.asarray(0.5, dtype=features.dtype) * d2
+
+
 @partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
 def _e_step_block(
     features: jax.Array,
@@ -1435,6 +1547,7 @@ def _e_step_block(
     log_background: jax.Array,
     *,
     all_full_support: bool,
+    full_rank: _FullRankProjection | None = None,
     tail_df: float | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Split-position responsibilities and weighted spike log-likelihood for one block.
@@ -1446,22 +1559,28 @@ def _e_step_block(
     A signal intensity that is not finite (a density that overflowed float32)
     counts as no signal. Returns the number of positive-share spikes whose
     total intensity is still not finite, for the caller to refuse.
+    With ``full_rank`` (full-support components with a square orthonormal
+    basis and no heavy tails) the densities are ``_full_rank_log_density``'s.
     """
     dtype = features.dtype
-    log_dens = _woodbury_log_density(
-        features,
-        means,
-        basis,
-        basis_variances,
-        support_indices,
-        support_mask,
-        noise_variance,
-        background_mean,
-        is_component,
-        log_det_whitener=0.0,
-        all_full_support=all_full_support,
-        tail_df=tail_df,
-    ) + log_det_whitener.astype(dtype)
+    if full_rank is not None:
+        log_dens = _full_rank_log_density(features, full_rank)
+    else:
+        log_dens = _woodbury_log_density(
+            features,
+            means,
+            basis,
+            basis_variances,
+            support_indices,
+            support_mask,
+            noise_variance,
+            background_mean,
+            is_component,
+            log_det_whitener=0.0,
+            all_full_support=all_full_support,
+            tail_df=tail_df,
+        )
+    log_dens = log_dens + log_det_whitener.astype(dtype)
     log_dens = jnp.where(
         is_component[None, :] & jnp.isfinite(log_dens),
         log_dens,
@@ -1512,6 +1631,7 @@ class _DeviceSpikes(NamedTuple):
     left_share: jax.Array  # (n_blocks, block) float32
     right_share: jax.Array
     log_background: jax.Array  # (n_blocks, block) float32 log beta q(m)
+    pivot: jax.Array  # (n_channels,) float32 median mark, the E-step's centring point
     n_spikes: int
 
 
@@ -1555,11 +1675,18 @@ def _device_spikes(
         left_share=blocks(left_share, np.float32),
         right_share=blocks(right_share, np.float32),
         log_background=blocks(log_background, np.float32),
+        # The median, so a few artifact marks do not move it off the rest.
+        pivot=jnp.asarray(
+            np.median(marks_whitened, axis=0)
+            if n_spikes
+            else np.zeros(np.shape(marks_whitened)[1:]),
+            dtype=jnp.float32,
+        ),
         n_spikes=n_spikes,
     )
 
 
-@partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
+@partial(jax.jit, static_argnames=("all_full_support", "full_rank", "tail_df"))
 def _e_step_blocks(
     spikes: _DeviceSpikes,
     cell_log_rates: jax.Array,
@@ -1574,6 +1701,7 @@ def _e_step_blocks(
     log_det_whitener: jax.Array,
     *,
     all_full_support: bool,
+    full_rank: bool,
     tail_df: float | None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``_e_step_block`` over every block of one electrode, in one compiled call.
@@ -1584,6 +1712,13 @@ def _e_step_blocks(
     log_likelihood : jax.Array, shape (n_blocks,)
     n_unscorable : jax.Array, shape (n_blocks,)
     """
+    projection = (
+        _full_rank_projection(
+            means, basis, basis_variances, support_indices, noise_variance, spikes.pivot
+        )
+        if full_rank
+        else None
+    )
 
     def one_block(
         block: tuple[jax.Array, ...],
@@ -1606,6 +1741,7 @@ def _e_step_blocks(
             log_det_whitener,
             log_bg,
             all_full_support=all_full_support,
+            full_rank=projection,
             tail_df=tail_df,
         )
         return out
@@ -1683,6 +1819,17 @@ def _e_step_electrode(
         is_comp,
         log_det_w,
         all_full_support=all_full,
+        full_rank=bool(
+            all_full
+            and mixture.tail_df is None
+            and mixture.basis_rank == mixture.n_channels
+            and np.allclose(
+                np.einsum("kcr,kcs->krs", mixture.basis, mixture.basis),
+                np.eye(mixture.basis_rank),
+                rtol=0.0,
+                atol=1e-6,
+            )
+        ),
         tail_df=mixture.tail_df,
     )
     n_unscorable = int(np.sum(np.asarray(unscorable_blocks)))
