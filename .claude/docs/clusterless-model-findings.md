@@ -260,6 +260,8 @@ Scores are held-out information over the model's own flat (nats/s), fold-paired 
 
 - **C3PO via the Spyglass PR #1590 recipe (z as one pooled KDE mark stream): gate FAILED on RS58 fold 0, parked (2026-12-09; `clusterless-benchmark-reports/2026-12-09_c3po-pipeline.md`).** Versus the KDE on the amplitudes z came from: identity while running +22.6 [+6.6, +38.3], rate-adjusted +0.3 [−6.7, +8.0], loses 23 [13, 34] more supported events than seed churn. Both KDEs trail the probe mixture by ~60–80 (identity) / ~37 (rate-adjusted). Pooling shanks costs 7 / 4 nats/s vs per-shank z. The identity gain may just be lower dimension in a KDE (untested; control = 8-D PCA of the same amplitudes).
 
+- **Panel verdict (2026-12-09 ~09:50 PST; `clusterless-benchmark-reports/2026-12-09_panel-kde-churn.md`): the probe mixture K=64 leads the KDE GENERALLY — 5 of 6 sessions (SC104, IM-1871, RS45, IM-1994, RS58; ID +13 to +142, RA +5 to +110 nats/s), SFA03 a pooled tie (+1.0 / −0.2), KDE leads nowhere.** The SFA03 fold-0 KDE win does not hold pooled. Content: K=128 loses more supported events than the seed refit on all 6 sessions (e.g. 118 vs 92), so K=128 changes replay content beyond refit noise despite its +2–3 score gain.
+
 ### Where improvement could be large (as of 2026-12-04)
 
 Measured levers so far, in held-out nats/s: threshold 60 vs 100 µV +100 to +500 (2–3×); flow + ℓ=10 vs probe mixture +15 to +49 on probes; pca16 vs amplitudes +5 to +146; ℓ=10 prior +7 to +21 on RS58; seed ensembles of 5 +8–9 (RS58, earlier); rate cap +1.3 overall (robustness: catastrophic folds 22 → 0). Ranked candidates for further large gains:
