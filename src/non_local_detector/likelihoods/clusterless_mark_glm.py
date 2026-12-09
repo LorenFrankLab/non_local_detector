@@ -47,8 +47,8 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.special import digamma, logsumexp
-from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
+from scipy.special import logsumexp
+from sklearn.cluster import KMeans  # type: ignore[import-untyped]
 from threadpoolctl import threadpool_limits
 
 from non_local_detector._warnings import user_stacklevel
@@ -58,7 +58,11 @@ from non_local_detector.encoding_time import (
     warn_if_no_encoding_exposure,
 )
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import DataQualityWarning, ValidationError
+from non_local_detector.exceptions import (
+    DataQualityWarning,
+    NumericalWarning,
+    ValidationError,
+)
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
@@ -77,6 +81,7 @@ from non_local_detector.likelihoods.common import (
     log_bin_duration_evidence,
     own_rows,
     pad_rows,
+    padded_sample_count,
     padded_spike_count,
     prepare_decode_rows,
     require_position,
@@ -103,6 +108,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     StencilDesign,
     TensorSplineBasis,
     TrackGraphBasis,
+    _float64_context,
     _select_log_rate_prior,
     default_rate_map_basis,
     fit_rate_maps,
@@ -215,280 +221,314 @@ class MarkMixture:
         )
 
 
-class _WeightedBayesianGaussianMixture(BayesianGaussianMixture):  # type: ignore[misc]  # sklearn is untyped
-    """Variational Bayes Gaussian mixture whose samples count by a weight.
+class _VariationalMixture(NamedTuple):
+    """Variational posterior of a Dirichlet-process Gaussian mixture.
 
-    Scales each sample's responsibilities by its weight in the initialization
-    and every M-step, so the sufficient statistics are weighted sums. The
-    default mean and covariance priors are the weighted mean and covariance of
-    the data (scikit-learn's defaults, weighted), and convergence uses the
-    variational bound of the weighted data. With integer weights the M-step
-    and the bound are those of the replicated samples, but two things are
-    not. The initial responsibilities come from k-means or random
-    initialization on the unweighted samples, so a fit can reach a different
-    local optimum than the replicated samples'. And the default covariance
-    prior is the reliability-weighted covariance (``np.cov`` with
-    ``aweights``), which suits fractional weights: when the effective sample
-    size ``V1**2 / V2`` is at least ``n_features + 1``, it is the replicated
-    samples' covariance times ``(V1 - 1) / (V1 - V2 / V1)``, with ``V1`` and
-    ``V2`` the sums of the weights and of their squares; below that it is
-    the weighted covariance divided by ``V1`` plus ``reg_covar`` on the
-    diagonal. Overrides private scikit-learn methods;
-    ``fit_weighted`` raises unless each override ran, so an incompatible
-    scikit-learn cannot silently ignore the weights.
+    scikit-learn's ``BayesianGaussianMixture`` parameters, full covariances.
+
+    Attributes
+    ----------
+    concentration_a, concentration_b : jax.Array, shape (n_components,)
+        Beta parameters of the stick-breaking weights
+        (``weight_concentration_``).
+    mean_precision : jax.Array, shape (n_components,)
+    means : jax.Array, shape (n_components, n_features)
+    degrees_of_freedom : jax.Array, shape (n_components,)
+    precisions_cholesky : jax.Array, shape (n_components, n_features, n_features)
+        Upper-triangular factors ``L`` of the expected precisions over the
+        degrees of freedom, ``(m - mu) @ L`` standard normal.
     """
 
-    def fit_weighted(
-        self, X: np.ndarray, sample_weight: np.ndarray
-    ) -> _WeightedBayesianGaussianMixture:
-        """Fit to ``X`` with each sample counted by ``sample_weight``.
-
-        Parameters
-        ----------
-        X : np.ndarray, shape (n_samples, n_features)
-            Samples.
-        sample_weight : np.ndarray, shape (n_samples,)
-            Positive weight of each sample.
-
-        Returns
-        -------
-        self : _WeightedBayesianGaussianMixture
-            The fitted mixture.
-        """
-        self._sample_weight = np.asarray(sample_weight, dtype=float)
-        self._n_check_parameters = self._n_initialize = 0
-        self._n_m_step = self._n_lower_bound = 0
-        self.fit(X)
-        if 0 in (
-            self._n_check_parameters,
-            self._n_initialize,
-            self._n_m_step,
-            self._n_lower_bound,
-        ):
-            msg = (
-                "scikit-learn's BayesianGaussianMixture internals changed: the "
-                "sample weights were not applied. Please report this issue."
-            )
-            raise RuntimeError(msg)
-        return self
-
-    def _check_parameters(self, X: np.ndarray, *args: Any, **kwargs: Any) -> None:
-        """Weighted default mean and covariance priors."""
-        self._n_check_parameters += 1
-        super()._check_parameters(X, *args, **kwargs)
-        weight = self._sample_weight
-        if self.mean_prior is None:
-            self.mean_prior_ = np.average(X, axis=0, weights=weight)
-        if self.covariance_prior is None:
-            n_features = X.shape[1]
-            if weight.sum() ** 2 / np.sum(weight**2) < n_features + 1:
-                # Too few effective spikes for a full-rank covariance (one spike
-                # can carry nearly all the weight): the unbiased estimate is
-                # singular or, at a zero denominator, infinite, and a component
-                # left with no weight inherits it. Use the weighted spread plus
-                # the regularization added to every component covariance.
-                deviation = X - np.average(X, axis=0, weights=weight)
-                covariance = (deviation * weight[:, None]).T @ deviation / (
-                    weight.sum()
-                ) + self.reg_covar * np.eye(n_features)
-            else:
-                covariance = np.atleast_2d(np.cov(X.T, aweights=weight))
-            self.covariance_prior_ = {
-                "full": covariance,
-                "tied": covariance,
-                "diag": np.diag(covariance),
-                "spherical": np.diag(covariance).mean(),
-            }[self.covariance_type]
-
-    def _compute_lower_bound(self, log_resp: np.ndarray, log_prob_norm: float) -> float:
-        """Variational bound with each sample's entropy term weighted."""
-        self._n_lower_bound += 1
-        # scikit-learn's bound has -sum_i sum_k r_ik log r_ik; the weighted
-        # samples' bound has -sum_i w_i sum_k r_ik log r_ik. Its other terms
-        # depend on the data only through the weighted M-step's statistics.
-        entropy_correction = np.sum(
-            (1.0 - self._sample_weight)[:, None] * np.exp(log_resp) * log_resp
-        )
-        return cast(
-            float,
-            super()._compute_lower_bound(log_resp, log_prob_norm) + entropy_correction,
-        )
-
-    def _initialize(
-        self, X: np.ndarray, resp: np.ndarray, *args: Any, **kwargs: Any
-    ) -> Any:
-        """Weighted initial sufficient statistics."""
-        self._n_initialize += 1
-        return super()._initialize(
-            X, resp * self._sample_weight[:, None], *args, **kwargs
-        )
-
-    def _m_step(
-        self, X: np.ndarray, log_resp: np.ndarray, *args: Any, **kwargs: Any
-    ) -> Any:
-        """Weighted M-step."""
-        self._n_m_step += 1
-        return super()._m_step(
-            X, log_resp + np.log(self._sample_weight)[:, None], *args, **kwargs
-        )
+    concentration_a: jax.Array
+    concentration_b: jax.Array
+    mean_precision: jax.Array
+    means: jax.Array
+    degrees_of_freedom: jax.Array
+    precisions_cholesky: jax.Array
 
 
-class _OuterProductBayesianGaussianMixture(_WeightedBayesianGaussianMixture):
-    """Weighted variational Bayes Gaussian mixture with matrix-product updates.
+class _VariationalFit(NamedTuple):
+    """Result of ``_fit_variational_mixture``.
 
-    The same variational updates as ``_WeightedBayesianGaussianMixture``, with
-    the two per-component loops that dominate its iterations (the expected
-    Mahalanobis distances of the E-step and the weighted covariances of the
-    M-step) computed from each sample's distinct mark products ``x_i x_j``
-    (``i <= j``). Each is then one matrix product over all components. The
-    products cost ``n_features (n_features + 1) / 2`` floats per sample, held
-    for the fit. The Wishart update, the precision Cholesky factors and the
-    log normalizer are batched over the components as well, so an iteration
-    makes a few dozen NumPy calls, which keeps concurrent fits in threads from
-    queuing for the GIL. Expanding the squares and batching change only the
-    rounding. Full covariances only.
+    Attributes
+    ----------
+    mixture : _VariationalMixture
+        The fitted variational posterior.
+    weights : jax.Array, shape (n_components,)
+        Expected mixture weights (``weights_``).
+    counts : jax.Array, shape (n_components,)
+        Weighted responsibilities of the spikes summed per component.
+    lower_bound : jax.Array, shape ()
+        Variational lower bound of the weighted spikes at the last iteration.
+    n_iter : jax.Array of int, shape ()
+        Iterations run.
+    converged : jax.Array of bool, shape ()
+        Whether the bound changed by less than ``tol`` in the last iteration.
     """
 
-    def fit_weighted(
-        self, X: np.ndarray, sample_weight: np.ndarray
-    ) -> _OuterProductBayesianGaussianMixture:
-        """Fit to ``X`` with each sample counted by ``sample_weight``.
+    mixture: _VariationalMixture
+    weights: jax.Array
+    counts: jax.Array
+    lower_bound: jax.Array
+    n_iter: jax.Array
+    converged: jax.Array
 
-        Parameters
-        ----------
-        X : np.ndarray, shape (n_samples, n_features)
-            Samples.
-        sample_weight : np.ndarray, shape (n_samples,)
-            Positive weight of each sample.
 
-        Returns
-        -------
-        self : _OuterProductBayesianGaussianMixture
-            The fitted mixture.
-        """
-        if self.covariance_type != "full":
-            msg = "_OuterProductBayesianGaussianMixture supports full covariances only"
-            raise ValueError(msg)
-        self._products_source: np.ndarray | None = None
-        self._products: np.ndarray | None = None
-        try:
-            super().fit_weighted(X, sample_weight)
-        finally:
-            self._products_source = self._products = None
-        return self
+def _variational_m_step(
+    marks: jax.Array,
+    products: jax.Array,
+    weighted_resp: jax.Array,
+    covariance_prior: jax.Array,
+    weight_concentration_prior: jax.Array,
+    reg_covar: jax.Array,
+) -> _VariationalMixture:
+    """Variational update of the mixture from weighted responsibilities.
 
-    def _sample_products(self, X: np.ndarray) -> np.ndarray:
-        """Distinct products ``x_i x_j``, ``i <= j``, shape (n_samples, n_pairs).
+    scikit-learn's ``_estimate_gaussian_parameters`` and its Dirichlet-process
+    weight, mean and Wishart updates with mean precision prior 1, degrees of
+    freedom prior ``n_features`` and mean prior 0 (the marks are centred on
+    it). Each component's covariance ``sum_n r_nk (x_n - m_k)(x_n - m_k)' / nk``
+    is expanded as ``S_k / nk - (2 - s_k / nk) m_k m_k'``, with
+    ``S_k = sum_n r_nk x_n x_n'`` summed from the spikes' distinct mark
+    products, ``s_k = sum_n r_nk`` and ``nk = s_k + 10 eps``.
+    """
+    n_features = marks.shape[1]
+    rows, cols = np.triu_indices(n_features)
+    total = weighted_resp.sum(axis=0)
+    nk = total + 10 * np.finfo(marks.dtype).eps
+    means = (weighted_resp.T @ marks) / nk[:, None]
+    pair_sums = weighted_resp.T @ products
+    second_moments = (
+        jnp.zeros((nk.shape[0], n_features, n_features), marks.dtype)
+        .at[:, rows, cols]
+        .set(pair_sums)
+        .at[:, cols, rows]
+        .set(pair_sums)
+    )
+    outer_means = means[:, :, None] * means[:, None, :]
+    covariances = (
+        second_moments / nk[:, None, None]
+        - (2.0 - total / nk)[:, None, None] * outer_means
+        + reg_covar * jnp.eye(n_features, dtype=marks.dtype)
+    )
+    mean_precision = 1.0 + nk
+    degrees_of_freedom = n_features + nk
+    wishart = (
+        covariance_prior
+        + nk[:, None, None] * covariances
+        + (nk / mean_precision)[:, None, None] * outer_means
+    ) / degrees_of_freedom[:, None, None]
+    cholesky = jnp.linalg.cholesky(wishart)
+    identity = jnp.broadcast_to(jnp.eye(n_features, dtype=marks.dtype), wishart.shape)
+    precisions_cholesky = jnp.swapaxes(
+        jax.scipy.linalg.solve_triangular(cholesky, identity, lower=True), 1, 2
+    )
+    tail_sums = jnp.concatenate([jnp.cumsum(nk[::-1])[-2::-1], jnp.zeros(1, nk.dtype)])
+    return _VariationalMixture(
+        concentration_a=1.0 + nk,
+        concentration_b=weight_concentration_prior + tail_sums,
+        mean_precision=mean_precision,
+        means=nk[:, None] * means / mean_precision[:, None],
+        degrees_of_freedom=degrees_of_freedom,
+        precisions_cholesky=precisions_cholesky,
+    )
 
-        scikit-learn passes the same validated array to every E- and M-step of
-        a fit, so the products are computed once per array.
-        """
-        if self._products is None or self._products_source is not X:
-            rows, cols = np.triu_indices(X.shape[1])
-            self._products = X[:, rows] * X[:, cols]
-            self._products_source = X
-        return self._products
 
-    def _estimate_log_prob(
-        self,
-        X: np.ndarray,
-        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
-    ) -> np.ndarray:
-        """Return each sample's expected log density under each component."""
-        n_features = X.shape[1]
-        rows, cols = np.triu_indices(n_features)
-        precision_cholesky = self.precisions_cholesky_
-        precisions = precision_cholesky @ np.swapaxes(precision_cholesky, 1, 2)
-        precision_means = np.einsum("kij,kj->ki", precisions, self.means_)
-        # (x - mu)' P (x - mu) = sum_{i<=j} c_ij P_ij x_i x_j - 2 x' P mu + mu' P mu,
-        # with c_ij = 1 on the diagonal and 2 off it.
-        pair_precisions = precisions[:, rows, cols] * np.where(rows == cols, 1.0, 2.0)
-        mahalanobis = (
-            self._sample_products(X) @ pair_precisions.T
-            - 2.0 * (X @ precision_means.T)
-            + np.einsum("ki,ki->k", self.means_, precision_means)
-        )
-        log_det = np.sum(
-            np.log(np.diagonal(precision_cholesky, axis1=1, axis2=2)), axis=1
-        )
-        # scikit-learn's BayesianGaussianMixture._estimate_log_prob from here.
-        log_gauss = (
-            -0.5 * (n_features * np.log(2 * np.pi) + mahalanobis)
-            + log_det
-            - 0.5 * n_features * np.log(self.degrees_of_freedom_)
-        )
-        log_lambda = n_features * np.log(2.0) + np.sum(
-            digamma(
-                0.5
-                * (self.degrees_of_freedom_ - np.arange(0, n_features)[:, np.newaxis])
-            ),
-            0,
-        )
-        return cast(
-            np.ndarray,
-            log_gauss + 0.5 * (log_lambda - n_features / self.mean_precision_),
-        )
+def _variational_log_resp(
+    marks: jax.Array, products: jax.Array, mixture: _VariationalMixture
+) -> jax.Array:
+    """Log responsibilities of each spike for each component (E-step).
 
-    def _m_step(
-        self,
-        X: np.ndarray,
-        log_resp: np.ndarray,
-        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
-    ) -> None:
-        """Weighted M-step from the summed sample products."""
-        self._n_m_step += 1
-        resp = np.exp(log_resp + np.log(self._sample_weight)[:, None])
-        n_components, n_features = resp.shape[1], X.shape[1]
-        # scikit-learn's _estimate_gaussian_parameters, with each covariance
-        # sum_n r_nk (x_n - m_k)(x_n - m_k)' / nk expanded as
-        # S_k / nk - (2 - s_k / nk) m_k m_k', where S_k = sum_n r_nk x_n x_n',
-        # s_k = sum_n r_nk and nk = s_k + 10 eps (so m_k = sum_n r_nk x_n / nk).
-        total = resp.sum(axis=0)
-        nk = total + 10 * np.finfo(resp.dtype).eps
-        means = (resp.T @ X) / nk[:, np.newaxis]
-        rows, cols = np.triu_indices(n_features)
-        pair_sums = resp.T @ self._sample_products(X)
-        second_moments = np.empty((n_components, n_features, n_features))
-        second_moments[:, rows, cols] = pair_sums
-        second_moments[:, cols, rows] = pair_sums
-        covariances = (
-            second_moments / nk[:, np.newaxis, np.newaxis]
-            - (2.0 - total / nk)[:, np.newaxis, np.newaxis]
-            * means[:, :, np.newaxis]
-            * means[:, np.newaxis, :]
-        )
-        diagonal = np.arange(n_features)
-        covariances[:, diagonal, diagonal] += self.reg_covar
-        self._estimate_weights(nk)
-        self._estimate_means(nk, means)
-        # scikit-learn's _estimate_wishart_full and _compute_precision_cholesky,
-        # batched over the components.
-        deviations = means - self.mean_prior_
-        self.degrees_of_freedom_ = self.degrees_of_freedom_prior_ + nk
-        self.covariances_ = (
-            self.covariance_prior_
-            + nk[:, np.newaxis, np.newaxis] * covariances
-            + (nk * self.mean_precision_prior_ / self.mean_precision_)[
-                :, np.newaxis, np.newaxis
+    scikit-learn's expected log density plus expected log weight, normalized
+    over the components; the Mahalanobis distances are one matrix product
+    with the spikes' distinct mark products.
+
+    Returns
+    -------
+    log_resp : jax.Array, shape (n_spikes, n_components)
+    """
+    n_features = marks.shape[1]
+    rows, cols = np.triu_indices(n_features)
+    cholesky = mixture.precisions_cholesky
+    precisions = cholesky @ jnp.swapaxes(cholesky, 1, 2)
+    precision_means = jnp.einsum("kij,kj->ki", precisions, mixture.means)
+    # (x - mu)' P (x - mu) = sum_{i<=j} c_ij P_ij x_i x_j - 2 x' P mu + mu' P mu,
+    # with c_ij = 1 on the diagonal and 2 off it.
+    pair_precisions = precisions[:, rows, cols] * np.where(rows == cols, 1.0, 2.0)
+    mahalanobis = (
+        products @ pair_precisions.T
+        - 2.0 * (marks @ precision_means.T)
+        + jnp.einsum("ki,ki->k", mixture.means, precision_means)
+    )
+    log_det = jnp.sum(jnp.log(jnp.diagonal(cholesky, axis1=1, axis2=2)), axis=1)
+    dof = mixture.degrees_of_freedom
+    log_gauss = (
+        -0.5 * (n_features * np.log(2 * np.pi) + mahalanobis)
+        + log_det
+        - 0.5 * n_features * jnp.log(dof)
+    )
+    log_lambda = n_features * np.log(2.0) + jnp.sum(
+        jax.scipy.special.digamma(0.5 * (dof - np.arange(n_features)[:, None])), axis=0
+    )
+    a, b = mixture.concentration_a, mixture.concentration_b
+    digamma_sum = jax.scipy.special.digamma(a + b)
+    log_weights = (
+        jax.scipy.special.digamma(a)
+        - digamma_sum
+        + jnp.concatenate(
+            [
+                jnp.zeros(1, a.dtype),
+                jnp.cumsum(jax.scipy.special.digamma(b) - digamma_sum)[:-1],
             ]
-            * (deviations[:, :, np.newaxis] * deviations[:, np.newaxis, :])
-        ) / self.degrees_of_freedom_[:, np.newaxis, np.newaxis]
-        self.precisions_cholesky_ = np.swapaxes(
-            np.tril(np.linalg.inv(np.linalg.cholesky(self.covariances_))), 1, 2
+        )
+    )
+    weighted_log_prob = (
+        log_gauss + 0.5 * (log_lambda - n_features / mixture.mean_precision)
+    ) + log_weights
+    return cast(
+        jax.Array,
+        weighted_log_prob
+        - jax.scipy.special.logsumexp(weighted_log_prob, axis=1, keepdims=True),
+    )
+
+
+def _variational_lower_bound(
+    log_resp: jax.Array, spike_weights: jax.Array, mixture: _VariationalMixture
+) -> jax.Array:
+    """scikit-learn's variational lower bound, each spike's entropy weighted.
+
+    Its bound has ``-sum_n sum_k r_nk log r_nk``; the weighted spikes' bound
+    has ``-sum_n w_n sum_k r_nk log r_nk``. The other terms depend on the
+    spikes only through the weighted update.
+    """
+    n_features = mixture.means.shape[1]
+    dof = mixture.degrees_of_freedom
+    log_det_precisions_chol = jnp.sum(
+        jnp.log(jnp.diagonal(mixture.precisions_cholesky, axis1=1, axis2=2)), axis=1
+    ) - 0.5 * n_features * jnp.log(dof)
+    log_wishart = -jnp.sum(
+        dof * log_det_precisions_chol
+        + dof * n_features * 0.5 * np.log(2.0)
+        + jnp.sum(
+            jax.scipy.special.gammaln(0.5 * (dof - np.arange(n_features)[:, None])),
+            axis=0,
+        )
+    )
+    log_norm_weight = -jnp.sum(
+        jax.scipy.special.betaln(mixture.concentration_a, mixture.concentration_b)
+    )
+    entropy = -jnp.sum(spike_weights[:, None] * jnp.exp(log_resp) * log_resp)
+    return (
+        entropy
+        - log_wishart
+        - log_norm_weight
+        - 0.5 * n_features * jnp.sum(jnp.log(mixture.mean_precision))
+    )
+
+
+@partial(jax.jit, static_argnames=("n_components", "max_iter"))
+def _fit_variational_mixture(
+    marks: jax.Array,
+    spike_weights: jax.Array,
+    labels: jax.Array,
+    covariance_prior: jax.Array,
+    weight_concentration_prior: jax.Array,
+    reg_covar: jax.Array,
+    tol: jax.Array,
+    *,
+    n_components: int,
+    max_iter: int,
+) -> _VariationalFit:
+    """Weighted Dirichlet-process variational Bayes Gaussian mixture fit.
+
+    scikit-learn's ``BayesianGaussianMixture`` iterations (full covariances,
+    Dirichlet-process weights, default mean precision and degrees-of-freedom
+    priors) with each spike counted by its weight: initialized from the
+    one-hot ``labels`` times the weights, then E- and M-steps until the
+    weighted lower bound changes by less than ``tol`` or ``max_iter``
+    iterations have run. Zero-weight spikes, such as padding, change nothing.
+
+    Parameters
+    ----------
+    marks : jax.Array, shape (n_spikes, n_features)
+        Marks centred on the mean prior.
+    spike_weights : jax.Array, shape (n_spikes,)
+        Nonnegative spike weights.
+    labels : jax.Array of int, shape (n_spikes,)
+        Initial component of each spike (k-means labels).
+    covariance_prior : jax.Array, shape (n_features, n_features)
+        Wishart scale prior.
+    weight_concentration_prior : jax.Array, shape ()
+        Dirichlet-process concentration.
+    reg_covar : jax.Array, shape ()
+        Added to each component covariance diagonal.
+    tol : jax.Array, shape ()
+        Convergence tolerance on the lower bound (a sum over spikes).
+    n_components : int
+        Number of components.
+    max_iter : int
+        Maximum iterations.
+
+    Returns
+    -------
+    fit : _VariationalFit
+    """
+    rows, cols = np.triu_indices(marks.shape[1])
+    products = marks[:, rows] * marks[:, cols]
+
+    def m_step(weighted_resp: jax.Array) -> _VariationalMixture:
+        return _variational_m_step(
+            marks,
+            products,
+            weighted_resp,
+            covariance_prior,
+            weight_concentration_prior,
+            reg_covar,
         )
 
-    def _estimate_log_prob_resp(
-        self,
-        X: np.ndarray,
-        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Return each sample's log normalizer and log responsibilities."""
-        weighted_log_prob = self._estimate_weighted_log_prob(X)
-        peak = weighted_log_prob.max(axis=1)
-        log_prob_norm = peak + np.log(
-            np.sum(np.exp(weighted_log_prob - peak[:, np.newaxis]), axis=1)
-        )
-        return log_prob_norm, weighted_log_prob - log_prob_norm[:, np.newaxis]
+    def iterate(
+        state: tuple[_VariationalMixture, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[_VariationalMixture, jax.Array, jax.Array, jax.Array]:
+        mixture, lower_bound, n_iter, _ = state
+        log_resp = _variational_log_resp(marks, products, mixture)
+        mixture = m_step(jnp.exp(log_resp) * spike_weights[:, None])
+        new_bound = _variational_lower_bound(log_resp, spike_weights, mixture)
+        return mixture, new_bound, n_iter + 1, jnp.abs(new_bound - lower_bound) < tol
+
+    def keep_going(
+        state: tuple[_VariationalMixture, jax.Array, jax.Array, jax.Array],
+    ) -> jax.Array:
+        _, _, n_iter, converged = state
+        return (n_iter < max_iter) & ~converged
+
+    initial = m_step(
+        jax.nn.one_hot(labels, n_components, dtype=marks.dtype) * spike_weights[:, None]
+    )
+    mixture, lower_bound, n_iter, converged = jax.lax.while_loop(
+        keep_going,
+        iterate,
+        (
+            initial,
+            jnp.array(-jnp.inf, marks.dtype),
+            jnp.array(0, jnp.int32),
+            jnp.array(False),  # noqa: FBT003
+        ),
+    )
+    a, b = mixture.concentration_a, mixture.concentration_b
+    stick = (
+        a
+        / (a + b)
+        * jnp.concatenate([jnp.ones(1, a.dtype), jnp.cumprod(b / (a + b))[:-1]])
+    )
+    counts = spike_weights @ jnp.exp(_variational_log_resp(marks, products, mixture))
+    return _VariationalFit(
+        mixture=mixture,
+        weights=stick / stick.sum(),
+        counts=counts,
+        lower_bound=lower_bound,
+        n_iter=n_iter,
+        converged=converged,
+    )
 
 
 def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
@@ -571,13 +611,14 @@ def fit_mark_mixture(
 
     Notes
     -----
-    scikit-learn's variational updates, initialization and stopping rule,
-    with each iteration's E- and M-step computed from every spike's distinct
-    mark products ``m_i m_j`` (``i <= j``) as matrix products over all
-    components instead of component by component: the mixtures agree with
-    scikit-learn's to float rounding, and with 20,000 spikes and 30 features
-    an iteration is several times faster. The products take
-    ``n_features (n_features + 1) / 2`` floats per spike during the fit.
+    scikit-learn's ``BayesianGaussianMixture`` updates, k-means
+    initialization and stopping rule, with each spike counted by its weight,
+    computed with JAX in float64 (on the GPU when there is one). The E- and
+    M-steps are matrix products over all components with every spike's
+    distinct mark products ``m_i m_j`` (``i <= j``), which take
+    ``n_features (n_features + 1) / 2`` floats per spike during the fit; the
+    mixtures agree with scikit-learn's to float rounding. The k-means labels
+    come from scikit-learn, so the starting point is scikit-learn's.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -590,30 +631,76 @@ def fit_mark_mixture(
             )
         )
         marks, weights = marks[keep], weights[keep]
-    if len(marks) == 1:
-        n_features = marks.shape[1]
+    n_spikes, n_features = marks.shape
+    if n_spikes == 1:
         return MarkMixture(
             weights=np.ones(1),
             means=marks,
             precisions_cholesky=np.eye(n_features)[None] / np.sqrt(reg_covar),
         )
-    model = _OuterProductBayesianGaussianMixture(
-        n_components=min(n_components, len(marks)),
-        covariance_type="full",
-        weight_concentration_prior_type="dirichlet_process",
-        weight_concentration_prior=weight_concentration_prior,
-        reg_covar=reg_covar,
-        max_iter=max_iter,
-        tol=tol * weights.sum(),
-        init_params="kmeans",
-        random_state=random_state,
-    ).fit_weighted(marks, weights)
-    counts = weights @ model.predict_proba(marks)
+    n_components = min(n_components, n_spikes)
+    labels = (
+        KMeans(n_clusters=n_components, n_init=1, random_state=random_state)
+        .fit(marks)
+        .labels_
+    )
+    # scikit-learn's default mean and covariance priors, weighted.
+    mean_prior = np.average(marks, axis=0, weights=weights)
+    if weights.sum() ** 2 / np.sum(weights**2) < n_features + 1:
+        # Too few effective spikes for a full-rank covariance (one spike can
+        # carry nearly all the weight): the unbiased estimate is singular or,
+        # at a zero denominator, infinite, and a component left with no
+        # weight inherits it. Use the weighted spread plus the regularization
+        # added to every component covariance.
+        deviation = marks - mean_prior
+        covariance_prior = (deviation * weights[:, None]).T @ deviation / (
+            weights.sum()
+        ) + reg_covar * np.eye(n_features)
+    else:
+        covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
+    # Zero-weight padding rows let fits of similar size share a compiled fit.
+    n_padded = padded_sample_count(n_spikes)
+    with _float64_context():
+        fit = _fit_variational_mixture(
+            jnp.asarray(pad_rows(marks - mean_prior, n_padded)),
+            jnp.asarray(pad_rows(weights, n_padded)),
+            jnp.asarray(pad_rows(labels.astype(np.int32), n_padded)),
+            jnp.asarray(covariance_prior),
+            jnp.asarray(
+                1.0 / n_components
+                if weight_concentration_prior is None
+                else weight_concentration_prior,
+                dtype=jnp.float64,
+            ),
+            jnp.asarray(reg_covar, dtype=jnp.float64),
+            jnp.asarray(tol * weights.sum(), dtype=jnp.float64),
+            n_components=n_components,
+            max_iter=max_iter,
+        )
+        fit = jax.device_get(fit)
+    if not np.all(np.isfinite(fit.mixture.precisions_cholesky)):
+        msg = (
+            "Fitting the mark mixture failed because some components have "
+            "ill-defined empirical covariance (for instance caused by "
+            "singleton or collapsed samples). Try to decrease the number of "
+            "components, or increase reg_covar."
+        )
+        raise ValueError(msg)
+    if not fit.converged:
+        warnings.warn(
+            f"The mark mixture fit did not converge in max_iter={max_iter} "
+            f"iterations: its lower bound still changed by more than "
+            f"tol={tol:.1e} per weighted spike. Increase max_iter or tol.",
+            NumericalWarning,
+            stacklevel=user_stacklevel(),
+        )
+    counts = np.asarray(fit.counts)
     kept = counts >= min(_MIN_COMPONENT_SPIKES, counts.max())
+    weights_kept = np.asarray(fit.weights)[kept]
     return MarkMixture(
-        weights=model.weights_[kept] / model.weights_[kept].sum(),
-        means=model.means_[kept],
-        precisions_cholesky=model.precisions_cholesky_[kept],
+        weights=weights_kept / weights_kept.sum(),
+        means=np.asarray(fit.mixture.means)[kept] + mean_prior,
+        precisions_cholesky=np.asarray(fit.mixture.precisions_cholesky)[kept],
     )
 
 
