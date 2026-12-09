@@ -222,3 +222,10 @@ is the case for dup, all, nb_a8 and ni (ni has no folds 2/4, so it stays fold-0 
   - Done marker: `markers/run_folds24_seed.done`.
 - **The question it answers:** do dup, all and nb_a8 still lose no more content than a same-model seed refit when
   pooled over three folds? Pooled K128 and amp already pass all three under every judge.
+
+## FINAL pooled folds 0/2/4 vs seed-refit churn (2026-12-09 ~08:35 PST; out/compact_final_pooled.txt)
+SFA03 fold-4 seed refit landed 07:27. Supported events lost, variant vs seed churn, all four judges:
+- History dup and all: PASS on both sessions under every judge (SFA03 under the KDE judges PASS*, interval reaches 0).
+  The fold-0 SFA03 dup FAIL vs seed does not hold pooled (RS58 26 vs 69, SFA03 47 vs 101 under the probe judge).
+- nb_a8: inconclusive — FAIL*/PASS* with intervals including 0 (RS58 107 vs 69, SFA03 104 vs 101, probe judge).
+- nb_train, hist1, mean_lap: FAIL vs seed (e.g. nb_train 152 vs 69 RS58, 237 vs 101 SFA03).

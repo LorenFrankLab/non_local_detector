@@ -66,3 +66,17 @@ gains (matches queued direction 4); history/burst term for large units; temperin
 per-spike position evidence.
 
 Update 06:17 PST: RS58 KDE fit done and validated (rebuilt NL spike terms vs package ≤5.1e-4 abs, 9.7e-7 rel, 982 rows / 3,736 spikes). SFA03 KDE running (~1-2 h); chained v2 pass then writes the final tables.
+
+## FINAL (run_all_v2 finished 08:14 PST; out/VERDICT.md, out/EXTRA.md, out/RESULTS_DRAFT.md)
+Chain had stalled (tmux prefix match: `has-session -t rescaling_gof` matched `rescaling_gof_chain`); v2 launched by
+hand 08:09.
+- F1 run domain, credited on BOTH sessions in the same direction: only large units (≥400 µV) at well-sampled
+  (≥20 s) bins, under-predicted while running (effect +0.69 RS58, +0.43 SFA03; seed refit identical). On RS58 the
+  well-sampled-bin under-prediction holds in every amplitude band (+0.62 to +0.89); on SFA03 it is weak (~+0.1, not
+  credited) except ≥400 µV. SFA03 shows many region-specific large-unit cells of both signs. Still domain: no general class.
+- F2 fails: M_pos does not order models by identity while running (Kendall τ +0.20 RS58, 0.00 SFA03).
+- KDE: not better calibrated than the mixtures. Running mean v RS58 KDE 0.547 vs K=64 0.544, mark GLM 0.528;
+  M_pos RS58 KDE 19.5 vs 10.4–12.6 mixtures; SFA03 KDE 68.2 vs K=64 56.7. The GoF does not explain why the KDE
+  wins on SFA03 fold 0 (identity running KDE 24.6 vs K=64 20.6).
+- Verdict: shared misfits (running/rest rates, drift, overconfidence, large-unit clustering and well-sampled-place
+  under-prediction); the diagnostic ranks calibration, not the deciding scores.

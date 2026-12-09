@@ -256,6 +256,8 @@ Scores are held-out information over the model's own flat (nats/s), fold-paired 
 
 - **Post-fit pruning of weak components: negligible, parked (2026-12-09; `clusterless-benchmark-reports/2026-12-09_component-pruning.md`).** Low-weight probe-mixture components are the sharpest, most informative maps (SI 0.9 nats/spike; held-out 0.4–0.7 vs 0.06 for heavy hash components); Laplace BF/AIC flag only a handful. The Arai-like flatten rule passes the pre-stated rule pooled on RS58 and SFA03 but gains +0.1–0.2 nats/s (~0.5%), coverage unchanged; the simulation-supported rule hurts RS58. The accepted 0.049-nat speed drift is numerical (~1% of posterior SD). Overconfidence is not caused by weak maps.
 
+- **Final, 2026-12-09 ~08:35 PST.** Rescaling GoF: the only misfit credited on both sessions is under-prediction of large units (≥400 µV) at well-sampled places while running; M_pos fails to order models (τ +0.20 / 0.00); the KDE is not better calibrated than the mixtures, so the GoF does not explain the SFA03 KDE win (report appended). Content check pooled folds 0/2/4 vs seed churn: history dup/all PASS on both sessions, nb_a8 inconclusive, nb_train/hist1/mean_lap FAIL (report appended).
+
 ### Where improvement could be large (as of 2026-12-04)
 
 Measured levers so far, in held-out nats/s: threshold 60 vs 100 µV +100 to +500 (2–3×); flow + ℓ=10 vs probe mixture +15 to +49 on probes; pca16 vs amplitudes +5 to +146; ℓ=10 prior +7 to +21 on RS58; seed ensembles of 5 +8–9 (RS58, earlier); rate cap +1.3 overall (robustness: catastrophic folds 22 → 0). Ranked candidates for further large gains:
