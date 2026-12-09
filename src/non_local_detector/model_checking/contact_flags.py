@@ -300,8 +300,7 @@ def flag_contacts(
     n_windows = max(1, int(np.ceil((stop - start) / window_duration)))
     edges = start + window_duration * np.arange(n_windows + 1)
     window = np.searchsorted(edges, times, side="right") - 1
-    in_range = (times >= start) & (times <= stop)
-    window = np.where(times == stop, n_windows - 1, window)
+    in_range = (times >= start) & (times <= stop) & (times < edges[-1])
     scores = predictive_scores(*gaussians, marks[in_range])
     window = window[in_range]
     marks = marks[in_range]
