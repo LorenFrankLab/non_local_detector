@@ -1797,8 +1797,15 @@ def _full_moments_device(
         Ascending eigenvalues of each component's weighted covariance.
     eigenvectors : jax.Array, shape (n_components, n_channels, n_channels)
         Matching eigenvectors (columns), in channel order.
+
+    Notes
+    -----
+    The sums over each block's spikes are written as broadcast products
+    reduced over the spikes, not as matrix products: with a channel count
+    like 16 the per-component products are far narrower than a GPU's
+    matrix-product tiles, while the reduction fuses into one pass over the
+    block.
     """
-    highest = jax.lax.Precision.HIGHEST
     n_comp = resp_left.shape[2]
     n_ch = marks.shape[2]
 
@@ -1815,7 +1822,7 @@ def _full_moments_device(
         g = gamma(i)
         return (
             mass + jnp.sum(g, axis=0),
-            first + jnp.matmul(g.T, marks[i], precision=highest),
+            first + jnp.sum(g[:, :, None] * marks[i][:, None, :], axis=0),
         ), None
 
     blocks = jnp.arange(marks.shape[0])
@@ -1831,8 +1838,8 @@ def _full_moments_device(
         # Deviations from each component's own mean: no cancellation.
         dev = marks[i][:, None, :] - means[None, :, :]  # (block, K, C)
         weighted = gamma(i)[:, :, None] * dev
-        return scatter + jnp.einsum(
-            "bkc,bkd->kcd", weighted, dev, precision=highest
+        return scatter + jnp.sum(
+            weighted[:, :, :, None] * dev[:, :, None, :], axis=0
         ), None
 
     scatter, _ = jax.lax.scan(
