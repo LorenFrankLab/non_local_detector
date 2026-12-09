@@ -19,3 +19,10 @@ RS58 fold 0 smoke (one split, descriptive): CV gain σ=0.05 (+5.0 LOBO), map h=4
 gain +9.3, map +8.0 nats/s; deciding vs K64 alt_AB: identity −0.04, rate-adjusted +0.18. GoF drift unchanged on fold 0
 (constant deltas; only fold 2 can move it). Prior: oracle constant gain adds only ~+2.9 nats/s (rate_stability),
 since constant gains largely cancel in the position posterior.
+
+## How to read the verdict (noted 2026-12-09 before results)
+Pooled folds 0/2/4 dilutes any real effect: folds 0/4 are edge extrapolation (constant deltas, which largely cancel
+in the position posterior), so ~zero there by construction; only fold 2 interpolates. The pre-stated pooled verdict
+stands, but report fold 2 separately on both sessions (intervals and per-fold seed churn) as descriptive. Pooled null
++ clear fold-2 gain on BOTH sessions → "parked, promising", with a follow-up on a pre-stated interleaved short-block
+split; fold-2 gain on one session only → weak (one fold per session).
