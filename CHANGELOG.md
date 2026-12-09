@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mark GLM and probe mixture: faster fits
+
+- **Changed:** `clusterless_mark_glm` fits its electrodes' mark mixtures on a thread pool, as the probe mixture's initialization already did (BLAS single-threaded meanwhile). Each fit is unchanged; probe session A (11 shanks of 16 PCA features, 60 µV, fold 0, A100 with 4 host cores at the lowest priority, 3 alternating runs): the mixture fits took 12.5–13.2 s against 25.9–31.0 s and the whole fit 51.0–53.2 s against 65.9–71.6 s; every fitted array is bit-identical.
+
 ### Probe mixture: optional SQUAREM acceleration and fewer inner-validation fits
 
 - **Added:** `clusterless_probe_mixture` takes `em_acceleration=None` (default, unchanged) or `"squarem"`, and `em_validation_runs` (default `None`, all `em_validation_blocks` blocks, unchanged; an integer keeps only that many inner-validation fits).

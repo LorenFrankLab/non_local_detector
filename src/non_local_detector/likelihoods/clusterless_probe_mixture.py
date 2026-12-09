@@ -44,11 +44,9 @@ sub-linear scoring on Neuropixels-scale component counts.
 from __future__ import annotations
 
 import dataclasses
-import os
 import time
 import warnings
 from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal, NamedTuple, cast
@@ -59,7 +57,6 @@ import numpy as np
 import scipy.sparse
 from numpy.typing import ArrayLike
 from scipy.special import gammaincinv, logsumexp
-from threadpoolctl import threadpool_limits
 
 from non_local_detector._squarem import SquaremSteplength, squarem_cycle
 from non_local_detector._warnings import user_stacklevel
@@ -79,6 +76,7 @@ from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
     MarkMixture,
+    _map_in_threads,
     fit_mark_mixture,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
@@ -2389,29 +2387,6 @@ class _EStepStatistics(NamedTuple):
     mass: np.ndarray | jax.Array  # (n_components,) float64 share-weighted sums
     moments: tuple[jax.Array, jax.Array, jax.Array, jax.Array] | None
     responsibilities: tuple[np.ndarray, np.ndarray] | None  # (n_spikes, n_components)
-
-
-def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
-    """``list(map(function, *iterables))`` evaluated on a thread pool.
-
-    For independent per-electrode NumPy work, which mostly runs outside the
-    GIL, so the electrodes overlap. Results keep the input order.
-
-    BLAS runs single-threaded meanwhile (restored afterwards), for two
-    reasons. Concurrent calls share OpenBLAS's threads, and its float64
-    results depend on how many threads a call gets, which would make the
-    fit differ from run to run. And scikit-learn's k-means limits BLAS to one
-    thread while it runs and then restores the limit it found, which
-    concurrent fits would interleave, leaving the process limited.
-    """
-    items = list(zip(*iterables, strict=True))
-    with (
-        threadpool_limits(limits=1, user_api="blas"),
-        ThreadPoolExecutor(
-            max_workers=max(1, min(len(items), os.cpu_count() or 1))
-        ) as pool,
-    ):
-        return list(pool.map(lambda args: function(*args), items))
 
 
 class _ElectrodeEvents(NamedTuple):

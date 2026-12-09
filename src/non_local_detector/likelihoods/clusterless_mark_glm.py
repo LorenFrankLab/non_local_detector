@@ -35,8 +35,10 @@ Limitations:
 
 from __future__ import annotations
 
+import os
 import warnings
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal, NamedTuple, TypeAlias, cast
@@ -47,6 +49,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 from scipy.special import digamma, logsumexp
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
+from threadpoolctl import threadpool_limits
 
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.encoding_time import (
@@ -479,6 +482,29 @@ class _OuterProductBayesianGaussianMixture(_WeightedBayesianGaussianMixture):
         return log_prob_norm, weighted_log_prob - log_prob_norm[:, np.newaxis]
 
 
+def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
+    """``list(map(function, *iterables))`` evaluated on a thread pool.
+
+    For independent per-electrode NumPy work, which mostly runs outside the
+    GIL, so the electrodes overlap. Results keep the input order.
+
+    BLAS runs single-threaded meanwhile (restored afterwards), for two
+    reasons. Concurrent calls share OpenBLAS's threads, and its float64
+    results depend on how many threads a call gets, which would make the
+    fit differ from run to run. And scikit-learn's k-means limits BLAS to one
+    thread while it runs and then restores the limit it found, which
+    concurrent fits would interleave, leaving the process limited.
+    """
+    items = list(zip(*iterables, strict=True))
+    with (
+        threadpool_limits(limits=1, user_api="blas"),
+        ThreadPoolExecutor(
+            max_workers=max(1, min(len(items), os.cpu_count() or 1))
+        ) as pool,
+    ):
+        return list(pool.map(lambda args: function(*args), items))
+
+
 def fit_mark_mixture(
     marks: np.ndarray,
     weights: np.ndarray,
@@ -801,7 +827,13 @@ def fit_clusterless_mark_glm_encoding_model(
     mark_mixtures: list[MarkMixture | None] = []
     mean_rates: list[float] = []
     mark_dimensions: list[int] = []
-    spike_events: list[_SpikeEvent] = []
+    # Per fitted electrode: its index, positive-weight marks and spike weights,
+    # and the support positions and shares of its spikes' bracketing samples.
+    fitted_spikes: list[
+        tuple[
+            int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        ]
+    ] = []
     for electrode, (electrode_times, electrode_marks) in enumerate(
         zip(spike_times, spike_waveform_features, strict=True)
     ):
@@ -835,10 +867,24 @@ def fit_clusterless_mark_glm_encoding_model(
             mean_rates.append(0.0)
             continue
         mean_rates.append(weighted_mean_rate(spike_weight, weight_sum))
-        marks = electrode_marks[spike_index[positive]]
-        mixture = fit_mark_mixture(
+        mark_mixtures.append(None)
+        fitted_spikes.append(
+            (
+                electrode,
+                electrode_marks[spike_index[positive]],
+                spike_weight[positive],
+                support_position[left[positive]],
+                support_position[right[positive]],
+                left_share[positive],
+                right_share[positive],
+            )
+        )
+
+    # The electrodes' mark mixtures are independent fits: run them together.
+    fitted_mixtures = _map_in_threads(
+        lambda marks, spike_weight: fit_mark_mixture(
             marks,
-            spike_weight[positive],
+            spike_weight,
             n_components=n_mark_components,
             weight_concentration_prior=mark_weight_concentration,
             reg_covar=mark_reg_covar,
@@ -846,17 +892,17 @@ def fit_clusterless_mark_glm_encoding_model(
             max_iter=mark_max_iter,
             tol=mark_tol,
             random_state=mark_random_state,
-        )
-        mark_mixtures.append(mixture)
+        ),
+        [spikes[1] for spikes in fitted_spikes],
+        [spikes[2] for spikes in fitted_spikes],
+    )
+    spike_events: list[_SpikeEvent] = []
+    for (electrode, marks, _, left_position, right_position, left_sh, right_sh), (
+        mixture
+    ) in zip(fitted_spikes, fitted_mixtures, strict=True):
+        mark_mixtures[electrode] = mixture
         spike_events.append(
-            (
-                mixture,
-                marks,
-                support_position[left[positive]],
-                support_position[right[positive]],
-                left_share[positive],
-                right_share[positive],
-            )
+            (mixture, marks, left_position, right_position, left_sh, right_sh)
         )
 
     event_counts = _soft_cell_counts(spike_events)
