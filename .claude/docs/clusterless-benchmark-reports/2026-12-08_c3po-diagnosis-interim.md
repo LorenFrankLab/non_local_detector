@@ -6,7 +6,7 @@ Rule: `RULE.md` (19:02 PST, before any full-session number). Runner: `run_all.sh
 Intervals: 10 s block bootstrap over held-out time (2000 draws, one shared draw matrix).
 
 **State at hand-back (19:4x PST):** the Q1, Q3 and Q4 steps (posinfo, invert, evidence) are finished and their numbers
-below come from `out/RESULTS_DRAFT.md`. Still running unattended: `nce` (Q2 held-out NCE loss), `geometry`
+below come from `out/RESULTS_DRAFT.md`. Still running unattended: `geometry`
 (folding, unit mixing, noise, Q5), `density` (change-of-variables density), `checks_units`, `checks_pillai`. The runner
 rewrites `out/RESULTS_DRAFT.md` with those sections when it finishes (~1 h). Numbers marked "shank 5 smoke" are from a
 one-shank pre-run and are only indicative.
@@ -64,9 +64,15 @@ loss is spread across amplitudes and shanks. It is not concentrated in the near-
     64 and 128.
   - The final stage was 4.753 -> 4.741 (best 4.721).
   - It stopped by the package's own stall rule ("no further adjustments"), not the wall cap.
-- Shank 5 / 24-window smoke of the held-out NCE: held-out gain about 0.09 nats vs about 0.13 on training windows.
-  About 85% of the gain remains with same-shank negatives. The ||z||^2 reference term alone is worse than chance.
-  The full held-out evaluation (`nce` step) is pending.
+- Held-out NCE (`nce` step, finished 19:40; n_neg 128, chance log 129 = 4.860; measured):
+  - Gain with negatives from any shank: 0.104 nats held-out vs 0.077 on 700 training windows, so no overfit.
+  - Same-shank negatives give 0.090 (87% of the gain), i.e. the context mostly predicts which mark fires within a
+    shank.
+  - Dropping the H' term (z.c only) gives 0.099. The ||z||^2 term alone is worse than chance (-0.081).
+  - The package's own loss function gives 4.830 held-out, a gain of only 0.03. Its sampler has the key-reuse quirk,
+    so its negatives are drawn differently from mine.
+  - The init weights have loss 385, far above chance.
+  - Final-stage slope +0.0016/epoch. Rule: converged under the package's schedule, not stopped while improving.
 - Inferred: the objective, not undertraining, is the problem. Logit = z.c + ||z||^2, so any mark variation the
   context cannot predict adds variance and is penalised. Shrinking and collapsing marks is rewarded. Training further
   along the same objective moved away from position information relative to init.
