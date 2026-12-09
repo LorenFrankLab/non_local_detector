@@ -940,10 +940,19 @@ class EigenmodeBasis:
         """``device_grid_values`` by float type; not pickled."""
         return {}
 
+    @cached_property
+    def _stencil_verdicts(self) -> dict[tuple[int, ...], bool]:
+        """Whether each interpolation stencil seen so far is interior and connected.
+
+        Filled by ``interpolation_stencil``; not pickled.
+        """
+        return {}
+
     def __getstate__(self) -> dict[str, Any]:
-        """Pickle without the device copies of the grid values."""
+        """Pickle without the device grid values or stencil verdicts."""
         state = dict(self.__dict__)
         state.pop("_device_grid_values", None)
+        state.pop("_stencil_verdicts", None)
         return state
 
     def interpolation_stencil(
@@ -1014,7 +1023,7 @@ class EigenmodeBasis:
             )
             weights.append(weight)
         use_interpolation = _linear_interpolation_safe_mask(
-            environment, position, is_interior, node_order, axes
+            environment, position, is_interior, node_order, axes, self._stencil_verdicts
         )[:, np.newaxis]
         on_nearest = (np.arange(len(indices)) == 0).astype(float)
         stencil_indices = np.where(
