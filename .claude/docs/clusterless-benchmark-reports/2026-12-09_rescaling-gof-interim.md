@@ -64,3 +64,5 @@ Candidate changes (provisional): state-dependent rates (covariates deferred — 
 only); encoding fit restricted to/reweighted toward running time; time-varying rate
 gains (matches queued direction 4); history/burst term for large units; tempering
 per-spike position evidence.
+
+Update 06:17 PST: RS58 KDE fit done and validated (rebuilt NL spike terms vs package ≤5.1e-4 abs, 9.7e-7 rel, 982 rows / 3,736 spikes). SFA03 KDE running (~1-2 h); chained v2 pass then writes the final tables.
