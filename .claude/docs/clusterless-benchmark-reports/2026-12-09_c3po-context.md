@@ -240,3 +240,16 @@ Bin-level scores with intervals for these rows are in `out/EXPLORATORY.md` and `
   - `run_all.sh`, `run_extra.sh`, `gpu_claim.sh`, `gpu_release.sh`.
 - Model: `models/rs58/f0/` (params.msgpack, model_args.json, epochs.tsv, train_report.json).
 - Context: `work/rs58/ctx_f0.npz`.
+
+## Addendum (read after VPN returned, 2026-12-09 06:00 EST): population-state check
+
+`out/popstate_rs58_f0.json`, RS58 fold 0, 74,281 still bins (held out):
+
+| Target | Positive fraction | AUC, multi-unit rate | AUC, C3PO context | AUC, context + rate |
+|---|---|---|---|---|
+| Ripple | 0.008 | 0.873 | 0.915 | 0.914 |
+| Our non-local state | 0.528 | 0.407 | 0.448 | 0.451 |
+
+C_t predicts ripples a little better than the multi-unit rate (0.915 vs 0.873). Neither
+predicts our non-local state while still (both AUC < 0.5). `logs/run_extra.log` ends in
+EXTRA DONE.
