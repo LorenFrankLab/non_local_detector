@@ -89,6 +89,7 @@ from non_local_detector.likelihoods.common import (
 )
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
 from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
+from non_local_detector.likelihoods.mark_marginals import marginal_mark_mixture
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_rate,
@@ -995,6 +996,7 @@ def _component_padding(mark_mixtures: list[MarkMixture | None]) -> int:
 class _PaddedElectrode(NamedTuple):
     """One fitted electrode's mixture and rate terms, padded for shared kernels."""
 
+    mixture: MarkMixture
     means: jax.Array
     precisions_cholesky: jax.Array
     is_component: jax.Array
@@ -1073,6 +1075,7 @@ def _padded_electrode(
     """
     means, precisions_cholesky, is_component = _padded_mixture(mixture, n_components)
     return _PaddedElectrode(
+        mixture,
         means,
         precisions_cholesky,
         is_component,
@@ -1540,6 +1543,17 @@ def predict_clusterless_mark_glm_log_likelihood(
             ),
         )
 
+    def marginal_electrode(
+        model: _PaddedElectrode | None, observed: np.ndarray
+    ) -> _PaddedElectrode:
+        model = cast(_PaddedElectrode, model)
+        return _padded_electrode(
+            marginal_mark_mixture(model.mixture, observed),
+            np.asarray(model.coefficients),
+            model.log_rates,
+            n_components,
+        )
+
     log_likelihood = add_electrode_spike_terms(
         log_likelihood,
         spike_times,
@@ -1551,6 +1565,7 @@ def predict_clusterless_mark_glm_log_likelihood(
         log_background_floor=LOG_RATE_EPS_HZ,
         desc=f"{'Local' if is_local else 'Position-Bin'} Likelihood (mark GLM)",
         disable_progress_bar=disable_progress_bar,
+        marginal_model=marginal_electrode,
     )
 
     duration_evidence = log_bin_duration_evidence(

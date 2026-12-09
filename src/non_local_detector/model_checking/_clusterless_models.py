@@ -48,7 +48,6 @@ from scipy.special import logsumexp
 
 from non_local_detector.discrete_state_transitions import _float64_jax
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods import (
     clusterless_diffusion,
     clusterless_gmm,
@@ -70,6 +69,10 @@ from non_local_detector.likelihoods.common import (
     interior_bin_indices,
     kde_log_density,
     snap_off_track_positions,
+)
+from non_local_detector.likelihoods.mark_marginals import (
+    mark_mixture_gaussians,
+    probe_mixture_gaussians,
 )
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
@@ -806,15 +809,10 @@ class MarkGLMElectrode(_RateMapMixtureElectrode):
     _likelihood = clusterless_mark_glm
 
     def _component_gaussians(self) -> ComponentGaussians:
-        # (m - mu) @ L is standard normal, so Sigma = (L L^T)^-1 = L^-T L^-1.
-        inverse = np.linalg.inv(np.asarray(self.mixture.precisions_cholesky, float))
-        covariances = np.swapaxes(inverse, 1, 2) @ inverse
+        means, covariances = mark_mixture_gaussians(self.mixture)
         n_components = self.mixture.n_components
         return ComponentGaussians(
-            np.arange(n_components),
-            np.zeros(n_components),
-            np.asarray(self.mixture.means, float),
-            0.5 * (covariances + np.swapaxes(covariances, 1, 2)),
+            np.arange(n_components), np.zeros(n_components), means, covariances
         )
 
 
@@ -845,45 +843,12 @@ class ProbeMixtureElectrode(_RateMapMixtureElectrode):
 
     def _component_gaussians(self) -> ComponentGaussians:
         mixture = self.mixture
-        if mixture.tail_df is not None and not mixture.all_full_support:
-            msg = (
-                "model checking does not support heavy-tailed probe mixture "
-                "components (tail_df) on local contact supports: each "
-                "off-support channel has its own scale mixture, so the "
-                "components have no Gaussian-mixture mark CDF"
-            )
-            raise ValidationError(
-                msg,
-                expected="tail_df=None, or every component spanning every channel",
-                got=f"tail_df={mixture.tail_df!r} with local contact supports",
-                hint="Refit with tail_df=None, or without contact_positions.",
-            )
-        n_components, n_channels = mixture.n_components, mixture.n_channels
-        std = np.sqrt(np.asarray(mixture.noise_variance, float))
-        means = np.tile(np.asarray(mixture.background_mean, float), (n_components, 1))
-        covariances = np.zeros((n_components, n_channels, n_channels))
-        covariances[:, np.arange(n_channels), np.arange(n_channels)] = std**2
-        for k in range(n_components):
-            on_support = mixture.support_mask[k]
-            channels = mixture.support_indices[k, on_support]
-            basis = np.asarray(mixture.basis[k, on_support], float)
-            # Standardized covariance (I - Q Q^T) + Q diag(lam) Q^T on S_k.
-            local = (
-                np.eye(channels.size)
-                + (basis * (np.asarray(mixture.basis_variances[k], float) - 1.0))
-                @ basis.T
-            )
-            means[k, channels] = mixture.means[k, on_support]
-            covariances[k][np.ix_(channels, channels)] = (
-                std[channels, None] * local * std[None, channels]
-            )
-        if mixture.noise_whitener is not None:
-            unwhitener = np.linalg.inv(np.asarray(mixture.noise_whitener, float))
-            means = means @ unwhitener
-            covariances = unwhitener.T @ covariances @ unwhitener
+        means, covariances = probe_mixture_gaussians(mixture)
+        n_components = mixture.n_components
         component = np.arange(n_components)
         log_weights = np.zeros(n_components)
         if mixture.tail_df is not None:
+            # Full support: each component is a scale mixture of the Gaussian.
             log_scale_weights, scales = _tail_scale_quadrature(mixture.tail_df)
             component = np.repeat(component, scales.size)
             log_weights = np.tile(log_scale_weights, n_components)

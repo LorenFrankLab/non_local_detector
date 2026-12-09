@@ -106,6 +106,9 @@ class MarkReference:
     def log_density(self, marks: np.ndarray) -> np.ndarray:
         """Log reference density at each mark.
 
+        A NaN feature is an unobserved reading: the reference is a product
+        over features, so its factor integrates to one and is left out.
+
         Parameters
         ----------
         marks : np.ndarray, shape (n_spikes, n_features)
@@ -114,7 +117,8 @@ class MarkReference:
         Returns
         -------
         log_density : np.ndarray, shape (n_spikes,)
-            Log of the normalized reference density at each mark.
+            Log of the normalized reference density at each mark, over its
+            observed features.
         """
         marks = np.asarray(marks, dtype=np.float64)
         if marks.ndim != 2 or marks.shape[1] != self.location.shape[0]:
@@ -130,6 +134,16 @@ class MarkReference:
         log_normalizer = (
             gammaln(0.5 * (nu + 1.0)) - gammaln(0.5 * nu) - 0.5 * np.log(nu * np.pi)
         )
+        unobserved = np.isnan(marks)
+        if unobserved.any():
+            per_feature = (
+                log_normalizer
+                - np.log(self.scale)
+                - 0.5 * (nu + 1.0) * np.log1p(z * z / nu)
+            )
+            return cast(
+                np.ndarray, np.sum(np.where(unobserved, 0.0, per_feature), axis=1)
+            )
         return cast(
             np.ndarray,
             z.shape[1] * log_normalizer
@@ -318,7 +332,9 @@ def mark_reference_log_likelihood(
 ) -> jax.Array:
     """Sum each decode bin's reference log densities over its spikes.
 
-    Electrodes without a reference contribute nothing.
+    Electrodes without a reference contribute nothing. NaN features are
+    unobserved readings, integrated out (see ``MarkReference.log_density``);
+    the active states' likelihoods decide whether they accept them.
 
     Parameters
     ----------
@@ -362,7 +378,7 @@ def mark_reference_log_likelihood(
             _spike_time_order=_spike_time_order,
         )
         log_density = reference.log_density(
-            select_decode_marks(features, selection, electrode)
+            select_decode_marks(features, selection, electrode, allow_unobserved=True)
         )
         total = total + sum_spikes_into_rows(log_density, selection)
     return total[:, None]

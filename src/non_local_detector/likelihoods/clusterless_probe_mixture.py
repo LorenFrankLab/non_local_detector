@@ -113,6 +113,7 @@ from non_local_detector.likelihoods.common import (
     weighted_mean_rate,
 )
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
+from non_local_detector.likelihoods.mark_marginals import marginal_probe_mixture
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_log_intensity,
@@ -5109,6 +5110,22 @@ def predict_clusterless_probe_mixture_log_likelihood(
             ),
         )
 
+    def marginal_electrode(
+        model: _PaddedProbeElectrode | None, observed: np.ndarray
+    ) -> _PaddedProbeElectrode:
+        model = cast(_PaddedProbeElectrode, model)
+        marginal = marginal_probe_mixture(model.mixture, observed)
+        return _padded_probe_electrode(
+            marginal,
+            np.asarray(model.coefficients),
+            model.log_rates,
+            (
+                n_comp_pad,
+                _power_of_two(marginal.local_width),
+                _power_of_two(marginal.basis_rank),
+            ),
+        )
+
     log_likelihood = add_electrode_spike_terms(
         log_likelihood,
         spike_times,
@@ -5120,6 +5137,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
         log_background_floor=LOG_RATE_EPS_HZ,
         desc=f"{'Local' if is_local else 'Position-Bin'} Likelihood (probe mixture)",
         disable_progress_bar=disable_progress_bar,
+        marginal_model=marginal_electrode,
     )
 
     duration_evidence = log_bin_duration_evidence(

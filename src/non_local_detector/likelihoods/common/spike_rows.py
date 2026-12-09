@@ -523,6 +523,8 @@ def select_decode_marks(
     spike_waveform_features: "np.ndarray | jax.Array",
     selection: SpikeSelection,
     electrode: int,
+    *,
+    allow_unobserved: bool = False,
 ) -> np.ndarray:
     """Select one electrode's decode-spike marks and require them to be finite.
 
@@ -542,6 +544,12 @@ def select_decode_marks(
         The selection from ``select_spikes_in_rows`` for the same electrode.
     electrode : int
         Electrode index, used in the error message.
+    allow_unobserved : bool, optional
+        Accept NaN features as unobserved readings, for a caller that
+        integrates them out of the mark density
+        (``non_local_detector.likelihoods.mark_marginals``). Infinite features,
+        and spikes with no observed feature, are still refused. By default
+        False.
 
     Returns
     -------
@@ -551,11 +559,26 @@ def select_decode_marks(
     Raises
     ------
     ValidationError
-        If any selected mark is NaN or infinite, or if the feature rows do not
-        match the spike count (see ``select_spike_rows``).
+        If any selected mark is NaN (unless ``allow_unobserved``) or infinite,
+        if ``allow_unobserved`` and a spike has no observed feature, or if the
+        feature rows do not match the spike count (see ``select_spike_rows``).
     """
     marks = select_spike_rows(spike_waveform_features, selection)
-    is_finite = np.isfinite(marks)
+    if allow_unobserved:
+        unobserved = np.isnan(marks)
+        if unobserved.all(axis=1).any() and marks.shape[1] > 0:
+            n_empty = int(np.count_nonzero(unobserved.all(axis=1)))
+            msg = f"spikes with no observed waveform feature for electrode {electrode}"
+            raise ValidationError(
+                msg,
+                expected="at least one non-NaN waveform feature per spike",
+                got=f"{n_empty} of {marks.shape[0]} spikes with every feature NaN",
+                hint="A NaN feature is integrated out of the mark density; keep "
+                "at least one observed feature for each spike.",
+            )
+        is_finite = np.isfinite(marks) | unobserved
+    else:
+        is_finite = np.isfinite(marks)
     if not is_finite.all():
         n_bad = int(np.count_nonzero(~is_finite.all(axis=1)))
         msg = f"non-finite waveform features for electrode {electrode}"
