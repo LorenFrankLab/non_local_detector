@@ -159,9 +159,6 @@ _E_STEP_BLOCK = 4096
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
 _POSITION_FREE_BLOCK = 8192
-# Spikes per chunk of the device position-cell counts: each chunk's
-# responsibilities are summed into its own few cells with a one-hot product.
-_COUNT_CHUNK = 512
 # Target float64 elements in the (block, n_channel_pairs) outer-product block
 # of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
 # slower on 32 channels).
@@ -2355,19 +2352,19 @@ def _mark_m_step(
 class _CountLayout(NamedTuple):
     """Where one electrode's E-step spikes add to the position-cell counts, on the device.
 
-    The padded E-step rows, in chunks of ``chunk`` spikes; each chunk sums its
-    spikes' share-weighted responsibilities into its own few cells.
+    The entries are the padded E-step rows' left sides followed by their
+    right sides, ordered by position cell (stably), so each cell's entries
+    form one run; entries outside the support, and padding, are in a run of
+    the spare cell ``n_cells``.
     """
 
-    local_left: jax.Array  # (n_chunks, chunk) int32 slot of the left cell in the chunk
-    local_right: jax.Array
-    count_left: jax.Array  # (n_chunks, chunk) float64 left share; 0 outside the support
-    count_right: jax.Array
-    share_left: jax.Array  # (n_chunks, chunk) float64 left share
+    order: jax.Array  # (2 n_rows,) int32 row of each entry in [left rows; right rows]
+    weight: jax.Array  # (2 n_rows,) float64 share of each entry; 0 outside the support
+    run_start: jax.Array  # (2 n_rows,) bool whether an entry starts its cell's run
+    run_end: jax.Array  # (n_runs,) int32 last entry of each run, padded with 0
+    run_cell: jax.Array  # (n_runs,) int32 cell of each run, padded with n_cells
+    share_left: jax.Array  # (n_rows,) float64 left share
     share_right: jax.Array
-    chunk_cells: (
-        jax.Array
-    )  # (n_chunks, n_slots) int32 cell of each slot; n_cells if unused
 
 
 def _count_layout(
@@ -2375,7 +2372,6 @@ def _count_layout(
     sample_cells: np.ndarray,
     n_cells: int,
     n_rows: int,
-    block: int,
 ) -> _CountLayout:
     """Build an electrode's ``_CountLayout`` (call inside ``_float64_context()``).
 
@@ -2388,48 +2384,48 @@ def _count_layout(
     n_cells : int
         Number of position cells.
     n_rows : int
-        Padded E-step rows (``n_blocks * block``).
-    block : int
-        E-step block length.
+        Padded E-step rows.
 
     Returns
     -------
     layout : _CountLayout
     """
-    chunk = _COUNT_CHUNK if block % _COUNT_CHUNK == 0 else block
-    n_chunks = n_rows // chunk
 
-    def side(sample: np.ndarray, share: np.ndarray) -> tuple[np.ndarray, ...]:
+    def side(sample: np.ndarray, share: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         # As _soft_cell_counts: only spikes whose sample is in the support.
         inside = (sample >= 0) & (share > 0.0) & (sample_cells.size > 0)
         cells = np.where(
-            inside, sample_cells[np.maximum(sample, 0)] if sample_cells.size else 0, 0
+            inside,
+            sample_cells[np.maximum(sample, 0)] if sample_cells.size else 0,
+            n_cells,
         )
         return (
-            pad_rows(cells, n_rows).reshape(n_chunks, chunk),
-            pad_rows(np.where(inside, share, 0.0), n_rows).reshape(n_chunks, chunk),
-            pad_rows(share, n_rows).reshape(n_chunks, chunk),
+            np.concatenate([cells, np.full(n_rows - len(cells), n_cells)]),
+            pad_rows(np.where(inside, share, 0.0), n_rows),
         )
 
-    cells_l, count_l, share_l = side(events.left, events.left_share)
-    cells_r, count_r, share_r = side(events.right, events.right_share)
-    local = np.empty((n_chunks, 2 * chunk), dtype=np.int32)
-    chunk_cell_lists = []
-    for index, both in enumerate(np.concatenate([cells_l, cells_r], axis=1)):
-        unique, local[index] = np.unique(both, return_inverse=True)
-        chunk_cell_lists.append(unique)
-    n_slots = _power_of_two(max(len(cells) for cells in chunk_cell_lists))
-    chunk_cells = np.full((n_chunks, n_slots), n_cells, dtype=np.int32)
-    for index, cells in enumerate(chunk_cell_lists):
-        chunk_cells[index, : len(cells)] = cells
+    cells_l, weight_l = side(events.left, events.left_share)
+    cells_r, weight_r = side(events.right, events.right_share)
+    cells = np.concatenate([cells_l, cells_r])
+    order = np.argsort(cells, kind="stable")
+    sorted_cells = cells[order]
+    run_start = np.ones(len(order), dtype=bool)
+    run_start[1:] = sorted_cells[1:] != sorted_cells[:-1]
+    run_end = np.append(np.flatnonzero(run_start[1:]), len(order) - 1)
+    n_runs = _power_of_two(len(run_end))
     return _CountLayout(
-        local_left=jnp.asarray(local[:, :chunk]),
-        local_right=jnp.asarray(local[:, chunk:]),
-        count_left=jnp.asarray(count_l, dtype=jnp.float64),
-        count_right=jnp.asarray(count_r, dtype=jnp.float64),
-        share_left=jnp.asarray(share_l, dtype=jnp.float64),
-        share_right=jnp.asarray(share_r, dtype=jnp.float64),
-        chunk_cells=jnp.asarray(chunk_cells),
+        order=jnp.asarray(order, dtype=jnp.int32),
+        weight=jnp.asarray(np.concatenate([weight_l, weight_r])[order], jnp.float64),
+        run_start=jnp.asarray(run_start),
+        run_end=jnp.asarray(pad_rows(run_end, n_runs), dtype=jnp.int32),
+        run_cell=jnp.asarray(
+            np.concatenate(
+                [sorted_cells[run_end], np.full(n_runs - len(run_end), n_cells)]
+            ),
+            dtype=jnp.int32,
+        ),
+        share_left=jnp.asarray(pad_rows(events.left_share, n_rows), jnp.float64),
+        share_right=jnp.asarray(pad_rows(events.right_share, n_rows), jnp.float64),
     )
 
 
@@ -2444,9 +2440,10 @@ def _cell_counts_device(
     """Float64 position-cell counts and component masses of one electrode's E-step.
 
     Call inside ``_float64_context()``. The sums of ``_soft_cell_counts`` and of
-    the shares times the responsibilities, in float64 as on the host, but in a
-    fixed order (chunk by chunk) instead of atomically, so the result does not
-    vary from run to run.
+    the shares times the responsibilities, in float64 as on the host. Each
+    cell's entries are summed by a segmented scan over the layout's runs, in
+    a fixed order instead of atomically, so the result does not vary from run
+    to run.
 
     Parameters
     ----------
@@ -2465,52 +2462,33 @@ def _cell_counts_device(
         float64 share-weighted responsibilities summed over the spikes.
     """
     highest = jax.lax.Precision.HIGHEST
-    n_chunks, chunk = layout.local_left.shape
+    resp_left = resp_left.astype(jnp.float64)
+    resp_right = resp_right.astype(jnp.float64)
+    entries = (
+        jnp.concatenate([resp_left, resp_right])[layout.order] * layout.weight[:, None]
+    )
+
+    def add_within_runs(
+        first: tuple[jax.Array, jax.Array], second: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
+        (first_sum, first_starts), (second_sum, second_starts) = first, second
+        return (
+            jnp.where(second_starts[..., None], second_sum, first_sum + second_sum),
+            first_starts | second_starts,
+        )
+
+    # A work-efficient scan, not deterministic_row_sum's Hillis-Steele loop,
+    # whose work grows as n log n over these (2 n_rows, n_components) entries.
+    run_sums, _ = jax.lax.associative_scan(add_within_runs, (entries, layout.run_start))
     n_comp = resp_left.shape[1]
-    slots = jnp.arange(layout.chunk_cells.shape[1])
-
-    def add_chunk(
-        carry: tuple[jax.Array, jax.Array], xs: tuple[jax.Array, ...]
-    ) -> tuple[tuple[jax.Array, jax.Array], None]:
-        counts, mass = carry
-        rl, rr, ll, lr, cl, cr, sl, sr, cells = xs
-        rl = rl.astype(jnp.float64)
-        rr = rr.astype(jnp.float64)
-        local = jnp.matmul(
-            (ll[:, None] == slots[None, :]).astype(jnp.float64).T,
-            cl[:, None] * rl,
-            precision=highest,
-        ) + jnp.matmul(
-            (lr[:, None] == slots[None, :]).astype(jnp.float64).T,
-            cr[:, None] * rr,
-            precision=highest,
-        )
-        mass = (
-            mass
-            + jnp.matmul(sl, rl, precision=highest)
-            + jnp.matmul(sr, rr, precision=highest)
-        )
-        # Each real cell appears once per chunk; unused slots add exact zeros
-        # to the spare row n_cells.
-        return (counts.at[cells].add(local), mass), None
-
-    (counts, mass), _ = jax.lax.scan(
-        add_chunk,
-        (
-            jnp.zeros((n_cells + 1, n_comp), jnp.float64),
-            jnp.zeros(n_comp, jnp.float64),
-        ),
-        (
-            resp_left.reshape(n_chunks, chunk, n_comp),
-            resp_right.reshape(n_chunks, chunk, n_comp),
-            layout.local_left,
-            layout.local_right,
-            layout.count_left,
-            layout.count_right,
-            layout.share_left,
-            layout.share_right,
-            layout.chunk_cells,
-        ),
+    # Each real cell has one run; padding runs write to the spare row n_cells.
+    counts = (
+        jnp.zeros((n_cells + 1, n_comp), jnp.float64)
+        .at[layout.run_cell]
+        .set(run_sums[layout.run_end])
+    )
+    mass = jnp.matmul(layout.share_left, resp_left, precision=highest) + jnp.matmul(
+        layout.share_right, resp_right, precision=highest
     )
     return counts[:n_cells], mass
 
@@ -3019,7 +2997,6 @@ class _EMRun:
                         self.prepared.sample_cells,
                         self.prepared.n_position_cells,
                         spikes.left_share.size,
-                        spikes.left_share.shape[1],
                     )
                     for ev, spikes in zip(self.events, self.device_spikes, strict=True)
                 ]

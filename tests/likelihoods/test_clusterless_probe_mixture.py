@@ -640,8 +640,8 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     """The device E-step's float64 position-cell counts and component masses
     are the host's sums up to float64 rounding: spikes outside the support and
     zero-share sides add nothing, and neither do the padded E-step rows, whose
-    responsibilities are not zero. 300 spikes make one short block (one
-    count chunk); 9000 make three 4096-spike blocks padded to four."""
+    responsibilities are not zero. 300 spikes make one short block; 9000
+    make three 4096-spike blocks padded to four."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _cell_counts_device,
         _count_layout,
@@ -688,7 +688,7 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
         )
 
     with _float64_context():
-        layout = _count_layout(events, sample_cells, n_cells, n_rows, block)
+        layout = _count_layout(events, sample_cells, n_cells, n_rows)
         counts, mass = _cell_counts_device(
             padded(resp_l), padded(resp_r), layout, n_cells=n_cells
         )
