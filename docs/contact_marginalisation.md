@@ -109,8 +109,11 @@ scores by more than that.
 The defaults come from two polymer-probe recordings. The spread tolerance was
 set from clean training spikes before testing. The location tolerance was set
 afterwards, from the per-window medians of clean held-out spikes on the same
-recordings (within ±0.07 on the denser shanks and ±0.3 on the sparsest), so
-it has not been checked on independent data. Before relying on the flags for
+recordings (within about ±0.1 on the denser recording, up to ±0.3 on the
+sparser one), so it has not been checked on independent data. Clean
+training windows of the sparser recording reached ±0.46 and were not
+flagged only because they held few spikes; on denser data a misfit that
+size would be flagged. Before relying on the flags for
 a new kind of probe or a sparse electrode, run `flag_contacts` on a stretch
 you know is clean, look at the spread of `score_scale` and `score_median`
 across windows, and widen the tolerances if clean windows come close to
