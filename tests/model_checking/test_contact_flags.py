@@ -7,6 +7,7 @@ from scipy.stats import kstest
 
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.clusterless_mark_glm import (
+    MarkMixture,
     fit_clusterless_mark_glm_encoding_model,
 )
 from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -48,6 +49,34 @@ def test_predictive_scores_are_standard_normal_under_the_mixture() -> None:
     )
     assert np.all(np.isnan(subset[:, 1]))
     assert kstest(subset[:, 0], "norm").pvalue > 1e-3
+
+
+def test_flags_a_shifted_reading_whose_spread_is_within_tolerance() -> None:
+    """A reading offset by 0.6 predictive SDs keeps median|z| near 1.2 but moves the median."""
+    rng = np.random.default_rng(3)
+    n_contacts, n_spikes = 4, 40_000
+    factor = rng.normal(0.0, 1.0, (n_contacts, n_contacts))
+    covariance = factor @ factor.T + 4.0 * np.eye(n_contacts)
+    mixture = MarkMixture(
+        weights=np.ones(1),
+        means=np.zeros((1, n_contacts)),
+        precisions_cholesky=np.linalg.inv(np.linalg.cholesky(covariance)).T[None],
+    )
+    times = np.sort(rng.uniform(0.0, 200.0, n_spikes))
+    marks = rng.multivariate_normal(np.zeros(n_contacts), covariance, n_spikes)
+    predictive_sd = 1.0 / np.sqrt(np.linalg.inv(covariance)[0, 0])
+    encoding = {"mark_mixtures": [mixture]}
+
+    clean = flag_contacts(encoding, 0, times, marks)
+    assert not clean["flagged"].any()
+
+    marks[:, 0] += 0.6 * predictive_sd
+    shifted = flag_contacts(encoding, 0, times, marks)
+    target = shifted["contact"] == 0
+    assert shifted.loc[target, "score_scale"].max() < 1.5
+    assert shifted.loc[target, "flagged"].all()
+    assert not shifted.loc[~target, "flagged"].any()
+    np.testing.assert_allclose(shifted.loc[target, "score_median"], 0.6, atol=0.1)
 
 
 @pytest.fixture(scope="module")

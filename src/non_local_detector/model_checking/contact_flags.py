@@ -19,16 +19,20 @@ contacts and the conditional mean and standard deviation are those of the
 component's Gaussian (its covariance includes the measured noise). The score
 ``z = Phi^-1(F_c)`` is standard normal if the contact behaves as it did in
 training, whatever unit fired the spike. A noisy contact spreads ``z``; a
-dead contact reads near zero where the other contacts predict a spike; a hot
+dead contact reads near zero where the other contacts predict a spike, which
+shifts ``z`` (and spreads it where the predicted spike is large); a hot
 contact adds spikes whose reading on it is far from what the quiet other
-contacts predict. Each changes the spread of ``z``.
+contacts predict. Each changes the spread or the centre of ``z``.
 
-In each window the spread is estimated robustly, ``s = median|z| / 0.6745``
-(collisions and other rare misfit spikes do not move it), and the contact is
-flagged when ``log s`` is outside ``[-log(tolerance), log(tolerance)]`` by
-more than its sampling error allows at the stated false-flag rate: with
-``n`` spikes, ``log s`` has standard error ``1.166 / sqrt(n)`` under the
-model. The tolerance absorbs the model's own misfit.
+In each window the spread and the centre are estimated robustly,
+``s = median|z| / 0.6745`` and ``median z`` (collisions and other rare misfit
+spikes do not move them), and the contact is flagged when ``log s`` is
+outside ``[-log(scale_tolerance), log(scale_tolerance)]`` or ``median z``
+outside ``[-location_tolerance, location_tolerance]`` by more than its
+sampling error allows: with ``n`` spikes, ``log s`` has standard error
+``1.166 / sqrt(n)`` and ``median z`` ``1.253 / sqrt(n)`` under the model.
+The false-flag rate is split equally between the two tests. The tolerances
+absorb the model's own misfit.
 
 A corrupted contact also enters every other contact's prediction. Within a
 window the contact with the largest test statistic is flagged first; the
@@ -71,6 +75,8 @@ _MEDIAN_ABS_NORMAL = float(norm.ppf(0.75))
 _LOG_SCALE_SE = float(
     np.sqrt(0.25 / (2.0 * norm.pdf(_MEDIAN_ABS_NORMAL)) ** 2) / _MEDIAN_ABS_NORMAL
 )
+# Asymptotic standard error of the median of n standard normals times sqrt(n).
+_MEDIAN_SE = float(np.sqrt(np.pi / 2.0))
 # Spikes per block of the predictive scores; bounds the (block, n_gaussians,
 # n_contacts) float64 workspace.
 _BLOCK_SPIKES = 512
@@ -186,12 +192,11 @@ def predictive_scores(
     return scores
 
 
-def _log_scale(z: np.ndarray) -> np.ndarray:
-    """``log(median|z| / 0.6745)`` per column."""
+def _score_summaries(z: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """``log(median|z| / 0.6745)`` and ``median z`` per column."""
     with np.errstate(divide="ignore"):
-        return cast(
-            np.ndarray, np.log(np.median(np.abs(z), axis=0) / _MEDIAN_ABS_NORMAL)
-        )
+        log_scale = np.log(np.median(np.abs(z), axis=0) / _MEDIAN_ABS_NORMAL)
+    return cast(np.ndarray, log_scale), cast(np.ndarray, np.median(z, axis=0))
 
 
 def _test_window(
@@ -199,22 +204,29 @@ def _test_window(
     marks: np.ndarray,
     scores: np.ndarray,
     log_tolerance: float,
+    location_tolerance: float,
     critical: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Flag a window's contacts, worst first; return log scales and flags."""
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Flag a window's contacts, worst first; return log scales, medians, flags."""
     n_spikes, n_contacts = marks.shape
     flagged = np.zeros(n_contacts, dtype=bool)
-    log_scale = _log_scale(scores)
-    standard_error = _LOG_SCALE_SE / np.sqrt(n_spikes)
+    log_scale, median = _score_summaries(scores)
+    root_n = np.sqrt(n_spikes)
     while True:
-        statistic = (np.abs(log_scale) - log_tolerance) / standard_error
+        statistic = np.maximum(
+            (np.abs(log_scale) - log_tolerance) * root_n / _LOG_SCALE_SE,
+            (np.abs(median) - location_tolerance) * root_n / _MEDIAN_SE,
+        )
         statistic[flagged] = -np.inf
         worst = int(np.argmax(statistic))
         if not statistic[worst] > critical or flagged.sum() >= n_contacts - 2:
-            return log_scale, flagged
+            return log_scale, median, flagged
         flagged[worst] = True
-        retested = predictive_scores(*gaussians, marks, observed=~flagged)
-        log_scale = np.where(flagged, log_scale, _log_scale(retested))
+        retested = _score_summaries(
+            predictive_scores(*gaussians, marks, observed=~flagged)
+        )
+        log_scale = np.where(flagged, log_scale, retested[0])
+        median = np.where(flagged, median, retested[1])
 
 
 def flag_contacts(
@@ -226,6 +238,7 @@ def flag_contacts(
     window_duration: float = 10.0,
     false_flag_rate: float = 1e-3,
     scale_tolerance: float = 1.5,
+    location_tolerance: float = 0.25,
     min_spikes: int = 30,
     time_range: Sequence[float] | None = None,
 ) -> pd.DataFrame:
@@ -249,13 +262,18 @@ def flag_contacts(
     window_duration : float, optional
         Window length in seconds, by default 10.
     false_flag_rate : float, optional
-        Probability of flagging a contact in a window when its spread is at
-        the edge of the tolerance, by default 1e-3. Lower inside it.
+        Probability of flagging a contact in a window when its scores' spread
+        or centre is at the edge of its tolerance, by default 1e-3, split
+        equally between the two tests. Lower inside them.
     scale_tolerance : float, optional
         Spread of the scores, as a ratio to one, that is not flagged
         whatever the spike count, by default 1.5. It absorbs the model's
         misfit; a contact whose noise standard deviation doubles spreads the
         scores by more.
+    location_tolerance : float, optional
+        Shift of the scores' median, in standard deviations of the predictive
+        distribution, that is not flagged whatever the spike count, by
+        default 0.25. A dead contact shifts it.
     min_spikes : int, optional
         Windows with fewer spikes are not tested, by default 30.
     time_range : sequence of two floats, optional
@@ -267,8 +285,9 @@ def flag_contacts(
     flags : pd.DataFrame
         One row per window and contact: ``window_start``, ``window_stop``
         (seconds, the window owns ``[start, stop)``), ``contact``,
-        ``n_spikes``, ``score_scale`` (the robust spread ``s`` of the scores;
-        NaN if untested), ``flagged`` (bool).
+        ``n_spikes``, ``score_scale`` (the robust spread ``s`` of the scores),
+        ``score_median`` (their median; both NaN if untested), ``flagged``
+        (bool).
 
     Raises
     ------
@@ -288,10 +307,15 @@ def flag_contacts(
             expected=f"shape ({times.size}, {n_contacts})",
             got=f"shape {marks.shape}",
         )
-    if not (window_duration > 0 and 0 < false_flag_rate < 1 and scale_tolerance >= 1):
+    if not (
+        window_duration > 0
+        and 0 < false_flag_rate < 1
+        and scale_tolerance >= 1
+        and location_tolerance >= 0
+    ):
         msg = (
-            "window_duration must be positive, false_flag_rate in (0, 1) and "
-            "scale_tolerance at least 1"
+            "window_duration must be positive, false_flag_rate in (0, 1), "
+            "scale_tolerance at least 1 and location_tolerance non-negative"
         )
         raise ValidationError(msg)
     start, stop = (
@@ -305,15 +329,22 @@ def flag_contacts(
     window = window[in_range]
     marks = marks[in_range]
     log_tolerance = float(np.log(scale_tolerance))
-    critical = float(norm.isf(false_flag_rate / 2.0))
+    # Two two-sided tests, each at half the false-flag rate.
+    critical = float(norm.isf(false_flag_rate / 4.0))
 
     log_scale = np.full((n_windows, n_contacts), np.nan)
+    median = np.full((n_windows, n_contacts), np.nan)
     flagged = np.zeros((n_windows, n_contacts), dtype=bool)
     counts = np.bincount(window, minlength=n_windows)
     for w in np.flatnonzero(counts >= min_spikes):
         rows = window == w
-        log_scale[w], flagged[w] = _test_window(
-            gaussians, marks[rows], scores[rows], log_tolerance, critical
+        log_scale[w], median[w], flagged[w] = _test_window(
+            gaussians,
+            marks[rows],
+            scores[rows],
+            log_tolerance,
+            location_tolerance,
+            critical,
         )
     return pd.DataFrame(
         {
@@ -322,6 +353,7 @@ def flag_contacts(
             "contact": np.tile(np.arange(n_contacts), n_windows),
             "n_spikes": np.repeat(counts, n_contacts),
             "score_scale": np.exp(log_scale).ravel(),
+            "score_median": median.ravel(),
             "flagged": flagged.ravel(),
         }
     )
