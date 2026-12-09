@@ -128,6 +128,10 @@ __all__ = [
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
 
+# Spikes whose mark responsibilities are held at once while soft counts are
+# summed into position cells.
+_SOFT_COUNT_BLOCK = 32768
+
 
 @dataclass(frozen=True, eq=False)
 class MarkMixture:
@@ -1007,27 +1011,44 @@ def _soft_cell_counts(
         Takes each support sample's position-cell index, shape (n_samples,),
         and the number of cells, and returns the soft counts of every
         component, electrode by electrode, shape (n_components, n_cells).
-        Only one electrode's responsibilities are held at a time.
+        The electrodes are summed on a thread pool, each in blocks of
+        ``_SOFT_COUNT_BLOCK`` spikes, so only a block's responsibilities per
+        electrode are held at a time.
     """
 
     def counts(cell: np.ndarray, n_cells: int) -> np.ndarray:
-        rows = []
-        for mixture, marks, left, right, left_share, right_share in spike_events:
-            responsibilities = mixture.responsibilities(marks)
+        def electrode_counts(
+            mixture: MarkMixture,
+            marks: np.ndarray,
+            left: np.ndarray,
+            right: np.ndarray,
+            left_share: np.ndarray,
+            right_share: np.ndarray,
+        ) -> np.ndarray:
             n_components = mixture.n_components
-            electrode_counts = np.zeros(n_cells * n_components)
-            for sample, share in ((left, left_share), (right, right_share)):
-                inside = sample >= 0
-                index = (
-                    cell[sample[inside]][:, None] * n_components
-                    + np.arange(n_components)[None]
-                )
-                electrode_counts += np.bincount(
-                    index.ravel(),
-                    weights=(share[inside, None] * responsibilities[inside]).ravel(),
-                    minlength=n_cells * n_components,
-                )
-            rows.append(electrode_counts.reshape(n_cells, n_components).T)
+            total = np.zeros(n_cells * n_components)
+            for start in range(0, len(marks), _SOFT_COUNT_BLOCK):
+                block = slice(start, start + _SOFT_COUNT_BLOCK)
+                responsibilities = mixture.responsibilities(marks[block])
+                for sample, share in (
+                    (left[block], left_share[block]),
+                    (right[block], right_share[block]),
+                ):
+                    inside = sample >= 0
+                    index = (
+                        cell[sample[inside]][:, None] * n_components
+                        + np.arange(n_components)[None]
+                    )
+                    total += np.bincount(
+                        index.ravel(),
+                        weights=(
+                            share[inside, None] * responsibilities[inside]
+                        ).ravel(),
+                        minlength=n_cells * n_components,
+                    )
+            return total.reshape(n_cells, n_components).T
+
+        rows = _map_in_threads(electrode_counts, *zip(*spike_events, strict=True))
         return np.concatenate(rows) if rows else np.zeros((0, n_cells))
 
     return counts

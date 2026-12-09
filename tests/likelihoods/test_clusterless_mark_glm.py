@@ -215,6 +215,47 @@ def test_responsibilities_of_overlapping_components_match_scipy():
     )
 
 
+def test_soft_cell_counts_sum_each_spikes_shares_split_by_responsibility(
+    monkeypatch,
+):
+    """Each spike's left and right shares, split by its responsibilities, are
+    summed into its samples' cells, electrode by electrode; samples outside the
+    support (index -1) add nothing. Blocks of 7 spikes split the 50 spikes
+    unevenly."""
+    monkeypatch.setattr(clusterless_mark_glm, "_SOFT_COUNT_BLOCK", 7)
+    rng = np.random.default_rng(3)
+    n_samples, n_cells = 40, 9
+    cell = rng.integers(n_cells, size=n_samples)
+    events = []
+    for n_components in (2, 3):
+        mixture = MarkMixture(
+            weights=rng.dirichlet(np.ones(n_components)),
+            means=rng.normal(size=(n_components, 2)),
+            precisions_cholesky=np.tile(np.eye(2), (n_components, 1, 1)),
+        )
+        marks = rng.normal(size=(50, 2))
+        left = rng.integers(-1, n_samples, size=50)
+        right = rng.integers(-1, n_samples, size=50)
+        left_share = rng.uniform(size=50)
+        events.append((mixture, marks, left, right, left_share, 1.0 - left_share))
+
+    expected = []
+    for mixture, marks, left, right, left_share, right_share in events:
+        resp = mixture.responsibilities(marks)
+        counts = np.zeros((mixture.n_components, n_cells))
+        for spike in range(len(marks)):
+            for sample, share in (
+                (left[spike], left_share[spike]),
+                (right[spike], right_share[spike]),
+            ):
+                if sample >= 0:
+                    counts[:, cell[sample]] += share * resp[spike]
+        expected.append(counts)
+
+    got = clusterless_mark_glm._soft_cell_counts(events)(cell, n_cells)
+    np.testing.assert_allclose(got, np.concatenate(expected), rtol=1e-12, atol=1e-15)
+
+
 def test_mark_mixture_spikes_count_by_their_weight():
     """Two equal-size clusters, one weighted 1/4, get mixture weights 4 : 1."""
     rng = np.random.default_rng(2)
