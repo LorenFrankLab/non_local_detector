@@ -185,7 +185,7 @@ def rate_map_design(
     if isinstance(design_info, EigenmodeBasis):
         indices, weights = design_info.interpolation_stencil(position)
         return StencilDesign(
-            jnp.asarray(design_info.grid_values(), dtype=dtype),
+            design_info.device_grid_values(dtype),
             jnp.asarray(pad_rows(indices, n_rows)),
             jnp.asarray(pad_rows(weights, n_rows), dtype=dtype),
         )
@@ -913,6 +913,38 @@ class EigenmodeBasis:
         values = np.zeros((n_grid_bins, self.modes.shape[1]))
         values[node_order] = self.modes
         return values
+
+    def device_grid_values(self, dtype: Any = None) -> jax.Array:
+        """``grid_values()`` as a JAX array, made once per float type.
+
+        The local likelihoods evaluate the basis for every electrode on every
+        call; this keeps them from rebuilding and copying the grid each time.
+
+        Parameters
+        ----------
+        dtype : dtype, optional
+            Float type; JAX's default float type by default.
+
+        Returns
+        -------
+        values : jax.Array, shape (n_grid_bins, n_columns)
+        """
+        values = self._device_grid_values.get(dtype)
+        if values is None:
+            values = jnp.asarray(self.grid_values(), dtype=dtype)
+            self._device_grid_values[dtype] = values
+        return values
+
+    @cached_property
+    def _device_grid_values(self) -> dict[Any, jax.Array]:
+        """``device_grid_values`` by float type; not pickled."""
+        return {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Pickle without the device copies of the grid values."""
+        state = dict(self.__dict__)
+        state.pop("_device_grid_values", None)
+        return state
 
     def interpolation_stencil(
         self, position: ArrayLike

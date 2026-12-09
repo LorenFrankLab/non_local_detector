@@ -310,7 +310,18 @@ def test_prepared_basis_matches_fit_rate_maps(u_arena):
 def test_basis_survives_pickling(u_arena):
     basis, _, _ = _fit(u_arena, "eigenmodes")
     points = u_arena["position"][:500]
+    # The device copy of the grid values made by a local likelihood is not
+    # pickled, and the restored basis makes the same one.
+    cached = basis.device_grid_values(jnp.float32)
+    assert basis.device_grid_values(jnp.float32) is cached
+    np.testing.assert_array_equal(
+        np.asarray(cached), basis.grid_values().astype(np.float32)
+    )
     restored = pickle.loads(pickle.dumps(basis))
+    assert "_device_grid_values" not in vars(restored)
+    np.testing.assert_array_equal(
+        np.asarray(restored.device_grid_values(jnp.float32)), np.asarray(cached)
+    )
     np.testing.assert_array_equal(
         np.asarray(make_spline_predict_matrix(restored, points)),
         np.asarray(make_spline_predict_matrix(basis, points)),
