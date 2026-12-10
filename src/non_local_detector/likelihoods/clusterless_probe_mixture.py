@@ -55,7 +55,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import scipy.sparse
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 from scipy.special import gammaincinv, logsumexp
 
 from non_local_detector._squarem import SquaremSteplength, squarem_cycle
@@ -1675,7 +1675,7 @@ def _spike_batch(
     first_block = tuple(int(f) for f in np.cumsum((0, *n_blocks[:-1])))
     total_blocks = padded_repair_count(sum(n_blocks))
 
-    def blocks(index: int, dtype: type, tail: tuple[int, ...] = ()) -> jax.Array:
+    def blocks(index: int, dtype: DTypeLike, tail: tuple[int, ...] = ()) -> jax.Array:
         rows: np.ndarray = np.zeros((total_blocks * block, *tail), dtype=dtype)
         for values, first in zip(electrodes, first_block, strict=True):
             if values is not None:
@@ -3166,8 +3166,8 @@ def _spikes_on_accelerator(batches: Sequence[_SpikeBatch]) -> bool:
     """Whether every batch's E-step spikes live on an accelerator.
 
     Only there do the E-step's M-step statistics and the mark M-step run on
-    the device: on the CPU the threaded float64 host M-step is faster (11
-    shanks of 16 features: 0.4-0.6 s against 3.1 s per step).
+    the device; on the CPU the float64 host M-step, threaded over the
+    electrodes, runs instead because it is faster there.
     """
     return all(
         device.platform != "cpu"
@@ -4203,9 +4203,8 @@ class _EMRun:
                 mark_reg_covar=self.mark_reg_covar,
             )
 
-        # On CPU the threaded float64 host M-step is faster (11 shanks of 16
-        # features: 0.4-0.6 s against 3.1 s per step), so the device M-step
-        # runs only where the E-step's spikes live on an accelerator.
+        # The device M-step runs only where the E-step's spikes live on an
+        # accelerator; on the CPU the threaded float64 host M-step is faster.
         statistics = self._e_step_statistics
         if self._device_statistics:
             # From the moments the E-step computed on the device; the
