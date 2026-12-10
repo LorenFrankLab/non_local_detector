@@ -180,12 +180,12 @@ def _one_electrode_e_step(
                 parameters,
                 jnp.asarray(cell_log_rates, jnp.float32),
                 None,
-                _orthonormal_bases(parameters.basis)[0],
                 all_full_support=mixture.all_full_support,
                 full_rank=bool(
                     mixture.all_full_support
                     and mixture.tail_df is None
                     and mixture.basis_rank == mixture.n_channels
+                    and _orthonormal_bases(parameters.basis)[0]
                 ),
                 tail_df=mixture.tail_df,
             )
@@ -806,21 +806,20 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     rates = jnp.asarray(cell_rates, jnp.float32)
     with _float64_context():
         parameters = _batch_parameters(mixtures, n_padded)
-        orthonormal = _orthonormal_bases(parameters.basis)
-        assert tuple(np.asarray(orthonormal)) == (True, False, True)
+        orthonormal = tuple(bool(f) for f in _orthonormal_bases(parameters.basis))
+        assert orthonormal == (True, False, True)
         block_ll, block_unscorable = jax.device_get(
             _e_step_batch(
                 spikes,
                 parameters,
                 _batch_log_rates(rates, columns),
-                orthonormal,
                 all_full_support=True,
-                full_rank=True,
+                full_rank=orthonormal,
                 tail_df=None,
             )
         )
-        electrode_parameters, electrode_log_rates, electrode_orthonormal = (
-            _electrode_inputs(parameters, orthonormal, rates, columns)
+        electrode_parameters, electrode_log_rates = _electrode_inputs(
+            parameters, rates, columns
         )
     assert block_unscorable.sum() == 0
     np.testing.assert_array_equal(block_ll[6:], 0.0)
@@ -886,10 +885,14 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             electrode_parameters[e],
             electrode_log_rates[e],
         )
-        options = {"all_full_support": True, "full_rank": True, "tail_df": None}
+        options = {
+            "all_full_support": True,
+            "full_rank": orthonormal[e],
+            "tail_df": None,
+        }
         with _float64_context():
             own_ll, own_unscorable, resp_l, resp_r = jax.device_get(
-                _electrode_e_step(*arguments, None, electrode_orthonormal[e], **options)
+                _electrode_e_step(*arguments, None, **options)
             )
             statistics = jax.device_get(
                 _electrode_e_step(
@@ -901,7 +904,6 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                         own_spikes.marks.shape[0],
                         own_layout.block,
                     ),
-                    electrode_orthonormal[e],
                     **options,
                 )
             )
@@ -1105,7 +1107,7 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
 
     def counted(*args, **kwargs):
         # With a count layout, and scored by the full-rank densities.
-        calls.append((args[3] is not None, kwargs["full_rank"] and bool(args[4])))
+        calls.append((args[3] is not None, kwargs["full_rank"]))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
