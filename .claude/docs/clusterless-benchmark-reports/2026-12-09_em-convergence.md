@@ -72,3 +72,55 @@ On RS58, tightening the converged tolerance to 1e-7 changed nothing (+0.0). On S
 - Scripts: scripts/runner.py, jobs.py, emtrace.py, pdecode.py, ftlib.py, tables.py, diagnose.py, late_movers.py, stage3_edit.py
 - Stage-2 backups: scripts/jobs_stage2.py.bak, scripts/tables_stage2.py.bak
 - Package snapshot: pkgs/cc496fea/src
+
+
+# Follow-up: interim60 (2026-12-09)
+
+## interim60 follow-up: PASSES the pre-stated rule
+
+interim60 (SQUAREM, `em_validation_runs=1`, `n_em_iterations=60`) matches the current default on both deciding scores in RS58 and SFA03. By the rule you set, the proposed default change can go ahead.
+
+- **Pass rule:** I appended it to STATUS.md at 18:53 PST, before any interim60 fit. It is your suggested rule, with the stored seed-refit churn as the floor: RS58 ID −1.1, RA −0.4; SFA03 ID −1.0, RA −0.2.
+- **Package:** snapshot `pkgs/cc496fea`, commit cc496feaa14aef5c5d16516363684101a5db4c4b, the same as every other arm. I did not use origin/main.
+- **Compute:** about 0.6 GPU-h, on one GPU at a time (other studies held 7 of the 8 locks). 7 fits and 7 decodes, none failed. No package code changed.
+
+Paired differences in nats/s, with 95% 10 s block-bootstrap intervals; pooled is the mean of folds 0, 2 and 4.
+
+| cell | comparison | ID per fold (f0 / f2 / f4) | ID pooled | RA pooled |
+|---|---|---|---|---|
+| RS58 pca16, 10 cm | interim60 − default | −0.0 / −0.2 / +0.3 | +0.0 [−0.2, +0.3] | +0.1 [−0.0, +0.3] |
+| RS58 pca16, 10 cm | interim60 − interim45 | −0.5 / +0.4 / +0.2 | +0.0 [−0.4, +0.5] | +0.1 [−0.1, +0.3] |
+| SFA03 pca16, 10 cm | interim60 − default | −0.2 / −0.0 / +0.3 | +0.0 [−0.2, +0.3] | +0.2 [+0.0, +0.3] |
+| SFA03 pca16, 10 cm | interim60 − interim45 | +0.5 / +0.4 / +0.6 | +0.5 [+0.2, +0.8] | +0.4 [+0.2, +0.5] |
+| SFA03 amp, 10 cm, f4 (not deciding) | interim60 − default | −0.0 [−0.5, +0.4] | – | −0.1 [−0.3, +0.1] |
+| SFA03 amp, 10 cm, f4 (not deciding) | interim60 − interim45 | −0.5 [−0.9, −0.0] | – | −0.1 [−0.3, +0.2] |
+
+**Rule check:**
+- Pooled point estimates are all at or above 0, so all are above churn.
+- Every pooled interval includes 0 or lies above it.
+- The worst single fold on ID is −0.2 (SFA03 f0), well above the −1.5 limit.
+- The 60-map cap removes interim45's small SFA03 deficit (ID −0.5 and RA −0.2 against default).
+- The unresolved SFA03 amp fold 4 sits at default: −0.0. It does not show the converged-EM loss there (−3.1).
+
+**Fit time, maps used and objective reached:**
+
+| cell | interim60 fit s | default fit s | training objective vs default at map 100 (nats/spike) |
+|---|---|---|---|
+| RS58 f0 / f2 / f4 | 140 / 164 / 142 | 611 / 546 / 550 | +0.0026 / +0.0014 / +0.0031 |
+| SFA03 pca16 f0 / f2 / f4 | 236 / 247 / 240 | 816 / 810 / 818 | +0.0027 / +0.0017 / +0.0025 |
+| SFA03 amp f4 | 315 | 1083 | +0.0026 |
+
+- Fit time is about 26–30% of default's.
+- Every fit used 21 SQUAREM cycles: 63 maps in the full run and 61–62 maps in the validation run.
+- In every fit the cap stopped the run, not validation. Held-out likelihood was still rising at the last map, by 5e-4 to 2.3e-3 nats/spike per step.
+- Every fit's final training objective is higher than default's at map 100.
+
+**Caveats:**
+- Every tested cell had the 10 cm smoothness prior, K=64 full covariance and measured noise, at threshold 60. That matches the proposed default, which includes `log_rate_smoothness_length=10`.
+- Configurations other than this probe mixture setup were not tested.
+- Because the cap always stops the fit, the validation run serves only as a guard against early overfitting. Earlier no-prior cells stopped at 1–31 iterations; that guard path was not re-exercised with the 60-map cap.
+
+**Paths (breeze), under /cumulus/edeno/lowocc/benchmark/priors/em_convergence/:**
+- Pass rule and outcome: STATUS.md (sections "Stage 4 pass rule" and "Stage 4 outcome")
+- Results: out/RESULTS_DRAFT.md, out/scores.json; fits: runs/<dataset>/*_interim60_f*
+- Scripts: scripts/jobs.py, scripts/tables.py, scripts/runner.py. `MAX_MINE` is now 2. scripts/stage4_edit.py made the edit; stage-3 backups are in scripts/*_stage3.py.bak.
