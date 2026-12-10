@@ -165,6 +165,7 @@ def _one_electrode_e_step(
         _electrode_e_step,
         _orthonormal_bases,
         _spike_batch,
+        _uses_full_rank,
     )
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
@@ -179,14 +180,9 @@ def _one_electrode_e_step(
                 spikes,
                 parameters,
                 jnp.asarray(cell_log_rates, jnp.float32),
-                None,
                 all_full_support=mixture.all_full_support,
-                full_rank=bool(
-                    mixture.all_full_support
-                    and mixture.tail_df is None
-                    and mixture.basis_rank == mixture.n_channels
-                    and _orthonormal_bases(parameters.basis)[0]
-                ),
+                full_rank=_uses_full_rank(mixture)
+                and bool(_orthonormal_bases(parameters.basis)[0]),
                 tail_df=mixture.tail_df,
             )
         )
@@ -720,6 +716,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _e_step_batch,
         _e_step_block,
         _electrode_e_step,
+        _electrode_e_step_statistics,
         _electrode_inputs,
         _ElectrodeEvents,
         _full_rank_projection,
@@ -892,10 +889,10 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         }
         with _float64_context():
             own_ll, own_unscorable, resp_l, resp_r = jax.device_get(
-                _electrode_e_step(*arguments, None, **options)
+                _electrode_e_step(*arguments, **options)
             )
             statistics = jax.device_get(
-                _electrode_e_step(
+                _electrode_e_step_statistics(
                     *arguments,
                     _count_layout(
                         ev,
@@ -925,7 +922,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
 
         # The device statistics, against float64 sums of the batched
         # responsibilities.
-        cell_counts, component_mass, mass, got_means, eigenvalues, eigenvectors = (
+        cell_counts, component_mass, (mass, got_means, eigenvalues, eigenvectors) = (
             statistics[2:]
         )
         np.testing.assert_array_equal(cell_counts[:, n_comp:], 0.0)
@@ -1103,19 +1100,21 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
 
     host = fit()
     calls = []
-    original = cpm._electrode_e_step
 
-    def counted(*args, **kwargs):
-        # With a count layout, and scored by the full-rank densities.
-        calls.append((args[3] is not None, kwargs["full_rank"]))
-        return original(*args, **kwargs)
+    def recorded(function, name):
+        def call(*args, **kwargs):
+            calls.append((name, kwargs["full_rank"]))
+            return function(*args, **kwargs)
+
+        return call
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
-    monkeypatch.setattr(cpm, "_electrode_e_step", counted)
+    for name in ("_electrode_e_step", "_electrode_e_step_statistics"):
+        monkeypatch.setattr(cpm, name, recorded(getattr(cpm, name), name))
     device = fit()
     # One call per electrode and E-step (iteration 0 and five more), each
     # computing the M-step's statistics with the full-rank densities.
-    assert calls == [(True, True)] * (6 * len(marks))
+    assert calls == [("_electrode_e_step_statistics", True)] * (6 * len(marks))
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
