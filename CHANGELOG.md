@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mark GLM and probe mixture: no deadlock in the threaded mixture fits
+
+- **Fixed:** `clusterless_mark_glm` and `clusterless_probe_mixture` could hang for good on Linux, every thread waiting at 0% CPU, when their thread pool started fitting the electrodes' mark mixtures before scikit-learn had built its threadpoolctl controller (in a process that had not yet run a k-means fit). The first k-means fit in a thread builds it, scanning the loaded libraries with `dl_iterate_phdr` and a Python callback, so that thread holds the dynamic loader's lock while it waits for the GIL; another thread holding the GIL in NumPy (whose check for reusable temporaries calls `backtrace`, which takes the same lock) then waits for it. The pool now builds scikit-learn's controller before its threads start. In fresh processes fitting 8 electrodes' mixtures on 4 threads, the previous code hung in 7 of 8 runs (native stacks of 6 show that lock cycle) and the fixed code in none of 12. On macOS and Windows threadpoolctl scans the libraries without a callback, so they were not affected.
+
 ### Mark GLM and probe mixture: faster fits
 
 - **Changed:** `clusterless_mark_glm` fits its electrodes' mark mixtures on a thread pool, as the probe mixture's initialization already did (BLAS single-threaded meanwhile). Each fit is unchanged; probe session A (11 shanks of 16 PCA features, 60 µV, fold 0, A100 with 4 host cores at the lowest priority, 3 alternating runs): the mixture fits took 12.5–13.2 s against 25.9–31.0 s and the whole fit 51.0–53.2 s against 65.9–71.6 s; every fitted array is bit-identical.

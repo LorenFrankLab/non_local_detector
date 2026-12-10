@@ -15,6 +15,7 @@ import pytest
 from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
+from sklearn.utils import parallel as sklearn_parallel  # type: ignore[import-untyped]
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
@@ -24,6 +25,7 @@ from non_local_detector.likelihoods import (
 )
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     MarkMixture,
+    _map_in_threads,
     fit_clusterless_mark_glm_encoding_model,
     fit_mark_mixture,
     mark_reference_scale,
@@ -154,6 +156,24 @@ def test_registered_with_its_mark_reference_scale():
     record = _CLUSTERLESS_ALGORITHMS["clusterless_mark_glm"]
     assert record.mark_reference_scale is not None
     assert record.mark_reference_scale(mark_reg_covar=4.0) == pytest.approx(2.0)
+
+
+def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
+    monkeypatch,
+):
+    """The pool builds scikit-learn's threadpoolctl controller before its workers run.
+
+    scikit-learn builds the controller on first use, such as a worker's first
+    k-means fit. On Linux, building it runs a Python callback while holding
+    the dynamic loader's lock, which deadlocks with a worker that holds the
+    GIL and waits for that lock (NumPy takes it to decide whether it may reuse
+    a temporary array).
+    """
+    monkeypatch.setattr(sklearn_parallel, "_threadpool_controller", None)
+    built_when_worker_ran = _map_in_threads(
+        lambda _: sklearn_parallel._threadpool_controller is not None, range(4)
+    )
+    assert built_when_worker_ran == [True] * 4
 
 
 def test_mark_mixture_selects_the_number_of_components():
