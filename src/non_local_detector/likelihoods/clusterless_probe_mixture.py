@@ -2014,9 +2014,10 @@ def _e_step_batch(
     spikes: _SpikeBatch,
     parameters: _BatchParameters,
     log_rates: jax.Array,
+    full_rank_scoring: jax.Array | np.ndarray,
     *,
     all_full_support: bool,
-    full_rank: tuple[bool, ...],
+    full_rank: bool,
     tail_df: float | None,
 ) -> tuple[jax.Array, jax.Array]:
     """Log likelihoods of every block of a batch, in one compiled call.
@@ -2032,12 +2033,14 @@ def _e_step_batch(
         float64 mixtures.
     log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
         From ``_batch_log_rates``.
+    full_rank_scoring : jax.Array or np.ndarray, shape (n_electrodes,)
+        bool, per electrode, ``full_rank`` of ``_score_electrode``: each
+        block picks its electrode's density form on the device.
     all_full_support : bool
         As in ``_score_electrode``.
-    full_rank : tuple of bool
-        Per electrode, as in ``_score_electrode``. When the electrodes
-        agree only that density form is compiled; otherwise each block
-        picks its electrode's form on the device.
+    full_rank : bool
+        Whether the mixtures can use the full-rank densities
+        (``_uses_full_rank``); if not, only the Woodbury form is compiled.
     tail_df : float or None
         As in ``_score_electrode``.
 
@@ -2047,7 +2050,7 @@ def _e_step_batch(
         float32 share-weighted log intensity summed over each block's spikes.
     n_unscorable : jax.Array, shape (n_blocks,)
     """
-    terms = _scoring_terms(spikes, parameters, log_rates, full_rank=any(full_rank))
+    terms = _scoring_terms(spikes, parameters, log_rates, full_rank=full_rank)
 
     def one_block(index: jax.Array, _: Any) -> tuple[tuple[jax.Array, jax.Array], Any]:
         return block_log_likelihood(index), ()
@@ -2067,12 +2070,12 @@ def _e_step_batch(
             )
             return log_likelihood, n_unscorable
 
-        if len(set(full_rank)) == 1:
-            return score(use_projection=full_rank[0])
+        if not full_rank:
+            return score(use_projection=False)
         return cast(
             tuple[jax.Array, jax.Array],
             jax.lax.cond(
-                jnp.asarray(full_rank)[electrode],
+                full_rank_scoring[electrode],
                 lambda: score(use_projection=True),
                 lambda: score(use_projection=False),
             ),
@@ -4056,8 +4059,10 @@ class _EMRun:
                     batch.validation[0],
                     batch_parameters,
                     _batch_log_rates(self.cell_rates, batch.columns),
+                    # Each block picks its electrode's form on the device.
+                    np.array(full_rank),
                     all_full_support=batch.all_full_support,
-                    full_rank=full_rank,
+                    full_rank=batch.full_rank,
                     tail_df=batch.tail_df,
                 )
                 for batch, batch_parameters, full_rank in zip(
