@@ -605,6 +605,7 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
+        _blocked_responsibilities,
         _electrode_moments,
         _host_mixture,
         _m_step_batch,
@@ -664,9 +665,7 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     n_blocks = spikes.marks.shape[0]
 
     def blocked(resp):
-        padded = np.zeros((n_blocks * layout.block, n_comp), dtype=np.float32)
-        padded[:n_spikes] = resp
-        return jnp.asarray(padded.reshape(n_blocks, layout.block, n_comp))
+        return _blocked_responsibilities(resp, n_blocks, layout.block, n_comp)
 
     with _float64_context():
         updated, mass, orthonormal = _m_step_batch(
@@ -701,15 +700,17 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     block, two blocks, three blocks) and component counts (3, 2, 3, padded
     to 4): the log likelihoods of one validation call over all three, and
     each electrode's call with its responsibilities or, in the
-    device-statistics E-step, its float64 position-cell counts and masses
-    and mark moments. The batches end in empty blocks (six filled of eight,
-    and three of four for the last electrode on its own), which are skipped,
-    and padding components get nothing. The second electrode's bases are not
+    device-statistics E-step, its mark moments (its position-cell counts and
+    masses are checked in ``test_device_cell_counts_match_the_host_counts``).
+    The batches end in empty blocks (six filled of eight, and three of four
+    for the last electrode on its own), which are skipped, and padding
+    components get nothing. The second electrode's bases are not
     orthonormal, so it is scored by the Woodbury densities while the others
     use the full-rank ones."""
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_columns,
         _batch_log_rates,
         _batch_parameters,
         _count_layout,
@@ -721,7 +722,6 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _ElectrodeEvents,
         _full_rank_projection,
         _orthonormal_bases,
-        _soft_cell_counts,
         _spike_batch,
         _weighted_full_support_moments,
     )
@@ -791,15 +791,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     assert layout.n_blocks == (1, 2, 3)
     assert spikes.marks.shape[0] == 8
     assert int(spikes.n_filled) == 6
-    component = np.arange(n_padded)
-    columns = jnp.asarray(
-        np.where(
-            component[None, :] < np.array(n_components)[:, None],
-            first_column[:, None] + component[None, :],
-            0,
-        ),
-        dtype=jnp.int32,
-    )
+    columns = _batch_columns(first_column, n_components, n_padded)
     rates = jnp.asarray(cell_rates, jnp.float32)
     with _float64_context():
         parameters = _batch_parameters(mixtures, n_padded)
@@ -920,23 +912,14 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             np.sum(own_ll, dtype=np.float64), float(ref_ll), rtol=1e-6
         )
 
-        # The device statistics, against float64 sums of the batched
-        # responsibilities.
+        # The device statistics: nothing for padding components, and mark
+        # moments against float64 sums of the batched responsibilities.
         cell_counts, component_mass, (mass, got_means, eigenvalues, eigenvectors) = (
             statistics[2:]
         )
         np.testing.assert_array_equal(cell_counts[:, n_comp:], 0.0)
         np.testing.assert_array_equal(component_mass[n_comp:], 0.0)
         np.testing.assert_array_equal(mass[n_comp:], 0.0)
-        counts = _soft_cell_counts([ev], [(got_l, got_r)], sample_cells, n_cells).T
-        np.testing.assert_allclose(
-            cell_counts[:, :n_comp], counts, rtol=1e-12, atol=1e-12
-        )
-        np.testing.assert_allclose(
-            component_mass[:n_comp],
-            left_share @ got_l + right_share @ got_r,
-            rtol=1e-12,
-        )
         gamma = left_share[:, None] * got_l + right_share[:, None] * got_r
         means, covariances = _weighted_full_support_moments(
             marks, gamma, gamma.sum(axis=0)

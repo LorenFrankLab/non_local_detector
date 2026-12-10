@@ -1965,6 +1965,36 @@ def _filled_block_loop(
     return cast(tuple[Any, Any], jax.lax.fori_loop(half, n_filled, body, carry))
 
 
+def _batch_columns(
+    first_column: ArrayLike, n_components: ArrayLike, n_padded: int
+) -> jax.Array:
+    """Rate map of each component of a batch's electrodes, 0 for padding components.
+
+    Parameters
+    ----------
+    first_column : array_like of int, shape (n_electrodes,)
+        Rate map of each electrode's first component; its others follow.
+    n_components : array_like of int, shape (n_electrodes,)
+        Components of each electrode's mixture.
+    n_padded : int
+        The batch's padded component count.
+
+    Returns
+    -------
+    columns : jax.Array, shape (n_electrodes, n_padded)
+        int32 rate map of each component.
+    """
+    component = np.arange(n_padded)[None, :]
+    return jnp.asarray(
+        np.where(
+            component < np.asarray(n_components)[:, None],
+            np.asarray(first_column)[:, None] + component,
+            0,
+        ),
+        dtype=jnp.int32,
+    )
+
+
 @jax.jit
 def _batch_log_rates(cell_rates: jax.Array, columns: jax.Array) -> jax.Array:
     """float32 log rates of a batch's components, (n_electrodes, n_cells, n_components).
@@ -2239,6 +2269,30 @@ def _share_weighted(
         )
 
     return gamma
+
+
+def _blocked_responsibilities(
+    responsibilities: np.ndarray, n_blocks: int, block: int, n_components: int
+) -> jax.Array:
+    """Upload one electrode's responsibilities as float32 E-step blocks.
+
+    Parameters
+    ----------
+    responsibilities : np.ndarray, shape (n_spikes, n_mixture_components)
+        Responsibilities of the electrode's spikes.
+    n_blocks, block : int
+        The electrode's E-step blocks and rows per block.
+    n_components : int
+        The batch's padded component count.
+
+    Returns
+    -------
+    blocked : jax.Array, shape (n_blocks, block, n_components)
+        Zero on padding rows and padding components.
+    """
+    padded = np.zeros((n_blocks * block, n_components), np.float32)
+    padded[: responsibilities.shape[0], : responsibilities.shape[1]] = responsibilities
+    return jnp.asarray(padded.reshape(n_blocks, block, n_components))
 
 
 @jax.jit
@@ -3764,18 +3818,13 @@ class _EMRun:
             groups.values(), variance_floors, strict=True
         ):
             first = self.fitted[fit_indices[0]]
-            component = np.arange(padded_tile_count(first.n_components))[None, :]
-            n_components = np.array([self.fitted[i].n_components for i in fit_indices])
             self.batches.append(
                 _ElectrodeBatch(
                     fit_indices=tuple(fit_indices),
-                    columns=jnp.asarray(
-                        np.where(
-                            component < n_components[:, None],
-                            offsets[fit_indices][:, None] + component,
-                            0,
-                        ),
-                        dtype=jnp.int32,
+                    columns=_batch_columns(
+                        offsets[fit_indices],
+                        [self.fitted[i].n_components for i in fit_indices],
+                        padded_tile_count(first.n_components),
                     ),
                     all_full_support=first.all_full_support,
                     full_rank=_uses_full_rank(first),
@@ -4242,12 +4291,11 @@ class _EMRun:
             self._e_step_statistics[fit_idx].responsibilities,
         )
         spikes, layout = self._spikes[fit_idx], self._layouts[fit_idx]
-        n_blocks = spikes.marks.shape[0]
 
         def blocked(resp: np.ndarray) -> jax.Array:
-            padded = np.zeros((n_blocks * layout.block, n_components), np.float32)
-            padded[: resp.shape[0], : resp.shape[1]] = resp
-            return jnp.asarray(padded.reshape(n_blocks, layout.block, n_components))
+            return _blocked_responsibilities(
+                resp, spikes.marks.shape[0], layout.block, n_components
+            )
 
         left = blocked(resp_l)
         right = left if resp_r is resp_l else blocked(resp_r)
