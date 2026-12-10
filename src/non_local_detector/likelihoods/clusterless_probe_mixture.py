@@ -3751,16 +3751,16 @@ def fit_clusterless_probe_mixture_encoding_model(
     mark_max_iter: int = 500,
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,
-    n_em_iterations: int = 100,
+    n_em_iterations: int = 60,
     em_validation_blocks: int = 4,
-    em_validation_runs: int | None = None,
+    em_validation_runs: int | None = 1,
     em_patience: int = 5,
     em_tol: float = 1e-4,
     em_glm_steps: int = 2,
-    em_acceleration: str | None = None,
+    em_acceleration: str | None = "squarem",
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-    log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_length: float | Literal["reml"] | None = 10.0,
     log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
@@ -3866,8 +3866,11 @@ def fit_clusterless_probe_mixture_encoding_model(
     mark_random_state : int, optional
         Seed for initialization subsampling and k-means, by default 0.
     n_em_iterations : int, optional
-        Maximum joint generalized-EM iterations after iteration 0, by default
-        100. Set 0 for pure two-stage fitting.
+        Budget of joint generalized-EM map evaluations after iteration 0, by
+        default 60. Plain EM makes one map evaluation per iteration; with
+        ``em_acceleration="squarem"`` a cycle of up to three starts only while
+        a run has made fewer than ``n_em_iterations``. Set 0 for pure
+        two-stage fitting.
     em_validation_blocks : int, optional
         Number of contiguous equal-exposure inner validation blocks used to
         choose the EM iteration count, by default 4. Set 0 to run directly on
@@ -3876,10 +3879,10 @@ def fit_clusterless_probe_mixture_encoding_model(
         exposure to form 2 blocks, there is no inner validation either, and
         EM runs all ``n_em_iterations`` without early stopping.
     em_validation_runs : int or None, optional
-        Experimental. Hold out only the first ``em_validation_runs`` of the
+        Hold out only the first ``em_validation_runs`` of the
         ``em_validation_blocks`` blocks, one inner-validation fit each, by
-        default None (every block). Each validation fit costs about one
-        full-data fit, so 1 cuts the inner validation's cost by
+        default 1. None holds out every block. Each validation fit costs about
+        one full-data fit, so 1 cuts the inner validation's cost by
         ``em_validation_blocks`` at the price of a noisier stopping choice.
     em_patience : int, optional
         Stop inner validation after this many consecutive iterations without
@@ -3891,10 +3894,10 @@ def fit_clusterless_probe_mixture_encoding_model(
         Warm-started damped Newton steps per intermediate EM iteration, by
         default 2. Iteration 0 and the final EM iteration solve to full GLM
         convergence.
-    em_acceleration : {None, "squarem"}, optional
-        Experimental. None (default) runs plain generalized EM. ``"squarem"``
-        replaces each EM iteration by one SQUAREM cycle (Varadhan & Roland,
-        2008; S3 steplength with the R ``SQUAREM`` package's monotonicity
+    em_acceleration : {"squarem", None}, optional
+        ``"squarem"`` (default) or None, which runs plain generalized EM.
+        ``"squarem"`` replaces each EM iteration by one SQUAREM cycle
+        (Varadhan & Roland, 2008; S3 steplength with the R ``SQUAREM`` package's monotonicity
         safeguard): two EM map evaluations, an extrapolation in unconstrained
         coordinates (log weights, log-Cholesky covariances, log residual
         variances, rate-map coefficients) projected onto the model's
@@ -3908,19 +3911,18 @@ def fit_clusterless_probe_mixture_encoding_model(
     log_rate_prior_std : float, optional
         Prior SD (nats) of each component's log-rate deviation from baseline,
         by default ``GLM_LOG_RATE_PRIOR_STD``.
-    log_rate_smoothness_length : float, optional
+    log_rate_smoothness_length : float, "reml" or None, optional
         Length scale ``ell``, in position units, of a Whittle-Matern smoothness
         prior on each component's log-rate map, added to the ridge the fit uses
-        without it, by default None (the ridge alone). The ridge, set by
-        ``log_rate_prior_std``, pulls a map toward its baseline where no data
-        constrain it; the Whittle-Matern term, with marginal SD
+        without it, by default 10.0. None uses the ridge alone. The ridge, set
+        by ``log_rate_prior_std``, pulls a map toward its baseline where no
+        data constrain it; the Whittle-Matern term, with marginal SD
         ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
         about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
         ``ell`` in 2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`. ``ell`` is in
-        the units of the position data. About 10 cm (``10.0`` for positions in
-        cm, ``0.1`` in metres) is a reasonable starting value on 2-D
-        environments with sparse coverage.
+        the units of the position data, so the default assumes centimetres:
+        pass ``0.1`` for 10 cm with positions in metres.
         Every EM refit of the rate maps uses it and the EM objective
         subtracts it. ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by
         restricted maximum likelihood, pooled over components, with

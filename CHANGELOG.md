@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Probe mixture: SQUAREM, one validation run and the smoothness prior by default
+
+- **Changed:** `clusterless_probe_mixture`'s fit defaults are now `em_acceleration="squarem"`, `em_validation_runs=1`, `n_em_iterations=60` and `log_rate_smoothness_length=10.0`; `em_validation_blocks` (4), `em_tol` (1e-4) and every other default are unchanged. Fits that rely on the defaults now give different models. Pipelines that refit from stored parameters, such as Spyglass, which stores the resolved `get_params()`, pick up the new defaults unless the old values are stored explicitly. To reproduce earlier fits, pass the old values: `em_acceleration=None`, `em_validation_runs=None`, `n_em_iterations=100`, `log_rate_smoothness_length=None`.
+  - `n_em_iterations` counts EM map evaluations: plain EM makes one per iteration, and a SQUAREM cycle (up to three) starts only while a run has made fewer than `n_em_iterations`. The smoothness length is in position units, so 10.0 assumes centimetres; pass 0.1 for positions in metres, or None for the ridge alone.
+  - Why: under the old defaults EM almost never stopped on `em_tol`. Plain EM's training gain per spike falls slowly and first drops below 1e-4 nats only after about 116 iterations, so the 100-iteration cap ended almost every fit.
+  - Evidence for the EM settings, with the 10 cm smoothness prior in both arms: an 11-shank and a 4-shank probe session, 16 PCA features, 64 components, 3 held-out folds each. Held-out information and the rate-adjusted score were unchanged within seed-refit noise (pooled differences +0.0 to +0.2 nats/s, worst single fold −0.2). Fits took 26–30% of the time: 140–164 s against 546–611 s on the first session and 236–247 s against 810–818 s on the second. The 60-map cap stopped every fit, not validation, and every fit's final training objective was higher than the old default's after 100 iterations. Only this configuration was tested.
+  - Why the smoothness prior is part of the change: without it, running EM longer inflates rates in rarely visited position bins by orders of magnitude and loses 3–7 nats/s of held-out information. Early stopping by four-block validation protected those fits; with one validation run and the cap stopping the fit, the prior is the safeguard.
+
 ### Mark GLM and probe mixture: faster fits
 
 - **Changed:** `clusterless_mark_glm` fits its electrodes' mark mixtures on a thread pool, as the probe mixture's initialization already did (BLAS single-threaded meanwhile). Each fit is unchanged; probe session A (11 shanks of 16 PCA features, 60 µV, fold 0, A100 with 4 host cores at the lowest priority, 3 alternating runs): the mixture fits took 12.5–13.2 s against 25.9–31.0 s and the whole fit 51.0–53.2 s against 65.9–71.6 s; every fitted array is bit-identical.

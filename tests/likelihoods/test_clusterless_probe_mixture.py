@@ -773,6 +773,7 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
             n_em_iterations=5,
             em_validation_blocks=0,
             em_tol=-np.inf,
+            em_acceleration=None,
             log_rate_smoothness_length=smoothness_length,
             disable_progress_bar=True,
         )
@@ -892,6 +893,7 @@ class TestNestedLimitAndJointEM:
             covariance_rank=None,
             n_em_iterations=0,
             em_validation_blocks=0,
+            log_rate_smoothness_length=None,
             disable_progress_bar=True,
         )
         edges = time_edges_from_centers(time[:500])
@@ -944,6 +946,8 @@ class TestNestedLimitAndJointEM:
             n_em_iterations=8,
             em_validation_blocks=0,
             em_tol=-np.inf,
+            em_acceleration=None,
+            log_rate_smoothness_length=None,
             disable_progress_bar=True,
         )
         trace = model["em_diagnostics"]["train_log_likelihood"]
@@ -985,12 +989,13 @@ class TestNestedLimitAndJointEM:
                 n_em_iterations=8,
                 em_validation_blocks=0,
                 em_tol=-np.inf,
+                em_acceleration=None,
                 rate_map_basis=rate_map_basis,
                 disable_progress_bar=True,
                 **kwargs,
             )
 
-        ridge = fit()
+        ridge = fit(log_rate_smoothness_length=None)
         runs = []
         evaluate = clusterless_probe_mixture._EMRun.evaluate
 
@@ -1078,6 +1083,7 @@ class TestNestedLimitAndJointEM:
             n_em_iterations=8,
             em_validation_blocks=0,
             em_tol=-np.inf,
+            em_acceleration=None,
             rate_map_basis=rate_map_basis,
             log_rate_smoothness_length="reml",
             disable_progress_bar=True,
@@ -1132,7 +1138,9 @@ class TestNestedLimitAndJointEM:
             rec["spike_waveform_features"],
             rec["environment"],
         )
-        plain = fit_clusterless_probe_mixture_encoding_model(*data, **common)
+        plain = fit_clusterless_probe_mixture_encoding_model(
+            *data, **common, em_acceleration=None
+        )
         accelerated = fit_clusterless_probe_mixture_encoding_model(
             *data, **common, em_acceleration="squarem"
         )
@@ -1163,6 +1171,36 @@ class TestNestedLimitAndJointEM:
         assert len(diagnostics["validation_runs"]) == 1
         assert len(diagnostics["validation_log_likelihood"]) == len(
             diagnostics["validation_runs"][0]["validation_log_likelihood"]
+        )
+
+    def test_default_fit_uses_squarem_one_validation_run_and_smoothness_prior(
+        self,
+    ):
+        rec = _make_dense_probe_recording(
+            n_channels=12, n_units=4, duration=12.0, seed=2
+        )
+
+        def fit(**kwargs):
+            return fit_clusterless_probe_mixture_encoding_model(
+                rec["position_time"],
+                rec["position"],
+                rec["spike_times"],
+                rec["spike_waveform_features"],
+                rec["environment"],
+                noise_covariances=[np.eye(12) * 25.0],
+                n_mark_components=6,
+                disable_progress_bar=True,
+                **kwargs,
+            )
+
+        default = fit()
+        diagnostics = default["em_diagnostics"]
+        assert diagnostics["acceleration"] == "squarem"
+        assert len(diagnostics["validation_runs"]) == 1
+        ridge = fit(log_rate_smoothness_length=None)
+        assert not np.allclose(
+            np.asarray(default["rate_coefficients"][0]),
+            np.asarray(ridge["rate_coefficients"][0]),
         )
 
     def test_parameter_vector_round_trip_preserves_mark_densities(self):
