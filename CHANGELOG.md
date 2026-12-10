@@ -85,7 +85,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Changed:** `pearson_chi_squared_test` counts only the occupied sub-cubes, so it runs on 30+-dimensional points (2**32 sub-cubes needed 34 GB of counters). The statistic is unchanged. With fewer than five expected points per sub-cube its p-value is not meaningful (see its Notes).
 - **Fixed:** the clusterless KDE's IRCM evaluates a position off the track interior at the nearest interior bin center, as its local likelihood does (the mark GLM and the probe mixture already did). On the pilot shanks this moved 2 of 41,757 held-out spikes and no trajectory samples.
 - **Added:** `GaussianMixtureConditionalCDF.transform`'s `component_log_weights` also accepts one array of shape `(n_components,)` for every row.
-- Results, on real shanks (probe session A 31-channel probe; tetrode session tetrodes; clusterless KDE, mark GLM and probe mixture; 1,000 held-out spikes each):
+- Results, on real shanks (a 31-channel probe, probe session A; tetrodes, the tetrode session; clusterless KDE, mark GLM and probe mixture; 1,000 held-out spikes each):
   - KDE IRCM and MDCI and mixture MDCI uniforms match the NumPy code to 1.4e-14.
   - Mixture IRCM moves by up to 1.9e-8. The earlier design matrix passed through a float32 `jnp.asarray` under JAX's default mode.
   - On a GPU, a KDE's position densities, which follow JAX's 64-bit mode as in decoding, differ from the CPU's in float32: the ground intensity moves IRCM `u` by up to 1.0e-5, and the occupancy at the bins moves MDCI by up to 8.4e-8.
