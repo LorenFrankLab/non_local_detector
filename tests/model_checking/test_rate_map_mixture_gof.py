@@ -18,7 +18,9 @@ import warnings
 
 import numpy as np
 import pytest
+from scipy.integrate import trapezoid
 from scipy.special import logsumexp
+from scipy.stats import t as student_t
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
@@ -40,6 +42,7 @@ from non_local_detector.likelihoods.common import (
     RATE_EPS_HZ,
     get_position_at_time,
 )
+from non_local_detector.likelihoods.mark_reference import MarkReference
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     EigenmodeBasis,
     make_spline_predict_matrix,
@@ -455,6 +458,110 @@ def test_ircm_rejects_a_doubled_rate(simulate, fitted, name):
     doubled = {**model, "rate_coefficients": [coefficients]}
     u, _ = ircm_transform(doubled, 0, position_time, position, spike_times, marks)
     assert ks_uniformity_test(u[:, None]).p_value[0] < 1e-6
+
+
+@pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
+def test_mdci_rejects_a_missing_component(simulate, fitted, name):
+    """MDCI detects a model without the component that fires most.
+
+    A common rate factor cancels from MDCI's ratios, so the misspecification
+    floors one component's rate map instead.
+    """
+    model = fitted[name]
+    position_time, position, spike_times, marks = simulate(name, 16)
+    log_rate_maps = np.array(model["log_rate_maps"][0], float)
+    busiest = np.argmax(logsumexp(log_rate_maps, axis=0))
+    log_rate_maps[:, busiest] = LOG_RATE_EPS_HZ
+    missing = {**model, "log_rate_maps": [log_rate_maps]}
+    u, v = mdci_transform(missing, 0, position_time, position, spike_times, marks)
+    assert ks_uniformity_test(np.column_stack((u, v))).p_value.min() < 1e-6
+
+
+def _window(simulate, name, seed, duration=30.0, n_spikes=60):
+    """The first ``duration`` seconds of held-out data, up to ``n_spikes``."""
+    position_time, position, spike_times, marks = simulate(name, seed)
+    keep = position_time <= duration
+    inside = np.flatnonzero(spike_times <= duration)[:n_spikes]
+    return position_time[keep], position[keep], spike_times[inside], marks[inside]
+
+
+def _reference(marks):
+    """A background mark density spread over the held-out marks."""
+    return MarkReference(marks.mean(axis=0), 2.0 * marks.std(axis=0))
+
+
+@pytest.mark.parametrize("name", ["probe_local_whitened", "probe_tail_df", "mark_glm"])
+def test_mdci_times_equal_the_integrated_intensity(simulate, fitted, recording, name):
+    """u is ``integral_0^s lambda(x(t), m) dt / integral_0^T lambda(x(t), m) dt``.
+
+    Computed by trapezoidal integration of the intensity at each position
+    sample's bin, ``sum_k lambda_k(b) g_k(m)``, from the fit's rate maps and
+    its mixture's component densities.
+    """
+    environment = recording[0]
+    model = fitted[name]
+    position_time, position, spike_times, marks = _window(simulate, name, 14)
+    u, _ = mdci_transform(model, 0, position_time, position, spike_times, marks)
+
+    interior = environment.is_track_interior_.ravel()
+    to_interior = np.cumsum(interior) - 1
+    sample_bins = to_interior[environment.get_bin_ind(position)]
+    log_g = model["mark_mixtures"][0].log_component_density(marks)
+    # (n_time, n_spikes)
+    log_intensity = logsumexp(
+        model["log_rate_maps"][0][sample_bins][:, None, :] + log_g[None], axis=2
+    )
+    intensity = np.exp(log_intensity - log_intensity.max(axis=0))
+
+    def integral_to(stop, values):
+        inside = position_time < stop
+        times = np.append(position_time[inside], stop)
+        return trapezoid(
+            np.append(values[inside], np.interp(stop, position_time, values)), times
+        )
+
+    expected = np.array(
+        [
+            integral_to(s, intensity[:, i])
+            / integral_to(position_time[-1], intensity[:, i])
+            for i, s in enumerate(spike_times)
+        ]
+    )
+    # The bin intensities are predict's float32 kernels. Observed: up to
+    # 1.2e-6 relative (probe mixture) and 7.2e-8 (mark GLM).
+    np.testing.assert_allclose(u, expected, rtol=1e-5, atol=1e-9)
+
+
+@pytest.mark.parametrize("name", ["probe_local_whitened", "probe_tail_df", "mark_glm"])
+def test_background_explains_marks_far_from_every_component(simulate, fitted, name):
+    """With a first feature far below every component, beta q(m) is the intensity.
+
+    It does not depend on position, so the MDCI time is the elapsed fraction
+    of the period, and once the first feature is observed the later ones
+    follow the reference's Student-t marginals, for both transforms. Without
+    the reference the residual component intensity sets the times instead.
+    """
+    model = fitted[name]
+    position_time, position, spike_times, marks = _window(simulate, name, 15)
+    reference = _reference(marks)
+    far = marks.copy()
+    far[:, 0] = -400.0
+    kwargs = {"mark_reference": reference}
+    u, v = mdci_transform(model, 0, position_time, position, spike_times, far, **kwargs)
+    _, ircm_v = ircm_transform(
+        model, 0, position_time, position, spike_times, far, **kwargs
+    )
+    elapsed = (spike_times - position_time[0]) / (position_time[-1] - position_time[0])
+    background_cdf = student_t.cdf(
+        (far[:, 1:] - reference.location[1:]) / reference.scale[1:],
+        reference.degrees_of_freedom,
+    )
+    without, _ = mdci_transform(model, 0, position_time, position, spike_times, far)
+    # Observed: up to 1.2e-14 relative.
+    np.testing.assert_allclose(u, elapsed, rtol=1e-12)
+    np.testing.assert_allclose(v[:, 1:], background_cdf, rtol=1e-12)
+    np.testing.assert_allclose(ircm_v[:, 1:], background_cdf, rtol=1e-12)
+    assert np.max(np.abs(without - elapsed)) > 0.1
 
 
 def test_heavy_tails_on_local_supports_are_refused(recording):
