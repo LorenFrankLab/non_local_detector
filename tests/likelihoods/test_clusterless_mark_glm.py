@@ -8,6 +8,7 @@ Poisson GLM fit to the spikes' component responsibilities.
 from dataclasses import replace
 from itertools import pairwise
 
+import jax.numpy as jnp
 import networkx as nx
 import numpy as np
 import pytest
@@ -23,7 +24,6 @@ from non_local_detector.likelihoods import (
 )
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     MarkMixture,
-    _WeightedBayesianGaussianMixture,
     fit_clusterless_mark_glm_encoding_model,
     fit_mark_mixture,
     mark_reference_scale,
@@ -215,6 +215,47 @@ def test_responsibilities_of_overlapping_components_match_scipy():
     )
 
 
+def test_soft_cell_counts_sum_each_spikes_shares_split_by_responsibility(
+    monkeypatch,
+):
+    """Each spike's left and right shares, split by its responsibilities, are
+    summed into its samples' cells, electrode by electrode; samples outside the
+    support (index -1) add nothing. Blocks of 7 spikes split the 50 spikes
+    unevenly."""
+    monkeypatch.setattr(clusterless_mark_glm, "_SOFT_COUNT_BLOCK", 7)
+    rng = np.random.default_rng(3)
+    n_samples, n_cells = 40, 9
+    cell = rng.integers(n_cells, size=n_samples)
+    events = []
+    for n_components in (2, 3):
+        mixture = MarkMixture(
+            weights=rng.dirichlet(np.ones(n_components)),
+            means=rng.normal(size=(n_components, 2)),
+            precisions_cholesky=np.tile(np.eye(2), (n_components, 1, 1)),
+        )
+        marks = rng.normal(size=(50, 2))
+        left = rng.integers(-1, n_samples, size=50)
+        right = rng.integers(-1, n_samples, size=50)
+        left_share = rng.uniform(size=50)
+        events.append((mixture, marks, left, right, left_share, 1.0 - left_share))
+
+    expected = []
+    for mixture, marks, left, right, left_share, right_share in events:
+        resp = mixture.responsibilities(marks)
+        counts = np.zeros((mixture.n_components, n_cells))
+        for spike in range(len(marks)):
+            for sample, share in (
+                (left[spike], left_share[spike]),
+                (right[spike], right_share[spike]),
+            ):
+                if sample >= 0:
+                    counts[:, cell[sample]] += share * resp[spike]
+        expected.append(counts)
+
+    got = clusterless_mark_glm._soft_cell_counts(events)(cell, n_cells)
+    np.testing.assert_allclose(got, np.concatenate(expected), rtol=1e-12, atol=1e-15)
+
+
 def test_mark_mixture_spikes_count_by_their_weight():
     """Two equal-size clusters, one weighted 1/4, get mixture weights 4 : 1."""
     rng = np.random.default_rng(2)
@@ -251,64 +292,72 @@ def test_integer_weights_equal_replicated_spikes():
     )
 
 
+def _capture_variational_fits(monkeypatch):
+    """Record the arguments and result of every variational fit."""
+    calls = []
+    original = clusterless_mark_glm._fit_variational_mixture
+
+    def spy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append((args, kwargs, result))
+        return result
+
+    monkeypatch.setattr(clusterless_mark_glm, "_fit_variational_mixture", spy)
+    return calls
+
+
 def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
-    """scikit-learn's variational bound is a sum over samples, so the tolerance
-    is scaled by the total weight: fits of any size stop at the same change
-    per spike."""
-    tolerances = []
-    original = _WeightedBayesianGaussianMixture.fit_weighted
-
-    def spy(self, X, sample_weight):
-        tolerances.append((self.tol, float(np.sum(sample_weight))))
-        return original(self, X, sample_weight)
-
-    monkeypatch.setattr(_WeightedBayesianGaussianMixture, "fit_weighted", spy)
+    """The variational bound is a sum over spikes, so the tolerance is scaled
+    by the total weight: fits of any size stop at the same change per spike."""
+    calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(11)
     for n in (200, 2000):
         marks = rng.standard_normal((n, 2))
         fit_mark_mixture(marks, np.full(n, 0.5), n_components=2, tol=1e-4)
-    for tol, total_weight in tolerances:
-        assert tol == pytest.approx(1e-4 * total_weight)
+    assert len(calls) == 2
+    for (args, _, _), n in zip(calls, (200, 2000), strict=True):
+        assert float(args[6]) == pytest.approx(1e-4 * 0.5 * n)
 
 
-def test_bypassed_weighted_m_step_raises(monkeypatch):
-    """If scikit-learn stopped calling the weighted M-step, the fit would ignore
-    the weights; it raises instead."""
-    monkeypatch.setattr(
-        clusterless_mark_glm._OuterProductBayesianGaussianMixture,
-        "_m_step",
-        BayesianGaussianMixture._m_step,
-    )
-    marks = np.random.default_rng(8).standard_normal((50, 2))
-    with pytest.raises(RuntimeError, match="sample weights were not applied"):
-        fit_mark_mixture(marks, np.full(50, 0.5), n_components=2)
-
-
-@pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
-def test_weighted_bound_equals_the_bound_of_replicated_spikes():
+@pytest.mark.filterwarnings("ignore:The mark mixture fit did not converge")
+def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
     """Convergence uses the variational bound of the weighted spikes: with integer
     weights it equals the bound of the replicated spikes under the same fitted
     distribution, so the fit stops where a fit to the replicated spikes would."""
+    calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(5)
     marks = np.concatenate(
         [center + MARK_STD * rng.standard_normal((200, 2)) for center in (0.0, 6.0)]
     )
     copies = rng.integers(1, 5, len(marks)).astype(float)
-    model = _WeightedBayesianGaussianMixture(
-        n_components=4,
-        covariance_type="full",
-        weight_concentration_prior_type="dirichlet_process",
-        max_iter=20,
-        random_state=0,
-    ).fit_weighted(marks, copies)
-    replicated = np.repeat(marks, copies.astype(int), axis=0)
-    _, log_resp = model._estimate_log_prob_resp(marks)
-    _, replicated_log_resp = model._estimate_log_prob_resp(replicated)
-    np.testing.assert_allclose(
-        model._compute_lower_bound(log_resp, None),
-        BayesianGaussianMixture._compute_lower_bound(model, replicated_log_resp, None),
-        rtol=1e-12,
-    )
+    fit_mark_mixture(marks, copies, n_components=4, max_iter=20)
+    ((args, _, fit),) = calls
+    centred = np.asarray(args[0])[: len(marks)]
+    with clusterless_mark_glm._float64_context():
+
+        def bound(points, weights):
+            products = np.stack(
+                [
+                    points[:, i] * points[:, j]
+                    for i, j in zip(*np.triu_indices(2), strict=True)
+                ],
+                axis=1,
+            )
+            log_resp = clusterless_mark_glm._variational_log_resp(
+                jnp.asarray(points), jnp.asarray(products), fit.mixture
+            )
+            return float(
+                clusterless_mark_glm._variational_lower_bound(
+                    log_resp, jnp.asarray(weights), fit.mixture
+                )
+            )
+
+        replicated = np.repeat(centred, copies.astype(int), axis=0)
+        np.testing.assert_allclose(
+            bound(centred, copies),
+            bound(replicated, np.ones(len(replicated))),
+            rtol=1e-12,
+        )
 
 
 def test_negligible_weight_spikes_do_not_shape_the_priors():
@@ -353,59 +402,50 @@ def test_mark_mixture_with_fewer_effective_spikes_than_dimensions(weights):
     )
 
 
-@pytest.mark.parametrize(
-    "weights",
-    ["uniform", "fractional", "one_dominant"],
-)
-def test_outer_product_updates_match_the_component_loops(weights):
-    """The outer-product E- and M-steps are the same variational updates, so a
-    fit takes the same iterations to the same mixture up to float rounding,
-    including components left with almost no weight."""
+def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
+    """With unit weights the fit is scikit-learn's BayesianGaussianMixture: the
+    same k-means start, iterations and lower bound, and the same mixture up to
+    float rounding, including components left with almost no weight."""
+    calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(4)
     n_features = 5
-    centers = rng.normal(0.0, 30.0, (4, n_features))
+    centers = 100.0 + rng.normal(0.0, 30.0, (4, n_features))
     mixing = rng.normal(0.0, 1.5, (4, n_features, n_features))
     labels = rng.integers(4, size=1200)
     marks = centers[labels] + np.einsum(
         "nij,nj->ni", mixing[labels], rng.standard_normal((1200, n_features))
     )
-    sample_weight = {
-        "uniform": np.ones(len(marks)),
-        "fractional": rng.uniform(0.05, 2.0, len(marks)),
-        "one_dominant": np.where(np.arange(len(marks)) == 0, 1.0, 1e-9),
-    }[weights]
-    models = {}
-    for flag in (False, True):
-        mixture_class = (
-            clusterless_mark_glm._OuterProductBayesianGaussianMixture
-            if flag
-            else _WeightedBayesianGaussianMixture
-        )
-        models[flag] = mixture_class(
-            n_components=12,
-            covariance_type="full",
-            weight_concentration_prior_type="dirichlet_process",
-            reg_covar=1.0,
-            tol=1e-6 * sample_weight.sum(),
-            max_iter=500,
-            random_state=0,
-        ).fit_weighted(marks, sample_weight)
-    loops, products = models[False], models[True]
-    assert products.converged_
-    assert products.n_iter_ == loops.n_iter_
-    # Differences relative to each array's largest entry, observed up to 3.3e-12
-    # (the precision Cholesky factors with one spike carrying the weight).
-    for name in ("weights_", "means_", "precisions_cholesky_", "degrees_of_freedom_"):
-        expected = getattr(loops, name)
+    fit_mark_mixture(
+        marks, np.ones(len(marks)), n_components=12, reg_covar=1.0, tol=1e-6
+    )
+    ((_, _, fit),) = calls
+    model = BayesianGaussianMixture(
+        n_components=12,
+        covariance_type="full",
+        weight_concentration_prior_type="dirichlet_process",
+        reg_covar=1.0,
+        tol=1e-6 * len(marks),
+        max_iter=500,
+        random_state=0,
+    ).fit(marks)
+    assert bool(fit.converged)
+    assert model.converged_
+    assert int(fit.n_iter) == model.n_iter_
+    # Differences relative to each array's largest entry, observed up to 6.2e-14
+    # (the precision Cholesky factors); summed responsibilities 1.0e-12.
+    mean_prior = marks.mean(axis=0)
+    for got, expected in (
+        (fit.weights, model.weights_),
+        (np.asarray(fit.mixture.means) + mean_prior, model.means_),
+        (fit.mixture.precisions_cholesky, model.precisions_cholesky_),
+        (fit.mixture.degrees_of_freedom, model.degrees_of_freedom_),
+    ):
         np.testing.assert_allclose(
-            getattr(products, name),
-            expected,
-            rtol=0,
-            atol=1e-9 * np.abs(expected).max(),
+            np.asarray(got), expected, rtol=0, atol=1e-9 * np.abs(expected).max()
         )
-    np.testing.assert_allclose(products.lower_bound_, loops.lower_bound_, rtol=1e-12)
+    np.testing.assert_allclose(float(fit.lower_bound), model.lower_bound_, rtol=1e-12)
     np.testing.assert_allclose(
-        products.predict_proba(marks), loops.predict_proba(marks), atol=1e-9
+        np.asarray(fit.counts), model.predict_proba(marks).sum(axis=0), atol=1e-8
     )
 
 

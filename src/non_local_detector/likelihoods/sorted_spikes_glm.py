@@ -185,7 +185,7 @@ def rate_map_design(
     if isinstance(design_info, EigenmodeBasis):
         indices, weights = design_info.interpolation_stencil(position)
         return StencilDesign(
-            jnp.asarray(design_info.grid_values(), dtype=dtype),
+            design_info.device_grid_values(dtype),
             jnp.asarray(pad_rows(indices, n_rows)),
             jnp.asarray(pad_rows(weights, n_rows), dtype=dtype),
         )
@@ -914,6 +914,47 @@ class EigenmodeBasis:
         values[node_order] = self.modes
         return values
 
+    def device_grid_values(self, dtype: Any = None) -> jax.Array:
+        """``grid_values()`` as a JAX array, made once per float type.
+
+        The local likelihoods evaluate the basis for every electrode on every
+        call; this keeps them from rebuilding and copying the grid each time.
+
+        Parameters
+        ----------
+        dtype : dtype, optional
+            Float type; JAX's default float type by default.
+
+        Returns
+        -------
+        values : jax.Array, shape (n_grid_bins, n_columns)
+        """
+        values = self._device_grid_values.get(dtype)
+        if values is None:
+            values = jnp.asarray(self.grid_values(), dtype=dtype)
+            self._device_grid_values[dtype] = values
+        return values
+
+    @cached_property
+    def _device_grid_values(self) -> dict[Any, jax.Array]:
+        """``device_grid_values`` by float type; not pickled."""
+        return {}
+
+    @cached_property
+    def _stencil_verdicts(self) -> dict[tuple[int, ...], bool]:
+        """Whether each interpolation stencil seen so far is interior and connected.
+
+        Filled by ``interpolation_stencil``; not pickled.
+        """
+        return {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Pickle without the device grid values or stencil verdicts."""
+        state = dict(self.__dict__)
+        state.pop("_device_grid_values", None)
+        state.pop("_stencil_verdicts", None)
+        return state
+
     def interpolation_stencil(
         self, position: ArrayLike
     ) -> tuple[np.ndarray, np.ndarray]:
@@ -982,7 +1023,7 @@ class EigenmodeBasis:
             )
             weights.append(weight)
         use_interpolation = _linear_interpolation_safe_mask(
-            environment, position, is_interior, node_order, axes
+            environment, position, is_interior, node_order, axes, self._stencil_verdicts
         )[:, np.newaxis]
         on_nearest = (np.arange(len(indices)) == 0).astype(float)
         stencil_indices = np.where(
@@ -1452,8 +1493,8 @@ GLM_GRADIENT_TOL = 1e-5
 GLM_MAX_NEWTON_STEPS = 50
 _GLM_MAX_STEP_HALVINGS = 30
 # Bounds the (n_cells, block_rows) rate blocks of the data and gradient sums
-# (sized for n_coefficients columns) and the (cells_per_chunk, n_rows,
-# n_coefficients) product of each chunk of the Hessian sums.
+# (sized for n_coefficients columns), and the per-chunk sums, per-block
+# coefficient products and rate blocks of the Hessian sums.
 _GLM_BLOCK_BYTES = 256 * 2**20
 # Bounds the float64 (n_cells, n_coefficients, n_coefficients) Hessians of one
 # chunk of the device Newton solve.
@@ -1588,7 +1629,7 @@ def _poisson_regression_sums(
     )
 
 
-@partial(jax.jit, static_argnames=("cells_per_chunk",))
+@partial(jax.jit, static_argnames=("cells_per_chunk", "block_rows"))
 def _poisson_hessian_sums(
     design_matrix: jax.Array,
     weights: jax.Array,
@@ -1596,13 +1637,15 @@ def _poisson_hessian_sums(
     rate_floor: float | jax.Array,
     *,
     cells_per_chunk: int,
+    block_rows: int,
 ) -> jax.Array:
     """Per-cell negated Hessian of the Poisson data term.
 
-    Each chunk of cells sums over all rows at once, a single product with a
-    long contraction, instead of accumulating a (n_cells, n_coefficients,
-    n_coefficients) total over row blocks, which re-reads and rewrites it once
-    per block.
+    The Hessian is symmetric, so only its distinct entries are summed: for
+    each block of rows, one matrix product of the cells' curvatures with the
+    rows' coefficient products ``x_p x_q`` (``p <= q``), accumulated over the
+    blocks. Summing per block also keeps the float32 rounding of long row
+    sums down.
 
     Parameters
     ----------
@@ -1617,6 +1660,8 @@ def _poisson_hessian_sums(
         Lower bound applied to the rate ``exp(design_matrix @ coefficients)``.
     cells_per_chunk : int
         Number of cells summed together.
+    block_rows : int
+        Rows per block; the last block may be shorter.
 
     Returns
     -------
@@ -1625,21 +1670,49 @@ def _poisson_hessian_sums(
     """
     highest = jax.lax.Precision.HIGHEST
     n_cells, n_coefficients = coefficients.shape
+    n_rows = design_matrix.shape[0]
+    first, second = np.triu_indices(n_coefficients)
+    pair_index = np.empty((n_coefficients, n_coefficients), dtype=np.int32)
+    pair_index[first, second] = np.arange(first.size)
+    pair_index[second, first] = np.arange(first.size)
 
-    def chunk_hessian(chunk_coefficients: jax.Array) -> jax.Array:
-        unfloored = jnp.exp(
-            jnp.matmul(chunk_coefficients, design_matrix.T, precision=highest)
+    def block_sums(
+        chunk_coefficients: jax.Array, design: jax.Array, exposure: jax.Array
+    ) -> jax.Array:
+        unfloored = jnp.exp(jnp.matmul(chunk_coefficients, design.T, precision=highest))
+        curvature = jnp.where(unfloored > rate_floor, exposure * unfloored, 0.0)
+        return jnp.matmul(
+            curvature, design[:, first] * design[:, second], precision=highest
         )
-        curvature = jnp.where(unfloored > rate_floor, weights * unfloored, 0.0)
-        return jnp.einsum(
-            "cb,bp,bq->cpq", curvature, design_matrix, design_matrix, precision=highest
+
+    def chunk_sums(chunk_coefficients: jax.Array) -> jax.Array:
+        def add_block(block: jax.Array, total: jax.Array) -> jax.Array:
+            start = block * block_rows
+            return total + block_sums(
+                chunk_coefficients,
+                jax.lax.dynamic_slice_in_dim(design_matrix, start, block_rows),
+                jax.lax.dynamic_slice_in_dim(weights, start, block_rows),
+            )
+
+        n_blocks = n_rows // block_rows
+        total: jax.Array = jax.lax.fori_loop(
+            0,
+            n_blocks,
+            add_block,
+            jnp.zeros((chunk_coefficients.shape[0], first.size), design_matrix.dtype),
         )
+        if n_blocks * block_rows < n_rows:
+            total = total + block_sums(
+                chunk_coefficients,
+                design_matrix[n_blocks * block_rows :],
+                weights[n_blocks * block_rows :],
+            )
+        return total[:, pair_index]
 
     return cast(
         jax.Array,
         jax.lax.map(
-            chunk_hessian,
-            coefficients.reshape(-1, cells_per_chunk, n_coefficients),
+            chunk_sums, coefficients.reshape(-1, cells_per_chunk, n_coefficients)
         ),
     ).reshape(n_cells, n_coefficients, n_coefficients)
 
@@ -1765,12 +1838,22 @@ def _row_blocks(
     return design, counts, exposure, block_rows
 
 
-def _hessian_cells_per_chunk(n_cells: int, n_rows: int, n_coefficients: int) -> int:
-    """Cells per chunk of ``_poisson_hessian_sums`` over ``n_rows`` padded rows.
+def _hessian_layout(n_cells: int, n_rows: int, n_coefficients: int) -> tuple[int, int]:
+    """Cells per chunk and rows per block of ``_poisson_hessian_sums``.
 
-    Bounds each chunk's ``(n_chunk, n_rows)`` rate product.
+    Bounds each chunk's ``(n_chunk, n_pairs)`` sums, each block's
+    ``(block_rows, n_pairs)`` coefficient products and each chunk's
+    ``(n_chunk, block_rows)`` rates, ``n_pairs`` being the Hessian's distinct
+    entries. The chunks are as equal as the bound allows, so few padded cells
+    are summed.
     """
-    return int(np.clip(_GLM_BLOCK_BYTES // (4 * n_rows * n_coefficients), 1, n_cells))
+    n_pairs = n_coefficients * (n_coefficients + 1) // 2
+    largest_chunk = int(np.clip(_GLM_BLOCK_BYTES // (4 * n_pairs), 1, n_cells))
+    cells_per_chunk = -(-n_cells // -(-n_cells // largest_chunk))
+    block_rows = int(
+        np.clip(_GLM_BLOCK_BYTES // (4 * max(n_pairs, cells_per_chunk)), 1, n_rows)
+    )
+    return cells_per_chunk, block_rows
 
 
 def poisson_log_likelihood_and_hessian(
@@ -1813,7 +1896,7 @@ def poisson_log_likelihood_and_hessian(
         spikes,
         np.asarray(weights, dtype=np.float32),
     )
-    cells_per_chunk = _hessian_cells_per_chunk(n_cells, *design.shape)
+    cells_per_chunk, hessian_rows = _hessian_layout(n_cells, *design.shape)
     padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
     device_coefficients = jnp.asarray(coefficients, dtype=jnp.float32)
     data, _ = _poisson_regression_sums(
@@ -1830,6 +1913,7 @@ def poisson_log_likelihood_and_hessian(
         jnp.pad(device_coefficients, ((0, padded_cells - n_cells), (0, 0))),
         rate_floor,
         cells_per_chunk=cells_per_chunk,
+        block_rows=hessian_rows,
     )[:n_cells]
     return np.asarray(data, dtype=np.float64), np.asarray(hessian, dtype=np.float64)
 
@@ -1992,7 +2076,7 @@ def _fit_poisson_regressions(
         coefficients = init.astype(np.float32).astype(np.float64)
 
     design, counts, exposure, block_rows = _row_blocks(design_matrix, spikes, weights)
-    cells_per_chunk = _hessian_cells_per_chunk(n_cells, *design.shape)
+    cells_per_chunk, hessian_rows = _hessian_layout(n_cells, *design.shape)
     padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
     penalized = np.ones(n_coefficients)
     penalized[0] = 0.0
@@ -2039,6 +2123,7 @@ def _fit_poisson_regressions(
                 jnp.pad(device_coefficients, ((0, padded_cells - n_cells), (0, 0))),
                 rate_floor,
                 cells_per_chunk=cells_per_chunk,
+                block_rows=hessian_rows,
             )[:n_cells]
             if with_hessian
             else None

@@ -310,7 +310,22 @@ def test_prepared_basis_matches_fit_rate_maps(u_arena):
 def test_basis_survives_pickling(u_arena):
     basis, _, _ = _fit(u_arena, "eigenmodes")
     points = u_arena["position"][:500]
+    # The device copy of the grid values made by a local likelihood and the
+    # stencil verdicts are not pickled, and the restored basis makes the same
+    # ones: its stencils, found afresh, give the same design matrix as the
+    # original's, found from its verdicts.
+    basis.interpolation_stencil(points)
+    cached = basis.device_grid_values(jnp.float32)
+    assert basis.device_grid_values(jnp.float32) is cached
+    np.testing.assert_array_equal(
+        np.asarray(cached), basis.grid_values().astype(np.float32)
+    )
     restored = pickle.loads(pickle.dumps(basis))
+    assert "_device_grid_values" not in vars(restored)
+    assert "_stencil_verdicts" not in vars(restored)
+    np.testing.assert_array_equal(
+        np.asarray(restored.device_grid_values(jnp.float32)), np.asarray(cached)
+    )
     np.testing.assert_array_equal(
         np.asarray(make_spline_predict_matrix(restored, points)),
         np.asarray(make_spline_predict_matrix(basis, points)),
