@@ -173,21 +173,20 @@ def _one_electrode_e_step(
         [(marks, *cells, *shares, log_background)], mixture.n_channels
     )
     with _float64_context():
-        parameters = _batch_parameters([mixture])
-        full_rank = bool(
-            mixture.all_full_support
-            and mixture.tail_df is None
-            and mixture.basis_rank == mixture.n_channels
-            and _orthonormal_bases(parameters.basis)[0]
-        )
+        parameters = _batch_parameters([mixture], mixture.n_components)
         ll, n_unscorable, resp_l, resp_r = jax.device_get(
             _electrode_e_step(
                 spikes,
                 parameters,
                 jnp.asarray(cell_log_rates, jnp.float32),
                 None,
+                _orthonormal_bases(parameters.basis)[0],
                 all_full_support=mixture.all_full_support,
-                full_rank=full_rank,
+                full_rank=bool(
+                    mixture.all_full_support
+                    and mixture.tail_df is None
+                    and mixture.basis_rank == mixture.n_channels
+                ),
                 tail_df=mixture.tail_df,
             )
         )
@@ -674,7 +673,7 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     with _float64_context():
         updated, mass, _ = _m_step_batch(
             [_electrode_moments(spikes, blocked(resp_l), blocked(resp_r))],
-            _batch_parameters([previous]),
+            _batch_parameters([previous], n_comp),
             jnp.asarray([variance_floor], dtype=jnp.float64),
         )
     got = _host_mixture(previous, jax.device_get(updated), np.asarray(mass), position=0)
@@ -698,18 +697,21 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
 def test_batched_e_step_matches_a_per_electrode_reference():
     """The batched E-steps equal each electrode scored on its own by
     ``_e_step_block``, for electrodes with unequal spike counts (one short
-    block, two blocks, three blocks): the log likelihoods of one validation
-    call over all three, and each electrode's call with its
-    responsibilities or, in the device-statistics E-step, its float64
-    position-cell counts and masses and mark moments. The second electrode's
-    bases are not orthonormal, so it is scored by the Woodbury densities
-    while the others use the full-rank ones."""
+    block, two blocks, three blocks) and component counts (3, 2, 3, padded
+    to 4): the log likelihoods of one validation call over all three, and
+    each electrode's call with its responsibilities or, in the
+    device-statistics E-step, its float64 position-cell counts and masses
+    and mark moments. The batches end in empty blocks (six filled of eight,
+    and three of four for the last electrode on its own), which are skipped,
+    and padding components get nothing. The second electrode's bases are not
+    orthonormal, so it is scored by the Woodbury densities while the others
+    use the full-rank ones."""
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_log_rates,
         _batch_parameters,
         _count_layout,
-        _device_count_layout,
         _e_step_batch,
         _e_step_block,
         _electrode_e_step,
@@ -724,12 +726,15 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
     rng = np.random.default_rng(11)
-    n_ch, n_comp, n_samples, n_cells = 4, 3, 500, 23
+    n_ch, n_samples, n_cells = 4, 500, 23
     n_spikes = (150, 4596, 9000)
+    n_components = (3, 2, 3)
+    n_padded = 4
+    first_column = np.cumsum((0, *n_components[:-1]))
     sample_cells = rng.integers(n_cells, size=n_samples)
-    cell_rates = rng.uniform(0.5, 30.0, (n_cells, n_comp * len(n_spikes)))
+    cell_rates = rng.uniform(0.5, 30.0, (n_cells, sum(n_components)))
     mixtures, electrodes, events = [], [], []
-    for e, n in enumerate(n_spikes):
+    for e, (n, n_comp) in enumerate(zip(n_spikes, n_components, strict=True)):
         basis = np.stack(
             [np.linalg.qr(rng.normal(size=(n_ch, n_ch)))[0] for _ in range(n_comp)]
         )
@@ -782,37 +787,51 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         )
     spikes, layout = _spike_batch(electrodes, n_ch)
     assert layout.n_blocks == (1, 2, 3)
-    columns = jnp.arange(n_comp * len(n_spikes), dtype=jnp.int32).reshape(-1, n_comp)
+    assert spikes.marks.shape[0] == 8
+    assert int(spikes.n_filled) == 6
+    component = np.arange(n_padded)
+    columns = jnp.asarray(
+        np.where(
+            component[None, :] < np.array(n_components)[:, None],
+            first_column[:, None] + component[None, :],
+            0,
+        ),
+        dtype=jnp.int32,
+    )
     rates = jnp.asarray(cell_rates, jnp.float32)
-    full_rank = (True, False, True)
     with _float64_context():
-        parameters = _batch_parameters(mixtures)
-        assert tuple(np.asarray(_orthonormal_bases(parameters.basis))) == full_rank
+        parameters = _batch_parameters(mixtures, n_padded)
+        orthonormal = _orthonormal_bases(parameters.basis)
+        assert tuple(np.asarray(orthonormal)) == (True, False, True)
         block_ll, block_unscorable = jax.device_get(
             _e_step_batch(
                 spikes,
                 parameters,
-                rates,
-                columns,
+                _batch_log_rates(rates, columns),
+                orthonormal,
                 all_full_support=True,
-                full_rank=full_rank,
+                full_rank=True,
                 tail_df=None,
             )
         )
-        electrode_parameters, electrode_log_rates = _electrode_inputs(
-            parameters, rates, columns
+        electrode_parameters, electrode_log_rates, electrode_orthonormal = (
+            _electrode_inputs(parameters, orthonormal, rates, columns)
         )
     assert block_unscorable.sum() == 0
+    np.testing.assert_array_equal(block_ll[6:], 0.0)
 
     for e, (mixture, values, ev) in enumerate(
         zip(mixtures, electrodes, events, strict=True)
     ):
         marks, cells_left, cells_right, left_share, right_share, log_bg = values
+        n_comp = n_components[e]
 
         def f32(values):
             return jnp.asarray(values, dtype=jnp.float32)
 
-        log_rates = jnp.log(f32(cell_rates[:, e * n_comp : (e + 1) * n_comp]))
+        log_rates = jnp.log(
+            f32(cell_rates[:, first_column[e] : first_column[e] + n_comp])
+        )
         projection = (
             _full_rank_projection(
                 f32(mixture.means),
@@ -855,38 +874,42 @@ def test_batched_e_step_matches_a_per_electrode_reference():
 
         # The training E-step: one call per electrode, on its own spikes.
         own_spikes, own_layout = _spike_batch([values], n_ch)
-        n_rows = own_spikes.marks.shape[0] * own_layout.block
-        options = {
-            "all_full_support": True,
-            "full_rank": full_rank[e],
-            "tail_df": None,
-        }
+        n_filled = own_layout.n_blocks[0]
+        assert own_spikes.marks.shape[0] == (4 if e == 2 else n_filled)
+        arguments = (
+            own_spikes,
+            electrode_parameters[e],
+            electrode_log_rates[e],
+        )
+        options = {"all_full_support": True, "full_rank": True, "tail_df": None}
         with _float64_context():
             own_ll, own_unscorable, resp_l, resp_r = jax.device_get(
-                _electrode_e_step(
-                    own_spikes,
-                    electrode_parameters[e],
-                    electrode_log_rates[e],
-                    None,
-                    **options,
-                )
+                _electrode_e_step(*arguments, None, electrode_orthonormal[e], **options)
             )
             statistics = jax.device_get(
                 _electrode_e_step(
-                    own_spikes,
-                    electrode_parameters[e],
-                    electrode_log_rates[e],
-                    _device_count_layout(
-                        _count_layout(ev, sample_cells, n_cells, n_rows), n_cells
+                    *arguments,
+                    _count_layout(
+                        ev,
+                        sample_cells,
+                        n_cells,
+                        own_spikes.marks.shape[0],
+                        own_layout.block,
                     ),
+                    electrode_orthonormal[e],
                     **options,
                 )
             )
         assert own_unscorable == 0
         assert statistics[1] == 0
         np.testing.assert_array_equal(statistics[0], own_ll)
-        got_l = resp_l.reshape(-1, n_comp)[: n_spikes[e]]
-        got_r = resp_r.reshape(-1, n_comp)[: n_spikes[e]]
+        # Skipped blocks and padding components get nothing.
+        np.testing.assert_array_equal(own_ll[n_filled:], 0.0)
+        np.testing.assert_array_equal(resp_l[n_filled:], 0.0)
+        np.testing.assert_array_equal(resp_l[..., n_comp:], 0.0)
+        np.testing.assert_array_equal(resp_r[..., n_comp:], 0.0)
+        got_l = resp_l.reshape(-1, n_padded)[: n_spikes[e], :n_comp]
+        got_r = resp_r.reshape(-1, n_padded)[: n_spikes[e], :n_comp]
         np.testing.assert_allclose(got_l, ref_l, rtol=1e-5, atol=1e-7)
         np.testing.assert_allclose(got_r, ref_r, rtol=1e-5, atol=1e-7)
         np.testing.assert_allclose(
@@ -895,20 +918,30 @@ def test_batched_e_step_matches_a_per_electrode_reference():
 
         # The device statistics, against float64 sums of the batched
         # responsibilities.
+        cell_counts, component_mass, mass, got_means, eigenvalues, eigenvectors = (
+            statistics[2:]
+        )
+        np.testing.assert_array_equal(cell_counts[:, n_comp:], 0.0)
+        np.testing.assert_array_equal(component_mass[n_comp:], 0.0)
+        np.testing.assert_array_equal(mass[n_comp:], 0.0)
         counts = _soft_cell_counts([ev], [(got_l, got_r)], sample_cells, n_cells).T
-        np.testing.assert_allclose(statistics[2], counts, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(
-            statistics[3], left_share @ got_l + right_share @ got_r, rtol=1e-12
+            cell_counts[:, :n_comp], counts, rtol=1e-12, atol=1e-12
+        )
+        np.testing.assert_allclose(
+            component_mass[:n_comp],
+            left_share @ got_l + right_share @ got_r,
+            rtol=1e-12,
         )
         gamma = left_share[:, None] * got_l + right_share[:, None] * got_r
         means, covariances = _weighted_full_support_moments(
             marks, gamma, gamma.sum(axis=0)
         )
-        mass, got_means, eigenvalues, eigenvectors = statistics[4:]
-        np.testing.assert_allclose(mass, gamma.sum(axis=0), rtol=1e-5)
-        np.testing.assert_allclose(got_means, means, rtol=0, atol=1e-4)
+        np.testing.assert_allclose(mass[:n_comp], gamma.sum(axis=0), rtol=1e-5)
+        np.testing.assert_allclose(got_means[:n_comp], means, rtol=0, atol=1e-4)
+        vectors = eigenvectors[:n_comp]
         np.testing.assert_allclose(
-            np.einsum("kcr,kr,kdr->kcd", eigenvectors, eigenvalues, eigenvectors),
+            np.einsum("kcr,kr,kdr->kcd", vectors, eigenvalues[:n_comp], vectors),
             covariances,
             rtol=0,
             atol=1e-3,
@@ -917,16 +950,16 @@ def test_batched_e_step_matches_a_per_electrode_reference():
 
 @pytest.mark.parametrize("n_spikes", [300, 9000])
 def test_device_cell_counts_match_the_host_counts(n_spikes):
-    """The device E-step's float64 position-cell counts and component masses
-    are the host's sums up to float64 rounding: spikes outside the support and
-    zero-share sides add nothing, and neither do the padded E-step rows, whose
-    responsibilities are not zero. 300 spikes make one short block; 9000
-    make three 4096-spike blocks, padded to four."""
+    """The device E-step's float64 position-cell counts and component masses,
+    added block by block, are the host's sums up to float64 rounding: spikes
+    outside the support and zero-share sides add nothing, and neither do the
+    padded E-step rows, whose responsibilities are not zero. 300 spikes make
+    one short block; 9000 make three 4096-spike blocks, padded to four."""
+    import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _cell_counts_device,
+        _add_block_counts,
         _count_layout,
-        _device_count_layout,
         _ElectrodeEvents,
         _soft_cell_counts,
     )
@@ -953,21 +986,26 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
         primary_sample=left,
     )
     block = min(4096, n_spikes)
-    n_rows = 4 * block if n_spikes > 4096 else block
+    n_blocks = 4 if n_spikes > 4096 else 1
 
     def padded(resp):
         return jnp.asarray(
-            np.pad(resp, ((0, n_rows - n_spikes), (0, 0)), constant_values=0.5)
+            np.pad(
+                resp, ((0, n_blocks * block - n_spikes), (0, 0)), constant_values=0.5
+            ).reshape(n_blocks, block, n_comp)
         )
 
     with _float64_context():
-        layout = _device_count_layout(
-            _count_layout(events, sample_cells, n_cells, n_rows), n_cells
+        layout = _count_layout(events, sample_cells, n_cells, n_blocks, block)
+        sums = (
+            jnp.zeros((n_cells + 1, n_comp), jnp.float64),
+            jnp.zeros(n_comp, jnp.float64),
         )
-        counts, mass = _cell_counts_device(
-            padded(resp_l), padded(resp_r), layout, n_cells=n_cells
-        )
-        counts, mass = np.asarray(counts), np.asarray(mass)
+        add = jax.jit(_add_block_counts)
+        blocks_l, blocks_r = padded(resp_l), padded(resp_r)
+        for index in range(n_blocks):
+            sums = add(sums, blocks_l[index], blocks_r[index], layout, index)
+        counts, mass = np.asarray(sums[0][:n_cells]), np.asarray(sums[1])
     assert counts.dtype == np.float64
     expected = _soft_cell_counts([events], [(resp_l, resp_r)], sample_cells, n_cells).T
     np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
