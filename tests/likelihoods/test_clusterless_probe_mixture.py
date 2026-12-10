@@ -694,6 +694,121 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     assert bool(np.asarray(orthonormal)[0])
 
 
+def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
+    """The device M-step of a batch of two electrodes whose component counts
+    (10 and 9) share one padded size is each electrode's float64 host M-step
+    up to float32 rounding, read back at its own batch position: the second
+    electrode's mixture comes back without its padding component, and each
+    electrode is floored at its own variance floor (``mark_reg_covar`` for
+    the first, 1 for the second's whitened marks), each of which binds where
+    the other would not."""
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_parameters,
+        _blocked_responsibilities,
+        _electrode_moments,
+        _host_mixture,
+        _m_step_batch,
+        _mark_m_step,
+        _spike_batch,
+    )
+    from non_local_detector.likelihoods.common import padded_tile_count
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(47)
+    n_ch, mark_reg_covar = 5, 2.5
+    n_components = (10, 9)
+    n_padded = padded_tile_count(10)
+    assert padded_tile_count(9) == n_padded == 10
+    electrodes = []
+    for n_spikes, n_comp, whitened in ((7000, 10, False), (5000, 9, True)):
+        centers = rng.normal(0.0, 8.0, (n_comp, n_ch))
+        labels = rng.integers(n_comp, size=n_spikes)
+        # Within-component variances 0.49 and 1.69 (below and between the two
+        # floors), 4, 6.25 and 9.
+        marks = centers[labels] + rng.normal(size=(n_spikes, n_ch)) * np.array(
+            [0.7, 1.3, 2.0, 2.5, 3.0]
+        )
+        # Nearly hard responsibilities on both sides, so the covariances stay
+        # near the within-component variances.
+        resp_l, resp_r = (
+            rng.dirichlet(np.ones(n_comp), size=n_spikes) * 1e-3 for _ in range(2)
+        )
+        resp_l[np.arange(n_spikes), labels] += 1.0 - 1e-3
+        resp_r[np.arange(n_spikes), labels] += 1.0 - 1e-3
+        left_share = rng.uniform(0.0, 1.0, n_spikes)
+        previous = ProbeMarkMixture(
+            weights=np.full(n_comp, 1.0 / n_comp),
+            means=rng.normal(size=(n_comp, n_ch)),
+            basis=np.tile(np.eye(n_ch), (n_comp, 1, 1)),
+            basis_variances=np.full((n_comp, n_ch), 2.0),
+            support_indices=np.array(
+                [rng.permutation(n_ch) for _ in range(n_comp)], dtype=np.int32
+            ),
+            support_mask=np.ones((n_comp, n_ch), dtype=bool),
+            noise_variance=np.ones(n_ch),
+            background_mean=np.zeros(n_ch),
+            noise_whitener=np.eye(n_ch) if whitened else None,
+            log_det_whitener=0.0,
+            contact_positions=None,
+            component_peak_channels=np.zeros(n_comp, dtype=np.int32),
+        )
+        gamma = left_share[:, None] * resp_l + (1.0 - left_share)[:, None] * resp_r
+        expected = _mark_m_step(
+            marks,
+            np.ones(n_spikes),
+            gamma,
+            previous,
+            covariance_rank=None,
+            mark_reg_covar=mark_reg_covar,
+        )
+        zeros = np.zeros(n_spikes, dtype=np.int64)
+        spikes, layout = _spike_batch(
+            [(marks, zeros, zeros, left_share, 1.0 - left_share, zeros)], n_ch
+        )
+        moments = _electrode_moments(
+            spikes,
+            *(
+                _blocked_responsibilities(
+                    resp, spikes.marks.shape[0], layout.block, n_padded
+                )
+                for resp in (resp_l, resp_r)
+            ),
+        )
+        electrodes.append((previous, expected, moments))
+    variance_floor = (mark_reg_covar, 1.0)
+    # Each floor binds, and the other floor would not give the same values.
+    first, second = electrodes[0][1].basis_variances, electrodes[1][1].basis_variances
+    assert np.any(np.isclose(first, mark_reg_covar))
+    assert np.any(np.isclose(second, 1.0))
+    assert np.any((second > 1.0) & (second < mark_reg_covar))
+
+    with _float64_context():
+        updated, mass, _ = _m_step_batch(
+            [moments for _, _, moments in electrodes],
+            _batch_parameters([previous for previous, _, _ in electrodes], n_padded),
+            jnp.asarray(variance_floor, dtype=jnp.float64),
+        )
+    updated, mass = jax.device_get((updated, mass))
+    np.testing.assert_array_equal(mass[1, n_components[1] :], 0.0)
+
+    def covariances(mix):
+        return np.einsum("kcr,kr,kdr->kcd", mix.basis, mix.basis_variances, mix.basis)
+
+    for position, (previous, expected, _) in enumerate(electrodes):
+        got = _host_mixture(previous, updated, mass, position)
+        assert got.n_components == n_components[position]
+        np.testing.assert_allclose(got.weights, expected.weights, rtol=1e-6)
+        np.testing.assert_allclose(got.means, expected.means, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(
+            covariances(got), covariances(expected), rtol=0, atol=5e-4
+        )
+        np.testing.assert_allclose(
+            got.basis_variances, expected.basis_variances, rtol=1e-4
+        )
+
+
 def test_batched_e_step_matches_a_per_electrode_reference():
     """The batched E-steps equal each electrode scored on its own by
     ``_e_step_block``, for electrodes with unequal spike counts (one short
