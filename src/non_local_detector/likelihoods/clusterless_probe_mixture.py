@@ -98,7 +98,9 @@ from non_local_detector.likelihoods.common import (
     log_bin_duration_evidence,
     own_rows,
     pad_rows,
+    padded_repair_count,
     padded_spike_count,
+    padded_tile_count,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
@@ -244,12 +246,6 @@ def _gsm_expected_scale(
         den += w
         num += w * scales_q[m]
     return num / den
-
-
-def _power_of_two(n: int) -> int:
-    """Smallest power of two >= max(n, 1)."""
-    n = max(int(n), 1)
-    return 1 << (n - 1).bit_length()
 
 
 def _validate_nonnegative_int(name: str, value: Any) -> int:
@@ -1614,17 +1610,6 @@ def _e_step_block(
     return resp_l, resp_r, weighted_ll, n_unscorable
 
 
-def _bucketed_size(n: int) -> int:
-    """Smallest ``m * 2**e >= max(n, 1)`` with ``m <= 8``: under 1/4 padding.
-
-    Arrays sized this way are shared by mixtures of similar size (four
-    sizes per octave), so they reuse compiled kernels.
-    """
-    n = max(int(n), 1)
-    step = 1 << max(n.bit_length() - 3, 0)
-    return -(-n // step) * step
-
-
 class _SpikeBatch(NamedTuple):
     """Several electrodes' EM spikes on the device, concatenated in E-step blocks.
 
@@ -1685,10 +1670,10 @@ def _spike_batch(
     n_spikes = tuple(0 if values is None else len(values[0]) for values in electrodes)
     # Rows per block and blocks per batch are powers of two, so batches of
     # similar size share compiled calls.
-    block = min(_E_STEP_BLOCK, _power_of_two(max(*n_spikes, 1)))
+    block = min(_E_STEP_BLOCK, padded_repair_count(max(*n_spikes, 1)))
     n_blocks = tuple(-(-n // block) for n in n_spikes)
     first_block = tuple(int(f) for f in np.cumsum((0, *n_blocks[:-1])))
-    total_blocks = _power_of_two(sum(n_blocks))
+    total_blocks = padded_repair_count(sum(n_blocks))
 
     def blocks(index: int, dtype: type, tail: tuple[int, ...] = ()) -> jax.Array:
         rows: np.ndarray = np.zeros((total_blocks * block, *tail), dtype=dtype)
@@ -3274,10 +3259,10 @@ def _batch_signature(mixture: ProbeMarkMixture) -> tuple[Any, ...]:
     """Mixtures with equal signatures share one batch.
 
     Their component counts are padded to one of a few sizes
-    (``_bucketed_size``), so mixtures of similar size share compiled calls.
+    (``padded_tile_count``), so mixtures of similar size share compiled calls.
     """
     return (
-        _bucketed_size(mixture.n_components),
+        padded_tile_count(mixture.n_components),
         mixture.n_channels,
         mixture.local_width,
         mixture.basis_rank,
@@ -3653,7 +3638,7 @@ class _EMRun:
         self.batches = []
         for fit_indices in groups.values():
             first = self.fitted[fit_indices[0]]
-            component = np.arange(_bucketed_size(first.n_components))[None, :]
+            component = np.arange(padded_tile_count(first.n_components))[None, :]
             n_components = np.array([self._n_components[i] for i in fit_indices])
             uploads = [
                 _spike_batch(
@@ -5268,9 +5253,9 @@ def _probe_paddings(
     """Components, local channels and basis rank every electrode is padded to."""
     fitted = [m for m in mark_mixtures if m is not None]
     return (
-        _power_of_two(max((m.n_components for m in fitted), default=1)),
-        _power_of_two(max((m.local_width for m in fitted), default=1)),
-        _power_of_two(max((m.basis_rank for m in fitted), default=1)),
+        padded_repair_count(max((m.n_components for m in fitted), default=1)),
+        padded_repair_count(max((m.local_width for m in fitted), default=1)),
+        padded_repair_count(max((m.basis_rank for m in fitted), default=1)),
     )
 
 
