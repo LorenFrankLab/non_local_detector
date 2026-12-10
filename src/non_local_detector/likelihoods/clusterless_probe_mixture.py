@@ -4087,12 +4087,24 @@ class _EMRun:
             outputs, expected, penalty = self._pending_e_step
             self._pending_e_step = None
             # With the statistics on the device only the log likelihoods
-            # are read back; otherwise the responsibilities too.
+            # are read back; otherwise the responsibilities too, without the
+            # skipped blocks and the padding components.
             host, expected_count = jax.device_get(
                 (
                     [out[:2] for out in outputs]
                     if self._device_statistics
-                    else outputs,
+                    else [
+                        (
+                            *out[:2],
+                            *(
+                                side[: layout.n_blocks[0], :, : template.n_components]
+                                for side in out[2:]
+                            ),
+                        )
+                        for out, layout, template in zip(
+                            outputs, self._layouts, self._templates, strict=True
+                        )
+                    ],
                     expected,
                 )
             )
@@ -4106,14 +4118,10 @@ class _EMRun:
                 self._e_step_statistics = self._host_statistics(
                     [
                         tuple(
-                            side.reshape(-1, side.shape[2])[
-                                : layout.n_spikes[0], : template.n_components
-                            ]
+                            side.reshape(-1, side.shape[2])[: layout.n_spikes[0]]
                             for side in out[2:]
                         )
-                        for out, layout, template in zip(
-                            host, self._layouts, self._templates, strict=True
-                        )
+                        for out, layout in zip(host, self._layouts, strict=True)
                     ]
                 )
             self._penalized_ll = spike_ll - float(expected_count) - penalty
