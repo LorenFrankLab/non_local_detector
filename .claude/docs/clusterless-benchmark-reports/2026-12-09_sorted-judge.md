@@ -78,3 +78,68 @@ For the RS58 KDE pair, the J4 variants also come out FEWER: −165 (first-half f
 - `out/select/` (likelihood choice)
 - `scripts/` (sjlib, sjudge, sselect, sjscore, sjcheck, sjpost, make_patched)
 - `run_all.sh`, `logs/run_all.log`
+
+
+# Follow-up: J4 on the supervised projection (2026-12-10)
+
+The curated-unit judge (J4) confirms the RS58 loss but not an SFA03 one. On RS58, pooled over folds 0/2/4, P1 drops supported content: net −64 [−92, −35] events against a seed churn of +4, labelled FEWER. Most of that loss is in fold 4, and D12 shows it too. On SFA03 J4 finds no difference, as the four clusterless judges did. Two of my pre-stated reproduction gates failed. I traced both to float-level effects, and neither changes any label; details below.
+
+**Symmetric results under J4** (curated units on the B shanks; lost / gained / net vs K64 and seed churn)
+
+| session | V | folds | lost V / S | gained V / S | net V [95%] / S | J4 label | clusterless labels (J1/J2/J2b/J3) |
+|---|---|---|---|---|---|---|---|
+| RS58 | P1 | pooled | 123 / 57 | 59 / 61 | −64 [−92, −35] / +4 | FEWER | FEWER ×4 (net −93 to −158) |
+| RS58 | P1 | fold 0 | 38 / 18 | 14 / 19 | −24 [−39, −8] / +1 | ND | ND, FEWER, ND, ND |
+| RS58 | P1 | fold 2 | 30 / 18 | 28 / 24 | −2 [−16, +13] / +6 | ND | ND ×4 |
+| RS58 | P1 | fold 4 | 55 / 21 | 17 / 18 | −38 [−58, −18] / −3 | FEWER | FEWER ×4 |
+| RS58 | D12 | fold 4 | 45 / 21 | 11 / 18 | −34 [−52, −17] / −3 | FEWER | FEWER ×4 |
+| SFA03 | P1 | pooled | 185 / 108 | 147 / 99 | −38 [−81, +5] / −9 | ND | ND ×4 |
+| SFA03 | P1 | folds 0 / 2 / 4 | | | −18 / −3 / −17 | ND each | mostly ND (J2 FEWER at fold 0) |
+
+The RS58 pooled FEWER holds under the judge fitted on each half of training (−70 and −75) and under the strict unit tier (−64). J4 counts only about half the lost events the clusterless judges count (123 vs 178–226), so its net loss is smaller.
+
+**J4 support rates of the event sets** (pooled; 95% block-bootstrap intervals)
+
+| set | RS58 P1 | SFA03 P1 | RS58 D12, fold 4 |
+|---|---|---|---|
+| (a) R events P1 drops | n=425, 28.9% [24.1, 33.7], partly | n=418, 44.3% [39.5, 49.1], partly | n=147, 30.6% [22.5, 38.5], partly |
+| (b) P1 events R lacks | n=145, 40.7% [32.0, 49.0], partly | n=291, 50.5% [44.5, 56.7], supported like the shared events | n=37, 29.7% [13.8, 44.2], not supported |
+| (c) R events both find | n=2395, 55.4% | n=2925, 53.9% | n=854, 50.0% |
+| all four clusterless judges support | 76.9% | 76.9% | 66.7% |
+| none of the four support | 13.5% | 20.4% | 16.2% |
+| chance (R / P1) | 2.1% / 2.3% | 10.6% / 10.4% | 1.5% / 1.9% |
+
+On RS58 fold 4 alone, (a) is 30.2% (n=182) and (b) is 35.4% (n=48).
+
+**Plain reading, by the rule I wrote before scoring**
+- **RS58:** the curated units confirm that P1 drops supported content.
+  - About 29% of the dropped K64 events are supported by J4. That is well above chance and the none-set, but closer to none than to the shared events.
+  - Events only P1 finds are supported somewhat more often (41%). But P1 drops three times as many events as it adds (425 vs 145), so the net is a loss.
+  - The loss sits mainly in fold 4 (sup8). Sup12 fixed at fold 4 (D12) shows most of it, and the events only D12 finds are not supported (30%, n=37). This matches the earlier clusterless diagnostic: the fold-4 loss is not specific to sup8.
+- **SFA03:** the curated units do not confirm a loss.
+  - Dropped events are 44% supported and P1-only events 50%. Both are close to the shared events (54%).
+  - This matches the clusterless "not shown" result.
+
+**Gates: two pre-stated reproduction gates failed**
+- **Re-decode reproduction: 0/14 cells pass.**
+  - Events are identical in all 14 cells.
+  - States differ from the stored decodes by 1.2–3.5e-5 against my 1e-5 limit. My re-decodes ran on CPU and the stored ones on GPU.
+  - Supports for J1–J3 agree within 1e-3 nats, except one cell (RS58 P1 fold 2, B = even shanks) at 1.9e-3 under J2 and 1.3e-3 under J2b.
+- **Lost/gained cross-check against the feature-space results: 8/12 cells match.**
+  - RS58 P1 pooled and D12 match exactly.
+  - On SFA03, gained is 3 lower than the stored result under every judge. I traced this to 4 SFA03 events whose stored support is +2e-8 to +8e-7 under all four judges at once, so it is float noise. Those events have essentially no evidence, and their sign flips between decodes.
+  - SFA03 J1 net is −50 here vs −47 stored; ND in both.
+- I did not change any tolerance. Your call whether to accept these as float-level differences.
+
+**Resources and constraints**
+- CPU only: 14 re-decodes of stored fits (about 105 s each, cores 64–67, nice 19, idle I/O), then 21 min of scoring. No GPU, nothing fitted, no package changes.
+- I started a fresh tmux session `sorted_judge` on breeze; the runner finished at 05:17 PST.
+- I appended Addendum 1 (the reading rule) to RULE.md at 04:45 PST, before any J4 number for these decoders. The original hash (0cef2757…) is recorded inside it, and RULE.sha256 now holds the hash of the whole file (92c9d0ef…).
+
+**Paths** (in `/cumulus/edeno/lowocc/benchmark/priors/sorted_judge/`)
+- `out/fs_tables.md` (full tables) and `out/fs_results.json`
+- `RULE.md` (Addendum 1 at the end) and `RULE.sha256`
+- `run_fs.sh` (runner), `scripts/fsjscore.py` (scorer)
+- `scripts/fsdiag_sfa03.py` and `scripts/fsdiag_sfa03_small.py` (the SFA03 mismatch diagnosis)
+- `out/dec_fs/<ds>/f<f>/<split>/` (re-decodes and saved posteriors)
+- `logs/run_fs.log` and the step logs in `logs/`
