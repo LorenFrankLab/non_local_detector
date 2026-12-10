@@ -72,3 +72,11 @@ seed 1748 of 2804. SFA03 pooled: R 2057 of 3343, P1 2021 of 3201, seed 2034 of 3
 
 Done; stage 2 is blocked by the rule. To rerun (finished steps are skipped; tables are recomputed):
 `ssh breeze 'tmux new -d -s feature_space2 "bash /cumulus/edeno/lowocc/benchmark/priors/feature_space/ext/scripts/run_all.sh"'`
+
+## Post hoc diagnostic (descriptive only; stage-1 verdict stands), RS58 fold 4
+
+sup12 fixed (D12) vs sup8 (the selected P1); same fold-4 projection, probe_l10 K=64, same decoder. Table: ext/out/diag_sup12_f4.md / .json.
+D12 - R ID +10.2 [+6.9, +13.7], RA +6.5 [+4.5, +8.4]; P1 - D12 ID -0.8 [-3.0, +1.0], RA -1.0 [-2.4, +0.4].
+Content vs R: D12 is FEWER under all 4 judges (J1 net -56 [-78, -34] vs seed -10); sup8 J1 -68 [-93, -44]. So the fold-4
+loss is mostly not specific to sup8: sup12 shows most of it (net -49 to -78 vs -62 to -95), sup8 adds ~20 more lost events.
+GPU 1241 s (0.34 h).
