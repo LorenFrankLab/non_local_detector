@@ -36,9 +36,11 @@ Limitations:
 from __future__ import annotations
 
 import os
+import threading
 import warnings
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal, NamedTuple, TypeAlias, cast
@@ -560,6 +562,22 @@ def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
         return list(pool.map(lambda args: function(*args), items))
 
 
+_ACCELERATOR_LOCK = threading.Lock()
+
+
+def _accelerator_turn() -> AbstractContextManager[Any]:
+    """Hold while a ``_map_in_threads`` task runs JAX work.
+
+    On a GPU, XLA records an executable's first runs as a CUDA graph by
+    capturing a stream, and device work issued from another thread meanwhile
+    invalidates the capture (``CUDA_ERROR_STREAM_CAPTURE_INVALIDATED``), so
+    tasks take turns on an accelerator. On the CPU they run concurrently.
+    """
+    if jax.default_backend() == "cpu":
+        return nullcontext()
+    return _ACCELERATOR_LOCK
+
+
 def fit_mark_mixture(
     marks: np.ndarray,
     weights: np.ndarray,
@@ -660,7 +678,7 @@ def fit_mark_mixture(
         covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
     # Zero-weight padding rows let fits of similar size share a compiled fit.
     n_padded = padded_sample_count(n_spikes)
-    with _float64_context():
+    with _accelerator_turn(), _float64_context():
         fit = _fit_variational_mixture(
             jnp.asarray(pad_rows(marks - mean_prior, n_padded)),
             jnp.asarray(pad_rows(weights, n_padded)),

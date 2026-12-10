@@ -76,6 +76,7 @@ from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
     MarkMixture,
+    _accelerator_turn,
     _map_in_threads,
     fit_mark_mixture,
 )
@@ -3672,7 +3673,7 @@ def _position_free_responsibilities_device(
     n_spikes = len(marks_whitened)
     block = min(_POSITION_FREE_BLOCK, max(n_spikes, 1))
     n_padded = -(-n_spikes // block) * block
-    with _float64_context():
+    with _accelerator_turn(), _float64_context():
         parameters = [
             jnp.asarray(value, dtype=jnp.float64)
             for value in (
