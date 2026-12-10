@@ -184,14 +184,11 @@ def _one_electrode_e_step(
             _electrode_e_step(
                 spikes,
                 parameters,
-                np.int32(0),
-                jnp.exp(jnp.asarray(cell_log_rates, jnp.float32)),
-                jnp.arange(mixture.n_components, dtype=jnp.int32)[None, :],
+                jnp.asarray(cell_log_rates, jnp.float32),
                 None,
                 all_full_support=mixture.all_full_support,
                 full_rank=full_rank,
                 tail_df=mixture.tail_df,
-                n_cells=None,
             )
         )
     n_comp = mixture.n_components
@@ -716,6 +713,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _e_step_batch,
         _e_step_block,
         _electrode_e_step,
+        _electrode_inputs,
         _ElectrodeEvents,
         _full_rank_projection,
         _orthonormal_bases,
@@ -801,6 +799,9 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 tail_df=None,
             )
         )
+        electrode_parameters, electrode_log_rates = _electrode_inputs(
+            parameters, rates, columns
+        )
     assert block_unscorable.sum() == 0
 
     for e, (mixture, values, ev) in enumerate(
@@ -864,26 +865,20 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             own_ll, own_unscorable, resp_l, resp_r = jax.device_get(
                 _electrode_e_step(
                     own_spikes,
-                    parameters,
-                    np.int32(e),
-                    rates,
-                    columns,
+                    electrode_parameters[e],
+                    electrode_log_rates[e],
                     None,
-                    n_cells=None,
                     **options,
                 )
             )
             statistics = jax.device_get(
                 _electrode_e_step(
                     own_spikes,
-                    parameters,
-                    np.int32(e),
-                    rates,
-                    columns,
+                    electrode_parameters[e],
+                    electrode_log_rates[e],
                     _device_count_layout(
                         _count_layout(ev, sample_cells, n_cells, n_rows), n_cells
                     ),
-                    n_cells=n_cells,
                     **options,
                 )
             )
@@ -1062,7 +1057,7 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
     original = cpm._electrode_e_step
 
     def counted(*args, **kwargs):
-        calls.append(args[5] is not None)  # with a count layout
+        calls.append(args[3] is not None)  # with a count layout
         return original(*args, **kwargs)
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)

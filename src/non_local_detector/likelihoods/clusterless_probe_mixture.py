@@ -1680,7 +1680,8 @@ def _spike_batch(
     layout : _BatchLayout
     """
     n_spikes = tuple(0 if values is None else len(values[0]) for values in electrodes)
-    block = min(_E_STEP_BLOCK, max(*n_spikes, 1))
+    # Rows per block, from sizes that batches of similar size share.
+    block = min(_E_STEP_BLOCK, _bucketed_size(max(*n_spikes, 1)))
     n_blocks = tuple(-(-n // block) for n in n_spikes)
     first_block = tuple(int(f) for f in np.cumsum((0, *n_blocks[:-1])))
     total_blocks = _bucketed_size(sum(n_blocks))
@@ -1793,8 +1794,7 @@ class _ScoringTerms(NamedTuple):
 def _scoring_terms(
     spikes: _SpikeBatch,
     parameters: _BatchParameters,
-    cell_rates: jax.Array,
-    columns: jax.Array,
+    log_rates: jax.Array,
     *,
     full_rank: tuple[bool, ...],
 ) -> _ScoringTerms:
@@ -1806,10 +1806,8 @@ def _scoring_terms(
         The batch's spikes (their centring points).
     parameters : _BatchParameters
         float64 mixtures.
-    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
-        float32 rate of every rate map in each position cell.
-    columns : jax.Array, shape (n_electrodes, n_components)
-        Rate map of each electrode's components.
+    log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
+        float32 log rate of each electrode's components in each position cell.
     full_rank : tuple of bool
         Whether each electrode's components span every channel with an
         orthonormal square basis and have no heavy tails, so its spikes are
@@ -1830,7 +1828,6 @@ def _scoring_terms(
     single = parameters._replace(
         **{name: getattr(parameters, name).astype(jnp.float32) for name in float_fields}
     )
-    log_rates = jnp.log(jnp.transpose(cell_rates[:, columns], (1, 0, 2)))
     projections = (
         jax.lax.map(
             lambda args: _full_rank_projection(*args),
@@ -1928,7 +1925,12 @@ def _e_step_batch(
         float32 share-weighted log intensity summed over each block's spikes.
     n_unscorable : jax.Array, shape (n_blocks,)
     """
-    terms = _scoring_terms(spikes, parameters, cell_rates, columns, full_rank=full_rank)
+    terms = _scoring_terms(
+        spikes,
+        parameters,
+        jnp.log(jnp.transpose(cell_rates[:, columns], (1, 0, 2))),
+        full_rank=full_rank,
+    )
 
     def one_block(index: jax.Array) -> tuple[jax.Array, jax.Array]:
         _, _, log_likelihood, n_unscorable = _score_block(
@@ -2884,44 +2886,67 @@ def _cell_counts_device(
     return counts[:n_cells], mass
 
 
-@partial(
-    jax.jit,
-    static_argnames=("all_full_support", "full_rank", "tail_df", "n_cells"),
-)
+@jax.jit
+def _electrode_inputs(
+    parameters: _BatchParameters, cell_rates: jax.Array, columns: jax.Array
+) -> tuple[tuple[_BatchParameters, ...], tuple[jax.Array, ...]]:
+    """Split a batch's mixtures and log rates into ``_electrode_e_step``'s inputs.
+
+    Parameters
+    ----------
+    parameters : _BatchParameters
+        float64 mixtures of the batch's electrodes.
+    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+        float32 rate of every rate map in each position cell.
+    columns : jax.Array, shape (n_electrodes, n_components)
+        Rate map of each electrode's components.
+
+    Returns
+    -------
+    parameters : tuple of _BatchParameters
+        Each electrode's mixture, a one-electrode batch.
+    log_rates : tuple of jax.Array, shape (n_cells, n_components)
+        Each electrode's float32 log rates.
+    """
+    n_electrodes = columns.shape[0]
+    return (
+        tuple(
+            jax.tree.map(lambda values, e=e: values[e : e + 1], parameters)
+            for e in range(n_electrodes)
+        ),
+        tuple(jnp.log(cell_rates[:, columns[e]]) for e in range(n_electrodes)),
+    )
+
+
+@partial(jax.jit, static_argnames=("all_full_support", "full_rank", "tail_df"))
 def _electrode_e_step(
     spikes: _SpikeBatch,
     parameters: _BatchParameters,
-    electrode: jax.Array,
-    cell_rates: jax.Array,
-    columns: jax.Array,
+    log_rates: jax.Array,
     layout: _CountLayout | None,
     *,
     all_full_support: bool,
     full_rank: bool,
     tail_df: float | None,
-    n_cells: int | None,
 ) -> tuple[jax.Array, ...]:
     """Exact split-position E-step of one electrode, in one compiled call.
 
     Call inside ``_float64_context()``. Scores the electrode's blocks
-    (``_score_block``) with its mixture, entry ``electrode`` of a batch's
-    stacked ``parameters``. With a count ``layout``, the responsibilities
-    stay in the call: it returns the M-step's statistics instead, the
-    two-pass mark moments (``_block_moments``) and the float64 position-cell
-    counts and masses (``_cell_counts_device``).
+    (``_score_block``). With a count ``layout``, the responsibilities stay
+    in the call: it returns the M-step's statistics instead, the two-pass
+    mark moments (``_block_moments``) and the float64 position-cell counts
+    and masses (``_cell_counts_device``). The inputs are the electrode's
+    own (``_electrode_inputs``), so electrodes of one shape share the
+    compiled call whatever their batch.
 
     Parameters
     ----------
     spikes : _SpikeBatch
         The electrode's spikes, a one-electrode batch.
     parameters : _BatchParameters
-        float64 mixtures of the electrode's batch.
-    electrode : jax.Array, shape ()
-        int32 index of the electrode in ``parameters`` and ``columns``.
-    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
-        float32 rate of every rate map in each position cell.
-    columns : jax.Array, shape (n_batch_electrodes, n_components)
-        Rate map of each batch electrode's components.
+        The electrode's float64 mixture, a one-electrode batch.
+    log_rates : jax.Array, shape (n_cells, n_components)
+        float32 log rate of each component in each position cell.
     layout : _CountLayout or None
         The electrode's count layout, ``n_blocks * block`` rows; None to
         return the responsibilities.
@@ -2931,8 +2956,6 @@ def _electrode_e_step(
         As in ``_scoring_terms``.
     tail_df : float or None
         Heavy-tail degrees of freedom of the components.
-    n_cells : int or None
-        Number of position cells (with a ``layout``).
 
     Returns
     -------
@@ -2949,14 +2972,7 @@ def _electrode_e_step(
     moments : 4 jax.Array
         With a ``layout``: as ``_block_moments``.
     """
-    single = jax.tree.map(lambda values: values[electrode][None], parameters)
-    terms = _scoring_terms(
-        spikes,
-        single,
-        cell_rates,
-        columns[electrode][None],
-        full_rank=(full_rank,),
-    )
+    terms = _scoring_terms(spikes, parameters, log_rates[None], full_rank=(full_rank,))
     resp_left, resp_right, log_likelihood, n_unscorable = jax.lax.map(
         lambda index: _score_block(
             spikes,
@@ -2981,7 +2997,7 @@ def _electrode_e_step(
         resp_left.reshape(-1, n_components),
         resp_right.reshape(-1, n_components),
         layout,
-        n_cells=cast(int, n_cells),
+        n_cells=log_rates.shape[0],
     )
     return log_likelihood, n_unscorable, counts, mass, *moments
 
@@ -3776,30 +3792,23 @@ class _EMRun:
                     if batch.count_layouts is not None and self._device_statistics
                     else (None,) * len(batch.fit_indices)
                 )
-                for position, (fit_idx, spikes, flag, count_layout) in enumerate(
-                    zip(
-                        batch.fit_indices,
-                        batch.spikes,
-                        flags,
-                        count_layouts,
-                        strict=True,
-                    )
+                electrode_parameters, log_rates = _electrode_inputs(
+                    batch_parameters, self.cell_rates, batch.columns
+                )
+                for fit_idx, *inputs, flag in zip(
+                    batch.fit_indices,
+                    batch.spikes,
+                    electrode_parameters,
+                    log_rates,
+                    count_layouts,
+                    flags,
+                    strict=True,
                 ):
                     outputs[fit_idx] = _electrode_e_step(
-                        spikes,
-                        batch_parameters,
-                        np.int32(position),
-                        self.cell_rates,
-                        batch.columns,
-                        count_layout,
+                        *inputs,
                         all_full_support=batch.all_full_support,
                         full_rank=flag,
                         tail_df=batch.tail_df,
-                        n_cells=(
-                            None
-                            if count_layout is None
-                            else self.prepared.n_position_cells
-                        ),
                     )
             expected = _expected_count(self.cell_rates, self._cell_exposure)
         if self._device_statistics:
