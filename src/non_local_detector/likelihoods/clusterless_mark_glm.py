@@ -51,11 +51,6 @@ import numpy as np
 from numpy.typing import ArrayLike
 from scipy.special import logsumexp
 from sklearn.cluster import KMeans  # type: ignore[import-untyped]
-
-# Private, but scikit-learn has no public way to build the controller it caches.
-from sklearn.utils.parallel import (  # type: ignore[import-untyped]
-    _get_threadpool_controller,
-)
 from threadpoolctl import threadpool_limits
 
 from non_local_detector._warnings import user_stacklevel
@@ -567,6 +562,13 @@ def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
         if hasattr(os, "sched_getaffinity")
         else os.cpu_count() or 1
     )
+    # Private, but scikit-learn has no public way to build the controller it
+    # caches. Imported here so that its removal breaks only threaded fits,
+    # not importing the package.
+    from sklearn.utils.parallel import (  # type: ignore[import-untyped]
+        _get_threadpool_controller,
+    )
+
     _get_threadpool_controller()
     with (
         threadpool_limits(limits=1, user_api="blas"),
