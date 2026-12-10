@@ -602,7 +602,9 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     float64 host M-step up to float32 rounding: same weights, means and
     covariances with the same variance floor (1 for whitened marks, otherwise
     ``mark_reg_covar``, which binds here), components in their own support
-    order, and a component left without mass keeps its previous parameters."""
+    order, and a component left without mass keeps its previous parameters.
+    The bases are orthonormal to float64 rounding, so they pass the
+    full-rank E-step's check."""
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -671,7 +673,7 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
         return jnp.asarray(padded.reshape(n_blocks, layout.block, n_comp))
 
     with _float64_context():
-        updated, mass, _ = _m_step_batch(
+        updated, mass, orthonormal = _m_step_batch(
             [_electrode_moments(spikes, blocked(resp_l), blocked(resp_r))],
             _batch_parameters([previous], n_comp),
             jnp.asarray([variance_floor], dtype=jnp.float64),
@@ -692,6 +694,9 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     # The massless component keeps its previous parameters.
     np.testing.assert_array_equal(got.means[-1], previous.means[-1])
     np.testing.assert_array_equal(got.basis[-1], previous.basis[-1])
+    gram = np.einsum("kcr,kcs->krs", got.basis, got.basis)
+    assert np.max(np.abs(gram - np.eye(n_ch))) <= 1e-12
+    assert bool(np.asarray(orthonormal)[0])
 
 
 def test_batched_e_step_matches_a_per_electrode_reference():
@@ -1069,7 +1074,8 @@ def test_device_position_free_responsibilities_match_the_host(
 def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_length):
     """With the M-step statistics computed on the device (forced here on the
     CPU), EM follows the host EM up to the float32 rounding of the device
-    mark M-step, with or without the rate-map smoothness prior."""
+    mark M-step, with or without the rate-map smoothness prior, and every
+    E-step, after a device M-step too, uses the full-rank densities."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)
@@ -1095,15 +1101,16 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
     original = cpm._electrode_e_step
 
     def counted(*args, **kwargs):
-        calls.append(args[3] is not None)  # with a count layout
+        # With a count layout, and scored by the full-rank densities.
+        calls.append((args[3] is not None, kwargs["full_rank"] and bool(args[4])))
         return original(*args, **kwargs)
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
     monkeypatch.setattr(cpm, "_electrode_e_step", counted)
     device = fit()
     # One call per electrode and E-step (iteration 0 and five more), each
-    # computing the M-step's statistics.
-    assert calls == [True] * (6 * len(marks))
+    # computing the M-step's statistics with the full-rank densities.
+    assert calls == [(True, True)] * (6 * len(marks))
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],

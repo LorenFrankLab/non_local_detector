@@ -2295,8 +2295,11 @@ def _m_step_batch(
     electrode's ``variance_floor``, basis columns by descending eigenvalue,
     rows in the component's support order); a component without mass keeps
     its previous parameters. The residual variances become 1, as on the
-    host. The values are the float64 ones the host M-step computes from the
-    same float32 moments.
+    host. The float32 eigenvectors are orthonormal only to about 1e-6, so
+    each basis is re-orthonormalized in float64 (QR, columns keeping their
+    orientation), which moves its entries by about that much and lets the
+    E-step use the full-rank densities. Otherwise the values are the
+    float64 ones the host M-step computes from the same float32 moments.
 
     Parameters
     ----------
@@ -2329,6 +2332,10 @@ def _m_step_batch(
     rows = jnp.take_along_axis(
         eigenvectors.astype(jnp.float64), support[..., :, None], axis=-2
     )
+    q, r = jnp.linalg.qr(jnp.take_along_axis(rows, order[..., None, :], axis=-1))
+    # Q R with R's diagonal positive: each column keeps its eigenvector's sign.
+    sign = jnp.where(jnp.diagonal(r, axis1=-2, axis2=-1) < 0, -1.0, 1.0)
+    basis = q * sign[..., None, :]
     has_mass = (mass.astype(jnp.float64) > _MIN_RESPONSIBILITY_MASS)[..., None]
     updated = parameters._replace(
         means=jnp.where(
@@ -2336,11 +2343,7 @@ def _m_step_batch(
             jnp.take_along_axis(means.astype(jnp.float64), support, axis=-1),
             parameters.means,
         ),
-        basis=jnp.where(
-            has_mass[..., None],
-            jnp.take_along_axis(rows, order[..., None, :], axis=-1),
-            parameters.basis,
-        ),
+        basis=jnp.where(has_mass[..., None], basis, parameters.basis),
         basis_variances=jnp.where(
             has_mass,
             jnp.take_along_axis(floored, order, axis=-1),
