@@ -2857,7 +2857,9 @@ class _CountLayout(NamedTuple):
     A block's entries are its rows' left sides followed by their right
     sides, ordered by position cell (stably), so each cell's entries form
     one run; entries outside the support, and padding, are in a run of the
-    spare cell ``n_cells``.
+    spare cell ``n_cells``. Each entry writes one row of the counts: a real
+    cell's run sum from the entry that ends the run, every other entry to a
+    spare row of its own, so a block's rows are distinct.
     """
 
     # (n_blocks, 2 block) int32 entry at each sorted position: row r's left
@@ -2867,8 +2869,8 @@ class _CountLayout(NamedTuple):
     weight: jax.Array
     # (n_blocks, 2 block) bool whether a sorted entry starts its cell's run
     run_start: jax.Array
-    # (n_blocks, 2 block) int32 cell of the run a sorted entry ends, n_cells
-    # for an entry that ends none
+    # (n_blocks, 2 block) int32 counts row a sorted entry writes: the real
+    # cell whose run it ends, else n_cells plus its sorted position
     run_cell: jax.Array
     share_left: jax.Array  # (n_blocks, block) float64 left share
     share_right: jax.Array
@@ -2942,7 +2944,14 @@ def _count_layout(
             dtype=jnp.float64,
         ),
         run_start=jnp.asarray(run_start),
-        run_cell=jnp.asarray(np.where(run_end, sorted_cells, n_cells), dtype=jnp.int32),
+        run_cell=jnp.asarray(
+            np.where(
+                run_end & (sorted_cells < n_cells),
+                sorted_cells,
+                n_cells + np.arange(cells.shape[1]),
+            ),
+            dtype=jnp.int32,
+        ),
         share_left=shares(events.left_share),
         share_right=shares(events.right_share),
     )
@@ -2967,8 +2976,8 @@ def _add_block_counts(
     ----------
     sums : tuple of jax.Array
         ``(cell_counts, mass)`` so far: float64 counts, shape
-        (n_cells + 1, n_components), the last row a spare, and masses, shape
-        (n_components,).
+        (n_cells + 2 block, n_components), the rows past ``n_cells`` spares,
+        and masses, shape (n_components,).
     resp_left, resp_right : jax.Array, shape (block, n_components)
         float32 responsibilities of the block's rows, padded rows included.
     layout : _CountLayout
@@ -3004,9 +3013,10 @@ def _add_block_counts(
     run_sums, _ = jax.lax.associative_scan(
         add_within_runs, (entries, layout.run_start[index])
     )
-    # Each real cell ends one run; the other entries write to the spare row.
+    # Each real cell ends one run; the other entries write to spare rows of
+    # their own: on a GPU a scatter that repeats a row is far slower.
     cells = layout.run_cell[index]
-    counts = counts.at[cells].set(counts[cells] + run_sums)
+    counts = counts.at[cells].set(counts[cells] + run_sums, unique_indices=True)
     mass = (
         mass
         + jnp.matmul(layout.share_left[index], resp_left, precision=highest)
@@ -3123,7 +3133,7 @@ def _electrode_e_step(
         ()
         if layout is None
         else (
-            jnp.zeros((n_cells + 1, n_components), jnp.float64),
+            jnp.zeros((n_cells + layout.run_cell.shape[1], n_components), jnp.float64),
             jnp.zeros(n_components, jnp.float64),
         )
     )

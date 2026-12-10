@@ -1002,8 +1002,11 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
 
     with _float64_context():
         layout = _count_layout(events, sample_cells, n_cells, n_blocks, block)
+        # The scatter is told its rows are distinct: each block's must be.
+        for rows in np.asarray(layout.run_cell):
+            assert np.unique(rows).size == rows.size
         sums = (
-            jnp.zeros((n_cells + 1, n_comp), jnp.float64),
+            jnp.zeros((n_cells + 2 * block, n_comp), jnp.float64),
             jnp.zeros(n_comp, jnp.float64),
         )
         add = jax.jit(_add_block_counts)
