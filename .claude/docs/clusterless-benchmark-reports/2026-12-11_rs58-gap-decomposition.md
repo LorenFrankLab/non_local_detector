@@ -365,9 +365,164 @@ Other measurements on the confirmation sessions (descriptive, no rule):
     (194 s). It resembles SFA03's sg3 burst.
   - On the other sessions the extremes are single spikes at low-occupancy positions (0.1–4.5 s) with about 1–6
     effective KDE neighbours, often at high speed.
-  - KDE identity for the worst spikes clusters at −80 to −83 nats on three sessions (SFA03, SC104, IM-1994). That looks like a floor in the
-    KDE's evaluation, not a property of the marks (unverified).
+  - KDE identity for the worst spikes clusters at −80 to −83 nats on three sessions (SFA03, SC104, IM-1994). These
+    spikes sit on or just above the package's background floor, but the floor is not a clip on identity (checked post hoc, see
+    (d3)).
   - Typical spikes have thousands of neighbours and both identities near 0.
+
+## (d) Part 2, item 1: evidence at the competing positions (H7)
+
+**Summary.**
+- **Remote claims follow the claiming model's evidence for remote positions.** On the development pair, in rows
+  where only one decoder claims a remote position, that model's 100 ms window evidence puts more weight on remote
+  bins than the other model's, in 8 of 8 cells. This includes SFA03's mixture-only remote claims, which part 1
+  could not explain (a4).
+- **Whether the KDE or the mixture lets remote bins compete more is session-dependent.** It does not follow the
+  tracked-position deficit as predicted: the frozen check passed 13 of 21.
+- **The robust confirmation-session result is per spike.** The KDE's single-spike evidence is closer to its best
+  remote competitor than the mixture's on 7 of 7 sessions.
+- **Over 100 ms windows the direction splits by recording.**
+  - The KDE is less often beaten by a remote bin, and less often remote-dominated, on SFA03 and SC104.
+  - It is more often remote-dominated on IM-1994 (+0.35) and, less clearly, on IM-1871, RS45 and RS58.
+
+**Method.**
+- `encbreak.py --margins` keeps, per spike and per model, two quantities over visited bins:
+  - the rank of the tracked bin and its margin over the best other bin;
+  - the margin over the best bin farther than 20 cm from the tracked position.
+  - Both use the spike's log intensity `nl` and its identity part `nl − log Λ`.
+- It also stores per-row sums of `nl` per electrode, so any electrode group's position evidence can be composed.
+- `margbreak.py` sums each group's evidence `S(r, b) = Σ_spikes nl − dt Σ_e Λ_e(b)` over windows of 1, 10 and 50
+  rows (2, 20 and 100 ms). It compares the window sum along the tracked trajectory with every bin. Per window:
+  - **P(far wins):** some bin more than 20 cm from the window centre beats the trajectory.
+  - **far mass:** the share of the window's flat-prior posterior on those bins.
+  - **far-dominated:** far mass > 0.5.
+- Running windows only (centre row > 4 cm/s, all rows observed and tracked); 10 s block intervals.
+- The development decodes' decoder groups are the judging-v2 splits: on SFA03, 6 + 6 of 14 shanks.
+- Checks: `nlx` matches part 1 exactly (RS58 e0, 1034 spikes). On single-spike rows the stored row sum equals the
+  spike's `nl` to 2e-6.
+
+### d1. The bridge, redone with competing-position evidence (development pair, post hoc)
+
+Mean far mass of the 100 ms window evidence, decoder group of each split. The KDE column is the inner-tuned KDE that
+produced the class labels.
+
+| session, split | class (share of running rows) | mixture | inner-tuned KDE |
+|---|---|---|---|
+| RS58 AB | KDE remote only (20%) | 0.16 | **0.57** |
+| | mixture remote only (5%) | **0.37** | 0.21 |
+| | near (57%) | 0.07 | 0.12 |
+| | both Local (9%) | 0.03 | 0.07 |
+| RS58 BA | KDE remote only (11%) | 0.15 | **0.45** |
+| | mixture remote only (9%) | **0.44** | 0.14 |
+| SFA03 AB | KDE remote only (4%) | 0.36 | **0.48** |
+| | mixture remote only (7%) | **0.34** | 0.13 |
+| | near (61%) | 0.04 | 0.03 |
+| | both Local (26%) | 0.10 | 0.08 |
+| SFA03 BA | KDE remote only (5%) | 0.10 | **0.26** |
+| | mixture remote only (10%) | **0.44** | 0.19 |
+
+- **The claiming model's own evidence favours remote bins, in every cell.** The benchmark KDE's evidence gives the
+  same 8 of 8. The HMM does not invent the remote claims; each model's 100 ms evidence already points there.
+- **On SFA03 this is what a4 missed.** Where the mixture alone claims a remote position, its evidence for the true
+  position is as good as the KDE's (a4), but its evidence for remote positions is higher (0.34–0.44 against
+  0.13–0.19).
+- **Session totals follow the judged sign on both sessions.** Far-dominated windows, all electrodes, 100 ms:
+  - RS58: mixture 0.067, benchmark KDE 0.091, tuned KDE 0.113. Tuned minus mixture is +0.13 [0.07, 0.19] on the AB
+    decoder group (which had 20% KDE-only remote rows) and +0.02 [−0.04, 0.09] on BA.
+  - SFA03: mixture 0.054, both KDEs 0.017. The difference is −0.037 [−0.055, −0.017].
+  - The judged gap has the same sign on both sessions: mixture ahead on RS58, not on SFA03. With two sessions this
+    is a hypothesis, not a demonstration.
+- **The KDE is sharper where it is right.** Its trajectory beats every far bin more often (benchmark KDE, P(far
+  wins) RS58 0.35 against 0.47; SFA03 0.15 against 0.42). Its median far margin per spike is also closer to 0. Its remote-dominated
+  windows are therefore fewer but more confident. The two measures (any far bin wins vs posterior mass) can disagree,
+  as on RS58.
+
+### d2. Confirmation sessions: the frozen H7 check
+
+The predictions, with pass rules, were written to `AGENT_REPORT.md` at 12:36 PST, before any confirmation margins
+output existed. They are based on the development pair only. The run used `run_marg_conf.sh` once, unchanged, and
+`predcheck_h7.py`.
+
+| prediction | rule | SC104 | IM-1871 | RS45 | IM-1994 | j16 |
+|---|---|---|---|---|---|---|
+| Q1 KDE sharper over 100 ms | P(far wins) KDE − mixture, interval below 0 | **pass** −0.27 [−0.32, −0.23] | fail −0.01 [−0.08, 0.05] | fail −0.03 [−0.06, 0.01] | **fail +0.21** [0.16, 0.25] | fail −0.00 [−0.08, 0.08] |
+| Q2 KDE sharper per spike | median far margin per spike, KDE > mixture | pass −0.98 > −1.45 | pass −0.95 > −1.82 | pass −0.84 > −1.26 | pass −0.58 > −1.18 | pass −1.27 > −1.55 |
+| Q3 far dominance follows the tracked-position deficit (KDE identity < 0 on all five, so KDE more far-dominated) | sign of far-dominated KDE − mixture, 100 ms | **fail −0.037** [−0.063, −0.014] | pass +0.051 [−0.005, 0.098] | pass +0.038 [−0.006, 0.087] | pass **+0.354** [0.293, 0.418] | pass +0.008 [−0.084, 0.126] |
+| Q4 the same at 20 ms | as Q3 | fail −0.110 | pass +0.017 | pass +0.029 | pass +0.148 | fail −0.081 |
+| **passed** | | 2/4 | 3/4 | 3/4 | 3/4 | 2/4 |
+
+- **Q5 (dose-response):** Spearman over the 7 sessions of the part-1 identity difference per spike against the
+  far-dominated difference is +0.46. The rule was ≥ +0.5: fail.
+- **Total: 13 of 21.**
+- **What held: per-spike sharpness (Q2, 5/5).** A single spike's evidence for the true position is closer to its
+  best remote competitor under the KDE on every session. The KDE's narrow kernels make single spikes more decisive.
+- **What did not hold: the session-level window measures.**
+  - SC104 behaves like SFA03: the KDE is less remote-dominated, although its identity at the true position is
+    negative (−0.072 per spike).
+  - IM-1994 is the opposite extreme. The KDE is remote-dominated in 55% of 100 ms windows against 20% for the
+    mixture, and is more often beaten by a remote bin (+0.21).
+  - IM-1871, RS45 and j16 lean towards the KDE being more remote-dominated, but their intervals include 0.
+  - The tracked-position deficit alone does not set the sign (Q3, Q5).
+- **No recording property separates the sessions cleanly.**
+  - The two sessions where the KDE is clearly better at excluding remote positions, SFA03 and SC104, are 32-channel
+    shank sessions.
+  - So are RS58 and RS45, which lean the other way.
+  - The clearest opposite case, IM-1994, has the most channels (48), the lowest noise correlation (0.13), the
+    highest spike rate and the largest tracked-position gap.
+  - Which property matters is a question for part 3.
+- **Halves (descriptive).**
+  - IM-1994: both halves more KDE-dominated (+0.17, +0.34).
+  - SC104: both halves less (−0.05, −0.07).
+  - RS45: one half +0.09 [0.03, 0.16], the other +0.00.
+
+### d3. The −80 to −83 nats KDE identities: the background floor, not a clip on identity (post hoc)
+
+The package snapshot of the KDE fits is `/cumulus/edeno/lowocc/pr271/wfprobe/pkg/src` (commit cbbca2c7; line
+numbers are from that snapshot).
+- `likelihoods/common/numerics.py:7` `EPS = 1e-15`; `:10` `LOG_EPS = np.log(EPS)`; `:13`
+  `RATE_REFERENCE_SECONDS = 0.002`; `:16` `LOG_RATE_EPS_HZ`; `:19` `RATE_EPS_HZ` (5e-13 Hz).
+- The KDE predict passes `log_background_floor=LOG_EPS` (`likelihoods/clusterless_kde.py:2340`, in its per-2-ms
+  units). The mixture, GMM and mark GLM pass `LOG_RATE_EPS_HZ` (e.g. `clusterless_probe_mixture.py:4181`). Both
+  give the same floor in Hz.
+- `background_log_intensity` (`likelihoods/mark_reference.py:263`) returns `log_rate + reference.log_density(marks)`.
+- Each spike's term is `jnp.logaddexp(log_joint, log_background[:, None])` (`clusterless_kde.py:651`, in
+  `_supported_spike_terms`).
+
+Measured (`scripts/floorcheck.py`, `floorshare.py` → `out/enc/floorcheck.txt`):
+- **The worst spikes are on or just above the floor.** Take the six worst KDE spikes of each of five sessions. The
+  KDE's log intensity at the tracked bin minus `log q(m)` equals `log(5e-13 Hz)` = −28.32 (±0.05) in 25 of 30. The
+  other five are 2–6 nats above it, including SFA03's two −80.8 spikes. None is below it.
+- **The floor does not set the identity value.** Identity is then `log(5e-13) − log Λ(x*) − [ref − log q(m)] +
+  log ΣπΛ`, so its value depends on how typical the mark is elsewhere (`ref − log q(m)` from +19 to +59 nats). The
+  −80 to −83 cluster is four spikes whose marks are typical elsewhere (SC104 and IM-1994 on the floor, SFA03's two
+  just above it), not a constant clip.
+- **Few spikes sit on the floor.** On the KDE, 0.006–0.054% of running spikes do, carrying 1–12% of the identity
+  difference (12% SFA03, 10% j16, ≤ 4% elsewhere).
+- **The rest of the tail is real density.** The KDE identity < −5 tail is 0.25–1.4% of spikes, almost all above the
+  floor.
+- **The mixture is on the floor only for marks atypical everywhere**, where it is also on the floor at the
+  competing bins. Identity is then ≈ 0, which is why the mixture has no tail.
+- **So the floor is a numerical minimum-density guard (β = 5e-13 Hz × q(m)), not a modelled background.** It caps
+  the KDE's per-spike downside only near −80 nats. Part-2 item 4 (a defensive background of realistic size) is the
+  modelled version.
+
+### d4. What this changes for part 2
+
+1. **Score candidate settings on competing-position evidence, not on tracked-position identity.**
+   - The tracked-position gap is a poor guide: tuning closed 60% of it and little of the judged gap (b3).
+   - The windowed far-dominance measure tracked the judged sign on both development sessions.
+   - But it rests on two sessions, and the confirmation sessions show its direction is recording-dependent.
+   - New first step, before the adaptive-bandwidth GPU work: run judging-v2-style decodes on SC104 and IM-1994,
+     the two confirmation extremes (GPU; needs approval). They test whether far dominance predicts the judged
+     sign beyond the development pair. If it does, it becomes a cheap CPU screen for items 2–5.
+2. **Adaptive mark bandwidth (item 2) stays, with a sharper target.** The KDE's per-spike decisiveness (Q2) is an
+   asset; its failure is a minority of windows where the evidence is confidently remote (IM-1994, RS58's AB group).
+   The setting should widen kernels only in thin neighbourhoods and keep them narrow elsewhere.
+3. **The defensive background (item 4) moves up.** The present floor (5e-13 Hz) does nothing in practice (d3). A
+   realistic β·q(m) bounds exactly the confident-remote spikes, and it is one parameter. It can be screened on CPU
+   with the stored row sums: add `log(1 + β q / λ)` per spike before composing windows. That requires the per-spike
+   `nl` rows, which are not stored; storing them for the development pair is about 0.7 GB per model.
+4. Items 3 (training subsample) and 5 (mark dimension) are unchanged.
 
 ## Generalization: which recording properties go with the gap
 
@@ -412,7 +567,8 @@ The dimension of the mark space (1-D vs 2-D environment) cannot be separated her
 
 ## Hypotheses and part-2 tests, in priority order
 
-1. **H7 (new): the judged gap is decided by evidence at the competing positions.** The tuned KDE closes most of the
+1. **H7 (new): the judged gap is decided by evidence at the competing positions.** Done as part-2 item 1; see (d)
+   for results and the revised order. The tuned KDE closes most of the
    true-position gap but little of the judged gap (b3), and SFA03's mixture remote claims happen with good
    true-position evidence (a4).
    - Test: extend `encbreak.py` to keep, per spike, the identity at the decoded non-local MAP and the rank of the true
