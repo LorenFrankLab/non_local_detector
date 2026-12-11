@@ -113,7 +113,7 @@ These constraints are fixed, with their reasons:
 **Evaluation:**
 
 - clean scores as in the protocol;
-- the stress harness drift at 5/10/20 µm, as stressed minus clean of the same fit, on folds 0/2/4;
+- the stress harness drift at 5/10/20 µm under both `drift` (end contact replaced by noise, a pessimistic bound) and `driftc` (end contact keeps its own signal, an optimistic bound), as stressed minus clean of the same fit, on folds 0/2/4;
 - Track S's real early→late split once it is available.
 
 Check what the term does to separation: how often a component's best competitor changes for training spikes.
