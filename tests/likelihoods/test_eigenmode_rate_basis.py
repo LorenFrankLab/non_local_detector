@@ -104,9 +104,8 @@ def _fit(u_arena, rate_map_basis, **kwargs):
         weights=u_arena["counts"][0],
         minlength=prepared.n_position_cells,
     )[np.newaxis]
-    coefficients, rates = sorted_spikes_glm.fit_prepared_rate_maps(
-        prepared, cell_counts
-    )
+    coefficients = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    rates = glm_rates(prepared.emission_predict_matrix, coefficients)
     return prepared.emission_design_info, coefficients, rates
 
 

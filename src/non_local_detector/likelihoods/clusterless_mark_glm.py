@@ -932,10 +932,10 @@ def fit_clusterless_mark_glm_encoding_model(
         rate_caps : list of np.ndarray or None
             Per electrode, shape (n_components,): each component's largest
             fitted rate in Hz over the fit's training positions, the position
-            cells whose samples' weights sum to at least half a sample. Every
-            rate the model reports is clamped at it, so a map does not
-            extrapolate above the range its data reached where the animal
-            never went.
+            cells whose samples' weights sum to at least half the largest
+            sample weight. Every rate the model reports is clamped at it, so a
+            map does not extrapolate above the range its data reached where
+            the animal never went.
         summed_ground_process_intensity : jax.Array, shape (n_interior_bins,)
             Sum of every component's (clamped) rate, in Hz.
         mean_rates : jax.Array, shape (n_electrodes,)
@@ -1093,17 +1093,21 @@ def fit_clusterless_mark_glm_encoding_model(
         sample_weights=weights[support.indices],
     )
     emission_design_info = prepared.emission_design_info
-    coefficients, interior_rates = fit_prepared_rate_maps(
+    device_coefficients = fit_prepared_rate_maps(
         prepared, event_counts(prepared.sample_cells, prepared.n_position_cells)
     )
     # Each map is clamped at its largest rate over the training positions, so
     # no map extrapolates above it where the fit had no data.
     caps = training_rate_caps(
-        glm_rates(prepared.emission_design_matrix, coefficients),
+        glm_rates(prepared.emission_design_matrix, device_coefficients),
         prepared.cell_weight,
     )
-    coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
-    interior_rates = np.asarray(capped_rates(interior_rates, caps))  # type: ignore[assignment]  # name reused for the host copy
+    interior_rates = np.asarray(
+        capped_rates(
+            glm_rates(prepared.emission_predict_matrix, device_coefficients), caps
+        )
+    )
+    coefficients = np.asarray(device_coefficients)
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
     rate_caps: list[np.ndarray | None] = []

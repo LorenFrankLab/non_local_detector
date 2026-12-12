@@ -2443,8 +2443,9 @@ class PreparedRateMapBasis:
     cell_exposure : np.ndarray, shape (n_position_cells,)
         Weighted exposure summed into each position cell, in seconds.
     cell_weight : np.ndarray, shape (n_position_cells,)
-        Summed weight of each position cell's samples that have exposure
-        (dimensionless; the number of those samples when all weights are 1).
+        Summed weight of each position cell's samples that have exposure, in
+        units of the largest such sample's weight (the number of those samples
+        when all weights are equal).
     emission_design_matrix : jax.Array, shape (n_fit_rows, n_coefficients)
         Spline design evaluated at each occupied position cell (or interior bin
         centers when exposure is empty).
@@ -2575,7 +2576,8 @@ def prepare_rate_map_basis(
         for the spline basis.
     sample_weights : np.ndarray, shape (n_samples,), optional
         Dimensionless weight of each sample, the factor of ``exposure`` that
-        is not time. By default None: 1 for every sample.
+        is not time; only its ratios matter. By default None: 1 for every
+        sample.
 
     Returns
     -------
@@ -2651,13 +2653,17 @@ def prepare_rate_map_basis(
         cell_exposure: np.ndarray = np.bincount(
             sample_cells, weights=exposure, minlength=n_position_cells
         )
-        cell_weight: np.ndarray = np.bincount(
-            sample_cells,
-            weights=np.where(
-                exposure > 0, 1.0 if sample_weights is None else sample_weights, 0.0
-            ),
-            minlength=n_position_cells,
+        exposed_weight = np.where(
+            exposure > 0, 1.0 if sample_weights is None else sample_weights, 0.0
         )
+        cell_weight: np.ndarray = np.bincount(
+            sample_cells, weights=exposed_weight, minlength=n_position_cells
+        )
+        # In units of the largest sample weight, so that multiplying every
+        # weight by one constant changes no cell's weight.
+        largest_weight = exposed_weight.max(initial=0.0)
+        if largest_weight > 0:
+            cell_weight = cell_weight / largest_weight
         weight = np.where(cell_exposure[sample_cells] > 0, exposure, 1.0)
         weight_sum = np.bincount(
             sample_cells, weights=weight, minlength=n_position_cells
@@ -2758,7 +2764,7 @@ def fit_prepared_rate_maps(
     initial_coefficients: np.ndarray | jax.Array | None = None,
     max_steps: int | None = None,
     warn_on_nonconvergence: bool = True,
-) -> tuple[jax.Array, jax.Array]:
+) -> jax.Array:
     """Fit penalized Poisson GLM rate maps on a cached ``PreparedRateMapBasis``.
 
     Parameters
@@ -2777,12 +2783,12 @@ def fit_prepared_rate_maps(
     Returns
     -------
     coefficients : jax.Array, shape (n_maps, n_coefficients)
-        Fitted coefficients.
-    interior_rates : jax.Array, shape (n_interior_bins, n_maps)
-        Floored rates in Hz at the interior bin centers.
+        Fitted coefficients. ``glm_rates`` gives their rates: at the interior
+        bin centers with ``prepared.emission_predict_matrix``, at the
+        position cells with ``prepared.emission_design_matrix``.
     """
     # prepare_rate_map_basis checked the penalty matrix once.
-    coefficients = _fit_poisson_regressions(
+    return _fit_poisson_regressions(
         prepared.emission_design_matrix,
         cell_event_counts,
         prepared.cell_exposure,
@@ -2793,15 +2799,15 @@ def fit_prepared_rate_maps(
         max_steps=max_steps,
         warn_on_nonconvergence=warn_on_nonconvergence,
     )
-    interior_rates = glm_rates(prepared.emission_predict_matrix, coefficients)
-    return coefficients, interior_rates
 
 
 # A position cell counts as a training position for the rate caps when its
-# samples' weights sum to at least this: half of one sample. Every cell of an
-# unweighted or 0/1-masked fit that has exposure passes, while a cell seen only
-# at near-zero weight (as a posterior-weighted refit gives cells the state was
-# rarely assigned to) does not, since the fit had effectively no data there.
+# samples' weights sum to at least this fraction of the fit's largest sample
+# weight: half of one full-weight sample. Every cell of an unweighted or
+# 0/1-masked fit that has exposure passes, while a cell seen only at weights
+# far below the largest (as a posterior-weighted refit gives cells the state
+# was rarely assigned to) does not, since the fit had effectively no data
+# there. Multiplying every weight by one constant changes no cell.
 MIN_TRAINING_CELL_WEIGHT = 0.5
 
 
@@ -2813,7 +2819,7 @@ def training_rate_caps(cell_rates: ArrayLike, cell_weight: ArrayLike) -> np.ndar
     extrapolate beyond any rate the data support. Clamping a map at this cap
     limits it to the range it reached over the training positions: the
     position cells whose samples' weights sum to at least
-    ``MIN_TRAINING_CELL_WEIGHT``.
+    ``MIN_TRAINING_CELL_WEIGHT`` times the fit's largest sample weight.
 
     Parameters
     ----------
@@ -2821,7 +2827,8 @@ def training_rate_caps(cell_rates: ArrayLike, cell_weight: ArrayLike) -> np.ndar
         Fitted rates in Hz at the fit's position cells, as :func:`glm_rates`
         returns them for ``PreparedRateMapBasis.emission_design_matrix``.
     cell_weight : array_like, shape (n_position_cells,)
-        Summed weight of each position cell's samples that have exposure
+        Summed weight of each position cell's samples that have exposure, in
+        units of the largest sample weight
         (``PreparedRateMapBasis.cell_weight``).
 
     Returns
@@ -2905,12 +2912,13 @@ def _select_log_rate_prior(
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
     log_rate_smoothness_std: float | None = None,
-) -> tuple[float, float]:
+) -> tuple[float | None, float | None]:
     """Resolve ``log_rate_smoothness_length="reml"`` before a rate-map fit.
 
     Builds the fit's basis and position cells with ``prepare_rate_map_basis``
     and selects the prior with
     :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`.
+    Without a rate map there is no prior to select, and none is set.
 
     Parameters
     ----------
@@ -2944,10 +2952,11 @@ def _select_log_rate_prior(
 
     Returns
     -------
-    log_rate_smoothness_length : float
-        Selected length scale, in position units.
-    log_rate_smoothness_std : float
-        Selected marginal SD of the Whittle-Matern term, in nats.
+    log_rate_smoothness_length : float or None
+        Selected length scale, in position units; None when ``n_maps`` is 0.
+    log_rate_smoothness_std : float or None
+        Selected marginal SD of the Whittle-Matern term, in nats; None when
+        ``n_maps`` is 0.
     """
     # Imported here: rate_map_prior imports the basis classes from this module.
     from non_local_detector.likelihoods import rate_map_prior
@@ -2958,6 +2967,8 @@ def _select_log_rate_prior(
         allow_reml=True,
         log_rate_smoothness_std=log_rate_smoothness_std,
     )
+    if not n_maps:
+        return None, None
     prepared = prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
@@ -2968,9 +2979,7 @@ def _select_log_rate_prior(
         rate_map_basis=rate_map_basis,
         n_rate_map_modes=n_rate_map_modes,
     )
-    if not n_maps:
-        cell_counts = np.zeros((0, prepared.n_position_cells))
-    elif callable(event_counts):
+    if callable(event_counts):
         cell_counts = event_counts(prepared.sample_cells, prepared.n_position_cells)
     else:
         cell_counts = np.stack(
@@ -3201,9 +3210,10 @@ def fit_sorted_spikes_glm_encoding_model(
         sample_weights=weights[support.indices],
     )
     emission_design_info = prepared.emission_design_info
-    coefficients, interior_rates = fit_prepared_rate_maps(
+    coefficients = fit_prepared_rate_maps(
         prepared, event_counts(prepared.sample_cells, prepared.n_position_cells)
     )
+    interior_rates = glm_rates(prepared.emission_predict_matrix, coefficients)
     # Each neuron's map is clamped at its largest rate over the training
     # positions, so no map extrapolates above it where the fit had no data.
     rate_caps = training_rate_caps(

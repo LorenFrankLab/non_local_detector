@@ -1649,7 +1649,7 @@ class TestSpatialSmoothnessPenalty:
 
 
 def _prepared_fit(env, positions, counts, exposure, knot_spacing, **kw):
-    """The cached basis of the maps and its ``(coefficients, rates)`` fit."""
+    """The cached basis of the maps and their fitted coefficients."""
     centers = jnp.asarray(env.place_bin_centers_[env.is_track_interior_flat_])
     prepared = sorted_spikes_glm.prepare_rate_map_basis(
         env,
@@ -1757,7 +1757,7 @@ class TestSmoothnessPriorOnPreparedBasis:
         )
         coefficients = None
         for _ in range(3):
-            coefficients, _ = sorted_spikes_glm.fit_prepared_rate_maps(
+            coefficients = sorted_spikes_glm.fit_prepared_rate_maps(
                 prepared, cell_counts, initial_coefficients=coefficients
             )
         assert len(checks) == 1
@@ -1787,10 +1787,10 @@ class TestSmoothnessPriorOnPreparedBasis:
         positions = np.asarray(simple_spike_data["position"])
         counts = np.random.default_rng(5).uniform(0.0, 0.2, size=(2, len(positions)))
         exposure = np.full(len(positions), 0.002)
-        ridge, (ridge_coef, _) = _prepared_fit(
+        ridge, ridge_coef = _prepared_fit(
             line_env_100cm, positions, counts, exposure, 20.0
         )
-        smooth, (smooth_coef, _) = _prepared_fit(
+        smooth, smooth_coef = _prepared_fit(
             line_env_100cm,
             positions,
             counts,
