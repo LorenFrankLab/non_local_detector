@@ -682,6 +682,47 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
         np.testing.assert_array_equal(a, b)
 
 
+@pytest.mark.filterwarnings("ignore:.*no effective encoding spikes")
+@pytest.mark.parametrize("model", ["sorted_spikes_glm", "clusterless_mark_glm"])
+def test_reml_fit_without_a_rate_map_selects_no_prior(model):
+    """With no rate map to fit there is no prior to select, so ``"reml"``
+    returns the empty model that the default prior returns."""
+    from non_local_detector.likelihoods.clusterless_mark_glm import (
+        fit_clusterless_mark_glm_encoding_model,
+    )
+
+    environment = _grid(100.0, 5.0)
+    time = np.arange(200) * 0.02
+    position = np.linspace(0.0, 100.0, 200)[:, np.newaxis]
+    n_bins = int(environment.is_track_interior_flat_.sum())
+
+    for smoothness in (None, "reml"):
+        if model == "sorted_spikes_glm":
+            encoding = fit_sorted_spikes_glm_encoding_model(
+                time,
+                position,
+                [],
+                environment,
+                log_rate_smoothness_length=smoothness,
+                disable_progress_bar=True,
+            )
+            assert np.shape(encoding["place_fields"]) == (0, n_bins)
+        else:
+            encoding = fit_clusterless_mark_glm_encoding_model(
+                time,
+                position,
+                [np.zeros(0), np.zeros(0)],
+                [np.zeros((0, 4)), np.zeros((0, 4))],
+                environment,
+                log_rate_smoothness_length=smoothness,
+                disable_progress_bar=True,
+            )
+            assert encoding["rate_coefficients"] == [None, None]
+            np.testing.assert_array_equal(
+                encoding["summed_ground_process_intensity"], np.zeros(n_bins)
+            )
+
+
 def test_reml_option_is_checked():
     environment = _grid(100.0, 5.0)
     position = np.linspace(0.0, 100.0, 200)[:, np.newaxis]

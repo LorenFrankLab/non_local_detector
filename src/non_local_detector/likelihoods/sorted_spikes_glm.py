@@ -3011,7 +3011,7 @@ def fit_prepared_rate_maps(
     initial_coefficients: np.ndarray | jax.Array | None = None,
     max_steps: int | None = None,
     warn_on_nonconvergence: bool = True,
-) -> tuple[jax.Array, jax.Array]:
+) -> jax.Array:
     """Fit penalized Poisson GLM rate maps on a cached ``PreparedRateMapBasis``.
 
     Parameters
@@ -3030,12 +3030,12 @@ def fit_prepared_rate_maps(
     Returns
     -------
     coefficients : jax.Array, shape (n_maps, n_coefficients)
-        Fitted coefficients.
-    interior_rates : jax.Array, shape (n_interior_bins, n_maps)
-        Floored rates in Hz at the interior bin centers.
+        Fitted coefficients. ``glm_rates`` gives their rates: at the interior
+        bin centers with ``prepared.emission_predict_matrix``, at the
+        position cells with ``prepared.emission_design_matrix``.
     """
     # prepare_rate_map_basis checked the penalty matrix once.
-    coefficients = _fit_poisson_regressions(
+    return _fit_poisson_regressions(
         prepared.emission_design_matrix,
         cell_event_counts,
         prepared.cell_exposure,
@@ -3046,8 +3046,6 @@ def fit_prepared_rate_maps(
         max_steps=max_steps,
         warn_on_nonconvergence=warn_on_nonconvergence,
     )
-    interior_rates = glm_rates(prepared.emission_predict_matrix, coefficients)
-    return coefficients, interior_rates
 
 
 # A position cell counts as a training position for the rate caps when its
@@ -3161,12 +3159,13 @@ def _select_log_rate_prior(
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
     log_rate_smoothness_std: float | None = None,
-) -> tuple[float, float]:
+) -> tuple[float | None, float | None]:
     """Resolve ``log_rate_smoothness_length="reml"`` before a rate-map fit.
 
     Builds the fit's basis and position cells with ``prepare_rate_map_basis``
     and selects the prior with
     :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`.
+    Without a rate map there is no prior to select, and none is set.
 
     Parameters
     ----------
@@ -3199,10 +3198,11 @@ def _select_log_rate_prior(
 
     Returns
     -------
-    log_rate_smoothness_length : float
-        Selected length scale, in position units.
-    log_rate_smoothness_std : float
-        Selected marginal SD of the Whittle-Matern term, in nats.
+    log_rate_smoothness_length : float or None
+        Selected length scale, in position units; None when ``n_maps`` is 0.
+    log_rate_smoothness_std : float or None
+        Selected marginal SD of the Whittle-Matern term, in nats; None when
+        ``n_maps`` is 0.
     """
     # Imported here: rate_map_prior imports the basis classes from this module.
     from non_local_detector.likelihoods import rate_map_prior
@@ -3213,6 +3213,8 @@ def _select_log_rate_prior(
         allow_reml=True,
         log_rate_smoothness_std=log_rate_smoothness_std,
     )
+    if not n_maps:
+        return None, None
     prepared = prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
@@ -3223,9 +3225,7 @@ def _select_log_rate_prior(
         rate_map_basis=rate_map_basis,
         n_rate_map_modes=n_rate_map_modes,
     )
-    if not n_maps:
-        cell_counts = np.zeros((0, prepared.n_position_cells))
-    elif callable(event_counts):
+    if callable(event_counts):
         cell_counts = event_counts(prepared.sample_cells, prepared.n_position_cells)
     else:
         cell_counts = np.stack(
