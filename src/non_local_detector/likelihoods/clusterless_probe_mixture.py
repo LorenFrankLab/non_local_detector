@@ -3428,12 +3428,14 @@ class _EMRun:
     initial mark mixtures of several runs together and starts each run.
 
     Electrodes whose mixtures share a shape form a batch
-    (``_ElectrodeBatch``). The training E-step queues one device call per
-    electrode, the validation E-step and the mark M-step one per batch, and
-    only the log likelihoods and the position-cell counts are read back. On
-    an accelerator with full-support full-covariance mixtures, the M-step
-    statistics and the mark M-step stay on the device (``_parameters``), and
-    the host mixtures (``fitted``) are read back only when asked for.
+    (``_ElectrodeBatch``). The training E-step runs one device call per
+    electrode and the validation E-step one per batch. On an accelerator
+    with full-support full-covariance mixtures, the M-step statistics and
+    the mark M-step (one call per batch) stay on the device
+    (``_parameters``): only the log likelihoods and the position-cell counts
+    are read back, and the host mixtures (``fitted``) only when asked for.
+    Otherwise each electrode's responsibilities are read back for the host
+    mark M-step.
     """
 
     def __init__(
@@ -4078,10 +4080,12 @@ class _EMRun:
     def _e_step(self) -> None:
         """Start the exact split-position E-step: responsibilities and penalized LL.
 
-        The device calls are queued, one per electrode; with the M-step's
-        statistics on the device, each returns them instead of the
-        responsibilities. ``_penalized_log_likelihood`` reads back the
-        results.
+        One device call per electrode. With the M-step's statistics on the
+        device, the calls are queued and each returns the statistics instead
+        of the responsibilities. Otherwise each electrode's responsibilities
+        are read back before the next electrode's call, so the device holds
+        one electrode's at a time. ``_penalized_log_likelihood`` reads back
+        the log likelihoods.
         """
         parameters = self._device_parameters()
         outputs: list[tuple[Any, ...]] = [()] * len(self.fitted_indices)
@@ -4109,7 +4113,9 @@ class _EMRun:
                     }
                     spikes = self._spikes[fit_idx]
                     outputs[fit_idx] = (
-                        _electrode_e_step(spikes, *inputs, **options)
+                        self._host_responsibilities(
+                            fit_idx, _electrode_e_step(spikes, *inputs, **options)
+                        )
                         if self._count_layouts is None
                         else _electrode_e_step_statistics(
                             spikes, *inputs, self._count_layouts[fit_idx], **options
@@ -4135,32 +4141,38 @@ class _EMRun:
         self._penalized_ll = None
         self._e_step_valid = True
 
+    def _host_responsibilities(
+        self, fit_idx: int, output: tuple[jax.Array, ...]
+    ) -> tuple[np.ndarray, ...]:
+        """Read back one electrode's ``_electrode_e_step`` output.
+
+        The responsibilities come back without the skipped blocks and the
+        padding components.
+        """
+        layout, template = self._layouts[fit_idx], self._templates[fit_idx]
+        return cast(
+            tuple[np.ndarray, ...],
+            jax.device_get(
+                (
+                    *output[:2],
+                    *(
+                        side[: layout.n_blocks[0], :, : template.n_components]
+                        for side in output[2:]
+                    ),
+                )
+            ),
+        )
+
     def _penalized_log_likelihood(self) -> float:
         """Penalized LL (nats) of the last E-step, reading back its results once."""
         if self._pending_e_step is not None:
             outputs, expected, penalty = self._pending_e_step
             self._pending_e_step = None
-            # With the statistics on the device only the log likelihoods
-            # are read back; otherwise the responsibilities too, without the
-            # skipped blocks and the padding components.
+            # With the statistics on the device only the log likelihoods are
+            # read back; otherwise the E-step already read back each
+            # electrode's output.
             host, expected_count = jax.device_get(
-                (
-                    [out[:2] for out in outputs]
-                    if self._device_statistics
-                    else [
-                        (
-                            *out[:2],
-                            *(
-                                side[: layout.n_blocks[0], :, : template.n_components]
-                                for side in out[2:]
-                            ),
-                        )
-                        for out, layout, template in zip(
-                            outputs, self._layouts, self._templates, strict=True
-                        )
-                    ],
-                    expected,
-                )
+                ([out[:2] for out in outputs], expected)
             )
             _refuse_unscorable(sum(int(out[1]) for out in host))
             spike_ll = 0.0
@@ -4175,7 +4187,7 @@ class _EMRun:
                             side.reshape(-1, side.shape[2])[: layout.n_spikes[0]]
                             for side in out[2:]
                         )
-                        for out, layout in zip(host, self._layouts, strict=True)
+                        for out, layout in zip(outputs, self._layouts, strict=True)
                     ]
                 )
             self._penalized_ll = spike_ll - float(expected_count) - penalty
