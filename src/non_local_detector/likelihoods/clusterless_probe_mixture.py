@@ -126,7 +126,7 @@ from non_local_detector.likelihoods.probe_geometry import (
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
-    LogRateCapsKey,
+    RateCapsKey,
     RateMapBasis,
     TensorSplineBasis,
     TrackGraphBasis,
@@ -135,9 +135,9 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     fit_prepared_rate_maps,
     glm_rates,
     make_spline_predict_matrix,
-    pad_log_rate_caps,
+    pad_rate_caps,
     prepare_rate_map_basis,
-    training_log_rate_caps,
+    training_rate_caps,
 )
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
@@ -2882,12 +2882,12 @@ def _position_free_responsibilities(
     return cast(np.ndarray, np.exp(log_joint - log_total[:, None]))
 
 
-class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel, LogRateCapsKey):
+class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel, RateCapsKey):
     """The encoding model ``fit_clusterless_probe_mixture_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
     ``predict_clusterless_probe_mixture_log_likelihood``, documented there. Every fit
-    stores ``log_rate_caps``; a model stored without it decodes without a
+    stores ``rate_caps``; a model stored without it decodes without a
     rate cap, as it was fitted.
     """
 
@@ -3339,7 +3339,12 @@ def fit_clusterless_probe_mixture_encoding_model(
     final_mixtures: list[ProbeMarkMixture | None] = []
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
-    log_rate_caps: list[np.ndarray | None] = []
+    rate_caps: list[np.ndarray | None] = []
+    # Each map is clamped at its largest rate over the training positions, so
+    # no map extrapolates above it where the fit had no data.
+    training_caps = training_rate_caps(
+        full_run.cell_rates, full_run.prepared.cell_exposure
+    )
     first = 0
     fit_pos = 0
     for mixture in full_run.mark_mixtures:
@@ -3347,7 +3352,7 @@ def fit_clusterless_probe_mixture_encoding_model(
             final_mixtures.append(None)
             rate_coefficients.append(None)
             log_rate_maps.append(None)
-            log_rate_caps.append(None)
+            rate_caps.append(None)
             continue
         k_count = mixture.n_components
         maps = slice(first, first + k_count)
@@ -3377,18 +3382,15 @@ def fit_clusterless_probe_mixture_encoding_model(
             )
             coef_e = full_run.coefficients[maps][keep]
             rates_e = full_run.interior_rates[:, maps][:, keep]
+            caps_e = training_caps[maps][keep]
         else:
             coef_e = full_run.coefficients[maps]
             rates_e = full_run.interior_rates[:, maps]
-        # Each map is clamped at its largest rate over the training positions,
-        # so no map extrapolates above it where the fit had no data.
-        caps_e = training_log_rate_caps(full_run.prepared, coef_e)
+            caps_e = training_caps[maps]
         final_mixtures.append(mixture)
         rate_coefficients.append(np.asarray(coef_e))
-        log_rate_maps.append(
-            np.log(np.asarray(capped_rates(jnp.asarray(rates_e), jnp.asarray(caps_e))))
-        )
-        log_rate_caps.append(caps_e)
+        log_rate_maps.append(np.log(np.minimum(rates_e, caps_e)))
+        rate_caps.append(caps_e)
 
     kept_rate_arrays = [
         np.exp(lr) for lr in log_rate_maps if lr is not None and lr.size
@@ -3406,7 +3408,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "mark_mixtures": final_mixtures,
         "rate_coefficients": rate_coefficients,
         "log_rate_maps": log_rate_maps,
-        "log_rate_caps": log_rate_caps,
+        "rate_caps": rate_caps,
         "summed_ground_process_intensity": np.asarray(summed_gpi),
         "mean_rates": np.asarray(full_run.mean_rates, dtype=np.float32),
         "mark_dimensions": mark_dimensions,
@@ -3436,7 +3438,7 @@ class _PaddedProbeElectrode(NamedTuple):
     background_mean: jax.Array
     is_component: jax.Array
     coefficients: jax.Array
-    log_rate_caps: jax.Array | None
+    rate_caps: jax.Array | None
     log_rates: np.ndarray | None
     n_components: int
     all_full_support: bool
@@ -3784,7 +3786,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
     log_rate_maps: list[np.ndarray | None],
     summed_ground_process_intensity: np.ndarray,
     mean_rates: np.ndarray,
-    log_rate_caps: list[np.ndarray | None] | None = None,
+    rate_caps: list[np.ndarray | None] | None = None,
     is_local: bool = False,
     spike_block_size: int = 1000,
     max_candidate_components: int | None = None,
@@ -3827,9 +3829,9 @@ def predict_clusterless_probe_mixture_log_likelihood(
         Summed component rates in Hz, from the fit.
     mean_rates : np.ndarray, shape (n_electrodes,)
         Mean rate per electrode in Hz, from the fit.
-    log_rate_caps : list of np.ndarray or None, optional
-        Per electrode, shape ``(n_components,)``, from the fit: the Local
-        state's rates at the animal's position are clamped at them
+    rate_caps : list of np.ndarray or None, optional
+        Per electrode, shape ``(n_components,)``, in Hz, from the fit: the
+        Local state's rates at the animal's position are clamped at them
         (``log_rate_maps`` already are). By default None, as models fit
         before caps were stored have it: no clamp.
     is_local : bool, optional
@@ -3943,7 +3945,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
         mark_mixtures,
         rate_coefficients,
         log_rate_maps,
-        log_rate_caps or [None] * len(mark_mixtures),
+        rate_caps or [None] * len(mark_mixtures),
         strict=True,
     ):
         if mixture is None:
@@ -3962,7 +3964,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
         padded_coef = jnp.asarray(
             pad_rows(cast(np.ndarray, coefficients), n_comp_pad), dtype=jnp.float32
         )
-        padded_caps = pad_log_rate_caps(caps, n_comp_pad)
+        padded_caps = pad_rate_caps(caps, n_comp_pad)
         if is_local:
             expected_rate = expected_rate + capped_rates(
                 glm_rates(row_design, padded_coef), padded_caps
@@ -3979,7 +3981,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
                 background_mean=bg_mean,
                 is_component=is_comp,
                 coefficients=padded_coef,
-                log_rate_caps=padded_caps,
+                rate_caps=padded_caps,
                 log_rates=log_rates,
                 n_components=mixture.n_components,
                 all_full_support=mixture.all_full_support,
@@ -4038,7 +4040,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
                             ),
                             model.coefficients,
                         ),
-                        model.log_rate_caps,
+                        model.rate_caps,
                     )
                 )
                 blk_marks = _device_marks(whitened_marks[start:stop], n_pad)

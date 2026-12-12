@@ -443,7 +443,7 @@ def test_mixture_model_saved_without_rate_caps(
         time, position, **spikes
     )
     for model in detector.encoding_model_.values():
-        del model["log_rate_caps"]
+        del model["rate_caps"]
 
     loaded = _assert_round_trip(detector, tmp_path, time, position, spikes)
-    assert all("log_rate_caps" not in m for m in loaded.encoding_model_.values())
+    assert all("rate_caps" not in m for m in loaded.encoding_model_.values())

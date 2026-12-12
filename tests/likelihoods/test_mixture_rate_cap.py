@@ -3,11 +3,12 @@
 A component's log-rate map is a basis expansion; at positions the fit never
 saw (an unvisited region inside the environment) it can extrapolate far above
 any rate the data supported. The fit stores, per component, the largest fitted
-log rate over the position cells with training exposure, and every rate the
-model reports (the bin-center maps and the Local state's rates at the animal's
+rate over the position cells with training exposure, and every rate the model
+reports (the bin-center maps and the Local state's rates at the animal's
 position) is clamped to it.
 """
 
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
@@ -21,8 +22,11 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
     predict_clusterless_probe_mixture_log_likelihood,
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
+    RATE_EPS_HZ,
+    capped_rates,
     glm_rates,
     make_spline_predict_matrix,
+    training_rate_caps,
 )
 from tests.likelihoods.conftest import training_mark_references
 
@@ -71,18 +75,11 @@ def _walk_around_a_hole(rng: np.random.Generator, n_samples: int) -> np.ndarray:
     return position
 
 
-@pytest.fixture(scope="module", params=sorted(ALGORITHMS))
-def hole_fit(request):
-    """One tetrode with two units whose rates rise steeply toward the unvisited
-    square, one of them sparse.
-
-    A weak log-rate prior lets the basis carry that rise into the square, far
-    above any rate on the trajectory.
-    """
-    fit, predict, fit_kwargs = ALGORITHMS[request.param]
-    rng = np.random.default_rng(2)
-    time = np.arange(0.0, 120.0, DT)
-    position = _walk_around_a_hole(rng, time.size)
+def _spikes_rising_toward_the_hole(
+    rng: np.random.Generator, time: np.ndarray, position: np.ndarray
+) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    """One tetrode with two units whose rates rise steeply toward the square,
+    one of them sparse. Returns its spike times and marks."""
     outside = np.maximum(np.maximum(HOLE[0] - position, position - HOLE[1]), 0.0)
     ramp = np.exp(-np.linalg.norm(outside, axis=1) / 3.0)
     unit_times, unit_marks = [], []
@@ -91,8 +88,21 @@ def hole_fit(request):
         unit_times.append(time[is_spike] + rng.uniform(-DT / 2, DT / 2, is_spike.sum()))
         unit_marks.append(mark_mean + 4.0 * rng.standard_normal((is_spike.sum(), 4)))
     order = np.argsort(np.concatenate(unit_times))
-    spike_times = [np.concatenate(unit_times)[order]]
-    features = [np.concatenate(unit_marks)[order]]
+    return [np.concatenate(unit_times)[order]], [np.concatenate(unit_marks)[order]]
+
+
+@pytest.fixture(scope="module", params=sorted(ALGORITHMS))
+def hole_fit(request):
+    """A fit to a walk around the unvisited square.
+
+    A weak log-rate prior lets the basis carry the units' rise toward the
+    square into it, far above any rate on the trajectory.
+    """
+    fit, predict, fit_kwargs = ALGORITHMS[request.param]
+    rng = np.random.default_rng(2)
+    time = np.arange(0.0, 120.0, DT)
+    position = _walk_around_a_hole(rng, time.size)
+    spike_times, features = _spikes_rising_toward_the_hole(rng, time, position)
     environment = Environment(
         place_bin_size=3.0, position_range=((0, 60), (0, 60))
     ).fit_place_grid(position, infer_track_interior=False)
@@ -135,7 +145,7 @@ def hole_fit(request):
 
 def _without_caps(encoding: dict, log_rate_maps: list) -> dict:
     """``encoding`` as a fit that stored no caps: these maps, unclamped."""
-    old = {key: value for key, value in encoding.items() if key != "log_rate_caps"}
+    old = {key: value for key, value in encoding.items() if key != "rate_caps"}
     old["log_rate_maps"] = log_rate_maps
     old["summed_ground_process_intensity"] = np.sum(
         np.exp(log_rate_maps[0]), axis=1
@@ -191,7 +201,7 @@ def _predict(hole_fit, encoding, position_time, position, time_edges, spikes, ma
 
 def test_cap_binds_in_the_unvisited_region_only(hole_fit):
     encoding = hole_fit["encoding"]
-    caps = np.asarray(encoding["log_rate_caps"][0])
+    caps = np.log(np.asarray(encoding["rate_caps"][0]))
     uncapped = hole_fit["uncapped_log_rates"]
     hole = _in_hole(hole_fit["centers"])
     assert caps.shape == (uncapped.shape[1],)
@@ -199,12 +209,12 @@ def test_cap_binds_in_the_unvisited_region_only(hole_fit):
     # The basis extrapolates into the unvisited square, beyond 10x the cap.
     assert np.max(uncapped[hole] - caps) > np.log(10.0)
 
-    # The stored maps are clamped at the cap: they reach it inside the square
-    # and are the fitted rates, bit for bit, wherever the cap does not bind.
+    # The stored maps are clamped at the cap: they are the cap inside the
+    # square and the fitted rates, bit for bit, wherever the cap does not bind.
     stored = np.asarray(encoding["log_rate_maps"][0])
     binds = uncapped > caps
-    np.testing.assert_allclose(
-        stored[binds], np.broadcast_to(caps, stored.shape)[binds], rtol=0, atol=1e-5
+    np.testing.assert_array_equal(
+        stored[binds], np.broadcast_to(caps, stored.shape)[binds]
     )
     np.testing.assert_array_equal(stored[~binds], uncapped[~binds])
     np.testing.assert_allclose(
@@ -235,7 +245,8 @@ def test_local_state_uses_the_capped_rates(hole_fit):
     one, also where the cap binds."""
     binding_columns = np.argsort(
         np.max(
-            hole_fit["uncapped_log_rates"] - hole_fit["encoding"]["log_rate_caps"][0],
+            hole_fit["uncapped_log_rates"]
+            - np.log(hole_fit["encoding"]["rate_caps"][0]),
             axis=1,
         )
     )[-4:]
@@ -264,7 +275,7 @@ def test_caps_that_bind_nowhere_change_no_prediction(hole_fit):
     )
     unbound = dict(
         encoding,
-        log_rate_caps=[np.full_like(np.asarray(encoding["log_rate_caps"][0]), np.inf)],
+        rate_caps=[np.full_like(np.asarray(encoding["rate_caps"][0]), np.inf)],
     )
     without = _without_caps(encoding, encoding["log_rate_maps"])
     without["summed_ground_process_intensity"] = encoding[
@@ -284,7 +295,9 @@ def test_model_without_caps_is_not_clamped(hole_fit):
     uncapped = hole_fit["uncapped_log_rates"]
     old = _without_caps(hole_fit["encoding"], [uncapped.astype(np.float32)])
     column = int(
-        np.argmax(np.max(uncapped - hole_fit["encoding"]["log_rate_caps"][0], axis=1))
+        np.argmax(
+            np.max(uncapped - np.log(hole_fit["encoding"]["rate_caps"][0]), axis=1)
+        )
     )
     position_time, position, time_edges, spikes, marks = _dwell(
         hole_fit, np.array([column])
@@ -323,14 +336,14 @@ def test_each_electrode_gets_its_own_caps(hole_fit):
         features,
         hole_fit["environment"],
     )
-    caps = encoding["log_rate_caps"]
+    caps = encoding["rate_caps"]
     assert caps[1] is None
     for electrode in (0, 2):
         n_components = np.asarray(encoding["rate_coefficients"][electrode]).shape[0]
         assert np.shape(caps[electrode]) == (n_components,)
         assert np.all(
             np.asarray(encoding["log_rate_maps"][electrode])
-            <= np.asarray(caps[electrode]) + 1e-5
+            <= np.log(np.asarray(caps[electrode]))
         )
     multi = dict(
         hole_fit,
@@ -354,4 +367,29 @@ def test_each_electrode_gets_its_own_caps(hole_fit):
     dwell_rows = np.arange(0, len(time_edges) - 1, 2)
     np.testing.assert_allclose(
         local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
+    )
+
+
+def test_cap_changes_no_rate_at_a_training_cell():
+    """The cap is the largest training-cell rate itself, so clamping at it
+    returns every training-cell rate bit for bit, each map's maximum included."""
+    rng = np.random.default_rng(0)
+    cell_rates = np.exp(
+        rng.uniform(np.log(1e-3), np.log(5e3), size=(400, 64)), dtype=np.float32
+    )
+    cell_exposure = rng.random(400) * (rng.random(400) > 0.25)
+    exposed = cell_exposure > 0
+    caps = training_rate_caps(cell_rates, cell_exposure)
+    np.testing.assert_array_equal(caps, cell_rates[exposed].max(axis=0))
+
+    clamped = np.asarray(capped_rates(jnp.asarray(cell_rates), jnp.asarray(caps)))
+    np.testing.assert_array_equal(clamped[exposed], cell_rates[exposed])
+    # Cells without exposure are clamped, and some of these rates exceed the cap.
+    np.testing.assert_array_equal(clamped, np.minimum(cell_rates, caps))
+    assert np.any(cell_rates[~exposed] > caps)
+
+    # Without any exposure the cap is the floor every rate has.
+    np.testing.assert_array_equal(
+        training_rate_caps(cell_rates, np.zeros(400)),
+        np.full(64, RATE_EPS_HZ, dtype=np.float32),
     )
