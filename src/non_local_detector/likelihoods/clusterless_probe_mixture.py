@@ -2673,35 +2673,55 @@ def _collect_electrode_events(
     )
 
 
-def _soft_cell_counts(
-    events_list: list[_ElectrodeEvents],
-    responsibilities_list: list[tuple[np.ndarray, np.ndarray]],
+def _soft_counts_and_mass(
+    events: _ElectrodeEvents,
+    responsibilities: tuple[np.ndarray, np.ndarray],
     sample_cells: np.ndarray,
     n_cells: int,
-) -> np.ndarray:
-    """Sum split-position responsibility-weighted spike shares into position cells."""
-    rows: list[np.ndarray] = []
-    for events, (resp_l, resp_r) in zip(
-        events_list, responsibilities_list, strict=True
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sum an electrode's responsibility-weighted spike shares per position cell and overall.
+
+    Parameters
+    ----------
+    events : _ElectrodeEvents
+        The electrode's spikes: each one's share at its left and at its
+        right bracketing sample.
+    responsibilities : tuple of 2 np.ndarray, each shape (n_spikes, n_components)
+        The spikes' responsibilities at their left and right samples.
+    sample_cells : np.ndarray, shape (n_support_samples,)
+        Position cell of each sample.
+    n_cells : int
+        Number of position cells.
+
+    Returns
+    -------
+    cell_counts : np.ndarray, shape (n_cells, n_components)
+        float64 sums over the spikes' samples in each cell.
+    mass : np.ndarray, shape (n_components,)
+        float64 sums over all the spikes.
+    """
+    n_components = responsibilities[0].shape[1]
+    counts = np.zeros((n_cells, n_components), dtype=np.float64)
+    mass = np.zeros(n_components, dtype=np.float64)
+    for sample, share, resp in (
+        (events.left, events.left_share, responsibilities[0]),
+        (events.right, events.right_share, responsibilities[1]),
     ):
-        n_comp = resp_l.shape[1]
-        counts = np.zeros((n_cells, n_comp), dtype=np.float64)
-        for sample, share, resp in (
-            (events.left, events.left_share, resp_l),
-            (events.right, events.right_share, resp_r),
-        ):
-            inside = (sample >= 0) & (share > 0.0)
-            if not np.any(inside):
-                continue
-            # Sparse (n_cells, n_spikes) share matrix: one product sums every
-            # component's responsibility-weighted shares per cell.
-            spread = scipy.sparse.csr_matrix(
-                (share[inside], (sample_cells[sample[inside]], np.flatnonzero(inside))),
-                shape=(n_cells, len(sample)),
-            )
-            counts += spread @ resp
-        rows.append(counts.T)
-    return np.concatenate(rows, axis=0) if rows else np.zeros((0, n_cells))
+        # One float64 copy for both products: each would otherwise make its
+        # own of float32 responsibilities.
+        resp = np.asarray(resp, dtype=np.float64)
+        mass += share @ resp
+        inside = (sample >= 0) & (share > 0.0)
+        if not np.any(inside):
+            continue
+        # Sparse (n_cells, n_spikes) share matrix: one product sums every
+        # component's responsibility-weighted shares per cell.
+        spread = scipy.sparse.csr_matrix(
+            (share[inside], (sample_cells[sample[inside]], np.flatnonzero(inside))),
+            shape=(n_cells, len(sample)),
+        )
+        counts += spread @ resp
+    return counts, mass
 
 
 def _contiguous_exposure_blocks(
@@ -2916,7 +2936,7 @@ def _count_layout(
     n_rows = n_blocks * block
 
     def side(sample: np.ndarray, share: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        # As _soft_cell_counts: only spikes whose sample is in the support.
+        # As _soft_counts_and_mass: only spikes whose sample is in the support.
         inside = (sample >= 0) & (share > 0.0) & (sample_cells.size > 0)
         cells = np.where(
             inside,
@@ -2979,8 +2999,7 @@ def _add_block_counts(
 ) -> tuple[jax.Array, jax.Array]:
     """Add one E-step block to the float64 position-cell counts and masses.
 
-    The sums of ``_soft_cell_counts`` and of the shares times the
-    responsibilities, in float64 as on the host. Within the block each
+    The sums of ``_soft_counts_and_mass``, in float64 as on the host. Within the block each
     cell's entries are summed by a segmented scan over the layout's runs,
     and blocks are added in order, instead of atomically, so the result
     does not vary from run to run.
@@ -3863,15 +3882,15 @@ class _EMRun:
         self, events: _ElectrodeEvents, responsibilities: tuple[np.ndarray, np.ndarray]
     ) -> _ElectrodeStatistics:
         """M-step statistics of one electrode from its host responsibilities."""
-        resp_l, resp_r = responsibilities
+        cell_counts, mass = _soft_counts_and_mass(
+            events,
+            responsibilities,
+            self.prepared.sample_cells,
+            self.prepared.n_position_cells,
+        )
         return _ElectrodeStatistics(
-            cell_counts=_soft_cell_counts(
-                [events],
-                [responsibilities],
-                self.prepared.sample_cells,
-                self.prepared.n_position_cells,
-            ).T,
-            mass=events.left_share @ resp_l + events.right_share @ resp_r,
+            cell_counts=cell_counts,
+            mass=mass,
             moments=None,
             responsibilities=responsibilities,
         )

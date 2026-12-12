@@ -1104,7 +1104,7 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
         _add_block_counts,
         _count_layout,
         _ElectrodeEvents,
-        _soft_cell_counts,
+        _soft_counts_and_mass,
     )
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
@@ -1153,11 +1153,14 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
             sums = add(sums, blocks_l[index], blocks_r[index], layout, index)
         counts, mass = np.asarray(sums[0][:n_cells]), np.asarray(sums[1])
     assert counts.dtype == np.float64
-    expected = _soft_cell_counts([events], [(resp_l, resp_r)], sample_cells, n_cells).T
-    np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(
-        mass, left_share @ resp_l + right_share @ resp_r, rtol=1e-12
+    expected, expected_mass = _soft_counts_and_mass(
+        events, (resp_l, resp_r), sample_cells, n_cells
     )
+    np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(
+        expected_mass, left_share @ resp_l + right_share @ resp_r
+    )
+    np.testing.assert_allclose(mass, expected_mass, rtol=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -2590,7 +2593,7 @@ class TestReviewRegressions:
         """Comment 2 (P1): midpoint spike between opposing fields splits symmetrically."""
         from non_local_detector.likelihoods.clusterless_probe_mixture import (
             _ElectrodeEvents,
-            _soft_cell_counts,
+            _soft_counts_and_mass,
         )
 
         # Two components with identical mark density at m=[0, 0].
@@ -2632,8 +2635,8 @@ class TestReviewRegressions:
             total_weight=np.array([1.0]),
             primary_sample=np.array([0], dtype=np.int64),
         )
-        counts = _soft_cell_counts(
-            [ev], [(resp_l, resp_r)], np.array([0, 1], dtype=np.int64), 2
+        counts, _ = _soft_counts_and_mass(
+            ev, (resp_l, resp_r), np.array([0, 1], dtype=np.int64), 2
         )
         # Comp 0 gets ~0.5 at cell 0, Comp 1 gets ~0.5 at cell 1.
         assert counts[0, 0] > 0.49
