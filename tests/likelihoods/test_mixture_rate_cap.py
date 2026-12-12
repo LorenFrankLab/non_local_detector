@@ -93,18 +93,63 @@ def _spikes_rising_toward_the_hole(
     return [np.concatenate(unit_times)[order]], [np.concatenate(unit_marks)[order]]
 
 
+def _uncapped_rates(encoding: dict, position: np.ndarray) -> np.ndarray:
+    """Electrode 0's fitted rates at ``position``, unclamped.
+
+    Shape (n_positions, n_components), in Hz.
+    """
+    return np.asarray(
+        glm_rates(
+            make_spline_predict_matrix(encoding["emission_design_info"], position),
+            np.asarray(encoding["rate_coefficients"][0]),
+        )
+    )
+
+
+@pytest.fixture(scope="module")
+def hole_recording():
+    """The animal walks around the square for 30,000 samples, then stays
+    inside it, without a spike, for as many."""
+    n_block = 30_000
+    rng = np.random.default_rng(2)
+    time = np.arange(2 * n_block) * DT
+    around = _walk_around_a_hole(rng, n_block)
+    inside = 30.0 + 8.0 * np.column_stack(
+        [
+            np.sin(2 * np.pi * time[:n_block] / 7.0),
+            np.cos(2 * np.pi * time[:n_block] / 11.0),
+        ]
+    )
+    assert np.all(_in_hole(inside))
+    position = np.concatenate([around, inside])
+    spike_times, features = _spikes_rising_toward_the_hole(rng, time[:n_block], around)
+    environment = Environment(
+        place_bin_size=3.0, position_range=((0, 60), (0, 60))
+    ).fit_place_grid(position, infer_track_interior=False)
+    return {
+        "time": time,
+        "position": position,
+        "spike_times": spike_times,
+        "features": features,
+        "environment": environment,
+        "inside": inside,
+        "is_around": np.arange(time.size) < n_block,
+    }
+
+
 @pytest.fixture(scope="module", params=sorted(ALGORITHMS))
-def hole_fit(request):
-    """A fit to a walk around the unvisited square.
+def hole_fit(request, hole_recording):
+    """A fit to the walk around the unvisited square.
 
     A weak log-rate prior lets the basis carry the units' rise toward the
     square into it, far above any rate on the trajectory.
     """
     fit, predict, fit_kwargs = ALGORITHMS[request.param]
-    rng = np.random.default_rng(2)
-    time = np.arange(0.0, 120.0, DT)
-    position = _walk_around_a_hole(rng, time.size)
-    spike_times, features = _spikes_rising_toward_the_hole(rng, time, position)
+    is_around = hole_recording["is_around"]
+    time = hole_recording["time"][is_around]
+    position = hole_recording["position"][is_around]
+    spike_times = hole_recording["spike_times"]
+    features = hole_recording["features"]
     environment = Environment(
         place_bin_size=3.0, position_range=((0, 60), (0, 60))
     ).fit_place_grid(position, infer_track_interior=False)
@@ -119,15 +164,6 @@ def hole_fit(request):
         **fit_kwargs,
     )
     centers = environment.place_bin_centers_[environment.is_track_interior_.ravel()]
-    coefficients = np.asarray(encoding["rate_coefficients"][0])
-    uncapped_log_rates = np.log(
-        np.asarray(
-            glm_rates(
-                make_spline_predict_matrix(encoding["emission_design_info"], centers),
-                coefficients,
-            )
-        )
-    )
     return {
         "fit": lambda *a, **k: fit(
             *a, log_rate_prior_std=10.0, disable_progress_bar=True, **fit_kwargs, **k
@@ -140,19 +176,15 @@ def hole_fit(request):
         "features": features,
         "encoding": encoding,
         "centers": centers,
-        "uncapped_log_rates": uncapped_log_rates,  # (n_interior_bins, n_components)
+        # (n_interior_bins, n_components)
+        "uncapped_log_rates": np.log(_uncapped_rates(encoding, centers)),
         "mark_reference": training_mark_references(time, spike_times, features, 1.0),
     }
 
 
-def _without_caps(encoding: dict, log_rate_maps: list) -> dict:
-    """``encoding`` as a fit that stored no caps: these maps, unclamped."""
-    old = {key: value for key, value in encoding.items() if key != "rate_caps"}
-    old["log_rate_maps"] = log_rate_maps
-    old["summed_ground_process_intensity"] = np.sum(
-        np.exp(log_rate_maps[0]), axis=1
-    ).astype(np.float32)
-    return old
+def _without_caps(encoding: dict) -> dict:
+    """``encoding`` as a model stored before fits kept caps."""
+    return {key: value for key, value in encoding.items() if key != "rate_caps"}
 
 
 def _dwell(hole_fit, columns):
@@ -229,16 +261,7 @@ def test_cap_binds_in_the_unvisited_region_only(hole_fit):
     # within one fit cell (1/16 of the knot spacing), which the cap's fit-cell
     # means average over: measured 0.067 nats on these steep, weakly
     # regularized maps, against more than log(10) inside the square.
-    trajectory = np.log(
-        np.asarray(
-            glm_rates(
-                make_spline_predict_matrix(
-                    encoding["emission_design_info"], hole_fit["position"]
-                ),
-                np.asarray(encoding["rate_coefficients"][0]),
-            )
-        )
-    )
+    trajectory = np.log(_uncapped_rates(encoding, hole_fit["position"]))
     assert np.max(trajectory - caps) < 0.1
 
 
@@ -279,10 +302,7 @@ def test_caps_that_bind_nowhere_change_no_prediction(hole_fit):
         encoding,
         rate_caps=[np.full_like(np.asarray(encoding["rate_caps"][0]), np.inf)],
     )
-    without = _without_caps(encoding, encoding["log_rate_maps"])
-    without["summed_ground_process_intensity"] = encoding[
-        "summed_ground_process_intensity"
-    ]
+    without = _without_caps(encoding)
     for capped, uncapped in zip(
         _predict(hole_fit, unbound, position_time, position, time_edges, spikes, marks),
         _predict(hole_fit, without, position_time, position, time_edges, spikes, marks),
@@ -295,7 +315,11 @@ def test_model_without_caps_is_not_clamped(hole_fit):
     """An encoding model fit before caps were stored decodes with its unclamped
     rates, at the Local state too."""
     uncapped = hole_fit["uncapped_log_rates"]
-    old = _without_caps(hole_fit["encoding"], [uncapped.astype(np.float32)])
+    old = dict(
+        _without_caps(hole_fit["encoding"]),
+        log_rate_maps=[uncapped.astype(np.float32)],
+        summed_ground_process_intensity=np.exp(uncapped).sum(axis=1, dtype=np.float32),
+    )
     column = int(
         np.argmax(
             np.max(uncapped - np.log(hole_fit["encoding"]["rate_caps"][0]), axis=1)
@@ -403,41 +427,12 @@ def test_cap_changes_no_rate_at_a_training_cell():
     )
 
 
-def _around_then_inside_the_hole(n_block: int = 30_000) -> dict:
-    """The animal walks around the square for ``n_block`` samples, then stays
-    inside it, without a spike, for as many."""
-    rng = np.random.default_rng(2)
-    time = np.arange(2 * n_block) * DT
-    around = _walk_around_a_hole(rng, n_block)
-    inside = 30.0 + 8.0 * np.column_stack(
-        [
-            np.sin(2 * np.pi * time[:n_block] / 7.0),
-            np.cos(2 * np.pi * time[:n_block] / 11.0),
-        ]
-    )
-    assert np.all(_in_hole(inside))
-    position = np.concatenate([around, inside])
-    spike_times, features = _spikes_rising_toward_the_hole(rng, time[:n_block], around)
-    environment = Environment(
-        place_bin_size=3.0, position_range=((0, 60), (0, 60))
-    ).fit_place_grid(position, infer_track_interior=False)
-    return {
-        "time": time,
-        "position": position,
-        "spike_times": spike_times,
-        "features": features,
-        "environment": environment,
-        "inside": inside,
-        "is_around": np.arange(time.size) < n_block,
-    }
-
-
 @pytest.mark.parametrize("algorithm", sorted(ALGORITHMS))
-def test_near_zero_weight_does_not_make_a_training_position(algorithm):
+def test_near_zero_weight_does_not_make_a_training_position(algorithm, hole_recording):
     """Positions the fit saw only at near-zero weight, as a posterior-weighted
     refit gives them, do not raise the cap: it stays that of the fit that never
     saw them."""
-    recording = _around_then_inside_the_hole()
+    recording = hole_recording
     fit, _, fit_kwargs = ALGORITHMS[algorithm]
     caps = [
         np.asarray(
@@ -459,7 +454,7 @@ def test_near_zero_weight_does_not_make_a_training_position(algorithm):
     np.testing.assert_allclose(caps[1], caps[0], rtol=0.02)
 
 
-def test_inner_validation_scores_the_capped_rates():
+def test_inner_validation_scores_the_capped_rates(hole_recording):
     """The held-out score that picks the probe mixture's EM iteration count is
     of the rates prediction uses: each map clamped at its training maximum.
 
@@ -468,7 +463,7 @@ def test_inner_validation_scores_the_capped_rates():
     under the first block's fit is then minus its expected spike count (the
     spikeless first-block-held-out fit has no rate maps to score).
     """
-    recording = _around_then_inside_the_hole()
+    recording = hole_recording
     inside = recording["inside"]
 
     def fit(**kwargs):
@@ -494,12 +489,7 @@ def test_inner_validation_scores_the_capped_rates():
         n_em_iterations=0,
         em_validation_blocks=0,
     )
-    rates = np.asarray(
-        glm_rates(
-            make_spline_predict_matrix(first_block["emission_design_info"], inside),
-            np.asarray(first_block["rate_coefficients"][0]),
-        )
-    )
+    rates = _uncapped_rates(first_block, inside)
     capped_count = DT * np.minimum(rates, first_block["rate_caps"][0]).sum()
     # Inside the square the maps extrapolate several times above their caps.
     assert DT * rates.sum() > 3.0 * capped_count
