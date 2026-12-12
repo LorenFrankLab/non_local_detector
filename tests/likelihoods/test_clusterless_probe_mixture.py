@@ -2822,6 +2822,53 @@ class TestReviewRegressions:
         va_raw = _collect_electrode_events(
             support,
             weights_arr,
+    @pytest.mark.parametrize(
+        ("n_samples", "n_blocks"), [(8, 4), (9, 4), (4, 4), (2, 2), (1000, 3)]
+    )
+    def test_validation_blocks_split_uniform_exposure_evenly(self, n_samples, n_blocks):
+        """Samples of equal exposure are split into ``n_blocks`` contiguous
+        blocks whose sizes differ by at most one sample: a sample belongs to
+        the block that holds the midpoint of its exposure, so the first block
+        is not a sample short and the last a sample long, and as many samples
+        as blocks still give every block one."""
+        from non_local_detector.likelihoods.clusterless_probe_mixture import (
+            _contiguous_exposure_blocks,
+        )
+
+        masks = _contiguous_exposure_blocks(np.ones(n_samples), n_blocks)
+        assert len(masks) == n_blocks
+        sizes = [int(mask.sum()) for mask in masks]
+        assert min(sizes) >= 1
+        assert max(sizes) - min(sizes) <= 1
+        np.testing.assert_array_equal(np.sum(masks, axis=0), 1)
+        firsts = [int(np.flatnonzero(mask)[0]) for mask in masks]
+        assert firsts == sorted(firsts)
+        for mask in masks:
+            assert np.all(np.diff(np.flatnonzero(mask)) == 1)
+
+    def test_validation_blocks_are_never_empty_under_unequal_exposure(self):
+        """One sample holding most of the exposure cannot leave a block empty
+        (its exposure spans several blocks' shares), and samples without
+        exposure belong to no block. With fewer exposed samples than blocks
+        there is no split."""
+        from non_local_detector.likelihoods.clusterless_probe_mixture import (
+            _contiguous_exposure_blocks,
+        )
+
+        exposure = np.array([1.0, 0.0, 1.0, 100.0, 0.0, 1.0, 1.0])
+        masks = _contiguous_exposure_blocks(exposure, 4)
+        assert len(masks) == 4
+        assert all(mask.any() for mask in masks)
+        np.testing.assert_array_equal(np.sum(masks, axis=0), exposure > 0)
+        # In order along the samples, the dominant sample alone in its block.
+        assert [np.flatnonzero(mask).tolist() for mask in masks] == [
+            [0, 2],
+            [3],
+            [5],
+            [6],
+        ]
+        assert _contiguous_exposure_blocks(exposure, 6) == []
+
             support_pos,
             mid_t,
             mid_m,

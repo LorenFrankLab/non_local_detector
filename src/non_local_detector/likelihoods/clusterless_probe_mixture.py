@@ -2707,22 +2707,47 @@ def _soft_cell_counts(
 def _contiguous_exposure_blocks(
     exposure_weights: np.ndarray, n_blocks: int
 ) -> list[np.ndarray]:
-    """Split positive-exposure samples into ``n_blocks`` contiguous equal-exposure masks."""
+    """Split positive-exposure samples into ``n_blocks`` contiguous equal-exposure masks.
+
+    A sample belongs to the block that holds the midpoint of its exposure,
+    so equal exposures give block sizes within one sample of each other.
+    Every block gets at least one sample: where one sample's exposure spans
+    several blocks' shares, the blocks after it take the next samples.
+
+    Parameters
+    ----------
+    exposure_weights : np.ndarray, shape (n_samples,)
+        Exposure of each sample; samples without exposure are in no block.
+    n_blocks : int
+        Number of blocks.
+
+    Returns
+    -------
+    masks : list of np.ndarray, each shape (n_samples,)
+        One boolean mask per block, in sample order; empty with fewer than
+        two blocks or fewer exposed samples than blocks.
+    """
     positive_idx = np.flatnonzero(exposure_weights > 0.0)
-    if positive_idx.size < n_blocks or n_blocks < 2:
+    n_positive = positive_idx.size
+    if n_positive < n_blocks or n_blocks < 2:
         return []
-    cum = np.cumsum(exposure_weights[positive_idx])
-    total = float(cum[-1])
-    if total <= 0.0:
-        return []
-    block_id = np.minimum(np.floor(cum / total * n_blocks).astype(int), n_blocks - 1)
+    exposure = exposure_weights[positive_idx]
+    cum = np.cumsum(exposure)
+    midpoint = cum - 0.5 * exposure
+    block_id = np.minimum(
+        np.floor(midpoint / cum[-1] * n_blocks).astype(int), n_blocks - 1
+    )
+    # No block is skipped (a block's first sample follows the previous
+    # block's), and the last blocks keep a sample each.
+    order = np.arange(n_positive)
+    block_id = np.minimum(order + np.minimum.accumulate(block_id - order), order)
+    block_id = np.maximum(block_id, n_blocks - n_positive + order)
     masks: list[np.ndarray] = []
     for b in range(n_blocks):
         mask = np.zeros(len(exposure_weights), dtype=bool)
         mask[positive_idx[block_id == b]] = True
-        if np.any(mask):
-            masks.append(mask)
-    return masks if len(masks) >= 2 else []
+        masks.append(mask)
+    return masks
 
 
 def _local_covariances(mixture: ProbeMarkMixture) -> np.ndarray:
