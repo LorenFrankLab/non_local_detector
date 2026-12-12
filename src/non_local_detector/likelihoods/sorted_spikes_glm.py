@@ -2986,7 +2986,7 @@ def fit_prepared_rate_maps(
     initial_coefficients: np.ndarray | jax.Array | None = None,
     max_steps: int | None = None,
     warn_on_nonconvergence: bool = True,
-) -> tuple[jax.Array, jax.Array]:
+) -> jax.Array:
     """Fit penalized Poisson GLM rate maps on a cached ``PreparedRateMapBasis``.
 
     Parameters
@@ -3005,12 +3005,12 @@ def fit_prepared_rate_maps(
     Returns
     -------
     coefficients : jax.Array, shape (n_maps, n_coefficients)
-        Fitted coefficients.
-    interior_rates : jax.Array, shape (n_interior_bins, n_maps)
-        Floored rates in Hz at the interior bin centers.
+        Fitted coefficients. ``glm_rates`` gives their rates: at the interior
+        bin centers with ``prepared.emission_predict_matrix``, at the
+        position cells with ``prepared.emission_design_matrix``.
     """
     # prepare_rate_map_basis checked the penalty matrix once.
-    coefficients = _fit_poisson_regressions(
+    return _fit_poisson_regressions(
         prepared.emission_design_matrix,
         cell_event_counts,
         prepared.cell_exposure,
@@ -3021,8 +3021,6 @@ def fit_prepared_rate_maps(
         max_steps=max_steps,
         warn_on_nonconvergence=warn_on_nonconvergence,
     )
-    interior_rates = glm_rates(prepared.emission_predict_matrix, coefficients)
-    return coefficients, interior_rates
 
 
 def _select_log_rate_prior(

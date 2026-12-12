@@ -3937,7 +3937,7 @@ class _EMRun:
             )
             return
         init_coef = self.coefficients if warm_start else None
-        coef, _ = fit_prepared_rate_maps(
+        coef = fit_prepared_rate_maps(
             self.prepared,
             self._cell_count_matrix(statistics),
             initial_coefficients=init_coef,

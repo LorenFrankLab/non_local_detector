@@ -300,7 +300,8 @@ def test_prepared_basis_matches_fit_rate_maps(u_arena):
         weights=u_arena["counts"][0],
         minlength=prepared.n_position_cells,
     )[np.newaxis]
-    coef, rates = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    coef = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    rates = glm_rates(prepared.emission_predict_matrix, coef)
     assert isinstance(prepared.emission_design_info, EigenmodeBasis)
     np.testing.assert_array_equal(prepared.emission_design_info.modes, basis_ref.modes)
     np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
@@ -602,7 +603,8 @@ def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
         weights=u_arena["counts"][0],
         minlength=prepared.n_position_cells,
     )[np.newaxis]
-    coef, rates = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    coef = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    rates = glm_rates(prepared.emission_predict_matrix, coef)
     np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
     np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
     assert np.max(np.abs(np.asarray(coef_ref) - np.asarray(coef_ridge))) > 1e-3

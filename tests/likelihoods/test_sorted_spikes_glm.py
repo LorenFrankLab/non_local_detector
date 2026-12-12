@@ -1317,8 +1317,9 @@ class TestWarmStartAndPreparedRateMaps:
                 for row in soft_counts
             ]
         )
-        coef_new, rates_new = sorted_spikes_glm.fit_prepared_rate_maps(
-            prepared, cell_counts
+        coef_new = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+        rates_new = sorted_spikes_glm.glm_rates(
+            prepared.emission_predict_matrix, coef_new
         )
         assert type(prepared.emission_design_info) is type(basis_ref)
         np.testing.assert_array_equal(np.asarray(coef_new), np.asarray(coef_ref))
@@ -1359,8 +1360,9 @@ class TestWarmStartAndPreparedRateMaps:
                 for row in graph_counts
             ]
         )
-        g_coef_new, g_rates_new = sorted_spikes_glm.fit_prepared_rate_maps(
-            g_prepared, g_cell_counts
+        g_coef_new = sorted_spikes_glm.fit_prepared_rate_maps(g_prepared, g_cell_counts)
+        g_rates_new = sorted_spikes_glm.glm_rates(
+            g_prepared.emission_predict_matrix, g_coef_new
         )
         assert type(g_prepared.emission_design_info) is type(g_basis_ref)
         np.testing.assert_array_equal(np.asarray(g_coef_new), np.asarray(g_coef_ref))
@@ -1759,11 +1761,9 @@ def _prepared_and_direct_fits(env, positions, counts, exposure, knot_spacing, **
             for row in counts
         ]
     )
-    return (
-        direct,
-        prepared,
-        sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts),
-    )
+    coefficients = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    rates = sorted_spikes_glm.glm_rates(prepared.emission_predict_matrix, coefficients)
+    return direct, prepared, (coefficients, rates)
 
 
 class TestSmoothnessPriorOnPreparedBasis:
@@ -1854,7 +1854,7 @@ class TestSmoothnessPriorOnPreparedBasis:
         )
         coefficients = None
         for _ in range(3):
-            coefficients, _ = sorted_spikes_glm.fit_prepared_rate_maps(
+            coefficients = sorted_spikes_glm.fit_prepared_rate_maps(
                 prepared, cell_counts, initial_coefficients=coefficients
             )
         assert len(checks) == 1
