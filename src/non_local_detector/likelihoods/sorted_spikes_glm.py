@@ -3142,9 +3142,9 @@ def fit_sorted_spikes_glm_encoding_model(
         rate_caps : np.ndarray, shape (n_neurons,)
             Each neuron's largest fitted rate in Hz over the fit's training
             positions, the position cells whose samples' weights sum to at
-            least half a sample. Every rate the model reports is clamped at
-            it, so a place field does not extrapolate above the range its
-            data reached where the animal never went.
+            least half the largest sample weight. Every rate the model
+            reports is clamped at it, so a place field does not extrapolate
+            above the range its data reached where the animal never went.
         no_spike_part_log_likelihood : jax.Array, shape (n_bins,)
             Sum of (clamped) Hz rates across neurons; multiply by duration
             before scoring.
