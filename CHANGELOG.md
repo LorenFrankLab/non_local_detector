@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### GLM rate maps: `log_rate_smoothness_length="reml"` with no rate map to fit
+
+- **Fixed:** `sorted_spikes_glm` with no units and `clusterless_mark_glm` with no encoding spikes on any electrode raised `ZeroDivisionError` when `log_rate_smoothness_length="reml"`: the smoothness selection ran on zero rate maps. With no rate map there is no prior to select, so these fits now skip the selection and return the same empty model as with the default prior, as `clusterless_probe_mixture` already did.
+
 ### Mark GLM and probe mixture: no deadlock in the threaded mixture fits
 
 - **Fixed:** `clusterless_mark_glm` and `clusterless_probe_mixture` could hang for good on Linux, every thread waiting at 0% CPU, when their thread pool started fitting the electrodes' mark mixtures before scikit-learn had built its threadpoolctl controller (in a process that had not yet run a k-means fit). The first k-means fit in a thread builds it, scanning the loaded libraries with `dl_iterate_phdr` and a Python callback, so that thread holds the dynamic loader's lock while it waits for the GIL; another thread holding the GIL in NumPy (whose check for reusable temporaries calls `backtrace`, which takes the same lock) then waits for it. The pool now builds scikit-learn's controller before its threads start. In fresh processes fitting 8 electrodes' mixtures on 4 threads, the previous code hung in 7 of 8 runs (native stacks of 6 show that lock cycle) and the fixed code in none of 12. On macOS and Windows threadpoolctl scans the libraries without a callback, so they were not affected.
