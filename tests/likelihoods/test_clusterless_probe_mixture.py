@@ -149,6 +149,93 @@ def _make_overlapping_marks_recording(seed: int = 3):
     return env, time, position, [t_all[order]], [m_all[order]]
 
 
+def _one_electrode_e_step(
+    mixture, cell_log_rates, marks, cells, shares, log_background
+):
+    """Batched E-step of one electrode: responsibilities, LL and unscorable count.
+
+    ``cells`` and ``shares`` are (left, right) pairs; returns the left and right
+    responsibilities of the spikes, the summed log likelihood and the number of
+    unscorable spikes.
+    """
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_parameters,
+        _electrode_e_step,
+        _orthonormal_bases,
+        _spike_batch,
+        _uses_full_rank,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    n = len(marks)
+    spikes, layout = _spike_batch(
+        [(marks, *cells, *shares, log_background)], mixture.n_channels
+    )
+    with _float64_context():
+        parameters = _batch_parameters([mixture], mixture.n_components)
+        ll, n_unscorable, resp_l, resp_r = jax.device_get(
+            _electrode_e_step(
+                spikes,
+                parameters,
+                jnp.asarray(cell_log_rates, jnp.float32),
+                all_full_support=mixture.all_full_support,
+                full_rank=_uses_full_rank(mixture)
+                and bool(_orthonormal_bases(parameters.basis)[0]),
+                tail_df=mixture.tail_df,
+            )
+        )
+    n_comp = mixture.n_components
+    return (
+        resp_l.reshape(-1, n_comp)[:n],
+        resp_r.reshape(-1, n_comp)[:n],
+        float(np.sum(ll[: layout.n_blocks[0]], dtype=np.float64)),
+        int(np.sum(n_unscorable)),
+    )
+
+
+def _moments_from_responsibilities(
+    marks, left_share, right_share, resp_left, resp_right, n_components
+):
+    """Mark moments (``_block_moments``) of one electrode from given responsibilities.
+
+    The spikes are uploaded as a one-electrode batch, and ``resp_left`` and
+    ``resp_right``, shape (n_spikes, n_mixture_components), as its float32
+    E-step blocks with ``n_components`` columns, zero on padding rows and
+    padding components.
+    """
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _block_moments,
+        _share_weighted,
+        _spike_batch,
+    )
+
+    zeros = np.zeros(len(marks), dtype=np.int64)
+    spikes, _ = _spike_batch(
+        [(marks, zeros, zeros, left_share, right_share, zeros)], marks.shape[1]
+    )
+    n_blocks, block = spikes.marks.shape[:2]
+
+    def blocked(resp):
+        padded = np.zeros((n_blocks * block, n_components), np.float32)
+        padded[: resp.shape[0], : resp.shape[1]] = resp
+        return jnp.asarray(padded.reshape(n_blocks, block, n_components))
+
+    @jax.jit
+    def moments(spikes, left, right):
+        return _block_moments(
+            spikes.marks,
+            _share_weighted(spikes, left, right),
+            n_components,
+            spikes.n_filled,
+        )
+
+    return moments(spikes, blocked(resp_left), blocked(resp_right))
+
+
 class TestProbeGeometry:
     """Validation, shank splitting, default-radius neighborhoods, and tiling."""
 
@@ -552,12 +639,18 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     float64 host M-step up to float32 rounding: same weights, means and
     covariances with the same variance floor (1 for whitened marks, otherwise
     ``mark_reg_covar``, which binds here), components in their own support
-    order, and a component left without mass keeps its previous parameters."""
+    order, and a component left without mass keeps its previous parameters.
+    The bases are orthonormal to float64 rounding, so they pass the
+    full-rank E-step's check."""
+    import jax
+
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _device_spikes,
+        _batch_parameters,
+        _host_mixture,
+        _m_step_batch,
         _mark_m_step,
-        _mark_m_step_full_device,
     )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
     rng = np.random.default_rng(31)
     n_spikes, n_ch, n_comp = 9000, 6, 5
@@ -603,21 +696,17 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     )
     if not whitened:
         assert np.any(np.isclose(expected.basis_variances, mark_reg_covar))
-    spikes = _device_spikes(
-        marks,
-        np.zeros(n_spikes, dtype=np.int64),
-        np.zeros(n_spikes, dtype=np.int64),
-        left_share,
-        right_share,
-        np.zeros(n_spikes),
-    )
-    got = _mark_m_step_full_device(
-        spikes,
-        resp_l.astype(np.float32),
-        resp_r.astype(np.float32),
-        previous,
-        variance_floor=variance_floor,
-    )
+    with _float64_context():
+        updated, mass, orthonormal = _m_step_batch(
+            [
+                _moments_from_responsibilities(
+                    marks, left_share, right_share, resp_l, resp_r, n_comp
+                )
+            ],
+            _batch_parameters([previous], n_comp),
+            jnp.asarray([variance_floor], dtype=jnp.float64),
+        )
+    got = _host_mixture(previous, jax.device_get(updated), np.asarray(mass), position=0)
 
     def covariances(mix):
         return np.einsum("kcr,kr,kdr->kcd", mix.basis, mix.basis_variances, mix.basis)
@@ -633,19 +722,366 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     # The massless component keeps its previous parameters.
     np.testing.assert_array_equal(got.means[-1], previous.means[-1])
     np.testing.assert_array_equal(got.basis[-1], previous.basis[-1])
+    gram = np.einsum("kcr,kcs->krs", got.basis, got.basis)
+    assert np.max(np.abs(gram - np.eye(n_ch))) <= 1e-12
+    assert bool(np.asarray(orthonormal)[0])
+
+
+def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
+    """The device M-step of a batch of two electrodes whose component counts
+    (10 and 9) share one padded size is each electrode's float64 host M-step
+    up to float32 rounding, read back at its own batch position: the second
+    electrode's mixture comes back without its padding component, and each
+    electrode is floored at its own variance floor (``mark_reg_covar`` for
+    the first, 1 for the second's whitened marks), each of which binds where
+    the other would not."""
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_parameters,
+        _host_mixture,
+        _m_step_batch,
+        _mark_m_step,
+    )
+    from non_local_detector.likelihoods.common import padded_tile_count
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(47)
+    n_ch, mark_reg_covar = 5, 2.5
+    n_components = (10, 9)
+    n_padded = padded_tile_count(10)
+    assert padded_tile_count(9) == n_padded == 10
+    electrodes = []
+    for n_spikes, n_comp, whitened in ((7000, 10, False), (5000, 9, True)):
+        centers = rng.normal(0.0, 8.0, (n_comp, n_ch))
+        labels = rng.integers(n_comp, size=n_spikes)
+        # Within-component variances 0.49 and 1.69 (below and between the two
+        # floors), 4, 6.25 and 9.
+        marks = centers[labels] + rng.normal(size=(n_spikes, n_ch)) * np.array(
+            [0.7, 1.3, 2.0, 2.5, 3.0]
+        )
+        # Nearly hard responsibilities on both sides, so the covariances stay
+        # near the within-component variances.
+        resp_l, resp_r = (
+            rng.dirichlet(np.ones(n_comp), size=n_spikes) * 1e-3 for _ in range(2)
+        )
+        resp_l[np.arange(n_spikes), labels] += 1.0 - 1e-3
+        resp_r[np.arange(n_spikes), labels] += 1.0 - 1e-3
+        left_share = rng.uniform(0.0, 1.0, n_spikes)
+        previous = ProbeMarkMixture(
+            weights=np.full(n_comp, 1.0 / n_comp),
+            means=rng.normal(size=(n_comp, n_ch)),
+            basis=np.tile(np.eye(n_ch), (n_comp, 1, 1)),
+            basis_variances=np.full((n_comp, n_ch), 2.0),
+            support_indices=np.array(
+                [rng.permutation(n_ch) for _ in range(n_comp)], dtype=np.int32
+            ),
+            support_mask=np.ones((n_comp, n_ch), dtype=bool),
+            noise_variance=np.ones(n_ch),
+            background_mean=np.zeros(n_ch),
+            noise_whitener=np.eye(n_ch) if whitened else None,
+            log_det_whitener=0.0,
+            contact_positions=None,
+            component_peak_channels=np.zeros(n_comp, dtype=np.int32),
+        )
+        gamma = left_share[:, None] * resp_l + (1.0 - left_share)[:, None] * resp_r
+        expected = _mark_m_step(
+            marks,
+            np.ones(n_spikes),
+            gamma,
+            previous,
+            covariance_rank=None,
+            mark_reg_covar=mark_reg_covar,
+        )
+        moments = _moments_from_responsibilities(
+            marks, left_share, 1.0 - left_share, resp_l, resp_r, n_padded
+        )
+        electrodes.append((previous, expected, moments))
+    variance_floor = (mark_reg_covar, 1.0)
+    # Each floor binds, and the other floor would not give the same values.
+    first, second = electrodes[0][1].basis_variances, electrodes[1][1].basis_variances
+    assert np.any(np.isclose(first, mark_reg_covar))
+    assert np.any(np.isclose(second, 1.0))
+    assert np.any((second > 1.0) & (second < mark_reg_covar))
+
+    with _float64_context():
+        updated, mass, _ = _m_step_batch(
+            [moments for _, _, moments in electrodes],
+            _batch_parameters([previous for previous, _, _ in electrodes], n_padded),
+            jnp.asarray(variance_floor, dtype=jnp.float64),
+        )
+    updated, mass = jax.device_get((updated, mass))
+    np.testing.assert_array_equal(mass[1, n_components[1] :], 0.0)
+
+    def covariances(mix):
+        return np.einsum("kcr,kr,kdr->kcd", mix.basis, mix.basis_variances, mix.basis)
+
+    for position, (previous, expected, _) in enumerate(electrodes):
+        got = _host_mixture(previous, updated, mass, position)
+        assert got.n_components == n_components[position]
+        np.testing.assert_allclose(got.weights, expected.weights, rtol=1e-6)
+        np.testing.assert_allclose(got.means, expected.means, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(
+            covariances(got), covariances(expected), rtol=0, atol=5e-4
+        )
+        np.testing.assert_allclose(
+            got.basis_variances, expected.basis_variances, rtol=1e-4
+        )
+
+
+def test_batched_e_step_matches_a_per_electrode_reference():
+    """The batched E-steps equal each electrode scored on its own by
+    ``_e_step_block``, for electrodes with unequal spike counts (one short
+    block, two blocks, three blocks) and component counts (3, 2, 3, padded
+    to 4): the log likelihoods of one validation call over all three, and
+    each electrode's call with its responsibilities or, in the
+    device-statistics E-step, its mark moments (its position-cell counts and
+    masses are checked in ``test_device_cell_counts_match_the_host_counts``).
+    The batches end in empty blocks (six filled of eight, and three of four
+    for the last electrode on its own), which are skipped, and padding
+    components get nothing. The second electrode's bases are not
+    orthonormal, so it is scored by the Woodbury densities while the others
+    use the full-rank ones."""
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_columns,
+        _batch_log_rates,
+        _batch_parameters,
+        _count_layout,
+        _e_step_batch,
+        _e_step_block,
+        _electrode_e_step,
+        _electrode_e_step_statistics,
+        _electrode_inputs,
+        _ElectrodeEvents,
+        _full_rank_projection,
+        _orthonormal_bases,
+        _spike_batch,
+        _weighted_full_support_moments,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(11)
+    n_ch, n_samples, n_cells = 4, 500, 23
+    n_spikes = (150, 4596, 9000)
+    n_components = (3, 2, 3)
+    n_padded = 4
+    first_column = np.cumsum((0, *n_components[:-1]))
+    sample_cells = rng.integers(n_cells, size=n_samples)
+    cell_rates = rng.uniform(0.5, 30.0, (n_cells, sum(n_components)))
+    mixtures, electrodes, events = [], [], []
+    for e, (n, n_comp) in enumerate(zip(n_spikes, n_components, strict=True)):
+        basis = np.stack(
+            [np.linalg.qr(rng.normal(size=(n_ch, n_ch)))[0] for _ in range(n_comp)]
+        )
+        if e == 1:
+            basis[:, :, 0] *= 1.0 + 1e-3  # not orthonormal to 1e-6
+        mixtures.append(
+            ProbeMarkMixture(
+                weights=np.full(n_comp, 1.0 / n_comp),
+                means=rng.normal(0.0, 4.0, (n_comp, n_ch)),
+                basis=basis,
+                basis_variances=rng.uniform(1.0, 9.0, (n_comp, n_ch)),
+                support_indices=np.stack(
+                    [rng.permutation(n_ch) for _ in range(n_comp)]
+                ).astype(np.int32),
+                support_mask=np.ones((n_comp, n_ch), dtype=bool),
+                noise_variance=np.ones(n_ch),
+                background_mean=np.zeros(n_ch),
+                noise_whitener=np.eye(n_ch),
+                log_det_whitener=-0.3,
+                contact_positions=None,
+                component_peak_channels=np.zeros(n_comp, dtype=np.int32),
+            )
+        )
+        left = rng.integers(-1, n_samples - 1, size=n)
+        right = np.where(left >= 0, left + 1, -1)
+        left_share = rng.uniform(0.0, 1.0, n)
+        right_share = 1.0 - left_share
+        marks = rng.normal(0.0, 5.0, (n, n_ch))
+        log_background = rng.normal(-12.0, 2.0, n)
+        electrodes.append(
+            (
+                marks,
+                sample_cells[np.maximum(left, 0)],
+                sample_cells[np.maximum(right, 0)],
+                left_share,
+                right_share,
+                log_background,
+            )
+        )
+        events.append(
+            _ElectrodeEvents(
+                marks_whitened=marks,
+                left=left,
+                right=right,
+                left_share=left_share,
+                right_share=right_share,
+                total_weight=left_share + right_share,
+                primary_sample=left,
+            )
+        )
+    spikes, layout = _spike_batch(electrodes, n_ch)
+    assert layout.n_blocks == (1, 2, 3)
+    assert spikes.marks.shape[0] == 8
+    assert int(spikes.n_filled) == 6
+    columns = _batch_columns(first_column, n_components, n_padded)
+    rates = jnp.asarray(cell_rates, jnp.float32)
+    with _float64_context():
+        parameters = _batch_parameters(mixtures, n_padded)
+        orthonormal = tuple(bool(f) for f in _orthonormal_bases(parameters.basis))
+        assert orthonormal == (True, False, True)
+        block_ll, block_unscorable = jax.device_get(
+            _e_step_batch(
+                spikes,
+                parameters,
+                _batch_log_rates(rates, columns),
+                jnp.asarray(orthonormal),
+                all_full_support=True,
+                full_rank=True,
+                tail_df=None,
+            )
+        )
+        electrode_parameters, electrode_log_rates = _electrode_inputs(
+            parameters, rates, columns
+        )
+    assert block_unscorable.sum() == 0
+    np.testing.assert_array_equal(block_ll[6:], 0.0)
+
+    for e, (mixture, values, ev) in enumerate(
+        zip(mixtures, electrodes, events, strict=True)
+    ):
+        marks, cells_left, cells_right, left_share, right_share, log_bg = values
+        n_comp = n_components[e]
+
+        def f32(values):
+            return jnp.asarray(values, dtype=jnp.float32)
+
+        log_rates = jnp.log(
+            f32(cell_rates[:, first_column[e] : first_column[e] + n_comp])
+        )
+        projection = (
+            _full_rank_projection(
+                f32(mixture.means),
+                f32(mixture.basis),
+                f32(mixture.basis_variances),
+                jnp.asarray(mixture.support_indices),
+                f32(mixture.noise_variance),
+                f32(np.median(marks, axis=0)),
+            )
+            if e != 1
+            else None
+        )
+        ref_l, ref_r, ref_ll, ref_unscorable = _e_step_block(
+            f32(marks),
+            f32(mixture.means),
+            f32(mixture.basis),
+            f32(mixture.basis_variances),
+            jnp.asarray(mixture.support_indices),
+            jnp.asarray(mixture.support_mask),
+            f32(mixture.noise_variance),
+            f32(mixture.background_mean),
+            jnp.ones(n_comp, dtype=bool),
+            log_rates[cells_left],
+            log_rates[cells_right],
+            f32(left_share),
+            f32(right_share),
+            f32(mixture.log_det_whitener),
+            f32(log_bg),
+            all_full_support=True,
+            full_rank=projection,
+            tail_df=None,
+        )
+        assert int(ref_unscorable) == 0
+        blocks = slice(
+            layout.first_block[e], layout.first_block[e] + layout.n_blocks[e]
+        )
+        np.testing.assert_allclose(
+            np.sum(block_ll[blocks], dtype=np.float64), float(ref_ll), rtol=1e-6
+        )
+
+        # The training E-step: one call per electrode, on its own spikes.
+        own_spikes, own_layout = _spike_batch([values], n_ch)
+        n_filled = own_layout.n_blocks[0]
+        assert own_spikes.marks.shape[0] == (4 if e == 2 else n_filled)
+        arguments = (
+            own_spikes,
+            electrode_parameters[e],
+            electrode_log_rates[e],
+        )
+        options = {
+            "all_full_support": True,
+            "full_rank": orthonormal[e],
+            "tail_df": None,
+        }
+        with _float64_context():
+            own_ll, own_unscorable, resp_l, resp_r = jax.device_get(
+                _electrode_e_step(*arguments, **options)
+            )
+            statistics = jax.device_get(
+                _electrode_e_step_statistics(
+                    *arguments,
+                    _count_layout(
+                        ev,
+                        sample_cells,
+                        n_cells,
+                        *own_spikes.marks.shape[:2],
+                    ),
+                    **options,
+                )
+            )
+        assert own_unscorable == 0
+        assert statistics[1] == 0
+        np.testing.assert_array_equal(statistics[0], own_ll)
+        # Skipped blocks and padding components get nothing.
+        np.testing.assert_array_equal(own_ll[n_filled:], 0.0)
+        np.testing.assert_array_equal(resp_l[n_filled:], 0.0)
+        np.testing.assert_array_equal(resp_l[..., n_comp:], 0.0)
+        np.testing.assert_array_equal(resp_r[..., n_comp:], 0.0)
+        got_l = resp_l.reshape(-1, n_padded)[: n_spikes[e], :n_comp]
+        got_r = resp_r.reshape(-1, n_padded)[: n_spikes[e], :n_comp]
+        np.testing.assert_allclose(got_l, ref_l, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(got_r, ref_r, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(
+            np.sum(own_ll, dtype=np.float64), float(ref_ll), rtol=1e-6
+        )
+
+        # The device statistics: nothing for padding components, and mark
+        # moments against float64 sums of the batched responsibilities.
+        cell_counts, component_mass, (mass, got_means, eigenvalues, eigenvectors) = (
+            statistics[2:]
+        )
+        np.testing.assert_array_equal(cell_counts[:, n_comp:], 0.0)
+        np.testing.assert_array_equal(component_mass[n_comp:], 0.0)
+        np.testing.assert_array_equal(mass[n_comp:], 0.0)
+        gamma = left_share[:, None] * got_l + right_share[:, None] * got_r
+        means, covariances = _weighted_full_support_moments(
+            marks, gamma, gamma.sum(axis=0)
+        )
+        np.testing.assert_allclose(mass[:n_comp], gamma.sum(axis=0), rtol=1e-5)
+        np.testing.assert_allclose(got_means[:n_comp], means, rtol=0, atol=1e-4)
+        vectors = eigenvectors[:n_comp]
+        np.testing.assert_allclose(
+            np.einsum("kcr,kr,kdr->kcd", vectors, eigenvalues[:n_comp], vectors),
+            covariances,
+            rtol=0,
+            atol=1e-3,
+        )
 
 
 @pytest.mark.parametrize("n_spikes", [300, 9000])
 def test_device_cell_counts_match_the_host_counts(n_spikes):
-    """The device E-step's float64 position-cell counts and component masses
-    are the host's sums up to float64 rounding: spikes outside the support and
-    zero-share sides add nothing, and neither do the padded E-step rows, whose
-    responsibilities are not zero. 300 spikes make one short block; 9000
-    make three 4096-spike blocks padded to four."""
+    """The device E-step's float64 position-cell counts and component masses,
+    added block by block, are the host's sums up to float64 rounding: spikes
+    outside the support and zero-share sides add nothing, and neither do the
+    padded E-step rows, whose responsibilities are not zero. 300 spikes make
+    one short block; 9000 make three 4096-spike blocks, padded to four."""
+    import jax
+
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _cell_counts_device,
+        _add_block_counts,
         _count_layout,
-        _device_spikes,
         _ElectrodeEvents,
         _soft_cell_counts,
     )
@@ -671,28 +1107,30 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
         total_weight=left_share + right_share,
         primary_sample=left,
     )
-    spikes = _device_spikes(
-        np.zeros((n_spikes, 2)),
-        sample_cells[np.maximum(left, 0)],
-        sample_cells[np.maximum(right, 0)],
-        left_share,
-        right_share,
-        np.zeros(n_spikes),
-    )
-    n_blocks, block = spikes.left_share.shape
-    n_rows = n_blocks * block
+    block = min(4096, n_spikes)
+    n_blocks = 4 if n_spikes > 4096 else 1
 
     def padded(resp):
         return jnp.asarray(
-            np.pad(resp, ((0, n_rows - n_spikes), (0, 0)), constant_values=0.5)
+            np.pad(
+                resp, ((0, n_blocks * block - n_spikes), (0, 0)), constant_values=0.5
+            ).reshape(n_blocks, block, n_comp)
         )
 
     with _float64_context():
-        layout = _count_layout(events, sample_cells, n_cells, n_rows)
-        counts, mass = _cell_counts_device(
-            padded(resp_l), padded(resp_r), layout, n_cells=n_cells
+        layout = _count_layout(events, sample_cells, n_cells, n_blocks, block)
+        # The scatter is told its rows are distinct: each block's must be.
+        for rows in np.asarray(layout.run_cell):
+            assert np.unique(rows).size == rows.size
+        sums = (
+            jnp.zeros((n_cells + 2 * block, n_comp), jnp.float64),
+            jnp.zeros(n_comp, jnp.float64),
         )
-        counts, mass = np.asarray(counts), np.asarray(mass)
+        add = jax.jit(_add_block_counts)
+        blocks_l, blocks_r = padded(resp_l), padded(resp_r)
+        for index in range(n_blocks):
+            sums = add(sums, blocks_l[index], blocks_r[index], layout, index)
+        counts, mass = np.asarray(sums[0][:n_cells]), np.asarray(sums[1])
     assert counts.dtype == np.float64
     expected = _soft_cell_counts([events], [(resp_l, resp_r)], sample_cells, n_cells).T
     np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
@@ -756,7 +1194,8 @@ def test_device_position_free_responsibilities_match_the_host(
 def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_length):
     """With the M-step statistics computed on the device (forced here on the
     CPU), EM follows the host EM up to the float32 rounding of the device
-    mark M-step, with or without the rate-map smoothness prior."""
+    mark M-step, with or without the rate-map smoothness prior, and every
+    E-step, after a device M-step too, uses the full-rank densities."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)
@@ -779,16 +1218,21 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
 
     host = fit()
     calls = []
-    original = cpm._cell_counts_device
 
-    def counted(*args, **kwargs):
-        calls.append(1)
-        return original(*args, **kwargs)
+    def recorded(function, name):
+        def call(*args, **kwargs):
+            calls.append((name, kwargs["full_rank"]))
+            return function(*args, **kwargs)
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda device_spikes: True)
-    monkeypatch.setattr(cpm, "_cell_counts_device", counted)
+        return call
+
+    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
+    for name in ("_electrode_e_step", "_electrode_e_step_statistics"):
+        monkeypatch.setattr(cpm, name, recorded(getattr(cpm, name), name))
     device = fit()
-    assert len(calls) == 6  # one per E-step: iteration 0 and five more
+    # One call per electrode and E-step (iteration 0 and five more), each
+    # computing the M-step's statistics with the full-rank densities.
+    assert calls == [("_electrode_e_step_statistics", True)] * (6 * len(marks))
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
@@ -1964,13 +2408,8 @@ class TestReviewRegressions:
         A spike no component explains goes to the background and is scored at
         the background intensity; a mark whose density overflows float32 is
         scored at its background instead of adding nothing to the likelihood;
-        a spike with no finite intensity at all is refused.
+        a spike with no finite intensity at all is counted as unscorable.
         """
-        from non_local_detector.likelihoods.clusterless_probe_mixture import (
-            _device_spikes,
-            _e_step_electrode,
-        )
-
         mix = ProbeMarkMixture(
             weights=np.array([1.0]),
             means=np.zeros((1, 2)),
@@ -1990,16 +2429,17 @@ class TestReviewRegressions:
         marks = np.array([[0.5, -0.5], [10.0, 10.0], [1e20, 0.0]])
         log_background = np.array([-50.0, -40.0, -45.0])
         n = len(marks)
-        spikes = _device_spikes(
+        zeros = np.zeros(n, dtype=np.int64)
+        resp_l, _, ll, n_unscorable = _one_electrode_e_step(
+            mix,
+            cell_log_rates,
             marks,
-            np.zeros(n, dtype=np.int64),
-            np.zeros(n, dtype=np.int64),
-            np.ones(n),
-            np.zeros(n),
+            (zeros, zeros),
+            (np.ones(n), np.zeros(n)),
             log_background,
         )
-        resp_l, _, ll = _e_step_electrode(spikes, mix, cell_log_rates)
-        resp = np.asarray(resp_l[:n, 0])
+        assert n_unscorable == 0
+        resp = resp_l[:, 0]
 
         log_signal = log_rate - np.log(2.0 * np.pi) - 0.5 * np.sum(marks[:2] ** 2, 1)
         expected = (
@@ -2010,22 +2450,75 @@ class TestReviewRegressions:
         assert resp[1] < 1e-20
         assert resp[2] == 0.0
 
-        no_background = _device_spikes(
+        zero = np.zeros(1, dtype=np.int64)
+        *_, n_unscorable = _one_electrode_e_step(
+            mix,
+            cell_log_rates,
             marks[2:],
-            np.zeros(1, dtype=np.int64),
-            np.zeros(1, dtype=np.int64),
-            np.ones(1),
-            np.zeros(1),
+            (zero, zero),
+            (np.ones(1), np.zeros(1)),
             np.full(1, -np.inf),
         )
+        assert n_unscorable == 1
+
+    def test_em_refuses_unscorable_training_and_validation_spikes(self, monkeypatch):
+        """EM raises on a training spike, and on a validation spike, that has
+        no finite intensity (its mark's signal density underflows and its
+        background intensity is zero) instead of leaving the spike out of the
+        log likelihood."""
+        from non_local_detector.likelihoods import clusterless_probe_mixture
+
+        env, time, position, spike_times, marks = _make_overlapping_marks_recording()
+        runs = []
+        evaluate = clusterless_probe_mixture._EMRun.evaluate
+
+        def recording_evaluate(self):
+            runs.append(self)
+            evaluate(self)
+
+        monkeypatch.setattr(
+            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
+        )
+        fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            env,
+            n_mark_components=2,
+            n_em_iterations=1,
+            em_validation_blocks=2,
+            disable_progress_bar=True,
+        )
+        run = next(run for run in runs if run._val_data is not None)
+
+        def with_unscorable_spike(spikes):
+            share = np.asarray(spikes.left_share + spikes.right_share)
+            index = np.unravel_index(np.argmax(share > 0), share.shape)
+            return spikes._replace(
+                marks=spikes.marks.at[index].set(1e20),
+                log_background=spikes.log_background.at[index].set(-np.inf),
+            )
+
+        train_spikes = run._spikes[0]
+        run._spikes[0] = with_unscorable_spike(train_spikes)
+        run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
-            _e_step_electrode(no_background, mix, cell_log_rates)
+            evaluate(run)
+
+        run._spikes[0] = train_spikes
+        batch = run.batches[0]
+        validation_spikes, validation_layout = batch.validation
+        run.batches[0] = batch._replace(
+            validation=(with_unscorable_spike(validation_spikes), validation_layout)
+        )
+        run._e_step()
+        with pytest.raises(ValidationError, match="not finite"):
+            evaluate(run)
 
     def test_em_uses_consistent_split_event_positions_for_midpoint_spike(self):
         """Comment 2 (P1): midpoint spike between opposing fields splits symmetrically."""
         from non_local_detector.likelihoods.clusterless_probe_mixture import (
-            _device_spikes,
-            _e_step_electrode,
             _ElectrodeEvents,
             _soft_cell_counts,
         )
@@ -2048,16 +2541,14 @@ class TestReviewRegressions:
         # Midpoint spike: its left sample's cell (0) strongly favors comp 0, its
         # right sample's cell (1) favors comp 1.
         cell_log_rates = jnp.asarray(np.log([[20.0, 0.1], [0.1, 20.0]]), jnp.float32)
-        spikes = _device_spikes(
+        resp_l, resp_r, _, _ = _one_electrode_e_step(
+            mix,
+            cell_log_rates,
             np.zeros((1, 2)),
-            np.array([0]),
-            np.array([1]),
-            np.array([0.5]),
-            np.array([0.5]),
+            (np.array([0]), np.array([1])),
+            (np.array([0.5]), np.array([0.5])),
             np.full(1, -np.inf),
         )
-        resp_l, resp_r, _ = _e_step_electrode(spikes, mix, cell_log_rates)
-        resp_l, resp_r = np.asarray(resp_l[:1]), np.asarray(resp_r[:1])
         # Left endpoint favors comp 0, right endpoint favors comp 1 symmetrically.
         assert resp_l[0, 0] > 0.99
         assert resp_r[0, 1] > 0.99
