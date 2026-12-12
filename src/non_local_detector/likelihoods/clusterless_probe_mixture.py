@@ -23,6 +23,11 @@ where every component ``k`` has:
   ``S_k``);
 - a Poisson GLM rate map ``lambda_ek(x)`` on ``sorted_spikes_glm``'s spline
   basis (branch splines on track graphs, picklable tensor splines in 1-D/2-D).
+  Every rate the model reports is the fitted map clamped at the component's
+  rate cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate
+  over the fit's training positions (see ``training_rate_caps``), since the
+  basis can extrapolate far above that where the fit had no data.
+  ``rate_coefficients`` hold the unclamped maps.
 
 In ``Psi_e``-standardized coordinates, each component's covariance on ``S_k``
 is stored in orthonormal eigenbasis form ``(I - Q_k Q_k^T) + Q_k diag(lam_k)

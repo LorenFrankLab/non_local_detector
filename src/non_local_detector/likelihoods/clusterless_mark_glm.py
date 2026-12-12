@@ -18,6 +18,12 @@ each ``lambda_ek(x)`` is a Poisson GLM rate map. The fit has two stages:
     the environment), position-cell sums and log-rate prior (see
     ``fit_sorted_spikes_glm_encoding_model``).
 
+Every rate the model reports is the fitted map clamped at the component's rate
+cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate over the
+fit's training positions (see ``training_rate_caps``). A basis expansion can
+extrapolate far above that where the fit had no data, such as unvisited bins
+and the centers of edge bins. ``rate_coefficients`` hold the unclamped maps.
+
 The marks are fit without position, so the mixture cannot place components on
 the positions of scattered spikes, and the rate maps follow the track's topology
 rather than linear position. As in the other clusterless likelihoods, every
