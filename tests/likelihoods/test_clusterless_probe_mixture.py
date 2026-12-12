@@ -236,6 +236,28 @@ def _moments_from_responsibilities(
     return moments(spikes, blocked(resp_left), blocked(resp_right))
 
 
+@pytest.fixture
+def em_runs(monkeypatch):
+    """The probe mixture EM runs of the test's fits, one entry per evaluation.
+
+    Every ``_EMRun.evaluate`` call appends its run, so the last entry is the
+    run evaluated last: the full-data run of the last fit.
+    """
+    from non_local_detector.likelihoods import clusterless_probe_mixture
+
+    runs = []
+    evaluate = clusterless_probe_mixture._EMRun.evaluate
+
+    def recording_evaluate(self):
+        runs.append(self)
+        evaluate(self)
+
+    monkeypatch.setattr(
+        clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
+    )
+    return runs
+
+
 class TestProbeGeometry:
     """Validation, shank splitting, default-radius neighborhoods, and tiling."""
 
@@ -852,7 +874,6 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _e_step_batch,
         _e_step_block,
         _electrode_e_step,
-        _electrode_e_step_statistics,
         _electrode_inputs,
         _ElectrodeEvents,
         _full_rank_projection,
@@ -913,13 +934,11 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         )
         events.append(
             _ElectrodeEvents(
-                marks_whitened=marks,
                 left=left,
                 right=right,
                 left_share=left_share,
                 right_share=right_share,
                 total_weight=left_share + right_share,
-                primary_sample=left,
             )
         )
     spikes, layout = _spike_batch(electrodes, n_ch)
@@ -939,7 +958,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 _batch_log_rates(rates, columns),
                 jnp.asarray(orthonormal),
                 all_full_support=True,
-                full_rank=True,
+                full_rank_eligible=True,
                 tail_df=None,
             )
         )
@@ -1020,7 +1039,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 _electrode_e_step(*arguments, **options)
             )
             statistics = jax.device_get(
-                _electrode_e_step_statistics(
+                _electrode_e_step(
                     *arguments,
                     _count_layout(
                         ev,
@@ -1083,7 +1102,7 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
         _add_block_counts,
         _count_layout,
         _ElectrodeEvents,
-        _soft_cell_counts,
+        _soft_counts_and_mass,
     )
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
@@ -1099,13 +1118,11 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     resp_l = (rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.9).astype(np.float32)
     resp_r = (rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.9).astype(np.float32)
     events = _ElectrodeEvents(
-        marks_whitened=np.zeros((n_spikes, 2)),
         left=left,
         right=right,
         left_share=left_share,
         right_share=right_share,
         total_weight=left_share + right_share,
-        primary_sample=left,
     )
     block = min(4096, n_spikes)
     n_blocks = 4 if n_spikes > 4096 else 1
@@ -1132,11 +1149,14 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
             sums = add(sums, blocks_l[index], blocks_r[index], layout, index)
         counts, mass = np.asarray(sums[0][:n_cells]), np.asarray(sums[1])
     assert counts.dtype == np.float64
-    expected = _soft_cell_counts([events], [(resp_l, resp_r)], sample_cells, n_cells).T
-    np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(
-        mass, left_share @ resp_l + right_share @ resp_r, rtol=1e-12
+    expected, expected_mass = _soft_counts_and_mass(
+        events, (resp_l, resp_r), sample_cells, n_cells
     )
+    np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_array_equal(
+        expected_mass, left_share @ resp_l + right_share @ resp_r
+    )
+    np.testing.assert_allclose(mass, expected_mass, rtol=1e-12)
 
 
 @pytest.mark.parametrize(
@@ -1219,20 +1239,19 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
     host = fit()
     calls = []
 
-    def recorded(function, name):
-        def call(*args, **kwargs):
-            calls.append((name, kwargs["full_rank"]))
-            return function(*args, **kwargs)
+    e_step = cpm._electrode_e_step
 
-        return call
+    def recorded(spikes, parameters, log_rates, layout=None, **kwargs):
+        calls.append((layout is not None, kwargs["full_rank"]))
+        return e_step(spikes, parameters, log_rates, layout, **kwargs)
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
-    for name in ("_electrode_e_step", "_electrode_e_step_statistics"):
-        monkeypatch.setattr(cpm, name, recorded(getattr(cpm, name), name))
+    monkeypatch.setattr(cpm, "_electrode_e_step", recorded)
     device = fit()
     # One call per electrode and E-step (iteration 0 and five more), each
-    # computing the M-step's statistics with the full-rank densities.
-    assert calls == [("_electrode_e_step_statistics", True)] * (6 * len(marks))
+    # computing the M-step's statistics (a count layout) with the full-rank
+    # densities.
+    assert calls == [(True, True)] * (6 * len(marks))
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
@@ -1397,7 +1416,7 @@ class TestNestedLimitAndJointEM:
 
     @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
     def test_em_with_smoothness_prior_is_monotone_and_penalized(
-        self, rate_map_basis, monkeypatch
+        self, rate_map_basis, em_runs
     ):
         """The warm-started EM refits take the smoothness prior, and the EM
         objective subtracts it, so generalized EM stays monotone.
@@ -1409,8 +1428,6 @@ class TestNestedLimitAndJointEM:
         move.
         """
         from dataclasses import replace
-
-        from non_local_detector.likelihoods import clusterless_probe_mixture
 
         rec = _make_dense_probe_recording(
             n_channels=12, n_units=4, duration=12.0, seed=2
@@ -1435,35 +1452,25 @@ class TestNestedLimitAndJointEM:
             )
 
         ridge = fit()
-        runs = []
-        evaluate = clusterless_probe_mixture._EMRun.evaluate
-
-        def recording_evaluate(self):
-            runs.append(self)
-            evaluate(self)
-
-        monkeypatch.setattr(
-            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
-        )
         smooth = fit(log_rate_smoothness_length=30.0)
 
         trace = smooth["em_diagnostics"]["train_log_likelihood"]
         assert len(trace) == 9
         assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone EM trace: {trace}"
 
-        run = runs[-1]
+        run = em_runs[-1]
         penalty_matrix = run.prepared.penalty_matrix
         assert penalty_matrix is not None
         beta = np.asarray(run.coefficients, dtype=np.float64)
         quadratic_form = float(np.einsum("kp,pq,kq->", beta, penalty_matrix, beta))
         assert quadratic_form > 0.0
-        evaluate(run)
+        run.evaluate()
         objective = run.train_log_likelihood[-1]
         run.prepared = replace(run.prepared, penalty_matrix=2.0 * penalty_matrix)
         # evaluate reuses the E-step done at these parameters, whose objective
         # holds the old penalty: rerun it.
         run._e_step()
-        evaluate(run)
+        run.evaluate()
         drop = objective - run.train_log_likelihood[-1]
         np.testing.assert_allclose(
             drop, quadratic_form / max(run.total_spike_weight, 1.0), rtol=1e-6
@@ -1476,18 +1483,104 @@ class TestNestedLimitAndJointEM:
             or np.max(np.abs(smooth_coef - ridge_coef)) > 1e-2
         )
 
+    @pytest.mark.parametrize("device_statistics", [False, True])
+    def test_early_stop_ends_on_an_e_step_at_the_converged_rate_maps(
+        self, device_statistics, em_runs, monkeypatch
+    ):
+        """When the training gain stops EM before its last iteration (no
+        inner validation), the rate maps are solved to full GLM convergence
+        and the E-step is redone at them: the trace's last entry is the
+        returned model's objective, with one entry per iteration, and the
+        component masses that decide pruning come from that E-step. With the
+        M-step statistics on the host or on the device (forced on the CPU)."""
+        from non_local_detector.likelihoods import clusterless_probe_mixture
+
+        if device_statistics:
+            monkeypatch.setattr(
+                clusterless_probe_mixture,
+                "_spikes_on_accelerator",
+                lambda batches: True,
+            )
+        env, time, position, spike_times, marks = _make_overlapping_marks_recording()
+        model = fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            env,
+            n_mark_components=2,
+            covariance_rank=None,
+            n_em_iterations=5,
+            em_validation_blocks=0,
+            em_tol=np.inf,  # any gain is below it: stop after the first iteration
+            em_glm_steps=1,
+            disable_progress_bar=True,
+        )
+        diagnostics = model["em_diagnostics"]
+        assert diagnostics["n_iterations"] == 1
+        trace = diagnostics["train_log_likelihood"]
+        assert len(trace) == 2
+        assert len(diagnostics["train_seconds"]) == 2
+
+        run = em_runs[-1]
+        assert run._device_statistics == device_statistics
+        # The host keeps the whitened marks only for its own mark M-step.
+        assert len(run._marks_whitened) == (0 if device_statistics else 1)
+        masses = run.component_mass(0)
+        run._e_step()
+        objective = run._penalized_log_likelihood() / run.total_spike_weight
+        assert trace[-1] == objective
+        np.testing.assert_array_equal(masses, run.component_mass(0))
+        # Solving the rate maps cannot lower the generalized-EM objective.
+        assert trace[-1] >= trace[0]
+
+    def test_validation_runs_are_released_before_the_full_run_starts(self, monkeypatch):
+        """The inner validation runs are gone (with their spikes on the host
+        and the device) when the full-data run's spikes are set up, so the
+        full-data run does not add to the validation runs' memory."""
+        import weakref
+
+        from non_local_detector.likelihoods import clusterless_probe_mixture
+
+        validation_runs = []
+        alive_at_full_start = []
+        start = clusterless_probe_mixture._EMRun.start
+
+        def recording_start(run, *args):
+            if run._validation is None:
+                alive_at_full_start.append(
+                    sum(reference() is not None for reference in validation_runs)
+                )
+            else:
+                validation_runs.append(weakref.ref(run))
+            start(run, *args)
+
+        monkeypatch.setattr(clusterless_probe_mixture._EMRun, "start", recording_start)
+        env, time, position, spike_times, marks = _make_overlapping_marks_recording()
+        model = fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            env,
+            n_mark_components=2,
+            n_em_iterations=2,
+            em_validation_blocks=2,
+            disable_progress_bar=True,
+        )
+        assert len(validation_runs) == 2
+        assert alive_at_full_start == [0]
+        assert len(model["em_diagnostics"]["validation_runs"]) == 2
+
     @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
     def test_em_with_reml_prior_selects_once_and_stays_monotone(
-        self, rate_map_basis, monkeypatch
+        self, rate_map_basis, monkeypatch, em_runs
     ):
         """``log_rate_smoothness_length="reml"`` selects the prior once, on the
         iteration-0 rate maps, and keeps it through EM: the EM objective is
         then fixed, so it stays monotone, and every refit uses the selected
         penalty."""
-        from non_local_detector.likelihoods import (
-            clusterless_probe_mixture,
-            rate_map_prior,
-        )
+        from non_local_detector.likelihoods import rate_map_prior
 
         rec = _make_dense_probe_recording(
             n_channels=12, n_units=4, duration=12.0, seed=2
@@ -1500,16 +1593,6 @@ class TestNestedLimitAndJointEM:
             return selections[-1]
 
         monkeypatch.setattr(rate_map_prior, "select_log_rate_prior", recorded)
-        runs = []
-        evaluate = clusterless_probe_mixture._EMRun.evaluate
-
-        def recording_evaluate(self):
-            runs.append(self)
-            evaluate(self)
-
-        monkeypatch.setattr(
-            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
-        )
         model = fit_clusterless_probe_mixture_encoding_model(
             rec["position_time"],
             rec["position"],
@@ -1536,7 +1619,7 @@ class TestNestedLimitAndJointEM:
             "reml_objective": selection.reml_objective,
         }
         # The fixed ridge at the default SD plus the selected Whittle-Matern term.
-        prepared = runs[-1].prepared
+        prepared = em_runs[-1].prepared
         expected = rate_map_prior.rate_map_penalty_matrix(
             prepared.emission_design_info,
             rec["environment"],
@@ -2461,24 +2544,12 @@ class TestReviewRegressions:
         )
         assert n_unscorable == 1
 
-    def test_em_refuses_unscorable_training_and_validation_spikes(self, monkeypatch):
+    def test_em_refuses_unscorable_training_and_validation_spikes(self, em_runs):
         """EM raises on a training spike, and on a validation spike, that has
         no finite intensity (its mark's signal density underflows and its
         background intensity is zero) instead of leaving the spike out of the
         log likelihood."""
-        from non_local_detector.likelihoods import clusterless_probe_mixture
-
         env, time, position, spike_times, marks = _make_overlapping_marks_recording()
-        runs = []
-        evaluate = clusterless_probe_mixture._EMRun.evaluate
-
-        def recording_evaluate(self):
-            runs.append(self)
-            evaluate(self)
-
-        monkeypatch.setattr(
-            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
-        )
         fit_clusterless_probe_mixture_encoding_model(
             time,
             position,
@@ -2490,7 +2561,7 @@ class TestReviewRegressions:
             em_validation_blocks=2,
             disable_progress_bar=True,
         )
-        run = next(run for run in runs if run._val_data is not None)
+        run = next(run for run in em_runs if run._val_data is not None)
 
         def with_unscorable_spike(spikes):
             share = np.asarray(spikes.left_share + spikes.right_share)
@@ -2504,7 +2575,7 @@ class TestReviewRegressions:
         run._spikes[0] = with_unscorable_spike(train_spikes)
         run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
-            evaluate(run)
+            run.evaluate()
 
         run._spikes[0] = train_spikes
         batch = run.batches[0]
@@ -2514,13 +2585,13 @@ class TestReviewRegressions:
         )
         run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
-            evaluate(run)
+            run.evaluate()
 
     def test_em_uses_consistent_split_event_positions_for_midpoint_spike(self):
         """Comment 2 (P1): midpoint spike between opposing fields splits symmetrically."""
         from non_local_detector.likelihoods.clusterless_probe_mixture import (
             _ElectrodeEvents,
-            _soft_cell_counts,
+            _soft_counts_and_mass,
         )
 
         # Two components with identical mark density at m=[0, 0].
@@ -2554,16 +2625,14 @@ class TestReviewRegressions:
         assert resp_r[0, 1] > 0.99
         np.testing.assert_allclose(resp_l[0, 0], resp_r[0, 1], atol=1e-5)
         ev = _ElectrodeEvents(
-            marks_whitened=np.zeros((1, 2)),
             left=np.array([0], dtype=np.int64),
             right=np.array([1], dtype=np.int64),
             left_share=np.array([0.5]),
             right_share=np.array([0.5]),
             total_weight=np.array([1.0]),
-            primary_sample=np.array([0], dtype=np.int64),
         )
-        counts = _soft_cell_counts(
-            [ev], [(resp_l, resp_r)], np.array([0, 1], dtype=np.int64), 2
+        counts, _ = _soft_counts_and_mass(
+            ev, (resp_l, resp_r), np.array([0, 1], dtype=np.int64), 2
         )
         # Comp 0 gets ~0.5 at cell 0, Comp 1 gets ~0.5 at cell 1.
         assert counts[0, 0] > 0.49
@@ -2787,6 +2856,53 @@ class TestReviewRegressions:
             all_full_support=False,
         )
         np.testing.assert_allclose(float(ll_0) - float(ll_1), 2.0, atol=1e-4)
+
+    @pytest.mark.parametrize(
+        ("n_samples", "n_blocks"), [(8, 4), (9, 4), (4, 4), (2, 2), (1000, 3)]
+    )
+    def test_validation_blocks_split_uniform_exposure_evenly(self, n_samples, n_blocks):
+        """Samples of equal exposure are split into ``n_blocks`` contiguous
+        blocks whose sizes differ by at most one sample: a sample belongs to
+        the block that holds the midpoint of its exposure, so the first block
+        is not a sample short and the last a sample long, and as many samples
+        as blocks still give every block one."""
+        from non_local_detector.likelihoods.clusterless_probe_mixture import (
+            _contiguous_exposure_blocks,
+        )
+
+        masks = _contiguous_exposure_blocks(np.ones(n_samples), n_blocks)
+        assert len(masks) == n_blocks
+        sizes = [int(mask.sum()) for mask in masks]
+        assert min(sizes) >= 1
+        assert max(sizes) - min(sizes) <= 1
+        np.testing.assert_array_equal(np.sum(masks, axis=0), 1)
+        firsts = [int(np.flatnonzero(mask)[0]) for mask in masks]
+        assert firsts == sorted(firsts)
+        for mask in masks:
+            assert np.all(np.diff(np.flatnonzero(mask)) == 1)
+
+    def test_validation_blocks_are_never_empty_under_unequal_exposure(self):
+        """One sample holding most of the exposure cannot leave a block empty
+        (its exposure spans several blocks' shares), and samples without
+        exposure belong to no block. With fewer exposed samples than blocks
+        there is no split."""
+        from non_local_detector.likelihoods.clusterless_probe_mixture import (
+            _contiguous_exposure_blocks,
+        )
+
+        exposure = np.array([1.0, 0.0, 1.0, 100.0, 0.0, 1.0, 1.0])
+        masks = _contiguous_exposure_blocks(exposure, 4)
+        assert len(masks) == 4
+        assert all(mask.any() for mask in masks)
+        np.testing.assert_array_equal(np.sum(masks, axis=0), exposure > 0)
+        # In order along the samples, the dominant sample alone in its block.
+        assert [np.flatnonzero(mask).tolist() for mask in masks] == [
+            [0, 2],
+            [3],
+            [5],
+            [6],
+        ]
+        assert _contiguous_exposure_blocks(exposure, 6) == []
 
     def test_validation_folds_assign_boundary_spikes_to_single_owner(self):
         """Comment 8 (P2): a midpoint fold-boundary spike cannot enter both train & val."""
