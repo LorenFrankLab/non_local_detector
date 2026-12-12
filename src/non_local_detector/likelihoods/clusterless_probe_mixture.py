@@ -2274,58 +2274,6 @@ def _share_weighted(
     return gamma
 
 
-def _blocked_responsibilities(
-    responsibilities: np.ndarray, n_blocks: int, block: int, n_components: int
-) -> jax.Array:
-    """Upload one electrode's responsibilities as float32 E-step blocks.
-
-    Parameters
-    ----------
-    responsibilities : np.ndarray, shape (n_spikes, n_mixture_components)
-        Responsibilities of the electrode's spikes.
-    n_blocks, block : int
-        The electrode's E-step blocks and rows per block.
-    n_components : int
-        The batch's padded component count.
-
-    Returns
-    -------
-    blocked : jax.Array, shape (n_blocks, block, n_components)
-        Zero on padding rows and padding components.
-    """
-    padded = np.zeros((n_blocks * block, n_components), np.float32)
-    padded[: responsibilities.shape[0], : responsibilities.shape[1]] = responsibilities
-    return jnp.asarray(padded.reshape(n_blocks, block, n_components))
-
-
-@jax.jit
-def _electrode_moments(
-    spikes: _SpikeBatch,
-    resp_left: jax.Array,
-    resp_right: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """``_block_moments`` of a one-electrode batch from given responsibilities.
-
-    Parameters
-    ----------
-    spikes : _SpikeBatch
-        The electrode's spikes.
-    resp_left, resp_right : jax.Array, shape (n_blocks, block, n_components)
-        float32 responsibilities of its blocks, zero on padding rows.
-
-    Returns
-    -------
-    moments : tuple of jax.Array
-        As ``_block_moments``.
-    """
-    return _block_moments(
-        spikes.marks,
-        _share_weighted(spikes, resp_left, resp_right),
-        resp_left.shape[2],
-        spikes.n_filled,
-    )
-
-
 @jax.jit
 def _m_step_batch(
     moments: Sequence[tuple[jax.Array, jax.Array, jax.Array, jax.Array]],
@@ -4295,29 +4243,6 @@ class _EMRun:
             self.covariance_rank is None or self.covariance_rank >= mixture.n_channels
         )
 
-    def _uploaded_moments(
-        self, fit_idx: int, n_components: int
-    ) -> tuple[jax.Array, ...]:
-        """Mark moments of one electrode from its host responsibilities.
-
-        The iteration-0 position-free responsibilities, uploaded in float32
-        with the batch's ``n_components`` (zero on padding components).
-        """
-        resp_l, resp_r = cast(
-            tuple[np.ndarray, np.ndarray],
-            self._e_step_statistics[fit_idx].responsibilities,
-        )
-        spikes, layout = self._spikes[fit_idx], self._layouts[fit_idx]
-
-        def blocked(resp: np.ndarray) -> jax.Array:
-            return _blocked_responsibilities(
-                resp, spikes.marks.shape[0], layout.block, n_components
-            )
-
-        left = blocked(resp_l)
-        right = left if resp_r is resp_l else blocked(resp_r)
-        return cast(tuple[jax.Array, ...], _electrode_moments(spikes, left, right))
-
     def step(self, *, max_glm_steps: int | None, warn_glm: bool) -> None:
         """Apply one generalized-EM M-step (marks + warm-started GLM rate maps)."""
         if not self.fitted_indices:
@@ -4346,14 +4271,12 @@ class _EMRun:
         # accelerator; on the CPU the threaded float64 host M-step is faster.
         statistics = self._e_step_statistics
         if self._device_statistics:
-            # From the moments the E-step computed on the device; the
-            # position-free responsibilities of iteration 0 are uploaded.
+            # From the moments the E-step computed on the device.
             parameters = self._device_parameters()
             updated, masses, orthonormal = [], [], []
             for batch, batch_parameters in zip(self.batches, parameters, strict=True):
                 moments = [
-                    statistics[fit_idx].moments
-                    or self._uploaded_moments(fit_idx, batch.columns.shape[1])
+                    cast(tuple[jax.Array, ...], statistics[fit_idx].moments)
                     for fit_idx in batch.fit_indices
                 ]
                 with _float64_context():

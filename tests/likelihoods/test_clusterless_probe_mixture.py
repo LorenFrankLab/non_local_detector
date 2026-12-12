@@ -195,6 +195,39 @@ def _one_electrode_e_step(
     )
 
 
+def _moments_from_responsibilities(spikes, layout, resp_left, resp_right, n_components):
+    """Mark moments (``_block_moments``) of a one-electrode batch from given responsibilities.
+
+    ``resp_left`` and ``resp_right``, shape (n_spikes, n_mixture_components),
+    are uploaded as the batch's float32 E-step blocks with ``n_components``
+    columns, zero on padding rows and padding components.
+    """
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _block_moments,
+        _share_weighted,
+    )
+
+    n_blocks = spikes.marks.shape[0]
+
+    def blocked(resp):
+        padded = np.zeros((n_blocks * layout.block, n_components), np.float32)
+        padded[: resp.shape[0], : resp.shape[1]] = resp
+        return jnp.asarray(padded.reshape(n_blocks, layout.block, n_components))
+
+    @jax.jit
+    def moments(spikes, left, right):
+        return _block_moments(
+            spikes.marks,
+            _share_weighted(spikes, left, right),
+            n_components,
+            spikes.n_filled,
+        )
+
+    return moments(spikes, blocked(resp_left), blocked(resp_right))
+
+
 class TestProbeGeometry:
     """Validation, shank splitting, default-radius neighborhoods, and tiling."""
 
@@ -605,8 +638,6 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
-        _blocked_responsibilities,
-        _electrode_moments,
         _host_mixture,
         _m_step_batch,
         _mark_m_step,
@@ -662,14 +693,9 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     spikes, layout = _spike_batch(
         [(marks, zeros, zeros, left_share, right_share, np.zeros(n_spikes))], n_ch
     )
-    n_blocks = spikes.marks.shape[0]
-
-    def blocked(resp):
-        return _blocked_responsibilities(resp, n_blocks, layout.block, n_comp)
-
     with _float64_context():
         updated, mass, orthonormal = _m_step_batch(
-            [_electrode_moments(spikes, blocked(resp_l), blocked(resp_r))],
+            [_moments_from_responsibilities(spikes, layout, resp_l, resp_r, n_comp)],
             _batch_parameters([previous], n_comp),
             jnp.asarray([variance_floor], dtype=jnp.float64),
         )
@@ -706,8 +732,6 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
-        _blocked_responsibilities,
-        _electrode_moments,
         _host_mixture,
         _m_step_batch,
         _mark_m_step,
@@ -767,14 +791,8 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
         spikes, layout = _spike_batch(
             [(marks, zeros, zeros, left_share, 1.0 - left_share, zeros)], n_ch
         )
-        moments = _electrode_moments(
-            spikes,
-            *(
-                _blocked_responsibilities(
-                    resp, spikes.marks.shape[0], layout.block, n_padded
-                )
-                for resp in (resp_l, resp_r)
-            ),
+        moments = _moments_from_responsibilities(
+            spikes, layout, resp_l, resp_r, n_padded
         )
         electrodes.append((previous, expected, moments))
     variance_floor = (mark_reg_covar, 1.0)
