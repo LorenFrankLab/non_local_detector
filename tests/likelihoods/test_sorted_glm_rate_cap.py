@@ -322,3 +322,33 @@ def test_cap_binds_past_the_visited_end_of_a_track():
     np.testing.assert_allclose(
         local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
     )
+
+
+def test_near_zero_weight_does_not_make_a_training_position(hole_fit):
+    """Positions the fit saw only at near-zero weight, as a posterior-weighted
+    refit gives them, do not raise the caps: they stay those of the fit that
+    never saw them."""
+    n_walk, n_inside = hole_fit["time"].size, 2500
+    rng = np.random.default_rng(3)
+    time = np.concatenate(
+        [hole_fit["time"], hole_fit["time"][-1] + DT * np.arange(1, n_inside + 1)]
+    )
+    inside = rng.uniform(18.5, 41.5, size=(n_inside, 2))  # no spike in there
+    assert np.all(_in_hole(inside))
+    position = np.concatenate([hole_fit["position"], inside])
+    caps = [
+        np.asarray(
+            fit_sorted_spikes_glm_encoding_model(
+                time,
+                position,
+                hole_fit["spike_times"],
+                hole_fit["environment"],
+                weights=np.where(np.arange(time.size) < n_walk, 1.0, weight_inside),
+                log_rate_prior_std=10.0,
+                disable_progress_bar=True,
+            )["rate_caps"]
+        )
+        for weight_inside in (0.0, 1e-6)
+    ]
+    # The fits differ by the little exposure inside the square.
+    np.testing.assert_allclose(caps[1], caps[0], rtol=0.02)
