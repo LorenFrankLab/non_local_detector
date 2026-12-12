@@ -3237,7 +3237,8 @@ class _ElectrodeStatistics(NamedTuple):
 
     On an accelerator with full-support full-covariance mixtures, the
     E-step computes everything on the device and keeps no responsibilities;
-    otherwise (and at iteration 0) the host keeps them for the M-step.
+    otherwise the host keeps them for the mark M-step. Iteration 0 (the
+    position-free fit) keeps only the counts and masses.
     """
 
     cell_counts: np.ndarray | jax.Array  # (n_cells, n_components) float64
@@ -3635,9 +3636,12 @@ class _EMRun:
         init_resp = [(r0, r0) for _, _, r0, _, _ in initial]
         if self._reml_prior_std is not None and self.fitted:
             self._select_log_rate_prior(init_resp)
-        self._e_step_statistics: list[_ElectrodeStatistics] = self._host_statistics(
-            init_resp
-        )
+        # Only the counts and masses are kept: every mark M-step follows an
+        # E-step, which brings its own statistics.
+        self._e_step_statistics: list[_ElectrodeStatistics] = [
+            statistics._replace(responsibilities=None)
+            for statistics in self._host_statistics(init_resp)
+        ]
         self._fit_rate_maps(
             self._e_step_statistics, warm_start=False, max_steps=None, warn=True
         )
