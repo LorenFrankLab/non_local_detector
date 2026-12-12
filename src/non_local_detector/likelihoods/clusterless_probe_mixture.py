@@ -2052,9 +2052,6 @@ def _e_step_batch(
     terms = _scoring_terms(spikes, parameters, log_rates, full_rank=full_rank)
 
     def one_block(index: jax.Array, _: Any) -> tuple[tuple[jax.Array, jax.Array], Any]:
-        return block_log_likelihood(index), ()
-
-    def block_log_likelihood(index: jax.Array) -> tuple[jax.Array, jax.Array]:
         electrode = spikes.block_electrode[index]
 
         def score(*, use_projection: bool) -> tuple[jax.Array, jax.Array]:
@@ -2070,7 +2067,7 @@ def _e_step_batch(
             return log_likelihood, n_unscorable
 
         if not full_rank:
-            return score(use_projection=False)
+            return score(use_projection=False), ()
         return cast(
             tuple[jax.Array, jax.Array],
             jax.lax.cond(
@@ -2078,7 +2075,7 @@ def _e_step_batch(
                 lambda: score(use_projection=True),
                 lambda: score(use_projection=False),
             ),
-        )
+        ), ()
 
     outputs, _ = _filled_block_loop(
         one_block, spikes.marks.shape[0], spikes.n_filled, ()
