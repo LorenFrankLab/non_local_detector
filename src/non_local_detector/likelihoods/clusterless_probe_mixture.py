@@ -3174,6 +3174,10 @@ class _EMRun:
             glm_rates(self.prepared.emission_design_matrix, coef)
         )
 
+    def rate_caps(self) -> np.ndarray:
+        """Each rate map's largest rate over this run's training positions, in Hz."""
+        return training_rate_caps(self.cell_rates, self.prepared.cell_weight)
+
     def evaluate(self) -> None:
         """Record the penalized & validation LL at the current parameters.
 
@@ -3187,20 +3191,18 @@ class _EMRun:
             self._penalized_ll / max(self.total_spike_weight, 1.0)
         )
         if self._val_data is not None:
-            _, offsets = self._cell_log_rates
             # Prediction clamps each map at its largest rate over the cells it
             # was trained on, so the held-out score is of the clamped maps: a
             # map's extrapolation above that at cells only the held-out block
             # visits does not count for or against an iteration.
-            val_rates = np.minimum(
-                self.cell_rates,
-                training_rate_caps(self.cell_rates, self.prepared.cell_weight),
-            )
+            val_rates = np.minimum(self.cell_rates, self.rate_caps())
             val_log_rates = jnp.asarray(np.log(val_rates))
             val_ll = 0.0
             for fit_idx, spikes in self._val_data["events"]:
                 _, _, e_vll = _e_step_electrode(
-                    spikes, self.fitted[fit_idx], val_log_rates[:, offsets[fit_idx]]
+                    spikes,
+                    self.fitted[fit_idx],
+                    val_log_rates[:, self._map_offsets[fit_idx]],
                 )
                 val_ll += e_vll
             val_expected = float(
@@ -3276,7 +3278,7 @@ class _EMRun:
         )
         penalty = self.prepared.coefficient_penalty(self.coefficients)
         self._penalized_ll = spike_ll - expected_count - penalty
-        self._cell_log_rates = (cell_log_rates, offsets)
+        self._map_offsets = offsets
         self._e_step_valid = True
 
     def parameters(self) -> np.ndarray:
@@ -3736,9 +3738,7 @@ class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel, RateCapsKey
     """The encoding model ``fit_clusterless_probe_mixture_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
-    ``predict_clusterless_probe_mixture_log_likelihood``, documented there. Every fit
-    stores ``rate_caps``; a model stored without it decodes without a
-    rate cap, as it was fitted.
+    ``predict_clusterless_probe_mixture_log_likelihood``, documented there.
     """
 
     emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
@@ -4302,9 +4302,8 @@ def fit_clusterless_probe_mixture_encoding_model(
     rate_caps: list[np.ndarray | None] = []
     # Each map is clamped at its largest rate over the training positions, so
     # no map extrapolates above it where the fit had no data.
-    training_caps = training_rate_caps(
-        full_run.cell_rates, full_run.prepared.cell_weight
-    )
+    training_caps = full_run.rate_caps()
+    capped_interior_rates = np.minimum(full_run.interior_rates, training_caps)
     first = 0
     fit_pos = 0
     for mixture in full_run.mark_mixtures:
@@ -4339,15 +4338,15 @@ def fit_clusterless_probe_mixture_encoding_model(
                 tail_df=mixture.tail_df,
             )
             coef_e = full_run.coefficients[maps][keep]
-            rates_e = full_run.interior_rates[:, maps][:, keep]
+            rates_e = capped_interior_rates[:, maps][:, keep]
             caps_e = training_caps[maps][keep]
         else:
             coef_e = full_run.coefficients[maps]
-            rates_e = full_run.interior_rates[:, maps]
+            rates_e = capped_interior_rates[:, maps]
             caps_e = training_caps[maps]
         final_mixtures.append(mixture)
         rate_coefficients.append(np.asarray(coef_e))
-        log_rate_maps.append(np.log(np.minimum(rates_e, caps_e)))
+        log_rate_maps.append(np.log(rates_e))
         rate_caps.append(caps_e)
 
     kept_rate_arrays = [
@@ -4490,8 +4489,7 @@ def _padded_probe_electrode(
 ) -> _PaddedProbeElectrode:
     """One fitted electrode's terms, padded to ``paddings`` (see ``_probe_paddings``).
 
-    Padded components get no rate cap. ``rate_caps`` is None for a model fit
-    before caps were stored.
+    Padded components get no rate cap.
     """
     (
         means,

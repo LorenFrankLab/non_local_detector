@@ -773,9 +773,7 @@ class ClusterlessMarkGLMEncodingModel(ClusterlessEncodingModel, RateCapsKey):
     """The encoding model ``fit_clusterless_mark_glm_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
-    ``predict_clusterless_mark_glm_log_likelihood``, documented there. Every fit
-    stores ``rate_caps``; a model stored without it decodes without a
-    rate cap, as it was fitted.
+    ``predict_clusterless_mark_glm_log_likelihood``, documented there.
     """
 
     emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis
@@ -1105,7 +1103,7 @@ def fit_clusterless_mark_glm_encoding_model(
         prepared.cell_weight,
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
-    interior_rates = np.asarray(capped_rates(interior_rates, jnp.asarray(caps)))  # type: ignore[assignment]  # name reused for the host copy
+    interior_rates = np.asarray(capped_rates(interior_rates, caps))  # type: ignore[assignment]  # name reused for the host copy
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
     rate_caps: list[np.ndarray | None] = []
@@ -1303,8 +1301,7 @@ def _padded_electrode(
 ) -> _PaddedElectrode:
     """One fitted electrode's mixture and rate coefficients, padded to ``n_components``.
 
-    Padded components get zero coefficients and no rate cap, and are masked
-    out. ``rate_caps`` is None for a model fit before caps were stored.
+    Padded components get zero coefficients and no rate cap, and are masked out.
     """
     means, precisions_cholesky, is_component = _padded_mixture(mixture, n_components)
     return _PaddedElectrode(

@@ -3114,7 +3114,7 @@ def capped_rates(rates: jax.Array, rate_caps: ArrayLike | None) -> jax.Array:
     """
     if rate_caps is None:
         return rates
-    return jnp.minimum(rates, jnp.asarray(rate_caps, dtype=rates.dtype)[None])
+    return jnp.minimum(rates, jnp.asarray(rate_caps, dtype=rates.dtype))
 
 
 def pad_rate_caps(rate_caps: ArrayLike | None, n_maps: int) -> np.ndarray | None:
