@@ -2604,7 +2604,6 @@ class _ElectrodeEvents(NamedTuple):
     left_share: np.ndarray
     right_share: np.ndarray
     total_weight: np.ndarray
-    primary_sample: np.ndarray
 
 
 def _collect_electrode_events(
@@ -2615,9 +2614,7 @@ def _collect_electrode_events(
     electrode_marks: np.ndarray,
     *,
     allowed_samples: np.ndarray | None = None,
-) -> (
-    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
-):
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Extract positive-weight encoding spikes and their bracketing shares.
 
     When ``allowed_samples`` is supplied (for inner validation folds), each
@@ -2659,16 +2656,12 @@ def _collect_electrode_events(
         l_sh = np.where(l_in & r_in, l_sh, np.where(l_in, total_sh, 0.0))
         r_sh = np.where(l_in & r_in, r_sh, np.where(r_in, total_sh, 0.0))
 
-    l_pos = support_position[l_orig]
-    r_pos = support_position[r_orig]
-    primary = np.where((r_pos < 0) | ((l_pos >= 0) & (l_sh >= r_sh)), l_pos, r_pos)
     return (
         electrode_marks[sp_idx],
-        l_pos,
-        r_pos,
+        support_position[l_orig],
+        support_position[r_orig],
         l_sh,
         r_sh,
-        primary,
     )
 
 
@@ -3597,7 +3590,7 @@ class _EMRun:
         under the mixture (iteration 0); the responsibilities are not kept.
         """
         electrode, raw, pos_c, noise_c = entry
-        marks, left, right, left_share, right_share, primary = raw
+        marks, left, right, left_share, right_share = raw
         total_weight = left_share + right_share
         mixture = _initialize_probe_mixture(
             marks,
@@ -3615,7 +3608,6 @@ class _EMRun:
             left_share=left_share,
             right_share=right_share,
             total_weight=total_weight,
-            primary_sample=primary,
         )
         # Each spike's background intensity beta q(m), from the same reference
         # mark density the detector fits for No-Spike (fit_mark_references on
@@ -3724,7 +3716,7 @@ class _EMRun:
             if raw_v is None:
                 val_electrodes.append(None)
                 continue
-            v_marks, v_left, v_right, v_l_sh, v_r_sh, _ = raw_v
+            v_marks, v_left, v_right, v_l_sh, v_r_sh = raw_v
             val_spikes += float(np.sum(v_l_sh + v_r_sh))
             val_electrodes.append(
                 (

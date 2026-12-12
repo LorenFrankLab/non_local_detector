@@ -939,7 +939,6 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 left_share=left_share,
                 right_share=right_share,
                 total_weight=left_share + right_share,
-                primary_sample=left,
             )
         )
     spikes, layout = _spike_batch(electrodes, n_ch)
@@ -1124,7 +1123,6 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
         left_share=left_share,
         right_share=right_share,
         total_weight=left_share + right_share,
-        primary_sample=left,
     )
     block = min(4096, n_spikes)
     n_blocks = 4 if n_spikes > 4096 else 1
@@ -2632,7 +2630,6 @@ class TestReviewRegressions:
             left_share=np.array([0.5]),
             right_share=np.array([0.5]),
             total_weight=np.array([1.0]),
-            primary_sample=np.array([0], dtype=np.int64),
         )
         counts, _ = _soft_counts_and_mass(
             ev, (resp_l, resp_r), np.array([0, 1], dtype=np.int64), 2
