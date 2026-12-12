@@ -399,7 +399,8 @@ def test_each_electrode_gets_its_own_caps(hole_fit):
 def test_cap_changes_no_rate_at_a_training_cell():
     """The cap is the largest training-cell rate itself, so clamping at it
     returns every training-cell rate bit for bit, each map's maximum included.
-    A training cell is one whose samples carry at least half a sample of weight.
+    A training cell is one whose samples carry at least half a sample of
+    weight, in units of the largest sample weight.
     """
     rng = np.random.default_rng(0)
     cell_rates = np.exp(
@@ -452,6 +453,26 @@ def test_near_zero_weight_does_not_make_a_training_position(algorithm, hole_reco
     ]
     # The fits differ by the little exposure inside the square (under 1% here).
     np.testing.assert_allclose(caps[1], caps[0], rtol=0.02)
+
+
+def test_training_positions_do_not_depend_on_the_weights_scale(hole_fit):
+    """Multiplying every weight by one constant keeps the same training
+    positions: weights that sum to 1 still cap each map at its largest rate on
+    the training trajectory, not at the floor."""
+    n_samples = hole_fit["time"].size
+    encoding = hole_fit["fit"](
+        hole_fit["time"],
+        hole_fit["position"],
+        hole_fit["spike_times"],
+        hole_fit["features"],
+        hole_fit["environment"],
+        weights=np.full(n_samples, 1.0 / n_samples),
+    )
+    caps = np.asarray(encoding["rate_caps"][0])
+    trajectory_peak = _uncapped_rates(encoding, hole_fit["position"]).max(axis=0)
+    # The caps are maxima over the fit's position cells, which average the
+    # rate's variation within a cell, as on the unweighted trajectory above.
+    np.testing.assert_allclose(np.log(caps), np.log(trajectory_peak), atol=0.1)
 
 
 def test_inner_validation_scores_the_capped_rates(hole_recording):

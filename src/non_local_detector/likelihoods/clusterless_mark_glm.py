@@ -932,10 +932,10 @@ def fit_clusterless_mark_glm_encoding_model(
         rate_caps : list of np.ndarray or None
             Per electrode, shape (n_components,): each component's largest
             fitted rate in Hz over the fit's training positions, the position
-            cells whose samples' weights sum to at least half a sample. Every
-            rate the model reports is clamped at it, so a map does not
-            extrapolate above the range its data reached where the animal
-            never went.
+            cells whose samples' weights sum to at least half the largest
+            sample weight. Every rate the model reports is clamped at it, so a
+            map does not extrapolate above the range its data reached where
+            the animal never went.
         summed_ground_process_intensity : jax.Array, shape (n_interior_bins,)
             Sum of every component's (clamped) rate, in Hz.
         mean_rates : jax.Array, shape (n_electrodes,)
