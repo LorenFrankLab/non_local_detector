@@ -87,18 +87,26 @@ def _interior_centers(environment):
 
 
 def _fit(u_arena, rate_map_basis, **kwargs):
+    """``(basis, coefficients, interior_rates)`` of the arena's rate map."""
     environment = u_arena["environment"]
-    return sorted_spikes_glm.fit_rate_maps(
+    prepared = sorted_spikes_glm.prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
         _interior_centers(environment),
         u_arena["position"],
-        u_arena["counts"],
         np.full(len(u_arena["position"]), DT),
         emission_knot_spacing=KNOT_SPACING,
         rate_map_basis=rate_map_basis,
         **kwargs,
     )
+    cell_counts = np.bincount(
+        prepared.sample_cells,
+        weights=u_arena["counts"][0],
+        minlength=prepared.n_position_cells,
+    )[np.newaxis]
+    coefficients = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    rates = glm_rates(prepared.emission_predict_matrix, coefficients)
+    return prepared.emission_design_info, coefficients, rates
 
 
 def _rate_at(environment, rates, point):
@@ -281,33 +289,6 @@ def test_stencil_rates_equal_the_design_product_to_rounding(u_arena, x64):
     assert np.all(difference <= 8 * ulp)
 
 
-def test_prepared_basis_matches_fit_rate_maps(u_arena):
-    """The probe mixture's cached basis fits the same maps as fit_rate_maps."""
-    environment = u_arena["environment"]
-    exposure = np.full(len(u_arena["position"]), DT)
-    basis_ref, coef_ref, rates_ref = _fit(u_arena, "eigenmodes")
-    prepared = sorted_spikes_glm.prepare_rate_map_basis(
-        environment,
-        environment.place_bin_edges_,
-        _interior_centers(environment),
-        u_arena["position"],
-        exposure,
-        emission_knot_spacing=KNOT_SPACING,
-        rate_map_basis="eigenmodes",
-    )
-    cell_counts = np.bincount(
-        prepared.sample_cells,
-        weights=u_arena["counts"][0],
-        minlength=prepared.n_position_cells,
-    )[np.newaxis]
-    coef = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
-    rates = glm_rates(prepared.emission_predict_matrix, coef)
-    assert isinstance(prepared.emission_design_info, EigenmodeBasis)
-    np.testing.assert_array_equal(prepared.emission_design_info.modes, basis_ref.modes)
-    np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
-    np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
-
-
 def test_basis_survives_pickling(u_arena):
     basis, _, _ = _fit(u_arena, "eigenmodes")
     points = u_arena["position"][:500]
@@ -374,12 +355,11 @@ def test_track_graph_environment_raises():
     """A track graph's branch splines already follow its topology."""
     environment, position = _track_graph_environment()
     with pytest.raises(ValidationError, match="track graph"):
-        sorted_spikes_glm.fit_rate_maps(
+        sorted_spikes_glm.prepare_rate_map_basis(
             environment,
             environment.place_bin_edges_,
             _interior_centers(environment),
             position,
-            np.ones((1, len(position))),
             np.full(len(position), DT),
             emission_knot_spacing=KNOT_SPACING,
             rate_map_basis="eigenmodes",
@@ -573,14 +553,12 @@ def test_eigenmode_smoothness_penalty_rejects_a_bad_length(u_arena):
         rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, -1.0)
 
 
-def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
-    """fit_rate_maps and the cached basis both fit eigenmode maps under the
-    diagonal smoothness prior, identically, and it changes the fit."""
+def test_smoothness_prior_reaches_eigenmode_fit(u_arena):
+    """The cached basis carries the diagonal smoothness penalty on the
+    eigenmodes, and it changes the fit."""
     environment = u_arena["environment"]
     _, coef_ridge, _ = _fit(u_arena, "eigenmodes")
-    basis, coef_ref, rates_ref = _fit(
-        u_arena, "eigenmodes", log_rate_smoothness_length=10.0
-    )
+    basis, coef, _ = _fit(u_arena, "eigenmodes", log_rate_smoothness_length=10.0)
     prepared = sorted_spikes_glm.prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
@@ -598,16 +576,7 @@ def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
         np.asarray(prepared.emission_predict_matrix)
     ) * np.eye(len(expected) - 1)
     np.testing.assert_array_equal(prepared.penalty_matrix, expected)
-    cell_counts = np.bincount(
-        prepared.sample_cells,
-        weights=u_arena["counts"][0],
-        minlength=prepared.n_position_cells,
-    )[np.newaxis]
-    coef = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
-    rates = glm_rates(prepared.emission_predict_matrix, coef)
-    np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
-    np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
-    assert np.max(np.abs(np.asarray(coef_ref) - np.asarray(coef_ridge))) > 1e-3
+    assert np.max(np.abs(np.asarray(coef) - np.asarray(coef_ridge))) > 1e-3
 
 
 def test_mark_glm_smoothness_prior_on_default_eigenmodes(u_arena):

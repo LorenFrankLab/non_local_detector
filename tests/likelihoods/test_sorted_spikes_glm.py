@@ -344,15 +344,14 @@ def test_fit_converges_whatever_order_float32_sums_the_rows(
     than 3e-4 nats off (up to 1.1e-3).
     """
     problem = {}
+    solve = sorted_spikes_glm._fit_poisson_regressions
 
     def spy(design_matrix, spikes, weights, l2_penalty, **kwargs):
         problem.setdefault("args", (design_matrix, spikes, weights, l2_penalty))
         problem.setdefault("kwargs", kwargs)
-        return fit_poisson_regressions(
-            design_matrix, spikes, weights, l2_penalty, **kwargs
-        )
+        return solve(design_matrix, spikes, weights, l2_penalty, **kwargs)
 
-    monkeypatch.setattr(sorted_spikes_glm, "fit_poisson_regressions", spy)
+    monkeypatch.setattr(sorted_spikes_glm, "_fit_poisson_regressions", spy)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         _fit_encoding(line_env_100cm, simple_spike_data, emission_knot_spacing=5.0)
@@ -753,14 +752,13 @@ def _fit_encoding(env, data, **kwargs):
 def _spy_l2_penalty(monkeypatch):
     """Record the ``l2_penalty`` the encoding fit hands the optimizer."""
     penalties = []
+    solve = sorted_spikes_glm._fit_poisson_regressions
 
     def spy(design_matrix, spikes, weights, l2_penalty, **kwargs):
         penalties.append(l2_penalty)
-        return fit_poisson_regressions(
-            design_matrix, spikes, weights, l2_penalty, **kwargs
-        )
+        return solve(design_matrix, spikes, weights, l2_penalty, **kwargs)
 
-    monkeypatch.setattr(sorted_spikes_glm, "fit_poisson_regressions", spy)
+    monkeypatch.setattr(sorted_spikes_glm, "_fit_poisson_regressions", spy)
     return penalties
 
 
@@ -831,14 +829,13 @@ def test_encoding_fit_solves_all_cells_in_one_call(
     monkeypatch, line_env_100cm, simple_spike_data
 ):
     calls = []
+    solve = sorted_spikes_glm._fit_poisson_regressions
 
     def spy(design_matrix, spikes, weights, l2_penalty, **kwargs):
         calls.append(np.shape(spikes))
-        return fit_poisson_regressions(
-            design_matrix, spikes, weights, l2_penalty, **kwargs
-        )
+        return solve(design_matrix, spikes, weights, l2_penalty, **kwargs)
 
-    monkeypatch.setattr(sorted_spikes_glm, "fit_poisson_regressions", spy)
+    monkeypatch.setattr(sorted_spikes_glm, "_fit_poisson_regressions", spy)
     env, data = line_env_100cm, simple_spike_data
     encoding = _fit_encoding(env, data)
     n_cells = len(data["spike_times"])
@@ -914,15 +911,25 @@ def _spy_event_counts(monkeypatch):
     """Record the per-sample (event counts, exposure) pairs of the GLM fit,
     before they are summed over position cells for the optimizer."""
     captured = []
-    aggregate = sorted_spikes_glm._aggregate_by_position_cell
+    per_sample_counts = []
+    prepare = sorted_spikes_glm.prepare_rate_map_basis
+    cell_counts = sorted_spikes_glm._spike_cell_counts
 
-    def spy(position, counts, exposure, *args, **kwargs):
+    def spy_counts(support, spike_times, weights):
+        counts = cell_counts(support, spike_times, weights)
         # One cell per sample gives the per-sample counts.
-        per_sample = counts(np.arange(len(exposure)), len(exposure))
-        captured.extend((row, np.asarray(exposure)) for row in per_sample)
-        return aggregate(position, counts, exposure, *args, **kwargs)
+        n_samples = len(support.indices)
+        per_sample_counts.append(counts(np.arange(n_samples), n_samples))
+        return counts
 
-    monkeypatch.setattr(sorted_spikes_glm, "_aggregate_by_position_cell", spy)
+    def spy_prepare(*args, **kwargs):
+        # The fit builds its counts before its basis.
+        exposure = np.asarray(args[4])
+        captured.extend((row, exposure) for row in per_sample_counts.pop())
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(sorted_spikes_glm, "prepare_rate_map_basis", spy_prepare)
+    monkeypatch.setattr(sorted_spikes_glm, "_spike_cell_counts", spy_counts)
     return captured
 
 
@@ -1277,96 +1284,6 @@ class TestWarmStartAndPreparedRateMaps:
             fit_poisson_regressions(design, counts_next, exp_multi, l2_penalty=0.05)
         )
         np.testing.assert_allclose(warm_multi, cold_multi, rtol=1e-4, atol=1e-4)
-
-    def test_prepared_rate_map_basis_matches_fit_rate_maps_open_and_graph(
-        self, line_env_100cm, simple_spike_data
-    ):
-        # Open 1-D environment
-        env = line_env_100cm
-        pos = np.asarray(simple_spike_data["position"])
-        exposure = np.full(len(pos), 0.002)
-        rng = np.random.default_rng(11)
-        soft_counts = rng.uniform(0.0, 0.2, size=(3, len(pos)))
-        is_interior = env.is_track_interior_flat_
-        interior_centers = jnp.asarray(env.place_bin_centers_[is_interior])
-
-        basis_ref, coef_ref, rates_ref = sorted_spikes_glm.fit_rate_maps(
-            env,
-            env.place_bin_edges_,
-            interior_centers,
-            pos,
-            soft_counts,
-            exposure,
-            emission_knot_spacing=20.0,
-        )
-        prepared = sorted_spikes_glm.prepare_rate_map_basis(
-            env,
-            env.place_bin_edges_,
-            interior_centers,
-            pos,
-            exposure,
-            emission_knot_spacing=20.0,
-        )
-        cell_counts = np.stack(
-            [
-                np.bincount(
-                    prepared.sample_cells,
-                    weights=row,
-                    minlength=prepared.n_position_cells,
-                )
-                for row in soft_counts
-            ]
-        )
-        coef_new = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
-        rates_new = sorted_spikes_glm.glm_rates(
-            prepared.emission_predict_matrix, coef_new
-        )
-        assert type(prepared.emission_design_info) is type(basis_ref)
-        np.testing.assert_array_equal(np.asarray(coef_new), np.asarray(coef_ref))
-        np.testing.assert_array_equal(np.asarray(rates_new), np.asarray(rates_ref))
-
-        # Track-graph environment
-        graph_env, _, graph_pos, _, _ = _corner_track_data(environment_name="g")
-        graph_pos_1d = graph_env.decoding_position(graph_pos)
-        graph_exp = np.full(len(graph_pos_1d), 0.01)
-        graph_counts = rng.uniform(0.0, 0.1, size=(2, len(graph_pos_1d)))
-        graph_centers = jnp.asarray(
-            graph_env.place_bin_centers_[graph_env.is_track_interior_flat_]
-        )
-        g_basis_ref, g_coef_ref, g_rates_ref = sorted_spikes_glm.fit_rate_maps(
-            graph_env,
-            graph_env.place_bin_edges_,
-            graph_centers,
-            graph_pos_1d,
-            graph_counts,
-            graph_exp,
-            emission_knot_spacing=4.0,
-        )
-        g_prepared = sorted_spikes_glm.prepare_rate_map_basis(
-            graph_env,
-            graph_env.place_bin_edges_,
-            graph_centers,
-            graph_pos_1d,
-            graph_exp,
-            emission_knot_spacing=4.0,
-        )
-        g_cell_counts = np.stack(
-            [
-                np.bincount(
-                    g_prepared.sample_cells,
-                    weights=row,
-                    minlength=g_prepared.n_position_cells,
-                )
-                for row in graph_counts
-            ]
-        )
-        g_coef_new = sorted_spikes_glm.fit_prepared_rate_maps(g_prepared, g_cell_counts)
-        g_rates_new = sorted_spikes_glm.glm_rates(
-            g_prepared.emission_predict_matrix, g_coef_new
-        )
-        assert type(g_prepared.emission_design_info) is type(g_basis_ref)
-        np.testing.assert_array_equal(np.asarray(g_coef_new), np.asarray(g_coef_ref))
-        np.testing.assert_array_equal(np.asarray(g_rates_new), np.asarray(g_rates_ref))
 
 
 class TestSpatialSmoothnessPenalty:
@@ -1731,19 +1648,9 @@ class TestSpatialSmoothnessPenalty:
         )
 
 
-def _prepared_and_direct_fits(env, positions, counts, exposure, knot_spacing, **kw):
-    """Fit the same maps with fit_rate_maps and with the cached basis."""
+def _prepared_fit(env, positions, counts, exposure, knot_spacing, **kw):
+    """The cached basis of the maps and their fitted coefficients."""
     centers = jnp.asarray(env.place_bin_centers_[env.is_track_interior_flat_])
-    direct = sorted_spikes_glm.fit_rate_maps(
-        env,
-        env.place_bin_edges_,
-        centers,
-        positions,
-        counts,
-        exposure,
-        emission_knot_spacing=knot_spacing,
-        **kw,
-    )
     prepared = sorted_spikes_glm.prepare_rate_map_basis(
         env,
         env.place_bin_edges_,
@@ -1761,16 +1668,14 @@ def _prepared_and_direct_fits(env, positions, counts, exposure, knot_spacing, **
             for row in counts
         ]
     )
-    coefficients = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
-    rates = sorted_spikes_glm.glm_rates(prepared.emission_predict_matrix, coefficients)
-    return direct, prepared, (coefficients, rates)
+    return prepared, sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
 
 
 class TestSmoothnessPriorOnPreparedBasis:
     """The cached basis the EM refits use carries the smoothness prior."""
 
     @pytest.mark.parametrize("track", ["line", "graph"])
-    def test_prepared_basis_matches_fit_rate_maps_with_smoothness(
+    def test_prepared_basis_carries_the_smoothness_penalty(
         self, track, line_env_100cm, simple_spike_data
     ):
         rng = np.random.default_rng(11)
@@ -1785,7 +1690,7 @@ class TestSmoothnessPriorOnPreparedBasis:
             exposure = np.full(len(positions), 0.01)
             knot_spacing, length = 4.0, 4.0
         counts = rng.uniform(0.0, 0.2, size=(3, len(positions)))
-        (_, coef_ref, rates_ref), prepared, (coef, rates) = _prepared_and_direct_fits(
+        prepared, _ = _prepared_fit(
             env,
             positions,
             counts,
@@ -1801,15 +1706,13 @@ class TestSmoothnessPriorOnPreparedBasis:
             sorted_spikes_glm.GLM_LOG_RATE_PRIOR_STD,
         )
         np.testing.assert_array_equal(prepared.penalty_matrix, expected_penalty)
-        np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
-        np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
 
     def test_prepared_basis_without_smoothness_keeps_the_ridge(
         self, line_env_100cm, simple_spike_data
     ):
         positions = np.asarray(simple_spike_data["position"])
         counts = np.random.default_rng(3).uniform(0.0, 0.2, size=(2, len(positions)))
-        _, prepared, _ = _prepared_and_direct_fits(
+        prepared, _ = _prepared_fit(
             line_env_100cm, positions, counts, np.full(len(positions), 0.002), 20.0
         )
         assert prepared.penalty_matrix is None
@@ -1884,10 +1787,10 @@ class TestSmoothnessPriorOnPreparedBasis:
         positions = np.asarray(simple_spike_data["position"])
         counts = np.random.default_rng(5).uniform(0.0, 0.2, size=(2, len(positions)))
         exposure = np.full(len(positions), 0.002)
-        _, ridge, (ridge_coef, _) = _prepared_and_direct_fits(
+        ridge, ridge_coef = _prepared_fit(
             line_env_100cm, positions, counts, exposure, 20.0
         )
-        _, smooth, (smooth_coef, _) = _prepared_and_direct_fits(
+        smooth, smooth_coef = _prepared_fit(
             line_env_100cm,
             positions,
             counts,

@@ -30,8 +30,8 @@ ridge pulls them back toward the map's baseline.
 On a spline basis (``TensorSplineBasis``, ``TrackGraphBasis``) the penalty is
 dense, integrated with the spline's exact derivatives. On the graph-Laplacian
 eigenmodes (``EigenmodeBasis``) it is diagonal in the eigenvalues.
-``rate_map_penalty_matrix`` picks the form for a basis; ``fit_rate_maps`` and
-``prepare_rate_map_basis`` in ``sorted_spikes_glm`` use it when
+``rate_map_penalty_matrix`` picks the form for a basis;
+``prepare_rate_map_basis`` in ``sorted_spikes_glm`` uses it when
 ``log_rate_smoothness_length`` is set.
 
 ``select_log_rate_prior`` chooses ``ell`` and ``sigma`` together by restricted

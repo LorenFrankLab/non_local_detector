@@ -43,7 +43,7 @@ def _grid(extent, bin_size, n_dims=1):
 
 
 def _spline_basis(environment, knot_spacing):
-    """The tensor spline ``fit_rate_maps`` builds: bin centers plus extent."""
+    """The tensor spline ``prepare_rate_map_basis`` builds: bin centers plus extent."""
     centers = environment.place_bin_centers_[environment.is_track_interior_flat_]
     edges = environment.place_bin_edges_
     varying = np.ptp(centers, axis=0) > 0
