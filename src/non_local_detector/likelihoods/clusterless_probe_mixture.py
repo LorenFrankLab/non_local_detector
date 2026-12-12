@@ -3498,9 +3498,8 @@ class _EMRun:
         )
 
         self._n_electrodes = len(spike_times)
-        # Rates of the rate maps at the interior bins and the position cells,
-        # on the device once fitted.
-        self.interior_rates: np.ndarray | jax.Array
+        # Rates of the rate maps at the position cells, on the device once
+        # fitted.
         self.cell_rates: np.ndarray | jax.Array
         self.mean_rates: list[float] = []
         self.fitted_indices: list[int] = []
@@ -3932,15 +3931,13 @@ class _EMRun:
     ) -> None:
         if not self.fitted_indices:
             n_coef = int(self.prepared.emission_predict_matrix.shape[1])
-            n_bins = int(self.prepared.emission_predict_matrix.shape[0])
             self.coefficients = np.zeros((0, n_coef), dtype=np.float32)
-            self.interior_rates = np.zeros((n_bins, 0), dtype=np.float32)
             self.cell_rates = np.zeros(
                 (self.prepared.n_position_cells, 0), dtype=np.float32
             )
             return
         init_coef = self.coefficients if warm_start else None
-        coef, interior_rates = fit_prepared_rate_maps(
+        coef, _ = fit_prepared_rate_maps(
             self.prepared,
             self._cell_count_matrix(statistics),
             initial_coefficients=init_coef,
@@ -3948,9 +3945,19 @@ class _EMRun:
             warn_on_nonconvergence=warn,
         )
         self.coefficients = np.asarray(coef)
-        # Both stay on the device: the E-step reads the cell rates there.
-        self.interior_rates = interior_rates
+        # Stay on the device: the E-step reads them there.
         self.cell_rates = glm_rates(self.prepared.emission_design_matrix, coef)
+
+    def interior_rates(self) -> np.ndarray:
+        """float32 rates of the rate maps at the interior bins, (n_interior_bins, n_rate_maps)."""
+        if not self.fitted_indices:
+            n_bins = int(self.prepared.emission_predict_matrix.shape[0])
+            return np.zeros((n_bins, 0), dtype=np.float32)
+        return np.asarray(
+            glm_rates(
+                self.prepared.emission_predict_matrix, jnp.asarray(self.coefficients)
+            )
+        )
 
     def converge_rate_maps(self) -> None:
         """Solve the rate maps to full GLM convergence at the last E-step's statistics."""
@@ -4232,7 +4239,6 @@ class _EMRun:
         self.coefficients = coefficients
         coef = jnp.asarray(coefficients)
         self.cell_rates = glm_rates(self.prepared.emission_design_matrix, coef)
-        self.interior_rates = glm_rates(self.prepared.emission_predict_matrix, coef)
         self._current_vector = vector
         self._e_step_result = None
 
@@ -5263,7 +5269,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     log_rate_maps: list[np.ndarray | None] = []
     first = 0
     fit_pos = 0
-    interior_rates = np.asarray(full_run.interior_rates)
+    interior_rates = full_run.interior_rates()
     for mixture in full_run.mark_mixtures:
         if mixture is None:
             final_mixtures.append(None)
