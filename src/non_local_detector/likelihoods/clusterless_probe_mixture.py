@@ -2140,13 +2140,13 @@ def _mark_m_step(
         silent_weight_per_spike = np.empty((0, 0), dtype=np.float64)
         silent_scale_weight = np.empty((0, 0), dtype=np.float64)
     else:
-        in_support = np.zeros((n_comp, n_ch), dtype=np.float64)
+        off_support = np.ones((n_comp, n_ch), dtype=np.float64)
         for k in range(n_comp):
-            in_support[k, previous.support_indices[k, previous.support_mask[k]]] = 1.0
+            off_support[k, previous.support_indices[k, previous.support_mask[k]]] = 0.0
         # Channel c of spike i is silent under the components that leave c off
         # their support. The background beta q(m) has no silent channels, so
         # its share of the spike (1 - sum_k responsibilities) is left out.
-        silent_weight_per_spike = gamma @ (1.0 - in_support)  # (N, C)
+        silent_weight_per_spike = gamma @ off_support  # (N, C)
         if tail_df is not None:
             # Exact E[s | y_{ic}] for the 1-D 5-point Gamma scale mixture on off-support channels.
             bg_z2 = ((marks_whitened - previous.background_mean[None, :]) ** 2) / (

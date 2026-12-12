@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import dataclasses
 import warnings
 
 import jax.numpy as jnp
@@ -872,6 +871,8 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
     spike belongs to the background ``beta q(m)``, which does not depend on
     them: only the component responsibilities of components that leave a
     channel off their support weigh that channel's marks."""
+    from dataclasses import replace
+
     from scipy.optimize import minimize
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -897,15 +898,7 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
         contact_positions=None,
         component_peak_channels=np.array([0, 2], dtype=np.int32),
     )
-    labels = rng.integers(3, size=n_spikes)  # 2 is the background
-    centers = np.array(
-        [
-            [6.0, 4.0, 1.0, 0.5, 0.0],
-            [1.5, 1.0, 5.0, 7.0, 0.5],
-            [9.0, 9.0, 9.0, 9.0, 6.0],
-        ]
-    )
-    marks = centers[labels] + rng.normal(size=(n_spikes, n_ch))
+    marks = rng.normal(3.0, 3.0, size=(n_spikes, n_ch))
     # Responsibilities of the two components; the rest of each spike, on
     # average a third, is the background's.
     responsibilities = rng.dirichlet(np.ones(3), size=n_spikes)[:, :2]
@@ -922,7 +915,7 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
     )
 
     def negative_expected_log_likelihood(params: np.ndarray) -> float:
-        candidate = dataclasses.replace(
+        candidate = replace(
             previous,
             background_mean=params[:n_ch],
             noise_variance=np.concatenate(
