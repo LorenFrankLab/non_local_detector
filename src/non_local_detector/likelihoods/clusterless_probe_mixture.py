@@ -4406,9 +4406,17 @@ def _choose_em_iterations(
     runs : list of _EMRun
         The validation runs, with their initial mixtures fitted
         (``_fit_initial_mixtures``).
-    n_em_iterations, accelerate, em_glm_steps, em_patience, em_tol
-        As in ``fit_clusterless_probe_mixture_encoding_model``
-        (``accelerate``: whether ``em_acceleration`` is SQUAREM).
+    n_em_iterations : int
+        Most iterations (map evaluations with SQUAREM) to run.
+    accelerate : bool
+        Whether each iteration is a SQUAREM cycle.
+    em_glm_steps : int
+        Rate-map GLM steps per M-step.
+    em_patience : int
+        Iterations without a better pooled validation log likelihood
+        before stopping.
+    em_tol : float
+        Stop when every run's training log likelihood per spike gains less.
 
     Returns
     -------
