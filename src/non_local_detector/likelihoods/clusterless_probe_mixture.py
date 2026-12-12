@@ -23,6 +23,11 @@ where every component ``k`` has:
   ``S_k``);
 - a Poisson GLM rate map ``lambda_ek(x)`` on ``sorted_spikes_glm``'s spline
   basis (branch splines on track graphs, picklable tensor splines in 1-D/2-D).
+  Every rate the model reports is the fitted map clamped at the component's
+  rate cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate
+  over the fit's training positions (see ``training_rate_caps``), since the
+  basis can extrapolate far above that where the fit had no data.
+  ``rate_coefficients`` hold the unclamped maps.
 
 In ``Psi_e``-standardized coordinates, each component's covariance on ``S_k``
 is stored in orthonormal eigenbasis form ``(I - Q_k Q_k^T) + Q_k diag(lam_k)
@@ -131,17 +136,21 @@ from non_local_detector.likelihoods.probe_geometry import (
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
+    RateCapsKey,
     RateMapBasis,
     StencilDesign,
     TensorSplineBasis,
     TrackGraphBasis,
     _float64_context,
     _validate_penalty_matrix,
+    capped_rates,
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
+    pad_rate_caps,
     prepare_rate_map_basis,
     rate_map_design,
+    training_rate_caps,
 )
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
@@ -3485,6 +3494,7 @@ class _EMRun:
             log_rate_smoothness_std=log_rate_smoothness_std,
             rate_map_basis=rate_map_basis,
             n_rate_map_modes=n_rate_map_modes,
+            sample_weights=weights[support.indices],
         )
         self._environment = environment
         self._reml_prior_std = log_rate_prior_std if reml else None
@@ -3944,6 +3954,10 @@ class _EMRun:
             )
         )
 
+    def rate_caps(self) -> np.ndarray:
+        """Each rate map's largest rate over this run's training positions, in Hz."""
+        return training_rate_caps(self.cell_rates, self.prepared.cell_weight)
+
     def converge_rate_maps(self) -> None:
         """Solve the rate maps to full GLM convergence at the last E-step's statistics."""
         self._fit_rate_maps(
@@ -4032,6 +4046,11 @@ class _EMRun:
         """Start the validation spikes' E-step: per-block LL and the expected count."""
         mixtures = self._on_device()
         val_data = cast(dict[str, Any], self._val_data)
+        # Prediction clamps each map at its largest rate over the cells it was
+        # trained on, so the held-out score is of the clamped maps: a map's
+        # extrapolation above that at cells only the held-out block visits
+        # does not count for or against an iteration.
+        val_rates = capped_rates(jnp.asarray(self.cell_rates), self.rate_caps())
         with _float64_context():
             outputs = [
                 None
@@ -4039,7 +4058,7 @@ class _EMRun:
                 else _e_step_batch(
                     batch.validation[0],
                     batch_parameters,
-                    _batch_log_rates(self.cell_rates, batch.columns),
+                    _batch_log_rates(val_rates, batch.columns),
                     # Each block picks its electrode's form on the device.
                     np.array(full_rank),
                     all_full_support=batch.all_full_support,
@@ -4053,7 +4072,7 @@ class _EMRun:
                     strict=True,
                 )
             ]
-            expected = _expected_count(self.cell_rates, val_data["cell_exposure"])
+            expected = _expected_count(val_rates, val_data["cell_exposure"])
         return outputs, expected
 
     def _e_step(self) -> None:
@@ -4718,7 +4737,7 @@ def _position_free_responsibilities_device(
         return np.concatenate([np.asarray(part) for part in parts])[:n_spikes]
 
 
-class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel):
+class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel, RateCapsKey):
     """The encoding model ``fit_clusterless_probe_mixture_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
@@ -4875,7 +4894,9 @@ def fit_clusterless_probe_mixture_encoding_model(
         100. Set 0 for pure two-stage fitting.
     em_validation_blocks : int, optional
         Number of contiguous equal-exposure inner validation blocks used to
-        choose the EM iteration count, by default 4. Set 0 to run directly on
+        choose the EM iteration count, by default 4. Each block is scored
+        under the fit to the other blocks with its rate maps clamped at that
+        fit's ``rate_caps``, as prediction clamps them. Set 0 to run directly on
         all encoding data (useful for matched flat refits), stopping when the
         training gain per spike falls below ``em_tol``. With 1, or too little
         exposure to form 2 blocks, there is no inner validation either, and
@@ -5249,14 +5270,19 @@ def fit_clusterless_probe_mixture_encoding_model(
     final_mixtures: list[ProbeMarkMixture | None] = []
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
+    rate_caps: list[np.ndarray | None] = []
+    # Each map is clamped at its largest rate over the training positions, so
+    # no map extrapolates above it where the fit had no data.
+    training_caps = full_run.rate_caps()
+    capped_interior_rates = np.minimum(full_run.interior_rates(), training_caps)
     first = 0
     fit_pos = 0
-    interior_rates = full_run.interior_rates()
     for mixture in full_run.mark_mixtures:
         if mixture is None:
             final_mixtures.append(None)
             rate_coefficients.append(None)
             log_rate_maps.append(None)
+            rate_caps.append(None)
             continue
         k_count = mixture.n_components
         maps = slice(first, first + k_count)
@@ -5283,13 +5309,16 @@ def fit_clusterless_probe_mixture_encoding_model(
                 tail_df=mixture.tail_df,
             )
             coef_e = full_run.coefficients[maps][keep]
-            rates_e = interior_rates[:, maps][:, keep]
+            rates_e = capped_interior_rates[:, maps][:, keep]
+            caps_e = training_caps[maps][keep]
         else:
             coef_e = full_run.coefficients[maps]
-            rates_e = interior_rates[:, maps]
+            rates_e = capped_interior_rates[:, maps]
+            caps_e = training_caps[maps]
         final_mixtures.append(mixture)
         rate_coefficients.append(np.asarray(coef_e))
-        log_rate_maps.append(np.log(np.asarray(rates_e)))
+        log_rate_maps.append(np.log(rates_e))
+        rate_caps.append(caps_e)
 
     kept_rate_arrays = [
         np.exp(lr) for lr in log_rate_maps if lr is not None and lr.size
@@ -5323,6 +5352,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "mark_mixtures": final_mixtures,
         "rate_coefficients": rate_coefficients,
         "log_rate_maps": log_rate_maps,
+        "rate_caps": rate_caps,
         "summed_ground_process_intensity": np.asarray(summed_gpi),
         "mean_rates": np.asarray(full_run.mean_rates, dtype=np.float32),
         "mark_dimensions": mark_dimensions,
@@ -5352,6 +5382,7 @@ class _PaddedProbeElectrode(NamedTuple):
     background_mean: np.ndarray
     is_component: np.ndarray
     coefficients: np.ndarray
+    rate_caps: np.ndarray | None
     log_rates: np.ndarray | None
     n_components: int
     all_full_support: bool
@@ -5412,10 +5443,14 @@ def _probe_paddings(
 def _padded_probe_electrode(
     mixture: ProbeMarkMixture,
     coefficients: np.ndarray,
+    rate_caps: np.ndarray | None,
     log_rates: np.ndarray | None,
     paddings: tuple[int, int, int],
 ) -> _PaddedProbeElectrode:
-    """One fitted electrode's terms, padded to ``paddings`` (see ``_probe_paddings``)."""
+    """One fitted electrode's terms, padded to ``paddings`` (see ``_probe_paddings``).
+
+    Padded components get no rate cap.
+    """
     (
         means,
         basis,
@@ -5437,6 +5472,7 @@ def _padded_probe_electrode(
         background_mean=bg_mean,
         is_component=is_comp,
         coefficients=pad_rows(coefficients, paddings[0]).astype(np.float32),
+        rate_caps=pad_rate_caps(rate_caps, paddings[0]),
         log_rates=log_rates,
         n_components=mixture.n_components,
         all_full_support=mixture.all_full_support,
@@ -5446,7 +5482,7 @@ def _padded_probe_electrode(
 def _expected_rate(
     design: jax.Array | StencilDesign, model: _PaddedProbeElectrode
 ) -> jax.Array:
-    """Sum the floored component rates at each design row, in Hz.
+    """Sum the floored, capped component rates at each design row, in Hz.
 
     Parameters
     ----------
@@ -5459,8 +5495,8 @@ def _expected_rate(
     -------
     rate : jax.Array, shape (n_rows,)
     """
-    rates = glm_rates(design, model.coefficients)
-    return cast(jax.Array, rates @ model.is_component.astype(rates.dtype))
+    rates = capped_rates(glm_rates(design, model.coefficients), model.rate_caps)
+    return rates @ model.is_component.astype(rates.dtype)
 
 
 def _local_log_rates(
@@ -5470,7 +5506,7 @@ def _local_log_rates(
     model: _PaddedProbeElectrode,
     n_rows: int,
 ) -> jax.Array:
-    """Log floored rate of every padded component at positions, in Hz, float32.
+    """Log floored, capped rate of every padded component at positions, in Hz, float32.
 
     Positions off the track are moved to the nearest interior bin center, as
     the local likelihood evaluates them.
@@ -5493,14 +5529,17 @@ def _local_log_rates(
     log_rates : jax.Array, shape (n_rows, n_padded_components)
     """
     return jnp.log(
-        glm_rates(
-            rate_map_design(
-                emission_design_info,
-                snap_off_track_positions(positions, environment),
-                n_rows,
-                dtype=jnp.float32,
+        capped_rates(
+            glm_rates(
+                rate_map_design(
+                    emission_design_info,
+                    snap_off_track_positions(positions, environment),
+                    n_rows,
+                    dtype=jnp.float32,
+                ),
+                model.coefficients,
             ),
-            model.coefficients,
+            model.rate_caps,
         )
     )
 
@@ -5835,6 +5874,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
     log_rate_maps: list[np.ndarray | None],
     summed_ground_process_intensity: np.ndarray,
     mean_rates: np.ndarray,
+    rate_caps: list[np.ndarray | None] | None = None,
     is_local: bool = False,
     spike_block_size: int = 1000,
     max_candidate_components: int | None = None,
@@ -5877,6 +5917,11 @@ def predict_clusterless_probe_mixture_log_likelihood(
         Summed component rates in Hz, from the fit.
     mean_rates : np.ndarray, shape (n_electrodes,)
         Mean rate per electrode in Hz, from the fit.
+    rate_caps : list of np.ndarray or None, optional
+        Per electrode, shape ``(n_components,)``, in Hz, from the fit: the
+        Local state's rates at the animal's position are clamped at them
+        (``log_rate_maps`` already are). By default None, as models fit
+        before caps were stored have it: no clamp.
     is_local : bool, optional
         If True, evaluate at the animal's interpolated position. By default False.
     spike_block_size : int, optional
@@ -5980,22 +6025,26 @@ def predict_clusterless_probe_mixture_log_likelihood(
 
     # The non-local likelihood pads only the electrodes with spikes in the rows.
     fitted_terms = [
-        None if mixture is None else (mixture, coefficients, log_rates)
-        for mixture, coefficients, log_rates in zip(
-            mark_mixtures, rate_coefficients, log_rate_maps, strict=True
+        None if mixture is None else (mixture, coefficients, caps, log_rates)
+        for mixture, coefficients, caps, log_rates in zip(
+            mark_mixtures,
+            rate_coefficients,
+            rate_caps or [None] * len(mark_mixtures),
+            log_rate_maps,
+            strict=True,
         )
     ]
 
     def padded_model(
-        terms: tuple[ProbeMarkMixture, Any, Any],
+        terms: tuple[ProbeMarkMixture, Any, Any, Any],
     ) -> _PaddedProbeElectrode:
-        mixture, coefficients, log_rates = terms
+        mixture, coefficients, caps, log_rates = terms
         return _padded_probe_electrode(
-            mixture, cast(np.ndarray, coefficients), log_rates, paddings
+            mixture, cast(np.ndarray, coefficients), caps, log_rates, paddings
         )
 
     electrode_models: list[
-        _PaddedProbeElectrode | tuple[ProbeMarkMixture, Any, Any] | None
+        _PaddedProbeElectrode | tuple[ProbeMarkMixture, Any, Any, Any] | None
     ]
     if is_local:
         electrode_models = [
@@ -6012,7 +6061,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
     def add_electrode(
         ll: jax.Array,
         spikes: ElectrodeSpikes,
-        entry: _PaddedProbeElectrode | tuple[ProbeMarkMixture, Any, Any] | None,
+        entry: (_PaddedProbeElectrode | tuple[ProbeMarkMixture, Any, Any, Any] | None),
     ) -> jax.Array:
         if entry is None:
             return add_background_only(ll, spikes)
@@ -6241,10 +6290,12 @@ def _electrode_model(
         msg = f"electrode {electrode} has no fitted encoding spikes"
         raise ValueError(msg)
     paddings = _probe_paddings(mixtures)
+    rate_caps = encoding_model.get("rate_caps")
     return (
         _padded_probe_electrode(
             mixture,
             np.asarray(encoding_model["rate_coefficients"][electrode]),
+            None if rate_caps is None else rate_caps[electrode],
             encoding_model["log_rate_maps"][electrode],
             paddings,
         ),
@@ -6257,7 +6308,7 @@ def electrode_ground_intensity(
 ) -> np.ndarray:
     """One electrode's expected spike rate at positions, as the local likelihood.
 
-    The sum of its components' floored GLM rates at the positions, moved onto
+    The sum of its components' floored, capped GLM rates at the positions, moved onto
     the track as ``predict_clusterless_probe_mixture_log_likelihood`` moves
     them, without the background rate; float32, as predict.
 
@@ -6301,7 +6352,7 @@ def electrode_component_log_rates(
     Returns
     -------
     log_rates : np.ndarray, shape (n_positions, n_components)
-        Floored log rates in Hz, float32, in the order of the mixture's
+        Floored, capped log rates in Hz, float32, in the order of the mixture's
         components.
     """
     positions = np.asarray(positions)

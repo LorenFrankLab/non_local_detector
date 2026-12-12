@@ -69,7 +69,7 @@ from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from typing import Any, Literal, NamedTuple, cast, get_args
+from typing import Any, Literal, NamedTuple, TypedDict, cast, get_args
 
 import jax
 import jax.numpy as jnp
@@ -2049,7 +2049,9 @@ def _fit_poisson_regressions(
     # with real exposure but no spikes gets from the initial condition below.
     # A small-but-positive exposure (a low-mass EM update) still fits normally.
     total_exposure = float(np.sum(weights, dtype=np.float64))
-    if total_exposure <= 0.0:
+    # Nothing to fit: no exposure, or no cell (a prepared basis keeps its
+    # exposure when no rate map is fit on it).
+    if total_exposure <= 0.0 or n_cells == 0:
         coefficients = np.zeros((n_cells, n_coefficients))
         coefficients[:, 0] = np.log(rate_floor)
         return jnp.asarray(coefficients)
@@ -2727,6 +2729,10 @@ class PreparedRateMapBasis:
         Number of position cells.
     cell_exposure : np.ndarray, shape (n_position_cells,)
         Weighted exposure summed into each position cell, in seconds.
+    cell_weight : np.ndarray, shape (n_position_cells,)
+        Summed weight of each position cell's samples that have exposure, in
+        units of the largest such sample's weight (the number of those samples
+        when all weights are equal).
     emission_design_matrix : jax.Array, shape (n_fit_rows, n_coefficients)
         Spline design evaluated at each occupied position cell (or interior bin
         centers when exposure is empty).
@@ -2746,6 +2752,7 @@ class PreparedRateMapBasis:
     sample_cells: np.ndarray
     n_position_cells: int
     cell_exposure: np.ndarray
+    cell_weight: np.ndarray
     emission_design_matrix: jax.Array
     emission_predict_matrix: jax.Array
     l2_penalty: float
@@ -2788,6 +2795,7 @@ def prepare_rate_map_basis(
     log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
+    sample_weights: np.ndarray | None = None,
 ) -> PreparedRateMapBasis:
     """Build and cache the spatial basis and position-cell aggregation once.
 
@@ -2830,6 +2838,10 @@ def prepare_rate_map_basis(
     n_rate_map_modes : int, optional
         Number of eigenmode columns, by default as many as the spline basis
         has; see :func:`fit_rate_maps`.
+    sample_weights : np.ndarray, shape (n_samples,), optional
+        Dimensionless weight of each sample, the factor of ``exposure`` that
+        is not time; only its ratios matter. By default None: 1 for every
+        sample.
 
     Returns
     -------
@@ -2893,6 +2905,17 @@ def prepare_rate_map_basis(
         cell_exposure: np.ndarray = np.bincount(
             sample_cells, weights=exposure, minlength=n_position_cells
         )
+        exposed_weight = np.where(
+            exposure > 0, 1.0 if sample_weights is None else sample_weights, 0.0
+        )
+        cell_weight: np.ndarray = np.bincount(
+            sample_cells, weights=exposed_weight, minlength=n_position_cells
+        )
+        # In units of the largest sample weight, so that multiplying every
+        # weight by one constant changes no cell's weight.
+        largest_weight = exposed_weight.max(initial=0.0)
+        if largest_weight > 0:
+            cell_weight = cell_weight / largest_weight
         weight = np.where(cell_exposure[sample_cells] > 0, exposure, 1.0)
         weight_sum = np.bincount(
             sample_cells, weights=weight, minlength=n_position_cells
@@ -2923,6 +2946,7 @@ def prepare_rate_map_basis(
         fit_positions = np.asarray(interior_place_bin_centers)
         n_position_cells = len(fit_positions)
         cell_exposure = np.zeros(n_position_cells)
+        cell_weight = np.zeros(n_position_cells)
 
     if not isinstance(emission_design_info, TrackGraphBasis):
         emission_design_info = _select_supported_columns(
@@ -2972,6 +2996,7 @@ def prepare_rate_map_basis(
         sample_cells=sample_cells,
         n_position_cells=n_position_cells,
         cell_exposure=cell_exposure,
+        cell_weight=cell_weight,
         emission_design_matrix=emission_design_matrix,
         emission_predict_matrix=emission_predict_matrix,
         l2_penalty=float(l2_penalty),
@@ -3021,6 +3046,102 @@ def fit_prepared_rate_maps(
         max_steps=max_steps,
         warn_on_nonconvergence=warn_on_nonconvergence,
     )
+
+
+# A position cell counts as a training position for the rate caps when its
+# samples' weights sum to at least this fraction of the fit's largest sample
+# weight: half of one full-weight sample. Every cell of an unweighted or
+# 0/1-masked fit that has exposure passes, while a cell seen only at weights
+# far below the largest (as a posterior-weighted refit gives cells the state
+# was rarely assigned to) does not, since the fit had effectively no data
+# there. Multiplying every weight by one constant changes no cell.
+MIN_TRAINING_CELL_WEIGHT = 0.5
+
+
+def training_rate_caps(cell_rates: ArrayLike, cell_weight: ArrayLike) -> np.ndarray:
+    """Each rate map's largest fitted rate over the training positions.
+
+    A log-rate map is a basis expansion, so at positions the training data
+    never reached (an unvisited region, an edge bin's center) it can
+    extrapolate beyond any rate the data support. Clamping a map at this cap
+    limits it to the range it reached over the training positions: the
+    position cells whose samples' weights sum to at least
+    ``MIN_TRAINING_CELL_WEIGHT`` times the fit's largest sample weight.
+
+    Parameters
+    ----------
+    cell_rates : array_like, shape (n_position_cells, n_maps)
+        Fitted rates in Hz at the fit's position cells, as :func:`glm_rates`
+        returns them for ``PreparedRateMapBasis.emission_design_matrix``.
+    cell_weight : array_like, shape (n_position_cells,)
+        Summed weight of each position cell's samples that have exposure, in
+        units of the largest sample weight
+        (``PreparedRateMapBasis.cell_weight``).
+
+    Returns
+    -------
+    rate_caps : np.ndarray, shape (n_maps,)
+        Maximum of each map's rate over the training positions, in Hz and in
+        ``cell_rates``' dtype; ``RATE_EPS_HZ``, the floor of every rate, when
+        there is none.
+    """
+    trained = np.asarray(cell_weight) >= MIN_TRAINING_CELL_WEIGHT
+    return cast(
+        np.ndarray,
+        np.max(np.asarray(cell_rates)[trained], axis=0, initial=RATE_EPS_HZ),
+    )
+
+
+class RateCapsKey(TypedDict, total=False):
+    """The rate-cap key of mark-mixture encoding models.
+
+    Every fit stores it; models stored by earlier versions lack it and decode
+    without a cap, as they were fitted.
+    """
+
+    rate_caps: list[np.ndarray | None]
+
+
+def capped_rates(rates: jax.Array, rate_caps: ArrayLike | None) -> jax.Array:
+    """Clamp rates at ``rate_caps``; no clamp for None.
+
+    A rate at or below its cap is returned unchanged, bit for bit.
+
+    Parameters
+    ----------
+    rates : jax.Array, shape (n_rows, n_maps)
+        Rates in Hz, as :func:`glm_rates` returns them.
+    rate_caps : array_like or None, shape (n_maps,)
+        Each map's cap in Hz (see :func:`training_rate_caps`); None for a
+        model fit before caps were stored.
+
+    Returns
+    -------
+    rates : jax.Array, shape (n_rows, n_maps)
+    """
+    if rate_caps is None:
+        return rates
+    return jnp.minimum(rates, jnp.asarray(rate_caps, dtype=rates.dtype))
+
+
+def pad_rate_caps(rate_caps: ArrayLike | None, n_maps: int) -> np.ndarray | None:
+    """Pad caps to ``n_maps`` with ``inf`` (no clamp) for padded maps.
+
+    Parameters
+    ----------
+    rate_caps : array_like or None, shape (n_fitted_maps,)
+        Caps of the fitted maps; None for a model fit before caps were stored.
+    n_maps : int
+        Padded number of maps, at least ``n_fitted_maps``.
+
+    Returns
+    -------
+    rate_caps : np.ndarray or None, shape (n_maps,)
+    """
+    if rate_caps is None:
+        return None
+    caps = np.asarray(rate_caps)
+    return np.concatenate([caps, np.full(n_maps - caps.size, np.inf, caps.dtype)])
 
 
 def _select_log_rate_prior(

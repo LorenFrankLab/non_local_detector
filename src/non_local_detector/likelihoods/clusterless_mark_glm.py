@@ -18,6 +18,12 @@ each ``lambda_ek(x)`` is a Poisson GLM rate map. The fit has two stages:
     the environment), position-cell sums and log-rate prior (see
     ``fit_sorted_spikes_glm_encoding_model``).
 
+Every rate the model reports is the fitted map clamped at the component's rate
+cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate over the
+fit's training positions (see ``training_rate_caps``). A basis expansion can
+extrapolate far above that where the fit had no data, such as unvisited bins
+and the centers of edge bins. ``rate_coefficients`` hold the unclamped maps.
+
 The marks are fit without position, so the mixture cannot place components on
 the positions of scattered spikes, and the rate maps follow the track's topology
 rather than linear position. As in the other clusterless likelihoods, every
@@ -106,16 +112,21 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
+    RateCapsKey,
     RateMapBasis,
     StencilDesign,
     TensorSplineBasis,
     TrackGraphBasis,
     _float64_context,
     _select_log_rate_prior,
+    capped_rates,
     default_rate_map_basis,
-    fit_rate_maps,
+    fit_prepared_rate_maps,
     glm_rates,
+    pad_rate_caps,
+    prepare_rate_map_basis,
     rate_map_design,
+    training_rate_caps,
 )
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
@@ -758,7 +769,7 @@ def mark_reference_scale(
     return float(np.sqrt(mark_reg_covar))
 
 
-class ClusterlessMarkGLMEncodingModel(ClusterlessEncodingModel):
+class ClusterlessMarkGLMEncodingModel(ClusterlessEncodingModel, RateCapsKey):
     """The encoding model ``fit_clusterless_mark_glm_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
@@ -916,9 +927,17 @@ def fit_clusterless_mark_glm_encoding_model(
             Per electrode, shape (n_components, n_coefficients).
         log_rate_maps : list of np.ndarray or None
             Per electrode, shape (n_interior_bins, n_components): log rate in
-            Hz of each component at the interior bin centers.
+            Hz of each component at the interior bin centers, clamped at
+            ``rate_caps``.
+        rate_caps : list of np.ndarray or None
+            Per electrode, shape (n_components,): each component's largest
+            fitted rate in Hz over the fit's training positions, the position
+            cells whose samples' weights sum to at least half the largest
+            sample weight. Every rate the model reports is clamped at it, so a
+            map does not extrapolate above the range its data reached where
+            the animal never went.
         summed_ground_process_intensity : jax.Array, shape (n_interior_bins,)
-            Sum of every component's rate, in Hz.
+            Sum of every component's (clamped) rate, in Hz.
         mean_rates : jax.Array, shape (n_electrodes,)
             Weighted mean firing rate per electrode, in Hz.
         mark_dimensions : list of int
@@ -1059,34 +1078,50 @@ def fit_clusterless_mark_glm_encoding_model(
             n_rate_map_modes=n_rate_map_modes,
             log_rate_smoothness_std=log_rate_smoothness_std,
         )
-    emission_design_info, coefficients, interior_rates = fit_rate_maps(
+    prepared = prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        event_counts,
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
-        rate_map_basis=basis_name,
-        n_rate_map_modes=n_rate_map_modes,
         log_rate_smoothness_length=log_rate_smoothness_length,
         log_rate_smoothness_std=log_rate_smoothness_std,
-        n_maps=n_maps,
+        rate_map_basis=basis_name,
+        n_rate_map_modes=n_rate_map_modes,
+        sample_weights=weights[support.indices],
     )
-    coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
-    interior_rates = np.asarray(interior_rates)  # type: ignore[assignment]  # name reused for the host copy
+    emission_design_info = prepared.emission_design_info
+    device_coefficients = fit_prepared_rate_maps(
+        prepared, event_counts(prepared.sample_cells, prepared.n_position_cells)
+    )
+    # Each map is clamped at its largest rate over the training positions, so
+    # no map extrapolates above it where the fit had no data.
+    caps = training_rate_caps(
+        glm_rates(prepared.emission_design_matrix, device_coefficients),
+        prepared.cell_weight,
+    )
+    interior_rates = np.asarray(
+        capped_rates(
+            glm_rates(prepared.emission_predict_matrix, device_coefficients), caps
+        )
+    )
+    coefficients = np.asarray(device_coefficients)
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
+    rate_caps: list[np.ndarray | None] = []
     first = 0
     for fitted in mark_mixtures:
         if fitted is None:
             rate_coefficients.append(None)
             log_rate_maps.append(None)
+            rate_caps.append(None)
             continue
         maps = slice(first, first + fitted.n_components)
         rate_coefficients.append(coefficients[maps])
         log_rate_maps.append(np.log(interior_rates[:, maps]))
+        rate_caps.append(caps[maps])
         first += fitted.n_components
     summed_ground_process_intensity = jnp.asarray(
         interior_rates.sum(axis=1)
@@ -1102,6 +1137,7 @@ def fit_clusterless_mark_glm_encoding_model(
         "mark_mixtures": mark_mixtures,
         "rate_coefficients": rate_coefficients,
         "log_rate_maps": log_rate_maps,
+        "rate_caps": rate_caps,
         "summed_ground_process_intensity": np.asarray(summed_ground_process_intensity),
         "mean_rates": np.asarray(jnp.asarray(mean_rates)),
         "mark_dimensions": mark_dimensions,
@@ -1201,6 +1237,7 @@ class _PaddedElectrode(NamedTuple):
     precisions_cholesky: np.ndarray
     is_component: np.ndarray
     coefficients: np.ndarray
+    rate_caps: np.ndarray | None
     log_rates: np.ndarray | None
     n_components: int
 
@@ -1262,12 +1299,13 @@ def _masked_log_density(
 def _padded_electrode(
     mixture: MarkMixture,
     coefficients: np.ndarray,
+    rate_caps: np.ndarray | None,
     log_rates: np.ndarray | None,
     n_components: int,
 ) -> _PaddedElectrode:
     """One fitted electrode's mixture and rate coefficients, padded to ``n_components``.
 
-    Padded components get zero coefficients and are masked out.
+    Padded components get zero coefficients and no rate cap, and are masked out.
     """
     means, precisions_cholesky, is_component = _padded_mixture(mixture, n_components)
     return _PaddedElectrode(
@@ -1275,6 +1313,7 @@ def _padded_electrode(
         precisions_cholesky,
         is_component,
         pad_rows(coefficients, n_components),
+        pad_rate_caps(rate_caps, n_components),
         log_rates,
         mixture.n_components,
     )
@@ -1283,7 +1322,7 @@ def _padded_electrode(
 def _expected_rate(
     design: jax.Array | StencilDesign, model: _PaddedElectrode
 ) -> jax.Array:
-    """Sum the floored component rates at each design row, in Hz.
+    """Sum the floored, capped component rates at each design row, in Hz.
 
     Parameters
     ----------
@@ -1296,8 +1335,8 @@ def _expected_rate(
     -------
     rate : jax.Array, shape (n_rows,)
     """
-    rates = glm_rates(design, model.coefficients)
-    return cast(jax.Array, rates @ model.is_component.astype(rates.dtype))
+    rates = capped_rates(glm_rates(design, model.coefficients), model.rate_caps)
+    return rates @ model.is_component.astype(rates.dtype)
 
 
 def _local_log_rates(
@@ -1307,7 +1346,7 @@ def _local_log_rates(
     model: _PaddedElectrode,
     n_rows: int,
 ) -> jax.Array:
-    """Log floored rate of every padded component at positions, in Hz.
+    """Log floored, capped rate of every padded component at positions, in Hz.
 
     Positions off the track are moved to the nearest interior bin center, as
     the local likelihood evaluates them.
@@ -1330,13 +1369,16 @@ def _local_log_rates(
     log_rates : jax.Array, shape (n_rows, n_padded_components)
     """
     return jnp.log(
-        glm_rates(
-            rate_map_design(
-                emission_design_info,
-                snap_off_track_positions(positions, environment),
-                n_rows,
+        capped_rates(
+            glm_rates(
+                rate_map_design(
+                    emission_design_info,
+                    snap_off_track_positions(positions, environment),
+                    n_rows,
+                ),
+                model.coefficients,
             ),
-            model.coefficients,
+            model.rate_caps,
         )
     )
 
@@ -1521,6 +1563,7 @@ def predict_clusterless_mark_glm_log_likelihood(
     log_rate_maps: list[np.ndarray | None],
     summed_ground_process_intensity: np.ndarray,
     mean_rates: np.ndarray,
+    rate_caps: list[np.ndarray | None] | None = None,
     is_local: bool = False,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
@@ -1563,6 +1606,11 @@ def predict_clusterless_mark_glm_log_likelihood(
         Summed component rates in Hz, from the fit.
     mean_rates : np.ndarray, shape (n_electrodes,)
         Mean rate per electrode in Hz, from the fit (validated, not used).
+    rate_caps : list of np.ndarray or None, optional
+        Per electrode, shape (n_components,), in Hz, from the fit: the Local
+        state's rates at the animal's position are clamped at them (``log_rate_maps``
+        already are). By default None, as models fit before caps were stored
+        have it: no clamp.
     is_local : bool, optional
         If True, evaluate at the animal's position: the expected count at each
         bin's center and each spike's term at its own time. By default False
@@ -1665,20 +1713,24 @@ def predict_clusterless_mark_glm_log_likelihood(
     # padded components are masked out. None marks a zero-rate electrode.
     # The non-local likelihood pads only the electrodes with spikes in the rows.
     fitted_terms = [
-        None if mixture is None else (mixture, coefficients, log_rates)
-        for mixture, coefficients, log_rates in zip(
-            mark_mixtures, rate_coefficients, log_rate_maps, strict=True
+        None if mixture is None else (mixture, coefficients, caps, log_rates)
+        for mixture, coefficients, caps, log_rates in zip(
+            mark_mixtures,
+            rate_coefficients,
+            rate_caps or [None] * len(mark_mixtures),
+            log_rate_maps,
+            strict=True,
         )
     ]
 
-    def padded_model(terms: tuple[MarkMixture, Any, Any]) -> _PaddedElectrode:
-        mixture, coefficients, log_rates = terms
+    def padded_model(terms: tuple[MarkMixture, Any, Any, Any]) -> _PaddedElectrode:
+        mixture, coefficients, caps, log_rates = terms
         # A fitted mixture has its rate coefficients.
         return _padded_electrode(
-            mixture, cast(np.ndarray, coefficients), log_rates, n_components
+            mixture, cast(np.ndarray, coefficients), caps, log_rates, n_components
         )
 
-    electrode_models: list[_PaddedElectrode | tuple[MarkMixture, Any, Any] | None]
+    electrode_models: list[_PaddedElectrode | tuple[MarkMixture, Any, Any, Any] | None]
     if is_local:
         electrode_models = [
             None if terms is None else padded_model(terms) for terms in fitted_terms
@@ -1694,7 +1746,7 @@ def predict_clusterless_mark_glm_log_likelihood(
     def add_electrode(
         log_likelihood: jax.Array,
         spikes: ElectrodeSpikes,
-        entry: _PaddedElectrode | tuple[MarkMixture, Any, Any] | None,
+        entry: _PaddedElectrode | tuple[MarkMixture, Any, Any, Any] | None,
     ) -> jax.Array:
         if entry is None:
             # A zero-rate electrode: each observed spike is explained by the
@@ -1784,10 +1836,12 @@ def _electrode_model(
         msg = f"electrode {electrode} has no fitted encoding spikes"
         raise ValueError(msg)
     n_components = _component_padding(mixtures)
+    rate_caps = encoding_model.get("rate_caps")
     return (
         _padded_electrode(
             mixture,
             np.asarray(encoding_model["rate_coefficients"][electrode]),
+            None if rate_caps is None else rate_caps[electrode],
             encoding_model["log_rate_maps"][electrode],
             n_components,
         ),
@@ -1800,7 +1854,7 @@ def electrode_ground_intensity(
 ) -> np.ndarray:
     """One electrode's expected spike rate at positions, as the local likelihood.
 
-    The sum of its components' floored GLM rates at the positions, moved onto
+    The sum of its components' floored, capped GLM rates at the positions, moved onto
     the track as ``predict_clusterless_mark_glm_log_likelihood`` moves them,
     without the background rate. Computes in JAX's default float type.
 
@@ -1843,7 +1897,8 @@ def electrode_component_log_rates(
     Returns
     -------
     log_rates : np.ndarray, shape (n_positions, n_components)
-        Floored log rates in Hz, in the order of the mark mixture's components.
+        Floored, capped log rates in Hz, in the order of the mark mixture's
+        components.
     """
     positions = np.asarray(positions)
     model, _ = _electrode_model(encoding_model, electrode)
