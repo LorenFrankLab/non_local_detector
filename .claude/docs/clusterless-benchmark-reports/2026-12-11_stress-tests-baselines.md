@@ -1,7 +1,6 @@
 # Stress tests on today's clusterless models: baselines (Track S, 2026-12-11)
 
-Status: the GPU part is finished (9.85 of 10 GPU-h used). Some CPU decodes are still running; they are listed under
-"Still running". Sessions:
+Status: finished. GPU 9.85 of 10 GPU-h; all CPU (KDE) decodes in and rescored 2026-12-12. Sessions:
 
 - RS58 `rs58_06_r3` and SFA03 `sfa03_0904_08_r4_ca1` (probes): 3 folds and 3 K=64 seeds.
 - Four new non-confirmation sessions: two probes, `jacob_0618_02_r1` (40 µm pitch) and `rs64_0703_01_r1_ca1` (26 µm),
@@ -31,9 +30,10 @@ No confirmation session was read. The package was not modified.
    - Training on 10% of the time costs −44/−9 on RS58 and −17/−8 on SFA03 (3 folds).
    - Training on 50% costs ≤ 10.
    - Early→late with a 40% gap costs −10/−4 (SFA03).
-5. **The benchmark KDE degrades less than the mixture** under an unrecognised dead contact on all three sessions where
-   it was decoded (RS58, SFA03, jacob; both judges agree). It also degrades less under 10 µm drift on SFA03 and jacob,
-   and on RS58 under the 6 cm judge only.
+5. **The benchmark KDE degrades less than the mixture** under an unrecognised dead contact on all six sessions,
+   tetrodes included (both judges agree), and under 10 µm drift on every probe session (RS58 under the 6 cm judge
+   only). Once the dead contact is known and marginalised the difference mostly vanishes. With little training data
+   the KDE degrades more (RS58 10%: −37 / −61).
 
 ## Scores
 
@@ -106,23 +106,47 @@ No confirmation session was read. The package was not modified.
   most content is lost under SFA03 10% (66% of stressed event rows fall inside clean events).
 - Tables: `out/refit_view/refit_f0.md`, `refit_3f.md`, `el_f04.md`.
 
-### Benchmark KDE against the mixture (KDE change minus mixture change; positive = the KDE degrades less)
+### Benchmark KDE against the mixture (final, all CPU decodes in)
 
-| stress | RS58 (folds 0, 2) | SFA03 (folds 0, 2) | jacob (fold 0) |
-|---|---|---|---|
-| dead noise k = 1 | **+102 / +221** | **+23 / +29** | **+10 / +11** |
-| marginalised k = 1 | **+30 / +14** | +1.3 / −7.0 (0) | – |
-| drift 10 | +8.8 (0) / **+44** | **+33 / +51** | **+4.8 / +6.4** |
-| drift 20 | **+130 / +261** | −14 / −6.6 (0) | – |
-| transient 0.5/s | 0 / 0 | – | – |
+Cells: KDE change minus mixture change in ID_run, "probe judge / 6 cm KDE judge". Positive means the KDE degrades
+less. RS58 and SFA03 use folds 0/2/4 and the mixture's 3 seeds; the four new sessions use folds 0/2 and one seed.
+Bold cells are positive under both judges with intervals excluding 0. Drift uses the pessimistic `drift` rule.
+Tables: `out/final_old.md`, `out/final_new.md`; curves in `out/plots_final/`.
 
-- Bold cells are positive under both judges.
-- The KDE starts lower on RS58: its clean ID_run is −80 against +34 for the mixture under the probe judge. Part of its
-  smaller loss is having less to lose.
-- After the stress, the KDE's level is higher than the mixture's in these cases:
-  - SFA03: dead noise k = 1 and drift 10 µm;
-  - RS58: under the 6 cm judge.
-- Tables: `out/kde_view/kde_f02.md`, `kde_new_f0.md`.
+| stress | RS58 | SFA03 | jacob | rs64 | rn2 (tet) | bravelu (tet) |
+|---|---|---|---|---|---|---|
+| dead noise k = 1 (unrecognised) | **+85 / +197** | **+21 / +23** | **+5.7 / +5.6** | **+56 / +39** | **+45 / +24** | **+97 / +109** |
+| dead noise k = 4 | **+75 / +196** | **+21 / +18** | – | – | – | – |
+| marginalised k = 1 (known) | **+25 / +8.8** | +1.5 / −6.7 | 0 / 0 | −22 / −5.3 | +6.2 / −3.8 | 0 / 0 |
+| marginalised k = 4 | **+45 / +14** | −1.6 / −20 | – | – | – | – |
+| drift 5 µm | −4.2 / +3.3 | **+6.2 / +7.0** | – | – | – | – |
+| drift 10 µm | +4.7 (0) / +38 | **+28 / +45** | **+3.2 / +4.4** | **+12 / +42** | – | – |
+| drift 20 µm | **+113 / +236** | −9.2 / −8.2 (0) | – | – | – | – |
+| line pickup 70 µV | +1.5 (0) / +2.6 | **+8.4 / +9.8** | −1.9 / +2.5 | −1.9 (0) / +5.3 | **+25 / +12** | **+6.0 / +5.1** |
+| transients 0.5/s (2/s on new sessions) | 0 / 0 | 0 / 0 | +0.9 / +0.6 | 0 / 0 | −2.4 / −2.1 | −11 / −9.6 |
+| little data 10% | −37 / −61 | −8.5 / −13 | – | – | – | – |
+| little data 50% | −4.4 / −12 | −3.0 / −5.0 | – | – | – | – |
+
+Clean levels, ID_run "mixture / KDE" (probe judge; 6 cm judge):
+
+| | RS58 | SFA03 | jacob | rs64 | rn2 | bravelu |
+|---|---|---|---|---|---|---|
+| probe judge | +34 / −83 | +8.9 / +8.5 | +11 / +8.3 | +54 / +19 | +46 / +32 | +29 / −7.9 |
+| 6 cm judge | +41 / +9.9 | −8.9 / +0.9 | +11 / +10 | +16 / +37 | +23 / +22 | +45 / +23 |
+
+- **An unrecognised dead contact hurts the KDE much less on all six sessions, under both judges.** Tetrodes included.
+  The mixture's per-spike evidence is sharper, so one contact turned to noise drives it further from the truth.
+- **Once the contact is known and marginalised, the advantage shrinks or reverses.** RS58 still favours the KDE;
+  rs64 favours the mixture (−22 / −5.3); the rest are near 0. So the mixture's loss is mostly about detecting the
+  failure, which the contact-flag study addresses (`2026-12-11_prospective-contact-flags.md`).
+- **Drift of 10 µm hurts the KDE less on every probe session** (RS58 only under the 6 cm judge). At 20 µm RS58's
+  mixture breaks and the KDE does not; on SFA03 both break about equally.
+- **Little training data hurts the KDE more** (RS58 10%: −37 / −61). This fits the pooling explanation of the gap: the
+  KDE has no way to borrow strength when spikes are sparse.
+- **Artifacts are small either way.** Line pickup slightly favours the KDE (tetrodes most); transients at 2/s slightly
+  favour the mixture on the tetrodes.
+- **Levels:** clean, the mixture leads on 4 of 6 sessions under the probe judge (RS58 by 117). Under a stress it can
+  fall below the KDE: RS58, SFA03, rs64 and bravelu under dead noise k = 1, and SFA03 under drift 10.
 
 ### Amplitude-feature probe mixture (RS58/SFA03, 3 folds)
 
@@ -160,13 +184,11 @@ No confirmation session was read. The package was not modified.
   - smoke runs: 0.28 h;
   - jacob seed 1: 0.24 h.
 
-## Still running (CPU, self-driving tmux; rescore with the commands in AGENT_REPORT.md)
+## CPU decodes (finished 2026-12-11 18:06 PST)
 
-- KDE test-time decodes on RS58/SFA03: 64 of 120 done. Fold 2 is partial and fold 4 has not started.
-- KDE decodes on the new sessions: 11 of 96 done.
-- KDE little-data and early→late clean decodes: 2 of 48 done.
-- Zephyr's CPUs were saturated by another job at nice 0, and breeze rebooted at about 11:04–11:31. Its RAM is 4 TB,
-  and the cause is unknown. These CPU pieces are therefore slow, likely several more hours.
+All KDE decodes finished; the final rescore ran 2026-12-12 (`out/final_old.*`, `out/final_new.*`, `out/plots_final/`).
+The KDE little-data refits are scored above. Early→late is not in the final tables for the KDE: `sscore` has no
+early→late label for it, so the KDE-vs-mixture comparison there is still unscored.
 
 ## Harness fixes today (all validated)
 
