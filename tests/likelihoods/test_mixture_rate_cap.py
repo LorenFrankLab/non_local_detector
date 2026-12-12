@@ -5,7 +5,8 @@ saw (an unvisited region inside the environment) it can extrapolate far above
 any rate the data supported. The fit stores, per component, the largest fitted
 rate over the position cells with training exposure, and every rate the model
 reports (the bin-center maps and the Local state's rates at the animal's
-position) is clamped to it.
+position) is clamped to it, as are the held-out rates that choose the probe
+mixture's EM iteration count.
 """
 
 import jax.numpy as jnp
@@ -393,3 +394,65 @@ def test_cap_changes_no_rate_at_a_training_cell():
         training_rate_caps(cell_rates, np.zeros(400)),
         np.full(64, RATE_EPS_HZ, dtype=np.float32),
     )
+
+
+def test_inner_validation_scores_the_capped_rates():
+    """The held-out score that picks the probe mixture's EM iteration count is
+    of the rates prediction uses: each map clamped at its training maximum.
+
+    The animal walks around the square for the first validation block and
+    stays inside it, without a spike, for the second. Scoring the second block
+    under the first block's fit is then minus its expected spike count (the
+    spikeless first-block-held-out fit has no rate maps to score).
+    """
+    rng = np.random.default_rng(2)
+    n_block = 30_000
+    time = np.arange(2 * n_block) * DT
+    around = _walk_around_a_hole(rng, n_block)
+    inside = 30.0 + 8.0 * np.column_stack(
+        [
+            np.sin(2 * np.pi * time[:n_block] / 7.0),
+            np.cos(2 * np.pi * time[:n_block] / 11.0),
+        ]
+    )
+    assert np.all(_in_hole(inside))
+    position = np.concatenate([around, inside])
+    spike_times, features = _spikes_rising_toward_the_hole(rng, time[:n_block], around)
+    environment = Environment(
+        place_bin_size=3.0, position_range=((0, 60), (0, 60))
+    ).fit_place_grid(position, infer_track_interior=False)
+
+    def fit(**kwargs):
+        return fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            features,
+            environment,
+            log_rate_prior_std=10.0,
+            disable_progress_bar=True,
+            **kwargs,
+        )
+
+    validation_score = fit(n_em_iterations=1, em_validation_blocks=2)["em_diagnostics"][
+        "validation_log_likelihood"
+    ][0]
+
+    # The first block's fit, from the public API, and its expected count over
+    # the second block's trajectory.
+    first_block = fit(
+        weights=(np.arange(time.size) < n_block).astype(float),
+        n_em_iterations=0,
+        em_validation_blocks=0,
+    )
+    rates = np.asarray(
+        glm_rates(
+            make_spline_predict_matrix(first_block["emission_design_info"], inside),
+            np.asarray(first_block["rate_coefficients"][0]),
+        )
+    )
+    capped_count = DT * np.minimum(rates, first_block["rate_caps"][0]).sum()
+    # Inside the square the maps extrapolate several times above their caps.
+    assert DT * rates.sum() > 3.0 * capped_count
+    # No held-out spike, so the score per spike is the score.
+    np.testing.assert_allclose(validation_score, -capped_count, rtol=1e-3)

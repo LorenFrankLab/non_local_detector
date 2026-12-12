@@ -2637,14 +2637,23 @@ class _EMRun:
         )
 
         if self._val_data is not None:
+            # Prediction clamps each map at its largest rate over the cells it
+            # was trained on, so the held-out score is of the clamped maps: a
+            # map's extrapolation above that at cells only the held-out block
+            # visits does not count for or against an iteration.
+            val_rates = np.minimum(
+                self.cell_rates,
+                training_rate_caps(self.cell_rates, self.prepared.cell_exposure),
+            )
+            val_log_rates = jnp.asarray(np.log(val_rates))
             val_ll = 0.0
             for fit_idx, spikes in self._val_data["events"]:
                 _, _, e_vll = _e_step_electrode(
-                    spikes, self.fitted[fit_idx], cell_log_rates[:, offsets[fit_idx]]
+                    spikes, self.fitted[fit_idx], val_log_rates[:, offsets[fit_idx]]
                 )
                 val_ll += e_vll
             val_expected = float(
-                np.asarray(self.cell_rates, dtype=np.float64).sum(axis=1)
+                np.asarray(val_rates, dtype=np.float64).sum(axis=1)
                 @ np.asarray(self._val_data["cell_exposure"], dtype=np.float64)
             )
             nats = val_ll - val_expected
@@ -3032,7 +3041,9 @@ def fit_clusterless_probe_mixture_encoding_model(
         100. Set 0 for pure two-stage fitting.
     em_validation_blocks : int, optional
         Number of contiguous equal-exposure inner validation blocks used to
-        choose the EM iteration count, by default 4. Set 0 to run directly on
+        choose the EM iteration count, by default 4. Each block is scored
+        under the fit to the other blocks with its rate maps clamped at that
+        fit's ``rate_caps``, as prediction clamps them. Set 0 to run directly on
         all encoding data (useful for matched flat refits), stopping when the
         training gain per spike falls below ``em_tol``. With 1, or too little
         exposure to form 2 blocks, there is no inner validation either, and
