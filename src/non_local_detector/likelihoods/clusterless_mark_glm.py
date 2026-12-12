@@ -35,18 +35,23 @@ Limitations:
 
 from __future__ import annotations
 
+import os
+import threading
 import warnings
 from collections.abc import Callable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, NamedTuple, TypeAlias, cast
+from typing import Any, Literal, NamedTuple, TypeAlias, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike
-from scipy.special import digamma, logsumexp
-from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
+from scipy.special import logsumexp
+from sklearn.cluster import KMeans  # type: ignore[import-untyped]
+from threadpoolctl import threadpool_limits
 
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.encoding_time import (
@@ -55,7 +60,11 @@ from non_local_detector.encoding_time import (
     warn_if_no_encoding_exposure,
 )
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import DataQualityWarning, ValidationError
+from non_local_detector.exceptions import (
+    DataQualityWarning,
+    NumericalWarning,
+    ValidationError,
+)
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
@@ -72,7 +81,9 @@ from non_local_detector.likelihoods.common import (
     environment_grid_fingerprint,
     get_position_at_time,
     log_bin_duration_evidence,
+    own_rows,
     pad_rows,
+    padded_sample_count,
     padded_spike_count,
     prepare_decode_rows,
     require_position,
@@ -96,12 +107,15 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
     RateMapBasis,
+    StencilDesign,
     TensorSplineBasis,
     TrackGraphBasis,
+    _float64_context,
+    _select_log_rate_prior,
     default_rate_map_basis,
     fit_rate_maps,
     glm_rates,
-    make_spline_predict_matrix,
+    rate_map_design,
 )
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
@@ -121,6 +135,10 @@ __all__ = [
 # marks do not use keeps about one spike of prior mass but almost no
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
+
+# Spikes whose mark responsibilities are held at once while soft counts are
+# summed into position cells.
+_SOFT_COUNT_BLOCK = 32768
 
 
 @dataclass(frozen=True, eq=False)
@@ -166,10 +184,15 @@ class MarkMixture:
             Log density of each mark under each component.
         """
         marks = np.asarray(marks, dtype=float)
-        # (m - mu) @ L, subtracting first so a large common offset cancels.
-        standardized = np.einsum(
-            "nkd,kde->nke", marks[:, None] - self.means[None], self.precisions_cholesky
-        )
+        # |(m - mu) @ L|^2 one component at a time (a matrix product each,
+        # without an (n_spikes, n_components, n_features) temporary),
+        # subtracting first so a large common offset cancels.
+        squared_distance = np.empty((len(marks), self.n_components))
+        for component, (mean, factor) in enumerate(
+            zip(self.means, self.precisions_cholesky, strict=True)
+        ):
+            standardized = (marks - mean) @ factor
+            squared_distance[:, component] = np.sum(standardized**2, axis=1)
         log_det = np.sum(
             np.log(np.diagonal(self.precisions_cholesky, axis1=1, axis2=2)), axis=1
         )
@@ -177,7 +200,7 @@ class MarkMixture:
             np.ndarray,
             log_det[None]
             - 0.5 * marks.shape[1] * np.log(2.0 * np.pi)
-            - 0.5 * np.sum(standardized**2, axis=2),
+            - 0.5 * squared_distance,
         )
 
     def responsibilities(self, marks: np.ndarray) -> np.ndarray:
@@ -200,280 +223,374 @@ class MarkMixture:
         )
 
 
-class _WeightedBayesianGaussianMixture(BayesianGaussianMixture):  # type: ignore[misc]  # sklearn is untyped
-    """Variational Bayes Gaussian mixture whose samples count by a weight.
+class _VariationalMixture(NamedTuple):
+    """Variational posterior of a Dirichlet-process Gaussian mixture.
 
-    Scales each sample's responsibilities by its weight in the initialization
-    and every M-step, so the sufficient statistics are weighted sums. The
-    default mean and covariance priors are the weighted mean and covariance of
-    the data (scikit-learn's defaults, weighted), and convergence uses the
-    variational bound of the weighted data. With integer weights the M-step
-    and the bound are those of the replicated samples, but two things are
-    not. The initial responsibilities come from k-means or random
-    initialization on the unweighted samples, so a fit can reach a different
-    local optimum than the replicated samples'. And the default covariance
-    prior is the reliability-weighted covariance (``np.cov`` with
-    ``aweights``), which suits fractional weights: when the effective sample
-    size ``V1**2 / V2`` is at least ``n_features + 1``, it is the replicated
-    samples' covariance times ``(V1 - 1) / (V1 - V2 / V1)``, with ``V1`` and
-    ``V2`` the sums of the weights and of their squares; below that it is
-    the weighted covariance divided by ``V1`` plus ``reg_covar`` on the
-    diagonal. Overrides private scikit-learn methods;
-    ``fit_weighted`` raises unless each override ran, so an incompatible
-    scikit-learn cannot silently ignore the weights.
+    scikit-learn's ``BayesianGaussianMixture`` parameters, full covariances.
+
+    Attributes
+    ----------
+    concentration_a, concentration_b : jax.Array, shape (n_components,)
+        Beta parameters of the stick-breaking weights
+        (``weight_concentration_``).
+    mean_precision : jax.Array, shape (n_components,)
+    means : jax.Array, shape (n_components, n_features)
+    degrees_of_freedom : jax.Array, shape (n_components,)
+    precisions_cholesky : jax.Array, shape (n_components, n_features, n_features)
+        Upper-triangular factors ``L`` of the expected precisions over the
+        degrees of freedom, ``(m - mu) @ L`` standard normal.
     """
 
-    def fit_weighted(
-        self, X: np.ndarray, sample_weight: np.ndarray
-    ) -> _WeightedBayesianGaussianMixture:
-        """Fit to ``X`` with each sample counted by ``sample_weight``.
-
-        Parameters
-        ----------
-        X : np.ndarray, shape (n_samples, n_features)
-            Samples.
-        sample_weight : np.ndarray, shape (n_samples,)
-            Positive weight of each sample.
-
-        Returns
-        -------
-        self : _WeightedBayesianGaussianMixture
-            The fitted mixture.
-        """
-        self._sample_weight = np.asarray(sample_weight, dtype=float)
-        self._n_check_parameters = self._n_initialize = 0
-        self._n_m_step = self._n_lower_bound = 0
-        self.fit(X)
-        if 0 in (
-            self._n_check_parameters,
-            self._n_initialize,
-            self._n_m_step,
-            self._n_lower_bound,
-        ):
-            msg = (
-                "scikit-learn's BayesianGaussianMixture internals changed: the "
-                "sample weights were not applied. Please report this issue."
-            )
-            raise RuntimeError(msg)
-        return self
-
-    def _check_parameters(self, X: np.ndarray, *args: Any, **kwargs: Any) -> None:
-        """Weighted default mean and covariance priors."""
-        self._n_check_parameters += 1
-        super()._check_parameters(X, *args, **kwargs)
-        weight = self._sample_weight
-        if self.mean_prior is None:
-            self.mean_prior_ = np.average(X, axis=0, weights=weight)
-        if self.covariance_prior is None:
-            n_features = X.shape[1]
-            if weight.sum() ** 2 / np.sum(weight**2) < n_features + 1:
-                # Too few effective spikes for a full-rank covariance (one spike
-                # can carry nearly all the weight): the unbiased estimate is
-                # singular or, at a zero denominator, infinite, and a component
-                # left with no weight inherits it. Use the weighted spread plus
-                # the regularization added to every component covariance.
-                deviation = X - np.average(X, axis=0, weights=weight)
-                covariance = (deviation * weight[:, None]).T @ deviation / (
-                    weight.sum()
-                ) + self.reg_covar * np.eye(n_features)
-            else:
-                covariance = np.atleast_2d(np.cov(X.T, aweights=weight))
-            self.covariance_prior_ = {
-                "full": covariance,
-                "tied": covariance,
-                "diag": np.diag(covariance),
-                "spherical": np.diag(covariance).mean(),
-            }[self.covariance_type]
-
-    def _compute_lower_bound(self, log_resp: np.ndarray, log_prob_norm: float) -> float:
-        """Variational bound with each sample's entropy term weighted."""
-        self._n_lower_bound += 1
-        # scikit-learn's bound has -sum_i sum_k r_ik log r_ik; the weighted
-        # samples' bound has -sum_i w_i sum_k r_ik log r_ik. Its other terms
-        # depend on the data only through the weighted M-step's statistics.
-        entropy_correction = np.sum(
-            (1.0 - self._sample_weight)[:, None] * np.exp(log_resp) * log_resp
-        )
-        return cast(
-            float,
-            super()._compute_lower_bound(log_resp, log_prob_norm) + entropy_correction,
-        )
-
-    def _initialize(
-        self, X: np.ndarray, resp: np.ndarray, *args: Any, **kwargs: Any
-    ) -> Any:
-        """Weighted initial sufficient statistics."""
-        self._n_initialize += 1
-        return super()._initialize(
-            X, resp * self._sample_weight[:, None], *args, **kwargs
-        )
-
-    def _m_step(
-        self, X: np.ndarray, log_resp: np.ndarray, *args: Any, **kwargs: Any
-    ) -> Any:
-        """Weighted M-step."""
-        self._n_m_step += 1
-        return super()._m_step(
-            X, log_resp + np.log(self._sample_weight)[:, None], *args, **kwargs
-        )
+    concentration_a: jax.Array
+    concentration_b: jax.Array
+    mean_precision: jax.Array
+    means: jax.Array
+    degrees_of_freedom: jax.Array
+    precisions_cholesky: jax.Array
 
 
-class _OuterProductBayesianGaussianMixture(_WeightedBayesianGaussianMixture):
-    """Weighted variational Bayes Gaussian mixture with matrix-product updates.
+class _VariationalFit(NamedTuple):
+    """Result of ``_fit_variational_mixture``.
 
-    The same variational updates as ``_WeightedBayesianGaussianMixture``, with
-    the two per-component loops that dominate its iterations (the expected
-    Mahalanobis distances of the E-step and the weighted covariances of the
-    M-step) computed from each sample's distinct mark products ``x_i x_j``
-    (``i <= j``). Each is then one matrix product over all components. The
-    products cost ``n_features (n_features + 1) / 2`` floats per sample, held
-    for the fit. The Wishart update, the precision Cholesky factors and the
-    log normalizer are batched over the components as well, so an iteration
-    makes a few dozen NumPy calls, which keeps concurrent fits in threads from
-    queuing for the GIL. Expanding the squares and batching change only the
-    rounding. Full covariances only.
+    Attributes
+    ----------
+    mixture : _VariationalMixture
+        The fitted variational posterior.
+    weights : jax.Array, shape (n_components,)
+        Expected mixture weights (``weights_``).
+    counts : jax.Array, shape (n_components,)
+        Weighted responsibilities of the spikes summed per component.
+    lower_bound : jax.Array, shape ()
+        Variational lower bound of the weighted spikes at the last iteration.
+    n_iter : jax.Array of int, shape ()
+        Iterations run.
+    converged : jax.Array of bool, shape ()
+        Whether the bound changed by less than ``tol`` in the last iteration.
     """
 
-    def fit_weighted(
-        self, X: np.ndarray, sample_weight: np.ndarray
-    ) -> _OuterProductBayesianGaussianMixture:
-        """Fit to ``X`` with each sample counted by ``sample_weight``.
+    mixture: _VariationalMixture
+    weights: jax.Array
+    counts: jax.Array
+    lower_bound: jax.Array
+    n_iter: jax.Array
+    converged: jax.Array
 
-        Parameters
-        ----------
-        X : np.ndarray, shape (n_samples, n_features)
-            Samples.
-        sample_weight : np.ndarray, shape (n_samples,)
-            Positive weight of each sample.
 
-        Returns
-        -------
-        self : _OuterProductBayesianGaussianMixture
-            The fitted mixture.
-        """
-        if self.covariance_type != "full":
-            msg = "_OuterProductBayesianGaussianMixture supports full covariances only"
-            raise ValueError(msg)
-        self._products_source: np.ndarray | None = None
-        self._products: np.ndarray | None = None
-        try:
-            super().fit_weighted(X, sample_weight)
-        finally:
-            self._products_source = self._products = None
-        return self
+def _variational_m_step(
+    marks: jax.Array,
+    products: jax.Array,
+    weighted_resp: jax.Array,
+    covariance_prior: jax.Array,
+    weight_concentration_prior: jax.Array,
+    reg_covar: jax.Array,
+) -> _VariationalMixture:
+    """Variational update of the mixture from weighted responsibilities.
 
-    def _sample_products(self, X: np.ndarray) -> np.ndarray:
-        """Distinct products ``x_i x_j``, ``i <= j``, shape (n_samples, n_pairs).
+    scikit-learn's ``_estimate_gaussian_parameters`` and its Dirichlet-process
+    weight, mean and Wishart updates with mean precision prior 1, degrees of
+    freedom prior ``n_features`` and mean prior 0 (the marks are centred on
+    it). Each component's covariance ``sum_n r_nk (x_n - m_k)(x_n - m_k)' / nk``
+    is expanded as ``S_k / nk - (2 - s_k / nk) m_k m_k'``, with
+    ``S_k = sum_n r_nk x_n x_n'`` summed from the spikes' distinct mark
+    products, ``s_k = sum_n r_nk`` and ``nk = s_k + 10 eps``.
+    """
+    n_features = marks.shape[1]
+    rows, cols = np.triu_indices(n_features)
+    total = weighted_resp.sum(axis=0)
+    nk = total + 10 * np.finfo(marks.dtype).eps
+    means = (weighted_resp.T @ marks) / nk[:, None]
+    pair_sums = weighted_resp.T @ products
+    second_moments = (
+        jnp.zeros((nk.shape[0], n_features, n_features), marks.dtype)
+        .at[:, rows, cols]
+        .set(pair_sums)
+        .at[:, cols, rows]
+        .set(pair_sums)
+    )
+    outer_means = means[:, :, None] * means[:, None, :]
+    covariances = (
+        second_moments / nk[:, None, None]
+        - (2.0 - total / nk)[:, None, None] * outer_means
+        + reg_covar * jnp.eye(n_features, dtype=marks.dtype)
+    )
+    mean_precision = 1.0 + nk
+    degrees_of_freedom = n_features + nk
+    wishart = (
+        covariance_prior
+        + nk[:, None, None] * covariances
+        + (nk / mean_precision)[:, None, None] * outer_means
+    ) / degrees_of_freedom[:, None, None]
+    cholesky = jnp.linalg.cholesky(wishart)
+    identity = jnp.broadcast_to(jnp.eye(n_features, dtype=marks.dtype), wishart.shape)
+    precisions_cholesky = jnp.swapaxes(
+        jax.scipy.linalg.solve_triangular(cholesky, identity, lower=True), 1, 2
+    )
+    tail_sums = jnp.concatenate([jnp.cumsum(nk[::-1])[-2::-1], jnp.zeros(1, nk.dtype)])
+    return _VariationalMixture(
+        concentration_a=1.0 + nk,
+        concentration_b=weight_concentration_prior + tail_sums,
+        mean_precision=mean_precision,
+        means=nk[:, None] * means / mean_precision[:, None],
+        degrees_of_freedom=degrees_of_freedom,
+        precisions_cholesky=precisions_cholesky,
+    )
 
-        scikit-learn passes the same validated array to every E- and M-step of
-        a fit, so the products are computed once per array.
-        """
-        if self._products is None or self._products_source is not X:
-            rows, cols = np.triu_indices(X.shape[1])
-            self._products = X[:, rows] * X[:, cols]
-            self._products_source = X
-        return self._products
 
-    def _estimate_log_prob(
-        self,
-        X: np.ndarray,
-        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
-    ) -> np.ndarray:
-        """Return each sample's expected log density under each component."""
-        n_features = X.shape[1]
-        rows, cols = np.triu_indices(n_features)
-        precision_cholesky = self.precisions_cholesky_
-        precisions = precision_cholesky @ np.swapaxes(precision_cholesky, 1, 2)
-        precision_means = np.einsum("kij,kj->ki", precisions, self.means_)
-        # (x - mu)' P (x - mu) = sum_{i<=j} c_ij P_ij x_i x_j - 2 x' P mu + mu' P mu,
-        # with c_ij = 1 on the diagonal and 2 off it.
-        pair_precisions = precisions[:, rows, cols] * np.where(rows == cols, 1.0, 2.0)
-        mahalanobis = (
-            self._sample_products(X) @ pair_precisions.T
-            - 2.0 * (X @ precision_means.T)
-            + np.einsum("ki,ki->k", self.means_, precision_means)
-        )
-        log_det = np.sum(
-            np.log(np.diagonal(precision_cholesky, axis1=1, axis2=2)), axis=1
-        )
-        # scikit-learn's BayesianGaussianMixture._estimate_log_prob from here.
-        log_gauss = (
-            -0.5 * (n_features * np.log(2 * np.pi) + mahalanobis)
-            + log_det
-            - 0.5 * n_features * np.log(self.degrees_of_freedom_)
-        )
-        log_lambda = n_features * np.log(2.0) + np.sum(
-            digamma(
-                0.5
-                * (self.degrees_of_freedom_ - np.arange(0, n_features)[:, np.newaxis])
-            ),
-            0,
-        )
-        return cast(
-            np.ndarray,
-            log_gauss + 0.5 * (log_lambda - n_features / self.mean_precision_),
-        )
+def _variational_log_resp(
+    marks: jax.Array, products: jax.Array, mixture: _VariationalMixture
+) -> jax.Array:
+    """Log responsibilities of each spike for each component (E-step).
 
-    def _m_step(
-        self,
-        X: np.ndarray,
-        log_resp: np.ndarray,
-        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
-    ) -> None:
-        """Weighted M-step from the summed sample products."""
-        self._n_m_step += 1
-        resp = np.exp(log_resp + np.log(self._sample_weight)[:, None])
-        n_components, n_features = resp.shape[1], X.shape[1]
-        # scikit-learn's _estimate_gaussian_parameters, with each covariance
-        # sum_n r_nk (x_n - m_k)(x_n - m_k)' / nk expanded as
-        # S_k / nk - (2 - s_k / nk) m_k m_k', where S_k = sum_n r_nk x_n x_n',
-        # s_k = sum_n r_nk and nk = s_k + 10 eps (so m_k = sum_n r_nk x_n / nk).
-        total = resp.sum(axis=0)
-        nk = total + 10 * np.finfo(resp.dtype).eps
-        means = (resp.T @ X) / nk[:, np.newaxis]
-        rows, cols = np.triu_indices(n_features)
-        pair_sums = resp.T @ self._sample_products(X)
-        second_moments = np.empty((n_components, n_features, n_features))
-        second_moments[:, rows, cols] = pair_sums
-        second_moments[:, cols, rows] = pair_sums
-        covariances = (
-            second_moments / nk[:, np.newaxis, np.newaxis]
-            - (2.0 - total / nk)[:, np.newaxis, np.newaxis]
-            * means[:, :, np.newaxis]
-            * means[:, np.newaxis, :]
-        )
-        diagonal = np.arange(n_features)
-        covariances[:, diagonal, diagonal] += self.reg_covar
-        self._estimate_weights(nk)
-        self._estimate_means(nk, means)
-        # scikit-learn's _estimate_wishart_full and _compute_precision_cholesky,
-        # batched over the components.
-        deviations = means - self.mean_prior_
-        self.degrees_of_freedom_ = self.degrees_of_freedom_prior_ + nk
-        self.covariances_ = (
-            self.covariance_prior_
-            + nk[:, np.newaxis, np.newaxis] * covariances
-            + (nk * self.mean_precision_prior_ / self.mean_precision_)[
-                :, np.newaxis, np.newaxis
+    scikit-learn's expected log density plus expected log weight, normalized
+    over the components; the Mahalanobis distances are one matrix product
+    with the spikes' distinct mark products.
+
+    Returns
+    -------
+    log_resp : jax.Array, shape (n_spikes, n_components)
+    """
+    n_features = marks.shape[1]
+    rows, cols = np.triu_indices(n_features)
+    cholesky = mixture.precisions_cholesky
+    precisions = cholesky @ jnp.swapaxes(cholesky, 1, 2)
+    precision_means = jnp.einsum("kij,kj->ki", precisions, mixture.means)
+    # (x - mu)' P (x - mu) = sum_{i<=j} c_ij P_ij x_i x_j - 2 x' P mu + mu' P mu,
+    # with c_ij = 1 on the diagonal and 2 off it.
+    pair_precisions = precisions[:, rows, cols] * np.where(rows == cols, 1.0, 2.0)
+    mahalanobis = (
+        products @ pair_precisions.T
+        - 2.0 * (marks @ precision_means.T)
+        + jnp.einsum("ki,ki->k", mixture.means, precision_means)
+    )
+    log_det = jnp.sum(jnp.log(jnp.diagonal(cholesky, axis1=1, axis2=2)), axis=1)
+    dof = mixture.degrees_of_freedom
+    log_gauss = (
+        -0.5 * (n_features * np.log(2 * np.pi) + mahalanobis)
+        + log_det
+        - 0.5 * n_features * jnp.log(dof)
+    )
+    log_lambda = n_features * np.log(2.0) + jnp.sum(
+        jax.scipy.special.digamma(0.5 * (dof - np.arange(n_features)[:, None])), axis=0
+    )
+    a, b = mixture.concentration_a, mixture.concentration_b
+    digamma_sum = jax.scipy.special.digamma(a + b)
+    log_weights = (
+        jax.scipy.special.digamma(a)
+        - digamma_sum
+        + jnp.concatenate(
+            [
+                jnp.zeros(1, a.dtype),
+                jnp.cumsum(jax.scipy.special.digamma(b) - digamma_sum)[:-1],
             ]
-            * (deviations[:, :, np.newaxis] * deviations[:, np.newaxis, :])
-        ) / self.degrees_of_freedom_[:, np.newaxis, np.newaxis]
-        self.precisions_cholesky_ = np.swapaxes(
-            np.tril(np.linalg.inv(np.linalg.cholesky(self.covariances_))), 1, 2
+        )
+    )
+    weighted_log_prob = (
+        log_gauss + 0.5 * (log_lambda - n_features / mixture.mean_precision)
+    ) + log_weights
+    return cast(
+        jax.Array,
+        weighted_log_prob
+        - jax.scipy.special.logsumexp(weighted_log_prob, axis=1, keepdims=True),
+    )
+
+
+def _variational_lower_bound(
+    log_resp: jax.Array, spike_weights: jax.Array, mixture: _VariationalMixture
+) -> jax.Array:
+    """scikit-learn's variational lower bound, each spike's entropy weighted.
+
+    Its bound has ``-sum_n sum_k r_nk log r_nk``; the weighted spikes' bound
+    has ``-sum_n w_n sum_k r_nk log r_nk``. The other terms depend on the
+    spikes only through the weighted update.
+    """
+    n_features = mixture.means.shape[1]
+    dof = mixture.degrees_of_freedom
+    log_det_precisions_chol = jnp.sum(
+        jnp.log(jnp.diagonal(mixture.precisions_cholesky, axis1=1, axis2=2)), axis=1
+    ) - 0.5 * n_features * jnp.log(dof)
+    log_wishart = -jnp.sum(
+        dof * log_det_precisions_chol
+        + dof * n_features * 0.5 * np.log(2.0)
+        + jnp.sum(
+            jax.scipy.special.gammaln(0.5 * (dof - np.arange(n_features)[:, None])),
+            axis=0,
+        )
+    )
+    log_norm_weight = -jnp.sum(
+        jax.scipy.special.betaln(mixture.concentration_a, mixture.concentration_b)
+    )
+    entropy = -jnp.sum(spike_weights[:, None] * jnp.exp(log_resp) * log_resp)
+    return (
+        entropy
+        - log_wishart
+        - log_norm_weight
+        - 0.5 * n_features * jnp.sum(jnp.log(mixture.mean_precision))
+    )
+
+
+@partial(jax.jit, static_argnames=("n_components", "max_iter"))
+def _fit_variational_mixture(
+    marks: jax.Array,
+    spike_weights: jax.Array,
+    labels: jax.Array,
+    covariance_prior: jax.Array,
+    weight_concentration_prior: jax.Array,
+    reg_covar: jax.Array,
+    tol: jax.Array,
+    *,
+    n_components: int,
+    max_iter: int,
+) -> _VariationalFit:
+    """Weighted Dirichlet-process variational Bayes Gaussian mixture fit.
+
+    scikit-learn's ``BayesianGaussianMixture`` iterations (full covariances,
+    Dirichlet-process weights, default mean precision and degrees-of-freedom
+    priors) with each spike counted by its weight: initialized from the
+    one-hot ``labels`` times the weights, then E- and M-steps until the
+    weighted lower bound changes by less than ``tol`` or ``max_iter``
+    iterations have run. Zero-weight spikes, such as padding, change nothing.
+
+    Parameters
+    ----------
+    marks : jax.Array, shape (n_spikes, n_features)
+        Marks centred on the mean prior.
+    spike_weights : jax.Array, shape (n_spikes,)
+        Nonnegative spike weights.
+    labels : jax.Array of int, shape (n_spikes,)
+        Initial component of each spike (k-means labels).
+    covariance_prior : jax.Array, shape (n_features, n_features)
+        Wishart scale prior.
+    weight_concentration_prior : jax.Array, shape ()
+        Dirichlet-process concentration.
+    reg_covar : jax.Array, shape ()
+        Added to each component covariance diagonal.
+    tol : jax.Array, shape ()
+        Convergence tolerance on the lower bound (a sum over spikes).
+    n_components : int
+        Number of components.
+    max_iter : int
+        Maximum iterations.
+
+    Returns
+    -------
+    fit : _VariationalFit
+    """
+    rows, cols = np.triu_indices(marks.shape[1])
+    products = marks[:, rows] * marks[:, cols]
+
+    def m_step(weighted_resp: jax.Array) -> _VariationalMixture:
+        return _variational_m_step(
+            marks,
+            products,
+            weighted_resp,
+            covariance_prior,
+            weight_concentration_prior,
+            reg_covar,
         )
 
-    def _estimate_log_prob_resp(
-        self,
-        X: np.ndarray,
-        xp: Any = None,  # noqa: ARG002 -- scikit-learn >= 1.8 passes its array namespace
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Return each sample's log normalizer and log responsibilities."""
-        weighted_log_prob = self._estimate_weighted_log_prob(X)
-        peak = weighted_log_prob.max(axis=1)
-        log_prob_norm = peak + np.log(
-            np.sum(np.exp(weighted_log_prob - peak[:, np.newaxis]), axis=1)
-        )
-        return log_prob_norm, weighted_log_prob - log_prob_norm[:, np.newaxis]
+    def iterate(
+        state: tuple[_VariationalMixture, jax.Array, jax.Array, jax.Array],
+    ) -> tuple[_VariationalMixture, jax.Array, jax.Array, jax.Array]:
+        mixture, lower_bound, n_iter, _ = state
+        log_resp = _variational_log_resp(marks, products, mixture)
+        mixture = m_step(jnp.exp(log_resp) * spike_weights[:, None])
+        new_bound = _variational_lower_bound(log_resp, spike_weights, mixture)
+        return mixture, new_bound, n_iter + 1, jnp.abs(new_bound - lower_bound) < tol
+
+    def keep_going(
+        state: tuple[_VariationalMixture, jax.Array, jax.Array, jax.Array],
+    ) -> jax.Array:
+        _, _, n_iter, converged = state
+        return (n_iter < max_iter) & ~converged
+
+    initial = m_step(
+        jax.nn.one_hot(labels, n_components, dtype=marks.dtype) * spike_weights[:, None]
+    )
+    mixture, lower_bound, n_iter, converged = jax.lax.while_loop(
+        keep_going,
+        iterate,
+        (
+            initial,
+            jnp.array(-jnp.inf, marks.dtype),
+            jnp.array(0, jnp.int32),
+            jnp.array(False),  # noqa: FBT003
+        ),
+    )
+    a, b = mixture.concentration_a, mixture.concentration_b
+    stick = (
+        a
+        / (a + b)
+        * jnp.concatenate([jnp.ones(1, a.dtype), jnp.cumprod(b / (a + b))[:-1]])
+    )
+    counts = spike_weights @ jnp.exp(_variational_log_resp(marks, products, mixture))
+    return _VariationalFit(
+        mixture=mixture,
+        weights=stick / stick.sum(),
+        counts=counts,
+        lower_bound=lower_bound,
+        n_iter=n_iter,
+        converged=converged,
+    )
+
+
+def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
+    """``list(map(function, *iterables))`` evaluated on a thread pool.
+
+    For independent per-electrode NumPy work, which mostly runs outside the
+    GIL, so the electrodes overlap. Results keep the input order.
+
+    BLAS runs single-threaded meanwhile (restored afterwards), for two
+    reasons. Concurrent calls share OpenBLAS's threads, and its float64
+    results depend on how many threads a call gets, which would make the
+    fit differ from run to run. And scikit-learn's k-means limits BLAS to one
+    thread while it runs and then restores the limit it found, which
+    concurrent fits would interleave, leaving the process limited.
+
+    At most one thread per CPU the process may run on: more only queue, and
+    their working sets compete for the caches.
+
+    scikit-learn's threadpoolctl controller, which it otherwise builds on
+    first use (a thread's first k-means fit), is built before the threads
+    start. On Linux, building it runs a Python callback while holding the
+    dynamic loader's lock, which deadlocks with a thread that holds the GIL
+    and waits for that lock (NumPy takes it to decide whether it may reuse a
+    temporary array).
+    """
+    items = list(zip(*iterables, strict=True))
+    n_cpus = (
+        len(os.sched_getaffinity(0))
+        if hasattr(os, "sched_getaffinity")
+        else os.cpu_count() or 1
+    )
+    # Private, but scikit-learn has no public way to build the controller it
+    # caches. Imported here so that its removal breaks only threaded fits,
+    # not importing the package.
+    from sklearn.utils.parallel import (  # type: ignore[import-untyped]
+        _get_threadpool_controller,
+    )
+
+    _get_threadpool_controller()
+    with (
+        threadpool_limits(limits=1, user_api="blas"),
+        ThreadPoolExecutor(max_workers=max(1, min(len(items), n_cpus))) as pool,
+    ):
+        return list(pool.map(lambda args: function(*args), items))
+
+
+_ACCELERATOR_LOCK = threading.Lock()
+
+
+def _accelerator_turn() -> AbstractContextManager[Any]:
+    """Hold while a ``_map_in_threads`` task runs JAX work.
+
+    On a GPU, XLA records an executable's first runs as a CUDA graph by
+    capturing a stream, and device work issued from another thread meanwhile
+    invalidates the capture (``CUDA_ERROR_STREAM_CAPTURE_INVALIDATED``), so
+    tasks take turns on an accelerator. On the CPU they run concurrently.
+    """
+    if jax.default_backend() == "cpu":
+        return nullcontext()
+    return _ACCELERATOR_LOCK
 
 
 def fit_mark_mixture(
@@ -527,13 +644,14 @@ def fit_mark_mixture(
 
     Notes
     -----
-    scikit-learn's variational updates, initialization and stopping rule,
-    with each iteration's E- and M-step computed from every spike's distinct
-    mark products ``m_i m_j`` (``i <= j``) as matrix products over all
-    components instead of component by component: the mixtures agree with
-    scikit-learn's to float rounding, and with 20,000 spikes and 30 features
-    an iteration is several times faster. The products take
-    ``n_features (n_features + 1) / 2`` floats per spike during the fit.
+    scikit-learn's ``BayesianGaussianMixture`` updates, k-means
+    initialization and stopping rule, with each spike counted by its weight,
+    computed with JAX in float64 (on the GPU when there is one). The E- and
+    M-steps are matrix products over all components with every spike's
+    distinct mark products ``m_i m_j`` (``i <= j``), which take
+    ``n_features (n_features + 1) / 2`` floats per spike during the fit; the
+    mixtures agree with scikit-learn's to float rounding. The k-means labels
+    come from scikit-learn, so the starting point is scikit-learn's.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -546,30 +664,76 @@ def fit_mark_mixture(
             )
         )
         marks, weights = marks[keep], weights[keep]
-    if len(marks) == 1:
-        n_features = marks.shape[1]
+    n_spikes, n_features = marks.shape
+    if n_spikes == 1:
         return MarkMixture(
             weights=np.ones(1),
             means=marks,
             precisions_cholesky=np.eye(n_features)[None] / np.sqrt(reg_covar),
         )
-    model = _OuterProductBayesianGaussianMixture(
-        n_components=min(n_components, len(marks)),
-        covariance_type="full",
-        weight_concentration_prior_type="dirichlet_process",
-        weight_concentration_prior=weight_concentration_prior,
-        reg_covar=reg_covar,
-        max_iter=max_iter,
-        tol=tol * weights.sum(),
-        init_params="kmeans",
-        random_state=random_state,
-    ).fit_weighted(marks, weights)
-    counts = weights @ model.predict_proba(marks)
+    n_components = min(n_components, n_spikes)
+    labels = (
+        KMeans(n_clusters=n_components, n_init=1, random_state=random_state)
+        .fit(marks)
+        .labels_
+    )
+    # scikit-learn's default mean and covariance priors, weighted.
+    mean_prior = np.average(marks, axis=0, weights=weights)
+    if weights.sum() ** 2 / np.sum(weights**2) < n_features + 1:
+        # Too few effective spikes for a full-rank covariance (one spike can
+        # carry nearly all the weight): the unbiased estimate is singular or,
+        # at a zero denominator, infinite, and a component left with no
+        # weight inherits it. Use the weighted spread plus the regularization
+        # added to every component covariance.
+        deviation = marks - mean_prior
+        covariance_prior = (deviation * weights[:, None]).T @ deviation / (
+            weights.sum()
+        ) + reg_covar * np.eye(n_features)
+    else:
+        covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
+    # Zero-weight padding rows let fits of similar size share a compiled fit.
+    n_padded = padded_sample_count(n_spikes)
+    with _accelerator_turn(), _float64_context():
+        fit = _fit_variational_mixture(
+            jnp.asarray(pad_rows(marks - mean_prior, n_padded)),
+            jnp.asarray(pad_rows(weights, n_padded)),
+            jnp.asarray(pad_rows(labels.astype(np.int32), n_padded)),
+            jnp.asarray(covariance_prior),
+            jnp.asarray(
+                1.0 / n_components
+                if weight_concentration_prior is None
+                else weight_concentration_prior,
+                dtype=jnp.float64,
+            ),
+            jnp.asarray(reg_covar, dtype=jnp.float64),
+            jnp.asarray(tol * weights.sum(), dtype=jnp.float64),
+            n_components=n_components,
+            max_iter=max_iter,
+        )
+        fit = jax.device_get(fit)
+    if not np.all(np.isfinite(fit.mixture.precisions_cholesky)):
+        msg = (
+            "Fitting the mark mixture failed because some components have "
+            "ill-defined empirical covariance (for instance caused by "
+            "singleton or collapsed samples). Try to decrease the number of "
+            "components, or increase reg_covar."
+        )
+        raise ValueError(msg)
+    if not fit.converged:
+        warnings.warn(
+            f"The mark mixture fit did not converge in max_iter={max_iter} "
+            f"iterations: its lower bound still changed by more than "
+            f"tol={tol:.1e} per weighted spike. Increase max_iter or tol.",
+            NumericalWarning,
+            stacklevel=user_stacklevel(),
+        )
+    counts = np.asarray(fit.counts)
     kept = counts >= min(_MIN_COMPONENT_SPIKES, counts.max())
+    weights_kept = np.asarray(fit.weights)[kept]
     return MarkMixture(
-        weights=model.weights_[kept] / model.weights_[kept].sum(),
-        means=model.means_[kept],
-        precisions_cholesky=model.precisions_cholesky_[kept],
+        weights=weights_kept / weights_kept.sum(),
+        means=np.asarray(fit.mixture.means)[kept] + mean_prior,
+        precisions_cholesky=np.asarray(fit.mixture.precisions_cholesky)[kept],
     )
 
 
@@ -628,6 +792,8 @@ def fit_clusterless_mark_glm_encoding_model(
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
+    log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_std: float | None = None,
     spike_block_size: int = 1000,
     disable_progress_bar: bool = False,
     encoding_time_range: ArrayLike | None = None,
@@ -695,6 +861,27 @@ def fit_clusterless_mark_glm_encoding_model(
         Number of eigenmode basis columns, the intercept included, by default
         None: as many as the spline basis at ``emission_knot_spacing`` has.
         Ignored for the spline basis.
+    log_rate_smoothness_length : float, optional
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each component's log-rate map, added to the ridge the fit uses
+        without it, by default None (the ridge alone). The ridge, set by
+        ``log_rate_prior_std``, pulls a map toward its baseline where no data
+        constrain it; the Whittle-Matern term, with marginal SD
+        ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
+        about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
+        ``ell`` in 2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`. ``ell`` is in
+        the units of the position data (centimetres give ``10.0``, metres
+        ``0.1`` for 10 cm).
+        ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by restricted maximum
+        likelihood, pooled over components, with ``log_rate_prior_std`` the
+        scale of an exponential prior on the SD (see
+        :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`);
+        the fit is then the one at the selected values, which are logged.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     spike_block_size : int, optional
         Decode spikes scored per block at predict, by default 1000. Stored in
         the encoding model.
@@ -775,7 +962,13 @@ def fit_clusterless_mark_glm_encoding_model(
     mark_mixtures: list[MarkMixture | None] = []
     mean_rates: list[float] = []
     mark_dimensions: list[int] = []
-    spike_events: list[_SpikeEvent] = []
+    # Per fitted electrode: its index, positive-weight marks and spike weights,
+    # and the support positions and shares of its spikes' bracketing samples.
+    fitted_spikes: list[
+        tuple[
+            int, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray
+        ]
+    ] = []
     for electrode, (electrode_times, electrode_marks) in enumerate(
         zip(spike_times, spike_waveform_features, strict=True)
     ):
@@ -809,23 +1002,12 @@ def fit_clusterless_mark_glm_encoding_model(
             mean_rates.append(0.0)
             continue
         mean_rates.append(weighted_mean_rate(spike_weight, weight_sum))
-        marks = electrode_marks[spike_index[positive]]
-        mixture = fit_mark_mixture(
-            marks,
-            spike_weight[positive],
-            n_components=n_mark_components,
-            weight_concentration_prior=mark_weight_concentration,
-            reg_covar=mark_reg_covar,
-            max_spikes=mark_fit_max_spikes,
-            max_iter=mark_max_iter,
-            tol=mark_tol,
-            random_state=mark_random_state,
-        )
-        mark_mixtures.append(mixture)
-        spike_events.append(
+        mark_mixtures.append(None)
+        fitted_spikes.append(
             (
-                mixture,
-                marks,
+                electrode,
+                electrode_marks[spike_index[positive]],
+                spike_weight[positive],
                 support_position[left[positive]],
                 support_position[right[positive]],
                 left_share[positive],
@@ -833,18 +1015,64 @@ def fit_clusterless_mark_glm_encoding_model(
             )
         )
 
+    # The electrodes' mark mixtures are independent fits: run them together.
+    fitted_mixtures = _map_in_threads(
+        lambda marks, spike_weight: fit_mark_mixture(
+            marks,
+            spike_weight,
+            n_components=n_mark_components,
+            weight_concentration_prior=mark_weight_concentration,
+            reg_covar=mark_reg_covar,
+            max_spikes=mark_fit_max_spikes,
+            max_iter=mark_max_iter,
+            tol=mark_tol,
+            random_state=mark_random_state,
+        ),
+        [spikes[1] for spikes in fitted_spikes],
+        [spikes[2] for spikes in fitted_spikes],
+    )
+    spike_events: list[_SpikeEvent] = []
+    for (electrode, marks, _, left_position, right_position, left_sh, right_sh), (
+        mixture
+    ) in zip(fitted_spikes, fitted_mixtures, strict=True):
+        mark_mixtures[electrode] = mixture
+        spike_events.append(
+            (mixture, marks, left_position, right_position, left_sh, right_sh)
+        )
+
+    event_counts = _soft_cell_counts(spike_events)
+    n_maps = sum(event[0].n_components for event in spike_events)
+    basis_name = default_rate_map_basis(rate_map_basis, environment)
+    if isinstance(log_rate_smoothness_length, str):
+        log_rate_smoothness_length, log_rate_smoothness_std = _select_log_rate_prior(
+            environment,
+            interior_place_bin_centers,
+            encoding_positions,
+            event_counts,
+            exposure_weights[support.indices],
+            emission_knot_spacing=emission_knot_spacing,
+            log_rate_prior_std=log_rate_prior_std,
+            l2_penalty=None,
+            log_rate_smoothness_length=log_rate_smoothness_length,
+            n_maps=n_maps,
+            rate_map_basis=basis_name,
+            n_rate_map_modes=n_rate_map_modes,
+            log_rate_smoothness_std=log_rate_smoothness_std,
+        )
     emission_design_info, coefficients, interior_rates = fit_rate_maps(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        _soft_cell_counts(spike_events),
+        event_counts,
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
-        rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
+        rate_map_basis=basis_name,
         n_rate_map_modes=n_rate_map_modes,
-        n_maps=sum(event[0].n_components for event in spike_events),
+        log_rate_smoothness_length=log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
+        n_maps=n_maps,
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
     interior_rates = np.asarray(interior_rates)  # type: ignore[assignment]  # name reused for the host copy
@@ -909,27 +1137,44 @@ def _soft_cell_counts(
         Takes each support sample's position-cell index, shape (n_samples,),
         and the number of cells, and returns the soft counts of every
         component, electrode by electrode, shape (n_components, n_cells).
-        Only one electrode's responsibilities are held at a time.
+        The electrodes are summed on a thread pool, each in blocks of
+        ``_SOFT_COUNT_BLOCK`` spikes, so only a block's responsibilities per
+        electrode are held at a time.
     """
 
     def counts(cell: np.ndarray, n_cells: int) -> np.ndarray:
-        rows = []
-        for mixture, marks, left, right, left_share, right_share in spike_events:
-            responsibilities = mixture.responsibilities(marks)
+        def electrode_counts(
+            mixture: MarkMixture,
+            marks: np.ndarray,
+            left: np.ndarray,
+            right: np.ndarray,
+            left_share: np.ndarray,
+            right_share: np.ndarray,
+        ) -> np.ndarray:
             n_components = mixture.n_components
-            electrode_counts = np.zeros(n_cells * n_components)
-            for sample, share in ((left, left_share), (right, right_share)):
-                inside = sample >= 0
-                index = (
-                    cell[sample[inside]][:, None] * n_components
-                    + np.arange(n_components)[None]
-                )
-                electrode_counts += np.bincount(
-                    index.ravel(),
-                    weights=(share[inside, None] * responsibilities[inside]).ravel(),
-                    minlength=n_cells * n_components,
-                )
-            rows.append(electrode_counts.reshape(n_cells, n_components).T)
+            total = np.zeros(n_cells * n_components)
+            for start in range(0, len(marks), _SOFT_COUNT_BLOCK):
+                block = slice(start, start + _SOFT_COUNT_BLOCK)
+                responsibilities = mixture.responsibilities(marks[block])
+                for sample, share in (
+                    (left[block], left_share[block]),
+                    (right[block], right_share[block]),
+                ):
+                    inside = sample >= 0
+                    index = (
+                        cell[sample[inside]][:, None] * n_components
+                        + np.arange(n_components)[None]
+                    )
+                    total += np.bincount(
+                        index.ravel(),
+                        weights=(
+                            share[inside, None] * responsibilities[inside]
+                        ).ravel(),
+                        minlength=n_cells * n_components,
+                    )
+            return total.reshape(n_cells, n_components).T
+
+        rows = _map_in_threads(electrode_counts, *zip(*spike_events, strict=True))
         return np.concatenate(rows) if rows else np.zeros((0, n_cells))
 
     return counts
@@ -946,19 +1191,23 @@ def _component_padding(mark_mixtures: list[MarkMixture | None]) -> int:
 
 
 class _PaddedElectrode(NamedTuple):
-    """One fitted electrode's mixture and rate terms, padded for shared kernels."""
+    """One fitted electrode's mixture and rate terms, padded for shared kernels.
 
-    means: jax.Array
-    precisions_cholesky: jax.Array
-    is_component: jax.Array
-    coefficients: jax.Array
+    Host arrays: the compiled kernels take them as arguments, which moves
+    them to the device with the call instead of one transfer each.
+    """
+
+    means: np.ndarray
+    precisions_cholesky: np.ndarray
+    is_component: np.ndarray
+    coefficients: np.ndarray
     log_rates: np.ndarray | None
     n_components: int
 
 
 def _padded_mixture(
     mixture: MarkMixture, n_components: int
-) -> tuple[jax.Array, jax.Array, jax.Array]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Means, precision factors and a validity mask padded to ``n_components``.
 
     Padding lets every electrode share one compiled kernel; padded components
@@ -973,9 +1222,9 @@ def _padded_mixture(
 
     Returns
     -------
-    means : jax.Array, shape (n_components, n_features)
-    precisions_cholesky : jax.Array, shape (n_components, n_features, n_features)
-    is_component : jax.Array of bool, shape (n_components,)
+    means : np.ndarray, shape (n_components, n_features)
+    precisions_cholesky : np.ndarray, shape (n_components, n_features, n_features)
+    is_component : np.ndarray of bool, shape (n_components,)
         False for padding.
     """
     n_features = mixture.means.shape[1]
@@ -985,11 +1234,7 @@ def _padded_mixture(
         [mixture.precisions_cholesky, np.tile(np.eye(n_features), (n_padding, 1, 1))]
     )
     is_component = np.arange(n_components) < mixture.n_components
-    return (
-        jnp.asarray(means),
-        jnp.asarray(precisions_cholesky),
-        jnp.asarray(is_component),
-    )
+    return means, precisions_cholesky, is_component
 
 
 def _masked_log_density(
@@ -1014,6 +1259,104 @@ def _masked_log_density(
     )
 
 
+def _padded_electrode(
+    mixture: MarkMixture,
+    coefficients: np.ndarray,
+    log_rates: np.ndarray | None,
+    n_components: int,
+) -> _PaddedElectrode:
+    """One fitted electrode's mixture and rate coefficients, padded to ``n_components``.
+
+    Padded components get zero coefficients and are masked out.
+    """
+    means, precisions_cholesky, is_component = _padded_mixture(mixture, n_components)
+    return _PaddedElectrode(
+        means,
+        precisions_cholesky,
+        is_component,
+        pad_rows(coefficients, n_components),
+        log_rates,
+        mixture.n_components,
+    )
+
+
+def _expected_rate(
+    design: jax.Array | StencilDesign, model: _PaddedElectrode
+) -> jax.Array:
+    """Sum the floored component rates at each design row, in Hz.
+
+    Parameters
+    ----------
+    design : jax.Array, shape (n_rows, n_basis), or StencilDesign
+        Rate-map basis at the positions (``rate_map_design``).
+    model : _PaddedElectrode
+        The electrode's padded terms.
+
+    Returns
+    -------
+    rate : jax.Array, shape (n_rows,)
+    """
+    rates = glm_rates(design, model.coefficients)
+    return cast(jax.Array, rates @ model.is_component.astype(rates.dtype))
+
+
+def _local_log_rates(
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
+    environment: Environment,
+    positions: np.ndarray,
+    model: _PaddedElectrode,
+    n_rows: int,
+) -> jax.Array:
+    """Log floored rate of every padded component at positions, in Hz.
+
+    Positions off the track are moved to the nearest interior bin center, as
+    the local likelihood evaluates them.
+
+    Parameters
+    ----------
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        The rate maps' basis.
+    environment : Environment
+        The fitted environment.
+    positions : np.ndarray, shape (n_positions, n_position_dims)
+        Positions, at most ``n_rows``.
+    model : _PaddedElectrode
+        The electrode's padded terms.
+    n_rows : int
+        Rows of the result; rows past the positions are padding.
+
+    Returns
+    -------
+    log_rates : jax.Array, shape (n_rows, n_padded_components)
+    """
+    return jnp.log(
+        glm_rates(
+            rate_map_design(
+                emission_design_info,
+                snap_off_track_positions(positions, environment),
+                n_rows,
+            ),
+            model.coefficients,
+        )
+    )
+
+
+def _padded_log_rates(model: _PaddedElectrode, n_components: int) -> np.ndarray:
+    """Bin log rates of the components, ``-inf`` for padded components.
+
+    Returns
+    -------
+    log_rates : np.ndarray, shape (n_bins, n_components)
+        ``log lambda_k(x)`` in Hz.
+    """
+    log_rates = np.asarray(model.log_rates)
+    return np.pad(
+        log_rates,
+        ((0, 0), (0, n_components - model.n_components)),
+        constant_values=-np.inf,
+    )
+
+
 @partial(
     jax.jit,
     static_argnames=("block_size", "indices_are_sorted"),
@@ -1026,8 +1369,7 @@ def _add_electrode_intensities(
     means: jax.Array,
     precisions_cholesky: jax.Array,
     is_component: jax.Array,
-    scaled_rates: jax.Array,
-    log_rate_scale: jax.Array,
+    log_rates: jax.Array,
     log_background: jax.Array,
     *,
     block_size: int,
@@ -1052,10 +1394,8 @@ def _add_electrode_intensities(
         Local rows; padding uses ``n_rows``, which the row sum drops.
     means, precisions_cholesky, is_component : jax.Array
         The padded mark mixture (see ``_padded_mixture``).
-    scaled_rates : jax.Array, shape (n_components, n_bins)
-        ``exp(log lambda_k(x) - b(x))``; zero for padded components.
-    log_rate_scale : jax.Array, shape (n_bins,)
-        ``b(x)``.
+    log_rates : jax.Array, shape (n_bins, n_components)
+        ``log lambda_k(x)`` in Hz; ``-inf`` for padded components.
     log_background : jax.Array, shape (n_padded_spikes,)
         Log background intensity of each spike, in Hz.
     block_size : int
@@ -1067,6 +1407,8 @@ def _add_electrode_intensities(
     -------
     log_likelihood : jax.Array, shape (n_rows, n_bins)
     """
+    log_rate_scale = jnp.max(log_rates, axis=1)
+    scaled_rates = jnp.exp(log_rates - log_rate_scale[:, None]).T
 
     def add_block(number: int, log_likelihood: jax.Array) -> jax.Array:
         first = number * block_size
@@ -1152,15 +1494,17 @@ def _add_electrode_local_terms(
     )
 
 
-def _device_marks(marks: np.ndarray, n_rows: int) -> jax.Array:
-    """Return marks padded to ``n_rows`` on the device, in JAX's default dtype.
+def _padded_marks(marks: np.ndarray, n_rows: int) -> np.ndarray:
+    """Return marks padded to ``n_rows``, cast on the host to JAX's default dtype.
 
     A mark beyond float32's range overflows to inf in the cast; the
     likelihood treats it as background-only (see ``_add_electrode_intensities``),
     so the cast need not warn.
     """
     with np.errstate(over="ignore"):
-        return jnp.asarray(pad_rows(marks, n_rows))
+        return pad_rows(marks, n_rows).astype(
+            jax.dtypes.canonicalize_dtype(np.float64), copy=False
+        )
 
 
 @requires_time_edges
@@ -1306,9 +1650,7 @@ def predict_clusterless_mark_glm_log_likelihood(
             ),
             environment,
         )
-        row_design = jnp.asarray(
-            make_spline_predict_matrix(emission_design_info, row_position)
-        )
+        row_design = rate_map_design(emission_design_info, row_position)
         expected_rate = jnp.zeros((n_rows,))
         log_likelihood = jnp.zeros((n_rows,))
     else:
@@ -1321,101 +1663,84 @@ def predict_clusterless_mark_glm_log_likelihood(
     # Each fitted electrode's mixture and rate coefficients, padded to a fixed
     # component count so that electrodes share one compiled rate kernel;
     # padded components are masked out. None marks a zero-rate electrode.
-    electrode_models: list[_PaddedElectrode | None] = []
-    for mixture, coefficients, log_rates in zip(
-        mark_mixtures, rate_coefficients, log_rate_maps, strict=True
-    ):
-        if mixture is None:
-            electrode_models.append(None)
-            continue
-        means, precisions_cholesky, is_component = _padded_mixture(
-            mixture, n_components
+    # The non-local likelihood pads only the electrodes with spikes in the rows.
+    fitted_terms = [
+        None if mixture is None else (mixture, coefficients, log_rates)
+        for mixture, coefficients, log_rates in zip(
+            mark_mixtures, rate_coefficients, log_rate_maps, strict=True
         )
+    ]
+
+    def padded_model(terms: tuple[MarkMixture, Any, Any]) -> _PaddedElectrode:
+        mixture, coefficients, log_rates = terms
         # A fitted mixture has its rate coefficients.
-        padded_coefficients = jnp.asarray(
-            pad_rows(cast(np.ndarray, coefficients), n_components)
+        return _padded_electrode(
+            mixture, cast(np.ndarray, coefficients), log_rates, n_components
         )
-        if is_local:
-            expected_rate = expected_rate + glm_rates(
-                row_design, padded_coefficients
-            ) @ is_component.astype(row_design.dtype)
-        electrode_models.append(
-            _PaddedElectrode(
-                means,
-                precisions_cholesky,
-                is_component,
-                padded_coefficients,
-                log_rates,
-                mixture.n_components,
-            )
-        )
+
+    electrode_models: list[_PaddedElectrode | tuple[MarkMixture, Any, Any] | None]
+    if is_local:
+        electrode_models = [
+            None if terms is None else padded_model(terms) for terms in fitted_terms
+        ]
+        for model in electrode_models:
+            if model is not None:
+                expected_rate = expected_rate + _expected_rate(
+                    row_design, cast(_PaddedElectrode, model)
+                )
+    else:
+        electrode_models = list(fitted_terms)
 
     def add_electrode(
         log_likelihood: jax.Array,
         spikes: ElectrodeSpikes,
-        model: _PaddedElectrode | None,
+        entry: _PaddedElectrode | tuple[MarkMixture, Any, Any] | None,
     ) -> jax.Array:
-        if model is None:
+        if entry is None:
             # A zero-rate electrode: each observed spike is explained by the
             # background alone, uniformly across position bins.
             return add_background_only(log_likelihood, spikes)
+        model = entry if isinstance(entry, _PaddedElectrode) else padded_model(entry)
         if is_local:
             n_padded = padded_spike_count(spikes.n_spikes, spike_block_size)
-            spike_position = snap_off_track_positions(
+            spike_log_rates = _local_log_rates(
+                emission_design_info,
+                environment,
                 get_position_at_time(
                     local_position_time,
                     local_position,
                     select_spike_rows(spikes.times, spikes.selection),
                     environment,
                 ),
-                environment,
-            )
-            spike_log_rates = jnp.log(
-                glm_rates(
-                    jnp.asarray(
-                        pad_rows(
-                            make_spline_predict_matrix(
-                                emission_design_info, spike_position
-                            ),
-                            n_padded,
-                        )
-                    ),
-                    model.coefficients,
-                )
+                model,
+                n_padded,
             )
             return cast(
                 jax.Array,
                 _add_electrode_local_terms(
                     log_likelihood,
-                    _device_marks(spikes.marks, n_padded),
-                    jnp.asarray(spike_row_ids(spikes.selection, n_padded)),
+                    _padded_marks(spikes.marks, n_padded),
+                    spike_row_ids(spikes.selection, n_padded),
                     model.means,
                     model.precisions_cholesky,
                     model.is_component,
                     spike_log_rates,
-                    jnp.asarray(pad_rows(spikes.log_background, n_padded)),
+                    pad_rows(spikes.log_background, n_padded),
                     indices_are_sorted=spikes.selection.indices_are_sorted,
                 ),
             )
         n_padded = padded_spike_count(spikes.n_spikes, spike_block_size, fine=True)
-        log_rates = jnp.asarray(model.log_rates)
-        log_rate_scale = jnp.max(log_rates, axis=1)
-        scaled_rates = jnp.pad(
-            jnp.exp(log_rates - log_rate_scale[:, None]).T,
-            ((0, n_components - model.n_components), (0, 0)),
-        )
         return cast(
             jax.Array,
             _add_electrode_intensities(
                 log_likelihood,
-                _device_marks(spikes.marks, n_padded),
-                jnp.asarray(spike_row_ids(spikes.selection, n_padded)),
+                _padded_marks(spikes.marks, n_padded),
+                spike_row_ids(spikes.selection, n_padded),
                 model.means,
                 model.precisions_cholesky,
                 model.is_component,
-                scaled_rates,
-                log_rate_scale,
-                jnp.asarray(pad_rows(spikes.log_background, n_padded)),
+                _padded_log_rates(model, n_components),
+                pad_rows(spikes.log_background, n_padded),
                 block_size=min(spike_block_size, n_padded),
                 indices_are_sorted=spikes.selection.indices_are_sorted,
             ),
@@ -1447,3 +1772,164 @@ def predict_clusterless_mark_glm_log_likelihood(
         )
         return (log_likelihood + duration_evidence)[:, None]
     return log_likelihood + duration_evidence[:, None]
+
+
+def _electrode_model(
+    encoding_model: dict[str, Any], electrode: int
+) -> tuple[_PaddedElectrode, int]:
+    """One electrode's padded terms, padded as predict pads every electrode."""
+    mixtures = encoding_model["mark_mixtures"]
+    mixture = mixtures[electrode]
+    if mixture is None:
+        msg = f"electrode {electrode} has no fitted encoding spikes"
+        raise ValueError(msg)
+    n_components = _component_padding(mixtures)
+    return (
+        _padded_electrode(
+            mixture,
+            np.asarray(encoding_model["rate_coefficients"][electrode]),
+            encoding_model["log_rate_maps"][electrode],
+            n_components,
+        ),
+        n_components,
+    )
+
+
+def electrode_ground_intensity(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """One electrode's expected spike rate at positions, as the local likelihood.
+
+    The sum of its components' floored GLM rates at the positions, moved onto
+    the track as ``predict_clusterless_mark_glm_log_likelihood`` moves them,
+    without the background rate. Computes in JAX's default float type.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted mark GLM encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions.
+
+    Returns
+    -------
+    ground_intensity : np.ndarray, shape (n_positions,)
+        Hz.
+    """
+    model, _ = _electrode_model(encoding_model, electrode)
+    design = rate_map_design(
+        encoding_model["emission_design_info"],
+        snap_off_track_positions(np.asarray(positions), encoding_model["environment"]),
+    )
+    return np.asarray(_expected_rate(design, model))
+
+
+def electrode_component_log_rates(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """Log rate of each of an electrode's components at positions, as the local likelihood.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted mark GLM encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions; off-track positions move to the nearest interior bin center.
+
+    Returns
+    -------
+    log_rates : np.ndarray, shape (n_positions, n_components)
+        Floored log rates in Hz, in the order of the mark mixture's components.
+    """
+    positions = np.asarray(positions)
+    model, _ = _electrode_model(encoding_model, electrode)
+    log_rates = _local_log_rates(
+        encoding_model["emission_design_info"],
+        encoding_model["environment"],
+        positions,
+        model,
+        len(positions),
+    )
+    return np.asarray(log_rates)[:, : model.n_components]
+
+
+def electrode_spike_log_intensities(
+    encoding_model: dict[str, Any],
+    electrode: int,
+    marks: ArrayLike,
+    log_background: ArrayLike,
+    positions: ArrayLike | None = None,
+) -> np.ndarray:
+    """Each spike's log marked intensity plus its background, as predict scores it.
+
+    ``log(lambda(x, m) + exp(log_background))`` with ``lambda(x, m) = sum_k
+    lambda_k(x) N_k(m)``: at each spike's position (the local likelihood's
+    spike term) or at every interior bin (the non-local one), from the same
+    compiled kernels as ``predict_clusterless_mark_glm_log_likelihood``.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted mark GLM encoding model.
+    electrode : int
+        Electrode index.
+    marks : array_like, shape (n_spikes, n_features)
+        Waveform features of the spikes.
+    log_background : array_like, shape (n_spikes,)
+        Log background intensity of each spike in Hz, ``-inf`` for none
+        (predict uses ``background_log_intensity`` with ``LOG_RATE_EPS_HZ``).
+    positions : array_like, shape (n_spikes, n_position_dims), optional
+        Each spike's position for the local term; off-track positions move to
+        the nearest interior bin center. None for every interior bin.
+
+    Returns
+    -------
+    log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
+        Hz.
+    """
+    model, n_components = _electrode_model(encoding_model, electrode)
+    marks = np.asarray(marks)
+    log_background = np.asarray(log_background, dtype=float)
+    n_spikes = len(marks)
+    block_size = int(encoding_model.get("spike_block_size", 1000))
+    if positions is not None:
+        n_padded = padded_spike_count(n_spikes, block_size)
+        return np.asarray(
+            _add_electrode_local_terms(
+                jnp.zeros((n_spikes,)),
+                _padded_marks(marks, n_padded),
+                own_rows(n_spikes, n_padded),
+                model.means,
+                model.precisions_cholesky,
+                model.is_component,
+                _local_log_rates(
+                    encoding_model["emission_design_info"],
+                    encoding_model["environment"],
+                    np.asarray(positions),
+                    model,
+                    n_padded,
+                ),
+                pad_rows(log_background, n_padded),
+                indices_are_sorted=True,
+            )
+        )
+    n_padded = padded_spike_count(n_spikes, block_size, fine=True)
+    log_rates = _padded_log_rates(model, n_components)
+    return np.asarray(
+        _add_electrode_intensities(
+            jnp.zeros((n_spikes, log_rates.shape[0])),
+            _padded_marks(marks, n_padded),
+            own_rows(n_spikes, n_padded),
+            model.means,
+            model.precisions_cholesky,
+            model.is_component,
+            log_rates,
+            pad_rows(log_background, n_padded),
+            block_size=min(block_size, n_padded),
+            indices_are_sorted=True,
+        )
+    )

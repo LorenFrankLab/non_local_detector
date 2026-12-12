@@ -144,8 +144,14 @@ def _linear_interpolation_safe_mask(
     is_track_interior: np.ndarray,
     node_order: np.ndarray | None,
     axes: tuple[np.ndarray, ...],
+    verdict_cache: dict[tuple[int, ...], bool] | None = None,
 ) -> np.ndarray:
-    """Rows where local interpolation cannot mix across invalid or disconnected bins."""
+    """Rows where local interpolation cannot mix across invalid or disconnected bins.
+
+    ``verdict_cache``, if given, maps each stencil's descriptor to its verdict
+    and is filled in; it must only be shared between calls with the same
+    environment, interior mask, node order and axes.
+    """
     centers_shape = tuple(environment.centers_shape_)
     is_interior = np.asarray(is_track_interior, dtype=bool).ravel()
     if int(np.prod(centers_shape)) != is_interior.shape[0]:
@@ -200,10 +206,16 @@ def _linear_interpolation_safe_mask(
     for stencil_ind in range(unique_desc.shape[0]):
         if unique_desc[stencil_ind, -1]:  # out-of-bounds group
             continue
+        key = tuple(unique_desc[stencil_ind].tolist())
+        if verdict_cache is not None and key in verdict_cache:
+            verdicts[stencil_ind] = verdict_cache[key]
+            continue
         corners = _interpolation_corner_indices(
             positions[first_ind[stencil_ind]], axes, centers_shape
         )
         verdicts[stencil_ind] = _stencil_is_safe(corners)
+        if verdict_cache is not None:
+            verdict_cache[key] = bool(verdicts[stencil_ind])
 
     return verdicts[inverse]
 

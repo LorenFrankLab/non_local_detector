@@ -16,8 +16,6 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 )
 from non_local_detector.time_edges import time_edges_from_centers
 
-pytestmark = pytest.mark.unit
-
 
 def _fit(env, time, position, spikes, **kwargs):
     return fit_sorted_spikes_glm_encoding_model(

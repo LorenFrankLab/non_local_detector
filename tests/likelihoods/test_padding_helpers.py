@@ -2,7 +2,6 @@
 compiled clusterless kernels share compilations."""
 
 import numpy as np
-import pytest
 
 from non_local_detector.likelihoods.common import (
     SpikeSelection,
@@ -11,8 +10,6 @@ from non_local_detector.likelihoods.common import (
     padded_spike_count,
     spike_row_ids,
 )
-
-pytestmark = pytest.mark.unit
 
 
 def test_padded_spike_counts_are_few_and_cover_each_count():

@@ -13,7 +13,6 @@ from non_local_detector.core import row_slice_aware
 from non_local_detector.likelihoods.common import SpikeTimeOrder, select_spikes_in_rows
 
 
-@pytest.mark.unit
 def test_prepared_no_spike_durations_match_exact_global_rows():
     """Chunk ownership adjustments must not alter physical bin durations.
 
@@ -41,7 +40,6 @@ def test_prepared_no_spike_durations_match_exact_global_rows():
     np.testing.assert_array_equal(full[:, 0], -np.diff(edges).astype(np.float32))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("array_type", [np.asarray, jnp.asarray, list])
 def test_prepared_spike_times_convert_original_input_only_once(monkeypatch, array_type):
     """Reuse the host times for NumPy, JAX and list inputs across row requests."""
@@ -69,7 +67,6 @@ def test_prepared_spike_times_convert_original_input_only_once(monkeypatch, arra
     assert len(conversions) == 1
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("rows", [(3, 3), (9, 9)])
 @pytest.mark.parametrize("prepared", [False, True])
 def test_non_owning_rows_do_not_read_spike_times(monkeypatch, rows, prepared):
@@ -95,7 +92,6 @@ def test_non_owning_rows_do_not_read_spike_times(monkeypatch, rows, prepared):
     assert bin_ind.size == 0
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(("row_start", "row_stop"), [(0, 20), (401, 421), (980, 1000)])
 @pytest.mark.parametrize("ascending", [True, False])
 def test_binning_scans_only_requested_boundaries(
@@ -146,7 +142,6 @@ def fitted_detector(request):
     return detector, args
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize("n_chunks", [1, 3])
 def test_no_spike_duration_prepared_once_per_prediction(
@@ -193,7 +188,6 @@ def test_no_spike_duration_prepared_once_per_prediction(
         time *= 2
 
 
-@pytest.mark.integration
 def test_cached_likelihood_skips_duration_preparation(fitted_detector, monkeypatch):
     """An EM step reusing likelihoods should do no timeline preparation."""
     detector, args = fitted_detector
@@ -209,7 +203,6 @@ def test_cached_likelihood_skips_duration_preparation(fitted_detector, monkeypat
     np.testing.assert_array_equal(result.log_likelihood, expected)
 
 
-@pytest.mark.integration
 def test_custom_likelihood_with_the_detector_signature(fitted_detector, monkeypatch):
     """An override with the detector's signature is called by chunk."""
     detector, args = fitted_detector
@@ -234,7 +227,6 @@ def test_custom_likelihood_with_the_detector_signature(fitted_detector, monkeypa
     np.testing.assert_allclose(result.log_likelihood, expected, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.integration
 def test_likelihood_replaced_on_the_family_class_is_called(
     fitted_detector, monkeypatch
 ):
@@ -280,7 +272,6 @@ def test_likelihood_replaced_on_the_family_class_is_called(
     np.testing.assert_allclose(result.log_likelihood, expected, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.integration
 def test_direct_likelihood_uses_fresh_order_preparation(fitted_detector, monkeypatch):
     """Standalone likelihood calls share state work but never retain ordering."""
     detector, fitted_args = fitted_detector
@@ -303,7 +294,6 @@ def test_direct_likelihood_uses_fresh_order_preparation(fitted_detector, monkeyp
     assert checks == [True, False]
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize("n_chunks", [1, 3])
 def test_spike_order_checked_once_per_prediction(

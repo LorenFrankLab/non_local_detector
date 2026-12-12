@@ -22,8 +22,6 @@ from non_local_detector.exceptions import (
 )
 from tests.conftest import assert_stochastic_matrix, set_place_grid
 
-pytestmark = pytest.mark.unit
-
 
 def test_random_walk_row_stochastic_and_spread_var(simple_1d_environment):
     env = simple_1d_environment

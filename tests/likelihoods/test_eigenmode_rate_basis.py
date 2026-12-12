@@ -11,10 +11,11 @@ import pickle
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.special import gamma
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import sorted_spikes_glm
+from non_local_detector.likelihoods import rate_map_prior, sorted_spikes_glm
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
     predict_clusterless_mark_glm_log_likelihood,
@@ -23,13 +24,18 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
     fit_clusterless_probe_mixture_encoding_model,
     predict_clusterless_probe_mixture_log_likelihood,
 )
+from non_local_detector.likelihoods.diffusion import build_laplacian, environment_graph
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     EigenmodeBasis,
+    StencilDesign,
     TensorSplineBasis,
+    glm_rates,
     make_spline_predict_matrix,
+    rate_map_design,
 )
 from non_local_detector.time_edges import time_edges_from_centers
+from tests.conftest import precision_mode
 
 DT = 0.1
 BASELINE = 0.5
@@ -179,6 +185,102 @@ def test_design_interpolates_only_between_connected_bins(u_arena):
     assert np.all(np.isnan(design[2]))
 
 
+def test_design_is_interpn_on_safe_stencils_and_the_nearest_row_elsewhere(u_arena):
+    """The stencil combination is scipy's multilinear interpolation of the
+    modes on the full grid where the stencil is interior and connected, and
+    the nearest interior bin's row elsewhere: on the walls, off the arena and
+    on bin centers."""
+    import scipy.interpolate
+    import scipy.spatial
+
+    from non_local_detector.likelihoods.sorted_spikes_diffusion import (
+        _grid_axes,
+        _linear_interpolation_safe_mask,
+    )
+
+    environment = u_arena["environment"]
+    basis, coefficients, _ = _fit(u_arena, "eigenmodes")
+    rng = np.random.default_rng(2)
+    positions = np.vstack(
+        [
+            u_arena["position"][:2000],
+            rng.uniform(-5.0, 45.0, size=(2000, 2)),
+            environment.place_bin_centers_,
+        ]
+    )
+    _, node_order, _ = sorted_spikes_glm.environment_graph(environment)
+    axes = _grid_axes(environment)
+    is_interior = np.asarray(environment.is_track_interior_, dtype=bool).ravel()
+    grid = np.zeros((is_interior.size, basis.modes.shape[1]))
+    grid[node_order] = basis.modes
+    np.testing.assert_array_equal(basis.grid_values(), grid)
+    grid = grid.reshape(*[axis.size for axis in axes], -1)
+    interpolated = scipy.interpolate.interpn(
+        axes, grid, positions, bounds_error=False, fill_value=np.nan
+    )
+    nearest = basis.modes[
+        scipy.spatial.cKDTree(environment.place_bin_centers_[node_order]).query(
+            positions
+        )[1]
+    ]
+    safe = _linear_interpolation_safe_mask(
+        environment, positions, is_interior, node_order, axes
+    )
+    assert 0 < safe.sum() < len(positions)
+    expected = np.where(safe[:, np.newaxis], interpolated, nearest)
+    np.testing.assert_allclose(
+        basis.design_matrix(positions), expected, rtol=1e-14, atol=1e-15
+    )
+    # Any linear function of the basis, such as rate maps, can be evaluated
+    # at the grid bins and combined with the same stencil.
+    indices, weights = basis.interpolation_stencil(positions)
+    np.testing.assert_allclose(
+        sorted_spikes_glm.combine_stencil(
+            basis.grid_values() @ np.asarray(coefficients).T, indices, weights
+        ),
+        expected @ np.asarray(coefficients).T,
+        rtol=1e-12,
+        atol=1e-12,
+    )
+
+
+@pytest.mark.parametrize("x64", [True, False], ids=["float64", "float32"])
+def test_stencil_rates_equal_the_design_product_to_rounding(u_arena, x64):
+    """``glm_rates`` on an eigenmode basis's stencils (the grid bins' linear
+    predictors combined with each position's stencil) equals it on the design
+    matrix, to the rounding of a dot product: the sums are reordered, so each
+    log rate may differ by a few units in the last place of
+    ``sum_j |basis_j(x) coef_j|`` (8 allowed). Padded rows are zero, rate 1."""
+    environment = u_arena["environment"]
+    basis = sorted_spikes_glm.make_eigenmode_basis(environment, 60)
+    rng = np.random.default_rng(3)
+    positions = np.vstack(
+        [
+            u_arena["position"][:2000],
+            rng.uniform(-5.0, 45.0, size=(2000, 2)),
+            environment.place_bin_centers_,
+        ]
+    )
+    coefficients = rng.normal(0.0, 0.5, size=(16, basis.modes.shape[1]))
+    n_rows = len(positions) + 7
+    with precision_mode(x64):
+        dtype = jnp.float64 if x64 else jnp.float32
+        stencil = rate_map_design(basis, positions, n_rows, dtype=dtype)
+        assert isinstance(stencil, StencilDesign)
+        gathered = np.asarray(glm_rates(stencil, jnp.asarray(coefficients, dtype)))
+        design = jnp.asarray(make_spline_predict_matrix(basis, positions), dtype)
+        expected = np.asarray(glm_rates(design, jnp.asarray(coefficients, dtype)))
+    assert gathered.dtype == expected.dtype == dtype
+    np.testing.assert_array_equal(gathered[len(positions) :], 1.0)
+    design64 = basis.design_matrix(positions)
+    scale = np.abs(design64) @ np.abs(coefficients).T
+    ulp = np.spacing(scale.astype(dtype)).astype(float)
+    difference = np.abs(
+        np.log(gathered[: len(positions)].astype(float)) - np.log(expected)
+    )
+    assert np.all(difference <= 8 * ulp)
+
+
 def test_prepared_basis_matches_fit_rate_maps(u_arena):
     """The probe mixture's cached basis fits the same maps as fit_rate_maps."""
     environment = u_arena["environment"]
@@ -208,7 +310,22 @@ def test_prepared_basis_matches_fit_rate_maps(u_arena):
 def test_basis_survives_pickling(u_arena):
     basis, _, _ = _fit(u_arena, "eigenmodes")
     points = u_arena["position"][:500]
+    # The device copy of the grid values made by a local likelihood and the
+    # stencil verdicts are not pickled, and the restored basis makes the same
+    # ones: its stencils, found afresh, give the same design matrix as the
+    # original's, found from its verdicts.
+    basis.interpolation_stencil(points)
+    cached = basis.device_grid_values(jnp.float32)
+    assert basis.device_grid_values(jnp.float32) is cached
+    np.testing.assert_array_equal(
+        np.asarray(cached), basis.grid_values().astype(np.float32)
+    )
     restored = pickle.loads(pickle.dumps(basis))
+    assert "_device_grid_values" not in vars(restored)
+    assert "_stencil_verdicts" not in vars(restored)
+    np.testing.assert_array_equal(
+        np.asarray(restored.device_grid_values(jnp.float32)), np.asarray(cached)
+    )
     np.testing.assert_array_equal(
         np.asarray(make_spline_predict_matrix(restored, points)),
         np.asarray(make_spline_predict_matrix(basis, points)),
@@ -277,7 +394,6 @@ def _clusterless_recording(u_arena):
     return time, [spike_times], [marks]
 
 
-@pytest.mark.integration
 def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena):
     environment = u_arena["environment"]
     time, spike_times, marks = _clusterless_recording(u_arena)
@@ -315,7 +431,6 @@ def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena
         assert np.all(np.isfinite(log_likelihood))
 
 
-@pytest.mark.integration
 def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
     environment = u_arena["environment"]
     time, spike_times, marks = _clusterless_recording(u_arena)
@@ -349,3 +464,171 @@ def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
             )
         )
         assert np.all(np.isfinite(log_likelihood))
+
+
+def _two_width_grid():
+    """A 2-D grid of 2 cm then 1 cm wide columns, so bin areas are unequal."""
+    x_edges = np.r_[np.arange(0.0, 20.0 + 1e-9, 2.0), np.arange(21.0, 30.0 + 1e-9)]
+    y_edges = np.arange(0.0, 20.0 + 1e-9, 2.0)
+    return Environment().fit_place_grid_from_edges([x_edges, y_edges])
+
+
+def _two_room_grid():
+    """Two rooms with no interior bin between them: two connected components."""
+    edges = [np.arange(0.0, 40.0 + 1e-9, 2.0), np.arange(0.0, 20.0 + 1e-9, 2.0)]
+    is_interior = np.ones((20, 10), dtype=bool)
+    is_interior[9:11] = False
+    return Environment().fit_place_grid_from_edges(edges, is_interior)
+
+
+def _single_row_grid():
+    """A 2-D grid one bin tall: the prior is 1-D along the varying axis."""
+    return Environment().fit_place_grid_from_edges(
+        [np.arange(0.0, 40.0 + 1e-9, 2.0), np.array([0.0, 3.0])]
+    )
+
+
+def _finite_volume_prior(environment, values, length, sigma=2.0):
+    """The Whittle-Matern quadratic form on the interior-bin graph.
+
+    ``c_d (l^-d f^T M f + 2 l^(2-d) f^T K f + l^(4-d) f^T K M^-1 K f)`` for
+    columns ``f`` of ``values`` at the interior bins, with ``K = D - C`` the
+    graph's conductance Laplacian and ``M`` the bin volumes over the varying
+    axes.
+    """
+    graph, node_order, volumes = environment_graph(environment)
+    laplacian = build_laplacian(graph)  # M^-1/2 K M^-1/2
+    centers = environment.place_bin_centers_[environment.is_track_interior_flat_]
+    varying = np.ptp(centers, axis=0) > 0
+    n_dims = int(varying.sum())
+    # A bin's volume over the varying axes: drop its widths along the others.
+    indices = np.unravel_index(node_order, environment.centers_shape_)
+    effective = np.asarray(volumes, dtype=float).copy()
+    for axis in np.flatnonzero(~varying):
+        effective /= np.diff(environment.edges_[axis])[indices[axis]]
+    weighted = np.sqrt(effective)[:, np.newaxis] * values
+    applied = laplacian @ weighted
+    constant = gamma(2.0 - n_dims / 2.0) / (
+        2.0 * (4.0 * np.pi) ** (n_dims / 2.0) * sigma**2
+    )
+    return constant * (
+        length ** (-n_dims) * weighted.T @ weighted
+        + 2.0 * length ** (2 - n_dims) * weighted.T @ applied
+        + length ** (4 - n_dims) * applied.T @ applied
+    )
+
+
+@pytest.mark.parametrize("log_rate_smoothness_length", [3.0, 15.0])
+@pytest.mark.parametrize(
+    "grid", ["wall_arena", "two_widths", "two_rooms", "single_row"]
+)
+def test_eigenmode_smoothness_penalty_is_the_dense_prior_on_the_modes(
+    u_arena, grid, log_rate_smoothness_length
+):
+    """On the eigenmodes the Whittle-Matern prior's quadratic form is diagonal.
+
+    The finite-volume form of the prior on the interior-bin graph, evaluated
+    through the modes (their values at the bin centers), equals the diagonal
+    penalty to float64 rounding: the Laplacian maps the span of the retained
+    eigenvectors to itself, so truncating the basis loses nothing. The wall
+    arena keeps 30 of its interior bins' modes (a truncated eigensolve); the
+    two-width grid has unequal bin areas, the two-room grid two null modes,
+    and the one-row grid a single varying dimension.
+    """
+    environment = {
+        "wall_arena": lambda: u_arena["environment"],
+        "two_widths": _two_width_grid,
+        "two_rooms": _two_room_grid,
+        "single_row": _single_row_grid,
+    }[grid]()
+    basis = sorted_spikes_glm.make_eigenmode_basis(environment, 30)
+    diagonal = rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(
+        basis, log_rate_smoothness_length
+    )
+    dense = _finite_volume_prior(
+        environment, basis.modes[:, 1:], log_rate_smoothness_length
+    )
+
+    assert diagonal.shape == (basis.modes.shape[1],)
+    assert diagonal[0] == 0.0
+    np.testing.assert_allclose(
+        dense, np.diag(diagonal[1:]), rtol=0, atol=1e-10 * float(np.max(diagonal))
+    )
+
+
+def test_eigenmode_smoothness_penalty_leaves_the_intercept_free(u_arena):
+    """The intercept is unpenalized; every mode is penalized, rougher modes
+    (larger eigenvalues) more."""
+    basis = sorted_spikes_glm.make_eigenmode_basis(u_arena["environment"], 30)
+    diagonal = rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, 10.0)
+    assert diagonal[0] == 0.0
+    assert np.all(diagonal[1:] > 0.0)
+    assert np.all(np.diff(diagonal[1:]) >= 0.0)
+
+
+def test_eigenmode_smoothness_penalty_rejects_a_bad_length(u_arena):
+    basis = sorted_spikes_glm.make_eigenmode_basis(u_arena["environment"], 10)
+    with pytest.raises(ValidationError, match="log_rate_smoothness_length"):
+        rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, -1.0)
+
+
+def test_smoothness_prior_reaches_eigenmode_fit_and_prepared_basis(u_arena):
+    """fit_rate_maps and the cached basis both fit eigenmode maps under the
+    diagonal smoothness prior, identically, and it changes the fit."""
+    environment = u_arena["environment"]
+    _, coef_ridge, _ = _fit(u_arena, "eigenmodes")
+    basis, coef_ref, rates_ref = _fit(
+        u_arena, "eigenmodes", log_rate_smoothness_length=10.0
+    )
+    prepared = sorted_spikes_glm.prepare_rate_map_basis(
+        environment,
+        environment.place_bin_edges_,
+        _interior_centers(environment),
+        u_arena["position"],
+        np.full(len(u_arena["position"]), DT),
+        emission_knot_spacing=KNOT_SPACING,
+        rate_map_basis="eigenmodes",
+        log_rate_smoothness_length=10.0,
+    )
+    expected = np.diag(
+        rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty(basis, 10.0)
+    )
+    expected[1:, 1:] += sorted_spikes_glm.log_rate_prior_l2_penalty(
+        np.asarray(prepared.emission_predict_matrix)
+    ) * np.eye(len(expected) - 1)
+    np.testing.assert_array_equal(prepared.penalty_matrix, expected)
+    cell_counts = np.bincount(
+        prepared.sample_cells,
+        weights=u_arena["counts"][0],
+        minlength=prepared.n_position_cells,
+    )[np.newaxis]
+    coef, rates = sorted_spikes_glm.fit_prepared_rate_maps(prepared, cell_counts)
+    np.testing.assert_array_equal(np.asarray(coef), np.asarray(coef_ref))
+    np.testing.assert_array_equal(np.asarray(rates), np.asarray(rates_ref))
+    assert np.max(np.abs(np.asarray(coef_ref) - np.asarray(coef_ridge))) > 1e-3
+
+
+def test_mark_glm_smoothness_prior_on_default_eigenmodes(u_arena):
+    """The mark GLM's default 2-D basis takes the smoothness prior."""
+    time, spike_times, marks = _clusterless_recording(u_arena)
+
+    def fit(**kwargs):
+        return fit_clusterless_mark_glm_encoding_model(
+            time,
+            u_arena["position"],
+            spike_times,
+            marks,
+            u_arena["environment"],
+            n_mark_components=2,
+            emission_knot_spacing=KNOT_SPACING,
+            disable_progress_bar=True,
+            **kwargs,
+        )
+
+    ridge = fit()
+    smooth = fit(log_rate_smoothness_length=10.0)
+    assert isinstance(smooth["emission_design_info"], EigenmodeBasis)
+    assert np.all(np.isfinite(smooth["log_rate_maps"][0]))
+    ridge_coef = np.asarray(ridge["rate_coefficients"][0])
+    smooth_coef = np.asarray(smooth["rate_coefficients"][0])
+    assert np.max(np.abs(smooth_coef - ridge_coef)) > 1e-2

@@ -17,8 +17,6 @@ from patsy import dmatrix
 from non_local_detector._formula_grammar import check_formula
 from non_local_detector.exceptions import ValidationError
 
-pytestmark = pytest.mark.unit
-
 PERIOD = repr(2.0 * np.pi)
 
 # Every transition formula the package, its tests, docs and notebooks use.

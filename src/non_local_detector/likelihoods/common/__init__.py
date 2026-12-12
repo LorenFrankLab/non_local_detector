@@ -71,6 +71,7 @@ from non_local_detector.likelihoods.common.numerics import (
 )
 from non_local_detector.likelihoods.common.padding import (
     _quarter_octave,
+    own_rows,
     pad_rows,
     padded_block_count,
     padded_repair_count,
@@ -227,6 +228,7 @@ __all__ = [
     "log_nonnegative",
     "masked_logaddexp",
     "masked_logsumexp",
+    "own_rows",
     "pad_rows",
     "padded_block_count",
     "padded_repair_count",

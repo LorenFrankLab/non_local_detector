@@ -8,8 +8,6 @@ import pytest
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import NotFittedError
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture
 def open_field():

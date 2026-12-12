@@ -10,8 +10,6 @@ from non_local_detector.core import (
     _state_one_hot,
 )
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("n_states", [1, 4, 16])
 @pytest.mark.parametrize("permuted", [False, True])

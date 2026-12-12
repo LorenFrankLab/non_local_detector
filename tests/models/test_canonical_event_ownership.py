@@ -128,7 +128,6 @@ def _assert_features_aligned(call):
         np.testing.assert_array_equal(np.asarray(features)[:, 0], np.asarray(times))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", FAMILIES)
 @pytest.mark.parametrize(
     ("position_time", "spike_times"),
@@ -172,7 +171,6 @@ def test_group_events_carry_interpolated_mask_weight(
         _assert_features_aligned(call)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", FAMILIES)
 def test_complementary_groups_partition_every_event(monkeypatch, family):
     """Two complementary groups split each spike's EM weight exactly.
@@ -247,7 +245,6 @@ def gapped_clusterless_run(clusterless_two_run_sim):
     return sim, is_training
 
 
-@pytest.mark.integration
 # A fully masked electrode is fitted as zero-rate on purpose, and each backend says so.
 @pytest.mark.filterwarnings(
     r"ignore:(Clusterless (GMM|mark GLM|probe mixture).{2})?electrode \d+ (has zero total encoding weight|has no effective encoding spikes):UserWarning"
@@ -311,7 +308,6 @@ def test_clusterless_exposure_uses_full_timeline_mask(
     np.testing.assert_allclose(model[key], subset[key], rtol=1e-4, atol=1e-6)
 
 
-@pytest.mark.integration
 # The test asserts the "no training samples" warning; the backend's zero-exposure
 # and zero-rate electrode warnings are the same condition seen from the fit.
 @pytest.mark.filterwarnings(
@@ -352,7 +348,6 @@ def test_clusterless_group_without_training_coverage(gapped_clusterless_run, alg
     np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5)
 
 
-@pytest.mark.integration
 # The test asserts the "no training samples" warning; the backend's zero-exposure
 # warning is the same condition seen from the fit.
 @pytest.mark.filterwarnings(
@@ -395,7 +390,6 @@ def test_sorted_group_without_training_coverage(clusterless_sim, algorithm):
     np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5)
 
 
-@pytest.mark.integration
 # max_iter=2 is a speed cap, so EM stops before convergence.
 @em_stops_at_max_iter
 def test_glm_em_refit_with_gapped_mask_and_off_sample_spikes():

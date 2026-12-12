@@ -19,7 +19,6 @@ def _standard_normal_cdf(times, observed, order):
     return norm.cdf(observed[:, order])
 
 
-@pytest.mark.unit
 class TestIntervalRescalingTransform:
     def test_realistic_shapes_run(self):
         """Outputs have one value per spike and lie in the unit interval."""

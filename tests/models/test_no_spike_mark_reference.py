@@ -119,7 +119,6 @@ def _log_likelihood(run_data, algorithm, scale, offset):
     return detector, np.asarray(log_likelihood)
 
 
-@pytest.mark.integration
 # The simulated run leaves one electrode without training spikes; backends fit
 # it as zero-rate and say so, which these tests do not depend on.
 @pytest.mark.filterwarnings(
@@ -142,7 +141,6 @@ def test_state_odds_do_not_depend_on_waveform_units(run_data, algorithm):
     np.testing.assert_allclose(rescaled_odds, original_odds, atol=1e-3, rtol=1e-5)
 
 
-@pytest.mark.integration
 # The simulated run leaves one electrode without training spikes; backends fit
 # it as zero-rate and say so, which these tests do not depend on.
 @pytest.mark.filterwarnings(
@@ -211,7 +209,6 @@ def test_outlier_spike_favors_no_spike_by_rate_ratio(run_data, algorithm):
     )
 
 
-@pytest.mark.integration
 def test_no_spike_adds_training_reference_log_density_per_spike():
     time = np.arange(100) * 0.002
     position = (5 + 4 * np.sin(time * 30))[:, None]
@@ -252,7 +249,6 @@ def test_no_spike_adds_training_reference_log_density_per_spike():
     )
 
 
-@pytest.mark.integration
 # Two training spikes cannot support the default joint mixture size, so the GMM
 # backend reduces it and says so.
 @pytest.mark.filterwarnings(
@@ -283,7 +279,6 @@ def test_constant_training_coordinate_uses_mark_bandwidth_as_reference_scale(
     np.testing.assert_allclose(reference.scale, [7.0])
 
 
-@pytest.mark.integration
 def test_electrode_without_training_marks_adds_no_reference_term():
     time = np.arange(100) * 0.002
     position = (5 + 4 * np.sin(time * 30))[:, None]
@@ -316,7 +311,6 @@ def test_electrode_without_training_marks_adds_no_reference_term():
     )
 
 
-@pytest.mark.integration
 # max_iter=2 is a speed cap, so EM stops before convergence.
 @em_stops_at_max_iter
 def test_encoding_refit_keeps_training_reference(run_data):
@@ -366,7 +360,6 @@ def test_encoding_refit_keeps_training_reference(run_data):
         np.testing.assert_array_equal(old.scale, new.scale)
 
 
-@pytest.mark.integration
 def test_saved_model_without_mark_reference_must_be_refit(run_data, fitted_detector):
     legacy = pickle.loads(pickle.dumps(fitted_detector))
     del legacy.mark_reference_
@@ -380,7 +373,6 @@ def test_saved_model_without_mark_reference_must_be_refit(run_data, fitted_detec
         )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("spike_times", "marks", "message"),
     [
@@ -411,7 +403,6 @@ def test_decode_marks_must_match_fitted_reference(spike_times, marks, message):
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(("n_spikes", "value"), [(3, 3.1), (5, 0.1), (7, -87.3)])
 def test_reference_scale_adds_kernel_scale_to_training_spread(n_spikes, value):
     # A constant feature (whose weighted mean may miss it by an ulp) takes the
@@ -427,7 +418,6 @@ def test_reference_scale_adds_kernel_scale_to_training_spread(n_spikes, value):
     np.testing.assert_allclose(reference.scale[1], np.sqrt(spread + 24.0**2))
 
 
-@pytest.mark.integration
 def test_mark_term_is_identical_when_rows_are_requested_in_chunks(run_data):
     detector, full = _log_likelihood(run_data, "clusterless_kde", 1.0, 0.0)
     edges = time_edges_from_centers(run_data["test_time"])
@@ -450,7 +440,6 @@ def test_mark_term_is_identical_when_rows_are_requested_in_chunks(run_data):
     )
 
 
-@pytest.mark.unit
 def test_fit_mark_references_weighs_spikes_uniformly_by_default():
     rng = np.random.default_rng(5)
     marks = [rng.normal(size=(30, 2)), np.zeros((0, 2))]
@@ -465,7 +454,6 @@ def test_fit_mark_references_weighs_spikes_uniformly_by_default():
     np.testing.assert_allclose(weighted[0].location, marks[0][10:].mean(axis=0))
 
 
-@pytest.mark.unit
 def test_every_clusterless_algorithm_has_a_mark_reference_scale():
     scales = {
         name: record.mark_reference_scale
@@ -477,7 +465,6 @@ def test_every_clusterless_algorithm_has_a_mark_reference_scale():
     assert scales["clusterless_gmm"](gmm_reg_covar=4.0, waveform_std=7.0) == 2.0
 
 
-@pytest.mark.integration
 def test_detector_alone_holds_the_mark_reference(run_data, fitted_detector):
     """Encoding models carry no reference; a saved detector keeps its own."""
     detector = fitted_detector
@@ -511,7 +498,6 @@ def test_detector_alone_holds_the_mark_reference(run_data, fitted_detector):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("location", "scale", "dof", "message"),
     [
@@ -527,7 +513,6 @@ def test_mark_reference_rejects_invalid_parameters(location, scale, dof, message
         MarkReference(np.asarray(location), np.asarray(scale), dof)
 
 
-@pytest.mark.unit
 def test_mark_reference_parameters_are_read_only():
     reference = MarkReference(np.zeros(2), np.ones(2))
     with pytest.raises(ValueError, match="read-only"):
@@ -536,7 +521,6 @@ def test_mark_reference_parameters_are_read_only():
         reference.scale[0] = 2.0
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("bad", [np.nan, -1.0, np.inf])
 def test_fit_mark_reference_rejects_invalid_weights(bad):
     marks = np.arange(6.0).reshape(3, 2)
@@ -544,7 +528,6 @@ def test_fit_mark_reference_rejects_invalid_weights(bad):
         fit_mark_reference(marks, np.array([bad, 1.0, 1.0]), 24.0)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("marks", "weights"),
     [
@@ -562,7 +545,6 @@ def test_fit_mark_reference_rejects_unpaired_rows(marks, weights):
     assert str(marks.shape) in str(error.value)
 
 
-@pytest.mark.unit
 def test_fit_mark_reference_rejects_kernel_scale_per_other_features():
     marks = np.arange(6.0).reshape(3, 2)
     with pytest.raises(ValidationError, match="kernel_scale") as error:
@@ -570,7 +552,6 @@ def test_fit_mark_reference_rejects_kernel_scale_per_other_features():
     assert "(3,)" in str(error.value)
 
 
-@pytest.mark.integration
 def test_reference_uses_requested_environments_every_group_and_the_weights():
     """The reference spans every encoding group of the modelled environments,
     weighted by the fit's weights, and ignores environments no state models."""

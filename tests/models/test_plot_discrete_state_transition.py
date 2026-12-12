@@ -12,8 +12,6 @@ from non_local_detector import NonLocalSortedSpikesDetector
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 
-pytestmark = pytest.mark.unit
-
 STATE_NAMES = ["Here", "Quiet", "Replay-Smooth", "Replay-Jump"]
 TRANSITIONS = np.array(
     [

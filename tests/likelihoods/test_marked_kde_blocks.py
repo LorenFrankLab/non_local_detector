@@ -13,8 +13,6 @@ from tests.likelihoods.conftest import (
     realistic_log_background,
 )
 
-pytestmark = pytest.mark.unit
-
 OCCUPANCY = np.array([0.2, 0.0, 0.7, 0.5])
 
 

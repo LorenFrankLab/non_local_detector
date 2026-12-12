@@ -16,8 +16,6 @@ from non_local_detector.likelihoods.gmm import (
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 
-pytestmark = pytest.mark.unit
-
 GMM_REG_COVAR = 0.1
 
 

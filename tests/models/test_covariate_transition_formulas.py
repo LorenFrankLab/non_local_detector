@@ -20,8 +20,6 @@ from non_local_detector.discrete_state_transitions import (
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 
-pytestmark = pytest.mark.unit
-
 N_FIT = 61
 # The time bins of checkpoint_recording's predict time_edges.
 N_DECODE = 100

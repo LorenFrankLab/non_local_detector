@@ -16,8 +16,6 @@ from non_local_detector.models import NonLocalClusterlessDetector
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 
-pytestmark = pytest.mark.integration
-
 # 6.0-22.0 s at 1500 Hz: covers the replay events at 6.5 and 19.5 s.
 DECODE_WINDOW = slice(9_000, 33_000)
 

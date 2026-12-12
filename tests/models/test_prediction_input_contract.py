@@ -86,7 +86,6 @@ def fitted_local_marked_population(request):
 
 
 @pytest.mark.filterwarnings("ignore:Every one of the:UserWarning")  # all NaN here
-@pytest.mark.integration
 @pytest.mark.parametrize("all_missing", [False, True])
 @pytest.mark.parametrize("path", ["likelihood", "predict", "viterbi"])
 def test_missing_tracking_cannot_hide_a_dropped_population(
@@ -105,7 +104,6 @@ def test_missing_tracking_cannot_hide_a_dropped_population(
 
 
 @pytest.mark.filterwarnings("ignore:Every one of the:UserWarning")  # all NaN here
-@pytest.mark.integration
 def test_correct_empty_trains_remain_valid_for_missing_tracking(
     fitted_local_population,
 ):
@@ -129,7 +127,6 @@ def test_correct_empty_trains_remain_valid_for_missing_tracking(
     )
 
 
-@pytest.mark.integration
 def test_decoder_ignores_missing_tracking_for_empty_trains(fitted_population):
     """A model that never reads position decodes as without it."""
     detector, time, position, args = fitted_population
@@ -156,7 +153,6 @@ def test_decoder_ignores_missing_tracking_for_empty_trains(fitted_population):
 
 
 @pytest.mark.filterwarnings("ignore:Every one of the:UserWarning")  # all NaN here
-@pytest.mark.integration
 @pytest.mark.parametrize("all_missing", [False, True])
 @pytest.mark.parametrize("path", ["likelihood", "predict", "viterbi"])
 def test_missing_tracking_cannot_hide_changed_waveform_features(
@@ -200,7 +196,6 @@ def fitted_covariates(request):
     return detector, args
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_bins", [10, 30])
 @pytest.mark.parametrize("path", ["predict", "cached"])
 @pytest.mark.parametrize("n_chunks", [1, 2])
@@ -245,7 +240,6 @@ def test_fitted_covariate_rows_are_checked_before_hmm(
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.integration
 def test_new_aligned_covariates_replace_the_stored_grid(fitted_covariates):
     detector, args = fitted_covariates
     n_bins = 30
@@ -261,7 +255,6 @@ def test_new_aligned_covariates_replace_the_stored_grid(fitted_covariates):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("mutated_input", ["edges", "missing"])
 def test_saved_result_provenance_does_not_alias_caller_inputs(
     fitted_population, mutated_input

@@ -10,8 +10,6 @@ from non_local_detector import (
 from non_local_detector.core import row_slice_aware
 from non_local_detector.exceptions import ValidationError
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 @pytest.mark.parametrize("representation", ["dense", "structured", "auto"])

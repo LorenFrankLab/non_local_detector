@@ -18,8 +18,6 @@ from non_local_detector.core import (
     row_slice_aware,
 )
 
-pytestmark = pytest.mark.unit
-
 N_TIME = 200_000
 
 

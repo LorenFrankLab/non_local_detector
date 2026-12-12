@@ -34,8 +34,6 @@ from non_local_detector.likelihoods.sorted_spikes_mrf import (
     fit_sorted_spikes_mrf_encoding_model,
 )
 
-pytestmark = pytest.mark.unit
-
 MESSAGE = "Tracking moves up to"
 
 

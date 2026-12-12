@@ -41,7 +41,6 @@ def backend(request):
     return detector, time, position, args, predict, encoding
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", ["sorted_spikes_kde", "clusterless_kde"])
 @pytest.mark.parametrize("learned_clock", [False, True])
 @pytest.mark.parametrize("nan_gap", [False, True])
@@ -115,7 +114,6 @@ def test_detector_chunk_callbacks_do_not_scan_the_complete_grid(
     detector._predict(edges, log_likelihood_args=(time, position, *args), n_chunks=3)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [False, True])
 def test_prepared_backend_requests_allocate_only_requested_grid_rows(
     backend, is_local, monkeypatch
@@ -153,7 +151,6 @@ def test_prepared_backend_requests_allocate_only_requested_grid_rows(
     assert np.all(np.isfinite(result))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [False, True])
 def test_prepared_variable_duration_chunks_preserve_standalone_likelihoods(
     backend, is_local
@@ -192,7 +189,6 @@ def test_prepared_variable_duration_chunks_preserve_standalone_likelihoods(
     np.testing.assert_allclose(chunks, full, rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.unit
 def test_standalone_likelihood_revalidates_edges_on_every_call(backend):
     _, time, position, args, predict, encoding = backend
     edges = np.arange(21) * 0.002
@@ -202,7 +198,6 @@ def test_standalone_likelihood_revalidates_edges_on_every_call(backend):
         predict(time, position, *args, time_edges=edges, **encoding)
 
 
-@pytest.mark.unit
 def test_standalone_likelihood_rechecks_mutated_spike_order(backend):
     _, time, position, _, predict, encoding = backend
     edges = np.arange(21) * 0.002
@@ -217,7 +212,6 @@ def test_standalone_likelihood_rechecks_mutated_spike_order(backend):
     np.testing.assert_array_equal(actual, expected)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("prepared_durations", [False, True])
 def test_prepared_no_spike_requests_do_not_scan_the_recording(
     monkeypatch, prepared_durations
@@ -249,7 +243,6 @@ def test_prepared_no_spike_requests_do_not_scan_the_recording(
     np.testing.assert_array_equal(np.asarray(result)[:, 0], expected.astype(np.float32))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("context_type", ["other_edges", "unsupported"])
 def test_mismatched_context_cannot_skip_fresh_grid_validation(context_type):
     from non_local_detector.time_edges import _DecodeTimeGrid, _resolve_time_grid

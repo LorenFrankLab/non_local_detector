@@ -6,8 +6,6 @@ import pytest
 from non_local_detector.encoding_time import EncodingSupport
 from non_local_detector.exceptions import DataError, ValidationError
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize(
     ("bounds", "expected"),

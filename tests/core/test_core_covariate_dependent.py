@@ -8,11 +8,8 @@ program.
 
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 from non_local_detector.core import viterbi_covariate_dependent
-
-pytestmark = pytest.mark.unit
 
 
 def make_time_varying_transitions(n_time: int, n_states: int) -> np.ndarray:

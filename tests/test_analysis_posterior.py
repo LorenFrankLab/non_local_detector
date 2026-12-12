@@ -27,7 +27,6 @@ PATCH_POSTERIOR_LINE = re.compile(
 )
 
 
-@pytest.mark.unit
 class TestMaximumAPosterioriEstimate:
     """Test MAP estimate correctness."""
 
@@ -126,7 +125,6 @@ class TestMaximumAPosterioriEstimate:
         np.testing.assert_array_equal(result[1], [0.0, 3.0])
 
 
-@pytest.mark.unit
 class TestSamplePosterior:
     """Test posterior sampling correctness."""
 
@@ -273,7 +271,6 @@ def _make_acausal_posterior(position_dims, n_time=3, seed=0):
     )
 
 
-@pytest.mark.unit
 class TestGetSpatialPosterior:
     """Position-less (NaN position) states must not land on a position bin."""
 
@@ -369,7 +366,6 @@ class TestGetSpatialPosterior:
         )
 
 
-@pytest.mark.unit
 class TestMapFromRawAcausalPosterior:
     """MAP works on the raw ``state_bins`` posterior and ignores position-less states."""
 
@@ -412,7 +408,6 @@ class TestMapFromRawAcausalPosterior:
         assert np.all(np.isnan(result[1]))
 
 
-@pytest.mark.unit
 class TestGetPositionPosterior:
     """One path from any posterior layout to position alone."""
 
@@ -519,7 +514,6 @@ def _one_hot_posterior(n_time, peak, grids, position_dims):
     )
 
 
-@pytest.mark.unit
 class TestMapInAnyNumberOfDimensions:
     @pytest.mark.parametrize(
         "n_position_dims", [2, 3, 7], ids=["2-D", "3-D", "numbered dims"]
@@ -572,7 +566,6 @@ class TestMapInAnyNumberOfDimensions:
         )
 
 
-@pytest.mark.unit
 class TestStateProbabilities:
     def test_detector_with_several_states(self):
         results = xr.Dataset(
@@ -604,7 +597,6 @@ class TestStateProbabilities:
         np.testing.assert_array_equal(probabilities["Continuous"], np.ones(3))
 
 
-@pytest.mark.unit
 class TestMapWithoutSpatialMass:
     """Rows with zero or non-finite spatial mass have no MAP position."""
 
@@ -684,7 +676,6 @@ def local_dominated_2d_results():
     return results, animal_position
 
 
-@pytest.mark.integration
 @pytest.mark.skipif(
     not MIGRATION_PATCHES.is_dir(), reason="docs/ is not part of this installation"
 )

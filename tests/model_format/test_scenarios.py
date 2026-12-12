@@ -31,8 +31,6 @@ from tests.model_format.conftest import (
     decode,
 )
 
-pytestmark = pytest.mark.integration
-
 
 def _speed(time, position):
     return np.abs(np.gradient(position, time, axis=0)).reshape(len(time), -1).sum(1)

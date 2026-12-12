@@ -5,11 +5,8 @@ import warnings
 import jax
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 from non_local_detector.likelihoods.gmm import GaussianMixtureModel
-
-pytestmark = pytest.mark.unit
 
 
 def test_gmm_max_iter_warning():
