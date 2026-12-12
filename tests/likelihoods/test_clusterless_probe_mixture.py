@@ -1535,6 +1535,44 @@ class TestNestedLimitAndJointEM:
         # Solving the rate maps cannot lower the generalized-EM objective.
         assert trace[-1] >= trace[0]
 
+    def test_validation_runs_are_released_before_the_full_run_starts(self, monkeypatch):
+        """The inner validation runs are gone (with their spikes on the host
+        and the device) when the full-data run's spikes are set up, so the
+        full-data run does not add to the validation runs' memory."""
+        import weakref
+
+        from non_local_detector.likelihoods import clusterless_probe_mixture
+
+        validation_runs = []
+        alive_at_full_start = []
+        start = clusterless_probe_mixture._EMRun.start
+
+        def recording_start(run, *args):
+            if run._validation is None:
+                alive_at_full_start.append(
+                    sum(reference() is not None for reference in validation_runs)
+                )
+            else:
+                validation_runs.append(weakref.ref(run))
+            start(run, *args)
+
+        monkeypatch.setattr(clusterless_probe_mixture._EMRun, "start", recording_start)
+        env, time, position, spike_times, marks = _make_overlapping_marks_recording()
+        model = fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            env,
+            n_mark_components=2,
+            n_em_iterations=2,
+            em_validation_blocks=2,
+            disable_progress_bar=True,
+        )
+        assert len(validation_runs) == 2
+        assert alive_at_full_start == [0]
+        assert len(model["em_diagnostics"]["validation_runs"]) == 2
+
     @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
     def test_em_with_reml_prior_selects_once_and_stays_monotone(
         self, rate_map_basis, monkeypatch, em_runs
