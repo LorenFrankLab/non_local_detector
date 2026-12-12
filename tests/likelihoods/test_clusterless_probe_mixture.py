@@ -195,26 +195,34 @@ def _one_electrode_e_step(
     )
 
 
-def _moments_from_responsibilities(spikes, layout, resp_left, resp_right, n_components):
-    """Mark moments (``_block_moments``) of a one-electrode batch from given responsibilities.
+def _moments_from_responsibilities(
+    marks, left_share, right_share, resp_left, resp_right, n_components
+):
+    """Mark moments (``_block_moments``) of one electrode from given responsibilities.
 
-    ``resp_left`` and ``resp_right``, shape (n_spikes, n_mixture_components),
-    are uploaded as the batch's float32 E-step blocks with ``n_components``
-    columns, zero on padding rows and padding components.
+    The spikes are uploaded as a one-electrode batch, and ``resp_left`` and
+    ``resp_right``, shape (n_spikes, n_mixture_components), as its float32
+    E-step blocks with ``n_components`` columns, zero on padding rows and
+    padding components.
     """
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _block_moments,
         _share_weighted,
+        _spike_batch,
     )
 
-    n_blocks = spikes.marks.shape[0]
+    zeros = np.zeros(len(marks), dtype=np.int64)
+    spikes, _ = _spike_batch(
+        [(marks, zeros, zeros, left_share, right_share, zeros)], marks.shape[1]
+    )
+    n_blocks, block = spikes.marks.shape[:2]
 
     def blocked(resp):
-        padded = np.zeros((n_blocks * layout.block, n_components), np.float32)
+        padded = np.zeros((n_blocks * block, n_components), np.float32)
         padded[: resp.shape[0], : resp.shape[1]] = resp
-        return jnp.asarray(padded.reshape(n_blocks, layout.block, n_components))
+        return jnp.asarray(padded.reshape(n_blocks, block, n_components))
 
     @jax.jit
     def moments(spikes, left, right):
@@ -641,7 +649,6 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
         _host_mixture,
         _m_step_batch,
         _mark_m_step,
-        _spike_batch,
     )
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
@@ -689,13 +696,13 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
     )
     if not whitened:
         assert np.any(np.isclose(expected.basis_variances, mark_reg_covar))
-    zeros = np.zeros(n_spikes, dtype=np.int64)
-    spikes, layout = _spike_batch(
-        [(marks, zeros, zeros, left_share, right_share, np.zeros(n_spikes))], n_ch
-    )
     with _float64_context():
         updated, mass, orthonormal = _m_step_batch(
-            [_moments_from_responsibilities(spikes, layout, resp_l, resp_r, n_comp)],
+            [
+                _moments_from_responsibilities(
+                    marks, left_share, right_share, resp_l, resp_r, n_comp
+                )
+            ],
             _batch_parameters([previous], n_comp),
             jnp.asarray([variance_floor], dtype=jnp.float64),
         )
@@ -735,7 +742,6 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
         _host_mixture,
         _m_step_batch,
         _mark_m_step,
-        _spike_batch,
     )
     from non_local_detector.likelihoods.common import padded_tile_count
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
@@ -787,12 +793,8 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
             covariance_rank=None,
             mark_reg_covar=mark_reg_covar,
         )
-        zeros = np.zeros(n_spikes, dtype=np.int64)
-        spikes, layout = _spike_batch(
-            [(marks, zeros, zeros, left_share, 1.0 - left_share, zeros)], n_ch
-        )
         moments = _moments_from_responsibilities(
-            spikes, layout, resp_l, resp_r, n_padded
+            marks, left_share, 1.0 - left_share, resp_l, resp_r, n_padded
         )
         electrodes.append((previous, expected, moments))
     variance_floor = (mark_reg_covar, 1.0)
@@ -1024,8 +1026,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                         ev,
                         sample_cells,
                         n_cells,
-                        own_spikes.marks.shape[0],
-                        own_layout.block,
+                        *own_spikes.marks.shape[:2],
                     ),
                     **options,
                 )

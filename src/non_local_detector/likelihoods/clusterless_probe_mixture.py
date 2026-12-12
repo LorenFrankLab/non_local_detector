@@ -1642,7 +1642,6 @@ class _BatchLayout(NamedTuple):
     n_spikes: tuple[int, ...]
     first_block: tuple[int, ...]
     n_blocks: tuple[int, ...]
-    block: int
 
 
 def _spike_batch(
@@ -1705,7 +1704,7 @@ def _spike_batch(
         pivot=jnp.asarray(pivot, dtype=jnp.float32),
         n_filled=jnp.asarray(sum(n_blocks), dtype=jnp.int32),
     )
-    return spikes, _BatchLayout(n_spikes, first_block, n_blocks, block)
+    return spikes, _BatchLayout(n_spikes, first_block, n_blocks)
 
 
 class _BatchParameters(NamedTuple):
@@ -3751,12 +3750,9 @@ class _EMRun:
                         events,
                         self.prepared.sample_cells,
                         self.prepared.n_position_cells,
-                        spikes.marks.shape[0],
-                        layout.block,
+                        *spikes.marks.shape[:2],
                     )
-                    for events, spikes, layout in zip(
-                        self.events, self._spikes, self._layouts, strict=True
-                    )
+                    for events, spikes in zip(self.events, self._spikes, strict=True)
                 ]
                 variance_floors = [
                     jnp.asarray(
