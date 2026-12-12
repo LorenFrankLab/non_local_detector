@@ -2407,12 +2407,8 @@ class TestReviewRegressions:
         A spike no component explains goes to the background and is scored at
         the background intensity; a mark whose density overflows float32 is
         scored at its background instead of adding nothing to the likelihood;
-        a spike with no finite intensity at all is refused.
+        a spike with no finite intensity at all is counted as unscorable.
         """
-        from non_local_detector.likelihoods.clusterless_probe_mixture import (
-            _refuse_unscorable,
-        )
-
         mix = ProbeMarkMixture(
             weights=np.array([1.0]),
             means=np.zeros((1, 2)),
@@ -2463,8 +2459,61 @@ class TestReviewRegressions:
             np.full(1, -np.inf),
         )
         assert n_unscorable == 1
+
+    def test_em_refuses_unscorable_training_and_validation_spikes(self, monkeypatch):
+        """EM raises on a training spike, and on a validation spike, that has
+        no finite intensity (its mark's signal density underflows and its
+        background intensity is zero) instead of leaving the spike out of the
+        log likelihood."""
+        from non_local_detector.likelihoods import clusterless_probe_mixture
+
+        env, time, position, spike_times, marks = _make_overlapping_marks_recording()
+        runs = []
+        evaluate = clusterless_probe_mixture._EMRun.evaluate
+
+        def recording_evaluate(self):
+            runs.append(self)
+            evaluate(self)
+
+        monkeypatch.setattr(
+            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
+        )
+        fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            env,
+            n_mark_components=2,
+            n_em_iterations=1,
+            em_validation_blocks=2,
+            disable_progress_bar=True,
+        )
+        run = next(run for run in runs if run._val_data is not None)
+
+        def with_unscorable_spike(spikes):
+            share = np.asarray(spikes.left_share + spikes.right_share)
+            index = np.unravel_index(np.argmax(share > 0), share.shape)
+            return spikes._replace(
+                marks=spikes.marks.at[index].set(1e20),
+                log_background=spikes.log_background.at[index].set(-np.inf),
+            )
+
+        train_spikes = run._spikes[0]
+        run._spikes[0] = with_unscorable_spike(train_spikes)
+        run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
-            _refuse_unscorable(n_unscorable)
+            evaluate(run)
+
+        run._spikes[0] = train_spikes
+        batch = run.batches[0]
+        validation_spikes, validation_layout = batch.validation
+        run.batches[0] = batch._replace(
+            validation=(with_unscorable_spike(validation_spikes), validation_layout)
+        )
+        run._e_step()
+        with pytest.raises(ValidationError, match="not finite"):
+            evaluate(run)
 
     def test_em_uses_consistent_split_event_positions_for_midpoint_spike(self):
         """Comment 2 (P1): midpoint spike between opposing fields splits symmetrically."""
