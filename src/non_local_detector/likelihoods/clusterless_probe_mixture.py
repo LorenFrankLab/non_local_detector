@@ -3866,15 +3866,6 @@ class _EMRun:
         )
         self.log_rate_prior_selection = selection
 
-    def _host_statistics(
-        self, responsibilities: list[tuple[np.ndarray, np.ndarray]]
-    ) -> list[_ElectrodeStatistics]:
-        """M-step statistics of every fitted electrode from host responsibilities."""
-        return [
-            self._electrode_statistics(events, resp)
-            for events, resp in zip(self.events, responsibilities, strict=True)
-        ]
-
     def _electrode_statistics(
         self, events: _ElectrodeEvents, responsibilities: tuple[np.ndarray, np.ndarray]
     ) -> _ElectrodeStatistics:
@@ -4064,17 +4055,20 @@ class _EMRun:
         return outputs, expected
 
     def _e_step(self) -> None:
-        """Start the exact split-position E-step: responsibilities and penalized LL.
+        """Start the exact split-position E-step: M-step statistics and penalized LL.
 
         One device call per electrode. With the M-step's statistics on the
         device, the calls are queued and each returns the statistics instead
         of the responsibilities. Otherwise each electrode's responsibilities
-        are read back before the next electrode's call, so the device holds
-        one electrode's at a time. ``_penalized_log_likelihood`` reads back
-        the log likelihoods.
+        are read back, and its statistics computed, before the next
+        electrode's call, so the device holds one electrode's at a time.
+        ``_penalized_log_likelihood`` reads back the log likelihoods.
         """
         mixtures = self._on_device()
-        outputs: list[tuple[Any, ...]] = [()] * len(self.fitted_indices)
+        n_fitted = len(self.fitted_indices)
+        # Per electrode, the per-block log likelihoods and the unscorable count.
+        log_likelihoods: list[tuple[Any, ...]] = [()] * n_fitted
+        statistics: list[Any] = [None] * n_fitted
         with _float64_context():
             for batch, batch_parameters, full_rank in zip(
                 self.batches,
@@ -4097,7 +4091,7 @@ class _EMRun:
                         "full_rank": electrode_full_rank,
                         "tail_df": batch.tail_df,
                     }
-                    output = _electrode_e_step(
+                    output: tuple[Any, ...] = _electrode_e_step(
                         self._spikes[fit_idx],
                         *inputs,
                         self._count_layouts[fit_idx]
@@ -4105,25 +4099,27 @@ class _EMRun:
                         else None,
                         **options,
                     )
-                    outputs[fit_idx] = (
-                        output
-                        if self._device_statistics
-                        else self._host_responsibilities(fit_idx, output)
-                    )
+                    if self._device_statistics:
+                        # The responsibilities never leave the device.
+                        statistics[fit_idx] = _ElectrodeStatistics(
+                            cell_counts=output[2],
+                            mass=output[3],
+                            moments=output[4],
+                            responsibilities=None,
+                        )
+                    else:
+                        output = self._host_responsibilities(fit_idx, output)
+                        # Kept as float32 on the host: every use promotes
+                        # them exactly to float64, and converting first
+                        # would double the transfer.
+                        statistics[fit_idx] = self._electrode_statistics(
+                            self.events[fit_idx], (output[2], output[3])
+                        )
+                    log_likelihoods[fit_idx] = output[:2]
             expected = _expected_count(self.cell_rates, self._cell_exposure)
-        if self._device_statistics:
-            # The responsibilities never leave the device.
-            self._e_step_statistics = [
-                _ElectrodeStatistics(
-                    cell_counts=out[2],
-                    mass=out[3],
-                    moments=out[4],
-                    responsibilities=None,
-                )
-                for out in outputs
-            ]
+        self._e_step_statistics = statistics
         self._e_step_result = (
-            outputs,
+            log_likelihoods,
             expected,
             self.prepared.coefficient_penalty(self.coefficients),
         )
@@ -4155,29 +4151,14 @@ class _EMRun:
         )
 
     def _penalized_log_likelihood(self) -> float:
-        """Penalized LL (nats) of the last E-step, reading back its results once.
-
-        With the mark M-step on the host, also computes the M-step's
-        statistics from the E-step's responsibilities.
-        """
+        """Penalized LL (nats) of the last E-step, reading back its results once."""
         if isinstance(self._e_step_result, tuple):
-            outputs, expected, penalty = self._e_step_result
-            # With the statistics on the device only the log likelihoods are
-            # read back; otherwise the E-step already read back each
-            # electrode's output.
-            host, expected_count = jax.device_get(
-                ([out[:2] for out in outputs], expected)
-            )
+            log_likelihoods, expected, penalty = self._e_step_result
+            host, expected_count = jax.device_get((log_likelihoods, expected))
             _refuse_unscorable(sum(int(out[1]) for out in host))
             spike_ll = 0.0
             for out, layout in zip(host, self._layouts, strict=True):
                 spike_ll += _electrode_log_likelihoods(out[0], layout)[0]
-            if not self._device_statistics:
-                # Kept as float32 on the host: every use promotes them exactly
-                # to float64, and converting first would double the transfer.
-                self._e_step_statistics = self._host_statistics(
-                    [out[2:] for out in outputs]
-                )
             self._e_step_result = spike_ll - float(expected_count) - penalty
         return cast(float, self._e_step_result)
 
@@ -4285,7 +4266,6 @@ class _EMRun:
         """Apply one generalized-EM M-step (marks + warm-started GLM rate maps)."""
         if not self.fitted_indices:
             return
-        self._penalized_log_likelihood()  # the host statistics, if pending
 
         def mark_step(
             marks_whitened: np.ndarray,
