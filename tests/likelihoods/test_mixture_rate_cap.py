@@ -9,6 +9,8 @@ position) is clamped to it, as are the held-out rates that choose the probe
 mixture's EM iteration count.
 """
 
+import sys
+
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -31,8 +33,6 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     training_rate_caps,
 )
 from tests.likelihoods.conftest import training_mark_references
-
-pytestmark = pytest.mark.integration
 
 DT = 0.004
 HOLE = (18.0, 42.0)  # the unvisited square, in cm, on both axes
@@ -505,3 +505,23 @@ def test_inner_validation_scores_the_capped_rates():
     assert DT * rates.sum() > 3.0 * capped_count
     # No held-out spike, so the score per spike is the score.
     np.testing.assert_allclose(validation_score, -capped_count, rtol=1e-3)
+
+
+def test_model_checking_rates_are_capped(hole_fit):
+    """The model-checking adapters report the rates predict scores: at the bin
+    centers, the stored clamped maps, also inside the unvisited square."""
+    module = sys.modules[hole_fit["predict"].__module__]
+    encoding, centers = hole_fit["encoding"], hole_fit["centers"]
+    stored = np.asarray(encoding["log_rate_maps"][0])
+    assert np.any(hole_fit["uncapped_log_rates"] > stored + np.log(10.0))
+    np.testing.assert_allclose(
+        module.electrode_component_log_rates(encoding, 0, centers),
+        stored,
+        rtol=1e-5,
+        atol=1e-5,
+    )
+    np.testing.assert_allclose(
+        module.electrode_ground_intensity(encoding, 0, centers),
+        encoding["summed_ground_process_intensity"],
+        rtol=1e-5,
+    )

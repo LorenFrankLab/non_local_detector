@@ -10,8 +10,6 @@ from track_linearization import get_linearized_position
 import non_local_detector.environment as environment_module
 from non_local_detector.environment import Environment
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture
 def track_environment():

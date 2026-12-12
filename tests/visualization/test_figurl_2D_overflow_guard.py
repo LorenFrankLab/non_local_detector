@@ -31,8 +31,6 @@ from non_local_detector.visualization.figurl_2D import (
     validate_grid_within_uint16,
 )
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize(
     ("x_count", "y_count"),

@@ -19,8 +19,6 @@ from tests.model_format._compare import assert_same_fitted_state
 from tests.model_format.conftest import SORTED_RATE, algorithm_params, decode
 from tests.model_format.test_scenarios import _on_track, _track_graph
 
-pytestmark = pytest.mark.integration
-
 
 def _nudged(values, size):
     """``values`` with every third element moved by ``size`` (in ulp if

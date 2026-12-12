@@ -13,8 +13,6 @@ from non_local_detector.discrete_state_transitions import (
     estimate_discrete_transition_counts_from_factorized_posteriors,
 )
 
-pytestmark = pytest.mark.unit
-
 N_TIME, STATE_IND = 40, np.array([0, 0, 0, 1, 1, 2])
 SPATIAL = ("acausal_posterior", "causal_posterior", "predictive_posterior")
 STATE_PROBABILITIES = (

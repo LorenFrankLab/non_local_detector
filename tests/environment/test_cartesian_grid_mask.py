@@ -7,8 +7,6 @@ from non_local_detector.environment import Environment
 from non_local_detector.exceptions import NotFittedError, ValidationError
 from non_local_detector.graph_distances import LazyGraphDistances
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("infer_track_interior", [True, False])
 @pytest.mark.parametrize("compute_all_pairs_distances", [True, False])

@@ -11,8 +11,6 @@ from non_local_detector.likelihoods.common import (
     padded_block_count,
 )
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("columns", [None, 3], ids=["rows", "row-tiles"])
 def test_row_accumulate_adds_each_spike_to_its_row_and_drops_n_rows(

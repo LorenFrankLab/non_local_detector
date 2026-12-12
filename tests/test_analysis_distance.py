@@ -29,7 +29,6 @@ from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.models.base import ClusterlessDetector
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("boundary_interior", [False, True])
 def test_2d_track_graph_matches_grid_geometry_at_boundaries(boundary_interior):
     """Graph construction keeps diagonal neighbors and clips grid boundaries."""
@@ -133,7 +132,6 @@ def _posterior_from_node_sequence(
     return posterior
 
 
-@pytest.mark.unit
 class TestGetVelocity:
     """Test velocity estimation."""
 
@@ -176,7 +174,6 @@ class TestGetVelocity:
         assert velocity.shape == position.shape
 
 
-@pytest.mark.unit
 class TestGetSpeed:
     """Test speed computation."""
 
@@ -206,7 +203,6 @@ class TestGetSpeed:
         np.testing.assert_allclose(speed, [3.0, 5.0, 0.0])
 
 
-@pytest.mark.unit
 class TestGet2DDistance:
     """Test 2D distance computation."""
 
@@ -237,7 +233,6 @@ class TestGet2DDistance:
         np.testing.assert_allclose(dist, [1.0, 1.0])
 
 
-@pytest.mark.unit
 class TestHeadDirectionSimilarity:
     """Test cosine similarity between head direction angle and decoded position.
 
@@ -277,7 +272,6 @@ class TestHeadDirectionSimilarity:
         assert sim[0] == pytest.approx(0.0, abs=0.01)
 
 
-@pytest.mark.unit
 class TestGetAheadBehindDistance2D:
     """Test signed distance (ahead positive, behind negative)."""
 
@@ -327,7 +321,6 @@ def _identity_gaussian_smooth(monkeypatch):
     )
 
 
-@pytest.mark.unit
 class TestGetMapSpeedBoundaryHandling:
     """Validate the trailing-boundary speed of ``get_map_speed``.
 
@@ -686,7 +679,6 @@ def _random_pairs(env, n_time, seed):
     return head, heading, map_position
 
 
-@pytest.mark.unit
 class TestAheadBehindDistance2DTrackGraph:
     """The track-graph path of the 2-D distance, direction and ahead/behind.
 
@@ -1139,7 +1131,6 @@ class TestAheadBehindDistance2DTrackGraph:
 COMPAT_DATA = Path(__file__).parent / "compat_data"
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("version", "artifact"),
     [

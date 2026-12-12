@@ -20,8 +20,6 @@ from non_local_detector.likelihoods import (
 )
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
 
-pytestmark = pytest.mark.unit
-
 MESSAGE = "zero training exposure"
 N_SAMPLES = 201
 ALGORITHMS = [*_SORTED_SPIKES_ALGORITHMS, *_CLUSTERLESS_ALGORITHMS]

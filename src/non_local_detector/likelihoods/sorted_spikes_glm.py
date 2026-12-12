@@ -62,17 +62,19 @@ context and uses common helper functions for spike counting and position
 interpolation.
 """
 
+import importlib
+import itertools
 import warnings
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field, replace
 from functools import cached_property, partial
-from typing import Any, Literal, TypedDict, cast, get_args
+from typing import Any, Literal, NamedTuple, TypedDict, cast, get_args
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pandas as pd
-import scipy.interpolate
 import scipy.spatial
 from numpy.typing import ArrayLike
 from patsy import build_design_matrices, dmatrix
@@ -97,6 +99,7 @@ from non_local_detector.likelihoods.common import (
     concatenate_row_blocks,
     environment_grid_fingerprint,
     get_position_at_time,
+    pad_rows,
     poisson_row_log_likelihood,
     prepare_decode_rows,
     require_position,
@@ -128,27 +131,104 @@ __all__ = [
 ]
 
 
+class StencilDesign(NamedTuple):
+    """An eigenmode basis at positions, as grid values and interpolation stencils.
+
+    Stands in for the design matrix ``combine_stencil(grid_values, indices,
+    weights)`` without forming it: a linear function of the basis is evaluated
+    at the grid bins and combined with each position's stencil.
+
+    Attributes
+    ----------
+    grid_values : jax.Array, shape (n_grid_bins, n_basis)
+        ``EigenmodeBasis.grid_values()``.
+    indices : jax.Array of int, shape (n_rows, n_corners)
+        Full flat grid bins of each position's stencil.
+    weights : jax.Array, shape (n_rows, n_corners)
+        Their weights; zero on padded rows.
+    """
+
+    grid_values: jax.Array
+    indices: jax.Array
+    weights: jax.Array
+
+
+def rate_map_design(
+    design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
+    position: np.ndarray,
+    n_rows: int | None = None,
+    dtype: Any = None,
+) -> "jax.Array | StencilDesign":
+    """Evaluate the rate-map basis at positions, for ``glm_rates``.
+
+    An eigenmode basis gives its grid values and the positions' interpolation
+    stencils; any other basis gives its design matrix,
+    ``make_spline_predict_matrix``.
+
+    Parameters
+    ----------
+    design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        The encoding model's ``emission_design_info``.
+    position : np.ndarray, shape (n_positions, n_position_dims)
+        Positions.
+    n_rows : int, optional
+        Rows of the result, at least ``n_positions``; rows past the positions
+        are zero, so their linear predictor is zero. Default ``n_positions``.
+    dtype : dtype, optional
+        Float type of the values; JAX's default float type by default.
+
+    Returns
+    -------
+    design : jax.Array, shape (n_rows, n_basis), or StencilDesign
+    """
+    n_rows = len(position) if n_rows is None else n_rows
+    if isinstance(design_info, EigenmodeBasis):
+        indices, weights = design_info.interpolation_stencil(position)
+        return StencilDesign(
+            design_info.device_grid_values(dtype),
+            jnp.asarray(pad_rows(indices, n_rows)),
+            jnp.asarray(pad_rows(weights, n_rows), dtype=dtype),
+        )
+    return jnp.asarray(
+        pad_rows(make_spline_predict_matrix(design_info, position), n_rows),
+        dtype=dtype,
+    )
+
+
 @jax.jit
-def glm_rates(design: jax.Array, coefficients: jax.Array) -> jax.Array:
+def glm_rates(
+    design: "jax.Array | StencilDesign", coefficients: jax.Array
+) -> jax.Array:
     """Floored rates at each design row, as the local likelihood computes them.
 
     Parameters
     ----------
-    design : jax.Array, shape (n_rows, n_basis)
-        Design matrix.
+    design : jax.Array, shape (n_rows, n_basis), or StencilDesign
+        Design matrix, or an eigenmode basis at the rows' positions
+        (``rate_map_design``), whose linear predictor is the grid bins'
+        combined with each row's stencil in corner order.
     coefficients : jax.Array, shape (n_cells, n_basis)
         Fitted GLM coefficients for each cell.
 
     Returns
     -------
     rates : jax.Array, shape (n_rows, n_cells)
-        Hz. The product requests HIGHEST precision, so CUDA does not use TF32
+        Hz. The products request HIGHEST precision, so CUDA does not use TF32
         and non-local place fields agree with the local rates.
     """
-    rate = jnp.exp(
-        jnp.matmul(design, coefficients.T, precision=jax.lax.Precision.HIGHEST)
-    )
-    return jnp.clip(rate, min=RATE_EPS_HZ, max=None)
+    if isinstance(design, StencilDesign):
+        grid = jnp.matmul(
+            design.grid_values, coefficients.T, precision=jax.lax.Precision.HIGHEST
+        )
+        linear = jnp.zeros((design.indices.shape[0], grid.shape[1]), grid.dtype)
+        for corner in range(design.indices.shape[1]):
+            linear = (
+                linear
+                + grid[design.indices[:, corner]] * design.weights[:, corner, None]
+            )
+    else:
+        linear = jnp.matmul(design, coefficients.T, precision=jax.lax.Precision.HIGHEST)
+    return jnp.clip(jnp.exp(linear), min=RATE_EPS_HZ, max=None)
 
 
 @jax.jit
@@ -819,6 +899,142 @@ class EigenmodeBasis:
     def __post_init__(self) -> None:
         object.__setattr__(self, "modes", _read_only_copy(self.modes))
 
+    def grid_values(self) -> np.ndarray:
+        """Basis values on the environment's full place grid.
+
+        Returns
+        -------
+        values : np.ndarray, shape (n_grid_bins, n_columns)
+            The modes at the interior bins, in full flat-bin order; zero at
+            the other bins.
+        """
+        _, node_order, _ = environment_graph(self.environment)
+        n_grid_bins = np.asarray(self.environment.is_track_interior_).size
+        values = np.zeros((n_grid_bins, self.modes.shape[1]))
+        values[node_order] = self.modes
+        return values
+
+    def device_grid_values(self, dtype: Any = None) -> jax.Array:
+        """``grid_values()`` as a JAX array, made once per float type.
+
+        The local likelihoods evaluate the basis for every electrode on every
+        call; this keeps them from rebuilding and copying the grid each time.
+
+        Parameters
+        ----------
+        dtype : dtype, optional
+            Float type; JAX's default float type by default.
+
+        Returns
+        -------
+        values : jax.Array, shape (n_grid_bins, n_columns)
+        """
+        values = self._device_grid_values.get(dtype)
+        if values is None:
+            values = jnp.asarray(self.grid_values(), dtype=dtype)
+            self._device_grid_values[dtype] = values
+        return values
+
+    @cached_property
+    def _device_grid_values(self) -> dict[Any, jax.Array]:
+        """``device_grid_values`` by float type; not pickled."""
+        return {}
+
+    @cached_property
+    def _stencil_verdicts(self) -> dict[tuple[int, ...], bool]:
+        """Whether each interpolation stencil seen so far is interior and connected.
+
+        Filled by ``interpolation_stencil``; not pickled.
+        """
+        return {}
+
+    def __getstate__(self) -> dict[str, Any]:
+        """Pickle without the device grid values or stencil verdicts."""
+        state = dict(self.__dict__)
+        state.pop("_device_grid_values", None)
+        state.pop("_stencil_verdicts", None)
+        return state
+
+    def interpolation_stencil(
+        self, position: ArrayLike
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Grid bins and weights whose weighted sum is the basis at each position.
+
+        The basis at a position is ``sum_c weights[:, c] * values[indices[:, c]]``
+        with ``values = grid_values()``, summed in column order. A position
+        whose interpolation stencil is interior and connected takes the
+        multilinear interpolation weights of its grid cell's corners, as
+        ``scipy.interpolate.interpn``; any other position takes weight one on
+        its nearest interior bin (column 0) and zero on the others. Any
+        linear function of the basis, such as rate maps, is then evaluated
+        once per grid bin and combined with these weights.
+
+        Parameters
+        ----------
+        position : array_like, shape (n_positions, n_position_dims)
+            Positions in the environment's coordinates.
+
+        Returns
+        -------
+        indices : np.ndarray of int, shape (n_positions, 2**n_position_dims)
+            Full flat grid bins.
+        weights : np.ndarray, shape (n_positions, 2**n_position_dims)
+            NaN for a position with a NaN coordinate.
+        """
+        environment = self.environment
+        position = np.asarray(position, dtype=float)
+        position = position.reshape(
+            len(position), environment.place_bin_centers_.shape[1]
+        )
+        is_nan = np.any(np.isnan(position), axis=1)
+        position = np.where(is_nan[:, np.newaxis], 0.0, position)
+        _, node_order, _ = environment_graph(environment)
+        nearest = node_order[
+            scipy.spatial.cKDTree(environment.place_bin_centers_[node_order])
+            .query(position)[1]
+            .astype(np.int64)
+        ]
+        axes = _grid_axes(environment)
+        is_interior = np.asarray(environment.is_track_interior_, dtype=bool).ravel()
+        # Each dimension's lower grid node and fractional distance to the next,
+        # and the corners' weights as products in RegularGridInterpolator's
+        # order, so the interpolated basis is the one interpn returns.
+        lower, fraction = [], []
+        for dim, axis in enumerate(axes):
+            index = np.clip(
+                np.searchsorted(axis, position[:, dim], side="right") - 1,
+                0,
+                axis.size - 2,
+            )
+            lower.append(index)
+            fraction.append(
+                (position[:, dim] - axis[index]) / (axis[index + 1] - axis[index])
+            )
+        indices, weights = [], []
+        for corner in itertools.product(
+            *[((i, 1 - y), (i + 1, y)) for i, y in zip(lower, fraction, strict=True)]
+        ):
+            corner_indices, corner_weights = zip(*corner, strict=True)
+            weight = np.ones(len(position))
+            for factor in corner_weights:
+                weight = weight * factor
+            indices.append(
+                np.ravel_multi_index(corner_indices, [axis.size for axis in axes])
+            )
+            weights.append(weight)
+        use_interpolation = _linear_interpolation_safe_mask(
+            environment, position, is_interior, node_order, axes, self._stencil_verdicts
+        )[:, np.newaxis]
+        on_nearest = (np.arange(len(indices)) == 0).astype(float)
+        stencil_indices = np.where(
+            use_interpolation, np.stack(indices, axis=1), nearest[:, np.newaxis]
+        )
+        stencil_weights = np.where(
+            use_interpolation, np.stack(weights, axis=1), on_nearest[np.newaxis]
+        )
+        stencil_weights[is_nan] = np.nan
+        return stencil_indices, stencil_weights
+
     def design_matrix(self, position: ArrayLike) -> np.ndarray:
         """Evaluate the basis at positions.
 
@@ -832,39 +1048,64 @@ class EigenmodeBasis:
         design : np.ndarray, shape (n_positions, n_columns)
             Rows with a NaN position are NaN.
         """
-        environment = self.environment
-        position = np.asarray(position, dtype=float)
-        position = position.reshape(
-            len(position), environment.place_bin_centers_.shape[1]
-        )
-        is_nan = np.any(np.isnan(position), axis=1)
-        position = np.where(is_nan[:, np.newaxis], 0.0, position)
-        _, node_order, _ = environment_graph(environment)
-        nearest = (
-            scipy.spatial.cKDTree(environment.place_bin_centers_[node_order])
-            .query(position)[1]
-            .astype(np.int64)
-        )
-        design = self.modes[nearest]
+        indices, weights = self.interpolation_stencil(position)
+        return combine_stencil(self.grid_values(), indices, weights)
 
-        axes = _grid_axes(environment)
-        is_interior = np.asarray(environment.is_track_interior_, dtype=bool).ravel()
-        full_grid = np.zeros((is_interior.size, self.modes.shape[1]))
-        full_grid[node_order] = self.modes
-        interpolated = scipy.interpolate.interpn(
-            axes,
-            full_grid.reshape(*[axis.size for axis in axes], -1),
-            position,
-            method="linear",
-            bounds_error=False,
-            fill_value=np.nan,
-        )
-        use_interpolation = _linear_interpolation_safe_mask(
-            environment, position, is_interior, node_order, axes
-        ) & np.all(np.isfinite(interpolated), axis=1)
-        design = np.where(use_interpolation[:, np.newaxis], interpolated, design)
-        design[is_nan] = np.nan
-        return np.asarray(design, dtype=np.float64)
+
+def combine_stencil(
+    grid_values: np.ndarray, indices: np.ndarray, weights: np.ndarray
+) -> np.ndarray:
+    """Weighted sum of grid rows at each position's stencil.
+
+    Parameters
+    ----------
+    grid_values : np.ndarray, shape (n_grid_bins, n_columns)
+        Values at the full grid bins, such as ``EigenmodeBasis.grid_values()``
+        or a linear function of it.
+    indices : np.ndarray of int, shape (n_positions, n_corners)
+        Grid bins of each position's stencil, from
+        ``EigenmodeBasis.interpolation_stencil``.
+    weights : np.ndarray, shape (n_positions, n_corners)
+        Their weights, from ``EigenmodeBasis.interpolation_stencil``.
+
+    Returns
+    -------
+    values : np.ndarray, shape (n_positions, n_columns)
+        ``sum_c weights[:, c] * grid_values[indices[:, c]]``, summed in
+        corner order from zero.
+    """
+    values = np.zeros((len(indices), grid_values.shape[1]))
+    for corner in range(indices.shape[1]):
+        values = values + grid_values[indices[:, corner]] * weights[:, corner, None]
+    return values
+
+
+def _eigenmode_eigenbasis(
+    environment: Environment, n_columns: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the cached Laplacian eigenbasis an ``n_columns`` eigenmode basis uses.
+
+    ``cached_eigenbasis`` keeps every connected component's null mode, so it
+    needs at least as many modes as components.
+
+    Parameters
+    ----------
+    environment : Environment
+        A fitted environment without a track graph.
+    n_columns : int
+        Number of basis columns, the intercept included; at most the number of
+        interior bins.
+
+    Returns
+    -------
+    eigenvalues : np.ndarray, shape (n_modes,)
+        Ascending Laplacian eigenvalues, ``n_modes >= n_columns``.
+    eigenvectors : np.ndarray, shape (n_interior, n_modes)
+        Orthonormal eigenvectors of the symmetric Laplacian.
+    """
+    return cached_eigenbasis(
+        environment, max(n_columns, n_connected_components(environment))
+    )
 
 
 def make_eigenmode_basis(environment: Environment, n_columns: int) -> EigenmodeBasis:
@@ -884,11 +1125,7 @@ def make_eigenmode_basis(environment: Environment, n_columns: int) -> EigenmodeB
     """
     _, node_order, bin_sizes = environment_graph(environment)
     n_columns = min(n_columns, node_order.shape[0])
-    # cached_eigenbasis keeps every connected component's null mode, so it
-    # needs at least as many modes as components.
-    _, eigenvectors = cached_eigenbasis(
-        environment, max(n_columns, n_connected_components(environment))
-    )
+    _, eigenvectors = _eigenmode_eigenbasis(environment, n_columns)
     # As in sorted_spikes_mrf: sqrt(max(m) / m) * q makes the null mode a
     # constant log-rate. The smallest mode is a null mode; the intercept takes
     # its place, which leaves the span unchanged (the constant is in the null
@@ -1158,6 +1395,18 @@ def make_spline_predict_matrix(
 GLM_LOG_RATE_PRIOR_STD = 2.0
 
 
+def _validate_log_rate_prior_std(log_rate_prior_std: float) -> None:
+    """Refuse a log-rate prior SD that is not positive and finite."""
+    if not (np.isfinite(log_rate_prior_std) and log_rate_prior_std > 0):
+        msg = "log_rate_prior_std must be a positive, finite standard deviation"
+        raise ValidationError(
+            msg,
+            expected="a float > 0 (nats of log-rate)",
+            got=repr(log_rate_prior_std),
+            hint=f"The default is {GLM_LOG_RATE_PRIOR_STD}.",
+        )
+
+
 def log_rate_prior_l2_penalty(
     predict_matrix: np.ndarray, log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD
 ) -> float:
@@ -1188,19 +1437,50 @@ def log_rate_prior_l2_penalty(
         total log likelihood, as ``fit_poisson_regressions`` takes it; 0.0
         for an intercept-only basis.
     """
-    if not (np.isfinite(log_rate_prior_std) and log_rate_prior_std > 0):
-        msg = "log_rate_prior_std must be a positive, finite standard deviation"
-        raise ValidationError(
-            msg,
-            expected="a float > 0 (nats of log-rate)",
-            got=repr(log_rate_prior_std),
-            hint=f"The default is {GLM_LOG_RATE_PRIOR_STD}.",
-        )
+    _validate_log_rate_prior_std(log_rate_prior_std)
     spline = np.asarray(predict_matrix, dtype=np.float64)[:, 1:]
     if spline.shape[1] == 0:
         return 0.0
     mean_squared_norm = float(np.mean(np.sum(spline**2, axis=1)))
     return mean_squared_norm / (2.0 * log_rate_prior_std**2)
+
+
+def _validate_penalty_matrix(
+    penalty_matrix: np.ndarray | jax.Array, n_coefficients: int
+) -> np.ndarray:
+    """Validate a symmetric positive semidefinite quadratic penalty matrix."""
+    mat = np.asarray(penalty_matrix, dtype=np.float64)
+    if mat.ndim != 2 or mat.shape != (n_coefficients, n_coefficients):
+        msg = "penalty_matrix must have shape (n_coefficients, n_coefficients)"
+        raise ValidationError(
+            msg,
+            expected=f"shape ({n_coefficients}, {n_coefficients})",
+            got=f"shape {mat.shape}",
+        )
+    if not np.all(np.isfinite(mat)):
+        msg = "penalty_matrix must contain only finite values"
+        raise ValidationError(
+            msg, expected="all finite entries", got="non-finite values"
+        )
+    if not np.allclose(mat, mat.T, rtol=1e-6, atol=1e-10):
+        msg = "penalty_matrix must be symmetric"
+        raise ValidationError(
+            msg,
+            expected="symmetric matrix (P == P.T)",
+            got=f"max |P - P.T| = {float(np.max(np.abs(mat - mat.T))):.3e}",
+        )
+    sym = 0.5 * (mat + mat.T)
+    if n_coefficients > 0:
+        min_eig = float(np.linalg.eigvalsh(sym)[0])
+        scale = max(1.0, float(np.max(np.abs(sym))))
+        if min_eig < -1e-10 * scale:
+            msg = "penalty_matrix must be positive semidefinite"
+            raise ValidationError(
+                msg,
+                expected="all eigenvalues >= 0",
+                got=f"minimum eigenvalue {min_eig:.3e}",
+            )
+    return sym
 
 
 # Gradient inf-norm above which a fit is treated as genuinely non-converged.
@@ -1212,8 +1492,73 @@ GLM_CONVERGENCE_GRAD_TOL = 1e-3
 GLM_GRADIENT_TOL = 1e-5
 GLM_MAX_NEWTON_STEPS = 50
 _GLM_MAX_STEP_HALVINGS = 30
-# Bounds the per-block (n_cells, block_rows, n_coefficients) Hessian product.
+# Bounds the (n_cells, block_rows) rate blocks of the data and gradient sums
+# (sized for n_coefficients columns), and the per-chunk sums, per-block
+# coefficient products and rate blocks of the Hessian sums.
 _GLM_BLOCK_BYTES = 256 * 2**20
+# Bounds the float64 (n_cells, n_coefficients, n_coefficients) Hessians of one
+# chunk of the device Newton solve.
+_GLM_SOLVE_CHUNK_BYTES = 256 * 2**20
+
+
+def _float64_context() -> AbstractContextManager[Any]:
+    """Context in which JAX arrays and computations may be float64.
+
+    ``jax.enable_x64`` from JAX 0.8 on, ``jax.experimental.enable_x64`` before.
+    """
+    enable_x64 = getattr(jax, "enable_x64", None)
+    if enable_x64 is not None:
+        return cast(AbstractContextManager[Any], enable_x64(True))  # noqa: FBT003
+    return cast(
+        AbstractContextManager[Any],
+        importlib.import_module("jax.experimental").enable_x64(),
+    )
+
+
+def _solves_on_device(array: jax.Array) -> bool:
+    """Whether ``fit_poisson_regressions`` solves its Newton systems on the device.
+
+    On an accelerator, which then keeps the Hessians; on the CPU the host
+    solve is the same computation without the float64 device context.
+    """
+    return any(device.platform != "cpu" for device in array.devices())
+
+
+@jax.jit
+def _newton_directions_float64(
+    data_hessian: jax.Array,
+    cells: jax.Array,
+    gradient: jax.Array,
+    penalty_hessian: jax.Array,
+    weight_sum: jax.Array,
+) -> jax.Array:
+    """Newton directions of some cells, solved in float64 on the device.
+
+    Call inside ``_float64_context()``. The penalized Hessian is assembled
+    exactly as ``fit_poisson_regressions`` does on the host.
+
+    Parameters
+    ----------
+    data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+        float32 negated Hessian of the data term, from ``_poisson_regression_sums``.
+    cells : jax.Array, shape (n_chunk,)
+        Cells to solve.
+    gradient : jax.Array, shape (n_chunk, n_coefficients)
+        float64 gradient of each of those cells' loss, per unit of total weight.
+    penalty_hessian : jax.Array, shape (n_coefficients, n_coefficients)
+        float64 Hessian of the coefficient penalty, ``2 P``: ``2 * l2_penalty``
+        on the diagonal but for the intercept, or twice the penalty matrix.
+    weight_sum : jax.Array, shape ()
+        float64 total weight the loss is divided by.
+
+    Returns
+    -------
+    direction : jax.Array, shape (n_chunk, n_coefficients)
+        float64 ``-hessian^-1 @ gradient`` of each cell; not finite where the
+        Hessian is singular.
+    """
+    hessian = (data_hessian[cells].astype(jnp.float64) + penalty_hessian) / weight_sum
+    return cast(jax.Array, -jnp.linalg.solve(hessian, gradient[..., None])[..., 0])
 
 
 @partial(jax.jit, static_argnames=("block_rows",))
@@ -1225,8 +1570,8 @@ def _poisson_regression_sums(
     rate_floor: float | jax.Array,
     *,
     block_rows: int,
-) -> tuple[jax.Array, jax.Array, jax.Array]:
-    """Per-cell sums over rows of the Poisson data term and its derivatives.
+) -> tuple[jax.Array, jax.Array]:
+    """Per-cell sums over rows of the Poisson data term and its gradient.
 
     Parameters
     ----------
@@ -1251,16 +1596,13 @@ def _poisson_regression_sums(
         ``rate = max(exp(design_matrix @ coefficients), rate_floor)``.
     gradient : jax.Array, shape (n_cells, n_coefficients)
         Gradient of the data term.
-    hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
-        ``sum_i weights_i * rate_i * x_i x_i^T`` over unfloored rows, the
-        negated Hessian of the data term.
     """
     highest = jax.lax.Precision.HIGHEST
     n_cells, n_coefficients = coefficients.shape
 
     def add_block(
-        block: jax.Array, sums: tuple[jax.Array, jax.Array, jax.Array]
-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        block: jax.Array, sums: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
         start = block * block_rows
         X = jax.lax.dynamic_slice_in_dim(design_matrix, start, block_rows)
         y = jax.lax.dynamic_slice_in_dim(spikes, start, block_rows, axis=1)
@@ -1270,23 +1612,109 @@ def _poisson_regression_sums(
         rate = jnp.where(above_floor, unfloored, rate_floor)
         data = jnp.sum(jax.scipy.special.xlogy(y, rate) - w * rate, axis=1)
         residual = jnp.where(above_floor, y - w * rate, 0.0)
-        curvature = jnp.where(above_floor, w * rate, 0.0)
         return (
             sums[0] + data,
             sums[1] + jnp.matmul(residual, X, precision=highest),
-            sums[2] + jnp.einsum("cb,bp,bq->cpq", curvature, X, X, precision=highest),
         )
 
     dtype = design_matrix.dtype
-    sums = (
-        jnp.zeros(n_cells, dtype),
-        jnp.zeros((n_cells, n_coefficients), dtype),
-        jnp.zeros((n_cells, n_coefficients, n_coefficients), dtype),
-    )
     return cast(
-        tuple[jax.Array, jax.Array, jax.Array],
-        jax.lax.fori_loop(0, design_matrix.shape[0] // block_rows, add_block, sums),
+        tuple[jax.Array, jax.Array],
+        jax.lax.fori_loop(
+            0,
+            design_matrix.shape[0] // block_rows,
+            add_block,
+            (jnp.zeros(n_cells, dtype), jnp.zeros((n_cells, n_coefficients), dtype)),
+        ),
     )
+
+
+@partial(jax.jit, static_argnames=("cells_per_chunk", "block_rows"))
+def _poisson_hessian_sums(
+    design_matrix: jax.Array,
+    weights: jax.Array,
+    coefficients: jax.Array,
+    rate_floor: float | jax.Array,
+    *,
+    cells_per_chunk: int,
+    block_rows: int,
+) -> jax.Array:
+    """Per-cell negated Hessian of the Poisson data term.
+
+    The Hessian is symmetric, so only its distinct entries are summed: for
+    each block of rows, one matrix product of the cells' curvatures with the
+    rows' coefficient products ``x_p x_q`` (``p <= q``), accumulated over the
+    blocks. Summing per block also keeps the float32 rounding of long row
+    sums down.
+
+    Parameters
+    ----------
+    design_matrix : jax.Array, shape (n_rows, n_coefficients)
+        Padding rows have zero weight.
+    weights : jax.Array, shape (n_rows,)
+        Exposure of each row, which multiplies the rate.
+    coefficients : jax.Array, shape (n_cells, n_coefficients)
+        GLM coefficients of each cell; ``n_cells`` is a multiple of
+        ``cells_per_chunk``.
+    rate_floor : float
+        Lower bound applied to the rate ``exp(design_matrix @ coefficients)``.
+    cells_per_chunk : int
+        Number of cells summed together.
+    block_rows : int
+        Rows per block; the last block may be shorter.
+
+    Returns
+    -------
+    hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+        ``sum_i weights_i * rate_i * x_i x_i^T`` over unfloored rows.
+    """
+    highest = jax.lax.Precision.HIGHEST
+    n_cells, n_coefficients = coefficients.shape
+    n_rows = design_matrix.shape[0]
+    first, second = np.triu_indices(n_coefficients)
+    pair_index = np.empty((n_coefficients, n_coefficients), dtype=np.int32)
+    pair_index[first, second] = np.arange(first.size)
+    pair_index[second, first] = np.arange(first.size)
+
+    def block_sums(
+        chunk_coefficients: jax.Array, design: jax.Array, exposure: jax.Array
+    ) -> jax.Array:
+        unfloored = jnp.exp(jnp.matmul(chunk_coefficients, design.T, precision=highest))
+        curvature = jnp.where(unfloored > rate_floor, exposure * unfloored, 0.0)
+        return jnp.matmul(
+            curvature, design[:, first] * design[:, second], precision=highest
+        )
+
+    def chunk_sums(chunk_coefficients: jax.Array) -> jax.Array:
+        def add_block(block: jax.Array, total: jax.Array) -> jax.Array:
+            start = block * block_rows
+            return total + block_sums(
+                chunk_coefficients,
+                jax.lax.dynamic_slice_in_dim(design_matrix, start, block_rows),
+                jax.lax.dynamic_slice_in_dim(weights, start, block_rows),
+            )
+
+        n_blocks = n_rows // block_rows
+        total: jax.Array = jax.lax.fori_loop(
+            0,
+            n_blocks,
+            add_block,
+            jnp.zeros((chunk_coefficients.shape[0], first.size), design_matrix.dtype),
+        )
+        if n_blocks * block_rows < n_rows:
+            total = total + block_sums(
+                chunk_coefficients,
+                design_matrix[n_blocks * block_rows :],
+                weights[n_blocks * block_rows :],
+            )
+        return total[:, pair_index]
+
+    return cast(
+        jax.Array,
+        jax.lax.map(
+            chunk_sums, coefficients.reshape(-1, cells_per_chunk, n_coefficients)
+        ),
+    ).reshape(n_cells, n_coefficients, n_coefficients)
 
 
 @partial(jax.jit, static_argnames=("block_rows",))
@@ -1374,12 +1802,129 @@ def _poisson_data_change_sums(
     )
 
 
+def _row_blocks(
+    design_matrix: np.ndarray, spikes: np.ndarray, weights: np.ndarray
+) -> tuple[jax.Array, jax.Array, jax.Array, int]:
+    """Pad the rows to whole blocks for ``_poisson_regression_sums``.
+
+    Parameters
+    ----------
+    design_matrix : np.ndarray, shape (n_time, n_coefficients)
+        float32 design.
+    spikes : np.ndarray, shape (n_cells, n_time)
+        float32 event mass per row and cell.
+    weights : np.ndarray, shape (n_time,)
+        float32 exposure per row.
+
+    Returns
+    -------
+    design : jax.Array, shape (n_padded, n_coefficients)
+    counts : jax.Array, shape (n_cells, n_padded)
+    exposure : jax.Array, shape (n_padded,)
+        The inputs with zero padding rows.
+    block_rows : int
+        Rows per block; bounds the per-block products.
+    """
+    n_cells = spikes.shape[0]
+    n_time, n_coefficients = design_matrix.shape
+    block_rows = int(
+        np.clip(_GLM_BLOCK_BYTES // (4 * max(n_cells, 1) * n_coefficients), 1, n_time)
+    )
+    n_padded = -(-n_time // block_rows) * block_rows
+    padding = n_padded - n_time
+    design = jnp.asarray(np.pad(design_matrix, ((0, padding), (0, 0))))
+    counts = jnp.asarray(np.pad(spikes, ((0, 0), (0, padding))))
+    exposure = jnp.asarray(np.pad(weights, (0, padding)))
+    return design, counts, exposure, block_rows
+
+
+def _hessian_layout(n_cells: int, n_rows: int, n_coefficients: int) -> tuple[int, int]:
+    """Cells per chunk and rows per block of ``_poisson_hessian_sums``.
+
+    Bounds each chunk's ``(n_chunk, n_pairs)`` sums, each block's
+    ``(block_rows, n_pairs)`` coefficient products and each chunk's
+    ``(n_chunk, block_rows)`` rates, ``n_pairs`` being the Hessian's distinct
+    entries. The chunks are as equal as the bound allows, so few padded cells
+    are summed.
+    """
+    n_pairs = n_coefficients * (n_coefficients + 1) // 2
+    largest_chunk = int(np.clip(_GLM_BLOCK_BYTES // (4 * n_pairs), 1, n_cells))
+    cells_per_chunk = -(-n_cells // -(-n_cells // largest_chunk))
+    block_rows = int(
+        np.clip(_GLM_BLOCK_BYTES // (4 * max(n_pairs, cells_per_chunk)), 1, n_rows)
+    )
+    return cells_per_chunk, block_rows
+
+
+def poisson_log_likelihood_and_hessian(
+    design_matrix: np.ndarray | jax.Array,
+    spikes: np.ndarray,
+    weights: np.ndarray,
+    coefficients: np.ndarray | jax.Array,
+    rate_floor: float = EPS,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Each cell's Poisson log likelihood and its negated Hessian.
+
+    The data term and curvature ``fit_poisson_regressions`` optimizes, at
+    ``coefficients``, summed over rows on the device in float32.
+
+    Parameters
+    ----------
+    design_matrix : np.ndarray, shape (n_time, n_coefficients)
+        Design matrix shared by all cells.
+    spikes : np.ndarray, shape (n_cells, n_time)
+        Event mass per row and cell.
+    weights : np.ndarray, shape (n_time,)
+        Per-row exposure weight.
+    coefficients : np.ndarray, shape (n_cells, n_coefficients)
+        Coefficients of each cell.
+    rate_floor : float, optional
+        Lower bound on the rate, by default ``EPS``.
+
+    Returns
+    -------
+    log_likelihood : np.ndarray, shape (n_cells,)
+        ``sum_i [spikes_i * log(rate_i) - weights_i * rate_i]``, in float64.
+    hessian : np.ndarray, shape (n_cells, n_coefficients, n_coefficients)
+        ``sum_i weights_i * rate_i * x_i x_i^T`` over rows above the floor,
+        in float64.
+    """
+    spikes = np.asarray(spikes, dtype=np.float32)
+    n_cells = spikes.shape[0]
+    design, counts, exposure, block_rows = _row_blocks(
+        np.asarray(design_matrix, dtype=np.float32),
+        spikes,
+        np.asarray(weights, dtype=np.float32),
+    )
+    cells_per_chunk, hessian_rows = _hessian_layout(n_cells, *design.shape)
+    padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
+    device_coefficients = jnp.asarray(coefficients, dtype=jnp.float32)
+    data, _ = _poisson_regression_sums(
+        design,
+        counts,
+        exposure,
+        device_coefficients,
+        rate_floor,
+        block_rows=block_rows,
+    )
+    hessian = _poisson_hessian_sums(
+        design,
+        exposure,
+        jnp.pad(device_coefficients, ((0, padded_cells - n_cells), (0, 0))),
+        rate_floor,
+        cells_per_chunk=cells_per_chunk,
+        block_rows=hessian_rows,
+    )[:n_cells]
+    return np.asarray(data, dtype=np.float64), np.asarray(hessian, dtype=np.float64)
+
+
 def fit_poisson_regressions(
     design_matrix: np.ndarray | jax.Array,
     spikes: np.ndarray,
     weights: np.ndarray,
     l2_penalty: float = 1e-7,
     *,
+    penalty_matrix: np.ndarray | None = None,
     rate_floor: float = EPS,
     initial_coefficients: np.ndarray | jax.Array | None = None,
     max_steps: int | None = None,
@@ -1388,18 +1933,24 @@ def fit_poisson_regressions(
     """Fit weighted Poisson regressions for many cells sharing one design.
 
     Each cell maximizes its total log likelihood ``sum_i [spikes_i *
-    log(lambda_i) - weights_i * lambda_i]`` minus ``l2_penalty`` times the sum
-    of its squared non-intercept coefficients, with ``lambda =
+    log(lambda_i) - weights_i * lambda_i]`` minus its quadratic coefficient
+    penalty — either ``l2_penalty`` times the sum of squared non-intercept
+    coefficients (when ``penalty_matrix`` is None) or ``beta^T penalty_matrix
+    beta`` (when ``penalty_matrix`` is given) — with ``lambda =
     max(exp(design_matrix @ coefficients), rate_floor)``. This is the
-    posterior mode under independent ``Normal(0, 1 / (2 * l2_penalty))``
-    priors on those coefficients, so the prior's weight against the data does
-    not grow with the exposure. The event and exposure terms are weighted
-    separately: ``spikes`` already carries each event's weight, so it is not
-    multiplied by ``weights`` again.
+    posterior mode under a Gaussian prior with density proportional to
+    ``exp(-beta^T P beta)``, ``P`` the penalty matrix (``l2_penalty`` on the
+    diagonal but for the intercept, or ``penalty_matrix``); the prior is flat,
+    and so improper, along the directions ``P`` does not penalize, such as the
+    intercept. The prior's weight against the data does not grow with the
+    exposure. The event
+    and exposure terms are weighted separately: ``spikes`` already carries each
+    event's weight, so it is not multiplied by ``weights`` again.
 
     All cells take damped Newton steps together. The sums over rows run
     compiled on the device in row blocks; each cell's small Newton system is
-    solved in float64 on the host, so basis functions with almost no weighted
+    solved in float64 (on an accelerator, there, so the Hessians never leave
+    it; on the CPU, by NumPy), so basis functions with almost no weighted
     support are not moved by float32 rounding. The optimizer works on the
     penalized objective divided by ``sum(weights)``, so the gradient
     tolerances are per second of exposure. A cell stops once that gradient's
@@ -1427,7 +1978,11 @@ def fit_poisson_regressions(
     l2_penalty : float, optional
         Penalty on the sum of squared non-intercept coefficients, in nats
         against the total log likelihood (not per second of exposure), by
-        default 1e-7.
+        default 1e-7. Ignored when ``penalty_matrix`` is given.
+    penalty_matrix : np.ndarray, shape (n_coefficients, n_coefficients), optional
+        Symmetric positive semidefinite quadratic penalty matrix ``P`` for the
+        penalty ``beta^T P beta`` against the total log likelihood, by default
+        None (uses ``l2_penalty`` on non-intercept coefficients).
     rate_floor : float, optional
         Lower bound on the fitted rate, by default ``EPS``.
     initial_coefficients : np.ndarray or jax.Array, shape (n_cells, n_coefficients), optional
@@ -1446,11 +2001,47 @@ def fit_poisson_regressions(
     coefficients : jax.Array, shape (n_cells, n_coefficients)
         Fitted coefficients of each cell.
     """
+    return _fit_poisson_regressions(
+        design_matrix,
+        spikes,
+        weights,
+        l2_penalty,
+        penalty_matrix=(
+            None
+            if penalty_matrix is None
+            else _validate_penalty_matrix(penalty_matrix, np.shape(design_matrix)[1])
+        ),
+        rate_floor=rate_floor,
+        initial_coefficients=initial_coefficients,
+        max_steps=max_steps,
+        warn_on_nonconvergence=warn_on_nonconvergence,
+    )
+
+
+def _fit_poisson_regressions(
+    design_matrix: np.ndarray | jax.Array,
+    spikes: np.ndarray,
+    weights: np.ndarray,
+    l2_penalty: float,
+    *,
+    penalty_matrix: np.ndarray | None,
+    rate_floor: float,
+    initial_coefficients: np.ndarray | jax.Array | None,
+    max_steps: int | None,
+    warn_on_nonconvergence: bool,
+) -> jax.Array:
+    """Fit as ``fit_poisson_regressions``, with ``penalty_matrix`` already checked.
+
+    ``penalty_matrix`` is None or a matrix ``_validate_penalty_matrix``
+    returned, so repeated fits on one penalty (generalized-EM M-steps) check
+    it once. See ``fit_poisson_regressions`` for the arguments and result.
+    """
     design_matrix = np.asarray(design_matrix, dtype=np.float32)
     spikes = np.asarray(spikes, dtype=np.float32)
     weights = np.asarray(weights, dtype=np.float32)
     n_cells = spikes.shape[0]
-    n_time, n_coefficients = design_matrix.shape
+    n_coefficients = design_matrix.shape[1]
+    penalty_mat = penalty_matrix
 
     # Zero total exposure means no training coverage at all, so the rate is
     # unidentified and ``sum(spikes) / sum(weights)`` is 0/0. Return an
@@ -1458,7 +2049,9 @@ def fit_poisson_regressions(
     # with real exposure but no spikes gets from the initial condition below.
     # A small-but-positive exposure (a low-mass EM update) still fits normally.
     total_exposure = float(np.sum(weights, dtype=np.float64))
-    if total_exposure <= 0.0:
+    # Nothing to fit: no exposure, or no cell (a prepared basis keeps its
+    # exposure when no rate map is fit on it).
+    if total_exposure <= 0.0 or n_cells == 0:
         coefficients = np.zeros((n_cells, n_coefficients))
         coefficients[:, 0] = np.log(rate_floor)
         return jnp.asarray(coefficients)
@@ -1484,26 +2077,26 @@ def fit_poisson_regressions(
             raise ValidationError(msg)
         coefficients = init.astype(np.float32).astype(np.float64)
 
-    block_rows = int(
-        np.clip(_GLM_BLOCK_BYTES // (4 * max(n_cells, 1) * n_coefficients), 1, n_time)
-    )
-    n_padded = -(-n_time // block_rows) * block_rows
-    padding = n_padded - n_time
-    design = jnp.asarray(np.pad(design_matrix, ((0, padding), (0, 0))))
-    counts = jnp.asarray(np.pad(spikes, ((0, 0), (0, padding))))
-    exposure = jnp.asarray(np.pad(weights, (0, padding)))
+    design, counts, exposure, block_rows = _row_blocks(design_matrix, spikes, weights)
+    cells_per_chunk, hessian_rows = _hessian_layout(n_cells, *design.shape)
+    padded_cells = -(-n_cells // cells_per_chunk) * cells_per_chunk
     penalized = np.ones(n_coefficients)
     penalized[0] = 0.0
+    diagonal = np.arange(n_coefficients)
+    on_accelerator = _solves_on_device(design)
+    singular_cells: set[int] = set()
 
     def evaluate(
-        coefficients: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        coefficients: np.ndarray, *, with_hessian: bool = True
+    ) -> tuple[np.ndarray, np.ndarray, jax.Array | None]:
         """Evaluate the penalized negative log likelihood and its derivatives.
 
         Parameters
         ----------
         coefficients : np.ndarray, shape (n_cells, n_coefficients)
             Coefficients at which to evaluate.
+        with_hessian : bool, optional
+            Whether to compute the Hessian, by default True.
 
         Returns
         -------
@@ -1511,31 +2104,172 @@ def fit_poisson_regressions(
             Penalized negative log likelihood per unit of total weight.
         gradient : np.ndarray, shape (n_cells, n_coefficients)
             Its gradient, per unit of total weight.
-        hessian : np.ndarray, shape (n_cells, n_coefficients, n_coefficients)
-            Its Hessian, per unit of total weight.
+        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients), or None
+            float32 negated Hessian of the data term, left on the device
+            (``newton_directions`` adds the penalty and scales it); None
+            without ``with_hessian``.
         """
-        data, data_gradient, data_hessian = (
-            np.asarray(value, dtype=np.float64)
-            for value in _poisson_regression_sums(
+        device_coefficients = jnp.asarray(coefficients, dtype=jnp.float32)
+        data, data_gradient = _poisson_regression_sums(
+            design,
+            counts,
+            exposure,
+            device_coefficients,
+            rate_floor,
+            block_rows=block_rows,
+        )
+        data_hessian = (
+            _poisson_hessian_sums(
                 design,
-                counts,
                 exposure,
-                jnp.asarray(coefficients, dtype=jnp.float32),
+                jnp.pad(device_coefficients, ((0, padded_cells - n_cells), (0, 0))),
                 rate_floor,
-                block_rows=block_rows,
-            )
+                cells_per_chunk=cells_per_chunk,
+                block_rows=hessian_rows,
+            )[:n_cells]
+            if with_hessian
+            else None
         )
         # The penalty is on the total log likelihood, so its weight against the
         # data does not grow with the exposure. Dividing both by the exposure
         # keeps the gradient tolerances per second of exposure.
-        loss = (
-            -data + l2_penalty * np.sum(penalized * coefficients**2, axis=1)
-        ) / weight_sum
-        gradient = (
-            -data_gradient + 2 * l2_penalty * penalized * coefficients
-        ) / weight_sum
-        hessian = (data_hessian + 2 * l2_penalty * np.diag(penalized)) / weight_sum
-        return loss, gradient, hessian
+        data = np.asarray(data, dtype=np.float64)
+        data_gradient = np.asarray(data_gradient, dtype=np.float64)
+        if penalty_mat is None:
+            loss = (
+                -data + l2_penalty * np.sum(penalized * coefficients**2, axis=1)
+            ) / weight_sum
+            gradient = (
+                -data_gradient + 2 * l2_penalty * penalized * coefficients
+            ) / weight_sum
+        else:
+            p_coef = coefficients @ penalty_mat
+            loss = (-data + np.sum(coefficients * p_coef, axis=1)) / weight_sum
+            gradient = (-data_gradient + 2.0 * p_coef) / weight_sum
+        return loss, gradient, data_hessian
+
+    def host_hessian(data_hessian: jax.Array, cells: np.ndarray) -> np.ndarray:
+        """Penalized Hessian of some cells, per unit of total weight, on the host.
+
+        Parameters
+        ----------
+        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+            Negated Hessian of the data term, as ``evaluate`` returns it.
+        cells : np.ndarray, shape (n_chosen,)
+            Cells to assemble.
+
+        Returns
+        -------
+        hessian : np.ndarray, shape (n_chosen, n_coefficients, n_coefficients)
+        """
+        # In place: these are the fit's largest arrays, and the ridge
+        # touches only the diagonal.
+        hessian = np.asarray(
+            data_hessian if len(cells) == n_cells else data_hessian[cells],
+            dtype=np.float64,
+        )
+        if penalty_mat is None:
+            hessian[:, diagonal, diagonal] += 2 * l2_penalty * penalized
+        else:
+            hessian += 2.0 * penalty_mat
+        hessian /= weight_sum
+        return hessian
+
+    def host_directions(
+        data_hessian: jax.Array, gradient: np.ndarray, cells: np.ndarray
+    ) -> np.ndarray:
+        """Newton directions of some cells, solved in float64 on the host.
+
+        Parameters
+        ----------
+        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+            Negated Hessian of the data term, as ``evaluate`` returns it.
+        gradient : np.ndarray, shape (n_cells, n_coefficients)
+            Gradient of every cell's loss.
+        cells : np.ndarray, shape (n_chosen,)
+            Cells to solve.
+
+        Returns
+        -------
+        direction : np.ndarray, shape (n_chosen, n_coefficients)
+        """
+        hessian = host_hessian(data_hessian, cells)
+        try:
+            return cast(
+                np.ndarray,
+                -np.linalg.solve(hessian, gradient[cells][..., None])[..., 0],
+            )
+        except np.linalg.LinAlgError:
+            # Solve cell by cell so only the singular systems use least squares.
+            direction = np.empty((len(cells), n_coefficients))
+            for index, (cell, h, g) in enumerate(
+                zip(cells, hessian, gradient[cells], strict=True)
+            ):
+                try:
+                    direction[index] = -np.linalg.solve(h, g)
+                except np.linalg.LinAlgError:
+                    singular_cells.add(int(cell))
+                    direction[index] = -np.linalg.lstsq(h, g, rcond=None)[0]
+            return direction
+
+    def newton_directions(
+        data_hessian: jax.Array, gradient: np.ndarray, cells: np.ndarray
+    ) -> np.ndarray:
+        """Newton directions of some cells.
+
+        On an accelerator the Hessians stay on the device and are solved
+        there in float64, in chunks of a fixed size (one compiled solve),
+        so only the directions come back; a cell whose device solve is not
+        finite (a singular Hessian) is solved on the host instead, as on
+        the CPU, where every cell is.
+
+        Parameters
+        ----------
+        data_hessian : jax.Array, shape (n_cells, n_coefficients, n_coefficients)
+            Negated Hessian of the data term, as ``evaluate`` returns it.
+        gradient : np.ndarray, shape (n_cells, n_coefficients)
+            Gradient of every cell's loss.
+        cells : np.ndarray, shape (n_chosen,)
+            Cells to solve.
+
+        Returns
+        -------
+        direction : np.ndarray, shape (n_chosen, n_coefficients)
+        """
+        if not on_accelerator:
+            return host_directions(data_hessian, gradient, cells)
+        chunk = 1 << max(
+            int(np.log2(max(_GLM_SOLVE_CHUNK_BYTES // (8 * n_coefficients**2), 1))),
+            0,
+        )
+        chunk = min(chunk, 1 << int(np.ceil(np.log2(max(len(cells), 1)))))
+        n_padded_cells = -(-len(cells) // chunk) * chunk
+        padded_cells = np.pad(cells, (0, n_padded_cells - len(cells)), mode="edge")
+        with _float64_context():
+            penalty_hessian = jnp.asarray(
+                np.diag(2 * l2_penalty * penalized)
+                if penalty_mat is None
+                else 2.0 * penalty_mat
+            )
+            total = jnp.asarray(weight_sum, dtype=jnp.float64)
+            parts = [
+                _newton_directions_float64(
+                    data_hessian,
+                    jnp.asarray(padded_cells[start : start + chunk]),
+                    jnp.asarray(gradient[padded_cells[start : start + chunk]]),
+                    penalty_hessian,
+                    total,
+                )
+                for start in range(0, n_padded_cells, chunk)
+            ]
+            direction = np.concatenate([np.asarray(part) for part in parts])
+        direction = direction[: len(cells)]
+        unsolved = ~np.all(np.isfinite(direction), axis=1)
+        if np.any(unsolved):
+            direction[unsolved] = host_directions(
+                data_hessian, gradient, cells[unsolved]
+            )
+        return direction
 
     def loss_change(coefficients: np.ndarray, step: np.ndarray) -> np.ndarray:
         """Change of the loss from ``coefficients`` to ``coefficients + step``.
@@ -1570,15 +2304,21 @@ def fit_poisson_regressions(
             ),
             dtype=np.float64,
         )
-        penalty_change = l2_penalty * np.sum(
-            penalized * step * (2 * coefficients + step), axis=1
-        )
+        if penalty_mat is None:
+            penalty_change = l2_penalty * np.sum(
+                penalized * step * (2 * coefficients + step), axis=1
+            )
+        else:
+            penalty_change = np.sum(
+                step * ((2.0 * coefficients + step) @ penalty_mat), axis=1
+            )
         return cast(np.ndarray, (-data_change + penalty_change) / weight_sum)
 
-    loss, gradient, hessian = evaluate(coefficients)
-    active = np.ones(n_cells, dtype=bool)
-    singular_cells: set[int] = set()
     n_steps = GLM_MAX_NEWTON_STEPS if max_steps is None else max_steps
+    # A Hessian is summed only where a Newton step may follow: the last
+    # evaluation's would never be used.
+    loss, gradient, hessian = evaluate(coefficients, with_hessian=n_steps > 0)
+    active = np.ones(n_cells, dtype=bool)
     if initial_coefficients is not None and n_steps > 0:
         # Warm-starting a cell whose previous fit sat at the rate floor (e.g. a
         # zero-spike EM component with beta = [log(rate_floor), 0, ...]) places
@@ -1607,32 +2347,20 @@ def fit_poisson_regressions(
                 coefficients[do_reset] = cold_coefficients[do_reset]
                 loss[do_reset] = cold_loss[do_reset]
                 gradient[do_reset] = cold_grad[do_reset]
-                hessian[do_reset] = cold_hess[do_reset]
-    for _ in range(n_steps):
+                hessian = cast(
+                    jax.Array,
+                    jnp.where(jnp.asarray(do_reset)[:, None, None], cold_hess, hessian),
+                )
+    for step_index in range(n_steps):
         gradient_norm = np.max(np.abs(gradient), axis=1)
         active &= np.isfinite(loss) & (gradient_norm > GLM_GRADIENT_TOL)
         if not active.any():
             break
-        try:
-            direction = -np.linalg.solve(hessian[active], gradient[active][..., None])[
-                ..., 0
-            ]
-        except np.linalg.LinAlgError:
-            # Solve cell by cell so only the singular systems use least squares.
-            direction = np.empty((int(active.sum()), n_coefficients))
-            for index, (cell, h, g) in enumerate(
-                zip(
-                    np.flatnonzero(active),
-                    hessian[active],
-                    gradient[active],
-                    strict=True,
-                )
-            ):
-                try:
-                    direction[index] = -np.linalg.solve(h, g)
-                except np.linalg.LinAlgError:
-                    singular_cells.add(int(cell))
-                    direction[index] = -np.linalg.lstsq(h, g, rcond=None)[0]
+        direction = newton_directions(
+            cast(jax.Array, hessian),  # summed whenever a step remains
+            gradient,
+            np.flatnonzero(active),
+        )
         slope = np.sum(gradient[active] * direction, axis=1)
         step = np.ones(direction.shape[0])
         accepted = np.zeros(direction.shape[0], dtype=bool)
@@ -1660,7 +2388,9 @@ def fit_poisson_regressions(
             step[~accepted] *= 0.5
         # A cell no step can improve has reached the precision limit.
         active[np.flatnonzero(active)[~accepted]] = False
-        loss, gradient, hessian = evaluate(coefficients)
+        loss, gradient, hessian = evaluate(
+            coefficients, with_hessian=step_index + 1 < n_steps
+        )
 
     if singular_cells:
         cells = sorted(singular_cells)
@@ -1711,6 +2441,7 @@ def fit_poisson_regression(
     weights: np.ndarray,
     l2_penalty: float = 1e-7,
     *,
+    penalty_matrix: np.ndarray | None = None,
     rate_floor: float = EPS,
 ) -> jax.Array:
     """Fit a weighted Poisson regression model for one cell.
@@ -1728,7 +2459,11 @@ def fit_poisson_regression(
         Per-row exposure weight.
     l2_penalty : float, optional
         Penalty on the sum of squared non-intercept coefficients against the
-        total log likelihood, by default 1e-7.
+        total log likelihood, by default 1e-7. Ignored when ``penalty_matrix``
+        is given.
+    penalty_matrix : np.ndarray, shape (n_coefficients, n_coefficients), optional
+        Symmetric positive semidefinite quadratic penalty matrix ``P`` for the
+        penalty ``beta^T P beta``, by default None.
     rate_floor : float, optional
         Lower bound on the fitted rate, by default ``EPS``.
 
@@ -1742,6 +2477,7 @@ def fit_poisson_regression(
         np.asarray(spikes)[None],
         weights,
         l2_penalty,
+        penalty_matrix=penalty_matrix,
         rate_floor=rate_floor,
     )[0]
 
@@ -1757,6 +2493,8 @@ def fit_rate_maps(
     emission_knot_spacing: float,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     l2_penalty: float | None = None,
+    log_rate_smoothness_length: float | None = None,
+    log_rate_smoothness_std: float | None = None,
     n_maps: int | None = None,
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
@@ -1793,7 +2531,26 @@ def fit_rate_maps(
         given.
     l2_penalty : float, optional
         Penalty on the squared non-intercept coefficients, by default None
-        (derived from ``log_rate_prior_std``).
+        (derived from ``log_rate_prior_std``). Mutually exclusive with
+        ``log_rate_smoothness_length``.
+    log_rate_smoothness_length : float, optional
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each map's log-rate, added to the ridge the fit uses without it, by
+        default None (the ridge alone). The ridge, set by ``log_rate_prior_std``,
+        pulls a map toward its baseline where no data constrain it; the
+        Whittle-Matern term, with marginal SD ``log_rate_smoothness_std`` far from
+        walls, correlates the log-rate over about ``sqrt(8 nu) * ell``
+        (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8 ``ell`` in 2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        Dense on a spline basis
+        (:func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_smoothness_penalty`),
+        diagonal on the eigenmodes
+        (:func:`~non_local_detector.likelihoods.rate_map_prior.log_rate_prior_eigenmode_smoothness_penalty`).
+        Mutually exclusive with ``l2_penalty``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     n_maps : int, optional
         Number of rate maps; required when ``event_counts`` is callable.
     rate_map_basis : {"spline", "eigenmodes"}, optional
@@ -1813,7 +2570,18 @@ def fit_rate_maps(
     interior_rates : jax.Array, shape (n_interior_bins, n_maps)
         Floored rates in Hz at the interior bin centers.
     """
+    # Imported here: rate_map_prior imports the basis classes from this module.
+    from non_local_detector.likelihoods.rate_map_prior import (
+        rate_map_penalty_matrix,
+        validate_penalty_options,
+    )
+
     _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
+    validate_penalty_options(
+        l2_penalty,
+        log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
+    )
     # Define the spline on the environment, not on the tracking: interior bin
     # centers plus the physical edge extrema of each varying dimension, so the
     # natural-spline boundaries sit at the track ends. Bins the animal never
@@ -1899,10 +2667,6 @@ def fit_rate_maps(
     emission_predict_matrix = make_spline_predict_matrix(
         basis, interior_place_bin_centers
     )
-    if l2_penalty is None:
-        l2_penalty = log_rate_prior_l2_penalty(
-            np.asarray(emission_predict_matrix), log_rate_prior_std
-        )
     if fit_edges is None:
         emission_design_matrix = make_spline_predict_matrix(basis, fit_positions)
     else:
@@ -1911,13 +2675,35 @@ def fit_rate_maps(
         emission_design_matrix = jnp.asarray(
             cast(TrackGraphBasis, basis).design_matrix(fit_positions, edge=fit_edges)
         )
-    coefficients = fit_poisson_regressions(
-        emission_design_matrix,
-        event_counts,
-        exposure,
-        l2_penalty=l2_penalty,
-        rate_floor=RATE_EPS_HZ,
-    )
+    if log_rate_smoothness_length is not None:
+        penalty_matrix = rate_map_penalty_matrix(
+            basis,
+            environment,
+            np.asarray(emission_predict_matrix),
+            log_rate_smoothness_length,
+            log_rate_prior_std,
+            log_rate_smoothness_std,
+        )
+        coefficients = fit_poisson_regressions(
+            emission_design_matrix,
+            event_counts,
+            exposure,
+            l2_penalty=0.0,
+            penalty_matrix=penalty_matrix,
+            rate_floor=RATE_EPS_HZ,
+        )
+    else:
+        if l2_penalty is None:
+            l2_penalty = log_rate_prior_l2_penalty(
+                np.asarray(emission_predict_matrix), log_rate_prior_std
+            )
+        coefficients = fit_poisson_regressions(
+            emission_design_matrix,
+            event_counts,
+            exposure,
+            l2_penalty=l2_penalty,
+            rate_floor=RATE_EPS_HZ,
+        )
     interior_rates = glm_rates(
         jnp.asarray(emission_predict_matrix), jnp.asarray(coefficients)
     )  # (n_interior_bins, n_maps)
@@ -1952,7 +2738,13 @@ class PreparedRateMapBasis:
     emission_predict_matrix : jax.Array, shape (n_interior_bins, n_coefficients)
         Spline design evaluated at the interior place bin centers.
     l2_penalty : float
-        Penalty on the squared non-intercept coefficients.
+        Penalty on the squared non-intercept coefficients; 0.0, and unused,
+        when ``penalty_matrix`` is given.
+    penalty_matrix : np.ndarray, shape (n_coefficients, n_coefficients), optional
+        Penalty matrix ``P`` of the smoothness prior, penalizing each map's
+        ``beta^T P beta``, or None (default) for the ``l2_penalty`` ridge.
+        Symmetric positive semidefinite: ``prepare_rate_map_basis`` checks it
+        once, and ``fit_prepared_rate_maps`` uses it unchecked.
     """
 
     emission_design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis"
@@ -1963,6 +2755,29 @@ class PreparedRateMapBasis:
     emission_design_matrix: jax.Array
     emission_predict_matrix: jax.Array
     l2_penalty: float
+    penalty_matrix: np.ndarray | None = None
+
+    def coefficient_penalty(self, coefficients: np.ndarray) -> float:
+        """Total coefficient penalty of the maps, as the fit subtracts it.
+
+        Parameters
+        ----------
+        coefficients : np.ndarray, shape (n_maps, n_coefficients)
+            Coefficients of each map.
+
+        Returns
+        -------
+        penalty : float
+            ``sum_k beta_k^T P beta_k`` with ``penalty_matrix``, otherwise
+            ``l2_penalty`` times the sum of the squared non-intercept
+            coefficients, in nats against the total log likelihood.
+        """
+        if self.penalty_matrix is None:
+            return self.l2_penalty * float(
+                np.sum(np.asarray(coefficients[:, 1:], dtype=np.float64) ** 2)
+            )
+        beta = np.asarray(coefficients, dtype=np.float64)
+        return float(np.sum(beta * (beta @ self.penalty_matrix)))
 
 
 def prepare_rate_map_basis(
@@ -1975,6 +2790,8 @@ def prepare_rate_map_basis(
     emission_knot_spacing: float,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
     l2_penalty: float | None = None,
+    log_rate_smoothness_length: float | None = None,
+    log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
     sample_weights: np.ndarray | None = None,
@@ -2005,7 +2822,16 @@ def prepare_rate_map_basis(
         given.
     l2_penalty : float, optional
         Penalty on the squared non-intercept coefficients, by default None
-        (derived from ``log_rate_prior_std``).
+        (derived from ``log_rate_prior_std``). Mutually exclusive with
+        ``log_rate_smoothness_length``.
+    log_rate_smoothness_length : float, optional
+        Length scale ``ell``, in position units, of a Whittle-Matern
+        smoothness prior on the log-rate maps, by default None (the ridge);
+        see :func:`fit_rate_maps`. Mutually exclusive with ``l2_penalty``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The log-rate basis, by default ``"spline"``; see :func:`fit_rate_maps`.
     n_rate_map_modes : int, optional
@@ -2020,7 +2846,18 @@ def prepare_rate_map_basis(
     prepared : PreparedRateMapBasis
         Cached basis, cell assignment, cell exposure, design matrices, and penalty.
     """
+    # Imported here: rate_map_prior imports the basis classes from this module.
+    from non_local_detector.likelihoods.rate_map_prior import (
+        rate_map_penalty_matrix,
+        validate_penalty_options,
+    )
+
     _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
+    validate_penalty_options(
+        l2_penalty,
+        log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
+    )
     if environment.track_graph is not None:
         emission_design_info: TrackGraphBasis | TensorSplineBasis = (
             make_track_graph_basis(environment, knot_spacing=emission_knot_spacing)
@@ -2122,7 +2959,21 @@ def prepare_rate_map_basis(
     emission_predict_matrix = jnp.asarray(
         make_spline_predict_matrix(basis, interior_place_bin_centers)
     )
-    if l2_penalty is None:
+    penalty_matrix = None
+    if log_rate_smoothness_length is not None:
+        penalty_matrix = _validate_penalty_matrix(
+            rate_map_penalty_matrix(
+                basis,
+                environment,
+                np.asarray(emission_predict_matrix),
+                log_rate_smoothness_length,
+                log_rate_prior_std,
+                log_rate_smoothness_std,
+            ),
+            int(emission_predict_matrix.shape[1]),
+        )
+        l2_penalty = 0.0
+    elif l2_penalty is None:
         l2_penalty = log_rate_prior_l2_penalty(
             np.asarray(emission_predict_matrix), log_rate_prior_std
         )
@@ -2143,6 +2994,7 @@ def prepare_rate_map_basis(
         emission_design_matrix=emission_design_matrix,
         emission_predict_matrix=emission_predict_matrix,
         l2_penalty=float(l2_penalty),
+        penalty_matrix=penalty_matrix,
     )
 
 
@@ -2176,11 +3028,13 @@ def fit_prepared_rate_maps(
     interior_rates : jax.Array, shape (n_interior_bins, n_maps)
         Floored rates in Hz at the interior bin centers.
     """
-    coefficients = fit_poisson_regressions(
+    # prepare_rate_map_basis checked the penalty matrix once.
+    coefficients = _fit_poisson_regressions(
         prepared.emission_design_matrix,
         cell_event_counts,
         prepared.cell_exposure,
-        l2_penalty=prepared.l2_penalty,
+        prepared.l2_penalty,
+        penalty_matrix=prepared.penalty_matrix,
         rate_floor=RATE_EPS_HZ,
         initial_coefficients=initial_coefficients,
         max_steps=max_steps,
@@ -2241,7 +3095,7 @@ class RateCapsKey(TypedDict, total=False):
     rate_caps: list[np.ndarray | None]
 
 
-def capped_rates(rates: jax.Array, rate_caps: jax.Array | None) -> jax.Array:
+def capped_rates(rates: jax.Array, rate_caps: ArrayLike | None) -> jax.Array:
     """Clamp rates at ``rate_caps``; no clamp for None.
 
     A rate at or below its cap is returned unchanged, bit for bit.
@@ -2250,7 +3104,7 @@ def capped_rates(rates: jax.Array, rate_caps: jax.Array | None) -> jax.Array:
     ----------
     rates : jax.Array, shape (n_rows, n_maps)
         Rates in Hz, as :func:`glm_rates` returns them.
-    rate_caps : jax.Array or None, shape (n_maps,)
+    rate_caps : array_like or None, shape (n_maps,)
         Each map's cap in Hz (see :func:`training_rate_caps`); None for a
         model fit before caps were stored.
 
@@ -2260,10 +3114,10 @@ def capped_rates(rates: jax.Array, rate_caps: jax.Array | None) -> jax.Array:
     """
     if rate_caps is None:
         return rates
-    return jnp.minimum(rates, rate_caps.astype(rates.dtype)[None])
+    return jnp.minimum(rates, jnp.asarray(rate_caps, dtype=rates.dtype)[None])
 
 
-def pad_rate_caps(rate_caps: ArrayLike | None, n_maps: int) -> jax.Array | None:
+def pad_rate_caps(rate_caps: ArrayLike | None, n_maps: int) -> np.ndarray | None:
     """Pad caps to ``n_maps`` with ``inf`` (no clamp) for padded maps.
 
     Parameters
@@ -2275,14 +3129,110 @@ def pad_rate_caps(rate_caps: ArrayLike | None, n_maps: int) -> jax.Array | None:
 
     Returns
     -------
-    rate_caps : jax.Array or None, shape (n_maps,)
+    rate_caps : np.ndarray or None, shape (n_maps,)
     """
     if rate_caps is None:
         return None
     caps = np.asarray(rate_caps)
-    return jnp.asarray(
-        np.concatenate([caps, np.full(n_maps - caps.size, np.inf, caps.dtype)])
+    return np.concatenate([caps, np.full(n_maps - caps.size, np.inf, caps.dtype)])
+
+
+def _select_log_rate_prior(
+    environment: Environment,
+    interior_place_bin_centers: jax.Array,
+    encoding_positions: np.ndarray,
+    event_counts: np.ndarray | Callable[[np.ndarray, int], np.ndarray],
+    exposure: np.ndarray,
+    *,
+    emission_knot_spacing: float,
+    log_rate_prior_std: float,
+    l2_penalty: float | None,
+    log_rate_smoothness_length: str,
+    n_maps: int,
+    rate_map_basis: RateMapBasis = "spline",
+    n_rate_map_modes: int | None = None,
+    log_rate_smoothness_std: float | None = None,
+) -> tuple[float, float]:
+    """Resolve ``log_rate_smoothness_length="reml"`` before a rate-map fit.
+
+    Builds the fit's basis and position cells with ``prepare_rate_map_basis``
+    and selects the prior with
+    :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`.
+
+    Parameters
+    ----------
+    environment : Environment
+        The environment of the fit.
+    interior_place_bin_centers : jax.Array, shape (n_interior_bins, n_position_dims)
+        Centers of the interior place bins.
+    encoding_positions : np.ndarray, shape (n_samples, n_position_dims)
+        Position of each encoding sample; linear position on a track graph.
+    event_counts : np.ndarray, shape (n_maps, n_samples), or callable
+        As ``fit_rate_maps`` takes it.
+    exposure : np.ndarray, shape (n_samples,)
+        Weighted exposure of each sample, in seconds.
+    emission_knot_spacing : float
+        Spacing of the spline knots in position units.
+    log_rate_prior_std : float
+        Scale of the prior on the SD, in nats.
+    l2_penalty : float or None
+        Must be None.
+    log_rate_smoothness_length : str
+        ``"reml"``.
+    n_maps : int
+        Number of rate maps.
+    rate_map_basis : {"spline", "eigenmodes"}, optional
+        The log-rate basis, by default ``"spline"``.
+    n_rate_map_modes : int, optional
+        Number of eigenmode columns, by default as many as the spline basis has.
+    log_rate_smoothness_std : float, optional
+        Must be None: the SD is selected.
+
+    Returns
+    -------
+    log_rate_smoothness_length : float
+        Selected length scale, in position units.
+    log_rate_smoothness_std : float
+        Selected marginal SD of the Whittle-Matern term, in nats.
+    """
+    # Imported here: rate_map_prior imports the basis classes from this module.
+    from non_local_detector.likelihoods import rate_map_prior
+
+    rate_map_prior.validate_penalty_options(
+        l2_penalty,
+        log_rate_smoothness_length,
+        allow_reml=True,
+        log_rate_smoothness_std=log_rate_smoothness_std,
     )
+    prepared = prepare_rate_map_basis(
+        environment,
+        environment.place_bin_edges_,
+        interior_place_bin_centers,
+        encoding_positions,
+        exposure,
+        emission_knot_spacing=emission_knot_spacing,
+        rate_map_basis=rate_map_basis,
+        n_rate_map_modes=n_rate_map_modes,
+    )
+    if not n_maps:
+        cell_counts = np.zeros((0, prepared.n_position_cells))
+    elif callable(event_counts):
+        cell_counts = event_counts(prepared.sample_cells, prepared.n_position_cells)
+    else:
+        cell_counts = np.stack(
+            [
+                np.bincount(
+                    prepared.sample_cells,
+                    weights=row,
+                    minlength=prepared.n_position_cells,
+                )
+                for row in event_counts
+            ]
+        )
+    selection = rate_map_prior.select_log_rate_prior(
+        prepared, environment, cell_counts, log_rate_prior_std
+    )
+    return selection.log_rate_smoothness_length, selection.log_rate_smoothness_std
 
 
 class SortedSpikesGLMEncodingModel(SortedSpikesEncodingModel):
@@ -2309,6 +3259,8 @@ def fit_sorted_spikes_glm_encoding_model(
     l2_penalty: float | None = None,
     disable_progress_bar: bool = False,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_std: float | None = None,
     encoding_time_range: ArrayLike | None = None,
     valid_position_intervals: ArrayLike | None = None,
     _encoding_support: EncodingSupport | None = None,
@@ -2366,6 +3318,26 @@ def fit_sorted_spikes_glm_encoding_model(
         ``GLM_LOG_RATE_PRIOR_STD`` (2.0: three SDs span a peak-to-baseline
         ratio of ``exp(6)``, about 400). Ignored when ``l2_penalty`` is
         given.
+    log_rate_smoothness_length : float, optional
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each neuron's log-rate map, added to the ridge the fit uses without
+        it, by default None (the ridge alone). The ridge, set by
+        ``log_rate_prior_std``, pulls a map toward its baseline where no data
+        constrain it; the Whittle-Matern term, with marginal SD
+        ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
+        about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
+        ``ell`` in 2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`.
+        ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by restricted maximum
+        likelihood, pooled over neurons, with ``log_rate_prior_std`` the scale
+        of an exponential prior on that SD (see
+        :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`);
+        the fit is then the one at the selected values, which are logged.
+        Mutually exclusive with ``l2_penalty``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     encoding_time_range : array_like, shape (2,), optional
         Acquisition start/stop in seconds, replacing the outer bounds of the
         encoding support. A range inside the samples clips it, using the
@@ -2430,17 +3402,34 @@ def fit_sorted_spikes_glm_encoding_model(
     # The spline is defined on the track's 1-D bin edges, as the KDE fits and
     # the prediction path use linear position.
     encoding_positions = environment.decoding_position(position[support.indices])
+    event_counts = _spike_cell_counts(support, spike_times, weights)
+    if isinstance(log_rate_smoothness_length, str):
+        log_rate_smoothness_length, log_rate_smoothness_std = _select_log_rate_prior(
+            environment,
+            interior_place_bin_centers,
+            encoding_positions,
+            event_counts,
+            exposure_weights[support.indices],
+            emission_knot_spacing=emission_knot_spacing,
+            log_rate_prior_std=log_rate_prior_std,
+            l2_penalty=l2_penalty,
+            log_rate_smoothness_length=log_rate_smoothness_length,
+            n_maps=len(spike_times),
+            log_rate_smoothness_std=log_rate_smoothness_std,
+        )
     emission_design_info, coefficients, interior_rates = fit_rate_maps(
         environment,
         environment.place_bin_edges_,
         interior_place_bin_centers,
         encoding_positions,
-        _spike_cell_counts(support, spike_times, weights),
+        event_counts,
         exposure_weights[support.indices],
         emission_knot_spacing=emission_knot_spacing,
         log_rate_prior_std=log_rate_prior_std,
         l2_penalty=l2_penalty,
         n_maps=len(spike_times),
+        log_rate_smoothness_length=log_rate_smoothness_length,
+        log_rate_smoothness_std=log_rate_smoothness_std,
     )
     place_fields = (
         jnp.zeros((len(spike_times), is_track_interior.shape[0]))

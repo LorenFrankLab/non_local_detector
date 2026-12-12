@@ -6,8 +6,6 @@ import pytest
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.visualization.figurl_1D import get_sampling_freq
 
-pytestmark = pytest.mark.unit
-
 UNIX_START = 1_634_567_890.123
 
 

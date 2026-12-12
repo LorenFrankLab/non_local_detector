@@ -57,7 +57,7 @@ from tests.models._detector_reference import (
     time_centers,
 )
 
-pytestmark = [pytest.mark.integration, em_stops_at_max_iter]
+pytestmark = em_stops_at_max_iter
 
 # One decode bin per position sample, centred on it.
 EM_TIME_EDGES = time_edges_from_centers(POSITION_TIME)

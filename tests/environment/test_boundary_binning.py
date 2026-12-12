@@ -17,8 +17,6 @@ from non_local_detector.environment import (
 )
 from non_local_detector.exceptions import ValidationError
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("n_dims", [1, 2])
 def test_samples_on_bin_edges_bin_to_the_right_except_at_the_maximum(n_dims):

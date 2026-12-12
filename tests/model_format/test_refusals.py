@@ -32,8 +32,6 @@ from non_local_detector.models.base import (
 )
 from tests.model_format.conftest import SORTED_RATE, algorithm_params, decode
 
-pytestmark = pytest.mark.integration
-
 
 def _rewrite(path, name, transform):
     """Replace member ``name`` of the zip at ``path`` with ``transform(bytes)``."""

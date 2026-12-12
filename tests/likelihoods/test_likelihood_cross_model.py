@@ -17,8 +17,6 @@ from tests.likelihoods.conftest import (
     fit_registered_backends,
 )
 
-pytestmark = pytest.mark.integration
-
 POSITION_STD = np.sqrt(12.5)
 # The KDE and GMM fits compared below; the others mostly use their defaults.
 FIT_PARAMS = {

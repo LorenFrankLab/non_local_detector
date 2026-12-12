@@ -34,7 +34,6 @@ from non_local_detector.model_checking.sorted_spikes import (
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestTimeRescalingBasics:
     def test_n_spikes_counts_nonzero(self, regular_spike_train):
         tr = TimeRescaling(
@@ -68,7 +67,6 @@ class TestTimeRescalingBasics:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestTimeRescalingCorrectness:
     def test_uniform_input_gives_uniform_output(self, homogeneous_poisson_spike_train):
         """Homogeneous Poisson rescaled by its true intensity -> uniform ISIs.
@@ -173,7 +171,6 @@ def _ks_band(n_spikes: int) -> float:
     return 1.36 / np.sqrt(n_spikes)
 
 
-@pytest.mark.unit
 class TestDiscreteTimeCorrection:
     @pytest.mark.parametrize("peak_rate", [40.0, 10.0])
     def test_correct_model_passes(self, peak_rate):
@@ -441,7 +438,6 @@ class TestDiscreteTimeCorrection:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestShortTrialCorrection:
     def test_correction_increases_rescaled_isis(self, regular_spike_train):
         """The Wiener-2003 adjustment divides by ``expon.cdf(.) <= 1``.
@@ -485,7 +481,6 @@ class TestShortTrialCorrection:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestTrialGrouping:
     def test_per_trial_isis_concatenated(self):
         """ISIs are computed per trial then concatenated.
@@ -604,7 +599,6 @@ class TestTrialGrouping:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestRescaledISIAutocorrelation:
     def test_autocorrelation_shape_and_peak(self, homogeneous_poisson_spike_train):
         """Autocorrelation has length 2*n_spikes-1 and a normalized peak of 1."""
@@ -624,7 +618,6 @@ class TestRescaledISIAutocorrelation:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestKSStatistic:
     def test_identical_cdfs_zero(self):
         cdf = np.linspace(0, 1, 50)
@@ -641,7 +634,6 @@ class TestKSStatistic:
         assert np.isnan(result)
 
 
-@pytest.mark.unit
 class TestPointProcessResiduals:
     def test_perfect_fit_is_zero(self):
         """When intensity equals the spike indicator, residuals are all zero."""
@@ -669,7 +661,6 @@ class TestPointProcessResiduals:
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.unit
 class TestPlotting:
     @pytest.fixture
     def fitted_rescaling(self, homogeneous_poisson_spike_train):

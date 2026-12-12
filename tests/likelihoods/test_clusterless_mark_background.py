@@ -250,7 +250,6 @@ def _transformed_model(run_data, variant, model):
     return transformed
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("algorithm", VARIANTS, ids=VARIANT_IDS)
 def test_unit_change_shifts_every_spike_term_by_the_jacobian(
@@ -276,7 +275,6 @@ def test_unit_change_shifts_every_spike_term_by_the_jacobian(
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("algorithm", VARIANTS, ids=VARIANT_IDS)
 def test_outlier_mark_scores_the_background_at_every_position(run_data, algorithm):
     """A mark the encoding model cannot explain is scored by the background."""
@@ -304,7 +302,6 @@ def test_outlier_mark_scores_the_background_at_every_position(run_data, algorith
         np.testing.assert_allclose(with_spike[row] - without[row], expected, rtol=1e-5)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 def test_diffusion_far_marks_keep_unit_invariance(run_data, is_local):
     """Marks many bandwidths from training: microvolts against millivolts.
@@ -339,7 +336,6 @@ def model_marks_center(run_data):
     return run_data["train_marks"][0].mean(axis=0)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("algorithm", VARIANTS, ids=VARIANT_IDS)
 @pytest.mark.parametrize("has_reference", [True, False])
 def test_zero_rate_electrode_scores_background(run_data, algorithm, has_reference):
@@ -374,7 +370,6 @@ def test_zero_rate_electrode_scores_background(run_data, algorithm, has_referenc
         np.testing.assert_allclose(with_spike[row] - without[row], expected, rtol=1e-6)
 
 
-@pytest.mark.integration
 def test_diffusion_unvisited_bins_score_only_the_background():
     """Bins the animal never visited carry no encoding evidence.
 
@@ -423,7 +418,6 @@ def test_diffusion_unvisited_bins_score_only_the_background():
     assert evidence[unvisited].max() < evidence[~unvisited].max()
 
 
-@pytest.mark.integration
 def test_diffusion_model_checking_follows_the_decoder_in_unresolved_bins():
     """Where the decoder gives a bin zero intensity, so does model checking.
 
@@ -467,7 +461,6 @@ def test_diffusion_model_checking_follows_the_decoder_in_unresolved_bins():
     assert np.all(electrode.ground_intensity(centers[~unresolved]) >= 0.0)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True], ids=["nonlocal", "local"])
 def test_gmm_rate_below_the_background_still_sets_its_intensity(run_data, is_local):
     """GMM has no rate floor, like KDE and diffusion.
@@ -498,7 +491,6 @@ def test_gmm_rate_below_the_background_still_sets_its_intensity(run_data, is_loc
     assert np.max(higher - lower) > 1e-2
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True], ids=["nonlocal", "local"])
 @pytest.mark.parametrize("algorithm", VARIANTS, ids=VARIANT_IDS)
 def test_predict_adds_the_background_rate_that_fits_leave_out(

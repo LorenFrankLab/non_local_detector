@@ -7,8 +7,6 @@ import pytest
 
 from non_local_detector.environment import Environment
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture
 def environment():

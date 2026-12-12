@@ -16,7 +16,6 @@ from non_local_detector.environment import Environment
 from tests.models._helpers import make_two_arm_track
 
 
-@pytest.mark.unit
 class TestGetBinIndSnap:
     """get_bin_ind should never return a gap-bin index when is_track_interior_ is set."""
 
@@ -156,7 +155,6 @@ class TestGetBinIndSnap:
             )
 
 
-@pytest.mark.unit
 class TestGetBinIndSnapWarning:
     """Large off-grid snaps emit a UserWarning; small snaps stay quiet."""
 

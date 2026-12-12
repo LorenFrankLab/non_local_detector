@@ -1,11 +1,8 @@
 import networkx as nx
 import numpy as np
-import pytest
 
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common import get_position_at_time
-
-pytestmark = pytest.mark.unit
 
 
 def make_multi_edge_line_graph():
