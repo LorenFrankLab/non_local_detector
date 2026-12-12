@@ -236,6 +236,28 @@ def _moments_from_responsibilities(
     return moments(spikes, blocked(resp_left), blocked(resp_right))
 
 
+@pytest.fixture
+def em_runs(monkeypatch):
+    """The probe mixture EM runs of the test's fits, one entry per evaluation.
+
+    Every ``_EMRun.evaluate`` call appends its run, so the last entry is the
+    run evaluated last: the full-data run of the last fit.
+    """
+    from non_local_detector.likelihoods import clusterless_probe_mixture
+
+    runs = []
+    evaluate = clusterless_probe_mixture._EMRun.evaluate
+
+    def recording_evaluate(self):
+        runs.append(self)
+        evaluate(self)
+
+    monkeypatch.setattr(
+        clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
+    )
+    return runs
+
+
 class TestProbeGeometry:
     """Validation, shank splitting, default-radius neighborhoods, and tiling."""
 
@@ -1397,7 +1419,7 @@ class TestNestedLimitAndJointEM:
 
     @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
     def test_em_with_smoothness_prior_is_monotone_and_penalized(
-        self, rate_map_basis, monkeypatch
+        self, rate_map_basis, em_runs
     ):
         """The warm-started EM refits take the smoothness prior, and the EM
         objective subtracts it, so generalized EM stays monotone.
@@ -1409,8 +1431,6 @@ class TestNestedLimitAndJointEM:
         move.
         """
         from dataclasses import replace
-
-        from non_local_detector.likelihoods import clusterless_probe_mixture
 
         rec = _make_dense_probe_recording(
             n_channels=12, n_units=4, duration=12.0, seed=2
@@ -1435,35 +1455,25 @@ class TestNestedLimitAndJointEM:
             )
 
         ridge = fit()
-        runs = []
-        evaluate = clusterless_probe_mixture._EMRun.evaluate
-
-        def recording_evaluate(self):
-            runs.append(self)
-            evaluate(self)
-
-        monkeypatch.setattr(
-            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
-        )
         smooth = fit(log_rate_smoothness_length=30.0)
 
         trace = smooth["em_diagnostics"]["train_log_likelihood"]
         assert len(trace) == 9
         assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone EM trace: {trace}"
 
-        run = runs[-1]
+        run = em_runs[-1]
         penalty_matrix = run.prepared.penalty_matrix
         assert penalty_matrix is not None
         beta = np.asarray(run.coefficients, dtype=np.float64)
         quadratic_form = float(np.einsum("kp,pq,kq->", beta, penalty_matrix, beta))
         assert quadratic_form > 0.0
-        evaluate(run)
+        run.evaluate()
         objective = run.train_log_likelihood[-1]
         run.prepared = replace(run.prepared, penalty_matrix=2.0 * penalty_matrix)
         # evaluate reuses the E-step done at these parameters, whose objective
         # holds the old penalty: rerun it.
         run._e_step()
-        evaluate(run)
+        run.evaluate()
         drop = objective - run.train_log_likelihood[-1]
         np.testing.assert_allclose(
             drop, quadratic_form / max(run.total_spike_weight, 1.0), rtol=1e-6
@@ -1478,16 +1488,13 @@ class TestNestedLimitAndJointEM:
 
     @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
     def test_em_with_reml_prior_selects_once_and_stays_monotone(
-        self, rate_map_basis, monkeypatch
+        self, rate_map_basis, monkeypatch, em_runs
     ):
         """``log_rate_smoothness_length="reml"`` selects the prior once, on the
         iteration-0 rate maps, and keeps it through EM: the EM objective is
         then fixed, so it stays monotone, and every refit uses the selected
         penalty."""
-        from non_local_detector.likelihoods import (
-            clusterless_probe_mixture,
-            rate_map_prior,
-        )
+        from non_local_detector.likelihoods import rate_map_prior
 
         rec = _make_dense_probe_recording(
             n_channels=12, n_units=4, duration=12.0, seed=2
@@ -1500,16 +1507,6 @@ class TestNestedLimitAndJointEM:
             return selections[-1]
 
         monkeypatch.setattr(rate_map_prior, "select_log_rate_prior", recorded)
-        runs = []
-        evaluate = clusterless_probe_mixture._EMRun.evaluate
-
-        def recording_evaluate(self):
-            runs.append(self)
-            evaluate(self)
-
-        monkeypatch.setattr(
-            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
-        )
         model = fit_clusterless_probe_mixture_encoding_model(
             rec["position_time"],
             rec["position"],
@@ -1536,7 +1533,7 @@ class TestNestedLimitAndJointEM:
             "reml_objective": selection.reml_objective,
         }
         # The fixed ridge at the default SD plus the selected Whittle-Matern term.
-        prepared = runs[-1].prepared
+        prepared = em_runs[-1].prepared
         expected = rate_map_prior.rate_map_penalty_matrix(
             prepared.emission_design_info,
             rec["environment"],
@@ -2461,24 +2458,12 @@ class TestReviewRegressions:
         )
         assert n_unscorable == 1
 
-    def test_em_refuses_unscorable_training_and_validation_spikes(self, monkeypatch):
+    def test_em_refuses_unscorable_training_and_validation_spikes(self, em_runs):
         """EM raises on a training spike, and on a validation spike, that has
         no finite intensity (its mark's signal density underflows and its
         background intensity is zero) instead of leaving the spike out of the
         log likelihood."""
-        from non_local_detector.likelihoods import clusterless_probe_mixture
-
         env, time, position, spike_times, marks = _make_overlapping_marks_recording()
-        runs = []
-        evaluate = clusterless_probe_mixture._EMRun.evaluate
-
-        def recording_evaluate(self):
-            runs.append(self)
-            evaluate(self)
-
-        monkeypatch.setattr(
-            clusterless_probe_mixture._EMRun, "evaluate", recording_evaluate
-        )
         fit_clusterless_probe_mixture_encoding_model(
             time,
             position,
@@ -2490,7 +2475,7 @@ class TestReviewRegressions:
             em_validation_blocks=2,
             disable_progress_bar=True,
         )
-        run = next(run for run in runs if run._val_data is not None)
+        run = next(run for run in em_runs if run._val_data is not None)
 
         def with_unscorable_spike(spikes):
             share = np.asarray(spikes.left_share + spikes.right_share)
@@ -2504,7 +2489,7 @@ class TestReviewRegressions:
         run._spikes[0] = with_unscorable_spike(train_spikes)
         run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
-            evaluate(run)
+            run.evaluate()
 
         run._spikes[0] = train_spikes
         batch = run.batches[0]
@@ -2514,7 +2499,7 @@ class TestReviewRegressions:
         )
         run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
-            evaluate(run)
+            run.evaluate()
 
     def test_em_uses_consistent_split_event_positions_for_midpoint_spike(self):
         """Comment 2 (P1): midpoint spike between opposing fields splits symmetrically."""
