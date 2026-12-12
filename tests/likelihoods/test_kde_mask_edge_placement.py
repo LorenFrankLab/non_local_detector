@@ -24,8 +24,6 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
 
-pytestmark = pytest.mark.unit
-
 SIGMA = float(np.sqrt(12.5))
 
 

@@ -24,8 +24,6 @@ from non_local_detector.likelihoods import (
 )
 from tests.likelihoods.conftest import training_mark_references
 
-pytestmark = pytest.mark.unit
-
 FS = 500.0
 SPEED = 20.0
 LEG_X, LEG_Y = 40.0, 30.0

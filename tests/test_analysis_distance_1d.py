@@ -99,7 +99,6 @@ def _one_hot_posterior(argmax_bins: np.ndarray, n_bins: int) -> xr.DataArray:
     return xr.DataArray(data, dims=["time", "position"])
 
 
-@pytest.mark.unit
 class TestGetTrajectoryData:
     """``get_trajectory_data`` assembles actual + mental position/edge arrays."""
 
@@ -297,7 +296,6 @@ class TestGetTrajectoryData:
             )
 
 
-@pytest.mark.unit
 class TestGetAheadBehindDistance:
     """Signed graph distance: positive = ahead of head, negative = behind."""
 
@@ -449,7 +447,6 @@ class TestGetAheadBehindDistance:
         assert np.isnan(dist[2])
 
 
-@pytest.mark.unit
 class TestGetMapSpeedShortSeries:
     """The ``n_time == 1`` and ``n_time == 2`` branches of ``get_map_speed``."""
 

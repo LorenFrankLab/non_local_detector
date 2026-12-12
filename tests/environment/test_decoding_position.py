@@ -13,8 +13,6 @@ from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common import get_position_at_time
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture
 def track_environment():

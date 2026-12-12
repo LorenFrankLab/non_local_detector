@@ -49,7 +49,6 @@ def fitted_decoder(request, clusterless_sim):
     return _fit_clusterless(decoder, clusterless_sim)
 
 
-@pytest.mark.unit
 def test_decoder_predicts_without_position(fitted_decoder, clusterless_sim):
     """Omitting position gives the same posterior as supplying it."""
     sim = clusterless_sim
@@ -70,7 +69,6 @@ def test_decoder_predicts_without_position(fitted_decoder, clusterless_sim):
     )
 
 
-@pytest.mark.unit
 def test_direct_non_local_predict_without_position(fitted_decoder, clusterless_sim):
     """The registered predictor accepts ``position=None`` when not local."""
     sim = clusterless_sim
@@ -97,7 +95,6 @@ def test_direct_non_local_predict_without_position(fitted_decoder, clusterless_s
     np.testing.assert_array_equal(without, call(sim.position_time, sim.position))
 
 
-@pytest.mark.unit
 def test_local_state_requires_position(clusterless_sim, sorted_sim):
     """A Local state still rejects a missing position with a package error."""
     sim = clusterless_sim
@@ -121,7 +118,6 @@ def test_local_state_requires_position(clusterless_sim, sorted_sim):
         )
 
 
-@pytest.mark.unit
 def test_local_position_std_without_local_state_does_not_need_position(
     clusterless_sim, sorted_sim
 ):
@@ -159,7 +155,6 @@ def test_local_position_std_without_local_state_does_not_need_position(
     assert np.all(np.isfinite(results.acausal_posterior.values))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 def test_non_local_position_penalty_requires_position(
     family, clusterless_sim, sorted_sim

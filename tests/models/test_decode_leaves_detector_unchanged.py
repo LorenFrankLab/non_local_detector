@@ -12,8 +12,6 @@ import pytest
 
 from tests.models._helpers import _assert_unchanged, _snapshot
 
-pytestmark = pytest.mark.integration
-
 
 def _decode(model, predict, method, tmp_path):
     if method == "predict":
@@ -78,7 +76,6 @@ def test_decoding_leaves_every_attribute_unchanged(
         np.testing.assert_array_equal(np.asarray(again), np.asarray(output))
 
 
-@pytest.mark.unit
 def test_loading_drops_the_degenerate_bins_older_predictions_recorded(
     checkpoint_recording,
 ):

@@ -422,7 +422,6 @@ def sequential_clusterless_log_likelihoods():
     return evaluations
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("algorithm", CLUSTERLESS_ALGORITHMS)
 def test_clusterless_likelihoods_are_bitwise_repeatable(
     algorithm, sequential_clusterless_log_likelihoods, reduction_path
@@ -444,6 +443,7 @@ def test_deterministic_segment_sum_handles_unsigned_and_narrow_ids(id_dtype):
     np.testing.assert_array_equal(actual, ordered_reference(values, ids, n_segments))
 
 
+@pytest.mark.slow
 @pytest.mark.parametrize("reduction_path", ["segmented_scan"], indirect=True)
 def test_concrete_off_cpu_calls_share_bucketed_executables(reduction_path):
     rng = np.random.default_rng(7615)

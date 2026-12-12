@@ -19,8 +19,6 @@ from non_local_detector.simulate.clusterless_simulation import (
     make_simulated_run_data,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def _replay_marks(multiunits, tetrode):
     marks = multiunits[:, 0, tetrode]

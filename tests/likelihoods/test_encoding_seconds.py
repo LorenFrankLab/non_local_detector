@@ -8,7 +8,6 @@ from tests.conftest import tiny_fixture_warnings
 pytestmark = tiny_fixture_warnings
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("sample_kind", ["singleton", "stationary", "missing"])
 @pytest.mark.parametrize("one_bin", [False, True])
 def test_glm_fits_stationary_tracking_with_known_exposure(sample_kind, one_bin):
@@ -44,7 +43,6 @@ def test_glm_fits_stationary_tracking_with_known_exposure(sample_kind, one_bin):
         )
 
 
-@pytest.mark.unit
 def test_no_spike_likelihood_uses_each_direct_bin_duration():
     from non_local_detector.likelihoods.no_spike import predict_no_spike_log_likelihood
 
@@ -56,7 +54,6 @@ def test_no_spike_likelihood_uses_each_direct_bin_duration():
 
 # synthetic tracking jumps are incidental to this test.
 @pytest.mark.filterwarnings("ignore:Tracking moves up to:UserWarning")
-@pytest.mark.integration
 @pytest.mark.parametrize("sampling_frequency", [30, 500])
 def test_all_fitted_rates_are_hz_and_empty_bins_use_seconds(sampling_frequency):
     from non_local_detector.environment import Environment
@@ -141,7 +138,6 @@ def test_all_fitted_rates_are_hz_and_empty_bins_use_seconds(sampling_frequency):
 
 # synthetic tracking jumps are incidental to this test.
 @pytest.mark.filterwarnings("ignore:Tracking moves up to:UserWarning")
-@pytest.mark.integration
 @pytest.mark.parametrize("case", ["clipped", "missing", "disconnected"])
 def test_all_backends_fit_the_same_declared_support(case):
     from non_local_detector.environment import Environment

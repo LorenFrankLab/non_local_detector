@@ -28,10 +28,7 @@ from non_local_detector.models.base import (
 from tests.conftest import em_stops_at_max_iter
 from tests.models._helpers import SORTED_SIM_RATE, _assert_unchanged, _snapshot
 
-pytestmark = [
-    pytest.mark.integration,
-    em_stops_at_max_iter,
-]
+pytestmark = em_stops_at_max_iter
 
 COMPAT_DATA = Path(__file__).parents[1] / "compat_data"
 DIAGNOSTICS = ("n_iter_", "converged_", "em_monotonicity_violations_")

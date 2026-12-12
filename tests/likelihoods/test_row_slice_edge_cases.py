@@ -178,7 +178,6 @@ def row_partitions(n_time: int) -> list[list[slice]]:
 # ==============================================================================
 
 
-@pytest.mark.unit
 def test_bin_convention():
     """Pin the bin convention the row request derives from.
 
@@ -217,7 +216,6 @@ def test_bin_convention():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("spike_kind", SPIKE_KINDS)
 def test_every_row_partition_tiles_the_full_counts(spike_kind):
     """Row-partition counts must tile the full counts for every spike placement.
@@ -242,7 +240,6 @@ def test_every_row_partition_tiles_the_full_counts(spike_kind):
         np.testing.assert_array_equal(tiled, full, err_msg=f"partition={partition}")
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("spike_kind", SPIKE_KINDS)
 def test_selection_carries_its_own_row_count(spike_kind):
     """A selection knows how many rows it was made for, so reductions cannot drift.
@@ -277,7 +274,6 @@ def test_selection_carries_its_own_row_count(spike_kind):
     assert sum_spikes_into_rows(jnp.zeros(0), selection).shape == (1,)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n_bins", [1, 2, 3, 6, 17])
 def test_singleton_row_requests_tile_the_full_counts(n_bins):
     """``n_chunks == n_bins``: every bin requested on its own must still tile."""
@@ -303,7 +299,6 @@ def test_singleton_row_requests_tile_the_full_counts(n_bins):
         ).shape == (1,)
 
 
-@pytest.mark.unit
 def test_empty_row_request_returns_zero_rows():
     """Documented behaviour of ``slice(a, a)``: a 0-row result, never an error."""
     time = np.arange(6.0)
@@ -327,7 +322,6 @@ def test_empty_row_request_returns_zero_rows():
     ).shape == (0,)
 
 
-@pytest.mark.unit
 def test_open_and_negative_row_bounds_follow_slice_indices():
     """Open, negative and overlong bounds resolve as ``slice.indices`` does."""
     assert resolve_row_slice(None, 10) == (0, 10)
@@ -339,7 +333,6 @@ def test_open_and_negative_row_bounds_follow_slice_indices():
     assert resolve_row_slice(slice(0, 99), 10) == (0, 10)
 
 
-@pytest.mark.unit
 def test_non_contiguous_row_request_is_rejected():
     """A strided row request is not a chunk; it must fail loudly."""
     with pytest.raises(ValidationError, match="contiguous"):
@@ -350,7 +343,6 @@ def test_non_contiguous_row_request_is_rejected():
         )
 
 
-@pytest.mark.unit
 def test_empty_spike_input_selects_nothing():
     """No spikes at all still yields the requested rows."""
     time = np.arange(6.0)
@@ -364,7 +356,6 @@ def test_empty_spike_input_selects_nothing():
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("spike_kind", SPIKE_KINDS[:3])
 def test_chunk_local_binning_is_detectably_wrong(spike_kind):
     """The edge cases above must be able to fail: show a chunk-local call differs.
@@ -405,7 +396,6 @@ def test_chunk_local_binning_is_detectably_wrong(spike_kind):
         np.testing.assert_array_equal(row_aware, full)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("shuffled", [False, True])
 def test_selected_features_stay_paired_with_their_spike(shuffled):
     """The one indexer must carry per-spike features with their spike.
@@ -570,7 +560,6 @@ def call_backend(fitted_backends, edge_case_data, algorithm, case, time=None, **
     return np.asarray(predict_func(*args, **encoding_model, **kwargs, time_edges=time))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("algorithm", sorted(_CLUSTERLESS_ALGORITHMS))
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("ascending", [False, True])
@@ -659,7 +648,6 @@ def chunk_local_result(
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize("is_local", [False, True])
 def test_zero_row_request_returns_zero_rows(
@@ -681,7 +669,6 @@ def test_zero_row_request_returns_zero_rows(
         assert rows.shape == (0, full.shape[1])
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 @pytest.mark.parametrize(
@@ -755,7 +742,6 @@ def test_irregular_and_ragged_partitions_tile_the_full_result(
             )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_all_units_empty_matches_full_result(
     fitted_backends, edge_case_data, algorithm
@@ -784,7 +770,6 @@ def test_all_units_empty_matches_full_result(
         np.testing.assert_allclose(tiled, full, **parity_kwargs(algorithm))
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("algorithm", REPRESENTATIVE_ALGORITHMS)
 def test_singleton_row_requests_tile_the_full_result(
     fitted_backends, edge_case_data, algorithm
@@ -808,7 +793,6 @@ def test_singleton_row_requests_tile_the_full_result(
     np.testing.assert_allclose(tiled, full, **parity_kwargs(algorithm))
 
 
-@pytest.mark.integration
 def test_local_glm_chunks_match_float64_reference(fitted_backends, edge_case_data):
     """Allow rate-evaluation rounding while independently pinning spike ownership.
 
@@ -922,7 +906,6 @@ def checked_sorted_segment_ids():
             jax.clear_caches()
 
 
-@pytest.mark.integration
 @pytest.mark.usefixtures("checked_sorted_segment_ids")
 class TestShuffledSpikeOrder:
     @pytest.mark.parametrize("algorithm", ALGORITHMS)
@@ -1007,7 +990,6 @@ class TestShuffledSpikeOrder:
             assert len(order_checks) == checks_after_full
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "case", ["on_timestamps", "between_timestamps", "all_units_empty"]
 )
@@ -1167,7 +1149,7 @@ def peak_bytes_for_spike_total(predict_func, encoding_model, data, n_total, is_l
     return peak_host_bytes(predict_func, args, call_kwargs)
 
 
-@pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("algorithm", ["clusterless_diffusion", "clusterless_gmm"])
 def test_fixed_row_request_does_not_allocate_per_total_spike(
@@ -1225,7 +1207,7 @@ def peak_bytes_for_position_length(
     return peak_host_bytes(predict_func, args, call_kwargs)
 
 
-@pytest.mark.integration
+@pytest.mark.slow
 @pytest.mark.parametrize("algorithm", sorted(_CLUSTERLESS_ALGORITHMS))
 def test_fixed_row_request_does_not_allocate_per_position_sample(
     allocation_backends, allocation_data, algorithm
@@ -1257,7 +1239,6 @@ def test_fixed_row_request_does_not_allocate_per_position_sample(
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("algorithm", sorted(_CLUSTERLESS_ALGORITHMS))
 def test_row_slice_accepts_jax_array_inputs(
@@ -1316,7 +1297,7 @@ CHECK_EXIT_ENVIRONMENT = 2
 CHECK_SKIP_MARKER = "SKIP EnvironmentUnavailable"
 
 
-@pytest.mark.integration
+@pytest.mark.slow
 def test_sharded_jax_inputs_do_not_materialize_the_recording():
     """A chunk call on SHARDED ``jax.Array`` inputs must not gather the inputs.
 
@@ -1349,7 +1330,6 @@ def test_sharded_jax_inputs_do_not_materialize_the_recording():
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("inject", "expected"),
     [("setup", CHECK_EXIT_ENVIRONMENT), ("setup-bug", 1), ("run", 1)],
@@ -1391,7 +1371,6 @@ def test_sharded_check_maps_only_setup_errors_to_a_skip(inject, expected):
         assert "SKIP" not in result.stdout
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("as_jax", [False, True])
 @pytest.mark.parametrize("indexer_kind", ["mask", "slice"])
 def test_select_spike_rows_rejects_a_mismatched_per_spike_array(as_jax, indexer_kind):
@@ -1415,7 +1394,6 @@ def test_select_spike_rows_rejects_a_mismatched_per_spike_array(as_jax, indexer_
         select_spike_rows(features, selection)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("as_jax", [False, True])
 def test_select_spike_rows_selects_the_named_rows(as_jax):
     """The helper is a selection, whatever the input type or indexer."""
@@ -1445,7 +1423,6 @@ requires_explicit_sharding = pytest.mark.skipif(
 )
 
 
-@pytest.mark.unit
 @requires_explicit_sharding
 @pytest.mark.parametrize("indexer_kind", ["mask", "slice"])
 def test_select_spike_rows_falls_back_to_a_host_copy_on_sharding_errors(
@@ -1482,7 +1459,6 @@ def test_select_spike_rows_falls_back_to_a_host_copy_on_sharding_errors(
     np.testing.assert_array_equal(selected, expected)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("indexer_kind", ["mask", "slice"])
 @pytest.mark.parametrize(
     "error_type", [RuntimeError, ValueError, TypeError, MemoryError]

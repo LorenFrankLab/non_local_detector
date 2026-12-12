@@ -80,6 +80,27 @@ def padded_spike_count(n_spikes: int, block_size: int, *, fine: bool = False) ->
     return block_size * _quarter_octave(-(-n_spikes // block_size))
 
 
+def own_rows(n_spikes: int, n_padded: int) -> np.ndarray:
+    """Row ids giving each of ``n_spikes`` spikes its own row, padded to ``n_padded``.
+
+    The padding rows get ``n_spikes``, the id the row sums drop, so a
+    row-accumulating spike kernel called with these ids and a zero total of
+    ``n_spikes`` rows returns each spike's term.
+
+    Parameters
+    ----------
+    n_spikes : int
+        Number of spikes.
+    n_padded : int
+        Padded spike count, at least ``n_spikes``.
+
+    Returns
+    -------
+    row_ids : np.ndarray of int, shape (n_padded,)
+    """
+    return np.concatenate([np.arange(n_spikes), np.full(n_padded - n_spikes, n_spikes)])
+
+
 def pad_rows(array: ArrayLike, n_rows: int) -> np.ndarray:
     """Zero rows appended on the host to reach ``n_rows``."""
     array = np.asarray(array)

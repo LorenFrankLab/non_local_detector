@@ -20,8 +20,6 @@ from tests.likelihoods.conftest import (
     tolerance,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def _assert_allclose(actual, expected, x64=False):
     bounds = tolerance(x64)

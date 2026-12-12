@@ -2,10 +2,10 @@
 
 A neuron's log-rate map is a spline expansion; at positions the fit never saw
 (an unvisited region inside the environment) it can extrapolate far above any
-rate the data supported. The fit stores, per neuron, the largest fitted log
-rate over the position cells with training exposure, and every rate the model
-reports (the bin-center place fields and the Local state's rates at the
-animal's position) is clamped to it.
+rate the data supported. The fit stores, per neuron, the largest fitted rate
+over its training positions, and every rate the model reports (the bin-center
+place fields and the Local state's rates at the animal's position) is clamped
+to it.
 """
 
 import networkx as nx
@@ -20,8 +20,6 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     predict_sorted_spikes_glm_log_likelihood,
 )
 from tests.likelihoods.test_mixture_rate_cap import _in_hole, _walk_around_a_hole
-
-pytestmark = pytest.mark.integration
 
 DT = 0.004
 PEAKS = (60.0, 4.0, 0.0)  # rise toward the unvisited square; the last is silent
@@ -91,7 +89,7 @@ def hole_fit():
 def _without_caps(hole_fit, interior_log_rates: np.ndarray) -> dict:
     """The encoding as a fit that stored no caps, with these interior rates."""
     encoding = hole_fit["encoding"]
-    old = {key: value for key, value in encoding.items() if key != "log_rate_caps"}
+    old = {key: value for key, value in encoding.items() if key != "rate_caps"}
     place_fields = np.zeros_like(np.asarray(encoding["place_fields"]))
     place_fields[:, hole_fit["is_interior"]] = np.exp(interior_log_rates).T
     old["place_fields"] = place_fields
@@ -145,7 +143,7 @@ def _predict(encoding, position_time, position, time_edges, spike_times):
 
 def test_cap_binds_in_the_unvisited_region_only(hole_fit):
     encoding = hole_fit["encoding"]
-    caps = np.asarray(encoding["log_rate_caps"])
+    caps = np.log(np.asarray(encoding["rate_caps"]))
     uncapped = hole_fit["uncapped_log_rates"]
     hole = _in_hole(hole_fit["centers"])
     assert caps.shape == (len(PEAKS),)
@@ -186,7 +184,7 @@ def test_each_neuron_gets_its_own_cap(hole_fit):
     """Each cap is that neuron's largest rate on the training trajectory, to
     within one fit cell's variation, including the neuron without spikes."""
     encoding = hole_fit["encoding"]
-    caps = np.asarray(encoding["log_rate_caps"])
+    caps = np.log(np.asarray(encoding["rate_caps"]))
     trajectory = np.log(
         np.asarray(
             glm_rates(
@@ -211,7 +209,7 @@ def test_local_state_uses_the_capped_rates(hole_fit):
     one, also where the cap binds."""
     binding_columns = np.argsort(
         np.max(
-            hole_fit["uncapped_log_rates"] - hole_fit["encoding"]["log_rate_caps"],
+            hole_fit["uncapped_log_rates"] - np.log(hole_fit["encoding"]["rate_caps"]),
             axis=1,
         )
     )[-4:]
@@ -236,9 +234,9 @@ def test_caps_that_bind_nowhere_change_no_prediction(hole_fit):
     )
     unbound = dict(
         encoding,
-        log_rate_caps=np.full_like(np.asarray(encoding["log_rate_caps"]), np.inf),
+        rate_caps=np.full_like(np.asarray(encoding["rate_caps"]), np.inf),
     )
-    without = {key: value for key, value in encoding.items() if key != "log_rate_caps"}
+    without = {key: value for key, value in encoding.items() if key != "rate_caps"}
     for capped, uncapped in zip(
         _predict(unbound, position_time, position, time_edges, spike_times),
         _predict(without, position_time, position, time_edges, spike_times),
@@ -253,7 +251,7 @@ def test_model_without_caps_is_not_clamped(hole_fit):
     uncapped = hole_fit["uncapped_log_rates"]
     old = _without_caps(hole_fit, uncapped)
     column = int(
-        np.argmax(np.max(uncapped - hole_fit["encoding"]["log_rate_caps"], axis=1))
+        np.argmax(np.max(uncapped - np.log(hole_fit["encoding"]["rate_caps"]), axis=1))
     )
     position_time, position, time_edges, spike_times = _dwell(
         hole_fit["centers"], np.array([column])
@@ -303,7 +301,7 @@ def test_cap_binds_past_the_visited_end_of_a_track():
             )
         )
     )[:, 0]
-    cap = float(encoding["log_rate_caps"][0])
+    cap = float(np.log(encoding["rate_caps"][0]))
     binds = uncapped > cap
     assert np.max(uncapped - cap) > 1.0
     assert np.all(linear_centers[binds, 0] > 60.0)

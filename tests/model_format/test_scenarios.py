@@ -32,8 +32,6 @@ from tests.model_format.conftest import (
     make_detector,
 )
 
-pytestmark = pytest.mark.integration
-
 
 def _speed(time, position):
     return np.abs(np.gradient(position, time, axis=0)).reshape(len(time), -1).sum(1)
@@ -443,10 +441,10 @@ def test_mixture_model_saved_without_rate_caps(
         time, position, **spikes
     )
     for model in detector.encoding_model_.values():
-        del model["log_rate_caps"]
+        del model["rate_caps"]
 
     loaded = _assert_round_trip(detector, tmp_path, time, position, spikes)
-    assert all("log_rate_caps" not in m for m in loaded.encoding_model_.values())
+    assert all("rate_caps" not in m for m in loaded.encoding_model_.values())
 
 
 def test_sorted_glm_model_saved_without_rate_caps(sorted_recording, tmp_path):
@@ -457,7 +455,7 @@ def test_sorted_glm_model_saved_without_rate_caps(sorted_recording, tmp_path):
         time, position, **spikes
     )
     for model in detector.encoding_model_.values():
-        del model["log_rate_caps"]
+        del model["rate_caps"]
 
     loaded = _assert_round_trip(detector, tmp_path, time, position, spikes)
-    assert all("log_rate_caps" not in m for m in loaded.encoding_model_.values())
+    assert all("rate_caps" not in m for m in loaded.encoding_model_.values())

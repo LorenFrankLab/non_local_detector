@@ -55,6 +55,7 @@ from non_local_detector.likelihoods.common import (
     interpolate_weights_at_spike_times,
     log_bin_duration_evidence,
     log_nonnegative,
+    own_rows,
     pad_rows,
     padded_spike_count,
     prepare_decode_rows,
@@ -1528,3 +1529,179 @@ def compute_local_log_likelihood(
     )
 
     return log_likelihood[:, None]
+
+
+def _electrode_models(
+    encoding_model: dict[str, Any], electrode: int
+) -> tuple[GaussianMixtureModel, GaussianMixtureModel, float, float]:
+    """One electrode's joint and ground-process GMMs, mean rate and threshold."""
+    joint = encoding_model["joint_models"][electrode]
+    if joint is None:
+        msg = f"electrode {electrode} has no fitted encoding spikes"
+        raise ValueError(msg)
+    threshold = encoding_model.get("log_occupancy_threshold")
+    return (
+        joint,
+        encoding_model["gpi_models"][electrode],
+        float(encoding_model["mean_rates"][electrode]),
+        -np.inf if threshold is None else float(threshold),
+    )
+
+
+def electrode_log_occupancy(
+    encoding_model: dict[str, Any], positions: ArrayLike
+) -> np.ndarray:
+    """Log occupancy density at positions for the place ratios, as the local likelihood.
+
+    At the positions moved onto the track; ``+inf`` where the occupancy is
+    below the fit's ``log_occupancy_threshold`` (``_place_log_occupancy``),
+    where the intensity is zero.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless GMM encoding model.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions.
+
+    Returns
+    -------
+    log_occupancy : np.ndarray, shape (n_positions,)
+    """
+    threshold = encoding_model.get("log_occupancy_threshold")
+    points = snap_off_track_positions(
+        np.asarray(positions), encoding_model["environment"]
+    )
+    return np.asarray(
+        _place_log_occupancy(
+            _gmm_logp(encoding_model["occupancy_model"], points),
+            -np.inf if threshold is None else threshold,
+        )
+    )
+
+
+def electrode_ground_intensity(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """One electrode's expected spike rate at positions, as the local likelihood.
+
+    ``mean_rate * p_gpi(x) / p_occupancy(x)`` (``_add_gmm_expected_counts``)
+    at the positions moved onto the track, zero where the occupancy is
+    unresolved; without the background rate.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless GMM encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions.
+
+    Returns
+    -------
+    ground_intensity : np.ndarray, shape (n_positions,)
+        Hz.
+    """
+    _, gpi, mean_rate, _ = _electrode_models(encoding_model, electrode)
+    points = snap_off_track_positions(
+        np.asarray(positions), encoding_model["environment"]
+    )
+    log_occupancy = electrode_log_occupancy(encoding_model, positions)
+    return np.asarray(
+        _add_gmm_expected_counts(
+            jnp.zeros(len(points), dtype=_as_jnp(points[:0]).dtype),
+            _gmm_parameters(gpi),
+            points,
+            log_occupancy,
+            mean_rate,
+            gpi_type=gpi.covariance_type,
+        )
+    )
+
+
+def electrode_spike_log_intensities(
+    encoding_model: dict[str, Any],
+    electrode: int,
+    marks: ArrayLike,
+    log_background: ArrayLike,
+    positions: ArrayLike | None = None,
+) -> np.ndarray:
+    """Each spike's log marked intensity plus its background, as predict scores it.
+
+    ``log(mean_rate * p_joint(x, m) / p_occupancy(x) + exp(log_background))``
+    at each spike's position moved onto the track (the local likelihood's
+    spike term, ``_add_electrode_gmm_spike_terms``) or at every interior bin
+    (the non-local one, ``_add_electrode_gmm_intensities``); zero intensity
+    where the occupancy is unresolved.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless GMM encoding model.
+    electrode : int
+        Electrode index.
+    marks : array_like, shape (n_spikes, n_features)
+        Waveform features of the spikes.
+    log_background : array_like, shape (n_spikes,)
+        Log background intensity of each spike in Hz, ``-inf`` for none
+        (predict uses ``background_log_intensity`` with ``LOG_RATE_EPS_HZ``).
+    positions : array_like, shape (n_spikes, n_position_dims), optional
+        Each spike's position for the local term. None for every interior
+        bin.
+
+    Returns
+    -------
+    log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
+        Hz.
+    """
+    joint, _, mean_rate, threshold = _electrode_models(encoding_model, electrode)
+    marks = np.asarray(marks)
+    log_background = np.asarray(log_background, dtype=float)
+    n_spikes = len(marks)
+    if positions is not None:
+        points = np.asarray(
+            snap_off_track_positions(
+                np.asarray(positions), encoding_model["environment"]
+            )
+        )
+        dtype = _as_jnp(points[:0]).dtype
+        n_padded = padded_spike_count(n_spikes, _LOCAL_SPIKE_BLOCK)
+        occupancy = encoding_model["occupancy_model"]
+        return np.asarray(
+            _add_electrode_gmm_spike_terms(
+                jnp.zeros((n_spikes,), dtype=dtype),
+                jnp.asarray(pad_rows(points, n_padded), dtype=dtype),
+                jnp.asarray(pad_rows(marks, n_padded)),
+                jnp.asarray(own_rows(n_spikes, n_padded)),
+                _gmm_parameters(joint),
+                _gmm_parameters(occupancy),
+                jnp.asarray(threshold, dtype=dtype),
+                mean_rate,
+                jnp.asarray(pad_rows(log_background, n_padded), dtype=dtype),
+                joint_type=joint.covariance_type,
+                occupancy_type=occupancy.covariance_type,
+                indices_are_sorted=True,
+            )
+        )
+    block_size = int(encoding_model.get("spike_block_size", 1000))
+    log_occupancy = jnp.asarray(encoding_model["log_occupancy"])
+    if encoding_model.get("log_occupancy_threshold") is not None:
+        log_occupancy = _place_log_occupancy(log_occupancy, threshold)
+    bin_centers = jnp.asarray(encoding_model["interior_place_bin_centers"])
+    n_padded = padded_spike_count(n_spikes, block_size, fine=True)
+    return np.asarray(
+        _add_electrode_gmm_intensities(
+            jnp.zeros((n_spikes, bin_centers.shape[0])),
+            jnp.asarray(pad_rows(marks, n_padded)),
+            jnp.asarray(own_rows(n_spikes, n_padded)),
+            bin_centers,
+            _gmm_parameters(joint),
+            log_nonnegative(jnp.asarray(mean_rate)),
+            log_occupancy,
+            jnp.asarray(pad_rows(log_background, n_padded)),
+            covariance_type=joint.covariance_type,
+            block_size=min(block_size, n_padded),
+            indices_are_sorted=True,
+        )
+    )

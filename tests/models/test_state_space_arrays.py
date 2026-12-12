@@ -14,8 +14,6 @@ import pytest
 from non_local_detector import NonLocalSortedSpikesDetector, time_edges_from_centers
 from tests.models._helpers import SORTED_SIM_RATE
 
-pytestmark = pytest.mark.integration
-
 ARRAYS = (
     "state_ind_",
     "bin_sizes_",
