@@ -3939,6 +3939,14 @@ class _EMRun:
         self.interior_rates = interior_rates
         self.cell_rates = glm_rates(self.prepared.emission_design_matrix, coef)
 
+    def converge_rate_maps(self) -> None:
+        """Solve the rate maps to full GLM convergence at the last E-step's statistics."""
+        self._fit_rate_maps(
+            self._e_step_statistics, warm_start=True, max_steps=None, warn=True
+        )
+        self._current_vector = None
+        self._e_step_valid = False
+
     def _device_parameters(self) -> list[_BatchParameters]:
         """Return the batches' mixtures on the device, uploaded from the host if needed."""
         if self._parameters is None:
@@ -5157,13 +5165,13 @@ def fit_clusterless_probe_mixture_encoding_model(
                 < em_tol
             ):
                 if not is_last:
-                    # Polish rate maps to full GLM convergence on early exit.
-                    full_run._fit_rate_maps(
-                        full_run._e_step_statistics,
-                        warm_start=True,
-                        max_steps=None,
-                        warn=True,
-                    )
+                    # Solve the rate maps to full GLM convergence on early
+                    # exit and redo the E-step, so the trace's last entry and
+                    # the component masses are the returned model's.
+                    full_run.converge_rate_maps()
+                    full_run.train_log_likelihood.pop()
+                    full_run.evaluate()
+                    train_seconds[-1] = time.perf_counter() - full_start
                 break
 
     # Prune dead components supported by fewer than _MIN_COMPONENT_SPIKES

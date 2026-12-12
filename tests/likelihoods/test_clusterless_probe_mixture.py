@@ -1486,6 +1486,55 @@ class TestNestedLimitAndJointEM:
             or np.max(np.abs(smooth_coef - ridge_coef)) > 1e-2
         )
 
+    @pytest.mark.parametrize("device_statistics", [False, True])
+    def test_early_stop_ends_on_an_e_step_at_the_converged_rate_maps(
+        self, device_statistics, em_runs, monkeypatch
+    ):
+        """When the training gain stops EM before its last iteration (no
+        inner validation), the rate maps are solved to full GLM convergence
+        and the E-step is redone at them: the trace's last entry is the
+        returned model's objective, with one entry per iteration, and the
+        component masses that decide pruning come from that E-step. With the
+        M-step statistics on the host or on the device (forced on the CPU)."""
+        from non_local_detector.likelihoods import clusterless_probe_mixture
+
+        if device_statistics:
+            monkeypatch.setattr(
+                clusterless_probe_mixture,
+                "_spikes_on_accelerator",
+                lambda batches: True,
+            )
+        env, time, position, spike_times, marks = _make_overlapping_marks_recording()
+        model = fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            env,
+            n_mark_components=2,
+            covariance_rank=None,
+            n_em_iterations=5,
+            em_validation_blocks=0,
+            em_tol=np.inf,  # any gain is below it: stop after the first iteration
+            em_glm_steps=1,
+            disable_progress_bar=True,
+        )
+        diagnostics = model["em_diagnostics"]
+        assert diagnostics["n_iterations"] == 1
+        trace = diagnostics["train_log_likelihood"]
+        assert len(trace) == 2
+        assert len(diagnostics["train_seconds"]) == 2
+
+        run = em_runs[-1]
+        assert run._device_statistics == device_statistics
+        masses = run.component_mass(0)
+        run._e_step()
+        objective = run._penalized_log_likelihood() / run.total_spike_weight
+        assert trace[-1] == objective
+        np.testing.assert_array_equal(masses, run.component_mass(0))
+        # Solving the rate maps cannot lower the generalized-EM objective.
+        assert trace[-1] >= trace[0]
+
     @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
     def test_em_with_reml_prior_selects_once_and_stays_monotone(
         self, rate_map_basis, monkeypatch, em_runs
@@ -2773,40 +2822,6 @@ class TestReviewRegressions:
         )
         np.testing.assert_allclose(float(ll_0) - float(ll_1), 2.0, atol=1e-4)
 
-    def test_validation_folds_assign_boundary_spikes_to_single_owner(self):
-        """Comment 8 (P2): a midpoint fold-boundary spike cannot enter both train & val."""
-        from non_local_detector.encoding_time import prepare_encoding_support
-        from non_local_detector.likelihoods.clusterless_probe_mixture import (
-            _collect_electrode_events,
-            _contiguous_exposure_blocks,
-        )
-
-        time = np.arange(20) * 0.1
-        pos = np.linspace(0.0, 20.0, 20)[:, None]
-        support, weights_arr, exposure_weights, _ = prepare_encoding_support(
-            time, pos, None
-        )
-        support_pos = np.full(len(time), -1, dtype=np.int64)
-        support_pos[support.indices] = np.arange(len(support.indices), dtype=np.int64)
-        masks = _contiguous_exposure_blocks(exposure_weights, 2)
-        assert len(masks) == 2
-        # Place a spike at exact midpoint between last sample of block 0 and first of block 1.
-        last0 = int(np.flatnonzero(masks[0])[-1])
-        first1 = int(np.flatnonzero(masks[1])[0])
-        mid_t = np.array([0.5 * (time[last0] + time[first1])])
-        mid_m = np.array([[42.0, -7.0]])
-
-        tr_raw = _collect_electrode_events(
-            support,
-            weights_arr,
-            support_pos,
-            mid_t,
-            mid_m,
-            allowed_samples=~masks[1],
-        )
-        va_raw = _collect_electrode_events(
-            support,
-            weights_arr,
     @pytest.mark.parametrize(
         ("n_samples", "n_blocks"), [(8, 4), (9, 4), (4, 4), (2, 2), (1000, 3)]
     )
@@ -2854,6 +2869,40 @@ class TestReviewRegressions:
         ]
         assert _contiguous_exposure_blocks(exposure, 6) == []
 
+    def test_validation_folds_assign_boundary_spikes_to_single_owner(self):
+        """Comment 8 (P2): a midpoint fold-boundary spike cannot enter both train & val."""
+        from non_local_detector.encoding_time import prepare_encoding_support
+        from non_local_detector.likelihoods.clusterless_probe_mixture import (
+            _collect_electrode_events,
+            _contiguous_exposure_blocks,
+        )
+
+        time = np.arange(20) * 0.1
+        pos = np.linspace(0.0, 20.0, 20)[:, None]
+        support, weights_arr, exposure_weights, _ = prepare_encoding_support(
+            time, pos, None
+        )
+        support_pos = np.full(len(time), -1, dtype=np.int64)
+        support_pos[support.indices] = np.arange(len(support.indices), dtype=np.int64)
+        masks = _contiguous_exposure_blocks(exposure_weights, 2)
+        assert len(masks) == 2
+        # Place a spike at exact midpoint between last sample of block 0 and first of block 1.
+        last0 = int(np.flatnonzero(masks[0])[-1])
+        first1 = int(np.flatnonzero(masks[1])[0])
+        mid_t = np.array([0.5 * (time[last0] + time[first1])])
+        mid_m = np.array([[42.0, -7.0]])
+
+        tr_raw = _collect_electrode_events(
+            support,
+            weights_arr,
+            support_pos,
+            mid_t,
+            mid_m,
+            allowed_samples=~masks[1],
+        )
+        va_raw = _collect_electrode_events(
+            support,
+            weights_arr,
             support_pos,
             mid_t,
             mid_m,
