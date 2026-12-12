@@ -3425,11 +3425,12 @@ class _EMRun:
     ) -> None:
         self.covariance_rank = covariance_rank
         self.mark_reg_covar = mark_reg_covar
-        # Generalized-EM / SQUAREM bookkeeping: the E-step (responsibilities,
-        # penalized LL) is valid until the parameters change.
-        self._e_step_valid = False
-        self._pending_e_step: tuple[list[Any], jax.Array, float] | None = None
-        self._penalized_ll: float | None = None
+        # Generalized-EM / SQUAREM bookkeeping. The E-step at the current
+        # parameters: None until it runs (and again once the parameters
+        # change), then its queued results (the electrodes' outputs, the
+        # expected count and the coefficient penalty), then, once those are
+        # read back, the penalized LL.
+        self._e_step_result: tuple[list[Any], jax.Array, float] | float | None = None
         self._current_vector: np.ndarray | None = None
         self._snapshots: list[tuple[np.ndarray, list[ProbeMarkMixture], Any]] = []
         self._steplength = SquaremSteplength()
@@ -3923,7 +3924,7 @@ class _EMRun:
             self._e_step_statistics, warm_start=True, max_steps=None, warn=True
         )
         self._current_vector = None
-        self._e_step_valid = False
+        self._e_step_result = None
 
     def _device_parameters(self) -> list[_BatchParameters]:
         """Return the batches' mixtures on the device, uploaded from the host if needed."""
@@ -3973,7 +3974,7 @@ class _EMRun:
         """
         if not self.fitted_indices:
             return
-        if not self._e_step_valid:
+        if self._e_step_result is None:
             self._e_step()
         validation = self._validation_e_step() if self._val_data is not None else None
         train_ll = self._penalized_log_likelihood()
@@ -4091,13 +4092,11 @@ class _EMRun:
                 )
                 for out in outputs
             ]
-        self._pending_e_step = (
+        self._e_step_result = (
             outputs,
             expected,
             self.prepared.coefficient_penalty(self.coefficients),
         )
-        self._penalized_ll = None
-        self._e_step_valid = True
 
     def _host_responsibilities(
         self, fit_idx: int, output: tuple[jax.Array, ...]
@@ -4131,9 +4130,8 @@ class _EMRun:
         With the mark M-step on the host, also computes the M-step's
         statistics from the E-step's responsibilities.
         """
-        if self._pending_e_step is not None:
-            outputs, expected, penalty = self._pending_e_step
-            self._pending_e_step = None
+        if isinstance(self._e_step_result, tuple):
+            outputs, expected, penalty = self._e_step_result
             # With the statistics on the device only the log likelihoods are
             # read back; otherwise the E-step already read back each
             # electrode's output.
@@ -4150,8 +4148,8 @@ class _EMRun:
                 self._e_step_statistics = self._host_statistics(
                     [out[2:] for out in outputs]
                 )
-            self._penalized_ll = spike_ll - float(expected_count) - penalty
-        return cast(float, self._penalized_ll)
+            self._e_step_result = spike_ll - float(expected_count) - penalty
+        return cast(float, self._e_step_result)
 
     def parameters(self) -> np.ndarray:
         """Return the run's parameters as one unconstrained float64 vector.
@@ -4205,14 +4203,13 @@ class _EMRun:
         self.cell_rates = glm_rates(self.prepared.emission_design_matrix, coef)
         self.interior_rates = glm_rates(self.prepared.emission_predict_matrix, coef)
         self._current_vector = vector
-        self._e_step_valid = False
-        self._pending_e_step = None
+        self._e_step_result = None
 
     def _e_step_at(self, vector: np.ndarray) -> float:
         """Penalized LL (nats) at ``vector``, leaving the state there, E-step done."""
         if vector is not self._current_vector:
             self.set_parameters(vector)
-        if not self._e_step_valid:
+        if self._e_step_result is None:
             self._e_step()
         return self._penalized_log_likelihood()
 
@@ -4324,7 +4321,7 @@ class _EMRun:
             self._set_full_rank_scoring(jax.device_get(orthonormal))
         self.n_map_evaluations += 1
         self._current_vector = None
-        self._e_step_valid = False
+        self._e_step_result = None
 
 
 def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
