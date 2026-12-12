@@ -934,7 +934,6 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         )
         events.append(
             _ElectrodeEvents(
-                marks_whitened=marks,
                 left=left,
                 right=right,
                 left_share=left_share,
@@ -1120,7 +1119,6 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     resp_l = (rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.9).astype(np.float32)
     resp_r = (rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.9).astype(np.float32)
     events = _ElectrodeEvents(
-        marks_whitened=np.zeros((n_spikes, 2)),
         left=left,
         right=right,
         left_share=left_share,
@@ -1528,6 +1526,8 @@ class TestNestedLimitAndJointEM:
 
         run = em_runs[-1]
         assert run._device_statistics == device_statistics
+        # The host keeps the whitened marks only for its own mark M-step.
+        assert len(run._marks_whitened) == (0 if device_statistics else 1)
         masses = run.component_mass(0)
         run._e_step()
         objective = run._penalized_log_likelihood() / run.total_spike_weight
@@ -2627,7 +2627,6 @@ class TestReviewRegressions:
         assert resp_r[0, 1] > 0.99
         np.testing.assert_allclose(resp_l[0, 0], resp_r[0, 1], atol=1e-5)
         ev = _ElectrodeEvents(
-            marks_whitened=np.zeros((1, 2)),
             left=np.array([0], dtype=np.int64),
             right=np.array([1], dtype=np.int64),
             left_share=np.array([0.5]),

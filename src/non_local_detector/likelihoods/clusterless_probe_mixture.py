@@ -2599,7 +2599,6 @@ def _mark_m_step(
 class _ElectrodeEvents(NamedTuple):
     """Positive-weight encoding spikes for one electrode."""
 
-    marks_whitened: np.ndarray
     left: np.ndarray
     right: np.ndarray
     left_share: np.ndarray
@@ -3272,6 +3271,7 @@ class _InitialFit(NamedTuple):
 
     electrode: int
     mixture: ProbeMarkMixture
+    marks_whitened: np.ndarray  # (n_spikes, n_channels) float64
     events: _ElectrodeEvents
     # Counts and masses of the position-free fit (no responsibilities).
     statistics: _ElectrodeStatistics
@@ -3520,6 +3520,10 @@ class _EMRun:
         self._spikes: list[_SpikeBatch] = []
         self._layouts: list[_BatchLayout] = []
         self._count_layouts: list[_CountLayout] = []
+        # Per fitted electrode, its whitened marks, float64 (n_spikes,
+        # n_channels), for the host mark M-step; empty with the M-step on
+        # the device.
+        self._marks_whitened: list[np.ndarray] = []
         self.batches: list[_ElectrodeBatch] = []
 
         collected: list[tuple[int, tuple[np.ndarray, ...], Any, Any]] = []
@@ -3605,8 +3609,8 @@ class _EMRun:
             mark_reg_covar=self.mark_reg_covar,
             **self._init_kwargs,
         )
+        marks_whitened = mixture.whiten_marks(marks)
         events = _ElectrodeEvents(
-            marks_whitened=mixture.whiten_marks(marks),
             left=left,
             right=right,
             left_share=left_share,
@@ -3627,7 +3631,7 @@ class _EMRun:
         # Identical on both bracketing endpoints.
         responsibilities = _position_free_responsibilities(
             mixture,
-            events.marks_whitened,
+            marks_whitened,
             np.log(max(self.mean_rates[electrode], RATE_EPS_HZ)),
             log_background,
         )
@@ -3637,6 +3641,7 @@ class _EMRun:
         return _InitialFit(
             electrode=electrode,
             mixture=mixture,
+            marks_whitened=marks_whitened,
             events=events,
             statistics=statistics._replace(responsibilities=None),
             mark_reference=reference,
@@ -3664,8 +3669,11 @@ class _EMRun:
             else None
         )
         self._start_batches(
-            [fit.log_background for fit in initial],
-            None if validation_data is None else validation_data[0],
+            initial, None if validation_data is None else validation_data[0]
+        )
+        # With the mark M-step on the device, only the device holds them.
+        self._marks_whitened = (
+            [] if self._device_statistics else [fit.marks_whitened for fit in initial]
         )
         # Iteration 0: exact two-stage fit, from the position-free mark
         # responsibilities. Only their counts and masses were kept: every
@@ -3739,31 +3747,29 @@ class _EMRun:
 
     def _start_batches(
         self,
-        log_backgrounds: list[np.ndarray],
+        initial: list[_InitialFit],
         validation_spikes: list[tuple[np.ndarray, ...] | None] | None,
     ) -> None:
         """Upload the fitted electrodes' spikes and batch them by mixture shape.
 
-        ``log_backgrounds`` are the fitted electrodes' spikes' background log
-        intensities. ``validation_spikes`` are ``_validation_data``'s, or
-        None without validation.
+        ``initial`` are the fitted electrodes' initial fits.
+        ``validation_spikes`` are ``_validation_data``'s, or None without
+        validation.
         """
         uploads = [
             _spike_batch(
                 [
                     (
-                        events.marks_whitened,
-                        *self._spike_cells(events.left, events.right),
-                        events.left_share,
-                        events.right_share,
-                        log_background,
+                        fit.marks_whitened,
+                        *self._spike_cells(fit.events.left, fit.events.right),
+                        fit.events.left_share,
+                        fit.events.right_share,
+                        fit.log_background,
                     )
                 ],
-                mixture.n_channels,
+                fit.mixture.n_channels,
             )
-            for events, log_background, mixture in zip(
-                self.events, log_backgrounds, self.fitted, strict=True
-            )
+            for fit in initial
         ]
         self._spikes = [spikes for spikes, _ in uploads]
         self._layouts = [layout for _, layout in uploads]
@@ -4284,6 +4290,7 @@ class _EMRun:
         self._penalized_log_likelihood()  # the host statistics, if pending
 
         def mark_step(
+            marks_whitened: np.ndarray,
             ev: _ElectrodeEvents,
             stats: _ElectrodeStatistics,
             mixture: ProbeMarkMixture,
@@ -4293,7 +4300,7 @@ class _EMRun:
             gamma = ev.left_share[:, None] * resp_l + ev.right_share[:, None] * resp_r
             resp_mark = gamma / np.maximum(ev.total_weight[:, None], 1e-300)
             return _mark_m_step(
-                ev.marks_whitened,
+                marks_whitened,
                 ev.total_weight,
                 resp_mark,
                 mixture,
@@ -4326,6 +4333,7 @@ class _EMRun:
         else:
             self.fitted = _map_in_threads(
                 mark_step,
+                self._marks_whitened,
                 self.events,
                 statistics,
                 self.fitted,
