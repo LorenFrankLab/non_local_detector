@@ -23,6 +23,7 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
     predict_clusterless_probe_mixture_log_likelihood,
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
+    MIN_TRAINING_CELL_WEIGHT,
     RATE_EPS_HZ,
     capped_rates,
     glm_rates,
@@ -373,40 +374,39 @@ def test_each_electrode_gets_its_own_caps(hole_fit):
 
 def test_cap_changes_no_rate_at_a_training_cell():
     """The cap is the largest training-cell rate itself, so clamping at it
-    returns every training-cell rate bit for bit, each map's maximum included."""
+    returns every training-cell rate bit for bit, each map's maximum included.
+    A training cell is one whose samples carry at least half a sample of weight.
+    """
     rng = np.random.default_rng(0)
     cell_rates = np.exp(
         rng.uniform(np.log(1e-3), np.log(5e3), size=(400, 64)), dtype=np.float32
     )
-    cell_exposure = rng.random(400) * (rng.random(400) > 0.25)
-    exposed = cell_exposure > 0
-    caps = training_rate_caps(cell_rates, cell_exposure)
-    np.testing.assert_array_equal(caps, cell_rates[exposed].max(axis=0))
+    # A quarter of the cells have no weight, a quarter less than half a sample.
+    cell_weight = np.concatenate(
+        [np.zeros(100), rng.uniform(1e-9, 0.49, 100), [0.5], rng.uniform(0.5, 40, 199)]
+    )
+    trained = cell_weight >= MIN_TRAINING_CELL_WEIGHT
+    assert trained.sum() == 200
+    caps = training_rate_caps(cell_rates, cell_weight)
+    np.testing.assert_array_equal(caps, cell_rates[trained].max(axis=0))
 
     clamped = np.asarray(capped_rates(jnp.asarray(cell_rates), jnp.asarray(caps)))
-    np.testing.assert_array_equal(clamped[exposed], cell_rates[exposed])
-    # Cells without exposure are clamped, and some of these rates exceed the cap.
+    np.testing.assert_array_equal(clamped[trained], cell_rates[trained])
+    # The other cells are clamped, and some of their rates exceed the cap.
     np.testing.assert_array_equal(clamped, np.minimum(cell_rates, caps))
-    assert np.any(cell_rates[~exposed] > caps)
+    assert np.any(cell_rates[~trained] > caps)
 
-    # Without any exposure the cap is the floor every rate has.
+    # Without a training cell the cap is the floor every rate has.
     np.testing.assert_array_equal(
         training_rate_caps(cell_rates, np.zeros(400)),
         np.full(64, RATE_EPS_HZ, dtype=np.float32),
     )
 
 
-def test_inner_validation_scores_the_capped_rates():
-    """The held-out score that picks the probe mixture's EM iteration count is
-    of the rates prediction uses: each map clamped at its training maximum.
-
-    The animal walks around the square for the first validation block and
-    stays inside it, without a spike, for the second. Scoring the second block
-    under the first block's fit is then minus its expected spike count (the
-    spikeless first-block-held-out fit has no rate maps to score).
-    """
+def _around_then_inside_the_hole(n_block: int = 30_000) -> dict:
+    """The animal walks around the square for ``n_block`` samples, then stays
+    inside it, without a spike, for as many."""
     rng = np.random.default_rng(2)
-    n_block = 30_000
     time = np.arange(2 * n_block) * DT
     around = _walk_around_a_hole(rng, n_block)
     inside = 30.0 + 8.0 * np.column_stack(
@@ -421,14 +421,63 @@ def test_inner_validation_scores_the_capped_rates():
     environment = Environment(
         place_bin_size=3.0, position_range=((0, 60), (0, 60))
     ).fit_place_grid(position, infer_track_interior=False)
+    return {
+        "time": time,
+        "position": position,
+        "spike_times": spike_times,
+        "features": features,
+        "environment": environment,
+        "inside": inside,
+        "is_around": np.arange(time.size) < n_block,
+    }
+
+
+@pytest.mark.parametrize("algorithm", sorted(ALGORITHMS))
+def test_near_zero_weight_does_not_make_a_training_position(algorithm):
+    """Positions the fit saw only at near-zero weight, as a posterior-weighted
+    refit gives them, do not raise the cap: it stays that of the fit that never
+    saw them."""
+    recording = _around_then_inside_the_hole()
+    fit, _, fit_kwargs = ALGORITHMS[algorithm]
+    caps = [
+        np.asarray(
+            fit(
+                recording["time"],
+                recording["position"],
+                recording["spike_times"],
+                recording["features"],
+                recording["environment"],
+                weights=np.where(recording["is_around"], 1.0, weight_inside),
+                log_rate_prior_std=10.0,
+                disable_progress_bar=True,
+                **fit_kwargs,
+            )["rate_caps"][0]
+        )
+        for weight_inside in (0.0, 1e-6)
+    ]
+    # The fits differ by the little exposure inside the square (under 1% here).
+    np.testing.assert_allclose(caps[1], caps[0], rtol=0.02)
+
+
+def test_inner_validation_scores_the_capped_rates():
+    """The held-out score that picks the probe mixture's EM iteration count is
+    of the rates prediction uses: each map clamped at its training maximum.
+
+    The animal walks around the square for the first validation block and
+    stays inside it, without a spike, for the second. Scoring the second block
+    under the first block's fit is then minus its expected spike count (the
+    spikeless first-block-held-out fit has no rate maps to score).
+    """
+    recording = _around_then_inside_the_hole()
+    inside = recording["inside"]
 
     def fit(**kwargs):
         return fit_clusterless_probe_mixture_encoding_model(
-            time,
-            position,
-            spike_times,
-            features,
-            environment,
+            recording["time"],
+            recording["position"],
+            recording["spike_times"],
+            recording["features"],
+            recording["environment"],
             log_rate_prior_std=10.0,
             disable_progress_bar=True,
             **kwargs,
@@ -441,7 +490,7 @@ def test_inner_validation_scores_the_capped_rates():
     # The first block's fit, from the public API, and its expected count over
     # the second block's trajectory.
     first_block = fit(
-        weights=(np.arange(time.size) < n_block).astype(float),
+        weights=recording["is_around"].astype(float),
         n_em_iterations=0,
         em_validation_blocks=0,
     )

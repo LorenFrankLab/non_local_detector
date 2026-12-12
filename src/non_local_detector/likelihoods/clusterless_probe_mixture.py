@@ -2343,6 +2343,7 @@ class _EMRun:
             log_rate_prior_std=log_rate_prior_std,
             rate_map_basis=rate_map_basis,
             n_rate_map_modes=n_rate_map_modes,
+            sample_weights=weights[support.indices],
         )
 
         self.mark_mixtures: list[ProbeMarkMixture | None] = []
@@ -2643,7 +2644,7 @@ class _EMRun:
             # visits does not count for or against an iteration.
             val_rates = np.minimum(
                 self.cell_rates,
-                training_rate_caps(self.cell_rates, self.prepared.cell_exposure),
+                training_rate_caps(self.cell_rates, self.prepared.cell_weight),
             )
             val_log_rates = jnp.asarray(np.log(val_rates))
             val_ll = 0.0
@@ -3354,7 +3355,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     # Each map is clamped at its largest rate over the training positions, so
     # no map extrapolates above it where the fit had no data.
     training_caps = training_rate_caps(
-        full_run.cell_rates, full_run.prepared.cell_exposure
+        full_run.cell_rates, full_run.prepared.cell_weight
     )
     first = 0
     fit_pos = 0

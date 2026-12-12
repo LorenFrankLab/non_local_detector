@@ -740,10 +740,11 @@ def fit_clusterless_mark_glm_encoding_model(
             ``rate_caps``.
         rate_caps : list of np.ndarray or None
             Per electrode, shape (n_components,): each component's largest
-            fitted rate in Hz over the fit's position cells with training
-            exposure. Every rate the model reports is clamped at it, so a map
-            does not extrapolate above the range its data reached where the
-            animal never went.
+            fitted rate in Hz over the fit's training positions, the position
+            cells whose samples' weights sum to at least half a sample. Every
+            rate the model reports is clamped at it, so a map does not
+            extrapolate above the range its data reached where the animal
+            never went.
         summed_ground_process_intensity : jax.Array, shape (n_interior_bins,)
             Sum of every component's (clamped) rate, in Hz.
         mean_rates : jax.Array, shape (n_electrodes,)
@@ -857,6 +858,7 @@ def fit_clusterless_mark_glm_encoding_model(
         log_rate_prior_std=log_rate_prior_std,
         rate_map_basis=default_rate_map_basis(rate_map_basis, environment),
         n_rate_map_modes=n_rate_map_modes,
+        sample_weights=weights[support.indices],
     )
     emission_design_info = prepared.emission_design_info
     coefficients, interior_rates = fit_prepared_rate_maps(
@@ -869,7 +871,7 @@ def fit_clusterless_mark_glm_encoding_model(
     # no map extrapolates above it where the fit had no data.
     caps = training_rate_caps(
         glm_rates(prepared.emission_design_matrix, coefficients),
-        prepared.cell_exposure,
+        prepared.cell_weight,
     )
     coefficients = np.asarray(coefficients)  # type: ignore[assignment]  # name reused for the host copy
     interior_rates = np.asarray(capped_rates(interior_rates, jnp.asarray(caps)))  # type: ignore[assignment]  # name reused for the host copy
