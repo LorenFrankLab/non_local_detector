@@ -3478,7 +3478,7 @@ class _EMRun:
         # statistics on the device (``_device_statistics``) its count layout.
         self._spikes: list[_SpikeBatch] = []
         self._layouts: list[_BatchLayout] = []
-        self._count_layouts: list[_CountLayout] | None = None
+        self._count_layouts: list[_CountLayout] = []
         self.batches: list[_ElectrodeBatch] = []
 
         collected: list[tuple[int, tuple[np.ndarray, ...], Any, Any]] = []
@@ -3743,7 +3743,6 @@ class _EMRun:
         for fit_idx, mixture in enumerate(self.fitted):
             groups.setdefault(_batch_signature(mixture), []).append(fit_idx)
         offsets = np.cumsum([0, *(m.n_components for m in self.fitted)])
-        self._count_layouts = None
         variance_floors: list[jax.Array | None] = [None] * len(groups)
         if self._device_statistics:
             with _float64_context():
@@ -4061,12 +4060,12 @@ class _EMRun:
                     }
                     spikes = self._spikes[fit_idx]
                     outputs[fit_idx] = (
-                        self._host_responsibilities(
-                            fit_idx, _electrode_e_step(spikes, *inputs, **options)
-                        )
-                        if self._count_layouts is None
-                        else _electrode_e_step_statistics(
+                        _electrode_e_step_statistics(
                             spikes, *inputs, self._count_layouts[fit_idx], **options
+                        )
+                        if self._device_statistics
+                        else self._host_responsibilities(
+                            fit_idx, _electrode_e_step(spikes, *inputs, **options)
                         )
                     )
             expected = _expected_count(self.cell_rates, self._cell_exposure)
