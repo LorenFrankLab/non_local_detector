@@ -874,7 +874,6 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _e_step_batch,
         _e_step_block,
         _electrode_e_step,
-        _electrode_e_step_statistics,
         _electrode_inputs,
         _ElectrodeEvents,
         _full_rank_projection,
@@ -1042,7 +1041,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 _electrode_e_step(*arguments, **options)
             )
             statistics = jax.device_get(
-                _electrode_e_step_statistics(
+                _electrode_e_step(
                     *arguments,
                     _count_layout(
                         ev,
@@ -1241,20 +1240,19 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
     host = fit()
     calls = []
 
-    def recorded(function, name):
-        def call(*args, **kwargs):
-            calls.append((name, kwargs["full_rank"]))
-            return function(*args, **kwargs)
+    e_step = cpm._electrode_e_step
 
-        return call
+    def recorded(spikes, parameters, log_rates, layout=None, **kwargs):
+        calls.append((layout is not None, kwargs["full_rank"]))
+        return e_step(spikes, parameters, log_rates, layout, **kwargs)
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
-    for name in ("_electrode_e_step", "_electrode_e_step_statistics"):
-        monkeypatch.setattr(cpm, name, recorded(getattr(cpm, name), name))
+    monkeypatch.setattr(cpm, "_electrode_e_step", recorded)
     device = fit()
     # One call per electrode and E-step (iteration 0 and five more), each
-    # computing the M-step's statistics with the full-rank densities.
-    assert calls == [("_electrode_e_step_statistics", True)] * (6 * len(marks))
+    # computing the M-step's statistics (a count layout) with the full-rank
+    # densities.
+    assert calls == [(True, True)] * (6 * len(marks))
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],

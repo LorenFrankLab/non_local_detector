@@ -3158,17 +3158,26 @@ def _electrode_e_step(
     spikes: _SpikeBatch,
     parameters: _BatchParameters,
     log_rates: jax.Array,
+    layout: _CountLayout | None = None,
     *,
     all_full_support: bool,
     full_rank: bool,
     tail_df: float | None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> (
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, ...]]
+):
     """Exact split-position E-step of one electrode, in one compiled call.
 
     Call inside ``_float64_context()``. The inputs are the electrode's own
     (``_electrode_inputs``), so electrodes of one shape and density form
     share the call whatever their batch. The arguments are as in
     ``_score_electrode``.
+
+    With a count ``layout`` it returns the M-step's statistics in place of
+    the responsibilities, which stay in the call: the float64 position-cell
+    counts and masses, added block by block as the blocks are scored, and
+    the two-pass mark moments (``_block_moments``).
 
     Returns
     -------
@@ -3177,62 +3186,28 @@ def _electrode_e_step(
     n_unscorable : jax.Array, shape ()
         Positive-share spikes without a finite log intensity.
     resp_left, resp_right : jax.Array, shape (n_blocks, block, n_components)
-        float32 responsibilities.
+        Without a ``layout``: float32 responsibilities.
+    cell_counts : jax.Array, shape (n_cells, n_components)
+        With a ``layout``: float64 share-weighted responsibilities summed
+        per position cell.
+    mass : jax.Array, shape (n_components,)
+        With a ``layout``: float64 share-weighted responsibilities summed
+        over the spikes.
+    moments : tuple of 4 jax.Array
+        With a ``layout``: as ``_block_moments``.
     """
-    resp_left, resp_right, log_likelihood, n_unscorable, _ = _score_electrode(
+    resp_left, resp_right, log_likelihood, n_unscorable, sums = _score_electrode(
         spikes,
         parameters,
         log_rates,
-        None,
+        layout,
         all_full_support=all_full_support,
         full_rank=full_rank,
         tail_df=tail_df,
     )
-    return log_likelihood, n_unscorable, resp_left, resp_right
-
-
-@partial(jax.jit, static_argnames=("all_full_support", "full_rank", "tail_df"))
-def _electrode_e_step_statistics(
-    spikes: _SpikeBatch,
-    parameters: _BatchParameters,
-    log_rates: jax.Array,
-    layout: _CountLayout,
-    *,
-    all_full_support: bool,
-    full_rank: bool,
-    tail_df: float | None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, ...]]:
-    """``_electrode_e_step`` returning the M-step's statistics, not the responsibilities.
-
-    Call inside ``_float64_context()``. The responsibilities stay in the
-    call: it returns the float64 position-cell counts and masses, added
-    block by block as the blocks are scored, and the two-pass mark moments
-    (``_block_moments``). The arguments are as in ``_score_electrode``.
-
-    Returns
-    -------
-    log_likelihood : jax.Array, shape (n_blocks,)
-        float32 share-weighted log intensity summed over each block's spikes.
-    n_unscorable : jax.Array, shape ()
-        Positive-share spikes without a finite log intensity.
-    cell_counts : jax.Array, shape (n_cells, n_components)
-        float64 share-weighted responsibilities summed per position cell.
-    mass : jax.Array, shape (n_components,)
-        float64 share-weighted responsibilities summed over the spikes.
-    moments : tuple of 4 jax.Array
-        As ``_block_moments``.
-    """
-    resp_left, resp_right, log_likelihood, n_unscorable, (counts, mass) = (
-        _score_electrode(
-            spikes,
-            parameters,
-            log_rates,
-            layout,
-            all_full_support=all_full_support,
-            full_rank=full_rank,
-            tail_df=tail_df,
-        )
-    )
+    if layout is None:
+        return log_likelihood, n_unscorable, resp_left, resp_right
+    counts, mass = sums
     n_cells, n_components = log_rates.shape
     moments = _block_moments(
         spikes.marks,
@@ -4091,15 +4066,18 @@ class _EMRun:
                         "full_rank": electrode_full_rank,
                         "tail_df": batch.tail_df,
                     }
-                    spikes = self._spikes[fit_idx]
-                    outputs[fit_idx] = (
-                        _electrode_e_step_statistics(
-                            spikes, *inputs, self._count_layouts[fit_idx], **options
-                        )
+                    output = _electrode_e_step(
+                        self._spikes[fit_idx],
+                        *inputs,
+                        self._count_layouts[fit_idx]
                         if self._device_statistics
-                        else self._host_responsibilities(
-                            fit_idx, _electrode_e_step(spikes, *inputs, **options)
-                        )
+                        else None,
+                        **options,
+                    )
+                    outputs[fit_idx] = (
+                        output
+                        if self._device_statistics
+                        else self._host_responsibilities(fit_idx, output)
                     )
             expected = _expected_count(self.cell_rates, self._cell_exposure)
         if self._device_statistics:
