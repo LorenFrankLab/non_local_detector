@@ -4093,25 +4093,33 @@ class _EMRun:
     ) -> tuple[np.ndarray, ...]:
         """Read back one electrode's ``_electrode_e_step`` output.
 
-        The responsibilities come back without the skipped blocks and the
-        padding components.
+        Returns the per-block log likelihoods, the unscorable count and the
+        left and right responsibilities, shape (n_spikes, n_components):
+        without the skipped blocks, the padding rows and the padding
+        components.
         """
         layout, template = self._layouts[fit_idx], self._templates[fit_idx]
-        return cast(
-            tuple[np.ndarray, ...],
-            jax.device_get(
-                (
-                    *output[:2],
-                    *(
-                        side[: layout.n_blocks[0], :, : template.n_components]
-                        for side in output[2:]
-                    ),
-                )
-            ),
+        log_likelihood, n_unscorable, *sides = jax.device_get(
+            (
+                *output[:2],
+                *(
+                    side[: layout.n_blocks[0], :, : template.n_components]
+                    for side in output[2:]
+                ),
+            )
+        )
+        return (
+            log_likelihood,
+            n_unscorable,
+            *(side.reshape(-1, side.shape[2])[: layout.n_spikes[0]] for side in sides),
         )
 
     def _penalized_log_likelihood(self) -> float:
-        """Penalized LL (nats) of the last E-step, reading back its results once."""
+        """Penalized LL (nats) of the last E-step, reading back its results once.
+
+        With the mark M-step on the host, also computes the M-step's
+        statistics from the E-step's responsibilities.
+        """
         if self._pending_e_step is not None:
             outputs, expected, penalty = self._pending_e_step
             self._pending_e_step = None
@@ -4129,13 +4137,7 @@ class _EMRun:
                 # Kept as float32 on the host: every use promotes them exactly
                 # to float64, and converting first would double the transfer.
                 self._e_step_statistics = self._host_statistics(
-                    [
-                        tuple(
-                            side.reshape(-1, side.shape[2])[: layout.n_spikes[0]]
-                            for side in out[2:]
-                        )
-                        for out, layout in zip(outputs, self._layouts, strict=True)
-                    ]
+                    [out[2:] for out in outputs]
                 )
             self._penalized_ll = spike_ll - float(expected_count) - penalty
         return cast(float, self._penalized_ll)
