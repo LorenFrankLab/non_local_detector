@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### GLM rate maps: `log_rate_smoothness_length="reml"` with no rate map to fit
+
+- **Fixed:** `sorted_spikes_glm` with no units and `clusterless_mark_glm` with no encoding spikes on any electrode raised `ZeroDivisionError` when `log_rate_smoothness_length="reml"`: the smoothness selection ran on zero rate maps. With no rate map there is no prior to select, so these fits now skip the selection and return the same empty model as with the default prior, as `clusterless_probe_mixture` already did.
+
 ### Probe mixture: silent-channel M-step leaves out the background's share
 
 - **Fixed (changes results):** the `clusterless_probe_mixture` EM M-step estimated the silent-channel background mean (the mean of a component's marks off its local support `S_k`) and, without measured noise, the shared residual noise variance from each spike's whole weight minus the responsibilities of the components covering the channel. That weight also counted the spike's share of the background `beta q(m)`, which has no silent channels: since the E-step scores spikes against the background, component responsibilities sum to the signal's share, not to 1. The update now weighs each spike's channel by the responsibilities of the components that leave the channel off their support only, which maximizes the expected complete-data likelihood, so the generalized-EM training objective no longer falls. Only fits with contact positions and local supports change, and only as much as the background takes a share of the spikes (with measured noise, often a large share at the first E-step); full-support fits (no `contact_positions`) are unchanged.

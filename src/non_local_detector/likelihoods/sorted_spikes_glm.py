@@ -3038,12 +3038,13 @@ def _select_log_rate_prior(
     rate_map_basis: RateMapBasis = "spline",
     n_rate_map_modes: int | None = None,
     log_rate_smoothness_std: float | None = None,
-) -> tuple[float, float]:
+) -> tuple[float | None, float | None]:
     """Resolve ``log_rate_smoothness_length="reml"`` before a rate-map fit.
 
     Builds the fit's basis and position cells with ``prepare_rate_map_basis``
     and selects the prior with
     :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`.
+    Without a rate map there is no prior to select, and none is set.
 
     Parameters
     ----------
@@ -3076,10 +3077,11 @@ def _select_log_rate_prior(
 
     Returns
     -------
-    log_rate_smoothness_length : float
-        Selected length scale, in position units.
-    log_rate_smoothness_std : float
-        Selected marginal SD of the Whittle-Matern term, in nats.
+    log_rate_smoothness_length : float or None
+        Selected length scale, in position units; None when ``n_maps`` is 0.
+    log_rate_smoothness_std : float or None
+        Selected marginal SD of the Whittle-Matern term, in nats; None when
+        ``n_maps`` is 0.
     """
     # Imported here: rate_map_prior imports the basis classes from this module.
     from non_local_detector.likelihoods import rate_map_prior
@@ -3090,6 +3092,8 @@ def _select_log_rate_prior(
         allow_reml=True,
         log_rate_smoothness_std=log_rate_smoothness_std,
     )
+    if not n_maps:
+        return None, None
     prepared = prepare_rate_map_basis(
         environment,
         environment.place_bin_edges_,
@@ -3100,9 +3104,7 @@ def _select_log_rate_prior(
         rate_map_basis=rate_map_basis,
         n_rate_map_modes=n_rate_map_modes,
     )
-    if not n_maps:
-        cell_counts = np.zeros((0, prepared.n_position_cells))
-    elif callable(event_counts):
+    if callable(event_counts):
         cell_counts = event_counts(prepared.sample_cells, prepared.n_position_cells)
     else:
         cell_counts = np.stack(
