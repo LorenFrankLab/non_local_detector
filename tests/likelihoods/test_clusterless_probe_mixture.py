@@ -960,7 +960,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 _batch_log_rates(rates, columns),
                 jnp.asarray(orthonormal),
                 all_full_support=True,
-                full_rank=True,
+                full_rank_eligible=True,
                 tail_df=None,
             )
         )
