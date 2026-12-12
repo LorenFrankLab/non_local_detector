@@ -3354,6 +3354,20 @@ def predict_sorted_spikes_glm_log_likelihood(
         coefficients=coefficients,
         place_fields=place_fields,
     )
+    if rate_caps is not None:
+        # Any other shape would broadcast over the neurons in the Local kernel.
+        rate_caps = np.asarray(rate_caps)
+        if rate_caps.shape != (len(spike_times),):
+            msg = "rate_caps must hold one cap per neuron"
+            raise ValidationError(
+                msg,
+                expected=f"shape ({len(spike_times)},)",
+                got=f"shape {rate_caps.shape}",
+                hint=(
+                    "Pass the rate_caps the fit stored, or None for a model fit "
+                    "before caps were stored."
+                ),
+            )
     durations = jnp.asarray(rows.durations())
     row_time = decode_bin_centers(rows.time_edges, rows.start, rows.stop)
 

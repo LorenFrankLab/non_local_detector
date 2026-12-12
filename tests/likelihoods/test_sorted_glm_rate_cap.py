@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from non_local_detector.environment import Environment
+from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     fit_sorted_spikes_glm_encoding_model,
     glm_rates,
@@ -352,3 +353,31 @@ def test_near_zero_weight_does_not_make_a_training_position(hole_fit):
     ]
     # The fits differ by the little exposure inside the square.
     np.testing.assert_allclose(caps[1], caps[0], rtol=0.02)
+
+
+@pytest.mark.parametrize(
+    "caps",
+    [
+        np.array([50.0]),
+        np.float32(50.0),
+        np.full((len(PEAKS), 1), 50.0),
+        np.full(4, 50.0),
+    ],
+    ids=["one cap", "scalar", "column", "one too many"],
+)
+@pytest.mark.parametrize("is_local", [False, True])
+def test_caps_must_be_one_per_neuron(hole_fit, caps, is_local):
+    """Caps of another shape would broadcast over the neurons at the Local
+    state, clamping each at a cap that is not its own."""
+    position_time, position, time_edges, spike_times = _dwell(
+        hole_fit["centers"], np.array([0, 25])
+    )
+    with pytest.raises(ValidationError, match="rate_caps"):
+        predict_sorted_spikes_glm_log_likelihood(
+            position_time,
+            position,
+            spike_times,
+            time_edges=time_edges,
+            is_local=is_local,
+            **dict(hole_fit["encoding"], rate_caps=caps),
+        )
