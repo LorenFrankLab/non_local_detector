@@ -1328,6 +1328,81 @@ def test_full_rank_e_step_densities_match_the_exact_gaussians():
     assert np.max(np.abs(full_rank - exact)) <= 1.5 * woodbury_error
 
 
+def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
+    """The background mean and the noise variance of a channel no component
+    covers maximize the expected complete-data log likelihood when part of each
+    spike belongs to the background ``beta q(m)``, which does not depend on
+    them: only the component responsibilities of components that leave a
+    channel off their support weigh that channel's marks."""
+    from dataclasses import replace
+
+    from scipy.optimize import minimize
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _log_component_density_whitened,
+        _mark_m_step,
+    )
+
+    rng = np.random.default_rng(7)
+    n_spikes, n_ch = 300, 5
+    # Component 0 covers channels 0-1 and component 1 channels 2-3; channel 4
+    # lies outside both supports.
+    previous = ProbeMarkMixture(
+        weights=np.array([0.5, 0.5]),
+        means=np.array([[6.0, 4.0], [5.0, 7.0]]),
+        basis=np.tile(np.eye(2), (2, 1, 1)),
+        basis_variances=np.full((2, 2), 2.0),
+        support_indices=np.array([[0, 1], [2, 3]], dtype=np.int32),
+        support_mask=np.ones((2, 2), dtype=bool),
+        noise_variance=np.array([1.0, 1.5, 0.8, 1.2, 2.0]),
+        background_mean=np.zeros(n_ch),
+        noise_whitener=None,
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=np.array([0, 2], dtype=np.int32),
+    )
+    marks = rng.normal(3.0, 3.0, size=(n_spikes, n_ch))
+    # Responsibilities of the two components; the rest of each spike, on
+    # average a third, is the background's.
+    responsibilities = rng.dirichlet(np.ones(3), size=n_spikes)[:, :2]
+    weights = rng.uniform(0.5, 1.5, n_spikes)
+    gamma = weights[:, None] * responsibilities
+
+    updated = _mark_m_step(
+        marks,
+        weights,
+        responsibilities,
+        previous,
+        covariance_rank=None,
+        mark_reg_covar=1e-6,
+    )
+
+    def negative_expected_log_likelihood(params: np.ndarray) -> float:
+        candidate = replace(
+            previous,
+            background_mean=params[:n_ch],
+            noise_variance=np.concatenate(
+                [previous.noise_variance[:4], np.exp(params[n_ch:])]
+            ),
+        )
+        log_density = _log_component_density_whitened(candidate, marks)
+        return -float(np.sum(gamma * log_density) / np.sum(gamma))
+
+    best = minimize(
+        negative_expected_log_likelihood,
+        np.zeros(n_ch + 1),
+        method="BFGS",
+    )
+    assert best.success, best.message
+    # The numerical maximizer is accurate to ~1e-5 (gradient tolerance).
+    np.testing.assert_allclose(
+        updated.background_mean, best.x[:n_ch], rtol=0, atol=1e-4
+    )
+    np.testing.assert_allclose(
+        updated.noise_variance[4], np.exp(best.x[n_ch]), rtol=1e-4
+    )
+
+
 class TestNestedLimitAndJointEM:
     """Exact nested limit against mark GLM, EM monotonicity, and overlapping units."""
 
@@ -1413,6 +1488,34 @@ class TestNestedLimitAndJointEM:
         assert len(trace) >= 2
         diffs = np.diff(trace)
         assert np.all(diffs >= -1e-4), f"Non-monotone EM trace: {trace}"
+
+    def test_em_objective_is_monotone_on_local_supports_with_background_share(self):
+        """Full-rank components on local supports, with measured noise, so the
+        background ``beta q(m)`` takes a large share of the spikes at the first
+        E-step and the silent-channel background mean must leave it out."""
+        rec = _make_dense_probe_recording(
+            n_channels=12, n_units=4, duration=30.0, seed=2
+        )
+        model = fit_clusterless_probe_mixture_encoding_model(
+            rec["position_time"],
+            rec["position"],
+            rec["spike_times"],
+            rec["spike_waveform_features"],
+            rec["environment"],
+            contact_positions=rec["contact_positions"],
+            noise_covariances=[np.eye(12) * 25.0],
+            n_mark_components=4,
+            covariance_rank=None,
+            max_local_channels=8,
+            n_em_iterations=5,
+            em_validation_blocks=0,
+            em_tol=-np.inf,
+            disable_progress_bar=True,
+        )
+        assert not model["mark_mixtures"][0].all_full_support
+        trace = model["em_diagnostics"]["train_log_likelihood"]
+        assert len(trace) == 6
+        assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone EM trace: {trace}"
 
     @pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
     def test_em_with_smoothness_prior_is_monotone_and_penalized(
