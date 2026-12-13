@@ -66,10 +66,10 @@ def place_encoding_spikes(
     environment: Environment,
     encoding_support: "EncodingSupport",
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Position and weight of each encoding spike of a weighted KDE fit.
+    """Position and weight of each encoding spike of a weighted encoding fit.
 
-    A KDE fit puts each weighted tracking sample's exposure at that sample's
-    position. A spike between two samples of equal weight keeps its
+    The KDE and clusterless GMM fits put each weighted tracking sample's
+    exposure at that sample's position. A spike between two samples of equal weight keeps its
     interpolated position and weight. Where the weights differ (a mask edge,
     or posterior weights), the spike's weight is split between its samples as
     its time is, ``(1 - fraction) * weights[left]`` and
