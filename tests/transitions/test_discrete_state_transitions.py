@@ -28,8 +28,6 @@ from non_local_detector.discrete_state_transitions import (
 from non_local_detector.exceptions import DataError, ValidationError
 from tests.conftest import assert_stochastic_matrix
 
-pytestmark = pytest.mark.unit
-
 
 class TestCenteredSoftmax:
     """Test centered softmax transformation and its inverse."""

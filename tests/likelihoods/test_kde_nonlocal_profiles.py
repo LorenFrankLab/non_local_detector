@@ -9,7 +9,6 @@ positions rather than against the fitted model's own arrays.
 """
 
 import numpy as np
-import pytest
 from scipy.stats import norm
 
 from non_local_detector.environment import Environment
@@ -26,8 +25,6 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
-
-pytestmark = pytest.mark.unit
 
 POSITION_TIME = np.linspace(0.0, 10.0, 201)
 POSITION = POSITION_TIME[:, None]

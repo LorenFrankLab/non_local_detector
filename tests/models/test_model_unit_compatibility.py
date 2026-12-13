@@ -101,7 +101,6 @@ def multi_entry_recording(request):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
 @pytest.mark.parametrize(
     "corruption",
@@ -138,7 +137,6 @@ def test_later_active_entry_rejected_before_any_backend_or_hmm_work(
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.integration
 def test_unused_legacy_entry_does_not_block_current_observations(multi_entry_recording):
     fitted, _time, _position, spike_args, _, _, _ = multi_entry_recording
     detector = copy.deepcopy(fitted)
@@ -153,7 +151,6 @@ def test_unused_legacy_entry_does_not_block_current_observations(multi_entry_rec
     xr.testing.assert_identical(actual, expected)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 @pytest.mark.parametrize("unused_model", ["legacy", "absent"])
 def test_no_spike_state_uses_constructor_hz_rate_without_encoding_entry(
@@ -195,7 +192,6 @@ def test_no_spike_state_uses_constructor_hz_rate_without_encoding_entry(
     )
 
 
-@pytest.mark.integration
 def test_fitted_units_stay_out_of_constructor_parameters(multi_entry_recording):
     fitted, _, _, _, _, _, before_keys = multi_entry_recording
     params = fitted.get_params(deep=False)
@@ -215,7 +211,6 @@ def test_fitted_units_stay_out_of_constructor_parameters(multi_entry_recording):
     assert "encoding_exposure_seconds" not in vars(rebuilt)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("entry", ENTRY_POINTS)
 def test_legacy_file_loads_for_inspection_without_running_constructor(
     multi_entry_recording, tmp_path, monkeypatch, entry
@@ -258,7 +253,6 @@ def test_legacy_file_loads_for_inspection_without_running_constructor(
         call_entry_point(restored, entry, time, position, spike_args, _EDGES)
 
 
-@pytest.mark.integration
 def test_encoding_refit_restamps_each_entry_with_weighted_seconds(
     multi_entry_recording,
 ):
@@ -279,7 +273,6 @@ def test_encoding_refit_restamps_each_entry_with_weighted_seconds(
         )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("entry", ["cached", "base_viterbi"])
 def test_missing_encoding_container_cannot_bypass_concrete_model_guard(
     multi_entry_recording, monkeypatch, entry
@@ -319,7 +312,6 @@ def test_missing_encoding_container_cannot_bypass_concrete_model_guard(
         call()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     "algorithm",
     [*_SORTED_SPIKES_ALGORITHMS, *_CLUSTERLESS_ALGORITHMS],

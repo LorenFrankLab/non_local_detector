@@ -9,13 +9,11 @@ they are close in Euclidean/linearized coordinates.
 
 import jax.numpy as jnp
 import numpy as np
-import pytest
 
 from non_local_detector import NonLocalSortedSpikesDetector
 from tests.models._helpers import make_two_arm_track
 
 
-@pytest.mark.unit
 class TestNonLocalPenaltyTopology:
     """Verify penalty uses topology-aware distances."""
 

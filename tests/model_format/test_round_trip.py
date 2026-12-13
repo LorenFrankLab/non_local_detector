@@ -27,8 +27,6 @@ from tests.model_format.conftest import (
     recording_args,
 )
 
-pytestmark = pytest.mark.integration
-
 CASES = [
     (cls, algorithm) for cls in SORTED_CLASSES for algorithm in SORTED_ALGORITHMS
 ] + [

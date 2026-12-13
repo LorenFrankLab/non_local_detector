@@ -46,8 +46,6 @@ from non_local_detector.likelihoods.mark_reference import (
     background_rate,
 )
 
-pytestmark = pytest.mark.unit
-
 RTOL = 1e-5
 ATOL = 1e-4  # float32 log densities near -60 carry ~1e-5 absolute rounding
 

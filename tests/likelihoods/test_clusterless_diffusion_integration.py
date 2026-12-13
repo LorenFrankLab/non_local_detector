@@ -13,8 +13,6 @@ from non_local_detector.likelihoods.clusterless_diffusion import (
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 
-pytestmark = pytest.mark.integration
-
 POSITION_STD = 3.0
 WAVEFORM_STD = 24.0
 

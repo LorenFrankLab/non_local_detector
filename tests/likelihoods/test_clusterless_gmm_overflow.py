@@ -23,7 +23,6 @@ from non_local_detector.likelihoods.mark_reference import fit_mark_references
 
 # The stress fit is integration-scale; marking it excludes it from fast
 # feedback loops (``pytest -m "not integration"``).
-pytestmark = pytest.mark.integration
 
 
 @pytest.fixture(scope="module")

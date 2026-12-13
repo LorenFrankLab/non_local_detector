@@ -27,8 +27,6 @@ from non_local_detector.likelihoods.diffusion import DIFFUSION_OPERATOR
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
 from tests.conftest import em_stops_at_max_iter
 
-pytestmark = pytest.mark.integration
-
 ARTIFACTS = Path(__file__).parents[1] / "compat_data" / "main-11d9b3de"
 SORTED = ("nonlocal_sorted_spikes_diffusion_tmaze", "nonlocal_sorted_spikes_mrf_tmaze")
 CLUSTERLESS = "nonlocal_clusterless_diffusion_tmaze"

@@ -37,7 +37,6 @@ def fitted_recording(request):
     return detector.fit(time, position, *args), time, position, args
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_chunks", [1, 2])
 @pytest.mark.parametrize("grid", ["nonuniform", "wrong_learned_width"])
 def test_cached_prediction_validates_grid_before_hmm_work(
@@ -64,7 +63,6 @@ def test_cached_prediction_validates_grid_before_hmm_work(
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("entry", ["predict", "estimate", "viterbi"])
 def test_irregular_covariate_grid_rejected_before_transition_or_fit_work(
     fitted_recording, monkeypatch, entry
@@ -110,7 +108,6 @@ def test_irregular_covariate_grid_rejected_before_transition_or_fit_work(
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.integration
 def test_base_viterbi_with_custom_likelihood_cannot_bypass_uniformity(
     fitted_recording, monkeypatch
 ):

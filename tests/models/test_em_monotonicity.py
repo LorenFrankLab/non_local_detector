@@ -116,8 +116,6 @@ def _assert_monotonic(lls, label=""):
         )
 
 
-@pytest.mark.slow
-@pytest.mark.integration
 class TestEMMonotonicity:
     """EM marginal log-likelihood must be non-decreasing across iterations."""
 
@@ -195,8 +193,6 @@ class TestEMMonotonicity:
         )
 
 
-@pytest.mark.slow
-@pytest.mark.integration
 class TestEncodingUpdateGuards:
     """Encoding-model refits during EM: the local-mass/ESS guard that skips a
     refit when the Local state has too little posterior support, an
@@ -307,7 +303,6 @@ class TestEncodingUpdateGuards:
         assert np.abs(refit_fields - initial_fields).max() > 1e-3
 
 
-@pytest.mark.unit
 class TestEMAttributeInitialization:
     """The three EM-result attributes are set all-or-nothing."""
 
@@ -334,8 +329,6 @@ class TestEMAttributeInitialization:
             )
 
 
-@pytest.mark.slow
-@pytest.mark.integration
 class TestEMConvergenceSurfacing:
     """Surfacing of EM monotonicity violations and max-iter exits."""
 
@@ -581,8 +574,6 @@ class TestEMConvergenceSurfacing:
         )
 
 
-@pytest.mark.slow
-@pytest.mark.integration
 class TestEMMonitorsMapObjective:
     """With a Dirichlet transition prior the M-step is a MAP update, so EM is
     guaranteed to increase marginal log-likelihood + log prior, not the

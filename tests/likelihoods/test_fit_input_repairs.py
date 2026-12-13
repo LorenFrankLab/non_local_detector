@@ -23,8 +23,6 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
 )
 from tests.conftest import precision_mode
 
-pytestmark = pytest.mark.unit
-
 
 def test_gmm_rejects_a_singular_final_m_step():
     """A finite pre-update objective cannot certify the returned covariance."""

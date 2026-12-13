@@ -32,7 +32,6 @@ from tests.models._helpers import (
 )
 
 
-@pytest.mark.integration
 # Five events at one position leave KMeans with duplicate points, which the GMM
 # backend initializes from; the calibrated rate does not depend on the clusters.
 @pytest.mark.filterwarnings(
@@ -80,7 +79,6 @@ def test_known_rate_is_calibrated_through_public_fit_and_predict(
     assert encoding["encoding_exposure_seconds"] == pytest.approx(1.0)
 
 
-@pytest.mark.integration
 # The default position_std is below the 5-unit bin spacing; the test checks
 # persistence, not the smoothing width.
 @pytest.mark.filterwarnings(
@@ -153,7 +151,6 @@ _CORRUPTIONS = {
 }
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("corruption", list(_CORRUPTIONS))
 @pytest.mark.parametrize("entry_point", ENTRY_POINTS)
 def test_stale_or_unknown_contract_is_rejected_before_likelihood(
@@ -177,7 +174,6 @@ def test_stale_or_unknown_contract_is_rejected_before_likelihood(
     _assert_unchanged(detector, snapshot)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("width", "tolerance"),
     [
@@ -206,7 +202,6 @@ def test_invalid_transition_clock_provenance_is_refused(width, tolerance):
         _decode_time_edges(np.arange(6) * 0.002, width, tolerance)
 
 
-@pytest.mark.unit
 def test_base_time_contract_check_fails_closed(contract_recording):
     """A subclass that does not override the hook still gets the contract check."""
     fitted, *_ = contract_recording
@@ -219,7 +214,6 @@ def test_base_time_contract_check_fails_closed(contract_recording):
         _DetectorBase._validate_time_contract(detector)
 
 
-@pytest.mark.integration
 # max_iter=1 is a speed cap, so EM stops before convergence.
 @em_stops_at_max_iter
 def test_estimation_refits_legacy_contract_before_decoding(contract_recording):

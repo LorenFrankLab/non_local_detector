@@ -431,7 +431,6 @@ def clusterless_predict_kwargs(setup, **overrides):
 # ==============================================================================
 
 
-@pytest.mark.unit
 def test_row_sliced_spike_counts_match_full_time_counts():
     """Row slices must tile the full counts.
 
@@ -462,7 +461,6 @@ def test_row_sliced_spike_counts_match_full_time_counts():
 # ==============================================================================
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_chunks", CHUNK_COUNTS)
 def test_sorted_ragged_chunks_match_unchunked(sorted_setup, n_chunks):
     """Ragged, uneven chunk splits must not move a spike (sorted spikes).
@@ -477,7 +475,6 @@ def test_sorted_ragged_chunks_match_unchunked(sorted_setup, n_chunks):
     assert_chunked_matches(detector, kwargs, n_chunks)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_chunks", CHUNK_COUNTS)
 def test_clusterless_ragged_chunks_match_unchunked(clusterless_setup, n_chunks):
     """Ragged, uneven chunk splits must not move a spike (clusterless)."""
@@ -488,7 +485,6 @@ def test_clusterless_ragged_chunks_match_unchunked(clusterless_setup, n_chunks):
     assert_chunked_matches(detector, kwargs, n_chunks)
 
 
-@pytest.mark.integration
 def test_spikes_only_on_chunk_boundaries_match_unchunked(sorted_setup):
     """Boundary timestamps in isolation: the ONLY spikes are on them.
 
@@ -520,7 +516,6 @@ def test_spikes_only_on_chunk_boundaries_match_unchunked(sorted_setup):
 # ==============================================================================
 
 
-@pytest.mark.integration
 def test_singleton_chunks_match_unchunked(delta_kernel_setup):
     """One row per chunk (``n_chunks == n_bins``) must still match exactly."""
     detector = delta_kernel_setup["detector"]
@@ -537,7 +532,6 @@ def test_singleton_chunks_match_unchunked(delta_kernel_setup):
 # ==============================================================================
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("emptiness", ["one_unit_empty", "all_units_empty", "gap"])
 def test_spike_free_chunks_match_unchunked(sorted_setup, emptiness):
     """Chunks (or whole units) with no spikes must not change the result.
@@ -563,7 +557,6 @@ def test_spike_free_chunks_match_unchunked(sorted_setup, emptiness):
     assert_chunked_matches(detector, kwargs, n_chunks)
 
 
-@pytest.mark.integration
 def test_clusterless_spike_free_chunks_match_unchunked(clusterless_setup):
     """Clusterless: a chunk with zero spikes on every electrode.
 
@@ -599,7 +592,6 @@ def test_clusterless_spike_free_chunks_match_unchunked(clusterless_setup):
 # ==============================================================================
 
 
-@pytest.mark.integration
 def test_unsorted_spike_input_matches_unchunked(clusterless_setup):
     """Permuting each electrode's (spike, waveform-feature) pairs changes nothing.
 
@@ -655,7 +647,6 @@ def missing_mask_straddling_boundaries(n_bins: int, n_chunks: int) -> np.ndarray
     return is_missing
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_chunks", CHUNK_COUNTS)
 def test_is_missing_straddling_boundaries_matches_unchunked(sorted_setup, n_chunks):
     """Missing-data runs crossing chunk boundaries, chunked == unchunked."""
@@ -676,7 +667,6 @@ def test_is_missing_straddling_boundaries_matches_unchunked(sorted_setup, n_chun
     np.testing.assert_array_equal(reference_ll[is_missing], 0.0)
 
 
-@pytest.mark.integration
 def test_clusterless_is_missing_straddling_boundaries_matches_unchunked(
     clusterless_setup,
 ):
@@ -695,7 +685,6 @@ def test_clusterless_is_missing_straddling_boundaries_matches_unchunked(
 # ==============================================================================
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_chunks", CHUNK_COUNTS)
 def test_covariate_dependent_ragged_chunks_match_unchunked(covariate_setup, n_chunks):
     """In-gap spikes and ragged chunks on the covariate-dependent driver."""
@@ -707,7 +696,6 @@ def test_covariate_dependent_ragged_chunks_match_unchunked(covariate_setup, n_ch
     assert_chunked_matches(detector, kwargs, n_chunks)
 
 
-@pytest.mark.integration
 def test_covariate_dependent_is_missing_matches_unchunked(covariate_setup):
     """Missing-data runs crossing chunk boundaries, covariate-dependent driver."""
     detector = covariate_setup["detector"]
@@ -728,7 +716,6 @@ def test_covariate_dependent_is_missing_matches_unchunked(covariate_setup):
 # ==============================================================================
 
 
-@pytest.mark.integration
 def test_chunked_predict_returns_requested_log_likelihood(sorted_setup):
     """``return_outputs='log_likelihood'`` must deliver all rows in global order."""
     detector = sorted_setup["detector"]
@@ -743,7 +730,6 @@ def test_chunked_predict_returns_requested_log_likelihood(sorted_setup):
     )
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 def test_chunked_estimate_parameters_returns_requested_log_likelihood(
     sorted_simulation, sorted_setup
@@ -798,7 +784,6 @@ def test_chunked_estimate_parameters_returns_requested_log_likelihood(
 # ==============================================================================
 
 
-@pytest.mark.integration
 def test_delta_local_kernel_has_nonfinite_rows(delta_kernel_setup):
     """Guard the premise of the next test: this likelihood really has ``-inf``."""
     setup = delta_kernel_setup
@@ -819,7 +804,6 @@ def test_delta_local_kernel_has_nonfinite_rows(delta_kernel_setup):
     assert np.all(np.any(np.isfinite(log_likelihood), axis=1))
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_chunks", [3, 6, N_SINGLETON])
 def test_nonfinite_mask_survives_chunking(delta_kernel_setup, n_chunks):
     """The ``-inf`` mask and the finite values are both reproduced."""
@@ -844,7 +828,6 @@ def test_nonfinite_mask_survives_chunking(delta_kernel_setup, n_chunks):
     assert_results_match(reference, chunked)
 
 
-@pytest.mark.integration
 def test_nonfinite_mask_survives_row_requests(delta_kernel_setup):
     """The same at the model layer: every row range reproduces the ``-inf`` mask."""
     setup = delta_kernel_setup

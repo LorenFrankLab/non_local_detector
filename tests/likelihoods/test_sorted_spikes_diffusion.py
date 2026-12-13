@@ -455,7 +455,6 @@ def _fit_linear_track_with_smoothed_fields(position_std: float = 2.0):
     return encoding, smoothed[:, 0], smoothed[:, 1:], node_order
 
 
-@pytest.mark.unit
 def test_rate_is_smoothed_count_over_smoothed_exposure_on_unequal_bins():
     """rate_i = smoothed spike count_i / smoothed exposure seconds_i (Hz).
 
@@ -471,7 +470,6 @@ def test_rate_is_smoothed_count_over_smoothed_exposure_on_unequal_bins():
     np.testing.assert_allclose(fitted, expected, rtol=1e-5)
 
 
-@pytest.mark.unit
 def test_exposure_weighted_mean_rate_equals_mean_rate_on_unequal_bins():
     """Σ_i exposure_i · rate_i / Σ_i exposure_i equals each neuron's mean rate.
 
@@ -486,7 +484,6 @@ def test_exposure_weighted_mean_rate_equals_mean_rate_on_unequal_bins():
     np.testing.assert_allclose(weighted_mean, encoding["mean_rates"], rtol=1e-5)
 
 
-@pytest.mark.unit
 def test_pixellated_spikes_share_the_exposure_rule_under_sparse_tracking():
     """Spike mass lands only where exposure does, in proportion to it.
 
@@ -515,7 +512,6 @@ def test_pixellated_spikes_share_the_exposure_rule_under_sparse_tracking():
     assert np.max(np.abs(raw_rate / 20.0 - 1.0)) < 0.2
 
 
-@pytest.mark.unit
 def test_uniform_rate_is_recovered_under_sparse_tracking():
     """A 10 Hz neuron tracked 2 bins per sample fits ~10 Hz in every bin."""
     time, position, spike_times, env = simulate_sparse_uniform_tracking()
@@ -780,7 +776,6 @@ def test_no_rate_leak_across_impassable_barrier():
     assert kde_leak > 10 * diffusion_leak
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("full_rank", [False, True])
 def test_unvisited_interior_bins_get_floor_rate(full_rank):
     """Interior bins far from every encoding sample get the floor rate.
@@ -966,7 +961,6 @@ def one_neuron_fit(env_2d, request):
     return _fit_population(env_2d, request.param, n_neurons=1)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [True, False])
 @pytest.mark.parametrize("n_decode_neurons", [0, 2])
 def test_predict_rejects_population_mismatch(
@@ -991,7 +985,6 @@ def test_predict_rejects_population_mismatch(
 
 # default rank cap is incidental here.
 @pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
-@pytest.mark.integration
 @pytest.mark.parametrize("algorithm", ["sorted_spikes_diffusion", "sorted_spikes_mrf"])
 def test_detectors_reject_population_mismatch(env_2d, algorithm):
     """The public decoder and non-local detector raise the package error."""
@@ -1051,7 +1044,6 @@ def test_invariants_place_fields_and_likelihood(env_2d, three_neuron_fit):
     np.testing.assert_allclose(ll, expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("algorithm", "algorithm_params"),
     [
@@ -1108,7 +1100,6 @@ def test_end_to_end_sorted_spikes_decoder(algorithm, algorithm_params):
     assert corr > 0.9
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("rows", [None, slice(37, 901), slice(100, 100)])
 def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch):
     """Local spike counts are built in bounded row blocks, bitwise identically

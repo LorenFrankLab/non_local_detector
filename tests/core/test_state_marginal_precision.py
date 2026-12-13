@@ -16,8 +16,6 @@ from non_local_detector.core import (
 from tests.conftest import precision_mode
 from tests.likelihoods._sorted_spikes_helpers import dot_general_precisions
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize("n_chunks", [1, 3])
