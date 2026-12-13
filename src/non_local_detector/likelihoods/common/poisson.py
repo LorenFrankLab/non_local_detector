@@ -234,17 +234,21 @@ def _poisson_nonlocal_log_likelihood(
     def durations_at(first: jax.Array | int) -> jax.Array:
         return jax.lax.dynamic_slice(row_durations, (first,), (block_rows,))
 
-    def update_edge_block(number: int, result: jax.Array) -> jax.Array:
-        first = number * block_rows
+    def edge_rows(number: int) -> jax.Array:
         # Indexing the requested rows directly, with zero counts outside them
         # and those rows dropped from the result, copies neither the counts
         # nor the result. Negative rows would otherwise wrap.
-        rows = first - lead + jnp.arange(block_rows)
-        rows = jnp.where(rows < 0, n_rows, rows)
-        block = emit_block(
-            counts.at[rows].get(mode="fill", fill_value=0), durations_at(first)
+        rows = number * block_rows - lead + jnp.arange(block_rows)
+        return jnp.where(rows < 0, n_rows, rows)
+
+    def emit_edge_block(number: int) -> jax.Array:
+        return emit_block(
+            counts.at[edge_rows(number)].get(mode="fill", fill_value=0),
+            durations_at(number * block_rows),
         )
-        return result.at[rows].set(block, mode="drop")
+
+    def update_edge_block(number: int, result: jax.Array) -> jax.Array:
+        return result.at[edge_rows(number)].set(emit_edge_block(number), mode="drop")
 
     def update_interior_block(number: jax.Array, result: jax.Array) -> jax.Array:
         first = number * block_rows
@@ -258,17 +262,21 @@ def _poisson_nonlocal_log_likelihood(
     # the first and last two can extend past them. The second-last block
     # always holds requested rows. The last holds some only for a large enough
     # ``lead``, so otherwise (most short requests) it is skipped, not computed.
+    # Only the block goes through the conditional: passing the result through
+    # it would copy the result. A skipped block's rows all lie past the
+    # request, so setting them drops every one.
     likelihood = jnp.zeros((n_rows, n_bins), dtype=accumulator_dtype)
     for number in sorted({0, max(n_blocks - 2, 0)}):
         likelihood = update_edge_block(number, likelihood)
     if n_blocks > 1:
         last = n_blocks - 1
-        likelihood = jax.lax.cond(
+        block = jax.lax.cond(
             last * block_rows - lead < n_rows,
-            partial(update_edge_block, last),
-            lambda result: result,
-            likelihood,
+            lambda _: emit_edge_block(last),
+            lambda _: jnp.zeros((block_rows, n_bins), dtype=accumulator_dtype),
+            None,
         )
+        likelihood = likelihood.at[edge_rows(last)].set(block, mode="drop")
     if n_blocks > 3:
         likelihood = jax.lax.fori_loop(
             1, n_blocks - 2, update_interior_block, likelihood
