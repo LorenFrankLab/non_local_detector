@@ -313,14 +313,14 @@ def _clock(seconds: float) -> str:
     return f"{minutes}:{rest:02d}"
 
 
-def warn_on_transient_mark_blocks(
+def _transient_block_lines(
     support: EncodingSupport,
     weights: np.ndarray,
     spike_times: Sequence[np.ndarray],
     spike_marks: Sequence[np.ndarray],
     mark_mixtures: Sequence[ProbeMarkMixture | None],
-) -> None:
-    """Warn once if any electrode's training marks have a transient span.
+) -> list[str]:
+    """Describe every electrode's flagged blocks, one line each.
 
     Nothing is checked when the weights are soft: when any weight lies
     strictly between 0 and 1 (by more than 1e-6 from both). Otherwise each
@@ -344,15 +344,15 @@ def warn_on_transient_mark_blocks(
     mark_mixtures : sequence of ProbeMarkMixture or None
         The fitted mixture per electrode, None for an electrode without one.
 
-    Warns
-    -----
-    DataQualityWarning
-        Naming each flagged electrode and block.
+    Returns
+    -------
+    lines : list of str
+        One line per flagged electrode and block, in electrode then time order.
     """
     if np.any(
         (weights > _HARD_WEIGHT_TOLERANCE) & (weights < 1.0 - _HARD_WEIGHT_TOLERANCE)
     ):
-        return
+        return []
     origin = float(support.bounds[0])
     training_seconds = training_seconds_by_block(support, weights > 0.0)
     lines: list[str] = []
@@ -379,6 +379,53 @@ def warn_on_transient_mark_blocks(
                 training_seconds,
             )
         )
+    return lines
+
+
+def warn_on_transient_mark_blocks(
+    support: EncodingSupport,
+    weights: np.ndarray,
+    spike_times: Sequence[np.ndarray],
+    spike_marks: Sequence[np.ndarray],
+    mark_mixtures: Sequence[ProbeMarkMixture | None],
+) -> None:
+    """Warn once if any electrode's training marks have a transient span.
+
+    See `_transient_block_lines` for what is checked. The check runs on a
+    finished fit, so an error inside it is reported as a warning and the fit
+    is kept.
+
+    Parameters
+    ----------
+    support : EncodingSupport
+        The fit's encoding support.
+    weights : np.ndarray, shape (n_samples,)
+        The fit's validated sample weights.
+    spike_times : sequence of np.ndarray, each shape (n_spikes,)
+        Every spike time per electrode, in seconds.
+    spike_marks : sequence of np.ndarray, each shape (n_spikes, n_channels)
+        Every spike's marks per electrode.
+    mark_mixtures : sequence of ProbeMarkMixture or None
+        The fitted mixture per electrode, None for an electrode without one.
+
+    Warns
+    -----
+    DataQualityWarning
+        Naming each flagged electrode and block, or saying that the check
+        could not run and why.
+    """
+    try:
+        lines = _transient_block_lines(
+            support, weights, spike_times, spike_marks, mark_mixtures
+        )
+    except Exception as error:
+        warnings.warn(
+            "Clusterless probe mixture: the mark-stationarity check could not run "
+            f"({type(error).__name__}: {error}). The fit is not affected.",
+            DataQualityWarning,
+            stacklevel=user_stacklevel(),
+        )
+        return
     if lines:
         warnings.warn(
             "Clusterless probe mixture: mark-stationarity check (position-free, "

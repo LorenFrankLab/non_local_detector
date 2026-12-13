@@ -12,7 +12,7 @@ from scipy.stats import binom, multivariate_normal
 from non_local_detector import Environment, time_edges_from_centers
 from non_local_detector.encoding_time import EncodingSupport
 from non_local_detector.exceptions import DataQualityWarning
-from non_local_detector.likelihoods import clusterless_probe_mixture
+from non_local_detector.likelihoods import _mark_stationarity, clusterless_probe_mixture
 from non_local_detector.likelihoods._mark_stationarity import (
     BLOCK_SECONDS,
     TransientMarkBlock,
@@ -580,3 +580,22 @@ def test_distance_is_the_mahalanobis_distance_to_the_best_component(
     np.testing.assert_allclose(
         _best_component_distance(mixture, marks), expected, rtol=1e-9, atol=1e-9
     )
+
+
+def test_an_error_inside_the_check_warns_and_keeps_the_fit(
+    planted_recording, monkeypatch
+):
+    def failing_check(*args, **kwargs):
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(_mark_stationarity, "transient_mark_blocks", failing_check)
+
+    model, caught = _fit(planted_recording)
+
+    assert all(mixture is not None for mixture in model["mark_mixtures"])
+    messages = [str(w) for w in caught if isinstance(w, DataQualityWarning)]
+    assert len(messages) == 1
+    assert "mark-stationarity check could not run" in messages[0]
+    assert "RuntimeError: boom" in messages[0]
+    assert "fit is not affected" in messages[0]

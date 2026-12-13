@@ -5026,7 +5026,8 @@ def fit_clusterless_probe_mixture_encoding_model(
         Gaussian, nor fits with soft ``weights`` (any weight strictly between
         0 and 1, by more than 1e-6 from both, such as a state probability);
         ``weights=None`` and a 0/1 training mask are checked. The check does
-        not change the fit.
+        not change the fit; if it fails, the warning says so and the fit is
+        returned.
     """
     _validate_predict_options(spike_block_size, max_candidate_components)
     validate_positive_int("n_mark_components", n_mark_components)
