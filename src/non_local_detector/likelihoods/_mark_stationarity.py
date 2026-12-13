@@ -37,10 +37,11 @@ BLOCK_SECONDS = 60.0
 OUTLIER_QUANTILE = 0.999
 TAIL_PROBABILITY = 1e-8
 # Calibrated scoring details: at most 600 randomly chosen spikes in each 30 s
-# of training time are scored (each weighted by its 30 s's spikes per scored
-# spike), so a block is tested on at most 1,200 spikes; a block is tested only
-# with at least 30 scored spikes and half its time in training, and an
-# electrode only with at least 1,000 training spikes.
+# of training time are scored, so a block is tested on at most 1,200 spikes;
+# the cut weights each scored spike by its 30 s's spikes per scored spike, so
+# it is the percentile over all the electrode's training spikes; a block is
+# tested only with at least 30 scored spikes and half its time in training,
+# and an electrode only with at least 1,000 training spikes.
 _SCORING_SECONDS = 30.0
 _MAX_SCORED_PER_SCORING_SPAN = 600
 _MIN_SCORED_PER_BLOCK = 30
@@ -66,8 +67,7 @@ class TransientMarkBlock(NamedTuple):
     n_scored : int
         Training spikes scored in the block.
     n_beyond : int
-        Scored spikes beyond the electrode's cut (the subsampling-weighted
-        share beyond it times ``n_scored``, rounded).
+        Scored spikes beyond the electrode's cut.
     expected : float
         ``(1 - OUTLIER_QUANTILE) * n_scored``.
     tail_probability : float
@@ -141,14 +141,17 @@ def transient_mark_blocks(
 
     Time is cut into ``BLOCK_SECONDS`` blocks from the block origin (time 0).
     Up to 600 spikes of each 30 s are scored, chosen at random with a fixed
-    seed, each weighted by its 30 s's spikes per scored spike. A scored spike
-    lies beyond the cut when its squared Mahalanobis distance to its best
-    component (largest weighted component density) exceeds the electrode's
-    weighted ``OUTLIER_QUANTILE`` of that distance over all scored spikes. A
-    block with at least 30 scored spikes and at least half its time in
-    training is flagged when the binomial upper-tail probability of its count
-    beyond the cut, at rate ``1 - OUTLIER_QUANTILE``, is at most
-    ``TAIL_PROBABILITY``.
+    seed. A scored spike lies beyond the cut when its squared Mahalanobis
+    distance to its best component (largest weighted component density)
+    exceeds the electrode's ``OUTLIER_QUANTILE`` of that distance, taken over
+    the scored spikes with each weighted by its 30 s's spikes per scored
+    spike. A block with at least 30 scored spikes and at least half its time
+    in training is flagged when the binomial upper-tail probability of its
+    number of scored spikes beyond the cut, at rate ``1 - OUTLIER_QUANTILE``,
+    is at most ``TAIL_PROBABILITY``. The scored spikes are a random sample
+    within each 30 s, so that number is binomial at one rate when every
+    training spike is beyond the cut at that rate, however the spike rate
+    differs between a block's two 30 s.
 
     The electrode is not checked (no blocks are returned) when it has fewer
     than 1,000 training spikes or its mixture has ``tail_df`` set: a scale
@@ -192,8 +195,7 @@ def transient_mark_blocks(
     block = span[scored] // spans_per_block
     n_blocks = int(block.max()) + 1
     n_scored = np.bincount(block, minlength=n_blocks)
-    weight_sum = np.bincount(block, weights=weight, minlength=n_blocks)
-    beyond_weight = np.bincount(block, weights=weight * beyond, minlength=n_blocks)
+    n_beyond = np.bincount(block[beyond], minlength=n_blocks)
     coverage = np.zeros(n_blocks)
     available = min(n_blocks, len(block_training_seconds))
     coverage[:available] = block_training_seconds[:available] / BLOCK_SECONDS
@@ -203,8 +205,7 @@ def transient_mark_blocks(
     for b in np.flatnonzero(
         (n_scored >= _MIN_SCORED_PER_BLOCK) & (coverage >= _MIN_BLOCK_TRAINING_FRACTION)
     ):
-        n = int(n_scored[b])
-        k = round(beyond_weight[b] / weight_sum[b] * n)
+        n, k = int(n_scored[b]), int(n_beyond[b])
         if k == 0:
             continue
         log_p = float(binom.logsf(k - 1, n, rate))

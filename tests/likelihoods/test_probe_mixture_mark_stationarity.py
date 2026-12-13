@@ -394,3 +394,41 @@ def test_busy_blocks_score_at_most_600_spikes_per_30_s():
     assert block.tail_probability == pytest.approx(
         binom.sf(block.n_beyond - 1, 1200, 0.001), rel=1e-12
     )
+
+
+@pytest.mark.unit
+def test_unequal_rates_within_a_block_count_the_scored_spikes_beyond_the_cut():
+    rng = np.random.default_rng(5)
+    # 11 clean blocks of 500 spikes per 30 s (all scored), distances below 10.
+    times, d2 = _clean_blocks(rng, 11, 1000)
+    # Block 11: its first 30 s holds 18,000 spikes (600 scored, each standing
+    # for 30) and its second 30 s holds 600 (all scored). Its clean distances
+    # are below 5, so none of them is beyond the cut; 12 of the second 30 s's
+    # spikes are distant.
+    start = 11 * BLOCK_SECONDS
+    times = np.concatenate(
+        [
+            times,
+            start + rng.uniform(0.0, 30.0, 18_000),
+            start + 30.0 + rng.uniform(0.0, 30.0, 600),
+        ]
+    )
+    d2 = np.concatenate(
+        [d2, rng.uniform(0.0, 5.0, 18_000 + 588), 1e4 + np.arange(12.0)]
+    )
+
+    blocks = _blocks(rng, times, d2, np.full(12, BLOCK_SECONDS))
+
+    # Exactly the 12 distant spikes are scored and beyond the cut. They are
+    # 12 of 1,200 scored spikes, whatever share of the block's 18,600 spikes
+    # they stand for.
+    assert blocks == [
+        TransientMarkBlock(
+            start=start,
+            stop=start + BLOCK_SECONDS,
+            n_scored=1200,
+            n_beyond=12,
+            expected=pytest.approx(1.2, rel=1e-12),
+            tail_probability=pytest.approx(binom.sf(11, 1200, 0.001), rel=1e-12),
+        )
+    ]
