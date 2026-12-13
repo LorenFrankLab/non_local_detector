@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - `clusterless_mark_glm`, 1-D grid: 1.48 [1.46, 1.50] → 0.643 [0.630, 0.671] s and 0.201 [0.197, 0.203] → 0.092 [0.090, 0.098] s; W-track: 1.48 [1.43, 1.85] → 0.453 [0.436, 0.495] s and 0.199 [0.194, 0.213] → 0.070 [0.068, 0.081] s.
   - With 10,000 tracking samples (`clusterless_kde`, 1-D grid): 1.17 → 1.14 s and 0.325 → 0.320 s, within the run-to-run spread.
   - `NonLocalClusterlessDetector.predict` (`clusterless_kde`, 32 electrodes, 2,000 rows, 1-D grid), one hour of tracking: 32 chunks 3.79 [3.76, 3.86] → 2.79 [2.76, 2.88] s, 4 chunks 0.715 [0.713, 0.737] → 0.613 [0.607, 0.623] s, unchunked 0.339 [0.334, 0.359] → 0.313 [0.307, 0.322] s; with 10,000 tracking samples 2.78 → 2.75, 0.591 → 0.579 and 0.284 → 0.278 s.
+- On a GPU (NVIDIA A100, three alternating processes per version, medians; same recordings): `clusterless_kde` Local, 1-D grid, 64-row chunks 3.73 → 2.08 s and 500-row chunks 518 → 326 ms; W-track 4.82 → 2.08 s and 640 → 351 ms. `clusterless_mark_glm` Local, 1-D grid: 7.41 → 4.93 s and 1.095 → 0.708 s. `NonLocalClusterlessDetector.predict`: 32 chunks 4.87 → 3.33 s, 4 chunks 871 → 714 ms, unchunked 350 → 305 ms. Values are bit-identical or differ by no more than two runs of the earlier code do.
 
 ### Probe mixture warns about transient spans in its training marks
 
