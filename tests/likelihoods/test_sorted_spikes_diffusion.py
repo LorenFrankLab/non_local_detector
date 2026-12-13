@@ -1135,6 +1135,37 @@ def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch)
         assert len(block_rows) > 1
 
 
+@pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
+def test_local_likelihood_is_nan_where_position_is_missing(
+    three_neuron_fit, local_interpolation
+):
+    """A decoding bin whose interpolated position is NaN has no Local rate, so
+    its Local log likelihood is NaN, as for the sorted KDE and GLM; every other
+    bin is the same as with the gap filled in."""
+    predict, encoding, time, position, spike_times = three_neuron_fit
+    arguments = {
+        **encoding,
+        "local_interpolation": local_interpolation,
+        "is_local": True,
+        "time_edges": time[:1001],
+    }
+    with_gap = position.copy()
+    with_gap[300:400] = np.nan
+    ll_gap = np.asarray(predict(time, with_gap, spike_times, **arguments))
+    ll_full = np.asarray(predict(time, position, spike_times, **arguments))
+
+    centers = 0.5 * (time[:1000] + time[1:1001])
+    is_missing = ~np.all(
+        np.isfinite(
+            get_position_at_time(time, with_gap, centers, encoding["environment"])
+        ),
+        axis=1,
+    )
+    assert is_missing.sum() >= 99
+    np.testing.assert_array_equal(np.isnan(ll_gap[:, 0]), is_missing)
+    np.testing.assert_array_equal(ll_gap[~is_missing], ll_full[~is_missing])
+
+
 def test_occupancy_spreads_to_uniform_density_across_unequal_bins():
     """With a bandwidth far wider than the track, the fitted occupancy density
     is the same over 2.0 cm and 1.05 cm bins, wherever the animal was."""

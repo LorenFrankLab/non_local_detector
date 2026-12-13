@@ -232,7 +232,8 @@ def _local_place_field_rates(
 
     ``nearest`` is the historical bin lookup. ``linear`` uses multilinear
     interpolation only where the interpolation stencil is interior and connected;
-    every unsafe row falls back to the nearest-bin value.
+    every unsafe row falls back to the nearest-bin value. A row with a
+    non-finite position has no rate: it is NaN in both modes.
     """
     local_interpolation = validate_local_interpolation(local_interpolation)
     positions = np.asarray(positions, dtype=float)
@@ -244,9 +245,12 @@ def _local_place_field_rates(
     if n_neurons == 0:
         return jnp.zeros((positions.shape[0], 0))
 
+    is_missing = ~np.all(np.isfinite(positions), axis=1)
     safe_positions = np.nan_to_num(positions, nan=0.0)
     bin_inds = environment.get_bin_ind(safe_positions)
     nearest_rates = place_fields_np[:, bin_inds].T
+    # The linear mode falls back to these on the missing rows too.
+    nearest_rates[is_missing] = np.nan
 
     if local_interpolation == "nearest":
         return jnp.clip(jnp.asarray(nearest_rates), min=RATE_EPS_HZ, max=None)

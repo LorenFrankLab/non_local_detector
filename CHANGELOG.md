@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Sorted-spikes diffusion and MRF: NaN Local likelihood where position is missing
+
+- **Fixed:** the Local likelihood of `sorted_spikes_diffusion` and `sorted_spikes_mrf`, called directly, gave a decoding bin whose interpolated position is NaN a finite value: the rates of the bin nearest coordinate 0, in both `local_interpolation` modes. Such a bin now has a NaN Local log likelihood, as for `sorted_spikes_kde` and `sorted_spikes_glm`; bins with a finite position are unchanged bit for bit. Detectors mask decoding bins without position before they use the Local likelihood, so their results do not change.
+
 ### Clusterless KDE Local likelihood without electrodes
 
 - **Fixed:** `predict_clusterless_kde_log_likelihood` with `is_local=True` and an empty electrode list raised `ValueError: Need at least one array to stack`, while the fit and the non-local predict accepted it. With no electrodes there is no spike and no expected count (the background rate of zero electrodes is zero), so it now returns zeros of shape `(n_rows, 1)`, as the non-local predict returns zeros. Results with one or more electrodes are unchanged.
