@@ -27,7 +27,7 @@ from non_local_detector.likelihoods.common import (
     padded_spike_count,
 )
 from tests.conftest import precision_mode
-from tests.likelihoods.conftest import tolerance
+from tests.likelihoods.conftest import FLOAT32_ROUNDING, tolerance
 
 # float32 rounding of the whitened residuals, as in the per-electrode bound of
 # the padded-kernel tests.
@@ -198,7 +198,7 @@ def test_non_finite_marks_score_as_on_formed_pairs(covariance_type):
 
 @pytest.mark.parametrize("covariance_type", ["full", "diag"])
 def test_spike_terms_do_not_depend_on_the_spike_block(covariance_type):
-    """Each spike's terms are bit-identical for every spike block size."""
+    """Each spike's terms are the same, to rounding, for every spike block size."""
     bins, marks, model = _inputs(
         "2d_32_marks_9_components", covariance_type, np.float32
     )
@@ -229,7 +229,12 @@ def test_spike_terms_do_not_depend_on_the_spike_block(covariance_type):
     one_block = spike_terms(1000)
     assert np.all(np.isfinite(one_block))
     assert np.all(one_block > log_background[:, None] + 100)
+    # Each block size and count is its own compiled program, so the last bits
+    # can differ; a spike that read another spike's row would be off by nats.
     for block_size in (16, 7, 1):
-        np.testing.assert_array_equal(
-            spike_terms(block_size), one_block, err_msg=f"block_size={block_size}"
+        np.testing.assert_allclose(
+            spike_terms(block_size),
+            one_block,
+            **FLOAT32_ROUNDING,
+            err_msg=f"block_size={block_size}",
         )

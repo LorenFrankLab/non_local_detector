@@ -257,8 +257,7 @@ def _gmm_score_bins_by_marks(
         if covariance_type in ("full", "tied"):
             # Whitened as elementwise products summed in a fixed order, not as
             # a matrix product, whose rounding can depend on how many spikes
-            # are in the block: each spike's result is then the same in every
-            # block.
+            # are in the block.
             a = jnp.sum(position.T[:, None, :] * chol[:n_position_dims, :, None], 0)
             b = jnp.sum(mark.T[:, None, :] * chol[n_position_dims:, :, None], 0)
             # The squares are added one whitened dimension at a time, which
