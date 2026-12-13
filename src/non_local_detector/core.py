@@ -1620,9 +1620,8 @@ def _filter_impl(
 
     See :func:`filter` for the user-facing wrapper that adds host-side
     diagnostics. This raw implementation runs :func:`_filter_scan` and is
-    wrapped by both the non-donating ``_filter_jit`` (used by the public
-    ``filter``) and the donating ``_filter_internal`` (used by the chunked
-    drivers).
+    compiled as ``_filter_jit``, which the public ``filter`` and the chunked
+    drivers share.
 
     The outputs are the filtered and predicted rows and each row's log
     normalizer (evidence increment). Without ``keep_predictive`` (static
@@ -1664,20 +1663,12 @@ def _float64_evidence(increments: ConcreteArray) -> float:
     return float(np.sum(np.asarray(increments), dtype=np.float64))
 
 
-# JIT-compiled non-donating implementation (safe to reuse inputs across calls)
+# The dense passes do not donate their inputs. In the compiled filter and
+# smoother a donated input saves no memory: XLA still writes the outputs in
+# their own workspace and then copies one into the donated buffer. One
+# compiled program per pass also serves every caller, whether or not it keeps
+# the array it passes.
 _filter_jit = jax.jit(_filter_impl, static_argnames=("keep_predictive",))
-
-
-# Internal version with buffer donation for use in chunked drivers
-# This is safe because chunked drivers control the data flow and don't reuse donated arrays.
-# All call sites pass arguments by keyword, so donation is specified by name to make
-# intent unambiguous across JAX versions (positional donate_argnums + keyword calls is
-# fragile on older JAX).
-_filter_internal = jax.jit(
-    _filter_impl,
-    donate_argnames=("initial_distribution", "log_likelihoods"),
-    static_argnames=("keep_predictive",),
-)
 
 
 def filter(
@@ -1880,15 +1871,6 @@ def smoother(
         jax.Array,
         _smoother_jit(transition_matrix, filtered_probs, initial, ind, n_time),
     )
-
-
-# Internal version with buffer donation for use in chunked drivers
-# Donates filtered_probs, which is single-use in chunked loops and has the
-# output's shape. ``initial`` is not donated: XLA can only reuse a donated buffer
-# for an output of the same shape and dtype, and no output is (n_states,), so
-# donating it only made JAX warn "Some donated buffers were not usable".
-# Donation is specified by name (call sites pass by keyword).
-_smoother_internal = jax.jit(_smoother_impl, donate_argnames=("filtered_probs",))
 
 
 ROW_SLICE_ATTRIBUTE = "accepts_row_slice"
@@ -2807,9 +2789,9 @@ def _store_chunk_rows(
 ) -> np.ndarray:
     """Copy one chunk's rows into the host log-likelihood buffer, allocating it first.
 
-    Assignment copies into the final host buffer before the chunk is donated
-    to the filter. Retaining a NumPy view would alias the donated buffer on
-    CPU; retaining separate chunk copies would double host storage.
+    Assignment copies into the final host buffer, so the chunk can be freed
+    after the filter. Retaining a NumPy view would keep the device chunk
+    alive on CPU; retaining separate chunk copies would double host storage.
     """
     if buffer is None:
         buffer = np.empty((n_time, chunk.shape[1]), dtype=chunk.dtype)
@@ -2945,32 +2927,29 @@ def _chunked_filter_smoother(
 ) -> FilterSmootherResult:
     """Chunked forward-backward shared by the stationary and covariate drivers.
 
-    The transition model enters only through the two per-chunk steps, which
-    close over the device transition arrays. Both run donating JIT functions:
-    they must not be handed an array the driver reads again, unless told not
-    to donate it.
+    The transition model enters only through the per-chunk steps, which
+    close over the device transition arrays. They must leave their inputs
+    intact: a single chunk of kept log likelihoods, or of the returned causal
+    posterior, is passed as the kept array itself.
 
     Parameters
     ----------
     filter_chunk : callable
         ``filter_chunk(initial_distribution, log_likelihoods, time_inds,
-        keep_predictive=..., donate=...)`` filters one chunk from the
+        keep_predictive=...)`` filters one chunk from the
         predicted distribution of its first row, returning ``((_,
         predicted_probs_next), (causal_posterior, predicted_probs,
         increments))`` as :func:`_filter_impl` does: ``predicted_probs`` is
         None without ``keep_predictive``. ``time_inds`` is the chunk's global
-        row indices (device array). With ``donate`` it may consume
-        ``initial_distribution`` and ``log_likelihoods``; without, it must
-        leave them intact.
+        row indices (device array).
     smoother_chunk : callable
-        ``smoother_chunk(filtered_probs, initial, time_inds, n_time,
-        donate=...)`` smooths one chunk backward from ``initial``, the
+        ``smoother_chunk(filtered_probs, initial, time_inds, n_time)``
+        smooths one chunk backward from ``initial``, the
         smoothed row after the chunk (the last filtered row for the final
         chunk), as :func:`_smoother_impl` does, and returns ``(smoothed,
         pairs)``. ``pairs`` is None, or each row's expected discrete
         transitions to the next row, shape (n_rows, n_states, n_states), which
-        the driver returns as ``transition_responses``. With ``donate`` it may
-        consume ``filtered_probs``; without, it must leave them intact.
+        the driver returns as ``transition_responses``.
     predictive_state_marginals : callable
         ``predictive_state_marginals(filtered_probs, time_inds)`` returns, for
         each filtered row of a chunk, the discrete-state probabilities of the
@@ -3104,8 +3083,7 @@ def _chunked_filter_smoother(
         is_missing_chunk = is_missing[time_inds_np] if is_missing is not None else None
         if log_likelihoods_jax is not None:
             # A single chunk is the kept array itself, read where it is: a
-            # copy of its rows, made only to be donated, would sit beside it
-            # through the filter.
+            # copy of its rows would sit beside it through the filter.
             log_likelihood_chunk: ConcreteArray = _neutralize_missing(
                 log_likelihoods_jax
                 if n_chunks == 1
@@ -3137,29 +3115,21 @@ def _chunked_filter_smoother(
                     n_time,
                 )
 
-        # Tally degenerate (all -inf) and NaN timesteps at one host sync point
-        # before the array is donated to the JIT call. Accumulated across chunks
-        # and reported once after the forward pass.
+        # Tally degenerate (all -inf) and NaN timesteps at one host sync
+        # point. Accumulated across chunks and reported once after the forward
+        # pass.
         chunk_degenerate, n_nan = _accumulate_chunk_degeneracy(
             log_likelihood_chunk, time_inds_np
         )
         degenerate_indices.append(chunk_degenerate)
         n_nan_total += n_nan
 
-        # Donated: log_likelihood_chunk (unless it is the kept array),
-        # initial_distribution.
-        # Do not read these after the call - they are consumed by the JIT function
-        # Note: On first iteration, initial_distribution_jax may trigger a donation warning
-        # if the array is small (< ~1 KB). This is benign - JAX skips donation for small
-        # arrays where the overhead exceeds the benefit. The optimization works correctly
-        # for large production workloads.
         chunk_initial = cast(
             jax.Array,
             initial_distribution_jax if chunk_id == 0 else predicted_probs_next,
         )
         if not keep_predictive_posterior:
-            # The chunk's first predicted row, read before the filter
-            # consumes it.
+            # The chunk's first predicted row.
             first_predictive_state = _state_marginals(
                 chunk_initial[None], state_aggregation_matrix
             )
@@ -3171,8 +3141,10 @@ def _chunked_filter_smoother(
             log_likelihoods=log_likelihood_chunk,
             time_inds=time_inds,
             keep_predictive=keep_predictive_posterior,
-            donate=log_likelihood_chunk is not log_likelihoods_jax,
         )
+        # A chunk's own rows (computed, or copied from the kept array) are
+        # freed here, not when the next chunk replaces them.
+        del log_likelihood_chunk
 
         # Keep as JAX arrays - no conversion to NumPy yet
         # Marginalize state bins -> discrete states by summing probabilities
@@ -3192,7 +3164,8 @@ def _chunked_filter_smoother(
             predictive_state_probabilities.append(
                 jnp.concatenate([first_predictive_state, following[:-1]])
             )
-        del predicted_probs_chunk
+        # The names must not keep a chunk alive into the backward pass.
+        del causal_posterior_chunk, predicted_probs_chunk
 
         chunk_increments.append(increments)
 
@@ -3230,12 +3203,10 @@ def _chunked_filter_smoother(
     for chunk_id, time_inds_np in enumerate(reversed(time_chunks)):
         time_inds = jnp.asarray(time_inds_np)
 
-        # Donated: the filtered rows are single-use when they are the unkept
-        # chunk itself, which nothing reads again, or a row copy of the kept
-        # concatenation. A single kept chunk is the returned causal posterior:
-        # it is read where it is, since a copy made only to be donated would
-        # sit beside it through the backward pass.
-        # Note: Small arrays may trigger benign donation warnings in tests
+        # The filtered rows are the unkept chunk itself, which nothing reads
+        # again, or rows of the kept concatenation. A single kept chunk is the
+        # returned causal posterior, read where it is: a copy of its rows
+        # would sit beside it through the backward pass.
         if causal_posterior_jax is None:
             filtered_probs = causal_posterior.pop()
         elif n_chunks == 1:
@@ -3251,7 +3222,6 @@ def _chunked_filter_smoother(
             ),
             time_inds=time_inds,
             n_time=n_time,
-            donate=filtered_probs is not causal_posterior_jax,
         )
         del filtered_probs
         acausal_posterior.append(acausal_posterior_chunk)
@@ -3422,11 +3392,10 @@ def chunked_filter_smoother(
         time_inds: jax.Array,  # noqa: ARG001 -- chunked-filter callback signature
         *,
         keep_predictive: bool,
-        donate: bool,
     ) -> tuple[Any, ...]:
         return cast(
             tuple[Any, ...],
-            (_filter_internal if donate else _filter_jit)(
+            _filter_jit(
                 initial_distribution=initial_distribution,
                 transition_matrix=transition_matrix_jax,
                 log_likelihoods=log_likelihoods,
@@ -3445,10 +3414,8 @@ def chunked_filter_smoother(
         initial: jax.Array,
         time_inds: jax.Array,
         n_time: int,
-        *,
-        donate: bool,
     ) -> tuple[jax.Array, None]:
-        smoothed = (_smoother_internal if donate else _smoother_jit)(
+        smoothed = _smoother_jit(
             transition_matrix=transition_matrix_jax,
             filtered_probs=filtered_probs,
             initial=initial,
@@ -3801,18 +3768,6 @@ _filter_covariate_dependent_jit = jax.jit(
 )
 
 
-# Internal version with buffer donation for use in chunked drivers
-# Donates initial_distribution and log_likelihoods, which have outputs of their
-# shape to reuse. The (n_time, n_states, n_states) discrete_transition_matrix has
-# no such output, so donating it only made JAX warn "Some donated buffers were
-# not usable". Donation is specified by name because call sites pass by keyword.
-_filter_covariate_dependent_internal = jax.jit(
-    _filter_covariate_dependent_impl,
-    donate_argnames=("initial_distribution", "log_likelihoods"),
-    static_argnames=("keep_predictive",),
-)
-
-
 def filter_covariate_dependent(
     initial_distribution: ConcreteArray,
     discrete_transition_matrix: ConcreteArray,
@@ -4070,17 +4025,6 @@ def smoother_covariate_dependent(
     )
 
 
-# Internal version with buffer donation for use in chunked drivers
-# Donates filtered_probs, the only input with an output of its shape to reuse
-# (a donated buffer without one makes JAX warn "Some donated buffers were not
-# usable"). Donation is specified by name because call sites pass by keyword.
-_smoother_covariate_dependent_internal = jax.jit(
-    _smoother_covariate_dependent_impl,
-    donate_argnames=("filtered_probs",),
-    static_argnames=("pair_statistics",),
-)
-
-
 def chunked_filter_smoother_covariate_dependent(
     time_edges: ConcreteArray,
     state_ind: np.ndarray,
@@ -4233,16 +4177,10 @@ def chunked_filter_smoother_covariate_dependent(
         time_inds: jax.Array,
         *,
         keep_predictive: bool,
-        donate: bool,
     ) -> tuple[Any, ...]:
-        # The time slice is not donated: no output has its shape to reuse.
         return cast(
             tuple[Any, ...],
-            (
-                _filter_covariate_dependent_internal
-                if donate
-                else _filter_covariate_dependent_jit
-            )(
+            _filter_covariate_dependent_jit(
                 initial_distribution=initial_distribution,
                 discrete_transition_matrix=discrete_transition_matrix_jax[time_inds],
                 continuous_transition_matrix=continuous_transition_matrix_jax,
@@ -4277,15 +4215,8 @@ def chunked_filter_smoother_covariate_dependent(
         initial: jax.Array,
         time_inds: jax.Array,
         n_time: int,
-        *,
-        donate: bool,
     ) -> tuple[jax.Array, jax.Array | None]:
-        # The time slice is not donated: no output has its shape to reuse.
-        smoothed = (
-            _smoother_covariate_dependent_internal
-            if donate
-            else _smoother_covariate_dependent_jit
-        )(
+        smoothed = _smoother_covariate_dependent_jit(
             discrete_transition_matrix=discrete_transition_matrix_jax[time_inds],
             continuous_transition_matrix=continuous_transition_matrix_jax,
             state_ind=state_ind_jax,

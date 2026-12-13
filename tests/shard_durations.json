@@ -1,9 +1,4 @@
 {
-  "tests/core/test_buffer_donation.py": {
-    "test_filter_covariate_dependent_internal_donates_without_warning": 0.389,
-    "test_smoother_covariate_dependent_internal_donates_without_warning": 0.816,
-    "test_smoother_internal_donates_without_warning": 0.529
-  },
   "tests/core/test_checkpointed_inference.py": {
     "test_all_impossible_diagnostics_use_numpy_metadata_not_per_row_python_objects": 0.021,
     "test_available_host_memory_respects_the_container": 0.82,

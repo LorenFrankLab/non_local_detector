@@ -88,10 +88,10 @@ def _transition_passes():
         ),
         # The kernels the chunked drivers call.
         "chunked_filter": (
-            core._filter_internal,
+            core._filter_jit,
             (initial, transition, log_likelihoods),
         ),
-        "chunked_smoother": (core._smoother_internal, (transition, probabilities)),
+        "chunked_smoother": (core._smoother_jit, (transition, probabilities)),
         "covariate_filter": (
             core.filter_covariate_dependent,
             (initial, discrete, transition, state_ind, log_likelihoods),

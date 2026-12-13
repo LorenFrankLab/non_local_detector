@@ -157,7 +157,7 @@ def test_filter_kernel_returns_no_predicted_rows(model, covariate):
 def test_driver_asks_for_predicted_rows_only_when_returned(
     model, covariate, outputs, expected, monkeypatch
 ):
-    name = "_filter_covariate_dependent_internal" if covariate else "_filter_internal"
+    name = "_filter_covariate_dependent_jit" if covariate else "_filter_jit"
     kernel = getattr(core, name)
     asked = []
 
