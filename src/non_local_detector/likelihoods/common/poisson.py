@@ -255,10 +255,20 @@ def _poisson_nonlocal_log_likelihood(
         return jax.lax.dynamic_update_slice(result, block, (first - lead, 0))
 
     # Blocks 1 through n_blocks - 3 lie within the rows for any ``lead``; only
-    # the first and last two can extend past them.
+    # the first and last two can extend past them. The second-last block
+    # always holds requested rows. The last holds some only for a large enough
+    # ``lead``, so otherwise (most short requests) it is skipped, not computed.
     likelihood = jnp.zeros((n_rows, n_bins), dtype=accumulator_dtype)
-    for number in sorted({0, max(n_blocks - 2, 0), n_blocks - 1}):
+    for number in sorted({0, max(n_blocks - 2, 0)}):
         likelihood = update_edge_block(number, likelihood)
+    if n_blocks > 1:
+        last = n_blocks - 1
+        likelihood = jax.lax.cond(
+            last * block_rows - lead < n_rows,
+            partial(update_edge_block, last),
+            lambda result: result,
+            likelihood,
+        )
     if n_blocks > 3:
         likelihood = jax.lax.fori_loop(
             1, n_blocks - 2, update_interior_block, likelihood

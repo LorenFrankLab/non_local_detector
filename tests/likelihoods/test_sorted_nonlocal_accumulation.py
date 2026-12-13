@@ -688,6 +688,48 @@ def test_matrix_blocks_compute_one_emission_product():
 
 
 @pytest.mark.parametrize("zero_rate", [False, True])
+def test_requests_ending_at_block_boundaries_match_full_range(zero_rate):
+    """A request's rows equal the full-range call's wherever the request ends.
+
+    Requests end one row before, exactly at, and one row after a 64-row block
+    boundary of the decode grid, from block-aligned and mid-block first rows,
+    so the block after the last requested row is sometimes empty and
+    sometimes holds the final row.
+    """
+    from non_local_detector.likelihoods.common import _poisson_nonlocal_log_likelihood
+
+    rng = np.random.default_rng(13)
+    n_rows, block_rows = 200, 64
+    counts = jnp.asarray(rng.poisson(0.5, (n_rows, 8)))
+    rates = rng.uniform(0.1, 40, (8, 5)).astype(np.float32)
+    if zero_rate:
+        rates[2, 3] = 0.0  # unsafe products take the per-neuron xlogy fallback
+    rates = jnp.asarray(rates)
+    durations = jnp.asarray(rng.uniform(0.0019, 0.0021, n_rows).astype(np.float32))
+    summed = rates.sum(axis=0)
+    full = _poisson_nonlocal_log_likelihood(
+        counts, rates, durations, summed, block_rows=block_rows
+    )
+    for start in (0, 1, 37, 63):
+        for boundary in (block_rows, 2 * block_rows):
+            for stop in (boundary - 1, boundary, boundary + 1):
+                if stop <= start:
+                    continue
+                np.testing.assert_array_equal(
+                    _poisson_nonlocal_log_likelihood(
+                        counts[start:stop],
+                        rates,
+                        durations[start:stop],
+                        summed,
+                        start % block_rows,
+                        block_rows=block_rows,
+                    ),
+                    full[start:stop],
+                    err_msg=f"rows [{start}, {stop})",
+                )
+
+
+@pytest.mark.parametrize("zero_rate", [False, True])
 def test_emission_blocks_of_any_size_agree(zero_rate):
     """The emission's block rows set its speed, not its values: blocks sized by
     bytes give the 64-row blocks' result to rounding, on both the matrix and
