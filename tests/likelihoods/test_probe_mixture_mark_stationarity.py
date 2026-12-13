@@ -7,7 +7,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from scipy.stats import binom
+from scipy.stats import binom, multivariate_normal
 
 from non_local_detector import Environment, time_edges_from_centers
 from non_local_detector.encoding_time import EncodingSupport
@@ -16,6 +16,7 @@ from non_local_detector.likelihoods import clusterless_probe_mixture
 from non_local_detector.likelihoods._mark_stationarity import (
     BLOCK_SECONDS,
     TransientMarkBlock,
+    _best_component_distance,
     training_seconds_by_block,
     transient_mark_blocks,
 )
@@ -490,3 +491,92 @@ def test_training_seconds_by_block_leaves_untracked_gaps_out():
     )
 
     np.testing.assert_allclose(seconds, [20.0, 10.0, 60.0], rtol=0, atol=1e-9)
+
+
+@pytest.mark.parametrize(
+    ("support_size", "rank", "with_whitener"),
+    [(6, 6, False), (3, 3, False), (6, 2, False), (3, 2, True)],
+    ids=["full support", "local supports", "low rank", "local, low rank, whitened"],
+)
+def test_distance_is_the_mahalanobis_distance_to_the_best_component(
+    support_size, rank, with_whitener
+):
+    rng = np.random.default_rng(7)
+    n_channels = 6
+    support = (
+        np.tile(np.arange(n_channels), (2, 1))
+        if support_size == n_channels
+        else np.array([[0, 1, 2], [3, 4, 5]])
+    )
+    weights = np.array([0.02, 0.98])
+    noise_variance = rng.uniform(1.0, 4.0, n_channels)
+    background_mean = rng.normal(0.0, 2.0, n_channels)
+    means = rng.normal(0.0, 10.0, (2, support_size))
+    basis = np.stack(
+        [np.linalg.qr(rng.normal(size=(support_size, rank)))[0] for _ in range(2)]
+    )
+    basis_variances = rng.uniform(0.3, 12.0, (2, rank))
+    if with_whitener:
+        raw = rng.normal(size=(n_channels, n_channels))
+        eigenvalues, eigenvectors = np.linalg.eigh(
+            raw @ raw.T / n_channels + 0.5 * np.eye(n_channels)
+        )
+        whitener = (eigenvectors / np.sqrt(eigenvalues)) @ eigenvectors.T
+        unwhitener = (eigenvectors * np.sqrt(eigenvalues)) @ eigenvectors.T
+        log_det_whitener = -0.5 * float(np.sum(np.log(eigenvalues)))
+    else:
+        whitener, unwhitener, log_det_whitener = None, np.eye(n_channels), 0.0
+    mixture = ProbeMarkMixture(
+        weights=weights,
+        means=means,
+        basis=basis,
+        basis_variances=basis_variances,
+        support_indices=support.astype(np.int32),
+        support_mask=np.ones(support.shape, dtype=bool),
+        noise_variance=noise_variance,
+        background_mean=background_mean,
+        noise_whitener=whitener,
+        log_det_whitener=log_det_whitener,
+        contact_positions=None,
+        component_peak_channels=support[:, 0].astype(np.int32),
+    )
+
+    # Each component as a Gaussian over all channels in mark units: on its
+    # support D^(1/2) [I + Q diag(lambda - 1) Q^T] D^(1/2) with D the noise
+    # variances, off it the background mean and noise variance, then unwhitened.
+    dense_means, dense_covariances = [], []
+    for k in range(2):
+        mean = background_mean.copy()
+        mean[support[k]] = means[k]
+        scaled_basis = np.sqrt(noise_variance[support[k]])[:, None] * basis[k]
+        covariance = np.diag(noise_variance)
+        covariance[np.ix_(support[k], support[k])] += (
+            scaled_basis @ np.diag(basis_variances[k] - 1.0) @ scaled_basis.T
+        )
+        dense_means.append(mean @ unwhitener)
+        dense_covariances.append(unwhitener.T @ covariance @ unwhitener)
+    marks = np.concatenate(
+        [
+            rng.multivariate_normal(mean, 4.0 * covariance, size=200)
+            for mean, covariance in zip(dense_means, dense_covariances, strict=True)
+        ]
+    )
+    best = np.argmax(
+        np.column_stack(
+            [
+                np.log(weight) + multivariate_normal.logpdf(marks, mean, covariance)
+                for weight, mean, covariance in zip(
+                    weights, dense_means, dense_covariances, strict=True
+                )
+            ]
+        ),
+        axis=1,
+    )
+    assert set(best.tolist()) == {0, 1}
+    residual = marks - np.asarray(dense_means)[best]
+    precision = np.linalg.inv(np.asarray(dense_covariances))[best]
+    expected = np.einsum("si,sij,sj->s", residual, precision, residual)
+
+    np.testing.assert_allclose(
+        _best_component_distance(mixture, marks), expected, rtol=1e-9, atol=1e-9
+    )
