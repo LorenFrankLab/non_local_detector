@@ -488,6 +488,49 @@ def test_gmm_component_counts_use_the_fitted_array_dtype(simple_1d_environment):
     assert encoding["gmm_effective_components"]["joint"] == [4]
 
 
+def test_gmm_excluded_sample_positions_do_not_move_the_fit(simple_1d_environment):
+    """Positions of zero-weight samples must not enter the GMM fit.
+
+    Every other tracking sample has weight 0, so every spike lies between an
+    included sample (near 5) and an excluded one. Each spike sits on its
+    included sample, so moving the excluded samples from 5 to 9 leaves the
+    fit unchanged. Interpolating spike positions across the excluded samples
+    moved the joint mean position to 6.2.
+    """
+    rng = np.random.default_rng(0)
+    n_samples = 400
+    t_pos = np.arange(n_samples, dtype=float)
+    weights = (np.arange(n_samples) % 2 == 0).astype(float)
+    included = rng.normal(5.0, 0.3, n_samples)
+    spikes = [np.sort(rng.uniform(0.0, n_samples - 1.0, 300))]
+    feats = [rng.normal(0.0, 1.0, (300, 2))]
+
+    def fit(excluded_position):
+        position = np.where(weights > 0, included, excluded_position)[:, None]
+        return fit_clusterless_gmm_encoding_model(
+            position_time=t_pos,
+            position=position,
+            spike_times=spikes,
+            spike_waveform_features=feats,
+            environment=simple_1d_environment,
+            weights=weights,
+            gmm_components_occupancy=1,
+            gmm_components_joint=1,
+            gmm_random_state=0,
+            disable_progress_bar=True,
+        )
+
+    near, far = fit(5.0), fit(9.0)
+    assert float(far["joint_models"][0].means_[0, 0]) == pytest.approx(5.0, abs=0.1)
+    for key in ("log_occupancy", "mean_rates", "summed_ground_process_intensity"):
+        np.testing.assert_array_equal(far[key], near[key])
+    for key in ("gpi_models", "joint_models"):
+        for attribute in ("weights_", "means_", "covariances_"):
+            np.testing.assert_array_equal(
+                getattr(far[key][0], attribute), getattr(near[key][0], attribute)
+            )
+
+
 # all-zero weights give zero exposure by design.
 @pytest.mark.filterwarnings(
     "ignore:Clusterless KDE encoding has zero training exposure:UserWarning"
