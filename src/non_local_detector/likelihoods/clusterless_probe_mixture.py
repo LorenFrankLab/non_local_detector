@@ -5331,8 +5331,9 @@ def fit_clusterless_probe_mixture_encoding_model(
                     train_seconds[-1] = time.perf_counter() - full_start
                 break
 
-    # Prune dead components supported by fewer than _MIN_COMPONENT_SPIKES
-    # (always retaining at least the strongest component per non-empty electrode).
+    # Prune dead components whose mass is below _MIN_COMPONENT_SPIKES of the
+    # electrode's heaviest spikes (always retaining at least the strongest
+    # component per non-empty electrode).
     final_mixtures: list[ProbeMarkMixture | None] = []
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
@@ -5354,8 +5355,11 @@ def fit_clusterless_probe_mixture_encoding_model(
         maps = slice(first, first + k_count)
         first += k_count
         counts = full_run.component_mass(fit_pos)
+        max_spike_weight = float(np.max(full_run.events[fit_pos].total_weight))
         fit_pos += 1
-        keep = counts >= min(_MIN_COMPONENT_SPIKES, float(np.max(counts)))
+        keep = counts >= min(
+            _MIN_COMPONENT_SPIKES * max_spike_weight, float(np.max(counts))
+        )
         if not np.all(keep):
             w_kept = mixture.weights[keep]
             w_kept = w_kept / np.sum(w_kept)

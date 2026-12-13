@@ -2323,6 +2323,63 @@ class TestEdgeCasesAndInvariants:
             atol=1e-3,
         )
 
+    @pytest.mark.parametrize(
+        "weighting", ["unit", "constant 0.1", "between 0.05 and 0.15"]
+    )
+    def test_pruning_counts_mass_in_heaviest_spike_units(self, weighting):
+        """Three place-tuned units and six spikes of a separated fourth: the
+        fourth keeps its own component whether the sample weights are 1, all
+        0.1 or vary between 0.05 and 0.15. Its mass is several of the
+        electrode's heaviest spikes, though below 1 at the smaller weights."""
+        rng = np.random.default_rng(0)
+        fs = 100.0
+        time = np.arange(3000) / fs
+        position = (50.0 + 45.0 * np.sin(2.0 * np.pi * time / 8.0))[:, None]
+        rates = 0.5 + 20.0 * np.exp(
+            -0.5 * ((position - np.array([[20.0, 50.0, 80.0]])) / 8.0) ** 2
+        )
+        centers = np.array([[0.0, 0.0, 0.0], [40.0, 0.0, 0.0], [0.0, 40.0, 0.0]])
+        spike_times, spike_marks = [], []
+        for unit in range(3):
+            counts = rng.poisson(rates[:, unit] / fs)
+            spike_times.append(
+                np.repeat(time, counts) + rng.uniform(-0.5 / fs, 0.5 / fs, counts.sum())
+            )
+            spike_marks.append(centers[unit] + rng.normal(0.0, 4.0, (counts.sum(), 3)))
+        spike_times.append(np.sort(rng.uniform(time[0], time[-1], 6)))
+        spike_marks.append(np.array([0.0, 0.0, 80.0]) + rng.normal(0.0, 4.0, (6, 3)))
+        times = np.clip(np.concatenate(spike_times), time[0], time[-1])
+        marks = np.concatenate(spike_marks)
+        order = np.argsort(times)
+        weights = {
+            "unit": np.ones(len(time)),
+            "constant 0.1": np.full(len(time), 0.1),
+            "between 0.05 and 0.15": 0.1 + 0.05 * np.sin(2.0 * np.pi * time / 5.0),
+        }[weighting]
+
+        model = fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            [times[order]],
+            [marks[order]],
+            Environment(place_bin_size=5.0).fit_place_grid(position),
+            weights=weights,
+            n_mark_components=8,
+            covariance_rank=None,
+            n_em_iterations=2,
+            em_validation_blocks=0,
+            disable_progress_bar=True,
+        )
+
+        mixture = model["mark_mixtures"][0]
+        assert mixture.n_components == 4
+        assignments = [
+            set(mixture.log_component_density(unit_marks).argmax(axis=1))
+            for unit_marks in spike_marks
+        ]
+        assert all(len(assigned) == 1 for assigned in assignments)
+        assert len(set.union(*assignments)) == 4
+
     def test_nld_save_load_round_trip_with_probe_geometry_and_noise(self, tmp_path):
         rec = _make_dense_probe_recording(
             n_channels=16, n_units=4, duration=12.0, seed=15

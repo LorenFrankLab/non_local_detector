@@ -141,10 +141,13 @@ __all__ = [
 ]
 
 
-# Variational components supported by fewer weighted spikes than this are
-# dropped after the fit, and the remaining weights renormalized. A component the
-# marks do not use keeps about one spike of prior mass but almost no
-# responsibility, at any number of spikes.
+# Components whose responsibility mass is below this many of the fit's heaviest
+# spikes (this times its largest spike weight) are dropped after the fit, and
+# the remaining weights renormalized. A component the marks do not use keeps
+# about one spike of prior mass but almost no responsibility, at any number of
+# spikes. Counting in heaviest spikes leaves the rule unchanged when every
+# weight is multiplied by a constant; the variational fit is not unchanged, as
+# its priors count in weighted spikes.
 _MIN_COMPONENT_SPIKES = 1.0
 
 # Spikes whose mark responsibilities are held at once while soft counts are
@@ -648,10 +651,11 @@ def fit_mark_mixture(
     Returns
     -------
     mixture : MarkMixture
-        The components supported by at least one weighted spike (the most
-        supported one if none is), with their weights renormalized. A single
-        spike gives one component centred on its mark with covariance
-        ``reg_covar`` times the identity, as the clusterless GMM fits it.
+        The components whose responsibility mass is at least the largest
+        weight among the spikes fit (the most supported one if none is), with
+        their weights renormalized. A single spike gives one component centred
+        on its mark with covariance ``reg_covar`` times the identity, as the
+        clusterless GMM fits it.
 
     Notes
     -----
@@ -739,7 +743,7 @@ def fit_mark_mixture(
             stacklevel=user_stacklevel(),
         )
     counts = np.asarray(fit.counts)
-    kept = counts >= min(_MIN_COMPONENT_SPIKES, counts.max())
+    kept = counts >= min(_MIN_COMPONENT_SPIKES * weights.max(), counts.max())
     weights_kept = np.asarray(fit.weights)[kept]
     return MarkMixture(
         weights=weights_kept / weights_kept.sum(),

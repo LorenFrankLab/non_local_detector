@@ -289,6 +289,36 @@ def test_mark_mixture_spikes_count_by_their_weight():
     assert ratio == pytest.approx(4.0, rel=0.05)
 
 
+@pytest.mark.parametrize("scale", [1.0, 0.1, 0.01])
+@pytest.mark.parametrize(
+    ("small_weight", "small_cluster_kept"), [(0.25, True), (0.12, False)]
+)
+def test_mark_mixture_pruning_counts_mass_in_heaviest_spike_units(
+    scale, small_weight, small_cluster_kept
+):
+    """Three large clusters of weight-1 spikes and a separated six-spike cluster
+    whose spikes weigh ``small_weight``, every weight then multiplied by
+    ``scale``. The small cluster keeps its own component when its mass is at
+    least one heaviest spike's (6 x 0.25 = 1.5) and is pruned when it is not
+    (6 x 0.12 = 0.72), whatever the scale: below scale 1 every weight, the
+    largest included, is below 1."""
+    rng = np.random.default_rng(0)
+    big = np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 10.0, 0.0]])
+    big_marks = np.concatenate([center + rng.normal(size=(400, 3)) for center in big])
+    small_marks = np.array([0.0, 0.0, 20.0]) + rng.normal(size=(6, 3))
+    weights = scale * np.concatenate([np.ones(1200), np.full(6, small_weight)])
+
+    mixture = fit_mark_mixture(
+        np.concatenate([big_marks, small_marks]), weights, n_components=8
+    )
+
+    big_components = set(mixture.responsibilities(big_marks).argmax(axis=1))
+    small_components = set(mixture.responsibilities(small_marks).argmax(axis=1))
+    assert len(big_components) == 3
+    assert mixture.n_components == 3 + small_cluster_kept
+    assert small_components.isdisjoint(big_components) == small_cluster_kept
+
+
 def test_integer_weights_equal_replicated_spikes():
     rng = np.random.default_rng(7)
     marks = np.concatenate(
