@@ -1214,6 +1214,59 @@ def test_device_position_free_responsibilities_match_the_host(
     np.testing.assert_allclose(device, host, rtol=1e-9, atol=1e-300)
 
 
+def test_device_position_free_responsibilities_share_kernels_across_spike_counts(
+    monkeypatch,
+):
+    """Electrodes whose spike counts fall in one padded size share a compiled
+    device kernel (forced here on the CPU), and the padding rows leave every
+    spike's responsibilities equal to the host's."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=12.0, seed=2)
+    marks = rec["spike_waveform_features"][0]
+    mixture = cpm._initialize_probe_mixture(
+        marks,
+        np.ones(len(marks)),
+        contact_positions=rec["contact_positions"][0],
+        noise_covariance=None,
+        neighborhood_radius=None,
+        max_local_channels=8,
+        covariance_rank=3,
+        n_mark_components=6,
+        mark_weight_concentration=None,
+        mark_reg_covar=1.0,
+        mark_fit_max_spikes=20_000,
+        mark_max_iter=100,
+        mark_tol=1e-4,
+        mark_random_state=0,
+    )
+    log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
+    log_rate = np.log(12.0)
+    spike_counts = (130, 171, 213, 256)
+    assert len(marks) >= max(spike_counts)
+    whitened = [mixture.whiten_marks(marks[:n]) for n in spike_counts]
+    host = [
+        cpm._position_free_responsibilities(
+            mixture, w, log_rate, log_background[: len(w)]
+        )
+        for w in whitened
+    ]
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    kernel = cpm._position_free_responsibilities_block
+    before = kernel._cache_size()
+    device = [
+        cpm._position_free_responsibilities(
+            mixture, w, log_rate, log_background[: len(w)]
+        )
+        for w in whitened
+    ]
+    assert kernel._cache_size() - before <= 1
+    for n, d, h in zip(spike_counts, device, host, strict=True):
+        assert d.shape == (n, mixture.n_components)
+        np.testing.assert_allclose(d, h, rtol=1e-9, atol=1e-300)
+
+
 @pytest.mark.parametrize(
     "smoothness_length",
     [None, 10.0, "reml"],
