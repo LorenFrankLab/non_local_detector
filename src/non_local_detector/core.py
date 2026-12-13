@@ -1592,7 +1592,9 @@ def _filter_impl(
     initial_distribution: ConcreteArray,
     transition_matrix: ConcreteArray,
     log_likelihoods: ConcreteArray,
-) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]:
+    *,
+    keep_predictive: bool = True,
+) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array | None, jax.Array]]:
     """JIT-compiled forward pass of the forward-backward algorithm.
 
     See :func:`filter` for the user-facing wrapper that adds host-side
@@ -1602,7 +1604,10 @@ def _filter_impl(
     drivers).
 
     The outputs are the filtered and predicted rows and each row's log
-    normalizer (evidence increment). The carried total is a running sum in
+    normalizer (evidence increment). Without ``keep_predictive`` (static
+    under jit) the predicted rows are not built and their output is None;
+    the carry still holds the prediction of the row after the last. The
+    carried total is a running sum in
     the working dtype, which the jit-composable :func:`filter` returns; the
     chunked drivers report :func:`_float64_evidence` of the increments.
     """
@@ -1613,7 +1618,7 @@ def _filter_impl(
         None,
         _StationaryTransition(transition_matrix),
         keep_rows=True,
-        keep_predictive=True,
+        keep_predictive=keep_predictive,
         keep_increments=True,
     )
 
@@ -1639,7 +1644,7 @@ def _float64_evidence(increments: ConcreteArray) -> float:
 
 
 # JIT-compiled non-donating implementation (safe to reuse inputs across calls)
-_filter_jit = jax.jit(_filter_impl)
+_filter_jit = jax.jit(_filter_impl, static_argnames=("keep_predictive",))
 
 
 # Internal version with buffer donation for use in chunked drivers
@@ -1648,7 +1653,9 @@ _filter_jit = jax.jit(_filter_impl)
 # intent unambiguous across JAX versions (positional donate_argnums + keyword calls is
 # fragile on older JAX).
 _filter_internal = jax.jit(
-    _filter_impl, donate_argnames=("initial_distribution", "log_likelihoods")
+    _filter_impl,
+    donate_argnames=("initial_distribution", "log_likelihoods"),
+    static_argnames=("keep_predictive",),
 )
 
 
@@ -2898,6 +2905,7 @@ _OPTIONAL_POSTERIORS = frozenset({"causal_posterior", "predictive_posterior"})
 def _chunked_filter_smoother(
     filter_chunk: Callable[..., tuple[Any, ...]],
     smoother_chunk: Callable[..., tuple[jax.Array, jax.Array | None]],
+    predictive_state_marginals: Callable[[jax.Array, jax.Array], jax.Array],
     *,
     time_edges: ConcreteArray,
     state_ind: np.ndarray,
@@ -2923,11 +2931,13 @@ def _chunked_filter_smoother(
     Parameters
     ----------
     filter_chunk : callable
-        ``filter_chunk(initial_distribution, log_likelihoods, time_inds)``
-        filters one chunk from the predicted distribution of its first row,
-        returning ``((_, predicted_probs_next), (causal_posterior,
-        predicted_probs, increments))`` as :func:`_filter_impl` does.
-        ``time_inds`` is the chunk's global row indices (device array).
+        ``filter_chunk(initial_distribution, log_likelihoods, time_inds,
+        keep_predictive=...)`` filters one chunk from the predicted
+        distribution of its first row, returning ``((_, predicted_probs_next),
+        (causal_posterior, predicted_probs, increments))`` as
+        :func:`_filter_impl` does: ``predicted_probs`` is None without
+        ``keep_predictive``. ``time_inds`` is the chunk's global row indices
+        (device array).
     smoother_chunk : callable
         ``smoother_chunk(filtered_probs, initial, time_inds, n_time)`` smooths
         one chunk backward from ``initial``, the smoothed row after the chunk
@@ -2936,6 +2946,12 @@ def _chunked_filter_smoother(
         row's expected discrete transitions to the next row, shape
         (n_rows, n_states, n_states), which the driver returns as
         ``transition_responses``.
+    predictive_state_marginals : callable
+        ``predictive_state_marginals(filtered_probs, time_inds)`` returns, for
+        each filtered row of a chunk, the discrete-state probabilities of the
+        prediction it gives for the next row, shape (n_rows, n_states). Used
+        when the predictive posterior is not returned, so that the filter
+        need not build the predicted rows.
 
     time_edges : array_like, shape (n_time + 1,)
         Boundaries of the decoding bins; their number sets the time bins.
@@ -2976,9 +2992,9 @@ def _chunked_filter_smoother(
         smoother step (which consumes them) instead of concatenating them, and
         return ``causal_posterior`` None, so they are released during the
         backward pass instead of held next to the smoothed posterior. Without
-        ``"predictive_posterior"``, drop each chunk's predictive posterior
-        after its state probabilities and return ``predictive_posterior``
-        None, so it is not held through the backward pass.
+        ``"predictive_posterior"``, the filter builds no predicted rows:
+        ``predictive_posterior`` is None and the predictive state
+        probabilities come from ``predictive_state_marginals``.
 
     The returns are those of :func:`chunked_filter_smoother`.
     """
@@ -3105,15 +3121,24 @@ def _chunked_filter_smoother(
         # if the array is small (< ~1 KB). This is benign - JAX skips donation for small
         # arrays where the overhead exceeds the benefit. The optimization works correctly
         # for large production workloads.
+        chunk_initial = cast(
+            jax.Array,
+            initial_distribution_jax if chunk_id == 0 else predicted_probs_next,
+        )
+        if not keep_predictive_posterior:
+            # The chunk's first predicted row, read before the filter
+            # consumes it.
+            first_predictive_state = _state_marginals(
+                chunk_initial[None], state_aggregation_matrix
+            )
         (
             (_, predicted_probs_next),
             (causal_posterior_chunk, predicted_probs_chunk, increments),
         ) = filter_chunk(
-            initial_distribution=(
-                initial_distribution_jax if chunk_id == 0 else predicted_probs_next
-            ),
+            initial_distribution=chunk_initial,
             log_likelihoods=log_likelihood_chunk,
             time_inds=time_inds,
+            keep_predictive=keep_predictive_posterior,
         )
 
         # Keep as JAX arrays - no conversion to NumPy yet
@@ -3124,9 +3149,16 @@ def _chunked_filter_smoother(
         )
         if keep_predictive_posterior:
             predictive_posterior.append(predicted_probs_chunk)
-        predictive_state_probabilities.append(
-            _state_marginals(predicted_probs_chunk, state_aggregation_matrix)
-        )
+            predictive_state_probabilities.append(
+                _state_marginals(predicted_probs_chunk, state_aggregation_matrix)
+            )
+        else:
+            # Each filtered row gives the next row's predicted state
+            # probabilities; the chunk's last gives the next chunk's first.
+            following = predictive_state_marginals(causal_posterior_chunk, time_inds)
+            predictive_state_probabilities.append(
+                jnp.concatenate([first_predictive_state, following[:-1]])
+            )
         del predicted_probs_chunk
 
         chunk_increments.append(increments)
@@ -3305,9 +3337,10 @@ def chunked_filter_smoother(
         held: unrequested filtered rows are not concatenated, and each
         chunk's rows are released once the smoother has used them, so they
         are never held next to the smoothed posterior; unrequested predicted
-        rows are released once their state probabilities are taken, so they
-        are not held through the backward pass. Their state probabilities
-        are still returned. By default both.
+        rows are never built. Their state probabilities are still returned,
+        computed from the filtered rows, and can differ in the last float32
+        places from those of a returned predictive posterior. By default
+        both.
 
     Returns
     -------
@@ -3339,11 +3372,18 @@ def chunked_filter_smoother(
         log_likelihoods=log_likelihoods,
     )
     transition_matrix_jax = jnp.asarray(transition_matrix, dtype=dtype)
+    # Probability each state bin sends to each discrete state in one step.
+    bin_to_state = _state_marginals(
+        transition_matrix_jax,
+        jax.nn.one_hot(jnp.asarray(state_ind), cast(int, n_states), dtype=dtype),
+    )  # (n_state_bins, n_states)
 
     def filter_chunk(
         initial_distribution: jax.Array,
         log_likelihoods: jax.Array,
         time_inds: jax.Array,  # noqa: ARG001 -- chunked-filter callback signature
+        *,
+        keep_predictive: bool,
     ) -> tuple[Any, ...]:
         return cast(
             tuple[Any, ...],
@@ -3351,8 +3391,15 @@ def chunked_filter_smoother(
                 initial_distribution=initial_distribution,
                 transition_matrix=transition_matrix_jax,
                 log_likelihoods=log_likelihoods,
+                keep_predictive=keep_predictive,
             ),
         )
+
+    def predictive_state_marginals(
+        filtered_probs: jax.Array,
+        time_inds: jax.Array,  # noqa: ARG001 -- chunked-filter callback signature
+    ) -> jax.Array:
+        return _state_marginals(filtered_probs, bin_to_state)
 
     def smoother_chunk(
         filtered_probs: jax.Array,
@@ -3372,6 +3419,7 @@ def chunked_filter_smoother(
     return _chunked_filter_smoother(
         filter_chunk,
         smoother_chunk,
+        predictive_state_marginals,
         time_edges=time_edges,
         state_ind=state_ind,
         n_states=cast(int, n_states),
@@ -3682,7 +3730,9 @@ def _filter_covariate_dependent_impl(
     continuous_transition_matrix: ConcreteArray,
     state_ind: ConcreteArray,
     log_likelihoods: ConcreteArray,
-) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array, jax.Array]]:
+    *,
+    keep_predictive: bool = True,
+) -> tuple[tuple[jax.Array, jax.Array], tuple[jax.Array, jax.Array | None, jax.Array]]:
     """JIT-compiled covariate-dependent forward pass.
 
     See :func:`filter_covariate_dependent` for the user-facing wrapper that
@@ -3699,13 +3749,15 @@ def _filter_covariate_dependent_impl(
             discrete_transition_matrix.shape[-1],
         ),
         keep_rows=True,
-        keep_predictive=True,
+        keep_predictive=keep_predictive,
         keep_increments=True,
     )
 
 
 # JIT-compiled non-donating implementation (safe to reuse inputs across calls)
-_filter_covariate_dependent_jit = jax.jit(_filter_covariate_dependent_impl)
+_filter_covariate_dependent_jit = jax.jit(
+    _filter_covariate_dependent_impl, static_argnames=("keep_predictive",)
+)
 
 
 # Internal version with buffer donation for use in chunked drivers
@@ -3716,6 +3768,7 @@ _filter_covariate_dependent_jit = jax.jit(_filter_covariate_dependent_impl)
 _filter_covariate_dependent_internal = jax.jit(
     _filter_covariate_dependent_impl,
     donate_argnames=("initial_distribution", "log_likelihoods"),
+    static_argnames=("keep_predictive",),
 )
 
 
@@ -4082,10 +4135,11 @@ def chunked_filter_smoother_covariate_dependent(
         held: unrequested filtered rows are not concatenated, and each
         chunk's rows are released once the smoother has used them, so they
         are never held next to the smoothed posterior; unrequested predicted
-        rows are released once their state probabilities are taken, so they
-        are not held through the backward pass. Their state probabilities
-        are still returned. ``transition_responses=True`` drops
-        the predictive posterior whatever this names. By default both.
+        rows are never built. Their state probabilities are still returned,
+        computed from the filtered rows, and can differ in the last float32
+        places from those of a returned predictive posterior.
+        ``transition_responses=True`` drops the predictive posterior whatever
+        this names. By default both.
 
     Returns
     -------
@@ -4134,6 +4188,8 @@ def chunked_filter_smoother_covariate_dependent(
         initial_distribution: jax.Array,
         log_likelihoods: jax.Array,
         time_inds: jax.Array,
+        *,
+        keep_predictive: bool,
     ) -> tuple[Any, ...]:
         # The time slice is not donated: no output has its shape to reuse.
         return cast(
@@ -4144,8 +4200,29 @@ def chunked_filter_smoother_covariate_dependent(
                 continuous_transition_matrix=continuous_transition_matrix_jax,
                 state_ind=state_ind_jax,
                 log_likelihoods=log_likelihoods,
+                keep_predictive=keep_predictive,
             ),
         )
+
+    # The prediction from a filtered row sums, over its discrete states k,
+    # D_t[k, b] times the mass the continuous transition moves from the bins
+    # of state k into the bins of state b. Column k * n_states + b of
+    # ``from_state_to_state`` holds that mass per unit probability of a bin:
+    # zero unless the bin is in state k.
+    n_discrete = cast(int, n_states)
+    state_one_hot = jax.nn.one_hot(state_ind_jax, n_discrete, dtype=dtype)
+    from_state_to_state = (
+        state_one_hot[:, :, None]
+        * _state_marginals(continuous_transition_matrix_jax, state_one_hot)[:, None, :]
+    ).reshape(len(state_ind), n_discrete * n_discrete)
+
+    def predictive_state_marginals(
+        filtered_probs: jax.Array, time_inds: jax.Array
+    ) -> jax.Array:
+        moved = _state_marginals(filtered_probs, from_state_to_state).reshape(
+            -1, n_discrete, n_discrete
+        )
+        return jnp.sum(discrete_transition_matrix_jax[time_inds] * moved, axis=1)
 
     def smoother_chunk(
         filtered_probs: jax.Array,
@@ -4171,6 +4248,7 @@ def chunked_filter_smoother_covariate_dependent(
     return _chunked_filter_smoother(
         filter_chunk,
         smoother_chunk,
+        predictive_state_marginals,
         time_edges=time_edges,
         state_ind=state_ind,
         n_states=cast(int, n_states),

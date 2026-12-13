@@ -344,10 +344,10 @@ def test_unrequested_posteriors_are_not_held(
 ):
     """The default outputs hold neither the filtered nor the predictive posterior.
 
-    The predictive posterior is not kept past its chunk, and the filtered one
-    is released by the time the smoothed posterior is concatenated, so both
-    the peak and the smoothed concatenation hold fewer posterior rows than a
-    decode that returns the two. The returned arrays are the same.
+    The predicted rows are never built, and the filtered ones are released by
+    the time the smoothed posterior is concatenated, so both the peak and the
+    smoothed concatenation hold two posteriors fewer than a decode that
+    returns the two. The returned arrays are the same.
     """
     detector, spike_times, time, position = simple_fitted_detector
     n_time = len(time)
@@ -364,13 +364,17 @@ def test_unrequested_posteriors_are_not_held(
         n_chunks=n_chunks,
         return_outputs=["filter", "predictive_posterior"],
     )
-    # Filtered and predictive per forward chunk, smoothed per backward chunk.
-    assert len(default_rows) == len(requested_rows) == 3 * n_chunks
+    # One reading before the passes (the mass each bin sends to each discrete
+    # state), then filtered and predictive per forward chunk and smoothed per
+    # backward chunk. Without predicted rows the predictive state
+    # probabilities take two readings: the chunk's first predicted row before
+    # the filter, and the filtered rows after it.
+    assert len(requested_rows) == 1 + 3 * n_chunks
+    assert len(default_rows) == 1 + 4 * n_chunks
     # Without them, the smoothed concatenation holds two posteriors fewer...
     assert default_rows[-1] <= requested_rows[-1] - 2 * n_time
-    # ...and the peak at least one fewer: the filter itself returns its
-    # chunk's predictive rows alongside the filtered ones.
-    assert max(default_rows) <= max(requested_rows) - n_time
+    # ...and so does the peak: the filter builds no predicted rows.
+    assert max(default_rows) <= max(requested_rows) - 2 * n_time
     for name in ("acausal_posterior", "acausal_state_probabilities"):
         np.testing.assert_array_equal(default[name].values, requested[name].values)
     np.testing.assert_array_equal(
