@@ -770,6 +770,121 @@ def _scan_rows(
     return carry, outputs
 
 
+# Rows per block of the smoother scan. Each block's predicted rows are one
+# matrix product instead of one per step.
+_SMOOTHER_BLOCK_ROWS = 128
+
+
+def _scan_row_blocks(
+    step: Callable[[Any, Any], tuple[Any, Any]],
+    init: Any,
+    xs: Any,
+    prepare: Callable[[Any], Any],
+    *,
+    reverse: bool = False,
+) -> tuple[Any, Any]:
+    """Scan over rows in blocks, preparing each block's step inputs at once.
+
+    The rows are cut into blocks of ``_SMOOTHER_BLOCK_ROWS``. ``prepare`` maps
+    a block of ``xs`` to the per-row inputs of ``step``, so work that does not
+    depend on the carry is done once per block for all of its rows. The steps
+    then run in row order (reversed with ``reverse``), unrolled as in
+    :func:`_scan_rows`, and each block's outputs are written into outputs
+    allocated at their full length. The short block, when the row count is not
+    a multiple of the block, is the first in scan order.
+
+    Parameters
+    ----------
+    step : callable
+        ``step(carry, row) -> (carry, output)``, as for ``lax.scan``; ``row``
+        is one row of what ``prepare`` returns.
+    init : pytree
+        Initial carry. Its leaves take the dtypes of the carry ``step``
+        returns.
+    xs : pytree of arrays, each with a leading (n_rows,) axis
+        Per-row inputs; ``None`` leaves are passed through.
+    prepare : callable
+        ``prepare(block) -> rows``: from consecutive rows of ``xs`` (any
+        number of them), the inputs of their steps, a pytree of arrays with
+        the same leading axis.
+    reverse : bool, optional
+        Run from the last row to the first.
+
+    Returns
+    -------
+    carry : pytree
+        The carry after the last step.
+    outputs : pytree of arrays, each with a leading (n_rows,) axis
+        The per-row outputs, in row order.
+    """
+    block_rows = _SMOOTHER_BLOCK_ROWS
+    n_rows = jax.tree_util.tree_leaves(xs)[0].shape[0]
+    n_blocks, n_short = divmod(n_rows, block_rows)
+
+    def scan_block(carry: Any, block: Any) -> tuple[Any, Any]:
+        return jax.lax.scan(
+            step, carry, prepare(block), reverse=reverse, unroll=_HMM_SCAN_UNROLL
+        )
+
+    if n_blocks == 0:
+        return scan_block(init, xs)
+
+    tree_map = jax.tree_util.tree_map
+    carry_type, output_type = jax.eval_shape(
+        lambda carry, xs: step(
+            carry,
+            tree_map(lambda x: x[0], prepare(tree_map(lambda x: x[:1], xs))),
+        ),
+        init,
+        xs,
+    )
+    carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), init, carry_type)
+    outputs = tree_map(lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type)
+
+    def run_block(carry: Any, outputs: Any, start: Any, n: int) -> tuple[Any, Any]:
+        """Step through rows ``start`` to ``start + n`` and store their outputs."""
+        block = tree_map(
+            lambda x: jax.lax.dynamic_slice(
+                x,
+                (start, *([0] * (x.ndim - 1))),
+                (n, *x.shape[1:]),
+                allow_negative_indices=False,
+            ),
+            xs,
+        )
+        carry, rows = scan_block(carry, block)
+        outputs = tree_map(
+            lambda out, rows: jax.lax.dynamic_update_slice(
+                out,
+                rows,
+                (start, *([0] * (out.ndim - 1))),
+                allow_negative_indices=False,
+            ),
+            outputs,
+            rows,
+        )
+        return carry, outputs
+
+    if n_short:
+        carry, outputs = run_block(
+            carry, outputs, n_blocks * block_rows if reverse else 0, n_short
+        )
+
+    def trip(
+        state: tuple[jax.Array, Any, Any], _: None
+    ) -> tuple[tuple[jax.Array, Any, Any], None]:
+        start, carry, outputs = state
+        carry, outputs = run_block(carry, outputs, start, block_rows)
+        return (start + stride, carry, outputs), None
+
+    stride = -block_rows if reverse else block_rows
+    first_start = (n_blocks - 1) * block_rows if reverse else n_short
+    (_, carry, outputs), _ = jax.lax.scan(
+        trip, (jnp.asarray(first_start), carry, outputs), None, length=n_blocks
+    )
+    return carry, outputs
+
+
 ## Transition operators and the shared passes ##
 # Every HMM pass (filter, smoother, Viterbi) has one scan body below. The
 # transition model enters only through an operator: the filter and smoother
@@ -1342,10 +1457,25 @@ def _smoother_scan(
             raise TypeError(msg)
         paired = operator
 
+    def predict(block: tuple[Any, Any, Any]) -> tuple[Any, Any, Any, Any]:
+        """Add each row's one-step prediction, ``filtered @ T``, to a block.
+
+        The prediction from a filtered row does not depend on the backward
+        recursion, so a block's rows are propagated together: one matrix
+        product for a dense transition instead of one per step.
+        """
+        current, weight, row = block
+        if weight is None:
+            predicted = jax.vmap(
+                lambda probabilities: operator.forward(probabilities, None)
+            )(current)
+        else:
+            predicted = jax.vmap(operator.forward)(current, weight)
+        return current, weight, row, predicted
+
     def scan(*, scaled: bool) -> tuple[jax.Array, Any]:
-        def step(following: jax.Array, args: tuple[Any, Any, Any]) -> Any:
-            current, weight, row = args
-            predicted = operator.forward(current, weight)
+        def step(following: jax.Array, args: tuple[Any, Any, Any, Any]) -> Any:
+            current, weight, row, predicted = args
             if scaled:
                 exponent = _ratio_exponent(following, predicted)
                 one = jnp.ones((), following.dtype)
@@ -1368,7 +1498,9 @@ def _smoother_scan(
             pairs = jnp.where(row < n_time - 1, pairs, 0)
             return smoothed, (smoothed, pairs)
 
-        return _scan_rows(step, next_smoothed, (filtered, weights, rows), reverse=True)
+        return _scan_row_blocks(
+            step, next_smoothed, (filtered, weights, rows), predict, reverse=True
+        )
 
     result = scan(scaled=False)
     smoothed_rows = result[1][0] if pair_statistics else result[1]

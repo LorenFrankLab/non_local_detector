@@ -187,3 +187,119 @@ def test_leftover_rows_do_not_copy_the_outputs(workspace):
     posterior_bytes = n_rows * 64 * 4
     extra = workspace(n_rows + 1) - workspace(n_rows)
     assert extra < 0.25 * posterior_bytes, f"{extra / posterior_bytes:.2f} posteriors"
+
+
+BLOCK = core._SMOOTHER_BLOCK_ROWS
+BLOCK_SIZES = [1, 7, BLOCK - 1, BLOCK, BLOCK + 1, BLOCK + 9, 2 * BLOCK, 2 * BLOCK + 77]
+
+
+def _block_step(carry, row):
+    """As ``_step``, with one more per-row input that ``_prepare`` supplies."""
+    total, state = carry
+    _, weight, index, mixed = row
+    assert weight is None
+    state = (3 * state + mixed + index) % 1009
+    return (total + state.sum(), state), (state, None, state.max())
+
+
+def _prepare(block):
+    """Add an input computed from a whole block of rows at once."""
+    values, weight, index = block
+    return values, weight, index, (2 * values + index[:, None]) % 1009
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", BLOCK_SIZES, ids=lambda n: f"{n}-rows")
+def test_block_scan_matches_lax_scan_over_prepared_rows(n_rows, reverse):
+    """Same carry and outputs as ``lax.scan`` over all rows prepared at once."""
+    init, xs = _inputs(n_rows)
+    expected = jax.lax.scan(
+        _block_step, init, _prepare(xs), reverse=reverse, unroll=core._HMM_SCAN_UNROLL
+    )
+    actual = core._scan_row_blocks(_block_step, init, xs, _prepare, reverse=reverse)
+
+    assert jax.tree.structure(actual) == jax.tree.structure(expected)
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == e.dtype
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
+
+
+@pytest.mark.parametrize("n_rows", [BLOCK, BLOCK + 9, 3 * BLOCK + 5])
+def test_block_scan_prepares_one_block_at_a_time(n_rows):
+    """``prepare`` never sees more rows than a block.
+
+    Preparing every row at once would hold the prepared rows of the whole
+    recording: for the smoother, one more posterior.
+    """
+    seen = []
+
+    def prepare(block):
+        seen.append(block[0].shape[0])
+        return _prepare(block)
+
+    init, xs = _inputs(n_rows)
+    core._scan_row_blocks(_block_step, init, xs, prepare, reverse=True)
+
+    assert max(seen) == BLOCK
+    # One row to learn the output types, the short block if any, the block.
+    assert set(seen) <= {1, n_rows % BLOCK, BLOCK}
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_block_scan_reverse_mode_gradient_matches_lax_scan(reverse):
+    """Reverse-differentiable through ``prepare`` and the steps."""
+    n_rows = BLOCK + 9
+    rng = np.random.default_rng(0)
+    values = jnp.asarray(rng.normal(size=(n_rows, N_BINS)), jnp.float32)
+    scale = jnp.asarray(1 + rng.random(n_rows), jnp.float32)
+    mixing = jnp.asarray(rng.normal(size=(N_BINS, N_BINS)), jnp.float32)
+
+    def prepare(block):
+        values, scale = block
+        return jnp.tanh(values @ mixing), scale
+
+    def loss(scan, values, scale):
+        (total, state), (states, peaks) = scan((values, scale))
+        return total + state.sum() + (states**2).sum() + peaks.sum()
+
+    init = (0.0, jnp.zeros(N_BINS, jnp.float32))
+
+    def lax_scan(xs):
+        return jax.lax.scan(
+            _smooth_step,
+            init,
+            prepare(xs),
+            reverse=reverse,
+            unroll=core._HMM_SCAN_UNROLL,
+        )
+
+    def block_scan(xs):
+        return core._scan_row_blocks(_smooth_step, init, xs, prepare, reverse=reverse)
+
+    expected = jax.grad(lambda *args: loss(lax_scan, *args), argnums=(0, 1))(
+        values, scale
+    )
+    actual = jax.grad(lambda *args: loss(block_scan, *args), argnums=(0, 1))(
+        values, scale
+    )
+    for a, e in zip(actual, expected, strict=True):
+        scale_of_gradient = float(np.abs(np.asarray(e)).max())
+        np.testing.assert_allclose(
+            np.asarray(a), np.asarray(e), rtol=0, atol=1e-5 * scale_of_gradient
+        )
+
+
+@pytest.mark.slow
+def test_smoother_blocks_hold_no_posterior_sized_predictions():
+    """The smoother's predicted rows exist one block at a time.
+
+    On CPU the smoother's workspace is one posterior (its rerun branch) plus
+    the blocks; predicted rows for the whole recording would add another.
+    """
+    n_rows = 16_384
+    posterior_bytes = n_rows * 64 * 4
+    for rows in (n_rows, n_rows + 1):
+        workspace = _smoother_workspace(rows)
+        assert workspace < 1.25 * posterior_bytes, (
+            f"{workspace / posterior_bytes:.2f} posteriors"
+        )
