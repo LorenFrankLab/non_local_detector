@@ -93,6 +93,7 @@ from non_local_detector.likelihoods.common.poisson import (
 )
 from non_local_detector.likelihoods.common.position import (
     full_to_local_index,
+    get_position_at_electrode_spike_times,
     get_position_at_time,
     interior_bin_indices,
     place_encoding_spikes,
@@ -212,6 +213,7 @@ __all__ = [
     "environment_grid_fingerprint",
     "full_to_local_index",
     "gaussian_pdf",
+    "get_position_at_electrode_spike_times",
     "get_position_at_time",
     "get_spikecount_per_time_bin",
     "interior_bin_indices",

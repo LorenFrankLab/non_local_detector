@@ -11,7 +11,10 @@ from non_local_detector.continuous_state_transitions import (
 )
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods.common import get_position_at_time
+from non_local_detector.likelihoods.common import (
+    get_position_at_electrode_spike_times,
+    get_position_at_time,
+)
 
 
 @pytest.fixture
@@ -118,3 +121,53 @@ def test_empirical_movement_without_samples_is_refused_as_on_an_open_field(
             EmpiricalMovement(encoding_group=1).make_state_transition(
                 (environment,), context
             )
+
+
+_ELECTRODE_SPIKE_TIMES = {
+    # Spikes before, inside and after the tracking, an electrode without
+    # spikes, and float32 next to float64 spike times.
+    "mixed": [
+        np.array([-0.05, 0.13, 0.41, 0.77, 1.02]),
+        np.empty(0),
+        np.array([0.2, 0.5, 0.95], dtype=np.float32),
+        np.array([0.1]),
+    ],
+    "one electrode": [np.array([0.13, 0.41, 0.77])],
+    "no spikes": [np.empty(0), np.empty(0, dtype=np.float32)],
+}
+
+
+@pytest.mark.parametrize("on_track_graph", [True, False])
+@pytest.mark.parametrize("electrodes", list(_ELECTRODE_SPIKE_TIMES))
+def test_position_at_electrode_spike_times_matches_each_electrode(
+    track_environment, points, on_track_graph, electrodes
+):
+    """One interpolation for every electrode equals one call per electrode."""
+    environment = (
+        track_environment
+        if on_track_graph
+        else Environment(place_bin_size=2.0).fit_place_grid(points)
+    )
+    time = np.arange(len(points)) / 50.0
+    electrode_spike_times = _ELECTRODE_SPIKE_TIMES[electrodes]
+
+    result = get_position_at_electrode_spike_times(
+        time, points, electrode_spike_times, environment
+    )
+
+    assert len(result) == len(electrode_spike_times)
+    for positions, spike_times in zip(result, electrode_spike_times, strict=True):
+        expected = get_position_at_time(time, points, spike_times, environment)
+        assert positions.shape == expected.shape
+        assert positions.dtype == expected.dtype
+        np.testing.assert_array_equal(positions, expected)
+
+
+def test_position_at_electrode_spike_times_without_electrodes(
+    track_environment, points
+):
+    time = np.arange(len(points)) / 50.0
+
+    assert (
+        get_position_at_electrode_spike_times(time, points, [], track_environment) == []
+    )

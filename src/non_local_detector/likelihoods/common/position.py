@@ -1,6 +1,7 @@
 """Position at spike times, snapping of off-track positions and interior bins."""
 
 import itertools
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Literal, cast
 
 import jax
@@ -56,6 +57,47 @@ def get_position_at_time(
         position_at_spike_times = env.decoding_position(position_at_spike_times)
 
     return cast(np.ndarray, position_at_spike_times)
+
+
+def get_position_at_electrode_spike_times(
+    time: np.ndarray | jax.Array,
+    position: np.ndarray | jax.Array,
+    electrode_spike_times: Sequence[np.ndarray],
+    env: Environment | None = None,
+) -> list[np.ndarray]:
+    """Get the position at each electrode's spike times in one interpolation.
+
+    Equal to ``get_position_at_time`` on each electrode's spike times. The
+    interpolation's cost per call grows with the number of position samples,
+    so every electrode's spikes are interpolated (and linearized on a track
+    graph) together and the result is split back per electrode.
+
+    Parameters
+    ----------
+    time : np.ndarray or jax.Array, shape (n_time_position,)
+        Time of each position sample, in seconds.
+    position : np.ndarray or jax.Array, shape (n_time_position, n_position_dims)
+        Position samples.
+    electrode_spike_times : sequence of np.ndarray, each shape (n_spikes,)
+        Spike times of each electrode, in seconds.
+    env : Environment | None, optional
+        The spatial environment, by default None (see
+        ``get_position_at_time``).
+
+    Returns
+    -------
+    position_at_spike_times : list of np.ndarray, each shape (n_spikes, n_decoding_dims)
+        Position interpolated at each electrode's spike times, in electrode
+        order.
+    """
+    if not electrode_spike_times:
+        return []
+    positions = get_position_at_time(
+        time, position, np.concatenate(electrode_spike_times), env
+    )
+    return np.split(
+        positions, np.cumsum([times.shape[0] for times in electrode_spike_times])[:-1]
+    )
 
 
 def place_encoding_spikes(
