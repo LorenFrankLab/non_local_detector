@@ -15,7 +15,7 @@ from patsy import build_design_matrices
 from scipy.special import gamma, kv
 
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import NumericalWarning, ValidationError
 from non_local_detector.likelihoods import rate_map_prior, sorted_spikes_glm
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
 from non_local_detector.likelihoods.sorted_spikes_glm import (
@@ -680,6 +680,28 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
     )
     for a, b in zip(reml, explicit, strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def test_reml_search_that_does_not_converge_warns(monkeypatch):
+    """A smoothness search stopped by its iteration cap warns that it did not
+    converge, and the fit still uses the point it reached."""
+    time, position, spike_times, _ = _fine_knot_recording()
+    environment = Environment(
+        place_bin_size=2.5, position_range=((0.0, 100.0),)
+    ).fit_place_grid(position, infer_track_interior=False)
+    monkeypatch.setattr(rate_map_prior, "_REML_MAX_ITER", 1)
+    with pytest.warns(NumericalWarning, match="did not converge") as record:
+        encoding = fit_sorted_spikes_glm_encoding_model(
+            time,
+            position,
+            spike_times,
+            environment,
+            emission_knot_spacing=5.0,
+            log_rate_smoothness_length="reml",
+            disable_progress_bar=True,
+        )
+    assert len([w for w in record if "did not converge" in str(w.message)]) == 1
+    assert np.all(np.isfinite(np.asarray(encoding["place_fields"])))
 
 
 @pytest.mark.filterwarnings("ignore:.*no effective encoding spikes")

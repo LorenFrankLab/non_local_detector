@@ -41,6 +41,7 @@ fixed and a weak exponential prior on ``sigma``. The encoding fits take
 """
 
 import logging
+import warnings
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from itertools import product
@@ -51,8 +52,9 @@ import scipy.optimize
 from patsy import build_design_matrices
 from scipy.special import gamma as scipy_gamma
 
+from non_local_detector._warnings import user_stacklevel
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import NumericalWarning, ValidationError
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
 from non_local_detector.likelihoods.diffusion import environment_graph
 from non_local_detector.likelihoods.sorted_spikes_glm import (
@@ -990,6 +992,12 @@ def select_log_rate_prior(
     ------
     ValidationError
         If no candidate gives finite, positive definite penalized Hessians.
+
+    Warns
+    -----
+    NumericalWarning
+        If the Nelder-Mead search stops before converging; its best point is
+        still returned.
     """
     _validate_log_rate_prior_std(log_rate_prior_std)
     basis = prepared.emission_design_info
@@ -1078,6 +1086,17 @@ def select_log_rate_prior(
     )
     length, sigma = (float(value) for value in np.exp(result.x))
     selection = LogRatePriorSelection(length, sigma, float(result.fun))
+    if not result.success:
+        warnings.warn(
+            f"REML search for the log-rate smoothness prior did not converge "
+            f"({result.message}); using its best point, "
+            f"log_rate_smoothness_length={length:.4g}, "
+            f"log_rate_smoothness_std={sigma:.4g}. The selected prior may be "
+            f"unreliable; pass log_rate_smoothness_length and "
+            f"log_rate_smoothness_std to set it directly.",
+            NumericalWarning,
+            stacklevel=user_stacklevel(),
+        )
     logger.info(
         "REML selected log_rate_smoothness_length=%.4g, log_rate_smoothness_std=%.4g "
         "(objective %.6g, %d evaluations)",

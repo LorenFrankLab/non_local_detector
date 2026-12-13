@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### GLM rate maps: REML smoothness search that does not converge warns
+
+- **Fixed:** with `log_rate_smoothness_length="reml"` (`sorted_spikes_glm`, `clusterless_mark_glm`, `clusterless_probe_mixture`), a Nelder-Mead search for the smoothness prior that stopped at its iteration cap was logged and used as a normal selection. It now emits a `NumericalWarning` naming the point it reached, and the fit still uses that point, as before.
+
 ### Sorted-spikes diffusion and MRF: NaN Local likelihood where position is missing
 
 - **Fixed:** the Local likelihood of `sorted_spikes_diffusion` and `sorted_spikes_mrf`, called directly, gave a decoding bin whose interpolated position is NaN a finite value: the rates of the bin nearest coordinate 0, in both `local_interpolation` modes. Such a bin now has a NaN Local log likelihood, as for `sorted_spikes_kde` and `sorted_spikes_glm`; bins with a finite position are unchanged bit for bit. Detectors mask decoding bins without position before they use the Local likelihood, so their results do not change.
