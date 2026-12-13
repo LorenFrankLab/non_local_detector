@@ -102,14 +102,19 @@ def test_the_fitted_model_does_not_depend_on_the_memory_budget(encoding_recordin
         np.testing.assert_allclose(small[key], default[key], rtol=1e-5, err_msg=key)
     bin_centers = encoding_recording[2].place_bin_centers_
     for electrode in range(len(encoding_recording[3])):
+        default_intensity = clusterless_diffusion.electrode_ground_intensity(
+            default, electrode, bin_centers
+        )
+        # The float32 kernel rounds relative to its peak, so the near-zero
+        # intensity far from an electrode's few spikes is compared on the scale
+        # of the largest intensity.
         np.testing.assert_allclose(
             clusterless_diffusion.electrode_ground_intensity(
                 small, electrode, bin_centers
             ),
-            clusterless_diffusion.electrode_ground_intensity(
-                default, electrode, bin_centers
-            ),
-            rtol=1e-5,
+            default_intensity,
+            rtol=0,
+            atol=1e-5 * default_intensity.max(),
             err_msg=f"electrode {electrode}",
         )
 
