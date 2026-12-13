@@ -11,6 +11,9 @@ approved 2026-12-12: ≤ 3 GPU-h, track H, a one-sided clean criterion, and Toby
 
 ## Verdict
 
+> **Update (2026-12-12, later):** the user ruled that gate 3 FAILED. The α-quantile form is the pre-stated one, and the physical-threshold rule below is a development candidate, not a pass. Development resumed; the new frozen stage-1 rule is in `2026-12-12_cross-session-contact-health-dev2.md` (`RULE_stage1_v2.md`).
+
+
 | gate | result |
 |---|---|
 | 1. Wrapper parity | **PASS.** RS58 99/99 and SFA03 126/126 cases, all bit-identical to `stresslib.stressed_spikes` on the decode span. |
