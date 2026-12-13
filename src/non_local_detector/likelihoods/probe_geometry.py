@@ -57,12 +57,14 @@ DEFAULT_MAX_LOCAL_CHANNELS = 16
 # (median 4e-4) at 1e8.
 MAX_NOISE_CONDITION_NUMBER = 1e6
 # Copied-contact rule, on the noise correlation left after removing the
-# shank-average (uniform) mode, so a shared reference or common pickup does not
-# count. Spike-free noise on contacts within 100 um is correlated by real sources
-# (background units, local field), so only farther pairs are checked. On a clean probe recording the residual
-# correlation beyond 100 um had median -0.02 to -0.12 and 99th percentile
-# 0.22-0.32 per shank; pairs on two other probe recordings that carried the same
-# signal were at 0.66-0.94, and a tetrode recording had none.
+# shank average, so a shared reference or common pickup does not count.
+# Spike-free noise on contacts within 100 um is correlated by real sources
+# (background units, local field), so only farther pairs are checked. On one
+# probe recording (4,160 pairs beyond 100 um) the residual correlation had
+# median -0.10 and 99th percentile 0.20; six pairs stood apart at 0.64-0.94 and
+# the largest of the rest was 0.48. A second probe recording, with line pickup,
+# had 84 of 5,592 pairs above 0.5 (up to 0.93). A tetrode recording has no
+# contacts that far apart; its largest residual correlation was 0.13.
 COPIED_CONTACT_MIN_DISTANCE_UM = 100.0
 COPIED_CONTACT_MIN_CORRELATION = 0.5
 
@@ -247,6 +249,29 @@ def compute_zca_whitener(
     return whitener, log_det
 
 
+def _remove_weighted_average(
+    covariance: np.ndarray, weights: np.ndarray
+) -> NDArray[np.float64]:
+    """Covariance of the channels after subtracting their weighted average.
+
+    Parameters
+    ----------
+    covariance : np.ndarray, shape (n_contacts, n_contacts)
+        Channel covariance.
+    weights : np.ndarray, shape (n_contacts,)
+        Nonnegative weight of each contact in the average, not all zero.
+
+    Returns
+    -------
+    residual : np.ndarray, shape (n_contacts, n_contacts)
+        ``P covariance P^T`` with ``P = I - 1 w^T`` and ``w`` the weights
+        scaled to sum to 1.
+    """
+    projection = np.eye(len(weights)) - weights / np.sum(weights)
+    residual: NDArray[np.float64] = projection @ covariance @ projection.T
+    return residual
+
+
 def find_copied_contacts(
     noise_covariance: ArrayLike,
     contact_positions: ArrayLike,
@@ -258,13 +283,22 @@ def find_copied_contacts(
     usually means a channel-map error or bridged contacts: one channel is a
     copy of the other.
 
-    The shank-average mode is removed first with the projection
-    ``P = I - 1 1^T / n``: ``R = P Sigma P``, which is positive semi-definite
-    whenever ``Sigma`` is. The residual correlation is
-    ``rho_ij = R_ij / sqrt(R_ii R_jj)``, set to 0 where a residual variance is
-    zero (below ``n * eps`` times the largest variance of ``Sigma``). Pairs
-    farther apart than ``COPIED_CONTACT_MIN_DISTANCE_UM`` (100 um) with
-    ``rho_ij`` above ``COPIED_CONTACT_MIN_CORRELATION`` (0.5) are returned.
+    The shank average is removed first, so what every contact shares does not
+    count: ``R = P Sigma P^T`` with ``P = I - 1 w^T`` and weights ``w`` that sum
+    to 1, which is positive semi-definite whenever ``Sigma`` is. The weights
+    keep a noisy contact out of the average, whose noise the subtraction would
+    otherwise put on every other contact and so make independent contacts look
+    copied. With ``v_i`` the variance of contact ``i`` after removing the plain
+    average (``w = 1 / n``) and ``m`` the median of the ``v_i``, ``w_i`` is
+    proportional to ``min(1, m / v_i)``. Adding a uniform component to
+    ``Sigma``, or referencing the recording to the plain shank average
+    beforehand, leaves ``R`` unchanged.
+
+    The residual correlation is ``rho_ij = R_ij / sqrt(R_ii R_jj)``, set to 0
+    where a residual variance is zero (below ``n * eps`` times the largest
+    variance of ``Sigma``). Pairs farther apart than
+    ``COPIED_CONTACT_MIN_DISTANCE_UM`` (100 um) with ``rho_ij`` above
+    ``COPIED_CONTACT_MIN_CORRELATION`` (0.5) are returned.
 
     Parameters
     ----------
@@ -287,11 +321,25 @@ def find_copied_contacts(
     covariance = np.asarray(noise_covariance, dtype=np.float64)
     positions = np.asarray(contact_positions, dtype=np.float64)
     n_contacts = covariance.shape[0]
-    projection = np.eye(n_contacts) - 1.0 / n_contacts
-    residual = projection @ covariance @ projection
-    residual_variance = np.diag(residual)
     zero_tol = n_contacts * np.finfo(np.float64).eps * np.max(np.diag(covariance))
-    sd = np.sqrt(np.where(residual_variance > zero_tol, residual_variance, 0.0))
+
+    def residual_variance(residual: np.ndarray) -> NDArray[np.float64]:
+        variance = np.diag(residual)
+        return np.where(variance > zero_tol, variance, 0.0)
+
+    plain_variance = residual_variance(
+        _remove_weighted_average(covariance, np.ones(n_contacts))
+    )
+    weights = np.ones(n_contacts)
+    typical_variance = np.median(plain_variance)
+    np.divide(
+        typical_variance,
+        plain_variance,
+        out=weights,
+        where=plain_variance > typical_variance,
+    )
+    residual = _remove_weighted_average(covariance, weights)
+    sd = np.sqrt(residual_variance(residual))
     scale = np.outer(sd, sd)
     correlation = np.divide(
         residual, scale, out=np.zeros_like(residual), where=scale > 0.0

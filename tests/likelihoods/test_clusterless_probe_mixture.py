@@ -2560,6 +2560,39 @@ class TestFindCopiedContacts:
         assert correlations.shape == (0,)
         assert distances.shape == (0,)
 
+    @pytest.mark.parametrize("n_contacts", [8, 32])
+    @pytest.mark.parametrize("shared_reference", [0.0, 4.0, 1000.0])
+    @pytest.mark.parametrize("average_referenced", [False, True])
+    def test_a_noisy_contact_does_not_make_independent_contacts_look_copied(
+        self, n_contacts, shared_reference, average_referenced
+    ):
+        # Every contact is independent of every other apart from the shared
+        # reference; contact 0 has 100 times the noise SD of the rest. A plain
+        # shank average would be mostly contact 0's noise, and subtracting it
+        # would put that noise on every other contact.
+        positions = _make_two_column_probe(n_contacts, pitch=60.0)
+        variance = np.ones(n_contacts)
+        variance[0] = 1e4
+        covariance = np.diag(variance) + shared_reference
+        if average_referenced:
+            # The recording was already referenced to the plain shank average.
+            centering = np.eye(n_contacts) - 1.0 / n_contacts
+            covariance = centering @ covariance @ centering
+
+        pairs, _, _ = find_copied_contacts(covariance, positions)
+
+        assert pairs.shape == (0, 2)
+
+    def test_a_noisy_contact_does_not_hide_or_add_to_a_planted_copy(self):
+        covariance = _spatial_noise_covariance(self.positions) + 100.0
+        covariance[10, 10] += 1e4 * covariance[10, 10]
+        covariance = _copy_contact(covariance, 3, 28)
+
+        pairs, correlations, _ = find_copied_contacts(covariance, self.positions)
+
+        np.testing.assert_array_equal(pairs, [[3, 28]])
+        assert correlations[0] > 0.9
+
 
 @pytest.mark.integration
 class TestCopiedContactWarning:
