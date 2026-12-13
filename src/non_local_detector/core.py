@@ -2942,13 +2942,14 @@ def _chunked_filter_smoother(
         ``initial_distribution`` and ``log_likelihoods``; without, it must
         leave them intact.
     smoother_chunk : callable
-        ``smoother_chunk(filtered_probs, initial, time_inds, n_time)`` smooths
-        one chunk backward from ``initial``, the smoothed row after the chunk
-        (the last filtered row for the final chunk), as :func:`_smoother_impl`
-        does, and returns ``(smoothed, pairs)``. ``pairs`` is None, or each
-        row's expected discrete transitions to the next row, shape
-        (n_rows, n_states, n_states), which the driver returns as
-        ``transition_responses``.
+        ``smoother_chunk(filtered_probs, initial, time_inds, n_time,
+        donate=...)`` smooths one chunk backward from ``initial``, the
+        smoothed row after the chunk (the last filtered row for the final
+        chunk), as :func:`_smoother_impl` does, and returns ``(smoothed,
+        pairs)``. ``pairs`` is None, or each row's expected discrete
+        transitions to the next row, shape (n_rows, n_states, n_states), which
+        the driver returns as ``transition_responses``. With ``donate`` it may
+        consume ``filtered_probs``; without, it must leave them intact.
     predictive_state_marginals : callable
         ``predictive_state_marginals(filtered_probs, time_inds)`` returns, for
         each filtered row of a chunk, the discrete-state probabilities of the
@@ -3208,14 +3209,18 @@ def _chunked_filter_smoother(
     for chunk_id, time_inds_np in enumerate(reversed(time_chunks)):
         time_inds = jnp.asarray(time_inds_np)
 
-        # Donated: the filtered rows (a slice copy of the kept concatenation,
-        # or the chunk itself, which nothing reads again) are single-use.
+        # Donated: the filtered rows are single-use when they are the unkept
+        # chunk itself, which nothing reads again, or a row copy of the kept
+        # concatenation. A single kept chunk is the returned causal posterior:
+        # it is read where it is, since a copy made only to be donated would
+        # sit beside it through the backward pass.
         # Note: Small arrays may trigger benign donation warnings in tests
-        filtered_probs = (
-            causal_posterior_jax[time_inds]
-            if causal_posterior_jax is not None
-            else causal_posterior.pop()
-        )
+        if causal_posterior_jax is None:
+            filtered_probs = causal_posterior.pop()
+        elif n_chunks == 1:
+            filtered_probs = causal_posterior_jax
+        else:
+            filtered_probs = causal_posterior_jax[time_inds]
         acausal_posterior_chunk, pairs = smoother_chunk(
             filtered_probs=filtered_probs,
             initial=(
@@ -3225,6 +3230,7 @@ def _chunked_filter_smoother(
             ),
             time_inds=time_inds,
             n_time=n_time,
+            donate=filtered_probs is not causal_posterior_jax,
         )
         del filtered_probs
         acausal_posterior.append(acausal_posterior_chunk)
@@ -3418,8 +3424,10 @@ def chunked_filter_smoother(
         initial: jax.Array,
         time_inds: jax.Array,
         n_time: int,
+        *,
+        donate: bool,
     ) -> tuple[jax.Array, None]:
-        smoothed = _smoother_internal(
+        smoothed = (_smoother_internal if donate else _smoother_jit)(
             transition_matrix=transition_matrix_jax,
             filtered_probs=filtered_probs,
             initial=initial,
@@ -3953,7 +3961,9 @@ def _smoother_covariate_dependent_impl(
 
 
 # JIT-compiled non-donating implementation (safe to reuse inputs across calls)
-_smoother_covariate_dependent_jit = jax.jit(_smoother_covariate_dependent_impl)
+_smoother_covariate_dependent_jit = jax.jit(
+    _smoother_covariate_dependent_impl, static_argnames=("pair_statistics",)
+)
 
 
 def smoother_covariate_dependent(
@@ -4246,9 +4256,15 @@ def chunked_filter_smoother_covariate_dependent(
         initial: jax.Array,
         time_inds: jax.Array,
         n_time: int,
+        *,
+        donate: bool,
     ) -> tuple[jax.Array, jax.Array | None]:
         # The time slice is not donated: no output has its shape to reuse.
-        smoothed = _smoother_covariate_dependent_internal(
+        smoothed = (
+            _smoother_covariate_dependent_internal
+            if donate
+            else _smoother_covariate_dependent_jit
+        )(
             discrete_transition_matrix=discrete_transition_matrix_jax[time_inds],
             continuous_transition_matrix=continuous_transition_matrix_jax,
             state_ind=state_ind_jax,

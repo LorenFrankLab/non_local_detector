@@ -84,6 +84,7 @@ def _assert_same_results(result, expected):
         "predictive_posterior",
         "predictive_state_probabilities",
         "marginal_log_likelihood",
+        "transition_responses",
     ):
         np.testing.assert_array_equal(
             np.asarray(getattr(result, name)), np.asarray(getattr(expected, name))
@@ -133,4 +134,73 @@ def test_fresh_rows_are_donated_and_the_given_array_survives(
     assert all(rows is not kept for rows in donated)
     assert not kept.is_deleted()
     np.testing.assert_array_equal(np.asarray(kept), model["log_likelihoods"])
+    _assert_same_results(result, expected)
+
+
+def _smoother_kernels(covariate):
+    """Names of the non-donating and donating smoother kernels."""
+    if covariate:
+        return (
+            "_smoother_covariate_dependent_jit",
+            "_smoother_covariate_dependent_internal",
+        )
+    return "_smoother_jit", "_smoother_internal"
+
+
+@pytest.mark.parametrize(
+    ("covariate", "kwargs"),
+    [(False, {}), (True, {}), (True, {"transition_responses": True})],
+    ids=["stationary", "covariate", "covariate-transition-responses"],
+)
+def test_single_chunk_smooths_the_kept_causal_posterior_in_place(
+    model, covariate, kwargs, monkeypatch
+):
+    """No row copy is made to donate: the non-donating smoother reads the array."""
+    expected = _decode(model, covariate, model["log_likelihoods"], **kwargs)
+    reading, donating = _smoother_kernels(covariate)
+    read = _spy(monkeypatch, reading, "filtered_probs")
+    donated = _spy(monkeypatch, donating, "filtered_probs")
+
+    result = _decode(
+        model, covariate, model["log_likelihoods"], host_outputs=False, **kwargs
+    )
+
+    assert len(read) == 1
+    assert read[0] is result.causal_posterior
+    assert donated == []
+    assert not result.causal_posterior.is_deleted()
+    _assert_same_results(result, expected)
+
+
+@pytest.mark.parametrize(
+    ("n_chunks", "outputs"),
+    [(1, set()), (3, {"causal_posterior"}), (3, set())],
+    ids=["one-chunk-unkept", "three-chunks-kept", "three-chunks-unkept"],
+)
+@pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
+def test_single_use_filtered_rows_are_donated(
+    model, covariate, n_chunks, outputs, monkeypatch
+):
+    """Unkept chunks, and row copies of a kept causal posterior, are consumed."""
+    expected = _decode(
+        model, covariate, model["log_likelihoods"], n_chunks=n_chunks, outputs=outputs
+    )
+    reading, donating = _smoother_kernels(covariate)
+    read = _spy(monkeypatch, reading, "filtered_probs")
+    donated = _spy(monkeypatch, donating, "filtered_probs")
+
+    result = _decode(
+        model,
+        covariate,
+        model["log_likelihoods"],
+        n_chunks=n_chunks,
+        outputs=outputs,
+        host_outputs=False,
+    )
+
+    assert read == []
+    assert len(donated) == n_chunks
+    if result.causal_posterior is not None:
+        assert all(rows is not result.causal_posterior for rows in donated)
+        assert not result.causal_posterior.is_deleted()
     _assert_same_results(result, expected)
