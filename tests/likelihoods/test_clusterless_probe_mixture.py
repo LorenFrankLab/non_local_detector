@@ -2199,6 +2199,24 @@ class TestEdgeCasesAndInvariants:
         )
         assert np.all(np.isfinite(ll))
 
+    def test_default_fit_with_a_copied_mark_feature(self):
+        """Marks with one feature copying another fit with the default settings,
+        held-out validation fits included."""
+        rng = np.random.default_rng(0)
+        time = np.arange(3000) / 100.0
+        pos = (50.0 + 45.0 * np.sin(2 * np.pi * time / 10.0))[:, None]
+        env = Environment(place_bin_size=5.0).fit_place_grid(pos)
+        spike_times = np.sort(rng.uniform(time[0], time[-1], 600))
+        unit = rng.integers(3, size=600)
+        marks = rng.uniform(40.0, 120.0, (3, 4))[unit] + rng.normal(0.0, 8.0, (600, 4))
+        marks[:, 3] = marks[:, 2]
+        enc = fit_clusterless_probe_mixture_encoding_model(
+            time, pos, [spike_times], [marks], env, disable_progress_bar=True
+        )
+        mixture = enc["mark_mixtures"][0]
+        assert mixture is not None
+        assert np.all(np.isfinite(mixture.means))
+
     def test_mark_integral_recovers_ground_process_intensity(self):
         """1-D mark integral of lambda(x, m) equals summed_ground_process_intensity."""
         rng = np.random.default_rng(12)

@@ -631,7 +631,8 @@ def fit_mark_mixture(
         Dirichlet-process concentration; smaller values favor fewer
         components. By default None (scikit-learn's ``1 / n_components``).
     reg_covar : float, optional
-        Added to each covariance diagonal, in squared mark units, by default
+        Added to each component covariance diagonal and to the covariance
+        prior's diagonal, in squared mark units, by default
         ``DEFAULT_GMM_REG_COVAR``.
     max_spikes : int, optional
         At most this many positive-weight spikes, drawn at random with
@@ -657,12 +658,16 @@ def fit_mark_mixture(
     -----
     scikit-learn's ``BayesianGaussianMixture`` updates, k-means
     initialization and stopping rule, with each spike counted by its weight,
-    computed with JAX in float64 (on the GPU when there is one). The E- and
-    M-steps are matrix products over all components with every spike's
-    distinct mark products ``m_i m_j`` (``i <= j``), which take
-    ``n_features (n_features + 1) / 2`` floats per spike during the fit; the
-    mixtures agree with scikit-learn's to float rounding. The k-means labels
-    come from scikit-learn, so the starting point is scikit-learn's.
+    computed with JAX in float64 (on the GPU when there is one). The
+    covariance prior is scikit-learn's default, the marks' (weighted)
+    covariance, plus ``reg_covar`` times the identity, so it stays positive
+    definite when mark features are linearly dependent. The E- and M-steps
+    are matrix products over all components with every spike's distinct mark
+    products ``m_i m_j`` (``i <= j``), which take
+    ``n_features (n_features + 1) / 2`` floats per spike during the fit;
+    given the same covariance prior, the mixtures agree with scikit-learn's
+    to float rounding. The k-means labels come from scikit-learn, so the
+    starting point is scikit-learn's.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -688,20 +693,21 @@ def fit_mark_mixture(
         .fit(marks)
         .labels_
     )
-    # scikit-learn's default mean and covariance priors, weighted.
+    # scikit-learn's default mean and covariance priors, weighted, with the
+    # regularization added to every component covariance also added to the
+    # covariance prior: a component left with almost no weight inherits the
+    # prior, which is singular when mark features are linearly dependent (one
+    # copying another, say).
     mean_prior = np.average(marks, axis=0, weights=weights)
     if weights.sum() ** 2 / np.sum(weights**2) < n_features + 1:
         # Too few effective spikes for a full-rank covariance (one spike can
         # carry nearly all the weight): the unbiased estimate is singular or,
-        # at a zero denominator, infinite, and a component left with no
-        # weight inherits it. Use the weighted spread plus the regularization
-        # added to every component covariance.
+        # at a zero denominator, infinite. Use the weighted spread.
         deviation = marks - mean_prior
-        covariance_prior = (deviation * weights[:, None]).T @ deviation / (
-            weights.sum()
-        ) + reg_covar * np.eye(n_features)
+        covariance = (deviation * weights[:, None]).T @ deviation / weights.sum()
     else:
-        covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
+        covariance = np.atleast_2d(np.cov(marks.T, aweights=weights))
+    covariance_prior = covariance + reg_covar * np.eye(n_features)
     # Zero-weight padding rows let fits of similar size share a compiled fit.
     n_padded = padded_sample_count(n_spikes)
     with _accelerator_turn(), _float64_context():

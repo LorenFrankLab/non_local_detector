@@ -422,10 +422,28 @@ def test_mark_mixture_with_fewer_effective_spikes_than_dimensions(weights):
     )
 
 
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_mark_mixture_fits_marks_with_a_copied_feature(seed):
+    """A mark feature that copies another makes the marks' covariance singular.
+    Components left with almost no weight take their covariance from the
+    covariance prior, which carries ``reg_covar`` too, so the default fit stays
+    finite."""
+    rng = np.random.default_rng(seed)
+    unit = rng.integers(3, size=500)
+    marks = rng.uniform(40.0, 120.0, (3, 4))[unit] + rng.normal(0.0, 8.0, (500, 4))
+    marks[:, 3] = marks[:, 2]
+    mixture = fit_mark_mixture(marks, np.ones(len(marks)))
+    assert np.all(np.isfinite(mixture.means))
+    assert np.all(np.isfinite(mixture.precisions_cholesky))
+    np.testing.assert_allclose(mixture.weights.sum(), 1.0)
+
+
 def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
-    """With unit weights the fit is scikit-learn's BayesianGaussianMixture: the
-    same k-means start, iterations and lower bound, and the same mixture up to
-    float rounding, including components left with almost no weight."""
+    """With unit weights the fit is scikit-learn's BayesianGaussianMixture given
+    the same covariance prior (the marks' covariance plus ``reg_covar`` times
+    the identity): the same k-means start, iterations and lower bound, and the
+    same mixture up to float rounding, including components left with almost
+    no weight."""
     calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(4)
     n_features = 5
@@ -444,6 +462,7 @@ def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
         covariance_type="full",
         weight_concentration_prior_type="dirichlet_process",
         reg_covar=1.0,
+        covariance_prior=np.cov(marks.T) + np.eye(n_features),
         tol=1e-6 * len(marks),
         max_iter=500,
         random_state=0,
