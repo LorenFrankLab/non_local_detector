@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Clusterless GMM: faster non-local likelihood with less memory
+
+- **Changed:** `clusterless_gmm`'s non-local likelihood no longer forms every (spike, place bin) point to score the joint mark-position mixture. Each component's whitened residual is split into a position part, formed once per bin, and a mark part, formed once per spike. The split is exact for full and tied covariances, including position-mark correlation. The two parts are added and squared one whitened dimension at a time, never expanded, so no large terms cancel. Components are reduced two at a time into a running log density, so the working arrays are a few `(spikes, bins)` arrays whatever the component count and feature dimension. The `bin_tile_size` path, the Local likelihood and the fit are unchanged, and the number of compiled variants is the same as before.
+- Kernel time, one electrode, full covariance, 3 alternating processes per version:
+  - Mac CPU, 1,000 spikes: 1.8–16× faster (1-D, 200 bins, 4 features, 64 components: 21.1 against 41.9 ms; 2-D, 2,500 bins, 4 features, 64 components: 42.3 against 480.7 ms; 2,500 bins, 32 features, 64 components: 107 against 1,735 ms). Compiled temporary memory fell from 17.5–1,583 MiB to 1.5–19.1 MiB.
+  - A100, 4,000 spikes: 2.4–17× faster (the same three configurations: 2.10 against 11.2 ms, 6.09 against 103.4 ms, 23.9 against 402.7 ms). Compiled temporary memory fell from 22–1,606 MiB to 1.5–19.1 MiB, and the measured device peak of a call from 32–1,613 MiB to 1.5–38.5 MiB. Compilation takes 0.5–0.8 s at 4 features (0.6–1.1 s before) and 1.5–2.3 s at 32 features (0.5–0.7 s before).
+- End to end, on simulated data from 8 electrodes (4 mark features, 1-D track with 1 cm bins and 2 minutes decoded; 2-D arena with about 2,500 bins and 20 s decoded):
+  - Mac CPU, 1-D: `ClusterlessDecoder.predict` took 0.61 against 1.14 s (0.76 against 1.62 s with `n_chunks=20`), and `NonLocalClusterlessDetector.predict` 1.69 against 2.14 s (1.90 against 2.69 s).
+  - Mac CPU, 2-D: the decoder with `n_chunks=20` took 5.27 against 6.71 s; the other 2-D calls were unchanged within run-to-run noise. The 20 s held only about 1,100 spikes, so the state-space model takes most of the time.
+  - A100: unchanged within run-to-run noise in every configuration, including first calls, which include compilation.
+- Numerics: float32 results differ from before by float32 rounding.
+  - On ordinary inputs, densities differ by at most 4.3e-7 relative and non-local log likelihoods by at most 5.1e-7. With condition numbers up to 1e8, densities differ by up to 2.0e-6.
+  - Against a correctly rounded float64 evaluation, the largest relative error is 2.9e-7 against the previous 2.7e-7 on ordinary inputs, and 1.2e-6 against 1.7e-6 on ill-conditioned ones. In float64 the two agree to 3.8e-15.
+  - Non-finite results (NaN marks, marks far in the tails, zero-weight components, unresolved occupancy) are unchanged.
+  - Each spike's terms are computed the same way whatever the spike block or row slice. On the GPU, non-local log likelihoods are now bit-identical across `n_chunks` and `spike_block_size`, where the previous code differed at rounding level (up to 1.5e-5 nats). On the CPU both versions are bit-identical.
+  - Decoded posteriors moved by at most 2.2e-6, about the previous code's own variation between GPU runs (1.9e-6).
+  - With `bin_tile_size` set, the tiled evaluation still forms the points, so tiled and untiled results now differ by float32 rounding.
+
 ### Probe mixture warns about transient spans in its training marks
 
 - **Added:** at the end of a `clusterless_probe_mixture` fit, each electrode's own training spikes are checked for short spans whose marks do not fit the rest of the recording, and the fit warns once (`DataQualityWarning`) naming the electrodes, the 60 s blocks (in minutes from the start of the training data and in the data's own seconds), the count of spikes beyond the cut against the count expected, and the binomial tail probability. The check uses only the marks, the spike times and the fitted mark mixture, never position or another covariate, so replay and theta sweeps cannot trigger it. It only warns: the fitted and predicted values are unchanged (bitwise, tested). The check runs on the finished fit, so an error inside it is reported as a `DataQualityWarning` saying it could not run, and the fit is returned.
