@@ -491,22 +491,25 @@ class ProbeMarkMixture:
         )
 
 
-def _eigendecompose_local_covariance(
-    cov: np.ndarray,
-    local_noise_var: np.ndarray,
+def _eigendecompose_local_covariances(
+    covs: np.ndarray,
+    local_noise_vars: np.ndarray,
     *,
     covariance_rank: int | None,
     max_rank: int,
     full_rank_floor: float | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Factor a local covariance ``cov`` into orthonormal ``(Q, lam)`` in noise units.
+    """Factor local covariances into orthonormal ``(Q, lam)`` in noise units.
+
+    Each covariance is factored on its own, as one call per covariance
+    would; stacking them saves the calls.
 
     Parameters
     ----------
-    cov : np.ndarray, shape (m, m)
-        Symmetric positive semi-definite sample covariance on the ``m`` valid
-        channels of component ``k``.
-    local_noise_var : np.ndarray, shape (m,)
+    covs : np.ndarray, shape (n, m, m)
+        Symmetric positive semi-definite sample covariances, each on the
+        ``m`` valid channels of its component.
+    local_noise_vars : np.ndarray, shape (n, m)
         Diagonal residual noise variance ``Psi_{S_k}`` on those channels.
     covariance_rank : int or None
         Requested factor rank; None (or ``>= m``) keeps all ``m`` eigenmodes.
@@ -521,49 +524,121 @@ def _eigendecompose_local_covariance(
 
     Returns
     -------
-    q_padded : np.ndarray, shape (m, max_rank)
+    q_padded : np.ndarray, shape (n, m, max_rank)
         Orthonormal columns in ``local_noise_var``-standardized coordinates.
-    lam_padded : np.ndarray, shape (max_rank,)
+    lam_padded : np.ndarray, shape (n, max_rank)
         Positive eigenvalues (1.0 on unused columns).
     """
-    m = cov.shape[0]
-    q_out = np.zeros((m, max_rank), dtype=np.float64)
-    lam_out = np.ones(max_rank, dtype=np.float64)
+    n, m, _ = covs.shape
+    q_out = np.zeros((n, m, max_rank), dtype=np.float64)
+    lam_out = np.ones((n, max_rank), dtype=np.float64)
     is_full = covariance_rank is None or covariance_rank >= m
-    inv_sqrt = 1.0 / np.sqrt(local_noise_var)
+    inv_sqrt = 1.0 / np.sqrt(local_noise_vars)
 
+    def descending(values: np.ndarray, keep: int) -> np.ndarray:
+        return np.argsort(values, axis=1)[:, ::-1][:, :keep]
+
+    def columns(vectors: np.ndarray, order: np.ndarray) -> np.ndarray:
+        return np.take_along_axis(vectors, order[:, None, :], axis=2)
+
+    sym = 0.5 * (covs + covs.transpose(0, 2, 1))
     if is_full and full_rank_floor is not None:
         # Exact constrained Gaussian MLE under Sigma >= full_rank_floor * I:
         # clamp eigenvalues in the coordinate system where the floor is defined
         # rather than shifting eigenvalues that already exceed the floor.
-        sym = 0.5 * (cov + cov.T)
         raw_vals, raw_vecs = np.linalg.eigh(sym)
         clamped_vals = np.maximum(raw_vals, float(full_rank_floor))
-        if np.allclose(local_noise_var, 1.0, rtol=0.0, atol=1e-12):
-            order = np.argsort(clamped_vals)[::-1]
-            q_out[:, :m] = raw_vecs[:, order]
-            lam_out[:m] = clamped_vals[order]
-            return q_out, lam_out
-        sym_clamped = (raw_vecs * clamped_vals[None, :]) @ raw_vecs.T
-        std_cov = (inv_sqrt[:, None] * sym_clamped) * inv_sqrt[None, :]
-        std_cov = 0.5 * (std_cov + std_cov.T)
-        eigvals, eigvecs = np.linalg.eigh(std_cov)
-        order = np.argsort(eigvals)[::-1]
-        q_out[:, :m] = eigvecs[:, order]
-        lam_out[:m] = np.maximum(eigvals[order], 1e-12)
+        unit_noise = np.all(np.abs(local_noise_vars - 1.0) <= 1e-12, axis=1)
+        order = descending(clamped_vals, m)
+        q_out[unit_noise, :, :m] = columns(raw_vecs, order)[unit_noise]
+        lam_out[unit_noise, :m] = np.take_along_axis(clamped_vals, order, axis=1)[
+            unit_noise
+        ]
+        for i in np.flatnonzero(~unit_noise):
+            sym_clamped = (raw_vecs[i] * clamped_vals[i][None, :]) @ raw_vecs[i].T
+            std_cov = (inv_sqrt[i][:, None] * sym_clamped) * inv_sqrt[i][None, :]
+            std_cov = 0.5 * (std_cov + std_cov.T)
+            eigvals, eigvecs = np.linalg.eigh(std_cov)
+            order_i = np.argsort(eigvals)[::-1]
+            q_out[i, :, :m] = eigvecs[:, order_i]
+            lam_out[i, :m] = np.maximum(eigvals[order_i], 1e-12)
         return q_out, lam_out
 
     r_eff = m if covariance_rank is None else min(int(covariance_rank), m)
-    sym = 0.5 * (cov + cov.T)
-    std_cov = (inv_sqrt[:, None] * sym) * inv_sqrt[None, :]
-    std_cov = 0.5 * (std_cov + std_cov.T)
+    std_cov = (inv_sqrt[:, :, None] * sym) * inv_sqrt[:, None, :]
+    std_cov = 0.5 * (std_cov + std_cov.transpose(0, 2, 1))
     eigvals, eigvecs = np.linalg.eigh(std_cov)
-    order = np.argsort(eigvals)[::-1][:r_eff]
-    top_vals = np.maximum(eigvals[order], 1.0)
-    top_vecs = eigvecs[:, order]
-    q_out[:, :r_eff] = top_vecs
-    lam_out[:r_eff] = top_vals
+    order = descending(eigvals, r_eff)
+    q_out[:, :, :r_eff] = columns(eigvecs, order)
+    lam_out[:, :r_eff] = np.maximum(np.take_along_axis(eigvals, order, axis=1), 1.0)
     return q_out, lam_out
+
+
+def _eigendecompose_local_covariance(
+    cov: np.ndarray,
+    local_noise_var: np.ndarray,
+    *,
+    covariance_rank: int | None,
+    max_rank: int,
+    full_rank_floor: float | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Factor one local covariance, shape (m, m): ``_eigendecompose_local_covariances`` of it alone."""
+    q_padded, lam_padded = _eigendecompose_local_covariances(
+        cov[None],
+        local_noise_var[None],
+        covariance_rank=covariance_rank,
+        max_rank=max_rank,
+        full_rank_floor=full_rank_floor,
+    )
+    return q_padded[0], lam_padded[0]
+
+
+def _factor_sample_covariances(
+    basis: np.ndarray,
+    basis_variances: np.ndarray,
+    mixture: ProbeMarkMixture,
+    sample_covs: Sequence[np.ndarray | None],
+    noise_variance: np.ndarray,
+    *,
+    covariance_rank: int | None,
+    full_rank_floor: float | None,
+) -> None:
+    """Write the factors of the components' sample covariances, in place.
+
+    Components whose supports hold the same number of channels are factored
+    together (``_eigendecompose_local_covariances``); those without a sample
+    covariance are left as they are.
+
+    Parameters
+    ----------
+    basis : np.ndarray, shape (n_components, c_loc, rank)
+        Written on each component's valid support slots.
+    basis_variances : np.ndarray, shape (n_components, rank)
+        Written for each component.
+    mixture : ProbeMarkMixture
+        Gives the supports.
+    sample_covs : sequence of np.ndarray or None
+        Per component, its sample covariance on its valid channels, or None.
+    noise_variance : np.ndarray, shape (n_channels,)
+        The noise variance the factors are taken in units of.
+    covariance_rank, full_rank_floor
+        As in ``_eigendecompose_local_covariances``.
+    """
+    n_valid = np.sum(mixture.support_mask, axis=1)
+    with_cov = np.array([cov is not None for cov in sample_covs])
+    for m in np.unique(n_valid[with_cov]):
+        group = np.flatnonzero(with_cov & (n_valid == m))
+        # Each component's valid support slots, in order.
+        slots = np.nonzero(mixture.support_mask[group])[1].reshape(len(group), m)
+        q, lam = _eigendecompose_local_covariances(
+            np.stack([cast(np.ndarray, sample_covs[k]) for k in group.tolist()]),
+            noise_variance[mixture.support_indices[group[:, None], slots]],
+            covariance_rank=covariance_rank,
+            max_rank=basis.shape[2],
+            full_rank_floor=full_rank_floor,
+        )
+        basis[group[:, None], slots] = q
+        basis_variances[group] = lam
 
 
 def _mark_mixture_to_probe_mixture(
@@ -2666,6 +2741,7 @@ def _mark_moments_from_sums(
         )
     means = previous.means.copy()
     sample_covs: list[np.ndarray | None] = []
+    every_slot = np.all(previous.support_mask, axis=1)
     for k in range(n_comp):
         mask_k = previous.support_mask[k]
         ch_k = previous.support_indices[k, mask_k]
@@ -2674,7 +2750,8 @@ def _mark_moments_from_sums(
             sample_covs.append(None)
             continue
         means[k, mask_k] = first[k, ch_k] / n_k
-        cov_k = scatter[k][np.ix_(mask_k, mask_k)] / n_k
+        scatter_k = scatter[k] if every_slot[k] else scatter[k][np.ix_(mask_k, mask_k)]
+        cov_k = scatter_k / n_k
         sample_covs.append(0.5 * (cov_k + cov_k.T))
     return _MarkMoments(comp_mass, bg_mean, means, sample_covs, None)
 
@@ -2717,20 +2794,18 @@ def _mark_update(
         basis = np.zeros((n_comp, c_loc, rank), dtype=np.float64)
         basis_var = np.ones((n_comp, rank), dtype=np.float64)
         for k in range(n_comp):
-            cov_k = sample_covs[k]
-            if cov_k is None:
+            if sample_covs[k] is None:
                 basis[k] = previous.basis[k]
                 basis_var[k] = previous.basis_variances[k]
-                continue
-            q_k, lam_k = _eigendecompose_local_covariance(
-                cov_k,
-                noise_var,
-                covariance_rank=None,
-                max_rank=rank,
-                full_rank_floor=effective_reg,
-            )
-            basis[k] = q_k
-            basis_var[k] = lam_k
+        _factor_sample_covariances(
+            basis,
+            basis_var,
+            previous,
+            sample_covs,
+            noise_var,
+            covariance_rank=None,
+            full_rank_floor=effective_reg,
+        )
         return ProbeMarkMixture(
             weights=new_weights,
             means=means,
@@ -2753,22 +2828,18 @@ def _mark_update(
     basis = np.zeros((n_comp, c_loc, rank), dtype=np.float64)
     basis_var = np.ones((n_comp, rank), dtype=np.float64)
     for k in range(n_comp):
-        mask_k = previous.support_mask[k]
-        ch_k = previous.support_indices[k, mask_k]
-        cov_k = sample_covs[k]
-        if cov_k is None:
+        if sample_covs[k] is None:
             basis[k] = previous.basis[k]
             basis_var[k] = previous.basis_variances[k]
-            continue
-        q_k, lam_k = _eigendecompose_local_covariance(
-            cov_k,
-            psi_old[ch_k],
-            covariance_rank=covariance_rank,
-            max_rank=rank,
-            full_rank_floor=full_floor,
-        )
-        basis[k, mask_k, :] = q_k
-        basis_var[k, :] = lam_k
+    _factor_sample_covariances(
+        basis,
+        basis_var,
+        previous,
+        sample_covs,
+        psi_old,
+        covariance_rank=covariance_rank,
+        full_rank_floor=full_floor,
+    )
 
     # Step 4b: Constrained FA-EM update for shared diagonal Psi >= mark_reg_covar
     # when noise_whitener is None (and covariance_rank is finite, or C_loc < C).
@@ -2801,21 +2872,15 @@ def _mark_update(
         psi_new = np.maximum(residual_ss / total_mass, mark_reg_covar)
 
         # Step 4c: Re-project factors via Tipping-Bishop at Psi_new (monotone).
-        for k in range(n_comp):
-            mask_k = previous.support_mask[k]
-            ch_k = previous.support_indices[k, mask_k]
-            cov_k = sample_covs[k]
-            if cov_k is None:
-                continue
-            q_k, lam_k = _eigendecompose_local_covariance(
-                cov_k,
-                psi_new[ch_k],
-                covariance_rank=covariance_rank,
-                max_rank=rank,
-                full_rank_floor=full_floor,
-            )
-            basis[k, mask_k, :] = q_k
-            basis_var[k, :] = lam_k
+        _factor_sample_covariances(
+            basis,
+            basis_var,
+            previous,
+            sample_covs,
+            psi_new,
+            covariance_rank=covariance_rank,
+            full_rank_floor=full_floor,
+        )
     else:
         psi_new = psi_old
 
