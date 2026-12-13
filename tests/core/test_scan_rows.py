@@ -51,6 +51,26 @@ def test_matches_lax_scan(n_rows, reverse):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_matches_lax_scan_in_64_bit_mode(reverse, x64):
+    """The carried start row has the default integer type in either mode."""
+    values = jnp.asarray(np.random.default_rng(0).normal(size=(17, N_BINS)))
+    assert values.dtype == jnp.float64
+
+    def step(total, row):
+        total = total + row.sum()
+        return total, row * total
+
+    expected = jax.lax.scan(
+        step, 0.0, values, reverse=reverse, unroll=core._HMM_SCAN_UNROLL
+    )
+    actual = core._scan_rows(step, 0.0, values, reverse=reverse)
+
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == e.dtype
+        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
+
+
 def _smooth_step(carry, row):
     """A differentiable step with a carried total and two per-row outputs."""
     total, state = carry

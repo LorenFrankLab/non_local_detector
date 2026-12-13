@@ -717,7 +717,17 @@ def _scan_rows(
 
     def run_rows(carry: Any, outputs: Any, start: Any, n: int) -> tuple[Any, Any]:
         """Step through rows ``start`` to ``start + n`` and store their outputs."""
-        block = tree_map(lambda x: jax.lax.dynamic_slice_in_dim(x, start, n), xs)
+        # ``start`` is never negative; saying so spares the compiled program
+        # the index wrap-around arithmetic of every slice and write.
+        block = tree_map(
+            lambda x: jax.lax.dynamic_slice(
+                x,
+                (start, *([0] * (x.ndim - 1))),
+                (n, *x.shape[1:]),
+                allow_negative_indices=False,
+            ),
+            xs,
+        )
         rows = []
         for k in reversed(range(n)) if reverse else range(n):
             carry, row = step(carry, tree_map(lambda x, k=k: x[k], block))
@@ -725,8 +735,11 @@ def _scan_rows(
         if reverse:
             rows.reverse()
         outputs = tree_map(
-            lambda out, *rows: jax.lax.dynamic_update_slice_in_dim(
-                out, jnp.stack(rows), start, axis=0
+            lambda out, *rows: jax.lax.dynamic_update_slice(
+                out,
+                jnp.stack(rows),
+                (start, *([0] * (out.ndim - 1))),
+                allow_negative_indices=False,
             ),
             outputs,
             *rows,
@@ -752,7 +765,7 @@ def _scan_rows(
     stride = -unroll if reverse else unroll
     first_start = (n_trips - 1) * unroll if reverse else n_leftover
     (_, carry, outputs), _ = jax.lax.scan(
-        trip, (jnp.int32(first_start), carry, outputs), None, length=n_trips
+        trip, (jnp.asarray(first_start), carry, outputs), None, length=n_trips
     )
     return carry, outputs
 
