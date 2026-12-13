@@ -273,6 +273,18 @@ def test_clusterless_gmm_zero_spikes_all_electrodes():
     _assert_no_spike_closed_form(ll, env, 2 * RATE_EPS_HZ)
 
 
+def test_clusterless_kde_without_electrodes():
+    """With no electrodes nothing is observed and nothing is expected, so the
+    Local and non-local log likelihoods are zero in every bin."""
+    env = _make_env_1d()
+    enc, t, pos = _fit_clusterless_kde(env, [], [])
+    for is_local, n_columns in ((False, int(env.is_track_interior_.sum())), (True, 1)):
+        ll = np.asarray(
+            _predict_clusterless_kde(enc, env, [], [], t, pos, is_local=is_local)
+        )
+        np.testing.assert_array_equal(ll, np.zeros((5, n_columns)))
+
+
 @pytest.mark.parametrize("name", ["clusterless_kde", "clusterless_diffusion"])
 def test_clusterless_fit_refuses_marks_not_paired_with_spike_times(name):
     """Spike times and waveform features are parallel arrays per electrode, so a
