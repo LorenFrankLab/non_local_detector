@@ -121,6 +121,7 @@ from non_local_detector.likelihoods.common import (
     validate_finite,
     validate_population_lengths,
     validate_positive_int,
+    validate_spike_feature_population,
     weighted_mean_rate,
     zero_if_neginf,
 )
@@ -409,6 +410,7 @@ def fit_clusterless_diffusion_encoding_model(
     position_time = as_array(position_time)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
+    validate_spike_feature_population(spike_times, spike_waveform_features)
     support, weights, exposure_weights, position = prepare_encoding_support(
         position_time,
         position,

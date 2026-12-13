@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Clusterless KDE and diffusion fits check that marks pair with spike times
+
+- **Fixed:** `fit_clusterless_kde_encoding_model` and `fit_clusterless_diffusion_encoding_model` now refuse an electrode whose waveform features have another row count than its spike times, or are not 2-D, with the `ValidationError` the GMM, mark GLM and probe mixture fits raise, naming the electrode. The diffusion fit accepted mismatched row counts and paired features with the wrong spikes; the KDE fit raised a bare `IndexError`, as both did for a 1-D feature array. Different numbers of spike-time and feature arrays now raise that `ValidationError` too (a `ValueError` subclass) in place of the `ValueError` from `zip`. A non-finite feature on a spike outside the encoding window still does not abort either fit.
+
 ### Sorted-spikes GLM rate maps capped at their training range
 
 - **Changed:** `sorted_spikes_glm` now stores `rate_caps`, shape `(n_neurons,)`: each neuron's largest fitted rate, in Hz, over the fit's training positions (the GLM's position cells whose samples' weights sum to at least half the largest sample weight), as the mark-mixture likelihoods do (below). Every rate the model reports is clamped at it: the bin-center `place_fields` (and so `no_spike_part_log_likelihood`) at fit, and the Local state's rates at the animal's position at predict. A neuron's log-rate map is a spline expansion, and at positions the fit never saw (unvisited bins, the centers of edge bins) it could extrapolate far above anything its spikes supported.

@@ -12,6 +12,8 @@ from scipy.special import logsumexp
 from scipy.stats import norm
 
 from non_local_detector.environment import Environment
+from non_local_detector.exceptions import ValidationError
+from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
 from non_local_detector.likelihoods.clusterless_gmm import (
     fit_clusterless_gmm_encoding_model,
     mark_reference_scale,
@@ -269,6 +271,31 @@ def test_clusterless_gmm_zero_spikes_all_electrodes():
     ll = _predict_clusterless_gmm(enc, env, dec_spikes, dec_feats, t, pos)
     # Only each electrode's background rate RATE_EPS_HZ remains.
     _assert_no_spike_closed_form(ll, env, 2 * RATE_EPS_HZ)
+
+
+@pytest.mark.parametrize("name", ["clusterless_kde", "clusterless_diffusion"])
+def test_clusterless_fit_refuses_marks_not_paired_with_spike_times(name):
+    """Spike times and waveform features are parallel arrays per electrode, so a
+    fit refuses features with another row count than the spike times, or a 1-D
+    feature array, naming the electrode, rather than pairing the rows wrongly."""
+    env = _make_env_1d()
+    t = np.linspace(0.0, 10.0, 101)
+    rng = np.random.default_rng(0)
+    spike_times = [np.sort(rng.uniform(0.0, 10.0, 12)) for _ in range(2)]
+    fit = _CLUSTERLESS_ALGORITHMS[name].fit
+    for features, match in (
+        (rng.normal(size=(15, 2)), "waveform features disagree for electrode 1"),
+        (rng.normal(size=12), "spike_waveform_features for electrode 1 must be 2-D"),
+    ):
+        with pytest.raises(ValidationError, match=match):
+            fit(
+                t,
+                t[:, None],
+                spike_times,
+                [rng.normal(size=(12, 2)), features],
+                env,
+                disable_progress_bar=True,
+            )
 
 
 # ---------------------------------------------------------------------------
