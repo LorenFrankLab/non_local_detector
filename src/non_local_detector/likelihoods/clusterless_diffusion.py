@@ -772,7 +772,13 @@ def _diffuse_fields(
     fields = np.asarray(fields, dtype=np.float64)
     sources = np.flatnonzero(np.any(fields != 0, axis=1))
     out = np.zeros(fields.shape)
-    tile = _source_tile_size(memory_budget, fields.shape[0], int(eigvecs.shape[1]))
+    # At most one column per bin: a tile wider than the grid only adds padding
+    # columns. The tile does not depend on the number of sources, so every call
+    # on a grid shares one compiled shape.
+    tile = min(
+        fields.shape[0],
+        _source_tile_size(memory_budget, fields.shape[0], int(eigvecs.shape[1])),
+    )
     for start in range(0, sources.size, tile):
         chunk = sources[start : start + tile]
         columns = np.asarray(

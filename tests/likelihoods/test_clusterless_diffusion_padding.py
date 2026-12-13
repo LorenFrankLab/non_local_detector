@@ -57,6 +57,79 @@ def nearby_sizes_recording():
     )
 
 
+@pytest.fixture(scope="module")
+def encoding_recording():
+    """Three electrodes whose spikes fall in very different numbers of bins."""
+    rng = np.random.default_rng(3)
+    position_time = np.arange(0, 20.0, 1 / 30)
+    position = (50 + 45 * np.sin(position_time / 3))[:, None]
+    env = Environment(place_bin_size=2.0, position_range=((0.0, 100.0),))
+    env = env.fit_place_grid(position, infer_track_interior=False)
+    spike_times = [np.sort(rng.uniform(0, 20, n)) for n in (5, 60, 300)]
+    features = [rng.normal(0, 30, (len(t), 4)) for t in spike_times]
+    return position_time, position, env, spike_times, features
+
+
+def _fit_encoding(recording, **kwargs):
+    position_time, position, env, spike_times, features = recording
+    return fit_clusterless_diffusion_encoding_model(
+        position_time,
+        position,
+        spike_times,
+        features,
+        env,
+        position_std=6.0,
+        waveform_std=24.0,
+        disable_progress_bar=True,
+        **kwargs,
+    )
+
+
+def test_the_fitted_model_does_not_depend_on_the_memory_budget(encoding_recording):
+    """Diffusing the fit's fields in many small kernel tiles gives the same model,
+    and the same per-electrode ground intensity, as the default budget."""
+    default = _fit_encoding(encoding_recording)
+    n_bins = default["occupancy"].shape[0]
+    small_budget = 2 * 4 * 4 * (3 * n_bins + default["resolved_rank"])
+    # The visited bins span several of the small budget's tiles.
+    assert 4 * _source_tile_size(small_budget, n_bins, default["resolved_rank"]) < (
+        np.count_nonzero(default["occupancy"])
+    )
+    small = _fit_encoding(encoding_recording, memory_budget=small_budget)
+
+    for key in ("occupancy", "summed_ground_process_intensity"):
+        assert np.all(np.isfinite(default[key])), key
+        np.testing.assert_allclose(small[key], default[key], rtol=1e-5, err_msg=key)
+    bin_centers = encoding_recording[2].place_bin_centers_
+    for electrode in range(len(encoding_recording[3])):
+        np.testing.assert_allclose(
+            clusterless_diffusion.electrode_ground_intensity(
+                small, electrode, bin_centers
+            ),
+            clusterless_diffusion.electrode_ground_intensity(
+                default, electrode, bin_centers
+            ),
+            rtol=1e-5,
+            err_msg=f"electrode {electrode}",
+        )
+
+
+@pytest.mark.slow
+def test_fits_and_ground_intensities_share_one_compiled_kernel(encoding_recording):
+    """Refits on a grid and every electrode's ground intensity, whatever its
+    number of occupied bins, reuse one kernel executable."""
+    kernel = clusterless_diffusion._kernel_columns
+    kernel.clear_cache()
+    for _ in range(2):
+        encoding = _fit_encoding(encoding_recording)
+    bin_centers = encoding_recording[2].place_bin_centers_
+    for electrode in range(len(encoding_recording[3])):
+        clusterless_diffusion.electrode_ground_intensity(
+            encoding, electrode, bin_centers
+        )
+    assert kernel._cache_size() == 1
+
+
 @pytest.mark.slow
 def test_electrodes_with_nearby_sizes_share_compiled_kernels(nearby_sizes_recording):
     (
