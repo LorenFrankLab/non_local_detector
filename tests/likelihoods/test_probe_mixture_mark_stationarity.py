@@ -10,11 +10,13 @@ import pytest
 from scipy.stats import binom
 
 from non_local_detector import Environment, time_edges_from_centers
+from non_local_detector.encoding_time import EncodingSupport
 from non_local_detector.exceptions import DataQualityWarning
 from non_local_detector.likelihoods import clusterless_probe_mixture
 from non_local_detector.likelihoods._mark_stationarity import (
     BLOCK_SECONDS,
     TransientMarkBlock,
+    training_seconds_by_block,
     transient_mark_blocks,
 )
 from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -432,3 +434,70 @@ def test_unequal_rates_within_a_block_count_the_scored_spikes_beyond_the_cut():
             tail_probability=pytest.approx(binom.sf(11, 1200, 0.001), rel=1e-12),
         )
     ]
+
+
+@pytest.mark.unit
+def test_training_seconds_by_block_splits_a_held_position_across_blocks():
+    # Tracking starts 100 s into the encoding range, so the first sample's
+    # position is held over (0, 100) and its exposure covers blocks 0 and 1.
+    position_time = 100.0 + 0.1 * np.arange(1001)
+    support = EncodingSupport(
+        position_time, np.zeros(len(position_time)), encoding_time_range=(0.0, 200.0)
+    )
+    assert support.exposure[0] > BLOCK_SECONDS
+
+    seconds = training_seconds_by_block(
+        support, np.ones(len(position_time), dtype=bool)
+    )
+
+    np.testing.assert_allclose(seconds, [60.0, 60.0, 60.0, 20.0], rtol=0, atol=1e-9)
+
+    # Training from the sample at 150 s on: the samples either side of 150 s
+    # share the 0.1 s between them, half of it training.
+    is_training = position_time >= 150.0
+    seconds = training_seconds_by_block(support, is_training)
+    np.testing.assert_allclose(seconds, [0.0, 0.0, 30.05, 20.0], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(
+        seconds.sum(), support.exposure[is_training].sum(), rtol=1e-12
+    )
+
+
+@pytest.mark.unit
+def test_training_seconds_by_block_integrates_sparse_samples_across_blocks():
+    # Three samples in one tracking interval; the last is not training, so the
+    # training share falls linearly from 1 at 50 s to 0 at 130 s.
+    support = EncodingSupport(
+        np.array([0.0, 50.0, 130.0]),
+        np.zeros(3),
+        valid_position_intervals=[[0.0, 130.0]],
+    )
+    is_training = np.array([True, True, False])
+
+    seconds = training_seconds_by_block(support, is_training)
+
+    # Block 0 (0-60 s): 50 + (10 - 10**2 / 160); block 1 (60-120 s):
+    # 60 - (70**2 - 10**2) / 160; block 2 (120-130 s): 10 - (80**2 - 70**2) / 160.
+    np.testing.assert_allclose(seconds, [59.375, 30.0, 0.625], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        seconds.sum(), support.exposure[is_training].sum(), rtol=1e-12
+    )
+
+
+@pytest.mark.unit
+def test_training_seconds_by_block_leaves_untracked_gaps_out():
+    # Two tracking intervals with 90 s between them: block 1 (60-120 s) holds
+    # 10 s of the second interval only.
+    position_time = np.concatenate(
+        [np.arange(0.0, 20.5, 0.5), np.arange(110.0, 180.5, 0.5)]
+    )
+    support = EncodingSupport(
+        position_time,
+        np.zeros(len(position_time)),
+        valid_position_intervals=[[0.0, 20.0], [110.0, 180.0]],
+    )
+
+    seconds = training_seconds_by_block(
+        support, np.ones(len(position_time), dtype=bool)
+    )
+
+    np.testing.assert_allclose(seconds, [20.0, 10.0, 60.0], rtol=0, atol=1e-9)

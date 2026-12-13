@@ -223,6 +223,90 @@ def transient_mark_blocks(
     return flagged
 
 
+def _interpolant_integral(
+    times: np.ndarray, sample_times: np.ndarray, values: np.ndarray
+) -> NDArray[np.float64]:
+    """Integral from the first sample to each time of the samples' linear interpolant.
+
+    The interpolant holds its first value before the first sample and its last
+    value after the last one.
+
+    Parameters
+    ----------
+    times : np.ndarray, shape (n_times,)
+        Upper limits of the integral, in seconds.
+    sample_times : np.ndarray, shape (n_samples,)
+        Increasing sample times in seconds.
+    values : np.ndarray, shape (n_samples,)
+        Value at each sample.
+
+    Returns
+    -------
+    integral : np.ndarray, shape (n_times,)
+        Negative before the first sample when the first value is positive.
+    """
+    at_samples = np.concatenate(
+        [[0.0], np.cumsum(np.diff(sample_times) * (values[:-1] + values[1:]) / 2.0)]
+    )
+    inside = np.clip(times, sample_times[0], sample_times[-1])
+    left = np.clip(
+        np.searchsorted(sample_times, inside, side="right") - 1,
+        0,
+        max(len(sample_times) - 2, 0),
+    )
+    within = (
+        at_samples[left]
+        + (inside - sample_times[left])
+        * (values[left] + np.interp(inside, sample_times, values))
+        / 2.0
+    )
+    held = np.where(times < sample_times[0], values[0], values[-1])
+    integral: NDArray[np.float64] = within + (times - inside) * held
+    return integral
+
+
+def training_seconds_by_block(
+    support: EncodingSupport, is_training: np.ndarray
+) -> NDArray[np.float64]:
+    """Training time in each block of the fit's time support.
+
+    Within a supported segment the training share of a moment is the linear
+    interpolant of its samples' training indicators, held at the segment's
+    first and last sample out to the segment's bounds: the same sample basis
+    whose integrals are ``support.exposure``. A block's training time is the
+    integral of that share over the block, so a sample whose basis spans a
+    block boundary (position held over a long stretch, or samples far apart)
+    is split between the blocks, and the blocks sum to the exposure of the
+    training samples.
+
+    Parameters
+    ----------
+    support : EncodingSupport
+        The fit's encoding support.
+    is_training : np.ndarray of bool, shape (n_samples,)
+        Whether each position sample is in training.
+
+    Returns
+    -------
+    seconds : np.ndarray, shape (n_blocks,)
+        Training seconds in each ``BLOCK_SECONDS`` block from the start of the
+        support.
+    """
+    origin, end = (float(bound) for bound in support.bounds)
+    seconds = np.zeros(max(int(np.ceil((end - origin) / BLOCK_SECONDS)), 1))
+    share = np.asarray(is_training, dtype=np.float64)
+    for start, stop, indices in support.segments:
+        first = int((start - origin) // BLOCK_SECONDS)
+        last = min(int(np.ceil((stop - origin) / BLOCK_SECONDS)), len(seconds))
+        edges = np.clip(
+            origin + BLOCK_SECONDS * np.arange(first, last + 1), start, stop
+        )
+        seconds[first:last] += np.diff(
+            _interpolant_integral(edges, support.time[indices], share[indices])
+        )
+    return seconds
+
+
 def _clock(seconds: float) -> str:
     """``m:ss`` from seconds."""
     minutes, rest = divmod(round(seconds), 60)
@@ -242,10 +326,10 @@ def warn_on_transient_mark_blocks(
     strictly between 0 and 1 (by more than 1e-6 from both). Otherwise each
     electrode's training spikes are those with positive weight, as the fit
     counts them (their weights are not otherwise used), and a block's training
-    time is the exposure of its samples with positive weight. Blocks start at
-    the start of the fit's time support. See
-    `transient_mark_blocks` for the statistic and when an electrode is
-    skipped.
+    time is that of the samples with positive weight (see
+    `training_seconds_by_block`). Blocks start at the start of the fit's time
+    support. See `transient_mark_blocks` for the statistic and when an
+    electrode is skipped.
 
     Parameters
     ----------
@@ -270,12 +354,7 @@ def warn_on_transient_mark_blocks(
     ):
         return
     origin = float(support.bounds[0])
-    sample_block = np.floor(
-        np.maximum(support.time - origin, 0.0) / BLOCK_SECONDS
-    ).astype(np.int64)
-    block_training_seconds = np.bincount(
-        sample_block, weights=np.where(weights > 0.0, support.exposure, 0.0)
-    )
+    training_seconds = training_seconds_by_block(support, weights > 0.0)
     lines: list[str] = []
     for electrode, (times, marks, mixture) in enumerate(
         zip(spike_times, spike_marks, mark_mixtures, strict=True)
@@ -297,7 +376,7 @@ def warn_on_transient_mark_blocks(
                 times[training] - origin,
                 marks[training],
                 mixture,
-                block_training_seconds,
+                training_seconds,
             )
         )
     if lines:
