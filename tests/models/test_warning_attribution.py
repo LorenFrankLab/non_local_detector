@@ -9,8 +9,6 @@ from non_local_detector import NonLocalSortedSpikesDetector, time_edges_from_cen
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from tests.models._helpers import SORTED_SIM_RATE
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture(scope="module")
 def recording():

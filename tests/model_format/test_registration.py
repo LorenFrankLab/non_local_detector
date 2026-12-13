@@ -26,8 +26,6 @@ from non_local_detector.model_format._codec import Decoder
 from tests.model_format._compare import assert_same_fitted_state
 from tests.model_format.conftest import SORTED_RATE, algorithm_params, decode
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture(autouse=True)
 def _restore_registry(monkeypatch):

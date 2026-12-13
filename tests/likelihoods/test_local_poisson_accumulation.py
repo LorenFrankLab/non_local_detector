@@ -23,8 +23,6 @@ from non_local_detector.likelihoods.common import (
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import spike_counts_by_edge_comparison, tolerance
 
-pytestmark = pytest.mark.unit
-
 # float32 bound for the compiled local KDE against its eager per-model sum.
 LOCAL_KDE_FLOAT32 = {"rtol": 1e-6, "atol": 1e-10}
 
@@ -99,7 +97,7 @@ def test_compiled_local_glm_matches_per_neuron_rates_and_gradient(x64):
 
         def candidate(coefs):
             return sorted_spikes_glm._local_glm_log_likelihood(
-                design, coefs, counts, durations
+                design, coefs, counts, durations, None
             )
 
         np.testing.assert_allclose(
@@ -115,7 +113,11 @@ def test_compiled_local_glm_matches_per_neuron_rates_and_gradient(x64):
 
 def test_compiled_local_glm_empty_population_keeps_zero_likelihood():
     result = sorted_spikes_glm._local_glm_log_likelihood(
-        jnp.ones((17, 9)), jnp.asarray([]), jnp.zeros((17, 0)), jnp.full(17, 0.002)
+        jnp.ones((17, 9)),
+        jnp.asarray([]),
+        jnp.zeros((17, 0)),
+        jnp.full(17, 0.002),
+        None,
     )
     np.testing.assert_array_equal(result, np.zeros(17))
 

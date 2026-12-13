@@ -27,7 +27,6 @@ from tests.models.test_stored_artifact_compatibility import (
 )
 
 pytestmark = [
-    pytest.mark.integration,
     # NumPy 1.x pickles name numpy.core, which NumPy 2 reads with a warning.
     pytest.mark.filterwarnings(
         "ignore:numpy.core.numeric is deprecated:DeprecationWarning"

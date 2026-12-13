@@ -209,7 +209,6 @@ def test_weights_shift_the_clusterless_gmm_occupancy(simple_1d_environment):
     assert left_share(weighted) > 0.7
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [False, True])
 def test_constant_weights_predict_like_unweighted_clusterless_gmm(
     simple_1d_environment, is_local
@@ -270,7 +269,6 @@ def test_constant_weights_predict_like_unweighted_clusterless_gmm(
     np.testing.assert_allclose(constant, unweighted, **FLOAT32_ROUNDING)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("bad_feature", [np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize("spike_weight", [0.0, 1.0])
 def test_gmm_nonfinite_features_are_ignored_only_at_zero_weight(
@@ -403,7 +401,6 @@ def test_per_electrode_zero_weights_are_finite_clusterless_gmm(simple_1d_environ
 _FIT_EPS = float(np.finfo(jax.dtypes.canonicalize_dtype(np.float64)).eps)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("vanishing_weight", [1e-60, 1e-2 * _FIT_EPS])
 def test_vanishing_spike_weight_does_not_create_a_phantom_component(
     simple_1d_environment, vanishing_weight
@@ -459,7 +456,6 @@ def test_vanishing_spike_weight_does_not_create_a_phantom_component(
             )
 
 
-@pytest.mark.unit
 def test_gmm_component_counts_use_the_fitted_array_dtype(simple_1d_environment):
     """Component counts must be sized with the dtype of the arrays actually fit.
 

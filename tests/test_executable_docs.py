@@ -25,7 +25,6 @@ def test_the_marker_finds_pages():
     assert "getting-started/quickstart.md" in PAGES
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("page", PAGES)
 def test_marked_blocks_run(page, tmp_path, monkeypatch):
     """Run a page's marked blocks in order, in one namespace, as a reader would."""

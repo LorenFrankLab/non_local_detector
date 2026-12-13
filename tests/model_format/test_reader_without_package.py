@@ -18,8 +18,6 @@ import pytest
 import non_local_detector as nld
 from tests.model_format.conftest import algorithm_params
 
-pytestmark = pytest.mark.integration
-
 PAGE = Path(__file__).resolve().parents[2] / "docs" / "saving_models.md"
 SNIPPET = re.compile(
     r"<!-- no-nld-reader -->\s*\n```python\n(?P<code>.*?)\n```", re.DOTALL

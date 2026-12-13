@@ -10,8 +10,6 @@ import pytest
 import non_local_detector.likelihoods.common as common
 from non_local_detector.models.base import SortedSpikesDetector
 
-pytestmark = pytest.mark.unit
-
 COMPAT_DATA = Path(__file__).parents[1] / "compat_data"
 
 # Each submodule may import only from submodules before it.

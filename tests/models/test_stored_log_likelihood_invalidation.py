@@ -110,7 +110,6 @@ def assert_matches_fresh_run(reused, fresh):
     )
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 @pytest.mark.parametrize("n_chunks", [1, N_CHUNKS])
 def test_second_estimate_parameters_ignores_the_stored_log_likelihood(
@@ -140,7 +139,6 @@ def test_second_estimate_parameters_ignores_the_stored_log_likelihood(
     assert_matches_fresh_run(reused, fresh)
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 def test_cached_likelihood_is_recomputed_after_the_encoding_model_updates(datasets):
     """Within one EM run, the cached likelihood must not outlive the M-step.
@@ -206,7 +204,6 @@ def test_cached_likelihood_is_recomputed_after_the_encoding_model_updates(datase
     np.testing.assert_allclose(stored, fresh, **PARITY_KWARGS)
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 def test_predict_ignores_the_stored_log_likelihood(datasets):
     """``predict`` must decode the spikes it is given, not a stored likelihood."""
@@ -235,7 +232,6 @@ def test_predict_ignores_the_stored_log_likelihood(datasets):
     assert_matches_fresh_run(reused, fresh)
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 def test_most_likely_sequence_ignores_the_stored_log_likelihood(datasets, monkeypatch):
     """The Viterbi path must be decoded from the spikes passed to it."""
@@ -270,7 +266,6 @@ def test_most_likely_sequence_ignores_the_stored_log_likelihood(datasets, monkey
     assert not stale.equals(fresh)
 
 
-@pytest.mark.integration
 @em_stops_at_max_iter
 def test_refitting_clears_the_stored_log_likelihood(datasets):
     """Any refit invalidates the stored output it no longer describes."""

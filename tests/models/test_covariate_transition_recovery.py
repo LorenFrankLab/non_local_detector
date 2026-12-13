@@ -197,7 +197,6 @@ def recovery():
     return _fit_recovery(seed=1, duration_s=120.0)
 
 
-@pytest.mark.integration
 @pytest.mark.slow
 class TestSpeedDependentTransitionRecovery:
     def test_em_is_monotone_and_converges(self, recovery):

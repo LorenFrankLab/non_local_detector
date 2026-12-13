@@ -188,7 +188,6 @@ def _assert_local_equals_nonlocal(fitted, environment, name, held, expected_cent
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 @pytest.mark.parametrize(
     ("held", "expected_center"),
@@ -203,7 +202,6 @@ def test_local_equals_nonlocal_on_a_line(line, name, held, expected_center):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 @pytest.mark.parametrize(
     ("held", "expected_center"),
@@ -240,7 +238,6 @@ def _moving_integer_decode_inputs(is_clusterless):
     return time_edges, args
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("name", ALGORITHMS)
 @pytest.mark.parametrize("storage", ["1-D", "int64", "uint16"])
 def test_local_likelihood_is_invariant_to_position_storage(line, name, storage):
@@ -276,7 +273,6 @@ def test_local_likelihood_is_invariant_to_position_storage(line, name, storage):
     np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
-@pytest.mark.unit
 def test_on_track_positions_are_returned_unchanged(line, box_with_hole):
     """Positions in an interior bin, on its closed boundary, or non-finite are
     not moved, so local likelihoods on the track are unchanged."""
@@ -295,7 +291,6 @@ def test_on_track_positions_are_returned_unchanged(line, box_with_hole):
     )
 
 
-@pytest.mark.unit
 def test_track_graph_arm_ends_stay_on_the_track():
     """On a linearized track the end of an arm, at the edge of an inter-arm
     gap bin, is on the track; a position inside the gap is not."""

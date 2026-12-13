@@ -21,8 +21,6 @@ from non_local_detector.likelihoods.common import (
 )
 from tests.conftest import precision_mode
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("sigma_kind", ["float32", "float64", "weak"])
 def test_gaussian_mixed_dtype_preserves_true_division(sigma_kind):

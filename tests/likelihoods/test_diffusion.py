@@ -39,8 +39,6 @@ from tests.likelihoods._sorted_spikes_helpers import (
     path_graph,
 )
 
-pytestmark = pytest.mark.unit
-
 
 def grid_graph_2d(n_x: int, n_y: int, spacing: float = 1.0) -> nx.Graph:
     """Face-adjacent 2D grid graph; nodes 0..n_x*n_y-1 in row-major (ij) order.

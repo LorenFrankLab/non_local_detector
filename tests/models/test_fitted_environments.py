@@ -18,8 +18,6 @@ from non_local_detector import (
 from non_local_detector.exceptions import ParameterWarning
 from tests.conftest import em_stops_at_max_iter
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture(scope="module")
 def recording():

@@ -28,8 +28,6 @@ from non_local_detector.core import (
 from non_local_detector.exceptions import ValidationError
 from tests.conftest import precision_mode
 
-pytestmark = pytest.mark.unit
-
 N_TIME, N_STATES = 6, 2
 STATE_IND = np.array([0, 0, 1])
 N_BINS = STATE_IND.size

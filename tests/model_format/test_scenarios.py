@@ -29,9 +29,8 @@ from tests.model_format.conftest import (
     SORTED_RATE,
     algorithm_params,
     decode,
+    make_detector,
 )
-
-pytestmark = pytest.mark.integration
 
 
 def _speed(time, position):
@@ -427,3 +426,36 @@ def test_electrode_without_spikes(algorithm, clusterless_recording, tmp_path):
     ).fit(time, position, **spikes)
 
     _assert_round_trip(detector, tmp_path, time, position, spikes)
+
+
+@pytest.mark.parametrize(
+    "algorithm", ["clusterless_mark_glm", "clusterless_probe_mixture"]
+)
+def test_mixture_model_saved_without_rate_caps(
+    algorithm, clusterless_recording, tmp_path
+):
+    """A mark-mixture model fit before rate caps were stored loads and decodes."""
+    time, position, spike_times, features = clusterless_recording
+    spikes = {"spike_times": spike_times, "spike_waveform_features": features}
+    detector = make_detector(nld.ClusterlessDecoder, algorithm).fit(
+        time, position, **spikes
+    )
+    for model in detector.encoding_model_.values():
+        del model["rate_caps"]
+
+    loaded = _assert_round_trip(detector, tmp_path, time, position, spikes)
+    assert all("rate_caps" not in m for m in loaded.encoding_model_.values())
+
+
+def test_sorted_glm_model_saved_without_rate_caps(sorted_recording, tmp_path):
+    """A sorted-spikes GLM model fit before rate caps were stored loads and decodes."""
+    time, position, spike_times = sorted_recording
+    spikes = {"spike_times": spike_times}
+    detector = make_detector(nld.SortedSpikesDecoder, "sorted_spikes_glm").fit(
+        time, position, **spikes
+    )
+    for model in detector.encoding_model_.values():
+        del model["rate_caps"]
+
+    loaded = _assert_round_trip(detector, tmp_path, time, position, spikes)
+    assert all("rate_caps" not in m for m in loaded.encoding_model_.values())

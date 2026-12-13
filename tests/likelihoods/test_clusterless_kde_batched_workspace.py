@@ -13,7 +13,7 @@ from non_local_detector.likelihoods.common import (
 )
 from tests.conftest import precision_mode
 
-pytestmark = pytest.mark.unit
+pytestmark = pytest.mark.slow
 
 N_FEATURES = 4
 # A block size this large leaves the kernel budget to bound the blocks.

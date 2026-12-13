@@ -38,7 +38,6 @@ from non_local_detector.exceptions import DataError
 from tests.conftest import precision_mode
 
 
-@pytest.mark.unit
 class TestFilter:
     """Test forward filtering algorithm.
 
@@ -188,7 +187,6 @@ class TestFilter:
         assert jnp.allclose(filtered[0].sum(), 1.0)
 
 
-@pytest.mark.unit
 class TestSmoother:
     """Test backward smoothing algorithm.
 
@@ -277,7 +275,6 @@ class TestSmoother:
         )
 
 
-@pytest.mark.unit
 class TestSmootherRatioRange:
     """The backward ratio ``smoothed_{t+1} / predicted_{t+1}`` must not overflow.
 
@@ -355,7 +352,6 @@ class TestSmootherRatioRange:
         np.testing.assert_array_equal(smoothed[:2], [[1.0, 0.0], [1.0, 0.0]])
 
 
-@pytest.mark.unit
 class TestViterbi:
     """Test Viterbi algorithm for most likely state sequence.
 
@@ -482,7 +478,6 @@ class TestViterbi:
         assert jnp.all((states >= 0) & (states < n_states))
 
 
-@pytest.mark.unit
 class TestConditionOnDegenerateLikelihoods:
     """``_condition_on`` when some, but not all, states are impossible.
 
@@ -508,7 +503,6 @@ class TestConditionOnDegenerateLikelihoods:
         assert jnp.isfinite(log_norm)
 
 
-@pytest.mark.unit
 class TestFilterDegenerateTimestepWarning:
     """Host-side warning when the filter encounters all-impossible likelihoods."""
 
@@ -626,7 +620,6 @@ class TestFilterDegenerateTimestepWarning:
         assert np.all(np.isnan(np.asarray(filtered)[1:]))
 
 
-@pytest.mark.unit
 class TestChunkedFilterDegenerateWarning:
     """Degenerate-step tally across chunks in ``chunked_filter_smoother``."""
 
@@ -715,7 +708,6 @@ class TestChunkedFilterDegenerateWarning:
         assert result.log_likelihoods is None
 
 
-@pytest.mark.unit
 class TestFilterJitComposable:
     """``filter`` and ``filter_covariate_dependent`` stay JAX-transformable.
 
@@ -765,7 +757,6 @@ class TestFilterJitComposable:
         assert jnp.allclose(filtered_jit.sum(axis=-1), 1.0, atol=1e-6)
 
 
-@pytest.mark.unit
 class TestDegenerateMarginalLikelihoodPropagation:
     """End-to-end behaviour of the marginal LL and smoother at a degenerate step."""
 
@@ -794,7 +785,6 @@ class TestDegenerateMarginalLikelihoodPropagation:
         assert jnp.allclose(smoothed.sum(axis=-1), 1.0, atol=1e-6)
 
 
-@pytest.mark.unit
 class TestViterbiDegenerateTimestepWarning:
     """The Viterbi drivers emit degeneracy warnings with Viterbi-appropriate
     wording (no posterior / predicted-distribution fallback)."""
@@ -892,7 +882,6 @@ def _decode_with_log_likelihoods(path, log_likes, is_missing=None):
     return most_likely_sequence(**driver, transition_matrix=trans)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "path",
     [
@@ -925,7 +914,6 @@ def test_a_missing_row_has_no_likelihood_to_refuse(path):
         assert marginal == expected[2]
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "path",
     [
@@ -954,7 +942,6 @@ def test_positive_infinite_log_likelihood_raises(path, caplog):
     assert not any("all-impossible" in r.getMessage() for r in caplog.records)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("path", ["viterbi", "viterbi_covariate"])
 def test_public_viterbi_warns_on_impossible_steps(path, caplog):
     """The jit-composable Viterbi passes warn about all-(-inf) steps, as the
@@ -969,7 +956,6 @@ def test_public_viterbi_warns_on_impossible_steps(path, caplog):
     ), messages
 
 
-@pytest.mark.unit
 def test_public_viterbi_stays_jit_composable(caplog):
     """Under ``jit`` the inputs are tracers, so no diagnostics run or warn."""
     init = jnp.array([0.5, 0.5])
@@ -981,7 +967,6 @@ def test_public_viterbi_stays_jit_composable(caplog):
     np.testing.assert_array_equal(jitted, viterbi(init, trans, log_likes))
 
 
-@pytest.mark.unit
 class TestFilterMarginalUnderflowWarning:
     """A -inf marginal with no all-(-inf) step (support mismatch / underflow)
     is surfaced by its own warning."""
@@ -1026,7 +1011,6 @@ class TestFilterMarginalUnderflowWarning:
         ]
 
 
-@pytest.mark.unit
 class TestViterbiGlobalOptimum:
     """Viterbi must honor transition structure over greedy per-step likelihood."""
 
@@ -1256,7 +1240,6 @@ def _assert_matches_float64(path32, path64, decoding, max_deficit):
     assert n_differ <= max(1e-4 * len(path64), 8), (deficit, n_differ)
 
 
-@pytest.mark.unit
 class TestViterbiFloat32Precision:
     """The float32 path matches the float64 path to within near-ties.
 
@@ -1332,7 +1315,6 @@ def _viterbi_path(time_edges, initial, transition, log_likelihoods, caplog):
     return path
 
 
-@pytest.mark.unit
 class TestViterbiImpossibleRow:
     """A row no path can satisfy is decoded as if it had no evidence.
 
@@ -1424,7 +1406,6 @@ def _ignored_warning(messages, n_steps, n_time):
     )
 
 
-@pytest.mark.unit
 class TestViterbiUnsatisfiableRows:
     """Rows whose evidence no path can satisfy are dropped, the transition kept.
 
@@ -1615,7 +1596,6 @@ class TestViterbiUnsatisfiableRows:
         assert _uninformative_warning(_messages_of(caplog), 4, 100)
 
 
-@pytest.mark.unit
 class TestSingleStateHMM:
     """Degenerate n_states=1 case: filtering is trivial but must be exact."""
 
@@ -1637,7 +1617,6 @@ class TestSingleStateHMM:
         )
 
 
-@pytest.mark.unit
 def test_covariate_smoother_keeps_a_declared_state_without_bins():
     """A discrete state with no bins keeps its row and column.
 

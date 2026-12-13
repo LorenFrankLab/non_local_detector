@@ -135,7 +135,6 @@ def planted_fit(planted_recording) -> tuple[dict[str, Any], list[Warning]]:
     return _fit(planted_recording)
 
 
-@pytest.mark.integration
 def test_planted_bad_minute_warns_once_naming_its_group_and_minute(planted_fit):
     _, caught = planted_fit
     messages = _stationarity_warnings(caught)
@@ -152,7 +151,6 @@ def test_planted_bad_minute_warns_once_naming_its_group_and_minute(planted_fit):
     assert "does not use position and does not change the fit" in message
 
 
-@pytest.mark.integration
 def test_soft_training_weights_skip_the_check(planted_recording):
     # A state probability as weights (as the detector's EM refits pass): every
     # spike still has positive weight, but the check was not calibrated there.
@@ -161,7 +159,6 @@ def test_soft_training_weights_skip_the_check(planted_recording):
     assert _stationarity_warnings(caught) == []
 
 
-@pytest.mark.integration
 def test_hard_training_mask_keeping_the_bad_minute_still_warns(planted_recording):
     # A 0/1 training mask that leaves out the last two minutes.
     weights = (planted_recording["position_time"] < _DURATION - 120.0).astype(float)
@@ -173,13 +170,11 @@ def test_hard_training_mask_keeping_the_bad_minute_still_warns(planted_recording
     assert "between 5:00 and 6:00" in messages[0]
 
 
-@pytest.mark.integration
 def test_clean_recording_does_not_warn():
     _, caught = _fit(_simulate_tetrodes())
     assert _stationarity_warnings(caught) == []
 
 
-@pytest.mark.integration
 def test_slow_drift_the_mixture_follows_does_not_warn():
     # Every unit's amplitude grows by 40% over the 15 minutes; each component's
     # covariance spreads along its template to cover it.
@@ -187,7 +182,6 @@ def test_slow_drift_the_mixture_follows_does_not_warn():
     assert _stationarity_warnings(caught) == []
 
 
-@pytest.mark.integration
 def test_groups_with_few_spikes_per_block_neither_warn_nor_fail():
     # 40 minutes at 0.45 Hz per group: blocks hold about 27 spikes, many under
     # the 30 a block needs, and with about 1,100 spikes in a group only one
@@ -200,11 +194,15 @@ def test_groups_with_few_spikes_per_block_neither_warn_nor_fail():
     assert all(mixture is not None for mixture in model["mark_mixtures"])
 
 
+# Wall-clock entries of the fit's EM diagnostics: they differ between any two fits.
+_WALL_CLOCK_KEYS = {"train_seconds", "validation_seconds"}
+
+
 def _assert_identical(left: Any, right: Any, path: str = "model") -> None:
-    """Bitwise equality of nested encoding-model values."""
+    """Bitwise equality of nested encoding-model values, wall-clock times aside."""
     if isinstance(left, dict):
         assert left.keys() == right.keys(), path
-        for key in left:
+        for key in left.keys() - _WALL_CLOCK_KEYS:
             _assert_identical(left[key], right[key], f"{path}[{key!r}]")
     elif isinstance(left, (list, tuple)):
         assert len(left) == len(right), path
@@ -224,7 +222,6 @@ def _assert_identical(left: Any, right: Any, path: str = "model") -> None:
         assert left == right or (left != left and right != right), path
 
 
-@pytest.mark.integration
 def test_fit_and_prediction_are_bitwise_identical_with_the_check(
     planted_recording, planted_fit, monkeypatch
 ):
@@ -315,7 +312,6 @@ def _blocks(
     )
 
 
-@pytest.mark.unit
 def test_block_counts_and_tail_probabilities_match_the_binomial():
     rng = np.random.default_rng(1)
     # 500 spikes per 30 s, under the 600 scored per 30 s: every spike counts.
@@ -349,7 +345,6 @@ def test_block_counts_and_tail_probabilities_match_the_binomial():
     assert _blocks(rng, times, d2, training_seconds) == []
 
 
-@pytest.mark.unit
 def test_blocks_with_under_30_spikes_are_not_scored():
     rng = np.random.default_rng(2)
     times, d2 = _clean_blocks(rng, 11, 1000)
@@ -360,7 +355,6 @@ def test_blocks_with_under_30_spikes_are_not_scored():
     assert _blocks(rng, times, d2, np.full(12, BLOCK_SECONDS)) == []
 
 
-@pytest.mark.unit
 def test_groups_with_under_1000_training_spikes_are_not_scored():
     rng = np.random.default_rng(3)
     times, d2 = _clean_blocks(rng, 3, 300)
@@ -370,7 +364,6 @@ def test_groups_with_under_1000_training_spikes_are_not_scored():
     assert _blocks(rng, times, d2, np.full(3, BLOCK_SECONDS)) == []
 
 
-@pytest.mark.unit
 def test_busy_blocks_score_at_most_600_spikes_per_30_s():
     rng = np.random.default_rng(4)
     times, d2 = _clean_blocks(rng, 30, 1000)
@@ -398,7 +391,6 @@ def test_busy_blocks_score_at_most_600_spikes_per_30_s():
     )
 
 
-@pytest.mark.unit
 def test_unequal_rates_within_a_block_count_the_scored_spikes_beyond_the_cut():
     rng = np.random.default_rng(5)
     # 11 clean blocks of 500 spikes per 30 s (all scored), distances below 10.
@@ -436,7 +428,6 @@ def test_unequal_rates_within_a_block_count_the_scored_spikes_beyond_the_cut():
     ]
 
 
-@pytest.mark.unit
 def test_training_seconds_by_block_splits_a_held_position_across_blocks():
     # Tracking starts 100 s into the encoding range, so the first sample's
     # position is held over (0, 100) and its exposure covers blocks 0 and 1.
@@ -462,7 +453,6 @@ def test_training_seconds_by_block_splits_a_held_position_across_blocks():
     )
 
 
-@pytest.mark.unit
 def test_training_seconds_by_block_integrates_sparse_samples_across_blocks():
     # Three samples in one tracking interval; the last is not training, so the
     # training share falls linearly from 1 at 50 s to 0 at 130 s.
@@ -483,7 +473,6 @@ def test_training_seconds_by_block_integrates_sparse_samples_across_blocks():
     )
 
 
-@pytest.mark.unit
 def test_training_seconds_by_block_leaves_untracked_gaps_out():
     # Two tracking intervals with 90 s between them: block 1 (60-120 s) holds
     # 10 s of the second interval only.

@@ -111,7 +111,6 @@ def _refit_changes_state(fit_args):
     return {**fit_args, "position": fit_args["position"] * 1.5}, np.arange(n) < n // 2
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("bad_arguments", "message"),
     [
@@ -155,7 +154,6 @@ def test_invalid_estimation_arguments_fail_before_fitting(
     np.testing.assert_array_equal(_posterior(detector, family_data), posterior_before)
 
 
-@pytest.mark.unit
 def test_failed_encoding_refit_keeps_model_and_stored_likelihood(family_data, fitted):
     reference, posterior_before = fitted
     detector = copy.deepcopy(reference)
@@ -171,7 +169,6 @@ def test_failed_encoding_refit_keeps_model_and_stored_likelihood(family_data, fi
     np.testing.assert_array_equal(_posterior(detector, family_data), posterior_before)
 
 
-@pytest.mark.unit
 def test_fit_failing_after_rebuilding_state_restores_detector(
     family_data, fitted, monkeypatch
 ):
@@ -202,7 +199,6 @@ def test_fit_failing_after_rebuilding_state_restores_detector(
     np.testing.assert_array_equal(_posterior(detector, family_data), posterior_before)
 
 
-@pytest.mark.unit
 # Training on the first half leaves the clusterless sim's other encoding group
 # without exposure; the internal fit warns about it and carries on.
 @pytest.mark.filterwarnings(
@@ -277,7 +273,6 @@ def _pickled_state(detector):
     )
 
 
-@pytest.mark.unit
 # Training on the first half leaves the clusterless sim's other encoding group
 # without exposure; the refit warns about it and carries on.
 @pytest.mark.filterwarnings(
