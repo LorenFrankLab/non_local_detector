@@ -2845,6 +2845,55 @@ def _state_marginals(posterior: jax.Array, aggregation: jax.Array) -> jax.Array:
     return jnp.matmul(posterior, aggregation, precision=jax.lax.Precision.HIGHEST)
 
 
+@jax.jit
+def _predictive_state_rows_covariate(
+    first_predicted: jax.Array,
+    filtered: jax.Array,
+    state_one_hot: jax.Array,
+    continuous_transition_matrix: jax.Array,
+    discrete_transition_rows: jax.Array,
+) -> jax.Array:
+    """Predicted discrete-state probabilities of a chunk, from its filtered rows.
+
+    A row's predicted distribution is the previous filtered row moved by the
+    transition, so its state probabilities sum, over the discrete states k of
+    that filtered row, ``D_t[k, b]`` times the mass the continuous transition
+    moves from the bins of state k into the bins of state b. The predicted
+    rows themselves are never formed.
+
+    Parameters
+    ----------
+    first_predicted : jax.Array, shape (n_state_bins,)
+        Predicted distribution of the chunk's first row.
+    filtered : jax.Array, shape (n_rows, n_state_bins)
+        The chunk's filtered rows.
+    state_one_hot : jax.Array, shape (n_state_bins, n_states)
+        One-hot state membership.
+    continuous_transition_matrix : jax.Array, shape (n_state_bins, n_state_bins)
+        Continuous transition between state bins.
+    discrete_transition_rows : jax.Array, shape (n_rows, n_states, n_states)
+        Each row's discrete transition to the next row.
+
+    Returns
+    -------
+    predictive_state_probabilities : jax.Array, shape (n_rows, n_states)
+    """
+    # Full float32 precision, as in ``_state_marginals``.
+    product = functools.partial(jnp.matmul, precision=jax.lax.Precision.HIGHEST)
+    n_state_bins, n_states = state_one_hot.shape
+    # Column k * n_states + b holds the mass a bin sends into the bins of
+    # state b, per unit of its probability: zero unless the bin is in state k.
+    from_state_to_state = (
+        state_one_hot[:, :, None]
+        * product(continuous_transition_matrix, state_one_hot)[:, None, :]
+    ).reshape(n_state_bins, n_states * n_states)
+    first = product(first_predicted[None], state_one_hot)
+    moved = product(filtered, from_state_to_state).reshape(-1, n_states, n_states)
+    following = jnp.sum(discrete_transition_rows * moved, axis=1)
+    # The last filtered row predicts the next chunk's first row.
+    return jnp.concatenate([first, following[:-1]])
+
+
 class FilterSmootherResult(NamedTuple):
     """Outputs of the chunked forward-backward drivers.
 
@@ -2908,7 +2957,7 @@ _OPTIONAL_POSTERIORS = frozenset({"causal_posterior", "predictive_posterior"})
 def _chunked_filter_smoother(
     filter_chunk: Callable[..., tuple[Any, ...]],
     smoother_chunk: Callable[..., tuple[jax.Array, jax.Array | None]],
-    predictive_state_marginals: Callable[[jax.Array, jax.Array], jax.Array],
+    predictive_state_marginals: Callable[[jax.Array, jax.Array, jax.Array], jax.Array],
     *,
     time_edges: ConcreteArray,
     state_ind: np.ndarray,
@@ -2951,11 +3000,12 @@ def _chunked_filter_smoother(
         transitions to the next row, shape (n_rows, n_states, n_states), which
         the driver returns as ``transition_responses``.
     predictive_state_marginals : callable
-        ``predictive_state_marginals(filtered_probs, time_inds)`` returns, for
-        each filtered row of a chunk, the discrete-state probabilities of the
-        prediction it gives for the next row, shape (n_rows, n_states). Used
-        when the predictive posterior is not returned, so that the filter
-        need not build the predicted rows.
+        ``predictive_state_marginals(first_predicted, filtered_probs,
+        time_inds)`` returns the predicted discrete-state probabilities of a
+        chunk's rows, shape (n_rows, n_states), from the predicted
+        distribution of its first row and its filtered rows. Used when the
+        predictive posterior is not returned, so that the filter need not
+        build the predicted rows.
 
     time_edges : array_like, shape (n_time + 1,)
         Boundaries of the decoding bins; their number sets the time bins.
@@ -2993,7 +3043,7 @@ def _chunked_filter_smoother(
         Names of the optional posteriors to return, from
         ``_OPTIONAL_POSTERIORS``; other names are ignored. Without
         ``"causal_posterior"``, hand each chunk's filtered rows to its
-        smoother step (which consumes them) instead of concatenating them, and
+        smoother step (their last reader) instead of concatenating them, and
         return ``causal_posterior`` None, so they are released during the
         backward pass instead of held next to the smoothed posterior. Without
         ``"predictive_posterior"``, the filter builds no predicted rows:
@@ -3128,11 +3178,6 @@ def _chunked_filter_smoother(
             jax.Array,
             initial_distribution_jax if chunk_id == 0 else predicted_probs_next,
         )
-        if not keep_predictive_posterior:
-            # The chunk's first predicted row.
-            first_predictive_state = _state_marginals(
-                chunk_initial[None], state_aggregation_matrix
-            )
         (
             (_, predicted_probs_next),
             (causal_posterior_chunk, predicted_probs_chunk, increments),
@@ -3158,11 +3203,10 @@ def _chunked_filter_smoother(
                 _state_marginals(predicted_probs_chunk, state_aggregation_matrix)
             )
         else:
-            # Each filtered row gives the next row's predicted state
-            # probabilities; the chunk's last gives the next chunk's first.
-            following = predictive_state_marginals(causal_posterior_chunk, time_inds)
             predictive_state_probabilities.append(
-                jnp.concatenate([first_predictive_state, following[:-1]])
+                predictive_state_marginals(
+                    chunk_initial, causal_posterior_chunk, time_inds
+                )
             )
         # The names must not keep a chunk alive into the backward pass.
         del causal_posterior_chunk, predicted_probs_chunk
@@ -3380,11 +3424,11 @@ def chunked_filter_smoother(
         log_likelihoods=log_likelihoods,
     )
     transition_matrix_jax = jnp.asarray(transition_matrix, dtype=dtype)
+    state_one_hot = jax.nn.one_hot(
+        jnp.asarray(state_ind), cast(int, n_states), dtype=dtype
+    )
     # Probability each state bin sends to each discrete state in one step.
-    bin_to_state = _state_marginals(
-        transition_matrix_jax,
-        jax.nn.one_hot(jnp.asarray(state_ind), cast(int, n_states), dtype=dtype),
-    )  # (n_state_bins, n_states)
+    bin_to_state = _state_marginals(transition_matrix_jax, state_one_hot)
 
     def filter_chunk(
         initial_distribution: jax.Array,
@@ -3404,10 +3448,19 @@ def chunked_filter_smoother(
         )
 
     def predictive_state_marginals(
+        first_predicted: jax.Array,
         filtered_probs: jax.Array,
         time_inds: jax.Array,  # noqa: ARG001 -- chunked-filter callback signature
     ) -> jax.Array:
-        return _state_marginals(filtered_probs, bin_to_state)
+        # A row's predicted distribution is the previous filtered row times
+        # the transition matrix, so its state probabilities are that filtered
+        # row times ``bin_to_state``. Left uncompiled: the product over the
+        # chunk has the shapes of the state marginals' own and runs their
+        # program, where a kernel would compile another per chunk shape.
+        first = _state_marginals(first_predicted[None], state_one_hot)
+        following = _state_marginals(filtered_probs, bin_to_state)
+        # The last filtered row predicts the next chunk's first row.
+        return jnp.concatenate([first, following[:-1]])
 
     def smoother_chunk(
         filtered_probs: jax.Array,
@@ -4190,25 +4243,23 @@ def chunked_filter_smoother_covariate_dependent(
             ),
         )
 
-    # The prediction from a filtered row sums, over its discrete states k,
-    # D_t[k, b] times the mass the continuous transition moves from the bins
-    # of state k into the bins of state b. Column k * n_states + b of
-    # ``from_state_to_state`` holds that mass per unit probability of a bin:
-    # zero unless the bin is in state k.
-    n_discrete = cast(int, n_states)
-    state_one_hot = jax.nn.one_hot(state_ind_jax, n_discrete, dtype=dtype)
-    from_state_to_state = (
-        state_one_hot[:, :, None]
-        * _state_marginals(continuous_transition_matrix_jax, state_one_hot)[:, None, :]
-    ).reshape(len(state_ind), n_discrete * n_discrete)
+    state_one_hot = jax.nn.one_hot(state_ind_jax, cast(int, n_states), dtype=dtype)
 
     def predictive_state_marginals(
-        filtered_probs: jax.Array, time_inds: jax.Array
+        first_predicted: jax.Array, filtered_probs: jax.Array, time_inds: jax.Array
     ) -> jax.Array:
-        moved = _state_marginals(filtered_probs, from_state_to_state).reshape(
-            -1, n_discrete, n_discrete
+        # One compiled kernel: these products have shapes of their own, and
+        # run eagerly each would compile its own program per chunk shape.
+        return cast(
+            jax.Array,
+            _predictive_state_rows_covariate(
+                first_predicted,
+                filtered_probs,
+                state_one_hot,
+                continuous_transition_matrix_jax,
+                discrete_transition_matrix_jax[time_inds],
+            ),
         )
-        return jnp.sum(discrete_transition_matrix_jax[time_inds] * moved, axis=1)
 
     def smoother_chunk(
         filtered_probs: jax.Array,
