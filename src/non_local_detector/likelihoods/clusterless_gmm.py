@@ -52,12 +52,12 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_sum,
     environment_grid_fingerprint,
     get_position_at_time,
-    interpolate_weights_at_spike_times,
     log_bin_duration_evidence,
     log_nonnegative,
     own_rows,
     pad_rows,
     padded_spike_count,
+    place_encoding_spikes,
     prepare_decode_rows,
     require_position,
     select_decode_marks,
@@ -715,6 +715,11 @@ def fit_clusterless_gmm_encoding_model(
         Per-sample weights (e.g. posterior state probabilities during EM). None means
         uniform. Weights the occupancy and joint (position+mark) GMMs (via
         ``sample_weight``), and the mean firing rate. GPI is the joint marginal.
+        Each spike's weight is the weight interpolated to its time. A spike
+        sits at its interpolated position, except where its two bracketing
+        samples differ in weight: there it sits at the mean of their positions
+        weighted by its share of each sample's weight, so a spike next to an
+        unweighted sample sits on its weighted sample.
     gmm_components_occupancy : int, default=32
         Number of mixture components for occupancy GMM.
     gmm_components_joint : int, default=64
@@ -869,6 +874,9 @@ def fit_clusterless_gmm_encoding_model(
     mark_dimensions: list[int] = []
 
     summed_ground_process_intensity = jnp.zeros_like(log_occupancy)
+    # Spike placement runs on the host, on the same position values the
+    # occupancy fit uses.
+    host_position = np.asarray(position)
 
     # Fit per-electrode models
     for electrode, (elect_feats, elect_times) in enumerate(
@@ -885,9 +893,16 @@ def fit_clusterless_gmm_encoding_model(
         in_bounds = support.contains(elect_times)
         elect_times = elect_times[in_bounds]
         elect_feats = _as_jnp(elect_feats[in_bounds])
-        # Weight each encoding spike by the posterior weight at its spike time.
-        elect_weights = interpolate_weights_at_spike_times(
-            elect_times, position_time, np.asarray(weights), encoding_support=support
+        # Each encoding spike, weighted by the posterior weight at its spike
+        # time, sits at its interpolated position or, where its bracketing
+        # samples differ in weight, at their share-weighted mean.
+        enc_pos, elect_weights = place_encoding_spikes(
+            position_time,
+            host_position,
+            elect_times,
+            weights,
+            environment,
+            support,
         )
 
         # An electrode with no effective encoding spikes has no data to fit, so
@@ -922,11 +937,6 @@ def fit_clusterless_gmm_encoding_model(
         # Weighted mean firing rate: weighted spike count / weighted occupancy time.
         mean_rate = jnp.asarray(weighted_mean_rate(elect_weights, weight_sum))
         mean_rates.append(mean_rate)
-
-        # Positions at spike times
-        enc_pos = get_position_at_time(
-            position_time, position, elect_times, environment, encoding_support=support
-        )
 
         joint_samples = jnp.concatenate([enc_pos, elect_feats], axis=1)
         elect_sample_weight = None if weights_was_none else elect_weights
