@@ -2926,18 +2926,21 @@ def _chunked_filter_smoother(
 
     The transition model enters only through the two per-chunk steps, which
     close over the device transition arrays. Both run donating JIT functions:
-    they must not be handed an array the driver reads again.
+    they must not be handed an array the driver reads again, unless told not
+    to donate it.
 
     Parameters
     ----------
     filter_chunk : callable
         ``filter_chunk(initial_distribution, log_likelihoods, time_inds,
-        keep_predictive=...)`` filters one chunk from the predicted
-        distribution of its first row, returning ``((_, predicted_probs_next),
-        (causal_posterior, predicted_probs, increments))`` as
-        :func:`_filter_impl` does: ``predicted_probs`` is None without
-        ``keep_predictive``. ``time_inds`` is the chunk's global row indices
-        (device array).
+        keep_predictive=..., donate=...)`` filters one chunk from the
+        predicted distribution of its first row, returning ``((_,
+        predicted_probs_next), (causal_posterior, predicted_probs,
+        increments))`` as :func:`_filter_impl` does: ``predicted_probs`` is
+        None without ``keep_predictive``. ``time_inds`` is the chunk's global
+        row indices (device array). With ``donate`` it may consume
+        ``initial_distribution`` and ``log_likelihoods``; without, it must
+        leave them intact.
     smoother_chunk : callable
         ``smoother_chunk(filtered_probs, initial, time_inds, n_time)`` smooths
         one chunk backward from ``initial``, the smoothed row after the chunk
@@ -3078,8 +3081,14 @@ def _chunked_filter_smoother(
 
         is_missing_chunk = is_missing[time_inds_np] if is_missing is not None else None
         if log_likelihoods_jax is not None:
+            # A single chunk is the kept array itself, read where it is: a
+            # copy of its rows, made only to be donated, would sit beside it
+            # through the filter.
             log_likelihood_chunk: ConcreteArray = _neutralize_missing(
-                log_likelihoods_jax[time_inds], is_missing_chunk
+                log_likelihoods_jax
+                if n_chunks == 1
+                else log_likelihoods_jax[time_inds],
+                is_missing_chunk,
             )
         else:
             log_likelihood_chunk = _call_log_likelihood_chunk(
@@ -3115,7 +3124,8 @@ def _chunked_filter_smoother(
         degenerate_indices.append(chunk_degenerate)
         n_nan_total += n_nan
 
-        # Donated: log_likelihood_chunk (created fresh), initial_distribution
+        # Donated: log_likelihood_chunk (unless it is the kept array),
+        # initial_distribution.
         # Do not read these after the call - they are consumed by the JIT function
         # Note: On first iteration, initial_distribution_jax may trigger a donation warning
         # if the array is small (< ~1 KB). This is benign - JAX skips donation for small
@@ -3139,6 +3149,7 @@ def _chunked_filter_smoother(
             log_likelihoods=log_likelihood_chunk,
             time_inds=time_inds,
             keep_predictive=keep_predictive_posterior,
+            donate=log_likelihood_chunk is not log_likelihoods_jax,
         )
 
         # Keep as JAX arrays - no conversion to NumPy yet
@@ -3384,10 +3395,11 @@ def chunked_filter_smoother(
         time_inds: jax.Array,  # noqa: ARG001 -- chunked-filter callback signature
         *,
         keep_predictive: bool,
+        donate: bool,
     ) -> tuple[Any, ...]:
         return cast(
             tuple[Any, ...],
-            _filter_internal(
+            (_filter_internal if donate else _filter_jit)(
                 initial_distribution=initial_distribution,
                 transition_matrix=transition_matrix_jax,
                 log_likelihoods=log_likelihoods,
@@ -4190,11 +4202,16 @@ def chunked_filter_smoother_covariate_dependent(
         time_inds: jax.Array,
         *,
         keep_predictive: bool,
+        donate: bool,
     ) -> tuple[Any, ...]:
         # The time slice is not donated: no output has its shape to reuse.
         return cast(
             tuple[Any, ...],
-            _filter_covariate_dependent_internal(
+            (
+                _filter_covariate_dependent_internal
+                if donate
+                else _filter_covariate_dependent_jit
+            )(
                 initial_distribution=initial_distribution,
                 discrete_transition_matrix=discrete_transition_matrix_jax[time_inds],
                 continuous_transition_matrix=continuous_transition_matrix_jax,
