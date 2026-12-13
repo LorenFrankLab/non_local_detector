@@ -590,12 +590,21 @@ def predict_sorted_spikes_kde_log_likelihood(
         # _padded_block_rows), so chunks share compiled kernels.
         max_rows, point_rows = _local_block_rows(marginal_models, points.shape[1])
         # The density pass evaluates the models in blocks of point_rows, from
-        # tiles built once for every block of this call.
-        tiles: dict[tuple[int, ...], Any] = {}
+        # tiles built once for every block and chunk of the prediction, keyed
+        # by the models and samples they are built from.
         block_models = [
             kde_model_with_block_size(model, point_rows, rows.spike_time_order)
             for model in marginal_models
         ]
+        tiles: dict[tuple[int, ...], Any] = rows.spike_time_order.memo(
+            "sorted_kde_local_tiles",
+            tuple(
+                leaf
+                for model in block_models
+                for leaf in (model, model.samples_, model.weights_)
+            ),
+            dict,
+        )
 
         def evaluate(start: int, stop: int) -> jax.Array:
             block = slice(start - rows.start, stop - rows.start)

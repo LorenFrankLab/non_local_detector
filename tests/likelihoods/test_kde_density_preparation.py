@@ -272,3 +272,109 @@ def test_integer_samples_with_a_zero_weight_match_float_samples(dtype):
         common.KDEModel(std=1.0).fit(samples.astype(dtype), weights), points
     )
     np.testing.assert_array_equal(np.asarray(actual), np.asarray(expected))
+
+
+def _sorted_local_fit(n_dims, weighted, seed=0):
+    """Three sorted units fitted on a 20 s random walk, and 300 decode rows."""
+    rng = np.random.default_rng(seed)
+    time = np.arange(0.0, 20.0, 0.01)
+    position = np.abs(np.cumsum(rng.normal(0.0, 0.5, (time.size, n_dims)), axis=0))
+    position = 100.0 - np.abs(100.0 - position % 200.0)
+    environment = Environment(
+        place_bin_size=5.0, position_range=((0.0, 100.0),) * n_dims
+    ).fit_place_grid(position, infer_track_interior=False)
+    spike_times = [
+        np.sort(rng.uniform(0.0, 20.0, n_spikes)) for n_spikes in (40, 150, 400)
+    ]
+    model = fit_sorted_spikes_kde_encoding_model(
+        time,
+        position,
+        spike_times,
+        environment,
+        weights=(position[:, 0] < 70.0).astype(float) if weighted else None,
+        disable_progress_bar=True,
+    )
+    return model, time, position, spike_times, np.arange(301) * 0.01
+
+
+def _record_unit_tile_builds(monkeypatch, n_units):
+    """Count the units' group tile builds (not the occupancy model's)."""
+    builds = []
+    build = kde_module._GroupTiles.build
+
+    def record_build(samples, *args, **kwargs):
+        if len(samples) == n_units:
+            builds.append(1)
+        return build(samples, *args, **kwargs)
+
+    monkeypatch.setattr(kde_module._GroupTiles, "build", record_build)
+    return builds
+
+
+def _predict_local_chunks(model, time, position, spike_times, edges, order):
+    """Local rows in chunks of 64; a None ``order`` gives each chunk its own."""
+    n_rows = edges.size - 1
+    chunks = [slice(start, min(start + 64, n_rows)) for start in range(0, n_rows, 64)]
+    return np.concatenate(
+        [
+            np.asarray(
+                predict_sorted_spikes_kde_log_likelihood(
+                    time,
+                    position,
+                    spike_times,
+                    time_edges=edges,
+                    is_local=True,
+                    row_slice=rows,
+                    _spike_time_order=order,
+                    **model,
+                )
+            )
+            for rows in chunks
+        ]
+    )
+
+
+@pytest.mark.parametrize("weighted", [False, True])
+@pytest.mark.parametrize("n_dims", [1, 2])
+def test_local_sample_tiles_are_built_once_per_prediction(
+    n_dims, weighted, monkeypatch
+):
+    """Chunks sharing a prediction's order reuse the units' sample tiles, with
+    the same values as chunks that each build their own."""
+    model, time, position, spike_times, edges = _sorted_local_fit(n_dims, weighted)
+    builds = _record_unit_tile_builds(monkeypatch, len(spike_times))
+    separate = _predict_local_chunks(model, time, position, spike_times, edges, None)
+    assert len(builds) == 5
+    builds.clear()
+    shared = _predict_local_chunks(
+        model, time, position, spike_times, edges, common.SpikeTimeOrder()
+    )
+    assert len(builds) == 1
+    np.testing.assert_array_equal(shared, separate)
+
+
+def test_local_sample_tiles_are_kept_per_encoding_model(monkeypatch):
+    """Two encoding models predicted with one order each get their own tiles."""
+    first, time, position, first_spikes, edges = _sorted_local_fit(1, False)
+    rng = np.random.default_rng(1)
+    second_spikes = [np.sort(rng.uniform(0.0, 20.0, s.size)) for s in first_spikes]
+    second = fit_sorted_spikes_kde_encoding_model(
+        time, position, second_spikes, first["environment"], disable_progress_bar=True
+    )
+    expected = [
+        _predict_local_chunks(first, time, position, first_spikes, edges, None),
+        _predict_local_chunks(second, time, position, second_spikes, edges, None),
+    ]
+    assert not np.array_equal(*expected)
+    builds = _record_unit_tile_builds(monkeypatch, len(first_spikes))
+    order = common.SpikeTimeOrder()
+    for _ in range(2):
+        np.testing.assert_array_equal(
+            _predict_local_chunks(first, time, position, first_spikes, edges, order),
+            expected[0],
+        )
+        np.testing.assert_array_equal(
+            _predict_local_chunks(second, time, position, second_spikes, edges, order),
+            expected[1],
+        )
+    assert len(builds) == 2
