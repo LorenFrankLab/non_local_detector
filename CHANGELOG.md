@@ -18,7 +18,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Mac CPU, 2-D: the decoder with `n_chunks=20` took 5.27 against 6.71 s; the other 2-D calls were unchanged within run-to-run noise. The 20 s held only about 1,100 spikes, so the state-space model takes most of the time.
   - A100: unchanged within run-to-run noise in every configuration, including first calls, which include compilation.
 - Numerics: float32 results differ from before by float32 rounding.
-  - On ordinary inputs, densities differ by at most 4.3e-7 relative and non-local log likelihoods by at most 5.1e-7. With condition numbers up to 1e8, densities differ by up to 2.0e-6.
+  - On ordinary inputs, densities differ by at most 4.3e-7 relative and non-local log likelihoods by at most 5.1e-7. With condition numbers up to 1e8, densities differ by up to 2.0e-6. On an A100 the same comparisons give 3.6e-7 and 2.9e-6.
   - Against a correctly rounded float64 evaluation, the largest relative error is 2.9e-7 against the previous 2.7e-7 on ordinary inputs, and 1.2e-6 against 1.7e-6 on ill-conditioned ones. In float64 the two agree to 3.8e-15.
   - Non-finite results (NaN marks, marks far in the tails, zero-weight components, unresolved occupancy) are unchanged.
   - Each spike's terms are computed the same way whatever the spike block or row slice. On the GPU, non-local log likelihoods are now bit-identical across `n_chunks` and `spike_block_size`, where the previous code differed at rounding level (up to 1.5e-5 nats). On the CPU both versions are bit-identical.
