@@ -100,6 +100,7 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_sum,
     environment_grid_fingerprint,
     full_to_local_index,
+    get_position_at_electrode_spike_times,
     get_position_at_time,
     interior_bin_indices,
     log_bin_duration_evidence,
@@ -115,7 +116,6 @@ from non_local_detector.likelihoods.common import (
     prepare_decode_rows,
     repair_flagged,
     require_position,
-    select_spike_rows,
     spike_row_ids,
     validate_encoding_contract,
     validate_finite,
@@ -1788,14 +1788,7 @@ def predict_clusterless_diffusion_log_likelihood(
             # The animal's interior bin at each decode spike's own time
             # (nearest-bin interpolation).
             spike_bins = interior_bin_indices(
-                environment,
-                get_position_at_time(
-                    local_position_time,
-                    local_position,
-                    select_spike_rows(spikes.times, spikes.selection),
-                    environment,
-                ),
-                full_to_local,
+                environment, cast(np.ndarray, spikes.position), full_to_local
             )
         return _add_electrode_spikes(
             setup,
@@ -1829,6 +1822,16 @@ def predict_clusterless_diffusion_log_likelihood(
         log_background_floor=LOG_RATE_EPS_HZ,
         desc="Local Likelihood" if is_local else "Position-Bin Likelihood",
         disable_progress_bar=disable_progress_bar,
+        position_at_spikes=(
+            partial(
+                get_position_at_electrode_spike_times,
+                local_position_time,
+                local_position,
+                env=environment,
+            )
+            if is_local
+            else None
+        ),
     )
 
     evidence = log_bin_duration_evidence(

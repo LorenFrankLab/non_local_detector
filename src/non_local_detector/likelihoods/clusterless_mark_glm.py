@@ -85,6 +85,7 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_add,
     deterministic_row_sum,
     environment_grid_fingerprint,
+    get_position_at_electrode_spike_times,
     get_position_at_time,
     log_bin_duration_evidence,
     own_rows,
@@ -93,7 +94,6 @@ from non_local_detector.likelihoods.common import (
     padded_spike_count,
     prepare_decode_rows,
     require_position,
-    select_spike_rows,
     snap_off_track_positions,
     spike_row_ids,
     validate_encoding_contract,
@@ -1758,12 +1758,7 @@ def predict_clusterless_mark_glm_log_likelihood(
             spike_log_rates = _local_log_rates(
                 emission_design_info,
                 environment,
-                get_position_at_time(
-                    local_position_time,
-                    local_position,
-                    select_spike_rows(spikes.times, spikes.selection),
-                    environment,
-                ),
+                cast(np.ndarray, spikes.position),
                 model,
                 n_padded,
             )
@@ -1809,6 +1804,16 @@ def predict_clusterless_mark_glm_log_likelihood(
         log_background_floor=LOG_RATE_EPS_HZ,
         desc=f"{'Local' if is_local else 'Position-Bin'} Likelihood (mark GLM)",
         disable_progress_bar=disable_progress_bar,
+        position_at_spikes=(
+            partial(
+                get_position_at_electrode_spike_times,
+                local_position_time,
+                local_position,
+                env=environment,
+            )
+            if is_local
+            else None
+        ),
     )
 
     duration_evidence = log_bin_duration_evidence(

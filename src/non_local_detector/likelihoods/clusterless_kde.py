@@ -50,7 +50,7 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_accumulate,
     drop_zero_weight_samples,
     environment_grid_fingerprint,
-    get_position_at_time,
+    get_position_at_electrode_spike_times,
     kde_log_densities,
     kde_log_density,
     kde_log_density_rows,
@@ -2577,19 +2577,17 @@ def compute_local_log_likelihood(
         for electrode_spike_times in spike_times
     ]
     positions_at_spike_times = [
-        np.asarray(
-            snap_off_track_positions(
-                get_position_at_time(
-                    position_time,
-                    position,
-                    select_spike_rows(electrode_spike_times, selection),
-                    environment,
-                ),
-                environment,
-            )
-        )
-        for electrode_spike_times, selection in zip(
-            spike_times, selections, strict=True
+        np.asarray(snap_off_track_positions(electrode_positions, environment))
+        for electrode_positions in get_position_at_electrode_spike_times(
+            position_time,
+            position,
+            [
+                select_spike_rows(electrode_spike_times, selection)
+                for electrode_spike_times, selection in zip(
+                    spike_times, selections, strict=True
+                )
+            ],
+            environment,
         )
     ]
     # Every electrode's occupancy at its spikes, ground-process density at the

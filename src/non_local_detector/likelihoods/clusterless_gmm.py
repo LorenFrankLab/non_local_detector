@@ -51,6 +51,7 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_add,
     deterministic_row_sum,
     environment_grid_fingerprint,
+    get_position_at_electrode_spike_times,
     get_position_at_time,
     interpolate_weights_at_spike_times,
     log_bin_duration_evidence,
@@ -1442,9 +1443,30 @@ def compute_local_log_likelihood(
     log_likelihood = jnp.zeros((n_rows,), dtype=working_dtype)
     summed_expected_counts = jnp.zeros((n_rows,), dtype=working_dtype)
 
+    selections = [
+        select_spikes_in_rows(
+            elect_times,
+            rows.start,
+            rows.stop,
+            time_edges=rows.time_edges,
+            _spike_time_order=rows.spike_time_order,
+        )
+        for elect_times in spike_times
+    ]
+    positions_at_spike_times = get_position_at_electrode_spike_times(
+        position_time,
+        position,
+        [
+            select_spike_rows(elect_times, selection)
+            for elect_times, selection in zip(spike_times, selections, strict=True)
+        ],
+        environment,
+    )
+
     for electrode, (
         elect_feats,
-        elect_times,
+        selection,
+        electrode_positions,
         joint_gmm,
         gpi_gmm,
         mean_rate,
@@ -1453,7 +1475,8 @@ def compute_local_log_likelihood(
         tqdm(
             zip(
                 spike_waveform_features,
-                spike_times,
+                selections,
+                positions_at_spike_times,
                 joint_models,
                 gpi_models,
                 mean_rates,
@@ -1468,13 +1491,6 @@ def compute_local_log_likelihood(
         # None marks a zero-rate electrode with no effective encoding spikes: each
         # observed spike is explained by the background alone. Do not skip -- an
         # observed spike is negative evidence, not "no data".
-        selection = select_spikes_in_rows(
-            elect_times,
-            rows.start,
-            rows.stop,
-            time_edges=rows.time_edges,
-            _spike_time_order=rows.spike_time_order,
-        )
         n_spikes = selection.bin_ind.shape[0]
         if n_spikes:
             selected_feats = select_decode_marks(elect_feats, selection, electrode)
@@ -1492,15 +1508,7 @@ def compute_local_log_likelihood(
             # Spikes padded to a few counts (padding rows are dropped from the
             # row sums) let electrodes and chunks share one compiled kernel.
             n_padded = padded_spike_count(n_spikes, _LOCAL_SPIKE_BLOCK)
-            spike_positions = snap_off_track_positions(
-                get_position_at_time(
-                    position_time,
-                    position,
-                    select_spike_rows(elect_times, selection),
-                    environment,
-                ),
-                environment,
-            )
+            spike_positions = snap_off_track_positions(electrode_positions, environment)
             log_likelihood = _add_electrode_gmm_spike_terms(
                 log_likelihood,
                 jnp.asarray(pad_rows(spike_positions, n_padded), dtype=working_dtype),
