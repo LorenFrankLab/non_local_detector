@@ -564,14 +564,11 @@ def _ground_process_intensity(
         density propagates. Unresolved points (``+inf`` log occupancy) give
         zero. The threshold does not bound the ratio at resolved points: just
         above it the two mixtures' tails can already differ by several orders
-        of magnitude (in a 1-D simulation, 25 Hz at a never-visited bin
-        center and about 400 Hz half a bin further, where a KDE gives 1 Hz).
-        Without a
-        threshold (an encoding model stored before fits kept one, or a direct
-        caller leaving ``log_occupancy_threshold`` as None) a ratio beyond the
-        dtype's range overflows to ``inf``, a ``-inf`` log likelihood. Both
-        the fit-time bin intensities and the local expected counts use this
-        function.
+        of magnitude. Without a threshold (an encoding model stored before
+        fits kept one, or a direct caller leaving ``log_occupancy_threshold``
+        as None) a ratio beyond the dtype's range overflows to ``inf``, a
+        ``-inf`` log likelihood. Both the fit-time bin intensities and the
+        local expected counts use this function.
     """
     # Difference first: two nearly equal large log densities subtract exactly,
     # whereas adding log(rate) to one of them first rounds at their magnitude.
@@ -616,10 +613,8 @@ def _log_occupancy_threshold(log_occupancy: jax.Array) -> float:
     (``resolved_occupancy``). The constant is shared on purpose, so both treat
     a position as unvisited below the same fraction of peak occupancy; a change
     to it changes GMM fits too. The maximum is taken at the bin centers, so
-    it depends on where the grid falls relative to the occupancy components:
-    in a 1-D simulation shifting the grid moved it by 0.04 nats at the default
-    ``gmm_reg_covar`` and by 0.6 nats at ``gmm_reg_covar=1e-2``, more for
-    sharper components.
+    it depends on where the grid falls relative to the occupancy components,
+    the more so the sharper they are (the smaller ``gmm_reg_covar``).
 
     Parameters
     ----------
