@@ -5136,10 +5136,12 @@ def fit_clusterless_probe_mixture_encoding_model(
             f"{COPIED_CONTACT_MIN_DISTANCE_UM:.0f} um apart carry the same signal "
             "(noise correlation above "
             f"{COPIED_CONTACT_MIN_CORRELATION} after removing the shank "
-            f"average): {'; '.join(copied_contacts)}. This usually means a "
-            "channel-map error or bridged contacts. If it is not fixed, the "
-            "mixture will treat the copy as real far-field structure of every "
-            "unit. Check the channel map, or drop one contact of each pair.",
+            f"average): {'; '.join(copied_contacts)}. Possible causes are a "
+            "channel-map error, bridged contacts, or pickup (such as line "
+            "noise) that only some of the contacts share. The mixture can "
+            "treat what the pair shares as real far-field structure of every "
+            "unit. Check the channel map and the listed contacts' signals; if "
+            "one contact of a pair is a copy of the other, drop one of them.",
             DataQualityWarning,
             stacklevel=user_stacklevel(),
         )

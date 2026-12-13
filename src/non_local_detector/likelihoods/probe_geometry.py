@@ -11,8 +11,8 @@ covariances into:
 - symmetric ZCA noise whitening ``Sigma_noise^{-1/2}``, which decorrelates
   channel noise without depending on channel ordering and preserves spatial
   locality;
-- a check for far-apart contacts that carry the same signal (a channel-map
-  error or bridged contacts), from the measured noise covariance.
+- a check for far-apart contacts that carry the same signal (for example a
+  channel-map error or bridged contacts), from the measured noise covariance.
 """
 
 from __future__ import annotations
@@ -279,9 +279,10 @@ def find_copied_contacts(
     """Find far-apart contacts whose noise is the same signal.
 
     Two contacts far apart on a shank should share little noise beyond what
-    every contact shares (the reference, common pickup). A pair that does
-    usually means a channel-map error or bridged contacts: one channel is a
-    copy of the other.
+    every contact shares (the reference, common pickup). A pair that does is
+    either one signal on two channels (a channel-map error, bridged contacts)
+    or pickup that only some of the contacts share, such as line noise. The
+    check does not tell these apart.
 
     The shank average is removed first, so what every contact shares does not
     count: ``R = P Sigma P^T`` with ``P = I - 1 w^T`` and weights ``w`` that sum
