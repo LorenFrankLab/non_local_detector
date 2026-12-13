@@ -60,13 +60,11 @@ def test_operators_satisfy_the_protocol(name):
     assert isinstance(operator, TransitionProducts)
 
 
-@pytest.mark.parametrize("name", ["stationary", "covariate", "block"])
+@pytest.mark.parametrize("name", ["stationary", "block"])
 def test_default_backward_and_pairs_is_backward_and_pair_products(name):
     """Operators without a fused form inherit the unfused pair of products."""
     operator = OPERATORS[name]()
-    weight = None if name == "stationary" else jnp.full((2, 2), 0.5)
-    if name == "block":
-        weight = jnp.ones((1, 1))
+    weight = None if name == "stationary" else jnp.ones((1, 1))
     n_bins = int(operator.forward(jnp.ones(N_BINS), weight).shape[0])
     rng = np.random.default_rng(4)
     values = jnp.asarray(rng.random(n_bins, dtype=np.float32))
@@ -77,6 +75,30 @@ def test_default_backward_and_pairs_is_backward_and_pair_products(name):
     np.testing.assert_array_equal(backward, operator.backward(values, weight))
     np.testing.assert_array_equal(
         pairs, operator.pair_products(filtered, values, weight)
+    )
+
+
+def test_covariate_backward_and_pairs_shares_the_backward_product():
+    """The fused form returns ``backward`` itself and the same pair terms.
+
+    The pair terms come from the backward product, ``f @ (C @ r)`` per state
+    pair instead of ``(f @ C) @ r``, so they match to rounding.
+    """
+    operator = OPERATORS["covariate"]()
+    rng = np.random.default_rng(4)
+    weight = jnp.asarray(rng.random((2, 2), dtype=np.float32))
+    values = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
+    filtered = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
+
+    backward, pairs = operator.backward_and_pairs(values, filtered, weight)
+
+    np.testing.assert_array_equal(backward, operator.backward(values, weight))
+    np.testing.assert_allclose(
+        pairs, operator.pair_products(filtered, values, weight), rtol=1e-6
+    )
+    # The pair terms are the step's joint mass split by discrete state pair.
+    np.testing.assert_allclose(
+        pairs.sum(), filtered @ operator.backward(values, weight), rtol=1e-6
     )
 
 

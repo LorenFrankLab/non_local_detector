@@ -1317,6 +1317,30 @@ class _CovariateTransition(TransitionOperator):
             per_source, (self.one_hot * ratio).T, precision=precision
         )
 
+    def backward_and_pairs(
+        self, values: jax.Array, filtered: jax.Array, weight: jax.Array | None
+    ) -> tuple[jax.Array, jax.Array]:
+        """``backward(values)`` and ``pair_products(filtered, values)`` together.
+
+        Both read ``C @ (values * (s == l))``, the continuous transition into
+        each discrete state ``l``, so the two cost one product with ``C``.
+
+        Returns
+        -------
+        backward : jax.Array, shape (n_state_bins,)
+        pairs : jax.Array, shape (n_states, n_states)
+        """
+        weight = _require_weight(weight)
+        precision = jax.lax.Precision.HIGHEST
+        per_target = jnp.matmul(
+            self.continuous, (self.one_hot * values).T, precision=precision
+        )
+        backward = jnp.sum(weight[self.state_ind, :] * per_target, axis=1)
+        pairs = weight * jnp.matmul(
+            self.one_hot * filtered, per_target, precision=precision
+        )
+        return backward, pairs
+
     def log(self) -> _LogCovariateTransition:
         """Log-domain twin for Viterbi."""
         return _LogCovariateTransition.create(
