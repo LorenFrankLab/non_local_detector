@@ -2285,104 +2285,94 @@ def _share_weighted(
     return gamma
 
 
-def _share_weighted_float64(
-    share_left: jax.Array,
-    share_right: jax.Array,
-    resp_left: jax.Array,
-    resp_right: jax.Array,
-) -> Any:
-    """``gamma_at(b)`` of ``_support_block_moments``, in float64.
-
-    Block ``b``'s responsibilities, float32 of shape (n_blocks, block,
-    n_components), weighted by the spikes' float64 shares, shape (n_blocks,
-    block): the host mark M-step's weighted responsibilities.
-    """
-
-    def gamma(b: jax.Array) -> jax.Array:
-        return share_left[b][:, None] * resp_left[b].astype(jnp.float64) + share_right[
-            b
-        ][:, None] * resp_right[b].astype(jnp.float64)
-
-    return gamma
-
-
-def _support_block_moments(
+def _add_block_support_sums(
+    sums: tuple[jax.Array, jax.Array, jax.Array],
     marks: jax.Array,
-    gamma_at: Any,
+    gamma: jax.Array,
     support_indices: jax.Array,
     support_mask: jax.Array,
-    mass: jax.Array,
-    n_filled: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    """Float64 sums of one electrode for the host mark M-step, two-pass.
+    reference: jax.Array,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Add one E-step block to the float64 sums of the host mark M-step.
 
-    What ``_mark_moments_from_sums`` needs beside the masses: each
-    component's weighted mark sums, and its weighted scatter on its own
-    channels about the mean those sums give. Call inside
-    ``_float64_context()``.
+    The sums are each component's weighted mark sums over all channels, and
+    on its own channels the weighted sums of its deviations from
+    ``reference`` and of their outer products, which ``_scatter_about_means``
+    turns into the scatter about the mean once every block is added. Call
+    inside ``_float64_context()``.
 
     Parameters
     ----------
-    marks : jax.Array, shape (n_blocks, block, n_channels)
-        float64 whitened marks of the electrode's E-step blocks.
-    gamma_at : callable
-        ``gamma_at(b)``: float64 share-weighted responsibilities of block
-        ``b``, shape (block, n_components); zero on padding rows.
+    sums : tuple of jax.Array
+        ``(first, deviation, scatter)`` so far: float64, shapes
+        (n_components, n_channels), (n_components, c_loc) and
+        (n_components, c_loc, c_loc).
+    marks : jax.Array, shape (block, n_channels)
+        float64 whitened marks of the block's rows.
+    gamma : jax.Array, shape (block, n_components)
+        float64 share-weighted responsibilities of the block's rows; zero on
+        padding rows.
     support_indices : jax.Array, shape (n_components, c_loc)
         int32 channels of each component's support.
     support_mask : jax.Array, shape (n_components, c_loc)
         Whether each support slot is a channel (False on padding).
-    mass : jax.Array, shape (n_components,)
-        float64 sums of the weighted responsibilities over the spikes.
-    n_filled : jax.Array, shape ()
-        int32 number of leading blocks holding spikes, at least
-        ``n_blocks // 2``; the sums skip the others, which add nothing.
+    reference : jax.Array, shape (n_components, c_loc)
+        float64 point on each component's support that the deviations are
+        taken from. Any point gives the same scatter about the mean; the
+        further it is from the mean, in units of the marks' spread there,
+        the more digits the shift costs (the means the block was scored
+        under cost none to speak of).
 
     Returns
     -------
-    first : jax.Array, shape (n_components, n_channels)
-        Weighted sums of the marks, over all channels.
-    scatter : jax.Array, shape (n_components, c_loc, c_loc)
-        Weighted sums of the outer products of each component's deviations
-        on its support from ``first / mass`` there; 0 on padding slots.
+    sums : tuple of jax.Array
+        ``(first, deviation, scatter)`` with the block added.
     """
-    dtype = jnp.float64
+    first, deviation, scatter = sums
     highest = jax.lax.Precision.HIGHEST
-    n_blocks, _, n_channels = marks.shape
-    n_components, c_loc = support_indices.shape
-
-    def over_filled_blocks(add_block: Any, initial: Any) -> Any:
-        _, sums = _filled_block_loop(
-            lambda b, sums: ((), add_block(b, sums)), n_blocks, n_filled, initial
-        )
-        return sums
-
-    first = over_filled_blocks(
-        lambda b, first: (
-            first + jnp.einsum("bk,bc->kc", gamma_at(b), marks[b], precision=highest)
-        ),
-        jnp.zeros((n_components, n_channels), dtype),
+    dev = (marks[:, support_indices] - reference[None]) * support_mask.astype(
+        marks.dtype
+    )[None]
+    weighted = gamma[:, :, None] * dev  # (block, n_components, c_loc)
+    # One float64 matrix product per component. A GPU does not fuse a
+    # broadcast product reduced over the block (as in ``_block_moments``)
+    # here: it would hold every spike's outer products and take longer.
+    return (
+        first + jnp.einsum("bk,bc->kc", gamma, marks, precision=highest),
+        deviation + jnp.sum(weighted, axis=0),
+        scatter + jnp.einsum("bkc,bkd->kcd", weighted, dev, precision=highest),
     )
-    # As the host: a component's mean on its support is its sum over its mass.
-    means = (
-        jnp.take_along_axis(first, support_indices, axis=1)
-        / jnp.maximum(mass, jnp.asarray(1e-300, dtype))[:, None]
-    )
-    mask = support_mask.astype(dtype)
 
-    def second_pass(b: jax.Array, scatter: jax.Array) -> jax.Array:
-        # Deviations from each component's own mean: no cancellation.
-        dev = (marks[b][:, support_indices] - means[None]) * mask[None]
-        weighted = gamma_at(b)[:, :, None] * dev  # (block, K, c_loc)
-        # One float64 matrix product per component. A GPU does not fuse
-        # ``_block_moments``'s broadcast product here: it would hold every
-        # spike's outer products and take longer.
-        return scatter + jnp.einsum("bkc,bkd->kcd", weighted, dev, precision=highest)
 
-    scatter = over_filled_blocks(
-        second_pass, jnp.zeros((n_components, c_loc, c_loc), dtype)
+def _scatter_about_means(
+    deviation: jax.Array, scatter: jax.Array, mass: jax.Array
+) -> jax.Array:
+    """Shift ``_add_block_support_sums``'s scatter from its reference to the mean.
+
+    Parameters
+    ----------
+    deviation : jax.Array, shape (n_components, c_loc)
+        float64 weighted sums of each component's deviations on its support
+        from the reference.
+    scatter : jax.Array, shape (n_components, c_loc, c_loc)
+        float64 weighted sums of those deviations' outer products.
+    mass : jax.Array, shape (n_components,)
+        float64 sums of the weights.
+
+    Returns
+    -------
+    scatter : jax.Array, shape (n_components, c_loc, c_loc)
+        The weighted sums of the outer products of the deviations from each
+        component's weighted mean on its support; 0 on padding slots.
+    """
+    # With d = m - c and the mean of d being D / n:
+    # sum w (d - D / n)(d - D / n)' = sum w d d' - D D' / n.
+    return (
+        scatter
+        - deviation[:, :, None]
+        * deviation[:, None, :]
+        / jnp.maximum(mass, jnp.asarray(1e-300, mass.dtype))[:, None, None]
     )
-    return first, scatter
 
 
 @jax.jit
@@ -2642,7 +2632,7 @@ def _mark_moments_from_sums(
     first : np.ndarray, shape (n_padded_components, n_channels)
         float64 share-weighted sums of the marks, over all channels.
     scatter : np.ndarray, shape (n_padded_components, c_loc, c_loc)
-        As ``_support_block_moments`` returns it.
+        As ``_scatter_about_means`` returns it.
 
     Returns
     -------
@@ -3352,17 +3342,20 @@ def _score_electrode(
     parameters: _BatchParameters,
     log_rates: jax.Array,
     layout: _CountLayout | None,
+    moment_marks: jax.Array | None = None,
     *,
     all_full_support: bool,
     full_rank: bool,
     tail_df: float | None,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Any]:
+) -> tuple[Any, Any, jax.Array, jax.Array, Any]:
     """Score one electrode's filled blocks (inside a jit).
 
     Scores the blocks (``_score_block``), skipping the empty ones
     (``_filled_block_loop``); with a count ``layout``, adds each block's
     float64 position-cell counts and masses as it is scored
-    (``_add_block_counts``).
+    (``_add_block_counts``), and with ``moment_marks`` too, its float64
+    mark sums (``_add_block_support_sums``) in place of keeping its
+    responsibilities.
 
     Parameters
     ----------
@@ -3374,6 +3367,9 @@ def _score_electrode(
         float32 log rate of each component in each position cell.
     layout : _CountLayout or None
         The electrode's count layout, ``n_blocks * block`` rows, or None.
+    moment_marks : jax.Array or None, shape (n_blocks, block, n_channels)
+        With a ``layout``: the electrode's float64 whitened marks in its
+        E-step blocks, where the host mark M-step's sums are wanted.
     all_full_support : bool
         Whether every component spans every channel.
     full_rank : bool
@@ -3388,25 +3384,32 @@ def _score_electrode(
     Returns
     -------
     resp_left, resp_right : jax.Array, shape (n_blocks, block, n_components)
-        float32 responsibilities.
+        float32 responsibilities; None with ``moment_marks``.
     log_likelihood : jax.Array, shape (n_blocks,)
         float32 share-weighted log intensity summed over each block's spikes.
     n_unscorable : jax.Array, shape ()
         Positive-share spikes without a finite log intensity.
     sums : tuple
         With a ``layout``, ``(cell_counts, mass)`` as ``_add_block_counts``
-        returns them; otherwise empty.
+        returns them, and with ``moment_marks`` then ``(first, deviation,
+        scatter)`` as ``_add_block_support_sums`` does, about the mixture's
+        means; otherwise empty.
     """
     terms = _scoring_terms(spikes, parameters, log_rates[None], full_rank=full_rank)
     n_cells, n_components = log_rates.shape
-    initial = (
-        ()
-        if layout is None
-        else (
+    initial: tuple[jax.Array, ...] = ()
+    if layout is not None:
+        initial = (
             jnp.zeros((n_cells + layout.run_cell.shape[1], n_components), jnp.float64),
             jnp.zeros(n_components, jnp.float64),
         )
-    )
+        if moment_marks is not None:
+            local_width = parameters.support_indices.shape[2]
+            initial += (
+                jnp.zeros((n_components, moment_marks.shape[2]), jnp.float64),
+                jnp.zeros((n_components, local_width), jnp.float64),
+                jnp.zeros((n_components, local_width, local_width), jnp.float64),
+            )
 
     def step(index: jax.Array, sums: Any) -> tuple[Any, Any]:
         resp_left, resp_right, log_likelihood, n_unscorable = _score_block(
@@ -3418,9 +3421,24 @@ def _score_electrode(
             full_rank=full_rank,
             tail_df=tail_df,
         )
-        if layout is not None:
-            sums = _add_block_counts(sums, resp_left, resp_right, layout, index)
-        return (resp_left, resp_right, log_likelihood, n_unscorable), sums
+        if layout is None:
+            return (resp_left, resp_right, log_likelihood, n_unscorable), sums
+        counts = _add_block_counts(sums[:2], resp_left, resp_right, layout, index)
+        if moment_marks is None:
+            return (resp_left, resp_right, log_likelihood, n_unscorable), counts
+        # The host mark M-step's weighted responsibilities, in float64.
+        gamma = layout.share_left[index][:, None] * resp_left.astype(
+            jnp.float64
+        ) + layout.share_right[index][:, None] * resp_right.astype(jnp.float64)
+        moments = _add_block_support_sums(
+            sums[2:],
+            moment_marks[index],
+            gamma,
+            parameters.support_indices[0],
+            parameters.support_mask[0],
+            parameters.means[0],
+        )
+        return (None, None, log_likelihood, n_unscorable), (*counts, *moments)
 
     (resp_left, resp_right, log_likelihood, n_unscorable), sums = _filled_block_loop(
         step, spikes.marks.shape[0], spikes.n_filled, initial
@@ -3453,11 +3471,12 @@ def _electrode_e_step(
     With a count ``layout`` it returns the M-step's statistics in place of
     the responsibilities, which stay in the call: the float64 position-cell
     counts and masses, added block by block as the blocks are scored, and
-    the two-pass mark moments. Those are the device mark M-step's
-    (``_block_moments``), or, given the electrode's float64 whitened marks
-    in its E-step blocks (``moment_marks``, shape (n_blocks, block,
-    n_channels)), the host mark M-step's float64 sums
-    (``_support_block_moments``).
+    the mark moments. Those are the device mark M-step's, in two more passes
+    over the responsibilities (``_block_moments``), or, given the
+    electrode's float64 whitened marks in its E-step blocks
+    (``moment_marks``, shape (n_blocks, block, n_channels)), the host mark
+    M-step's float64 sums, added in the same pass
+    (``_add_block_support_sums``, ``_scatter_about_means``).
 
     Returns
     -------
@@ -3475,20 +3494,23 @@ def _electrode_e_step(
         over the spikes.
     moments : tuple of jax.Array
         With a ``layout``: as ``_block_moments`` returns them, or with
-        ``moment_marks`` as ``_support_block_moments`` does.
+        ``moment_marks`` each component's float64 mark sums, shape
+        (n_components, n_channels), and scatter on its support about the
+        mean they give, shape (n_components, c_loc, c_loc).
     """
     resp_left, resp_right, log_likelihood, n_unscorable, sums = _score_electrode(
         spikes,
         parameters,
         log_rates,
         layout,
+        moment_marks,
         all_full_support=all_full_support,
         full_rank=full_rank,
         tail_df=tail_df,
     )
     if layout is None:
         return log_likelihood, n_unscorable, resp_left, resp_right
-    counts, mass = sums
+    counts, mass = sums[:2]
     n_cells, n_components = log_rates.shape
     moments: tuple[jax.Array, ...]
     if moment_marks is None:
@@ -3499,16 +3521,8 @@ def _electrode_e_step(
             spikes.n_filled,
         )
     else:
-        moments = _support_block_moments(
-            moment_marks,
-            _share_weighted_float64(
-                layout.share_left, layout.share_right, resp_left, resp_right
-            ),
-            parameters.support_indices[0],
-            parameters.support_mask[0],
-            mass,
-            spikes.n_filled,
-        )
+        first, deviation, scatter = sums[2:]
+        moments = (first, _scatter_about_means(deviation, scatter, mass))
     return log_likelihood, n_unscorable, counts[:n_cells], mass, moments
 
 
@@ -3541,7 +3555,7 @@ class _ElectrodeStatistics(NamedTuple):
     cell_counts: np.ndarray | jax.Array  # (n_cells, n_components) float64
     mass: np.ndarray | jax.Array  # (n_components,) float64
     # As _block_moments returns them for the device mark M-step, or as
-    # _support_block_moments does for the host's; None on the host
+    # the float64 mark sums and scatter for the host's; None on the host
     moments: tuple[jax.Array, ...] | None
     # (n_spikes, n_components) left and right responsibilities
     responsibilities: tuple[np.ndarray, np.ndarray] | None

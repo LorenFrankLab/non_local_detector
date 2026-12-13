@@ -1412,7 +1412,15 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
 
 
 def _support_sums_from_responsibilities(
-    marks, left_share, right_share, resp_left, resp_right, mixture, n_components, block
+    marks,
+    left_share,
+    right_share,
+    resp_left,
+    resp_right,
+    mixture,
+    n_components,
+    block,
+    reference=None,
 ):
     """The mark M-step's device sums of one electrode from given responsibilities.
 
@@ -1420,15 +1428,18 @@ def _support_sums_from_responsibilities(
     number of blocks, the last ones empty), ``resp_left`` and ``resp_right``,
     shape (n_spikes, n_mixture_components), as float32 blocks with
     ``n_components`` columns, and the supports padded to ``n_components``
-    components as ``_batch_parameters`` pads them. Returns the float64 mass
-    and ``_support_block_moments``'s sums, on the host.
+    components as ``_batch_parameters`` pads them. Each block is added with
+    ``_add_block_support_sums`` about ``reference`` (the mixture's means, as
+    in the fit, unless given), shape (n_mixture_components, local_width).
+    Returns the float64 mass, the mark sums and the scatter about the new
+    means (``_scatter_about_means``), on the host.
     """
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _add_block_support_sums,
         _float64_context,
-        _share_weighted_float64,
-        _support_block_moments,
+        _scatter_about_means,
     )
 
     n_spikes = len(marks)
@@ -1449,21 +1460,38 @@ def _support_sums_from_responsibilities(
     support_mask = np.concatenate(
         [mixture.support_mask, np.ones((n_padding, c_loc), dtype=bool)]
     )
+    reference = np.concatenate(
+        [
+            mixture.means if reference is None else reference,
+            np.zeros((n_padding, c_loc)),
+        ]
+    )
     mass = np.zeros(n_components)
     mass[: mixture.n_components] = left_share @ resp_left.astype(
         np.float64
     ) + right_share @ resp_right.astype(np.float64)
 
     @jax.jit
-    def sums(marks, share_left, share_right, left, right, indices, mask, mass, filled):
-        return _support_block_moments(
-            marks,
-            _share_weighted_float64(share_left, share_right, left, right),
-            indices,
-            mask,
-            mass,
-            filled,
+    def sums(marks, share_left, share_right, left, right, indices, mask, mass, about):
+        def add_block(sums, b):
+            gamma = share_left[b][:, None] * left[b].astype(jnp.float64) + share_right[
+                b
+            ][:, None] * right[b].astype(jnp.float64)
+            return (
+                _add_block_support_sums(sums, marks[b], gamma, indices, mask, about),
+                None,
+            )
+
+        (first, deviation, scatter), _ = jax.lax.scan(
+            add_block,
+            (
+                jnp.zeros((n_components, marks.shape[2]), jnp.float64),
+                jnp.zeros((n_components, c_loc), jnp.float64),
+                jnp.zeros((n_components, c_loc, c_loc), jnp.float64),
+            ),
+            jnp.arange(n_blocks),
         )
+        return first, _scatter_about_means(deviation, scatter, mass)
 
     with _float64_context():
         first, scatter = jax.device_get(
@@ -1476,7 +1504,7 @@ def _support_sums_from_responsibilities(
                 jnp.asarray(support_indices, dtype=jnp.int32),
                 jnp.asarray(support_mask),
                 jnp.asarray(mass, dtype=jnp.float64),
-                jnp.asarray(n_filled, dtype=jnp.int32),
+                jnp.asarray(reference, dtype=jnp.float64),
             )
         )
     return mass, first, scatter
@@ -1529,7 +1557,9 @@ def test_mark_m_step_from_device_sums_matches_the_host(
     basis[~support_mask] = 0.0
     previous = ProbeMarkMixture(
         weights=np.full(n_comp, 1.0 / n_comp),
-        means=np.where(support_mask, rng.normal(4.0, 2.0, (n_comp, c_loc)), 0.0),
+        # Within the marks' spread of them, as a fit's means are: the device
+        # takes its scatter about these and shifts it to the new means.
+        means=np.where(support_mask, rng.normal(300.0, 2.0, (n_comp, c_loc)), 0.0),
         basis=basis,
         basis_variances=np.full((n_comp, rank), 2.0),
         support_indices=support_indices,
@@ -1599,6 +1629,84 @@ def test_mark_m_step_from_device_sums_matches_the_host(
     )
     if supports == "local":
         assert not np.allclose(expected.background_mean, previous.background_mean)
+
+
+def test_device_scatter_is_about_the_new_means_whatever_its_reference():
+    """The E-step adds each block's scatter about a reference fixed before
+    the pass (in the fit, the means the spikes were scored under) and shifts
+    it to the means the sums give afterwards. The result is the scatter
+    about the new means: equal to a direct float64 sum, whether the
+    reference is the new means themselves, nearby means, or far from the
+    marks (where the shift is large and loses the most digits)."""
+    rng = np.random.default_rng(3)
+    n_spikes, n_ch = 600, 5
+    support_indices = np.array([[0, 1, 2], [2, 3, 4], [4, 0, 1]], dtype=np.int32)
+    support_mask = np.array([[True] * 3, [True] * 3, [True, True, False]])
+    n_comp, c_loc = support_indices.shape
+    mixture = ProbeMarkMixture(
+        weights=np.full(n_comp, 1.0 / n_comp),
+        means=np.zeros((n_comp, c_loc)),
+        basis=np.tile(np.eye(c_loc), (n_comp, 1, 1)),
+        basis_variances=np.ones((n_comp, c_loc)),
+        support_indices=support_indices,
+        support_mask=support_mask,
+        noise_variance=np.ones(n_ch),
+        background_mean=np.zeros(n_ch),
+        noise_whitener=np.eye(n_ch),
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=support_indices[:, 0].copy(),
+    )
+    marks = rng.normal(50.0, 3.0, size=(n_spikes, n_ch))
+    resp_left, resp_right = (
+        rng.dirichlet(np.ones(n_comp + 1), size=n_spikes)[:, :n_comp].astype(np.float32)
+        for _ in range(2)
+    )
+    left_share = rng.uniform(0.0, 1.0, n_spikes)
+    right_share = rng.uniform(0.0, 1.0, n_spikes)
+
+    gamma = left_share[:, None] * resp_left + right_share[:, None] * resp_right
+    mass = gamma.sum(axis=0)
+    new_means = np.zeros((n_comp, c_loc))
+    expected = np.zeros((n_comp, c_loc, c_loc))
+    for k in range(n_comp):
+        local = marks[:, support_indices[k]]
+        new_means[k] = gamma[:, k] @ local / mass[k] * support_mask[k]
+        dev = (local - new_means[k]) * support_mask[k]
+        expected[k] = (gamma[:, k, None] * dev).T @ dev
+
+    references = {
+        "the new means": (new_means, 1e-13),
+        "nearby means": (new_means + rng.normal(0.0, 1.0, new_means.shape), 1e-13),
+        # 50 units away with a spread of 3: the shift is about 300 times the
+        # scatter, so about 2.5 of float64's 16 digits go.
+        "far from the marks": (np.zeros_like(new_means), 1e-11),
+    }
+    for name, (reference, rtol) in references.items():
+        got_mass, first, scatter = _support_sums_from_responsibilities(
+            marks,
+            left_share,
+            right_share,
+            resp_left,
+            resp_right,
+            mixture,
+            n_components=4,
+            block=128,
+            reference=reference * support_mask,
+        )
+        np.testing.assert_allclose(got_mass[:n_comp], mass, rtol=1e-13, err_msg=name)
+        np.testing.assert_allclose(first[:n_comp], gamma.T @ marks, rtol=1e-13)
+        np.testing.assert_allclose(
+            scatter[:n_comp],
+            expected,
+            rtol=rtol,
+            atol=rtol * np.abs(expected).max(),
+            err_msg=name,
+        )
+        # The padding slot of the last component, and the padding component.
+        np.testing.assert_array_equal(scatter[2, 2], 0.0)
+        np.testing.assert_array_equal(scatter[2, :, 2], 0.0)
+        np.testing.assert_array_equal(scatter[3], 0.0)
 
 
 def _fit_local_support_probe(mixed=False, **options):
