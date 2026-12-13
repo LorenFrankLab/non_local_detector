@@ -735,18 +735,26 @@ def _scan_rows(
 
     # The leftover rows are the first in scan order: the first rows, or the
     # last in reverse. The full trips cover the rest.
-    state = run_rows(carry, outputs, n_trips * unroll if reverse else 0, n_leftover)
-
-    def trip(state: tuple[Any, Any], start: jax.Array) -> tuple[tuple[Any, Any], None]:
-        return run_rows(*state, start, unroll), None
-
-    # A scan over the trips with the outputs carried, not a while_loop: the
-    # same loop once compiled, and reverse-differentiable.
-    first_trip_row = 0 if reverse else n_leftover
-    state, _ = jax.lax.scan(
-        trip, state, first_trip_row + unroll * jnp.arange(n_trips), reverse=reverse
+    carry, outputs = run_rows(
+        carry, outputs, n_trips * unroll if reverse else 0, n_leftover
     )
-    return state
+
+    def trip(
+        state: tuple[jax.Array, Any, Any], _: None
+    ) -> tuple[tuple[jax.Array, Any, Any], None]:
+        start, carry, outputs = state
+        carry, outputs = run_rows(carry, outputs, start, unroll)
+        return (start + stride, carry, outputs), None
+
+    # A scan over the trips, not a while_loop, which is not
+    # reverse-differentiable. The start row is carried with the outputs:
+    # scanned over, it would be read from an array on every trip.
+    stride = -unroll if reverse else unroll
+    first_start = (n_trips - 1) * unroll if reverse else n_leftover
+    (_, carry, outputs), _ = jax.lax.scan(
+        trip, (jnp.int32(first_start), carry, outputs), None, length=n_trips
+    )
+    return carry, outputs
 
 
 ## Transition operators and the shared passes ##
