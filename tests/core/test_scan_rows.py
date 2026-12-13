@@ -1,0 +1,169 @@
+"""The unrolled scan of the dense passes writes its leftover rows in place."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from non_local_detector import core
+
+N_BINS = 5
+
+
+def _step(carry, row):
+    """A step with the filter's structure: tuple carry, None among the leaves.
+
+    Integer arithmetic, so the outputs do not depend on how the step is
+    compiled, only on the order of the rows.
+    """
+    total, state = carry
+    values, weight, index = row
+    assert weight is None
+    state = (3 * state + values + index) % 1009
+    return (total + state.sum(), state), (state, None, state.max())
+
+
+def _inputs(n_rows):
+    values = np.random.default_rng(0).integers(0, 1009, size=(n_rows, N_BINS))
+    # The carried total starts as a Python float, as the filter's evidence does.
+    return (0.0, jnp.zeros(N_BINS, jnp.int32)), (
+        jnp.asarray(values, jnp.int32),
+        None,
+        jnp.arange(n_rows, dtype=jnp.int32),
+    )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "n_rows", [1, 7, 8, 9, 15, 16, 17, 31], ids=lambda n: f"{n}-rows"
+)
+def test_matches_lax_scan(n_rows, reverse):
+    """Same carry and stacked outputs as ``lax.scan`` at the same unroll."""
+    init, xs = _inputs(n_rows)
+    expected = jax.lax.scan(
+        _step, init, xs, reverse=reverse, unroll=core._HMM_SCAN_UNROLL
+    )
+    actual = core._scan_rows(_step, init, xs, reverse=reverse)
+
+    assert jax.tree.structure(actual) == jax.tree.structure(expected)
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == e.dtype
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
+
+
+def _smooth_step(carry, row):
+    """A differentiable step with a carried total and two per-row outputs."""
+    total, state = carry
+    values, scale = row
+    state = jnp.tanh(state + values) * scale
+    return (total + state.sum(), state), (state, state.max())
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [9, 17, 31], ids=lambda n: f"{n}-rows")
+def test_reverse_mode_gradient_matches_lax_scan(n_rows, reverse):
+    """The leftover-row path is reverse-differentiable, like ``lax.scan``."""
+    rng = np.random.default_rng(0)
+    values = jnp.asarray(rng.normal(size=(n_rows, N_BINS)), jnp.float32)
+    scale = jnp.asarray(1 + rng.random(n_rows), jnp.float32)
+
+    def loss(scan, values, scale):
+        (total, state), (states, peaks) = scan(
+            _smooth_step, (0.0, jnp.zeros(N_BINS, jnp.float32)), (values, scale)
+        )
+        return total + state.sum() + (states**2).sum() + peaks.sum()
+
+    def lax_scan(step, init, xs):
+        return jax.lax.scan(
+            step, init, xs, reverse=reverse, unroll=core._HMM_SCAN_UNROLL
+        )
+
+    def scan_rows(step, init, xs):
+        return core._scan_rows(step, init, xs, reverse=reverse)
+
+    expected = jax.grad(lambda *args: loss(lax_scan, *args), argnums=(0, 1))(
+        values, scale
+    )
+    actual = jax.grad(lambda *args: loss(scan_rows, *args), argnums=(0, 1))(
+        values, scale
+    )
+    for a, e in zip(actual, expected, strict=True):
+        # Float32 sums of the same terms in another order: equal to rounding
+        # at the gradient's scale, not entry by entry.
+        scale_of_gradient = float(np.abs(np.asarray(e)).max())
+        np.testing.assert_allclose(
+            np.asarray(a), np.asarray(e), rtol=0, atol=1e-5 * scale_of_gradient
+        )
+
+
+@pytest.mark.parametrize("n_rows", [8, 17], ids=lambda n: f"{n}-rows")
+def test_filter_evidence_gradient_is_the_smoothed_posterior(n_rows):
+    """``d log Z / d ll[t, s] = p(s_t = s | y)`` on a row count with leftovers.
+
+    Reverse-mode differentiation through the whole filter, checked against
+    the smoother, which shares none of the differentiation machinery.
+    """
+    rng = np.random.default_rng(1)
+    n_bins = 6
+    transition = rng.random((n_bins, n_bins)).astype(np.float32)
+    transition /= transition.sum(axis=1, keepdims=True)
+    initial = jnp.full(n_bins, 1 / n_bins, jnp.float32)
+    log_likelihoods = jnp.asarray(rng.normal(size=(n_rows, n_bins)), jnp.float32)
+
+    gradient = jax.grad(lambda ll: core._filter_jit(initial, transition, ll)[0][0])(
+        log_likelihoods
+    )
+
+    _, (filtered, _, _) = core._filter_jit(initial, transition, log_likelihoods)
+    smoothed = core._smoother_jit(transition, filtered)
+    np.testing.assert_allclose(
+        np.asarray(gradient), np.asarray(smoothed), rtol=0, atol=1e-5
+    )
+
+
+def _filter_workspace(n_rows: int) -> int:
+    """Compiled workspace, in bytes, of the filter over ``n_rows`` rows."""
+    n_bins = 64
+    compiled = (
+        core._filter_jit.lower(
+            initial_distribution=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
+            transition_matrix=jax.ShapeDtypeStruct((n_bins, n_bins), jnp.float32),
+            log_likelihoods=jax.ShapeDtypeStruct((n_rows, n_bins), jnp.float32),
+        )
+        .compile()
+        .memory_analysis()
+    )
+    return int(compiled.temp_size_in_bytes)
+
+
+def _smoother_workspace(n_rows: int) -> int:
+    """Compiled workspace, in bytes, of the smoother over ``n_rows`` rows."""
+    n_bins = 64
+    compiled = (
+        core._smoother_jit.lower(
+            transition_matrix=jax.ShapeDtypeStruct((n_bins, n_bins), jnp.float32),
+            filtered_probs=jax.ShapeDtypeStruct((n_rows, n_bins), jnp.float32),
+            initial=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
+            ind=jax.ShapeDtypeStruct((n_rows,), jnp.int32),
+            n_time=n_rows,
+        )
+        .compile()
+        .memory_analysis()
+    )
+    return int(compiled.temp_size_in_bytes)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("workspace", [_filter_workspace, _smoother_workspace])
+def test_leftover_rows_do_not_copy_the_outputs(workspace):
+    """A row count off a multiple of the unroll costs no posterior-sized copy.
+
+    ``lax.scan`` concatenates its leftover rows onto the stacked outputs: one
+    more (n_rows, n_state_bins) array of workspace per pass, two in the
+    smoother, whose two branches each hold one.
+    """
+    n_rows = 16_384
+    assert n_rows % core._HMM_SCAN_UNROLL == 0
+    posterior_bytes = n_rows * 64 * 4
+    extra = workspace(n_rows + 1) - workspace(n_rows)
+    assert extra < 0.25 * posterior_bytes, f"{extra / posterior_bytes:.2f} posteriors"

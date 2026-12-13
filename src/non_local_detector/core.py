@@ -659,6 +659,96 @@ def _ratio_exponent(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
 _HMM_SCAN_UNROLL = 8
 
 
+def _scan_rows(
+    step: Callable[[Any, Any], tuple[Any, Any]],
+    init: Any,
+    xs: Any,
+    *,
+    reverse: bool = False,
+) -> tuple[Any, Any]:
+    """``lax.scan`` over rows, unrolled, without a copy for the leftover rows.
+
+    ``jax.lax.scan(step, init, xs, reverse=reverse, unroll=_HMM_SCAN_UNROLL)``
+    runs the rows left over after its last full trip outside the loop and
+    concatenates their outputs onto the stacked outputs: a copy of every
+    per-row output whenever the row count is not a multiple of the unroll.
+    Here the outputs are allocated at their full length and every trip is
+    written into them. The leftover rows are the first to run, not the last,
+    so that XLA writes them as it allocates the outputs (one ``pad``) instead
+    of copying the loop's result to update it.
+
+    The steps run in row order (reversed with ``reverse``), as in
+    ``lax.scan``; floating-point results can differ from it in the last
+    place, as they do between unrolls, because the step is compiled in a
+    different program.
+
+    Parameters
+    ----------
+    step : callable
+        ``step(carry, row) -> (carry, output)``, as for ``lax.scan``.
+    init : pytree
+        Initial carry. Its leaves take the dtypes of the carry ``step``
+        returns, so a Python scalar may start a carried array total.
+    xs : pytree of arrays, each with a leading (n_rows,) axis
+        Per-row inputs; ``None`` leaves are passed through.
+    reverse : bool, optional
+        Run from the last row to the first.
+
+    Returns
+    -------
+    carry : pytree
+        The carry after the last step.
+    outputs : pytree of arrays, each with a leading (n_rows,) axis
+        The per-row outputs, in row order.
+    """
+    unroll = _HMM_SCAN_UNROLL
+    n_rows = jax.tree_util.tree_leaves(xs)[0].shape[0]
+    n_trips, n_leftover = divmod(n_rows, unroll)
+    if n_leftover == 0 or n_trips == 0:
+        return jax.lax.scan(step, init, xs, reverse=reverse, unroll=unroll)
+
+    tree_map = jax.tree_util.tree_map
+    # Abstractly, so that reading the first row adds nothing to the program.
+    carry_type, output_type = jax.eval_shape(
+        lambda carry, xs: step(carry, tree_map(lambda x: x[0], xs)), init, xs
+    )
+    carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), init, carry_type)
+    outputs = tree_map(lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type)
+
+    def run_rows(carry: Any, outputs: Any, start: Any, n: int) -> tuple[Any, Any]:
+        """Step through rows ``start`` to ``start + n`` and store their outputs."""
+        block = tree_map(lambda x: jax.lax.dynamic_slice_in_dim(x, start, n), xs)
+        rows = []
+        for k in reversed(range(n)) if reverse else range(n):
+            carry, row = step(carry, tree_map(lambda x, k=k: x[k], block))
+            rows.append(row)
+        if reverse:
+            rows.reverse()
+        outputs = tree_map(
+            lambda out, *rows: jax.lax.dynamic_update_slice_in_dim(
+                out, jnp.stack(rows), start, axis=0
+            ),
+            outputs,
+            *rows,
+        )
+        return carry, outputs
+
+    # The leftover rows are the first in scan order: the first rows, or the
+    # last in reverse. The full trips cover the rest.
+    state = run_rows(carry, outputs, n_trips * unroll if reverse else 0, n_leftover)
+
+    def trip(state: tuple[Any, Any], start: jax.Array) -> tuple[tuple[Any, Any], None]:
+        return run_rows(*state, start, unroll), None
+
+    # A scan over the trips with the outputs carried, not a while_loop: the
+    # same loop once compiled, and reverse-differentiable.
+    first_trip_row = 0 if reverse else n_leftover
+    state, _ = jax.lax.scan(
+        trip, state, first_trip_row + unroll * jnp.arange(n_trips), reverse=reverse
+    )
+    return state
+
+
 ## Transition operators and the shared passes ##
 # Every HMM pass (filter, smoother, Viterbi) has one scan body below. The
 # transition model enters only through an operator: the filter and smoother
@@ -1164,12 +1254,7 @@ def _filter_scan(
             out = increment if keep_increments else None
         return (total + increment, operator.forward(filtered, weight)), out
 
-    return jax.lax.scan(
-        step,
-        (evidence, initial),  # type: ignore[arg-type]  # carry may start as a Python float
-        (log_likelihoods, weights),
-        unroll=_HMM_SCAN_UNROLL,
-    )
+    return _scan_rows(step, (evidence, initial), (log_likelihoods, weights))
 
 
 def _smoother_scan(
@@ -1262,13 +1347,7 @@ def _smoother_scan(
             pairs = jnp.where(row < n_time - 1, pairs, 0)
             return smoothed, (smoothed, pairs)
 
-        return jax.lax.scan(
-            step,
-            next_smoothed,  # type: ignore[arg-type]  # NumPy input is converted
-            (filtered, weights, rows),
-            reverse=True,
-            unroll=_HMM_SCAN_UNROLL,
-        )
+        return _scan_rows(step, next_smoothed, (filtered, weights, rows), reverse=True)
 
     result = scan(scaled=False)
     smoothed_rows = result[1][0] if pair_statistics else result[1]
