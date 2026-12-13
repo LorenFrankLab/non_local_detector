@@ -339,6 +339,57 @@ def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
         assert float(args[6]) == pytest.approx(1e-4 * 0.5 * n)
 
 
+@pytest.mark.parametrize(
+    ("n_spikes", "max_spikes", "expected_rows"),
+    [
+        # Up to the shared count, every fit has the rows of a fit at it.
+        (150, 20_000, 20_480),
+        (3_000, 20_000, 20_480),
+        # A lower cap is the shared count: no fit can have more spikes.
+        (150, 1_000, 1_024),
+        # A higher cap does not pad small fits beyond the shared count, and
+        # larger fits keep their own padded size.
+        (150, 1_000_000, 20_480),
+        (25_000, 1_000_000, 28_672),
+    ],
+)
+def test_fits_up_to_the_shared_spike_count_have_one_padded_size(
+    monkeypatch, n_spikes, max_spikes, expected_rows
+):
+    """The compiled fit depends on the padded spike count, so fits of
+    different sizes (the tiles of a probe shank, the folds of a session)
+    share it only if they are padded to one size."""
+    calls = _capture_variational_fits(monkeypatch)
+    rng = np.random.default_rng(5)
+    marks = rng.standard_normal((n_spikes, 2))
+    fit_mark_mixture(marks, np.ones(n_spikes), n_components=2, max_spikes=max_spikes)
+    ((args, _, _),) = calls
+    assert args[0].shape == (expected_rows, 2)
+    # Padding rows carry no weight.
+    np.testing.assert_array_equal(np.asarray(args[1])[n_spikes:], 0.0)
+
+
+def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding():
+    """A cap equal to the spike count pads the fit to its own size; the default
+    cap pads it to the shared size. The spikes and labels are the same."""
+    rng = np.random.default_rng(6)
+    marks = np.concatenate(
+        [center + MARK_STD * rng.standard_normal((400, 4)) for center in (0.0, 60.0)]
+    )
+    weights = rng.uniform(0.5, 1.5, len(marks))
+    own_size = fit_mark_mixture(marks, weights, n_components=8, max_spikes=len(marks))
+    shared_size = fit_mark_mixture(marks, weights, n_components=8)
+    assert own_size.n_components == shared_size.n_components
+    np.testing.assert_allclose(shared_size.weights, own_size.weights, rtol=1e-9)
+    np.testing.assert_allclose(shared_size.means, own_size.means, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(
+        shared_size.precisions_cholesky,
+        own_size.precisions_cholesky,
+        rtol=1e-8,
+        atol=1e-10,
+    )
+
+
 @pytest.mark.filterwarnings("ignore:The mark mixture fit did not converge")
 def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
     """Convergence uses the variational bound of the weighted spikes: with integer

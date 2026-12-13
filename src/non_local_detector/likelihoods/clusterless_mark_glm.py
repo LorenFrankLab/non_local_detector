@@ -147,6 +147,12 @@ __all__ = [
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
 
+# Mixture fits of up to this many spikes are padded to one spike count, so the
+# compiled variational fit depends on the mark dimension and the component
+# count but not on how many spikes an electrode, a probe tile or a fold has.
+# The default ``max_spikes``, so by default every fit has that count.
+_SHARED_FIT_SPIKES = 20_000
+
 # Spikes whose mark responsibilities are held at once while soft counts are
 # summed into position cells.
 _SOFT_COUNT_BLOCK = 32768
@@ -663,6 +669,12 @@ def fit_mark_mixture(
     ``n_features (n_features + 1) / 2`` floats per spike during the fit; the
     mixtures agree with scikit-learn's to float rounding. The k-means labels
     come from scikit-learn, so the starting point is scikit-learn's.
+
+    Fits of up to 20,000 spikes (``max_spikes``, if it is lower) are padded
+    with zero-weight spikes to one spike count, which changes the mixture
+    only by float rounding. The fit is compiled per spike count, mark
+    dimension and component count, so fits that differ only in their number
+    of spikes then share one compiled fit.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -702,8 +714,9 @@ def fit_mark_mixture(
         ) + reg_covar * np.eye(n_features)
     else:
         covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
-    # Zero-weight padding rows let fits of similar size share a compiled fit.
-    n_padded = padded_sample_count(n_spikes)
+    # Zero-weight padding rows let fits share a compiled fit: every fit of up
+    # to the shared spike count (the cap, if it is lower) has the same rows.
+    n_padded = padded_sample_count(max(n_spikes, min(max_spikes, _SHARED_FIT_SPIKES)))
     with _accelerator_turn(), _float64_context():
         fit = _fit_variational_mixture(
             jnp.asarray(pad_rows(marks - mean_prior, n_padded)),
