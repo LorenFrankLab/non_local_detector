@@ -83,6 +83,7 @@ from non_local_detector.likelihoods._mark_stationarity import (
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
+    DEFAULT_MARK_FIT_MAX_SPIKES,
     MarkMixture,
     _accelerator_turn,
     _map_in_threads,
@@ -5113,7 +5114,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     n_mark_components: int = 64,
     mark_weight_concentration: float | None = None,
     mark_reg_covar: float = DEFAULT_GMM_REG_COVAR,
-    mark_fit_max_spikes: int = 20_000,
+    mark_fit_max_spikes: int = DEFAULT_MARK_FIT_MAX_SPIKES,
     mark_max_iter: int = 500,
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,
