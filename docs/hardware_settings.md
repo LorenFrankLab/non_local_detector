@@ -240,16 +240,49 @@ distances would also take roughly 50 minutes (extrapolated).
 
 ## Precision
 
-The detectors filter and smooth in float32 whether or not JAX's 64-bit mode
-(`jax_enable_x64`) is on, and every number on this page used float32. Turning
-the mode on does not switch inference to float64: the posteriors and state
-probabilities stay float32, and only some likelihood intermediates are computed
-in float64 before they are rounded to float32, so results can change in the
-last float32 digit (about 1e-7 relative). The discrete-transition M-step runs in
-float64 either way. To run the HMM passes themselves in float64, call the
-drivers in `non_local_detector.core` with `dtype=np.float64`, which needs 64-bit
-mode, doubles each (time bins × state bins) array, and runs many times slower on
-most GPUs other than data-center cards like the A100.
+Likelihoods, posteriors and state probabilities are float32 whether or not
+JAX's 64-bit mode (`jax_enable_x64`) is on, and every number on this page used
+float32 passes. Turning the mode on does not change that: only some likelihood
+intermediates are computed in float64 before they are rounded to float32, so
+results can change in the last float32 digit (about 1e-7 relative). The
+discrete-transition M-step runs in float64 either way.
+
+The filter and smoother choose their own working precision from the model's
+transitions:
+
+- **float32** when the transitions guarantee every state bin a share of every
+  other state bin's probability within two time bins (at least about 1e-31,
+  counting for each pair of discrete states the smallest transition
+  probability between their bins): any model with a state entered and left
+  through uniform transitions, so every detector and classifier class with its
+  default transitions.
+- **float64** when they do not: a model whose only movement is a random walk
+  (the decoders' default) or an identity transition, on a track too long for
+  one step of that walk to cross.
+
+The reason is range, not rounding. The passes hold probabilities scaled so
+that each time bin's largest is near one, and float32 turns a probability
+below about 1e-38 of that into zero. A zero bin gets probability back only
+through the transitions. A uniform or fragmented state returns some to every
+bin at once. A random walk returns it only from neighbouring bins, so a bin
+far from the animal stays at zero, and when the spikes then favour that
+position (a replay, or the animal reappearing elsewhere after a gap) the
+float32 posterior cannot move there: it stays behind for tens to thousands of
+time bins. Float64 keeps probabilities down to about 1e-308 and follows.
+
+For a model that needs float64, the passes switch JAX's 64-bit mode on for
+their own duration, in the calling thread. The likelihood is still computed
+in float32, and the results are rounded to float32 as they are returned or
+written to a result store. While the passes run, their (time bins × state
+bins) arrays are float64, twice the size of the float32 ones this page's
+memory figures assume, and the checkpointed driver's default `chunk_size`
+halves to keep a chunk's size. Float64 arithmetic is also many times slower
+than float32 on most GPUs other than data-center cards like the A100.
+
+The choice is made from the fitted transitions each time the passes run. If
+EM drives the discrete transitions into and out of a model's uniform states
+to nearly zero (around 1e-14 or less), that model's later passes run in
+float64 too.
 
 ## Where the numbers come from
 
