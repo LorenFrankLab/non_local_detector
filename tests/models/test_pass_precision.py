@@ -1,0 +1,210 @@
+"""The filter and smoother keep the posterior's tails a later bin depends on.
+
+With a random walk as the only movement, a bin far from the animal is reached
+only through its neighbours, so its probability falls far below float32's
+smallest number between visits. A replay that then favours that bin has to
+find the probability still there.
+"""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from non_local_detector import ContFragSortedSpikesClassifier, SortedSpikesDecoder
+from non_local_detector.core import accepts_row_slice, row_slice_aware
+from non_local_detector.models._pass_precision import pass_dtype, working_precision
+from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
+from tests.models._detector_reference import forward_backward
+
+SAMPLING_FREQUENCY = 500
+
+
+@pytest.fixture(scope="module")
+def replay_recording():
+    """A simulated recording and 1.4 s of decode bins holding its first replay."""
+    _, position, spike_times, time, event_times, _, is_event, _ = make_simulated_data(
+        sampling_frequency=SAMPLING_FREQUENCY, n_neurons=100, seed=0
+    )
+    start = event_times[0, 0] - 0.7
+    time_edges = start + np.arange(701) / SAMPLING_FREQUENCY
+    assert time_edges[-1] > event_times[0, 1]
+    return time, position, spike_times, ~is_event, time_edges
+
+
+# How the passes are run: the fit's transition representation and predict's
+# options. A checkpointed decode writes its posteriors to a result store.
+_CHECKPOINTED = {"inference_mode": "checkpointed", "chunk_size": 256}
+ROUTES = {
+    "in memory": ("dense", {}),
+    "in memory, likelihood by chunk": ("dense", {"n_chunks": 3}),
+    "checkpointed": ("dense", _CHECKPOINTED),
+    "checkpointed, structured transitions": ("structured", _CHECKPOINTED),
+}
+
+
+@pytest.fixture(scope="module", params=list(ROUTES))
+def replay_decode(request, replay_recording, tmp_path_factory):
+    """A random-walk decoder's posteriors through a simulated replay.
+
+    Returns the results with the log-space float64 forward-backward of the
+    same likelihood and transition, and the mask of computed state bins.
+    """
+    time, position, spike_times, is_training, time_edges = replay_recording
+    representation, options = ROUTES[request.param]
+    if "inference_mode" in options:
+        options = {**options, "result_path": tmp_path_factory.mktemp("store") / "store"}
+    decoder = SortedSpikesDecoder(sampling_frequency=SAMPLING_FREQUENCY)
+    decoder.fit(
+        time,
+        position,
+        spike_times,
+        is_training=is_training,
+        transition_representation=representation,
+    )
+    results = decoder.predict(
+        spike_times, time_edges=time_edges, return_outputs="all", **options
+    )
+    state_space = decoder.state_space_
+    interior = np.asarray(state_space.is_track_interior)
+    transition = np.asarray(state_space.continuous_transitions)[
+        np.ix_(interior, interior)
+    ]
+    log_likelihood = results.log_likelihood.values.astype(np.float64)
+    if log_likelihood.shape[1] == interior.size:
+        log_likelihood = log_likelihood[:, interior]
+    reference = forward_backward(
+        np.asarray(decoder.initial_conditions_)[interior], transition, log_likelihood
+    )
+    return results, reference, interior
+
+
+@pytest.mark.parametrize(
+    ("variable", "reference_name"),
+    [("causal_posterior", "filtered"), ("acausal_posterior", "smoothed")],
+)
+def test_random_walk_decoder_follows_a_replay(replay_decode, variable, reference_name):
+    """The posterior moves to a replayed position that float32 had lost."""
+    results, reference, interior = replay_decode
+    posterior = results[variable].values
+    if posterior.shape[1] == interior.size:
+        posterior = posterior[:, interior]
+    expected = reference[reference_name]
+
+    # The replay sends the most probable position across bins whose
+    # probability had fallen below float32's range.
+    assert expected.min() < float(np.finfo(np.float32).tiny) ** 2
+    np.testing.assert_array_equal(posterior.argmax(axis=1), expected.argmax(axis=1))
+    np.testing.assert_allclose(posterior, expected, rtol=0, atol=1e-5)
+
+
+def test_random_walk_decoder_marginal_log_likelihood(replay_decode):
+    """The marginal log likelihood counts the replay's bins."""
+    results, reference, _ = replay_decode
+    np.testing.assert_allclose(
+        results.attrs["marginal_log_likelihoods"], reference["log_evidence"], rtol=1e-6
+    )
+
+
+def test_decoding_leaves_precision_mode_and_output_dtype(replay_decode):
+    """Posteriors stay float32 and JAX's 64-bit mode is as it was."""
+    results, _, _ = replay_decode
+    assert not jax.config.x64_enabled
+    for variable in ("causal_posterior", "acausal_posterior", "log_likelihood"):
+        assert results[variable].dtype == np.float32
+
+
+def _random_walk(n_bins, movement_std=1.0):
+    """Row-normalized Gaussian steps on a line; far bins get exactly zero."""
+    distance = np.subtract.outer(np.arange(n_bins), np.arange(n_bins))
+    kernel = np.exp(-0.5 * (distance / movement_std) ** 2)
+    return kernel / kernel.sum(axis=1, keepdims=True)
+
+
+def _two_state_transitions(n_bins):
+    """Continuous blocks of a random-walk state and a uniform state."""
+    uniform = np.full((n_bins, n_bins), 1 / n_bins)
+    return np.block([[_random_walk(n_bins), uniform], [uniform, uniform]])
+
+
+N_BINS = 60
+TWO_STATES = np.repeat([0, 1], N_BINS)
+
+
+def test_random_walk_alone_needs_float64():
+    """Bins a random walk cannot reach in two steps are not refilled."""
+    transition = _random_walk(N_BINS)
+    assert transition.min() == 0.0
+    assert pass_dtype(transition, np.ones((1, 1)), np.zeros(N_BINS, int)) == np.float64
+
+
+def test_uniform_state_keeps_float32():
+    """Every bin is refilled through the uniform state within two steps."""
+    discrete = np.array([[0.98, 0.02], [0.02, 0.98]])
+    assert (
+        pass_dtype(_two_state_transitions(N_BINS), discrete, TWO_STATES) == np.float32
+    )
+
+
+@pytest.mark.parametrize("entry", [(0, 1), (1, 0)])
+def test_uniform_state_out_of_reach_needs_float64(entry):
+    """A uniform state the walk cannot enter or leave refills nothing."""
+    discrete = np.array([[0.98, 0.02], [0.02, 0.98]])
+    discrete[entry] = 1e-30
+    assert (
+        pass_dtype(_two_state_transitions(N_BINS), discrete, TWO_STATES) == np.float64
+    )
+
+
+def test_covariate_transitions_count_their_smallest_time_bin():
+    """One time bin that closes the uniform state is enough to need float64."""
+    discrete = np.tile(np.array([[0.98, 0.02], [0.02, 0.98]]), (5, 1, 1))
+    transitions = _two_state_transitions(N_BINS)
+    assert pass_dtype(transitions, discrete, TWO_STATES) == np.float32
+    discrete[3, 0, 1] = 0.0
+    assert pass_dtype(transitions, discrete, TWO_STATES) == np.float64
+
+
+@pytest.mark.parametrize(
+    ("model", "expected"),
+    [(SortedSpikesDecoder, np.float64), (ContFragSortedSpikesClassifier, np.float32)],
+)
+def test_structured_transitions_choose_as_dense_ones_do(
+    replay_recording, model, expected
+):
+    """The choice follows the model, not how its transitions are stored."""
+    time, position, spike_times, is_training, _ = replay_recording
+    chosen = {}
+    for representation in ("dense", "structured"):
+        detector = model(sampling_frequency=SAMPLING_FREQUENCY).fit(
+            time,
+            position,
+            spike_times,
+            is_training=is_training,
+            transition_representation=representation,
+        )
+        chosen[representation] = detector._checkpointed_transition_args(
+            detector.discrete_state_transitions_, n_rows=1
+        )["dtype"]
+    assert chosen == {"dense": expected, "structured": expected}
+
+
+def test_working_precision_is_scoped_to_the_passes():
+    """Float64 inside the block, the caller's mode in a callback and after."""
+
+    @row_slice_aware
+    def callback(values):
+        return jnp.asarray(values).dtype
+
+    host = np.ones(3)
+    with working_precision(np.dtype(np.float64)) as in_callers_mode:
+        wrapped = in_callers_mode(callback)
+        assert jnp.asarray(host).dtype == np.float64
+        assert wrapped(host) == np.float32
+        assert accepts_row_slice(wrapped)
+        assert jnp.asarray(host).dtype == np.float64
+    assert jnp.asarray(host).dtype == np.float32
+
+    with working_precision(np.dtype(np.float32)) as in_callers_mode:
+        assert in_callers_mode(callback) is callback
+        assert jnp.asarray(host).dtype == np.float32
