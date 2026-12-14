@@ -2293,9 +2293,10 @@ def _share_weighted_float64(
 ) -> Any:
     """``gamma_at(b)`` of ``_support_block_moments``, in float64.
 
-    Block ``b``'s responsibilities, float32 of shape (n_blocks, block,
-    n_components), weighted by the spikes' float64 shares, shape (n_blocks,
-    block): the host mark M-step's weighted responsibilities.
+    The responsibilities, float32 of shape (n_blocks, block, n_components),
+    and the spikes' float64 shares, shape (n_blocks, block). ``gamma_at(b)``
+    is block ``b``'s responsibilities weighted by its shares, shape (block,
+    n_components): the host mark M-step's weighted responsibilities.
     """
 
     def gamma(b: jax.Array) -> jax.Array:
