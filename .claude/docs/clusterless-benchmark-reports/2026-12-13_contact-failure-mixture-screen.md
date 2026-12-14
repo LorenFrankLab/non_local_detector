@@ -603,3 +603,150 @@ Breeze `diag/`:
 - outputs: `out/rowdiag.json`, `out/aggdiag.json`, `out/drill.json`, `out/spk_rs64_f{0,2}_alt_{AB,BA}.npz`;
 - scripts: `rowdiag.py`, `spkdiag.py`, `aggdiag.py`, `drill.py`, `attract.py`, `contrast.py`;
 - runner `run_spk.sh`.
+
+## Revised failure term, six-session test
+
+User approval 2026-12-14 09:26 EST (the last line of `learned/STUDY.md`). CPU only, stored fits, no refits, no package change. **This is a development test.** All six sessions had been seen before, and the RS64 diagnosis motivated the change. A pass would have shown that the fix works on the sessions it was built against. It would not have shown that it generalises.
+
+### Verdict: FAIL
+
+- **cif_e01_k4 (PRIMARY): FAIL.**
+  - 1 of 6 sessions passes every criterion (Jacob). The rule needed 5.
+  - There is a harm failure on RS64. No clean-floor hit.
+- **cih_e01_k4 (secondary, descriptive): FAIL.**
+  - 4 of 6 sessions pass (RS58, SFA03, Jacob, BraveLu).
+  - RS64 fails (a) and (d). RN2 fails (a).
+
+Flattening the failure branch fixes most of the RS64 line-noise harm. It also removes so much dead-contact protection that cif falls below the 50% cut on five sessions. Tempering it halfway keeps the protection, but it keeps most of the RS64 harm too. Neither arm meets the rule.
+
+### Arms (frozen in `REVISED_RULE.md` before any revised decode)
+
+- Notation:
+  - F_k(m) = (1/C) Σ_c p_c(m|k), the ci failure density of RULE.md;
+  - G(m) = Σ_k w_k F_k(m), with the stored mixture weights normalised.
+- **cif:** f_k = (1−ε) N_k + ε G.
+  - A failed spike keeps only the shank's ground rate Λ(x), like an unmarked spike. It no longer keeps a component's field.
+  - The density is proper, so the count term is unchanged, and ε=0 gives the default exactly.
+- **cih:** f_k = (1−ε) N_k + ε (F_k + G)/2. This puts equal prior on "the failed spike keeps its identity" and "it keeps none".
+- Fixed values: ε=0.01, κ=4, τ=0.01, the q_ε and No-Spike treatment and the candidate rule are all those of ci_e01_k4.
+  - Flattening changes only the identity weights inside the branch. It does not change the per-contact likelihood ratio that decides when the branch wins, so there was no first-principles reason to move ε or κ.
+  - No value was chosen from scores.
+- **(b) was not run.** A contact-confined gate needs a new residual statistic and threshold. A common-mode artifact branch needs an artifact shape. Neither has a first-principles value, so neither is simple.
+- **Gates (RS58 f0 AB and RS64 f2 AB, both arms), all passed:**
+  - ε=0 paired and Local decodes match bit for bit;
+  - ε=0.01 per-spike decomposition within 1.3e-4;
+  - No-Spike within 1.1e-4 (tolerance 1e-3 to 2e-3);
+  - all values finite.
+- **Freeze.** The sha256 of the rule, `cfdec2.py`, `gatelib2.py`, `revverdict.py`, the runners and the unchanged scorers is in FREEZE.txt, "REVISED FREEZE", 2026-12-14 06:34:46 PST. All hashes still matched after scoring.
+
+### Per-session result, primary cif (ID_run, nats/s; cut = gain / default loss, needs ≥ 50%)
+
+| session | judge | default loss | cif gain [95%] | cut | ci_e01_k4 gain | other failures |
+|---|---|---|---|---|---|---|
+| RS58 | probe | 242.2 | +116.6 [+85.7, +147.5] | 48.1% | +197.1 | |
+| RS58 | kde6 | 351.0 | +165.7 [+120.4, +211.3] | 47.2% | +288.0 | |
+| SFA03 | probe | 60.8 | +28.0 [+19.3, +36.6] | 46.0% | +41.4 | |
+| SFA03 | kde6 | 71.1 | +35.7 [+21.3, +51.6] | 50.3% (pass) | +48.0 | |
+| RS64 | probe | 111.8 | +29.0 [+24.6, +33.1] | 25.9% | +56.2 | |
+| RS64 | kde6 | 88.9 | +41.9 [+36.6, +47.3] | 47.1% | +42.9 | line_70 ID_run −2.4 [−3.5, −1.3], margin −2.0 |
+| Jacob | probe | 13.9 | +8.2 [+6.4, +10.1] | 58.9% | +9.7 | none (passes) |
+| Jacob | kde6 | 14.7 | +8.2 [+6.5, +10.1] | 56.1% | +9.6 | none (passes) |
+| BraveLu | probe | 402.9 | +94.1 [+75.2, +113.0] | 23.4% | +277.9 | |
+| BraveLu | kde6 | 388.1 | +94.4 [+75.5, +113.9] | 24.3% | +278.2 | |
+| RN2 | probe | 135.0 | +50.0 [+43.1, +57.4] | 37.1% | +67.3 | |
+| RN2 | kde6 | 108.8 | +37.7 [+30.8, +44.4] | 34.7% | +53.7 | |
+
+- **Clean cost (b):** within ±0.5 nats/s on every session and judge. No interval lies below −1. The lowest is SFA03 kde6 ID_run −0.5 [−1.7, +0.2].
+- **Content (c):** passes on every session for both arms.
+- **cih, the cells that fail:**
+  - RS64 (a): cut 43.3% (probe) and 49.0% (kde6).
+  - RS64 line_70 (d): probe ID_run −3.1 [−4.4, −2.1] and RA_all −3.8 [−4.7, −2.8]; kde6 ID_run −5.2 [−7.0, −3.6] and RA_all −5.1 [−6.5, −3.8].
+  - RN2 (a): cut 45.5% and 43.5%.
+  - All other cih cuts are 59–72%.
+
+### Descriptive (not in the verdict)
+
+**What flattening costs in dead-contact protection.** This is the dead_noise_1 ID_run gain as a share of ci_e01_k4's gain, on the same rows and fits.
+
+| session | cif probe / kde6 | cih probe / kde6 |
+|---|---|---|
+| RS58 | 59% / 58% | 88% / 85% |
+| SFA03 | 68% / 74% | 92% / 94% |
+| RS64 | 52% / 98% | 86% / 101% |
+| Jacob | 85% / 85% | 99% / 97% |
+| BraveLu | 34% / 34% | 86% / 86% |
+| RN2 | 74% / 70% | 91% / 88% |
+
+- So cif keeps about one-third to all of ci's protection, with a median near 70% across the 12 cells. The loss is largest where the protection was largest (BraveLu +278 → +94).
+- The diagnosis had read the fold-0 mechanism check as "protection is mostly flattening, so flattening may cost little". That reading was wrong. A good part of ci's protection comes from keeping the failed spike's unit identity.
+
+**RS64 line-noise harm across arms (line_70 gain, ID_run):**
+
+| arm | probe | kde6 |
+|---|---|---|
+| ci | −6.4 [−8.0, −4.8] | −8.0 [−10.3, −5.9] |
+| cih | −3.1 | −5.2 |
+| cif | −0.5 [−1.3, +0.3] | −2.4 [−3.5, −1.3] |
+
+- RA_all under cif: −1.5 (probe) and −2.2 (kde6).
+- Under cif, line_70 is better than or equal to ci on every session except RN2 (+5.5 / +4.7 against +6.3 / +5.5). On SFA03 it is +4.0 / +4.4 against +1.1 / +1.3.
+
+**Drift.** Flattening also gives up most of ci's drift_10 gain.
+- SFA03: cif −1.2 [−2.6, +0.1] and −4.1 [−6.8, −1.6], against ci +4.8 and +6.4. This is within the harm margin.
+- RS58: +3.1 / +3.2 against +7.4 / +10.3.
+- RS64 and Jacob: about equal.
+
+**noisy4_1 (share of the nmarg_1 oracle's gain):**
+
+| session | cif probe / kde6 | ci probe / kde6 |
+|---|---|---|
+| RS58 | 10% / 13% | 14% / 17% |
+| SFA03 | 8% / 7% | 21% / 17% |
+| RS64 | 32% / 22% | 45% / 21% |
+| Jacob | 43% / 33% | 58% / 48% |
+| BraveLu | 15% / 15% | 36% / 40% |
+| RN2 | 1% / 2% | 10% / 8% |
+
+- No arm recovers much of the four-contact noise loss. cif recovers less than ci everywhere except RS64 kde6.
+
+**RS64 drill** (`diag/drill2.py`; per-spike evidence I = log term at the true bin minus the log mean over bins, for injected spikes while running).
+
+*Fold 2 alt_AB stream 4* (11 297 spikes):
+- Median I: default 0.00, ci −0.56, cif +0.18.
+- Total change against default: ci −32.8 nats/s, cif +2.6 nats/s.
+- Share of non-local running rows whose MAP lies within 10 cm of the k22 / k46 field peaks: default 6.4%, ci 19.2%, cif 7.9%.
+- Share that are also more than 20 cm from the animal: 3.3%, 14.8%, 4.0%.
+- Non-local mass while running: 0.48, 0.58, 0.50 (cif clean 0.40).
+- **So under cif the injected spikes no longer pull the MAP toward the sharply tuned fields.** Cause 1 of the diagnosis is removed here.
+
+*Fold 0 alt_AB stream 6* (11 018 spikes, the control):
+- Median I: default 0.00, ci −0.07, cif −0.01.
+- Total: ci −0.3 nats/s, cif −7.2 nats/s.
+- MAP near the k21 / k40 peaks: default 19.1%, ci 23.3%, cif 20.2%.
+- cif loses a little here where ci did not.
+- Hypothesis, not tested: the remaining cif kde6 harm (−2.4) may sit partly in fold 0. The scorer stores pooled folds only, so the split by fold is unmeasured.
+
+### Resources (this section)
+
+Reserved core-hours, at 4 threads × wall:
+- 56 revised decodes: 42.8
+- smoke: 0.33
+- 8 gates: 0.23
+- 2 drill spike dumps plus the drill: 0.25
+- scoring: 0.13
+- **Total: about 43.7 core-h, under the 80 cap. GPU-h: 0.**
+
+Wall time was 06:29–08:06 PST. The jobs ran on idle cores under `nice -n 19 ionice -c3`. Every job finished, with no failures.
+
+### Deviations and notes
+
+- (b) was not run (reason above). Only two arms were run, not three.
+- The smoke (cif, RS58 f0 s0 alt_AB, clean + dead_noise_1, `out_smoke2/`) was timed before the freeze but never scored.
+- The references (default, ci_e01_k4, oracle) are the existing decodes. They were not re-scored; their gains are shown next to the arms for comparison only.
+
+### Files (same breeze folder)
+
+- Rule: `REVISED_RULE.md`, with FREEZE.txt "REVISED FREEZE".
+- Scripts: `scripts/cfdec2.py`, `gatelib2.py`, `revverdict.py`, `run_rev_smoke.sh`, `run_rev.sh`, `run_score_rev.sh`, `run_after_rev.sh`.
+- Outputs: `out/rev_verdict.md`, `out/rev_dev.json`, `rev_dev_content.json`, `rev_conf.json`, `rev_conf_content.json`.
+- Drill: `diag/spkdiag2.py`, `drill2.py`, `run_drill2.sh`; outputs `diag/out/spk2_rs64_f{0,2}_alt_AB.npz` and `drill2.json`.
