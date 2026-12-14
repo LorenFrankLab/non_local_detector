@@ -1167,13 +1167,22 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     np.testing.assert_allclose(mass, expected_mass, rtol=1e-12)
 
 
-def _small_probe_mixture(*, use_geometry=True, covariance_rank=3, tail_df=None):
+def _small_probe_mixture(
+    *,
+    use_geometry=True,
+    covariance_rank=3,
+    tail_df=None,
+    n_channels=12,
+    max_local_channels=8,
+):
     """A short dense-probe recording's marks and their initial 6-component mixture."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _initialize_probe_mixture,
     )
 
-    rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=12.0, seed=2)
+    rec = _make_dense_probe_recording(
+        n_channels=n_channels, n_units=4, duration=12.0, seed=2
+    )
     marks = rec["spike_waveform_features"][0]
     mixture = _initialize_probe_mixture(
         marks,
@@ -1181,7 +1190,7 @@ def _small_probe_mixture(*, use_geometry=True, covariance_rank=3, tail_df=None):
         contact_positions=rec["contact_positions"][0] if use_geometry else None,
         noise_covariance=None,
         neighborhood_radius=None,
-        max_local_channels=8,
+        max_local_channels=max_local_channels,
         covariance_rank=covariance_rank,
         n_mark_components=6,
         mark_weight_concentration=None,
@@ -2148,11 +2157,12 @@ def test_mark_m_step_from_device_sums_matches_the_host(
         assert not np.allclose(expected.background_mean, previous.background_mean)
 
 
-def _fit_local_support_probe(mixed=False, **options):
+def _fit_local_support_probe(mixed=False, small_shank=(6, 2), **options):
     """Fit Gaussian components on local supports with measured noise.
 
     One 12-contact shank whose components take 8 contacts each. With
-    ``mixed``, also a 6-contact shank, whose components span all of it.
+    ``mixed``, also a shank of ``small_shank``'s contacts and units: its
+    components span all 6 of it by default, and take 8 of 10.
     """
     rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=30.0, seed=2)
     spike_times = list(rec["spike_times"])
@@ -2160,7 +2170,7 @@ def _fit_local_support_probe(mixed=False, **options):
     contacts = list(rec["contact_positions"])
     if mixed:
         small = _make_dense_probe_recording(
-            n_channels=6, n_units=2, duration=30.0, seed=3
+            n_channels=small_shank[0], n_units=small_shank[1], duration=30.0, seed=3
         )
         spike_times += small["spike_times"]
         marks += small["spike_waveform_features"]
@@ -2303,6 +2313,267 @@ def test_device_statistics_for_local_supports_need_what_the_sums_cover(
     assert len(run._marks_whitened) == (
         0 if device_statistics else len(model["mark_mixtures"])
     )
+
+
+@pytest.mark.parametrize("tail_df", [None, 8.0], ids=["gaussian", "heavy tails"])
+def test_padding_channels_slots_and_basis_columns_leave_the_densities_unchanged(
+    tail_df,
+):
+    """Marks padded with channels that ``is_channel`` marks as padding,
+    supports padded with slots off the support and bases padded with zero
+    columns of unit variance give the unpadded mixture's component log
+    densities to float64 rounding: Gaussian components, and heavy-tailed
+    ones, whose off-support channels each add a term of their own. Without
+    padding, the channel mask changes nothing."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _woodbury_log_density,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    marks, mixture = _small_probe_mixture(tail_df=tail_df)
+    assert not mixture.all_full_support
+    whitened = mixture.whiten_marks(marks)[:300]
+
+    def log_density(channels=0, slots=0, columns=0, *, masked=True):
+        n_channels = mixture.n_channels + channels
+        with _float64_context():
+            return np.asarray(
+                _woodbury_log_density(
+                    # Padding channels hold values the densities must not read.
+                    jnp.asarray(
+                        np.pad(whitened, ((0, 0), (0, channels)), constant_values=7.0)
+                    ),
+                    jnp.asarray(np.pad(mixture.means, ((0, 0), (0, slots)))),
+                    jnp.asarray(
+                        np.pad(mixture.basis, ((0, 0), (0, slots), (0, columns)))
+                    ),
+                    jnp.asarray(
+                        np.pad(
+                            mixture.basis_variances,
+                            ((0, 0), (0, columns)),
+                            constant_values=1.0,
+                        )
+                    ),
+                    jnp.asarray(np.pad(mixture.support_indices, ((0, 0), (0, slots)))),
+                    jnp.asarray(np.pad(mixture.support_mask, ((0, 0), (0, slots)))),
+                    jnp.asarray(
+                        np.pad(
+                            mixture.noise_variance, (0, channels), constant_values=1.0
+                        )
+                    ),
+                    jnp.asarray(np.pad(mixture.background_mean, (0, channels))),
+                    jnp.ones(mixture.n_components, dtype=bool),
+                    all_full_support=False,
+                    tail_df=tail_df,
+                    is_channel=(
+                        jnp.arange(n_channels) < mixture.n_channels if masked else None
+                    ),
+                )
+            )
+
+    own = log_density(masked=False)
+    assert own.dtype == np.float64
+    assert np.all(np.isfinite(own))
+    np.testing.assert_array_equal(log_density(), own)
+    np.testing.assert_allclose(
+        log_density(channels=3, slots=2, columns=1), own, rtol=1e-12
+    )
+
+
+def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
+    """Two electrodes on local supports whose channel counts, support widths
+    and basis ranks differ within a power of two form one batch, each padded
+    to the batch's largest: the training E-step compiles once for both, and
+    their validation spikes go through one call. Each electrode's
+    responsibilities and log likelihood are those of a call on its own
+    unpadded arrays, up to float32 rounding of the sums over the channels."""
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_columns,
+        _batch_log_rates,
+        _batch_parameters,
+        _batch_signature,
+        _e_step_batch,
+        _electrode_e_step,
+        _electrode_inputs,
+        _electrode_log_likelihoods,
+        _spike_batch,
+    )
+    from non_local_detector.likelihoods.common.padding import padded_tile_count
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(5)
+    n_cells, n_spikes = 17, 250
+    cases = [
+        _small_probe_mixture(),
+        _small_probe_mixture(n_channels=10, max_local_channels=6, covariance_rank=4),
+    ]
+    mixtures = [mixture for _, mixture in cases]
+    assert [
+        (m.n_channels, m.local_width, m.basis_rank, m.all_full_support)
+        for m in mixtures
+    ] == [(12, 8, 3, False), (10, 6, 4, False)]
+    assert _batch_signature(mixtures[0]) == _batch_signature(mixtures[1])
+
+    n_components = [m.n_components for m in mixtures]
+    n_padded = padded_tile_count(max(n_components))
+    first_column = np.cumsum((0, *n_components[:-1]))
+    rates = jnp.asarray(
+        rng.uniform(0.5, 30.0, (n_cells, sum(n_components))), jnp.float32
+    )
+    columns = _batch_columns(first_column, n_components, n_padded)
+    electrodes = []
+    for marks, mixture in cases:
+        left_share = rng.uniform(0.0, 1.0, n_spikes)
+        electrodes.append(
+            (
+                mixture.whiten_marks(marks)[:n_spikes],
+                rng.integers(n_cells, size=n_spikes),
+                rng.integers(n_cells, size=n_spikes),
+                left_share,
+                1.0 - left_share,
+                rng.normal(-25.0, 5.0, n_spikes),
+            )
+        )
+
+    _electrode_e_step.clear_cache()
+    with _float64_context():
+        parameters = _batch_parameters(mixtures, n_padded)
+        assert parameters.noise_variance.shape == (2, 12)
+        assert parameters.basis.shape == (2, n_padded, 8, 4)
+        electrode_parameters, log_rates = _electrode_inputs(parameters, rates, columns)
+        shared = [
+            jax.device_get(
+                _electrode_e_step(
+                    _spike_batch([values], 12)[0],
+                    electrode_parameters[e],
+                    log_rates[e],
+                    all_full_support=False,
+                    full_rank=False,
+                    tail_df=None,
+                )
+            )
+            for e, values in enumerate(electrodes)
+        ]
+        assert _electrode_e_step._cache_size() == 1
+        validation, layout = _spike_batch(electrodes, 12)
+        block_ll, block_unscorable = jax.device_get(
+            _e_step_batch(
+                validation,
+                parameters,
+                _batch_log_rates(rates, columns),
+                np.array([False, False]),
+                all_full_support=False,
+                full_rank_eligible=False,
+                tail_df=None,
+            )
+        )
+    assert block_unscorable.sum() == 0
+    batch_ll = _electrode_log_likelihoods(block_ll, layout)
+
+    for e, (mixture, values) in enumerate(zip(mixtures, electrodes, strict=True)):
+        whitened, cells_left, cells_right, left_share, right_share, log_bg = values
+        n_comp = mixture.n_components
+        own_l, own_r, own_ll, own_unscorable = _one_electrode_e_step(
+            mixture,
+            np.asarray(log_rates[e])[:, :n_comp],
+            whitened,
+            (cells_left, cells_right),
+            (left_share, right_share),
+            log_bg,
+        )
+        assert own_unscorable == 0
+        ll, n_unscorable, resp_l, resp_r = shared[e]
+        assert n_unscorable == 0
+        for resp, own in ((resp_l, own_l), (resp_r, own_r)):
+            resp = resp.reshape(-1, n_padded)[:n_spikes]
+            np.testing.assert_array_equal(resp[:, n_comp:], 0.0)
+            np.testing.assert_allclose(resp[:, :n_comp], own, rtol=1e-4, atol=1e-6)
+        np.testing.assert_allclose(np.sum(ll, dtype=np.float64), own_ll, rtol=1e-6)
+        np.testing.assert_allclose(batch_ll[e], own_ll, rtol=1e-6)
+
+
+def test_device_position_free_responsibilities_share_a_kernel_across_mixture_shapes(
+    monkeypatch,
+):
+    """Mixtures on local supports whose channel counts, support widths and
+    basis ranks round up to the same powers of two share one compiled device
+    kernel (the dispatch is forced each way), and each one's responsibilities
+    equal the host's."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    cases = [
+        _small_probe_mixture(),
+        _small_probe_mixture(n_channels=10, max_local_channels=6, covariance_rank=4),
+    ]
+    log_rate = np.log(12.0)
+    kernel = cpm._position_free_responsibilities_block
+    kernel.clear_cache()
+    for marks, mixture in cases:
+        whitened = mixture.whiten_marks(marks)[:500]
+        log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
+        monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+        host = cpm._position_free_responsibilities(
+            mixture, whitened, log_rate, log_background
+        )
+        monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+        device = cpm._position_free_responsibilities(
+            mixture, whitened, log_rate, log_background
+        )
+        assert device.shape == host.shape
+        np.testing.assert_allclose(device, host, rtol=1e-9, atol=1e-300)
+    assert kernel._cache_size() == 1
+
+
+@pytest.mark.parametrize(
+    "device_statistics", [False, True], ids=["host M-step", "device sums"]
+)
+def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
+    device_statistics, monkeypatch, em_runs
+):
+    """A 12-contact and a 10-contact shank, each component on 8 contacts,
+    form one batch with the smaller shank's channels padded. After five EM
+    iterations the fit is the one in which each shank has a batch of its own
+    and nothing is padded, to within float32 rounding of each array's
+    largest value: with the host mark M-step on the responsibilities, and
+    with the E-step's device sums (forced on the CPU), which the host reads
+    back without the padding channels."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(
+        cpm, "_spikes_on_accelerator", lambda batches: device_statistics
+    )
+    shared = _fit_local_support_probe(mixed=True, small_shank=(10, 4))
+    run = em_runs[-1]
+    assert run._device_statistics == device_statistics
+    assert len(run.batches) == 1
+    assert [spikes.marks.shape[2] for spikes in run._spikes] == [12, 12]
+    assert [m.n_channels for m in shared["mark_mixtures"]] == [12, 10]
+    assert [m.all_full_support for m in shared["mark_mixtures"]] == [False, False]
+
+    signature = cpm._batch_signature
+    monkeypatch.setattr(
+        cpm,
+        "_batch_signature",
+        lambda mixture: (*signature(mixture), mixture.n_channels),
+    )
+    separate = _fit_local_support_probe(mixed=True, small_shank=(10, 4))
+    assert len(em_runs[-1].batches) == 2
+
+    np.testing.assert_allclose(
+        shared["em_diagnostics"]["train_log_likelihood"],
+        separate["em_diagnostics"]["train_log_likelihood"],
+        rtol=1e-9,
+    )
+    for padded, own in zip(
+        shared["mark_mixtures"], separate["mark_mixtures"], strict=True
+    ):
+        _assert_mixtures_match(padded, own, of_largest=float(np.finfo(np.float32).eps))
+    for padded, own in zip(
+        shared["log_rate_maps"], separate["log_rate_maps"], strict=True
+    ):
+        np.testing.assert_allclose(padded, own, rtol=0, atol=1e-6)
 
 
 class TestNestedLimitAndJointEM:
