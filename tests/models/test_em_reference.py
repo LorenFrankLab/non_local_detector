@@ -15,7 +15,12 @@ then computed independently:
   sample.
 
 ``estimate_parameters(max_iter=1)`` runs one E-step, one M-step and a final
-E-step, so the detector's parameters afterwards are the first M-step's.
+E-step, so the detector's parameters afterwards are the first M-step's, and
+the results are the forward-backward under them.
+
+The discrete M-steps run four ways (``EM_MODES``): dense or structured
+transitions, each held in memory and written to a result store, which runs
+every E-step in checkpoint chunks of 64 bins.
 """
 
 import numpy as np
@@ -45,16 +50,20 @@ from tests.models._detector_reference import (
     POSITION_TIME,
     SAMPLING_FREQUENCY,
     SORTED_ENCODING_SPIKES,
+    SORTED_TOLERANCE,
     WAVEFORM_STD,
     assert_matches_reference,
     clusterless_kde_log_likelihoods,
     environment,
     expected_transitions,
     forward_backward,
+    joint_transition,
     non_local_reference,
     sorted_kde_log_likelihoods,
     sorted_kde_rates,
     time_centers,
+    uniform_block,
+    uniform_density_random_walk,
 )
 
 pytestmark = em_stops_at_max_iter
@@ -78,6 +87,16 @@ COVARIATE_ATOL = 1e-5
 # Place fields: float32 KDE rates (about 1e-6 relative) from weights that are
 # float32 posteriors (measured: 6.9e-7). The weighting moves them by 16%.
 PLACE_FIELD_RTOL = 1e-5
+
+# (transition_representation, whether a result store is written)
+EM_MODES = {
+    "dense": ("dense", False),
+    "structured": ("structured", False),
+    "dense-store": ("dense", True),
+    "structured-store": ("structured", True),
+}
+# Bins per checkpoint chunk of a stored fit: the 200 bins make four chunks.
+CHUNK_SIZE = 64
 
 
 def _settings() -> dict:
@@ -117,6 +136,15 @@ def _estimate(detector, **kwargs):
     )
 
 
+def _mode_arguments(mode: str, tmp_path) -> dict:
+    """``estimate_parameters`` arguments of one of ``EM_MODES``."""
+    representation, stored = EM_MODES[mode]
+    arguments = {"transition_representation": representation}
+    if stored:
+        arguments.update(result_path=tmp_path / "store", chunk_size=CHUNK_SIZE)
+    return arguments
+
+
 def reference_e_step(
     log_likelihoods: dict[str, np.ndarray] | None = None,
 ) -> tuple[dict, np.ndarray, list[int]]:
@@ -152,22 +180,58 @@ def dirichlet_alpha() -> np.ndarray:
     return CONCENTRATION + np.diag(STICKINESS)
 
 
-@pytest.mark.parametrize("representation", ["dense", "structured"])
-def test_stationary_m_step_is_the_closed_form_dirichlet_map(representation):
+def reference_stationary_m_step() -> np.ndarray:
+    """The Dirichlet MAP transitions from the reference expected counts."""
+    _, responses, _ = reference_e_step()
+    pseudo_counts = responses.sum(axis=0) + dirichlet_alpha() - 1.0
+    return pseudo_counts / pseudo_counts.sum(axis=1, keepdims=True)
+
+
+@pytest.mark.parametrize("mode", list(EM_MODES))
+def test_stationary_m_step_is_the_closed_form_dirichlet_map(mode, tmp_path):
     """One M-step from the reference expected counts, in closed form.
 
-    The structured fit accumulates the counts in the checkpointed replay.
+    The structured fit, and a fit written to a result store, accumulate the
+    counts in the checkpointed replay.
     """
     detector = _detector(
         discrete_transition_type=DiscreteStationaryCustom(values=NON_LOCAL_TRANSITIONS)
     )
-    _estimate(detector, transition_representation=representation)
+    _estimate(detector, **_mode_arguments(mode, tmp_path))
 
-    _, responses, _ = reference_e_step()
-    pseudo_counts = responses.sum(axis=0) + dirichlet_alpha() - 1.0
-    expected = pseudo_counts / pseudo_counts.sum(axis=1, keepdims=True)
     np.testing.assert_allclose(
-        detector.discrete_state_transitions_, expected, rtol=0, atol=STATIONARY_ATOL
+        detector.discrete_state_transitions_,
+        reference_stationary_m_step(),
+        rtol=0,
+        atol=STATIONARY_ATOL,
+    )
+
+
+@pytest.mark.parametrize("mode", list(EM_MODES))
+def test_final_e_step_is_the_forward_backward_under_the_m_step(mode, tmp_path):
+    """The results EM returns, held in memory or read from its result store,
+    are the float64 forward-backward under the reference M-step's transitions
+    (which differ from the initial ones by up to 0.09)."""
+    detector = _detector(
+        discrete_transition_type=DiscreteStationaryCustom(values=NON_LOCAL_TRANSITIONS)
+    )
+    results = _estimate(
+        detector, return_outputs="all", **_mode_arguments(mode, tmp_path)
+    )
+
+    initial, _, log_likelihood, sizes = non_local_reference(
+        sorted_kde_log_likelihoods(
+            decoding_spikes=SORTED_ENCODING_SPIKES, time_edges=EM_TIME_EDGES
+        ),
+        local_position_std=None,
+    )
+    blocks = [[uniform_block(n_from, n_to) for n_to in sizes] for n_from in sizes]
+    blocks[2][2] = uniform_density_random_walk()
+    reference = forward_backward(
+        initial, joint_transition(reference_stationary_m_step(), blocks), log_likelihood
+    )
+    assert_matches_reference(
+        results, log_likelihood, reference, sizes, SORTED_TOLERANCE, mode
     )
 
 
@@ -191,7 +255,8 @@ def _covariate_row_objective(
     return float(-np.sum(weights * log_probability) + penalty)
 
 
-def test_covariate_m_step_minimizes_the_documented_objective():
+@pytest.mark.parametrize("mode", list(EM_MODES))
+def test_covariate_m_step_minimizes_the_documented_objective(mode, tmp_path):
     """One M-step of ``1 + speed`` transitions against ``scipy.optimize``.
 
     The initial coefficients have zero slopes and intercepts from
@@ -203,7 +268,11 @@ def test_covariate_m_step_minimizes_the_documented_objective():
             values=NON_LOCAL_TRANSITIONS, formula="1 + speed"
         )
     )
-    _estimate(detector, discrete_transition_covariate_data={"speed": SPEED})
+    _estimate(
+        detector,
+        discrete_transition_covariate_data={"speed": SPEED},
+        **_mode_arguments(mode, tmp_path),
+    )
 
     _, responses, _ = reference_e_step()
     design = np.column_stack([np.ones(SPEED.size - 1), SPEED[:-1]])
