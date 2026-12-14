@@ -1,5 +1,8 @@
 """A single chunk reads the arrays the caller keeps instead of copying them."""
 
+import gc
+
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -212,3 +215,39 @@ def test_chunked_or_unkept_filtered_rows_give_the_same_results(
     if result.causal_posterior is not None:
         assert all(rows is not result.causal_posterior for rows in read)
     _assert_same_results(result, expected)
+
+
+@pytest.mark.parametrize("n_chunks", [1, 3])
+@pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
+def test_device_copy_of_host_log_likelihoods_is_released_before_smoothing(
+    model, covariate, n_chunks, monkeypatch
+):
+    """Given as host rows, the device log likelihoods are the driver's alone.
+
+    They are not read after the filter, so the backward pass holds no
+    (n_time, n_state_bins) array but the filtered rows of one chunk it smooths.
+    """
+
+    def n_posterior_sized():
+        gc.collect()
+        return sum(
+            array.shape == (N_TIME, N_BINS)
+            for array in jax.live_arrays()
+            if not array.is_deleted()
+        )
+
+    kernel, held = getattr(core, _smoother_kernel(covariate)), []
+
+    def counting(**kwargs):
+        held.append(n_posterior_sized() - before)
+        return kernel(**kwargs)
+
+    monkeypatch.setattr(core, _smoother_kernel(covariate), counting)
+    before = n_posterior_sized()
+
+    _decode(
+        model, covariate, model["log_likelihoods"], n_chunks=n_chunks, outputs=set()
+    )
+
+    # One chunk smooths all the filtered rows; three smooth a third each.
+    assert held == [1 if n_chunks == 1 else 0] * n_chunks

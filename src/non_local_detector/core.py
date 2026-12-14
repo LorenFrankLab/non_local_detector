@@ -3233,6 +3233,9 @@ def _chunked_filter_smoother(
 
     if accumulated_log_likelihoods is not None:
         log_likelihoods = accumulated_log_likelihoods
+    # Converted from host rows or another dtype, the device log likelihoods
+    # belong to this function alone: not held through the backward pass.
+    del log_likelihoods_jax
 
     # Concatenate JAX arrays on device. Unkept, the filtered chunks are not
     # concatenated: the backward pass consumes them one by one.
