@@ -96,3 +96,32 @@ def test_covariate_smoother_matches_a_row_by_row_reference(n_rows):
     np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
     np.testing.assert_allclose(np.asarray(alone), expected, rtol=0, atol=2e-6)
     np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)
+
+
+@pytest.mark.parametrize("n_rows", [8, BLOCK - 1, BLOCK, BLOCK + 1])
+def test_float32_filtered_rows_smooth_with_a_float64_transition(n_rows, x64):
+    """The smoothed rows take the promoted dtype at any row count."""
+    continuous, discrete, filtered = _model(n_rows)
+    assert filtered.dtype == np.float32
+    stationary = np.repeat(discrete[:1], n_rows, axis=0)
+    joint = continuous * stationary[0][STATE_IND][:, STATE_IND]
+    expected, _ = _reference(continuous, stationary, filtered)
+    expected_covariate, _ = _reference(continuous, discrete, filtered)
+    # The float32 rows sum to one within 1e-7, and the smoother normalizes
+    # the last one in float64.
+    expected[-1] /= expected[-1].sum()
+    expected_covariate[-1] /= expected_covariate[-1].sum()
+
+    smoothed = core.smoother(jnp.asarray(joint), jnp.asarray(filtered))
+    covariate = core.smoother_covariate_dependent(
+        jnp.asarray(discrete),
+        jnp.asarray(continuous),
+        jnp.asarray(STATE_IND),
+        jnp.asarray(filtered),
+    )
+
+    assert smoothed.dtype == covariate.dtype == jnp.float64
+    np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(
+        np.asarray(covariate), expected_covariate, rtol=0, atol=1e-12
+    )

@@ -841,7 +841,7 @@ def _scan_row_blocks(
     ) -> tuple[Any, Any]:
         return jax.lax.scan(step, carry, prepare(block), reverse=reverse, unroll=unroll)
 
-    if n_blocks == 0:
+    if n_rows == 0:
         return scan_block(init, xs)
 
     tree_map = jax.tree_util.tree_map
@@ -854,6 +854,8 @@ def _scan_row_blocks(
         xs,
     )
     carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), init, carry_type)
+    if n_blocks == 0:
+        return scan_block(carry, xs)
     outputs = tree_map(lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type)
 
     def run_block(

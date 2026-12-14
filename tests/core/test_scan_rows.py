@@ -253,6 +253,59 @@ def test_block_scan_matches_lax_scan_over_prepared_rows(n_rows, reverse):
         np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "n_rows", [BLOCK - 15, 2 * BLOCK + 5], ids=lambda n: f"{n}-rows"
+)
+def test_block_scan_matches_lax_scan_in_64_bit_mode(n_rows, reverse, x64):
+    """The carried start row has the default integer type in either mode."""
+    values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
+    assert values.dtype == jnp.float64
+
+    def step(total, row):
+        total = total + row.sum()
+        return total, row * total
+
+    def prepare(block):
+        return jnp.cumsum(block, axis=1)
+
+    expected = jax.lax.scan(
+        step, 0.0, prepare(values), reverse=reverse, unroll=core._HMM_SCAN_UNROLL
+    )
+    actual = core._scan_row_blocks(step, 0.0, values, prepare, reverse=reverse)
+
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == e.dtype
+        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "n_rows", [1, 8, BLOCK - 1, BLOCK, BLOCK + 9], ids=lambda n: f"{n}-rows"
+)
+def test_block_scan_init_takes_the_dtype_of_the_carry(n_rows, reverse, x64):
+    """A float32 start for a float64 carry, below and above one block of rows."""
+    values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
+    init = jnp.ones(N_BINS, jnp.float32)
+
+    def step(state, row):
+        state = 0.5 * state + row
+        return state, state.sum()
+
+    expected = jax.lax.scan(
+        step,
+        init.astype(jnp.float64),
+        values,
+        reverse=reverse,
+        unroll=core._HMM_SCAN_UNROLL,
+    )
+    actual = core._scan_row_blocks(step, init, values, lambda x: x, reverse=reverse)
+
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == jnp.float64
+        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
+
+
 @pytest.mark.parametrize("n_rows", [BLOCK, BLOCK + 9, 3 * BLOCK + 5])
 def test_block_scan_prepares_one_block_at_a_time(n_rows):
     """``prepare`` never sees more rows than a block.
