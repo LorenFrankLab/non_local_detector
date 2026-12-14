@@ -485,6 +485,7 @@ def checkpointed_forward_backward(
     return_outputs: str | Iterable[str] | None = None,
     selected_rows: ArrayLike | None = None,
     dtype: DTypeLike = np.float32,
+    output_dtype: DTypeLike | None = None,
     max_read_bytes: int = DEFAULT_MAX_READ_BYTES,
     result_attrs: dict[str, Any] | Callable[[float], dict[str, Any]] | None = None,
     evidence_accumulation: EvidenceAccumulation = "stable",
@@ -636,8 +637,10 @@ def checkpointed_forward_backward(
         Increasing row indices, or a boolean mask of shape (n_time,), of the
         rows to return. Inference still uses all rows. By default all rows.
     dtype : numpy dtype, optional
-        State-probability dtype, ``float32`` or ``float64`` (the latter
+        Working dtype of the passes, ``float32`` or ``float64`` (the latter
         requires ``JAX_ENABLE_X64=1``), by default ``np.float32``.
+    output_dtype : numpy dtype, optional
+        Dtype of the returned or stored outputs, by default ``dtype``.
     max_read_bytes : int, optional
         Largest single explicit read from a disk result, in bytes, by default
         512 MiB.
@@ -789,6 +792,7 @@ def checkpointed_forward_backward(
     )
     assert validated_states is not None  # state_ind is always set here
     n_states = validated_states
+    output_dtype = dtype if output_dtype is None else np.dtype(output_dtype)
     initial = np.asarray(initial_distribution, dtype=dtype)
     n_bins = len(initial)
     state_ind = np.asarray(state_ind)
@@ -925,7 +929,7 @@ def checkpointed_forward_backward(
     if outputs & _SPATIAL:
         coordinates["state_bins"] = (("state_bins",), np.arange(n_bins))
     arrays: dict[str, NDArray[Any]] | None = (
-        {name: np.empty(shapes[name], dtype=dtype) for name in outputs}
+        {name: np.empty(shapes[name], dtype=output_dtype) for name in outputs}
         if result_path is None
         else None
     )
@@ -943,7 +947,7 @@ def checkpointed_forward_backward(
         if result_path is None
         else IncrementalResultWriter(
             result_path,
-            {name: (dims[name], shapes[name], dtype) for name in outputs},
+            {name: (dims[name], shapes[name], output_dtype) for name in outputs},
             coordinates,
         )
     )
@@ -1132,9 +1136,10 @@ def checkpointed_forward_backward(
                     kept: list[tuple[dict[int, Any], jax.Array, _Placement]] = []
                     if start in likelihood_rows:
                         # Rows an earlier call kept, prepared again for the
-                        # diagnostic masks and checksum.
+                        # diagnostic masks and checksum. That call may have
+                        # worked in another dtype.
                         values, degenerate, nan, checksum = _prepare_chunk(
-                            jnp.asarray(likelihood_rows[start]),
+                            jnp.asarray(likelihood_rows[start], dtype=dtype),
                             jnp.asarray(missing[start:stop]),
                         )
                     else:
@@ -1213,7 +1218,8 @@ def checkpointed_forward_backward(
                         values = jnp.asarray(
                             likelihood_rows[start]
                             if persistent
-                            else likelihood_rows.pop(start)
+                            else likelihood_rows.pop(start),
+                            dtype=dtype,
                         )
                         checksum = expected_checksum
                     else:
@@ -1311,7 +1317,7 @@ def checkpointed_forward_backward(
             "evidence_dtype": "float64"
             if evidence_accumulation == "stable"
             else dtype.name,
-            "state_probability_dtype": dtype.name,
+            "state_probability_dtype": output_dtype.name,
             "inference_mode": "checkpointed",
             "output_mode": output_mode,
             "n_recording_bins": n_time,
