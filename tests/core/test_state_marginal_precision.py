@@ -101,16 +101,15 @@ def _transition_passes():
             (discrete, transition, state_ind, probabilities),
         ),
         # The covariate driver's predictive state probabilities without
-        # predicted rows.
-        "covariate_predictive_state_rows": (
-            core._predictive_state_rows_covariate,
-            (
-                initial,
-                probabilities,
-                jax.nn.one_hot(state_ind, 2, dtype=jnp.float32),
-                transition,
-                discrete,
-            ),
+        # predicted rows: the mass each bin sends to each state pair, then
+        # the per-chunk product.
+        "covariate_state_to_state_mass": (
+            core._state_to_state_mass,
+            (transition, jax.nn.one_hot(state_ind, 2, dtype=jnp.float32)),
+        ),
+        "covariate_next_state_rows": (
+            core._next_state_rows_covariate,
+            (probabilities, jnp.ones((n_bins, 4), jnp.float32), discrete),
         ),
     }
 
@@ -126,7 +125,8 @@ def _transition_passes():
         "chunked_smoother",
         "covariate_filter",
         "covariate_smoother",
-        "covariate_predictive_state_rows",
+        "covariate_state_to_state_mass",
+        "covariate_next_state_rows",
     ],
 )
 def test_transition_products_request_highest_precision(name):
