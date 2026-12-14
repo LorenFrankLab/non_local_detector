@@ -891,6 +891,9 @@ def _scan_row_blocks(
             carry, outputs, n_blocks * block_rows if reverse else 0, n_short, unroll=1
         )
 
+    stride = -block_rows if reverse else block_rows
+    first_start = (n_blocks - 1) * block_rows if reverse else n_short
+
     def trip(
         state: tuple[jax.Array, Any, Any], _: None
     ) -> tuple[tuple[jax.Array, Any, Any], None]:
@@ -898,8 +901,6 @@ def _scan_row_blocks(
         carry, outputs = run_block(carry, outputs, start, block_rows)
         return (start + stride, carry, outputs), None
 
-    stride = -block_rows if reverse else block_rows
-    first_start = (n_blocks - 1) * block_rows if reverse else n_short
     (_, carry, outputs), _ = jax.lax.scan(
         trip, (jnp.asarray(first_start), carry, outputs), None, length=n_blocks
     )
