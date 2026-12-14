@@ -2785,6 +2785,29 @@ def _check_smoother_rows(
     return n_rows, n_bins
 
 
+def _chunk_rows(array: jax.Array, rows: np.ndarray) -> jax.Array:
+    """Take a chunk's consecutive rows: the array itself when they are all of it.
+
+    Read where it is, a single chunk adds no copy of its rows beside the
+    array through the pass; a shorter chunk is a contiguous slice.
+
+    Parameters
+    ----------
+    array : jax.Array, shape (n_time, ...)
+        Rows of the whole recording.
+    rows : np.ndarray of int, shape (n_rows,)
+        Consecutive, increasing row indices.
+
+    Returns
+    -------
+    chunk : jax.Array, shape (n_rows, ...)
+    """
+    start, stop = int(rows[0]), int(rows[-1]) + 1
+    if start == 0 and stop == array.shape[0]:
+        return array
+    return array[start:stop]
+
+
 def _store_chunk_rows(
     buffer: np.ndarray | None,
     chunk: jax.Array,
@@ -3136,13 +3159,8 @@ def _chunked_filter_smoother(
 
         is_missing_chunk = is_missing[time_inds_np] if is_missing is not None else None
         if log_likelihoods_jax is not None:
-            # A single chunk is the kept array itself, read where it is: a
-            # copy of its rows would sit beside it through the filter.
             log_likelihood_chunk: ConcreteArray = _neutralize_missing(
-                log_likelihoods_jax
-                if n_chunks == 1
-                else log_likelihoods_jax[time_inds],
-                is_missing_chunk,
+                _chunk_rows(log_likelihoods_jax, time_inds_np), is_missing_chunk
             )
         else:
             log_likelihood_chunk = _call_log_likelihood_chunk(
@@ -3255,15 +3273,12 @@ def _chunked_filter_smoother(
         time_inds = jnp.asarray(time_inds_np)
 
         # The filtered rows are the unkept chunk itself, which nothing reads
-        # again, or rows of the kept concatenation. A single kept chunk is the
-        # returned causal posterior, read where it is: a copy of its rows
-        # would sit beside it through the backward pass.
-        if causal_posterior_jax is None:
-            filtered_probs = causal_posterior.pop()
-        elif n_chunks == 1:
-            filtered_probs = causal_posterior_jax
-        else:
-            filtered_probs = causal_posterior_jax[time_inds]
+        # again, or rows of the kept concatenation.
+        filtered_probs = (
+            causal_posterior.pop()
+            if causal_posterior_jax is None
+            else _chunk_rows(causal_posterior_jax, time_inds_np)
+        )
         acausal_posterior_chunk, pairs = smoother_chunk(
             filtered_probs=filtered_probs,
             initial=(
