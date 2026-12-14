@@ -253,9 +253,9 @@ transitions:
 - **float32** when the transitions guarantee every state bin a share of every
   other state bin's probability within two time bins (at least about 1e-31,
   counting for each pair of discrete states the smallest transition
-  probability between their bins): any model with a state entered and left
-  through uniform transitions, so every detector and classifier class with its
-  default transitions.
+  probability between their bins): a model with a state entered and left
+  through uniform transitions, such as the ContFrag, NoSpikeContFrag and
+  NonLocal classes with their default transitions.
 - **float64** when they do not: a model whose only movement is a random walk
   (the decoders' default) or an identity transition, on a track too long for
   one step of that walk to cross.
@@ -275,9 +275,12 @@ their own duration, in the calling thread. The likelihood is still computed
 in float32, and the results are rounded to float32 as they are returned or
 written to a result store. While the passes run, their (time bins × state
 bins) arrays are float64, twice the size of the float32 ones this page's
-memory figures assume, and the checkpointed driver's default `chunk_size`
-halves to keep a chunk's size. Float64 arithmetic is also many times slower
-than float32 on most GPUs other than data-center cards like the A100.
+memory figures assume, and an in-memory decode also holds the float32 copy of
+each returned posterior while it converts it. The default `chunk_size` of
+checkpointed prediction and structured EM halves to keep a chunk's size, and
+EM's "auto" choice counts float64 arrays. Float64 arithmetic is also many
+times slower than float32 on most GPUs other than data-center cards like the
+A100.
 
 The choice is made from the fitted transitions each time the passes run. If
 EM drives the discrete transitions into and out of a model's uniform states
