@@ -1,0 +1,142 @@
+{
+ "plan_dir": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes",
+ "tasks": [
+  {
+   "key": "kde-mask-edge-spike-placement",
+   "branch": "fix/kde-mask-edge-spike-placement",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/kde-mask-edge-spike-placement.md",
+   "status": "DONE_WITH_CONCERNS",
+   "head": "ce72ac370b79881325a40c25ea2c0a5505c1ede2",
+   "commits": [
+    "ce72ac37 fix: KDE fits place a spike's weight on its weighted samples at a weight transition"
+   ],
+   "tests": "Targeted and protected test files (clusterless and sorted KDE, new test file, test_clusterless_weights, canonical_event_ownership, encoding_exposure_mask, golden_regression, stored_artifact_compatibility): 432 passed. Wider KDE, model_checking and encoding tests: 617 passed. New tests: 8 passed. ruff check, ruff format --check and mypy: clean. No property-marked tests exist.",
+   "evidence": "Simulated data only. Both fits had the defect and gave identical numbers. Intensity over true rate before -> after: 111 cm 2.59 -> 0.738, 121 cm 12.5 -> 0.651, 131 cm 86.8 -> 0.609, 151 cm 6,952 -> 0.569. Largest value past the edge over the last bin inside: 7.2e8 -> 0.956 (hard limit 1.1). Package vs float64 evaluation of the rule: 2.85e-5. Fits with weights omitted or all equal: bit-identical. Inside the mask the change is 5.1% at the last bin, 8.3e-3 beyond 3 sigma, 4.6e-4 beyond 4 sigma, 6.7e-6 beyond 5 sigma. Speed mask: largest change 8.4e-4. The new tests failed before the fix (1.35e9 relative; entry shapes 5 vs 6).",
+   "concerns": [
+    "EM refits: posterior weights differ at almost every sample pair, so nearly every spike between two weighted samples becomes two entries (15,994 spikes -> 31,855 entries on one simulated electrode). Decode cost and how much EM-refit results move were not measured. Merging entries on the same position or bin is the maintainer's call.",
+    "Inside-mask target (at most 1e-5 beyond 3 position_std) not met: 8.3e-3 at 3 sigma; met only beyond 5 sigma. The float64 rule shows the same change, so it comes from the rule, not float32.",
+    "Evidence is simulated only; a before-and-after on real recordings is the maintainer's to run."
+   ],
+   "not_done": [
+    "Inside-mask 1e-5 target at 3 position_std: not reachable with the maintainer's rule (reported, not changed)."
+   ],
+   "review": {
+    "spec": "pass",
+    "quality": "approved",
+    "summary": "Commit ce72ac37 meets every hard done-when item. Past the edge the worst value is now 0.956 times the last bin inside (it was 7.15e8). The package matches the float64 evaluation of the rule to 2.85e-5. Fits with no transition are bit-identical, and the new tests failed on main. One helper serves both fits, every KDE fit call site uses it, and the decode path reads only stored rows. Scope and protected files are untouched. The remaining findings are minor: a missed inside-mask target, a far-tail downward bias, unmeasured EM-refit cost and stale docstrings.",
+    "blocking": [],
+    "minor": [
+     "[minor] src/non_local_detector/likelihoods/common/position.py:114 Past the edge, the fitted intensity now falls toward about half the true rate: 0.738 at 111 cm, 0.569 at 151 cm and 0.536 at 199 cm in evaluate_after.log. Far from the edge, the outermost weighted sample dominates. It holds the exposure of both of its neighbouring intervals. Its spikes, though, come only from the transition interval, because spikes in the neighbouring interval of equal weights stay interpolated, on the inner side of that sample.",
+     "[minor] CHANGELOG.md:23 The CHANGELOG says EM refits are affected and that their entry count can double (15,994 spikes gave 31,855 entries), but there is no number for how much EM-refit intensities or posteriors move, and no decode timing or memory figure.",
+     "[minor] src/non_local_detector/models/base.py:258 Three docstrings now describe the old placement. `_is_group_spike` says the encoding fit 're-interpolates the same weights and applies each one once'. `interpolate_weights_at_spike_times` (common/weights.py, around line 24) says it is 'Shared by the clusterless and sorted-spikes encoding fits', but neither KDE fit calls it any more. model_checking/_clusterless_models.py:10 says 'one component per encoding spike', but there is now one component per entry.",
+     "[minor] tests/likelihoods/test_kde_mask_edge_placement.py:533 All the new tests use 1-D grids without a track graph. Nothing tests the helper on 2-D position or with track-graph linearization, where `environment.decoding_position(position[samples])` changes the number of columns.",
+     "[minor] .claude/docs/plans/module-review-fixes/handoff/kde-mask-edge-spike-placement.md:44 The target for bins more than 3 position_std inside the edge was a change of at most 1e-5, and it was missed: the change is 8.3e-3 at bin 89, and the target holds only beyond 5 position_std. Near the edge, accuracy inside the mask also got worse: the largest error from the true rate went from 2.2% to 3.9%."
+    ],
+    "cannot_verify": [
+     "Far-tail asymptote near 0.5 at a sampling step that does not divide the track (the review grid falls on a 10/3 cm lattice). In the worktree, change the tracking rate in the scratch script to 29.7 Hz and run: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd && uv run --no-sync python /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/kde-mask-edge-spike-placement/evaluate.py",
+     "Decode-time and stored-size cost of the doubled entries on an EM encoding refit (soft weights): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd && uv run --no-sync python <script that fits ClusterlessDecoder on a small simulated run, calls estimate_parameters(estimate_encoding_model=True, max_iter=2), and times predict on main vs this branch>",
+     "Track-graph / 2-D placement: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd && uv run --no-sync pytest tests/likelihoods/test_kde_mask_edge_placement.py -q (after adding a track-graph case)",
+     "Code-quality claims in the handoff: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd && uv run --no-sync ruff check src/ tests/ && uv run --no-sync ruff format --check src/ tests/ && uv run --no-sync mypy"
+    ]
+   },
+   "final": "review clean, with items that need a run"
+  },
+  {
+   "key": "analysis-distances-from-environment-table",
+   "branch": "perf/analysis-distances-from-environment-table",
+   "base": "fix/environment-grid-dtype-and-labels",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/analysis-distances-from-environment-table.md",
+   "status": "NEEDS_DECISION",
+   "head": "462963177c58785d949f51fb42205f9ed282a566",
+   "commits": [
+    "46296317 Give NaN for a non-finite position in the 2-D track-graph distances"
+   ],
+   "tests": "tests/test_analysis_distance.py: 42 passed (the new test_nan_position_gives_nan cases failed before the fix). ruff check, ruff format --check and mypy all pass. B4 repro passes. tests/environment and the golden tests were not run: environment.py and the detector path are unchanged.",
+   "evidence": "B4: a NaN position gave 61.54 cm, now NaN; NaN to NaN gave 0.0, now NaN; an off-track corner bin gave inf, now NaN. E2 baseline (1,764 bins, 200 pairs): per-point 0.359 s (traced peak 0.3 MiB); all-pairs 7.14 s (25.1 MiB). Prototype reading env.distance_between_nodes_ and taking the direction by neighbour argmin: 2.8 ms, 1.9 MiB; largest distance difference 0.0. Signs differ on 23/200 pairs, all ties within 4.3e-14. W track: per-point 0.153 s, prototype 0.8 ms; 20 sign flips, all ties. Predecessor variant: 25 ms, 4.7 MiB, and it runs a search on every call.",
+   "concerns": [
+    "The handoff note file write was refused, so its text is in handoff_text.",
+    "On an open grid the first-step sign is often a tie: 23 of 200 random pairs.",
+    "The module's get_bin_ind duplicates Environment.get_bin_ind but leaves out the snap to interior bins (unrelated)."
+   ],
+   "not_done": [
+    "E2 implementation, its brute-force networkx value test, the no-search test and the Changed: CHANGELOG entry: they wait on the decisions below",
+    "Final validation of tests/environment and golden regression: not run, because E2 was not implemented"
+   ],
+   "decision_needed": "(1) How do the functions reach the environment's table? They get only track_graph and edges, and the graph has no link back to its environment.\n- A (recommended): add a keyword-only environment=None argument to the four functions. track_graph in get_map_estimate_direction_from_track_graph gets a default of None.\n  - For bare track_graph+edges callers: A1, read LazyGraphDistances.from_graph(track_graph) rows for the distinct MAP bins (a SciPy search, but no networkx and no all-pairs); or A2, deprecate that path.\n  - Binning: the module's grid rule (results identical) or env.get_bin_ind (snaps off-track positions to an interior bin, so results change).\n- B: accept an Environment in the track_graph slot.\n- C: keep the signature and always use LazyGraphDistances.from_graph (the environment does not own the distances).\n(2) Spyglass passes track_graphDD with no edges.\n- (i) recommended: keep the ValueError and change the migration patch to pass environment= or edges=.\n- (ii) infer the grid edges from the nodes' pos. That is a guess, and it reverses test_track_graph_without_edges_raises.\n(3) precomputed_distance becomes a no-op. Proposal: default None plus a FutureWarning when it is passed, in four functions. That is more than one line.\n(4) Tie rule: keep plain argmin (first exact minimum) or use a tolerance-based tie rule.",
+   "final": "stopped: NEEDS_DECISION"
+  },
+  {
+   "key": "simulated-replay-event-placement",
+   "branch": "fix/simulated-replay-event-placement",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/simulated-replay-event-placement.md",
+   "status": "DONE",
+   "head": "05cc4edfc2b0b163f5ca2a6413ba6cca52eaf51e",
+   "commits": [
+    "05cc4edf Place the sorted simulation's five events in the five pauses for every seed"
+   ],
+   "tests": "Code Quality passes: ruff check, ruff format --check and mypy (93 files). All 19 test files that call make_simulated_data pass, plus the files that use its sorted_sim / sorted_recording fixtures. That includes test_golden_regression.py and test_stored_artifact_compatibility.py, untouched. Runs, in pieces: 442 passed, 108 passed, 77 passed, 481 passed and 567 passed (all of tests/model_format/). The new test covers 100 seeds in about 5 s.",
+   "evidence": "Review repro script, seeds 0..199: event_times rows went from {5: 171, 6: 29} to {5: 200}, so 29 affected seeds became 0. Before the fix, seed 9 put its no-spike event at 35.52 s, at 134 cm. The new test (seeds 0..99: five rows, each event inside its own pause, no overlap) failed 14 seeds before the fix, all with `(6, 2) == (5, 2)`: 7, 9, 18, 35, 41, 44, 48, 50, 53, 56, 73, 78, 82, 99. All pass after. Seeds 100..199 also pass an inline run of the same check. I snapshotted 543 arrays before changing anything: seeds 0, 1 and 42, at the defaults and the 7 argument combinations the tests use. After the fix they are byte-identical (0 differ). Logs are in the scratch folder.",
+   "concerns": [
+    "I kept pause detection on the noisy-position isclose band, because the brief's exact noise-free detection would move the event times for seeds 0, 1 and 42. The fix keeps only the noisy runs that contain a noise-free pause sample."
+   ],
+   "not_done": [],
+   "review": {
+    "spec": "pass",
+    "quality": "approved",
+    "summary": "One commit (05cc4edf) on a single topic. It keeps the noisy isclose band, so pause edges for unaffected seeds stay the same, and drops runs that hold no sample of the noise-free pause, which is exactly track_height. Every done-when item is met. The public signature is unchanged and only simulator code changed. The new 100-seed test failed for 14 seeds before the fix. The repro went from 29/200 to 0/200. Bit-identity holds for 543 snapshot arrays. I found only minor issues.",
+    "blocking": [],
+    "minor": [
+     "[minor] CHANGELOG.md:40 The entry says seeds 0, 1 and 42 are the ones 'the tests and documentation use'. The golden-regression input builders also call make_simulated_data with SORTED_SPIKES_SEED=54321 and NONLOCAL_SEED=99999 (tests/test_golden_regression.py:57-62, 192-197). The snapshot did not check those seeds.",
+     "[minor] tests/test_simulator_contract.py:541 The docstring claims the noise-free trajectory has no sample within 24 noise sd of the 1 cm threshold. I could not verify that from the diff. The only support is the handoff note's own check."
+    ],
+    "cannot_verify": [
+     "Bit-identity of every returned array for seeds 0/1/42 across the 8 argument sets (evidence is the handoff's snapshot run): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz && uv run --no-sync python /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/simulated-replay-event-placement/snapshot.py compare /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/simulated-replay-event-placement/before.npz",
+     "New test passes for seeds 0..99: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz && uv run --no-sync pytest tests/test_simulator_contract.py -k one_event_in_each_pause -q",
+     "Repro count 0/200: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz && uv run --no-sync python /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/simulated-replay-event-placement/repro_B2.py",
+     "Protected tests untouched and passing: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz && uv run --no-sync pytest tests/test_golden_regression.py tests/models/test_stored_artifact_compatibility.py -q",
+     "Code Quality: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz && uv run --no-sync ruff check src/ tests/ && uv run --no-sync ruff format --check src/ tests/ && uv run --no-sync mypy"
+    ]
+   },
+   "final": "review clean, with items that need a run"
+  },
+  {
+   "key": "diagnose-initial-conditions-after-em",
+   "branch": "test/reference-values (read-only for this task)",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/diagnose-initial-conditions-after-em.md",
+   "status": "NEEDS_DECISION",
+   "head": "f13bf8d73fb0ae61a7e56b4068671d9084c8ef97",
+   "commits": [],
+   "tests": "Diagnosis only, so no pytest run. Ran the B1 repro, copied to scratch and pointed at the worktree: output matches the review's digit for digit. Then ran diagnose.py parts m, a, b, c, d, e and f, one process at a time, each under 25 s and 1.5 GB. Logs are in scratch/diagnose-initial-conditions-after-em/. Each option was tried by patching methods from the script; no source was touched. The worktree is clean.",
+   "evidence": "Multi-bin Local, B1 data: on a window starting 60 cm away, P(Local) at bin 0 after EM is 0 (sigma 0) or 7.5e-18 (sigma 5), against 0.996 after fit. It stays below 0.5 for 17-18 bins. The factor is sum c*k0 (EM's peaked Local IC times the kernel scaled to sum to n): exactly 35.000 with the delta kernel. After EM the marginal log-likelihood is too high by log(gain): 3.555 = log 35, and 4.454 = log 86 on the issue data. Other states' initial probabilities fall about 1/n per iteration, to 1e-28. Issue data, 5.5-8 s window: P(Local)=0, 22-40 bins below 0.5, but no all-zero bins on current code. The issue's all-zero needs the pre-807aa344 normalize (divides by c+1e-15). Discrete-only update (O1): other window 0.9976, 0 bins below 0.5, gain 1.000, objective monotone. Decoder on another window: Sum|d| 1.78 at bin 0 (316 bins >0.01) now, 0.000 under O1.",
+   "concerns": [
+    "The all-zero result reported in issue 232 does not reproduce on current code. On 2d730c3a it comes, by inference, from float32 underflow carried through the old normalize; that commit was not run.",
+    "Clusterless detectors and 2-D environments were not run. With n_bins in the hundreds or more, the marginal-likelihood inflation would be about log(n), roughly 6-7 nats; that is untested.",
+    "Under every option the discrete initial conditions estimated from one recording still go to about 1 on the first state. On windows that start inside a replay this holds non-local states back by about 5 bins (part f)."
+   ],
+   "not_done": [
+    "No source changes or commits: the brief is diagnosis only.",
+    "Did not run the issue's commit 2d730c3a (it needs its own environment).",
+    "Used 0-40 s of the issue's recording, not all 65 s, to stay under the 20,000-bin limit."
+   ],
+   "decision_needed": "How should estimate_parameters update the initial conditions? There is one cause behind two harms. EM replaces every initial condition with the fitted recording's first-bin posterior. (D1) With local_position_std set, this breaks the kernel's n_bins compensation. The marginal likelihood comes out log(gain) too high (3.555 nats for 35 bins, 4.454 for 86), other states' initial probabilities collapse to 1e-28, and predict on another window gives Local zero probability for 15-40 bins. (D2) In every class, the stored initial conditions are specific to the recording; a decoder predicting another window is off by Sum|d| 1.78 at bin 0.\n\nOptions (all measured):\n- O1 (recommended): EM updates only the discrete initial conditions; continuous ones stay as configured. Fixes D1 and the continuous half of D2 for all classes. Generalized-EM step, so monotone. About 5 lines, no stored field changes meaning; one test needs rewriting. Posteriors on the fitted recording move by at most 4.6e-3.\n- O1L: hold only the multi-bin Local initial condition at uniform. Same numbers for NonLocal detectors, but decoders and ContFrag stay biased on other windows.\n- O2: fall back to the configured values when a window starts elsewhere. Leaves the inflated likelihood and the collapse, needs a new stored attribute that old artifacts lack, and judging where a fit started from time is unreliable.\n- O3: rescale the estimated Local initial condition at each decode. Large, the overlap is 0 on other windows, and monotonicity is not guaranteed.\n- O4 (optional, alongside O1): decode-time repair of already-estimated multi-bin artifacts. No release contains local_position_std.\n\nAlso open: should the discrete initial conditions stop being estimated, or be regularised? From one recording they go to about 1 on the first state.",
+   "final": "stopped: NEEDS_DECISION"
+  }
+ ],
+ "clean": [
+  "kde-mask-edge-spike-placement",
+  "simulated-replay-event-placement"
+ ],
+ "needs_attention": [
+  "kde-mask-edge-spike-placement: review clean, with items that need a run",
+  "analysis-distances-from-environment-table: stopped: NEEDS_DECISION",
+  "simulated-replay-event-placement: review clean, with items that need a run",
+  "diagnose-initial-conditions-after-em: stopped: NEEDS_DECISION"
+ ]
+}

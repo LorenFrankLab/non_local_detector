@@ -1,0 +1,267 @@
+41b4d389 docs: caveat the decoding summary row; mark the host-only count as computed
+5ceb9ba7 fix: empty EM's kept likelihood rows when the final E-step raises
+ CHANGELOG.md                              |  4 ++--
+ docs/hardware_settings.md                 |  9 +++++----
+ docs/performance_prediction.md            |  2 +-
+ src/non_local_detector/models/_em.py      |  5 ++++-
+ tests/core/test_checkpointed_inference.py | 31 +++++++++++++++++++++++++----
+ tests/models/test_checkpointed_em.py      | 33 +++++++++++++++++++++++++++++++
+ 6 files changed, 72 insertions(+), 12 deletions(-)
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 9b22b5d5..dfc8398c 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -6,22 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+ 
+ ## [Unreleased]
+ 
+ ### Structured EM reuses a fixed encoding model's likelihood, and kept rows stay on the device
+ 
+ - **Changed:** with `estimate_encoding_model=False` (the default), structured EM keeps each chunk's likelihood rows from its first E-step and feeds every later E-step, the final one included, from them instead of evaluating the likelihood again. With `estimate_encoding_model=True` every E-step evaluates it, as before.
+ - **Changed:** the rows the checkpointed driver keeps, the replay rows of `predict(inference_mode="checkpointed")` and of every structured-EM E-step and EM's kept likelihood rows, go on the device while JAX reports memory free there beyond a reserve for the filter and smoother's workspace (eight chunks of rows or a quarter of the device's limit, whichever is larger). Then they go in host memory within `replay_cache_bytes`; otherwise they are recomputed. Before, they always went to host memory. On CPU they stay in host memory. A positive `replay_cache_bytes` caps host memory only; `replay_cache_bytes=0` keeps no rows anywhere. JAX's figures do not see memory other processes hold on a shared GPU: pass `replay_cache_bytes=0` there, or limit `XLA_PYTHON_CLIENT_MEM_FRACTION`.
+ - A100, 709,321 bins in 2-D at 2 cm, structured EM with the encoding model fixed, `max_iter=3` (alternating runs, medians of 3). Sorted KDE EM took 256.5 s, against 289.0 s before; clusterless KDE EM 330.3 s, against 378.4 s. The likelihood was evaluated in the first E-step only (35, 0, 0, 0 chunks). Peak device memory was about 18.3 GiB, against 1.3 GiB. 2-D checkpointed predict: the repeat call took 48.2 s, against 50.5 s; host RSS fell from 10.6 to 2.1 GB, and device memory rose from 1.0 to 9.5 GiB. 1-D predict was unchanged. Posteriors differed by GPU run-to-run noise, with no MAP-state changes.
+ - Results are bitwise identical on CPU (simulated 1-D grid and 2-D grid recordings, sorted and clusterless, rows on the device, in host memory, split and recomputed): structured EM with stationary and covariate transitions, and checkpointed predict.
+-- With host memory only, each chunk's likelihood rows are placed before its filtered rows, so the last chunks keep neither when the budget runs out. At the shapes above with the 16 GiB default, that is 38 evaluations in the first E-step (35 before) and 6 in each later one.
+-- **Changed (development):** `checkpointed_forward_backward` takes `device_cache_bytes` (default 0) and `kept_likelihoods`, a caller's store of likelihood rows kept across calls. `default_device_cache_bytes` gives the device budget the detectors pass. The `replay_cache_bytes` diagnostic counts host bytes only; `replay_cache_device_bytes` counts device bytes. Dense EM with `n_chunks > 1` still evaluates the likelihood in every E-step.
++- With host memory only, each chunk's likelihood rows are placed before its filtered rows, so the last chunks keep neither when the budget runs out. At the shapes above with the 16 GiB default, the rule gives (computed, not measured) 38 evaluations in the first E-step (35 before) and 6 in each later one.
++- **Changed (development):** `checkpointed_forward_backward` takes `device_cache_bytes` (default 0, ignored when `replay_cache_bytes` is 0) and `kept_likelihoods`, a caller's store of likelihood rows kept across calls. `default_device_cache_bytes` gives the device budget the detectors pass. The `replay_cache_bytes` diagnostic counts host bytes only; `replay_cache_device_bytes` counts device bytes. Dense EM with `n_chunks > 1` still evaluates the likelihood in every E-step.
+ 
+ ### Sorted-spikes KDE Local likelihood compiles a few times per decode
+ 
+ - **Changed:** the `sorted_spikes_kde` Local state evaluates every unit's spike-position density at a block of decode rows in one `kde_log_densities` pass over tiles of 256 samples, then adds the units' Poisson terms in unit order. Before, its one kernel held an evaluation loop for each padded spike count (four sizes per octave) and, when the block had occupancy-tail rows, a log-space evaluation for each, so its graph and compile time grew with the spread of spike counts (3,443 lowered operations for 8 simulated units, 12,812 for 40; now the same for both). It also recompiled for each padded number of tail rows and for the shorter last block. Now tail rows no longer change what is compiled, and a shorter block is padded to few sizes. Simulated 2-D place cells, 40 units, decoded in 12 chunks of 500 rows and one of 200, some with tail rows: the Local kernel compiled 7 times before; now the density pass and the Poisson terms compile twice each (one per row size), and the log-space repair once per power-of-two size of its flagged set (5 times). 180 units of 17 to 30,000 spikes, 60,000 bins decoded in 4 chunks, `block_size=300` (CPU, loaded machine; tracing, lowering and XLA compile): 1-D 3 compiles and 8.9 s before, 2 compiles and 0.21 s after; 2-D 3 compiles and 10.7 s before, 2 compiles and 0.18 s after, plus the log-space repair, 2 compiles and 1.5 s.
+ - **Changed:** Local rates are formed from log densities (`log_density_intensity`), as the place fields are at fit. Before, rows outside the occupancy tails divided probability-space densities and only tail rows used log ratios. A density the tiled pass flags is evaluated in log space only where its rate could exceed half of `RATE_EPS_HZ`, the floor every rate is clipped to; elsewhere its rate is the floor either way. The floor is a per-unit term (from the mean rate) plus a per-row term (the log occupancy), added on the device. On the 2-D case above with tails, skipping those evaluations halved the Local predict time, and the log likelihoods are bit-identical with and without it, as is every unit's rate at every row of the 40-unit recording.
+ - Results change by float32 rounding only. Simulated 40 units, 30,000 bins, `block_size=10_000`, 1-D and 2-D, with and without occupancy-tail rows: under `JAX_ENABLE_X64=1` the Local log likelihoods match before within 1.5e-13 and the detectors' state probabilities are identical. In float32 the log likelihoods move by at most 1.1e-4 (values up to 21; at most 5.1e-5 relative over rows with |LL| > 1, 4.5e-6 of the log likelihoods' range) and the state probabilities by at most 4.9e-5. Against the float64 values, the float32 error of the log likelihoods is at most 1.1e-4 (6.2e-5 relative over rows with |LL| > 1) after and 1.0e-4 (3.4e-5) before, and of the state probabilities 4.2e-5 after and 5.3e-5 before. No bin's most probable state changed. NaN rows (missing positions, a NaN occupancy sample, a NaN unit weight) are the same as before, and the golden regression tests pass unchanged.
+ - Padding costs, as work (rows × samples):
+   - Rows: a full block is `m` equal point blocks of at most the pass's own block (`tiled_kde_block`), evaluated in blocks of that size, so the pass pads none of its rows; it has fewer than `m` rows less than the largest count that fits (52 of 23,296 at 180 units and `block_size=300`). A shorter one (the last of a request) is padded to one of four sizes per octave if it fits one point block, otherwise to one of four numbers of point blocks per octave: at most 25% more, plus less than one point block. Padding rows score no spikes, are never evaluated in log space and are dropped.
+   - Samples: each unit's samples are cut into tiles of 256, so it gains fewer than 256 zero-weight samples; a unit with fewer than 256 samples is evaluated at 256 (before: at least 16). The tile total is padded to four sizes per octave (at most 25%) and to equal steps (fewer zero-weight tiles than steps).
+   - So the work is at most 1.25 times the units' tiled samples (plus less than one tile per step) times the rows, padded for the last block of a request as above. 180 units of 17 to 30,000 spikes: 1.16 times the real work for a full block and 1.16 to 1.24 for the last block, against 1.10 before (before also evaluated every unit in log space at each tail row). 5 units of 80,000 to 120,000 spikes: 1.06 and 1.19, against 1.06.
+diff --git a/docs/hardware_settings.md b/docs/hardware_settings.md
+index 767bb971..99f2d980 100644
+--- a/docs/hardware_settings.md
++++ b/docs/hardware_settings.md
+@@ -18,23 +18,23 @@ A100 with its allocator limited to 4 GB and 8 GB pools, and the 24 GB EM entries
+ compare an uncapped A100 peak with 24 GB. Speed on a 24 GB card is unmeasured.
+ Your populations, encoding length and grid change these numbers; time a short
+ segment of your own data before a long run.
+ 
+ ## Summary
+ 
+ | | A100 80 GB | 24 GB GPU | CPU |
+ | --- | --- | --- | --- |
+ | Decoding mode | Structured fit, checkpointed prediction | Same | Same |
+ | `chunk_size` | Default | Default | Default; `256` cuts RAM about 3× at similar speed |
+-| Decoding memory, 1–2 cm | About 1.5 GB of device memory | Fits; measured within a 4 GB pool | 3.3–3.5 GB of RAM at 2 cm (4.0 GB with 256 units; about 1 GB with `chunk_size=256`) |
++| Decoding memory, 1–2 cm | About 1.5 GB of device memory without kept rows; with them up to one more set of time bins × state bins (9.5 GiB for a 23.6 min 2-D decode at 2 cm) | Fits; measured within a 4 GB pool | 3.3–3.5 GB of RAM at 2 cm (4.0 GB with 256 units; about 1 GB with `chunk_size=256`) |
+ | Decoding one hour at 2 cm | 6 min (sorted), 11 min (clusterless), including compilation | Not measured | About 30 min (projected from 30 s runs) |
+-| EM | Structured EM: 23.6 min at 2 cm in 2.4 GB of device memory without kept rows (18.3 GiB with the encoding model fixed, which keeps the likelihood rows too), 272 s for 3 iterations after compilation; dense EM needed `n_chunks=8` and 56 GB there | Structured EM should fit (2.4–3.6 GB device peaks on the A100, 2–4 cm); dense EM: 60 s at 2 cm (15.5 GB on the A100) | Dense EM: 60 s at 4 cm took 8–9 min and 10 GB of RAM; structured EM on CPU not measured |
++| EM | Structured EM: 23.6 min at 2 cm, 3 iterations with the encoding model fixed in 256.5 s (sorted) and 330.3 s (clusterless), peaking at 18.3 GiB of device memory with kept rows (1.3 GiB without); dense EM needed `n_chunks=8` and 56 GB there | Structured EM should fit (2.4–3.6 GB device peaks on the A100, 2–4 cm); dense EM: 60 s at 2 cm (15.5 GB on the A100) | Dense EM: 60 s at 4 cm took 8–9 min and 10 GB of RAM; structured EM on CPU not measured |
+ | Precision | float32 (default) | float32; float64 is slow on most 24 GB cards | float32 |
+ 
+ ## GPU setup
+ 
+ Set these environment variables before starting Python:
+ 
+ - `CUDA_VISIBLE_DEVICES=<index>` picks the card. On a shared machine, choose an
+   idle one first (`nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv`).
+ - `XLA_PYTHON_CLIENT_PREALLOCATE=false` stops JAX from reserving most of the
+   card at startup, so other jobs can share it. Leave preallocation on if the
+@@ -149,22 +149,23 @@ quarter of the device's limit, whichever is larger; never on CPU), then in
+ host memory within `replay_cache_bytes`: by default up to 16 GiB, or half the
+ available host memory if smaller (counting a container's memory limit). A
+ positive `replay_cache_bytes` caps host memory only; `replay_cache_bytes=0`
+ keeps no rows anywhere. Each chunk's likelihood rows are placed before its
+ filtered rows, so when the budgets run out the last chunks keep neither and
+ are evaluated twice in every E-step. Chunks beyond the budgets are recomputed,
+ so smaller budgets cost time, not correctness. On the recording above each set
+ of rows is 9.36 GB: with the encoding model fixed, the A100 peak was 18.3 GiB
+ instead of 1.3 GiB, and 3 iterations took 256.5 s instead of 289.0 s (sorted
+ KDE) and 330.3 s instead of 378.4 s (clusterless KDE). With host memory only,
+-the 16 GiB default holds both sets for 32 of its 35 chunks, so the first
+-E-step makes 38 likelihood evaluations (35 before) and each later one 6.
++the 16 GiB default holds both sets for 32 of its 35 chunks, so by the rule
++(computed, not measured) the first E-step makes 38 likelihood evaluations (35
++before) and each later one 6.
+ 
+ JAX's memory figures do not see memory that other processes hold on the
+ same GPU, so on a shared card (for example with
+ `XLA_PYTHON_CLIENT_PREALLOCATE=false`) rows can be placed where there is no
+ room left. To avoid it, pass `replay_cache_bytes=0`, which keeps no rows on
+ the device or in host memory, or limit JAX's share of the card with
+ `XLA_PYTHON_CLIENT_MEM_FRACTION`.
+ 
+ "auto" runs dense EM when the float32 interior transition is at most 16 MiB,
+ the full transition (every state bin, float64) fits
+diff --git a/docs/performance_prediction.md b/docs/performance_prediction.md
+index 5afc3beb..ca75aff9 100644
+--- a/docs/performance_prediction.md
++++ b/docs/performance_prediction.md
+@@ -203,21 +203,21 @@ the graph distances they read) require the dense representation, with eager all-
+ rejects them when graph distances are deferred because their distance-access
+ contract is unverified. A feasible explicit dense fit can still use them with checkpointed
+ prediction, but does not avoid dense setup or bound arbitrary custom workspace.
+ 
+ For structured models, `continuous_state_transitions_` is a read-only lazy dense
+ view. Feasible selections and explicit conversion are budgeted; oversized dense
+ access from plotting, dense prediction or Viterbi fails before allocation.
+ Pickling retains the compact operator. `estimate_parameters` chooses dense or
+ structured EM by default (`transition_representation="auto"`); structured EM
+ runs every E-step on the checkpointed driver, so its device workspace does not
+-grow with recording length (2.4 GB for 23.6 min on a 2 cm 2-D grid), but the
++grow with recording length (1.3 GiB for 23.6 min on a 2 cm 2-D grid), but the
+ rows it keeps for reuse, up to two sets of time bins × state bins per E-step,
+ go on the device while it has room (18.3 GiB on that recording with the
+ encoding model fixed; `replay_cache_bytes=0` keeps none). Its host memory still holds the returned posterior unless `result_path`
+ is given, and the clusterless KDE likelihood's cost grows faster than the
+ recording during EM. Viterbi stays dense and is not suitable for full-hour
+ spatial workloads.
+ [hardware_settings.md](hardware_settings.md#parameter-estimation-em) lists
+ measured EM memory and run time.
+ 
+ ## Missing data and sequences
+diff --git a/src/non_local_detector/models/_em.py b/src/non_local_detector/models/_em.py
+index 9dba7a56..b47af400 100644
+--- a/src/non_local_detector/models/_em.py
++++ b/src/non_local_detector/models/_em.py
+@@ -1060,21 +1060,24 @@ class _EMMixin:
+         ):
+             self._em_update_transition_covariance(settings, state)
+ 
+         if not state.converged:
+             self._em_warn_not_converged(settings, state)
+ 
+         try:
+             final = self._em_final_e_step(settings, state)
+         finally:
+             # Release the kept rows (possibly most of the device) even when
+-            # the final E-step raises and a traceback keeps this frame.
++            # the final E-step raises: emptying the store frees them although
++            # the traceback's driver and E-step frames still hold the dict.
++            if state.kept_likelihoods is not None:
++                state.kept_likelihoods.clear()
+             state.kept_likelihoods = None
+         traces = state.traces(final.posterior.marginal_log_likelihood)
+ 
+         # Set after the final E-step, which evaluates the returned parameters
+         # and can still find a decrease. Its degenerate (all-impossible)
+         # timesteps come from its forward pass rather than the returned
+         # log-likelihoods, so they are complete even when caching is disabled
+         # (n_chunks > 1), where the returned log-likelihoods are None.
+         final_is_increasing = self._em_check_final_e_step(
+             settings, state, traces["em_objectives"][-1]
+diff --git a/tests/core/test_checkpointed_inference.py b/tests/core/test_checkpointed_inference.py
+index d76a6e5f..27ca935c 100644
+--- a/tests/core/test_checkpointed_inference.py
++++ b/tests/core/test_checkpointed_inference.py
+@@ -296,26 +296,49 @@ def test_device_budget_is_free_memory_less_a_workspace_reserve(
+     import non_local_detector.checkpointed_inference as checkpointed
+ 
+     class FakeDevice:
+         def memory_stats(self):
+             return stats
+ 
+     monkeypatch.setattr(checkpointed, "_default_device", FakeDevice)
+     assert checkpointed.default_device_cache_bytes(chunk_bytes) == expected
+ 
+ 
++_DEFAULT_DEVICE_CHECK = """
++import jax
++from non_local_detector.checkpointed_inference import _default_device
++
++second = jax.devices("cpu")[1]
++assert jax.local_devices()[0] != second
++with jax.default_device(second):
++    assert _default_device() == second, _default_device()
++"""
++
++
+ def test_device_budget_reads_the_device_new_arrays_go_to():
+-    import non_local_detector.checkpointed_inference as checkpointed
++    """The budget follows ``jax.default_device``, not the first local device.
+ 
+-    cpu = jax.devices("cpu")[0]
+-    with jax.default_device(cpu):
+-        assert checkpointed._default_device() == cpu
++    Runs in a subprocess with two host devices, which must be set before JAX
++    starts.
++    """
++    import os
++    import subprocess
++    import sys
++
++    env = {
++        **os.environ,
++        "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
++        "JAX_PLATFORMS": "cpu",
++    }
++    subprocess.run(
++        [sys.executable, "-c", _DEFAULT_DEVICE_CHECK], env=env, check=True, timeout=120
++    )
+ 
+ 
+ def test_kept_likelihoods_are_reused_by_later_calls():
+     """A caller's store keeps likelihood rows across calls, within the budgets.
+ 
+     Its host rows count against ``replay_cache_bytes`` in later calls.
+     """
+     run, calls, chunk = _counted_problem()
+     outputs = ("acausal_posterior", "log_likelihood")
+     reference = run(return_outputs=outputs)
+diff --git a/tests/models/test_checkpointed_em.py b/tests/models/test_checkpointed_em.py
+index 3f89fe0d..b9ba49a5 100644
+--- a/tests/models/test_checkpointed_em.py
++++ b/tests/models/test_checkpointed_em.py
+@@ -600,20 +600,53 @@ def _record_passes(monkeypatch):
+         result = driver(*args, **kwargs)
+         passes.append(result.diagnostics)
+         return result
+ 
+     monkeypatch.setattr(
+         checkpointed_inference, "checkpointed_forward_backward", recording_driver
+     )
+     return passes
+ 
+ 
++def test_failed_final_e_step_releases_the_kept_likelihood_rows(monkeypatch):
++    """A final E-step that raises leaves no kept rows behind its traceback."""
++    from non_local_detector import checkpointed_inference
++
++    driver = checkpointed_inference.checkpointed_forward_backward
++    stores = []
++
++    def failing_final_pass(*args, **kwargs):
++        if kwargs["transition_statistics"] is None:
++            stores.append((kwargs["kept_likelihoods"], len(kwargs["kept_likelihoods"])))
++            msg = "final E-step failed"
++            raise RuntimeError(msg)
++        return driver(*args, **kwargs)
++
++    monkeypatch.setattr(
++        checkpointed_inference, "checkpointed_forward_backward", failing_final_pass
++    )
++    model, data = _recording("sorted")
++    with pytest.raises(RuntimeError, match="final E-step failed"):
++        _fit(
++            model,
++            data,
++            transition_representation="structured",
++            chunk_size=50,
++            estimate_encoding_model=False,
++        )
++    ((store, n_kept_at_failure),) = stores
++    # The final E-step held all six chunks; the traceback's frames keep this
++    # dict, so it must be emptied, not just dropped.
++    assert n_kept_at_failure == 6
++    assert store == {}
++
++
+ @pytest.mark.parametrize("dims", [1, 2])
+ @pytest.mark.parametrize("estimate_encoding_model", [False, True])
+ def test_structured_em_evaluates_a_fixed_likelihood_once(
+     monkeypatch, dims, estimate_encoding_model
+ ):
+     """A fixed encoding model's likelihood is evaluated in the first E-step only.
+ 
+     After an encoding refit it is evaluated again. Every row fits the default
+     budgets here, so the replay evaluates nothing.
+     """

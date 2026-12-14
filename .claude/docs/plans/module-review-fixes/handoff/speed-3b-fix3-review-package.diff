@@ -1,0 +1,483 @@
+dee46720 docs: changelog compile counts and times for per-chunk block sizes
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index d23af2cc..f37b3059 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,45 +2,45 @@
+ 
+ All notable changes to this project will be documented in this file.
+ 
+ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+ 
+ ## [Unreleased]
+ 
+ ### Clusterless KDE marked kernels compile a few times per decode
+ 
+-- **Changed:** the default `clusterless_kde` predict (no `enc_tile_size`) reduces every electrode in one compiled pass, non-local and Local alike. Before, each electrode called its own kernel, compiled for its padded spike count, padded encoding-sample count and feature count, so most electrodes compiled a kernel of their own. Now every electrode's encoding samples are cut into tiles of 256 rows, its marks are padded with zero features to the most any electrode has, and its decoding spikes are cut into blocks of one shared size. The pass loops over the electrodes and reduces each one's blocks over its own tiles, with its own weights, bandwidths, mean rate and background. Each electrode's scaled position factors are formed once and reused by all its blocks. Groups of up to 8 blocks and 8 tiles (2,048 samples) share one GEMM, so electrodes with many spikes still get large GEMMs. Each chunk prefers the block size the same rule gives for its expected spike counts (each electrode's spikes over the whole decode, scaled to the chunk's share of the rows) when that size meets the padding bound below, so a decode's chunks share compiled passes. The choice depends on the chunk alone: a chunk gives the same values whichever chunks were decoded before it.
+-- Compile counts on simulated recordings with 8 and 40 electrodes (17 to 3,000 spikes each, every fifth with 2 features instead of 4; CPU, fresh caches). One 2-D predict compiled 8 and 34 marked kernels before and 1 and 1 after, non-local and Local alike. Decoded in 12 chunks of 500 rows that share one prediction's preparation, as a detector's chunks do, 2-D: 17 non-local and 21 Local kernels before and 5 and 5 after for 8 electrodes, 72 and 88 before and 3 and 3 after for 40. 1-D: 19 and 23 before and 3 and 3 after, 68 and 80 before and 1 and 1 after. The test allows 6 over the 12 chunks of 40 electrodes: the count depends on how each chunk's spikes set the block size and the padded block count.
+-- First calls (CPU): the 12-chunk 2-D predict of 40 electrodes took 16.5 s before and 5.3 s after (non-local) and 9.8 s and 5.6 s (Local); these chunks did not share a preparation and compiled 5 marked kernels in all. The first `NonLocalClusterlessDetector` predict of 2,000 bins in 4 chunks, 40 electrodes, took 13.3 s before and 7.6 s after (2-D), and 16.8 s and 4.6 s (1-D).
++- **Changed:** the default `clusterless_kde` predict (no `enc_tile_size`) reduces every electrode in one compiled pass, non-local and Local alike. Before, each electrode called its own kernel, compiled for its padded spike count, padded encoding-sample count and feature count, so most electrodes compiled a kernel of their own. Now every electrode's encoding samples are cut into tiles of 256 rows, its marks are padded with zero features to the most any electrode has, and its decoding spikes are cut into blocks of one shared size. The pass loops over the electrodes and reduces each one's blocks over its own tiles, with its own weights, bandwidths, mean rate and background. Each electrode's scaled position factors are formed once and reused by all its blocks. Groups of up to 8 blocks and 8 tiles (2,048 samples) share one GEMM, so electrodes with many spikes still get large GEMMs. Each chunk chooses its block size from its own spikes (see the padding bound below), so it gives the same values whichever chunks were decoded before it.
++- Compile counts on simulated recordings with 8 and 40 electrodes (17 to 3,000 spikes each, every fifth with 2 features instead of 4; CPU, fresh caches). One 2-D predict compiled 8 and 34 marked kernels before and 1 and 1 after, non-local and Local alike. Decoded in 12 chunks of 500 rows that share one prediction's preparation, as a detector's chunks do, 2-D: 17 non-local and 21 Local kernels before and 5 and 5 after for 8 electrodes, 72 and 88 before and 6 and 6 after for 40. 1-D: 19 and 23 before and 4 and 4 after, 68 and 80 before and 2 and 2 after. The test allows 8 over the 12 chunks of 40 electrodes: the count depends on how each chunk's spikes set the block size and the padded block count.
++- First calls (CPU): the 12-chunk 2-D predict of 40 electrodes took 15.8 s before and 5.2 s after (non-local) and 9.5 s and 5.5 s (Local). The first `NonLocalClusterlessDetector` predict of 2,000 bins in 4 chunks, 40 electrodes, took 12.3 s before and 7.7 s after (2-D), and 15.5 s and 4.5 s (1-D).
+ - **Changed:** the batched pass and the per-electrode reductions of the `enc_tile_size` and `use_streaming` paths share one implementation of the scaled GEMM's steps and its exact repair. The opt-in paths' non-local outputs are bitwise unchanged; the Local state ignores those options and runs the batched pass. They still compile one reduction per padded spike and sample count: 74 compiles for 40 electrodes in 12 chunks, as before.
+ - **Changed:** a decoding mark whose feature count differs from its electrode's encoding marks raises `ValidationError`. The marks are padded to a shared width, so a narrower mark would otherwise be scored with zero features. Before, the mismatch raised a bare `ValueError` from inside the kernel.
+ - **Changed:** the "Position-Bin Likelihood" and "Local Likelihood" progress bars now cover the selection of each electrode's spikes; the reduction runs after them, in one call.
+ - **Removed:** `likelihoods.common.local_kde_log_ratio`, which no code path used after this change.
+ - Results change by float32 rounding only. Sums over tiles and spikes are added in a different, fixed order. Simulated 40-electrode predicts (1-D and 2-D, whole and in chunks) moved log likelihoods by at most 1.1e-6 relative (1.2e-4 absolute on values down to -951). The state probabilities of `NonLocalClusterlessDetector` and `ClusterlessDecoder` decodes (1-D and 2-D) moved by at most 5.1e-6 absolute, and no bin's most probable state or position changed. The golden regression tests pass unchanged.
+ - Padding costs:
+   - Each electrode gains fewer than 256 zero-weight encoding rows, its last tile's padding; one without samples is one tile. The tile count is padded to four sizes per octave, and the padding tiles are never reduced.
+   - Each padded spike is reduced against all of its electrode's tiles. The block size is the largest of 16, 64, 256, ... spikes (powers of four), or `block_size` or the budget limit below, that adds at most 25% to the (spike, tile) pairs reduced. When none does, it is 16, so each electrode adds fewer than 16 spikes' pairs with its samples. Over the tile-padded samples, the work is therefore at most 1.25 times the real work, or the real work plus fewer than 16 spikes per electrode against its samples. One electrode of 100,000 spikes and 1,000 samples next to 24 of 1 spike and 300,000 samples does 2.0 times the real work (main: 2.1); 22 alike tetrodes 1.22 times (main: 1.57).
+   - The block count is padded to a power of four. The padding blocks are never reduced, but the spike arrays sent to the device are up to 4 times the chunk's spikes.
+   - Electrodes with fewer features than the widest pay for the padded features in their mark kernels, not in the GEMM.
+   - On the simulated 40-electrode recording, the pairs reduced grew by 18% whole and 22% in 12 chunks, against the real spikes and samples (main: 58% and 65%).
+ - Memory: a group of tiles is counted as 3 floats per sample per place bin and takes at most half of `_KDE_BLOCK_KERNEL_BYTES` (256 MiB), one tile at least. One GEMM's rows are counted as 4 floats per place bin plus 2 per sample of the group of tiles, and are limited so that both fit the budget (16 rows at least). A Local group of blocks counts 8 floats per spike per sample. The non-local pass also holds the position factors of the electrode with the most encoding samples. Main held two arrays of that size, plus each electrode's spikes by place bins. When one tile's buffers exceed the budget (more than about 87,000 float32 bins), the pass holds them and blocks of 16 spikes. Compiled workspace on CPU (`memory_analysis`, `block_size=10_000`), main's largest per-electrode kernel against the batched pass:
+   - 40 electrodes of 2,000 spikes and 5,000 samples, 2,500 bins, 10,000 rows: 172.3 MiB before, 123.6 MiB after.
+   - 2 electrodes of 100,000 spikes and 200,000 samples, 2,500 bins, 50,000 rows: 5,876 MiB before, 2,028 MiB after, 1,909 MiB of it the position factors.
+   - 2 electrodes of 20,000 spikes and 5,000 samples, 2,000 rows: at 40,000 bins 8,058 MiB before and 931 MiB after (781 MiB position factors), at 60,000 bins 12,047 MiB and 1,332 MiB (1,172 MiB).
+   - 30 electrodes of 20 spikes next to 2 of 50,000 spikes (1-D, 300 bins): 451.4 MiB before, 218.4 MiB after.
+   - A 500-row chunk of the simulated 40-electrode recording (2-D, 484 bins): 28.0 MiB before, 22.5 MiB after.
+ - Steady-state (repeat) times on CPU, main and this change run alternately on a loaded machine:
+-  - The detector predicts above: 0.17 to 0.18 s before and 0.15 to 0.16 s after (2-D), 0.15 to 0.16 s and 0.16 s (1-D).
++  - The detector predicts above: 0.16 to 0.17 s before and 0.15 to 0.17 s after (2-D), 0.14 to 0.15 s and 0.15 s (1-D).
+   - 16 tetrodes of 4,000 to 16,000 spikes (2-D, 4 chunks): 3.2 to 3.3 s before and 3.1 s after (non-local), 8.5 s and 5.8 to 6.0 s (Local).
+   - A whole 40-electrode predict: 0.107 s before and 0.106 s after (non-local, 2-D), 0.044 s and 0.051 s (1-D); 0.25 s and 0.23 s (Local, 2-D), 0.115 s and 0.094 s (1-D).
+-  - 12 chunks of 500 rows with 40 electrodes: 0.19 s before and 0.26 s after (non-local, 2-D), 0.42 s and 0.36 s (Local, 2-D).
++  - 12 chunks of 500 rows with 40 electrodes, median of 5, two alternating runs: 0.18 to 0.19 s before and 0.22 s after (non-local, 2-D), 0.12 to 0.13 s and 0.14 to 0.16 s (1-D); 0.44 to 0.45 s and 0.36 s (Local, 2-D), 0.25 to 0.26 s and 0.21 to 0.26 s (1-D).
+   - The non-local pass is slower when electrodes have few spikes: it loops over electrodes, block groups and tile groups, and on XLA:CPU each loop step, with its single-threaded elementwise work, costs more than main's per-electrode kernels, whose loops XLA removed.
+ 
+ ### KDE density kernels compile a few times per fit or decode
+ 
+ - **Changed:** `kde_log_densities` evaluates its models in one pass over tiles of 256 samples. It computes the place fields of `sorted_spikes_kde` and the ground-process densities of `clusterless_kde` at fit. Each model's samples are cut into tiles and the last tile is padded with zero-weight rows. The points this pass flags are then evaluated in log space in one more pass. Each flagged model is evaluated only at its own flagged points, in blocks of 16 points, one tile and one block at a time. The numbers of blocks and of tile-block pairs are padded to powers of two, so calls with different flagged sets share kernels. Before, it compiled one pass for each padded sample count (four sizes per octave), and each flagged model compiled a log-space kernel and indexing kernels for its padded size and flagged count. Its kernels now compile once or twice per call, however many units there are and whatever their spike counts. On simulated 2-D place cells with 8 and 40 units of different spike counts (17 to 3,000 spikes), a `sorted_spikes_kde` fit compiled 17 and 69 KDE density kernels before and 3 and 3 after (CPU, fresh caches).
+ - **Changed:** the `clusterless_kde` Local state evaluates every electrode's ground-process density at a chunk's rows in one `kde_log_densities` pass. It also evaluates the occupancy density at every electrode's decoding spikes in one pass. Before, it compiled one kernel for each electrode's encoding-spike count and one for each padded decoding-spike count. A Local predict of the same recordings compiled 18 and 75 KDE density kernels before and 4 and 4 after. Decoded in 12 chunks of 500 rows with 40 electrodes, the KDE density kernels compiled 253 times before. Now the batched kernels compile 4 times: the scaled pass once and the log-space pass 3 times. The occupancy kernel also compiles once for each padded total of decoding spikes.
+ - Results change by float32 rounding only. Sums over a model's tiles are added in a fixed order on each backend: sequentially on CPU, by a segmented scan elsewhere. Under `JAX_ENABLE_X64=1`, the log densities of 38 models (0 to 5,000 samples, zero, huge and partly zero weights, 1-D and 2-D, log densities down to -1,348) match the single-model `kde_log_density` within 1.1e-15 relative. In float32 they match within 9.7e-7 relative, with the same non-finite values. In simulated detector fits and decodes (40 units or electrodes, 1-D and 2-D, sorted and clusterless KDE), place fields and ground-process intensities moved by at most 3.9e-6 relative and state probabilities by at most 6.6e-7 absolute. No bin's most probable state changed, and the golden regression tests pass unchanged.
+ - **Fixed:** `kde_log_densities` groups models by the dtype of their bandwidth as well as its bytes. A float32 bandwidth of 1.0 and an int32 bandwidth of 1065353216 have the same bytes, and the second model was evaluated with the first one's bandwidth.
+ - Padding costs:
+   - Each model is cut into tiles of 256 samples, so it gains fewer than 256 zero-weight rows. A model without samples is evaluated as one tile of 256, and a model with fewer than 256 samples is evaluated at 256, where the old padding used 16 to 256.
+diff --git a/docs/likelihood_kde_reductions.md b/docs/likelihood_kde_reductions.md
+index dbb1863b..18e7b5f7 100644
+--- a/docs/likelihood_kde_reductions.md
++++ b/docs/likelihood_kde_reductions.md
+@@ -134,14 +134,12 @@ electrode's tiles carried by a running maximum.
+ 
+ The opt-in `enc_tile_size` and `use_streaming` paths still reduce one
+ electrode per call, with the same per-tile steps (scaled factors, one tile's
+ scaled GEMM over position tiles, one tile of the exact logsumexp, the gate and
+ the repair); only the loops that drive them differ.
+ 
+ The pass compiles for the block size, the padded block count (a power of four)
+ and the padded tile count (four sizes per octave), not for each electrode's
+ spike, sample or feature count, so a decode compiles it a few times however
+ many electrodes it has. The block size is chosen so that padding adds at most
+-a quarter to the (spike, tile) pairs reduced. A chunk prefers the size the rule
+-gives for its expected spike counts (the whole decode's, scaled to the chunk's
+-rows) when that size meets the bound, so the choice depends on the chunk alone. Its memory and padding
+-bounds are listed in the CHANGELOG.
++a quarter to the (spike, tile) pairs reduced; the choice depends on the chunk
++alone. Its memory and padding bounds are listed in the CHANGELOG.
+08e3f79e fix: let each chunk choose its own KDE block size
+diff --git a/src/non_local_detector/likelihoods/clusterless_kde.py b/src/non_local_detector/likelihoods/clusterless_kde.py
+index 2f6d9d0d..82cc00df 100644
+--- a/src/non_local_detector/likelihoods/clusterless_kde.py
++++ b/src/non_local_detector/likelihoods/clusterless_kde.py
+@@ -34,21 +34,20 @@ from non_local_detector.likelihoods.clusterless_spikes import (
+     add_electrode_spike_terms,
+ )
+ from non_local_detector.likelihoods.common import (
+     _KDE_BLOCK_KERNEL_BYTES,
+     _KDE_SAMPLE_TILE,
+     DEFAULT_WAVEFORM_STD,
+     EPS,
+     EXACT_REPAIR_SLOTS,
+     LOG_EPS,
+     RATE_REFERENCE_SECONDS,
+-    DecodeRows,
+     KDEModel,
+     SpikeTimeOrder,
+     _log_kernel_matrix,
+     as_array,
+     as_arrays,
+     as_std_array,
+     compute_log_mark_kernel_gemm,
+     deterministic_row_accumulate,
+     drop_zero_weight_samples,
+     environment_grid_fingerprint,
+@@ -1531,21 +1530,20 @@ def _power_of_two_below(n: int) -> int:
+     return 1 << (max(n, 1).bit_length() - 1)
+ 
+ 
+ def _nonlocal_sizes(
+     n_spikes: Sequence[int],
+     n_tiles: Sequence[int],
+     block_size: int,
+     n_bins: int,
+     itemsize: int,
+     widest_tiles: int,
+-    expected: tuple[Sequence[int], Sequence[int]],
+ ) -> tuple[int, int, int]:
+     """Sizes of the batched non-local pass.
+ 
+     One GEMM reduces at most ``group_blocks`` blocks of one electrode
+     against at most ``group_tiles`` of its tiles. A group of tiles holds
+     buffers counted as ``_NONLOCAL_TILE_BUFFERS`` floats per sample per
+     place bin, within half of ``_KDE_BLOCK_KERNEL_BYTES`` (one tile at
+     least). The GEMM's rows, at most ``block_size``, hold buffers counted as
+     ``_NONLOCAL_BIN_BUFFERS`` floats per place bin and
+     ``_NONLOCAL_SAMPLE_BUFFERS`` per sample of the group of tiles, within the
+@@ -1558,216 +1556,148 @@ def _nonlocal_sizes(
+     n_tiles : sequence of int
+         Encoding tiles of the same electrodes.
+     block_size : int
+         The requested spikes per block.
+     n_bins : int
+         Place bins.
+     itemsize : int
+         Bytes per float of the pass.
+     widest_tiles : int
+         Tiles of the electrode with the most, spikes or not.
+-    expected : (sequence of int, sequence of int)
+-        Expected spike and tile counts for the chunk (see ``_block_rows``).
+ 
+     Returns
+     -------
+     block_rows, group_blocks, group_tiles : int
+     """
+     tile_bytes = _NONLOCAL_TILE_BUFFERS * _KDE_SAMPLE_TILE * n_bins * itemsize
+     group_tiles = _power_of_two_below(
+         min(
+             _LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE,
+             widest_tiles,
+             _KDE_BLOCK_KERNEL_BYTES // 2 // tile_bytes,
+         )
+     )
+     row_bytes = itemsize * (
+         _NONLOCAL_BIN_BUFFERS * n_bins
+         + _NONLOCAL_SAMPLE_BUFFERS * group_tiles * _KDE_SAMPLE_TILE
+     )
+     row_limit = max(
+         16, (_KDE_BLOCK_KERNEL_BYTES - group_tiles * tile_bytes) // row_bytes
+     )
+-    return _group_sizes(n_spikes, n_tiles, block_size, row_limit, group_tiles, expected)
++    return _group_sizes(n_spikes, n_tiles, block_size, row_limit, group_tiles)
+ 
+ 
+ def _local_sizes(
+     n_spikes: Sequence[int],
+     n_tiles: Sequence[int],
+     block_size: int,
+     widest_tiles: int,
+-    expected: tuple[Sequence[int], Sequence[int]],
+ ) -> tuple[int, int, int]:
+     """Sizes of the Local pass.
+ 
+     At most ``group_blocks`` blocks of one electrode are reduced against at
+     most ``group_tiles`` of its tiles at once. Their (samples x spikes)
+     buffers, counted as ``_LOCAL_TILE_BUFFERS`` floats per entry of the
+     default float type, fit ``_KDE_BLOCK_KERNEL_BYTES``.
+ 
+     Parameters
+     ----------
+     n_spikes : sequence of int
+         Spike count of each electrode with spikes in the rows.
+     n_tiles : sequence of int
+         Encoding tiles of the same electrodes.
+     block_size : int
+         The requested spikes per block.
+     widest_tiles : int
+         Tiles of the electrode with the most, spikes or not.
+-    expected : (sequence of int, sequence of int)
+-        Expected spike and tile counts for the chunk (see ``_block_rows``).
+ 
+     Returns
+     -------
+     block_rows, group_blocks, group_tiles : int
+     """
+     itemsize = jnp.dtype(jax.dtypes.canonicalize_dtype(jnp.float64)).itemsize
+     group_tiles = _power_of_two_below(
+         min(_LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE, widest_tiles)
+     )
+     row_limit = max(
+         1,
+         _KDE_BLOCK_KERNEL_BYTES
+         // (_LOCAL_TILE_BUFFERS * group_tiles * _KDE_SAMPLE_TILE * itemsize),
+     )
+-    return _group_sizes(n_spikes, n_tiles, block_size, row_limit, group_tiles, expected)
++    return _group_sizes(n_spikes, n_tiles, block_size, row_limit, group_tiles)
+ 
+ 
+ def _group_sizes(
+     n_spikes: Sequence[int],
+     n_tiles: Sequence[int],
+     block_size: int,
+     row_limit: int,
+     group_tiles: int,
+-    expected: tuple[Sequence[int], Sequence[int]],
+ ) -> tuple[int, int, int]:
+     """Block rows and the largest groups of blocks and tiles of a batched pass.
+ 
+     A group of blocks holds at most ``min(block_size, row_limit)`` spikes
+     and ``_GROUP_BLOCKS`` blocks, at most the padded block count; both group
+     sizes are powers of two.
+     """
+-    block_rows = _block_rows(n_spikes, n_tiles, block_size, row_limit, expected)
++    block_rows = _block_rows(n_spikes, n_tiles, block_size, row_limit)
+     n_blocks = padded_block_count(sum(-(-n // block_rows) for n in n_spikes))
+     group_blocks = _power_of_two_below(
+         min(_GROUP_BLOCKS, min(block_size, row_limit) // block_rows, n_blocks)
+     )
+     return block_rows, group_blocks, group_tiles
+ 
+ 
+ def _block_rows(
+     n_spikes: Sequence[int],
+     n_tiles: Sequence[int],
+     block_size: int,
+     row_limit: int,
+-    expected: tuple[Sequence[int], Sequence[int]],
+ ) -> int:
+     """Spikes per block of a batched pass, shared by every electrode.
+ 
+     Each electrode's spikes are padded to whole blocks, and each padded
+     spike is reduced against all of its electrode's tiles. The rows are the
+     largest of 16, 64, 256, ... (powers of four) below
+     ``min(block_size, row_limit)``, or that cap itself, that adds at most a
+     quarter to the (spike, tile) pairs the pass reduces; the smallest of them
+-    when none does. The size the same rule picks for the ``expected`` spike
+-    counts of a chunk this long is preferred when it meets the bound, so
+-    chunks of one decode share compiled passes. The choice depends on the
+-    chunk alone, not on the chunks decoded before it.
++    when none does. The choice depends on the chunk alone, not on the chunks
++    decoded before it.
+ 
+     Parameters
+     ----------
+     n_spikes : sequence of int
+         Each electrode's spike count, at least one each.
+     n_tiles : sequence of int
+         Each electrode's encoding tiles.
+     block_size : int
+         The requested spikes per block.
+     row_limit : int
+         The most rows whose buffers fit the pass's budget.
+-    expected : (sequence of int, sequence of int)
+-        Spike and tile counts of the electrodes for a chunk of the same
+-        number of rows at the decode's mean rates (see
+-        ``_expected_chunk_spikes``).
+ 
+     Returns
+     -------
+     rows : int
+     """
+     cap = max(1, min(block_size, row_limit))
+     sizes = [
+         size for size in (16 << 2 * k for k in range(cap.bit_length())) if size < cap
+     ]
+-    smallest = (sizes or [cap])[0]
+-
+-    def meeting(spikes: Sequence[int], tiles: Sequence[int]) -> list[int]:
+-        pairs = sum(n * t for n, t in zip(spikes, tiles, strict=True))
+-        return [
+-            size
+-            for size in (*sizes, cap)
+-            if 4
+-            * sum(-(-n // size) * size * t for n, t in zip(spikes, tiles, strict=True))
+-            <= 5 * pairs
+-        ]
+-
+-    own = meeting(n_spikes, n_tiles)
+-    preferred = max(meeting(*expected) or [smallest])
+-    if preferred in own:
+-        return preferred
+-    return max(own or [smallest])
+-
+-
+-def _expected_chunk_spikes(
+-    rows: DecodeRows,
+-    spike_times: Sequence[ArrayLike],
+-    n_tiles: np.ndarray,
+-) -> tuple[list[int], list[int]]:
+-    """Spike and tile counts of the electrodes for a chunk of ``rows``'s length.
+-
+-    Each electrode's spikes over the whole decode, scaled to the chunk's
+-    share of its rows and rounded up; electrodes without decoding spikes are
+-    left out. They set a preferred block size (see ``_block_rows``) from the
+-    decode and the chunk's length alone.
+-
+-    Parameters
+-    ----------
+-    rows : DecodeRows
+-        The chunk's rows within the full decode grid.
+-    spike_times : sequence of array, each shape (n_spikes,)
+-        Every electrode's decoding spike times.
+-    n_tiles : np.ndarray of int, shape (n_electrodes,)
+-        Each electrode's encoding tiles.
+-
+-    Returns
+-    -------
+-    spikes, tiles : list of int
+-    """
+-    edges = rows.time_edges
+-
+-    def build() -> np.ndarray:
+-        counts = []
+-        for times in spike_times:
+-            values, _ = rows.spike_time_order.get(times)
+-            counts.append(
+-                int(np.count_nonzero((values >= edges[0]) & (values <= edges[-1])))
+-            )
+-        return np.asarray(counts)
+-
+-    totals = rows.spike_time_order.memo(
+-        "clusterless_kde_decode_spike_counts", (*spike_times, edges), build
+-    )
+-    share = (rows.stop - rows.start) / max(len(edges) - 1, 1)
+-    keep = np.flatnonzero(totals)
+-    return (
+-        [max(1, int(np.ceil(totals[e] * share))) for e in keep],
+-        [int(n_tiles[e]) for e in keep],
+-    )
++    pairs = sum(n * t for n, t in zip(n_spikes, n_tiles, strict=True))
++    meeting = [
++        size
++        for size in (*sizes, cap)
++        if 4
++        * sum(-(-n // size) * size * t for n, t in zip(n_spikes, n_tiles, strict=True))
++        <= 5 * pairs
++    ]
++    return max(meeting or [(sizes or [cap])[0]])
+ 
+ 
+ def _spike_blocks(
+     spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+     n_rows: int,
+     n_features: Sequence[int],
+     block_rows: int,
+     *,
+     pad_with_last: bool,
+     per_spike: Sequence[Sequence[np.ndarray]] = (),
+@@ -3154,21 +3084,20 @@ def predict_clusterless_kde_log_likelihood(
+                 waveform_std,
+             )
+             widest_tiles = int(n_tiles.max())
+             block_rows, group_blocks, group_tiles = _nonlocal_sizes(
+                 [spikes.n_spikes for spikes in collected],
+                 [int(n_tiles[spikes.electrode]) for spikes in collected],
+                 block_size,
+                 interior_place_bin_centers.shape[0],
+                 log_likelihood.dtype.itemsize,
+                 widest_tiles,
+-                _expected_chunk_spikes(rows, spike_times, n_tiles),
+             )
+             blocks, _ = _spike_blocks(
+                 [
+                     (
+                         spikes.electrode,
+                         spikes.marks,
+                         spikes.log_background,
+                         spike_row_ids(spikes.selection),
+                     )
+                     for spikes in collected
+@@ -3450,21 +3379,20 @@ def compute_local_log_likelihood(
+             encoding_spike_waveform_features,
+             encoding_positions,
+             encoding_weights,
+             waveform_std,
+         )
+         block_rows, group_blocks, group_tiles = _local_sizes(
+             [marks.shape[0] for _, marks, _, _ in spikes],
+             [int(n_tiles[electrode]) for electrode, *_ in spikes],
+             block_size,
+             int(n_tiles.max()),
+-            _expected_chunk_spikes(rows, spike_times, n_tiles),
+         )
+         blocks, (block_positions, block_log_occupancy) = _spike_blocks(
+             spikes,
+             n_rows,
+             [np.shape(f)[1] for f in encoding_spike_waveform_features],
+             block_rows,
+             pad_with_last=False,
+             per_spike=(
+                 [positions_at_spike_times[electrode] for electrode, *_ in spikes],
+                 [occupancy_at_spikes[electrode] for electrode, *_ in spikes],
+diff --git a/tests/likelihoods/test_clusterless_kde_batched_workspace.py b/tests/likelihoods/test_clusterless_kde_batched_workspace.py
+index 86c55ca5..82197436 100644
+--- a/tests/likelihoods/test_clusterless_kde_batched_workspace.py
++++ b/tests/likelihoods/test_clusterless_kde_batched_workspace.py
+@@ -75,21 +75,21 @@ def test_nonlocal_pass_workspace_stays_within_the_kernel_budget(
+     spikes, samples, n_bins, n_position_dims, n_rows
+ ):
+     """Sized as predict sizes it, the non-local pass holds the widest
+     electrode's position factors and at most the kernel budget for one
+     GEMM's buffers and its group of tiles; sized for a budget four times
+     larger, it exceeds that. On 40,000 bins a group of 8 tiles alone would
+     exceed it."""
+     tiles, terms, per_electrode = tiles_and_terms(samples, n_position_dims)
+     widest = max(per_electrode)
+     rows, group_blocks, group_tiles = clusterless_kde._nonlocal_sizes(
+-        spikes, per_electrode, BLOCK_SIZE, n_bins, 4, widest, (spikes, per_electrode)
++        spikes, per_electrode, BLOCK_SIZE, n_bins, 4, widest
+     )
+     with precision_mode(False):
+         compiled = clusterless_kde._add_log_mark_intensities.lower(
+             sds(n_rows, n_bins),
+             spike_blocks(spikes, rows),
+             tiles,
+             terms,
+             sds(len(spikes)),
+             sds(n_position_dims),
+             sds(n_bins, n_position_dims),
+@@ -115,21 +115,21 @@ def test_local_pass_workspace_stays_within_the_kernel_budget():
+     samples each. The spikes fill whole blocks at that size and at four times
+     it, which exceeds the budget."""
+     spikes, samples, n_position_dims, n_rows = (
+         (2**18,) * 2,
+         (2_000_000,) * 2,
+         2,
+         20_000,
+     )
+     tiles, terms, per_electrode = tiles_and_terms(samples, n_position_dims)
+     rows, group_blocks, group_tiles = clusterless_kde._local_sizes(
+-        spikes, per_electrode, BLOCK_SIZE, max(per_electrode), (spikes, per_electrode)
++        spikes, per_electrode, BLOCK_SIZE, max(per_electrode)
+     )
+     with precision_mode(False):
+         compiled = clusterless_kde._add_local_terms.lower(
+             sds(n_rows),
+             spike_blocks(spikes, rows, n_position_dims),
+             tiles,
+             terms,
+             sds(len(spikes)),
+             sds(n_position_dims),
+             group_blocks=group_blocks,
+diff --git a/tests/likelihoods/test_clusterless_kde_electrode_compiles.py b/tests/likelihoods/test_clusterless_kde_electrode_compiles.py
+index 899267b8..6b336a47 100644
+--- a/tests/likelihoods/test_clusterless_kde_electrode_compiles.py
++++ b/tests/likelihoods/test_clusterless_kde_electrode_compiles.py
+@@ -109,24 +109,24 @@ def test_row_chunks_and_repeated_decodes_reuse_marked_kernels(is_local):
+     compile the marked kernels a few times in all; decoding them again
+     compiles nothing. The chunks share one prediction's preparation, as a
+     detector's chunks do."""
+     data = recording(ELECTRODE_COUNTS[-1])
+     chunks = [slice(start, start + 500) for start in range(0, 6_000, 500)]
+     jax.clear_caches()
+     spike_time_order = SpikeTimeOrder()
+     with count_compilations() as compiled:
+         for rows in chunks:
+             predict(data, is_local, rows, spike_time_order)
+-    # Measured 4 on CPU (block sizes and padded block counts, both powers
+-    # of four, vary with each chunk's spikes); main compiled 72 and 88. The
++    # Measured 6 on CPU: each chunk's own spikes set its block size and
++    # padded block count (both powers of four); main compiled 72 and 88. The
+     # bound leaves room for a different data mix.
+-    assert 1 <= len(marked_kernel_compiles(compiled)) <= 6, compiled
++    assert 1 <= len(marked_kernel_compiles(compiled)) <= 8, compiled
+     with count_compilations() as compiled:
+         for rows in chunks:
+             predict(data, is_local, rows, spike_time_order)
+     assert marked_kernel_compiles(compiled) == []
+ 
+ 
+ @pytest.mark.parametrize("is_local", [False, True], ids=["non-local", "local"])
+ def test_a_sparse_chunk_does_not_change_the_next_chunks_block_size(
+     is_local, monkeypatch
+ ):

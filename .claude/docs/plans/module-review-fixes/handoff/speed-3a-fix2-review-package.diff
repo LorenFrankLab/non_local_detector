@@ -1,0 +1,311 @@
+edf0198c docs: CHANGELOG padding bounds for the tiled KDE passes
+b3f6cd71 perf: bound tiled KDE padding by the flagged work and by the step count
+ CHANGELOG.md                                       |  6 +--
+ .../likelihoods/common/kernel_density.py           | 27 ++++++-------
+ tests/likelihoods/test_kde_density_compiles.py     | 15 ++++----
+ tests/likelihoods/test_kde_tail_density_ratios.py  | 44 ++++++++++------------
+ 4 files changed, 45 insertions(+), 47 deletions(-)
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 6fc5a68e..d7a4ac3b 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,24 +2,24 @@
+ 
+ All notable changes to this project will be documented in this file.
+ 
+ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+ 
+ ## [Unreleased]
+ 
+ ### KDE density kernels compile a few times per fit or decode
+ 
+-- **Changed:** `kde_log_densities` evaluates its models in one pass over tiles of 256 samples. It computes the place fields of `sorted_spikes_kde` and the ground-process densities of `clusterless_kde` at fit. Each model's samples are cut into tiles and the last tile is padded with zero-weight rows. The points this pass flags are then evaluated in log space in one more tiled pass, over the flagged models only. Its tile and point counts are padded to few sizes (a quarter, a half or all of the first pass's tiles; points to a power of two), so calls with different flagged sets share kernels. Before, it compiled one pass for each padded sample count (four sizes per octave), and each flagged model compiled a log-space kernel and indexing kernels for its padded size and flagged count. Its kernels now compile once or twice per call, however many units there are and whatever their spike counts. On simulated 2-D place cells with 8 and 40 units of different spike counts (17 to 3,000 spikes), a `sorted_spikes_kde` fit compiled 17 and 69 KDE density kernels before and 3 and 3 after (CPU, fresh caches).
+-- **Changed:** the `clusterless_kde` Local state evaluates every electrode's ground-process density at a chunk's rows in one `kde_log_densities` pass. It also evaluates the occupancy density at every electrode's decoding spikes in one pass. Before, it compiled one kernel for each electrode's encoding-spike count and one for each padded decoding-spike count. A Local predict of the same recordings compiled 18 and 75 KDE density kernels before and 4 and 4 after. Decoded in 12 chunks of 500 rows, the tiled kernels compiled twice in the 11 chunks after the first.
++- **Changed:** `kde_log_densities` evaluates its models in one pass over tiles of 256 samples. It computes the place fields of `sorted_spikes_kde` and the ground-process densities of `clusterless_kde` at fit. Each model's samples are cut into tiles and the last tile is padded with zero-weight rows. The points this pass flags are then evaluated in log space in one more tiled pass, over the flagged models only. Its tile count is padded to four sizes per octave and its point count to a power of two, so calls with different flagged sets share kernels. Before, it compiled one pass for each padded sample count (four sizes per octave), and each flagged model compiled a log-space kernel and indexing kernels for its padded size and flagged count. Its kernels now compile once or twice per call, however many units there are and whatever their spike counts. On simulated 2-D place cells with 8 and 40 units of different spike counts (17 to 3,000 spikes), a `sorted_spikes_kde` fit compiled 17 and 69 KDE density kernels before and 3 and 3 after (CPU, fresh caches).
++- **Changed:** the `clusterless_kde` Local state evaluates every electrode's ground-process density at a chunk's rows in one `kde_log_densities` pass. It also evaluates the occupancy density at every electrode's decoding spikes in one pass. Before, it compiled one kernel for each electrode's encoding-spike count and one for each padded decoding-spike count. A Local predict of the same recordings compiled 18 and 75 KDE density kernels before and 4 and 4 after. Decoded in 12 chunks of 500 rows with 40 electrodes, the KDE density kernels compiled 253 times before. Now the tiled kernels compile 6 times: the scaled pass once, and the log-space pass for 5 padded sizes of the flagged set. The occupancy kernel also compiles once for each padded total of decoding spikes.
+ - Results change by float32 rounding only. Sums over a model's tiles are added in a fixed order on each backend: sequentially on CPU, by a segmented scan elsewhere. Under `JAX_ENABLE_X64=1`, the log densities of 38 models (0 to 5,000 samples, zero, huge and partly zero weights, 1-D and 2-D, log densities down to -1,348) match the single-model `kde_log_density` within 1.1e-15 relative. In float32 they match within 9.7e-7 relative, with the same non-finite values. In simulated detector fits and decodes (40 units or electrodes, 1-D and 2-D, sorted and clusterless KDE), place fields and ground-process intensities moved by at most 3.9e-6 relative and state probabilities by at most 6.6e-7 absolute. No bin's most probable state changed, and the golden regression tests pass unchanged.
+-- Padding costs: a pass evaluates at most 255 zero-weight rows per model, and its tile count is padded by up to a quarter, then to a whole number of steps. A model with fewer than 256 samples is evaluated at 256, where the old padding used 16 to 256.
++- Padding costs: a pass evaluates at most 255 zero-weight rows per model. A model with fewer than 256 samples is evaluated at 256, where the old padding used 16 to 256. The scaled pass then pads the total tile count to four sizes per octave, adding at most 25%. The log-space pass pads the flagged models' tiles the same way, so its padding is at most 25% of the flagged work, however few models are flagged. Each pass then rounds to a whole number of equal steps, which adds fewer zero-weight tiles than there are steps. With one of 180 units flagged at almost every bin of a 2-D field (2,500 bins), the log-space pass evaluates 1 tile and takes 1.1 ms, against 117 ms for the scaled pass (CPU).
+ - Memory: each block of points holds per-tile sums of shape `(n_tiles, rows)`, one buffer in the scaled pass and two in the log-space pass. These buffers take at most a quarter of the 256 MiB kernel budget. One step's kernel matrix takes at most half the budget and has no more entries than the widest model's own block. The log-space pass, which holds about twice the temporaries per entry, halves both bounds. Compiled workspace on CPU (`memory_analysis`), the log-space pass sized for every model flagged at every point (the worst case), 2-D unless noted:
+   - 179 units with 14 to 42,000 samples at 4,000 points, `block_size=300`: scaled pass 60.5 MiB, against 56.6 MiB for the old largest per-group kernel; log-space pass 101.5 MiB, against 111.5 MiB for the old log-space kernel of the widest model. At 1,000 1-D points: 60.4 against 56.5 MiB, and 71.3 against 226.3 MiB.
+   - 1,000 models of 10,000 samples at 4,000 points, `block_size=10_000` (the `sorted_spikes_kde` default): 184.7 against 389.4 MiB, and 193.9 against 344.6 MiB.
+   - 22 models of 40,000 samples at 50,000 points (clusterless Local rows): 197.8 against 266.5 MiB, and 290.1 against 578.5 MiB.
+ - Times on CPU, simulated 120 s recording, 40 units or electrodes, decode of 3,000 bins (main and this change run alternately on a loaded machine, two runs each). First fit: 2-D sorted KDE 17.9-18.4 s before and 3.4-3.6 s after; 2-D clusterless KDE 16.6-16.9 s and 3.0-3.1 s; 1-D clusterless KDE 8.6-8.8 s and 1.5-1.6 s. First predict: 2-D clusterless 24.5-24.8 s and 13.4-13.5 s; 1-D clusterless 39.3-40.0 s and 27.8-28.1 s. Most of what remains is the per-electrode marked kernels. Steady-state (second-call) fit and predict times are unchanged within noise: 2-D sorted fit 1.09-1.36 s before and 1.17-1.27 s after, 2-D clusterless predict 2.70-2.71 s and 2.66-2.70 s, 1-D clusterless predict 0.28-0.30 s and 0.24-0.25 s.
+ 
+ ### Less device memory for posteriors you did not request
+ 
+ - **Changed:** `predict` and `estimate_parameters` no longer concatenate or hold the (n_time, n_state_bins) filtered and predictive posteriors unless `return_outputs` asks for them (`"filter"`, `"predictive_posterior"` or `"all"`). Before, both were concatenated on the device and held through the backward pass, and `return_outputs` only chose which reached the results. Now each chunk's predicted rows are released once their state probabilities are taken, and each chunk's filtered rows once the smoother has used them (#233).
+   - Posterior-sized device arrays held at the peak of a CPU decode with the default outputs: 3, 3.5 and 3.25 before, 2, 1.5 and 1.25 after, for `n_chunks` 1, 2 and 4. Unchunked, the filter's own output (filtered and predicted rows together) still sets the peak.
+diff --git a/src/non_local_detector/likelihoods/common/kernel_density.py b/src/non_local_detector/likelihoods/common/kernel_density.py
+index 0b97145c..b8ca3aca 100644
+--- a/src/non_local_detector/likelihoods/common/kernel_density.py
++++ b/src/non_local_detector/likelihoods/common/kernel_density.py
+@@ -1406,22 +1406,24 @@ def _tiled_kde_rows(
+ 
+     Each block of ``rows`` points holds per-tile terms of shape
+     ``(n_tiles, rows)``: one buffer in the scaled pass, two (offset and NaN
+     flag) in the log-space pass. Together they take at most a quarter of
+     ``_KDE_BLOCK_KERNEL_BYTES``. One step evaluates ``batch_size`` tiles at
+     these points. Its kernel matrix takes at most half the budget and has no
+     more entries than the widest model's own block, but at least one tile's.
+     The log-space pass, which holds about twice the temporaries per entry,
+     halves both bounds. The compiled workspace then holds a few such
+     matrices, as a single-model pass of the widest model does. The pass's
+-    tiles are a whole number of steps: a last, smaller step would compile a
+-    second batched program beside the first, with its own workspace.
++    tiles are a whole number of equal steps: a last, smaller step would
++    compile a second batched program beside the first, with its own
++    workspace. The steps are evened out, so this adds fewer zero-weight
++    tiles than there are steps.
+ 
+     Parameters
+     ----------
+     block_size : int
+         Requested rows per block.
+     points : array, shape (n_points, n_dims)
+         Evaluation points.
+     n_tiles : int
+         Tiles to evaluate, padding included.
+     std : jax.Array
+@@ -1431,34 +1433,36 @@ def _tiled_kde_rows(
+     widest_tiles : int
+         Tiles of the model with the most.
+     log_space : bool, optional
+         Size the log-space pass instead of the scaled one, by default False.
+ 
+     Returns
+     -------
+     rows, batch_size : int
+         At least one each.
+     n_tiles : int
+-        ``n_tiles`` rounded up to a multiple of ``batch_size``, by fewer than
+-        ``batch_size`` zero-weight tiles.
++        ``n_tiles`` rounded up to a multiple of ``batch_size``, by fewer
++        zero-weight tiles than the ``n_tiles / batch_size`` steps.
+     """
+     budget = _KDE_BLOCK_KERNEL_BYTES // _kernel_itemsize(
+         points, tile_samples, std, tile_weights
+     )
+     size = _KDE_SAMPLE_TILE
+     buffers = (2 if log_space else 1) * n_tiles
+     rows = max(1, min(block_size, points.shape[0], budget // (4 * max(buffers, size))))
+     step = min(budget // 2, widest_tiles * size * rows)
+     if log_space:
+         step //= 2
+-    batch_size = max(1, min(n_tiles, step // (size * rows)))
+-    return rows, batch_size, -(-n_tiles // batch_size) * batch_size
++    largest_batch = max(1, min(n_tiles, step // (size * rows)))
++    n_steps = -(-n_tiles // largest_batch)
++    batch_size = -(-n_tiles // n_steps)
++    return rows, batch_size, n_steps * batch_size
+ 
+ 
+ def _tiled_model_reduce(
+     tile_terms: Callable[..., Any],
+     tiles: tuple[jax.Array, ...],
+     tile_model: jax.Array,
+     n_models: int,
+     points: jax.Array,
+     model_values: jax.Array | None,
+     combine: Callable[[jax.Array, jax.Array, int], jax.Array],
+@@ -1837,31 +1841,28 @@ def _tiled_kde_log_densities(
+     )
+     # Copied to the host: device indexing compiles a kernel per shape.
+     values, needs_log_space = np.array(values), np.asarray(needs_log_space)
+     if not needs_log_space.any():
+         return values
+     is_flagged_model = cast(NDArray[np.bool_], needs_log_space.any(axis=1))
+     flagged_models = np.flatnonzero(is_flagged_model)
+     flagged_points = np.flatnonzero(needs_log_space.any(axis=0))
+     # The flagged points, padded to a power of two by repeating the last,
+     # and the flagged models' tiles, which keep their ids among all models,
+-    # padded to a quarter, a half or all of the scaled pass's tiles: passes
+-    # over different flagged sets (chunks, refits) share few kernels.
++    # padded to four sizes per octave: passes over different flagged sets
++    # (chunks, refits) share kernels, and the padding stays a fraction of the
++    # flagged work however few models are flagged.
+     n_gather = 1 << (max(flagged_points.size, 16) - 1).bit_length()
+     gather = np.pad(flagged_points, (0, n_gather - flagged_points.size), mode="edge")
+     gathered = jnp.asarray(host_points[gather])
+     n_flagged_tiles = int(np.count_nonzero(is_flagged_model[host_tiles[2]]))
+-    n_repair_tiles = next(
+-        size
+-        for size in (-(-n_tiles // 4), -(-n_tiles // 2), n_tiles)
+-        if size >= n_flagged_tiles
+-    )
++    n_repair_tiles = padded_tile_count(n_flagged_tiles)
+     rows, batch_size, n_pass_tiles = _tiled_kde_rows(
+         block_size,
+         gathered,
+         n_repair_tiles,
+         std,
+         *host_tiles[:2],
+         widest,
+         log_space=True,
+     )
+     flagged_tiles = _bucketed_tiles(*host_tiles, is_flagged_model, n_pass_tiles)
+diff --git a/tests/likelihoods/test_kde_density_compiles.py b/tests/likelihoods/test_kde_density_compiles.py
+index 3095d05b..407b9c74 100644
+--- a/tests/likelihoods/test_kde_density_compiles.py
++++ b/tests/likelihoods/test_kde_density_compiles.py
+@@ -103,45 +103,46 @@ def test_clusterless_kde_local_predict_compiles_density_kernels_independent_of_e
+                 time_edges=np.arange(0.0, 5.0 + 1e-9, 0.01),
+                 is_local=True,
+                 **model,
+             )
+         counts.append(len(kde_density_compiles(compiled)))
+     assert counts[0] == counts[1] <= 4, counts
+ 
+ 
+ def test_clusterless_kde_local_chunks_share_tiled_density_kernels():
+     """Row chunks with different flagged points and models reuse the tiled
+-    density kernels: their log-space repair pads the flagged tiles and points
+-    to few sizes."""
+-    environment, time, position, spike_times = recording(UNIT_COUNTS[0])
+-    rng = np.random.default_rng(UNIT_COUNTS[0])
++    density kernels: their log-space repair pads the flagged tiles (four
++    sizes per octave) and points (powers of two) to few sizes."""
++    environment, time, position, spike_times = recording(UNIT_COUNTS[1])
++    rng = np.random.default_rng(UNIT_COUNTS[1])
+     marks = [rng.normal(0.0, 30.0, (len(times), 2)) for times in spike_times]
+     model = fit_clusterless_kde_encoding_model(
+         time,
+         position,
+         spike_times,
+         marks,
+         environment=environment,
+         position_std=4.0,
+         waveform_std=24.0,
+         disable_progress_bar=True,
+     )
+     model["mark_reference"] = fit_mark_references(marks, kernel_scale=24.0)
+     edges = np.arange(0.0, 60.0 + 1e-9, 0.01)
+     compiles = []
++    jax.clear_caches()
+     for start in range(0, 6_000, 500):
+         with count_compilations() as compiled:
+             predict_clusterless_kde_log_likelihood(
+                 time,
+                 position,
+                 spike_times,
+                 marks,
+                 time_edges=edges,
+                 is_local=True,
+                 row_slice=slice(start, start + 500),
+                 **model,
+             )
+         compiles.append([name for name in compiled if "_tiled_" in name])
+-    # The first chunk compiles the scaled pass; later chunks compile at most
+-    # the other repair sizes.
++    # The first chunk compiles the scaled pass; the 11 later chunks compile
++    # only a few more repair sizes (8 when each flagged set had its own).
+     assert compiles[0]
+-    assert sum(len(names) for names in compiles[1:]) <= 3, compiles
++    assert sum(len(names) for names in compiles[1:]) <= 5, compiles
+diff --git a/tests/likelihoods/test_kde_tail_density_ratios.py b/tests/likelihoods/test_kde_tail_density_ratios.py
+index a738ec2d..fc5d45d0 100644
+--- a/tests/likelihoods/test_kde_tail_density_ratios.py
++++ b/tests/likelihoods/test_kde_tail_density_ratios.py
+@@ -13,21 +13,20 @@ from non_local_detector.likelihoods import (
+     fit_sorted_spikes_kde_encoding_model,
+     predict_clusterless_kde_log_likelihood,
+     predict_sorted_spikes_kde_log_likelihood,
+ )
+ from non_local_detector.likelihoods.clusterless_kde import (
+     estimate_log_joint_mark_intensity,
+     log_kde_distance,
+     mark_reference_scale,
+ )
+ from non_local_detector.likelihoods.common import (
+-    _KDE_BLOCK_KERNEL_BYTES,
+     _KDE_SAMPLE_TILE,
+     LOG_EPS,
+     KDEModel,
+     _compiled_log_space_kde_log_density,
+     _compiled_scaled_kde_log_density,
+     _sorted_sample_keys,
+     _tiled_kde_rows,
+     kde_log_densities,
+     kde_log_density,
+     log_density_intensity,
+@@ -515,32 +514,32 @@ def test_batched_log_densities_match_each_model(n_dims):
+         np.testing.assert_allclose(
+             batched, kde_log_density(model, points), rtol=1e-6, atol=2e-5
+         )
+ 
+ 
+ def _compiled_workspace(compiled):
+     return compiled.compile().memory_analysis().temp_size_in_bytes
+ 
+ 
+ @pytest.mark.parametrize(
+-    ("n_models", "n_samples", "n_points", "compare_single"),
+-    [(1_000, 10_000, 4_000, False), (22, 40_000, 50_000, True)],
++    ("n_models", "n_samples", "n_points"),
++    [(1_000, 10_000, 4_000), (22, 40_000, 50_000)],
+     ids=["many-models", "many-points"],
+ )
+-def test_tiled_kernel_workspace_stays_within_the_kernel_budget(
+-    n_models, n_samples, n_points, compare_single
++def test_tiled_kernel_workspace_stays_within_the_widest_model_pass(
++    n_models, n_samples, n_points
+ ):
+-    """The tiled passes' compiled workspace, sized as ``kde_log_densities``
+-    sizes them, holds at most twice the kernel budget beyond a few copies of
+-    their output; with few large models it is at most the widest model's own
+-    single-model pass. The log-space pass is sized for every model flagged.
+-    2-D points, ``block_size=10_000``, the ``sorted_spikes_kde`` default."""
++    """Each tiled pass, sized as ``kde_log_densities`` sizes it, needs no
++    more compiled workspace than the widest model's own single-model pass,
++    beyond four copies of its ``(n_models, n_points)`` output. The log-space
++    pass is sized for every model flagged. 2-D points, ``block_size=10_000``,
++    the ``sorted_spikes_kde`` default."""
+     block_size, n_dims = 10_000, 2
+     sds = jax.ShapeDtypeStruct
+     widest = -(-n_samples // _KDE_SAMPLE_TILE)
+     points = sds((n_points, n_dims), jnp.float32)
+     std = jnp.full(n_dims, 3.0)
+ 
+     def pass_tiles(log_space):
+         sample_dtype = sds((1, _KDE_SAMPLE_TILE, n_dims), jnp.float32)
+         weight_dtype = sds((1, _KDE_SAMPLE_TILE), jnp.float32)
+         rows, batch_size, n_tiles = _tiled_kde_rows(
+@@ -571,26 +570,23 @@ def test_tiled_kernel_workspace_stays_within_the_kernel_budget(
+             rows=rows,
+             batch_size=batch_size,
+         )
+     )
+     rows, batch_size, tiles = pass_tiles(True)
+     log_space = _compiled_workspace(
+         _tiled_log_space_kde_log_densities.lower(
+             points, *tiles, std, n_models=n_models, rows=rows, batch_size=batch_size
+         )
+     )
+-    outputs = 8 * n_models * n_points * 4
+-    assert scaled <= 2 * _KDE_BLOCK_KERNEL_BYTES + outputs
+-    assert log_space <= 2 * _KDE_BLOCK_KERNEL_BYTES + outputs
+-    if compare_single:
+-        samples = sds((n_samples, n_dims), jnp.float32)
+-        weights = sds((n_samples,), jnp.float32)
+-        assert scaled <= _compiled_workspace(
+-            _compiled_scaled_kde_log_density.lower(
+-                points, samples, std, block_size, weights, None
+-            )
++    outputs = 4 * n_models * n_points * 4
++    samples = sds((n_samples, n_dims), jnp.float32)
++    weights = sds((n_samples,), jnp.float32)
++    assert scaled <= outputs + _compiled_workspace(
++        _compiled_scaled_kde_log_density.lower(
++            points, samples, std, block_size, weights, None
+         )
+-        assert log_space <= _compiled_workspace(
+-            _compiled_log_space_kde_log_density.lower(
+-                points, samples, std, block_size, weights
+-            )
++    )
++    assert log_space <= outputs + _compiled_workspace(
++        _compiled_log_space_kde_log_density.lower(
++            points, samples, std, block_size, weights
+         )
++    )

@@ -1,0 +1,2577 @@
+b0cc771a docs: update the batched clusterless KDE changelog after review
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index 9ea7b1b7..7ce57af6 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -2,40 +2,46 @@
+ 
+ All notable changes to this project will be documented in this file.
+ 
+ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+ 
+ ## [Unreleased]
+ 
+ ### Clusterless KDE marked kernels compile a few times per decode
+ 
+-- **Changed:** the default `clusterless_kde` predict (no `enc_tile_size`) reduces every electrode in one compiled pass, non-local and Local alike. Before, each electrode called its own kernel, compiled for its padded spike count, padded encoding-sample count and feature count, so most electrodes compiled a kernel of their own. Now every electrode's encoding samples are cut into tiles of 256 rows, its marks are padded with zero features to the most any electrode has, and its decoding spikes are cut into blocks of one shared size. The pass loops over the electrodes and reduces each one's blocks over its own tiles, with its own weights, bandwidths, mean rate and background. Each electrode's scaled position factors are formed once and reused by all its blocks. Groups of up to 8 blocks and 8 tiles (2,048 samples) share one GEMM, so electrodes with many spikes still get large GEMMs. On simulated 2-D recordings with 8 and 40 electrodes (17 to 3,000 spikes each, every fifth with 2 features instead of 4; CPU, fresh caches), one predict compiled 8 and 34 marked kernels before and 1 and 1 after, non-local and Local alike. Decoded in 12 chunks of 500 rows, 40 electrodes compiled 74 non-local and 94 Local kernels before and 3 and 3 after; in 1-D, 68 and 80 before and 2 and 2 after. The first 12-chunk predict took 15.5 s before and 3.1 s after (non-local, 2-D) and 9.1 s and 3.7 s (Local); in 1-D, 14.2 s and 2.1 s, and 6.6 s and 2.0 s. The first `NonLocalClusterlessDetector` predict of 2,000 bins in 4 chunks, 40 electrodes, took 12.4 s before and 7.1 s after (2-D), and 15.4 s and 4.3 s (1-D).
++- **Changed:** the default `clusterless_kde` predict (no `enc_tile_size`) reduces every electrode in one compiled pass, non-local and Local alike. Before, each electrode called its own kernel, compiled for its padded spike count, padded encoding-sample count and feature count, so most electrodes compiled a kernel of their own. Now every electrode's encoding samples are cut into tiles of 256 rows, its marks are padded with zero features to the most any electrode has, and its decoding spikes are cut into blocks of one shared size. The pass loops over the electrodes and reduces each one's blocks over its own tiles, with its own weights, bandwidths, mean rate and background. Each electrode's scaled position factors are formed once and reused by all its blocks. Groups of up to 8 blocks and 8 tiles (2,048 samples) share one GEMM, so electrodes with many spikes still get large GEMMs. A prediction reuses a block size it has already compiled when that size meets the padding bound below, so its chunks share compiled passes.
++- Compile counts on simulated recordings with 8 and 40 electrodes (17 to 3,000 spikes each, every fifth with 2 features instead of 4; CPU, fresh caches). One 2-D predict compiled 8 and 34 marked kernels before and 1 and 1 after, non-local and Local alike. Decoded in 12 chunks of 500 rows that share one prediction's preparation, as a detector's chunks do, 2-D: 17 non-local and 21 Local kernels before and 3 and 3 after for 8 electrodes, 72 and 88 before and 4 and 4 after for 40. 1-D: 19 and 23 before and 3 and 3 after, 68 and 80 before and 2 and 2 after. The test allows 6 over the 12 chunks: the count depends on how each chunk's spikes set the block size and the padded block count.
++- First calls (CPU): the 12-chunk 2-D predict of 40 electrodes took 16.5 s before and 5.3 s after (non-local) and 9.8 s and 5.6 s (Local); these chunks did not share a preparation and compiled 5 marked kernels in all. The first `NonLocalClusterlessDetector` predict of 2,000 bins in 4 chunks, 40 electrodes, took 13.3 s before and 7.6 s after (2-D), and 16.8 s and 4.6 s (1-D).
++- **Changed:** the batched pass and the per-electrode reductions of the `enc_tile_size` and `use_streaming` paths share one implementation of the scaled GEMM's steps and its exact repair. The opt-in paths' outputs are bitwise unchanged. They still compile one reduction per padded spike and sample count: 74 compiles for 40 electrodes in 12 chunks, as before.
+ - **Changed:** a decoding mark whose feature count differs from its electrode's encoding marks raises `ValidationError`. The marks are padded to a shared width, so a narrower mark would otherwise be scored with zero features. Before, the mismatch raised a bare `ValueError` from inside the kernel.
++- **Changed:** the "Position-Bin Likelihood" and "Local Likelihood" progress bars now cover the selection of each electrode's spikes; the reduction runs after them, in one call.
++- **Removed:** `likelihoods.common.local_kde_log_ratio`, which no code path used after this change.
+ - Results change by float32 rounding only. Sums over tiles and spikes are added in a different, fixed order. Simulated 40-electrode predicts (1-D and 2-D, whole and in chunks) moved log likelihoods by at most 1.1e-6 relative (1.2e-4 absolute on values down to -951). The state probabilities of `NonLocalClusterlessDetector` and `ClusterlessDecoder` decodes (1-D and 2-D) moved by at most 5.1e-6 absolute, and no bin's most probable state or position changed. The golden regression tests pass unchanged.
+ - Padding costs:
+   - Each electrode gains fewer than 256 zero-weight encoding rows, its last tile's padding; one without samples is one tile. The tile count is padded to four sizes per octave, and the padding tiles are never reduced.
+-  - The block size is the largest of 16, 64, 256, ... spikes (powers of four), or `block_size` or the budget limit below, that pads the electrodes' spikes to whole blocks by at most 25%. When none does, it is 16, so each electrode gains fewer than 16 rows, however many small electrodes sit next to large ones. The block count is padded to a power of four, and the padding blocks are never reduced.
++  - Each padded spike is reduced against all of its electrode's tiles. The block size is the largest of 16, 64, 256, ... spikes (powers of four), or `block_size` or the budget limit below, that adds at most 25% to the (spike, tile) pairs reduced. When none does, it is 16, so each electrode adds fewer than 16 spikes' pairs with its samples. Over the tile-padded samples, the work is therefore at most 1.25 times the real work, or the real work plus fewer than 16 spikes per electrode against its samples. One electrode of 100,000 spikes and 1,000 samples next to 24 of 1 spike and 300,000 samples does 2.0 times the real work (main: 2.1); 22 alike tetrodes 1.22 times (main: 1.57).
++  - The block count is padded to a power of four. The padding blocks are never reduced, but the spike arrays sent to the device are up to 4 times the chunk's spikes.
+   - Electrodes with fewer features than the widest pay for the padded features in their mark kernels, not in the GEMM.
+-  - On the simulated 40-electrode recording, encoding rows grew by 26% (main padded them by 10%). Decoding spikes grew by 5% whole and 15% in 12 chunks (main padded them by 44% and 50%). The kernel pairs a GEMM evaluates grew by 10% and 14% (main: 58% and 65%).
+-- Memory: one GEMM's buffers are counted as 4 floats per spike per place bin plus 2 per spike per encoding sample. Its rows are limited so these fit `_KDE_BLOCK_KERNEL_BYTES` (256 MiB). A Local group of blocks counts 8 floats per spike per encoding sample. The non-local pass also holds the position factors of the electrode with the most encoding samples. Main held two arrays of that size, plus each electrode's spikes by place bins. Compiled workspace on CPU (`memory_analysis`, `block_size=10_000`), main's largest per-electrode kernel against the batched pass:
+-  - 40 electrodes of 2,000 spikes and 5,000 samples, 2,500 bins, 10,000 rows: 172.3 MiB before, 178.7 MiB after.
+-  - 2 electrodes of 100,000 spikes and 200,000 samples, 2,500 bins, 50,000 rows: 5,876 MiB before, 2,057 MiB after, 1,909 MiB of it the position factors.
+-  - 30 electrodes of 20 spikes next to 2 of 50,000 spikes (1-D, 300 bins): 451.4 MiB before, 137.7 MiB after.
++  - On the simulated 40-electrode recording, the pairs reduced grew by 18% whole and 22% in 12 chunks, against the real spikes and samples (main: 58% and 65%).
++- Memory: a group of tiles is counted as 3 floats per sample per place bin and takes at most half of `_KDE_BLOCK_KERNEL_BYTES` (256 MiB), one tile at least. One GEMM's rows are counted as 4 floats per place bin plus 2 per sample of the group of tiles, and are limited so that both fit the budget (16 rows at least). A Local group of blocks counts 8 floats per spike per sample. The non-local pass also holds the position factors of the electrode with the most encoding samples. Main held two arrays of that size, plus each electrode's spikes by place bins. When one tile's buffers exceed the budget (more than about 87,000 float32 bins), the pass holds them and blocks of 16 spikes. Compiled workspace on CPU (`memory_analysis`, `block_size=10_000`), main's largest per-electrode kernel against the batched pass:
++  - 40 electrodes of 2,000 spikes and 5,000 samples, 2,500 bins, 10,000 rows: 172.3 MiB before, 123.6 MiB after.
++  - 2 electrodes of 100,000 spikes and 200,000 samples, 2,500 bins, 50,000 rows: 5,876 MiB before, 2,028 MiB after, 1,909 MiB of it the position factors.
++  - 2 electrodes of 20,000 spikes and 5,000 samples, 2,000 rows: at 40,000 bins 8,058 MiB before and 931 MiB after (781 MiB position factors), at 60,000 bins 12,047 MiB and 1,332 MiB (1,172 MiB).
++  - 30 electrodes of 20 spikes next to 2 of 50,000 spikes (1-D, 300 bins): 451.4 MiB before, 218.4 MiB after.
+   - A 500-row chunk of the simulated 40-electrode recording (2-D, 484 bins): 28.0 MiB before, 22.5 MiB after.
+ - Steady-state (repeat) times on CPU, main and this change run alternately on a loaded machine:
+-  - The detector predicts above: 0.16 s before and 0.15 to 0.16 s after (2-D), 0.14 to 0.16 s and 0.14 s (1-D).
+-  - 16 tetrodes of 4,000 to 16,000 spikes (2-D, 4 chunks): 3.0 s before and 2.5 s after (non-local), 7.3 s and 4.7 s (Local).
+-  - A whole 40-electrode predict: 0.10 s before and 0.13 s after (non-local, 2-D), 0.043 s and 0.055 s (1-D); 0.23 s and 0.21 s (Local, 2-D), 0.105 s and 0.088 s (1-D).
+-  - 12 chunks of 500 rows with 40 electrodes: 0.19 s before and 0.24 s after (non-local, 2-D), 0.13 s and 0.17 s (1-D); 0.39 s and 0.33 s (Local, 2-D), 0.25 s and 0.22 s (1-D).
+-  - The non-local pass is slower when electrodes have few spikes: it loops over electrodes, block groups and tile groups, and each loop step and its single-threaded elementwise work cost more on XLA:CPU than main's per-electrode kernels, whose loops XLA removed.
+-- The `enc_tile_size` and `use_streaming` paths still compile one reduction per padded spike and sample count: 74 compiles for 40 electrodes in 12 chunks, as before.
++  - The detector predicts above: 0.17 to 0.18 s before and 0.15 to 0.16 s after (2-D), 0.15 to 0.16 s and 0.16 s (1-D).
++  - 16 tetrodes of 4,000 to 16,000 spikes (2-D, 4 chunks): 3.2 to 3.3 s before and 3.1 s after (non-local), 8.5 s and 5.8 to 6.0 s (Local).
++  - A whole 40-electrode predict: 0.107 s before and 0.106 s after (non-local, 2-D), 0.044 s and 0.051 s (1-D); 0.25 s and 0.23 s (Local, 2-D), 0.115 s and 0.094 s (1-D).
++  - 12 chunks of 500 rows with 40 electrodes: 0.19 s before and 0.26 s after (non-local, 2-D), 0.42 s and 0.36 s (Local, 2-D).
++  - The non-local pass is slower when electrodes have few spikes: it loops over electrodes, block groups and tile groups, and on XLA:CPU each loop step, with its single-threaded elementwise work, costs more than main's per-electrode kernels, whose loops XLA removed.
+ 
+ ### KDE density kernels compile a few times per fit or decode
+ 
+ - **Changed:** `kde_log_densities` evaluates its models in one pass over tiles of 256 samples. It computes the place fields of `sorted_spikes_kde` and the ground-process densities of `clusterless_kde` at fit. Each model's samples are cut into tiles and the last tile is padded with zero-weight rows. The points this pass flags are then evaluated in log space in one more pass. Each flagged model is evaluated only at its own flagged points, in blocks of 16 points, one tile and one block at a time. The numbers of blocks and of tile-block pairs are padded to powers of two, so calls with different flagged sets share kernels. Before, it compiled one pass for each padded sample count (four sizes per octave), and each flagged model compiled a log-space kernel and indexing kernels for its padded size and flagged count. Its kernels now compile once or twice per call, however many units there are and whatever their spike counts. On simulated 2-D place cells with 8 and 40 units of different spike counts (17 to 3,000 spikes), a `sorted_spikes_kde` fit compiled 17 and 69 KDE density kernels before and 3 and 3 after (CPU, fresh caches).
+ - **Changed:** the `clusterless_kde` Local state evaluates every electrode's ground-process density at a chunk's rows in one `kde_log_densities` pass. It also evaluates the occupancy density at every electrode's decoding spikes in one pass. Before, it compiled one kernel for each electrode's encoding-spike count and one for each padded decoding-spike count. A Local predict of the same recordings compiled 18 and 75 KDE density kernels before and 4 and 4 after. Decoded in 12 chunks of 500 rows with 40 electrodes, the KDE density kernels compiled 253 times before. Now the batched kernels compile 4 times: the scaled pass once and the log-space pass 3 times. The occupancy kernel also compiles once for each padded total of decoding spikes.
+ - Results change by float32 rounding only. Sums over a model's tiles are added in a fixed order on each backend: sequentially on CPU, by a segmented scan elsewhere. Under `JAX_ENABLE_X64=1`, the log densities of 38 models (0 to 5,000 samples, zero, huge and partly zero weights, 1-D and 2-D, log densities down to -1,348) match the single-model `kde_log_density` within 1.1e-15 relative. In float32 they match within 9.7e-7 relative, with the same non-finite values. In simulated detector fits and decodes (40 units or electrodes, 1-D and 2-D, sorted and clusterless KDE), place fields and ground-process intensities moved by at most 3.9e-6 relative and state probabilities by at most 6.6e-7 absolute. No bin's most probable state changed, and the golden regression tests pass unchanged.
+ - **Fixed:** `kde_log_densities` groups models by the dtype of their bandwidth as well as its bytes. A float32 bandwidth of 1.0 and an int32 bandwidth of 1065353216 have the same bytes, and the second model was evaluated with the first one's bandwidth.
+ - Padding costs:
+   - Each model is cut into tiles of 256 samples, so it gains fewer than 256 zero-weight rows. A model without samples is evaluated as one tile of 256, and a model with fewer than 256 samples is evaluated at 256, where the old padding used 16 to 256.
+   - The scaled pass pads the total tile count to four sizes per octave, adding at most 25%. It then rounds up to a whole number of equal steps, which adds fewer zero-weight tiles than there are steps.
+diff --git a/docs/likelihood_kde_reductions.md b/docs/likelihood_kde_reductions.md
+index 59c2b481..03007d3c 100644
+--- a/docs/likelihood_kde_reductions.md
++++ b/docs/likelihood_kde_reductions.md
+@@ -125,15 +125,22 @@ a kernel per electrode. Every electrode's encoding samples are cut into tiles of
+ only the electrode's own features), and its decoding spikes are cut into blocks
+ of one shared size. One compiled pass loops over the electrodes. For each, it
+ forms the scaled position factors of its tiles once, then reduces each group of
+ its blocks over its own tiles with the window, gate and exact repair above,
+ using its own weights, bandwidths, mean rate and background. Groups of up to 8
+ blocks and 8 tiles (2,048 samples) share one GEMM, within the kernel budget.
+ The scaled-sum bounds use the electrode's own sample count; padding rows have
+ zero weight. The Local path is batched the same way, with a logsumexp over each
+ electrode's tiles carried by a running maximum.
+ 
++The opt-in `enc_tile_size` and `use_streaming` paths still reduce one
++electrode per call, with the same per-tile steps (scaled factors, one tile's
++scaled GEMM over position tiles, one tile of the exact logsumexp, the gate and
++the repair); only the loops that drive them differ.
++
+ The pass compiles for the block size, the padded block count (a power of four)
+ and the padded tile count (four sizes per octave), not for each electrode's
+ spike, sample or feature count, so a decode compiles it a few times however
+-many electrodes it has. Its memory and padding bounds are listed in the
+-CHANGELOG.
++many electrodes it has. The block size is chosen so that padding adds at most
++a quarter to the (spike, tile) pairs reduced, and a prediction reuses a block
++size it has compiled when that size meets the bound. Its memory and padding
++bounds are listed in the CHANGELOG.
+4cb53c2d test: pin the batched-pass helpers; drop two compile tests that check nothing now
+diff --git a/tests/likelihoods/test_batched_kde_helpers.py b/tests/likelihoods/test_batched_kde_helpers.py
+new file mode 100644
+index 00000000..07ea201f
+--- /dev/null
++++ b/tests/likelihoods/test_batched_kde_helpers.py
+@@ -0,0 +1,88 @@
++"""Contracts of the helpers the batched clusterless KDE passes build on."""
++
++import jax.numpy as jnp
++import numpy as np
++import pytest
++
++from non_local_detector.likelihoods.common import (
++    _log_kernel_matrix,
++    compute_log_mark_kernel_gemm,
++    deterministic_row_accumulate,
++    padded_block_count,
++)
++
++pytestmark = pytest.mark.unit
++
++
++@pytest.mark.parametrize("columns", [None, 3], ids=["rows", "row-tiles"])
++def test_row_accumulate_adds_each_spike_to_its_row_and_drops_n_rows(
++    columns, reduction_path
++):
++    """Spikes add to their rows of the running output; id ``n_rows`` is dropped."""
++    rng = np.random.default_rng(0)
++    n_rows = 5
++    shape = (n_rows,) if columns is None else (n_rows, columns)
++    output = rng.normal(size=shape).astype(np.float32)
++    row_ids = np.array([0, 0, 2, 4, 4, 4, n_rows, n_rows])
++    values = rng.normal(size=(row_ids.size, *shape[1:])).astype(np.float32)
++    expected = output.astype(float).copy()
++    np.add.at(expected, row_ids[row_ids < n_rows], values[row_ids < n_rows])
++    actual = deterministic_row_accumulate(
++        jnp.asarray(output),
++        jnp.asarray(values),
++        jnp.asarray(row_ids),
++        indices_are_sorted=True,
++    )
++    assert actual.shape == shape
++    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
++
++
++def test_padded_block_count_is_the_next_power_of_four():
++    counts = [1, 2, 4, 5, 16, 17, 64, 65, 256, 257]
++    assert [padded_block_count(n) for n in counts] == [
++        1,
++        4,
++        4,
++        16,
++        16,
++        64,
++        64,
++        256,
++        256,
++        1024,
++    ]
++    assert padded_block_count(0) == 1
++
++
++def test_masked_kernels_equal_the_kernels_of_the_unpadded_features():
++    """Zero features padded onto both operands, masked out, change nothing:
++    neither the squared distance nor the normalizer counts them."""
++    rng = np.random.default_rng(1)
++    queries = rng.normal(0, 30, (6, 2)).astype(np.float32)
++    samples = rng.normal(0, 30, (9, 2)).astype(np.float32)
++    stds = np.array([20.0, 35.0], np.float32)
++    pad = ((0, 0), (0, 3))
++    padded_stds = np.concatenate([stds, np.ones(3, np.float32)])
++    mask = np.arange(5) < 2
++    np.testing.assert_array_equal(
++        compute_log_mark_kernel_gemm(
++            jnp.asarray(np.pad(queries, pad)),
++            jnp.asarray(np.pad(samples, pad)),
++            jnp.asarray(padded_stds),
++            jnp.asarray(mask),
++        ),
++        compute_log_mark_kernel_gemm(
++            jnp.asarray(queries), jnp.asarray(samples), jnp.asarray(stds)
++        ),
++    )
++    np.testing.assert_array_equal(
++        _log_kernel_matrix(
++            jnp.asarray(np.pad(queries, pad)),
++            jnp.asarray(np.pad(samples, pad)),
++            jnp.asarray(padded_stds),
++            jnp.asarray(mask),
++        ),
++        _log_kernel_matrix(
++            jnp.asarray(queries), jnp.asarray(samples), jnp.asarray(stds)
++        ),
++    )
+diff --git a/tests/likelihoods/test_clusterless_kde_padding.py b/tests/likelihoods/test_clusterless_kde_padding.py
+index d0e43a94..902b47df 100644
+--- a/tests/likelihoods/test_clusterless_kde_padding.py
++++ b/tests/likelihoods/test_clusterless_kde_padding.py
+@@ -14,25 +14,23 @@ from non_local_detector.likelihoods.clusterless_kde import (
+     block_estimate_log_joint_mark_intensity,
+     fit_clusterless_kde_encoding_model,
+     log_kde_distance,
+     mark_reference_scale,
+     predict_clusterless_kde_log_likelihood,
+ )
+ from non_local_detector.likelihoods.common import (
+     LOG_EPS,
+     RATE_EPS_HZ,
+     RATE_REFERENCE_SECONDS,
+-    KDEModel,
+     as_std_array,
+     block_log_kde,
+     get_position_at_time,
+-    padded_occupancy_count,
+     padded_sample_count,
+     padded_spike_count,
+     select_spike_rows,
+     select_spikes_in_rows,
+     sum_spikes_into_rows,
+ )
+ from non_local_detector.likelihoods.mark_reference import (
+     background_log_intensity,
+ )
+ from non_local_detector.time_edges import decode_bin_centers
+@@ -539,64 +537,20 @@ def test_ragged_final_encoding_tile_counts_each_sample_once():
+         decode_times,
+         [rng.normal(0, 30, (40, 4))],
+         np.arange(0, 2.0 + 1e-9, 0.002),
+     )
+     actual = predict(recording, False, slice(0, 1000))
+     expected = reference(recording, False, slice(0, 1000))
+     assert np.all(np.isfinite(actual))
+     np.testing.assert_allclose(actual, expected, **PER_ELECTRODE_FLOAT32)
+ 
+ 
+-def test_electrodes_with_nearby_sizes_share_compiled_kernels():
+-    rng = np.random.default_rng(32)
+-    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
+-    position_time = np.arange(0, 20.0, 1 / 30)
+-    position = np.column_stack(
+-        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
+-    )
+-    env = env.fit_place_grid(position, infer_track_interior=False)
+-    # 200 and 210 encoding spikes share one padded size; 40 and 50 decoding
+-    # spikes share another.
+-    encoding_times = [np.sort(rng.uniform(0, 20, n)) for n in (200, 210)]
+-    encoding = fit_encoding(
+-        position_time=position_time,
+-        position=position,
+-        spike_times=encoding_times,
+-        spike_waveform_features=[
+-            rng.normal(0, 30, (len(t), 4)) for t in encoding_times
+-        ],
+-        environment=env,
+-        disable_progress_bar=True,
+-    )
+-    assert padded_sample_count(200) == padded_sample_count(210)
+-    assert padded_spike_count(40, 100) == padded_spike_count(50, 100)
+-    decode_times = [np.sort(rng.uniform(0, 2, n)) for n in (40, 50)]
+-    recording = (
+-        env,
+-        position_time,
+-        position,
+-        encoding,
+-        decode_times,
+-        [rng.normal(0, 30, (len(t), 4)) for t in decode_times],
+-        np.arange(0, 2.0 + 1e-9, 0.002),
+-    )
+-    kernels = (
+-        clusterless_kde._add_log_mark_intensities,
+-        clusterless_kde._add_local_terms,
+-    )
+-    for kernel in kernels:
+-        kernel.clear_cache()
+-    for is_local in (False, True):
+-        predict(recording, is_local, None)
+-    assert [kernel._cache_size() for kernel in kernels] == [1, 1]
+-
+-
+ @pytest.mark.parametrize(
+     "policy",
+     [{"enc_tile_size": 64}, {"enc_tile_size": 64, "use_streaming": True}],
+     ids=["tiled", "streaming"],
+ )
+ def test_tiled_electrodes_and_chunks_with_nearby_sizes_share_compiled_kernels(
+     policy,
+ ):
+     """Encoding tiles and streaming pad like the default path, so electrodes
+     and row chunks with nearby sizes reuse one compiled reduction."""
+@@ -640,68 +594,20 @@ def test_tiled_electrodes_and_chunks_with_nearby_sizes_share_compiled_kernels(
+     kernel = clusterless_kde.estimate_log_joint_mark_intensity
+     kernel.clear_cache()
+     chunks = [
+         predict(recording, False, rows) for rows in (slice(0, 500), slice(500, 1000))
+     ]
+     assert kernel._cache_size() == 1
+     whole = predict(recording, False, slice(0, 1000))
+     np.testing.assert_allclose(np.concatenate(chunks), whole, rtol=1e-5, atol=1e-4)
+ 
+ 
+-def test_occupancy_refit_with_one_fewer_sample_reuses_the_local_kernel():
+-    """EM refits the occupancy from decode bins, one sample fewer than the
+-    position samples of the first fit; the local kernel must not recompile."""
+-    rng = np.random.default_rng(33)
+-    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
+-    position_time = np.arange(0, 20.0, 1 / 30)
+-    position = np.column_stack(
+-        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
+-    )
+-    env = env.fit_place_grid(position, infer_track_interior=False)
+-    encoding_times = [np.sort(rng.uniform(0, 20, 200))]
+-    encoding = fit_encoding(
+-        position_time=position_time,
+-        position=position,
+-        spike_times=encoding_times,
+-        spike_waveform_features=[rng.normal(0, 30, (200, 4))],
+-        environment=env,
+-        disable_progress_bar=True,
+-    )
+-    decode_times = [np.sort(rng.uniform(0, 2, 40))]
+-    recording = (
+-        env,
+-        position_time,
+-        position,
+-        encoding,
+-        decode_times,
+-        [rng.normal(0, 30, (40, 4))],
+-        np.arange(0, 2.0 + 1e-9, 0.002),
+-    )
+-    occupancy_model = encoding["occupancy_model"]
+-    n_samples = occupancy_model.samples_.shape[0]
+-    assert padded_occupancy_count(n_samples) == padded_occupancy_count(n_samples - 1)
+-    refit = KDEModel(
+-        std=occupancy_model.std, block_size=occupancy_model.block_size
+-    ).fit(occupancy_model.samples_[:-1], weights=occupancy_model.weights_[:-1])
+-    kernel = clusterless_kde._add_local_terms
+-    kernel.clear_cache()
+-    first = predict(recording, True, None)
+-    second = predict(
+-        (*recording[:3], {**encoding, "occupancy_model": refit}, *recording[4:]),
+-        True,
+-        None,
+-    )
+-    assert kernel._cache_size() == 1
+-    assert np.all(np.isfinite(first))
+-    assert np.all(np.isfinite(second))
+-
+-
+ def make_translated_recording(offset, far_spike_time=None):
+     """A 2-D recording whose arena starts ``offset`` cm from the origin.
+ 
+     The animal circles in the first 60 cm of a 200 x 60 cm arena. With
+     ``far_spike_time``, a decoding spike is added on the first electrode at
+     that position sample, where the decoding position is moved 130 cm (37
+     position bandwidths) from every occupancy sample.
+     """
+     rng = np.random.default_rng(36)
+     env = Environment(
+370f65db refactor: remove local_kde_log_ratio; mask features in _log_kernel_matrix
+diff --git a/benchmarks/qualify_long_encoding.py b/benchmarks/qualify_long_encoding.py
+index 769bf448..ee631c93 100644
+--- a/benchmarks/qualify_long_encoding.py
++++ b/benchmarks/qualify_long_encoding.py
+@@ -1,42 +1,45 @@
+ """Bounded long-encoding comparison against independent float64 linear KDEs.
+ 
+-The tiled log-space paths (row-blocked KDE log densities, the local log
+-ratio, and the streamed encoding x position tiled joint mark intensity) are
+-compared with float64 oracles and with the untiled log-space evaluation, in
+-float32 and float64.
++The tiled log-space paths (row-blocked KDE log densities, the Local pass's
++spike terms, and the streamed encoding x position tiled joint mark
++intensity) are compared with float64 oracles and with the untiled log-space
++evaluation, in float32 and float64.
+ """
+ 
+ import argparse
+ import hashlib
+ import json
+ import platform
+ from pathlib import Path
+ 
+ import jax
+ import jax.numpy as jnp
+ import numpy as np
+ import scipy
+ from scipy.stats import norm
+ 
+ import non_local_detector
+ from non_local_detector.likelihoods.clusterless_kde import (
++    _add_local_terms,
++    _encoding_tiles,
++    _local_sizes,
++    _spike_blocks,
+     block_estimate_log_joint_mark_intensity,
+     estimate_log_joint_mark_intensity,
+     log_kde_distance,
+ )
+ from non_local_detector.likelihoods.common import (
+     LOG_EPS,
+     KDEModel,
++    SpikeTimeOrder,
+     kde_log_density,
+-    local_kde_log_ratio,
+-    log_density_intensity,
+     log_kde,
+ )
+ from non_local_detector.likelihoods.mark_reference import (
+     background_log_intensity,
+     fit_mark_reference,
+ )
+ 
+ ENCODING_TILE = 1024
+ POSITION_TILE = 2
+ DECODING_TILE = 3
+@@ -127,20 +130,72 @@ def tiled_log_density(points, samples, std, weights):
+ 
+ def untiled_log_density(points, samples, std, weights):
+     return log_kde(
+         jnp.asarray(points),
+         jnp.asarray(samples),
+         jnp.asarray(std),
+         jnp.asarray(weights),
+     )
+ 
+ 
++def local_log_intensity(
++    positions,
++    marks,
++    encoding_positions,
++    encoding_marks,
++    position_std,
++    waveform_std,
++    log_occupancy,
++    weights,
++    scale,
++    log_background,
++):
++    """Each spike's Local term ``logaddexp(log intensity, log background)``.
++
++    One electrode through the Local pass, each spike in a row of its own and
++    in blocks of at most ``DENSITY_ROWS`` spikes.
++    """
++    tiles, electrodes, n_tiles = _encoding_tiles(
++        SpikeTimeOrder(),
++        [encoding_marks],
++        [encoding_positions],
++        [weights],
++        waveform_std,
++    )
++    n_spikes = marks.shape[0]
++    block_rows, group_blocks, group_tiles = _local_sizes(
++        [n_spikes], [int(n_tiles[0])], DENSITY_ROWS, int(n_tiles[0]), []
++    )
++    blocks, (block_positions, block_log_occupancy) = _spike_blocks(
++        [(0, marks, np.asarray(log_background), np.arange(n_spikes))],
++        n_spikes,
++        [marks.shape[1]],
++        block_rows,
++        pad_with_last=False,
++        per_spike=([positions], [np.asarray(log_occupancy)]),
++    )
++    return _add_local_terms(
++        jnp.zeros(n_spikes, jnp.result_type(float)),
++        blocks._replace(
++            positions=jnp.asarray(block_positions),
++            log_occupancy=jnp.asarray(block_log_occupancy),
++        ),
++        tiles,
++        electrodes,
++        jnp.asarray([scale]),
++        jnp.asarray(position_std),
++        group_blocks=group_blocks,
++        group_tiles=group_tiles,
++        indices_are_sorted=True,
++    )
++
++
+ def comparison(actual, reference, baseline):
+     actual = np.asarray(actual)
+     np.testing.assert_allclose(actual, reference, rtol=1e-6, atol=1e-5)
+     nonzero = reference != 0
+     relative = np.abs(actual[nonzero] - reference[nonzero]) / np.abs(reference[nonzero])
+     # Density values can be much smaller than the absolute likelihood tolerance.
+     # Also compare their ratio using the same controls to make that check useful.
+     diagnostic_pass = bool(
+         np.allclose(actual[nonzero] / reference[nonzero], 1.0, rtol=1e-6, atol=1e-5)
+     )
+@@ -281,33 +336,30 @@ def main():
+             )
+             log_background = jnp.asarray(log_background64.astype(dtype))
+ 
+             # Local: the joint KDE over the occupancy at the animal's position.
+             local_log_reference = np.logaddexp(
+                 np.log(scale.item())
+                 + oracle_log_density(*density_args["local_combined"])
+                 - oracle_log_density(*density_args["local_occupancy"]),
+                 log_background64,
+             )
+-            local_ratio = jax.jit(local_kde_log_ratio, static_argnums=8)(
+-                jnp.asarray(values["local_position"]),
+-                jnp.asarray(values["decoded_marks"]),
+-                jnp.asarray(values["encoding_position"]),
+-                jnp.asarray(values["encoding_marks"]),
+-                jnp.asarray(values["position_std"]),
+-                jnp.asarray(values["waveform_std"]),
++            local_log = local_log_intensity(
++                values["local_position"],
++                values["decoded_marks"],
++                values["encoding_position"],
++                values["encoding_marks"],
++                values["position_std"],
++                values["waveform_std"],
+                 tiled_log_density(*density_args["local_occupancy"]),
+-                jnp.asarray(values["encoding_weights"]),
+-                DENSITY_ROWS,
+-            )
+-            local_log = jnp.logaddexp(
+-                log_density_intensity(scale, local_ratio, jnp.zeros_like(local_ratio)),
++                values["encoding_weights"],
++                scale,
+                 log_background,
+             )
+             local_log_baseline = jnp.logaddexp(
+                 jnp.log(scale)
+                 + untiled_log_density(*density_args["local_combined"])
+                 - untiled_log_density(*density_args["local_occupancy"]),
+                 log_background,
+             )
+             mode["finished_local_log_intensity"] = comparison(
+                 local_log, local_log_reference, local_log_baseline
+diff --git a/src/non_local_detector/likelihoods/clusterless_kde.py b/src/non_local_detector/likelihoods/clusterless_kde.py
+index a9d95ff4..9f3a0096 100644
+--- a/src/non_local_detector/likelihoods/clusterless_kde.py
++++ b/src/non_local_detector/likelihoods/clusterless_kde.py
+@@ -200,21 +200,21 @@ def _log_marginal_floor(
+     Each spike's term is ``logaddexp(log_joint, log_background)``. A joint below
+     ``log_background + log(eps)`` leaves that term unchanged in the working
+     precision, so it need not be exact. That threshold on the joint is, on the
+     marginal, the spike's threshold plus this per-bin offset, which mirrors
+     ``_log_joint_from_log_marginal`` through the same ``log_density_intensity``.
+     A zero rate or zero occupancy gives ``inf``: no marginal reaches the
+     threshold.
+ 
+     Parameters
+     ----------
+-    mean_rate : float
++    mean_rate : float or jax.Array, scalar
+         Electrode's mean rate.
+     occupancy : jax.Array, shape (n_position_bins,)
+         Occupancy density at each position bin.
+ 
+     Returns
+     -------
+     position_floor : jax.Array, shape (n_position_bins,)
+     """
+     log_occupancy = jnp.log(occupancy)
+     return -log_density_intensity(
+@@ -265,21 +265,21 @@ def _log_joint_from_log_marginal(
+     ``~isnan``-gated) so a broken computation reaches ``core.py``'s NaN
+     diagnostics instead of being laundered into a finite value.
+ 
+     Parameters
+     ----------
+     log_marginal : jax.Array, shape (n_rows, n_position_bins)
+         Log marginal mark/position density. ``n_rows`` is the number of decoding
+         spikes for the non-local paths, or ``1`` for the per-spike local path (which
+         passes its ``(n_spikes,)`` marginal as a single row so the per-bin broadcast
+         below becomes a per-spike elementwise combine).
+-    mean_rate : float
++    mean_rate : float or jax.Array, scalar
+         Mean firing rate for this electrode.
+     occupancy : jax.Array, shape (n_position_bins,)
+         Occupancy density at the position bins (per decoding spike for the local
+         path).
+ 
+     Returns
+     -------
+     log_joint : jax.Array, shape (n_rows, n_position_bins)
+     """
+     log_occ = jnp.log(occupancy)
+@@ -2120,45 +2120,20 @@ def _add_log_mark_intensities(
+         return (total, factors), None
+ 
+     (total, _), _ = jax.lax.scan(
+         add_electrode,
+         (total, jnp.zeros((widest_tiles, tile_rows, n_bins), dtype)),
+         jnp.arange(n_electrodes),
+     )
+     return total
+ 
+ 
+-def _masked_log_mark_kernel(
+-    marks: jax.Array, samples: jax.Array, stds: jax.Array, mask: jax.Array
+-) -> jax.Array:
+-    """Log Gaussian mark kernel over the features in ``mask``, as ``_log_kernel_matrix``.
+-
+-    Returns
+-    -------
+-    log_kernel : jax.Array, shape (n_samples, n_marks)
+-    """
+-    log_kernel = jnp.zeros((samples.shape[0], marks.shape[0]))
+-    for dim_mark, dim_sample, dim_std, keep in zip(
+-        marks.T, samples.T, stds, mask, strict=True
+-    ):
+-        log_kernel += jnp.where(
+-            keep,
+-            log_gaussian_pdf(
+-                jnp.expand_dims(dim_mark, axis=0),
+-                jnp.expand_dims(dim_sample, axis=1),
+-                dim_std,
+-            ),
+-            0.0,
+-        )
+-    return log_kernel
+-
+-
+ @partial(
+     jax.jit,
+     static_argnames=("group_blocks", "group_tiles", "indices_are_sorted"),
+     donate_argnums=0,
+ )
+ def _add_local_terms(
+     log_likelihood: jax.Array,
+     blocks: _SpikeBlocks,
+     tiles: _EncodingTiles,
+     electrodes: _ElectrodeTerms,
+@@ -2167,22 +2142,23 @@ def _add_local_terms(
+     *,
+     group_blocks: int,
+     group_tiles: int,
+     indices_are_sorted: bool,
+ ) -> jax.Array:
+     """Add every electrode's local spike terms to their rows.
+ 
+     Electrode by electrode, its blocks of spikes are reduced over its tiles
+     only. The joint KDE over occupancy at each spike's position and mark is
+     a logsumexp over the electrode's samples, carried tile by tile with a
+-    running maximum (see ``local_kde_log_ratio``, whose division of the
+-    position kernels before the marks are added it keeps).
++    running maximum. The position kernels are divided by the occupancy
++    before the mark kernels are added, which keeps the mark normalizer when
++    position log densities are large enough to round it away in float32.
+ 
+     Parameters
+     ----------
+     log_likelihood : jax.Array, shape (n_rows,)
+         Running log likelihood; donated.
+     blocks : _SpikeBlocks
+         Decoding spikes with ``positions`` and ``log_occupancy``; padding
+         rows are zero and dropped.
+     tiles : _EncodingTiles
+         Every electrode's encoding samples.
+@@ -2203,22 +2179,23 @@ def _add_local_terms(
+     log_likelihood : jax.Array, shape (n_rows,)
+     """
+     n_electrodes = scaled_rates.shape[0]
+     positions = cast(jax.Array, blocks.positions)
+     block_log_occupancy = cast(jax.Array, blocks.log_occupancy)
+     block_rows = blocks.marks.shape[1]
+     tile_rows = tiles.weights.shape[1]
+     n_features = blocks.marks.shape[2]
+     n_position_dims = positions.shape[2]
+     weight_total = _electrode_weight_totals(tiles, n_electrodes)
+-    # As local_kde_log_ratio, whose points and samples are concatenated into
+-    # one float array each and whose kernels accumulate in the default float.
++    # Spike positions, marks and occupancy share one float type, as do the
++    # samples' positions and marks; the kernels accumulate in the default
++    # float.
+     dtype = jnp.result_type(
+         jax.dtypes.canonicalize_dtype(jnp.float64),
+         positions,
+         blocks.marks,
+         block_log_occupancy,
+         tiles.positions,
+         tiles.marks,
+         position_std,
+         electrodes.waveform_stds,
+     )
+@@ -2268,21 +2245,21 @@ def _add_local_terms(
+                     )
+                     values = (
+                         (
+                             _log_kernel_matrix(
+                                 spike_positions,
+                                 samples(tiles.positions, n_position_dims).astype(dtype),
+                                 position_std,
+                             )
+                             - safe_occ[None, :]
+                         )
+-                        + _masked_log_mark_kernel(
++                        + _log_kernel_matrix(
+                             spike_marks,
+                             samples(tiles.marks, n_features).astype(dtype),
+                             stds,
+                             mask,
+                         )
+                         + log_weights[:, None]
+                     )
+                     new_peak = jnp.maximum(peak, jnp.max(values, axis=0))
+                     scale = jnp.where(jnp.isfinite(new_peak), new_peak, 0.0)
+                     mass = mass * jnp.exp(peak - scale) + jnp.sum(
+diff --git a/src/non_local_detector/likelihoods/common/__init__.py b/src/non_local_detector/likelihoods/common/__init__.py
+index 51ca1a1f..3618959e 100644
+--- a/src/non_local_detector/likelihoods/common/__init__.py
++++ b/src/non_local_detector/likelihoods/common/__init__.py
+@@ -42,21 +42,20 @@ from non_local_detector.likelihoods.common.kernel_density import (
+     _traced_block_log_kde,
+     _traced_blocks,
+     block_kde,
+     block_log_kde,
+     drop_zero_weight_samples,
+     gaussian_pdf,
+     kde,
+     kde_log_densities,
+     kde_log_density,
+     kde_model_with_block_size,
+-    local_kde_log_ratio,
+     log_density_intensity,
+     log_gaussian_pdf,
+     log_kde,
+     log_space_kde_log_density,
+     padded_samples,
+     prepare_kde_local_inputs,
+     prepared_kde_log_densities,
+     prepared_kde_log_density,
+     traced_block_kde,
+     true_kde_log_density,
+@@ -233,21 +232,20 @@ __all__ = [
+     "full_to_local_index",
+     "gaussian_pdf",
+     "get_position_at_time",
+     "get_spikecount_per_time_bin",
+     "interior_bin_indices",
+     "interpolate_weights_at_spike_times",
+     "kde",
+     "kde_log_densities",
+     "kde_log_density",
+     "kde_model_with_block_size",
+-    "local_kde_log_ratio",
+     "log_bin_duration_evidence",
+     "log_density_intensity",
+     "log_gaussian_pdf",
+     "log_kde",
+     "log_nonnegative",
+     "log_space_kde_log_density",
+     "masked_logaddexp",
+     "masked_logsumexp",
+     "pad_rows",
+     "padded_block_count",
+diff --git a/src/non_local_detector/likelihoods/common/kernel_density.py b/src/non_local_detector/likelihoods/common/kernel_density.py
+index 4b63ee16..71887a3c 100644
+--- a/src/non_local_detector/likelihoods/common/kernel_density.py
++++ b/src/non_local_detector/likelihoods/common/kernel_density.py
+@@ -2,21 +2,20 @@
+ 
+ import copy
+ from collections.abc import Callable, Sequence
+ from dataclasses import dataclass, field
+ from functools import partial
+ from typing import Any, TypeVar, cast
+ 
+ import jax
+ import jax.numpy as jnp
+ import numpy as np
+-from jax.nn import logsumexp
+ from numpy.typing import NDArray
+ 
+ from non_local_detector._jax_typing import finfo, optimization_barrier
+ from non_local_detector._validation import validate_weights
+ from non_local_detector.environment import Environment
+ from non_local_detector.likelihoods.common.numerics import LOG_EPS
+ from non_local_detector.likelihoods.common.padding import (
+     pad_rows,
+     padded_index,
+     padded_repair_count,
+@@ -95,49 +94,57 @@ def gaussian_pdf(x: jax.Array, mean: jax.Array, sigma: jax.Array) -> jax.Array:
+ 
+     Returns
+     -------
+     pdf : jax.Array
+         Shape ``broadcast_shapes(x.shape, mean.shape, sigma.shape)``.
+     """
+     return jnp.exp(log_gaussian_pdf(x, mean, sigma))
+ 
+ 
+ def _log_kernel_matrix(
+-    eval_points: jax.Array, samples: jax.Array, std: jax.Array
++    eval_points: jax.Array,
++    samples: jax.Array,
++    std: jax.Array,
++    mask: jax.Array | None = None,
+ ) -> jax.Array:
+     """Log Gaussian kernel matrix summed over dimensions.
+ 
+     Shared by :func:`kde` and :func:`log_kde` so both build the kernel the same
+     way: accumulate per-dimension log densities, defer the single ``exp`` (or
+     ``logsumexp``) to the caller.
+ 
+     Parameters
+     ----------
+     eval_points : jax.Array, shape (n_eval_points, n_dims)
+         Points at which the kernels are evaluated.
+     samples : jax.Array, shape (n_samples, n_dims)
+         Kernel centers.
+     std : jax.Array, shape (n_dims,)
+         Kernel standard deviation in each dimension.
++    mask : jax.Array of bool, shape (n_dims,), optional
++        The dimensions to sum, by default all; the others add exactly zero.
+ 
+     Returns
+     -------
+     log_kernel : jax.Array, shape (n_samples, n_eval_points)
+         ``log_kernel[i, j] = sum_d log N(eval_points[j, d] | samples[i, d], std[d])``.
+     """
+     log_kernel = jnp.zeros((samples.shape[0], eval_points.shape[0]))
+-    for dim_eval, dim_samp, dim_std in zip(eval_points.T, samples.T, std, strict=True):
+-        log_kernel += log_gaussian_pdf(
++    for dim, (dim_eval, dim_samp, dim_std) in enumerate(
++        zip(eval_points.T, samples.T, std, strict=True)
++    ):
++        term = log_gaussian_pdf(
+             jnp.expand_dims(dim_eval, axis=0),
+             jnp.expand_dims(dim_samp, axis=1),
+             dim_std,
+         )
++        log_kernel += term if mask is None else jnp.where(mask[dim], term, 0.0)
+     return log_kernel
+ 
+ 
+ @jax.jit
+ def kde(
+     eval_points: jax.Array,
+     samples: jax.Array,
+     std: jax.Array,
+     weights: jax.Array,
+ ) -> jax.Array:
+@@ -2139,119 +2146,10 @@ def log_density_intensity(
+         rate, density or occupancy has no support.
+     """
+     safe_occupancy = jnp.where(jnp.isneginf(log_occupancy), 0.0, log_occupancy)
+     safe_rate = jnp.where(mean_rate == 0.0, 1.0, mean_rate)
+     log_rate = jnp.where(mean_rate == 0.0, -jnp.inf, jnp.log(safe_rate))
+     result = log_rate + (log_density - safe_occupancy)
+     no_support = (
+         jnp.isneginf(log_occupancy) | jnp.isneginf(log_density) | (mean_rate == 0.0)
+     ) & ~jnp.isnan(result)
+     return jnp.where(no_support, -jnp.inf, result)
+-
+-
+-def local_kde_log_ratio(
+-    positions: jax.Array,
+-    marks: jax.Array,
+-    encoding_positions: jax.Array,
+-    encoding_marks: jax.Array,
+-    position_std: jax.Array,
+-    mark_std: jax.Array,
+-    log_occupancy: jax.Array,
+-    weights: jax.Array,
+-    block_size: int,
+-) -> jax.Array:
+-    """Compute the joint KDE/occupancy log ratio, dividing position kernels before adding marks.
+-
+-    Keeping the mark term separate preserves its normalizer when position log
+-    densities are large enough that adding it would round it away in float32.
+-    Evaluation blocking retains the shared KDE kernel-workspace limit.
+-
+-    Parameters
+-    ----------
+-    positions : jax.Array, shape (n_eval, n_position_dims)
+-        Positions at which to evaluate the ratio.
+-    marks : jax.Array, shape (n_eval, n_features)
+-        Waveform features (marks) at the evaluation points.
+-    encoding_positions : jax.Array, shape (n_encoding, n_position_dims)
+-        Positions of the encoding spikes.
+-    encoding_marks : jax.Array, shape (n_encoding, n_features)
+-        Waveform features (marks) of the encoding spikes.
+-    position_std : jax.Array, shape (n_position_dims,)
+-        Position kernel standard deviation.
+-    mark_std : jax.Array, shape (n_features,)
+-        Waveform-feature kernel standard deviation.
+-    log_occupancy : jax.Array, shape (n_eval,)
+-        Log occupancy density at ``positions``.
+-    weights : jax.Array, shape (n_encoding,)
+-        Weight of each encoding spike; zero weights drop the spike.
+-    block_size : int
+-        Maximum number of evaluation points per block.
+-
+-    Returns
+-    -------
+-    log_ratio : jax.Array, shape (n_eval,)
+-        Log of the weighted joint KDE divided by the occupancy density at each
+-        evaluation point, normalized by the sum of ``weights``; ``-inf`` where
+-        the occupancy is zero or the weights sum to zero.
+-    """
+-    n_position_dims = positions.shape[1]
+-    points = jnp.concatenate((positions, marks, log_occupancy[:, None]), axis=1)
+-    samples = jnp.concatenate((encoding_positions, encoding_marks), axis=1)
+-    std = jnp.concatenate((position_std, mark_std))
+-
+-    def kernel(
+-        query: jax.Array, samples: jax.Array, std: jax.Array, weights: jax.Array
+-    ) -> jax.Array:
+-        """Evaluate the log ratio of one block of query rows."""
+-
+-        def supported(_: None) -> jax.Array:
+-            """Evaluate the ratio for a query with positive total weight."""
+-            log_occ = query[:, -1]
+-            safe_occ = jnp.where(jnp.isneginf(log_occ), 0.0, log_occ)
+-            log_position = (
+-                _log_kernel_matrix(
+-                    query[:, :n_position_dims],
+-                    samples[:, :n_position_dims],
+-                    std[:n_position_dims],
+-                )
+-                - safe_occ[None, :]
+-            )
+-            log_marks = _log_kernel_matrix(
+-                query[:, n_position_dims:-1],
+-                samples[:, n_position_dims:],
+-                std[n_position_dims:],
+-            )
+-            safe_weights = jnp.where(weights > 0.0, weights, 1.0)
+-            log_weights = jnp.where(weights > 0.0, jnp.log(safe_weights), -jnp.inf)
+-            ratio = logsumexp(
+-                log_position + log_marks + log_weights[:, None], axis=0
+-            ) - jnp.log(jnp.sum(weights))
+-            return jnp.where(jnp.isneginf(log_occ), -jnp.inf, ratio)
+-
+-        return cast(
+-            jax.Array,
+-            jax.lax.cond(
+-                jnp.sum(weights) > 0.0,
+-                supported,
+-                lambda _: jnp.full(query.shape[0], -jnp.inf),
+-                None,
+-            ),
+-        )
+-
+-    def blocked(
+-        query: jax.Array,
+-        samples: jax.Array,
+-        std: jax.Array,
+-        rows: int,
+-        weights: jax.Array,
+-    ) -> jax.Array:
+-        """Evaluate the log ratio of ``query`` in blocks of ``rows`` rows."""
+-        return jnp.concatenate(
+-            [
+-                kernel(query[start : start + rows], samples, std, weights)
+-                for start in range(0, query.shape[0], rows)
+-            ]
+-        )
+-
+-    if points.shape[0] == 0:
+-        return jnp.zeros(0)
+-    return _traced_blocks(blocked, kernel, points, samples, std, block_size, weights)
+ee850986 test: run the KDE electrode isolation and parity checks on grouped blocks
+diff --git a/tests/likelihoods/test_clusterless_kde_padding.py b/tests/likelihoods/test_clusterless_kde_padding.py
+index fc63a179..d0e43a94 100644
+--- a/tests/likelihoods/test_clusterless_kde_padding.py
++++ b/tests/likelihoods/test_clusterless_kde_padding.py
+@@ -319,21 +319,21 @@ def test_degenerate_electrodes_match_the_per_electrode_formulation(is_local):
+ 
+ 
+ def make_isolation_recording():
+     """Electrodes with alike marks whose encoding spikes lie in different places.
+ 
+     Electrode 0 (two features) fires only left of x = 15 cm and electrode 1
+     (four) only right of x = 25 cm, so a spike reduced against the other's
+     samples would move its intensity across the arena. Electrode 2 fires
+     everywhere with 600 samples (three tiles) and electrode 3 (one feature)
+     has 257, one more than a tile. Decoding blocks of 16 spikes split
+-    electrode 1's 300 spikes over many blocks and GEMM groups.
++    electrode 1's 300 spikes over many blocks.
+     """
+     rng = np.random.default_rng(37)
+     env = Environment(place_bin_size=4.0, position_range=((0.0, 40.0), (0.0, 40.0)))
+     position_time = np.arange(0, 30.0, 1 / 30)
+     position = np.column_stack(
+         (20 + 18 * np.sin(position_time / 2), 20 + 15 * np.cos(position_time / 5))
+     )
+     env = env.fit_place_grid(position, infer_track_interior=False)
+     fires = [
+         position[:, 0] < 15.0,
+@@ -390,38 +390,52 @@ def electrode_subset(recording, electrodes):
+         position,
+         {**encoding, **subset},
+         [times[e] for e in electrodes],
+         [marks[e] for e in electrodes],
+         edges,
+     )
+ 
+ 
+ @pytest.mark.parametrize("is_local", [False, True])
+ @pytest.mark.parametrize("pos_tile_size", [None, 7])
+-def test_batched_electrodes_never_mix(is_local, pos_tile_size, reduction_path):
++@pytest.mark.parametrize("block_size", [16, 128], ids=["one-block", "block-groups"])
++def test_batched_electrodes_never_mix(
++    is_local, pos_tile_size, block_size, reduction_path, monkeypatch
++):
+     """One pass over every electrode gives each spike its own electrode's
+     intensity: its samples, weights, feature count, bandwidths and rate.
+     Rows are summed by CPU's sequential scatter and by the off-CPU
+-    segmented scan.
++    segmented scan. With ``block_size=16`` every block is reduced alone;
++    with 128 the blocks are 16 spikes and up to 8 of them share a GEMM.
+ 
+     Electrode 0 alone and electrode 1 alone peak at opposite ends of the
+     arena, so a spike reduced against the other's samples would differ by
+     far more than float32 rounding from the per-electrode formulation.
+     """
++    sizes = []
++    group_sizes = clusterless_kde._group_sizes
++    monkeypatch.setattr(
++        clusterless_kde,
++        "_group_sizes",
++        lambda *args: sizes.append(group_sizes(*args)) or sizes[-1],
++    )
+     recording = make_isolation_recording()
+     recording = (
+         *recording[:3],
+-        {**recording[3], "pos_tile_size": pos_tile_size},
++        {**recording[3], "pos_tile_size": pos_tile_size, "block_size": block_size},
+         *recording[4:],
+     )
+     rows = slice(0, len(recording[-1]) - 1)
+     actual = predict(recording, is_local, rows)
++    ((block_rows, group_blocks, _),) = sizes
++    assert block_rows == 16
++    assert (group_blocks > 1) == (block_size > 16)
+     expected = reference(recording, is_local, rows)
+     assert np.all(np.isfinite(actual))
+     np.testing.assert_allclose(actual, expected, **PER_ELECTRODE_FLOAT32)
+     if not is_local:
+         bins = recording[0].place_bin_centers_
+         left, right = (
+             np.asarray(reference(electrode_subset(recording, [e]), False, rows))
+             for e in (0, 1)
+         )
+         assert bins[np.argmax(left.sum(axis=0)), 0] < 20.0
+@@ -446,20 +460,47 @@ def test_marks_with_another_feature_count_than_the_encoding_are_rejected(is_loca
+         position,
+         {**encoding, "mark_reference": references},
+         times,
+         marks,
+         edges,
+     )
+     with pytest.raises(ValidationError, match="electrode 1"):
+         predict(recording, is_local, slice(0, 100))
+ 
+ 
++@pytest.mark.parametrize("is_local", [False, True])
++def test_grouped_blocks_match_the_per_electrode_formulation(is_local, monkeypatch):
++    """With ``block_size=128`` the electrodes' 16-spike blocks are reduced in
++    groups of up to 8, and still match the per-electrode formulation."""
++    sizes = []
++    group_sizes = clusterless_kde._group_sizes
++    monkeypatch.setattr(
++        clusterless_kde,
++        "_group_sizes",
++        lambda *args: sizes.append(group_sizes(*args)) or sizes[-1],
++    )
++    env, position_time, position, encoding, times, marks, edges = make_recording(False)
++    recording = (
++        env,
++        position_time,
++        position,
++        {**encoding, "block_size": 128},
++        times,
++        marks,
++        edges,
++    )
++    actual = predict(recording, is_local, slice(0, 2000))
++    assert max(group_blocks for _, group_blocks, _ in sizes) > 1
++    expected = reference(recording, is_local, slice(0, 2000))
++    np.testing.assert_allclose(actual, expected, **PER_ELECTRODE_FLOAT32)
++
++
+ def test_high_dimensional_marks_use_the_logsumexp_path():
+     """Above eight waveform dimensions the kernels take the logsumexp branch."""
+     recording = make_recording(False, waveform_dims=(9, 9, 10))
+     for is_local in (False, True):
+         actual = predict(recording, is_local, slice(0, 2000))
+         expected = reference(recording, is_local, slice(0, 2000))
+         assert np.all(np.isfinite(actual))
+         np.testing.assert_allclose(actual, expected, **PER_ELECTRODE_FLOAT32)
+ 
+ 
+a00fafc7 perf: bound tile-group buffers and GEMM pair work of the batched KDE passes
+diff --git a/src/non_local_detector/likelihoods/clusterless_kde.py b/src/non_local_detector/likelihoods/clusterless_kde.py
+index 7d2dd0c4..a9d95ff4 100644
+--- a/src/non_local_detector/likelihoods/clusterless_kde.py
++++ b/src/non_local_detector/likelihoods/clusterless_kde.py
+@@ -1278,20 +1278,24 @@ def _pad_with_last_row(array: ArrayLike, n_rows: int) -> np.ndarray:
+     return np.concatenate([array, np.repeat(array[-1:], n_rows - len(array), axis=0)])
+ 
+ 
+ # Float buffers per spike that one GEMM of the batched non-local pass is
+ # counted as holding against _KDE_BLOCK_KERNEL_BYTES: this many per place bin
+ # (numerator, marginal, joint, terms) and per encoding sample of the GEMM
+ # (log mark kernel, mark factor). XLA:CPU holds about three per bin, or six
+ # when the mark factor dominates, and one per sample.
+ _NONLOCAL_BIN_BUFFERS = 4
+ _NONLOCAL_SAMPLE_BUFFERS = 2
++# Float buffers per (encoding sample, place bin) that a group of tiles is
++# counted as holding: its log position kernels, their weighted sums and the
++# slice of scaled factors its GEMM reads.
++_NONLOCAL_TILE_BUFFERS = 3
+ # Float buffers per (spike, encoding sample) that a group of blocks of the
+ # Local pass is counted as holding: XLA:CPU holds about seven.
+ _LOCAL_TILE_BUFFERS = 8
+ # The most blocks of one electrode that the batched passes reduce together.
+ # Groups of 8, 4, 2 and 1 blocks give an electrode's spikes operations of at
+ # least half their rows, up to 8 blocks, for four traced copies of the
+ # reduction; few rows per operation are slow on CPU.
+ _GROUP_BLOCKS = 8
+ 
+ 
+@@ -1367,21 +1371,21 @@ class _SpikeBlocks(NamedTuple):
+     positions: jax.Array | None = None
+     log_occupancy: jax.Array | None = None
+ 
+ 
+ def _encoding_tiles(
+     spike_time_order: SpikeTimeOrder,
+     encoding_features: Sequence[ArrayLike],
+     encoding_positions: Sequence[ArrayLike],
+     encoding_weights: Sequence[ArrayLike | None],
+     waveform_std: jax.Array | np.ndarray | float,
+-) -> tuple[_EncodingTiles, _ElectrodeTerms, int]:
++) -> tuple[_EncodingTiles, _ElectrodeTerms, np.ndarray]:
+     """Tile every electrode's encoding samples once per prediction.
+ 
+     Each electrode's samples are cut into tiles of ``_KDE_SAMPLE_TILE`` rows,
+     the last padded with zero-weight rows (an electrode without samples has
+     one), and its marks are padded with zero features to the most any
+     electrode has. The tile count is padded to four sizes per octave with
+     zero-weight tiles of electrode ``n_electrodes``. One compiled pass then
+     covers electrodes of any sample and feature counts.
+ 
+     Parameters
+@@ -1395,25 +1399,25 @@ def _encoding_tiles(
+         Each electrode's encoding positions.
+     encoding_weights : sequence of array or None, each shape (n_samples,)
+         None weights an electrode's samples uniformly.
+     waveform_std : float or array, shape (n_features,)
+         Mark bandwidth, shared by every electrode.
+ 
+     Returns
+     -------
+     tiles : _EncodingTiles
+     electrodes : _ElectrodeTerms
+-    widest_tiles : int
+-        The most tiles any electrode has.
++    n_tiles : np.ndarray of int, shape (n_electrodes,)
++        Each electrode's tiles.
+     """
+ 
+-    def build() -> tuple[_EncodingTiles, _ElectrodeTerms, int]:
++    def build() -> tuple[_EncodingTiles, _ElectrodeTerms, np.ndarray]:
+         n_features = [int(np.shape(f)[1]) for f in encoding_features]
+         width = max(n_features)
+         marks = [
+             np.pad(np.asarray(f), ((0, 0), (0, width - n)))
+             for f, n in zip(encoding_features, n_features, strict=True)
+         ]
+         weights = [
+             np.ones(np.shape(f)[0]) if w is None else np.asarray(w)
+             for f, w in zip(encoding_features, encoding_weights, strict=True)
+         ]
+@@ -1451,21 +1455,21 @@ def _encoding_tiles(
+             _ElectrodeTerms(
+                 jnp.asarray(stds),
+                 jnp.asarray(np.arange(width) < np.asarray(n_features)[:, None]),
+                 jnp.asarray(
+                     np.array([_scaled_gemm_shift(n, jnp.float32) for n in n_samples])
+                 ),
+                 jnp.asarray(
+                     np.array([_scaled_gemm_window(n, jnp.float32) for n in n_samples])
+                 ),
+             ),
+-            int(np.diff(first_tile).max()),
++            np.diff(first_tile),
+         )
+ 
+     return spike_time_order.memo(
+         "clusterless_kde_encoding_tiles",
+         (
+             *encoding_features,
+             *encoding_positions,
+             *encoding_weights,
+             waveform_std,
+         ),
+@@ -1473,148 +1477,193 @@ def _encoding_tiles(
+     )
+ 
+ 
+ def _power_of_two_below(n: int) -> int:
+     """Return the largest power of two at most ``max(n, 1)``."""
+     return 1 << (max(n, 1).bit_length() - 1)
+ 
+ 
+ def _nonlocal_sizes(
+     n_spikes: Sequence[int],
++    n_tiles: Sequence[int],
+     block_size: int,
+     n_bins: int,
+     itemsize: int,
+     widest_tiles: int,
++    used: list[int],
+ ) -> tuple[int, int, int]:
+     """Sizes of the batched non-local pass.
+ 
+     One GEMM reduces at most ``group_blocks`` blocks of one electrode
+-    against at most ``group_tiles`` of its tiles. Its rows, at most
+-    ``block_size``, hold buffers counted as ``_NONLOCAL_BIN_BUFFERS`` floats
+-    per place bin and ``_NONLOCAL_SAMPLE_BUFFERS`` per encoding sample of a
+-    GEMM, within ``_KDE_BLOCK_KERNEL_BYTES``.
++    against at most ``group_tiles`` of its tiles. A group of tiles holds
++    buffers counted as ``_NONLOCAL_TILE_BUFFERS`` floats per sample per
++    place bin, within half of ``_KDE_BLOCK_KERNEL_BYTES`` (one tile at
++    least). The GEMM's rows, at most ``block_size``, hold buffers counted as
++    ``_NONLOCAL_BIN_BUFFERS`` floats per place bin and
++    ``_NONLOCAL_SAMPLE_BUFFERS`` per sample of the group of tiles, within the
++    rest of the budget (16 rows at least).
+ 
+     Parameters
+     ----------
+     n_spikes : sequence of int
+         Spike count of each electrode with spikes in the rows.
++    n_tiles : sequence of int
++        Encoding tiles of the same electrodes.
+     block_size : int
+         The requested spikes per block.
+     n_bins : int
+         Place bins.
+     itemsize : int
+         Bytes per float of the pass.
+     widest_tiles : int
+-        Tiles of the electrode with the most.
++        Tiles of the electrode with the most, spikes or not.
++    used : list of int
++        Block sizes the prediction has used (see ``_block_rows``).
+ 
+     Returns
+     -------
+     block_rows, group_blocks, group_tiles : int
+     """
+-    row_limit = max(
+-        1,
+-        _KDE_BLOCK_KERNEL_BYTES
+-        // (
+-            itemsize
+-            * (
+-                _NONLOCAL_BIN_BUFFERS * n_bins
+-                + _NONLOCAL_SAMPLE_BUFFERS * _LOG_REDUCTION_ENCODING_ROWS
+-            )
+-        ),
++    tile_bytes = _NONLOCAL_TILE_BUFFERS * _KDE_SAMPLE_TILE * n_bins * itemsize
++    group_tiles = _power_of_two_below(
++        min(
++            _LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE,
++            widest_tiles,
++            _KDE_BLOCK_KERNEL_BYTES // 2 // tile_bytes,
++        )
+     )
+-    return _group_sizes(n_spikes, block_size, row_limit, widest_tiles)
+-
+-
+-def _group_sizes(
+-    n_spikes: Sequence[int], block_size: int, row_limit: int, widest_tiles: int
+-) -> tuple[int, int, int]:
+-    """Block rows and the largest groups of blocks and tiles of a batched pass.
+-
+-    A group of blocks holds at most ``min(block_size, row_limit)`` spikes
+-    and ``_GROUP_BLOCKS`` blocks, at most the padded block count; a group of
+-    tiles at most ``_LOG_REDUCTION_ENCODING_ROWS`` samples, at most the
+-    widest electrode's tiles. Both are powers of two.
+-    """
+-    block_rows = _block_rows(n_spikes, block_size, row_limit)
+-    n_blocks = padded_block_count(sum(-(-n // block_rows) for n in n_spikes))
+-    group_blocks = _power_of_two_below(
+-        min(_GROUP_BLOCKS, min(block_size, row_limit) // block_rows, n_blocks)
++    row_bytes = itemsize * (
++        _NONLOCAL_BIN_BUFFERS * n_bins
++        + _NONLOCAL_SAMPLE_BUFFERS * group_tiles * _KDE_SAMPLE_TILE
+     )
+-    group_tiles = _power_of_two_below(
+-        min(_LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE, widest_tiles)
++    row_limit = max(
++        16, (_KDE_BLOCK_KERNEL_BYTES - group_tiles * tile_bytes) // row_bytes
+     )
+-    return block_rows, group_blocks, group_tiles
++    return _group_sizes(n_spikes, n_tiles, block_size, row_limit, group_tiles, used)
+ 
+ 
+ def _local_sizes(
+-    n_spikes: Sequence[int], block_size: int, widest_tiles: int
++    n_spikes: Sequence[int],
++    n_tiles: Sequence[int],
++    block_size: int,
++    widest_tiles: int,
++    used: list[int],
+ ) -> tuple[int, int, int]:
+     """Sizes of the Local pass.
+ 
+     At most ``group_blocks`` blocks of one electrode are reduced against at
+     most ``group_tiles`` of its tiles at once. Their (samples x spikes)
+     buffers, counted as ``_LOCAL_TILE_BUFFERS`` floats per entry of the
+     default float type, fit ``_KDE_BLOCK_KERNEL_BYTES``.
+ 
+     Parameters
+     ----------
+     n_spikes : sequence of int
+         Spike count of each electrode with spikes in the rows.
++    n_tiles : sequence of int
++        Encoding tiles of the same electrodes.
+     block_size : int
+         The requested spikes per block.
+     widest_tiles : int
+-        Tiles of the electrode with the most.
++        Tiles of the electrode with the most, spikes or not.
++    used : list of int
++        Block sizes the prediction has used (see ``_block_rows``).
+ 
+     Returns
+     -------
+     block_rows, group_blocks, group_tiles : int
+     """
+     itemsize = jnp.dtype(jax.dtypes.canonicalize_dtype(jnp.float64)).itemsize
+-    samples = _LOG_REDUCTION_ENCODING_ROWS
++    group_tiles = _power_of_two_below(
++        min(_LOG_REDUCTION_ENCODING_ROWS // _KDE_SAMPLE_TILE, widest_tiles)
++    )
+     row_limit = max(
+-        1, _KDE_BLOCK_KERNEL_BYTES // (_LOCAL_TILE_BUFFERS * samples * itemsize)
++        1,
++        _KDE_BLOCK_KERNEL_BYTES
++        // (_LOCAL_TILE_BUFFERS * group_tiles * _KDE_SAMPLE_TILE * itemsize),
+     )
+-    return _group_sizes(n_spikes, block_size, row_limit, widest_tiles)
++    return _group_sizes(n_spikes, n_tiles, block_size, row_limit, group_tiles, used)
++
+ 
++def _group_sizes(
++    n_spikes: Sequence[int],
++    n_tiles: Sequence[int],
++    block_size: int,
++    row_limit: int,
++    group_tiles: int,
++    used: list[int],
++) -> tuple[int, int, int]:
++    """Block rows and the largest groups of blocks and tiles of a batched pass.
+ 
+-def _block_rows(n_spikes: Sequence[int], block_size: int, row_limit: int) -> int:
++    A group of blocks holds at most ``min(block_size, row_limit)`` spikes
++    and ``_GROUP_BLOCKS`` blocks, at most the padded block count; both group
++    sizes are powers of two.
++    """
++    block_rows = _block_rows(n_spikes, n_tiles, block_size, row_limit, used)
++    n_blocks = padded_block_count(sum(-(-n // block_rows) for n in n_spikes))
++    group_blocks = _power_of_two_below(
++        min(_GROUP_BLOCKS, min(block_size, row_limit) // block_rows, n_blocks)
++    )
++    return block_rows, group_blocks, group_tiles
++
++
++def _block_rows(
++    n_spikes: Sequence[int],
++    n_tiles: Sequence[int],
++    block_size: int,
++    row_limit: int,
++    used: list[int],
++) -> int:
+     """Spikes per block of a batched pass, shared by every electrode.
+ 
+-    Each electrode's spikes are padded to whole blocks. The rows are the
++    Each electrode's spikes are padded to whole blocks, and each padded
++    spike is reduced against all of its electrode's tiles. The rows are the
+     largest of 16, 64, 256, ... (powers of four) below
+-    ``min(block_size, row_limit)``, or that cap itself, that pads the spikes
+-    by at most a quarter of their total; the smallest of them when none
+-    does. Few sizes let row chunks with different spike counts share a
+-    compiled pass.
++    ``min(block_size, row_limit)``, or that cap itself, that adds at most a
++    quarter to the (spike, tile) pairs the pass reduces; the smallest of them
++    when none does. Of the sizes that meet that bound, one already ``used``
++    by the prediction is preferred, so its row chunks share compiled passes.
+ 
+     Parameters
+     ----------
+     n_spikes : sequence of int
+         Each electrode's spike count, at least one each.
++    n_tiles : sequence of int
++        Each electrode's encoding tiles.
+     block_size : int
+         The requested spikes per block.
+     row_limit : int
+         The most rows whose buffers fit the pass's budget.
++    used : list of int
++        The block sizes the prediction has used so far; the chosen size is
++        added.
+ 
+     Returns
+     -------
+     rows : int
+     """
+     cap = max(1, min(block_size, row_limit))
+     sizes = [
+         size for size in (16 << 2 * k for k in range(cap.bit_length())) if size < cap
+     ]
+-    total = sum(n_spikes)
+-    rows = (sizes or [cap])[0]
+-    for size in (*sizes, cap):
+-        if 4 * sum(-(-n // size) * size for n in n_spikes) <= 5 * total:
+-            rows = size
++    pairs = sum(n * t for n, t in zip(n_spikes, n_tiles, strict=True))
++    meeting = [
++        size
++        for size in (*sizes, cap)
++        if 4
++        * sum(-(-n // size) * size * t for n, t in zip(n_spikes, n_tiles, strict=True))
++        <= 5 * pairs
++    ]
++    reused = [size for size in meeting if size in used]
++    rows = max(reused or meeting or [(sizes or [cap])[0]])
++    if rows not in used:
++        used.append(rows)
+     return rows
+ 
+ 
+ def _spike_blocks(
+     spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+     n_rows: int,
+     n_features: Sequence[int],
+     block_rows: int,
+     *,
+     pad_with_last: bool,
+@@ -3018,33 +3067,38 @@ def predict_clusterless_kde_log_likelihood(
+                     strict=True,
+                 )
+             ),
+             add_electrode,
+             rows=rows,
+             log_background_floor=LOG_EPS,  # log(RATE_EPS_HZ * RATE_REFERENCE_SECONDS)
+             desc="Position-Bin Likelihood",
+             disable_progress_bar=disable_progress_bar,
+         )
+         if collected:
+-            tiles, electrodes, widest_tiles = _encoding_tiles(
++            tiles, electrodes, n_tiles = _encoding_tiles(
+                 rows.spike_time_order,
+                 encoding_spike_waveform_features,
+                 encoding_positions,
+                 per_electrode_weights,
+                 waveform_std,
+             )
++            widest_tiles = int(n_tiles.max())
+             block_rows, group_blocks, group_tiles = _nonlocal_sizes(
+                 [spikes.n_spikes for spikes in collected],
++                [int(n_tiles[spikes.electrode]) for spikes in collected],
+                 block_size,
+                 interior_place_bin_centers.shape[0],
+                 log_likelihood.dtype.itemsize,
+                 widest_tiles,
++                rows.spike_time_order.memo(
++                    "clusterless_kde_nonlocal_block_rows", (tiles,), list
++                ),
+             )
+             blocks, _ = _spike_blocks(
+                 [
+                     (
+                         spikes.electrode,
+                         spikes.marks,
+                         spikes.log_background,
+                         spike_row_ids(spikes.selection),
+                     )
+                     for spikes in collected
+@@ -3314,29 +3368,35 @@ def compute_local_log_likelihood(
+                     background_log_intensity(
+                         electrode_mark_reference,
+                         marks,
+                         LOG_EPS,  # log(RATE_EPS_HZ * RATE_REFERENCE_SECONDS)
+                     ),
+                     spike_row_ids(selection),
+                 )
+             )
+     log_likelihood = jnp.zeros((n_rows,))
+     if spikes:
+-        tiles, electrodes, widest_tiles = _encoding_tiles(
++        tiles, electrodes, n_tiles = _encoding_tiles(
+             rows.spike_time_order,
+             encoding_spike_waveform_features,
+             encoding_positions,
+             encoding_weights,
+             waveform_std,
+         )
+         block_rows, group_blocks, group_tiles = _local_sizes(
+-            [marks.shape[0] for _, marks, _, _ in spikes], block_size, widest_tiles
++            [marks.shape[0] for _, marks, _, _ in spikes],
++            [int(n_tiles[electrode]) for electrode, *_ in spikes],
++            block_size,
++            int(n_tiles.max()),
++            rows.spike_time_order.memo(
++                "clusterless_kde_local_block_rows", (tiles,), list
++            ),
+         )
+         blocks, (block_positions, block_log_occupancy) = _spike_blocks(
+             spikes,
+             n_rows,
+             [np.shape(f)[1] for f in encoding_spike_waveform_features],
+             block_rows,
+             pad_with_last=False,
+             per_spike=(
+                 [positions_at_spike_times[electrode] for electrode, *_ in spikes],
+                 [occupancy_at_spikes[electrode] for electrode, *_ in spikes],
+diff --git a/tests/likelihoods/test_clusterless_kde_batched_workspace.py b/tests/likelihoods/test_clusterless_kde_batched_workspace.py
+index 0728ea0c..ef946d67 100644
+--- a/tests/likelihoods/test_clusterless_kde_batched_workspace.py
++++ b/tests/likelihoods/test_clusterless_kde_batched_workspace.py
+@@ -35,21 +35,21 @@ def tiles_and_terms(samples, n_position_dims):
+         sds(n_tiles, _KDE_SAMPLE_TILE),
+         sds(n_tiles, dtype=jnp.int32),
+         sds(n_electrodes + 1, dtype=jnp.int32),
+     )
+     terms = clusterless_kde._ElectrodeTerms(
+         sds(n_electrodes, N_FEATURES),
+         sds(n_electrodes, N_FEATURES, dtype=bool),
+         sds(n_electrodes),
+         sds(n_electrodes),
+     )
+-    return tiles, terms, n_tiles, max(per_electrode)
++    return tiles, terms, per_electrode
+ 
+ 
+ def spike_blocks(spikes, rows, n_position_dims=None):
+     n_blocks = padded_block_count(sum(-(-n // rows) for n in spikes))
+     local = {}
+     if n_position_dims is not None:
+         local = {
+             "positions": sds(n_blocks, rows, n_position_dims),
+             "log_occupancy": sds(n_blocks, rows),
+         }
+@@ -59,72 +59,77 @@ def spike_blocks(spikes, rows, n_position_dims=None):
+         sds(n_blocks, rows, dtype=jnp.int32),
+         sds(len(spikes) + 1, dtype=jnp.int32),
+         **local,
+     )
+ 
+ 
+ @pytest.mark.parametrize(
+     ("spikes", "samples", "n_bins", "n_position_dims", "n_rows"),
+     [
+         ((100_000,) * 2, (200_000,) * 2, 2_500, 2, 50_000),
+-        ((50_000,) * 8, (1_000,) * 8, 300, 1, 20_000),
++        ((2**18,) * 8, (1_000,) * 8, 300, 1, 20_000),
++        ((20_000,) * 2, (5_000,) * 2, 40_000, 2, 2_000),
+     ],
+-    ids=["2-d", "1-d"],
++    ids=["2-d", "1-d", "40,000 bins"],
+ )
+ def test_nonlocal_pass_workspace_stays_within_the_kernel_budget(
+     spikes, samples, n_bins, n_position_dims, n_rows
+ ):
+     """Sized as predict sizes it, the non-local pass holds the widest
+     electrode's position factors and at most the kernel budget for one
+-    GEMM's buffers; sized for four times the GEMM rows, it exceeds that."""
+-    tiles, terms, _, widest = tiles_and_terms(samples, n_position_dims)
++    GEMM's buffers and its group of tiles; sized for a budget four times
++    larger, it exceeds that. On 40,000 bins a group of 8 tiles alone would
++    exceed it."""
++    tiles, terms, per_electrode = tiles_and_terms(samples, n_position_dims)
++    widest = max(per_electrode)
+     rows, group_blocks, group_tiles = clusterless_kde._nonlocal_sizes(
+-        spikes, BLOCK_SIZE, n_bins, 4, widest
++        spikes, per_electrode, BLOCK_SIZE, n_bins, 4, widest, []
+     )
+     with precision_mode(False):
+         compiled = clusterless_kde._add_log_mark_intensities.lower(
+             sds(n_rows, n_bins),
+             spike_blocks(spikes, rows),
+             tiles,
+             terms,
+             sds(len(spikes)),
+             sds(n_position_dims),
+             sds(n_bins, n_position_dims),
+             sds(n_bins),
+             widest_tiles=widest,
+             group_blocks=group_blocks,
+             group_tiles=group_tiles,
+             pos_tile_size=None,
+             indices_are_sorted=True,
+         ).compile()
+     workspace = compiled.memory_analysis().temp_size_in_bytes
+     factors = widest * _KDE_SAMPLE_TILE * n_bins * 4
+     assert workspace <= factors + _KDE_BLOCK_KERNEL_BYTES, (
+-        f"{workspace / 2**20:.1f} MiB, factors {factors / 2**20:.1f} MiB, {rows} rows"
++        f"{workspace / 2**20:.1f} MiB, factors {factors / 2**20:.1f} MiB, "
++        f"{rows} rows, {group_tiles} tiles per group"
+     )
+ 
+ 
+ def test_local_pass_workspace_stays_within_the_kernel_budget():
+     """Sized as predict sizes it, the Local pass, whose groups of blocks of
+     the most spikes the budget allows meet up to 2,048 samples at once, stays
+     within the kernel budget for two electrodes of 2**18 spikes and 2,000,000
+     samples each. The spikes fill whole blocks at that size and at four times
+     it, which exceeds the budget."""
+     spikes, samples, n_position_dims, n_rows = (
+         (2**18,) * 2,
+         (2_000_000,) * 2,
+         2,
+         20_000,
+     )
+-    tiles, terms, _, widest = tiles_and_terms(samples, n_position_dims)
++    tiles, terms, per_electrode = tiles_and_terms(samples, n_position_dims)
+     rows, group_blocks, group_tiles = clusterless_kde._local_sizes(
+-        spikes, BLOCK_SIZE, widest
++        spikes, per_electrode, BLOCK_SIZE, max(per_electrode), []
+     )
+     with precision_mode(False):
+         compiled = clusterless_kde._add_local_terms.lower(
+             sds(n_rows),
+             spike_blocks(spikes, rows, n_position_dims),
+             tiles,
+             terms,
+             sds(len(spikes)),
+             sds(n_position_dims),
+             group_blocks=group_blocks,
+diff --git a/tests/likelihoods/test_clusterless_kde_electrode_compiles.py b/tests/likelihoods/test_clusterless_kde_electrode_compiles.py
+index cc936aaa..f8a86ba5 100644
+--- a/tests/likelihoods/test_clusterless_kde_electrode_compiles.py
++++ b/tests/likelihoods/test_clusterless_kde_electrode_compiles.py
+@@ -2,21 +2,24 @@
+ 
+ import jax
+ import numpy as np
+ import pytest
+ 
+ from non_local_detector.environment import Environment
+ from non_local_detector.likelihoods.clusterless_kde import (
+     fit_clusterless_kde_encoding_model,
+     predict_clusterless_kde_log_likelihood,
+ )
+-from non_local_detector.likelihoods.common import padded_sample_count
++from non_local_detector.likelihoods.common import (
++    SpikeTimeOrder,
++    padded_sample_count,
++)
+ from non_local_detector.likelihoods.mark_reference import fit_mark_references
+ from tests.likelihoods.conftest import count_compilations
+ 
+ pytestmark = pytest.mark.unit
+ 
+ ELECTRODE_COUNTS = (8, 40)
+ 
+ 
+ def recording(n_electrodes):
+     """A 2-D arena sweep and electrodes of geometrically spread spike counts.
+@@ -58,30 +61,31 @@ def recording(n_electrodes):
+ 
+ def marked_kernel_compiles(compiled):
+     """The marked-intensity kernels among the compiled programs."""
+     return [
+         name
+         for name in compiled
+         if "log_mark_intensities" in name or "local_terms" in name
+     ]
+ 
+ 
+-def predict(data, is_local, row_slice=None):
++def predict(data, is_local, row_slice=None, spike_time_order=None):
+     time, position, spike_times, marks, model = data
+     return predict_clusterless_kde_log_likelihood(
+         time,
+         position,
+         spike_times,
+         marks,
+         time_edges=np.arange(0.0, 60.0 + 1e-9, 0.01),
+         is_local=is_local,
+         row_slice=row_slice,
++        _spike_time_order=spike_time_order,
+         **model,
+     )
+ 
+ 
+ def test_recording_electrodes_span_many_padded_sizes():
+     _, _, spike_times, marks, _ = recording(ELECTRODE_COUNTS[-1])
+     assert len({padded_sample_count(len(times)) for times in spike_times}) >= 20
+     assert {m.shape[1] for m in marks} == {2, 4}
+ 
+ 
+@@ -96,22 +100,27 @@ def test_marked_kernels_compile_independent_of_electrode_count(is_local):
+         with count_compilations() as compiled:
+             predict(data, is_local)
+         counts.append(len(marked_kernel_compiles(compiled)))
+     assert counts[0] == counts[1] <= 2, counts
+ 
+ 
+ @pytest.mark.parametrize("is_local", [False, True], ids=["non-local", "local"])
+ def test_row_chunks_and_repeated_decodes_reuse_marked_kernels(is_local):
+     """Twelve row chunks of 40 electrodes, whose spike counts per chunk vary,
+     compile the marked kernels a few times in all; decoding them again
+-    compiles nothing."""
++    compiles nothing. The chunks share one prediction's preparation, as a
++    detector's chunks do."""
+     data = recording(ELECTRODE_COUNTS[-1])
+     chunks = [slice(start, start + 500) for start in range(0, 6_000, 500)]
+     jax.clear_caches()
++    spike_time_order = SpikeTimeOrder()
+     with count_compilations() as compiled:
+         for rows in chunks:
+-            predict(data, is_local, rows)
+-    assert 1 <= len(marked_kernel_compiles(compiled)) <= 4, compiled
++            predict(data, is_local, rows, spike_time_order)
++    # Measured 4 on CPU (block sizes and padded block counts, both powers
++    # of four, vary with each chunk's spikes); main compiled 72 and 88. The
++    # bound leaves room for a different data mix.
++    assert 1 <= len(marked_kernel_compiles(compiled)) <= 6, compiled
+     with count_compilations() as compiled:
+         for rows in chunks:
+-            predict(data, is_local, rows)
++            predict(data, is_local, rows, spike_time_order)
+     assert marked_kernel_compiles(compiled) == []
+f84ac13b refactor: share the scaled-GEMM and exact-repair steps of the KDE reductions
+diff --git a/src/non_local_detector/likelihoods/clusterless_kde.py b/src/non_local_detector/likelihoods/clusterless_kde.py
+index 2db8b162..7d2dd0c4 100644
+--- a/src/non_local_detector/likelihoods/clusterless_kde.py
++++ b/src/non_local_detector/likelihoods/clusterless_kde.py
+@@ -541,72 +541,237 @@ def _tiled_position_peak(
+         )
+         return jnp.maximum(peak, jnp.max(tile, axis=0))
+ 
+     n_chunks = (n_enc + enc_tile_size - 1) // enc_tile_size
+     return cast(
+         jax.Array,
+         jax.lax.fori_loop(0, n_chunks, tile_peak, jnp.full((n_pos,), -jnp.inf, dtype)),
+     )
+ 
+ 
+-def _position_scale_terms(
+-    log_position_distance: jax.Array, log_w: jax.Array, dtype: DTypeLike
+-) -> tuple[jax.Array, jax.Array]:
+-    """Position peak and scaled position factor of the linear reduction.
++def _scaled_factor(
++    log_values: jax.Array, safe_peak: jax.Array, shift: Any
++) -> jax.Array:
++    """``exp(log_values - safe_peak + shift)``: a factor of the scaled GEMM.
++
++    Mark factors are scaled by the mark kernel's peak and position factors
++    (weighted log position kernels) by each bin's peak, both shifted up by
++    ``_scaled_gemm_shift``.
++    """
++    return jnp.exp(log_values - safe_peak + shift)
++
++
++def _linear_log_marginal(
++    numerator: jax.Array,
++    mark_peak: jax.Array,
++    safe_position_peak: jax.Array,
++    shift: Any,
++) -> jax.Array:
++    """Log marginal from a scaled GEMM numerator, undoing its scales.
++
++    The fixed peaks cannot carry a NaN from the marks; the product's is kept.
++    """
++    return cast(
++        jax.Array,
++        log_nonnegative(numerator)
++        + zero_if_neginf(mark_peak)
++        + safe_position_peak[None, :]
++        - 2.0 * shift,
++    )
++
++
++def _exact_threshold(
++    mark_peak: jax.Array,
++    position_peak: jax.Array,
++    window: Any,
++    position_floor: jax.Array,
++) -> jax.Array:
++    """Return the query floor above which a spike's scaled estimate may lose mass.
++
++    A spike's linear estimate is exact above its floor when every kernel peak
++    lies within the scaled GEMM's window of that floor; a spike whose floor
++    is below this threshold is recomputed exactly.
++    """
++    return jnp.max(mark_peak + position_peak - window - position_floor)
++
++
++def _repair_group_size(encoding_rows: int, pos_tile_size: int) -> int:
++    """Return the flagged spikes per exact-repair call, which bounds its temporary."""
++    return max(
++        1,
++        min(
++            EXACT_REPAIR_SLOTS,
++            _EXACT_REPAIR_ELEMENTS // (encoding_rows * pos_tile_size),
++        ),
++    )
++
++
++def _fold_position_tiles(
++    update: Callable[[jax.Array, jax.Array, jax.Array | None], jax.Array],
++    n_bins: int,
++    pos_tile_size: int,
++    accumulated: jax.Array,
++) -> jax.Array:
++    """Fold ``update(accumulated, pos_start, is_new)`` over tiles of place bins.
++
++    A final tile that would run past the last bin starts earlier and repeats
++    bins of the previous tile; ``is_new`` marks the bins it adds. With one
++    tile ``is_new`` is None.
++    """
++    if pos_tile_size >= n_bins:
++        return update(accumulated, jnp.asarray(0), None)
++
++    def position_chunk(pos_idx: jax.Array, accumulated: jax.Array) -> jax.Array:
++        requested = pos_idx * pos_tile_size
++        pos_start = jnp.minimum(requested, n_bins - pos_tile_size)
++        is_new = pos_start + jnp.arange(pos_tile_size) >= requested
++        return update(accumulated, pos_start, is_new)
++
++    return cast(
++        jax.Array,
++        jax.lax.fori_loop(0, -(-n_bins // pos_tile_size), position_chunk, accumulated),
++    )
++
+ 
+-    They depend on no decoding spike, so a caller scoring many blocks of spikes
+-    against one encoding model computes them once (see
+-    ``_estimate_with_enc_chunking``'s ``position_terms``).
++def _combine_tile_columns(
++    accumulated: jax.Array,
++    values: jax.Array,
++    pos_start: jax.Array,
++    is_new: jax.Array | None,
++    combine: Callable[[jax.Array, jax.Array], jax.Array],
++) -> jax.Array:
++    """``combine`` a tile's ``values`` into its new columns of ``accumulated``."""
++    if is_new is None:
++        return combine(accumulated, values)
++    width = values.shape[1]
++    current = jax.lax.dynamic_slice_in_dim(accumulated, pos_start, width, axis=1)
++    updated = jnp.where(is_new[None, :], combine(current, values), current)
++    return jax.lax.dynamic_update_slice(
++        accumulated, updated, (jnp.zeros((), pos_start.dtype), pos_start)
++    )
++
++
++def _add_scaled_tile(
++    numerator: jax.Array,
++    queries: jax.Array,
++    encoding_marks: jax.Array,
++    waveform_stds: jax.Array,
++    mark_peak: jax.Array,
++    shift: Any,
++    position_factor: Callable[[jax.Array], jax.Array],
++    pos_tile_size: int,
++    feature_mask: jax.Array | None = None,
++) -> jax.Array:
++    """Add one encoding tile's scaled GEMM to the numerator, by position tiles.
++
++    Parameters
++    ----------
++    numerator : jax.Array, shape (n_queries, n_bins)
++        Running scaled sums.
++    queries : jax.Array, shape (n_queries, n_features)
++        Decoding marks.
++    encoding_marks : jax.Array, shape (n_samples, n_features)
++        The tile's encoding marks.
++    waveform_stds : jax.Array, shape (n_features,)
++        Mark bandwidths.
++    mark_peak : jax.Array, scalar
++        The mark kernel's peak.
++    shift : float or jax.Array
++        ``_scaled_gemm_shift`` of the encoding model.
++    position_factor : callable
++        ``position_factor(pos_start)`` gives the tile's scaled position
++        factors at ``pos_tile_size`` bins from ``pos_start``, shape
++        ``(n_samples, pos_tile_size)``.
++    pos_tile_size : int
++        Place bins per tile.
++    feature_mask : jax.Array of bool, shape (n_features,), optional
++        See ``compute_log_mark_kernel_gemm``.
+ 
+     Returns
+     -------
+-    position_peak : jax.Array, shape (n_position_bins,)
+-    position_factor : jax.Array, shape (n_encoding_spikes, n_position_bins)
+-        ``exp(log_position + log_w - peak + shift)``, as the linear reduction
+-        evaluates it.
++    numerator : jax.Array, shape (n_queries, n_bins)
+     """
+-    n_enc = log_position_distance.shape[0]
+-    log_w = jnp.asarray(log_w, dtype)
+-    position_peak = _tiled_position_peak(
+-        log_position_distance,
+-        log_w,
+-        min(n_enc, _LOG_REDUCTION_ENCODING_ROWS),
+-        dtype,
++    # Zero-weight rows have zero position factors; NaN marks propagate.
++    mark_factor = _scaled_factor(
++        compute_log_mark_kernel_gemm(
++            queries, encoding_marks, waveform_stds, feature_mask
++        ),
++        zero_if_neginf(mark_peak),
++        shift,
+     )
+-    shift = _scaled_gemm_shift(n_enc, jnp.float32)
+-    factor = jnp.exp(
+-        log_position_distance
+-        + log_w[:, None]
+-        - zero_if_neginf(position_peak)[None, :]
+-        + shift
++
++    def update(
++        numerator: jax.Array, pos_start: jax.Array, is_new: jax.Array | None
++    ) -> jax.Array:
++        product = jnp.matmul(
++            mark_factor.T,
++            position_factor(pos_start),
++            precision=jax.lax.Precision.HIGHEST,
++        )
++        return _combine_tile_columns(numerator, product, pos_start, is_new, jnp.add)
++
++    return _fold_position_tiles(update, numerator.shape[1], pos_tile_size, numerator)
++
++
++def _add_exact_tile(
++    marginal: jax.Array,
++    queries: jax.Array,
++    encoding_marks: jax.Array,
++    waveform_stds: jax.Array,
++    log_w: jax.Array,
++    log_position: Callable[[jax.Array], jax.Array],
++    pos_tile_size: int,
++    feature_mask: jax.Array | None = None,
++) -> jax.Array:
++    """Add one encoding tile to an exact log marginal by a direct logsumexp.
++
++    ``log_position(pos_start)`` gives the tile's log position kernels at
++    ``pos_tile_size`` bins, shape ``(n_samples, pos_tile_size)``; ``log_w``
++    is each sample's log weight, ``-inf`` for samples to leave out. A group
++    of queries shares one (samples, queries, bins) temporary.
++    """
++    log_mark = compute_log_mark_kernel_gemm(
++        queries, encoding_marks, waveform_stds, feature_mask
+     )
+-    return position_peak, factor
++
++    def update(
++        marginal: jax.Array, pos_start: jax.Array, is_new: jax.Array | None
++    ) -> jax.Array:
++        contribution = masked_logsumexp(
++            log_mark[:, :, None]
++            + log_position(pos_start)[:, None, :]
++            + log_w[:, None, None]
++        )
++        return _combine_tile_columns(
++            marginal, contribution, pos_start, is_new, masked_logaddexp
++        )
++
++    return _fold_position_tiles(update, marginal.shape[1], pos_tile_size, marginal)
+ 
+ 
+ def _estimate_with_enc_chunking(
+     decoding_spike_waveform_features: jax.Array,
+     encoding_spike_waveform_features: jax.Array,
+     waveform_stds: jax.Array,
+     occupancy: jax.Array,
+     mean_rate: float,
+     log_position_distance: jax.Array | None,
+     log_w: jax.Array,
+     enc_tile_size: int,
+     pos_tile_size: int | None,
+     log_background: jax.Array,
+     encoding_positions: jax.Array | None = None,
+     position_eval_points: jax.Array | None = None,
+     position_std: jax.Array | None = None,
+     *,
+     use_streaming: bool = False,
+     position_log_normalizer: jax.Array | None = None,
+-    position_terms: tuple[jax.Array, jax.Array] | None = None,
+ ) -> jax.Array:
+     """Log joint mark intensity, reduced over bounded encoding tiles.
+ 
+     Each encoding tile is one scaled GEMM over every query in the block and
+     each position tile, so temporaries scale with the tile and the query
+     block rather than the encoding count. Streaming builds only an encoding x
+     position tile rather than a full spatial kernel.
+ 
+     Only entries that can change ``logaddexp(log_joint, log_background)`` must
+     be exact: those above each spike's floor ``log_background + log(eps)``.
+@@ -635,21 +800,20 @@ def _estimate_with_enc_chunking(
+             raise ValueError(msg)
+         n_pos = position_eval_points.shape[0]
+     else:
+         if log_position_distance is None:
+             msg = "use_streaming=False requires log_position_distance"
+             raise ValueError(msg)
+         n_pos = log_position_distance.shape[1]
+     enc_tile_size = min(n_enc, enc_tile_size, _LOG_REDUCTION_ENCODING_ROWS)
+     pos_tile_size = min(n_pos, pos_tile_size or n_pos)
+     n_enc_chunks = (n_enc + enc_tile_size - 1) // enc_tile_size
+-    n_pos_chunks = (n_pos + pos_tile_size - 1) // pos_tile_size
+     # Tile kernels promote every input with float32; explicitly typed carries
+     # keep the loops' dtypes fixed when x64 is enabled.
+     position_inputs: tuple[jax.Array | None, ...] = (
+         (encoding_positions, position_eval_points, position_std)
+         if use_streaming
+         else (log_position_distance,)
+     )
+     if position_log_normalizer is not None:
+         position_inputs += (position_log_normalizer,)
+     dtype = jnp.result_type(
+@@ -676,219 +840,152 @@ def _estimate_with_enc_chunking(
+     mark_peak = compute_log_mark_kernel_gemm(origin, origin, waveform_stds)[0, 0]
+     if use_streaming:
+         position_origin = jnp.zeros(
+             (1, cast(jax.Array, encoding_positions).shape[1]), dtype
+         )
+         position_peak = log_kde_distance_streaming(
+             position_origin, position_origin, position_std
+         )[0, 0].astype(dtype) + jnp.max(log_w)
+         if position_log_normalizer is not None:
+             position_peak = position_peak - position_log_normalizer.astype(dtype)
+-    elif position_terms is not None:
+-        # Precomputed once per encoding model by the caller.
+-        position_peak = position_terms[0]
+     else:
+         position_peak = _tiled_position_peak(
+             cast(jax.Array, log_position_distance), log_w, enc_tile_size, dtype
+         )
+-    # A spike's linear estimate is exact above its floor when every kernel peak
+-    # lies within the scaled GEMM's window of that floor; other spikes are
+-    # recomputed exactly, in groups.
+     needs_exact_row = (
+-        jnp.max(
+-            mark_peak
+-            + position_peak
+-            - _scaled_gemm_window(n_enc, jnp.float32)
+-            - position_floor
++        _exact_threshold(
++            mark_peak,
++            position_peak,
++            _scaled_gemm_window(n_enc, jnp.float32),
++            position_floor,
+         )
+         > query_floor
+     )
+ 
+     def encoding_tile(
+-        enc_idx: jax.Array | int, queries: jax.Array
++        enc_idx: jax.Array | int,
+     ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array | None]:
+         requested_enc_start = enc_idx * enc_tile_size
+         enc_start = jnp.minimum(requested_enc_start, n_enc - enc_tile_size)
+         marks = jax.lax.dynamic_slice_in_dim(
+             encoding_spike_waveform_features, enc_start, enc_tile_size
+         )
+-        log_mark = compute_log_mark_kernel_gemm(queries, marks, waveform_stds)
+         weights = jax.lax.dynamic_slice_in_dim(log_w, enc_start, enc_tile_size)
+         # Slice an overlapping final tile and mask its prefix, avoiding a
+         # padded copy of the potentially very large precomputed matrix.
+         weights = jnp.where(
+             enc_start + jnp.arange(enc_tile_size) >= requested_enc_start,
+             weights,
+             -jnp.inf,
+         )
+         positions = (
+             jax.lax.dynamic_slice_in_dim(
+                 cast(jax.Array, encoding_positions), enc_start, enc_tile_size
+             )
+             if use_streaming
+             else None
+         )
+-        return enc_start, log_mark, weights, positions
++        return enc_start, marks, weights, positions
+ 
+-    def position_tile(
+-        pos_idx: jax.Array, enc_start: jax.Array, positions: jax.Array | None
+-    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+-        requested_pos_start = pos_idx * pos_tile_size
+-        pos_start = jnp.minimum(requested_pos_start, n_pos - pos_tile_size)
++    def log_position_at(
++        pos_start: jax.Array, enc_start: jax.Array, positions: jax.Array | None
++    ) -> jax.Array:
+         if use_streaming:
+             eval_points = jax.lax.dynamic_slice_in_dim(
+                 cast(jax.Array, position_eval_points), pos_start, pos_tile_size
+             )
+             # Its accumulator has the default float type; keep the tile dtype.
+             log_position = log_kde_distance_streaming(
+                 eval_points, cast(jax.Array, positions), cast(jax.Array, position_std)
+             ).astype(dtype)
+             if position_log_normalizer is not None:
+                 log_position = (
+                     log_position
+                     - jax.lax.dynamic_slice_in_dim(
+                         position_log_normalizer.astype(dtype), pos_start, pos_tile_size
+                     )[None, :]
+                 )
+-        else:
+-            log_position = jax.lax.dynamic_slice(
+-                cast(jax.Array, log_position_distance),
+-                (enc_start, pos_start),
+-                (enc_tile_size, pos_tile_size),
+-            )
+-        # An overlapping final tile repeats earlier positions; only the rest
+-        # are new.
+-        is_new = pos_start + jnp.arange(pos_tile_size) >= requested_pos_start
+-        return pos_start, log_position, is_new
++            return cast(jax.Array, log_position)
++        return jax.lax.dynamic_slice(
++            cast(jax.Array, log_position_distance),
++            (enc_start, pos_start),
++            (enc_tile_size, pos_tile_size),
++        )
+ 
+-    def reduce_linearly() -> jax.Array:
+-        # Every tile shares the kernel-free peaks as fixed scales, so their
+-        # products add linearly. The scales depend on no decoding spike. The
+-        # float32 shift matches the gate's window and cannot overflow any
+-        # wider dtype the operands may use.
+-        shift = _scaled_gemm_shift(n_enc, jnp.float32)
+-        safe_position_peak = jnp.broadcast_to(zero_if_neginf(position_peak), (n_pos,))
++    # Every tile shares the kernel-free peaks as fixed scales, so their
++    # products add linearly. The scales depend on no decoding spike. The
++    # float32 shift matches the gate's window and cannot overflow any wider
++    # dtype the operands may use.
++    shift = _scaled_gemm_shift(n_enc, jnp.float32)
++    safe_position_peak = jnp.broadcast_to(zero_if_neginf(position_peak), (n_pos,))
+ 
++    def reduce_linearly() -> jax.Array:
+         def process_enc_chunk(enc_idx: jax.Array, numerator: jax.Array) -> jax.Array:
+-            enc_start, log_mark, weights, positions = encoding_tile(
+-                enc_idx, decoding_spike_waveform_features
+-            )
+-            # Zero-weight rows have zero position factors; NaN marks propagate.
+-            mark_factor = jnp.exp(log_mark - zero_if_neginf(mark_peak) + shift)
+-
+-            def process_position_chunk(
+-                pos_idx: jax.Array, numerator: jax.Array
+-            ) -> jax.Array:
+-                pos_start, log_position, is_new = position_tile(
+-                    pos_idx, enc_start, positions
+-                )
+-                if position_terms is None:
+-                    peak = jax.lax.dynamic_slice_in_dim(
++            enc_start, marks, weights, positions = encoding_tile(enc_idx)
++
++            def position_factor(pos_start: jax.Array) -> jax.Array:
++                return _scaled_factor(
++                    log_position_at(pos_start, enc_start, positions) + weights[:, None],
++                    jax.lax.dynamic_slice_in_dim(
+                         safe_position_peak, pos_start, pos_tile_size
+-                    )
+-                    position_factor = jnp.exp(
+-                        log_position + weights[:, None] - peak + shift
+-                    )
+-                else:
+-                    # The same factor, evaluated once per encoding model.
+-                    position_factor = jax.lax.dynamic_slice(
+-                        position_terms[1],
+-                        (enc_start, pos_start),
+-                        (enc_tile_size, pos_tile_size),
+-                    )
+-                    if n_enc % enc_tile_size:
+-                        # The overlapping final tile's repeated rows (weight
+-                        # -inf here) must contribute nothing.
+-                        position_factor = jnp.where(
+-                            jnp.isneginf(weights)[:, None], 0.0, position_factor
+-                        )
+-                product = jnp.matmul(
+-                    mark_factor.T,
+-                    position_factor,
+-                    precision=jax.lax.Precision.HIGHEST,
+-                )
+-                current = jax.lax.dynamic_slice_in_dim(
+-                    numerator, pos_start, pos_tile_size, axis=1
++                    ),
++                    shift,
+                 )
+-                updated = jnp.where(is_new[None, :], current + product, current)
+-                return jax.lax.dynamic_update_slice(numerator, updated, (0, pos_start))
+ 
+-            return cast(
+-                jax.Array,
+-                jax.lax.fori_loop(0, n_pos_chunks, process_position_chunk, numerator),
++            return _add_scaled_tile(
++                numerator,
++                decoding_spike_waveform_features,
++                marks,
++                waveform_stds,
++                mark_peak,
++                shift,
++                position_factor,
++                pos_tile_size,
+             )
+ 
+         numerator = jax.lax.fori_loop(
+             0, n_enc_chunks, process_enc_chunk, jnp.zeros((n_dec, n_pos), dtype)
+         )
+-        # The fixed peaks cannot carry a NaN from the marks; keep the product's.
+-        return (
+-            log_nonnegative(numerator)
+-            + zero_if_neginf(mark_peak)
+-            + safe_position_peak[None, :]
+-            - 2.0 * shift
+-        )
++        return _linear_log_marginal(numerator, mark_peak, safe_position_peak, shift)
+ 
+     def exact_rows(rows: jax.Array) -> jax.Array:
+         # Each flagged spike is reduced by a direct logsumexp over encoding
+-        # rows, with no scaling to validate; a group shares one
+-        # (encoding, group, position) temporary.
++        # rows, with no scaling to validate.
+         queries = decoding_spike_waveform_features[rows]
+ 
+         def process_enc_chunk(enc_idx: jax.Array, marginal: jax.Array) -> jax.Array:
+-            enc_start, log_mark, weights, positions = encoding_tile(enc_idx, queries)
+-
+-            def process_position_chunk(
+-                pos_idx: jax.Array, marginal: jax.Array
+-            ) -> jax.Array:
+-                pos_start, log_position, is_new = position_tile(
+-                    pos_idx, enc_start, positions
+-                )
+-                contribution = masked_logsumexp(
+-                    log_mark[:, :, None]
+-                    + log_position[:, None, :]
+-                    + weights[:, None, None]
+-                )
+-                current = jax.lax.dynamic_slice_in_dim(
+-                    marginal, pos_start, pos_tile_size, axis=1
+-                )
+-                combined = jnp.where(
+-                    is_new[None, :],
+-                    masked_logaddexp(current, contribution),
+-                    current,
+-                )
+-                return jax.lax.dynamic_update_slice(marginal, combined, (0, pos_start))
+-
+-            return cast(
+-                jax.Array,
+-                jax.lax.fori_loop(0, n_pos_chunks, process_position_chunk, marginal),
++            enc_start, marks, weights, positions = encoding_tile(enc_idx)
++            return _add_exact_tile(
++                marginal,
++                queries,
++                marks,
++                waveform_stds,
++                weights,
++                lambda pos_start: log_position_at(pos_start, enc_start, positions),
++                pos_tile_size,
+             )
+ 
+         return cast(
+             jax.Array,
+             jax.lax.fori_loop(
+                 0,
+                 n_enc_chunks,
+                 process_enc_chunk,
+                 jnp.full((rows.shape[0], n_pos), -jnp.inf, dtype),
+             ),
+         )
+ 
+-    group_size = max(
+-        1,
+-        min(
+-            EXACT_REPAIR_SLOTS,
+-            _EXACT_REPAIR_ELEMENTS // (enc_tile_size * pos_tile_size),
+-        ),
+-    )
+     marginal = _repair_flagged_in_groups(
+-        reduce_linearly(), needs_exact_row, exact_rows, group_size
++        reduce_linearly(),
++        needs_exact_row,
++        exact_rows,
++        _repair_group_size(enc_tile_size, pos_tile_size),
+     )
+     return _log_joint_from_log_marginal(marginal, mean_rate, occupancy)
+ 
+ 
+ def _encoding_supported(
+     log_w: jax.Array,
+     encoding_features: jax.Array,
+     waveform_stds: jax.Array,
+     *position_inputs: jax.Array | None,
+ ) -> jax.Array:
+@@ -1738,115 +1835,69 @@ def _add_log_mark_intensities(
+     Returns
+     -------
+     total : jax.Array, shape (n_rows, n_bins)
+     """
+     n_electrodes = mean_rates.shape[0]
+     n_bins = place_bin_centers.shape[0]
+     block_rows = blocks.marks.shape[1]
+     tile_rows = tiles.weights.shape[1]
+     first_block = blocks.first_block
+     pos_tile_size = min(n_bins, pos_tile_size or n_bins)
+-    n_pos_chunks = -(-n_bins // pos_tile_size)
+     normalizer, occupancy = _occupancy_normalizer(log_occupancy)
+     dtype = jnp.result_type(
+         jnp.float32,
+         blocks.marks,
+         tiles.marks,
+         electrodes.waveform_stds,
+         tiles.weights,
+         tiles.positions,
+         place_bin_centers,
+         position_std,
+         log_occupancy,
+     )
+     weight_total = _electrode_weight_totals(tiles, n_electrodes)
+     mean_rates = jnp.asarray(mean_rates, dtype)
+     n_features = electrodes.waveform_stds.shape[1]
+     origin = jnp.zeros((1, n_features), dtype)
+-    group_size = max(
+-        1,
+-        min(EXACT_REPAIR_SLOTS, _EXACT_REPAIR_ELEMENTS // (tile_rows * pos_tile_size)),
+-    )
++    group_size = _repair_group_size(tile_rows, pos_tile_size)
+ 
+     def log_position(tile: jax.Array, pos_start: jax.Array | int) -> jax.Array:
+         """Log position kernel of one tile at ``pos_tile_size`` bins, over occupancy."""
+         bins = jax.lax.dynamic_slice_in_dim(place_bin_centers, pos_start, pos_tile_size)
+         return cast(
+             jax.Array,
+             log_kde_distance(bins, tiles.positions[tile], std=position_std)
+             - jax.lax.dynamic_slice_in_dim(normalizer, pos_start, pos_tile_size)[
+                 None, :
+             ],
+         )
+ 
+     def log_weights(tile: jax.Array, electrode: jax.Array) -> jax.Array:
+         return jnp.asarray(
+             _log_weights_given_total(tiles.weights[tile], weight_total[electrode]),
+             dtype,
+         )
+ 
+-    def position_tiles(
+-        update: Callable[
+-            [jax.Array, jax.Array, jax.Array, jax.Array | None], jax.Array
+-        ],
+-        values: Callable[[jax.Array], jax.Array],
+-        accumulated: jax.Array,
+-    ) -> jax.Array:
+-        """Fold ``update(accumulated, values(pos_start), pos_start, is_new)`` over bin tiles."""
+-        if n_pos_chunks == 1:
+-            return update(accumulated, values(jnp.asarray(0)), jnp.asarray(0), None)
+-
+-        def position_chunk(pos_idx: jax.Array, accumulated: jax.Array) -> jax.Array:
+-            requested = pos_idx * pos_tile_size
+-            pos_start = jnp.minimum(requested, n_bins - pos_tile_size)
+-            # An overlapping final tile repeats earlier bins; only the rest
+-            # are new.
+-            is_new = pos_start + jnp.arange(pos_tile_size) >= requested
+-            return update(accumulated, values(pos_start), pos_start, is_new)
+-
+-        return cast(
+-            jax.Array,
+-            jax.lax.fori_loop(0, n_pos_chunks, position_chunk, accumulated),
+-        )
+-
+-    def add_tile_columns(
+-        accumulated: jax.Array,
+-        values: jax.Array,
+-        pos_start: jax.Array,
+-        is_new: jax.Array | None,
+-        combine: Callable[[jax.Array, jax.Array], jax.Array],
+-    ) -> jax.Array:
+-        if is_new is None:
+-            return combine(accumulated, values)
+-        current = jax.lax.dynamic_slice_in_dim(
+-            accumulated, pos_start, pos_tile_size, axis=1
+-        )
+-        updated = jnp.where(is_new[None, :], combine(current, values), current)
+-        return jax.lax.dynamic_update_slice(
+-            accumulated, updated, (jnp.zeros((), pos_start.dtype), pos_start)
+-        )
+-
+     gemm_shift = jnp.asarray(electrodes.gemm_shift, dtype)
+ 
+     def add_electrode(
+         carry: tuple[jax.Array, jax.Array], electrode: jax.Array
+     ) -> tuple[tuple[jax.Array, jax.Array], None]:
+         total, factors = carry
+         first = tiles.first_tile[electrode]
+         # An electrode without spikes in the rows needs no factors.
+         has_spikes = first_block[electrode + 1] > first_block[electrode]
+         stop = jnp.where(has_spikes, tiles.first_tile[electrode + 1], first)
+         stds = electrodes.waveform_stds[electrode]
+         mask = electrodes.feature_mask[electrode]
+         shift = gemm_shift[electrode]
+         mark_peak = compute_log_mark_kernel_gemm(origin, origin, stds, mask)[0, 0]
+-        safe_mark_peak = zero_if_neginf(mark_peak)
+ 
+         # The electrode's weighted log position kernels, their largest value
+         # per bin and whether they can give a nonzero or NaN intensity (see
+         # _encoding_supported), then its scaled factors, indexed from its
+         # first tile.
+         def weighted_tiles(
+             carry: tuple[jax.Array, jax.Array, jax.Array],
+             tile: jax.Array,
+             n_tiles: int,
+         ) -> tuple[jax.Array, jax.Array, jax.Array]:
+@@ -1882,142 +1933,100 @@ def _add_log_mark_intensities(
+             )
+ 
+         factors, peak, supported = _fold_groups(
+             weighted_tiles,
+             group_tiles,
+             first,
+             stop,
+             (factors, jnp.full(n_bins, -jnp.inf, dtype), jnp.any(jnp.isnan(stds))),
+         )
+ 
+-        # As _position_scale_terms: the scaled position factor of each tile.
++        safe_peak = zero_if_neginf(peak)
++
++        # The scaled position factor of each tile.
+         def scaled_tiles(
+             factors: jax.Array, index: jax.Array, n_tiles: int
+         ) -> jax.Array:
+             weighted = jax.lax.dynamic_slice_in_dim(factors, index, n_tiles)
+             return jax.lax.dynamic_update_slice_in_dim(
+                 factors,
+-                jnp.exp(weighted - zero_if_neginf(peak)[None, None, :] + shift),
++                _scaled_factor(weighted, safe_peak[None, None, :], shift),
+                 index,
+                 0,
+             )
+ 
+         factors = _fold_groups(
+             scaled_tiles, group_tiles, jnp.zeros((), first.dtype), stop - first, factors
+         )
+-        safe_peak = zero_if_neginf(peak)
+-        # As _estimate_with_enc_chunking: a spike is exact on the linear path
+-        # when every kernel peak lies within the scaled GEMM's window of its
+-        # floor.
+-        exact_threshold = jnp.max(
+-            mark_peak
+-            + peak
+-            - jnp.asarray(electrodes.gemm_window[electrode], dtype)
+-            - _log_marginal_floor(mean_rates[electrode], occupancy)
++        exact_threshold = _exact_threshold(
++            mark_peak,
++            peak,
++            jnp.asarray(electrodes.gemm_window[electrode], dtype),
++            _log_marginal_floor(mean_rates[electrode], occupancy),
+         )
+ 
+         start, end = first_block[electrode], first_block[electrode + 1]
+ 
+         def spike_terms(marks: jax.Array, background: jax.Array) -> jax.Array:
+             """``logaddexp(log intensity, background)`` of some of its spikes."""
+             n_spikes = marks.shape[0]
+ 
+             def reduce_linearly() -> jax.Array:
+                 def add_tile_group(
+                     numerator: jax.Array, tile: jax.Array, n_tiles: int
+                 ) -> jax.Array:
+                     """Add the scaled GEMM over ``n_tiles`` tiles from ``tile``."""
+-                    encoding_marks = jax.lax.dynamic_slice_in_dim(
+-                        tiles.marks, tile, n_tiles
+-                    ).reshape(n_tiles * tile_rows, n_features)
+                     position_factors = jax.lax.dynamic_slice_in_dim(
+                         factors, tile - first, n_tiles
+                     ).reshape(n_tiles * tile_rows, n_bins)
+-                    mark_factor = jnp.exp(
+-                        compute_log_mark_kernel_gemm(marks, encoding_marks, stds, mask)
+-                        - safe_mark_peak
+-                        + shift
+-                    )
+-
+-                    def update(
+-                        numerator: jax.Array,
+-                        position_factor: jax.Array,
+-                        pos_start: jax.Array,
+-                        is_new: jax.Array | None,
+-                    ) -> jax.Array:
+-                        product = jnp.matmul(
+-                            mark_factor.T,
+-                            position_factor,
+-                            precision=jax.lax.Precision.HIGHEST,
+-                        )
+-                        return add_tile_columns(
+-                            numerator, product, pos_start, is_new, jnp.add
+-                        )
+-
+-                    return position_tiles(
+-                        update,
++                    return _add_scaled_tile(
++                        numerator,
++                        marks,
++                        jax.lax.dynamic_slice_in_dim(
++                            tiles.marks, tile, n_tiles
++                        ).reshape(n_tiles * tile_rows, n_features),
++                        stds,
++                        mark_peak,
++                        shift,
+                         lambda pos_start: jax.lax.dynamic_slice_in_dim(
+                             position_factors, pos_start, pos_tile_size, axis=1
+                         ),
+-                        numerator,
++                        pos_tile_size,
++                        mask,
+                     )
+ 
+                 numerator = _fold_groups(
+                     add_tile_group,
+                     group_tiles,
+                     first,
+                     stop,
+                     jnp.zeros((n_spikes, n_bins), dtype),
+                 )
+-                return (
+-                    log_nonnegative(numerator)
+-                    + safe_mark_peak
+-                    + safe_peak[None, :]
+-                    - 2.0 * shift
+-                )
++                return _linear_log_marginal(numerator, mark_peak, safe_peak, shift)
+ 
+             def exact_rows(rows: jax.Array) -> jax.Array:
+                 queries = marks[rows]
+-
+-                def encoding_tile(tile: jax.Array, marginal: jax.Array) -> jax.Array:
+-                    log_w = log_weights(tile, electrode)
+-                    log_mark = compute_log_mark_kernel_gemm(
+-                        queries, tiles.marks[tile], stds, mask
+-                    )
+-
+-                    def update(
+-                        marginal: jax.Array,
+-                        log_position_distance: jax.Array,
+-                        pos_start: jax.Array,
+-                        is_new: jax.Array | None,
+-                    ) -> jax.Array:
+-                        contribution = masked_logsumexp(
+-                            log_mark[:, :, None]
+-                            + log_position_distance[:, None, :]
+-                            + log_w[:, None, None]
+-                        )
+-                        return add_tile_columns(
+-                            marginal, contribution, pos_start, is_new, masked_logaddexp
+-                        )
+-
+-                    return position_tiles(
+-                        update,
+-                        lambda pos_start: log_position(tile, pos_start),
+-                        marginal,
+-                    )
+-
+                 return cast(
+                     jax.Array,
+                     jax.lax.fori_loop(
+                         first,
+                         stop,
+-                        encoding_tile,
++                        lambda tile, marginal: _add_exact_tile(
++                            marginal,
++                            queries,
++                            tiles.marks[tile],
++                            stds,
++                            log_weights(tile, electrode),
++                            lambda pos_start: log_position(tile, pos_start),
++                            pos_tile_size,
++                            mask,
++                        ),
+                         jnp.full((rows.shape[0], n_bins), -jnp.inf, dtype),
+                     ),
+                 )
+ 
+             def estimate() -> jax.Array:
+                 query_floor = jnp.asarray(background, dtype) + np.log(finfo(dtype).eps)
+                 marginal = _repair_flagged_in_groups(
+                     reduce_linearly(),
+                     exact_threshold > query_floor,
+                     exact_rows,

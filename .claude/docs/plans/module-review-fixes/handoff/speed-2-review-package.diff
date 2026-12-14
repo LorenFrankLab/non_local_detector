@@ -1,0 +1,948 @@
+a801d27b docs: CHANGELOG for posteriors not held unless requested
+e9d274f0 perf: don't build or hold posteriors the caller did not request
+0a7e2a90 test: unrequested posteriors are not held through the smoother
+ CHANGELOG.md                                   |   4 +
+ src/non_local_detector/core.py                 |  84 ++++++++++++++++----
+ src/non_local_detector/models/_checkpointed.py |  17 +++++
+ src/non_local_detector/models/_em.py           |  18 ++++-
+ src/non_local_detector/models/base.py          |  21 ++++-
+ tests/core/test_host_outputs.py                |  32 +++++++-
+ tests/models/test_return_outputs.py            | 101 ++++++++++++++++++++++++-
+ 7 files changed, 253 insertions(+), 24 deletions(-)
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index dd04fbc3..6b3cb225 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -1,19 +1,23 @@
+ # Changelog
+ 
+ All notable changes to this project will be documented in this file.
+ 
+ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+ 
+ ## [Unreleased]
+ 
++### Less device memory for posteriors you did not request
++
++- `predict` and `estimate_parameters` no longer build or hold the (n_time, n_state_bins) filtered and predictive posteriors unless `return_outputs` asks for them (`"filter"`, `"predictive_posterior"` or `"all"`). Before, both were concatenated on the device and held through the backward pass, and `return_outputs` only chose which ones reached the results. Now the predictive rows are dropped once their state probabilities are taken, and the filtered rows are handed chunk by chunk to the smoother, which consumes them, so neither sits next to the smoothed posterior. Counting the posterior-sized device arrays live during a CPU decode with the default outputs (log likelihoods not cached), the backward pass ends holding one posterior instead of three (3.5 with `n_chunks=2`, 3.25 with 4), and the peak falls from 3 to 2 posteriors unchunked (the filter's own filtered and predicted output) and from 3 + 1/k to 1 + 1/k with `n_chunks=k > 1`. EM's in-loop E-steps keep the two posteriors only for stationary transition estimates, which read them. Requested outputs, and every result of `estimate_parameters`, are bit-identical on CPU. `chunked_filter_smoother` and `chunked_filter_smoother_covariate_dependent` take keyword-only `keep_causal_posterior` and `keep_predictive_posterior` (default True); pass False to get None for that posterior and skip holding it (#233).
++
+ ### Discrete states without bins
+ 
+ - **Fixed:** `chunked_filter_smoother_covariate_dependent` takes the number of discrete states from its discrete transition matrix, as `checkpointed_forward_backward` does, instead of `max(state_ind) + 1`. With a declared state that has no bins, the covariate smoother returned state probabilities of shape `(n_time, 2)` beside transition responses of shape `(n_time - 1, 3, 3)`; both now cover the three states, the empty one with zeros. `estimate_discrete_transition_counts_from_factorized_posteriors` likewise takes the states from its discrete matrix, which it refused as the wrong shape, and gives a state without bins zero counts. Detectors give every state at least one bin, so only direct calls are affected.
+ 
+ ### 2-D ahead/behind distances
+ 
+ - **Fixed (changes results):** with a track graph, `get_2D_distance`, `get_map_estimate_direction_from_track_graph`, `head_direction_similarity` and `get_ahead_behind_distance2D` return NaN for a row whose head or MAP position has a NaN or infinite coordinate, as they already did for NaN without a track graph. Such a position was binned into the grid's last bin, so the distance was measured from that corner: 61.54 cm instead of NaN on a 50 × 50 cm arena in 5 cm bins, 0 between two NaN positions, and `inf` (with a "No path" warning) when the corner bin is off the track. Rows with finite positions are unchanged. `maximum_a_posteriori_estimate` gives NaN MAP positions for time bins with no posterior mass, so this reached package output called directly with a track graph.
+ - **Changed:** with a graph, `get_2D_distance`, `get_map_estimate_direction_from_track_graph`, `head_direction_similarity` and `get_ahead_behind_distance2D` run no networkx search. They take a keyword-only `environment=`, a fitted N-D `Environment`. With an environment fitted with all-pairs distances (by a detector with the default `transition_representation="dense"`) they only read its distance table (`distance_between_nodes_`). With a deferred table (detectors with `transition_representation="structured"` or `"auto"`), and with `track_graph` and `edges` as before, they compute one scipy shortest-path row per distinct MAP bin, never all pairs, and a deferred table's byte budget (`max_dense_transition_bytes`) does not limit them. `get_map_estimate_direction_from_track_graph` takes `track_graph` and `edges` as optional (default None) so that `environment=` can stand alone; passing both an environment and a track graph, or an environment fitted on a track graph, raises `ValueError`. Times of `get_ahead_behind_distance2D` (fastest of 5 on a shared machine, before and after in one session), before: per time point (the default) and `precomputed_distance=True`; after: `environment=` with an all-pairs table, and `track_graph` with `edges`.
+   - 100 × 100 cm field in 2.5 cm bins (1,764 bins), 200 time points: 0.37 s and 7.2 s before; 0.4 ms and 26 ms after (24 ms with `environment=` and a deferred table). Peak traced memory 0.30 MiB and 25 MiB before; 0.08 MiB and 8.1 MiB after.
+   - W track (1,369 bins), 500 time points: 0.17 s and 0.28 s before; 0.7 ms and 5.5 ms after.
+diff --git a/src/non_local_detector/core.py b/src/non_local_detector/core.py
+index 755b5474..2f2e803e 100644
+--- a/src/non_local_detector/core.py
++++ b/src/non_local_detector/core.py
+@@ -2775,44 +2775,46 @@ class FilterSmootherResult(NamedTuple):
+     causal_state_probabilities : np.ndarray, shape (n_time, n_states)
+         Filtered state probabilities for each state index.
+     predictive_state_probabilities : np.ndarray, shape (n_time, n_states)
+         One-step-ahead predicted state probabilities for each state index.
+     log_likelihoods : np.ndarray, shape (n_time, n_state_bins), or None
+         Log likelihoods for each state bin at each time point; None when they
+         were neither given, cached nor accumulated. Given or cached, they are
+         the caller's array or the callback's values as returned, so the rows
+         of bins marked missing keep whatever those held; accumulated, those
+         rows are 0, the neutral values the filter used.
+-    causal_posterior : np.ndarray or jax.Array, shape (n_time, n_state_bins)
+-        Filtered state probabilities. A JAX array with ``host_outputs=False``.
++    causal_posterior : np.ndarray or jax.Array, shape (n_time, n_state_bins), or None
++        Filtered state probabilities. A JAX array with ``host_outputs=False``;
++        None with ``keep_causal_posterior=False``.
+     predictive_posterior : np.ndarray or jax.Array, shape (n_time, n_state_bins), or None
+         One-step-ahead predicted state probabilities over state bins. A JAX
+-        array with ``host_outputs=False``; None when
++        array with ``host_outputs=False``; None with
++        ``keep_predictive_posterior=False``, or when
+         :func:`chunked_filter_smoother_covariate_dependent` was asked for
+         ``transition_responses``, which do not read it.
+     degenerate_indices : np.ndarray of int, shape (n_degenerate,)
+         Increasing time indices whose log likelihoods are ``-inf`` in every
+         state bin. Found during the forward pass, so they are available even
+         when the log likelihoods are not cached (``log_likelihoods`` is None).
+     transition_responses : np.ndarray, shape (n_time - 1, n_states, n_states), or None
+         Expected discrete transitions from each row to the next, when
+         :func:`chunked_filter_smoother_covariate_dependent` was asked for them
+         (``transition_responses=True``); otherwise None.
+     """
+ 
+     acausal_posterior: np.ndarray | jax.Array
+     acausal_state_probabilities: np.ndarray
+     marginal_log_likelihood: float
+     causal_state_probabilities: np.ndarray
+     predictive_state_probabilities: np.ndarray
+     log_likelihoods: np.ndarray | None
+-    causal_posterior: np.ndarray | jax.Array
++    causal_posterior: np.ndarray | jax.Array | None
+     predictive_posterior: np.ndarray | jax.Array | None
+     degenerate_indices: np.ndarray
+     transition_responses: np.ndarray | None = None
+ 
+ 
+ def _chunked_filter_smoother(
+     filter_chunk: Callable[..., tuple[Any, ...]],
+     smoother_chunk: Callable[..., tuple[jax.Array, jax.Array | None]],
+     *,
+     time_edges: ConcreteArray,
+@@ -2821,21 +2823,22 @@ def _chunked_filter_smoother(
+     initial_distribution: np.ndarray,
+     log_likelihood_func: Callable[..., ConcreteArray],
+     log_likelihood_args: tuple[Any, ...],
+     is_missing: np.ndarray | None,
+     n_chunks: int,
+     log_likelihoods: np.ndarray | None,
+     cache_log_likelihoods: bool,
+     dtype: DTypeLike,
+     accumulate_log_likelihoods: bool,
+     host_outputs: bool,
+-    keep_predictive_posterior: bool = True,
++    keep_causal_posterior: bool,
++    keep_predictive_posterior: bool,
+ ) -> FilterSmootherResult:
+     """Chunked forward-backward shared by the stationary and covariate drivers.
+ 
+     The transition model enters only through the two per-chunk steps, which
+     close over the device transition arrays. Both run donating JIT functions:
+     they must not be handed an array the driver reads again.
+ 
+     Parameters
+     ----------
+     filter_chunk : callable
+@@ -2878,24 +2881,29 @@ def _chunked_filter_smoother(
+     cache_log_likelihoods : bool
+         If True, compute and cache the log likelihoods before the loop.
+     dtype : dtype
+         Working dtype, float32 or float64.
+     accumulate_log_likelihoods : bool
+         If True and the log likelihoods are not cached, copy each chunk's rows
+         into one host array that is returned.
+     host_outputs : bool
+         If True, return the posteriors as NumPy arrays; otherwise keep them on
+         the device as JAX arrays.
+-    keep_predictive_posterior : bool, optional
++    keep_causal_posterior : bool
++        If False, hand each chunk's filtered rows to its smoother step
++        (which consumes them) instead of concatenating them, and return
++        ``causal_posterior`` None, so they are released during the backward
++        pass instead of held next to the smoothed posterior.
++    keep_predictive_posterior : bool
+         If False, drop each chunk's predictive posterior after its state
+         probabilities and return ``predictive_posterior`` None, so it is not
+-        held through the backward pass. By default True.
++        held through the backward pass.
+ 
+     The returns are those of :func:`chunked_filter_smoother`.
+     """
+     causal_posterior = []
+     predictive_posterior = []
+     predictive_state_probabilities = []
+     causal_state_probabilities = []
+     acausal_posterior = []
+     acausal_state_probabilities = []
+     transition_pairs = []
+@@ -3047,47 +3055,58 @@ def _chunked_filter_smoother(
+     _report_degenerate_and_nan_timesteps(
+         len(degenerate_time_indices),
+         n_nan_total,
+         n_time,
+         marginal_log_likelihood=float(marginal_likelihood),
+     )
+ 
+     if accumulated_log_likelihoods is not None:
+         log_likelihoods = accumulated_log_likelihoods
+ 
+-    # Concatenate JAX arrays on device
+-    causal_posterior_jax = jnp.concatenate(causal_posterior)
++    # Concatenate JAX arrays on device. Unkept, the filtered chunks are not
++    # concatenated: the backward pass consumes them one by one.
++    causal_posterior_jax = (
++        jnp.concatenate(causal_posterior) if keep_causal_posterior else None
++    )
+     causal_state_probabilities_jax = jnp.concatenate(causal_state_probabilities)
+     predictive_posterior_jax = (
+         jnp.concatenate(predictive_posterior) if keep_predictive_posterior else None
+     )
+     predictive_state_probabilities_jax = jnp.concatenate(predictive_state_probabilities)
+     # Release the per-chunk copies so they don't coexist with the concatenations
+-    del causal_posterior, predictive_posterior
++    del predictive_posterior
++    if keep_causal_posterior:
++        causal_posterior.clear()
+ 
+     # Backward pass: accumulate JAX arrays
+     for chunk_id, time_inds_np in enumerate(reversed(time_chunks)):
+         time_inds = jnp.asarray(time_inds_np)
+ 
+-        # Donated: the filtered_probs slice (a copy) and the initial boundary
+-        # row are single-use per iteration.
++        # Donated: the filtered rows (a slice copy of the kept concatenation,
++        # or the chunk itself, which nothing reads again) are single-use.
+         # Note: Small arrays may trigger benign donation warnings in tests
++        filtered_probs = (
++            causal_posterior_jax[time_inds]
++            if causal_posterior_jax is not None
++            else causal_posterior.pop()
++        )
+         acausal_posterior_chunk, pairs = smoother_chunk(
+-            filtered_probs=causal_posterior_jax[time_inds],
++            filtered_probs=filtered_probs,
+             initial=(
+-                causal_posterior_jax[-1]
++                filtered_probs[-1]
+                 if chunk_id == 0
+                 else cast(jax.Array, acausal_posterior_chunk)[0]
+             ),
+             time_inds=time_inds,
+             n_time=n_time,
+         )
++        del filtered_probs
+         acausal_posterior.append(acausal_posterior_chunk)
+         acausal_state_probabilities.append(
+             _state_marginals(acausal_posterior_chunk, state_aggregation_matrix)
+         )
+         if pairs is not None:
+             transition_pairs.append(pairs)
+ 
+     # Concatenate JAX arrays on device
+     acausal_posterior_jax = jnp.concatenate(acausal_posterior[::-1])
+     acausal_state_probabilities_jax = jnp.concatenate(acausal_state_probabilities[::-1])
+@@ -3103,21 +3122,23 @@ def _chunked_filter_smoother(
+     # (n_time, n_state_bins) posteriors only when the caller wants host arrays.
+     spatial = np.asarray if host_outputs else jnp.asarray
+     return FilterSmootherResult(
+         acausal_posterior=spatial(acausal_posterior_jax),
+         acausal_state_probabilities=np.asarray(acausal_state_probabilities_jax),
+         marginal_log_likelihood=float(marginal_likelihood),
+         causal_state_probabilities=np.asarray(causal_state_probabilities_jax),
+         predictive_state_probabilities=np.asarray(predictive_state_probabilities_jax),
+         # Keep as original (may be None or NumPy)
+         log_likelihoods=log_likelihoods,
+-        causal_posterior=spatial(causal_posterior_jax),
++        causal_posterior=None
++        if causal_posterior_jax is None
++        else spatial(causal_posterior_jax),
+         predictive_posterior=None
+         if predictive_posterior_jax is None
+         else spatial(predictive_posterior_jax),
+         degenerate_indices=degenerate_time_indices,
+         transition_responses=transition_responses,
+     )
+ 
+ 
+ def chunked_filter_smoother(
+     time_edges: ConcreteArray,
+@@ -3128,20 +3149,22 @@ def chunked_filter_smoother(
+     log_likelihood_args: tuple[Any, ...],
+     is_missing: np.ndarray | None = None,
+     n_chunks: int = 1,
+     log_likelihoods: np.ndarray | None = None,
+     # positional: ``dtype`` after it is public positional API (a test pins it)
+     cache_log_likelihoods: bool = True,  # noqa: FBT001, FBT002
+     dtype: DTypeLike = jnp.float32,
+     *,
+     accumulate_log_likelihoods: bool = False,
+     host_outputs: bool = True,
++    keep_causal_posterior: bool = True,
++    keep_predictive_posterior: bool = True,
+ ) -> FilterSmootherResult:
+     """Filter and smooth the state probabilities in chunks.
+ 
+     Parameters
+     ----------
+     time_edges : array_like, shape (n_time + 1,)
+         Boundaries of the decoding bins (in seconds), passed to
+         ``log_likelihood_func``; their number sets the time bins.
+     state_ind : np.ndarray, shape (n_state_bins,)
+         Connects the discrete states to the state space.
+@@ -3185,20 +3208,31 @@ def chunked_filter_smoother(
+         ``log_likelihoods`` covers every row in global order instead of being
+         ``None``. This allocates the full (n_time, n_state_bins) array, so set
+         it only when the caller explicitly asked for the log likelihoods.
+         Keyword-only, and last, so that it cannot capture a positional argument
+         aimed at a parameter that predates it (``dtype``). By default False.
+     host_outputs : bool, optional, keyword-only
+         If True (the default), the three (n_time, n_state_bins) posteriors are
+         returned as NumPy arrays. If False, they stay on the device as JAX
+         arrays, so a caller that needs only some of them, or computes on them
+         on the device, does not copy all three to the host.
++    keep_causal_posterior : bool, optional, keyword-only
++        If False, ``causal_posterior`` is None: the filtered rows are not
++        concatenated, and each chunk's rows are released once the smoother
++        has used them, so they are never held next to the smoothed
++        posterior. The filtered state probabilities are still returned. By
++        default True.
++    keep_predictive_posterior : bool, optional, keyword-only
++        If False, ``predictive_posterior`` is None: each chunk's predicted
++        rows are released once their state probabilities are taken, so they
++        are not held through the backward pass. The predictive state
++        probabilities are still returned. By default True.
+ 
+     Returns
+     -------
+     result : FilterSmootherResult
+         Named tuple of ``acausal_posterior``, ``acausal_state_probabilities``,
+         ``marginal_log_likelihood``, ``causal_state_probabilities``,
+         ``predictive_state_probabilities``, ``log_likelihoods``,
+         ``causal_posterior``, ``predictive_posterior`` and
+         ``degenerate_indices``; see :class:`FilterSmootherResult` for shapes.
+ 
+@@ -3262,20 +3296,22 @@ def chunked_filter_smoother(
+         initial_distribution=initial_distribution,
+         log_likelihood_func=log_likelihood_func,
+         log_likelihood_args=log_likelihood_args,
+         is_missing=is_missing,
+         n_chunks=n_chunks,
+         log_likelihoods=log_likelihoods,
+         cache_log_likelihoods=cache_log_likelihoods,
+         dtype=dtype,
+         accumulate_log_likelihoods=accumulate_log_likelihoods,
+         host_outputs=host_outputs,
++        keep_causal_posterior=keep_causal_posterior,
++        keep_predictive_posterior=keep_predictive_posterior,
+     )
+ 
+ 
+ def _viterbi_impl(
+     initial_distribution: ConcreteArray,
+     transition_matrix: ConcreteArray,
+     log_likelihoods: ConcreteArray,
+     *,
+     drop_unsatisfiable: bool,
+ ) -> tuple[jax.Array, jax.Array]:
+@@ -3879,20 +3915,22 @@ def chunked_filter_smoother_covariate_dependent(
+     is_missing: np.ndarray | None = None,
+     n_chunks: int = 1,
+     log_likelihoods: np.ndarray | None = None,
+     # positional: ``dtype`` after it is public positional API (a test pins it)
+     cache_log_likelihoods: bool = True,  # noqa: FBT001, FBT002
+     dtype: DTypeLike = jnp.float32,
+     *,
+     accumulate_log_likelihoods: bool = False,
+     host_outputs: bool = True,
+     transition_responses: bool = False,
++    keep_causal_posterior: bool = True,
++    keep_predictive_posterior: bool = True,
+ ) -> FilterSmootherResult:
+     """Filter and smooth the state probabilities in chunks with covariate dependent transitions.
+ 
+     Parameters
+     ----------
+     time_edges : array_like, shape (n_time + 1,)
+         Boundaries of the decoding bins (in seconds), passed to
+         ``log_likelihood_func``; their number sets the time bins.
+     state_ind : np.ndarray, shape (n_state_bins,)
+         Connects the discrete states to the state space.
+@@ -3950,20 +3988,32 @@ def chunked_filter_smoother_covariate_dependent(
+         If True (the default), the three (n_time, n_state_bins) posteriors are
+         returned as NumPy arrays. If False, they stay on the device as JAX
+         arrays, so a caller that needs only some of them, or computes on them
+         on the device, does not copy all three to the host.
+     transition_responses : bool, optional, keyword-only
+         If True, the smoother also returns the expected discrete transitions
+         between consecutive rows, the responses of the covariate M-step, as
+         ``transition_responses``. They are computed in the smoother's scan
+         from the filtered rows, so no posterior is read again, and
+         ``predictive_posterior`` is None. By default False.
++    keep_causal_posterior : bool, optional, keyword-only
++        If False, ``causal_posterior`` is None: the filtered rows are not
++        concatenated, and each chunk's rows are released once the smoother
++        has used them, so they are never held next to the smoothed
++        posterior. The filtered state probabilities are still returned. By
++        default True.
++    keep_predictive_posterior : bool, optional, keyword-only
++        If False, ``predictive_posterior`` is None: each chunk's predicted
++        rows are released once their state probabilities are taken, so they
++        are not held through the backward pass. The predictive state
++        probabilities are still returned. ``transition_responses=True`` drops
++        them whatever this is. By default True.
+ 
+     Returns
+     -------
+     result : FilterSmootherResult
+         Named tuple of ``acausal_posterior``, ``acausal_state_probabilities``,
+         ``marginal_log_likelihood``, ``causal_state_probabilities``,
+         ``predictive_state_probabilities``, ``log_likelihoods``,
+         ``causal_posterior``, ``predictive_posterior``,
+         ``degenerate_indices`` and ``transition_responses``; see
+         :class:`FilterSmootherResult` for shapes.
+@@ -4048,21 +4098,23 @@ def chunked_filter_smoother_covariate_dependent(
+         initial_distribution=initial_distribution,
+         log_likelihood_func=log_likelihood_func,
+         log_likelihood_args=log_likelihood_args,
+         is_missing=is_missing,
+         n_chunks=n_chunks,
+         log_likelihoods=log_likelihoods,
+         cache_log_likelihoods=cache_log_likelihoods,
+         dtype=dtype,
+         accumulate_log_likelihoods=accumulate_log_likelihoods,
+         host_outputs=host_outputs,
+-        keep_predictive_posterior=not transition_responses,
++        keep_causal_posterior=keep_causal_posterior,
++        keep_predictive_posterior=keep_predictive_posterior
++        and not transition_responses,
+     )
+ 
+ 
+ def _viterbi_covariate_dependent_impl(
+     initial_distribution: ConcreteArray,
+     discrete_transition_matrix: ConcreteArray,
+     continuous_transition_matrix: ConcreteArray,
+     state_ind: ConcreteArray,
+     log_likelihoods: ConcreteArray,
+     *,
+diff --git a/src/non_local_detector/models/_checkpointed.py b/src/non_local_detector/models/_checkpointed.py
+index e346f485..f495e1df 100644
+--- a/src/non_local_detector/models/_checkpointed.py
++++ b/src/non_local_detector/models/_checkpointed.py
+@@ -77,20 +77,37 @@ def _driver_outputs(requested_outputs: set[str], *, spatial: bool) -> set[str]:
+             outputs.add("causal_posterior")
+     if "predictive" in requested_outputs:
+         outputs.add("predictive_state_probabilities")
+     if "predictive_posterior" in requested_outputs:
+         outputs.add("predictive_posterior")
+     if "log_likelihood" in requested_outputs:
+         outputs.add("log_likelihood")
+     return outputs
+ 
+ 
++def _posteriors_to_keep(requested_outputs: set[str]) -> tuple[bool, bool]:
++    """Whether ``requested_results`` reads the filtered and predictive posteriors.
++
++    Parameters
++    ----------
++    requested_outputs : set of str
++        Names from ``_normalize_return_outputs``.
++
++    Returns
++    -------
++    keep_causal_posterior, keep_predictive_posterior : bool
++        The ``_predict`` flags that keep only the requested posteriors.
++    """
++    outputs = _driver_outputs(requested_outputs, spatial=True)
++    return "causal_posterior" in outputs, "predictive_posterior" in outputs
++
++
+ @dataclass(frozen=True)
+ class _PosteriorOutputs:
+     """Outputs of one forward-backward pass over the decode bins.
+ 
+     Outputs the pass did not compute are None. Posteriors over state bins can
+     be device arrays: callers copy to the host only those they need there.
+ 
+     Attributes
+     ----------
+     marginal_log_likelihood : float
+diff --git a/src/non_local_detector/models/_em.py b/src/non_local_detector/models/_em.py
+index c3257c9d..1827e7d3 100644
+--- a/src/non_local_detector/models/_em.py
++++ b/src/non_local_detector/models/_em.py
+@@ -41,21 +41,25 @@ from non_local_detector.checkpointed_inference import (
+ from non_local_detector.core import check_converged
+ from non_local_detector.discrete_state_transitions import (
+     estimate_discrete_transition_counts_from_factorized_posteriors,
+ )
+ from non_local_detector.exceptions import (
+     DataError,
+     NumericalWarning,
+     ParameterWarning,
+     ValidationError,
+ )
+-from non_local_detector.models._checkpointed import _driver_outputs, _PosteriorOutputs
++from non_local_detector.models._checkpointed import (
++    _driver_outputs,
++    _PosteriorOutputs,
++    _posteriors_to_keep,
++)
+ from non_local_detector.models._input_validation import (
+     _normalize_return_outputs,
+ )
+ from non_local_detector.models._results import convert_results_to_xarray
+ from non_local_detector.result_store import DEFAULT_MAX_READ_BYTES
+ from non_local_detector.time_edges import (
+     _uniformity_tolerance,
+     decode_bin_centers,
+     uniform_time_edges,
+ )
+@@ -1309,49 +1313,53 @@ class _EMMixin:
+                 transition_statistics=settings.transition_statistics,
+                 replay_cache_bytes=cast("int", settings.replay_cache_bytes),
+             )
+             acausal_state_probabilities = e_step.dataset[
+                 "acausal_state_probabilities"
+             ].values
+             marginal_log_likelihood = e_step.marginal_log_likelihood
+             log_likelihood = None
+             transition_statistics = e_step.transition_statistics
+         else:
+-            # Device arrays.
++            # Device arrays. Only the stationary counts read the filtered and
++            # predictive posteriors.
++            counts = settings.transition_statistics == "counts"
+             posterior = self._predict(
+                 time_edges=settings.time_edges,
+                 log_likelihood_args=settings.log_likelihood_args,
+                 is_missing=settings.is_missing,
+                 cache_likelihood=settings.cache_likelihood,
+                 log_likelihoods=state.run_log_likelihoods,
+                 n_chunks=settings.n_chunks,
+                 transition_responses=settings.transition_statistics == "responses",
++                keep_causal_posterior=counts,
++                keep_predictive_posterior=counts,
+             )
+             acausal_state_probabilities = cast(
+                 "np.ndarray", posterior.acausal_state_probabilities
+             )
+             marginal_log_likelihood = posterior.marginal_log_likelihood
+             log_likelihood = posterior.log_likelihood
+             # Covariate responses come from the smoother. Stationary counts
+             # need only these posteriors, so take them now; the device arrays
+             # are released on return, before the M-step (an encoding refit
+             # allocates on the device too).
+             transition_statistics = (
+                 estimate_discrete_transition_counts_from_factorized_posteriors(
+                     posterior.causal_posterior,
+                     posterior.predictive_posterior,
+                     posterior.acausal_posterior,
+                     cast("np.ndarray", settings.interior_continuous_transition),
+                     self.discrete_state_transitions_,
+                     cast("np.ndarray", settings.interior_state_ind),
+                 )
+-                if settings.transition_statistics == "counts"
++                if counts
+                 else posterior.transition_responses
+             )
+         # Reusable by the next iteration: the likelihood depends only on the
+         # data and the encoding model, and the encoding M-step clears this when
+         # it updates the encoding model. ``None`` when the likelihood was not
+         # materialized (n_chunks > 1 disables caching), i.e. recompute.
+         if settings.cache_likelihood:
+             state.run_log_likelihoods = log_likelihood
+         return _EMEStep(
+             acausal_state_probabilities=acausal_state_probabilities,
+@@ -1745,35 +1753,39 @@ class _EMMixin:
+                     acausal_state_probabilities=values["acausal_state_probabilities"],
+                     causal_state_probabilities=values.get("causal_state_probabilities"),
+                     predictive_state_probabilities=values.get(
+                         "predictive_state_probabilities"
+                     ),
+                     log_likelihood=values.get("log_likelihood"),
+                     causal_posterior=values.get("causal_posterior"),
+                     predictive_posterior=values.get("predictive_posterior"),
+                 )
+             )
++        # Only the requested outputs are read from this E-step.
++        keep_causal, keep_predictive = _posteriors_to_keep(requested_outputs)
+         posterior = self._predict(
+             time_edges=settings.time_edges,
+             log_likelihood_args=settings.log_likelihood_args,
+             is_missing=settings.is_missing,
+             cache_likelihood=settings.cache_likelihood,
+             log_likelihoods=state.run_log_likelihoods,
+             n_chunks=settings.n_chunks,
+             # Final E-step only: this is the likelihood the caller can ask to
+             # keep. With n_chunks > 1 caching is unavailable, so the chunked
+             # path accumulates the per-chunk rows (the documented T x N
+             # exception) instead of returning None. The in-loop E-steps never
+             # need the array, so they keep the per-chunk allocation.
+             accumulate_log_likelihoods=(
+                 settings.store_log_likelihood or "log_likelihood" in requested_outputs
+             ),
++            keep_causal_posterior=keep_causal,
++            keep_predictive_posterior=keep_predictive,
+         )
+         return _EMFinalEStep(posterior)
+ 
+     def _em_check_final_e_step(  # type: ignore[misc]
+         self: "non_local_detector.models.base._DetectorBase",
+         settings: _EMSettings,
+         state: _EMState,
+         final_objective: float,
+     ) -> bool:
+         """Check the final E-step like an in-loop iteration.
+diff --git a/src/non_local_detector/models/base.py b/src/non_local_detector/models/base.py
+index 4830f834..105d86a6 100644
+--- a/src/non_local_detector/models/base.py
++++ b/src/non_local_detector/models/base.py
+@@ -90,20 +90,21 @@ from non_local_detector.likelihoods.mark_reference import (
+     fit_mark_references,
+     mark_reference_log_likelihood,
+ )
+ from non_local_detector.likelihoods.no_spike import (
+     no_spike_time_bin_sizes,
+     predict_no_spike_log_likelihood,
+ )
+ from non_local_detector.models._checkpointed import (
+     _CheckpointedPredictionMixin,
+     _PosteriorOutputs,
++    _posteriors_to_keep,
+ )
+ 
+ # EM looks these names up in models._em: patch them there, not here.
+ from non_local_detector.models._em import (
+     _EMDiagnostics,
+     _EMMixin,
+     _require_observed_bins,
+     _resolve_em_options,
+     _structured_em_options,
+     _validate_encoding_update_damping,
+@@ -2222,32 +2223,35 @@ class _DetectorBase(
+                 chunk_size=chunk_size,
+                 result_path=result_path,
+                 checkpoint_dir=checkpoint_dir,
+                 selected_intervals=selected_intervals,
+                 requested_outputs=requested_outputs,
+                 max_read_bytes=max_read_bytes,
+                 replay_cache_bytes=replay_cache_bytes,
+             )
+             return results
+ 
++        keep_causal, keep_predictive = _posteriors_to_keep(requested_outputs)
+         posterior = self._predict(
+             time_edges=time_edges,
+             log_likelihood_args=(
+                 position_time,
+                 position,
+                 *spike_data,
+             ),
+             is_missing=is_missing,
+             cache_likelihood=cache_likelihood,
+             n_chunks=n_chunks,
+             discrete_state_transitions=predicted_transitions,
+             accumulate_log_likelihoods=return_log_likelihood,
++            keep_causal_posterior=keep_causal,
++            keep_predictive_posterior=keep_predictive,
+         )
+ 
+         return convert_results_to_xarray(
+             self,
+             time_centers,
+             np.asarray(posterior.acausal_posterior),
+             cast("np.ndarray", posterior.acausal_state_probabilities),
+             posterior.marginal_log_likelihood,
+             time_edges=time_edges,
+             is_missing=is_missing,
+@@ -2457,20 +2461,22 @@ class _DetectorBase(
+         time_edges: np.ndarray,
+         log_likelihood_args: tuple[Any, ...] = (),
+         is_missing: np.ndarray | None = None,
+         log_likelihoods: np.ndarray | None = None,
+         *,
+         cache_likelihood: bool = True,
+         n_chunks: int = 1,
+         discrete_state_transitions: np.ndarray | None = None,
+         accumulate_log_likelihoods: bool = False,
+         transition_responses: bool = False,
++        keep_causal_posterior: bool = True,
++        keep_predictive_posterior: bool = True,
+     ) -> _PosteriorOutputs:
+         """
+         Compute the posterior probabilities.
+ 
+         Parameters
+         ----------
+         time_edges : np.ndarray, shape (n_bins + 1,)
+             Validated decode bin edges. Core receives one observation per bin,
+             at the bin centers.
+         log_likelihood_args : tuple, optional
+@@ -2492,28 +2498,33 @@ class _DetectorBase(
+             host array so the returned log likelihoods cover every row in
+             global order. This allocates the full (n_time, n_state_bins) array
+             and is intended only for a caller that explicitly requested the log
+             likelihood; when the likelihood is not requested the chunk arrays
+             are not retained. By default False.
+         transition_responses : bool, optional
+             If True, the covariate-dependent smoother also returns the
+             expected discrete transitions between consecutive bins (EM's
+             responses). Only for covariate-dependent transitions. By default
+             False.
++        keep_causal_posterior, keep_predictive_posterior : bool, optional
++            If False, that posterior over state bins is not kept (None), so
++            the driver neither concatenates nor holds it; its state
++            probabilities are still returned. By default True.
+ 
+         Returns
+         -------
+         posterior : _PosteriorOutputs
+             Every output. ``log_likelihood`` is None when the log likelihoods
+-            were neither given, cached nor accumulated. The three posteriors
+-            over state bins stay on the device: callers copy to the host only
+-            the ones they return or need there.
++            were neither given, cached nor accumulated, and a posterior that
++            was not kept is None. The posteriors over state bins stay on the
++            device: callers copy to the host only the ones they return or need
++            there.
+         """
+         # The public methods have checked already; EM reaches here after its
+         # own fit. Kept as the engine's guard for direct calls.
+         self._validate_time_contract()
+         time_edges, time_centers = _decode_time_edges(
+             time_edges,
+             *self._learned_transition_time_bin_width(),
+             sampling_frequency=self.sampling_frequency,
+         )
+         # Disable caching when using multiple chunks (memory optimization)
+@@ -2561,39 +2572,43 @@ class _DetectorBase(
+                     * discrete_transitions[np.ix_(state_ind, state_ind)]
+                 ),
+                 log_likelihood_func=log_likelihood_func,
+                 log_likelihood_args=log_likelihood_args,
+                 is_missing=is_missing,
+                 n_chunks=n_chunks,
+                 log_likelihoods=log_likelihoods,
+                 cache_log_likelihoods=cache_likelihood,
+                 accumulate_log_likelihoods=accumulate_log_likelihoods,
+                 host_outputs=False,
++                keep_causal_posterior=keep_causal_posterior,
++                keep_predictive_posterior=keep_predictive_posterior,
+             )
+         else:
+             result = chunked_filter_smoother_covariate_dependent(
+                 time_edges=time_edges,
+                 state_ind=state_ind,
+                 initial_distribution=self.initial_conditions_[is_track_interior],
+                 discrete_transition_matrix=discrete_transitions,
+                 continuous_transition_matrix=state_space.continuous_transitions[
+                     cross_is_track_interior
+                 ],
+                 log_likelihood_func=log_likelihood_func,
+                 log_likelihood_args=log_likelihood_args,
+                 is_missing=is_missing,
+                 n_chunks=n_chunks,
+                 log_likelihoods=log_likelihoods,
+                 cache_log_likelihoods=cache_likelihood,
+                 accumulate_log_likelihoods=accumulate_log_likelihoods,
+                 host_outputs=False,
+                 transition_responses=transition_responses,
++                keep_causal_posterior=keep_causal_posterior,
++                keep_predictive_posterior=keep_predictive_posterior,
+             )
+         return _PosteriorOutputs(
+             marginal_log_likelihood=result.marginal_log_likelihood,
+             degenerate_indices=np.asarray(result.degenerate_indices, dtype=int),
+             acausal_posterior=result.acausal_posterior,
+             acausal_state_probabilities=result.acausal_state_probabilities,
+             causal_state_probabilities=result.causal_state_probabilities,
+             predictive_state_probabilities=result.predictive_state_probabilities,
+             log_likelihood=result.log_likelihoods,
+             causal_posterior=result.causal_posterior,
+diff --git a/tests/core/test_host_outputs.py b/tests/core/test_host_outputs.py
+index 2376bfa1..1d68994f 100644
+--- a/tests/core/test_host_outputs.py
++++ b/tests/core/test_host_outputs.py
+@@ -33,30 +33,31 @@ def model():
+     discrete = rng.random((N_TIME, 3, 3)).astype(np.float32)
+     discrete /= discrete.sum(axis=2, keepdims=True)
+     return {
+         "continuous": continuous,
+         "discrete": discrete,
+         "log_likelihoods": rng.normal(size=(N_TIME, n_bins)).astype(np.float32),
+         "initial": np.full(n_bins, 1.0 / n_bins, np.float32),
+     }
+ 
+ 
+-def _decode(model, covariate, n_chunks, host_outputs):
++def _decode(model, covariate, n_chunks, host_outputs, **keep):
+     common = {
+         "time_edges": np.arange(N_TIME + 1, dtype=float),
+         "state_ind": STATE_IND,
+         "initial_distribution": model["initial"],
+         "log_likelihood_func": None,
+         "log_likelihood_args": (),
+         "n_chunks": n_chunks,
+         "log_likelihoods": model["log_likelihoods"],
+         "host_outputs": host_outputs,
++        **keep,
+     }
+     if covariate:
+         return chunked_filter_smoother_covariate_dependent(
+             discrete_transition_matrix=model["discrete"],
+             continuous_transition_matrix=model["continuous"],
+             **common,
+         )
+     transition = (
+         model["continuous"] * model["discrete"][0][np.ix_(STATE_IND, STATE_IND)]
+     )
+@@ -110,10 +111,39 @@ def test_transition_counts_from_device_posteriors(model):
+         return estimate_discrete_transition_counts_from_factorized_posteriors(
+             outputs.causal_posterior,
+             outputs.predictive_posterior,
+             outputs.acausal_posterior,
+             model["continuous"],
+             model["discrete"][0],
+             STATE_IND,
+         )
+ 
+     np.testing.assert_array_equal(statistics(device), statistics(host))
++
++
++@pytest.mark.parametrize("host_outputs", [True, False])
++@pytest.mark.parametrize("n_chunks", [1, 3])
++@pytest.mark.parametrize("covariate", [False, True])
++@pytest.mark.parametrize(
++    "keep",
++    [
++        {"keep_causal_posterior": False},
++        {"keep_predictive_posterior": False},
++        {"keep_causal_posterior": False, "keep_predictive_posterior": False},
++    ],
++    ids=["no-causal", "no-predictive", "neither"],
++)
++def test_posteriors_not_kept_are_none_and_the_rest_unchanged(
++    model, covariate, n_chunks, host_outputs, keep
++):
++    kept = _decode(model, covariate, n_chunks, host_outputs)
++    result = _decode(model, covariate, n_chunks, host_outputs, **keep)
++    dropped = {
++        name.removeprefix("keep_") for name, keep_it in keep.items() if not keep_it
++    }
++    for name in FilterSmootherResult._fields:
++        if name in dropped or getattr(kept, name) is None:
++            assert getattr(result, name) is None
++        else:
++            np.testing.assert_array_equal(
++                np.asarray(getattr(result, name)), np.asarray(getattr(kept, name))
++            )
+diff --git a/tests/models/test_return_outputs.py b/tests/models/test_return_outputs.py
+index 655d42ca..a85dd207 100644
+--- a/tests/models/test_return_outputs.py
++++ b/tests/models/test_return_outputs.py
+@@ -1,20 +1,27 @@
+ """Tests for the return_outputs parameter in model predict() methods.
+ 
+ Tests the string-based interface for controlling which outputs are returned
+ from predict() methods, and that the removed boolean output flags are rejected.
+ """
+ 
++import gc
++
++import jax
+ import numpy as np
+ import pytest
+ 
+-from non_local_detector import NonLocalSortedSpikesDetector, time_edges_from_centers
++from non_local_detector import (
++    NonLocalSortedSpikesDetector,
++    core,
++    time_edges_from_centers,
++)
+ from non_local_detector.exceptions import ValidationError
+ from tests.models._helpers import SORTED_SIM_RATE
+ 
+ 
+ @pytest.fixture(scope="module")
+ def simple_fitted_detector(sorted_sim):
+     """A detector fit and decoded on the shared 2,000-sample recording.
+ 
+     Module-scoped: tests only call ``detector.predict(...)`` with different
+     ``return_outputs`` flags and do not mutate the detector. Which outputs are
+@@ -273,10 +280,102 @@ class TestReturnOutputsParameter:
+         detector, spike_times, time, position = simple_fitted_detector
+ 
+         with pytest.raises(exc, match=match):
+             detector.predict(
+                 spike_times=spike_times,
+                 time_edges=time_edges_from_centers(time),
+                 position=position,
+                 position_time=time,
+                 return_outputs=return_outputs,
+             )
++
++
++def _live_state_bin_rows(n_state_bins: int, row_counts: set[int]) -> int:
++    """Rows of the live device arrays shaped like (part of) a posterior.
++
++    Counts every live 2-D array whose second axis is the state bins and whose
++    first axis is the whole timeline or one chunk of it.
++    """
++    return sum(
++        array.shape[0]
++        for array in jax.live_arrays()
++        if not array.is_deleted()
++        and array.ndim == 2
++        and array.shape[1] == n_state_bins
++        and array.shape[0] in row_counts
++    )
++
++
++def _rows_held_per_chunk(detector, spike_times, time, position, monkeypatch, **kw):
++    """Live posterior rows during each forward and backward chunk of ``predict``.
++
++    Read wherever a chunk's state probabilities are taken, after the filter or
++    the smoother of that chunk has run. The last reading is the backward
++    pass's final chunk, just before the smoothed chunks are concatenated.
++    Rows live before the call are subtracted.
++    """
++    n_state_bins = len(detector.state_space_.interior_state_ind)
++    n_time = len(time)
++    row_counts = {n_time} | {
++        len(chunk) for chunk in np.array_split(np.arange(n_time), kw["n_chunks"])
++    }
++    gc.collect()
++    baseline = _live_state_bin_rows(n_state_bins, row_counts)
++    readings = []
++    state_marginals = core._state_marginals
++
++    def reading_state_marginals(posterior, aggregation):
++        readings.append(_live_state_bin_rows(n_state_bins, row_counts) - baseline)
++        return state_marginals(posterior, aggregation)
++
++    with monkeypatch.context() as patch:
++        patch.setattr(core, "_state_marginals", reading_state_marginals)
++        results = detector.predict(
++            spike_times=spike_times,
++            time_edges=time_edges_from_centers(time),
++            position=position,
++            position_time=time,
++            **kw,
++        )
++    return readings, results
++
++
++@pytest.mark.integration
++@pytest.mark.parametrize("n_chunks", [1, 2])
++def test_unrequested_posteriors_are_not_held(
++    simple_fitted_detector, monkeypatch, n_chunks
++):
++    """The default outputs hold neither the filtered nor the predictive posterior.
++
++    The predictive posterior is not kept past its chunk, and the filtered one
++    is released by the time the smoothed posterior is concatenated, so both
++    the peak and the smoothed concatenation hold fewer posterior rows than a
++    decode that returns the two. The returned arrays are the same.
++    """
++    detector, spike_times, time, position = simple_fitted_detector
++    n_time = len(time)
++    default_rows, default = _rows_held_per_chunk(
++        detector, spike_times, time, position, monkeypatch, n_chunks=n_chunks
++    )
++    # Not "all": it also caches the log likelihoods on the device.
++    requested_rows, requested = _rows_held_per_chunk(
++        detector,
++        spike_times,
++        time,
++        position,
++        monkeypatch,
++        n_chunks=n_chunks,
++        return_outputs=["filter", "predictive_posterior"],
++    )
++    # Filtered and predictive per forward chunk, smoothed per backward chunk.
++    assert len(default_rows) == len(requested_rows) == 3 * n_chunks
++    # Without them, the smoothed concatenation holds two posteriors fewer...
++    assert default_rows[-1] <= requested_rows[-1] - 2 * n_time
++    # ...and the peak at least one fewer: the filter itself returns its
++    # chunk's predictive rows alongside the filtered ones.
++    assert max(default_rows) <= max(requested_rows) - n_time
++    for name in ("acausal_posterior", "acausal_state_probabilities"):
++        np.testing.assert_array_equal(default[name].values, requested[name].values)
++    np.testing.assert_array_equal(
++        default.attrs["marginal_log_likelihoods"],
++        requested.attrs["marginal_log_likelihoods"],
++    )

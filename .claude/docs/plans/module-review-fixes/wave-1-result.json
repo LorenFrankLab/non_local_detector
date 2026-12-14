@@ -1,0 +1,411 @@
+{
+ "plan_dir": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes",
+ "tasks": [
+  {
+   "key": "environment-argument-types",
+   "branch": "fix/environment-argument-types",
+   "base": "fix/bin-edges-and-dilation",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/environment-argument-types.md",
+   "status": "DONE_WITH_CONCERNS",
+   "head": "6ef99ef1137365ef85da6586bf7e1f975a3aea5d",
+   "commits": [
+    "63046fcd Accept NumPy scalar endpoints in position_range (cherry-pick -x of abeaff48)",
+    "9d5a2ddc Accept edge_order, edge_spacing and position_range in every documented form",
+    "e7a37422 Refuse an edge_order that omits a track-graph edge, naming the edge",
+    "cb1adfb7 Save infer_track_interior through the encoder, so a NumPy bool saves"
+   ],
+   "tests": "Before the fix, 57 of the 75 new cases failed. After it: tests/environment passed 337/337, and tests/model_format plus tests/models/test_stored_artifact_compatibility.py passed 831/831 (frozen files included). The full suite was still running when I was told to stop, so I have no result for it. Its log is scratch/environment-argument-types/full_suite.log. ruff check and format --check pass on src/ and on the touched tests. Strict mypy passes on 93 files.",
+   "evidence": "B2 repro: every listed form now prints ok. That covers a tuple edge_order, an ndarray, list-of-lists or np.float32 position_range, decoding_position with a (15.0,) edge_spacing, the v0.6.9 row and the rebuild of an unpickled environment; all of these raised before. B6: np.int64, np.float32 and 0-d array spacings gave edges 0..10, 0..10 before and give 0..10, 25..35 now; (), (-5,) and [15,15] now raise ValidationError. B7: was KeyError np.int64(2), now 'edge_order omits track_graph edges [(1, 3)]' at construction. model-format-storage.B2: np.True_ and np.False_ were a JSON TypeError and now save and load as themselves. The frozen-file tests pass, so grids for inputs accepted before are unchanged. Conversion happens where the values are used, not on construction: fields keep the form given, so sklearn clone's identity check, Spyglass rows and old pickles keep working.",
+   "concerns": [
+    "The brief says tests/environment must pass untouched, but two tests in test_environment_validation.py used list-of-lists, a form goal A says to accept, as their invalid input. I changed those inputs to 3-item tuples, which keeps what the tests check.",
+    "The cherry-picked test class was renamed: its old name described other commits on fix/spatial-input-validation.",
+    "I could not report the full suite: it had not finished when I was told to stop, so whether distant fixtures break under the construction-time checks is unverified."
+   ],
+   "not_done": [
+    "Full-suite result: the run was still in progress when I had to stop. Re-run once: uv run --no-sync pytest -q in the worktree.",
+    "Duplicate edges in edge_order are not refused: the brief asks only for missing edges."
+   ],
+   "review": {
+    "spec": "fail",
+    "quality": "approved",
+    "summary": "The code meets items A to D. The cherry-pick of abeaff48 is correct, all the readers of these fields are converted in one place (the GLM basis already handles every form), the encoder change keeps existing files byte-identical, and no protected file, tolerance or field changed. The one blocker is evidence: the full-suite run stopped at 8%, and no log shows tests/environment passing after the change. The four findings below are minor.",
+    "blocking": [
+     "[important] .claude/docs/plans/module-review-fixes/handoff/environment-argument-types.md:71 Two done-when items have no evidence. (1) 'The whole suite passes once': the handoff says 'See the result at the end of this note', but the note never gives a result. scratch/environment-argument-types/full_suite.log (2142 bytes, mtime 13:37) stops in the middle of tests/core/test_row_slice_callback.py at 8% of 7431 collected items, with no summary line, and no pytest or uv process is running now. (2) No log or count shows tests/environment (including the 72 new cases and the two edited validation tests) passing after the fix. The only after-runs recorded are tests/model_format plus the stored-artifact tests: 829 and 831 passed."
+    ],
+    "minor": [
+     "[minor] tests/environment/test_environment_validation.py:168 The brief says tests/environment must pass untouched, but two existing tests were edited: line 168 `[[0, 1]]` became `[(0, 1, 2)]`, and line 275 `[[0, 100]]` became `[(0, 50, 100)]`. The implementer disclosed this as a conflict with goal A.",
+     "[minor] tests/environment/test_environment_validation.py:150 test_edge_order_must_be_list (input `(0, 1)`) still passes only because the new per-edge hint contains the words 'in a list like'. Tuples are now accepted, so its name and docstring ('edge_order must be a list') say the opposite of the behaviour, and its `'list' in message` assertion matches hint text.",
+     "[minor] src/non_local_detector/environment.py:621 The field annotations are unchanged: `edge_order: list[tuple[Any, ...]] | None`, `edge_spacing: float | list[float] | None`, `position_range: Sequence[tuple[float, float]] | None`. The class docstring (lines 519-533) and the CHANGELOG now document tuples, arrays and NumPy scalars as accepted.",
+     "[minor] tests/environment/test_environment_argument_forms.py:125 The docstring of test_track_argument_forms_survive_the_parameter_round_trip says `get_params` and a pickle 'keep the form', but the test only compares grids and linear positions. It never checks that `rebuilt.edge_order` or `unpickled.edge_order` has the type and value it was given.",
+     "[minor] src/non_local_detector/environment.py:297 This may break bit-identity for an input that was accepted before: a list of np.float32 spacings such as `[np.float32(15.3)]`. That list passed the old validation, because ensure_positive_scalar accepts any comparable value. `_edge_spacing_values` now turns it into Python float64. Before, with a hand-built graph whose `distance` attributes are Python floats, `counter += distance + spacing` in `_calculate_linear_position` would have promoted to np.float32 under NumPy 2 (NEP 50)."
+    ],
+    "cannot_verify": [
+     "Full suite passes once (done-when): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync pytest > /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/environment-argument-types/full_suite.log 2>&1; tail -3 /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/environment-argument-types/full_suite.log",
+     "Targeted suites pass after the fix: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync pytest tests/environment tests/model_format tests/models/test_stored_artifact_compatibility.py -q",
+     "Bit-identity for a list of np.float32 spacings on a graph with Python-float distances. Run on the branch, then in a checkout of fix/bin-edges-and-dilation, and compare the printed hex values: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync python -c \"import networkx as nx, numpy as np; from non_local_detector.environment import Environment; g=nx.Graph(); g.add_node(0,pos=(0.,0.)); g.add_node(1,pos=(10.,0.)); g.add_node(2,pos=(10.,10.)); g.add_edge(0,1,distance=10.0,edge_id=0); g.add_edge(1,2,distance=10.0,edge_id=1); e=Environment(place_bin_size=2.0,track_graph=g,edge_order=[(0,1),(1,2)],edge_spacing=[np.float32(15.3)]).fit_place_grid(); print([float(x).hex() for x in e.place_bin_edges_.ravel()]); print(e.place_bin_edges_.dtype)\""
+    ]
+   },
+   "fix": {
+    "status": "DONE",
+    "head": "6ef99ef1137365ef85da6586bf7e1f975a3aea5d",
+    "addressed": [
+     {
+      "finding": "Blocking: no full-suite result and no after-fix count for tests/environment",
+      "how": "I ran the full suite once, with no other Python running, and logged it to scratch/environment-argument-types/full_suite.log. It exited 0 with '7404 passed, 27 skipped in 1092.86s (0:18:12)'. After the fix: tests/environment gave 337 passed, test_environment_argument_forms.py plus test_environment_validation.py gave 117 passed, and tests/environment + tests/model_format + test_stored_artifact_compatibility.py gave 1168 passed. All of this is recorded in the handoff Fix round."
+     },
+     {
+      "finding": "Minor (raised to a defect by the cannot-verify run): a list of np.float32 spacings is not bit-identical",
+      "how": "The run confirmed the grids differ. With a hand-built graph that has Python-float distances, the base (20ec61e1) puts the second edge at 0x1.94cccc (25.299999237, a float32 sum) and the branch puts it at 0x1.94cccd (25.300000191, the exact float64 sum), a difference of 9.5e-7 cm. Graphs from make_track_graph have np.float64 distances and give identical hex values on both. As the reviewer suggested, I did not revert; I added a 'Fixed (changes results)' CHANGELOG line with the measured numbers in commit 6ef99ef1, and flagged the departure from the brief's bit-identity rule for the maintainer to confirm."
+     },
+     {
+      "finding": "Minor: two edited tests in test_environment_validation.py",
+      "how": "No code change. They are needed for goal A and pass. Noted for the maintainer to acknowledge."
+     }
+    ],
+    "declined": [
+     {
+      "finding": "Minor: rename test_edge_order_must_be_list and assert on 'edge_order[0]'/'2-tuple'",
+      "reason": "The fix-round rule allows only one-line changes in code I am already touching. This round touches no test file, and the fix is a rename plus an assertion change. It is recorded in the handoff as a follow-up."
+     },
+     {
+      "finding": "Minor: widen the edge_order/edge_spacing/position_range annotations and drop the two type: ignore comments",
+      "reason": "This round does not touch environment.py, and the change spans several lines and needs a mypy re-check. It is recorded as a follow-up."
+     },
+     {
+      "finding": "Minor: the round-trip test docstring says 'keep the form' without asserting it",
+      "reason": "This round does not touch that file, and the fix is a two-line assertion. It is recorded as a follow-up."
+     }
+    ],
+    "verified": [
+     "Full suite: exit 0, '================ 7404 passed, 27 skipped in 1092.86s (0:18:12) =================', no FAILED/ERROR lines (scratch/environment-argument-types/full_suite.log)",
+     "Targeted suites (tests/environment tests/model_format tests/models/test_stored_artifact_compatibility.py): 1168 passed in 18.82s; tests/environment alone: 337 passed",
+     "Float32 spacing bit-identity: the first edge is identical; second-edge bin edges are 0x1.94cccc.. on base 20ec61e1 and 0x1.94cccd.. on the branch (9.5367e-07 cm); both arrays float64; make_track_graph graphs (np.float64 distances) are identical on both. Logs: fixround_float32_spacing_{branch,base,make_track_graph}.log"
+    ],
+    "tests": "Full suite passed once (7404 passed, 27 skipped). tests/environment: 337 passed. With model_format and stored-artifact compat: 1168 passed. ruff check src/ and ruff format --check src/ are clean. No src or test changes this round; the only commit is a CHANGELOG line."
+   },
+   "re_review": {
+    "summary": "The blocking finding is resolved. The complete full-suite log in the worktree shows 7404 passed and 27 skipped, and a targeted log covers tests/environment after the fix. The CHANGELOG-only fix round adds one minor problem: it calls the 9.5e-7 cm shift one float32 ulp when it is half of one.",
+    "resolved": 1,
+    "still_open": [],
+    "new_blocking": [],
+    "new_minor": [
+     "[minor] CHANGELOG.md:15 The new 'Fixed (changes results)' line says the 9.5e-7 cm shift is 'one float32 ulp at 25.3 cm'. It is half of one: float32 values in [16, 32) have an ulp of 2^-19 = 1.9e-6, and the measured shift is 2^-20 = 9.54e-7."
+    ]
+   },
+   "final": "fixed, re-review clean"
+  },
+  {
+   "key": "environment-grid-dtype-and-labels",
+   "branch": "fix/environment-grid-dtype-and-labels",
+   "base": "fix/environment-argument-types",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/environment-grid-dtype-and-labels.md",
+   "status": "DONE_WITH_CONCERNS",
+   "head": "fc58973b2e3dea688fcaee6742acb062b69a11e9",
+   "commits": [
+    "2132ca3b Fit the grid in float64 whatever the position dtype",
+    "179adbca Number added track-graph nodes clear of the graph's own labels",
+    "fc58973b Test the inferred interior options and the 2-D grid extent by value"
+   ],
+   "tests": "Final run: `uv run --no-sync pytest -q tests/environment tests/model_format tests/models/test_stored_artifact_compatibility.py tests/test_golden_regression.py` gave 1207 passed, 0 failed (log: scratch/final_tests.log). `ruff check src/` and `ruff format --check src/` pass, and ruff passes on the 4 touched test files. 34 new tests: before the fixes, the float32 tests and 16 of the 26 label tests failed. Each of the 6 interior/grid tests fails when its option is disabled in the source; the source was restored afterwards.",
+   "evidence": "A (float32 position): before the fix, the saved model's rebuilt grid differed in 38 of 96 centres (up to 1.91e-6), and loaded.predict raised \"different environment grid\". After it, the grid is float64, 0 centres differ, and the loaded model decodes (posterior difference 0.0). Float64, integer and position_range grids are bit-identical to before. Float32 grids move by at most 1.42e-7 \u00d7 extent over 200 fits, with no bin-count change. A float32 pickle made with the old code decodes as before (difference 0.0).\nB (node labels): labels (1, 2) went from centres 3,5,7,9, 4/5 rows and distance 4 to centres 1,3,5,7,9, 5/5 rows and distance 8. The scan now matches the 0-based grid everywhere. Snapshots of 0..N-1 and string labels before and after: 0 of 220 fields differ (ids compared as pickles).",
+   "concerns": [
+    "NumPy 1.26 was not run. The fix casts before any NumPy call, so it does not depend on histogram dtype rules. By reading, on 1.26 it could only change n_bins in a rounding edge case (ceil now taken in float64).",
+    ".nld files saved with an earlier version after a float32 fit, or after a fit on a non-0-based track graph, are still refused on load. They never decoded correctly; the CHANGELOG tells users to refit, and no migration was added.",
+    "The review's repro environment-time.B1.py ends by asserting that the bug is present, so it now fails, as expected.",
+    "Unrelated, found by reading and untested: gap-bin rows in place_bin_centers_nodes_df use node_id -1, which would collide with a node labelled -1."
+   ],
+   "not_done": [
+    "NumPy 1.26 run: no such environment is allowed here (no uv sync)."
+   ],
+   "review": {
+    "spec": "pass",
+    "quality": "approved",
+    "summary": "All three items meet the brief. A: get_grid casts position to float64, which is a no-op for float64 input, so that grid is bit-identical by construction. B: added track-graph nodes take ids from count(N) and skip original labels, so 0..N-1 and string labels keep their ids by construction. C: I re-derived each literal expected mask by hand. No protected files, uv.lock or constructor fields were touched. Two minor findings: the CHANGELOG wording on NumPy versions, and one fail-before result that is missing from the log.",
+    "blocking": [],
+    "minor": [
+     "[minor] CHANGELOG.md:14 The float32 entry says that float32 position 'gave float32 bin edges and centers' and that its grids 'move by at most about one float32 ulp', with no NumPy version named. The implementer's own reading in the handoff note is that on NumPy 1.26 linspace already promoted the edges to float64. If so, the defect and the ulp shift happen only under NumPy 2, and on 1.26 the fix can change at most n_bins, in rounding edge cases, because ceil(ptp/bin_size) is now taken in float64.",
+     "[minor] tests/model_format/test_round_trip.py:115 The handoff says test_a_fit_on_float32_position_decodes_after_loading raised the 'different environment grid' ValidationError before the fix. A_fail.txt holds only the two dtype assertion failures from test_fit_place_grid_from_edges, so this test's pre-fix failure is not recorded."
+    ],
+    "cannot_verify": [
+     "Round-trip test fails on the base code: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && git show fix/environment-argument-types:src/non_local_detector/environment.py > /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/environment-grid-dtype-and-labels/environment_base.py, then temporarily put that file in place of src/non_local_detector/environment.py and run uv run --no-sync pytest -q tests/model_format/test_round_trip.py::test_a_fit_on_float32_position_decodes_after_loading (expect ValidationError), then restore the file with git checkout fix/environment-grid-dtype-and-labels -- src/non_local_detector/environment.py",
+     "Ruff passes on the changed files: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync ruff check src/ tests/environment/test_track_graph_labels.py tests/environment/test_track_interior_options.py tests/environment/test_fit_place_grid_from_edges.py tests/model_format/test_round_trip.py && uv run --no-sync ruff format --check src/ tests/environment/test_track_graph_labels.py tests/environment/test_track_interior_options.py tests/environment/test_fit_place_grid_from_edges.py tests/model_format/test_round_trip.py",
+     "Behaviour under NumPy 1.26 (CI's lowest job), not run locally: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync pytest -q tests/environment/test_fit_place_grid_from_edges.py tests/environment/test_track_graph_labels.py tests/environment/test_track_interior_options.py tests/model_format/test_round_trip.py, run in a NumPy 1.26 venv, or left to the CI lowest-deps job"
+    ]
+   },
+   "final": "review clean, with items that need a run"
+  },
+  {
+   "key": "sorted-kde-default-block-size",
+   "branch": "perf/sorted-kde-default-block-size",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-kde-perf",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/sorted-kde-default-block-size.md",
+   "status": "DONE_WITH_CONCERNS",
+   "head": "3918884f8105538018a051a76aaeec1634212388",
+   "commits": [
+    "3918884f Fit sorted-spikes KDE with block size 10,000 unless block_size is given"
+   ],
+   "tests": "Ran tests/test_golden_regression.py, tests/models/test_stored_artifact_compatibility.py and all of tests/likelihoods: 2332 passed. Also ran test_algorithm_default_params, test_base_initialization, test_algorithm_contract and test_sorted_spikes_kde: 195 passed. The new test failed before the fix ({100} == {10000}). No test carries the property marker. ruff check src/ and ruff format --check src/ pass, and the touched test file passes ruff too.",
+   "evidence": "With {'position_std': 3.54}, the stored block_size went from 100 to 10000, the same as params=None. Fit marginal steps per batch went from 1,667 to 16 and Local KDE blocks per neuron from 140 to 2, both now equal to the no-dict values. The occupancy pass stays at 150 steps. Small CPU run (32 neurons, 17,760 spikes, 1,001 bins, 20,000 decode bins; minimum of 5 runs, indicative only): fit 0.059 to 0.049 s, Local predict 0.274 to 0.258 s, non-local predict unchanged, peak RSS 0.98 to 2.5 GB. Log likelihood between block sizes 100 and 10,000: max abs 3.8e-6, max rel 2.5e-7; the Local rows are identical. A fitted model keeps its stored block_size through pickle and save_model/load_model, and a Cls(**row) row keeps an explicit block_size.",
+   "concerns": [
+    "Peak memory for users who pass a params dict rises about 2.5x at the small size (0.98 to 2.5 GB), almost all in the Local predict. lax.map over batches of 16 neurons, each block up to 256 MiB, can approach 4 GiB transient. params=None users already had this. Users on small GPUs who relied on the accidental 100 now have to set block_size themselves.",
+    "The measured speed gain at allowed sizes is small: fit about 18%, Local predict about 6%. Realistic size and GPU were not timed.",
+    "Follow-up not done: every LikelihoodAlgorithm.default_params is now empty, so the field, its MappingProxyType wrapper, __getstate__/__setstate__, the related tests and about 12 detector docstrings could be removed. I left them because _resolve_fit_params still reads the field and the brief removes only the entry. The maintainer should decide."
+   ],
+   "not_done": [
+    "Removal of the now-empty default_params machinery, which is the maintainer's call (see the handoff note)"
+   ],
+   "review": {
+    "spec": "pass",
+    "quality": "approved",
+    "summary": "The branch is one commit (3918884f) and meets every done-when item. The sorted KDE fit now defaults to block_size 10,000 and the registry entry is gone. The user-dict-replaces-defaults rule is unchanged. The new test failed before the fix. Before and after logs back the counts, timings, RSS, log-likelihood differences and stored-artifact checks. No protected data, tolerance, lockfile or constructor argument changed. Findings: three minor wording and follow-up items.",
+    "blocking": [],
+    "minor": [
+     "[minor] CHANGELOG.md:85 The entry gives the realistic size as \"(10,000 bins, 4,096 spikes per neuron)\" and then reports both the fit's 1,667->16 steps and the Local predict's 140->2 blocks under that size. The Local-predict count was measured at a different configuration: 300 neurons and 13,952-row count blocks (counts_before.log).",
+     "[minor] src/non_local_detector/likelihoods/__init__.py:239 After this change every LikelihoodAlgorithm record has an empty default_params. The field, its MappingProxyType wrapper, __getstate__/__setstate__, test_registered_defaults_are_read_only, and the 'registered default_params' wording in about 12 detector docstrings now describe a mechanism that never supplies a value.",
+     "[minor] tests/models/test_algorithm_default_params.py:226 With the table empty, the sorted half of test_resolved_params_are_a_fresh_copy now asserts default_params == {} after mutating the resolved dict. That half can still fail only if the resolver aliased the table. test_base_initialization.py:564-567 compares {} with {}."
+    ],
+    "cannot_verify": [
+     "Tests outside the run set call fit_sorted_spikes_kde_encoding_model without block_size, so they now fit at 10,000 instead of 100: tests/models/test_encoding_exposure_mask.py and tests/environment/test_track_graph.py. Command: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-kde-perf && uv run --no-sync pytest tests/models/test_encoding_exposure_mask.py tests/environment/test_track_graph.py -q",
+     "Tests that pass sorted_spikes_algorithm_params without block_size (for example {'position_std': 6.0}) in tests/models and tests/integration now fit at 10,000. CI's full run covers them; the targeted subset is: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-kde-perf && uv run --no-sync pytest tests/models/test_algorithm_selection.py tests/models/test_base_initialization.py tests/models/test_algorithm_default_params.py -q",
+     "Speed and peak GPU memory at realistic size (thousands of spikes per neuron, 10k bins) were not timed. The local machine cannot run that size; a GPU host (breeze/zephyr) would settle it. Memory is the open risk: the Local predict's lax.map(batch_size=16) over neurons can approach 16 x 256 MiB per batch."
+    ]
+   },
+   "final": "review clean, with items that need a run"
+  },
+  {
+   "key": "kde-padding-row-flags",
+   "branch": "perf/kde-padding-row-flags",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-kde-perf",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/kde-padding-row-flags.md",
+   "status": "DONE",
+   "head": "f3ee910d2d4440f8bfbf08d596cdf9db2a63f22f",
+   "commits": [
+    "b67f6363 Leave clusterless KDE Local padding rows out of the log-space occupancy repair",
+    "67acb28b Write KDE log-space repairs back through the padded index"
+   ],
+   "tests": "tests/likelihoods/test_clusterless_kde*.py (8 files): 106 passed. Kernel-density files (test_kde_*.py, test_local_kde_log_stability, test_log_kde_*, test_marked_kde_blocks, test_sorted_spikes_kde): 282 passed. test_golden_regression.py + test_stored_artifact_compatibility.py: 265 passed, untouched. All three new tests pass alone, together, and with NLD_TEST_JAX_CACHE=0. ruff check/format --check src/ and the touched test files pass.",
+   "evidence": "Review's recording, arena moved from [0,90]^2 to [105,195]^2, JAX 0.9.0:\n- Padding rows repaired: 736/2,080 before, 0 after. Real rows repaired: 0 both.\n- XLA compilations in predict, fresh process: shifted arena 239 before, 75 after (the origin arena is 75 both ways). Shifted after origin in one process: 164 before, 0 after.\n- Local log likelihood, real-row occupancy densities and state probabilities: bit-identical in both arenas.\n- Real-row repairs of k=2..40 of 1,024 points: 278 lowered programs before, 45 after (only at new padded sizes); values bit-identical.\n- The review repro's final assertions now pass.",
+   "concerns": [
+    "I masked the flags (new keyword-only n_valid on true_kde_log_density) instead of the review's suggested edge padding. Edge padding still flags every padding row when the last real spike is far from occupancy, and it cannot pad an electrode with no spikes. Unrepaired padding values can be -inf, which is safe because local_kde_log_ratio maps that to -inf and padding row ids are dropped. Reasons are in the handoff note.",
+    "Compile counts were measured only on JAX 0.9.0. The tests count lowerings (the jaxpr_to_mlir_module event) for calls whose shapes all repeat, so they should hold on 0.12. I have not checked that the event name is the same on 0.12; the helper asserts the event fires, so a rename would fail loudly."
+   ],
+   "not_done": [],
+   "review": {
+    "spec": "pass",
+    "quality": "changes_needed",
+    "summary": "The source change is correct and does what the brief asks. Padding rows are masked out of the repair, and the scatter through the padded index with dropped targets keeps real rows bit-identical. The evidence logs show 736 -> 0 padding rows repaired, 239 -> 75 compilations and bit-identical outputs. One important defect: the new count_compilations helper calls jax.monitoring.unregister_event_duration_listener, which JAX 0.6.2 (the CI test-lowest floor) does not have, so all three new tests would error there.",
+    "blocking": [
+     "[important] tests/likelihoods/conftest.py:170 count_compilations unregisters its listener with jax.monitoring.unregister_event_duration_listener. That public name only exists from JAX 0.8.2. JAX 0.6.2, 0.7.1 and 0.8.0 export only the register_* functions (their private module has _unregister_event_duration_listener_by_callback). pyproject.toml line 31 sets the floor at jax >=0.6.2, and the CI job test-lowest (.github/workflows/test_package_build.yml:151-193) installs that floor with `uv pip install --resolution lowest-direct` and runs the full pytest."
+    ],
+    "minor": [
+     "[minor] CHANGELOG.md:85 The entry uses a new label, '**Fixed (performance):**'. The existing labels are Fixed, Changed, Fixed (changes results), Changed (alters outputs), Added, Breaking and others, and none is a performance label. The entry also sits at the top of '### One-off fixes' with a blank line after it, which makes that list loose in Markdown."
+    ],
+    "cannot_verify": [
+     "The three new tests under the CI floor JAX 0.6.2 (expected AttributeError from unregister_event_duration_listener). In a scratch lowest-deps venv: `uv venv /tmp-scratch/lowest --python 3.10 && VIRTUAL_ENV=/tmp-scratch/lowest uv pip install --resolution lowest-direct -e . && VIRTUAL_ENV=/tmp-scratch/lowest uv pip install --group test && /tmp-scratch/lowest/bin/pytest tests/likelihoods/test_clusterless_kde_padding.py::test_padding_rows_far_from_the_origin_are_not_repaired tests/likelihoods/test_kde_tail_density_ratios.py::test_repairs_of_different_counts_share_compiled_kernels -p no:randomly` (run from the worktree)",
+     "The zero-lowering assertions on JAX 0.12, where jnp.asarray stages per-shape compiles: `cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-kde-perf && uv run --no-sync --with 'jax==0.12.0' pytest tests/likelihoods/test_clusterless_kde_padding.py tests/likelihoods/test_kde_tail_density_ratios.py -k 'padding_rows_far or far_from_all_occupancy or different_counts_share'` (or in an arm64 scratch venv with jax 0.12)",
+     "The order independence claim: `cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-kde-perf && uv run --no-sync pytest tests/likelihoods/test_kde_tail_density_ratios.py::test_repairs_of_different_counts_share_compiled_kernels tests/likelihoods/test_clusterless_kde_padding.py -p no:cacheprovider` and the reverse order"
+    ]
+   },
+   "fix": {
+    "status": "DONE",
+    "head": "f3ee910d2d4440f8bfbf08d596cdf9db2a63f22f",
+    "addressed": [
+     {
+      "finding": "count_compilations (tests/likelihoods/conftest.py) calls jax.monitoring.unregister_event_duration_listener, which is missing on the CI floor, JAX 0.6.2",
+      "how": "Confirmed in two ways. Statically, the uv-cache wheels export the name only from 0.8.2 (0.6.2, 0.7.1 and 0.8.0 lack it). By a run, a JAX 0.6.2 lowest-direct scratch venv (Python 3.11 arm64, scipy raised to 1.16.3 because the 1.15.0 wheels fail to dlopen on this macOS) gave '2 failed' with AttributeError. Fixed as the reviewer suggested. One module-level listener is registered at import with register_event_duration_secs_listener, and the context manager sets and clears the module-level list it appends to. No unregister call and no private API. After the fix, JAX 0.6.2 gives '3 passed'. A wrong-change check (scatter write-back reverted) still fails on 0.6.2 with 26 lowerings counted; src was restored and its diff confirmed empty. Committed as f3ee910d."
+     }
+    ],
+    "declined": [
+     {
+      "finding": "CHANGELOG.md: the new label '**Fixed (performance):**' and a blank line after the entry",
+      "reason": "This round does not otherwise touch CHANGELOG.md, and the fix-round rule allows minor fixes only as one-line changes in code already being touched. The label follows the existing 'Fixed (changes results)' pattern and the brief asked for 'a performance fix'. The counts in the entry match the scratch logs. The remedy (use '**Fixed:**' and drop the blank line) is recorded in the handoff for the maintainer."
+     }
+    ],
+    "verified": [
+     "JAX 0.6.2 floor (lowest-direct scratch venv, Python 3.11 arm64, scipy 1.16.3 because the floor's scipy 1.15.0 fails to import on macOS 27): before the fix, 2 failed with AttributeError 'jax.monitoring' has no attribute 'unregister_event_duration_listener'; after it, 3 passed (fix_round_jax062_before.log / fix_round_jax062_after.log)",
+     "JAX 0.12.0 (arm64 Python 3.12 scratch venv, package path checked to be the worktree): the -k 'padding_rows_far or far_from_all_occupancy or different_counts_share' selection gave 3 passed, 62 deselected, so the zero-lowering assertions hold on 0.12 (fix_round_jax012.log)",
+     "Order independence (project env, JAX 0.9.0, -p no:cacheprovider): shared-kernels test then padding file gave 27 passed; reverse order gave 27 passed (fix_round_order.log)"
+    ],
+    "tests": "Project env, JAX 0.9.0: the clusterless KDE and kernel-density test files (test_clusterless_kde*.py, test_kde_*.py, test_local_kde_log_stability.py, test_log_kde_*.py, test_marked_kde_blocks.py, test_sorted_spikes_kde.py) gave 388 passed. Scratch venvs: the 3 new tests pass on JAX 0.6.2 and on 0.12.0. ruff check and ruff format --check pass on src/ and tests/likelihoods/conftest.py. src/ is unchanged this round, so golden regression and stored-artifact compatibility were not rerun; neither imports the helper. Logs are in /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/kde-padding-row-flags/fix_round_*.log. The 'Fix round' section was appended to /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/kde-padding-row-flags.md."
+   },
+   "re_review": {
+    "summary": "The blocking JAX 0.6.2 finding is resolved. A session-wide listener gated by a module-level list removes the unregister call, and logs show the tests failing before and passing after on 0.6.2 and passing on 0.12. The CHANGELOG decline is supported. The diff has no new problems: count_compilations is not nested anywhere, and a second import of the conftest only adds an idle listener.",
+    "resolved": 1,
+    "still_open": [],
+    "new_blocking": [],
+    "new_minor": []
+   },
+   "final": "fixed, re-review clean"
+  },
+  {
+   "key": "detector-construction-checks",
+   "branch": "fix/detector-construction-checks",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-detector",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/detector-construction-checks.md",
+   "status": "NEEDS_DECISION",
+   "head": "34e1fe1fa2c83cb2b01a2834a91fd1a9ba759e3e",
+   "commits": [
+    "15693d4e Refuse a continuous transition grid that is not n_states by n_states",
+    "fc60757c Accept any real scalar discrete_transition_stickiness",
+    "65947825 Refuse environments of different decoding dimensionality at fit",
+    "34e1fe1f Accept sequences as covariate transition values"
+   ],
+   "tests": "Golden regression, stored-artifact compatibility and tests/transitions: 817 passed, 1 skipped. tests/models: 2399 passed, 5 skipped. tests/integration: 33 passed. Full suite once: 7336 passed, 27 skipped, exit 0 (scratch/full_suite.log). All of these ran without item C. With the C patch applied, the transitions and formula-grammar tests gave 375 passed. ruff check and format --check are clean on src/ and on the touched tests.",
+   "evidence": "A, ragged grid. Before: decoded with mean P(Fragmented) 0.0057 against 0.4338 for the square grid; a too-long row raised IndexError. After: ValidationError at construction and in set_params ('...n_states by n_states grid, here 2 by 2', with the row lengths).\nB, mixed dimensions. Before: predict failed with a NumPy concatenation error after a full decode pass. After: fit raises ValidationError \"'env1' (1-D), 'env2' (2-D)\" before any encoding model is fitted.\nD, list values. Before: TypeError. After: list fits, decodes (identical to the array, max diff 0), saves and pickles.\nE, scalar stickiness. Before: 0, 1, float32, int64 and 0-d raised TypeError. After: all accepted; EM transitions identical to the float.\nC, no-intercept formula. Reproduced. The patch refuses '0 + speed'; '1 + speed' still matches the configured matrix (diff 1.1e-16).",
+   "concerns": [
+    "When the new B check raises during a refit, `environments_` is already replaced. Other errors raised mid-fit leave the detector in the same state.",
+    "One text edit (renaming the check for item C) was made with system python3 rather than `uv run`. It edited a file and did not run package code."
+   ],
+   "not_done": [
+    "Item C (refuse covariate formulas without an intercept) is not committed. It is written and tested and saved as scratch/detector-construction-checks/intercept-required.patch, which applies cleanly to HEAD. It conflicts with the stored-artifact rule; see decision_needed."
+   ],
+   "decision_needed": "Item C: the brief puts the intercept check in the same place as the smoothness check, which is inside make_state_transition. Loading a saved detector also calls make_state_transition: unpickling (_persistence.py:194) and load_model (model_format/_detector.py:1049). A test file saved without the check and loaded with it showed the effect: a detector fitted with '0 + speed' no longer loads. load_model raises DataError and pickle.loads raises ValueError. The brief accepts this only for parameter rows, but constraints.md says stored pickles and saved-model zips must keep working. A detector fitted with EM decoded correctly before; only its starting coefficients were wrong. No golden or compat artifact uses such a formula. Options: (1) apply the patch as it is, so these formulas are refused everywhere, loading included, and say so in the CHANGELOG; (2) refuse only when fit builds the transitions (base.py about line 1350, plus the EM covariate-length path at about line 2316), so old pickles and saved models still load and decode as before; (3) option 2 plus a warning when such a model is loaded.",
+   "final": "stopped: NEEDS_DECISION"
+  },
+  {
+   "key": "reference-value-tests",
+   "branch": "test/reference-values",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/reference-value-tests.md",
+   "status": "DONE",
+   "head": "f13bf8d73fb0ae61a7e56b4068671d9084c8ef97",
+   "commits": [
+    "8f025440 test: pin which steps a directional RandomWalk allows on a line",
+    "0f5d73fe test: pin the widths of the Local kernel and the non-local penalty",
+    "0c7bb128 test: compare the MRF REML score and selected penalty with float64",
+    "afca36e7 test: compare the full-covariance GMM M-step with float64 references",
+    "20fdde3e test: compare mark-mixture responsibilities with SciPy under overlap",
+    "370c7117 test: compare IRCM rescaled intervals with the integrated ground intensity",
+    "f8122232 test: compare the figurl sparse encodings with np.nonzero",
+    "f13bf8d7 docs: note the new reference-value tests in the changelog"
+   ],
+   "tests": "All nine touched test files run together: 396 passed in 39 s. `uv run --no-sync ruff check src/` and `ruff format --check src/` pass, and ruff passes on the touched test files. `git diff main -- src/` is empty and the worktree is clean. Each new test passed on unchanged code and failed under its wrong change, applied one at a time and then reverted.",
+   "evidence": "Observed against the reference, then the failure under the wrong change. Direction mask: exact, then 16 of 25 entries wrong when inward and outward are swapped. Kernel and penalty: 2.4e-7, then off by 4.9 and 2.4. REML score: 3.1e-5 and log(lambda) 4.4e-4, then off by up to 120 with no rank term. Full GMM M-step: 3.8e-7 and 6.6e-7 relative, then 0.32 and 1.0 for a diagonal-only estimator. Responsibilities: 2.9e-15, then 0.41 with no weights and 0.15 with no log-determinant. IRCM: 6.8e-6 for KDE and 1.4e-8 for diffusion, then 0.018 at intensity x1.05. Figurl: exact, then 13 of 18 and 49,840 of 100,000 entries wrong with x and y swapped.",
+   "concerns": [
+    "Tolerances were measured on macOS arm64 with JAX 0.9 only, with about 10x headroom; CI on x86 with JAX 0.12 could round float32 differently.",
+    "The KDE IRCM difference on the module's 400 s fit is 6.8e-6, against 1e-6 in the review's smaller fit; the tolerance (7e-5) is set from 6.8e-6.",
+    "The REML score tolerance is 1e-3: ten times the brief's 1.0e-4, about 30 times the 3.1e-5 measured on these four points.",
+    "The MRF smooth-field fixture is now a shared helper, `_smooth_field_problem`, used by both the existing test and the new one; the existing test's assertions are unchanged."
+   ],
+   "not_done": [],
+   "review": {
+    "spec": "pass",
+    "quality": "approved",
+    "summary": "All seven done-when items are met. There is one commit per behaviour, each in the test file that owns it, plus a CHANGELOG commit. `git diff main...test/reference-values` touches no files under src/, uv.lock or golden/compat data, and the worktree is clean. Each reference is independent of the package: a literal mask, closed forms, float64 NumPy/IRLS, SciPy, a brute-force KDE ratio, and np.nonzero. Tolerances are about 10x the observed difference, with comments. I found only minor issues.",
+    "blocking": [],
+    "minor": [
+     "[minor] tests/likelihoods/test_gmm_numerical_hardening.py:197 In the weighted full-covariance test the tolerance is 5e-6 times the largest reference entry. At offset=1e3 the soft responsibilities (0.2 * Dirichlet) bring between-cluster spread into every component, so the largest entry is about 3.2e5 (consistent with the handoff's 3.2e5 failure figure) and the absolute tolerance is about 1.6. At that offset the within-component structure, whose entries are O(1), is effectively not checked. An uncentered (second-moment identity) float32 estimator would probably also pass there.",
+     "[minor] .claude/docs/plans/module-review-fixes/handoff/reference-value-tests.md:21 The handoff summarises each passing and failing run as numbers (for example 'Mismatched elements: 16 / 25' and 'max abs difference 4.88'). It does not give the exact pytest command for each, and it does not quote the full failure output for each wrong change."
+    ],
+    "cannot_verify": [
+     "New tests pass on the unchanged branch code: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests && uv run --no-sync pytest tests/transitions/test_continuous_transitions.py tests/models/test_local_position_std.py tests/models/test_non_local_penalty_topology.py tests/likelihoods/test_sorted_spikes_mrf.py tests/likelihoods/test_gmm_numerical_hardening.py tests/likelihoods/test_clusterless_mark_glm.py tests/model_checking/test_marked_point_process_gof.py tests/visualization/test_figurl_1D_states.py tests/visualization/test_figurl_2D_overflow_guard.py -q",
+     "Per-test runtime claims (each new test <= 0.8 s; 100,000-frame figurl case 0.06 s): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests && uv run --no-sync pytest tests/visualization/test_figurl_2D_overflow_guard.py::test_decoded_data_spans_an_exact_multiple_of_the_frame_chunk tests/model_checking/test_marked_point_process_gof.py::test_ircm_rescaled_intervals_equal_the_integrated_ground_intensity tests/likelihoods/test_sorted_spikes_mrf.py::test_reml_objective_and_selected_penalty_match_a_float64_reference --durations=0 -q",
+     "Float32 tolerances hold on CI's x86/JAX 0.12 runners (measured only on macOS arm64, JAX 0.9). This is settled only by the ubuntu CI job on a PR from test/reference-values. Watch the IRCM diffusion case (atol 1.5e-7) and the kernel/penalty cases (atol 3e-6)."
+    ]
+   },
+   "final": "review clean, with items that need a run"
+  },
+  {
+   "key": "hpd-single-threshold-rule",
+   "branch": "fix/hpd-single-threshold-rule",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/hpd-single-threshold-rule.md",
+   "status": "DONE",
+   "head": "38a0ddc59b279dfb9b90626c3175e9093b0d5e4f",
+   "commits": [
+    "1ed50780 HPD mass thresholds are the boundary bin's own value, from the density rule",
+    "38a0ddc5 Mass-ranked HPD calls reject a coverage outside (0, 1]"
+   ],
+   "tests": "Ran uv run --no-sync pytest tests/model_checking: 250 passed. tests/test_position_dims.py: 21 passed. ruff check src/ and ruff format --check src/ pass, as does ruff on the test file. Before the src change, the new tests ran red: 13 failed.",
+   "evidence": "The row [[1.5234375, 0.2265625]] now gets threshold 0.2265625 (was 0.22656250000000003), and its region is both bins (was one bin).\n\nShare of 20k\u00d750 unnormalised rows whose region holds less than 95%: 3.2\u20134.5% before, 0.00% after.\n\nPer-state slices of a ContFragSortedSpikesClassifier result: Continuous 1.05% \u2192 0%, Fragmented 4.52% \u2192 0%.\n\nFlat rows with an empty region: 5.5\u20135.7% \u2192 0%.\n\nNormalised rows: 240,000 comparisons of old against new code (float32 and float64, coverage 0.5 to 1). No threshold changed and no row's region changed.\n\nAn out-of-range coverage (95, 1.5, -1, 0, NaN) now raises ValueError on all four entry points, 20 of 20 cases.\n\nCost at 20k\u00d71000 float32: 0.25 s \u2192 0.23 s; peak memory 260 \u2192 320 MB.",
+   "concerns": [
+    "Mass ranking now calls the density function with bin_width=None and a plain np.sort. Passing a vector of unit widths was 4x slower with 3x the peak memory, so I did not keep that version. Peak memory is still about one row-sized copy higher than before (320 vs 260 MB).",
+    "With bin_width given, the overlap function now reports an invalid width before an invalid coverage, because the coverage check now runs inside the shared threshold rule."
+   ],
+   "not_done": [
+    "Did not run tests/test_golden_regression.py: it has no HPD code (grep finds none).",
+    "Did not run the whole suite: the brief does not ask for it."
+   ],
+   "review": {
+    "spec": "pass",
+    "quality": "approved",
+    "summary": "The branch meets every done-when item, and I found nothing critical or important. The mass threshold now goes through `_highest_density_threshold` with unit widths. The arithmetic is the same as the old path (sort, cumulative sum of row/sum, last-positive fallback) except that the returned value is the row's own bin. The coverage check is in one place, which covers all four entry points. Tests fail on main, and the evidence files match the CHANGELOG and commit numbers. No golden, compat or uv.lock change, and the worktree is clean.",
+    "blocking": [],
+    "minor": [
+     "[minor] src/non_local_detector/model_checking/posterior_consistency.py:173 With `bin_width` given, a call where both `bin_width` and `coverage` are invalid now reports the width error first. The coverage check moved from before the width check into `_highest_density_threshold` (line 182), which runs after it. The same goes for `get_HPD_spatial_coverage`, where the coverage check now comes after the positive-width check at highest_posterior_density.py:248."
+    ],
+    "cannot_verify": [
+     "CI's ruff checks on the branch, and ruff on the touched test file (static review, not run): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd && uv run --no-sync ruff check src/ && uv run --no-sync ruff format --check src/ && uv run --no-sync ruff check tests/model_checking/test_model_checking.py && uv run --no-sync ruff format --check tests/model_checking/test_model_checking.py",
+     "Model-checking tests at HEAD 38a0ddc5 (the handoff log shows 250 passed): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd && uv run --no-sync pytest tests/model_checking -q",
+     "Old-vs-new thresholds on normalised rows (scratch output: 240,000 rows, 0 changed; old_hpd.py is byte-identical to main's module, checked with diff): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd && uv run --no-sync python /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/hpd-single-threshold-rule/compare_normalised.py",
+     "Per-state slice repro after the fix (scratch output: 0.00% for both states): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd && uv run --no-sync python /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/hpd-single-threshold-rule/model-checking.B1_detector.py"
+    ]
+   },
+   "final": "review clean, with items that need a run"
+  },
+  {
+   "key": "movie-frames-and-plot-units",
+   "branch": "fix/movie-frames-and-plot-units",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/movie-frames-and-plot-units.md",
+   "status": "DONE_WITH_CONCERNS",
+   "head": "9389565d17c28700d5dedc7c98914a517a33925b",
+   "commits": [
+    "935096c2 Show dwell times in seconds on the transition plot's diagonal only",
+    "4fe2ebc7 Build each worker's movie mesh from the frame it renders first",
+    "0d4c3c56 Resolve the movie's time slice against the rows and cut the rate window at the edges",
+    "9389565d Annotate the dwell-time heatmap array as an ndarray for mypy"
+   ],
+   "tests": "Ran `uv run --no-sync pytest tests/visualization tests/models/test_plot_discrete_state_transition.py`: 75 passed. The plot-calling tests in three other files (`-k plot`): 5 passed. `ruff check src/` and `ruff format --check src/` pass, and ruff passes on both touched test files. mypy on the two touched modules finds no issues. All three repro scripts (B1, B3, B4) now print PASS or the correct values.",
+   "evidence": "A, before: on a fresh figure at frame 50 the mesh showed frame 0's posterior (largest difference 0.0537). After: it equals frame 50's posterior. B, before: slice(0,500) and slice(100,600) raised ValueError (zero-size max), slice(None,500) raised TypeError, and 500 result rows against 1000 position rows were accepted. After: the rate windows hold 750 and 850 rows, the per-frame line is centred and cut at the edges, and the mismatch raises ValidationError. C, before: the default 500 Hz diagonal showed 100/50/25/25 under \"Seconds\". After: 0.2/0.1/0.05/0.05 under \"Expected dwell time (s)\", matching the closed form and the simulated chain. The new tests failed before each fix; logs are in the scratch folder.",
+   "concerns": [
+    "An empty time_slice now raises numpy's 'zero-size array' ValueError instead of create_parallel_video's 'n_frames must be positive' ValueError.",
+    "Off-diagonal cells are left blank in seconds mode (my decision: they are not durations). plot_discrete_state_transition's sampling_frequency default changed from 1 to None, meaning the detector's own rate.",
+    "The new '### Plots and movies' CHANGELOG section sits directly under [Unreleased] and may conflict with other task branches.",
+    "I removed test_ax1_limits_initialized_even_when_rate_update_raises: it relied on the IndexError fallback, which no longer exists. The new end-of-recording case covers what it checked."
+   ],
+   "not_done": [],
+   "review": {
+    "spec": "pass",
+    "quality": "approved",
+    "summary": "I found no critical or important problems, so the branch does not need to go back. All three items (A, B, C) meet the brief's \"done when\" conditions. The new tests check against independent references: literal posterior frames, row-number rates and the closed-form dwell time. No detector or likelihood code, golden or compat data, uv.lock or tolerance changed, and no stored field changed. The before-fix logs show each new test failing. Two minor points: a CHANGELOG count is not exact for every movie length, and an empty slice gives an unclear error.",
+    "blocking": [],
+    "minor": [
+     "[minor] CHANGELOG.md:13 The entry says the frames at one quarter, one half and three quarters of 'every movie of four or more frames' were wrong, which means 3 wrong frames per movie. The real number depends on the movie's length.",
+     "[minor] src/non_local_detector/visualization/movie.py:130 An empty time_slice such as slice(250, 250) now fails at frame_rows.min() with numpy's 'zero-size array to reduction operation' ValueError. The clearer 'n_frames must be positive' error from create_parallel_video is never reached."
+    ],
+    "cannot_verify": [
+     "The 75 passing tests are taken from the handoff log (final_validation.log, rootdir is the worktree); this static review did not rerun them: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz && uv run --no-sync python -c \"import non_local_detector as n; print(n.__file__)\" && uv run --no-sync pytest tests/visualization tests/models/test_plot_discrete_state_transition.py",
+     "The other tests that call the plot (handoff: 5 passed) were not rerun: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz && uv run --no-sync pytest tests/models/test_covariate_transition_formulas.py tests/models/test_parameters_changed_after_fit.py tests/models/test_untrusted_formula_copies.py -k plot",
+     "The ruff results in CI form were not rerun: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-viz && uv run --no-sync ruff check src/ && uv run --no-sync ruff format --check src/ && uv run --no-sync ruff format --check tests/visualization/test_movie_parallel_chunk.py tests/models/test_plot_discrete_state_transition.py"
+    ]
+   },
+   "final": "review clean, with items that need a run"
+  }
+ ],
+ "clean": [
+  "environment-argument-types",
+  "environment-grid-dtype-and-labels",
+  "sorted-kde-default-block-size",
+  "kde-padding-row-flags",
+  "reference-value-tests",
+  "hpd-single-threshold-rule",
+  "movie-frames-and-plot-units"
+ ],
+ "needs_attention": [
+  "environment-grid-dtype-and-labels: review clean, with items that need a run",
+  "sorted-kde-default-block-size: review clean, with items that need a run",
+  "detector-construction-checks: stopped: NEEDS_DECISION",
+  "reference-value-tests: review clean, with items that need a run",
+  "hpd-single-threshold-rule: review clean, with items that need a run",
+  "movie-frames-and-plot-units: review clean, with items that need a run"
+ ]
+}

@@ -1,0 +1,261 @@
+0517e417 docs: re-measure the sorted KDE Local CPU times on the final sizing
+b1fbb829 fix: build Local tiles once per call, outside the prediction cache
+
+ CHANGELOG.md                                       |  8 ++--
+ .../likelihoods/common/kernel_density.py           | 47 +++++++---------------
+ .../likelihoods/sorted_spikes_kde.py               |  6 ++-
+ 3 files changed, 22 insertions(+), 39 deletions(-)
+
+diff --git a/CHANGELOG.md b/CHANGELOG.md
+index fb596251..0ff4485c 100644
+--- a/CHANGELOG.md
++++ b/CHANGELOG.md
+@@ -10,24 +10,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
+ ### Sorted-spikes KDE Local likelihood compiles a few times per decode
+ 
+ - **Changed:** the `sorted_spikes_kde` Local state evaluates every unit's spike-position density at a block of decode rows in one `kde_log_densities` pass over tiles of 256 samples, then adds the units' Poisson terms in unit order. Before, its one kernel held an evaluation loop for each padded spike count (four sizes per octave) and, when the block had occupancy-tail rows, a log-space evaluation for each, so its graph and compile time grew with the spread of spike counts (3,443 lowered operations for 8 simulated units, 12,812 for 40; now the same for both). It also recompiled for each padded number of tail rows and for the shorter last block. Now tail rows no longer change what is compiled, and a shorter block is padded to few sizes. Simulated 2-D place cells, 40 units, decoded in 12 chunks of 500 rows and one of 200, some with tail rows: the Local kernel compiled 7 times before; now the density pass and the Poisson terms compile twice each (one per row size), and the log-space repair once per power-of-two size of its flagged set (5 times). 180 units of 17 to 30,000 spikes, 60,000 bins decoded in 4 chunks, `block_size=300` (CPU, loaded machine; tracing, lowering and XLA compile): 1-D 3 compiles and 8.9 s before, 2 compiles and 0.21 s after; 2-D 3 compiles and 10.7 s before, 2 compiles and 0.18 s after, plus the log-space repair, 2 compiles and 1.5 s.
+ - **Changed:** Local rates are formed from log densities (`log_density_intensity`), as the place fields are at fit. Before, rows outside the occupancy tails divided probability-space densities and only tail rows used log ratios. A density the tiled pass flags is evaluated in log space only where its rate could exceed half of `RATE_EPS_HZ`, the floor every rate is clipped to; elsewhere its rate is the floor either way. The floor is a per-unit term (from the mean rate) plus a per-row term (the log occupancy), added on the device. On the 2-D case above with tails, skipping those evaluations halved the Local predict time, and the log likelihoods are bit-identical with and without it, as is every unit's rate at every row of the 40-unit recording.
+ - Results change by float32 rounding only. Simulated 40 units, 30,000 bins, `block_size=10_000`, 1-D and 2-D, with and without occupancy-tail rows: under `JAX_ENABLE_X64=1` the Local log likelihoods match before within 1.5e-13 and the detectors' state probabilities are identical. In float32 the log likelihoods move by at most 1.1e-4 (values up to 21; at most 5.1e-5 relative over rows with |LL| > 1, 4.5e-6 of the log likelihoods' range) and the state probabilities by at most 4.9e-5. Against the float64 values, the float32 error of the log likelihoods is at most 1.1e-4 (6.2e-5 relative over rows with |LL| > 1) after and 1.0e-4 (3.4e-5) before, and of the state probabilities 4.2e-5 after and 5.3e-5 before. No bin's most probable state changed. NaN rows (missing positions, a NaN occupancy sample, a NaN unit weight) are the same as before, and the golden regression tests pass unchanged.
+ - Padding costs, as work (rows × samples):
+   - Rows: a full block is `m` equal point blocks of at most the pass's own block (`tiled_kde_block`), evaluated in blocks of that size, so the pass pads none of its rows; it has fewer than `m` rows less than the largest count that fits (52 of 23,296 at 180 units and `block_size=300`). A shorter one (the last of a request) is padded to one of four sizes per octave if it fits one point block, otherwise to one of four numbers of point blocks per octave: at most 25% more, plus less than one point block. Padding rows score no spikes, are never evaluated in log space and are dropped.
+   - Samples: each unit's samples are cut into tiles of 256, so it gains fewer than 256 zero-weight samples; a unit with fewer than 256 samples is evaluated at 256 (before: at least 16). The tile total is padded to four sizes per octave (at most 25%) and to equal steps (fewer zero-weight tiles than steps).
+   - So the work is at most 1.25 times the units' tiled samples (plus less than one tile per step) times the rows, padded for the last block of a request as above. 180 units of 17 to 30,000 spikes: 1.16 times the real work for a full block and 1.16 to 1.24 for the last block, against 1.10 before (before also evaluated every unit in log space at each tail row). 5 units of 80,000 to 120,000 spikes: 1.06 and 1.19, against 1.06.
+   - The log-space repair pads as `kde_log_densities` does: blocks of 16 of a unit's flagged rows, block and tile-block counts to powers of two.
+-- Memory: a Local block's density pass holds the tile buffers `_tiled_kde_rows` sizes (the per-tile sums of a block of points and one step's kernel matrix), its tile arguments, and arrays of shape `(n_units, n_rows)`: 7 in 1-D (three temporaries, two bracketing keys, the values and flags; measured 6.3 itemsizes per unit and row) and 3 in 2-D (measured 2.3), plus 8 MiB for smaller temporaries. Its rows are the most whose total fits the 256 MiB kernel budget, within the spike-count block and within five `(n_units, n_rows)` arrays of the Poisson terms per budget, so they depend only on the fitted models, the unit count and x64. 180 units of 14 to 42,000 samples: in float32, 23,244 rows at `block_size=300` (the spike-count block, 23,296, binds) and 9,981 (1-D) or 21,348 (2-D) at `block_size=10_000`; under x64, 13,156 (1-D) or 23,244 (2-D), and 4,158 or 7,760. Compiled workspace, arguments and outputs together on CPU (`memory_analysis`), largest block: the density pass 161 MiB (1-D) and 101 MiB (2-D) at `block_size=300` in float32, 232 and 197 MiB under x64; 235 and 228 MiB at `block_size=10_000`, 234 and 237 MiB under x64; the Poisson terms at most 128 MiB. Before, the Local kernel of 180 units in 2-D needed 377 MiB of workspace at `block_size=300` and 74,126 MiB at `block_size=10_000`. The place grid does not enter the Local pass.
+-- Times on CPU (load average 7 to 15; main and this change alternating, median of 5 repeat calls in each process), Local predict of 60,000 bins, `block_size=300`, with 5,700-row blocks: 180 units of 17 to 30,000 spikes, 1-D, 13.8 and 14.3 s before, 6.4 and 6.4 s after; the same in 2-D, 40.2 s before and 15.8 s after; 5 units of 80,000 to 120,000 spikes, 1-D, 10.9 and 11.0 s before, 4.3 and 4.4 s after. First calls: 18.6 to 19.2 s before and 6.8 to 7.4 s after (1-D, 180 units); 46.6 s and 18.2 s (2-D). The full 23,244-row blocks of this release cost 11 to 14% more on this CPU in 1-D (5.8 and 6.8 s against 5.1 and 6.1 s with 5,700-row blocks, alternating): the density pass takes about 100 µs per row at 11,400 rows and more, against 75 µs at 5,700, which points to cache size, not padding.
+-- Host work per block, which runs between the device passes: each prediction builds and uploads the units' tiles and sorts their 1-D keys once (kept in the prediction's bounded KDE cache), and each block's 1-D bracketing keys come from one search per key (for units with fewer keys than the block has points) or per sorted point. 182 units of 17 to 30,000 samples, the device pass left out: 1-D, 39.4 to 42.2 ms per block of 23,244 rows (the first version took 71.5 ms for trajectory-ordered and 206 ms for random points at 23,040 rows); 2-D, 4.9 to 5.2 ms. Per 709,321-bin decode (31 blocks at `block_size=300`): about 1.3 s in 1-D and 0.16 s in 2-D.
+-- **Changed (development):** `kde_log_density_rows` returns `kde_log_densities` as one host array. It takes an optional `log_floor` (per-model and per-point terms) below which flagged points are not evaluated in log space, and an optional `spike_time_order` that keeps the models' tiles and sorted keys for the prediction. `tiled_kde_block` gives the points per call, and per point block, at which the tiled pass fits the kernel budget, and `concatenate_row_blocks` takes `block_rows`. The probability-input form of the private `_local_kde_log_likelihood` and `_kde_leaf_groups` are removed.
++- Memory: a Local block's density pass holds the tile buffers `_tiled_kde_rows` sizes (the per-tile sums of a block of points and one step's kernel matrix), its tile arguments, and arrays of shape `(n_units, n_rows)`: 7 in 1-D (three temporaries, two bracketing keys, the values and flags; measured 6.3 itemsizes per unit and row) and 3 in 2-D (measured 2.3), plus 8 MiB for smaller temporaries. Its rows are the most whose total fits the 256 MiB kernel budget, within the spike-count block and within five `(n_units, n_rows)` arrays of the Poisson terms per budget, so they depend only on the fitted models, the unit count and x64. 180 units of 14 to 42,000 samples: in float32, 23,244 rows at `block_size=300` (the spike-count block, 23,296, binds) and 9,981 (1-D) or 21,348 (2-D) at `block_size=10_000`; under x64, 13,156 (1-D) or 23,244 (2-D), and 4,158 or 7,760. Compiled workspace, arguments and outputs together on CPU (`memory_analysis`), largest block: the density pass 161 MiB (1-D) and 101 MiB (2-D) at `block_size=300` in float32, 232 and 197 MiB under x64; 235 and 228 MiB at `block_size=10_000`, 234 and 237 MiB under x64, so 7.6 to 9.4% under the budget where it binds; the Poisson terms at most 128 MiB. The byte model is an estimate (it over-counts by 0.7 to 20%); the workspace tests check the compiled sizes. Before, the Local kernel of 180 units in 2-D needed 377 MiB of workspace at `block_size=300` and 74,126 MiB at `block_size=10_000`. The place grid does not enter the Local pass.
++- Times on CPU (load average 3 to 15; main and this change alternating, two processes each, median of 5 repeat calls in each), Local predict of 60,000 bins, `block_size=300`, with this release's 23,244-row blocks: 180 units of 17 to 30,000 spikes, 1-D, 11.9 and 13.8 s before, 5.6 and 7.4 s after; the same in 2-D, 43.5 and 43.1 s before, 17.6 and 17.5 s after; 5 units of 80,000 to 120,000 spikes, 1-D, 12.7 and 11.7 s before, 5.3 and 5.0 s after. First calls: 14.8 and 16.3 s before, 5.8 and 7.5 s after (1-D, 180 units); 51.9 and 50.2 s, 20.3 and 19.9 s (2-D). On this CPU, 5,700-row blocks were 11 to 14% faster in 1-D (alternating, 5.1 and 6.1 s against 5.8 and 6.8 s): the density pass takes about 100 µs per row at 11,400 rows and more, against 75 µs at 5,700, which points to cache size, not padding.
++- Host work per block, which runs between the device passes: each predict call builds and uploads the units' tiles and sorts their 1-D keys once, for all its blocks, and each block's 1-D bracketing keys come from one search per key (for units with fewer keys than the block has points) or per sorted point. 182 units of 17 to 30,000 samples, the device pass left out: 1-D, 39.4 to 42.2 ms per block of 23,244 rows (the first version took 71.5 ms for trajectory-ordered and 206 ms for random points at 23,040 rows); 2-D, 4.9 to 5.2 ms. Per 709,321-bin decode (31 blocks at `block_size=300`): about 1.3 s in 1-D and 0.16 s in 2-D.
++- **Changed (development):** `kde_log_density_rows` returns `kde_log_densities` as one host array. It takes an optional `log_floor` (per-model and per-point terms) below which flagged points are not evaluated in log space, and an optional `tiles` dict in which the caller keeps the models' tiles and sorted keys across calls. `tiled_kde_block` gives the points per call, and per point block, at which the tiled pass fits the kernel budget, and `concatenate_row_blocks` takes `block_rows`. The probability-input form of the private `_local_kde_log_likelihood` and `_kde_leaf_groups` are removed.
+ 
+ ### KDE density kernels compile a few times per fit or decode
+ 
+ - **Changed:** `kde_log_densities` evaluates its models in one pass over tiles of 256 samples. It computes the place fields of `sorted_spikes_kde` and the ground-process densities of `clusterless_kde` at fit. Each model's samples are cut into tiles and the last tile is padded with zero-weight rows. The points this pass flags are then evaluated in log space in one more pass. Each flagged model is evaluated only at its own flagged points, in blocks of 16 points, one tile and one block at a time. The numbers of blocks and of tile-block pairs are padded to powers of two, so calls with different flagged sets share kernels. Before, it compiled one pass for each padded sample count (four sizes per octave), and each flagged model compiled a log-space kernel and indexing kernels for its padded size and flagged count. Its kernels now compile once or twice per call, however many units there are and whatever their spike counts. On simulated 2-D place cells with 8 and 40 units of different spike counts (17 to 3,000 spikes), a `sorted_spikes_kde` fit compiled 17 and 69 KDE density kernels before and 3 and 3 after (CPU, fresh caches).
+ - **Changed:** the `clusterless_kde` Local state evaluates every electrode's ground-process density at a chunk's rows in one `kde_log_densities` pass. It also evaluates the occupancy density at every electrode's decoding spikes in one pass. Before, it compiled one kernel for each electrode's encoding-spike count and one for each padded decoding-spike count. A Local predict of the same recordings compiled 18 and 75 KDE density kernels before and 4 and 4 after. Decoded in 12 chunks of 500 rows with 40 electrodes, the KDE density kernels compiled 253 times before. Now the batched kernels compile 4 times: the scaled pass once and the log-space pass 3 times. The occupancy kernel also compiles once for each padded total of decoding spikes.
+ - Results change by float32 rounding only. Sums over a model's tiles are added in a fixed order on each backend: sequentially on CPU, by a segmented scan elsewhere. Under `JAX_ENABLE_X64=1`, the log densities of 38 models (0 to 5,000 samples, zero, huge and partly zero weights, 1-D and 2-D, log densities down to -1,348) match the single-model `kde_log_density` within 1.1e-15 relative. In float32 they match within 9.7e-7 relative, with the same non-finite values. In simulated detector fits and decodes (40 units or electrodes, 1-D and 2-D, sorted and clusterless KDE), place fields and ground-process intensities moved by at most 3.9e-6 relative and state probabilities by at most 6.6e-7 absolute. No bin's most probable state changed, and the golden regression tests pass unchanged.
+ - **Fixed:** `kde_log_densities` groups models by the dtype of their bandwidth as well as its bytes. A float32 bandwidth of 1.0 and an int32 bandwidth of 1065353216 have the same bytes, and the second model was evaluated with the first one's bandwidth.
+ - Padding costs:
+   - Each model is cut into tiles of 256 samples, so it gains fewer than 256 zero-weight rows. A model without samples is evaluated as one tile of 256, and a model with fewer than 256 samples is evaluated at 256, where the old padding used 16 to 256.
+   - The scaled pass pads the total tile count to four sizes per octave, adding at most 25%. It then rounds up to a whole number of equal steps, which adds fewer zero-weight tiles than there are steps.
+diff --git a/src/non_local_detector/likelihoods/common/kernel_density.py b/src/non_local_detector/likelihoods/common/kernel_density.py
+index 4f5bbb11..f559973c 100644
+--- a/src/non_local_detector/likelihoods/common/kernel_density.py
++++ b/src/non_local_detector/likelihoods/common/kernel_density.py
+@@ -987,54 +987,55 @@ def kde_log_densities(
+ # Per-model and per-point terms of a log-density floor, added: see
+ # kde_log_density_rows.
+ LogFloor = tuple[np.ndarray, np.ndarray]
+ 
+ 
+ def kde_log_density_rows(
+     models: Sequence["KDEModel"],
+     points: jax.Array | np.ndarray,
+     *,
+     log_floor: LogFloor | None = None,
+-    spike_time_order: SpikeTimeOrder | None = None,
++    tiles: dict[tuple[int, ...], "_GroupTiles"] | None = None,
+ ) -> np.ndarray:
+     """:func:`kde_log_densities` as one host array, one row per model.
+ 
+     Parameters
+     ----------
+     models : sequence of KDEModel
+         Fitted KDE models.
+     points : array, shape (n_points, n_dims) or (n_points,)
+         Points at which every model is evaluated.
+     log_floor : (np.ndarray, np.ndarray), shapes (n_models,) and (n_points,), optional
+         Per-model and per-point terms whose sum is the log density below
+         which the caller does not need a model's value at a point. A flagged
+         point is not evaluated in log space when its density is certainly
+         below its floor (see :func:`_tiled_scaled_kde_log_densities`): it
+         keeps its scaled-pass value, which is then below the floor too,
+         possibly ``-inf``. A point term of ``inf`` marks a padding point; a
+         NaN floor (``inf`` plus ``-inf``) leaves the point flagged. By
+         default every flagged point is evaluated in log space. Models that
+         are not exactly ``KDEModel`` ignore it.
+-    spike_time_order : SpikeTimeOrder, optional
+-        A prediction's preparation cache. With it, the models' sample tiles
+-        and sorted 1D keys are built and moved to the device once per
+-        prediction, not once per call.
++    tiles : dict, optional
++        The caller's store of the models' sample tiles and sorted 1D keys,
++        filled on first use: calls that pass the same dict with the same
++        ``models`` and point dimensions build and move them to the device
++        once. By default each call builds its own.
+ 
+     Returns
+     -------
+     log_densities : np.ndarray, shape (n_models, n_points)
+         In the order of ``models``, in their common dtype.
+     """
+     points = jnp.asarray(points)
+     if points.ndim == 1:
+         points = points[:, None]
+-    results = _kde_log_density_list(models, points, log_floor, spike_time_order)
++    results = _kde_log_density_list(models, points, log_floor, tiles)
+     if not results:
+         return np.empty(
+             (0, points.shape[0]), jax.dtypes.canonicalize_dtype(jnp.float64)
+         )
+     return np.stack([np.asarray(row) for row in results])
+ 
+ 
+ # (model, point) arrays the tiled pass holds at once, in units of the float
+ # itemsize. 1-D: the per-point scale and two more temporaries, the two
+ # bracketing keys, the values and the flags (measured 6.3 on CPU in float32
+@@ -1157,21 +1158,21 @@ def tiled_kde_block(
+     point_block = pass_bytes(fits)[1]
+     n_blocks = -(-fits // point_block)
+     block = fits // n_blocks
+     return n_blocks * block, block
+ 
+ 
+ def _kde_log_density_list(
+     models: Sequence["KDEModel"],
+     points: jax.Array,
+     log_floor: LogFloor | None = None,
+-    spike_time_order: SpikeTimeOrder | None = None,
++    tiles: dict[tuple[int, ...], "_GroupTiles"] | None = None,
+ ) -> list[np.ndarray | jax.Array]:
+     """Each model's log densities in its own dtype; see :func:`kde_log_density_rows`."""
+     if points.ndim == 1:
+         points = points[:, None]
+     results: list[np.ndarray | jax.Array] = [None] * len(models)  # type: ignore[list-item]  # every slot is filled before return
+     groups: dict[tuple[Any, ...], list[int]] = {}
+     for index, model in enumerate(models):
+         if type(model) is not KDEModel:
+             results[index] = kde_log_density(model, points)
+             continue
+@@ -1181,41 +1182,31 @@ def _kde_log_density_list(
+         assert model.weights_ is not None  # set together with samples_ in fit
+         std = np.asarray(as_std_array(model.std, points.shape[1]))
+         key = (
+             points.shape[0] if model.block_size is None else model.block_size,
+             std.dtype.str,
+             std.tobytes(),
+             np.dtype(model.samples_.dtype).str,
+             np.dtype(model.weights_.dtype).str,
+         )
+         groups.setdefault(key, []).append(index)
++    if tiles is None:
++        tiles = {}
+     for (block_size, *_), members in groups.items():
+-        leaves = tuple(
+-            leaf for i in members for leaf in (models[i].samples_, models[i].weights_)
+-        )
+-
+-        def build(members: list[int] = members) -> _GroupTiles:
+-            return _GroupTiles.build(
++        tiles_key = (points.shape[1], *members)
++        if tiles_key not in tiles:
++            tiles[tiles_key] = _GroupTiles.build(
+                 [np.asarray(models[i].samples_) for i in members],
+                 [np.asarray(models[i].weights_) for i in members],
+                 one_dimensional=points.shape[1] == 1,
+             )
+-
+-        group = (
+-            build()
+-            if spike_time_order is None
+-            # Within the prediction's bounded KDE cache, which also drops
+-            # tiles of leaves replaced by a refit.
+-            else spike_time_order.memo_kde(
+-                f"kde_group_tiles:{points.shape[1]}", leaves, build
+-            )
+-        )
++        group = tiles[tiles_key]
+         values = _tiled_kde_log_densities(
+             points,
+             group,
+             as_std_array(models[members[0]].std, points.shape[1]),
+             block_size,
+             log_floor=None
+             if log_floor is None
+             else (np.asarray(log_floor[0])[members], log_floor[1]),
+         )
+         for row, index in enumerate(members):
+@@ -2162,30 +2153,20 @@ class _GroupTiles:
+     ) -> "_GroupTiles":
+         """Cut the models' samples into tiles and, for 1D points, sort their keys."""
+         host = _sample_tiles(samples, weights)
+         return cls(
+             host=host,
+             widest=int(np.bincount(host[2]).max()),
+             counts=np.asarray([np.shape(s)[0] for s in samples]),
+             keys=_sorted_model_keys(samples, weights) if one_dimensional else None,
+         )
+ 
+-    @property
+-    def nbytes(self) -> int:
+-        """Bytes held: the host tiles and keys, and the tiles again for the device copy.
+-
+-        ``SpikeTimeOrder.memo_kde`` counts it against its budget.
+-        """
+-        tiles = sum(array.nbytes for array in self.host)
+-        keys = 0 if self.keys is None else sum(k.nbytes for k in self.keys)
+-        return 2 * tiles + keys + self.counts.nbytes
+-
+     def on_device(self, n_padded: int) -> tuple[jax.Array, jax.Array, jax.Array]:
+         """Return the tiles padded to ``n_padded``, moved to the device once."""
+         if n_padded not in self.device:
+             self.device[n_padded] = _bucketed_tiles(*self.host, n_padded)
+         return self.device[n_padded]
+ 
+ 
+ def _tiled_kde_log_densities(
+     points: jax.Array,
+     group: _GroupTiles,
+diff --git a/src/non_local_detector/likelihoods/sorted_spikes_kde.py b/src/non_local_detector/likelihoods/sorted_spikes_kde.py
+index ed72b209..ab7459c8 100644
+--- a/src/non_local_detector/likelihoods/sorted_spikes_kde.py
++++ b/src/non_local_detector/likelihoods/sorted_spikes_kde.py
+@@ -586,21 +586,23 @@ def predict_sorted_spikes_kde_log_likelihood(
+         points = np.asarray(interpolated_position)
+         if points.ndim == 1:
+             points = points[:, None]
+         host_log_occupancy = np.asarray(log_occupancy)
+         host_durations = np.asarray(rows.durations())
+         rates = jnp.asarray(mean_rates)
+         unit_log_floor = _unit_log_density_floor(mean_rates)
+         # Full blocks keep their rows; a shorter block is padded (see
+         # _padded_block_rows), so chunks share compiled kernels.
+         max_rows, point_rows = _local_block_rows(marginal_models, points.shape[1])
+-        # The density pass evaluates the models in blocks of point_rows.
++        # The density pass evaluates the models in blocks of point_rows, from
++        # tiles built once for every block of this call.
++        tiles: dict[tuple[int, ...], Any] = {}
+         block_models = [
+             kde_model_with_block_size(model, point_rows, rows.spike_time_order)
+             for model in marginal_models
+         ]
+ 
+         def evaluate(start: int, stop: int) -> jax.Array:
+             block = slice(start - rows.start, stop - rows.start)
+             counts = spike_counts_matrix(
+                 spike_times,
+                 rows.time_edges,
+@@ -623,21 +625,21 @@ def predict_sorted_spikes_kde_log_likelihood(
+             # the unit's term plus the row's log occupancy, added on the
+             # device. Padding rows repeat the last row, are never evaluated
+             # in log space (an infinite floor) and are dropped.
+             block_log_occupancy = pad(host_log_occupancy[block])
+             row_log_floor = block_log_occupancy.copy()
+             row_log_floor[n_rows:] = np.inf
+             log_marginals = kde_log_density_rows(
+                 block_models,
+                 pad(points[block]),
+                 log_floor=(unit_log_floor, row_log_floor),
+-                spike_time_order=rows.spike_time_order,
++                tiles=tiles,
+             )
+             log_likelihood = _local_kde_log_likelihood(
+                 log_marginals,
+                 block_log_occupancy,
+                 pad_rows(counts, n_padded),
+                 rates,
+                 pad(host_durations[block]),
+             )
+             # jit-wrapped kernels return Any.
+             return log_likelihood if n_padded == n_rows else log_likelihood[:n_rows]  # type: ignore[no-any-return]

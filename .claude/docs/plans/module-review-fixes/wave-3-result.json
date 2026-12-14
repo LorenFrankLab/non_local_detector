@@ -1,0 +1,229 @@
+{
+ "plan_dir": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes",
+ "tasks": [
+  {
+   "key": "em-discrete-initial-conditions",
+   "branch": "fix/em-discrete-initial-conditions",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/em-discrete-initial-conditions.md",
+   "status": "DONE_WITH_CONCERNS",
+   "head": "c354d1e3ede2219b200a36484d04059cc0715ad8",
+   "commits": [
+    "d8b43ab9 fix(em): estimate only the discrete initial probabilities",
+    "be1644ec docs: note the discrete-only initial-condition estimate in the changelog"
+   ],
+   "tests": "ruff check src/ tests/, ruff format --check src/ tests/ and mypy (strict, 93 files): all pass. tests/test_initial_conditions.py, test_golden_regression.py, models/test_stored_artifact_compatibility.py, core/test_checkpointed_inference.py and the new models/test_em_initial_conditions.py: 413 passed. Full suite once at be1644ec: 7330 passed, 27 skipped, 0 failed in 17 min. The 8 new tests and the rewritten zero-probability test all fail on main's source.",
+   "evidence": "B1 data, before -> after. P(Local) at bin 0 of the other window (std 0/5): 0/7.5e-18 -> 0.9976/0.9976; bins below 0.5: 17/18 -> 0/0. Evidence ratio 35.000/18.49 -> 1.0000. MLL after default EM (std 0): -473.383 -> -476.938 (drop 3.555 = log 35). With IC-only EM, the MLL rise over fit is +3.558 -> +0.001. Discrete IC: [1, 5.4e-13, 5.7e-28, 1.7e-28] -> [1, 2.84e-5, 3.04e-20, 1.55e-20]. Decoder on the other window vs fit: 1.78 at bin 0 -> identical. Issue data: MLL drops 4.454 = log 86; P(Local) 1.0 and 0 bins (was 0, 22/40). Fitted-recording state probabilities change by at most 4.6e-3 (IC-only) and 8.9e-6 (default). Stored pickle and save_model detectors decode bitwise as before.",
+   "concerns": [
+    "A second agent from this workflow (same Claude Code parent process, apparently a fork of this session) is working on this task in the same worktree and scratch folder. It committed 4d55a44b (test docstrings only; I checked its numbers and kept it), ran split test runs that overlapped my full-suite run (all passing), and may overwrite the handoff note.",
+    "Decoders and ContFrag: on the fitted recording, the first bins' position posterior changes by up to 0.17 per position bin, with summed changes above 0.01 in 107 bins, because those bins no longer get a fitted spatial IC. This is the intended O1 behavior, larger than the note's P(Local) numbers.",
+    "Only sorted-spike detectors were run; clusterless and 2-D share the changed code but were not run.",
+    "Unrelated: dense and structured EM marginal log-likelihood traces differ by up to 3.1e-3 nats at one middle iteration, on main too, while state probabilities agree to 1e-10."
+   ],
+   "not_done": [
+    "tests/models and tests/integration were not run as separate targeted runs before the full suite: tests/models alone exceeds the 10-minute per-run limit (45% done at 590 s). The full suite covered both and passed."
+   ],
+   "review": {
+    "spec": "pass",
+    "quality": "changes_needed",
+    "summary": "Reviewed at 46142b40. The O1 fix in _em.py:1532-1561 is correct: EM keeps the configured continuous_initial_conditions_ and writes initial_conditions_ in place as continuous times the estimated discrete probabilities. That update is the exact M-step, and it respects the restore-on-error contract. Every done-when item is met; the logs show failures on main and matching numbers after. One important problem: an older Unreleased CHANGELOG entry (line 39) now contradicts the change.",
+    "blocking": [
+     "[important] CHANGELOG.md:39 An older entry under [Unreleased] now says the wrong thing about the behaviour this branch changes: \"Only an exactly zero probability gives zeros, as a start of `[1, 0, 0, 0]` does after EM ... the attribute is now documented that way.\" After this branch, EM never writes `continuous_initial_conditions_`, so no state gets zeros. The docstring it points to (base.py:381-389) was rewritten here to say the opposite."
+    ],
+    "minor": [
+     "[minor] CHANGELOG.md:31 The branch head 46142b40 (\"docs: give the fitted-recording change for ContFrag in the changelog\", 21:27) was committed after the handoff note was written (the note says HEAD 4d55a44b) and is not described in it. Its wording \"in its first 107 bins\" and \"213 bins\", and the commit message's \"(0 to 212, contiguous; ... bins 0 to 106)\", claim the changed bins are a contiguous run from bin 0. No saved log shows this. fitted_recording_changes.log gives only counts (213 and 107 bins with summed change > 1e-2).",
+     "[minor] tests/models/test_em_initial_conditions.py:1 The full-suite run (full_suite.log, 7330 passed, 27 skipped) overlapped with another agent's pytest runs in the same worktree (suite_1..6, tests_models_a*, tests_integration logs). That breaks the rule against running other Python during the full suite. The handoff also says tests/models and tests/integration were never run as separate targeted runs. In fact the scratch folder has them: the four tests_models_aa..ad logs (551+319+774+752 passed, 5 skipped) and tests_integration.log (33 passed), run by the other agent."
+    ],
+    "cannot_verify": [
+     "Whether the changed fitted-recording bins form a contiguous run from bin 0 (CHANGELOG \"its first 107 bins\", ContFrag 213): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests && uv run --no-sync python -c \"import numpy as np; s='/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/em-discrete-initial-conditions/'; b=np.load(s+'b1_before.npz'); a=np.load(s+'b1_after.npz'); [print(k, np.flatnonzero(np.abs(a[k]-b[k]).sum(1)>1e-2)[[0,-1]], int((np.abs(a[k]-b[k]).sum(1)>1e-2).sum())) for k in ('SortedSpikesDecoder_ic_post','ContFragSortedSpikesClassifier_ic_post')]\"",
+     "That the new tests pass at the branch head 46142b40 (the last runs were at d8b43ab9/be1644ec; later commits change only docstrings and the CHANGELOG): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests && uv run --no-sync pytest tests/models/test_em_initial_conditions.py tests/test_initial_conditions.py tests/core/test_checkpointed_inference.py -q",
+     "mypy strict over the package at head (I checked only ruff check / ruff format on the changed files with .venv/bin/ruff 0.17.2, and both pass): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests && uv run --no-sync mypy",
+     "Clusterless and 2-D detectors through the changed M-step (they share the code but were not run): cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-tests && uv run --no-sync pytest tests/models -q -k \"estimate_parameters and clusterless\""
+    ]
+   },
+   "fix": {
+    "status": "DONE",
+    "head": "c354d1e3ede2219b200a36484d04059cc0715ad8",
+    "addressed": [
+     {
+      "finding": "Blocking (important): CHANGELOG.md line 39, an older Unreleased entry, says only an exactly zero probability gives zeros in continuous_initial_conditions_ after EM and that the attribute is documented that way. This contradicts the branch.",
+      "how": "Confirmed. On the branch, _em_update_initial_conditions writes only discrete_initial_conditions_ and, in place, initial_conditions_. The only writer of continuous_initial_conditions_ is fit (base.py:1531), and predict never reads it. The 1e-8 np.isclose fact is kept because v0.6.9 had that guard (base.py:875-879 at the tag). Removed the two stale clauses and 'so posteriors do not change'. In their place the entry now says EM no longer writes this attribute, points to the issue-232 entry above, and says every state keeps fit's distribution, including one whose probability is exactly zero. Re-measured the entry's 'within 1e-7': one EM step from [1-3e-12, 1e-12 x3] gives per-state sums [1, 1, 0.99999997, 0.99999997], at most 3.2e-8 from 1 (main: 1.0e-7). Commit c354d1e3."
+     },
+     {
+      "finding": "Blocking finding, optional part: line 646 lists 'the first smoothed row' among structured EM's M-step statistics and says checkpointed_forward_backward 'returns first_smoothed'.",
+      "how": "Both phrases removed in c354d1e3. A one-line change in the file already being edited. `git grep first_smoothed v0.6.9 -- src/` finds nothing, so no release ever had the field. Line 34 ('CheckpointedResult no longer carries first_smoothed') is kept because it is true against main."
+     },
+     {
+      "finding": "Minor: the CHANGELOG says 'first 107 bins' and '213 bins', which claims the changed bins are a contiguous run from bin 0, and no log showed this. The handoff also had to list 46142b40.",
+      "how": "Ran the reviewer's command. Output: 'SortedSpikesDecoder_ic_post [0 106] 107' and 'ContFragSortedSpikesClassifier_ic_post [0 212] 213'. The bins are contiguous from 0, so the CHANGELOG needed no change. The handoff's commit table already lists 46142b40: the note was last written at 21:28:57, after that commit at 21:27:58. Both facts are recorded in the Fix round."
+     },
+     {
+      "finding": "Minor: the full-suite run overlapped another agent's pytest runs, and the handoff did not cite the split tests/models and tests/integration logs or say which commit each run was at.",
+      "how": "No code change, as the reviewer suggested. Added a table to the Fix round giving every log's start and end time, the commit it ran at, and its totals. `git diff d8b43ab9 46142b40` shows src/ unchanged from d8b43ab9, so every run from then on tested the head's code. The handoff states that the rule was broken: full_suite.log (21:08:37-21:25:36) overlapped suite_1-6 (21:15:27-21:27:17) and the tests_models/integration runs. Both full-suite runs gave 7,330 passed and 27 skipped. The note's Validation section already cites tests_models_aa-ad (2,396 passed, 5 skipped) and tests_integration (33 passed)."
+     }
+    ],
+    "declined": [],
+    "verified": [
+     "Contiguity check (b1_before/after.npz): SortedSpikesDecoder_ic_post [0 106] 107; ContFragSortedSpikesClassifier_ic_post [0 212] 213. Contiguous from bin 0; largest change in one position bin 0.167 / 0.219; largest summed change after the run 9.7e-3.",
+     "pytest tests/models/test_em_initial_conditions.py tests/test_initial_conditions.py tests/core/test_checkpointed_inference.py at 46142b40: 148 passed in 12.94s.",
+     "uv run --no-sync mypy at 46142b40: Success: no issues found in 93 source files.",
+     "pytest tests/models -k 'estimate_parameters and clusterless': 10 passed, 2391 deselected. These are input-contract and rejection tests only. Also ran test_checkpointed_em.py + test_em_monotonicity.py + test_em_predict_consistency.py (2-D sorted and clusterless, dense and structured): 84 passed. A direct 2-D script ran sorted and clusterless detectors, dense and structured, on the branch and on main. On the branch: continuous IC bitwise equal to fit's; initial_conditions_ equal to the float64 product (max rel 0); sum-1 4.9e-9; all finite; penalized objective steps +1026, +2.42, +0.026. The raw MLL falls 0.748 on main and branch alike (documented, out of scope)."
+    ],
+    "tests": "CHANGELOG-only fix round, so no new tests. At 46142b40 (src unchanged at c354d1e3): targeted new/touched tests 148 passed; EM files covering 2-D sorted and clusterless 84 passed; clusterless -k selection 10 passed; mypy strict clean; at c354d1e3: ruff check src/ tests/ passed and ruff format --check reported 344 files already formatted. Logs: /Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/scratch/em-discrete-initial-conditions/fixround_*.log"
+   },
+   "re_review": {
+    "summary": "The blocking CHANGELOG finding is resolved by c354d1e3, and the optional line-646 cleanup is done too. I checked every new claim against the source on the branch head. One new minor finding: the sibling sentence at CHANGELOG line 12 still describes the old EM update of the joint initial conditions.",
+    "resolved": 1,
+    "still_open": [],
+    "new_blocking": [],
+    "new_minor": [
+     "[minor] CHANGELOG.md:12 A sibling stale claim is left in the same Unreleased section. The default-initial-conditions entry still says 'EM sets the initial conditions to the posterior at the first bin, which is zero wherever the prior is.' After this branch, EM sets only the discrete initial probabilities, to the first bin's state probabilities. The line is outside the fix round's diff. The fixer saw it and left it for the maintainer."
+    ]
+   },
+   "final": "fixed, re-review clean"
+  },
+  {
+   "key": "analysis-distances-from-environment-table",
+   "branch": "perf/analysis-distances-from-environment-table",
+   "base": "fix/environment-grid-dtype-and-labels",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/analysis-distances-from-environment-table.md",
+   "status": "DONE_WITH_CONCERNS",
+   "head": "c4612b4767a4ac8873b5c85fcc1f4d30401fd6db",
+   "commits": [
+    "bced5aa5 Read 2-D track-graph distances from a distance table, not networkx searches",
+    "ac0e8067 Pass the fitted environment in the Spyglass patches' 2-D ahead/behind call"
+   ],
+   "tests": "Last run: pytest on tests/test_analysis_distance.py, tests/environment, tests/test_golden_regression.py and tests/models/test_stored_artifact_compatibility.py gave 712 passed, 0 failed. The three CI checks were clean: ruff check src/ tests/, ruff format --check src/ tests/, and mypy (93 files). Run against the old distance2D.py, the final test file gives 39 failed and 37 passed. Five deliberate breakages of the new code were each caught (mutations_summary.log).",
+   "evidence": "get_ahead_behind_distance2D, fastest of 5 runs (bench_paths.py):\n- 1,764-bin field, 200 pairs: before 0.49 s (per point) and 8.76 s (all pairs); after 0.9 ms (environment=) and 63 ms (track_graph+edges).\n- Traced memory peak on the field: 0.30 and 25.1 MiB before, 0.08 and 5.6 MiB after.\n- W track, 1,369 bins, 500 pairs: 0.24 and 0.34 s before, 2.3 and 13 ms after.\n\nLargest relative distance difference from before: 8.8e-16 (the limit is 1e-9).\n\nSign flips against the per-point path: 23/200 on the field, 20/500 on the W track. Each one is a brute-force tie, with at least 2 shortest first steps within 2.8e-14 that give the two signs.\n\nWith environment= and an all-pairs table, no Dijkstra runs at all. With track_graph+edges, Dijkstra runs exactly once per distinct MAP bin.",
+   "concerns": [
+    "Ahead/behind signs change at shortest-path ties (23/200 on the field, 20/500 on the W track). The new rule is the lowest node id; networkx broke ties its own way, and its two old paths already disagreed on 6/200. This is documented in the CHANGELOG.",
+    "The patch passes environment=classifier.environments_[0], not environments[0]. On a model fitted by this version, environments[0] holds only the configuration: on the stored main-11d9b3de ContFrag model, reading its graph raises NotFittedError. Old pickles get environments_ when loaded.",
+    "Choices the brief did not make: passing environment together with track_graph/edges raises ValueError, as do an environment fitted on a track graph and passing neither. A disconnected graph now logs one warning with a count, not one per time point. Distances are read as D[b, a], so they match before within ulps rather than bit for bit.",
+    "Unrelated, not fixed: Spyglass builds the posterior with unstack('state_bins').sum('state'), which puts Local and No-Spike mass on the last grid bin (NaN position levels; seen on xarray 2026.1.0 with pandas 3.0.0). So every MAP in the stored non-local 2-D results is the off-track corner (33, 33)."
+   ],
+   "not_done": [],
+   "review": {
+    "spec": "pass",
+    "quality": "changes_needed",
+    "summary": "Every done-when item is on the branch, with evidence in the logs: before/after timings, distance differences within 8.8e-16, every sign flip shown to be a tie, both no-search tests, the brute-force value test, the FutureWarning test and the Spyglass call test. One CHANGELOG claim is false: \"search nothing\" does not hold for deferred (structured-detector) tables, as the branch's own test shows. The other findings are minor.",
+    "blocking": [
+     "[important] CHANGELOG.md:13 The Changed entry says that with a fitted N-D Environment the functions \"read its distance table (distance_between_nodes_) and search nothing\", in contrast to the track_graph path, which \"compute[s] one scipy shortest-path row per distinct MAP bin\". For an environment fitted with a deferred table (compute_all_pairs_distances=False, which any structured or \"auto\" detector uses), distance_between_nodes_ is a LazyGraphDistances. Indexing it at distance2D.py:296-298 runs scipy dijkstra from each distinct MAP bin, the same search the track_graph path runs. Commit bced5aa5's body makes the same claim (\"nothing is searched\")."
+    ],
+    "minor": [
+     "[minor] CHANGELOG.md:12 The NaN-position entry from commit 46296317 is labelled \"**Fixed:**\", but it changes results (61.54 cm, 0 or inf become NaN). It also says the functions return NaN for a NaN or infinite coordinate \"as they already did without a track graph\". That is false for infinite coordinates: without a graph, get_2D_distance takes np.linalg.norm, so [inf, 0] vs [0, 0] gives inf, and get_ahead_behind_distance2D gives +/-inf. The get_2D_distance Returns docstring (distance2D.py:435-441) and the get_ahead_behind_distance2D docstring (581-583) say \"NaN where either position has a non-finite coordinate\" without limiting it to the graph branch.",
+     "[minor] src/non_local_detector/analysis/distance2D.py:296 The paired query distances[target_bin[:, None], column_stack([start_bin, neighbors])] goes through LazyGraphDistances.__getitem__ -> _entries. That checks n_distinct_pairs * (1 + max_degree) * 8 bytes against max_dense_bytes. For a deferred environment, max_dense_bytes is the detector's max_dense_transition_bytes; for the track_graph path it is the 256 MiB default. Past that, the analysis call raises GraphDistanceBudgetError, with a message that tells the user to change transition budgets.",
+     "[minor] src/non_local_detector/analysis/distance2D.py:285 Pairs are encoded as start * len(track_graph) + target and decoded with divmod. If a caller passes a track_graph whose node count is smaller than the grid that edges describes, a target index of len(track_graph) or more carries into the start index, and the function returns distances between wrong bins without an error. Before this change, the old node_ids[get_bin_ind(...)] raised IndexError in that case."
+    ],
+    "cannot_verify": [
+     "The handoff says ruff and mypy are clean, but no output was saved. Run: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync ruff check src/ tests/ && uv run --no-sync ruff format --check src/ tests/ && uv run --no-sync mypy",
+     "Validation run on the final commit (validation_final.log shows 712 passed; I reviewed statically). Run: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync pytest tests/test_analysis_distance.py tests/environment tests/test_golden_regression.py tests/models/test_stored_artifact_compatibility.py -q",
+     "Budget limit on a deferred table (finding 3). Expect GraphDistanceBudgetError if the finding holds: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync python -c \"import numpy as np; from non_local_detector.environment import Environment; from non_local_detector.analysis import get_ahead_behind_distance2D; rng=np.random.default_rng(0); env=Environment(place_bin_size=2.5).fit_place_grid(rng.uniform(0,100,(20000,2)), compute_all_pairs_distances=False, max_dense_distance_bytes=1_000_000); h,m=rng.uniform(0,100,(20000,2)),rng.uniform(0,100,(20000,2)); print(get_ahead_behind_distance2D(h, rng.uniform(-3,3,20000), m, environment=env)[:3])\"",
+     "Pre-existing issue that the patch change makes reachable from Spyglass, not a defect of this branch. Grids pickled before 0.5.11 store bins x-fastest (see environment.py:415-451), while distance2D.get_bin_ind gives C-order flat indices, and the Spyglass test covers only main-11d9b3de and main-d5f85823. Check the v0.5.0 2-D model against nearest-center networkx distances; True means bins line up: cd /Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-env && uv run --no-sync python -c \"import numpy as np, networkx as nx; from non_local_detector.models.base import ClusterlessDetector; from non_local_detector.analysis import get_2D_distance; env=ClusterlessDetector.load_model('tests/compat_data/v0.5.0/nonlocal_clusterless_2d_model.pkl').environments_[0]; g=env.track_graphDD; c=np.asarray([g.nodes[n]['pos'] for n in range(len(g))]); rng=np.random.default_rng(0); lo=[e[0] for e in env.edges_]; hi=[e[-1] for e in env.edges_]; p1,p2=rng.uniform(lo,hi,(50,2)),rng.uniform(lo,hi,(50,2)); near=lambda p: np.argmin(np.linalg.norm(p[:,None]-c[None],axis=-1),axis=1); ref=[nx.shortest_path_length(g,int(a),int(b),weight='distance') if nx.has_path(g,int(a),int(b)) else np.inf for a,b in zip(near(p1),near(p2))]; print(np.allclose(get_2D_distance(p1,p2,environment=env), ref, rtol=1e-12, atol=0))\""
+    ]
+   },
+   "fix": {
+    "status": "DONE",
+    "head": "c4612b4767a4ac8873b5c85fcc1f4d30401fd6db",
+    "addressed": [
+     {
+      "finding": "Blocking: the CHANGELOG Changed entry says that with a fitted environment the functions read its table 'and search nothing', which is false for deferred (structured or 'auto') tables",
+      "how": "Commit bbfaa139. Confirmed first: detectors fit compute_all_pairs_distances=transition_representation == 'dense' (base.py:1524), the default is 'dense' (base.py:1475), test_environment_runs_no_graph_search[deferred] asserts Dijkstra from the distinct MAP bins, and paths_after.log timed only ndarray tables. The entry now says an all-pairs table (default 'dense') is only read, and that a deferred table, like track_graph + edges, computes one scipy row per distinct MAP bin, never all pairs. It also says the environment= times are for an all-pairs table. The test is renamed test_environment_runs_no_networkx_or_all_pairs_search."
+     },
+     {
+      "finding": "Cannot-verify 3 / minor 2: on a deferred table with a lowered budget the lookup raises GraphDistanceBudgetError. Reproduced, so treated as blocking.",
+      "how": "Commit b2f8ef73. The reviewer's command raised 'Selected graph distances requires 1,433,664 bytes, exceeding the 1,000,000-byte ...'. The new helper _paired_distances reads a LazyGraphDistances through cross_distances, whose output belongs to the caller and is not checked against the dense budget. It reads one block of distinct target rows at a time, as many as the Dijkstra workspace holds; an ndarray table is indexed as before. Test test_deferred_table_budget_does_not_limit_the_lookup failed first with 'requires 5,472 bytes'. It now checks all four functions against the same table with default budgets (bit-identical), the distance against networkx, and at most 3 rows per block. Four mutations each fail it. After the fix the reviewer's command prints [-40.17307631 -53.52828136 -68.27636527]. In a same-session bench, outputs are bit-identical to the implementer's on every path. CHANGELOG times are replaced with same-session numbers: field 0.37 s and 7.2 s before; 0.4 ms (all-pairs table), 24 ms (deferred table) and 26 ms (track_graph) after. The track_graph path's traced peak is now 8.1 MiB, up from 5.6, bounded by twice the workspace."
+     },
+     {
+      "finding": "Minor 3: pairs coded with len(track_graph) silently return the wrong pair when the graph is smaller than the grid of edges",
+      "how": "Commit e40a9110. Reproduced: with the graph cut to nodes 0-99, bins 13->130 returned 44.11 cm (the 14->30 distance) instead of 127.18 cm, while the old module raised IndexError on both of its paths. One-line fix: the code uses the grid's bin count (prod(len(inner edge)+1), the index range of get_bin_ind), so a missing bin raises IndexError in the lookup. Test test_track_graph_smaller_than_the_grid_raises failed first with 'DID NOT RAISE', and the mutation back to len(track_graph) fails it."
+     },
+     {
+      "finding": "Minor 1: the NaN entry is labelled 'Fixed:' though it changes results, and its inf claim is false without a graph",
+      "how": "Commit c4612b47. Confirmed: without a graph, [inf,0] against [0,0] gives [inf], and ahead/behind gives -inf or inf. The entry is relabelled 'Fixed (changes results):' and now says 'as they already did for NaN without a track graph'. In the get_2D_distance and get_ahead_behind_distance2D Returns sections, the non-finite -> NaN rule is limited to the graph branch. No code changed."
+     }
+    ],
+    "declined": [
+     {
+      "finding": "Cannot-verify 4: the v0.5.0 2-D model's bins do not line up (prints False)",
+      "reason": "Not caused by this branch. legacy_order_check.log shows the old 46296317 track_graph + edges code gives identical output ('old track_graph == new environment=: True'). The cause is the stored x-fastest bin order: C-order bins do not match the nearest-center nodes, and the x-fastest remap does. CHANGELOG.md:322 already lists this as a known limitation (get_bin_ind mis-pairs pre-0.5.11 open fields; 'Use those models for inspection only'). A fix needs a legacy-order mapping that Environment.get_bin_ind also lacks, which is larger than the brief, and the brief's ruling keeps the module's grid rule. Flagged in the handoff for the maintainer: the patch now sends Spyglass to environment=, so its 2-D ahead/behind is silently wrong for pickles from before 0.5.11. Before the patch change, the call raised ValueError for every model."
+     }
+    ],
+    "verified": [
+     "ruff check, ruff format --check and mypy at the base: 'All checks passed!', '347 files already formatted', 'Success: no issues found in 93 source files'; the same at the head (fixround_validation_final.log).",
+     "Validation at the base: '712 passed in 9.89s' (fixround_validation_base.log); at the head c4612b47: '714 passed' (package path in this worktree).",
+     "Budget on a deferred table: at the base, 'GraphDistanceBudgetError: Selected graph distances requires 1,433,664 bytes, exceeding the 1,000,000-byte graph distance budget...' (defect, fixed in b2f8ef73); at the head it prints [-40.17307631 -53.52828136 -68.27636527].",
+     "v0.5.0 bin order: prints False at the base and at the head. It is pre-existing and identical to the old code, caused by the x-fastest storage that CHANGELOG.md:322 already documents. Declined; see declined."
+    ],
+    "tests": "tests/test_analysis_distance.py, tests/environment, tests/test_golden_regression.py and tests/models/test_stored_artifact_compatibility.py: 714 passed at the head (712 at the base, plus 2 new tests). The new tests: test_deferred_table_budget_does_not_limit_the_lookup, which failed before the fix with GraphDistanceBudgetError and is caught by 4 mutations, and test_track_graph_smaller_than_the_grid_raises, which failed before with DID NOT RAISE and is caught by the len(track_graph) mutation. ruff check, ruff format --check and mypy are clean. Golden and stored-artifact tests are unchanged and pass."
+   },
+   "re_review": {
+    "summary": "The blocking 'search nothing' finding is resolved: the CHANGELOG now separates all-pairs from deferred tables and labels the times. The budget, pair-code and NaN-label fixes check out, and the bin-order decline is supported. Two new minor points: a wrong memory bound in the commit body and handoff, and an overgeneral IndexError claim in a test docstring.",
+    "resolved": 5,
+    "still_open": [],
+    "new_blocking": [],
+    "new_minor": [
+     "[minor] src/non_local_detector/analysis/distance2D.py:263 Commit b2f8ef73's body and the handoff say the new path's transient 'stays within twice the 8 MiB workspace whatever the number of time points' because 'cross_distances copies each block once'. The code holds more than that. Inside cross_distances, `out` (B x N), _rows_for's `result` (B x N) and the dijkstra output (B x N) are live together. The `[:, columns]` fancy index and `block[inverse...]` then make further copies. In _paired_distances, the previous iteration's `block` is still bound while the next cross_distances call runs.",
+     "[minor] tests/test_analysis_distance.py:958 The test docstring of test_track_graph_smaller_than_the_grid_raises and the e40a9110 body say a track graph without a node for every grid bin 'raises IndexError at a missing bin'. That holds only when the missing bin is the MAP (target) bin, which fails in cross_distances' `np.arange(self.shape[0])[rows]`. A missing head (start) bin fails earlier, in `_sorted_neighbors` (distance2D.py:336), whose `track_graph.adj[node]` raises networkx's KeyError."
+    ]
+   },
+   "final": "fixed, re-review clean"
+  },
+  {
+   "key": "compare-kde-placement-rules",
+   "branch": "fix/kde-mask-edge-spike-placement (read-only for this task)",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-hpd",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/compare-kde-placement-rules.md",
+   "status": "NEEDS_DECISION",
+   "head": "ce72ac370b79881325a40c25ea2c0a5505c1ede2",
+   "commits": [],
+   "tests": "No source changed, so ruff and mypy were not rerun. I ran the branch's tests with BARYCENTRIC patched in through a scratch pytest plugin; no tracked file was edited.\n- tests/likelihoods/test_kde_mask_edge_placement.py: 6 passed, 2 failed. The failures are the two-entry literal test, as predicted.\n- The fix task's 432-test targeted set, including the golden-regression and stored-artifact tests: 430 passed, 2 failed (the same test).\n- Both worktrees are clean.",
+   "evidence": "The B1 finding reproduces on OLD: 6,952x the true rate at 151 cm. GENERAL gives 0.569 there.\n\nThe exposure is the hat-basis (trapezoid) integral, matching the package to 7e-18. This explains GENERAL's two residual errors:\n- Far tail: it tends to 1/2 + sigma^2/(step*D). The closed form gives 0.5687 at 151 cm; the package gives 0.5690.\n- Inside the mask: the 3.9% is the trapezoid end correction. The prediction is 0.9629 at bin 99; the package gives 0.9615.\n\nBARYCENTRIC was checked by running it:\n- It is bit-identical to GENERAL at every 0/1 edge: 1-D, 2-D, track graph, speed mask and detector fit.\n- It is bit-identical to OLD at equal weights.\n\nIn EM refits BARYCENTRIC has 1.00 entries per spike (GENERAL 1.94-1.99) and 119 compiles at 2 and 5 iterations (GENERAL 148 and 164). Its predict time and memory sit within the noise of OLD-identical runs.",
+   "concerns": [
+    "Simulated data only, and one EM simulation design. The gap between BARYCENTRIC and GENERAL in masked EM refits is within the seed-to-seed spread except in one of four runs.",
+    "The intensity past a mask edge is an extrapolation, and no rule's value is correct. Masked-fit posteriors depend on it locally: they differ by up to 0.68 to 0.70 between rules.",
+    "BARYCENTRIC is less accurate than GENERAL where both bracketing weights are positive and fall steeply. On a spatial ramp to 0 its largest error inside is 7.1%, against 2.2% for GENERAL and 5.7% for OLD. No detector path builds such weights (base.py:326).",
+    "Timings were taken on a shared machine with load average 8 to 9. ZERO_ONLY, whose model is bit-identical to OLD's, gives the noise band."
+   ],
+   "not_done": [
+    "No real-data comparison; the brief says simulated data only.",
+    "My EXPOSURE-MATCHED patch finds neighbouring samples without regard to tracking segments, which is fine only for single-segment simulations. I did not write a segment-aware version, since I do not recommend the rule."
+   ],
+   "decision_needed": "Which placement rule should the KDE fits use at a weight transition? My recommendation is BARYCENTRIC: one entry per spike, at the weighted mean of the two bracketing sample positions (shares (1-f)*w_L and f*w_R), carrying the interpolated weight.\n\nWhy it wins:\n- On every 0/1 mask it is bit-identical to GENERAL. That is is_training, encoding groups, environments, speed thresholds and plain detector.fit, in 1-D at 30 and 29.7 Hz, in 2-D and on a track graph. So 2.59 -> 0.738 at 111 cm and 6,952 -> 0.569 at 151 cm are unchanged, and the peak past the edge stays 0.956 of the last bin inside.\n- With floor weights it has GENERAL's bound (1.064 at 30 Hz, 1.028 at 29.7 Hz) and is within 0.33% of GENERAL. OLD and ZERO_ONLY reach 11.8.\n- In EM encoding refits, which are opt-in, it costs what OLD costs. GENERAL has 1.94-1.99 entries per spike, 17-30% longer predict, 446-574 MiB more peak memory, and 148/164 compiles where OLD has 119/119. BARYCENTRIC moves posteriors from OLD by 2.73e-3, GENERAL by 2.65e-3.\n\nWhat it gives up, all from soft positive weights:\n- On a spatial ramp to 0 its largest error inside is 7.1%, against GENERAL's 2.2%.\n- In masked EM refits it extrapolates past the edge at 0.41-0.63 of the edge rate, against GENERAL's 0.85-1.11. Running bins wrongly called non-local averaged 1.13% against GENERAL's 0.79% over 4 runs; the two were equal at 5 iterations.\n\nTo make the change, rewrite the split in position.py:118-138 as the weighted mean, and drop entry_spike in clusterless_kde.py:1696-1704 and sorted_spikes_kde.py:450. One branch test needs new literal expectations for its 1 to 0.5 spike; the other 430 targeted tests, including golden and compatibility, pass.\n\nThe options are: (a) BARYCENTRIC; (b) keep GENERAL as committed; (c) EXPOSURE-MATCHED. I do not recommend (c): it brings the far tail to 1.0, but its error inside the mask is 3.1%/2.8% and it costs what GENERAL costs in EM.",
+   "final": "stopped: NEEDS_DECISION"
+  },
+  {
+   "key": "diagnose-latest-dependencies-ci",
+   "branch": "detached at main (read-only for this task)",
+   "base": "main",
+   "worktree": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/worktrees/mrf-main",
+   "handoff": "/Users/edeno/Documents/GitHub/non_local_detector/.claude/docs/plans/module-review-fixes/handoff/diagnose-latest-dependencies-ci.md",
+   "status": "NEEDS_DECISION",
+   "head": "23369aa3c37b563ff6f7a0fdb4293ca7d22f28bf",
+   "commits": [],
+   "tests": "Run with main's code on arm64. test_kde_common.py, the 4 blocked-KDE tests: fail under JAX 0.12.1 with CI's exact numbers (128/2/201/68 mismatches), pass under 0.12.0.1 and 0.9. test_likelihood_cross_model.py: 24 passed under both 0.12.1 and 0.9. The diagnosis scripts in scratch/work produced the measurements (accuracy, bounds, HLO, GLM Newton logs, 40 row orders, float64 solves).",
+   "evidence": "Failure 1: from 0.12.1, a dot with 128 or more rows goes to YNNPACK, and smaller ones stay on XLA's native dot. Against float64, the direct path's error fell from 74u to 7.8u; the blocked path kept 74u (1.05\u00b7\u221an\u00b7u), the accuracy both paths always had. On CI's numbers, |blocked\u2212direct| uses 4.3x the current rtol 1e-6, 3.5x PR #228's 2eps\u00b7T, 0.24x of 1e-6 + 2eps\u00b7\u221an\u00b7T, and 0.01x the worst case. Failure 2: the line search stalls at the precision of the float32 loss: step decrease 9.6e-7 against loss rounding \u03c3 3.8e-6. Over 40 row orders, 17 end cell 1 above 1e-3, two of them at exactly CI's 1.753e-3. The stalled fits are within 6e-4 to 1.6e-3 nats of float64. A prototype that tests the line search on per-row loss differences converges in all 40 orders (error 1.7e-6 nats).",
+   "concerns": [
+    "The \u221an tolerance rests on a probabilistic rounding model. It matches the measured \u03c3 (0.31 against a predicted 0.33\u00b7\u221an\u00b7u), but it is not a worst-case guarantee.",
+    "The CI factor behind failure 2 (runner hardware or the 0.12.0.1\u21920.12.1 change) is unconfirmed: arm64 gives identical GLM results under 0.9, 0.12.0.1 and 0.12.1.",
+    "I cite Higham & Mary 2019 from memory; check it before quoting it in code."
+   ],
+   "not_done": [
+    "Failure 2 not reproduced on x86: this machine is arm64, and the shared x86 hosts were not used.",
+    "Not measured whether real recordings' GLM fits stall above 1e-3: that needs a realistic-size run, which the constraints forbid."
+   ],
+   "decision_needed": "Failure 1 (4 KDE tests). jaxlib 0.12.1 sends the direct call's dot (300 or 1000 rows) to YNNPACK and the 64- or 32-row blocks to XLA's native dot. Neither got worse: the blocked path has the accuracy every version had (\u22641.05\u00b7\u221an\u00b7u against float64). The direct path became 10x more accurate. Options: (A) entrywise tolerance rtol 1e-6 + 2\u00b7eps\u00b7\u221an\u00b7T_j, where T_j is the summed terms (2\u00b7eps\u00b7\u221an in log space), i.e. PR #228's form times \u221an. CI's numbers use 24% of it. Changes a test tolerance. (B) Compare each path with a float64 reference at the \u221an bound; also a tolerance change. (C) An XLA flag disabling individual_dot in conftest: experimental, and tests a configuration users don't run. (D/E) Change src block shapes or shrink the fixture: fragile, not recommended. Recommend A. Nothing changes for users.\n\nFailure 2 (GLM warning in cross-model setup). The fit stops when the float32 loss can't resolve the remaining decrease (9.6e-7 against rounding \u03c3 3.8e-6). Whether cell 1 ends above the 1e-3 warning threshold depends on summation order: 17 of 40 orders do, and two hit CI's 1.753e-3 exactly. The stalled fits are accurate (\u22641.6e-3 nats in log-rate), so the warning is a false positive. x64 doesn't help, and neither would more iterations. Options:\n(1) a targeted filterwarnings in the test; nothing changes for users;\n(2) a new fixture: tuning;\n(3/5) more iterations or a looser warning threshold: both change a convergence criterion and don't fix the cause;\n(4) a warning scaled by the Newton decrement against the loss rounding: changes the warning criterion; fits unchanged;\n(6) a root fix: run the Armijo test on a float32 sum of per-row differences. The prototype converges in 40 of 40 orders, and GLM results move by up to 1.6e-3 nats; needs numerical validation and the golden check.\nRecommend 6 as its own task, with 1 as a stopgap removed in the same PR if CI must go green first.",
+   "final": "stopped: NEEDS_DECISION"
+  }
+ ],
+ "clean": [
+  "em-discrete-initial-conditions",
+  "analysis-distances-from-environment-table"
+ ],
+ "needs_attention": [
+  "compare-kde-placement-rules: stopped: NEEDS_DECISION",
+  "diagnose-latest-dependencies-ci: stopped: NEEDS_DECISION"
+ ]
+}
