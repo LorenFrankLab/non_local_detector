@@ -727,7 +727,9 @@ print(
 
 # %% [markdown]
 # The bin in the gap is not part of the track interior, so no probability is
-# ever assigned to it. `plot_grid` draws the 1-D layout with the bin edges:
+# ever assigned to it, and decoded results have no bin for it: their
+# `place_bin_ind` coordinate gives each bin's row in this grid. `plot_grid`
+# draws the 1-D layout with the bin edges:
 
 # %%
 fig, ax = plt.subplots(figsize=(10, 1.5), constrained_layout=True)

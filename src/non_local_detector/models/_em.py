@@ -984,7 +984,9 @@ class _EMMixin:
         Returns
         -------
         results : xr.Dataset
-            Results of the decoding, including posterior probabilities.
+            Results of the decoding, including posterior probabilities,
+            laid out as ``predict`` returns them: over the state bins the
+            model computes.
             ``attrs["marginal_log_likelihoods"]`` and ``attrs["em_objectives"]``
             give each E-step's marginal log-likelihood and penalized
             log-likelihood (plus the discrete-transition log prior), the

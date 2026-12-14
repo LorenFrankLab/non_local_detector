@@ -22,6 +22,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 from sklearn.base import clone
 from track_linearization import make_track_graph
 
@@ -584,6 +585,60 @@ def test_saved_results_support_spyglass_result_operations(version, filename):
     np.testing.assert_allclose(total, 1.0, atol=1e-6)
 
 
+@pytest.mark.parametrize(("version", "filename"), RESULTS)
+def test_saved_results_keep_every_place_bin(version, filename):
+    """Files saved before results named their layout load as they were
+    saved, with every place bin, and ``to_full_grid`` returns them as they
+    are."""
+    results = SortedSpikesDetector.load_results(COMPAT_DATA / version / filename)
+
+    assert "state_bins_layout" not in results.attrs
+    assert "place_bin_ind" not in results.coords
+    assert analysis.to_full_grid(results, []) is results
+    if "2d" in filename:
+        # The corners of the grid are off the track.
+        assert np.isnan(results.acausal_posterior.values).all(axis=0).any()
+
+
+@pytest.mark.parametrize(
+    ("version", "artifact"), [(v, a) for v, a in MODELS if v not in LEGACY_VERSIONS]
+)
+def test_computed_bins_of_saved_results_pad_back_to_the_saved_file(version, artifact):
+    """The bins a saved result's model computes, labelled as results now
+    are, pad to the file as an earlier version saved it: the same
+    coordinates, values and attributes."""
+    model = _load_model(version, artifact)
+    saved = _load_results(version, artifact)
+    interior = model.is_track_interior_state_bins_
+    assert interior.all() == ("1d" in artifact)
+    position = np.column_stack(
+        [saved[name].values for name in saved.indexes["state_bins"].names[1:]]
+    )
+    place_bin = np.concatenate([np.arange(n) for n in np.bincount(saved.state_ind)])
+    place_bin[np.isnan(position).all(axis=1)] = -1
+    # These files predate the ``environment`` coordinate.
+    assert "environment" not in saved.coords
+    environment = np.asarray(saved.environments.values)[saved.state_ind.values]
+    computed = saved.isel(state_bins=interior).assign_coords(
+        place_bin_ind=("state_bins", place_bin[interior]),
+        environment=("state_bins", environment[interior]),
+    )
+
+    padded = analysis.to_full_grid(computed, model).drop_vars("environment")
+
+    assert padded.attrs.pop("state_bins_layout") == "full_grid"
+    # The detector's initial conditions, stored with the results as Spyglass
+    # does, are 0 off the track; padding marks every such bin NaN.
+    np.testing.assert_array_equal(
+        padded.initial_conditions.fillna(0.0), saved.initial_conditions
+    )
+    np.testing.assert_array_equal(np.isnan(padded.initial_conditions.values), ~interior)
+    xr.testing.assert_identical(
+        padded.drop_vars("initial_conditions").reset_index("state_bins"),
+        saved.drop_vars("initial_conditions").reset_index("state_bins"),
+    )
+
+
 @pytest.mark.parametrize(("version", "artifact"), MODELS)
 def test_maximum_a_posteriori_position_of_saved_results(version, artifact):
     """The nld part of Spyglass ``get_ahead_behind_distance`` that needs no
@@ -719,12 +774,14 @@ def test_detector_saved_by_recent_main_decodes_as_it_did(version, artifact, inpu
     time = inputs["time"]
     time_edges = model.calculate_time_edges([time[0], time[-1]], trim=True)
 
-    posterior = model.predict(
+    results = model.predict(
         **_spikes_in(spikes, time_edges),
         time_edges=time_edges,
         position_time=time,
         position=position,
-    ).acausal_posterior.values
+    )
+    # The saving version returned every place bin, NaN off the track.
+    posterior = analysis.to_full_grid(results.acausal_posterior, model).values
 
     reference_path = COMPAT_DATA / version / "predict_reference.pkl"
     reference = pickle.loads(reference_path.read_bytes())[artifact]
@@ -772,12 +829,14 @@ def _decode_whole_recording(model, inputs):
     position, spikes = _recording(inputs, clusterless=True)
     time = inputs["time"]
     time_edges = model.calculate_time_edges([time[0], time[-1]], trim=True)
-    return model.predict(
+    results = model.predict(
         **_spikes_in(spikes, time_edges),
         time_edges=time_edges,
         position_time=time,
         position=position,
-    ).acausal_posterior.values
+    )
+    # The saving version returned every place bin, NaN off the track.
+    return analysis.to_full_grid(results.acausal_posterior, model).values
 
 
 @pytest.fixture(scope="module")

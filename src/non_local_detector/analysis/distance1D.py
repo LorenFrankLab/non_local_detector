@@ -8,7 +8,11 @@ import networkx as nx
 import numpy as np
 import xarray as xr
 
-from non_local_detector.analysis.posterior import get_position_posterior
+from non_local_detector._state_bins import place_bin_rows
+from non_local_detector.analysis.posterior import (
+    _on_environment_grid,
+    get_position_posterior,
+)
 from non_local_detector.environment import (
     _segment_index_of_edge_id,
     find_environment_by_name,
@@ -69,6 +73,8 @@ def _get_MAP_estimate_2d_position_edges(
     posterior : xr.DataArray, shape (n_time, n_position_bins)
         Decoded posterior probability distribution over position bins, or a
         raw ``results.acausal_posterior`` with a ``state_bins`` dimension.
+        Over every place bin of the environment, or over those on the
+        track, labelled by their bin centers.
     track_graph : nx.Graph
         The environment's ``track_graph``, whose edges carry ``edge_id``.
     decoder : _DetectorBase
@@ -99,7 +105,7 @@ def _get_MAP_estimate_2d_position_edges(
 
     # Get 2D position on track from decoder MAP estimate
     map_position_ind, has_position = _most_likely_bins(
-        get_position_posterior(posterior)
+        _on_environment_grid(get_position_posterior(posterior), env)
         .where(env.is_track_interior_)
         .transpose("time", "position")
         .values
@@ -383,7 +389,11 @@ def get_trajectory_data(
     ----------
     posterior : xarray.DataArray, shape (n_time, n_position_bins)
         Decoded probability of position, or a raw
-        ``results.acausal_posterior`` with a ``state_bins`` dimension.
+        ``results.acausal_posterior`` with a ``state_bins`` dimension. Over
+        every place bin of the environment, or over those on the track,
+        labelled by their bin centers (as results and
+        :func:`~non_local_detector.analysis.get_position_posterior` give
+        them).
     track_graph : networkx.Graph
         The environment's ``track_graph``; the decoded position's edge is
         found by its ``edge_id``.
@@ -536,11 +546,15 @@ def get_map_speed(
     posterior : xr.DataArray or np.ndarray, shape (n_time, n_position_bins)
         Decoded posterior probability of position. A DataArray may also be a
         raw ``results.acausal_posterior`` with a ``state_bins`` dimension; see
-        :func:`~non_local_detector.analysis.get_position_posterior`.
+        :func:`~non_local_detector.analysis.get_position_posterior`. Over
+        every place bin of the environment, in order, or over bins that name
+        their rows among them in a ``place_bin_ind`` coordinate, as the bins
+        of results do.
     track_graph_with_bin_centers_edges : nx.Graph
         Track graph with bin centers as nodes and edges.
-    place_bin_center_ind_to_node : np.ndarray, shape (n_position_bins,)
-        Mapping of place bin center index to node ID.
+    place_bin_center_ind_to_node : np.ndarray, shape (n_place_bins,)
+        Node ID of every place bin of the environment, such as
+        ``environment.place_bin_centers_nodes_df_.node_id``.
     sampling_frequency : float, optional
         Samples per second, by default 500.0.
     smooth_sigma : float, optional
@@ -554,6 +568,12 @@ def get_map_speed(
         Speed of the most likely decoded position, NaN at a time with no
         position mass, such as the first time of a detector that starts in
         Local.
+
+    Raises
+    ------
+    ValueError
+        If ``posterior`` is not over every place bin and does not name its
+        bins' rows, so they cannot be matched to nodes.
     """
     dt = 1 / sampling_frequency
     if isinstance(posterior, xr.DataArray) and (
@@ -561,7 +581,14 @@ def get_map_speed(
     ):
         posterior = get_position_posterior(posterior)
     map_position_ind, has_position = _most_likely_bins(np.asarray(posterior))
-    node_ids = place_bin_center_ind_to_node[map_position_ind]
+    if not isinstance(posterior, xr.DataArray):
+        posterior = xr.DataArray(posterior, dims=("time", "position"))
+    place_bins = place_bin_rows(
+        posterior,
+        [str(dim) for dim in posterior.dims[1:]],
+        len(place_bin_center_ind_to_node),
+    )
+    node_ids = place_bin_center_ind_to_node[place_bins[map_position_ind]]
     n_time = len(node_ids)
 
     if n_time == 1:

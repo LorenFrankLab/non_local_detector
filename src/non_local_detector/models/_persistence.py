@@ -22,6 +22,7 @@ import xarray as xr
 
 import non_local_detector  # resolves load_model's TypeVar bound
 from non_local_detector._formula_grammar import UntrustedFormula
+from non_local_detector._state_bins import PLACE_BIN_COORD
 from non_local_detector._transition_estimation import _row_smoothness
 from non_local_detector.discrete_state_transitions import _smoothness_matrix
 from non_local_detector.exceptions import ValidationError
@@ -646,12 +647,13 @@ class _PersistenceMixin:
                 )
             # Scalar state/environment coordinates are also attached to this
             # array, but only the original one-dimensional levels form its
-            # spatial index; state_ind and environment are plain coordinates
-            # along it.
+            # spatial index; state_ind, environment and place_bin_ind are
+            # plain coordinates along it.
             coord_names = [
                 name
                 for name, coordinate in results.coords.items()
-                if name not in {"state_bins", "state_ind", "environment"}
+                if name
+                not in {"state_bins", "state_ind", "environment", PLACE_BIN_COORD}
                 and coordinate.dims == ("state_bins",)
             ]
             # netCDF reads string levels back as fixed-width strings; the

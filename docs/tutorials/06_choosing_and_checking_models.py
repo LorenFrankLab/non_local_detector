@@ -219,6 +219,12 @@ fits = {
 #
 # Each fitted encoding model stores the place fields in Hz at every position
 # bin, `encoding_model_[...]["place_fields"]`, shape `(n_cells, n_bins)`.
+#
+# Decoded results list only the bins on the track interior. Every bin of
+# this track is on it, so below a result's bins are the environment's place
+# bins and are drawn against `place_bin_edges_` as they are. With a track
+# graph or a 2-D arena, pad a posterior to the environment's grid first with
+# `non_local_detector.analysis.to_full_grid(posterior, decoder)`.
 
 # %%
 environment = fits["sorted_spikes_kde"][0].environments_[0]

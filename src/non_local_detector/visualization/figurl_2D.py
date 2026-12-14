@@ -65,6 +65,7 @@ if sortingview_available():
     import xarray as xr
 
     from non_local_detector.analysis.posterior import (
+        _on_environment_grid,
         _state_probabilities,
         get_position_posterior,
     )
@@ -142,20 +143,22 @@ if sortingview_available():
     def get_base_track_information(
         base_probabilities: xr.DataArray,
     ) -> tuple[int, float, float, int, float, float]:
-        """Return the x/y bin counts, minima and widths of the base track."""
-        x_count = len(base_probabilities.x_position)
-        y_count = len(base_probabilities.y_position)
-        x_min = np.min(base_probabilities.x_position).item()
-        y_min = np.min(base_probabilities.y_position).item()
-        x_width = round(
-            (np.max(base_probabilities.x_position).item() - x_min) / (x_count - 1),
-            6,
-        )
-        y_width = round(
-            (np.max(base_probabilities.y_position).item() - y_min) / (y_count - 1),
-            6,
-        )
+        """Return the x/y bin counts, minima and widths of the base track.
+
+        The positions are bin centers of a uniform grid, of which rows and
+        columns can be absent (a posterior over the bins on the track has
+        none where no bin is on it): the width is the smallest spacing, and
+        the count spans the positions at that width.
+        """
+        x_min, x_width, x_count = _uniform_axis(base_probabilities.x_position.values)
+        y_min, y_width, y_count = _uniform_axis(base_probabilities.y_position.values)
         return (x_count, x_min, x_width, y_count, y_min, y_width)
+
+    def _uniform_axis(centers: np.ndarray) -> tuple[float, float, int]:
+        """Smallest center, spacing and number of bins from it to the largest."""
+        lowest, highest = float(np.min(centers)), float(np.max(centers))
+        width = round(float(np.min(np.diff(np.sort(centers)))), 6)
+        return lowest, width, round((highest - lowest) / width) + 1
 
     def memo_linearize(
         t: tuple[float, float, float],
@@ -591,13 +594,16 @@ if sortingview_available():
         position : np.ndarray, shape (n_time_position, 2)
             x and y position at each position sample time.
         env : Environment
-            Environment whose track interior defines the displayed bins.
+            Fitted environment the results were decoded in, whose track
+            interior defines the displayed bins.
         results : xr.Dataset
             Decoding results; provides the time axis, state probabilities and,
             by default, the posterior.
         posterior : xr.DataArray, optional
             Defaults to the posterior over position summed over the states that
-            have a position (Local and No-Spike excluded).
+            have a position (Local and No-Spike excluded). Over every place
+            bin of ``env`` or over those on the track, labelled by their bin
+            centers.
         spike_times : list[np.ndarray], optional
             Spike times for each neuron.
         head_dir : np.ndarray, shape (n_time_position,), optional
@@ -616,6 +622,7 @@ if sortingview_available():
         ]
         if posterior is None:
             posterior = get_position_posterior(results.acausal_posterior)
+        posterior = _on_environment_grid(posterior, env)
         place_bin_size = (
             posterior.x_position.values[1] - posterior.x_position.values[0],
             posterior.y_position.values[1] - posterior.y_position.values[0],

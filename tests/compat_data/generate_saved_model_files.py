@@ -32,6 +32,7 @@ import xarray as xr
 from track_linearization import make_track_graph
 
 import non_local_detector as nld
+from non_local_detector.analysis import to_full_grid
 from non_local_detector.environment import Environment
 from non_local_detector.model_format import FORMAT_VERSION
 
@@ -71,7 +72,11 @@ def recording(inputs: dict, clusterless: bool) -> tuple[np.ndarray, dict]:
 
 
 def decode(detector, inputs: dict, position: np.ndarray, spikes: dict) -> np.ndarray:
-    """Acausal posterior of the whole recording, shape (n_time_bins, n_state_bins)."""
+    """Acausal posterior of the whole recording, shape (n_time_bins, n_state_bins).
+
+    Over every place bin, NaN off the track, the layout of the references
+    saved with format version 1.
+    """
     time = inputs["time"]
     edges = detector.calculate_time_edges(np.array([time[0], time[-1]]), trim=True)
     keep = [(t >= edges[0]) & (t < edges[-1]) for t in spikes["spike_times"]]
@@ -82,7 +87,7 @@ def decode(detector, inputs: dict, position: np.ndarray, spikes: dict) -> np.nda
     results = detector.predict(
         **in_range, time_edges=edges, position_time=time, position=position
     )
-    return np.asarray(results.acausal_posterior.values)
+    return np.asarray(to_full_grid(results.acausal_posterior, detector).values)
 
 
 def main(compat_data: Path) -> None:

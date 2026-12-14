@@ -335,9 +335,11 @@ def test_structured_local_kernel_and_holes_match_dense(
     np.testing.assert_allclose(
         result.acausal_posterior, reference.acausal_posterior, rtol=1e-6, atol=1e-6
     )
-    assert np.isnan(
-        result.acausal_posterior[:, ~model.is_track_interior_state_bins_]
-    ).all()
+    # Neither result has a bin for the holes.
+    interior = model.is_track_interior_state_bins_
+    assert not interior.all()
+    assert result.sizes["state_bins"] == interior.sum()
+    assert not np.isnan(result.acausal_posterior).any()
 
 
 def test_structured_fit_avoids_all_pairs_graph_and_dense_gaussian(

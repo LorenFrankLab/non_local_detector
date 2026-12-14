@@ -271,6 +271,8 @@ def test_movie_refuses_a_time_slice_that_selects_no_rows(monkeypatch, time_slice
 
 def test_movie_posterior_has_no_false_peak_at_last_bin():
     """Local's mass must not be placed on the last x/y bin of the movie posterior."""
+    from types import SimpleNamespace
+
     import pandas as pd
     import xarray as xr
 
@@ -291,9 +293,9 @@ def test_movie_posterior_has_no_false_peak_at_last_bin():
             )
         }
     )
-    interior = np.ones((3, 2), dtype=bool)
+    environment = SimpleNamespace(is_track_interior_=np.ones((3, 2), dtype=bool))
 
-    posterior = _spatial_posterior_for_movie(results, slice(0, 2), interior)
+    posterior = _spatial_posterior_for_movie(results, slice(0, 2), environment)
 
     np.testing.assert_allclose(posterior.values, 0.02)
 

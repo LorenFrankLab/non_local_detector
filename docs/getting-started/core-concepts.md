@@ -154,7 +154,8 @@ or `time_edges_from_centers(position_time)`. Detector bins must be uniform and
 - `predict(spike_times, time_edges=..., ...)` decodes. It returns an
   [xarray](https://docs.xarray.dev) `Dataset` with
   `acausal_posterior` (`(n_time, n_state_bins)`: the probability of each state
-  and position given all the spikes) and `acausal_state_probabilities`
+  and position given all the spikes, at the position bins on the track
+  interior) and `acausal_state_probabilities`
   (`(n_time, n_states)`; `(n_time,)` for single-state models such as
   decoders). Ask for more with `return_outputs`, e.g. `"filter"` for the
   causal (past-only) estimates or `"log_likelihood"`. Every dimension,

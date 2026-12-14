@@ -35,7 +35,7 @@ from scipy.signal import lfilter
 from track_linearization import get_linearized_position, make_circular_track
 
 from non_local_detector import Environment, RandomWalk, SortedSpikesDecoder
-from non_local_detector.analysis import maximum_a_posteriori_estimate
+from non_local_detector.analysis import maximum_a_posteriori_estimate, to_full_grid
 from non_local_detector.simulate import simulate_poisson_spikes
 
 # JAX warns "Some donated buffers were not usable" when it cannot reuse the
@@ -304,8 +304,13 @@ print(results)
 #   over position. Models with Local or No-Spike states need
 #   `non_local_detector.analysis.get_spatial_posterior` instead.
 #
-# Only interior position bins appear in `state_bins`. The full posterior is
-# `n_time × n_position_bins` float32 numbers, and `n_chunks` does not change
+# `state_bins` lists only the bins the model computes, those on the track
+# interior, so the posterior holds no padding for the rest of the grid.
+# Every bin of this track is on it. The `place_bin_ind` coordinate gives
+# each bin's row in the environment's grid, and
+# `non_local_detector.analysis.to_full_grid` pads results to every bin of the
+# grid when a plot needs one (used for the 2-D box below). The posterior is
+# `n_time × n_interior_bins` float32 numbers, and `n_chunks` does not change
 # that:
 
 # %%
@@ -753,7 +758,19 @@ box_time_edges = box_decoder.calculate_time_edges([0.0, box_duration])
 box_results = box_decoder.predict(
     box_spike_times, time_edges=box_time_edges, n_chunks=4
 )
-box_posterior = box_results.acausal_posterior.unstack("state_bins").sum("state")
+print(
+    f"{box_results.sizes['state_bins']} bins on the track, of "
+    f"{box_decoder.environments_[0].place_bin_centers_.shape[0]} in the grid"
+)
+# The grid has a margin of bins around the box, off the track, which the
+# results leave out. `to_full_grid` pads them to every bin of the grid (NaN
+# off the track, 0 once summed over the one state), to compare with arrays
+# over the grid.
+box_posterior = (
+    to_full_grid(box_results.acausal_posterior, box_decoder)
+    .unstack("state_bins")
+    .sum("state")
+)
 print(f"posterior over position: {dict(box_posterior.sizes)}")
 
 # %% [markdown]

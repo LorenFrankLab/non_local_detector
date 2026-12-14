@@ -25,6 +25,10 @@ import xarray as xr
 
 import non_local_detector
 from non_local_detector._position_dims import get_position_dim_names
+from non_local_detector._state_bins import (
+    STATE_BINS_LAYOUT_ATTR,
+    TRACK_INTERIOR_LAYOUT,
+)
 from non_local_detector.checkpointed_inference import (
     CheckpointedResult,
     default_chunk_size,
@@ -434,6 +438,7 @@ class _CheckpointedPredictionMixin:
             "time_units": "seconds",
             "time_bin_convention": "left_closed_right_open_final_closed",
             "conditioning": "whole_recording",
+            STATE_BINS_LAYOUT_ATTR: TRACK_INTERIOR_LAYOUT,
             "_native_metadata": metadata,
             "recording_rows": len(centers),
             "transition_representation": state_space.transition_representation,
