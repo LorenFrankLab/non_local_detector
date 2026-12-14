@@ -273,7 +273,7 @@ ripple = results.acausal_posterior.sel(time=slice(120.0, 120.5)).values
 iterations of a 2-D clusterless model (300,000 time bins × 2,348 computed
 state bins, second run in the process) took 55.9 s in memory, 52.9 s with a
 `result_path` on a local disk (10.7 GiB peak host memory; the 2.3 GB store
-took 1.4 s to write) and 91.6 s with a `result_path` on a network file system.
+took 1.4 s to write) and 89.2 s with a `result_path` on a network file system.
 Write the store to a local disk and copy it afterwards if it has to live on a
 network one.
 
@@ -288,8 +288,16 @@ each E-step. The default `"auto"` with a `result_path` uses the structured
 operator when the transitions have one: 4.2 s there, the same as structured EM
 in memory. At 400,000 bins, where each time bins × state bins array is
 0.3 GiB, peak host memory was 3.9 GiB in memory, 1.8 GiB with a `result_path`
-and its kept rows, and 1.0 GiB with `replay_cache_bytes=0`. The dense route was
-not timed on a GPU.
+and its kept rows, and 1.0 GiB with `replay_cache_bytes=0`.
+
+On a GPU the order of the two store routes is the other way round for a small
+state space. On an A100, 3 EM iterations of a recording on its 1-D track
+(709,321 time bins, 514 state bins, second run in the process) took 86 to 90 s
+with dense EM in memory (8.3 GiB of host and 9.3 GiB of device memory), 107 to
+112 s with dense EM and a `result_path` (4.7 and 3.5 GiB), and 173 to 177 s
+with `"auto"` and a `result_path`, which runs the structured operator. With a
+few hundred state bins on a GPU, pass `transition_representation="dense"`
+with the `result_path`.
 
 **Reading a store back within a memory budget.** `load_results(result_path)`
 (or the returned results) reads the spatial variables lazily, one store chunk
