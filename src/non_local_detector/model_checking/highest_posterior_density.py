@@ -194,10 +194,16 @@ def get_HPD_spatial_coverage(
     1D, an area in 2D, a volume in 3D, and so on). Each position coordinate must
     be strictly increasing (so the first difference is a valid bin width); a
     non-monotonic or descending coordinate, or a degenerate single-bin axis,
-    raises a ``ValueError``. A multidimensional posterior over the bins on the
-    track lacks the rows and columns that are wholly off it, which leaves gaps
-    of several bin widths in its coordinates: the smallest difference is then
-    the bin width. Pass ``bin_width`` to integrate exact per-bin widths
+    raises a ``ValueError``. A posterior over the bins on the track has gaps of
+    several bin widths in its coordinates. In one dimension the bin width is
+    then the distance between the first two bins that are neighbours in the
+    environment's grid (by their ``place_bin_ind``), and a ``ValueError`` is
+    raised when no two are. In more dimensions, where the posterior lacks the
+    rows and columns that are wholly off the track, it is the smallest
+    difference along each dimension, which is the bin width unless no two
+    neighbouring rows of the grid both hold a bin on the track; pad such a
+    posterior first with ``non_local_detector.analysis.to_full_grid``. Pass
+    ``bin_width`` to integrate exact per-bin widths
     instead (1D only); the widths cannot be recovered from the bin centers alone
     when the spacing is non-uniform.
 
@@ -295,8 +301,25 @@ def get_HPD_spatial_coverage(
                 "explicit bin_width for a 1D non-uniform grid."
             )
             raise ValueError(msg)
-        # The bins on the track of a uniform grid can lack whole rows.
-        is_uniform = len(position_dims) == 1 or np.allclose(diffs, diffs[0])
-        bin_measure *= float(diffs[0] if is_uniform else diffs.min())
+        if len(position_dims) > 1:
+            # The bins on the track of a uniform grid can lack whole rows.
+            bin_measure *= float(diffs.min())
+        elif PLACE_BIN_COORD in posterior.coords:
+            # Bins on the track can lie either side of a gap: the width is the
+            # distance between two that are neighbours in the full grid.
+            place_bins = np.asarray(posterior[PLACE_BIN_COORD].values)
+            neighbours = np.flatnonzero(
+                (np.diff(place_bins) == 1) & (place_bins[:-1] >= 0)
+            )
+            if not neighbours.size:
+                msg = (
+                    f"no two bins of '{dim}' are neighbours in the environment's "
+                    "grid, so the bin width cannot be inferred from their "
+                    "positions. Pass an explicit bin_width."
+                )
+                raise ValueError(msg)
+            bin_measure *= float(diffs[neighbours[0]])
+        else:
+            bin_measure *= float(diffs[0])
     measure = (isin_hpd * bin_measure).sum(position_dims).values
     return np.where(np.isnan(cast(np.ndarray, hpd_threshold)), np.nan, measure)

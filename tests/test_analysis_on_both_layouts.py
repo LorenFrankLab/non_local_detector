@@ -386,6 +386,43 @@ def test_hpd_coverage_of_a_grid_with_missing_columns_is_the_same(decodes, case):
     )
 
 
+def _track_posterior(place_bins):
+    """One time bin over the given place bins of a track of 1 cm bins."""
+    place_bins = np.asarray(place_bins)
+    probability = np.array([0.1, 0.4, 0.3, 0.1, 0.05, 0.05])[: len(place_bins)]
+    return xr.DataArray(
+        probability[np.newaxis],
+        dims=("time", "position"),
+        coords={
+            "time": [0.0],
+            "position": place_bins + 0.5,
+            "place_bin_ind": ("position", place_bins),
+        },
+    )
+
+
+def test_hpd_coverage_does_not_take_a_gap_for_the_bin_width():
+    """The first bin on the track is followed by two bins off it, so the
+    first two positions are three bin widths apart. Two bins are in the
+    region, each 1 cm wide."""
+    posterior = _track_posterior([0, 3, 4, 5, 6, 7])
+
+    coverage = get_HPD_spatial_coverage(posterior, np.array([0.25]))
+
+    np.testing.assert_array_equal(coverage, [2.0])
+
+
+def test_hpd_coverage_without_neighbouring_bins_needs_the_bin_width():
+    posterior = _track_posterior([0, 3, 6])
+
+    with pytest.raises(ValueError, match="bin_width"):
+        get_HPD_spatial_coverage(posterior, np.array([0.25]))
+    np.testing.assert_array_equal(
+        get_HPD_spatial_coverage(posterior, np.array([0.25]), bin_width=np.ones(3)),
+        [2.0],
+    )
+
+
 def test_state_probabilities_from_the_posterior_are_the_same(decodes):
     from non_local_detector.models.cont_frag_model import (
         _state_probabilities_from_results,
