@@ -1167,21 +1167,15 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     np.testing.assert_allclose(mass, expected_mass, rtol=1e-12)
 
 
-@pytest.mark.parametrize(
-    ("use_geometry", "covariance_rank", "tail_df"),
-    [(False, None, None), (True, 3, None), (True, 3, 8.0)],
-)
-def test_device_position_free_responsibilities_match_the_host(
-    use_geometry, covariance_rank, tail_df, monkeypatch
-):
-    """The accelerator's float64 position-free responsibilities (iteration 0)
-    are the host's up to float64 rounding: full support, local supports with
-    a factor-analysis rank, and heavy tails."""
-    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+def _small_probe_mixture(*, use_geometry=True, covariance_rank=3, tail_df=None):
+    """A short dense-probe recording's marks and their initial 6-component mixture."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _initialize_probe_mixture,
+    )
 
     rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=12.0, seed=2)
     marks = rec["spike_waveform_features"][0]
-    mixture = cpm._initialize_probe_mixture(
+    mixture = _initialize_probe_mixture(
         marks,
         np.ones(len(marks)),
         contact_positions=rec["contact_positions"][0] if use_geometry else None,
@@ -1197,6 +1191,24 @@ def test_device_position_free_responsibilities_match_the_host(
         mark_tol=1e-4,
         mark_random_state=0,
         tail_df=tail_df,
+    )
+    return marks, mixture
+
+
+@pytest.mark.parametrize(
+    ("use_geometry", "covariance_rank", "tail_df"),
+    [(False, None, None), (True, 3, None), (True, 3, 8.0)],
+)
+def test_device_position_free_responsibilities_match_the_host(
+    use_geometry, covariance_rank, tail_df, monkeypatch
+):
+    """The accelerator's float64 position-free responsibilities (iteration 0)
+    are the host's up to float64 rounding: full support, local supports with
+    a factor-analysis rank, and heavy tails."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    marks, mixture = _small_probe_mixture(
+        use_geometry=use_geometry, covariance_rank=covariance_rank, tail_df=tail_df
     )
     whitened = mixture.whiten_marks(marks)
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
@@ -1233,24 +1245,7 @@ def test_device_position_free_responsibilities_share_kernels_across_spike_counts
     if block is not None:
         monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", block)
 
-    rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=12.0, seed=2)
-    marks = rec["spike_waveform_features"][0]
-    mixture = cpm._initialize_probe_mixture(
-        marks,
-        np.ones(len(marks)),
-        contact_positions=rec["contact_positions"][0],
-        noise_covariance=None,
-        neighborhood_radius=None,
-        max_local_channels=8,
-        covariance_rank=3,
-        n_mark_components=6,
-        mark_weight_concentration=None,
-        mark_reg_covar=1.0,
-        mark_fit_max_spikes=20_000,
-        mark_max_iter=100,
-        mark_tol=1e-4,
-        mark_random_state=0,
-    )
+    marks, mixture = _small_probe_mixture()
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
     log_rate = np.log(12.0)
     assert len(marks) >= max(spike_counts)
