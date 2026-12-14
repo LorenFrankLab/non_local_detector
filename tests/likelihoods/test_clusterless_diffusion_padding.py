@@ -85,17 +85,52 @@ def _fit_encoding(recording, **kwargs):
     )
 
 
-def test_the_fitted_model_does_not_depend_on_the_memory_budget(encoding_recording):
+@pytest.fixture
+def padded_tile_widths(monkeypatch):
+    """The padded width of each kernel tile requested while the test runs."""
+    widths: list[int] = []
+    pad_sources = clusterless_diffusion._pad_sources
+
+    def recording_pad_sources(sources, n_padded):
+        widths.append(int(n_padded))
+        return pad_sources(sources, n_padded)
+
+    monkeypatch.setattr(clusterless_diffusion, "_pad_sources", recording_pad_sources)
+    return widths
+
+
+def test_the_fit_tile_is_no_wider_than_the_grid(encoding_recording, padded_tile_widths):
+    """With a memory budget that allows more kernel columns than the grid has
+    bins, the fit and the ground intensity compute at most one column per bin."""
+    encoding = _fit_encoding(encoding_recording)
+    clusterless_diffusion.electrode_ground_intensity(
+        encoding, 0, encoding_recording[2].place_bin_centers_
+    )
+    n_bins = encoding["occupancy"].shape[0]
+    budget_tile = _source_tile_size(
+        encoding["memory_budget"], n_bins, encoding["resolved_rank"]
+    )
+    assert budget_tile > n_bins
+    # One tile for the fit's fields and one for the electrode's field.
+    assert len(padded_tile_widths) == 2
+    assert max(padded_tile_widths) <= n_bins
+
+
+def test_the_fitted_model_does_not_depend_on_the_memory_budget(
+    encoding_recording, padded_tile_widths
+):
     """Diffusing the fit's fields in many small kernel tiles gives the same model,
     and the same per-electrode ground intensity, as the default budget."""
     default = _fit_encoding(encoding_recording)
     n_bins = default["occupancy"].shape[0]
     small_budget = 2 * 4 * 4 * (3 * n_bins + default["resolved_rank"])
-    # The visited bins span several of the small budget's tiles.
-    assert 4 * _source_tile_size(small_budget, n_bins, default["resolved_rank"]) < (
-        np.count_nonzero(default["occupancy"])
-    )
+    padded_tile_widths.clear()
     small = _fit_encoding(encoding_recording, memory_budget=small_budget)
+    # The small budget streams the fit's fields in several tiles.
+    assert len(padded_tile_widths) > 4
+    assert set(padded_tile_widths) == {
+        _source_tile_size(small_budget, n_bins, default["resolved_rank"])
+    }
 
     for key in ("occupancy", "summed_ground_process_intensity"):
         assert np.all(np.isfinite(default[key])), key
@@ -105,6 +140,8 @@ def test_the_fitted_model_does_not_depend_on_the_memory_budget(encoding_recordin
         default_intensity = clusterless_diffusion.electrode_ground_intensity(
             default, electrode, bin_centers
         )
+        assert np.all(np.isfinite(default_intensity)), f"electrode {electrode}"
+        assert default_intensity.max() > 0, f"electrode {electrode}"
         # The float32 kernel rounds relative to its peak, so the near-zero
         # intensity far from an electrode's few spikes is compared on the scale
         # of the largest intensity.
