@@ -750,3 +750,136 @@ Wall time was 06:29–08:06 PST. The jobs ran on idle cores under `nice -n 19 io
 - Scripts: `scripts/cfdec2.py`, `gatelib2.py`, `revverdict.py`, `run_rev_smoke.sh`, `run_rev.sh`, `run_score_rev.sh`, `run_after_rev.sh`.
 - Outputs: `out/rev_verdict.md`, `out/rev_dev.json`, `rev_dev_content.json`, `rev_conf.json`, `rev_conf_content.json`.
 - Drill: `diag/spkdiag2.py`, `drill2.py`, `run_drill2.sh`; outputs `diag/out/spk2_rs64_f{0,2}_alt_AB.npz` and `drill2.json`.
+
+## Gated failure term, six-session test
+
+User approval 2026-12-14 11:13 EST (the last line of `learned/STUDY.md`). CPU only, stored fits, no refits, no package change. This was the last per-spike attempt. **This is a development test:** all six sessions had been seen before.
+
+### Verdict: FAIL, so the per-spike route is parked
+
+- **cig99_e01_k4 (PRIMARY, α = 0.99): FAIL.**
+  - 4 of 6 sessions pass every criterion (RS58, SFA03, Jacob, BraveLu). The rule needed 5.
+  - No harm failure anywhere and no clean-floor hit.
+  - RS64 and RN2 fail only the 50% cut of (a):
+    - RS64: probe 49.9%, kde6 47.6%.
+    - RN2: probe 49.9%, kde6 49.5%.
+- **cig999_e01_k4 (secondary, α = 0.999): FAIL.** Also 4 of 6 with no harm failure. RS64 fails on kde6 (48.2%; probe passes at 50.3%) and RN2 fails on both judges (49.9%, 49.5%).
+
+The gate does what it was built to do:
+- It removes the RS64 line-noise harm. RS64 line_70 is now +0.1 / +0.1 ID_run and +0.9 / +0.9 RA_all, against ci's −6.4 / −8.0 and −7.5 / −9.0.
+- It keeps all of ci's dead-contact protection (99–100% of ci's dead_noise_1 gain in every cell).
+
+What fails is that protection itself. On RS64 and RN2, ci_e01_k4 already sat just below the 50% cut in the confirmation (RS64 kde6 48.3%; RN2 49.9% / 49.4%). The gated arm reproduces those values. (a) was not relaxed.
+
+### Arm (frozen in `GATED_RULE.md`, FREEZE.txt "GATED FREEZE", 2026-12-14 08:24:03 PST, before any gated decode)
+
+- **Gated branch:** p_c^gate(m|k) = p_c(m|k) · 1[D²_{c,k}(m) ≤ q_c] / α, where:
+  - D² is the Mahalanobis distance in the kept subspace under component k's projected Gaussian;
+  - q_c = chi2.ppf(α, r_c), with r_c from 2 to 16 over all cached candidates.
+- **Exactly proper.** Under the branch, the kept dims are exactly Gaussian, so D² is χ²(r_c) and the truncated branch has mass α. The removed-dims factor g_c integrates to 1 on its own.
+- **Unchanged from ci_e01_k4:** ε = 0.01, κ = 4, τ = 0.01, the candidates, ε/C_e, and the reference branch q_ε.
+  - The reference branch is position-free, and its kept factor is a Student-t product, for which the χ² constant would not be exact.
+- **Hard indicator, effects named in the rule:**
+  - The density is discontinuous in m. Nothing here differentiates with respect to marks, and log f_k stays finite.
+  - Heavy-tailed real spikes are turned away more often than 1 − α; this is measured below.
+  - The gate acts per component.
+  - No soft gate was substituted.
+- **Gates** (RS58 f0 AB and RS64 f2 AB; α 0.99 at ε 0 and 0.01; α 0.999 at ε 0.01):
+  - ε = 0: paired and Local decodes match bit for bit.
+  - G-trunc, 8 branch/component cases per gate: coverage within 6.1e-4 of α (MC SE 2.2e-4). The importance-sampled integral is within 0.47% of 1 (MC SE 0.2%, max z 2.3).
+  - The gated function with the gate off equals cfm.py exactly (0.0).
+  - ε = 0.01 per-spike decomposition within 1.3e-4; No-Spike within 1.1e-4; all values finite.
+
+### Per-session result, primary cig99 (ID_run dead_noise_1, nats/s; cut = gain / default loss)
+
+| session | judge | default loss | cig99 gain [95%] | cut | ci | cif | cih |
+|---|---|---|---|---|---|---|---|
+| RS58 | probe | 242.2 | +196.1 [+144.4, +248.7] | 81% | +197.1 | +116.6 | +173.9 |
+| RS58 | kde6 | 351.0 | +286.5 [+212.4, +364.1] | 82% | +288.0 | +165.7 | +244.6 |
+| SFA03 | probe | 60.8 | +41.4 [+29.1, +53.8] | 68% | +41.4 | +28.0 | +38.2 |
+| SFA03 | kde6 | 71.1 | +47.7 [+30.3, +66.7] | 67% | +48.0 | +35.7 | +44.9 |
+| RS64 | probe | 111.8 | +55.8 [+48.7, +63.0] | **49.9%** | +56.2 | +29.0 | +48.4 |
+| RS64 | kde6 | 88.9 | +42.3 [+36.5, +48.2] | **47.6%** | +42.9 | +41.9 | +43.5 |
+| Jacob | probe | 13.9 | +9.7 [+7.5, +11.8] | 70% | +9.7 | +8.2 | +9.6 |
+| Jacob | kde6 | 14.7 | +9.6 [+7.5, +11.8] | 65% | +9.6 | +8.2 | +9.3 |
+| BraveLu | probe | 402.9 | +277.2 [+222.2, +331.8] | 69% | +277.9 | +94.1 | +238.3 |
+| BraveLu | kde6 | 388.1 | +277.5 [+222.5, +331.9] | 72% | +278.2 | +94.4 | +238.7 |
+| RN2 | probe | 135.0 | +67.4 [+57.4, +78.4] | **49.9%** | +67.3 | +50.0 | +61.4 |
+| RN2 | kde6 | 108.8 | +53.9 [+44.8, +62.6] | **49.5%** | +53.7 | +37.7 | +47.3 |
+
+- **Harm (d):** passes on all six sessions.
+  - Drift and line gains equal ci's to within about 1 nats/s everywhere except RS64 line_70, where cig99 has no harm.
+  - For example, SFA03 drift_10 is +4.7 / +6.0 against ci's +4.8 / +6.4. Flattening (cif) had given that up (−1.2 / −4.1).
+- **Clean cost (b):** within ±0.6 nats/s everywhere; no interval lies below −1. The lowest is RN2 probe ID_run −0.2 [−0.6, +0.0].
+- **Content (c):** passes on every session.
+
+### Descriptive (not in the verdict)
+
+**RS64 by fold** (bgscore on one fold at a time; line_70 ID_run / RA_all):
+
+| fold | judge | cig99 | ci | cif |
+|---|---|---|---|---|
+| 0 | probe | +0.2 / +0.9 | +0.2 / −0.4 | −1.6 / −2.9 |
+| 0 | kde6 | +0.3 / +0.7 | −1.6 / −2.5 | −6.6 / −7.5 |
+| 2 | probe | +0.1 / +0.9 | −13.0 / −14.5 | +0.5 / −0.0 |
+| 2 | kde6 | −0.0 / +1.0 | −14.3 / −15.4 | +1.9 / +3.1 |
+
+- Under cig99, no harm is left in either fold.
+- These measurements also settle the earlier open question: **cif's leftover RS64 harm sat in fold 0** (kde6 −6.6 / −7.5). That fits the drill, which found cif losing 7.2 nats/s on fold 0 stream 6.
+
+**Turn-away fractions** (`diag/gatefrac.py`; fold 0 alt_AB, fit seed 0; RS64 also fold 2). "Turned away" means the gate keeps less than half of a spike's ci failure mass. Columns marked "ci wins" are restricted to spikes where ci's failure branch takes over half the spike.
+
+| session | injected line spikes on line shanks | of those, ci wins | dead-contact spikes (dead_noise_1) | of those, ci wins | clean, ci wins |
+|---|---|---|---|---|---|
+| RS58 | 0.0% | 0.0% (n = 95) | 0.4% | 0.2% | 1.8% |
+| SFA03 | 2.7% | 3.7% (36% of injected) | 0.2% | 0.2% | 1.1% |
+| RS64 f0 | 33.1% | **98.3%** (33% of injected) | 0.7% | 0.8% | 10.4% |
+| RS64 f2 | 33.3% | **98.0%** (30% of injected) | 0.7% | 0.5% | 7.7% |
+| Jacob | 0.2% | 1.5% | 0.7% | 1.1% | 5.8% |
+| BraveLu | 0.4% | 0.2% | 0.2% | 0.1% | 2.6% |
+| RN2 | 0.05% | 0.3% | 0.3% | 0.5% | 9.6% |
+
+- At α = 0.999, the "ci wins" line fractions on RS64 are 94.7% (f0) and 97.1% (f2); the dead-contact "ci wins" fractions are 0.0–0.3% everywhere.
+- Only 0.2–10% of clean spikes are ones the ci branch wins (a few hundred to 1 253 per session), and that branch carries ε = 0.01.
+- Real spikes on line shanks are turned away 0.1–0.5% of the time.
+- So the gate separates the two cases almost completely:
+  - On RS64 it removes the artifacts the ci branch was taking.
+  - It almost never touches dead-contact spikes.
+- SFA03's injected spikes enter the ci branch just as often (36%), but their kept dims still fit, and they did no harm under ci.
+
+**RS64 drill** (`diag/drill3.py`; model 2 = cig99).
+- **Fold 2 alt_AB stream 4** (11 297 injected running spikes):
+  - Median per-spike evidence for the true bin: 0.00, against ci −0.56 and default 0.00.
+  - Total against default: −0.06 nats/s (ci −32.8).
+  - Non-local MAP within 10 cm of the k22 / k46 peaks: 6.6% (default 6.4%, ci 19.2%). Also more than 20 cm from the animal: 3.4% (3.3%, 14.8%).
+  - Non-local mass while running: 0.475 (default 0.477).
+  - **The injected spikes no longer pull the MAP toward the sharply tuned fields; the decode matches the default.**
+- **Fold 0 stream 6 control:**
+  - Total −0.04 nats/s (ci −0.3, cif −7.2).
+  - MAP near the k21 / k40 peaks: 18.6% (default 19.1%).
+
+**noisy4_1.** cig99 equals ci within 1.1 nats/s on every cell. As a share of the oracle gain that is 9–58%, the same as ci (for example RS58 14% / 17%, RN2 10% / 9%). The gate does not help with four-contact noise.
+
+### What this leaves
+
+- The gate fixes the one harm the per-spike term had.
+- It does not lift ci's dead-contact protection above the frozen 50% cut on RS64 and RN2: both sit within 2.4 points below it.
+- Per the approval, the per-spike route is parked here and the work turns to detection plus marginalisation. On these two sessions the oracle itself recovers 60–70% of the loss, and cig99 reaches 68–84% of the oracle's gain.
+
+### Resources (this section)
+
+Reserved core-hours, at 4 threads × wall:
+- 56 gated decodes: 42.9
+- gates and smoke: 0.67
+- scoring, including the RS64 per-fold runs: 0.13
+- drill and turn-away diagnostics: 1.93
+- **Total: about 45.6 core-h, under the 60 cap. GPU-h: 0.**
+
+Wall time was 08:18–10:42 PST. The jobs ran on six lanes of 4 idle cores each under `nice -n 19 ionice -c3`. Every job finished, with no failures. Two turn-away runs (Jacob f0 and RS64 f2) ran before the decodes finished; both are descriptive and read no gated decode.
+
+### Files (same breeze folder)
+
+- Rule: `GATED_RULE.md`, with FREEZE.txt "GATED FREEZE".
+- Scripts: `scripts/cfg.py` (the gated branch), `cfdec3.py` and `gatelib3.py` (generated by `mk_cfdec3.py`), `gatedverdict.py` (generated by `mk_gverdict.py`), `run_gated_smoke.sh`, `run_gated.sh`, `run_score_gated.sh`, `run_after_gated.sh`.
+- Outputs: `out/gated_verdict.md`, `out/gated_{dev,conf}{,_content}.json`, `out/gated_rs64_f{0,2}.json`, `out/gates/*cig*.json`.
+- Diagnostics: `diag/gatefrac.py`, `spkdiag3.py`, `drill3.py` (generated by `mk_diag3.py`), `run_gdiag.sh`, `gextract.py`; outputs `diag/out/gatefrac_*_alt_AB.json`, `spk3_rs64_f{0,2}_alt_AB.npz`, `drill3.json`.
