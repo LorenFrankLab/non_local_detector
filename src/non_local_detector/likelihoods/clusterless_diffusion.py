@@ -121,6 +121,7 @@ from non_local_detector.likelihoods.common import (
     validate_finite,
     validate_population_lengths,
     validate_positive_int,
+    validate_spike_feature_population,
     weighted_mean_rate,
     zero_if_neginf,
 )
@@ -409,6 +410,7 @@ def fit_clusterless_diffusion_encoding_model(
     position_time = as_array(position_time)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
+    validate_spike_feature_population(spike_times, spike_waveform_features)
     support, weights, exposure_weights, position = prepare_encoding_support(
         position_time,
         position,
@@ -745,7 +747,8 @@ def _source_tile_size(memory_budget: int, n_bins: int, rank: int) -> int:
     """Return the kernel columns per tile.
 
     A tile and its spectral temporaries fit half of ``memory_budget``. The
-    count is a power of two, for shared compiled kernels.
+    count is a power of two, for shared compiled kernels. It is the budget's
+    bound only: callers cap it at the number of columns they have.
     """
     raw = max(memory_budget // (2 * _WORKING_ITEMSIZE * (3 * n_bins + rank)), 1)
     return power_of_two_below(raw)
@@ -770,7 +773,11 @@ def _diffuse_fields(
     fields = np.asarray(fields, dtype=np.float64)
     sources = np.flatnonzero(np.any(fields != 0, axis=1))
     out = np.zeros(fields.shape)
-    tile = _source_tile_size(memory_budget, fields.shape[0], int(eigvecs.shape[1]))
+    # At most one column per bin: a tile wider than the grid only adds padding
+    # columns. The tile does not depend on the number of sources, so every call
+    # on a grid shares one compiled shape.
+    n_bins = fields.shape[0]
+    tile = min(n_bins, _source_tile_size(memory_budget, n_bins, int(eigvecs.shape[1])))
     for start in range(0, sources.size, tile):
         chunk = sources[start : start + tile]
         columns = np.asarray(
