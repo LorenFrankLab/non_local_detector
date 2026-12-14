@@ -102,9 +102,10 @@ def padded_tile_widths(monkeypatch):
 def test_the_fit_tile_is_no_wider_than_the_grid(encoding_recording, padded_tile_widths):
     """With a memory budget that allows more kernel columns than the grid has
     bins, the fit and the ground intensity compute at most one column per bin."""
+    _, _, env, _, _ = encoding_recording
     encoding = _fit_encoding(encoding_recording)
     clusterless_diffusion.electrode_ground_intensity(
-        encoding, 0, encoding_recording[2].place_bin_centers_
+        encoding, 0, env.place_bin_centers_
     )
     n_bins = encoding["occupancy"].shape[0]
     budget_tile = _source_tile_size(
@@ -135,8 +136,9 @@ def test_the_fitted_model_does_not_depend_on_the_memory_budget(
     for key in ("occupancy", "summed_ground_process_intensity"):
         assert np.all(np.isfinite(default[key])), key
         np.testing.assert_allclose(small[key], default[key], rtol=1e-5, err_msg=key)
-    bin_centers = encoding_recording[2].place_bin_centers_
-    for electrode in range(len(encoding_recording[3])):
+    _, _, env, spike_times, _ = encoding_recording
+    bin_centers = env.place_bin_centers_
+    for electrode in range(len(spike_times)):
         default_intensity = clusterless_diffusion.electrode_ground_intensity(
             default, electrode, bin_centers
         )
@@ -164,10 +166,10 @@ def test_fits_and_ground_intensities_share_one_compiled_kernel(encoding_recordin
     kernel.clear_cache()
     for _ in range(2):
         encoding = _fit_encoding(encoding_recording)
-    bin_centers = encoding_recording[2].place_bin_centers_
-    for electrode in range(len(encoding_recording[3])):
+    _, _, env, spike_times, _ = encoding_recording
+    for electrode in range(len(spike_times)):
         clusterless_diffusion.electrode_ground_intensity(
-            encoding, electrode, bin_centers
+            encoding, electrode, env.place_bin_centers_
         )
     assert kernel._cache_size() == 1
 
