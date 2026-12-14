@@ -83,6 +83,7 @@ from non_local_detector.likelihoods._mark_stationarity import (
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
+    DEFAULT_MARK_FIT_MAX_SPIKES,
     MarkMixture,
     _accelerator_turn,
     _map_in_threads,
@@ -2264,6 +2265,16 @@ def _weighted_full_support_moments(
     return means, covariances
 
 
+def _sum_over_filled_blocks(
+    add_block: Any, n_blocks: int, n_filled: jax.Array, initial: Any
+) -> Any:
+    """Sum over the blocks holding spikes: ``add_block(b, sums)`` for each, from ``initial``."""
+    _, sums = _filled_block_loop(
+        lambda b, sums: ((), add_block(b, sums)), n_blocks, n_filled, initial
+    )
+    return sums
+
+
 def _block_moments(
     marks: jax.Array,
     gamma_at: Any,
@@ -2305,12 +2316,6 @@ def _block_moments(
     dtype = jnp.float32
     n_blocks, _, n_channels = marks.shape
 
-    def over_filled_blocks(add_block: Any, initial: Any) -> Any:
-        _, sums = _filled_block_loop(
-            lambda b, sums: ((), add_block(b, sums)), n_blocks, n_filled, initial
-        )
-        return sums
-
     def first_pass(
         b: jax.Array, carry: tuple[jax.Array, jax.Array]
     ) -> tuple[jax.Array, jax.Array]:
@@ -2321,8 +2326,10 @@ def _block_moments(
             first + jnp.sum(g[:, :, None] * marks[b][:, None, :], axis=0),
         )
 
-    mass, first = over_filled_blocks(
+    mass, first = _sum_over_filled_blocks(
         first_pass,
+        n_blocks,
+        n_filled,
         (
             jnp.zeros(n_components, dtype),
             jnp.zeros((n_components, n_channels), dtype),
@@ -2337,8 +2344,11 @@ def _block_moments(
         weighted = gamma_at(b)[:, :, None] * dev
         return scatter + jnp.sum(weighted[:, :, :, None] * dev[:, :, None, :], axis=0)
 
-    scatter = over_filled_blocks(
-        second_pass, jnp.zeros((n_components, n_channels, n_channels), dtype)
+    scatter = _sum_over_filled_blocks(
+        second_pass,
+        n_blocks,
+        n_filled,
+        jnp.zeros((n_components, n_channels, n_channels), dtype),
     )
     cov = scatter / safe_mass[:, None, None]
     cov = 0.5 * (cov + jnp.swapaxes(cov, 1, 2))
@@ -2347,36 +2357,26 @@ def _block_moments(
 
 
 def _share_weighted(
-    spikes: _SpikeBatch, resp_left: jax.Array, resp_right: jax.Array
-) -> Any:
-    """``gamma_at(b)`` of ``_block_moments``: block ``b``'s share-weighted responsibilities."""
-
-    def gamma(b: jax.Array) -> jax.Array:
-        return (
-            spikes.left_share[b][:, None] * resp_left[b]
-            + spikes.right_share[b][:, None] * resp_right[b]
-        )
-
-    return gamma
-
-
-def _share_weighted_float64(
     share_left: jax.Array,
     share_right: jax.Array,
     resp_left: jax.Array,
     resp_right: jax.Array,
 ) -> Any:
-    """``gamma_at(b)`` of ``_support_block_moments``, in float64.
+    """``gamma_at(b)`` of the E-step's sums: block ``b``'s share-weighted responsibilities.
 
-    Block ``b``'s responsibilities, float32 of shape (n_blocks, block,
-    n_components), weighted by the spikes' float64 shares, shape (n_blocks,
-    block): the host mark M-step's weighted responsibilities.
+    The responsibilities, float32 of shape (n_blocks, block, n_components),
+    and the spikes' shares, shape (n_blocks, block). ``gamma_at(b)`` is block
+    ``b``'s responsibilities weighted by its shares, shape (block,
+    n_components), in the shares' dtype: float32 for ``_block_moments``, and
+    with float64 shares the host mark M-step's weighted responsibilities for
+    ``_support_block_moments``.
     """
+    dtype = share_left.dtype
 
     def gamma(b: jax.Array) -> jax.Array:
-        return share_left[b][:, None] * resp_left[b].astype(jnp.float64) + share_right[
-            b
-        ][:, None] * resp_right[b].astype(jnp.float64)
+        left = share_left[b][:, None] * resp_left[b].astype(dtype)
+        right = share_right[b][:, None] * resp_right[b].astype(dtype)
+        return left + right
 
     return gamma
 
@@ -2426,16 +2426,12 @@ def _support_block_moments(
     n_blocks, _, n_channels = marks.shape
     n_components, c_loc = support_indices.shape
 
-    def over_filled_blocks(add_block: Any, initial: Any) -> Any:
-        _, sums = _filled_block_loop(
-            lambda b, sums: ((), add_block(b, sums)), n_blocks, n_filled, initial
-        )
-        return sums
-
-    first = over_filled_blocks(
+    first = _sum_over_filled_blocks(
         lambda b, first: (
             first + jnp.einsum("bk,bc->kc", gamma_at(b), marks[b], precision=highest)
         ),
+        n_blocks,
+        n_filled,
         jnp.zeros((n_components, n_channels), dtype),
     )
     # As the host: a component's mean on its support is its sum over its mass.
@@ -2454,8 +2450,8 @@ def _support_block_moments(
         # spike's outer products and take longer.
         return scatter + jnp.einsum("bkc,bkd->kcd", weighted, dev, precision=highest)
 
-    scatter = over_filled_blocks(
-        second_pass, jnp.zeros((n_components, c_loc, c_loc), dtype)
+    scatter = _sum_over_filled_blocks(
+        second_pass, n_blocks, n_filled, jnp.zeros((n_components, c_loc, c_loc), dtype)
     )
     return first, scatter
 
@@ -2558,8 +2554,8 @@ class _MarkMoments(NamedTuple):
 def _off_support(mixture: ProbeMarkMixture) -> np.ndarray:
     """1 where a channel is outside a component's support, shape (n_components, n_channels)."""
     off_support = np.ones((mixture.n_components, mixture.n_channels), dtype=np.float64)
-    for k in range(mixture.n_components):
-        off_support[k, mixture.support_indices[k, mixture.support_mask[k]]] = 0.0
+    component = np.nonzero(mixture.support_mask)[0]
+    off_support[component, mixture.support_indices[mixture.support_mask]] = 0.0
     return off_support
 
 
@@ -2592,10 +2588,10 @@ def _mark_moments(
 
     gamma = weights[:, None] * responsibilities  # (N, K)
     comp_mass = np.sum(gamma, axis=0)  # (K,)
-    psi_old = previous.noise_variance
-    inv_std_old = 1.0 / np.sqrt(psi_old)
 
     if tail_df is not None:
+        psi_old = previous.noise_variance
+        inv_std_old = 1.0 / np.sqrt(psi_old)
         log_w_q, scales_q = _tail_scale_quadrature(tail_df)
         log_s_q = np.log(scales_q)
 
@@ -3559,14 +3555,16 @@ def _electrode_e_step(
     if moment_marks is None:
         moments = _block_moments(
             spikes.marks,
-            _share_weighted(spikes, resp_left, resp_right),
+            _share_weighted(
+                spikes.left_share, spikes.right_share, resp_left, resp_right
+            ),
             n_components,
             spikes.n_filled,
         )
     else:
         moments = _support_block_moments(
             moment_marks,
-            _share_weighted_float64(
+            _share_weighted(
                 layout.share_left, layout.share_right, resp_left, resp_right
             ),
             parameters.support_indices[0],
@@ -4132,12 +4130,13 @@ class _EMRun:
         # and the mark M-step runs there too where the device M-step applies
         # to every electrode (either holds for every iteration: the
         # mixtures' supports, ranks and tails do not change).
-        on_accelerator = bool(self.fitted) and _spikes_on_accelerator(self._spikes)
-        self._device_mark_m_step = on_accelerator and all(
-            self._device_m_step_applies(mixture) for mixture in self.fitted
+        self._device_statistics = (
+            bool(self.fitted)
+            and _spikes_on_accelerator(self._spikes)
+            and all(self._device_sums_apply(mixture) for mixture in self.fitted)
         )
-        self._device_statistics = on_accelerator and all(
-            self._device_sums_apply(mixture) for mixture in self.fitted
+        self._device_mark_m_step = self._device_statistics and all(
+            self._device_m_step_applies(mixture) for mixture in self.fitted
         )
         self._moment_marks = [None] * len(self.fitted)
         groups: dict[tuple[Any, ...], list[int]] = {}
@@ -5093,9 +5092,18 @@ def _position_free_responsibilities_device(
     Returns
     -------
     responsibilities : np.ndarray, shape (n_spikes, n_components)
+
+    Notes
+    -----
+    The spikes go through in blocks of ``_POSITION_FREE_BLOCK`` rows, or one
+    block padded to a power of two (``padded_spike_count``) when there are
+    fewer, so electrodes with different spike counts share compiled kernels.
+    Each row is computed independently and the padding rows are dropped.
     """
     n_spikes = len(marks_whitened)
-    block = min(_POSITION_FREE_BLOCK, max(n_spikes, 1))
+    block = padded_spike_count(
+        min(n_spikes, _POSITION_FREE_BLOCK), _POSITION_FREE_BLOCK
+    )
     n_padded = -(-n_spikes // block) * block
     with _accelerator_turn(), _float64_context():
         parameters = [
@@ -5171,7 +5179,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     n_mark_components: int = 64,
     mark_weight_concentration: float | None = None,
     mark_reg_covar: float = DEFAULT_GMM_REG_COVAR,
-    mark_fit_max_spikes: int = 20_000,
+    mark_fit_max_spikes: int = DEFAULT_MARK_FIT_MAX_SPIKES,
     mark_max_iter: int = 500,
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,
