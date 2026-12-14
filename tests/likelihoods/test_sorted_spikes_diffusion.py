@@ -7,6 +7,8 @@ Gaussian KDE. These tests pin the encoding-dict shapes, KDE equivalence on a
 wall-less field, weighted-fit parity and the Poisson likelihood values.
 """
 
+import warnings
+
 import networkx as nx
 import numpy as np
 import pytest
@@ -27,6 +29,7 @@ from non_local_detector.likelihoods.diffusion import (
     heat_kernel_rank,
 )
 from non_local_detector.likelihoods.sorted_spikes_diffusion import (
+    _local_place_field_rates,
     fit_sorted_spikes_diffusion_encoding_model,
     pixellate_interior_fields,
     predict_sorted_spikes_diffusion_log_likelihood,
@@ -1164,6 +1167,91 @@ def test_local_likelihood_is_nan_where_position_is_missing(
     assert is_missing.sum() >= 99
     np.testing.assert_array_equal(np.isnan(ll_gap[:, 0]), is_missing)
     np.testing.assert_array_equal(ll_gap[~is_missing], ll_full[~is_missing])
+
+
+@pytest.fixture(scope="module")
+def grid_away_from_origin():
+    """A 2D open field far from coordinate 0, with positions on its track.
+
+    Returns ``(environment, is_track_interior, positions)``.
+    """
+    rng = np.random.default_rng(0)
+    environment = Environment(
+        place_bin_size=5.0, position_range=((100.0, 150.0), (100.0, 150.0))
+    ).fit_place_grid(
+        rng.uniform(101.0, 149.0, size=(4000, 2)), infer_track_interior=True
+    )
+    positions = rng.uniform(105.0, 145.0, size=(50, 2))
+    return environment, environment.is_track_interior_.ravel(), positions
+
+
+@pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
+@pytest.mark.parametrize("missing_value", [np.nan, np.inf])
+@pytest.mark.parametrize("missing_rows", [slice(10, 20), slice(None)])
+def test_local_rates_do_not_look_up_missing_positions(
+    grid_away_from_origin, local_interpolation, missing_value, missing_rows
+):
+    """A row without a finite position is not looked up on the grid: its rates
+    are NaN and nothing warns, where a placeholder coordinate would be far off
+    the track. Rows with a position get the rates they get on their own."""
+    environment, is_track_interior, positions = grid_away_from_origin
+    place_fields = np.random.default_rng(1).uniform(
+        1.0, 20.0, size=(3, is_track_interior.size)
+    )
+    with_gap = positions.copy()
+    with_gap[missing_rows, 0] = missing_value
+    has_position = np.all(np.isfinite(with_gap), axis=1)
+
+    def rates_at(rows):
+        return np.asarray(
+            _local_place_field_rates(
+                environment,
+                rows,
+                place_fields,
+                is_track_interior,
+                None,
+                local_interpolation,
+            )
+        )
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rates = rates_at(with_gap)
+
+    assert rates.shape == (positions.shape[0], 3)
+    assert np.all(np.isnan(rates[~has_position]))
+    np.testing.assert_array_equal(
+        rates[has_position], rates_at(positions[has_position])
+    )
+
+
+@pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
+def test_local_rates_accept_integer_valued_place_fields(
+    grid_away_from_origin, local_interpolation
+):
+    """Place fields stored as integers give the rates of the same fields stored
+    as floats, with or without a missing position."""
+    environment, is_track_interior, positions = grid_away_from_origin
+    place_fields = np.random.default_rng(1).integers(
+        1, 20, size=(3, is_track_interior.size)
+    )
+    with_gap = positions.copy()
+    with_gap[10:20] = np.nan
+    for rows in (positions, with_gap):
+        integer_rates, float_rates = (
+            np.asarray(
+                _local_place_field_rates(
+                    environment,
+                    rows,
+                    fields,
+                    is_track_interior,
+                    None,
+                    local_interpolation,
+                )
+            )
+            for fields in (place_fields, place_fields.astype(float))
+        )
+        np.testing.assert_array_equal(integer_rates, float_rates)
 
 
 def test_occupancy_spreads_to_uniform_density_across_unequal_bins():
