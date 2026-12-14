@@ -177,6 +177,58 @@ def test_checkpoint_options_do_not_silently_use_dense_prediction(
         model.predict(**predict, inference_mode="checkpointed", output_mode="spatial")
 
 
+@pytest.mark.parametrize("family", ["sorted", "clusterless"])
+@pytest.mark.parametrize("representation", ["dense", "structured"])
+def test_result_path_alone_selects_checkpointed_spatial_prediction(
+    checkpoint_recording, tmp_path, family, representation
+):
+    """A result_path is enough to write the spatial outputs to a store in
+    chunks and read them back lazily: the same store as naming both modes,
+    and the posterior of the prediction held in memory."""
+    model, fit, predict = checkpoint_recording(family)
+    model.fit(**fit, transition_representation=representation)
+    in_memory = model.predict(**predict, return_outputs="filter")
+    stored = model.predict(
+        **predict,
+        result_path=tmp_path / "store",
+        chunk_size=13,
+        return_outputs="filter",
+    )
+    explicit = model.predict(
+        **predict,
+        inference_mode="checkpointed",
+        output_mode="spatial",
+        result_path=tmp_path / "explicit",
+        chunk_size=13,
+        return_outputs="filter",
+    )
+    assert stored.attrs["inference_mode"] == "checkpointed"
+    assert stored.attrs["output_mode"] == "spatial"
+    assert stored.acausal_posterior.variable._in_memory is False
+    assert set(stored.data_vars) == set(in_memory.data_vars)
+    for name in in_memory.data_vars:
+        np.testing.assert_array_equal(stored[name].values, explicit[name].values)
+        np.testing.assert_allclose(
+            stored[name].values, in_memory[name].values, rtol=1e-6, atol=1e-6
+        )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"n_chunks": 2}, {"cache_likelihood": True}, {"inference_mode": "dense"}],
+)
+def test_result_path_rejects_the_options_of_in_memory_prediction(
+    checkpoint_recording, tmp_path, options
+):
+    """An option that only the in-memory driver honors contradicts a store,
+    and is refused before anything is written."""
+    model, fit, predict = checkpoint_recording("sorted")
+    model.fit(**fit)
+    with pytest.raises(ValidationError, match="result_path"):
+        model.predict(**predict, result_path=tmp_path / "store", **options)
+    assert not (tmp_path / "store").exists()
+
+
 @pytest.mark.parametrize("interval", [[1000.0, 1001.0], [0.0, 1e-6]])
 def test_selected_intervals_that_select_no_bins_are_rejected(
     checkpoint_recording, interval

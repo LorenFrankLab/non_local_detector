@@ -108,7 +108,7 @@ def _validate_transition_arguments(
 
 
 def _validate_inference_arguments(
-    inference_mode: InferenceMode,
+    inference_mode: InferenceMode | None,
     output_mode: OutputMode,
     *,
     cache_likelihood: bool,
@@ -118,14 +118,23 @@ def _validate_inference_arguments(
     checkpoint_dir: str | Path | None,
     selected_intervals: np.ndarray | None,
     replay_cache_bytes: int | None = None,
-) -> None:
-    """Reject prediction-mode settings that the chosen inference mode ignores.
+) -> InferenceMode:
+    """Resolve the inference mode and reject settings that it ignores.
+
+    ``inference_mode=None`` is "checkpointed" with a ``result_path``, which
+    only the checkpointed driver writes, and "dense" without one.
+
+    Returns
+    -------
+    inference_mode : {"dense", "checkpointed"}
 
     Raises
     ------
     ValidationError
         If either mode is unknown or an option does not apply to the mode.
     """
+    if inference_mode is None:
+        inference_mode = "dense" if result_path is None else "checkpointed"
     if inference_mode not in get_args(InferenceMode):
         msg = "inference_mode must be dense or checkpointed"
         raise ValidationError(
@@ -141,7 +150,8 @@ def _validate_inference_arguments(
         raise ValidationError(
             msg,
             got=f"cache_likelihood={cache_likelihood}, n_chunks={n_chunks}",
-            hint="Checkpointed prediction never caches the likelihood and sets "
+            hint="Checkpointed prediction, which inference_mode='checkpointed' "
+            "or a result_path selects, never caches the likelihood and sets "
             "its chunk rows with chunk_size.",
         )
     dense_ignored = {
@@ -160,6 +170,7 @@ def _validate_inference_arguments(
             hint="Pass inference_mode='checkpointed', or drop these options for "
             "dense prediction.",
         )
+    return inference_mode
 
 
 def _sample_times(values: ArrayLike) -> np.ndarray:

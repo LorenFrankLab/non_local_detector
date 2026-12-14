@@ -2143,7 +2143,7 @@ class _DetectorBase(
         discrete_transition_covariate_data: pd.DataFrame | dict[str, Any] | None,
         cache_likelihood: bool,
         n_chunks: int,
-        inference_mode: InferenceMode,
+        inference_mode: InferenceMode | None,
         output_mode: OutputMode,
         chunk_size: int | None,
         result_path: str | Path | None,
@@ -2178,7 +2178,7 @@ class _DetectorBase(
         # path accumulates the per-chunk rows instead -- which allocates the
         # same full (n_time, n_state_bins) array, the documented exception to
         # per-chunk allocation.
-        _validate_inference_arguments(
+        inference_mode = _validate_inference_arguments(
             inference_mode,
             output_mode,
             cache_likelihood=cache_likelihood,
@@ -3569,7 +3569,7 @@ class ClusterlessDetector(_DetectorBase):
         discrete_transition_covariate_data: pd.DataFrame | dict[str, Any] | None = None,
         cache_likelihood: bool = False,
         n_chunks: int = 1,
-        inference_mode: InferenceMode = "dense",
+        inference_mode: InferenceMode | None = None,
         output_mode: OutputMode = "spatial",
         chunk_size: int | None = None,
         result_path: str | Path | None = None,
@@ -3625,9 +3625,11 @@ class ClusterlessDetector(_DetectorBase):
         n_chunks : int, optional
             Splits data into chunks for processing, by default 1.
         inference_mode : {"dense", "checkpointed"}, optional
-            By default "dense", the in-memory driver. "checkpointed" stores
-            boundary messages on disk and replays chunks for exact smoothing;
-            it raises ValueError unless n_chunks=1 and cache_likelihood=False.
+            "dense" is the in-memory driver. "checkpointed" stores boundary
+            messages on disk and replays chunks for exact smoothing; it
+            raises ``ValidationError`` unless n_chunks=1 and
+            cache_likelihood=False. By default None, which is "checkpointed"
+            when ``result_path`` is given and "dense" otherwise.
         output_mode : {"compact", "spatial"}, optional
             By default "spatial", the only output dense prediction accepts.
             Checkpointed "compact" returns state probabilities without
@@ -3641,8 +3643,15 @@ class ClusterlessDetector(_DetectorBase):
             one likelihood chunk. docs/hardware_settings.md lists measured
             memory and speed.
         result_path : str or Path, optional
-            New directory for atomic incremental output. Existing destinations
-            are never overwritten. Optional for compact, required for spatial.
+            New directory to write the outputs to, in chunks of rows as they
+            are computed. The returned dataset reads them from it lazily
+            (``load_results`` reopens the directory), so host memory does not
+            hold the (n_time, n_state_bins) arrays. It selects checkpointed
+            prediction, with any fitted transition representation, and
+            contradicts ``n_chunks > 1``, ``cache_likelihood=True`` and
+            ``inference_mode="dense"``. Existing destinations are never
+            overwritten. Optional for compact output, required for
+            checkpointed spatial output. By default None.
         checkpoint_dir : str or Path, optional
             Parent directory for temporary boundary files, cleaned after the run.
         selected_intervals : array_like, shape (n_intervals, 2), optional
@@ -3695,8 +3704,9 @@ class ClusterlessDetector(_DetectorBase):
 
             Memory warning: 'log_likelihood', 'filter' and 'predictive_posterior'
             hold (n_time, n_state_bins) arrays, which can be very large (~400 GB
-            for 1M timepoints × 100k spatial bins). Use checkpointed compact mode
-            to bound spatial memory.
+            for 1M timepoints × 100k spatial bins). Pass ``result_path`` to
+            write them to disk instead, or use checkpointed compact mode to
+            leave them out.
 
         Returns
         -------
@@ -4609,7 +4619,7 @@ class SortedSpikesDetector(_DetectorBase):
         discrete_transition_covariate_data: pd.DataFrame | dict[str, Any] | None = None,
         cache_likelihood: bool = False,
         n_chunks: int = 1,
-        inference_mode: InferenceMode = "dense",
+        inference_mode: InferenceMode | None = None,
         output_mode: OutputMode = "spatial",
         chunk_size: int | None = None,
         result_path: str | Path | None = None,
@@ -4662,9 +4672,11 @@ class SortedSpikesDetector(_DetectorBase):
         n_chunks : int, optional
             Splits data into chunks for processing, by default 1.
         inference_mode : {"dense", "checkpointed"}, optional
-            By default "dense", the in-memory driver. "checkpointed" stores
-            boundary messages on disk and replays chunks for exact smoothing;
-            it raises ValueError unless n_chunks=1 and cache_likelihood=False.
+            "dense" is the in-memory driver. "checkpointed" stores boundary
+            messages on disk and replays chunks for exact smoothing; it
+            raises ``ValidationError`` unless n_chunks=1 and
+            cache_likelihood=False. By default None, which is "checkpointed"
+            when ``result_path`` is given and "dense" otherwise.
         output_mode : {"compact", "spatial"}, optional
             By default "spatial", the only output dense prediction accepts.
             Checkpointed "compact" returns state probabilities without
@@ -4678,8 +4690,15 @@ class SortedSpikesDetector(_DetectorBase):
             one likelihood chunk. docs/hardware_settings.md lists measured
             memory and speed.
         result_path : str or Path, optional
-            New directory for atomic incremental output. Existing destinations
-            are never overwritten. Optional for compact, required for spatial.
+            New directory to write the outputs to, in chunks of rows as they
+            are computed. The returned dataset reads them from it lazily
+            (``load_results`` reopens the directory), so host memory does not
+            hold the (n_time, n_state_bins) arrays. It selects checkpointed
+            prediction, with any fitted transition representation, and
+            contradicts ``n_chunks > 1``, ``cache_likelihood=True`` and
+            ``inference_mode="dense"``. Existing destinations are never
+            overwritten. Optional for compact output, required for
+            checkpointed spatial output. By default None.
         checkpoint_dir : str or Path, optional
             Parent directory for temporary boundary files, cleaned after the run.
         selected_intervals : array_like, shape (n_intervals, 2), optional
