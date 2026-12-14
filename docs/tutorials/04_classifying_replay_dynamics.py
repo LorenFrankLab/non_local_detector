@@ -41,7 +41,7 @@ from non_local_detector import (
     Uniform,
     time_edges_from_centers,
 )
-from non_local_detector.analysis import get_spatial_posterior
+from non_local_detector.analysis import get_spatial_posterior, to_full_grid
 from non_local_detector.simulate.clusterless_simulation import (
     make_continuous_replay,
     make_fragmented_continuous_fragmented_replay,
@@ -466,11 +466,15 @@ for lower, upper in itertools.pairwise(gap_edges_ms):
 # and unstacks it into a `(time, state, position)` array. Do not call
 # `unstack("state_bins")` yourself: it puts the No-Spike probability on the
 # last position bin.
+#
+# Results list only the position bins on the track, and `imshow` below draws
+# a regular grid, so `to_full_grid` first pads the posterior to every bin of
+# the environment's grid (here every bin is on the track, so it adds none).
 
 # %%
-spatial_posterior = get_spatial_posterior(results.acausal_posterior).sum(
-    "state"
-)  # (n_time, n_position_bins)
+spatial_posterior = get_spatial_posterior(
+    to_full_grid(results.acausal_posterior, classifier)
+).sum("state")  # (n_time, n_position_bins)
 place_bin_centers = spatial_posterior.position.to_numpy()
 bin_size = np.diff(place_bin_centers).mean()
 

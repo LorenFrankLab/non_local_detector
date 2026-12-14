@@ -169,8 +169,12 @@ The directory contains a versioned manifest, coordinates, and bounded NumPy
 chunk files. Completion publishes the directory atomically. An existing
 destination is never overwritten. Failed writes clean up unpublished data;
 readers reject incomplete or inconsistent manifests. State/bin coordinates,
-excluded-bin NaNs, missing masks and the original final-bin closure are restored
-when reopening, without needing the fitted model.
+missing masks and the original final-bin closure are restored when reopening,
+without needing the fitted model. Spatial results list the state bins the model
+computes, as dense results do; `non_local_detector.analysis.to_full_grid` pads
+them to every place bin, NaN off the track, without reading the store until
+values are asked for (see [Result layout](result_layout.md#every-place-bin)). A
+store written by an earlier version reopens padded, as it did.
 
 Reading maps and closes one chunk at a time. A single explicit spatial read is
 limited to 512 MiB by default. Select fewer rows/bins before calling `.values`;

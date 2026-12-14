@@ -32,6 +32,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from non_local_detector import ClusterlessDecoder, Environment, time_edges_from_centers
+from non_local_detector.analysis import to_full_grid
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 
 # On CPU, JAX cannot reuse the memory of arrays the decoder hands back to it
@@ -244,9 +245,17 @@ print(results)
 # spikes in the session, before and after that time (the smoother). The decoder
 # has one state, so we unstack the `state_bins` index and drop the state to get
 # a `(time, position)` array.
+#
+# Results list only the position bins on the track. `imshow` draws a regular
+# grid, so we first pad the posterior to every bin of the environment's grid
+# with `to_full_grid` (NaN off the track, 0 once summed over the state).
+# Every bin of this track is on it, so here the padding adds nothing; on a
+# track graph with gaps or in a 2-D arena it does.
 
 # %%
-posterior = results.acausal_posterior.unstack("state_bins").sum("state")
+posterior = (
+    to_full_grid(results.acausal_posterior, decoder).unstack("state_bins").sum("state")
+)
 decoded_time = results.time.to_numpy()
 place_bin_centers = posterior.position.to_numpy()
 print(f"Posterior shape (time bins, position bins): {posterior.shape}")
@@ -375,7 +384,11 @@ gmm_decoder.fit(
 gmm_results = gmm_decoder.predict(
     spike_times, spike_waveform_features, time_edges=time_edges
 )
-gmm_posterior = gmm_results.acausal_posterior.unstack("state_bins").sum("state")
+gmm_posterior = (
+    to_full_grid(gmm_results.acausal_posterior, gmm_decoder)
+    .unstack("state_bins")
+    .sum("state")
+)
 gmm_map_position = place_bin_centers[gmm_posterior.argmax("position").to_numpy()]
 gmm_error = np.abs(gmm_map_position - true_position)
 print(f"clusterless_kde median error: {np.median(decoding_error):.1f} cm")
