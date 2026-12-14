@@ -289,22 +289,31 @@ def test_clusterless_kde_without_electrodes():
 def test_clusterless_fit_refuses_marks_not_paired_with_spike_times(name):
     """Spike times and waveform features are parallel arrays per electrode, so a
     fit refuses features with another row count than the spike times, or a 1-D
-    feature array, naming the electrode, rather than pairing the rows wrongly."""
+    feature array, naming the electrode, rather than pairing the rows wrongly;
+    and it refuses another number of feature arrays than spike-time arrays."""
     env = _make_env_1d()
     t = np.linspace(0.0, 10.0, 101)
     rng = np.random.default_rng(0)
     spike_times = [np.sort(rng.uniform(0.0, 10.0, 12)) for _ in range(2)]
     fit = _CLUSTERLESS_ALGORITHMS[name].fit
+    paired = rng.normal(size=(12, 2))
     for features, match in (
-        (rng.normal(size=(15, 2)), "waveform features disagree for electrode 1"),
-        (rng.normal(size=12), "spike_waveform_features for electrode 1 must be 2-D"),
+        (
+            [paired, rng.normal(size=(15, 2))],
+            "waveform features disagree for electrode 1",
+        ),
+        (
+            [paired, rng.normal(size=12)],
+            "spike_waveform_features for electrode 1 must be 2-D",
+        ),
+        ([paired], "electrode population lengths do not match"),
     ):
         with pytest.raises(ValidationError, match=match):
             fit(
                 t,
                 t[:, None],
                 spike_times,
-                [rng.normal(size=(12, 2)), features],
+                features,
                 env,
                 disable_progress_bar=True,
             )
