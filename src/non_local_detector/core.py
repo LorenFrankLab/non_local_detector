@@ -771,8 +771,9 @@ def _scan_rows(
 
 
 # Rows per block of the smoother scan. Each block's predicted rows are one
-# matrix product instead of one per step.
-_SMOOTHER_BLOCK_ROWS = 128
+# matrix product instead of one per step. Larger blocks cost slightly less per
+# row, but on GPU their product is rounded worse and takes longer to compile.
+_SMOOTHER_BLOCK_ROWS = 32
 
 
 def _scan_row_blocks(
@@ -791,7 +792,8 @@ def _scan_row_blocks(
     then run in row order (reversed with ``reverse``), unrolled as in
     :func:`_scan_rows`, and each block's outputs are written into outputs
     allocated at their full length. The short block, when the row count is not
-    a multiple of the block, is the first in scan order.
+    a multiple of the block, is the first in scan order and is not unrolled;
+    fewer rows than one block are a single unrolled scan.
 
     Parameters
     ----------
@@ -821,10 +823,10 @@ def _scan_row_blocks(
     n_rows = jax.tree_util.tree_leaves(xs)[0].shape[0]
     n_blocks, n_short = divmod(n_rows, block_rows)
 
-    def scan_block(carry: Any, block: Any) -> tuple[Any, Any]:
-        return jax.lax.scan(
-            step, carry, prepare(block), reverse=reverse, unroll=_HMM_SCAN_UNROLL
-        )
+    def scan_block(
+        carry: Any, block: Any, unroll: int = _HMM_SCAN_UNROLL
+    ) -> tuple[Any, Any]:
+        return jax.lax.scan(step, carry, prepare(block), reverse=reverse, unroll=unroll)
 
     if n_blocks == 0:
         return scan_block(init, xs)
@@ -841,7 +843,9 @@ def _scan_row_blocks(
     carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), init, carry_type)
     outputs = tree_map(lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type)
 
-    def run_block(carry: Any, outputs: Any, start: Any, n: int) -> tuple[Any, Any]:
+    def run_block(
+        carry: Any, outputs: Any, start: Any, n: int, unroll: int = _HMM_SCAN_UNROLL
+    ) -> tuple[Any, Any]:
         """Step through rows ``start`` to ``start + n`` and store their outputs."""
         block = tree_map(
             lambda x: jax.lax.dynamic_slice(
@@ -852,7 +856,7 @@ def _scan_row_blocks(
             ),
             xs,
         )
-        carry, rows = scan_block(carry, block)
+        carry, rows = scan_block(carry, block, unroll)
         outputs = tree_map(
             lambda out, rows: jax.lax.dynamic_update_slice(
                 out,
@@ -866,8 +870,10 @@ def _scan_row_blocks(
         return carry, outputs
 
     if n_short:
+        # Fewer than a block of rows: not unrolled, so the step is compiled
+        # once here instead of once per unrolled copy and leftover row.
         carry, outputs = run_block(
-            carry, outputs, n_blocks * block_rows if reverse else 0, n_short
+            carry, outputs, n_blocks * block_rows if reverse else 0, n_short, unroll=1
         )
 
     def trip(
