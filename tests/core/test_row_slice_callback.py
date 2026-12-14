@@ -245,7 +245,7 @@ def test_requested_likelihood_retains_one_host_array(driver, monkeypatch):
     Stub the numerical kernels to isolate driver-owned storage. Warm up JAX
     slicing and aggregation before measuring; the budget allows half an output
     array for Python bookkeeping, but not a second recording-sized likelihood.
-    Real filtering/donation correctness is covered by the accumulation test.
+    Real filtering correctness is covered by the accumulation test.
     """
     n_time, n_bins, n_chunks = 1024, 256, 4
     expected = np.arange(n_time * n_bins, dtype=np.float32).reshape(n_time, n_bins)
@@ -272,10 +272,10 @@ def test_requested_likelihood_retains_one_host_array(driver, monkeypatch):
             tracemalloc.stop()
         return filtered_probs
 
-    monkeypatch.setattr(core, "_filter_internal", filter_stub)
-    monkeypatch.setattr(core, "_filter_covariate_dependent_internal", filter_stub)
-    monkeypatch.setattr(core, "_smoother_internal", smoother_stub)
-    monkeypatch.setattr(core, "_smoother_covariate_dependent_internal", smoother_stub)
+    monkeypatch.setattr(core, "_filter_jit", filter_stub)
+    monkeypatch.setattr(core, "_filter_covariate_dependent_jit", filter_stub)
+    monkeypatch.setattr(core, "_smoother_jit", smoother_stub)
+    monkeypatch.setattr(core, "_smoother_covariate_dependent_jit", smoother_stub)
     kwargs = {
         "time_edges": np.arange(n_time + 1, dtype=float),
         "state_ind": np.zeros(n_bins, dtype=int),
