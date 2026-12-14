@@ -1363,13 +1363,17 @@ class _CovariateTransition(TransitionOperator):
         pairs : jax.Array, shape (n_states, n_states)
         """
         weight = _require_weight(weight)
-        precision = jax.lax.Precision.HIGHEST
         per_target = jnp.matmul(
-            self.continuous, (self.one_hot * values).T, precision=precision
+            self.continuous,
+            (self.one_hot * values).T,
+            precision=jax.lax.Precision.HIGHEST,
         )
         backward = jnp.sum(weight[self.state_ind, :] * per_target, axis=1)
-        pairs = weight * jnp.matmul(
-            self.one_hot * filtered, per_target, precision=precision
+        # ``(one_hot * filtered) @ per_target``, summed over the bins of each
+        # source state as a reduction: a second matrix product per step, for
+        # (n_states, n_states) terms, costs more than the reduction.
+        pairs = weight * jnp.sum(
+            self.one_hot[:, :, None] * (filtered[:, None] * per_target), axis=1
         )
         return backward, pairs
 
