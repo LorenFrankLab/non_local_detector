@@ -275,6 +275,34 @@ def test_block_scan_prepares_one_block_at_a_time(n_rows):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "n_rows", [BLOCK + 9, 2 * BLOCK, 2 * BLOCK + 77], ids=lambda n: f"{n}-rows"
+)
+def test_block_scan_refuses_inputs_of_different_lengths(n_rows, reverse):
+    """A shorter input raises, as in ``lax.scan``, instead of reusing its rows."""
+    init, (values, weight, index) = _inputs(n_rows)
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        core._scan_row_blocks(
+            _block_step, init, (values, weight, index[:-1]), _prepare, reverse=reverse
+        )
+
+
+def test_jitted_covariate_smoother_refuses_a_short_transition_series():
+    """Under ``jit`` the wrapper skips its shape checks; the scan must still refuse."""
+    n_time, n_states, bins_per_state = 2 * BLOCK + 3, 2, 3
+    n_bins = n_states * bins_per_state
+    state_ind = np.repeat(np.arange(n_states), bins_per_state)
+    continuous = np.full((n_bins, n_bins), 1 / n_bins, np.float32)
+    discrete = np.full((n_time - 1, n_states, n_states), 1 / n_states, np.float32)
+    filtered = np.full((n_time, n_bins), 1 / n_bins, np.float32)
+
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        jax.jit(core.smoother_covariate_dependent)(
+            discrete, continuous, state_ind, filtered
+        )
+
+
+@pytest.mark.parametrize("reverse", [False, True])
 def test_block_scan_reverse_mode_gradient_matches_lax_scan(reverse):
     """Reverse-differentiable through ``prepare`` and the steps."""
     n_rows = BLOCK + 9

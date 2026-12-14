@@ -659,6 +659,21 @@ def _ratio_exponent(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
 _HMM_SCAN_UNROLL = 8
 
 
+def _scan_length(xs: Any) -> int:
+    """Shared leading length of the scanned inputs, refused if they disagree.
+
+    As ``lax.scan`` refuses them: the row helpers slice their inputs with
+    ``dynamic_slice``, which clamps a slice past the end of a shorter input
+    and would silently reuse its last rows.
+    """
+    lengths = {int(x.shape[0]) for x in jax.tree_util.tree_leaves(xs)}
+    if len(lengths) != 1:
+        msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
+        raise ValueError(msg)
+    (n_rows,) = lengths
+    return n_rows
+
+
 def _scan_rows(
     step: Callable[[Any, Any], tuple[Any, Any]],
     init: Any,
@@ -702,13 +717,7 @@ def _scan_rows(
         The per-row outputs, in row order.
     """
     unroll = _HMM_SCAN_UNROLL
-    lengths = {x.shape[0] for x in jax.tree_util.tree_leaves(xs)}
-    if len(lengths) != 1:
-        # As ``lax.scan`` does: a slice past the end of a shorter input would
-        # be clamped and silently reuse its last rows.
-        msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
-        raise ValueError(msg)
-    (n_rows,) = lengths
+    n_rows = _scan_length(xs)
     n_trips, n_leftover = divmod(n_rows, unroll)
     if n_leftover == 0 or n_trips == 0:
         return jax.lax.scan(step, init, xs, reverse=reverse, unroll=unroll)
@@ -824,7 +833,7 @@ def _scan_row_blocks(
         The per-row outputs, in row order.
     """
     block_rows = _SMOOTHER_BLOCK_ROWS
-    n_rows = jax.tree_util.tree_leaves(xs)[0].shape[0]
+    n_rows = _scan_length(xs)
     n_blocks, n_short = divmod(n_rows, block_rows)
 
     def scan_block(
