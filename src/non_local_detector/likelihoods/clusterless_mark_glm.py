@@ -147,11 +147,11 @@ __all__ = [
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
 
-# Mixture fits of up to this many spikes are padded to one spike count, so the
-# compiled variational fit depends on the mark dimension and the component
-# count but not on how many spikes an electrode, a probe tile or a fold has.
-# The default ``max_spikes``, so by default every fit has that count.
-_SHARED_FIT_SPIKES = 20_000
+# The default cap on the spikes of a mark-mixture fit. On an accelerator,
+# fits of up to this many spikes are also padded to one spike count, so the
+# compiled variational fit does not depend on how many spikes an electrode, a
+# probe tile or a fold has: with the default cap every fit has that count.
+DEFAULT_MARK_FIT_MAX_SPIKES = 20_000
 
 # Spikes whose mark responsibilities are held at once while soft counts are
 # summed into position cells.
@@ -617,7 +617,7 @@ def fit_mark_mixture(
     n_components: int = 32,
     weight_concentration_prior: float | None = None,
     reg_covar: float = DEFAULT_GMM_REG_COVAR,
-    max_spikes: int = 20_000,
+    max_spikes: int = DEFAULT_MARK_FIT_MAX_SPIKES,
     max_iter: int = 500,
     tol: float = 1e-4,
     random_state: int = 0,
@@ -670,11 +670,15 @@ def fit_mark_mixture(
     mixtures agree with scikit-learn's to float rounding. The k-means labels
     come from scikit-learn, so the starting point is scikit-learn's.
 
-    Fits of up to 20,000 spikes (``max_spikes``, if it is lower) are padded
-    with zero-weight spikes to one spike count, which changes the mixture
-    only by float rounding. The fit is compiled per spike count, mark
-    dimension and component count, so fits that differ only in their number
-    of spikes then share one compiled fit.
+    The fit is compiled per spike count, mark dimension, component count and
+    ``max_iter``. On an accelerator, fits of up to the default ``max_spikes``
+    (``max_spikes``, if it is lower) are padded with zero-weight spikes to
+    one spike count, so fits that differ only in their number of spikes
+    share one compiled fit. The padding changes the mixture only by float
+    rounding, and a small fit then takes the memory of a fit at that count.
+    On the CPU, where a fit's time grows with its padded spikes and the
+    electrodes' fits run at once, a fit is padded only to the next of four
+    spike counts per octave.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -714,9 +718,16 @@ def fit_mark_mixture(
         ) + reg_covar * np.eye(n_features)
     else:
         covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
-    # Zero-weight padding rows let fits share a compiled fit: every fit of up
-    # to the shared spike count (the cap, if it is lower) has the same rows.
-    n_padded = padded_sample_count(max(n_spikes, min(max_spikes, _SHARED_FIT_SPIKES)))
+    # Zero-weight padding rows let fits share a compiled fit. On an
+    # accelerator every fit of up to the default cap (the cap, if it is lower)
+    # has the same rows: compiling costs far more there than the padding rows,
+    # and the fits take turns. On the CPU the padding rows cost more than the
+    # compiles they save, in time and in the memory of concurrent fits.
+    n_padded = padded_sample_count(
+        n_spikes
+        if jax.default_backend() == "cpu"
+        else int(max(n_spikes, min(max_spikes, DEFAULT_MARK_FIT_MAX_SPIKES)))
+    )
     with _accelerator_turn(), _float64_context():
         fit = _fit_variational_mixture(
             jnp.asarray(pad_rows(marks - mean_prior, n_padded)),
@@ -808,7 +819,7 @@ def fit_clusterless_mark_glm_encoding_model(
     n_mark_components: int = 32,
     mark_weight_concentration: float | None = None,
     mark_reg_covar: float = DEFAULT_GMM_REG_COVAR,
-    mark_fit_max_spikes: int = 20_000,
+    mark_fit_max_spikes: int = DEFAULT_MARK_FIT_MAX_SPIKES,
     mark_max_iter: int = 500,
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,

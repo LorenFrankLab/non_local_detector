@@ -8,6 +8,7 @@ Poisson GLM fit to the spikes' component responsibilities.
 from dataclasses import replace
 from itertools import pairwise
 
+import jax
 import jax.numpy as jnp
 import networkx as nx
 import numpy as np
@@ -339,6 +340,12 @@ def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
         assert float(args[6]) == pytest.approx(1e-4 * 0.5 * n)
 
 
+@pytest.fixture
+def accelerator_backend(monkeypatch):
+    """Report an accelerator as the default backend, wherever the test runs."""
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+
+
 @pytest.mark.parametrize(
     ("n_spikes", "max_spikes", "expected_rows"),
     [
@@ -347,14 +354,16 @@ def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
         (3_000, 20_000, 20_480),
         # A lower cap is the shared count: no fit can have more spikes.
         (150, 1_000, 1_024),
+        # The cap may be a NumPy integer, as from a sweep over an array.
+        (150, np.int64(1_000), 1_024),
         # A higher cap does not pad small fits beyond the shared count, and
         # larger fits keep their own padded size.
         (150, 1_000_000, 20_480),
         (25_000, 1_000_000, 28_672),
     ],
 )
-def test_fits_up_to_the_shared_spike_count_have_one_padded_size(
-    monkeypatch, n_spikes, max_spikes, expected_rows
+def test_accelerator_fits_up_to_the_shared_spike_count_have_one_padded_size(
+    monkeypatch, accelerator_backend, n_spikes, max_spikes, expected_rows
 ):
     """The compiled fit depends on the padded spike count, so fits of
     different sizes (the tiles of a probe shank, the folds of a session)
@@ -369,7 +378,41 @@ def test_fits_up_to_the_shared_spike_count_have_one_padded_size(
     np.testing.assert_array_equal(np.asarray(args[1])[n_spikes:], 0.0)
 
 
-def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding():
+@pytest.mark.parametrize(
+    ("n_spikes", "max_spikes", "expected_rows"),
+    [(150, 20_000, 160), (150, np.int64(1_000), 160), (3_000, 20_000, 3_072)],
+)
+def test_cpu_fits_keep_their_own_padded_size(
+    monkeypatch, n_spikes, max_spikes, expected_rows
+):
+    """On the CPU a compiled fit's time and memory grow with its padded rows,
+    and the electrodes' fits run at once, so small fits stay small."""
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    calls = _capture_variational_fits(monkeypatch)
+    rng = np.random.default_rng(5)
+    marks = rng.standard_normal((n_spikes, 2))
+    fit_mark_mixture(marks, np.ones(n_spikes), n_components=2, max_spikes=max_spikes)
+    ((args, _, _),) = calls
+    assert args[0].shape == (expected_rows, 2)
+
+
+def test_accelerator_fits_of_different_spike_counts_share_one_compiled_fit(
+    accelerator_backend,
+):
+    """Every argument of the variational fit, not only the marks, has to have
+    the same shape and type for two fits to share a compiled program."""
+    variational_fit = clusterless_mark_glm._fit_variational_mixture
+    variational_fit.clear_cache()
+    rng = np.random.default_rng(5)
+    for n_spikes in (150, 3_000):
+        marks = rng.standard_normal((n_spikes, 2))
+        fit_mark_mixture(marks, np.ones(n_spikes), n_components=2)
+    assert variational_fit._cache_size() == 1
+
+
+def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding(
+    accelerator_backend,
+):
     """A cap equal to the spike count pads the fit to its own size; the default
     cap pads it to the shared size. The spikes and labels are the same."""
     rng = np.random.default_rng(6)
@@ -380,6 +423,8 @@ def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding():
     own_size = fit_mark_mixture(marks, weights, n_components=8, max_spikes=len(marks))
     shared_size = fit_mark_mixture(marks, weights, n_components=8)
     assert own_size.n_components == shared_size.n_components
+    # Measured max|diff|: 0 on a CPU; 2e-14 (means up to 60) and 1e-14
+    # (precision factors) on an A100.
     np.testing.assert_allclose(shared_size.weights, own_size.weights, rtol=1e-9)
     np.testing.assert_allclose(shared_size.means, own_size.means, rtol=1e-9, atol=1e-9)
     np.testing.assert_allclose(
