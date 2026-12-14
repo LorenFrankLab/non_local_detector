@@ -1,4 +1,4 @@
-"""Analysis of decoded posteriors: MAP estimates, distances and speeds."""
+"""Analysis of decoded posteriors: MAP estimates, distances, speeds and layouts."""
 
 from non_local_detector.analysis.distance1D import (
     get_ahead_behind_distance,
@@ -19,6 +19,7 @@ from non_local_detector.analysis.posterior import (
     get_spatial_posterior,
     maximum_a_posteriori_estimate,
     sample_posterior,
+    to_full_grid,
 )
 from non_local_detector.analysis.time_alignment import align_tracking_to_results
 
@@ -38,4 +39,5 @@ __all__ = [
     "make_2D_track_graph_from_environment",
     "maximum_a_posteriori_estimate",
     "sample_posterior",
+    "to_full_grid",
 ]

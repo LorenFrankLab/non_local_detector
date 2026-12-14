@@ -3694,17 +3694,24 @@ class ClusterlessDetector(_DetectorBase):
             - 'log_likelihood': Diagnostics, per-timepoint metrics, model comparison
 
             Memory warning: 'log_likelihood', 'filter' and 'predictive_posterior'
-            hold (n_time, n_state_bins) arrays, which can be very large (~400 GB
+            hold (n_time, n_interior_state_bins) arrays, which can be very large (~400 GB
             for 1M timepoints × 100k spatial bins). Use checkpointed compact mode
             to bound spatial memory.
 
         Returns
         -------
         xr.Dataset
-            Dataset containing decoded posterior distributions.
+            Dataset containing decoded posterior distributions. Its
+            ``state_bins`` are the bins the model computes: the place bins on
+            the track interior, and one bin for each state without a
+            position (``attrs["state_bins_layout"] == "track_interior"``).
+            ``place_bin_ind`` gives each bin's row in its environment's full
+            grid, and ``non_local_detector.analysis.to_full_grid`` pads the
+            results to every place bin, NaN off the track. See
+            ``docs/result_layout.md``.
 
             Compact mode omits spatial posteriors. Dense/spatial modes include:
-            - acausal_posterior : (n_time, n_state_bins)
+            - acausal_posterior : (n_time, n_interior_state_bins)
                 Smoothed posterior over state bins
             - acausal_state_probabilities : (n_time, n_states)
                 Smoothed discrete state probabilities
@@ -3712,16 +3719,16 @@ class ClusterlessDetector(_DetectorBase):
                 Total log evidence for the model
 
             Conditionally included based on return_outputs:
-            - causal_posterior : (n_time, n_state_bins) - if 'filter'
+            - causal_posterior : (n_time, n_interior_state_bins) - if 'filter'
                 Filtered (forward-only) posterior over state bins
             - causal_state_probabilities : (n_time, n_states) - if 'filter'
                 Filtered discrete state probabilities
             - predictive_state_probabilities : (n_time, n_states) - if 'predictive'
                 One-step-ahead predictive distributions over discrete states
-            - predictive_posterior : (n_time, n_state_bins) - if 'predictive_posterior'
+            - predictive_posterior : (n_time, n_interior_state_bins) - if 'predictive_posterior'
                 One-step-ahead predictive distributions over state bins
                 (Warning: can be very large, ~same size as causal_posterior)
-            - log_likelihood : (n_time, n_state_bins) - if 'log_likelihood'
+            - log_likelihood : (n_time, n_interior_state_bins) - if 'log_likelihood'
                 Per-timepoint observation log likelihoods
 
         Raises
@@ -3989,7 +3996,8 @@ class ClusterlessDetector(_DetectorBase):
         Returns
         -------
         results : xr.Dataset
-            Results of the decoding.
+            Results of the decoding, laid out as ``predict`` returns them:
+            over the state bins the model computes.
 
         Raises
         ------
@@ -4711,7 +4719,10 @@ class SortedSpikesDetector(_DetectorBase):
         Returns
         -------
         xr.Dataset
-            Predicted posterior probabilities.
+            Predicted posterior probabilities, over the state bins the model
+            computes (the place bins on the track interior, and one bin for
+            each state without a position). See ClusterlessDetector.predict
+            and ``non_local_detector.analysis.to_full_grid``.
 
         Raises
         ------
@@ -4935,7 +4946,8 @@ class SortedSpikesDetector(_DetectorBase):
         Returns
         -------
         results : xr.Dataset
-            Results of the decoding.
+            Results of the decoding, laid out as ``predict`` returns them:
+            over the state bins the model computes.
 
         Raises
         ------

@@ -14,7 +14,7 @@ builds.
 | Dimension | Length | Absent when |
 | --- | --- | --- |
 | `time` | Returned decode bins: every bin of `time_edges`, or the bins `selected_intervals` selects in checkpointed mode | Never |
-| `state_bins` | Every (state, position bin) pair of the model, including bins off the track interior | Checkpointed `output_mode="compact"` |
+| `state_bins` | The (state, position bin) pairs the model computes: the bins on the track interior of each state's environment, and one bin for each state without a position | Checkpointed `output_mode="compact"` |
 | `states` | Discrete states | The model has one state (decoders) |
 
 A single-state model, such as `SortedSpikesDecoder` or `ClusterlessDecoder`,
@@ -39,6 +39,7 @@ array for any model.
 | `state_bins` | `state_bins` | With `state_bins` | A MultiIndex with levels `state` and the position dimensions: `position` in 1-D; `x_position`, `y_position` in 2-D; `z_position`, ... beyond |
 | `state_ind` | `state_bins` | With `state_bins` | Each bin's index into `states` (the detector's `state_ind_`) |
 | `environment` | `state_bins` | With `state_bins` | Each bin's environment name: `environments` at the bin's `state_ind` |
+| `place_bin_ind` | `state_bins` | With `state_bins` | Each bin's row in its environment's full place grid (`place_bin_centers_`, `is_track_interior_.ravel()`), and `-1` for the bin of a state without a position |
 
 "With `state_bins`" means dense results and checkpointed spatial results.
 
@@ -46,6 +47,13 @@ The states, their environments, encoding groups and bins are those the
 detector was fitted with (`detector.state_space_`), so changing `state_names`
 or `observation_models` with `set_params` after fitting does not relabel
 results until the next fit.
+
+Results hold only the state bins the model computes. A place bin off the
+track interior (outside a 2-D arena, or in the gap a 1-D track graph leaves
+between edges) has no state bin, so the arrays along `state_bins` hold no
+padding. The `state_bins_layout` attribute names this layout,
+`"track_interior"`, and [Every place bin](#every-place-bin) gives the way
+back to an array with a column for every place bin.
 
 States without a position (No-Spike, and Local unless `local_position_std` is
 set) have one bin each, with NaN position. Unstacking `state_bins` puts that
@@ -77,8 +85,9 @@ on both sides. See [Time bins and rates](time_grid_migration.md).
 
 ## Data variables
 
-Variables along `state_bins` are float32 and are NaN at bins off the track
-interior. State probabilities are float32 with JAX's default precision.
+Variables along `state_bins` are float32 and hold a value at every bin: each
+row of a posterior sums to 1 over `state_bins`. State probabilities are
+float32 with JAX's default precision.
 
 | Variable | Dimensions | Added by `return_outputs` | In compact results | Meaning |
 | --- | --- | --- | --- | --- |
@@ -107,6 +116,7 @@ store at `result_path`; one read larger than `max_read_bytes` raises an error.
 | `time_bin_convention` | str | All | `"left_closed_right_open_final_closed"` |
 | `time_units` | str | All | `"seconds"` |
 | `non_local_detector_version` | str | All | Version that made the result |
+| `state_bins_layout` | str | All | Which bins `state_bins` lists: `"track_interior"`, the bins the model computes (see [Every place bin](#every-place-bin)) |
 | `em_transition_representation` | str | `estimate_parameters` | `"dense"` or `"structured"` EM |
 | `em_objectives`, `em_previous_objectives` | float64 array | `estimate_parameters` | The objectives EM's convergence checks compare (see `estimate_parameters`) |
 | `em_n_chunks` | int | Dense EM | Chunks of the dense E-step |
@@ -128,6 +138,47 @@ Arrays are NumPy arrays and the other types are Python's.
 
 `estimate_parameters` with a `result_path` returns a checkpointed result, with
 both the EM and the checkpointed attributes.
+
+## Every place bin
+
+An environment's grid covers the bounding box of the positions it was fitted
+on, and the model computes only the bins on the track interior
+(`environment.is_track_interior_`). Results list those bins, in the order of
+the grid. `place_bin_ind` gives each bin's row in its environment's full grid,
+the order of `place_bin_centers_`, `place_bin_centers_nodes_df_` and
+`is_track_interior_.ravel()`:
+
+```python
+environment = detector.environments_[0]
+on_track = results.isel(state_bins=results.place_bin_ind >= 0)
+centers = environment.place_bin_centers_[on_track.place_bin_ind.values]
+```
+
+`non_local_detector.analysis.to_full_grid` pads results, a selection of them
+or one variable to every place bin, NaN at the bins off the track. This is the
+layout earlier versions returned, with the same coordinates and values:
+
+```python
+from non_local_detector.analysis import to_full_grid
+
+padded = to_full_grid(results, detector)  # state_bins: detector.n_state_bins_
+posterior = to_full_grid(results.acausal_posterior.sel(time=slice(10.0, 12.0)), detector)
+```
+
+It takes the fitted detector, or the fitted environment or environments of
+the results' states. The padded results have no `place_bin_ind` (their bins
+are the rows of the grid) and a Dataset's `state_bins_layout` is
+`"full_grid"`. Variables read lazily from a checkpointed store or a netCDF
+file stay lazy, and a padded read is bounded by `max_read_bytes`. Results
+already in the padded layout are returned unchanged, so the call is safe on
+files of either layout.
+
+Pad before selecting one state with `.sel(state=name)`, which drops the
+labels that place the bins, or select with
+`results.isel(state_bins=results.state == name)`, which keeps them. Pad only
+what you need: the padded array has a column for every bin of the bounding
+box, which for a maze in a large arena can be several times the bins on the
+track.
 
 ## Saving and loading
 

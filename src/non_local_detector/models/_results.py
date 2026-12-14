@@ -13,6 +13,7 @@ documented once, in ``docs/result_layout.md``;
 built here.
 """
 
+from collections.abc import Hashable
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -20,8 +21,15 @@ import pandas as pd
 import xarray as xr
 
 from non_local_detector._position_dims import get_position_dim_names
+from non_local_detector._state_bins import (
+    PLACE_BIN_COORD,
+    STATE_BINS_LAYOUT_ATTR,
+    TRACK_INTERIOR_LAYOUT,
+    pad_to_full_grid,
+    place_bin_indices,
+    state_bin_coordinates,
+)
 from non_local_detector.exceptions import ConfigurationError
-from non_local_detector.result_store import pad_state_bins
 
 try:
     from non_local_detector._version import __version__ as _PACKAGE_VERSION
@@ -31,11 +39,10 @@ except ImportError:
 if TYPE_CHECKING:
     from non_local_detector.models.base import _DetectorBase
 
-# Rows of the full posterior are filled and scattered in blocks of about this
-# many bytes. On a 2 cm 2-D grid (20,178 state bins, 3,298 interior; 177,330
-# rows, 14.3 GB) filling with NaN and then scattering the whole array took
-# 8.9 s; 1 MiB blocks took 3.8 s, 4-16 MiB 4.4 s and 64 MiB 5.7 s.
-_MASKED_POSTERIOR_BLOCK_BYTES = 2**20
+# The result variables along ``state_bins``.
+_STATE_BINS_VARIABLES = frozenset(
+    {"acausal_posterior", "causal_posterior", "predictive_posterior", "log_likelihood"}
+)
 
 
 def state_bin_positions(detector: "_DetectorBase") -> list[np.ndarray]:
@@ -95,7 +102,25 @@ def unify_marginal_log_likelihoods(attrs: dict[str, Any]) -> None:
 def label_checkpointed_result(
     dataset: xr.Dataset, metadata: dict[str, Any]
 ) -> xr.Dataset:
-    """Attach native labels and a bounded lazy padded view to a stored result."""
+    """Attach native labels to a stored result, whose arrays stay lazy.
+
+    Parameters
+    ----------
+    dataset : xr.Dataset
+        A result store as ``open_result_store`` reads it, with the state
+        bins the model computes.
+    metadata : dict
+        The store's ``_native_metadata``: the state, environment and
+        position of every state bin of the model, and which of them the
+        store holds.
+
+    Returns
+    -------
+    results : xr.Dataset
+        Labelled as dense results are. A store written before results named
+        their ``state_bins_layout`` is padded to every state bin, NaN at
+        those it does not hold, as it was when written.
+    """
     attrs = dataset.attrs
     unify_marginal_log_likelihoods(attrs)
     # The JSON metadata of a store EM wrote holds its traces as lists.
@@ -111,6 +136,7 @@ def label_checkpointed_result(
             )
         )
     states = np.asarray(metadata["state_names"])
+    environments = np.asarray(metadata["environment_names"])
     dataset = dataset.assign_coords(
         states=states,
         environments=("states", metadata["environment_names"]),
@@ -118,69 +144,38 @@ def label_checkpointed_result(
     )
     if "state_bins" in dataset.dims:
         interior = np.asarray(metadata["interior_mask"], dtype=bool)
-        variables = {}
-        for name, variable in dataset.data_vars.items():
-            variables[name] = (
-                pad_state_bins(
-                    variable, interior, max_read_bytes=metadata["max_read_bytes"]
-                )
-                if "state_bins" in variable.dims
-                else variable.variable
-            )
-        coordinates = {
-            name: coord
-            for name, coord in dataset.coords.items()
-            if "state_bins" not in coord.dims
-        }
         positions = np.asarray(metadata["position"])
         state_ind = np.asarray(metadata["state_ind"], dtype=int)
-        index = pd.MultiIndex.from_arrays(
-            (states[state_ind], *positions.T),
-            names=("state", *metadata["position_names"]),
+
+        def coordinates(bins: np.ndarray | slice) -> dict[Hashable, Any]:
+            return state_bin_coordinates(
+                states[state_ind[bins]],
+                positions[bins],
+                metadata["position_names"],
+                state_ind[bins],
+                environments[state_ind[bins]],
+            )
+
+        dataset = dataset.assign_coords(
+            {
+                **coordinates(interior),
+                PLACE_BIN_COORD: (
+                    "state_bins",
+                    place_bin_indices(state_ind, positions)[interior],
+                ),
+            }
         )
-        coordinates.update(xr.Coordinates.from_pandas_multiindex(index, "state_bins"))
-        coordinates["state_ind"] = ("state_bins", state_ind)
-        coordinates["environment"] = (
-            "state_bins",
-            np.asarray(metadata["environment_names"])[state_ind],
-        )
-        dataset = xr.Dataset(variables, coords=coordinates, attrs=dataset.attrs)
+        if STATE_BINS_LAYOUT_ATTR not in dataset.attrs:
+            dataset = pad_to_full_grid(
+                dataset,
+                np.flatnonzero(interior),
+                coordinates(slice(None)),
+                len(interior),
+                max_read_bytes=metadata["max_read_bytes"],
+            )
     if len(states) == 1:
         dataset = dataset.squeeze("states")
     return dataset
-
-
-def create_masked_posterior(
-    data: np.ndarray, is_track_interior: np.ndarray, n_total_bins: int
-) -> np.ndarray:
-    """
-    Create full posterior array with NaN for non-interior bins.
-
-    Parameters
-    ----------
-    data : np.ndarray, shape (n_time, n_interior_bins)
-        Posterior data for interior bins only.
-    is_track_interior : np.ndarray, shape (n_total_bins,)
-        Boolean mask indicating which bins are track interior.
-    n_total_bins : int
-        Total number of bins including non-interior.
-
-    Returns
-    -------
-    full_array : np.ndarray, shape (n_time, n_total_bins)
-        Full array with NaN for non-interior bins.
-    """
-    n_time = data.shape[0]
-    columns = np.flatnonzero(is_track_interior)
-    rows = max(1, _MASKED_POSTERIOR_BLOCK_BYTES // max(4 * n_total_bins, 1))
-    full_array = np.empty((n_time, n_total_bins), dtype=np.float32)
-    # Fill and scatter one cache-sized block at a time, so each output
-    # byte is written to memory once instead of twice.
-    for start in range(0, n_time, rows):
-        block = full_array[start : start + rows]
-        block.fill(np.nan)
-        block[:, columns] = data[start : start + rows]
-    return full_array
 
 
 def convert_results_to_xarray(
@@ -207,22 +202,23 @@ def convert_results_to_xarray(
         Fitted detector whose state space labels the results.
     time : np.ndarray, shape (n_time,)
         Decode bin centers, the ``time`` coordinate of the results.
-    acausal_posterior : np.ndarray, shape (n_time, n_state_bins)
-        Acausal posterior probabilities.
+    acausal_posterior : np.ndarray, shape (n_time, n_interior_state_bins)
+        Acausal posterior probabilities, at the state bins the model
+        computes (as are the other arrays over state bins).
     acausal_state_probabilities : np.ndarray, shape (n_time, n_states)
         Acausal state probabilities.
     marginal_log_likelihoods : list of float or float
         Marginal log likelihoods for each iteration, or the one of a
         decode; stored as a one-dimensional float64 array.
-    log_likelihood : np.ndarray, optional, shape (n_time, n_state_bins)
+    log_likelihood : np.ndarray, optional, shape (n_time, n_interior_state_bins)
         Log likelihoods, by default None.
-    causal_posterior : np.ndarray, optional, shape (n_time, n_state_bins)
+    causal_posterior : np.ndarray, optional, shape (n_time, n_interior_state_bins)
         Causal (filtered) posterior probabilities, by default None.
     causal_state_probabilities : np.ndarray, optional, shape (n_time, n_states)
         Causal state probabilities, by default None.
     predictive_state_probabilities : np.ndarray, optional, shape (n_time, n_states)
         One-step-ahead predicted state probabilities, by default None.
-    predictive_posterior : np.ndarray, optional, shape (n_time, n_state_bins)
+    predictive_posterior : np.ndarray, optional, shape (n_time, n_interior_state_bins)
         One-step-ahead predicted posterior probabilities over state bins, by default None.
     time_edges : np.ndarray, shape (n_time + 1,)
         Time bin edges; stored as the ``time_bin_start`` / ``time_bin_end`` /
@@ -234,7 +230,9 @@ def convert_results_to_xarray(
     Returns
     -------
     xr.Dataset
-        Decoding results in an xarray Dataset.
+        Decoding results in an xarray Dataset, whose ``state_bins`` are the
+        bins the arrays were given at, each with its row in its
+        environment's full grid (``place_bin_ind``).
     """
     state_space = detector.state_space_
     is_track_interior = state_space.is_track_interior
@@ -252,17 +250,9 @@ def convert_results_to_xarray(
             hint="Environments are set up during fit(). Either fit the model first, or check that position data was provided",
         )
     position = np.concatenate(state_bin_positions(detector), axis=0)
-    n_position_dims = position.shape[1]
-
     states = np.asarray(state_space.state_names)
-
-    # Generate position dimension names (canonical convention)
-    position_names = get_position_dim_names(n_position_dims)
-    # Create MultiIndex for state_bins coordinate
-    state_bins_mindex = pd.MultiIndex.from_arrays(
-        ((states[state_space.state_ind], *position.T)),
-        names=("state", *position_names),
-    )
+    # The bins the model computes, in the order of the full grid's.
+    state_ind = state_space.state_ind[is_track_interior]
 
     # Returned provenance must survive reuse or mutation of caller inputs.
     bin_edges = np.array(time_edges, copy=True)
@@ -281,19 +271,21 @@ def convert_results_to_xarray(
             "time",
             saved_missing,
         ),
-        "state_ind": ("state_bins", state_space.state_ind),
-        "environment": (
-            "state_bins",
-            np.asarray(environment_names)[state_space.state_ind],
-        ),
         "states": states,
         "environments": ("states", environment_names),
         "encoding_groups": ("states", encoding_group_names),
+        **state_bin_coordinates(
+            states[state_ind],
+            position[is_track_interior],
+            get_position_dim_names(position.shape[1]),
+            state_ind,
+            np.asarray(environment_names)[state_ind],
+        ),
+        PLACE_BIN_COORD: (
+            "state_bins",
+            place_bin_indices(state_space.state_ind, position)[is_track_interior],
+        ),
     }
-
-    mindex_coords = xr.Coordinates.from_pandas_multiindex(
-        state_bins_mindex, "state_bins"
-    )
 
     attrs = {
         "marginal_log_likelihoods": np.atleast_1d(
@@ -302,57 +294,32 @@ def convert_results_to_xarray(
         "time_bin_convention": "left_closed_right_open_final_closed",
         "non_local_detector_version": _PACKAGE_VERSION,
         "time_units": "seconds",
+        STATE_BINS_LAYOUT_ATTR: TRACK_INTERIOR_LAYOUT,
     }
 
-    # Build data_vars dict with masked posteriors
-    n_total_bins = len(is_track_interior)
     data_vars = {
-        "acausal_posterior": (
-            ("time", "state_bins"),
-            create_masked_posterior(acausal_posterior, is_track_interior, n_total_bins),
-        ),
-        "acausal_state_probabilities": (
-            ("time", "states"),
-            acausal_state_probabilities,
-        ),
+        "acausal_posterior": acausal_posterior,
+        "acausal_state_probabilities": acausal_state_probabilities,
+        "log_likelihood": log_likelihood,
+        "causal_posterior": causal_posterior,
+        "causal_state_probabilities": causal_state_probabilities,
+        "predictive_state_probabilities": predictive_state_probabilities,
+        "predictive_posterior": predictive_posterior,
     }
 
-    if log_likelihood is not None:
-        data_vars["log_likelihood"] = (
-            ("time", "state_bins"),
-            create_masked_posterior(log_likelihood, is_track_interior, n_total_bins),
-        )
-
-    if causal_posterior is not None:
-        data_vars["causal_posterior"] = (
-            ("time", "state_bins"),
-            create_masked_posterior(causal_posterior, is_track_interior, n_total_bins),
-        )
-
-    if causal_state_probabilities is not None:
-        data_vars["causal_state_probabilities"] = (
-            ("time", "states"),
-            causal_state_probabilities,
-        )
-
-    if predictive_state_probabilities is not None:
-        data_vars["predictive_state_probabilities"] = (
-            ("time", "states"),
-            predictive_state_probabilities,
-        )
-
-    if predictive_posterior is not None:
-        data_vars["predictive_posterior"] = (
-            ("time", "state_bins"),
-            create_masked_posterior(
-                predictive_posterior, is_track_interior, n_total_bins
-            ),
-        )
-
-    # Create Dataset with MultiIndex coordinates
-    results = xr.Dataset(data_vars=data_vars, coords=coords, attrs=attrs)
-
-    results = results.assign_coords(mindex_coords)
+    results = xr.Dataset(
+        data_vars={
+            # Device arrays come to the host here, without a copy where the
+            # host already holds them.
+            name: (("time", "state_bins"), np.asarray(values, dtype=np.float32))
+            if name in _STATE_BINS_VARIABLES
+            else (("time", "states"), values)
+            for name, values in data_vars.items()
+            if values is not None
+        },
+        coords=coords,
+        attrs=attrs,
+    )
 
     return results.squeeze(
         dim=[

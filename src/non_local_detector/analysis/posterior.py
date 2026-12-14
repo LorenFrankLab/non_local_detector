@@ -1,7 +1,7 @@
-"""Point estimates and samples from decoded posterior distributions."""
+"""Point estimates, samples and layouts of decoded posterior distributions."""
 
 from collections.abc import Sequence
-from typing import cast
+from typing import Protocol, TypeVar, cast
 
 import numpy as np
 import xarray as xr
@@ -12,13 +12,198 @@ from non_local_detector._position_dims import (
     get_position_dim_names,
     get_position_dims,
 )
+from non_local_detector._state_bins import (
+    FULL_GRID_LAYOUT,
+    NO_PLACE_BIN,
+    PLACE_BIN_COORD,
+    STATE_BINS_LAYOUT_ATTR,
+    TRACK_INTERIOR_LAYOUT,
+    pad_to_full_grid,
+    state_bin_coordinates,
+)
+from non_local_detector.environment import Environment, find_environment_by_name
+from non_local_detector.result_store import DEFAULT_MAX_READ_BYTES
 
 __all__ = [
     "get_position_posterior",
     "get_spatial_posterior",
     "maximum_a_posteriori_estimate",
     "sample_posterior",
+    "to_full_grid",
 ]
+
+_Results = TypeVar("_Results", xr.Dataset, xr.DataArray)
+
+
+class _FittedDetector(Protocol):
+    """A detector that holds the environments it was fitted with."""
+
+    environments_: Sequence[Environment]
+
+
+def to_full_grid(
+    results: _Results,
+    environments: _FittedDetector | Environment | Sequence[Environment],
+    *,
+    max_read_bytes: int | None = None,
+) -> _Results:
+    """Pad results to every place bin of their environments, NaN off the track.
+
+    ``predict`` and ``estimate_parameters`` return the state bins the model
+    computes: the place bins on the track interior, and one bin for each
+    state without a position. This gives the layout earlier versions
+    returned, in which each state with a position has every place bin of its
+    environment's grid (``place_bin_centers_``), so that a state's bins line
+    up with the environment's full-grid arrays, such as ``place_bin_edges_``
+    and ``is_track_interior_``.
+
+    Parameters
+    ----------
+    results : xr.Dataset or xr.DataArray
+        Results, a selection of them, or one of their variables, such as
+        ``results.acausal_posterior``. With a ``state_bins`` dimension of
+        shape (n_state_bins,) whose bins are labelled as results' are: the
+        ``state`` level, ``state_ind``, ``environment`` and
+        ``place_bin_ind``.
+    environments : detector, Environment or sequence of Environment
+        The fitted detector that made the results, or the fitted
+        environments of the states in ``results``, found by name.
+    max_read_bytes : int, optional
+        Largest single read, in bytes, of a padded variable that is read
+        lazily. By default the ``max_read_bytes`` of a checkpointed result,
+        or 512 MiB.
+
+    Returns
+    -------
+    padded : xr.Dataset or xr.DataArray
+        ``state_bins`` has shape (n_full_state_bins,): the states of
+        ``results`` in their order, each with every place bin of its
+        environment, or its one bin when it has no position. Variables along
+        ``state_bins`` are NaN at the bins ``results`` does not hold, and the
+        ``place_bin_ind`` coordinate is dropped, so the bins are the rows of
+        the grid. A Dataset's ``state_bins_layout`` attribute becomes
+        ``"full_grid"``. Variables read lazily from a checkpointed result
+        store or a netCDF file stay lazy. Results already in this layout,
+        such as files saved by earlier versions, and results without a
+        ``state_bins`` dimension are returned unchanged. The computed-bins
+        layout is recognized by its ``place_bin_ind`` coordinate, so a
+        DataArray from which that coordinate was dropped is taken to be in
+        this layout already.
+
+    Raises
+    ------
+    ValueError
+        If ``results`` list only computed bins but lack the labels that
+        place them (``place_bin_ind``, ``state_ind``, ``environment`` or the
+        ``state`` level, which ``.sel(state=name)`` drops: pad first, or
+        select with ``results.isel(state_bins=results.state == name)``), if
+        the labels do not fit the environments, if a bin is listed twice, or
+        if a variable along ``state_bins`` is not floating point.
+    ValidationError
+        If ``environments`` has no environment of a state's name.
+
+    Examples
+    --------
+    >>> results = detector.predict(spike_times, time_edges=time_edges)
+    >>> padded = to_full_grid(results, detector)
+    >>> padded.sizes["state_bins"] == detector.n_state_bins_
+    True
+
+    Pad only what a plot needs:
+
+    >>> posterior = to_full_grid(
+    ...     results.acausal_posterior.isel(time=slice(0, 500)), detector
+    ... )
+    """
+    if PLACE_BIN_COORD not in results.coords:
+        if (
+            "state_bins" in results.dims
+            and results.attrs.get(STATE_BINS_LAYOUT_ATTR) == TRACK_INTERIOR_LAYOUT
+        ):
+            msg = (
+                f"results list only the state bins the model computes, but have no "
+                f"'{PLACE_BIN_COORD}' coordinate to place them in the full grid."
+            )
+            raise ValueError(msg)
+        return results
+    labels = ("state", "state_ind", "environment", PLACE_BIN_COORD)
+    unlabelled = [
+        name
+        for name in labels
+        if name not in results.coords or results[name].dims != ("state_bins",)
+    ]
+    if unlabelled:
+        msg = (
+            f"results need the coordinates {list(labels)} along 'state_bins' to be "
+            f"padded; {unlabelled} are missing or not along it (dims "
+            f"{tuple(results.dims)}). Pad before selecting a state or reducing to "
+            "position, or select states with "
+            "results.isel(state_bins=results.state == name), which keeps the labels."
+        )
+        raise ValueError(msg)
+
+    fitted: tuple[Environment, ...]
+    if isinstance(environments, Environment):
+        fitted = (environments,)
+    elif isinstance(environments, Sequence):
+        fitted = tuple(environments)
+    else:
+        fitted = tuple(environments.environments_)
+    position_names = [
+        name for name in results.indexes["state_bins"].names if name != "state"
+    ]
+    state_ind = results["state_ind"].values
+    environment = results["environment"].values
+    place_bin = results[PLACE_BIN_COORD].values
+
+    columns = np.empty(len(state_ind), dtype=np.intp)
+    positions, bin_states = [], []
+    n_bins = 0
+    # The states in the order results list them.
+    _, first_of_state = np.unique(state_ind, return_index=True)
+    for state in state_ind[np.sort(first_of_state)]:
+        of_state = np.flatnonzero(state_ind == state)
+        if (place_bin[of_state] == NO_PLACE_BIN).all():
+            centers = np.full((1, len(position_names)), np.nan)
+        else:
+            centers = find_environment_by_name(
+                fitted, str(environment[of_state[0]])
+            ).place_bin_centers_
+        rows = np.maximum(place_bin[of_state], 0)
+        if centers.shape[1] != len(position_names) or rows.max() >= len(centers):
+            msg = (
+                f"The bins of state index {state} do not fit the grid of environment "
+                f"{environment[of_state[0]]!r}, of shape {centers.shape}: results "
+                f"have position levels {position_names} and place bins up to "
+                f"{rows.max()}. Pass the detector that made the results."
+            )
+            raise ValueError(msg)
+        columns[of_state] = n_bins + rows
+        positions.append(centers)
+        bin_states.append(np.full(len(centers), of_state[0]))
+        n_bins += len(centers)
+    # Each full-grid bin takes its state's labels from that state's first bin.
+    first_bin = np.concatenate(bin_states)
+
+    if max_read_bytes is None:
+        metadata = results.attrs.get("_native_metadata") or {}
+        max_read_bytes = int(metadata.get("max_read_bytes", DEFAULT_MAX_READ_BYTES))
+    padded = pad_to_full_grid(
+        results,
+        columns,
+        state_bin_coordinates(
+            results["state"].values[first_bin],
+            np.concatenate(positions),
+            position_names,
+            state_ind[first_bin],
+            environment[first_bin],
+        ),
+        n_bins,
+        max_read_bytes=max_read_bytes,
+    )
+    if isinstance(padded, xr.Dataset):
+        padded.attrs[STATE_BINS_LAYOUT_ATTR] = FULL_GRID_LAYOUT
+    return padded
 
 
 def _environment_names(environment: xr.DataArray) -> list[str]:
