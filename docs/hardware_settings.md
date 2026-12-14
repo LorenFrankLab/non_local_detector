@@ -283,9 +283,16 @@ times slower than float32 on most GPUs other than data-center cards like the
 A100.
 
 The choice is made from the fitted transitions each time the passes run. If
-EM drives the discrete transitions into and out of a model's uniform states
-to nearly zero (around 1e-14 or less), that model's later passes run in
-float64 too.
+EM drives every discrete transition out of and back into a random-walk state
+to nearly zero (around 1e-14 or less each), that state is no longer refilled
+through the others and the model's later passes run in float64 too. One
+transition at zero does not do it while another route remains. The default
+transition prior of the ContFrag, NoSpikeContFrag and MultiEnvironment
+classes (`discrete_transition_concentration=1.1`) adds 0.1 to every expected
+transition count, which keeps every transition above about 0.1 divided by
+the number of time bins; the NonLocal detectors' default
+(`discrete_transition_concentration=1.0`) adds nothing, so their transitions
+can fall that far.
 
 ## Where the numbers come from
 
