@@ -702,7 +702,13 @@ def _scan_rows(
         The per-row outputs, in row order.
     """
     unroll = _HMM_SCAN_UNROLL
-    n_rows = jax.tree_util.tree_leaves(xs)[0].shape[0]
+    lengths = {x.shape[0] for x in jax.tree_util.tree_leaves(xs)}
+    if len(lengths) != 1:
+        # As ``lax.scan`` does: a slice past the end of a shorter input would
+        # be clamped and silently reuse its last rows.
+        msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
+        raise ValueError(msg)
+    (n_rows,) = lengths
     n_trips, n_leftover = divmod(n_rows, unroll)
     if n_leftover == 0 or n_trips == 0:
         return jax.lax.scan(step, init, xs, reverse=reverse, unroll=unroll)
