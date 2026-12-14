@@ -539,11 +539,15 @@ def _eigendecompose_local_covariances(
     lam_out = np.ones((n, max_rank), dtype=np.float64)
     is_full = covariance_rank is None or covariance_rank >= m
 
-    def descending(values: np.ndarray, keep: int) -> np.ndarray:
-        return np.argsort(values, axis=1)[:, ::-1][:, :keep]
-
-    def columns(vectors: np.ndarray, order: np.ndarray) -> np.ndarray:
-        return np.take_along_axis(vectors, order[:, None, :], axis=2)
+    def leading(
+        values: np.ndarray, vectors: np.ndarray, keep: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the ``keep`` largest eigenvalues, descending, and their vectors."""
+        order = np.argsort(values, axis=1)[:, ::-1][:, :keep]
+        return (
+            np.take_along_axis(values, order, axis=1),
+            np.take_along_axis(vectors, order[:, None, :], axis=2),
+        )
 
     def in_noise_units(sym: np.ndarray, noise_vars: np.ndarray) -> np.ndarray:
         inv_sqrt = 1.0 / np.sqrt(noise_vars)
@@ -567,17 +571,15 @@ def _eigendecompose_local_covariances(
             eigvals[rescaled], eigvecs[rescaled] = np.linalg.eigh(
                 in_noise_units(clamped, local_noise_vars[rescaled])
             )
-        order = descending(eigvals, m)
-        q_out[:, :, :m] = columns(eigvecs, order)
-        lam_out[:, :m] = np.take_along_axis(eigvals, order, axis=1)
+        lam_out[:, :m], q_out[:, :, :m] = leading(eigvals, eigvecs, m)
+        # After the sort: sorting the raised values could order ties differently.
         lam_out[rescaled, :m] = np.maximum(lam_out[rescaled, :m], 1e-12)
         return q_out, lam_out
 
     r_eff = m if covariance_rank is None else min(int(covariance_rank), m)
     eigvals, eigvecs = np.linalg.eigh(in_noise_units(sym, local_noise_vars))
-    order = descending(eigvals, r_eff)
-    q_out[:, :, :r_eff] = columns(eigvecs, order)
-    lam_out[:, :r_eff] = np.maximum(np.take_along_axis(eigvals, order, axis=1), 1.0)
+    lam, q_out[:, :, :r_eff] = leading(eigvals, eigvecs, r_eff)
+    lam_out[:, :r_eff] = np.maximum(lam, 1.0)
     return q_out, lam_out
 
 
@@ -2757,8 +2759,6 @@ def _mark_update(
     """
     n_comp = previous.n_components
     n_ch = previous.n_channels
-    c_loc = previous.local_width
-    rank = previous.basis_rank
     all_full = previous.all_full_support
     tail_df = previous.tail_df
     is_unconstrained_full = all_full and (
@@ -2777,12 +2777,9 @@ def _mark_update(
     effective_reg = 1.0 if previous.noise_whitener is not None else mark_reg_covar
     if is_unconstrained_full:
         noise_var = np.ones(n_ch, dtype=np.float64)
-        basis = np.zeros((n_comp, c_loc, rank), dtype=np.float64)
-        basis_var = np.ones((n_comp, rank), dtype=np.float64)
-        for k in range(n_comp):
-            if sample_covs[k] is None:
-                basis[k] = previous.basis[k]
-                basis_var[k] = previous.basis_variances[k]
+        # A component without a covariance keeps its previous factors.
+        basis = np.array(previous.basis, dtype=np.float64)
+        basis_var = np.array(previous.basis_variances, dtype=np.float64)
         _factor_local_covariances(
             basis,
             basis_var,
@@ -2812,12 +2809,10 @@ def _mark_update(
     # 4. Factor-analysis / local-support ECM step.
     # Step 4a: Tipping-Bishop update at old Psi (guarantees exact FA-EM residual).
     full_floor = effective_reg if covariance_rank is None else None
-    basis = np.zeros((n_comp, c_loc, rank), dtype=np.float64)
-    basis_var = np.ones((n_comp, rank), dtype=np.float64)
-    for k in range(n_comp):
-        if sample_covs[k] is None:
-            basis[k] = previous.basis[k]
-            basis_var[k] = previous.basis_variances[k]
+    # A component without a covariance keeps its previous factors; the
+    # others' padding slots are zero in the previous basis too.
+    basis = np.array(previous.basis, dtype=np.float64)
+    basis_var = np.array(previous.basis_variances, dtype=np.float64)
     _factor_local_covariances(
         basis,
         basis_var,
