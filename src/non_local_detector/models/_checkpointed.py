@@ -171,6 +171,22 @@ class _PosteriorOutputs:
 class _CheckpointedPredictionMixin:
     """Checkpointed-prediction methods of ``_DetectorBase``."""
 
+    def _pass_dtype(  # type: ignore[misc]
+        self: "non_local_detector.models.base._DetectorBase",
+        discrete: np.ndarray,
+    ) -> np.dtype[Any]:
+        """Working dtype of the fitted model's passes with ``discrete`` transitions."""
+        state_space = self.state_space_
+        interior = state_space.is_track_interior
+        operator = state_space.transition_operator
+        return pass_dtype(
+            state_space.continuous_transitions[np.ix_(interior, interior)]
+            if operator is None
+            else operator.restricted(interior),
+            discrete,
+            state_space.interior_state_ind,
+        )
+
     def _checkpointed_transition_args(  # type: ignore[misc]
         self: "non_local_detector.models.base._DetectorBase",
         discrete: np.ndarray,

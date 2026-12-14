@@ -11,8 +11,15 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from non_local_detector import ContFragSortedSpikesClassifier, SortedSpikesDecoder
+from non_local_detector import (
+    ContFragSortedSpikesClassifier,
+    NonLocalSortedSpikesDetector,
+    NoSpikeContFragSortedSpikesClassifier,
+    SortedSpikesDecoder,
+)
+from non_local_detector.checkpointed_inference import default_chunk_size
 from non_local_detector.core import accepts_row_slice, row_slice_aware
+from non_local_detector.exceptions import ParameterWarning
 from non_local_detector.models._pass_precision import pass_dtype, working_precision
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from tests.models._detector_reference import forward_backward
@@ -167,7 +174,12 @@ def test_covariate_transitions_count_their_smallest_time_bin():
 
 @pytest.mark.parametrize(
     ("model", "expected"),
-    [(SortedSpikesDecoder, np.float64), (ContFragSortedSpikesClassifier, np.float32)],
+    [
+        (SortedSpikesDecoder, np.float64),
+        (ContFragSortedSpikesClassifier, np.float32),
+        (NoSpikeContFragSortedSpikesClassifier, np.float32),
+        (NonLocalSortedSpikesDetector, np.float32),
+    ],
 )
 def test_structured_transitions_choose_as_dense_ones_do(
     replay_recording, model, expected
@@ -208,3 +220,52 @@ def test_working_precision_is_scoped_to_the_passes():
     with working_precision(np.dtype(np.float32)) as in_callers_mode:
         assert in_callers_mode(callback) is callback
         assert jnp.asarray(host).dtype == np.float32
+
+
+def test_dense_em_memory_line_counts_float64_passes(replay_recording, monkeypatch):
+    """ "auto" keeps structured EM where float64 passes would not fit."""
+    from non_local_detector.models import _em
+
+    time, position, spike_times, is_training, time_edges = replay_recording
+    n_time = len(time_edges) - 1
+
+    def fitted():
+        return SortedSpikesDecoder(sampling_frequency=SAMPLING_FREQUENCY).fit(
+            time,
+            position,
+            spike_times,
+            is_training=is_training,
+            transition_representation="auto",
+        )
+
+    n_bins = int(fitted().state_space_.is_track_interior.sum())
+    float32_arrays = _em._DENSE_EM_WORKING_ARRAYS * n_time * n_bins * 4
+    # Float64 arrays are twice the size, and dense EM may take half the memory.
+    for limit, dense in ((4 * float32_arrays, True), (4 * float32_arrays - 2, False)):
+        decoder = fitted()
+        monkeypatch.setattr(_em, "_device_memory_limit", lambda limit=limit: limit)
+        if dense:
+            decoder._choose_em_representation(n_time)
+        else:
+            with pytest.warns(ParameterWarning, match="structured EM"):
+                decoder._choose_em_representation(n_time)
+        assert (decoder.state_space_.transition_operator is None) is dense
+
+
+@pytest.mark.filterwarnings("ignore:EM did not converge")
+def test_structured_em_default_chunk_counts_float64_passes(replay_recording):
+    """A default chunk of float64 rows takes the bytes a float32 one does."""
+    time, position, spike_times, is_training, time_edges = replay_recording
+    decoder = SortedSpikesDecoder(sampling_frequency=SAMPLING_FREQUENCY)
+    results = decoder.estimate_parameters(
+        time,
+        position,
+        spike_times,
+        time_edges=time_edges,
+        is_training=is_training,
+        transition_representation="structured",
+        max_iter=1,
+    )
+    n_bins = int(decoder.state_space_.is_track_interior.sum())
+    assert results.attrs["em_chunk_size"] == default_chunk_size(n_bins, np.float64)
+    assert results.attrs["em_chunk_size"] < default_chunk_size(n_bins, np.float32)

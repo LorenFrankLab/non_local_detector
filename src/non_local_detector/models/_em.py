@@ -119,9 +119,10 @@ def _validate_encoding_update_damping(encoding_update_damping: float) -> None:
 _AUTO_DENSE_TRANSITION_BYTES = 16 * 2**20
 
 
-# Dense EM holds about this many float32 (time bins x state bins) arrays on the
-# device (measured device peak 10.0 GB, about seven 709k x 498 arrays, on the
-# clusterless track recording).
+# Dense EM holds about this many (time bins x state bins) arrays of the
+# passes' working dtype on the device (measured with float32 passes: device
+# peak 10.0 GB, about seven 709k x 498 arrays, on the clusterless track
+# recording).
 _DENSE_EM_WORKING_ARRAYS = 8
 
 
@@ -253,11 +254,14 @@ def _validate_em_options(
         raise FileExistsError(msg)
 
 
-def _dense_em_memory(n_time: int, n_bins: int) -> tuple[int, int | None, str]:
+def _dense_em_memory(
+    n_time: int, n_bins: int, dtype: np.dtype[Any]
+) -> tuple[int, int | None, str]:
     """Bytes one-chunk dense EM holds, the memory it draws on, and where.
 
-    ``_DENSE_EM_WORKING_ARRAYS`` float32 time-by-state-bin arrays, against the
-    device limit, or the available host memory on CPU (None if unknown).
+    ``_DENSE_EM_WORKING_ARRAYS`` time-by-state-bin arrays of the passes'
+    working dtype, against the device limit, or the available host memory on
+    CPU (None if unknown).
 
     Parameters
     ----------
@@ -265,6 +269,8 @@ def _dense_em_memory(n_time: int, n_bins: int) -> tuple[int, int | None, str]:
         Decode bins.
     n_bins : int
         Interior state bins.
+    dtype : np.dtype
+        Working dtype of the passes.
 
     Returns
     -------
@@ -272,14 +278,16 @@ def _dense_em_memory(n_time: int, n_bins: int) -> tuple[int, int | None, str]:
     limit : int or None
     where : {"device", "host"}
     """
-    needed = _DENSE_EM_WORKING_ARRAYS * n_time * n_bins * 4
+    needed = _DENSE_EM_WORKING_ARRAYS * n_time * n_bins * dtype.itemsize
     limit = _device_memory_limit()
     if limit is not None:
         return needed, limit, "device"
     return needed, _available_host_bytes(), "host"
 
 
-def _warn_if_dense_em_exceeds_memory(n_time: int, n_bins: int) -> None:
+def _warn_if_dense_em_exceeds_memory(
+    n_time: int, n_bins: int, dtype: np.dtype[Any]
+) -> None:
     """Warn before one-chunk dense EM whose arrays exceed half the memory.
 
     The line "auto" uses (see ``_dense_em_memory``). On the 23.6 min 2-D
@@ -294,8 +302,10 @@ def _warn_if_dense_em_exceeds_memory(n_time: int, n_bins: int) -> None:
         Decode bins.
     n_bins : int
         Interior state bins.
+    dtype : np.dtype
+        Working dtype of the passes.
     """
-    needed, limit, where = _dense_em_memory(n_time, n_bins)
+    needed, limit, where = _dense_em_memory(n_time, n_bins, dtype)
     if limit is None or needed <= limit // 2:
         return
     warnings.warn(
@@ -802,7 +812,9 @@ class _EMMixin:
         """
         state_space = self.state_space_
         n_bins = int(np.count_nonzero(state_space.is_track_interior))
-        working, limit, where = _dense_em_memory(n_time, n_bins)
+        working, limit, where = _dense_em_memory(
+            n_time, n_bins, self._pass_dtype(self.discrete_state_transitions_)
+        )
         n_total = state_space.n_state_bins
         dense_preferred = (
             n_bins * n_bins * 4 <= _AUTO_DENSE_TRANSITION_BYTES
@@ -1166,7 +1178,7 @@ class _EMMixin:
             if chunk_size is None:
                 chunk_size = default_chunk_size(
                     cast("int", np.count_nonzero(state_space.is_track_interior)),
-                    np.float32,
+                    self._pass_dtype(self.discrete_state_transitions_),
                 )
             if replay_cache_bytes is None:
                 replay_cache_bytes = default_replay_cache_bytes()
@@ -1184,6 +1196,7 @@ class _EMMixin:
                 _warn_if_dense_em_exceeds_memory(
                     len(time_edges) - 1,
                     int(np.count_nonzero(state_space.is_track_interior)),
+                    self._pass_dtype(self.discrete_state_transitions_),
                 )
         # Subclasses have already combined ``is_missing`` with the bins
         # without tracked position via ``_missing_bins``.
