@@ -1739,26 +1739,35 @@ def _support_sums_from_responsibilities(
     return mass, first, scatter
 
 
-def _assert_mixtures_match_to_float64_rounding(actual, expected):
-    """The two mixtures' weights, means, variances and covariances agree."""
+def _assert_mixtures_match(actual, expected, *, of_largest=0.0):
+    """The two mixtures' weights, means, variances and covariances agree.
+
+    To float64 rounding; with ``of_largest``, an entry may also differ by
+    that fraction of its array's largest magnitude.
+    """
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _local_covariances,
     )
 
-    tolerance = {"rtol": 1e-10, "atol": 1e-12}
-    for name in (
-        "weights",
-        "means",
-        "basis_variances",
-        "background_mean",
-        "noise_variance",
-    ):
-        np.testing.assert_allclose(
-            getattr(actual, name), getattr(expected, name), **tolerance, err_msg=name
+    arrays = {
+        name: (getattr(actual, name), getattr(expected, name))
+        for name in (
+            "weights",
+            "means",
+            "basis_variances",
+            "background_mean",
+            "noise_variance",
         )
-    np.testing.assert_allclose(
-        _local_covariances(actual), _local_covariances(expected), **tolerance
-    )
+    }
+    arrays["covariances"] = (_local_covariances(actual), _local_covariances(expected))
+    for name, (got, want) in arrays.items():
+        np.testing.assert_allclose(
+            got,
+            want,
+            rtol=1e-10,
+            atol=1e-12 + of_largest * np.max(np.abs(want)),
+            err_msg=name,
+        )
 
 
 @pytest.mark.parametrize(
@@ -1864,7 +1873,7 @@ def test_mark_m_step_from_device_sums_matches_the_host(
         # The noise variance is fitted, not kept or reset to 1.
         assert np.all(expected.noise_variance != previous.noise_variance)
         assert np.all(expected.noise_variance != 1.0)
-    _assert_mixtures_match_to_float64_rounding(updated, expected)
+    _assert_mixtures_match(updated, expected)
     if supports == "local":
         assert not np.allclose(expected.background_mean, previous.background_mean)
 
@@ -1934,10 +1943,14 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     spikes, the E-step on an accelerator (forced on the CPU) returns the
     M-step's float64 sums and the host finishes the M-step from them: the
     responsibilities are not read back, the host keeps no whitened marks, and
-    the fit is the host fit to float64 rounding carried through five EM
-    iterations. For local supports with measured noise, also when another
-    shank's components span all its channels, and for low-rank components
-    that span all channels, with or without measured noise."""
+    after five EM iterations the fit is the host fit to within one float32
+    rounding step of each array's largest value. The two routes score the
+    spikes in different compiled programs, whose float32 responsibilities
+    can differ in the last bit; from the same responsibilities the sums give
+    the host M-step to float64 rounding (the test above). For local supports
+    with measured noise, also when another shank's components span all its
+    channels, and for low-rank components that span all channels, with or
+    without measured noise."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     # The reference takes the host M-step also where the spikes are on an
@@ -1978,7 +1991,9 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     for from_device, from_host in zip(
         device["mark_mixtures"], host["mark_mixtures"], strict=True
     ):
-        _assert_mixtures_match_to_float64_rounding(from_device, from_host)
+        _assert_mixtures_match(
+            from_device, from_host, of_largest=float(np.finfo(np.float32).eps)
+        )
     for from_device, from_host in zip(
         device["log_rate_maps"], host["log_rate_maps"], strict=True
     ):
