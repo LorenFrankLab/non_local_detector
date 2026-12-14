@@ -13,12 +13,16 @@ import pytest
 
 from non_local_detector import (
     ContFragSortedSpikesClassifier,
+    MultiEnvironmentSortedSpikesClassifier,
     NonLocalSortedSpikesDetector,
     NoSpikeContFragSortedSpikesClassifier,
     SortedSpikesDecoder,
 )
 from non_local_detector.checkpointed_inference import default_chunk_size
 from non_local_detector.core import accepts_row_slice, row_slice_aware
+from non_local_detector.discrete_state_transitions import (
+    DiscreteNonStationaryDiagonal,
+)
 from non_local_detector.exceptions import ParameterWarning
 from non_local_detector.models._pass_precision import pass_dtype, working_precision
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
@@ -39,14 +43,17 @@ def replay_recording():
     return time, position, spike_times, ~is_event, time_edges
 
 
-# How the passes are run: the fit's transition representation and predict's
-# options. A checkpointed decode writes its posteriors to a result store.
+# How the passes are run: the fit's transition representation, predict's
+# options, and whether the discrete transition is covariate-dependent. A
+# checkpointed decode writes its posteriors to a result store.
 _CHECKPOINTED = {"inference_mode": "checkpointed", "chunk_size": 256}
 ROUTES = {
-    "in memory": ("dense", {}),
-    "in memory, likelihood by chunk": ("dense", {"n_chunks": 3}),
-    "checkpointed": ("dense", _CHECKPOINTED),
-    "checkpointed, structured transitions": ("structured", _CHECKPOINTED),
+    "in memory": ("dense", {}, False),
+    "in memory, likelihood by chunk": ("dense", {"n_chunks": 3}, False),
+    "checkpointed": ("dense", _CHECKPOINTED, False),
+    "checkpointed, structured transitions": ("structured", _CHECKPOINTED, False),
+    "in memory, covariate transitions": ("dense", {}, True),
+    "checkpointed, covariate transitions": ("dense", _CHECKPOINTED, True),
 }
 
 
@@ -58,16 +65,35 @@ def replay_decode(request, replay_recording, tmp_path_factory):
     same likelihood and transition, and the mask of computed state bins.
     """
     time, position, spike_times, is_training, time_edges = replay_recording
-    representation, options = ROUTES[request.param]
+    representation, options, has_covariates = ROUTES[request.param]
     if "inference_mode" in options:
         options = {**options, "result_path": tmp_path_factory.mktemp("store") / "store"}
-    decoder = SortedSpikesDecoder(sampling_frequency=SAMPLING_FREQUENCY)
+    model_options, fit_options = {}, {}
+    if has_covariates:
+        # One state's transition to itself is 1 at every speed, so the
+        # reference below is the same; the passes take the per-bin route.
+        model_options["discrete_transition_type"] = DiscreteNonStationaryDiagonal(
+            np.ones(1), formula="1 + speed"
+        )
+        fit_options["discrete_transition_covariate_data"] = {
+            "speed": np.zeros(len(time))
+        }
+        options = {
+            **options,
+            "discrete_transition_covariate_data": {
+                "speed": np.zeros(len(time_edges) - 1)
+            },
+        }
+    decoder = SortedSpikesDecoder(
+        sampling_frequency=SAMPLING_FREQUENCY, **model_options
+    )
     decoder.fit(
         time,
         position,
         spike_times,
         is_training=is_training,
         transition_representation=representation,
+        **fit_options,
     )
     results = decoder.predict(
         spike_times, time_edges=time_edges, return_outputs="all", **options
@@ -179,6 +205,7 @@ def test_covariate_transitions_count_their_smallest_time_bin():
         (ContFragSortedSpikesClassifier, np.float32),
         (NoSpikeContFragSortedSpikesClassifier, np.float32),
         (NonLocalSortedSpikesDetector, np.float32),
+        (MultiEnvironmentSortedSpikesClassifier, np.float32),
     ],
 )
 def test_structured_transitions_choose_as_dense_ones_do(
@@ -186,6 +213,11 @@ def test_structured_transitions_choose_as_dense_ones_do(
 ):
     """The choice follows the model, not how its transitions are stored."""
     time, position, spike_times, is_training, _ = replay_recording
+    fit_options = {}
+    if model is MultiEnvironmentSortedSpikesClassifier:
+        fit_options["environment_labels"] = np.where(
+            time < np.median(time), "env1", "env2"
+        )
     chosen = {}
     for representation in ("dense", "structured"):
         detector = model(sampling_frequency=SAMPLING_FREQUENCY).fit(
@@ -194,6 +226,7 @@ def test_structured_transitions_choose_as_dense_ones_do(
             spike_times,
             is_training=is_training,
             transition_representation=representation,
+            **fit_options,
         )
         chosen[representation] = detector._checkpointed_transition_args(
             detector.discrete_state_transitions_, n_rows=1
