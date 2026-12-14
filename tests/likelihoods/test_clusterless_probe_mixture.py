@@ -1701,23 +1701,44 @@ def _fit_local_support_probe(mixed=False, **options):
     )
 
 
-@pytest.mark.parametrize("mixed", [False, True], ids=["one shank", "mixed shanks"])
-def test_local_support_fit_with_device_statistics_matches_the_host_fit(
-    mixed, monkeypatch, em_runs
+@pytest.mark.parametrize(
+    ("mixed", "options", "full_support"),
+    [
+        pytest.param(False, {}, [False], id="one shank"),
+        pytest.param(True, {}, [False, True], id="mixed shanks"),
+        pytest.param(
+            False,
+            {"max_local_channels": 12, "covariance_rank": 3},
+            [True],
+            id="low rank on full supports",
+        ),
+        pytest.param(
+            False,
+            {"max_local_channels": 12, "covariance_rank": 3, "noise_covariances": None},
+            [True],
+            id="low rank on full supports, noise variance updated",
+        ),
+    ],
+)
+def test_fit_with_device_statistics_matches_the_host_fit(
+    mixed, options, full_support, monkeypatch, em_runs
 ):
-    """With measured noise and Gaussian components on local supports, the
-    E-step on an accelerator (forced on the CPU) returns the mark M-step's
-    float64 sums and the host finishes the M-step from them: the
+    """With Gaussian components whose mark M-step needs only sums over the
+    spikes, the E-step on an accelerator (forced on the CPU) returns the
+    M-step's float64 sums and the host finishes the M-step from them: the
     responsibilities are not read back, the host keeps no whitened marks, and
     the fit is the host fit to float64 rounding carried through five EM
-    iterations. Also when another shank's components span all its channels."""
+    iterations. For local supports with measured noise, also when another
+    shank's components span all its channels, and for low-rank components
+    that span all channels, with or without measured noise."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    host = _fit_local_support_probe(mixed)
+    # The reference takes the host M-step also where the spikes are on an
+    # accelerator.
+    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: False)
+    host = _fit_local_support_probe(mixed, **options)
     assert not em_runs[-1]._device_statistics
-    assert [m.all_full_support for m in host["mark_mixtures"]] == [False, True][
-        : 1 + mixed
-    ]
+    assert [m.all_full_support for m in host["mark_mixtures"]] == full_support
 
     calls = []
     e_step = cpm._electrode_e_step
@@ -1733,7 +1754,7 @@ def test_local_support_fit_with_device_statistics_matches_the_host_fit(
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
     monkeypatch.setattr(cpm, "_electrode_e_step", recorded)
     monkeypatch.setattr(cpm, "_mark_m_step", refuse)
-    device = _fit_local_support_probe(mixed)
+    device = _fit_local_support_probe(mixed, **options)
 
     run = em_runs[-1]
     assert run._device_statistics
@@ -1758,9 +1779,16 @@ def test_local_support_fit_with_device_statistics_matches_the_host_fit(
                 atol=1e-12,
                 err_msg=name,
             )
-    np.testing.assert_allclose(
-        device["log_rate_maps"][0], host["log_rate_maps"][0], rtol=0, atol=1e-9
-    )
+        np.testing.assert_allclose(
+            cpm._local_covariances(from_device),
+            cpm._local_covariances(from_host),
+            rtol=1e-10,
+            atol=1e-12,
+        )
+    for from_device, from_host in zip(
+        device["log_rate_maps"], host["log_rate_maps"], strict=True
+    ):
+        np.testing.assert_allclose(from_device, from_host, rtol=0, atol=1e-9)
 
 
 @pytest.mark.parametrize(
@@ -1769,6 +1797,11 @@ def test_local_support_fit_with_device_statistics_matches_the_host_fit(
         pytest.param({}, True, id="measured noise"),
         pytest.param({"noise_covariances": None}, False, id="noise variance updated"),
         pytest.param({"tail_df": 5.0}, False, id="heavy tails"),
+        pytest.param(
+            {"mixed": True, "noise_covariances": [None, np.eye(6) * 25.0]},
+            False,
+            id="one shank without measured noise",
+        ),
     ],
 )
 def test_device_statistics_for_local_supports_need_what_the_sums_cover(
@@ -1778,7 +1811,8 @@ def test_device_statistics_for_local_supports_need_what_the_sums_cover(
     M-step's sums for local supports only where they are all the M-step needs
     from the spikes: not when it updates the noise variance from the silent
     channels' residuals (no measured noise), nor with heavy tails, whose
-    weights are per spike. The mark M-step itself stays on the host."""
+    weights are per spike, and only where that holds for every shank of the
+    run. The mark M-step itself stays on the host."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
@@ -1787,7 +1821,9 @@ def test_device_statistics_for_local_supports_need_what_the_sums_cover(
     run = em_runs[-1]
     assert run._device_statistics == device_statistics
     assert not run._device_mark_m_step
-    assert len(run._marks_whitened) == (0 if device_statistics else 1)
+    assert len(run._marks_whitened) == (
+        0 if device_statistics else len(model["mark_mixtures"])
+    )
 
 
 class TestNestedLimitAndJointEM:
