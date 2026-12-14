@@ -453,13 +453,21 @@ def test_bins_that_cannot_be_placed_are_refused(open_field):
 
 
 def test_environments_that_do_not_fit_the_results_are_refused(open_field):
-    _, results = open_field
+    model, results = open_field
     smaller = Environment(place_bin_size=2, position_range=((0, 4), (0, 4)))
     smaller = smaller.fit_place_grid(np.array([[1.0, 1.0], [3.0, 3.0]]))
     track = Environment(place_bin_size=2, position_range=((0, 60),))
     track = track.fit_place_grid(np.linspace(0, 60, 31)[:, None])
     other = Environment(environment_name="other")
+    # As many place bins as the results' environment, somewhere else.
+    moved = Environment(place_bin_size=2, position_range=((50, 60), (50, 60)))
+    moved = moved.fit_place_grid(np.array([[51.0, 51.0], [59.0, 59.0]]))
+    assert moved.place_bin_centers_.shape == (
+        model.environments_[0].place_bin_centers_.shape
+    )
 
+    with pytest.raises(ValueError, match="are not at the positions"):
+        to_full_grid(results, moved)
     with pytest.raises(ValueError, match="do not fit the grid"):
         to_full_grid(results, smaller)
     with pytest.raises(ValueError, match="do not fit the grid"):

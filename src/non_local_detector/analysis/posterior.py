@@ -98,7 +98,9 @@ def to_full_grid(
         place them (``place_bin_ind``, ``state_ind``, ``environment`` or the
         ``state`` level, which ``.sel(state=name)`` drops: pad first, or
         select with ``results.isel(state_bins=results.state == name)``), if
-        the labels do not fit the environments, if a bin is listed twice, or
+        the labels do not fit the environments (another number of place bins
+        or position dimensions, or other bin positions), if a bin is listed
+        twice, or
         if a variable along ``state_bins`` is not floating point.
     ValidationError
         If ``environments`` has no environment of a state's name.
@@ -177,6 +179,17 @@ def to_full_grid(
                 f"{environment[of_state[0]]!r}, of shape {centers.shape}: results "
                 f"have position levels {position_names} and place bins up to "
                 f"{rows.max()}. Pass the detector that made the results."
+            )
+            raise ValueError(msg)
+        own = np.column_stack(
+            [results[name].values[of_state] for name in position_names]
+        )
+        if not np.allclose(centers[rows], own, equal_nan=True):
+            msg = (
+                f"The bins of state index {state} are not at the positions of "
+                f"their place bins in environment {environment[of_state[0]]!r}: "
+                "the results were made on another grid. Pass the detector that "
+                "made the results."
             )
             raise ValueError(msg)
         columns[of_state] = n_bins + rows
