@@ -236,7 +236,7 @@ def _moments_from_responsibilities(
     def moments(spikes, left, right):
         return _block_moments(
             spikes.marks,
-            _share_weighted(spikes, left, right),
+            _share_weighted(spikes.left_share, spikes.right_share, left, right),
             n_components,
             spikes.n_filled,
         )
@@ -1481,14 +1481,15 @@ def _support_sums_from_responsibilities(
     number of blocks, the last ones empty), ``resp_left`` and ``resp_right``,
     shape (n_spikes, n_mixture_components), as float32 blocks with
     ``n_components`` columns, and the supports padded to ``n_components``
-    components as ``_batch_parameters`` pads them. Returns the float64 mass
+    components by ``_batch_parameters``. Returns the float64 mass
     and ``_support_block_moments``'s sums, on the host.
     """
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_parameters,
         _float64_context,
-        _share_weighted_float64,
+        _share_weighted,
         _support_block_moments,
     )
 
@@ -1499,17 +1500,9 @@ def _support_sums_from_responsibilities(
     def blocked(values, dtype, width=None):
         tail = () if values.ndim == 1 else (width or values.shape[1],)
         padded = np.zeros((n_blocks * block, *tail), dtype)
-        padded[(slice(n_spikes), *(slice(s) for s in values.shape[1:]))] = values
+        padded[tuple(map(slice, values.shape))] = values
         return jnp.asarray(padded.reshape(n_blocks, block, *tail))
 
-    n_padding = n_components - mixture.n_components
-    c_loc = mixture.local_width
-    support_indices = np.concatenate(
-        [mixture.support_indices, np.tile(np.arange(c_loc), (n_padding, 1))]
-    )
-    support_mask = np.concatenate(
-        [mixture.support_mask, np.ones((n_padding, c_loc), dtype=bool)]
-    )
     mass = np.zeros(n_components)
     mass[: mixture.n_components] = left_share @ resp_left.astype(
         np.float64
@@ -1519,7 +1512,7 @@ def _support_sums_from_responsibilities(
     def sums(marks, share_left, share_right, left, right, indices, mask, mass, filled):
         return _support_block_moments(
             marks,
-            _share_weighted_float64(share_left, share_right, left, right),
+            _share_weighted(share_left, share_right, left, right),
             indices,
             mask,
             mass,
@@ -1527,6 +1520,7 @@ def _support_sums_from_responsibilities(
         )
 
     with _float64_context():
+        parameters = _batch_parameters([mixture], n_components)
         first, scatter = jax.device_get(
             sums(
                 blocked(marks, np.float64),
@@ -1534,13 +1528,35 @@ def _support_sums_from_responsibilities(
                 blocked(right_share, np.float64),
                 blocked(resp_left, np.float32, n_components),
                 blocked(resp_right, np.float32, n_components),
-                jnp.asarray(support_indices, dtype=jnp.int32),
-                jnp.asarray(support_mask),
+                parameters.support_indices[0],
+                parameters.support_mask[0],
                 jnp.asarray(mass, dtype=jnp.float64),
                 jnp.asarray(n_filled, dtype=jnp.int32),
             )
         )
     return mass, first, scatter
+
+
+def _assert_mixtures_match_to_float64_rounding(actual, expected):
+    """The two mixtures' weights, means, variances and covariances agree."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _local_covariances,
+    )
+
+    tolerance = {"rtol": 1e-10, "atol": 1e-12}
+    for name in (
+        "weights",
+        "means",
+        "basis_variances",
+        "background_mean",
+        "noise_variance",
+    ):
+        np.testing.assert_allclose(
+            getattr(actual, name), getattr(expected, name), **tolerance, err_msg=name
+        )
+    np.testing.assert_allclose(
+        _local_covariances(actual), _local_covariances(expected), **tolerance
+    )
 
 
 @pytest.mark.parametrize(
@@ -1566,7 +1582,6 @@ def test_mark_m_step_from_device_sums_matches_the_host(
     without mass keeps its parameters; spikes span several E-step blocks,
     the last ones empty; and the device's padding components are ignored."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _local_covariances,
         _mark_m_step,
         _mark_moments_from_sums,
         _mark_update,
@@ -1643,21 +1658,11 @@ def test_mark_m_step_from_device_sums_matches_the_host(
     assert not np.allclose(expected.means[:3], previous.means[:3])
     np.testing.assert_array_equal(updated.means[3], previous.means[3])
     np.testing.assert_array_equal(updated.basis[3], previous.basis[3])
-    tolerance = {"rtol": 1e-10, "atol": 1e-12}
-    for name in ("weights", "means", "basis_variances", "background_mean"):
-        np.testing.assert_allclose(
-            getattr(updated, name), getattr(expected, name), **tolerance, err_msg=name
-        )
     if not whitened and covariance_rank is not None:
         # The noise variance is fitted, not kept or reset to 1.
         assert np.all(expected.noise_variance != previous.noise_variance)
         assert np.all(expected.noise_variance != 1.0)
-    np.testing.assert_allclose(
-        updated.noise_variance, expected.noise_variance, **tolerance
-    )
-    np.testing.assert_allclose(
-        _local_covariances(updated), _local_covariances(expected), **tolerance
-    )
+    _assert_mixtures_match_to_float64_rounding(updated, expected)
     if supports == "local":
         assert not np.allclose(expected.background_mean, previous.background_mean)
 
@@ -1771,20 +1776,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     for from_device, from_host in zip(
         device["mark_mixtures"], host["mark_mixtures"], strict=True
     ):
-        for name in ("weights", "means", "basis_variances", "background_mean"):
-            np.testing.assert_allclose(
-                getattr(from_device, name),
-                getattr(from_host, name),
-                rtol=1e-10,
-                atol=1e-12,
-                err_msg=name,
-            )
-        np.testing.assert_allclose(
-            cpm._local_covariances(from_device),
-            cpm._local_covariances(from_host),
-            rtol=1e-10,
-            atol=1e-12,
-        )
+        _assert_mixtures_match_to_float64_rounding(from_device, from_host)
     for from_device, from_host in zip(
         device["log_rate_maps"], host["log_rate_maps"], strict=True
     ):
@@ -1916,25 +1908,7 @@ class TestNestedLimitAndJointEM:
         """Full-rank components on local supports, with measured noise, so the
         background ``beta q(m)`` takes a large share of the spikes at the first
         E-step and the silent-channel background mean must leave it out."""
-        rec = _make_dense_probe_recording(
-            n_channels=12, n_units=4, duration=30.0, seed=2
-        )
-        model = fit_clusterless_probe_mixture_encoding_model(
-            rec["position_time"],
-            rec["position"],
-            rec["spike_times"],
-            rec["spike_waveform_features"],
-            rec["environment"],
-            contact_positions=rec["contact_positions"],
-            noise_covariances=[np.eye(12) * 25.0],
-            n_mark_components=4,
-            covariance_rank=None,
-            max_local_channels=8,
-            n_em_iterations=5,
-            em_validation_blocks=0,
-            em_tol=-np.inf,
-            disable_progress_bar=True,
-        )
+        model = _fit_local_support_probe()
         assert not model["mark_mixtures"][0].all_full_support
         trace = model["em_diagnostics"]["train_log_likelihood"]
         assert len(trace) == 6
