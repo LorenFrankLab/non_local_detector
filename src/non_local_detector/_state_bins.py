@@ -241,3 +241,57 @@ def pad_to_full_grid(
     while name in labels.variables:
         name += "_"
     return labels.assign({name: pad(results.variable)})[name].rename(results.name)
+
+
+def place_bin_rows(
+    posterior: xr.DataArray, position_dims: Sequence[str], n_place_bins: int
+) -> NDArray[np.intp]:
+    """Row in an environment's full grid of each cell of a position grid.
+
+    Parameters
+    ----------
+    posterior : xr.DataArray
+        Has the dimensions ``position_dims``, such as the result of
+        ``get_position_posterior``.
+    position_dims : sequence of str
+        Position dimensions, in the order of the environment's grid.
+    n_place_bins : int
+        Number of place bins of the environment.
+
+    Returns
+    -------
+    rows : np.ndarray of int, shape (*n_position_bins,)
+        From the ``place_bin_ind`` coordinate when ``posterior`` has it,
+        ``NO_PLACE_BIN`` at a cell that is no bin of the grid. Without it,
+        the grid must be the full one, whose cells are its rows in order.
+
+    Raises
+    ------
+    ValueError
+        If ``posterior`` has no ``place_bin_ind`` and is not the size of the
+        full grid, or its ``place_bin_ind`` names a row the grid lacks.
+    """
+    shape = tuple(posterior.sizes[dim] for dim in position_dims)
+    if PLACE_BIN_COORD in posterior.coords:
+        rows = np.asarray(
+            posterior[PLACE_BIN_COORD].transpose(*position_dims).values, dtype=np.intp
+        )
+        if rows.size and rows.max() >= n_place_bins:
+            msg = (
+                f"posterior's '{PLACE_BIN_COORD}' names place bin {rows.max()}, "
+                f"but the grid has {n_place_bins} place bins; they are not of the "
+                "same environment."
+            )
+            raise ValueError(msg)
+        return rows
+    if int(np.prod(shape)) != n_place_bins:
+        msg = (
+            f"posterior has {int(np.prod(shape))} position bins and no "
+            f"'{PLACE_BIN_COORD}' coordinate, so its bins cannot be placed among "
+            f"the grid's {n_place_bins} place bins. Reduce the results' posterior "
+            "with non_local_detector.analysis.get_position_posterior, which keeps "
+            "the coordinate, or pad the results first with "
+            "non_local_detector.analysis.to_full_grid."
+        )
+        raise ValueError(msg)
+    return np.arange(n_place_bins).reshape(shape)

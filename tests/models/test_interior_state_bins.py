@@ -16,7 +16,7 @@ import xarray as xr
 
 from non_local_detector import Environment
 from non_local_detector._state_bins import _scatter_columns
-from non_local_detector.analysis import to_full_grid
+from non_local_detector.analysis import get_position_posterior, to_full_grid
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.models._results import state_bin_positions
 from tests.models._layout_cases import CASES, STRUCTURED_REPRESENTATION, build_case
@@ -398,6 +398,43 @@ def test_a_per_bin_array_of_the_detector_is_labelled_at_its_computed_bins(predic
             model.initial_conditions_[interior],
         )
         assert np.isnan(padded.initial_conditions.values[~interior]).all()
+
+
+def test_the_most_likely_bin_maps_to_its_row_in_the_grid(predicted):
+    """An index among the computed bins is not a row of the full grid."""
+    model, results = predicted["track_graph"]
+    full_grid = get_position_posterior(to_full_grid(results, model).acausal_posterior)
+    expected = full_grid.argmax("position").values
+    posterior = get_position_posterior(results.acausal_posterior)
+    among_computed = posterior.argmax("position").values
+    assert (among_computed != expected).any()
+    np.testing.assert_array_equal(
+        posterior.place_bin_ind.values[among_computed], expected
+    )
+
+    model, results = predicted["open_field"]
+    position_dims = ("x_position", "y_position")
+    full_grid = get_position_posterior(to_full_grid(results, model).acausal_posterior)
+    expected = full_grid.stack(bin=position_dims).argmax("bin").values
+    bins = get_position_posterior(results.acausal_posterior).stack(bin=position_dims)
+    among_computed = bins.argmax("bin").values
+    assert (among_computed != expected).any()
+    np.testing.assert_array_equal(bins.place_bin_ind.values[among_computed], expected)
+    np.testing.assert_array_equal(
+        model.environments_[0].place_bin_centers_[expected],
+        np.column_stack([bins[dim].values[among_computed] for dim in position_dims]),
+    )
+
+    for model, results in predicted.values():
+        expected = (
+            to_full_grid(results.acausal_posterior, model).argmax("state_bins").values
+        )
+        computed = np.flatnonzero(model.is_track_interior_state_bins_)
+        among_computed = results.acausal_posterior.argmax("state_bins").values
+        np.testing.assert_array_equal(computed[among_computed], expected)
+        np.testing.assert_array_equal(
+            results.state_ind.values[among_computed], model.state_ind_[expected]
+        )
 
 
 def test_bins_that_cannot_be_placed_are_refused(open_field):

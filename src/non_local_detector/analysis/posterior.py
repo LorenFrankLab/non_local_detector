@@ -19,6 +19,7 @@ from non_local_detector._state_bins import (
     STATE_BINS_LAYOUT_ATTR,
     TRACK_INTERIOR_LAYOUT,
     pad_to_full_grid,
+    place_bin_rows,
     state_bin_coordinates,
 )
 from non_local_detector.environment import Environment, find_environment_by_name
@@ -251,9 +252,16 @@ def get_spatial_posterior(
     -------
     spatial_posterior : xr.DataArray, shape (n_time, n_state, *n_position_bins)
         Dimensions are ``(time, state, position)`` for 1D and
-        ``(time, state, x_position, y_position)`` for 2D. Position bins a state
-        does not have (for example off-track bins) are NaN. Results' posteriors
-        also give each state's ``environment``, a coordinate along ``state``.
+        ``(time, state, x_position, y_position)`` for 2D. The position
+        dimensions hold the positions of the posterior's bins: for results,
+        which list the bins on the track interior, a grid's row or column
+        that is wholly off the track is absent (pad with
+        :func:`to_full_grid` first for every place bin). Position bins a
+        state does not have (for example off-track bins) are NaN. Results'
+        posteriors also give each state's ``environment``, a coordinate along
+        ``state``, and each bin's ``place_bin_ind``, its row in its
+        environment's full grid, along ``(state, *position)``: -1 where the
+        state has no such bin.
 
     Raises
     ------
@@ -294,11 +302,18 @@ def get_spatial_posterior(
         raise ValueError(msg)
     # state_ind and environment would unstack into NaN-padded coordinates that
     # only repeat the ``state`` dimension.
-    spatial = (
-        posterior.isel(state_bins=np.flatnonzero(keep))
-        .drop_vars(["state_ind", "environment"], errors="ignore")
-        .unstack("state_bins")
+    selected = posterior.isel(state_bins=np.flatnonzero(keep)).drop_vars(
+        ["state_ind", "environment"], errors="ignore"
     )
+    spatial = selected.drop_vars(PLACE_BIN_COORD, errors="ignore").unstack("state_bins")
+    if PLACE_BIN_COORD in selected.coords:
+        spatial = spatial.assign_coords(
+            {
+                PLACE_BIN_COORD: selected[PLACE_BIN_COORD]
+                .unstack("state_bins", fill_value=NO_PLACE_BIN)
+                .variable
+            }
+        )
     if "environment" in posterior.coords:
         environments = dict(
             zip(state_names[keep], posterior["environment"].values[keep], strict=True)
@@ -327,7 +342,10 @@ def get_position_posterior(posterior: xr.DataArray) -> xr.DataArray:
     position_posterior : xr.DataArray, shape (n_time, *n_position_bins)
         Summed over the states with a position, with the position-less states
         (Local, No-Spike) left out, so it sums to 1 over position only when
-        those states have no mass. Off-track bins are 0.
+        those states have no mass. Off-track bins are 0. A posterior that
+        has it keeps ``place_bin_ind``, each position bin's row in the
+        environment's full grid (-1 where the grid has no bin on the track),
+        along the position dimensions.
 
     Raises
     ------
@@ -351,7 +369,18 @@ def get_position_posterior(posterior: xr.DataArray) -> xr.DataArray:
                     f"{environments[0]!r}), or .sel(state=[...]) on per-state grids."
                 )
                 raise ValueError(msg)
+        place_bins = posterior.coords.get(PLACE_BIN_COORD)
         posterior = posterior.sum("state")
+        if place_bins is not None and "state" in place_bins.dims:
+            # The states of one environment name the same row at a position.
+            posterior = posterior.assign_coords(
+                {
+                    PLACE_BIN_COORD: place_bins.max("state")
+                    .fillna(NO_PLACE_BIN)
+                    .astype(int)
+                    .variable
+                }
+            )
     if not get_position_dims(posterior):
         msg = f"posterior has no position dimension; got dims {posterior.dims}."
         raise ValueError(msg)
@@ -448,7 +477,11 @@ def sample_posterior(
         the spatial dimensions are automatically flattened.
     place_bin_edges : np.ndarray, shape (n_position_bins + 1,)
         Bin edges defining the boundaries of the position bins. Must have one
-        more element than the number of position bins.
+        more element than the number of position bins, or be the edges of
+        every place bin of the environment (``environment.place_bin_edges_``)
+        when ``posterior`` holds only the bins on the track and names their
+        rows in the full grid (``place_bin_ind``, which
+        :func:`get_position_posterior` keeps).
     n_samples : int, optional
         Number of random samples to generate at each time point, by default 1000.
     rng : numpy.random.Generator or int, optional
@@ -472,15 +505,32 @@ def sample_posterior(
     samples are positions along the flattened axis, not ``(x, y)``
     coordinates.
     """
-    # Stack 2D positions into one dimension
-    try:
-        posterior = (
-            cast("xr.DataArray", posterior).stack(z=["x_position", "y_position"]).values
-        )
-    except (KeyError, AttributeError):
-        posterior = np.asarray(posterior)
-
     place_bin_edges = place_bin_edges.squeeze()
+    n_place_bins = len(place_bin_edges) - 1
+    if (
+        isinstance(posterior, xr.DataArray)
+        and PLACE_BIN_COORD in posterior.coords
+        and posterior[0].size != n_place_bins
+    ):
+        # Only the bins on the track: put each on its row of the full grid,
+        # which the edges are of.
+        position_dims = get_position_dim_names(len(get_position_dims(posterior)))
+        rows = place_bin_rows(posterior, position_dims, n_place_bins).ravel()
+        on_track = posterior.transpose(..., *position_dims).values
+        on_track = on_track.reshape(len(on_track), -1)
+        posterior = np.zeros((len(on_track), n_place_bins), dtype=on_track.dtype)
+        posterior[:, rows[rows >= 0]] = on_track[:, rows >= 0]
+    else:
+        # Stack 2D positions into one dimension
+        try:
+            posterior = (
+                cast("xr.DataArray", posterior)
+                .stack(z=["x_position", "y_position"])
+                .values
+            )
+        except (KeyError, AttributeError):
+            posterior = np.asarray(posterior)
+
     posterior = np.where(np.isnan(posterior), 0.0, posterior)
     has_mass = posterior.sum(axis=1) > 0
     # One generator for every time point: reseeding each draw with the same int

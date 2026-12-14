@@ -6,6 +6,7 @@ import numpy as np
 import xarray as xr
 
 from non_local_detector._position_dims import get_position_dims
+from non_local_detector._state_bins import PLACE_BIN_COORD, place_bin_rows
 
 __all__ = [
     "get_HPD_spatial_coverage",
@@ -155,6 +156,11 @@ def get_HPD_spatial_coverage(
         uniformly spaced — e.g. ``np.diff(environment.edges_[0])`` for a
         linearized track-graph environment whose segments have different
         lengths (different per-arm bin widths) or ``edge_spacing`` gap bins.
+        For a posterior over the bins on the track that names their rows in
+        the environment's full grid (the ``place_bin_ind`` coordinate that
+        ``get_position_posterior`` keeps), it may instead hold the width of
+        every place bin of the grid, shape (n_place_bins,), as
+        ``np.diff(environment.edges_[0])`` does.
         Only valid when the posterior has a single position dimension. When
         omitted, uniform spacing is assumed (see Notes); this is exact for
         open-field grids and single-segment tracks, which the
@@ -188,7 +194,10 @@ def get_HPD_spatial_coverage(
     1D, an area in 2D, a volume in 3D, and so on). Each position coordinate must
     be strictly increasing (so the first difference is a valid bin width); a
     non-monotonic or descending coordinate, or a degenerate single-bin axis,
-    raises a ``ValueError``. Pass ``bin_width`` to integrate exact per-bin widths
+    raises a ``ValueError``. A multidimensional posterior over the bins on the
+    track lacks the rows and columns that are wholly off it, which leaves gaps
+    of several bin widths in its coordinates: the smallest difference is then
+    the bin width. Pass ``bin_width`` to integrate exact per-bin widths
     instead (1D only); the widths cannot be recovered from the bin centers alone
     when the spacing is non-uniform.
 
@@ -229,6 +238,15 @@ def get_HPD_spatial_coverage(
             raise ValueError(msg)
         (dim,) = position_dims
         bin_width = np.asarray(bin_width, dtype=float)
+        if (
+            PLACE_BIN_COORD in posterior.coords
+            and bin_width.ndim == 1
+            and len(bin_width) != posterior.sizes[dim]
+        ):
+            # One width per place bin of the full grid: each bin takes its own.
+            place_bins = place_bin_rows(posterior, [dim], len(bin_width))
+            if (place_bins >= 0).all():
+                bin_width = bin_width[place_bins]
         if bin_width.shape != (posterior.sizes[dim],):
             msg = (
                 f"bin_width must have shape ({posterior.sizes[dim]},) to match "
@@ -277,6 +295,8 @@ def get_HPD_spatial_coverage(
                 "explicit bin_width for a 1D non-uniform grid."
             )
             raise ValueError(msg)
-        bin_measure *= float(diffs[0])
+        # The bins on the track of a uniform grid can lack whole rows.
+        is_uniform = len(position_dims) == 1 or np.allclose(diffs, diffs[0])
+        bin_measure *= float(diffs[0] if is_uniform else diffs.min())
     measure = (isin_hpd * bin_measure).sum(position_dims).values
     return np.where(np.isnan(cast(np.ndarray, hpd_threshold)), np.nan, measure)
