@@ -109,8 +109,8 @@ store at `result_path`; one read larger than `max_read_bytes` raises an error.
 | `non_local_detector_version` | str | All | Version that made the result |
 | `em_transition_representation` | str | `estimate_parameters` | `"dense"` or `"structured"` EM |
 | `em_objectives`, `em_previous_objectives` | float64 array | `estimate_parameters` | The objectives EM's convergence checks compare (see `estimate_parameters`) |
-| `em_n_chunks` | int | Dense EM | Chunks of the dense E-step |
-| `em_chunk_size`, `em_replay_cache_bytes` | int | Structured EM | Checkpoint chunk rows and replay cache of the E-step |
+| `em_n_chunks` | int | Dense EM | Chunks of the dense E-step held in memory; absent with a `result_path` |
+| `em_chunk_size`, `em_replay_cache_bytes` | int | Structured EM | Checkpoint chunk rows and replay cache of the E-step; dense EM with a `result_path` has them too |
 | `inference_mode`, `output_mode` | str | Checkpointed | `"checkpointed"`; `"compact"` or `"spatial"` |
 | `conditioning` | str | Checkpointed | How selected rows are conditioned: `"whole_recording"` |
 | `whole_recording_conditioning` | bool | Checkpointed | True: selected rows are conditioned on the whole recording |
@@ -157,11 +157,14 @@ reopens a checkpointed store with lazy arrays.
 
 `save_results` writes the file beside its destination and replaces the
 destination once complete, so a failed save leaves an existing file
-unchanged. netCDF writes each variable whole, so saving a checkpointed
-result whose lazily read variable is larger than its `max_read_bytes` is
-refused before anything is written: keep the store directory, which
-`load_results` reopens, save a selection, or reopen the store with a larger
-`max_read_bytes`.
+unchanged. A lazily read variable of a checkpointed result that is larger
+than its `max_read_bytes` is read and written in blocks of rows within that
+budget, so a result of any size can be saved; the file is the one a save of
+the whole variables writes. That needs netCDF4, because the netCDF3 files
+written without it hold each variable whole. Without netCDF4, or when one row
+is larger than `max_read_bytes`, the save is refused before anything is
+written: keep the store directory, which `load_results` reopens, save a
+selection, or reopen the store with a larger `max_read_bytes`.
 
 ## Most likely sequence
 
