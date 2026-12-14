@@ -877,6 +877,7 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
     covariate, dtype, case, fused
 ):
     from non_local_detector.core import (
+        _SMOOTHER_BLOCK_ROWS,
         _filter_covariate_dependent_impl,
         _filter_impl,
         _filter_scan,
@@ -897,7 +898,8 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
             fused,
         )
         rng = np.random.default_rng(100)
-        n_time = 1 if case == "singleton" else 17
+        # Two blocks of the smoother scan after a short one.
+        n_time = 1 if case == "singleton" else 2 * _SMOOTHER_BLOCK_ROWS + 5
         likelihood = rng.normal(size=(n_time, mask.sum())).astype(dtype)
         discrete = rng.uniform(0.1, 1, (n_time if covariate else 1, 4, 4)).astype(dtype)
         discrete /= discrete.sum(axis=2, keepdims=True)

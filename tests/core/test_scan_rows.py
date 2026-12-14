@@ -356,9 +356,11 @@ def test_jitted_covariate_smoother_refuses_a_short_transition_series():
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-def test_block_scan_reverse_mode_gradient_matches_lax_scan(reverse):
+@pytest.mark.parametrize(
+    "n_rows", [BLOCK + 9, 2 * BLOCK + 77], ids=lambda n: f"{n}-rows"
+)
+def test_block_scan_reverse_mode_gradient_matches_lax_scan(n_rows, reverse):
     """Reverse-differentiable through ``prepare`` and the steps."""
-    n_rows = BLOCK + 9
     rng = np.random.default_rng(0)
     values = jnp.asarray(rng.normal(size=(n_rows, N_BINS)), jnp.float32)
     scale = jnp.asarray(1 + rng.random(n_rows), jnp.float32)

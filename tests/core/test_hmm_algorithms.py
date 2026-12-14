@@ -332,7 +332,59 @@ class TestSmootherRatioRange:
         np.testing.assert_array_equal(scaled_pairs[:2], pairs[:2])
         np.testing.assert_array_equal(scaled_pairs[2], pairs[2] * self.big)
 
-    def test_subnormal_prediction_does_not_turn_the_smoother_nan(self):
+    # The rerun scans every row again, so it also has to be right past one
+    # block of the smoother scan: a full block, and two after a short one.
+    block = core_module._SMOOTHER_BLOCK_ROWS
+    block_row_counts = pytest.mark.parametrize(
+        "n_rows", [block, 2 * block + 5], ids=lambda n: f"{n}-rows"
+    )
+
+    @block_row_counts
+    def test_rerun_over_several_blocks_matches_the_unscaled_pass(self, n_rows):
+        """As the two tests above, with the overflowing row after many others.
+
+        The rerun and the first pass are two compiled programs, so over many
+        rows they agree to float32 rounding (measured: one entry of 138, by
+        7e-8 relative) instead of exactly.
+        """
+        filtered = np.full((n_rows, 2), 0.5, np.float32)
+        filtered[-1] = self.filtered[-1]
+        ind, n_time = np.arange(n_rows), n_rows + 1
+        discrete = np.broadcast_to(self.transition, (n_rows, 2, 2))
+        continuous = np.ones((2, 2), np.float32)  # one bin per state
+
+        expected = smoother(self.transition, filtered, self.initial, ind, n_time)
+        scaled = smoother(
+            self.transition, filtered, self.initial * self.big, ind, n_time
+        )
+
+        def with_pairs(initial):
+            return core_module._smoother_covariate_dependent_impl(
+                discrete,
+                continuous,
+                np.array([0, 1]),
+                filtered,
+                initial,
+                ind,
+                n_time,
+                pair_statistics=True,
+            )
+
+        smoothed, pairs = with_pairs(self.initial)
+        scaled_smoothed, scaled_pairs = with_pairs(self.initial * self.big)
+
+        assert np.all(np.isfinite(scaled))
+        assert np.all(np.isfinite(scaled_pairs))
+        np.testing.assert_allclose(scaled, expected, rtol=1e-6, atol=0)
+        np.testing.assert_allclose(scaled_smoothed, smoothed, rtol=1e-6, atol=0)
+        # Only the last row's pairs see ``initial``.
+        np.testing.assert_allclose(scaled_pairs[:-1], pairs[:-1], rtol=1e-6, atol=0)
+        np.testing.assert_allclose(
+            scaled_pairs[-1], pairs[-1] * self.big, rtol=1e-6, atol=0
+        )
+
+    @pytest.mark.parametrize("n_rows", [3, 2 * block + 5], ids=lambda n: f"{n}-rows")
+    def test_subnormal_prediction_does_not_turn_the_smoother_nan(self, n_rows):
         """A later row in a bin predicted at 2**-140 gives a ratio of 2**140.
 
         CPU backends flush subnormal values to zero, which hides the overflow
@@ -343,13 +395,16 @@ class TestSmootherRatioRange:
             pytest.skip("CPU flushes subnormal predictions to zero")
         delta = np.float32(2.0**-140)
         transition = np.array([[1 - delta, delta], [0.5, 0.5]], np.float32)
-        filtered = np.array([[1.0, 0.0], [1.0, 0.0], [0.0, 1.0]], np.float32)
+        filtered = np.tile(np.array([1.0, 0.0], np.float32), (n_rows, 1))
+        filtered[-1] = [0.0, 1.0]
 
         smoothed = np.asarray(smoother(transition, filtered))
 
         assert np.all(np.isfinite(smoothed))
-        # Only state 0 is possible at rows 0 and 1, so it gets all the mass.
-        np.testing.assert_array_equal(smoothed[:2], [[1.0, 0.0], [1.0, 0.0]])
+        # Only state 0 is possible before the last row, so it gets all the mass.
+        np.testing.assert_array_equal(
+            smoothed[:-1], np.tile([1.0, 0.0], (n_rows - 1, 1))
+        )
 
 
 class TestViterbi:
