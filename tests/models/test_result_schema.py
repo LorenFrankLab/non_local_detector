@@ -26,7 +26,6 @@ from non_local_detector.analysis import (
     get_spatial_posterior,
     maximum_a_posteriori_estimate,
 )
-from non_local_detector.exceptions import ValidationError
 from non_local_detector.models._results import state_bin_positions
 from tests.conftest import em_stops_at_max_iter
 
@@ -315,33 +314,12 @@ def test_netcdf_round_trip_restores_attribute_types_and_levels(
         )
 
 
-def test_saving_results_larger_than_the_read_budget_is_refused(
-    fitted, checkpointed, tmp_path
-):
-    """A checkpointed result reads its arrays lazily, at most max_read_bytes
-    at a time; one too large to save is refused before anything is written,
-    and an existing file is kept."""
-    store = tmp_path / "store"
-    fitted.predict(**_PREDICT, result_path=store, inference_mode="checkpointed")
-    budget = checkpointed.acausal_posterior.nbytes // 2
-    lazy = fitted.load_results(store, max_read_bytes=budget)
-    filename = tmp_path / "results.nc"
-    filename.write_bytes(b"previous results")
-
-    with pytest.raises(ValidationError, match="max_read_bytes") as error:
-        fitted.save_results(lazy, filename)
-
-    assert "acausal_posterior" in str(error.value)
-    assert filename.read_bytes() == b"previous results"
-    assert sorted(path.name for path in tmp_path.iterdir()) == ["results.nc", "store"]
-
-
 def test_xarray_reports_which_store_variables_are_read_lazily(checkpointed):
     """save_results tells a lazily read store variable from one in memory by
     xarray's private ``Variable._in_memory`` (no public API says so without
     reading it), which has done so since before the xarray floor
     (2024.11). This fails if an xarray release changes it, before
-    save_results stops refusing a result it cannot write."""
+    save_results stops writing in blocks a variable it cannot read whole."""
     lazy = checkpointed.acausal_posterior.variable
 
     assert lazy._in_memory is False
