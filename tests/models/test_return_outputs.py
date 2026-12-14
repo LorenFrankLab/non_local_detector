@@ -364,12 +364,12 @@ def test_unrequested_posteriors_are_not_held(
         n_chunks=n_chunks,
         return_outputs=["filter", "predictive_posterior"],
     )
-    # One reading before the passes (the mass each bin sends to each discrete
-    # state), then filtered and predictive per forward chunk and smoothed per
-    # backward chunk. Without predicted rows the predictive state
-    # probabilities take two readings: the chunk's first predicted row before
-    # the filter, and the filtered rows after it.
-    assert len(requested_rows) == 1 + 3 * n_chunks
+    # Filtered and predictive per forward chunk, smoothed per backward chunk.
+    # Without predicted rows there is one more reading before the passes (the
+    # mass each bin sends to each discrete state), and the predictive state
+    # probabilities take two per forward chunk, both after its filter: the
+    # chunk's first predicted row and its filtered rows.
+    assert len(requested_rows) == 3 * n_chunks
     assert len(default_rows) == 1 + 4 * n_chunks
     # Without them, the smoothed concatenation holds two posteriors fewer...
     assert default_rows[-1] <= requested_rows[-1] - 2 * n_time

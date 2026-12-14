@@ -3430,11 +3430,14 @@ def chunked_filter_smoother(
         log_likelihoods=log_likelihoods,
     )
     transition_matrix_jax = jnp.asarray(transition_matrix, dtype=dtype)
-    state_one_hot = jax.nn.one_hot(
-        jnp.asarray(state_ind), cast(int, n_states), dtype=dtype
-    )
-    # Probability each state bin sends to each discrete state in one step.
-    bin_to_state = _state_marginals(transition_matrix_jax, state_one_hot)
+    # Probability each state bin sends to each discrete state in one step,
+    # needed only when the predicted rows are not built.
+    state_one_hot = bin_to_state = None
+    if "predictive_posterior" not in outputs:
+        state_one_hot = jax.nn.one_hot(
+            jnp.asarray(state_ind), cast(int, n_states), dtype=dtype
+        )
+        bin_to_state = _state_marginals(transition_matrix_jax, state_one_hot)
 
     def filter_chunk(
         initial_distribution: jax.Array,
@@ -3463,6 +3466,9 @@ def chunked_filter_smoother(
         # row times ``bin_to_state``. Left uncompiled: the product over the
         # chunk has the shapes of the state marginals' own and runs their
         # program, where a kernel would compile another per chunk shape.
+        # Called only when the predictive posterior is not returned.
+        assert state_one_hot is not None
+        assert bin_to_state is not None
         first = _state_marginals(first_predicted[None], state_one_hot)
         following = _state_marginals(filtered_probs, bin_to_state)
         # The last filtered row predicts the next chunk's first row.
