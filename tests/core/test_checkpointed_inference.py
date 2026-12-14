@@ -18,6 +18,7 @@ from non_local_detector.core import (
 from non_local_detector.exceptions import DataError
 from non_local_detector.result_store import open_result_store
 from tests._transition_statistics import expanded_counts, expanded_responses
+from tests.conftest import precision_mode
 
 
 def problem(covariate=False, n_time=13):
@@ -410,6 +411,30 @@ def test_kept_likelihoods_serve_a_call_in_another_dtype(x64, placement):
     assert calls == []
     for name in outputs:
         assert result.dataset[name].dtype == np.float64
+        np.testing.assert_array_equal(result.dataset[name], reference.dataset[name])
+    assert result.marginal_log_likelihood == reference.marginal_log_likelihood
+
+
+def test_float64_kept_likelihoods_serve_a_float32_call_without_64_bit_mode():
+    """Rows a float64 call kept are usable once JAX's 64-bit mode is off again."""
+    run, calls, chunk = _counted_problem()
+    outputs = ("acausal_posterior", "log_likelihood")
+    reference = run(return_outputs=outputs)
+    kept = {}
+    with precision_mode(x64=True):
+        run(
+            return_outputs=outputs,
+            dtype=np.float64,
+            device_cache_bytes=8 * chunk,
+            replay_cache_bytes=1,
+            kept_likelihoods=kept,
+        )
+    assert {rows.dtype for rows in kept.values()} == {np.dtype(np.float64)}
+    assert not jax.config.x64_enabled
+    calls.clear()
+    result = run(return_outputs=outputs, replay_cache_bytes=1, kept_likelihoods=kept)
+    assert calls == []
+    for name in outputs:
         np.testing.assert_array_equal(result.dataset[name], reference.dataset[name])
     assert result.marginal_log_likelihood == reference.marginal_log_likelihood
 
