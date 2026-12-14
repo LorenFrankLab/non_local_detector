@@ -2018,15 +2018,15 @@ class TestNestedLimitAndJointEM:
         and the E-step is redone at them: the trace's last entry is the
         returned model's objective, with one entry per iteration, and the
         component masses that decide pruning come from that E-step. With the
-        M-step statistics on the host or on the device (forced on the CPU)."""
+        M-step statistics on the host or on the device (either forced, whatever
+        the device)."""
         from non_local_detector.likelihoods import clusterless_probe_mixture
 
-        if device_statistics:
-            monkeypatch.setattr(
-                clusterless_probe_mixture,
-                "_spikes_on_accelerator",
-                lambda batches: True,
-            )
+        monkeypatch.setattr(
+            clusterless_probe_mixture,
+            "_spikes_on_accelerator",
+            lambda batches: device_statistics,
+        )
         env, time, position, spike_times, marks = _make_overlapping_marks_recording()
         model = fit_clusterless_probe_mixture_encoding_model(
             time,
