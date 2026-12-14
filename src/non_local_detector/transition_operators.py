@@ -11,7 +11,7 @@ import itertools
 import operator
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import Any, ClassVar, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -654,6 +654,8 @@ class BlockTransitionOperator(TransitionOperator):
         default None (all ones).
     """
 
+    vmappable_forward: ClassVar[bool] = True
+
     blocks: tuple[tuple[Block, ...], ...]
     state_sizes: tuple[int, ...] = field(metadata={"static": True})
     discrete_weights: _Array | None = None
@@ -1195,6 +1197,8 @@ class FusedBlockTransition(TransitionOperator):
     discrete_weights : np.ndarray or jax.Array, shape (n_states, n_states), optional
         Stationary discrete transition probabilities, by default None (all ones).
     """
+
+    vmappable_forward: ClassVar[bool] = True
 
     rank_one: _Array
     source_masks: _Array

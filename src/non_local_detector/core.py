@@ -927,6 +927,12 @@ class TransitionProducts(Protocol):
     which scales ``T[i, j]`` by ``weight[s_i, s_j]`` (``s`` the discrete state
     of each bin); the checkpointed driver checks the rows on that convention.
     Expected discrete transition counts need a :class:`TransitionOperator`.
+
+    The products are called with one row at a time. An operator whose
+    ``forward`` also runs under ``jax.vmap`` can say so with a class attribute
+    ``vmappable_forward = True``, as the package's operators do: the smoother
+    then predicts a block of rows with one batched call instead of one call
+    per row. Without the attribute ``forward`` is never batched.
     """
 
     def forward(
@@ -1198,6 +1204,8 @@ class _StationaryTransition(TransitionOperator):
     paths would disagree on GPU. On CPU the precision has no effect.
     """
 
+    vmappable_forward = True
+
     def __init__(
         self,
         matrix: ConcreteArray,
@@ -1285,6 +1293,8 @@ class _CovariateTransition(TransitionOperator):
     one_hot : jax.Array, shape (n_states, n_state_bins)
         ``_state_one_hot(state_ind, n_states, continuous.dtype)``.
     """
+
+    vmappable_forward = True
 
     def __init__(
         self, continuous: jax.Array, state_ind: jax.Array, one_hot: jax.Array
@@ -1503,14 +1513,20 @@ def _smoother_scan(
             raise TypeError(msg)
         paired = operator
 
+    predict_blocks = getattr(operator, "vmappable_forward", False)
+
     def predict(block: tuple[Any, Any, Any]) -> tuple[Any, Any, Any, Any]:
         """Add each row's one-step prediction, ``filtered @ T``, to a block.
 
         The prediction from a filtered row does not depend on the backward
         recursion, so a block's rows are propagated together: one matrix
-        product for a dense transition instead of one per step.
+        product for a dense transition instead of one per step. An operator
+        that does not declare ``vmappable_forward`` gets no predictions
+        here; its rows are predicted one per step.
         """
         current, weight, row = block
+        if not predict_blocks:
+            return current, weight, row, None
         if weight is None:
             predicted = jax.vmap(
                 lambda probabilities: operator.forward(probabilities, None)
@@ -1522,6 +1538,8 @@ def _smoother_scan(
     def scan(*, scaled: bool) -> tuple[jax.Array, Any]:
         def step(following: jax.Array, args: tuple[Any, Any, Any, Any]) -> Any:
             current, weight, row, predicted = args
+            if predicted is None:
+                predicted = operator.forward(current, weight)
             if scaled:
                 exponent = _ratio_exponent(following, predicted)
                 one = jnp.ones((), following.dtype)

@@ -4,10 +4,12 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import sparse
 
 from non_local_detector.checkpointed_inference import checkpointed_forward_backward
 from non_local_detector.continuous_state_transitions import RandomWalk, Uniform
 from non_local_detector.core import (
+    _SMOOTHER_BLOCK_ROWS,
     TransitionOperator,
     TransitionProducts,
     _check_operator_rows,
@@ -156,6 +158,81 @@ def test_checkpointed_prediction_needs_only_the_transition_products():
         dense.dataset.acausal_state_probabilities,
         rtol=1e-5,
     )
+
+
+@jax.tree_util.register_pytree_node_class
+class _SparseProducts:
+    """Products through CSR matrices, whose product has no ``jax.vmap`` rule."""
+
+    def __init__(self, transposed, matrix):
+        self.transposed, self.matrix = transposed, matrix
+
+    def forward(self, p, weight=None):
+        return self.transposed @ p
+
+    def backward(self, v, weight=None):
+        return self.matrix @ v
+
+    def tree_flatten(self):
+        return (self.transposed, self.matrix), None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(*children)
+
+
+def test_checkpointed_smoother_accepts_a_forward_that_cannot_be_vmapped():
+    """The protocol asks for row products only; more than one block of rows."""
+    matrix = _matrix()
+    n_time = 2 * _SMOOTHER_BLOCK_ROWS + 5
+    log_likelihoods = np.random.default_rng(5).normal(size=(n_time, N_BINS))
+    operator = _SparseProducts(
+        sparse.CSR.fromdense(matrix.T), sparse.CSR.fromdense(matrix)
+    )
+    with pytest.raises(NotImplementedError, match="csr_matvec"):
+        jax.vmap(operator.forward)(jnp.ones((2, N_BINS)))
+
+    @row_slice_aware
+    def likelihood(**kw):
+        return log_likelihoods[kw["row_slice"]]
+
+    arguments = (
+        np.arange(n_time + 1) * 0.002,
+        np.full(N_BINS, 1 / N_BINS, dtype=np.float32),
+        likelihood,
+    )
+    products = checkpointed_forward_backward(
+        *arguments, transition_operator=operator, state_ind=STATE_IND
+    )
+    dense = checkpointed_forward_backward(
+        *arguments, transition_matrix=np.asarray(matrix), state_ind=STATE_IND
+    )
+    np.testing.assert_allclose(
+        products.dataset.acausal_state_probabilities,
+        dense.dataset.acausal_state_probabilities,
+        rtol=1e-5,
+    )
+
+
+@pytest.mark.parametrize("name", OPERATORS)
+def test_package_operators_predict_rows_together(name):
+    """Each declares a ``forward`` that ``jax.vmap`` can batch, and it can."""
+    operator = OPERATORS[name]()
+    assert operator.vmappable_forward
+    rng = np.random.default_rng(6)
+    rows = jnp.asarray(rng.random((3, N_BINS), dtype=np.float32))
+    if name == "stationary":
+        together = jax.vmap(lambda row: operator.forward(row, None))(rows)
+        apart = [operator.forward(row, None) for row in rows]
+    else:
+        n_states = 2 if name == "covariate" else 1
+        weights = jnp.asarray(rng.random((3, n_states, n_states), dtype=np.float32))
+        together = jax.vmap(operator.forward)(rows, weights)
+        apart = [
+            operator.forward(row, weight)
+            for row, weight in zip(rows, weights, strict=True)
+        ]
+    np.testing.assert_allclose(together, jnp.stack(apart), rtol=1e-6)
 
 
 def test_checkpointed_statistics_reject_products_only_before_any_callback():

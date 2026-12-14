@@ -593,11 +593,14 @@ def checkpointed_forward_backward(
         (``forward`` and ``backward``); ``transition_statistics`` needs a
         :class:`~non_local_detector.core.TransitionOperator`, which adds
         ``pair_products`` and ``backward_and_pairs`` (inherited only by
-        subclassing ``TransitionOperator``). Its rows are checked through
-        their sums ``backward(1)``, as ``transition_matrix``'s rows are: at
-        most 1. With ``discrete_transition_matrix``, each bin's row is
-        checked per discrete state, as ``continuous_transition_matrix``'s
-        is, from the product with each weight whose column ``k`` is one.
+        subclassing ``TransitionOperator``). The products are called one row
+        at a time unless the operator sets ``vmappable_forward = True``,
+        which lets the smoother batch ``forward`` over a block of rows. Its
+        rows are checked through their sums ``backward(1)``, as
+        ``transition_matrix``'s rows are: at most 1. With
+        ``discrete_transition_matrix``, each bin's row is checked per
+        discrete state, as ``continuous_transition_matrix``'s is, from the
+        product with each weight whose column ``k`` is one.
     discrete_transition_matrix : array_like, shape (n_time, n_states, n_states), optional
         Per-row discrete state transition weights for the covariate path,
         combined with ``continuous_transition_matrix``: nonnegative, each row
