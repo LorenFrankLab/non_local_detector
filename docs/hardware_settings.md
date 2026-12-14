@@ -254,8 +254,8 @@ transitions:
   other state bin's probability within two time bins (at least about 1e-31,
   counting for each pair of discrete states the smallest transition
   probability between their bins): a model with a state entered and left
-  through uniform transitions, such as the ContFrag, NoSpikeContFrag and
-  NonLocal classes with their default transitions.
+  through uniform transitions, such as the ContFrag, NoSpikeContFrag,
+  NonLocal and MultiEnvironment classes with their default transitions.
 - **float64** when they do not: a model whose only movement is a random walk
   (the decoders' default) or an identity transition, on a track too long for
   one step of that walk to cross.
