@@ -1,0 +1,464 @@
+diff --git a/src/non_local_detector/likelihoods/clusterless_kde.py b/src/non_local_detector/likelihoods/clusterless_kde.py
+index c4204a2a..e4b5ecf5 100644
+--- a/src/non_local_detector/likelihoods/clusterless_kde.py
++++ b/src/non_local_detector/likelihoods/clusterless_kde.py
+@@ -1240,6 +1240,206 @@ def _electrode_weight_totals(tiles: _EncodingTiles, n_electrodes: int) -> jax.Ar
+     )
+ 
+ 
++# The most bytes of scaled position factors a prediction keeps for its later
++# row chunks (see ``_PositionFactors``); larger factors are formed per chunk.
++_POSITION_FACTOR_CACHE_BYTES = 256 * 1024**2
++
++
++class _PositionFactors(NamedTuple):
++    """Every electrode's scaled non-local position factors, formed once.
++
++    Attributes
++    ----------
++    factors : jax.Array, shape (n_factor_tiles, _KDE_SAMPLE_TILE, n_bins)
++        Each real tile's scaled position factors, indexed like the tiles.
++    peak : jax.Array, shape (n_electrodes, n_bins)
++        Each electrode's largest weighted log position kernel per bin.
++    supported : jax.Array of bool, shape (n_electrodes,)
++        See ``_encoding_supported``.
++    """
++
++    factors: jax.Array
++    peak: jax.Array
++    supported: jax.Array
++
++
++def _weighted_position_kernels(
++    tiles: _EncodingTiles,
++    weight_total: jax.Array,
++    place_bin_centers: jax.Array,
++    normalizer: jax.Array,
++    position_std: jax.Array,
++    dtype: DTypeLike,
++    tile: jax.Array,
++    n_tiles: int,
++    electrode: jax.Array,
++    pos_start: Any,
++    width: int,
++) -> tuple[jax.Array, jax.Array]:
++    """Log weights and log position kernels over occupancy of some tiles.
++
++    Returns the ``(n_tiles, tile_rows)`` log weights of ``n_tiles`` tiles
++    from ``tile`` and their ``(n_tiles, tile_rows, width)`` log position
++    kernels at ``width`` bins from ``pos_start``.
++    """
++    log_w = jnp.asarray(
++        _log_weights_given_total(
++            jax.lax.dynamic_slice_in_dim(tiles.weights, tile, n_tiles),
++            weight_total[electrode],
++        ),
++        dtype,
++    )
++    bins = jax.lax.dynamic_slice_in_dim(place_bin_centers, pos_start, width)
++    log_position_distance = (
++        jax.vmap(lambda positions: log_kde_distance(bins, positions, std=position_std))(
++            jax.lax.dynamic_slice_in_dim(tiles.positions, tile, n_tiles)
++        )
++        - (jax.lax.dynamic_slice_in_dim(normalizer, pos_start, width)[None, None, :])
++    )
++    return log_w, log_position_distance
++
++
++def _electrode_position_factors(
++    factors: jax.Array | None,
++    offset: jax.Array,
++    weighted_positions: Callable[..., tuple[jax.Array, jax.Array]],
++    tiles: _EncodingTiles,
++    electrode: jax.Array,
++    first: jax.Array,
++    stop: jax.Array,
++    stds: jax.Array,
++    shift: jax.Array,
++    group_tiles: int,
++    n_bins: int,
++    dtype: DTypeLike,
++) -> tuple[jax.Array | None, jax.Array, jax.Array]:
++    """One electrode's per-bin peak, support and (unless None) scaled factors.
++
++    The weighted log position kernels of tiles ``first`` to ``stop`` give
++    each bin's peak; their scaled factors go into ``factors`` at the tile
++    index less ``offset``.
++    """
++
++    def weighted_tiles(
++        carry: tuple[jax.Array | None, jax.Array, jax.Array],
++        tile: jax.Array,
++        n_tiles: int,
++    ) -> tuple[jax.Array | None, jax.Array, jax.Array]:
++        factors, peak, supported = carry
++        log_w, log_position_distance = weighted_positions(
++            tile, n_tiles, electrode, 0, n_bins
++        )
++        weighted = (log_position_distance + log_w[:, :, None]).astype(dtype)
++        supported |= _encoding_supported(
++            log_w,
++            jax.lax.dynamic_slice_in_dim(tiles.marks, tile, n_tiles),
++            stds,
++            log_position_distance,
++        )
++        if factors is not None:
++            factors = jax.lax.dynamic_update_slice_in_dim(
++                factors, weighted, tile - offset, 0
++            )
++        return (
++            factors,
++            jnp.maximum(peak, jnp.max(weighted, axis=(0, 1))),
++            supported,
++        )
++
++    factors, peak, supported = _fold_groups(
++        weighted_tiles,
++        group_tiles,
++        first,
++        stop,
++        (factors, jnp.full(n_bins, -jnp.inf, dtype), jnp.any(jnp.isnan(stds))),
++    )
++    safe_peak = zero_if_neginf(peak)
++
++    # The scaled position factor of each tile.
++    def scaled_tiles(factors: jax.Array, index: jax.Array, n_tiles: int) -> jax.Array:
++        weighted = jax.lax.dynamic_slice_in_dim(factors, index, n_tiles)
++        return jax.lax.dynamic_update_slice_in_dim(
++            factors,
++            _scaled_factor(weighted, safe_peak[None, None, :], shift),
++            index,
++            0,
++        )
++
++    if factors is not None:
++        factors = _fold_groups(
++            scaled_tiles, group_tiles, first - offset, stop - offset, factors
++        )
++    return factors, peak, supported
++
++
++def _pass_dtype(*arrays: Any) -> DTypeLike:
++    """Float type of the non-local pass over these inputs."""
++    return jnp.result_type(jnp.float32, *arrays)
++
++
++@partial(jax.jit, static_argnames=("n_factor_tiles", "group_tiles", "dtype"))
++def _prepare_position_factors(
++    tiles: _EncodingTiles,
++    electrodes: _ElectrodeTerms,
++    position_std: jax.Array,
++    place_bin_centers: jax.Array,
++    log_occupancy: jax.Array,
++    *,
++    n_factor_tiles: int,
++    group_tiles: int,
++    dtype: DTypeLike,
++) -> _PositionFactors:
++    """Form every electrode's scaled position factors, as each chunk would."""
++    n_electrodes = electrodes.gemm_shift.shape[0]
++    n_bins = place_bin_centers.shape[0]
++    normalizer, _ = _occupancy_normalizer(log_occupancy)
++    weight_total = _electrode_weight_totals(tiles, n_electrodes)
++    gemm_shift = jnp.asarray(electrodes.gemm_shift, dtype)
++
++    def weighted_positions(
++        tile: jax.Array, n_tiles: int, electrode: jax.Array, pos_start: Any, width: int
++    ) -> tuple[jax.Array, jax.Array]:
++        return _weighted_position_kernels(
++            tiles,
++            weight_total,
++            place_bin_centers,
++            normalizer,
++            position_std,
++            dtype,
++            tile,
++            n_tiles,
++            electrode,
++            pos_start,
++            width,
++        )
++
++    def add_electrode(
++        factors: jax.Array, electrode: jax.Array
++    ) -> tuple[jax.Array, tuple[jax.Array, jax.Array]]:
++        factors, peak, supported = _electrode_position_factors(
++            factors,
++            jnp.zeros((), tiles.first_tile.dtype),
++            weighted_positions,
++            tiles,
++            electrode,
++            tiles.first_tile[electrode],
++            tiles.first_tile[electrode + 1],
++            electrodes.waveform_stds[electrode],
++            gemm_shift[electrode],
++            group_tiles,
++            n_bins,
++            dtype,
++        )
++        return cast(jax.Array, factors), (peak, supported)
++
++    factors, (peak, supported) = jax.lax.scan(
++        add_electrode,
++        jnp.zeros((n_factor_tiles, tiles.weights.shape[1], n_bins), dtype),
++        jnp.arange(n_electrodes),
++    )
++    return _PositionFactors(factors, peak, supported)
++
++
+ @partial(
+     jax.jit,
+     static_argnames=(
+@@ -1261,6 +1461,7 @@ def _add_log_mark_intensities(
+     position_std: jax.Array,
+     place_bin_centers: jax.Array,
+     log_occupancy: jax.Array,
++    prepared: _PositionFactors | None = None,
+     *,
+     widest_tiles: int,
+     group_blocks: int,
+@@ -1298,6 +1499,10 @@ def _add_log_mark_intensities(
+         Place bin centers.
+     log_occupancy : jax.Array, shape (n_bins,)
+         Log occupancy density at each bin.
++    prepared : _PositionFactors, optional
++        Every electrode's scaled position factors from
++        ``_prepare_position_factors``, read instead of formed; requires
++        ``stream_positions=False``.
+     widest_tiles : int
+         The most tiles any electrode has, which sizes the position factors
+         of one electrode.
+@@ -1366,31 +1571,19 @@ def _add_log_mark_intensities(
+     def weighted_positions(
+         tile: jax.Array, n_tiles: int, electrode: jax.Array, pos_start: Any, width: int
+     ) -> tuple[jax.Array, jax.Array]:
+-        """Log weights and log position kernels over occupancy of some tiles.
+-
+-        Returns the ``(n_tiles, tile_rows)`` log weights of ``n_tiles`` tiles
+-        from ``tile`` and their ``(n_tiles, tile_rows, width)`` log position
+-        kernels at ``width`` bins from ``pos_start``.
+-        """
+-        log_w = jnp.asarray(
+-            _log_weights_given_total(
+-                jax.lax.dynamic_slice_in_dim(tiles.weights, tile, n_tiles),
+-                weight_total[electrode],
+-            ),
++        return _weighted_position_kernels(
++            tiles,
++            weight_total,
++            place_bin_centers,
++            normalizer,
++            position_std,
+             dtype,
++            tile,
++            n_tiles,
++            electrode,
++            pos_start,
++            width,
+         )
+-        bins = jax.lax.dynamic_slice_in_dim(place_bin_centers, pos_start, width)
+-        log_position_distance = (
+-            jax.vmap(
+-                lambda positions: log_kde_distance(bins, positions, std=position_std)
+-            )(jax.lax.dynamic_slice_in_dim(tiles.positions, tile, n_tiles))
+-            - (
+-                jax.lax.dynamic_slice_in_dim(normalizer, pos_start, width)[
+-                    None, None, :
+-                ]
+-            )
+-        )
+-        return log_w, log_position_distance
+ 
+     gemm_shift = jnp.asarray(electrodes.gemm_shift, dtype)
+ 
+@@ -1407,66 +1600,32 @@ def _add_log_mark_intensities(
+         shift = gemm_shift[electrode]
+         mark_peak = compute_log_mark_kernel_gemm(origin, origin, stds, mask)[0, 0]
+ 
+-        # The electrode's weighted log position kernels, their largest value
+-        # per bin and whether they can give a nonzero or NaN intensity (see
+-        # _encoding_supported); unless streamed, its scaled factors follow,
+-        # indexed from its first tile.
+-        def weighted_tiles(
+-            carry: tuple[jax.Array | None, jax.Array, jax.Array],
+-            tile: jax.Array,
+-            n_tiles: int,
+-        ) -> tuple[jax.Array | None, jax.Array, jax.Array]:
+-            factors, peak, supported = carry
+-            log_w, log_position_distance = weighted_positions(
+-                tile, n_tiles, electrode, 0, n_bins
+-            )
+-            weighted = (log_position_distance + log_w[:, :, None]).astype(dtype)
+-            supported |= _encoding_supported(
+-                log_w,
+-                jax.lax.dynamic_slice_in_dim(tiles.marks, tile, n_tiles),
+-                stds,
+-                log_position_distance,
+-            )
+-            if factors is not None:
+-                factors = jax.lax.dynamic_update_slice_in_dim(
+-                    factors, weighted, tile - first, 0
+-                )
+-            return (
+-                factors,
+-                jnp.maximum(peak, jnp.max(weighted, axis=(0, 1))),
+-                supported,
+-            )
+-
+-        factors, peak, supported = _fold_groups(
+-            weighted_tiles,
+-            group_tiles,
+-            first,
+-            stop,
+-            (factors, jnp.full(n_bins, -jnp.inf, dtype), jnp.any(jnp.isnan(stds))),
+-        )
+-
+-        safe_peak = zero_if_neginf(peak)
+-
+-        # The scaled position factor of each tile.
+-        def scaled_tiles(
+-            factors: jax.Array, index: jax.Array, n_tiles: int
+-        ) -> jax.Array:
+-            weighted = jax.lax.dynamic_slice_in_dim(factors, index, n_tiles)
+-            return jax.lax.dynamic_update_slice_in_dim(
++        # The electrode's largest weighted log position kernel per bin and
++        # whether it can give a nonzero or NaN intensity (see
++        # _encoding_supported); unless streamed, its scaled factors, indexed
++        # from its first tile, or every electrode's when prepared.
++        if prepared is None:
++            offset = first
++            factors, peak, supported = _electrode_position_factors(
+                 factors,
+-                _scaled_factor(weighted, safe_peak[None, None, :], shift),
+-                index,
+-                0,
+-            )
+-
+-        if factors is not None:
+-            factors = _fold_groups(
+-                scaled_tiles,
++                offset,
++                weighted_positions,
++                tiles,
++                electrode,
++                first,
++                stop,
++                stds,
++                shift,
+                 group_tiles,
+-                jnp.zeros((), first.dtype),
+-                stop - first,
+-                factors,
++                n_bins,
++                dtype,
+             )
++        else:
++            offset = jnp.zeros((), first.dtype)
++            factors = prepared.factors
++            peak = prepared.peak[electrode]
++            supported = prepared.supported[electrode]
++        safe_peak = zero_if_neginf(peak)
+         exact_threshold = _exact_threshold(
+             mark_peak,
+             peak,
+@@ -1503,7 +1662,7 @@ def _add_log_mark_intensities(
+ 
+                     else:
+                         position_factors = jax.lax.dynamic_slice_in_dim(
+-                            factors, tile - first, n_tiles
++                            factors, tile - offset, n_tiles
+                         ).reshape(n_tiles * tile_rows, n_bins)
+ 
+                         def position_factor(pos_start: jax.Array) -> jax.Array:
+@@ -1593,14 +1752,14 @@ def _add_log_mark_intensities(
+         # group each of half as many, and so on to one block; likewise each
+         # GEMM's tiles.
+         total = _fold_groups(add_blocks, group_blocks, start, end, total)
+-        return (total, factors), None
++        return (total, None if prepared is not None else factors), None
+ 
+     (total, _), _ = jax.lax.scan(
+         add_electrode,
+         (
+             total,
+             None
+-            if stream_positions
++            if stream_positions or prepared is not None
+             else jnp.zeros((widest_tiles, tile_rows, n_bins), dtype),
+         ),
+         jnp.arange(n_electrodes),
+@@ -2330,6 +2489,7 @@ def predict_clusterless_kde_log_likelihood(
+     else:
+         is_track_interior = environment.is_track_interior_.ravel()
+         interior_place_bin_centers = environment.place_bin_centers_[is_track_interior]
++        log_occupancy_given = log_occupancy
+         if log_occupancy is None:
+             log_occupancy = kde_log_density(occupancy_model, interior_place_bin_centers)
+ 
+@@ -2380,15 +2540,63 @@ def predict_clusterless_kde_log_likelihood(
+                 block_rows,
+                 pad_with_last=True,
+             )
++            device_position_std = jnp.asarray(position_std)
++            device_bin_centers = jnp.asarray(interior_place_bin_centers)
++            device_log_occupancy = jnp.asarray(log_occupancy)
++            dtype = _pass_dtype(
++                blocks.marks,
++                tiles.marks,
++                electrodes.waveform_stds,
++                tiles.weights,
++                tiles.positions,
++                device_bin_centers,
++                device_position_std,
++                device_log_occupancy,
++            )
++            n_factor_tiles = int(n_tiles.sum())
++            # A chunk of the rows keeps every electrode's position factors
++            # for the prediction's later chunks when they fit the budget.
++            prepared = None
++            if (
++                not use_streaming
++                and rows.stop - rows.start < rows.time_edges.size - 1
++                and n_factor_tiles
++                * _KDE_SAMPLE_TILE
++                * device_bin_centers.shape[0]
++                * jnp.dtype(dtype).itemsize
++                <= _POSITION_FACTOR_CACHE_BYTES
++            ):
++                prepared = rows.spike_time_order.memo(
++                    f"clusterless_kde_position_factors:{jnp.dtype(dtype).str}",
++                    (
++                        tiles.positions,
++                        position_std,
++                        occupancy_model
++                        if log_occupancy_given is None
++                        else log_occupancy_given,
++                        environment,
++                    ),
++                    lambda: _prepare_position_factors(
++                        tiles,
++                        electrodes,
++                        device_position_std,
++                        device_bin_centers,
++                        device_log_occupancy,
++                        n_factor_tiles=n_factor_tiles,
++                        group_tiles=group_tiles,
++                        dtype=dtype,
++                    ),
++                )
+             log_likelihood = _add_log_mark_intensities(
+                 log_likelihood,
+                 blocks,
+                 tiles,
+                 electrodes,
+                 jnp.asarray(np.asarray(mean_rates, float) * RATE_REFERENCE_SECONDS),
+-                jnp.asarray(position_std),
+-                jnp.asarray(interior_place_bin_centers),
+-                jnp.asarray(log_occupancy),
++                device_position_std,
++                device_bin_centers,
++                device_log_occupancy,
++                prepared,
+                 widest_tiles=widest_tiles,
+                 group_blocks=group_blocks,
+                 group_tiles=group_tiles,

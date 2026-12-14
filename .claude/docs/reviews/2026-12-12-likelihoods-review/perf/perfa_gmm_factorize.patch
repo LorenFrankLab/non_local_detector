@@ -1,0 +1,157 @@
+diff --git a/src/non_local_detector/likelihoods/clusterless_gmm.py b/src/non_local_detector/likelihoods/clusterless_gmm.py
+index 8444abf8..a70500cf 100644
+--- a/src/non_local_detector/likelihoods/clusterless_gmm.py
++++ b/src/non_local_detector/likelihoods/clusterless_gmm.py
+@@ -77,6 +77,7 @@ from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingMod
+ from non_local_detector.likelihoods.gmm import (
+     CovType,
+     GaussianMixtureModel,
++    _compute_log_det_cholesky,
+     as_floating,
+     compute_precision_cholesky,
+     effective_sample_count,
+@@ -196,6 +197,122 @@ def _gmm_score(
+     )
+ 
+ 
++# Joint-GMM components reduced together per step of the product evaluation.
++_COMPONENT_GROUP = 8
++
++
++def _gmm_score_bins_by_marks(
++    bin_centers: jax.Array,
++    marks: jax.Array,
++    parameters: tuple[jax.Array, ...],
++    covariance_type: CovType,
++) -> jax.Array:
++    """Joint GMM log density at every (mark, bin) pair, without forming the pairs.
++
++    The whitened residual of a point ``[x, m]`` is linear in it, so for each
++    component it splits into a position part, formed once per bin, and a
++    mark part, formed once per spike: ``([x, m] - mu) R = (x - mu_x) R_x +
++    (m - mu_m) R_m`` (exact for full and tied covariances, including
++    position-mark correlation). Their broadcast sum is squared, never
++    expanded, so no large terms cancel. Diagonal and spherical Mahalanobis
++    distances are the sum of a position and a mark distance.
++
++    Components are reduced ``_COMPONENT_GROUP`` at a time into a running
++    log-sum-exp, so the working arrays are a few ``(n_marks, n_bins)``
++    arrays whatever the component count and feature dimension.
++
++    Parameters
++    ----------
++    bin_centers : jax.Array, shape (n_bins, n_position_dims)
++        Place bin centers.
++    marks : jax.Array, shape (n_marks, n_features)
++        Waveform features of the spikes.
++    parameters : tuple of jax.Array
++        The joint GMM's means, Cholesky precisions and weights; the first
++        ``n_position_dims`` dimensions are position.
++    covariance_type : {"full", "tied", "diag", "spherical"}
++        Covariance structure of the joint GMM.
++
++    Returns
++    -------
++    log_density : jax.Array, shape (n_marks, n_bins)
++    """
++    means, precisions_chol, weights = parameters
++    n_components, n_dims = means.shape
++    n_position_dims = bin_centers.shape[1]
++    log_det = _compute_log_det_cholesky(precisions_chol, covariance_type, n_dims)
++    constant = jnp.log(weights) + log_det - 0.5 * n_dims * jnp.log(2.0 * jnp.pi)
++
++    def mahalanobis(mean: jax.Array, chol: jax.Array) -> jax.Array:
++        position = bin_centers - mean[:n_position_dims]  # (n_bins, n_position_dims)
++        mark = marks - mean[n_position_dims:]  # (n_marks, n_features)
++        if covariance_type in ("full", "tied"):
++            # Whitened as elementwise products summed in a fixed order, not as
++            # a matrix product, whose rounding can depend on how many spikes
++            # are in the block: each spike's result is then the same in every
++            # block. Dimensions lead, so the fused reduction runs along bins.
++            a = jnp.sum(position.T[:, None, :] * chol[:n_position_dims, :, None], 0)
++            b = jnp.sum(mark.T[:, None, :] * chol[n_position_dims:, :, None], 0)
++            y = b[:, :, None] + a[:, None, :]  # (n_dims, n_marks, n_bins)
++            return jnp.sum(y * y, axis=0)
++        if covariance_type == "diag":
++            a = position * chol[:n_position_dims]
++            b = mark * chol[n_position_dims:]
++            return jnp.sum(b * b, axis=1)[:, None] + jnp.sum(a * a, axis=1)[None, :]
++        return (
++            jnp.sum(mark * mark, axis=1)[:, None]
++            + jnp.sum(position * position, axis=1)[None, :]
++        ) * chol**2
++
++    # Pad to whole groups with zero-weight components, which add nothing.
++    n_groups = -(-n_components // _COMPONENT_GROUP)
++    n_pad = n_groups * _COMPONENT_GROUP - n_components
++    group_shape = (n_groups, _COMPONENT_GROUP)
++    means = jnp.concatenate([means, jnp.broadcast_to(means[:1], (n_pad, n_dims))])
++    constant = jnp.concatenate([constant, jnp.full((n_pad,), -jnp.inf, constant.dtype)])
++    if covariance_type == "tied":
++        chols = jnp.broadcast_to(
++            precisions_chol, (n_groups * _COMPONENT_GROUP, *precisions_chol.shape)
++        )
++    else:
++        chols = jnp.concatenate(
++            [
++                precisions_chol,
++                jnp.broadcast_to(
++                    precisions_chol[:1], (n_pad, *precisions_chol.shape[1:])
++                ),
++            ]
++        )
++
++    def add_group(
++        carry: tuple[jax.Array, jax.Array], group: tuple[jax.Array, ...]
++    ) -> tuple[tuple[jax.Array, jax.Array], None]:
++        peak, total = carry
++        group_means, group_chols, group_constant = group
++        values = group_constant[:, None, None] - 0.5 * jax.vmap(mahalanobis)(
++            group_means, group_chols
++        )  # (group, n_marks, n_bins)
++        new_peak = jnp.maximum(peak, jnp.max(values, axis=0))
++        shift = jnp.where(jnp.isneginf(new_peak), 0.0, new_peak)
++        total = total * jnp.exp(peak - shift) + jnp.sum(jnp.exp(values - shift), axis=0)
++        return (new_peak, total), None
++
++    shape = (marks.shape[0], bin_centers.shape[0])
++    dtype = jnp.result_type(marks, bin_centers, means)
++    (peak, total), _ = jax.lax.scan(
++        add_group,
++        (jnp.full(shape, -jnp.inf, dtype), jnp.zeros(shape, dtype)),
++        (
++            means.reshape(*group_shape, n_dims),
++            chols.reshape(*group_shape, *chols.shape[1:]),
++            constant.reshape(group_shape),
++        ),
++    )
++    return cast(
++        jax.Array, jnp.where(jnp.isneginf(peak), -jnp.inf, peak + jnp.log(total))
++    )
++
++
+ @partial(
+     jax.jit,
+     static_argnames=("covariance_type", "block_size", "indices_are_sorted"),
+@@ -247,19 +364,14 @@ def _add_electrode_gmm_intensities(
+     -------
+     log_likelihood : jax.Array, shape (n_rows, n_bins)
+     """
+-    n_bins = bin_centers.shape[0]
+-    tiled_bins = jnp.tile(bin_centers, (block_size, 1))
+ 
+     def add_block(number: jax.Array, log_likelihood: jax.Array) -> jax.Array:
+         first = number * block_size
+         block = jax.lax.dynamic_slice_in_dim(features, first, block_size)
+         rows = jax.lax.dynamic_slice_in_dim(row_ids, first, block_size)
+         background = jax.lax.dynamic_slice_in_dim(log_background, first, block_size)
+-        points = jnp.concatenate(
+-            [tiled_bins, jnp.repeat(block, n_bins, axis=0)], axis=1
+-        )
+-        log_density = _gmm_score(points, parameters, covariance_type).reshape(
+-            block_size, n_bins
++        log_density = _gmm_score_bins_by_marks(
++            bin_centers, block, parameters, covariance_type
+         )
+         # Density difference first (see _accumulate_log_likelihood_block).
+         return deterministic_row_add(

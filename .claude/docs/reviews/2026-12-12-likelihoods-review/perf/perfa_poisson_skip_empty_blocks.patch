@@ -1,0 +1,39 @@
+diff --git a/src/non_local_detector/likelihoods/common/poisson.py b/src/non_local_detector/likelihoods/common/poisson.py
+index 20355d6f..656d6e33 100644
+--- a/src/non_local_detector/likelihoods/common/poisson.py
++++ b/src/non_local_detector/likelihoods/common/poisson.py
+@@ -236,15 +236,26 @@ def _poisson_nonlocal_log_likelihood(
+ 
+     def update_edge_block(number: int, result: jax.Array) -> jax.Array:
+         first = number * block_rows
+-        # Indexing the requested rows directly, with zero counts outside them
+-        # and those rows dropped from the result, copies neither the counts
+-        # nor the result. Negative rows would otherwise wrap.
+-        rows = first - lead + jnp.arange(block_rows)
+-        rows = jnp.where(rows < 0, n_rows, rows)
+-        block = emit_block(
+-            counts.at[rows].get(mode="fill", fill_value=0), durations_at(first)
++
++        def update(result: jax.Array) -> jax.Array:
++            # Indexing the requested rows directly, with zero counts outside
++            # them and those rows dropped from the result, copies neither the
++            # counts nor the result. Negative rows would otherwise wrap.
++            rows = first - lead + jnp.arange(block_rows)
++            rows = jnp.where(rows < 0, n_rows, rows)
++            block = emit_block(
++                counts.at[rows].get(mode="fill", fill_value=0), durations_at(first)
++            )
++            return result.at[rows].set(block, mode="drop")
++
++        if number == 0:
++            return update(result)
++        # The trailing blocks cover any ``lead``; one that starts after the
++        # last requested row (most short requests) is skipped, not evaluated.
++        return cast(
++            jax.Array,
++            jax.lax.cond(first - lead < n_rows, update, lambda result: result, result),
+         )
+-        return result.at[rows].set(block, mode="drop")
+ 
+     def update_interior_block(number: jax.Array, result: jax.Array) -> jax.Array:
+         first = number * block_rows

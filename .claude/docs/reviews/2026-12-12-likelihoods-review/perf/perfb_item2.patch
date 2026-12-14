@@ -1,0 +1,40 @@
+diff --git a/src/non_local_detector/likelihoods/clusterless_kde.py b/src/non_local_detector/likelihoods/clusterless_kde.py
+index c4204a2a..90d2dde0 100644
+--- a/src/non_local_detector/likelihoods/clusterless_kde.py
++++ b/src/non_local_detector/likelihoods/clusterless_kde.py
+@@ -2576,22 +2576,28 @@ def compute_local_log_likelihood(
+         )
+         for electrode_spike_times in spike_times
+     ]
+-    positions_at_spike_times = [
++    # Every electrode's spikes are interpolated and snapped in one call, whose
++    # cost per call grows with the position samples, then split.
++    selected_times = [
++        np.asarray(select_spike_rows(electrode_spike_times, selection))
++        for electrode_spike_times, selection in zip(
++            spike_times, selections, strict=True
++        )
++    ]
++    positions_at_spike_times = np.split(
+         np.asarray(
+             snap_off_track_positions(
+                 get_position_at_time(
+                     position_time,
+                     position,
+-                    select_spike_rows(electrode_spike_times, selection),
++                    np.concatenate(selected_times),
+                     environment,
+                 ),
+                 environment,
+             )
+-        )
+-        for electrode_spike_times, selection in zip(
+-            spike_times, selections, strict=True
+-        )
+-    ]
++        ),
++        np.cumsum([times.shape[0] for times in selected_times])[:-1],
++    )
+     # Every electrode's occupancy at its spikes, ground-process density at the
+     # rows and spike terms, each in one pass: their kernels compile for the
+     # chunk, not for each electrode's spike, encoding or feature count.
