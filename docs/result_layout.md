@@ -152,6 +152,8 @@ the order of `place_bin_centers_`, `place_bin_centers_nodes_df_` and
 `is_track_interior_.ravel()`:
 
 ```python
+# A detector with one environment; with several, take each state's bins and
+# its own environment (results.environment names it).
 environment = detector.environments_[0]
 on_track = results.isel(state_bins=results.place_bin_ind >= 0)
 centers = environment.place_bin_centers_[on_track.place_bin_ind.values]
@@ -352,7 +354,10 @@ states without a position on the last position of the unstacked grid. That
 grid now spans only the positions of the bins on the track, so in 2-D the
 probability lands at the largest x and y of any track bin, where it used to
 land in the padding, off the track. `get_spatial_posterior` and
-`get_position_posterior` leave those states out, as before.
+`get_position_posterior` leave those states out, as before. A most likely
+position taken from `unstack("state_bins").sum("state")` therefore reads as a
+bin on the track wherever those states hold most of the probability; take it
+from `get_position_posterior(results.acausal_posterior)` instead.
 
 **Files of both layouts.** The attribute tells them apart, and `to_full_grid`
 brings either to the padded layout:
