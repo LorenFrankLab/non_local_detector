@@ -1172,20 +1172,16 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     [(False, None, None), (True, 3, None), (True, 3, 8.0)],
 )
 def test_device_position_free_responsibilities_match_the_host(
-    use_geometry, covariance_rank, tail_df
+    use_geometry, covariance_rank, tail_df, monkeypatch
 ):
     """The accelerator's float64 position-free responsibilities (iteration 0)
     are the host's up to float64 rounding: full support, local supports with
     a factor-analysis rank, and heavy tails."""
-    from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _initialize_probe_mixture,
-        _position_free_responsibilities,
-        _position_free_responsibilities_device,
-    )
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=12.0, seed=2)
     marks = rec["spike_waveform_features"][0]
-    mixture = _initialize_probe_mixture(
+    mixture = cpm._initialize_probe_mixture(
         marks,
         np.ones(len(marks)),
         contact_positions=rec["contact_positions"][0] if use_geometry else None,
@@ -1204,10 +1200,13 @@ def test_device_position_free_responsibilities_match_the_host(
     )
     whitened = mixture.whiten_marks(marks)
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
-    host = _position_free_responsibilities(
+    # The reference is the host's NumPy path, also where an accelerator is
+    # the default device.
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+    host = cpm._position_free_responsibilities(
         mixture, whitened, np.log(12.0), log_background
     )
-    device = _position_free_responsibilities_device(
+    device = cpm._position_free_responsibilities_device(
         mixture, whitened, np.log(12.0), log_background
     )
     assert device.dtype == np.float64
