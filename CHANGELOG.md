@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### GLM rate maps: REML smoothness search that does not converge warns
+
+- **Fixed:** with `log_rate_smoothness_length="reml"` (`sorted_spikes_glm`, `clusterless_mark_glm`, `clusterless_probe_mixture`), a Nelder-Mead search for the smoothness prior that stopped at its iteration cap was logged and used as a normal selection. It now emits a `NumericalWarning` naming the point it reached, and the fit still uses that point, as before.
+
+### Sorted-spikes diffusion and MRF: NaN Local likelihood where position is missing
+
+- **Fixed:** the Local likelihood of `sorted_spikes_diffusion` and `sorted_spikes_mrf`, called directly, gave a decoding bin whose interpolated position is NaN a finite value: the rates of the bin nearest coordinate 0, in both `local_interpolation` modes. Such a bin now has a NaN Local log likelihood, as for `sorted_spikes_kde` and `sorted_spikes_glm`; bins with a finite position are unchanged bit for bit. Such a bin is also no longer looked up on the grid, so it no longer raises the off-track `DataQualityWarning` ("position(s) snapped to the nearest interior bin") when coordinate 0 is off the track, or overflow `RuntimeWarning`s when the position is infinite. Detectors mask decoding bins without position before they use the Local likelihood, so their results do not change.
+
+### Clusterless KDE Local likelihood without electrodes
+
+- **Fixed:** `predict_clusterless_kde_log_likelihood` with `is_local=True` and an empty electrode list raised `ValueError: Need at least one array to stack`, while the fit and the non-local predict accepted it. With no electrodes there is no spike and no expected count (the background rate of zero electrodes is zero), so it now returns zeros of shape `(n_rows, 1)`, as the non-local predict returns zeros. Results with one or more electrodes are unchanged.
+
+### Clusterless KDE and diffusion fits check that marks pair with spike times
+
+- **Fixed:** `fit_clusterless_kde_encoding_model` and `fit_clusterless_diffusion_encoding_model` now refuse an electrode whose waveform features have another row count than its spike times, or are not 2-D, with the `ValidationError` the GMM, mark GLM and probe mixture fits raise, naming the electrode. The diffusion fit accepted mismatched row counts and paired features with the wrong spikes; the KDE fit raised a bare `IndexError`, as both did for a 1-D feature array. Different numbers of spike-time and feature arrays now raise that `ValidationError` too (a `ValueError` subclass) in place of the `ValueError` from `zip`. A non-finite feature on a spike outside the encoding window still does not abort either fit.
+
 ### Clusterless GMM: faster non-local likelihood with less memory
 
 - **Changed:** `clusterless_gmm`'s non-local likelihood no longer forms every (spike, place bin) point to score the joint mark-position mixture. Each component's whitened residual is split into a position part, formed once per bin, and a mark part, formed once per spike. The split is exact for full and tied covariances, including position-mark correlation. The two parts are added and squared one whitened dimension at a time, never expanded, so no large terms cancel. Components are reduced two at a time into a running log density, so the working arrays are a few `(spikes, bins)` arrays whatever the component count and feature dimension. The `bin_tile_size` path, the Local likelihood and the fit are unchanged, and the number of compiled variants is the same as before.
