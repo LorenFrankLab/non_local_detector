@@ -368,7 +368,10 @@ def test_block_scan_reverse_mode_gradient_matches_lax_scan(n_rows, reverse):
 
     def prepare(block):
         values, scale = block
-        return jnp.tanh(values @ mixing), scale
+        # HIGHEST: at the default GPU precision (TF32) the product of a block
+        # and of all rows round differently, by about 1e-3.
+        mixed = jnp.matmul(values, mixing, precision=jax.lax.Precision.HIGHEST)
+        return jnp.tanh(mixed), scale
 
     def loss(scan, values, scale):
         (total, state), (states, peaks) = scan((values, scale))
