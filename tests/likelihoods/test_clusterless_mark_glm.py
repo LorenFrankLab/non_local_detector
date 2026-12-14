@@ -347,27 +347,33 @@ def accelerator_backend(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("n_spikes", "max_spikes", "expected_rows"),
+    ("backend", "n_spikes", "max_spikes", "expected_rows"),
     [
-        # Up to the shared count, every fit has the rows of a fit at it.
-        (150, 20_000, 20_480),
-        (3_000, 20_000, 20_480),
+        # On an accelerator, every fit of up to the shared count has the rows
+        # of a fit at it.
+        ("gpu", 150, 20_000, 20_480),
+        ("gpu", 3_000, 20_000, 20_480),
         # A lower cap is the shared count: no fit can have more spikes.
-        (150, 1_000, 1_024),
+        ("gpu", 150, 1_000, 1_024),
         # The cap may be a NumPy integer, as from a sweep over an array.
-        (150, np.int64(1_000), 1_024),
+        ("gpu", 150, np.int64(1_000), 1_024),
         # A higher cap does not pad small fits beyond the shared count, and
         # larger fits keep their own padded size.
-        (150, 1_000_000, 20_480),
-        (25_000, 1_000_000, 28_672),
+        ("gpu", 150, 1_000_000, 20_480),
+        ("gpu", 25_000, 1_000_000, 28_672),
+        # On the CPU a compiled fit's time and memory grow with its padded
+        # rows, and the electrodes' fits run at once, so small fits stay small.
+        ("cpu", 150, 20_000, 160),
+        ("cpu", 3_000, 20_000, 3_072),
     ],
 )
-def test_accelerator_fits_up_to_the_shared_spike_count_have_one_padded_size(
-    monkeypatch, accelerator_backend, n_spikes, max_spikes, expected_rows
+def test_padded_spike_count_is_shared_only_on_an_accelerator(
+    monkeypatch, backend, n_spikes, max_spikes, expected_rows
 ):
     """The compiled fit depends on the padded spike count, so fits of
     different sizes (the tiles of a probe shank, the folds of a session)
     share it only if they are padded to one size."""
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
     calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(5)
     marks = rng.standard_normal((n_spikes, 2))
@@ -376,24 +382,6 @@ def test_accelerator_fits_up_to_the_shared_spike_count_have_one_padded_size(
     assert args[0].shape == (expected_rows, 2)
     # Padding rows carry no weight.
     np.testing.assert_array_equal(np.asarray(args[1])[n_spikes:], 0.0)
-
-
-@pytest.mark.parametrize(
-    ("n_spikes", "max_spikes", "expected_rows"),
-    [(150, 20_000, 160), (150, np.int64(1_000), 160), (3_000, 20_000, 3_072)],
-)
-def test_cpu_fits_keep_their_own_padded_size(
-    monkeypatch, n_spikes, max_spikes, expected_rows
-):
-    """On the CPU a compiled fit's time and memory grow with its padded rows,
-    and the electrodes' fits run at once, so small fits stay small."""
-    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
-    calls = _capture_variational_fits(monkeypatch)
-    rng = np.random.default_rng(5)
-    marks = rng.standard_normal((n_spikes, 2))
-    fit_mark_mixture(marks, np.ones(n_spikes), n_components=2, max_spikes=max_spikes)
-    ((args, _, _),) = calls
-    assert args[0].shape == (expected_rows, 2)
 
 
 def test_accelerator_fits_of_different_spike_counts_share_one_compiled_fit(

@@ -147,10 +147,8 @@ __all__ = [
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
 
-# The default cap on the spikes of a mark-mixture fit. On an accelerator,
-# fits of up to this many spikes are also padded to one spike count, so the
-# compiled variational fit does not depend on how many spikes an electrode, a
-# probe tile or a fold has: with the default cap every fit has that count.
+# The default cap on the spikes of a mark-mixture fit, and the spike count
+# that smaller fits are padded to on an accelerator (``fit_mark_mixture``).
 DEFAULT_MARK_FIT_MAX_SPIKES = 20_000
 
 # Spikes whose mark responsibilities are held at once while soft counts are
@@ -718,16 +716,16 @@ def fit_mark_mixture(
         ) + reg_covar * np.eye(n_features)
     else:
         covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
-    # Zero-weight padding rows let fits share a compiled fit. On an
-    # accelerator every fit of up to the default cap (the cap, if it is lower)
-    # has the same rows: compiling costs far more there than the padding rows,
-    # and the fits take turns. On the CPU the padding rows cost more than the
-    # compiles they save, in time and in the memory of concurrent fits.
-    n_padded = padded_sample_count(
+    # Zero-weight padding rows let fits share a compiled fit. An accelerator
+    # pads to one size: compiling costs far more there than the rows, and the
+    # fits take turns. On the CPU the rows cost more than the compiles saved.
+    n_rows = (
         n_spikes
         if jax.default_backend() == "cpu"
-        else int(max(n_spikes, min(max_spikes, DEFAULT_MARK_FIT_MAX_SPIKES)))
+        else max(n_spikes, min(max_spikes, DEFAULT_MARK_FIT_MAX_SPIKES))
     )
+    # The cap may be a NumPy integer.
+    n_padded = padded_sample_count(int(n_rows))
     with _accelerator_turn(), _float64_context():
         fit = _fit_variational_mixture(
             jnp.asarray(pad_rows(marks - mean_prior, n_padded)),
