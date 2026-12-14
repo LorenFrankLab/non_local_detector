@@ -1991,6 +1991,7 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
         return mixture, list(fits)
 
     # On the CPU each tile's fit is compiled for its own component count.
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
     own_count, own_count_fits = initial_mixture()
     tile_sizes = {n_contacts for n_contacts, _, _ in own_count_fits}
     assert all(fitted == compiled for _, fitted, compiled in own_count_fits)
