@@ -26,6 +26,10 @@
 
 GPU-h used: 0.
 
+**Update 2026-12-14 (follow-ups, sections at the end).**
+- Folds 2/4 under the unchanged RULE.md: **PASS**.
+- Confirmation on RS64, Jacob, BraveLu and RN2 under the new frozen CONFIRM_RULE.md: **FAIL**. Only 2 of 4 sessions pass (Jacob and BraveLu).
+
 ## Design (frozen in RULE.md before any score)
 
 Per electrode e, component k, mark m (raw pca16):
@@ -252,3 +256,197 @@ The spikes are the component-switch study's class III spikes (far-switched, kept
   - `scripts/cfm.py` (model), `scripts/cfdec.py` (decoder patch), `scripts/gatelib.py`, `scripts/cfverdict.py`, `scripts/mech.py`;
   - runners `scripts/run_*.sh`, `scripts/lib.sh`, `scripts/account.py`.
 - Logs: `logs/runner.log`, per-step `logs/*.log`.
+
+
+## Follow-up 1 (2026-12-14): folds 2/4 of RS58 and SFA03 under the unchanged RULE.md
+
+User approval 2026-12-14 07:38 EST (last line of `learned/STUDY.md`). The budget was raised by up to 40 core-hours.
+
+**How the rule was applied.** RULE.md does not say how folds 2/4 are judged. So before any fold 2/4 decode I froze `F24_APPLY.md` (sha in FREEZE.txt, 04:42 PST). It fixes:
+- the primary arm only, seeds 0/1/2, both splits;
+- the rule-complete conditions: clean, dead_noise:1, drift:10, line:70, transient:2;
+- the verdict: the unchanged `cfverdict.py` on bgscore and tcontent pooled over folds 2 and 4.
+
+Folds 2 and 4 alone, and folds 0/2/4 pooled, are reported but are not part of the verdict.
+
+**Known fault, not fixed.** On RS58 folds 2/4 the stored fits carry uncapped runaway rates in unvisited bins (2026-12-12_unvisited-bin-runaway-rate.md; capping moved scores by at most about 2 nats/s). The default and the arm use the same fits, so they share the fault.
+
+**Verdict: PASS.** Every criterion holds on both sessions and both judges, pooled over folds 2/4.
+
+### (a) Dead contact k = 1, ID_run, folds 2/4 pooled
+
+| session | judge | default loss | gain [95%] | cut | RA_all gain [95%] | oracle gain | ci / oracle |
+|---|---|---|---|---|---|---|---|
+| RS58 | probe_l10 | 173.0 | +131.5 [+114.0, +149.9] | 76.0% | +85.5 [+75.8, +95.9] | +151.0 | 87.1% |
+| RS58 | kde6 | 246.7 | +191.1 [+168.8, +215.5] | 77.5% | +129.7 [+116.8, +142.8] | +240.2 | 79.6% |
+| SFA03 | probe_l10 | 41.1 | +25.7 [+15.6, +35.7] | 62.4% | +15.8 [+11.0, +20.9] | +27.4 | 93.8% |
+| SFA03 | kde6 | 39.5 | +28.0 [+18.2, +37.5] | 70.8% | +16.0 [+11.6, +20.3] | +28.4 | 98.6% |
+
+### (b) Clean cost, folds 2/4 pooled (seed spread in brackets after the cost)
+
+| session | judge | ID_run | RA_all |
+|---|---|---|---|
+| RS58 | probe_l10 | +0.2 [+0.1, +0.4] (SS 1.26) | +0.3 [+0.1, +0.4] (SS 0.81) |
+| RS58 | kde6 | +0.6 [+0.4, +0.8] (SS 0.37) | +0.5 [+0.4, +0.7] (SS 0.69) |
+| SFA03 | probe_l10 | −0.3 [−1.4, +0.5] (SS 0.85) | +0.1 [−0.0, +0.2] (SS 0.33) |
+| SFA03 | kde6 | −0.0 [−0.4, +0.2] (SS 1.53) | +0.1 [−0.0, +0.2] (SS 0.73) |
+
+### (d) Harm and (c) content, folds 2/4 pooled
+
+**(d) Harm.** Every cell is inside its margin.
+- drift_10: +0.8 to +8.1 ID_run (SFA03 kde6 RA_all −0.1).
+- line_70: −0.6 [−1.2, −0.1] (RS58 probe ID_run) to +1.5.
+- transient_2: −0.2 to +0.2.
+
+**(c) Content.** No cell is below 0.
+- RS58: 17.0 lost events (8.0 supported by ≥ 2 judges; 5.0 remote), against a churn of 124.3. E is +4.0 / +3.7 / +4.0 (probe / kde6 / cur_glm). Remote E is +2.4 to +3.0.
+- SFA03: 17.7 lost (9.3; 8.3 remote), against a churn of 162.2. E is +0.5 / +0.6 / +0.9.
+
+### Folds 2 and 4 alone, and folds 0/2/4 pooled (reported, not the verdict)
+
+- **Fold 2 alone: PASS.** Cuts are 66–79%.
+- **Fold 4 alone: FAIL**, on one cell: SFA03 probe_l10 (b) ID_run clean cost −0.7 [−3.1, +0.9] against a fold-4 seed spread of 0.49.
+  - The interval is wide and its upper end is above 0.
+  - Every other fold-4 cell passes. Fold-4 cuts are 60–75%.
+- **Folds 0/2/4 pooled: PASS.**
+  - Cuts: RS58 78.2% / 79.4% and SFA03 64.8% / 69.2% (probe / kde6). Oracle fractions are 81–90%.
+  - Clean ID_run costs: +0.3, +0.6, −0.2 [−1.0, +0.3] and +0.1.
+
+Resources: 24 jobs, 20.52 reserved core-hours (10.68 CPU core-hours), inside the 40 core-hour raise.
+
+## Follow-up 2 (2026-12-14): confirmation on RS64, Jacob, BraveLu, RN2
+
+Same approval. The new rule `CONFIRM_RULE.md` was frozen at 04:53:14 PST, before any confirmation decode of the primary arm. Its sha and those of `cfconfirm.py`, `tcontent2.py` (copied unchanged; same sha as the defensive_background copy) and the runners are in FREEZE.txt. `cfdec.py`, `cfm.py` and `bgscore.py` are unchanged; their sha matches the 2026-12-13 freeze.
+
+**Data and setup.**
+- The stored K=64 Track S fits (`learned/stress/runs/<ds>/k64_f<f>`), fold 0 and 2, fit seed 0. These are the fits of the ν=5 confirmation.
+- Arm `ci_e01_k4` only, no retuning.
+- Judges: probe_l10 and kde6. These sessions have no curated judge.
+
+**How the RULE.md criteria were carried over.**
+- (a)–(d) per session. The confirmation passes iff at least 3 of 4 sessions pass every criterion and no clean-cost interval lies entirely below −1.
+- (b) needs a seed spread SS, and one fit seed gives none. SS was therefore fixed to the smaller of the RS58 / SFA03 fold-0 default spreads: ID_run probe 1.99, RA_all probe 0.53, ID_run kde6 1.53, RA_all kde6 1.90.
+- (c) threshold: 0, because no session has seed churn on folds 0/2.
+- (d) drift applies on the probes only, because Track S defines no drift on tetrodes.
+
+**Gates before the freeze** (fold 0 alt_AB, all four sessions):
+- G-norm ≤ 7.4e-9.
+- The eps=0 clean decode equals Track S's stored decode exactly (state and every judge 0.0).
+- G-decomp: eps-0 centred ≤ 7.1e-5, eps 0.01 paired ≤ 1.04e-4, No-Spike paired ≤ 1.06e-4 nats/row.
+
+**Smoke and extrapolation.**
+- The smoke was RS64 fold 0 alt_AB: 443 s on 4 threads.
+- Extrapolation: about 15 core-hours for the primary and about 31 in all.
+
+### Verdict: FAIL (2 of 4 sessions pass every criterion; no clean-floor hit)
+
+| session | type | (a) probe: cut / gain [95%] / ci÷oracle | (a) kde6: cut / gain / ci÷oracle | (b) clean ID_run probe / kde6 | (c) | (d) | session |
+|---|---|---|---|---|---|---|---|
+| RS64 | probe | 50.3% / +56.2 [+49.0, +63.4] / 79.5% | **48.3%** / +42.9 [+37.1, +48.7] / 68.8% | −0.0 [−0.2, +0.1] / −0.0 [−0.2, +0.1] | pass | **line_70 fails** | **FAIL** |
+| Jacob | probe | 70.0% / +9.7 [+7.5, +11.9] / 89.3% | 65.5% / +9.6 [+7.6, +11.8] / 83.5% | +0.0 / +0.0 | pass | pass | pass |
+| BraveLu | tetrode | 69.0% / +277.9 [+222.8, +332.7] / 78.1% | 71.7% / +278.2 [+223.1, +332.7] / 78.4% | +0.2 [+0.1, +0.3] / +0.2 [+0.1, +0.4] | pass | pass | pass |
+| RN2 | tetrode | **49.9%** / +67.3 [+57.4, +78.3] / 83.7% | **49.4%** / +53.7 [+44.7, +62.4] / 75.6% | −0.2 [−0.7, +0.0] / +0.2 [+0.1, +0.2] | pass | pass | **FAIL** |
+
+Default losses (ID_run, probe / kde6):
+
+| session | probe_l10 | kde6 |
+|---|---|---|
+| RS64 | 111.8 | 88.9 |
+| Jacob | 13.9 | 14.7 |
+| BraveLu | 402.9 | 388.1 |
+| RN2 | 135.0 | 108.8 |
+
+RA_all gains are positive everywhere (+6.5 to +140.8).
+
+**Why the two sessions fail.**
+- **RS64, line_70: the arm makes things worse.** Gains are −6.4 [−8.0, −4.8] (probe ID_run), −7.5 [−8.7, −6.2] (probe RA_all), −8.0 [−10.3, −5.9] (kde6 ID_run) and −9.0 [−10.7, −7.3] (kde6 RA_all). The margin is −2.0 to −2.5.
+  - This is a real harm, not a marginal miss. It is the only harm cell outside its margin in all six sessions.
+  - RS64 kde6 (a) also misses the 50% cut, at 48.3%.
+- **RN2: (a) misses the 50% cut narrowly**, at 49.9% and 49.4%.
+  - The arm recovers 76–84% of what the known-contact oracle recovers.
+  - The oracle itself recovers only about 60–65% of the RN2 loss, so a 50% cut is close to the ceiling there.
+  - The verdict stands as frozen.
+- **The two passing sessions:**
+  - Jacob has a small dead-contact loss (14 nats/s), with a 66–70% cut.
+  - BraveLu has the largest loss (about 400 nats/s), with a 69–72% cut.
+
+**Content (c).** Every cell passes.
+- Lost events per session: 8–17, of which 3–9 are remote.
+- E ranges from +0.2 to +2.3 nats.
+- For reference, Jacob fold 0 seed churn is 60.5 lost events.
+
+**Per fold (reported).**
+- Fold 0 alone: 2 of 4 pass (Jacob and BraveLu).
+- Fold 2 alone: 1 of 4 passes (Jacob).
+
+### Descriptive (not in the verdict)
+
+**Secondary cd_e01_k4, clean and dead_noise_1 only.**
+- It meets (a), (b) and (c) on all four sessions:
+
+  | session | cut (probe / kde6) | share of oracle |
+  |---|---|---|
+  | RS64 | 59.7% / 63.0% | 90–94% |
+  | Jacob | 73.4% / 69.3% | 88–94% |
+  | BraveLu | 85.8% / 88.3% | 97% |
+  | RN2 | 55.4% / 58.1% | 89–93% |
+
+- Clean costs are −0.2 to +0.3.
+- Its harm conditions were not run, so the printed "FAIL" for cd is mechanical. The open question is whether cd also loses on RS64 line_70.
+- cd remains a candidate for its own frozen confirmation, one that must include the harm conditions.
+
+**noisy4_1 (ID_run gain of ci, against the default loss, with the oracle gain):**
+
+| session | probe_l10 | kde6 |
+|---|---|---|
+| RS64 | +58.2 of 126.6 (oracle +128.2) | +24.3 of 110.8 (+113.2) |
+| Jacob | +13.4 of 23.4 (+23.1) | +9.4 of 19.6 (+19.5) |
+| BraveLu | +192.4 of 550.7 (+530.0) | +219.9 of 566.1 (+555.3) |
+| RN2 | +18.1 of 191.7 (+179.8) | +10.4 of 128.0 (+123.3) |
+
+- The arm recovers 8–57% of the noisy-contact loss, against a near-complete oracle. This gap is the same as on RS58 / SFA03.
+
+**Jacob fold 0, fit seeds 0 and 1 (second-fit replication).**
+- Cut 74.2% (probe) and 70.6% (kde6).
+- Clean ID_run −0.02 [−0.18, +0.12] and −0.01 [−0.09, +0.07].
+
+**Post hoc (exploratory, after scoring): failure share under line_70.**
+- Mean failure share per spike rises from 0.4–1.4% (clean) to 0.7–4.2% (line_70). Under dead_noise_1 it is 29–54%.
+- On RS64 the rise is 0.9% → 4.2%, with 256 528 injected spikes.
+- The mechanism of the RS64 line-noise harm is not diagnosed. A next step would be to check whether the failure branch gives injected line-noise detections positional evidence that the default's background absorbs.
+
+### Resources (follow-ups)
+
+| item | steps | reserved core-h | CPU core-h |
+|---|---|---|---|
+| folds 2/4 (primary) | 24 | 20.52 | 10.68 |
+| confirmation primary | 16 | 10.29 | 5.05 |
+| confirmation descriptive (default noisy4 + nmarg, ci noisy4, cd, Jacob seed 1) | 50 | 10.71 | 5.00 |
+| confirmation gates + smoke | 13 | 1.36 | 0.57 |
+| scoring | 15 | 0.05 | 0.04 |
+
+- The confirmation total is 22.4 reserved core-hours, inside the approved 30–45.
+- Across the whole study: 87.6 reserved core-hours (43.0 CPU). GPU-h = 0.
+- Breeze only, `nice -n 19 ionice -c3`, 12 lanes × 4 threads (48 of 96 cores). All tmux sessions have exited.
+
+### Deviations and notes (follow-ups)
+
+1. **F24_APPLY.md** fixes how RULE.md is applied to folds 2/4 (pooled 2+4 is the verdict). It was written and frozen before any fold 2/4 decode. No criterion or constant changed.
+2. **CONFIRM_RULE.md (b)** uses a fixed SS taken from the RS58 / SFA03 default seed spreads, because these sessions have one fit seed. Those spreads are default-only quantities that had been seen in fold-0 scoring.
+3. **Cache race.**
+   - Concurrent lanes that build the same failure-model cache can race on its `.tmp` rename. This made two confirmation gate/e0 steps fail during the smoke.
+   - They reran cleanly, and the waiter script re-passes every runner once.
+   - All 574 cache files load. The builder is deterministic (seeded training subsample).
+   - The fix (a unique tmp name in `cfm.py`) was not applied, so that frozen code stays unchanged.
+4. **cd descriptive scope.** The confirmation ran cd only on clean and dead_noise_1, to save budget.
+
+### Files (follow-ups, same breeze folder)
+
+- Rules: `F24_APPLY.md`, `CONFIRM_RULE.md`, `FREEZE.txt` (addenda 04:42:41 and 04:53:14 PST).
+- Verdicts:
+  - folds 2/4: `out/verdict_f24.md` (verdict), `out/verdict_f2x.md`, `out/verdict_f4x.md`, `out/verdict_f024x.md`;
+  - confirmation: `out/confirm_verdict_f02.md` (verdict), `out/confirm_verdict_f0.md`, `out/confirm_verdict_f2.md`.
+- Scores: `out/screen_f24.json`, `out/content_f24.json`, `out/confirm_f02.json`, `out/confirm_content_f02.json`, `out/confirm_jacob_f0_s01.json`.
+- Code:
+  - `scripts/cfconfirm.py`, `scripts/tcontent2.py`;
+  - runners `scripts/run_f24.sh`, `scripts/run_score_f24.sh`, `scripts/run_confirm_smoke.sh`, `scripts/run_confirm.sh`, `scripts/run_score_confirm.sh`, `scripts/run_after_followups.sh`, `scripts/link_f24_new4.sh`.
