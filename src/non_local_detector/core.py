@@ -1669,7 +1669,8 @@ def _float64_evidence(increments: ConcreteArray) -> float:
     return float(np.sum(np.asarray(increments), dtype=np.float64))
 
 
-# The dense passes do not donate their inputs. In the compiled filter and
+# The dense passes (this filter, the smoother and their covariate-dependent
+# versions) do not donate their inputs. In the compiled filter and
 # smoother a donated input saves no memory: XLA still writes the outputs in
 # their own workspace and then copies one into the donated buffer. One
 # compiled program per pass also serves every caller, whether or not it keeps
@@ -1816,7 +1817,6 @@ def _smoother_impl(
     )
 
 
-# JIT-compiled non-donating implementation (safe to reuse inputs across calls)
 _smoother_jit = jax.jit(_smoother_impl)
 
 
@@ -3830,7 +3830,6 @@ def _filter_covariate_dependent_impl(
     )
 
 
-# JIT-compiled non-donating implementation (safe to reuse inputs across calls)
 _filter_covariate_dependent_jit = jax.jit(
     _filter_covariate_dependent_impl, static_argnames=("keep_predictive",)
 )
@@ -4004,7 +4003,6 @@ def _smoother_covariate_dependent_impl(
     )
 
 
-# JIT-compiled non-donating implementation (safe to reuse inputs across calls)
 _smoother_covariate_dependent_jit = jax.jit(
     _smoother_covariate_dependent_impl, static_argnames=("pair_statistics",)
 )
