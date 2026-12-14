@@ -71,6 +71,35 @@ def test_matches_lax_scan_in_64_bit_mode(reverse, x64):
         np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [9, 16, 17], ids=lambda n: f"{n}-rows")
+def test_inputs_of_different_lengths_are_refused(n_rows, reverse):
+    """A shorter input raises, as in ``lax.scan``, instead of reusing its rows."""
+    init, (values, weight, index) = _inputs(n_rows)
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        core._scan_rows(_step, init, (values, weight, index[:-1]), reverse=reverse)
+
+
+def test_jitted_covariate_filter_refuses_a_short_transition_series():
+    """Under ``jit`` the wrapper skips its shape checks; the scan must still refuse.
+
+    With one discrete transition fewer than likelihood rows, reading past the
+    end of the series would reuse its last row and return a wrong posterior.
+    """
+    n_time, n_states, bins_per_state = 9, 2, 3
+    n_bins = n_states * bins_per_state
+    state_ind = np.repeat(np.arange(n_states), bins_per_state)
+    continuous = np.full((n_bins, n_bins), 1 / n_bins, np.float32)
+    discrete = np.full((n_time - 1, n_states, n_states), 1 / n_states, np.float32)
+    log_likelihoods = np.zeros((n_time, n_bins), np.float32)
+    initial = np.full(n_bins, 1 / n_bins, np.float32)
+
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        jax.jit(core.filter_covariate_dependent)(
+            initial, discrete, continuous, state_ind, log_likelihoods
+        )
+
+
 def _smooth_step(carry, row):
     """A differentiable step with a carried total and two per-row outputs."""
     total, state = carry

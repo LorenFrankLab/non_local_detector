@@ -15,7 +15,7 @@ from patsy import build_design_matrices
 from scipy.special import gamma, kv
 
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import NumericalWarning, ValidationError
 from non_local_detector.likelihoods import rate_map_prior, sorted_spikes_glm
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
 from non_local_detector.likelihoods.sorted_spikes_glm import (
@@ -625,8 +625,22 @@ def test_reml_predicts_held_out_spikes_better_than_fixed_choices():
     )
 
 
+@pytest.fixture
+def recorded_selections(monkeypatch):
+    """The selections ``select_log_rate_prior`` returns during the test, in order."""
+    selections = []
+    select = rate_map_prior.select_log_rate_prior
+
+    def recorded(*args, **kwargs):
+        selections.append(select(*args, **kwargs))
+        return selections[-1]
+
+    monkeypatch.setattr(rate_map_prior, "select_log_rate_prior", recorded)
+    return selections
+
+
 @pytest.mark.parametrize("model", ["sorted_spikes_glm", "clusterless_mark_glm"])
-def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
+def test_reml_fit_is_the_fit_at_the_selected_values(model, recorded_selections):
     """``log_rate_smoothness_length="reml"`` fits exactly what passing the
     selected length and SD does."""
     from non_local_detector.likelihoods.clusterless_mark_glm import (
@@ -637,14 +651,6 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
     environment = Environment(
         place_bin_size=2.5, position_range=((0.0, 100.0),)
     ).fit_place_grid(position, infer_track_interior=False)
-    selections = []
-    select = rate_map_prior.select_log_rate_prior
-
-    def recorded(*args, **kwargs):
-        selections.append(select(*args, **kwargs))
-        return selections[-1]
-
-    monkeypatch.setattr(rate_map_prior, "select_log_rate_prior", recorded)
 
     def fit(**prior):
         if model == "sorted_spikes_glm":
@@ -673,13 +679,50 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
         return [np.asarray(c) for c in encoding["rate_coefficients"] if c is not None]
 
     reml = fit(log_rate_smoothness_length="reml")
-    (selection,) = selections
+    (selection,) = recorded_selections
     explicit = fit(
         log_rate_smoothness_length=selection.log_rate_smoothness_length,
         log_rate_smoothness_std=selection.log_rate_smoothness_std,
     )
     for a, b in zip(reml, explicit, strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+def test_reml_search_that_does_not_converge_warns(monkeypatch, recorded_selections):
+    """A smoothness search stopped by its iteration cap warns once that it did
+    not converge, naming the point it reached, and the fit is the fit at that
+    point."""
+    time, position, spike_times, _ = _fine_knot_recording()
+    environment = Environment(
+        place_bin_size=2.5, position_range=((0.0, 100.0),)
+    ).fit_place_grid(position, infer_track_interior=False)
+    monkeypatch.setattr(rate_map_prior, "_REML_MAX_ITER", 1)
+
+    def fit(**prior):
+        encoding = fit_sorted_spikes_glm_encoding_model(
+            time,
+            position,
+            spike_times,
+            environment,
+            emission_knot_spacing=5.0,
+            disable_progress_bar=True,
+            **prior,
+        )
+        return np.asarray(encoding["coefficients"])
+
+    with pytest.warns(NumericalWarning, match="did not converge") as record:
+        reml = fit(log_rate_smoothness_length="reml")
+    (message,) = [
+        str(w.message) for w in record if "did not converge" in str(w.message)
+    ]
+    (selection,) = recorded_selections
+    length = selection.log_rate_smoothness_length
+    std = selection.log_rate_smoothness_std
+    assert f"log_rate_smoothness_length={length:.4g}," in message
+    assert f"log_rate_smoothness_std={std:.4g}." in message
+    np.testing.assert_array_equal(
+        reml, fit(log_rate_smoothness_length=length, log_rate_smoothness_std=std)
+    )
 
 
 @pytest.mark.filterwarnings("ignore:.*no effective encoding spikes")

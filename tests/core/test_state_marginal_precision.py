@@ -100,6 +100,17 @@ def _transition_passes():
             core.smoother_covariate_dependent,
             (discrete, transition, state_ind, probabilities),
         ),
+        # The covariate driver's predictive state probabilities without
+        # predicted rows: the mass each bin sends to each state pair, then
+        # the per-chunk product.
+        "covariate_state_to_state_mass": (
+            core._state_to_state_mass,
+            (transition, jax.nn.one_hot(state_ind, 2, dtype=jnp.float32)),
+        ),
+        "covariate_next_state_rows": (
+            core._next_state_rows_covariate,
+            (probabilities, jnp.ones((n_bins, 4), jnp.float32), discrete),
+        ),
     }
 
 
@@ -114,6 +125,8 @@ def _transition_passes():
         "chunked_smoother",
         "covariate_filter",
         "covariate_smoother",
+        "covariate_state_to_state_mass",
+        "covariate_next_state_rows",
     ],
 )
 def test_transition_products_request_highest_precision(name):
@@ -184,16 +197,23 @@ def test_checkpointed_products_request_highest_precision(covariate, monkeypatch)
     assert all(precision == highest for precision in precisions), precisions
 
 
+@pytest.mark.parametrize(
+    "outputs",
+    [core._OPTIONAL_POSTERIORS, frozenset()],
+    ids=["all-posteriors", "smoothed-only"],
+)
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize(
     ("x64", "dtype"),
     [(False, np.float32), (True, np.float32), (True, np.float64)],
 )
-def test_state_probabilities_have_the_posterior_dtype(covariate, x64, dtype):
+def test_state_probabilities_have_the_posterior_dtype(covariate, x64, dtype, outputs):
     """JAX's 64-bit mode alone does not change the state probabilities' dtype.
 
     The state probabilities are sums of the posterior rows, so they are in the
-    working dtype; checkpointed inference returns them in it too.
+    working dtype; checkpointed inference returns them in it too. Without
+    predicted rows, the predictive state probabilities, computed from the
+    filtered rows, are in it as well.
     """
     n_rows, n_bins = 6, 3
     labels = np.array([0, 1, 1])
@@ -206,6 +226,7 @@ def test_state_probabilities_have_the_posterior_dtype(covariate, x64, dtype):
         "log_likelihood_args": (),
         "log_likelihoods": likelihood,
         "dtype": dtype,
+        "outputs": outputs,
     }
     with precision_mode(x64):
         if covariate:
@@ -223,5 +244,5 @@ def test_state_probabilities_have_the_posterior_dtype(covariate, x64, dtype):
         (result.causal_posterior, result.causal_state_probabilities),
         (result.predictive_posterior, result.predictive_state_probabilities),
     ]:
-        assert posterior.dtype == dtype
+        assert posterior is None or posterior.dtype == dtype
         assert state_probabilities.dtype == dtype

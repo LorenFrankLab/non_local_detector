@@ -83,6 +83,7 @@ from non_local_detector.likelihoods.common import (
     validate_finite,
     validate_population_lengths,
     validate_positive_int,
+    validate_spike_feature_population,
     weighted_mean_rate,
     zero_if_neginf,
 )
@@ -1976,6 +1977,7 @@ def fit_clusterless_kde_encoding_model(
     position_time = as_array(position_time)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
+    validate_spike_feature_population(spike_times, spike_waveform_features)
     support, weights, exposure_weights, position = prepare_encoding_support(
         position_time,
         position,
@@ -2683,15 +2685,20 @@ def compute_local_log_likelihood(
                 selection.indices_are_sorted for selection in selections
             ),
         )
-    summed_expected_counts = _summed_expected_counts(
-        jnp.asarray(np.asarray(mean_rates, float)),
-        jnp.stack([jnp.asarray(density) for density in log_gpi_densities]),
-        jnp.asarray(log_occupancy),
+    # Without electrodes nothing is expected.
+    summed_expected_counts = (
+        _summed_expected_counts(
+            jnp.asarray(np.asarray(mean_rates, float)),
+            jnp.stack([jnp.asarray(density) for density in log_gpi_densities]),
+            jnp.asarray(log_occupancy),
+        )
+        if log_gpi_densities
+        else jnp.zeros((n_rows,))
     )
     log_likelihood -= jnp.asarray(rows.durations()) * (
         summed_expected_counts + background_rate(len(spike_times))
     )
-    return cast(jax.Array, log_likelihood[:, jnp.newaxis])
+    return log_likelihood[:, jnp.newaxis]
 
 
 def _electrode_samples(
