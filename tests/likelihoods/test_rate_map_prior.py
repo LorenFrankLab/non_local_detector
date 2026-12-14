@@ -683,25 +683,50 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, monkeypatch):
 
 
 def test_reml_search_that_does_not_converge_warns(monkeypatch):
-    """A smoothness search stopped by its iteration cap warns that it did not
-    converge, and the fit still uses the point it reached."""
+    """A smoothness search stopped by its iteration cap warns once that it did
+    not converge, naming the point it reached, and the fit is the fit at that
+    point."""
     time, position, spike_times, _ = _fine_knot_recording()
     environment = Environment(
         place_bin_size=2.5, position_range=((0.0, 100.0),)
     ).fit_place_grid(position, infer_track_interior=False)
+    selections = []
+    select = rate_map_prior.select_log_rate_prior
+
+    def recorded(*args, **kwargs):
+        selections.append(select(*args, **kwargs))
+        return selections[-1]
+
+    monkeypatch.setattr(rate_map_prior, "select_log_rate_prior", recorded)
     monkeypatch.setattr(rate_map_prior, "_REML_MAX_ITER", 1)
-    with pytest.warns(NumericalWarning, match="did not converge") as record:
+
+    def fit(**prior):
         encoding = fit_sorted_spikes_glm_encoding_model(
             time,
             position,
             spike_times,
             environment,
             emission_knot_spacing=5.0,
-            log_rate_smoothness_length="reml",
             disable_progress_bar=True,
+            **prior,
         )
-    assert len([w for w in record if "did not converge" in str(w.message)]) == 1
-    assert np.all(np.isfinite(np.asarray(encoding["place_fields"])))
+        return np.asarray(encoding["coefficients"])
+
+    with pytest.warns(NumericalWarning, match="did not converge") as record:
+        reml = fit(log_rate_smoothness_length="reml")
+    (message,) = [
+        str(w.message) for w in record if "did not converge" in str(w.message)
+    ]
+    (selection,) = selections
+    length = selection.log_rate_smoothness_length
+    std = selection.log_rate_smoothness_std
+    assert f"log_rate_smoothness_length={length:.4g}," in message
+    assert f"log_rate_smoothness_std={std:.4g}." in message
+    # scipy's reason is quoted in brackets without its own full stop.
+    assert ".)" not in message
+    np.testing.assert_array_equal(
+        reml, fit(log_rate_smoothness_length=length, log_rate_smoothness_std=std)
+    )
 
 
 @pytest.mark.filterwarnings("ignore:.*no effective encoding spikes")

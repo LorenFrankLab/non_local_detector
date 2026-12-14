@@ -1087,9 +1087,11 @@ def select_log_rate_prior(
     length, sigma = (float(value) for value in np.exp(result.x))
     selection = LogRatePriorSelection(length, sigma, float(result.fun))
     if not result.success:
+        # scipy's message is a sentence; its full stop would sit inside the brackets.
+        reason = str(result.message).rstrip(".")
         warnings.warn(
             f"REML search for the log-rate smoothness prior did not converge "
-            f"({result.message}); using its best point, "
+            f"({reason}); using its best point, "
             f"log_rate_smoothness_length={length:.4g}, "
             f"log_rate_smoothness_std={sigma:.4g}. The selected prior may be "
             f"unreliable; pass log_rate_smoothness_length and "
