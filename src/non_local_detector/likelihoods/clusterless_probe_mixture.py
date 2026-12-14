@@ -502,8 +502,9 @@ def _eigendecompose_local_covariances(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Factor local covariances into orthonormal ``(Q, lam)`` in noise units.
 
-    Each covariance is factored on its own, as one call per covariance
-    would; stacking them saves the calls.
+    Each covariance is factored independently of the others in the stack.
+    The whole stack takes one eigendecomposition call, or two when a floor
+    applies and some covariance's noise variance is not 1.
 
     Parameters
     ----------
@@ -518,15 +519,18 @@ def _eigendecompose_local_covariances(
         Padded output rank ``R >= min(m, covariance_rank or m)``.
     full_rank_floor : float or None
         When not None and full-rank mode applies (``covariance_rank is None``
-        or ``covariance_rank >= m``), adds ``full_rank_floor * I`` to ``cov``
-        and allows arbitrary positive eigenvalues ``lam > 0`` (exact unconstrained
-        full covariance). Otherwise applies the Tipping-Bishop factor-analysis
-        floor ``lam >= 1.0`` (i.e. ``Sigma_k = Psi + U_k U_k^T``).
+        or ``covariance_rank >= m``), raises the eigenvalues of each of
+        ``covs`` that are below ``full_rank_floor`` to it (the Gaussian
+        maximum-likelihood covariance under ``Sigma >= full_rank_floor * I``)
+        and allows arbitrary positive eigenvalues ``lam > 0`` in noise units
+        (exact unconstrained full covariance). Otherwise applies the
+        Tipping-Bishop factor-analysis floor ``lam >= 1.0`` (i.e.
+        ``Sigma_k = Psi + U_k U_k^T``).
 
     Returns
     -------
     q_padded : np.ndarray, shape (n, m, max_rank)
-        Orthonormal columns in ``local_noise_var``-standardized coordinates.
+        Orthonormal columns in ``local_noise_vars``-standardized coordinates.
     lam_padded : np.ndarray, shape (n, max_rank)
         Positive eigenvalues (1.0 on unused columns).
     """
@@ -534,7 +538,6 @@ def _eigendecompose_local_covariances(
     q_out = np.zeros((n, m, max_rank), dtype=np.float64)
     lam_out = np.ones((n, max_rank), dtype=np.float64)
     is_full = covariance_rank is None or covariance_rank >= m
-    inv_sqrt = 1.0 / np.sqrt(local_noise_vars)
 
     def descending(values: np.ndarray, keep: int) -> np.ndarray:
         return np.argsort(values, axis=1)[:, ::-1][:, :keep]
@@ -542,33 +545,36 @@ def _eigendecompose_local_covariances(
     def columns(vectors: np.ndarray, order: np.ndarray) -> np.ndarray:
         return np.take_along_axis(vectors, order[:, None, :], axis=2)
 
+    def in_noise_units(sym: np.ndarray, noise_vars: np.ndarray) -> np.ndarray:
+        inv_sqrt = 1.0 / np.sqrt(noise_vars)
+        std_cov = (inv_sqrt[:, :, None] * sym) * inv_sqrt[:, None, :]
+        return cast(np.ndarray, 0.5 * (std_cov + std_cov.transpose(0, 2, 1)))
+
     sym = 0.5 * (covs + covs.transpose(0, 2, 1))
     if is_full and full_rank_floor is not None:
         # Exact constrained Gaussian MLE under Sigma >= full_rank_floor * I:
         # clamp eigenvalues in the coordinate system where the floor is defined
         # rather than shifting eigenvalues that already exceed the floor.
-        raw_vals, raw_vecs = np.linalg.eigh(sym)
-        clamped_vals = np.maximum(raw_vals, float(full_rank_floor))
+        eigvals, eigvecs = np.linalg.eigh(sym)
+        eigvals = np.maximum(eigvals, float(full_rank_floor))
+        # A covariance in unit noise is in noise units already; the others
+        # are rebuilt from their clamped eigenvalues and factored there.
         unit_noise = np.all(np.abs(local_noise_vars - 1.0) <= 1e-12, axis=1)
-        order = descending(clamped_vals, m)
-        q_out[unit_noise, :, :m] = columns(raw_vecs, order)[unit_noise]
-        lam_out[unit_noise, :m] = np.take_along_axis(clamped_vals, order, axis=1)[
-            unit_noise
-        ]
-        for i in np.flatnonzero(~unit_noise):
-            sym_clamped = (raw_vecs[i] * clamped_vals[i][None, :]) @ raw_vecs[i].T
-            std_cov = (inv_sqrt[i][:, None] * sym_clamped) * inv_sqrt[i][None, :]
-            std_cov = 0.5 * (std_cov + std_cov.T)
-            eigvals, eigvecs = np.linalg.eigh(std_cov)
-            order_i = np.argsort(eigvals)[::-1]
-            q_out[i, :, :m] = eigvecs[:, order_i]
-            lam_out[i, :m] = np.maximum(eigvals[order_i], 1e-12)
+        rescaled = np.flatnonzero(~unit_noise)
+        if rescaled.size:
+            vecs = eigvecs[rescaled]
+            clamped = (vecs * eigvals[rescaled, None, :]) @ vecs.transpose(0, 2, 1)
+            eigvals[rescaled], eigvecs[rescaled] = np.linalg.eigh(
+                in_noise_units(clamped, local_noise_vars[rescaled])
+            )
+        order = descending(eigvals, m)
+        q_out[:, :, :m] = columns(eigvecs, order)
+        lam_out[:, :m] = np.take_along_axis(eigvals, order, axis=1)
+        lam_out[rescaled, :m] = np.maximum(lam_out[rescaled, :m], 1e-12)
         return q_out, lam_out
 
     r_eff = m if covariance_rank is None else min(int(covariance_rank), m)
-    std_cov = (inv_sqrt[:, :, None] * sym) * inv_sqrt[:, None, :]
-    std_cov = 0.5 * (std_cov + std_cov.transpose(0, 2, 1))
-    eigvals, eigvecs = np.linalg.eigh(std_cov)
+    eigvals, eigvecs = np.linalg.eigh(in_noise_units(sym, local_noise_vars))
     order = descending(eigvals, r_eff)
     q_out[:, :, :r_eff] = columns(eigvecs, order)
     lam_out[:, :r_eff] = np.maximum(np.take_along_axis(eigvals, order, axis=1), 1.0)

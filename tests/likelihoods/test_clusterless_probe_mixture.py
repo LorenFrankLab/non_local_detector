@@ -1472,6 +1472,90 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
     )
 
 
+def _covariances_of_factors(q, lam, noise):
+    """The covariances the factors stand for: ``Psi^{1/2} (I + Q (lam - 1) Q^T)
+    Psi^{1/2}``, shape (n, m, m)."""
+    standardized = np.eye(q.shape[1]) + np.einsum("ncr,nr,ndr->ncd", q, lam - 1.0, q)
+    scale = np.sqrt(noise)
+    return scale[:, :, None] * standardized * scale[:, None, :]
+
+
+@pytest.mark.parametrize("spare_columns", [0, 2])
+@pytest.mark.parametrize(
+    ("covariance_rank", "full_rank_floor"),
+    [
+        pytest.param(None, 0.5, id="full covariance with a floor"),
+        pytest.param(2, None, id="two factors"),
+        pytest.param(None, None, id="every factor"),
+    ],
+)
+def test_factors_give_the_floored_or_truncated_covariance(
+    covariance_rank, full_rank_floor, spare_columns
+):
+    """The factors of covariances built from known eigenvectors and
+    eigenvalues stand for the covariance the route is defined to give. With
+    a floor: the covariance with its eigenvalues below the floor raised to
+    it, whatever the noise variance (rows in unit noise and not, one all
+    zero, one of rank 1, and eigenvalues tied at the floor). Without one: the
+    noise plus the leading factors of the covariance in noise units, each
+    factor's variance at least the noise's (some leading eigenvalues are
+    below 1). Columns beyond the support's width are left zero with unit
+    variance."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _eigendecompose_local_covariances,
+    )
+
+    rng = np.random.default_rng(8)
+    n, m = 8, 5
+    vectors = np.linalg.qr(rng.normal(size=(n, m, m)))[0]
+    values = np.sort(rng.uniform(0.05, 4.0, (n, m)), axis=1)[:, ::-1]
+    values[1] = 0.0
+    values[2, 1:] = 0.0
+    values[3] = [0.9, 0.8, 0.3, 0.2, 0.1]  # every factor at or below the noise
+    noise = rng.uniform(0.5, 2.0, (n, m))
+    noise[::2] = 1.0
+    known = np.einsum("ncr,nr,ndr->ncd", vectors, values, vectors)
+    if full_rank_floor is None:
+        # The eigenvalues are those of the covariance in noise units.
+        scale = np.sqrt(noise)
+        covs = scale[:, :, None] * known * scale[:, None, :]
+        n_factors = m if covariance_rank is None else covariance_rank
+        kept = np.zeros(m, dtype=bool)
+        kept[:n_factors] = True
+        expected = _covariances_of_factors(
+            vectors, np.where(kept, np.maximum(values, 1.0), 1.0), noise
+        )
+    else:
+        covs = known
+        assert np.sum(values < full_rank_floor) > m  # the floor binds, with ties
+        n_factors = m
+        expected = np.einsum(
+            "ncr,nr,ndr->ncd", vectors, np.maximum(values, full_rank_floor), vectors
+        )
+    max_rank = n_factors + spare_columns
+
+    q, lam = _eigendecompose_local_covariances(
+        covs,
+        noise,
+        covariance_rank=covariance_rank,
+        max_rank=max_rank,
+        full_rank_floor=full_rank_floor,
+    )
+
+    assert q.shape == (n, m, max_rank)
+    assert lam.shape == (n, max_rank)
+    np.testing.assert_allclose(
+        _covariances_of_factors(q, lam, noise), expected, rtol=0, atol=1e-12
+    )
+    gram = np.einsum("ncr,ncs->nrs", q[:, :, :n_factors], q[:, :, :n_factors])
+    np.testing.assert_allclose(
+        gram, np.broadcast_to(np.eye(n_factors), gram.shape), rtol=0, atol=1e-12
+    )
+    assert np.all(np.diff(lam[:, :n_factors], axis=1) <= 0.0)
+    np.testing.assert_array_equal(q[:, :, n_factors:], 0.0)
+    np.testing.assert_array_equal(lam[:, n_factors:], 1.0)
+
+
 @pytest.mark.parametrize(
     ("covariance_rank", "full_rank_floor"),
     [
@@ -1484,9 +1568,8 @@ def test_stacked_covariances_factor_as_each_alone(covariance_rank, full_rank_flo
     """Covariances factored in one stack come out exactly as each factored
     alone, whichever path a row takes: rows with unit noise (the direct
     eigendecomposition under a floor) are mixed with rows whose noise is
-    not."""
+    not, and an all-zero and a rank-1 covariance are below the floor."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _eigendecompose_local_covariance,
         _eigendecompose_local_covariances,
     )
 
@@ -1494,6 +1577,8 @@ def test_stacked_covariances_factor_as_each_alone(covariance_rank, full_rank_flo
     n, m = 7, 5
     draws = rng.normal(size=(n, 3 * m, m))
     covs = np.einsum("nsc,nsd->ncd", draws, draws) / (3 * m)
+    covs[2:4] = 0.0
+    covs[4:6] = np.einsum("nc,nd->ncd", draws[4:6, 0], draws[4:6, 0])
     noise = rng.uniform(0.5, 2.0, (n, m))
     noise[::2] = 1.0
     options = {
@@ -1507,9 +1592,11 @@ def test_stacked_covariances_factor_as_each_alone(covariance_rank, full_rank_flo
     assert q.shape == (n, m, m)
     assert lam.shape == (n, m)
     for i in range(n):
-        q_i, lam_i = _eigendecompose_local_covariance(covs[i], noise[i], **options)
-        np.testing.assert_array_equal(q[i], q_i)
-        np.testing.assert_array_equal(lam[i], lam_i)
+        q_i, lam_i = _eigendecompose_local_covariances(
+            covs[i : i + 1], noise[i : i + 1], **options
+        )
+        np.testing.assert_array_equal(q[i], q_i[0])
+        np.testing.assert_array_equal(lam[i], lam_i[0])
     # Not the same factors in every row.
     assert not np.allclose(lam[0], lam[1])
 
