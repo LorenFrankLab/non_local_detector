@@ -1173,7 +1173,7 @@ def test_local_likelihood_is_nan_where_position_is_missing(
 def grid_away_from_origin():
     """A 2D open field far from coordinate 0, with positions on its track.
 
-    Returns ``(environment, is_track_interior, positions)``.
+    Returns ``(environment, positions)``.
     """
     rng = np.random.default_rng(0)
     environment = Environment(
@@ -1181,8 +1181,22 @@ def grid_away_from_origin():
     ).fit_place_grid(
         rng.uniform(101.0, 149.0, size=(4000, 2)), infer_track_interior=True
     )
-    positions = rng.uniform(105.0, 145.0, size=(50, 2))
-    return environment, environment.is_track_interior_.ravel(), positions
+    return environment, rng.uniform(105.0, 145.0, size=(50, 2))
+
+
+def _local_rates(environment, positions, place_fields, local_interpolation):
+    """Local rates of full-grid ``place_fields`` at ``positions``, shape
+    (n_rows, n_neurons)."""
+    return np.asarray(
+        _local_place_field_rates(
+            environment,
+            positions,
+            place_fields,
+            environment.is_track_interior_.ravel(),
+            None,
+            local_interpolation,
+        )
+    )
 
 
 @pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
@@ -1194,34 +1208,25 @@ def test_local_rates_do_not_look_up_missing_positions(
     """A row without a finite position is not looked up on the grid: its rates
     are NaN and nothing warns, where a placeholder coordinate would be far off
     the track. Rows with a position get the rates they get on their own."""
-    environment, is_track_interior, positions = grid_away_from_origin
+    environment, positions = grid_away_from_origin
     place_fields = np.random.default_rng(1).uniform(
-        1.0, 20.0, size=(3, is_track_interior.size)
+        1.0, 20.0, size=(3, environment.is_track_interior_.size)
     )
     with_gap = positions.copy()
     with_gap[missing_rows, 0] = missing_value
     has_position = np.all(np.isfinite(with_gap), axis=1)
 
-    def rates_at(rows):
-        return np.asarray(
-            _local_place_field_rates(
-                environment,
-                rows,
-                place_fields,
-                is_track_interior,
-                None,
-                local_interpolation,
-            )
-        )
-
     with warnings.catch_warnings():
         warnings.simplefilter("error")
-        rates = rates_at(with_gap)
+        rates = _local_rates(environment, with_gap, place_fields, local_interpolation)
 
     assert rates.shape == (positions.shape[0], 3)
     assert np.all(np.isnan(rates[~has_position]))
     np.testing.assert_array_equal(
-        rates[has_position], rates_at(positions[has_position])
+        rates[has_position],
+        _local_rates(
+            environment, positions[has_position], place_fields, local_interpolation
+        ),
     )
 
 
@@ -1230,28 +1235,19 @@ def test_local_rates_accept_integer_valued_place_fields(
     grid_away_from_origin, local_interpolation
 ):
     """Place fields stored as integers give the rates of the same fields stored
-    as floats, with or without a missing position."""
-    environment, is_track_interior, positions = grid_away_from_origin
+    as floats, NaN for a row without a position included."""
+    environment, positions = grid_away_from_origin
     place_fields = np.random.default_rng(1).integers(
-        1, 20, size=(3, is_track_interior.size)
+        1, 20, size=(3, environment.is_track_interior_.size)
     )
     with_gap = positions.copy()
     with_gap[10:20] = np.nan
-    for rows in (positions, with_gap):
-        integer_rates, float_rates = (
-            np.asarray(
-                _local_place_field_rates(
-                    environment,
-                    rows,
-                    fields,
-                    is_track_interior,
-                    None,
-                    local_interpolation,
-                )
-            )
-            for fields in (place_fields, place_fields.astype(float))
-        )
-        np.testing.assert_array_equal(integer_rates, float_rates)
+    np.testing.assert_array_equal(
+        _local_rates(environment, with_gap, place_fields, local_interpolation),
+        _local_rates(
+            environment, with_gap, place_fields.astype(float), local_interpolation
+        ),
+    )
 
 
 def test_occupancy_spreads_to_uniform_density_across_unequal_bins():
