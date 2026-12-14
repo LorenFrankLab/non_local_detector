@@ -5028,9 +5028,18 @@ def _position_free_responsibilities_device(
     Returns
     -------
     responsibilities : np.ndarray, shape (n_spikes, n_components)
+
+    Notes
+    -----
+    The spikes go through in blocks of ``_POSITION_FREE_BLOCK`` rows, or one
+    block padded to a power of two (``padded_spike_count``) when there are
+    fewer, so electrodes with different spike counts share compiled kernels.
+    Each row is computed independently and the padding rows are dropped.
     """
     n_spikes = len(marks_whitened)
-    block = min(_POSITION_FREE_BLOCK, max(n_spikes, 1))
+    block = padded_spike_count(
+        min(n_spikes, _POSITION_FREE_BLOCK), _POSITION_FREE_BLOCK
+    )
     n_padded = -(-n_spikes // block) * block
     with _accelerator_turn(), _float64_context():
         parameters = [
