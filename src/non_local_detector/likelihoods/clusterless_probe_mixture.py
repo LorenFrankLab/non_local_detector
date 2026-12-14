@@ -603,7 +603,7 @@ def _factor_local_covariances(
     basis : np.ndarray, shape (n_components, c_loc, rank)
         Written on each component's valid support slots.
     basis_variances : np.ndarray, shape (n_components, rank)
-        Written for each component.
+        Written for each component that has a covariance.
     support_indices : np.ndarray, shape (n_components, c_loc)
         Each component's channels.
     support_mask : np.ndarray, shape (n_components, c_loc)
