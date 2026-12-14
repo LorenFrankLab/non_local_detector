@@ -734,12 +734,9 @@ def _scan_rows(
             ),
             xs,
         )
-        rows = []
+        rows: list[Any] = [None] * n
         for k in reversed(range(n)) if reverse else range(n):
-            carry, row = step(carry, tree_map(lambda x, k=k: x[k], block))
-            rows.append(row)
-        if reverse:
-            rows.reverse()
+            carry, rows[k] = step(carry, tree_map(lambda x, k=k: x[k], block))
         outputs = tree_map(
             lambda out, *rows: jax.lax.dynamic_update_slice(
                 out,
@@ -758,6 +755,12 @@ def _scan_rows(
         carry, outputs, n_trips * unroll if reverse else 0, n_leftover
     )
 
+    # A scan over the trips, not a while_loop, which is not
+    # reverse-differentiable. The start row is carried with the outputs:
+    # scanned over, it would be read from an array on every trip.
+    stride = -unroll if reverse else unroll
+    first_start = (n_trips - 1) * unroll if reverse else n_leftover
+
     def trip(
         state: tuple[jax.Array, Any, Any], _: None
     ) -> tuple[tuple[jax.Array, Any, Any], None]:
@@ -765,11 +768,6 @@ def _scan_rows(
         carry, outputs = run_rows(carry, outputs, start, unroll)
         return (start + stride, carry, outputs), None
 
-    # A scan over the trips, not a while_loop, which is not
-    # reverse-differentiable. The start row is carried with the outputs:
-    # scanned over, it would be read from an array on every trip.
-    stride = -unroll if reverse else unroll
-    first_start = (n_trips - 1) * unroll if reverse else n_leftover
     (_, carry, outputs), _ = jax.lax.scan(
         trip, (jnp.asarray(first_start), carry, outputs), None, length=n_trips
     )
