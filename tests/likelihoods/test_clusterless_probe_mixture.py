@@ -2010,12 +2010,11 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     )
     np.testing.assert_array_equal(shared_count.support_mask, own_count.support_mask)
     # Measured max|diff| on a CPU: 6e-17 (weights), 7e-15 (means up to 105),
-    # 3e-15 (factors), 2e-13 (variances up to 10); the noise variances and
-    # background means are equal.
+    # 2e-13 (variances up to 10); on an A100 6e-17, 1e-14 and 6e-14. The
+    # noise variances and background means are equal.
     for name, atol in (
         ("weights", 1e-12),
         ("means", 1e-9),
-        ("basis", 1e-9),
         ("basis_variances", 1e-9),
         ("noise_variance", 1e-9),
         ("background_mean", 1e-9),
@@ -2027,6 +2026,16 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
             atol=atol,
             err_msg=name,
         )
+    # A factor's direction is arbitrary where the component's variances equal
+    # the noise's (on an A100 one component's factors differ), so the factors
+    # are compared through the component densities they give at the marks.
+    # Measured max relative difference: 4e-15 on a CPU, 3e-15 on an A100.
+    np.testing.assert_allclose(
+        shared_count.log_component_density(marks),
+        own_count.log_component_density(marks),
+        rtol=1e-9,
+        atol=0,
+    )
 
 
 def _support_sums_from_responsibilities(

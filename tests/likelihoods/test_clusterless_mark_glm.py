@@ -457,9 +457,9 @@ def test_components_beyond_the_fitted_ones_change_a_fit_only_by_rounding(
 
     assert compiled_for_more.n_iter == own.n_iter
     assert compiled_for_more.converged == own.converged
-    # Measured on a CPU: the bound within 3e-16 and the counts within 2e-15
-    # relative, the weights within 1e-16 and the mixture's arrays within 2e-13
-    # (concentrations of several hundred).
+    # Measured on CPUs and an A100: the bound within 5e-16 and the counts
+    # within 5e-15 relative, the weights within 3e-16 and the mixture's arrays
+    # within 6e-13 (concentrations of several hundred).
     np.testing.assert_allclose(
         compiled_for_more.lower_bound, own.lower_bound, rtol=1e-11
     )
@@ -532,8 +532,8 @@ def test_accelerator_fits_of_different_component_counts_share_one_compiled_fit(
             marks, weights, n_components=n_components, shared_n_components=8
         )
         assert shared.n_components == expected.n_components
-        # Measured max|diff| on a CPU: 1e-16 (weights), 1e-14 (means up to
-        # 60), 3e-16 (precision factors).
+        # Measured max|diff| on CPUs and an A100: 2e-16 (weights), 6e-14
+        # (means up to 60), 7e-16 (precision factors).
         np.testing.assert_allclose(shared.weights, expected.weights, rtol=1e-9)
         np.testing.assert_allclose(shared.means, expected.means, rtol=1e-9, atol=1e-9)
         np.testing.assert_allclose(
