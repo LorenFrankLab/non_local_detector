@@ -450,3 +450,156 @@ RA_all gains are positive everywhere (+6.5 to +140.8).
 - Code:
   - `scripts/cfconfirm.py`, `scripts/tcontent2.py`;
   - runners `scripts/run_f24.sh`, `scripts/run_score_f24.sh`, `scripts/run_confirm_smoke.sh`, `scripts/run_confirm.sh`, `scripts/run_score_confirm.sh`, `scripts/run_after_followups.sh`, `scripts/link_f24_new4.sh`.
+
+## RS64 line-noise diagnosis (post hoc)
+
+2026-12-14. Approved 09:02 EST (last line of `learned/STUDY.md`). CPU only, from existing decodes, fits and the decoder's failure-model cache. There is no new verdict and no retuning.
+
+**Data scope.** RS64 per-spike terms were recomputed in numpy, the same way as `mech.py`. The other five sessions were read only through their stored line_70 decodes and decode info.
+
+**Code.** `diag/` in the breeze folder:
+- `rowdiag.py`: row level;
+- `spkdiag.py` + `aggdiag.py`: spike level;
+- `drill.py`: components;
+- `attract.py`: decode MAP;
+- `contrast.py`: per-electrode failure share in the other sessions.
+
+Cost: about 0.9 reserved core-hours. GPU-h = 0.
+
+**Answer.**
+- The RS64 line-noise loss comes from one decode: fold 2, alt_AB. It is driven by the injected line-noise spikes on one sparse shank (stream 4).
+- On that shank the failure branch takes almost all injected spikes. Its winning component is a low-weight, sharply place-tuned one.
+- So a position-independent 60 Hz artifact (~60 detections/s) becomes a steady stream of spatial evidence toward two place-field peaks. The decode is pulled there.
+- The same capture happens in fold 0 on another sparse shank. There the winning components are spatially broad, and nothing is lost.
+- This is a hypothesis built from these measurements, not a tested result.
+
+### Where the loss sits (rows)
+
+The running-ID gain under line_70, as nats/s of one direction's running time:
+
+| fold | split | probe_l10 | kde6 |
+|---|---|---|---|
+| 0 | alt_AB | +0.0 | −1.8 |
+| 0 | alt_BA | +0.2 | +0.2 |
+| **2** | **alt_AB** | **−13.1** | **−14.2** |
+| 2 | alt_BA | +0.1 | −0.1 |
+
+The mean over folds reproduces the scored −6.4 (probe ID_run).
+
+**The other sessions show no loss.**
+- Their per-fold running gains range from −0.9 to +8.8 nats/s.
+- RN2 gains +3.8 to +8.8, so the arm helps there.
+- Jacob fold 2 (−0.5) and RS58 fold 2 (−0.9) are the only small negatives.
+
+**Decode state in RS64 fold 2 (both splits averaged; split alt_AB is in the next paragraph).**
+- The arm moves rows from Local to non-local. Running P(Local) falls from 0.48 (clean) to 0.35, against 0.40 for the default under line noise.
+- Of the fold-2 loss, 66% sits in rows where both decodes are non-local (−8.5 probe). The rest is split between both-Local rows (−2.5) and the 6% of rows where only the arm is non-local (−2.0).
+- The loss is concentrated: the 1% most negative running rows carry 73% of the net fold-2 loss.
+
+**The decode is pulled toward two place fields.** In fold 2 alt_AB, among running rows that the arm decodes as non-local, the arm's non-local MAP lies within 10 cm of the field peaks of components 22 and 46 (148, 128) and (199, 157):
+
+| decode | rows near the peaks | far (> 20 cm) and near the peaks |
+|---|---|---|
+| arm under line noise | 19% | 15% |
+| default under line noise | 6% | 3% |
+| arm on clean data | 5% | 2% |
+
+**Count and background terms.** The arm leaves rates and expected counts unchanged. The loss is therefore in the per-spike terms only.
+
+### Which spikes carry it
+
+The per-spike change in evidence for the true bin is I = L(m, x_true) − logmeanexp_x L(m, x), arm minus default, referenced to clean. Injected spikes have no clean copy, so their change is taken directly.
+
+| fold | spikes (running) | n | ΔLocal Lt | Δnon-local N | ΔI | per-spike ΔI median [1%, 99%] |
+|---|---|---|---|---|---|---|
+| 0 | injected | 66 616 | +454.8 | +444.4 | **+10.5** | 0.00 [−0.54, +1.00] |
+| 0 | original, line shanks | 246 929 | +10.7 | +8.5 | +2.2 | 0.00 [−0.00, +0.01] |
+| 2 | injected | 68 080 | +291.7 | +321.5 | **−29.9** | 0.00 [−1.83, +0.87] |
+| 2 | original, line shanks | 152 693 | +6.5 | +6.1 | +0.4 | 0.00 |
+
+Sums are in nats per running second, both splits. Original spikes on shanks without line noise are unchanged (0.0).
+
+**Original spikes.** Line noise added to real spikes barely matters (|ΔI| ≤ 2 nats/s). The effect is in the injected artifact spikes.
+
+**By shank, fold 2 alt_AB.** Stream 4 alone gives ΔI = −32.8 nats/s. Its spikes:
+
+| | value |
+|---|---|
+| real running spikes | 1 794 |
+| injected spikes | 11 297 |
+| failure share | median 0.999; > 0.5 on 88% |
+| Local-term increase | median +3.9 nats per spike |
+| per-spike evidence for the truth, default | median 0.00 |
+| per-spike evidence for the truth, arm | median −0.56 |
+| total | −6 250 nats over 191 s |
+
+Every other line shank in fold 2 gives +0.3 to +1.2.
+
+**The shift is diffuse, not a few spikes.** The worst 1% of injected spikes carry 25% of the fold-2 injected ΔI. The median is 0, and 46% of injected spikes have ΔI < 0. The loss comes from a moderate shift (about −0.5 nats) across thousands of spikes on one shank, at about 60 per second.
+
+### What the line noise does on RS64's contacts
+
+**The stress.**
+- Line noise is applied to half of each split's A streams.
+- It is a Mexican-hat pulse at 60 Hz (amplitude 70 µV ±10%) on every contact of the shank, with per-contact gain 0.7–1.3.
+- It is re-detected at the 60 µV threshold.
+
+**Stream 4 (19 contacts).**
+- Contact noise SD is 13.7–17.7 µV, so the pulse is 3.1–6.3 noise SDs on every contact.
+- All 19 contacts are failure candidates.
+
+**Stream 6 (fold 0, 32 contacts).** Noise SD is 13.6–17.1 µV. The pulse is 3.3–6.4 noise SDs, and all 32 contacts are candidates.
+
+**Dense shanks.** Streams 5 and 7 have similar pulse-to-noise ratios (2.7–9.5). Their failure share on injected spikes stays near 1% (median 0.008–0.010), because a real component already absorbs the pulses:
+- default and failure-branch top component are the same, k 40 or 13;
+- the arm leaves the evidence unchanged (ΔI +90 and +674 nats in total).
+
+**Who explains the injected spikes on the two sparse shanks:**
+
+| shank (fold) | default top component (share, weight, field peak/mean) | failure-branch top components (share, weight, peak/mean) | per-spike ΔI median |
+|---|---|---|---|
+| stream 4 (fold 2) | k29 (86%, 0.025, **3.4**) | k22 (61%, 0.004, **25.7**), k46 (25%, 0.011, **19.4**) | −0.56 |
+| stream 6 (fold 0) | k26 (44%, 0.0015, 3.2), k11 (28%, 4.3) | k21 (56%, 0.0018, **3.6**), k40 (20%, 0.002, **4.4**) | −0.07 |
+
+**Stream 4.** Under the default, the artifact goes to a broad catch-all component (k29). Its evidence is spatially flat (median 0.00). Under the arm, the κ=4 no-signal branch on one contact fits the artifact by +4 nats more. Inside that branch, the kept-subspace marginal picks the least-bad component. On stream 4 those are low-weight components with sharp fields (peak/mean 19–26).
+
+**Stream 6.** Capture is just as complete (failure share 0.99997). But the winners are broad (peak/mean 3.6–4.4), so the total ΔI is only −51 nats over 187 s.
+
+**No-Spike background.**
+- q_ε raises the injected spikes' No-Spike term by +15 nats/s on stream 4. That is small next to the Local / non-local changes (+258 / +291).
+- No-Spike probability stays at about 0.004 (0.0039 arm, 0.0041 default).
+- No interaction is visible.
+
+**Contrast with the five passing sessions** (stored per-electrode failure shares under line_70):
+- Sparse line shanks exist there too: RN2 stream 12 has 129–250 real spikes against 21 000 injected, and BraveLu stream 0 has injected/real 5–9.
+- But the failure branch does not take over: mean shares are 0.13–0.19 (RN2) and 0.01 (BraveLu).
+- Partial capture appears on SFA03 fold 0 alt_AB stream 8 (0.55) and RS58 fold 2 alt_AB stream 0 (0.22), with no loss.
+- Only RS64 reaches near-total capture (0.77–0.90) on a sparse shank.
+- So the failure branch winning is necessary but not sufficient. The loss needs a sharply tuned winner as well.
+
+### Candidate causes (hypotheses for a future frozen test)
+
+1. **Identity reassignment inside the failure branch turns a common-mode artifact into place evidence.**
+   - The branch keeps component k's rate map λ_k(x). When off-model marks fall into it, the winner is set by the kept-subspace marginal, not by any spatial plausibility.
+   - Measurements:
+     - stream 4, failure share 0.999;
+     - winners have field peak/mean 19–26, against 3.4 for the default's catch-all;
+     - evidence for the truth falls by 0.56 nats per spike, −6 250 nats in total;
+     - the MAP is attracted to the winners' peaks: 19% vs 6% of non-local rows.
+   - Fold 0 has the same capture with broad winners and shows no loss. This is the control.
+2. **The κ=4 no-signal branch fits a pulse spread over all contacts better than any component, on shanks with few real units.**
+   - The branch was designed for one failed contact. With every contact a candidate, a common-mode pulse at 3–6 noise SDs is better explained by "contact c carries no signal, with 4× noise" than by the sparse shank's components. The gain is +3.9 nats median per spike.
+   - The dense shanks have a real component that absorbs the same pulses, and do not show this.
+
+**Changes the evidence points to (untested):**
+- **(a)** Inside the failure branch, flatten or shrink the spatial term, for example λ_k(x) tempered toward its spatial mean. The fold-0 mechanism check showed that dead-contact protection works mainly by flattening the dead contact's evidence, not by recovering identity, so this may cost little protection.
+- **(b)** Tighten when the branch applies. Either require the contradiction to be confined to contact c (a residual check on the other contacts), or add a position-free common-mode artifact branch that takes pulses spread across the shank.
+- The cd arm uses per-component no-signal Gaussians. It may or may not share cause 1; its harm conditions were never run.
+- Any of these would need its own frozen rule. RS64 fold 2 alt_AB line_70 is the known failure case, and the existing dead-contact gains are the protection to keep.
+
+### Files
+
+Breeze `diag/`:
+- outputs: `out/rowdiag.json`, `out/aggdiag.json`, `out/drill.json`, `out/spk_rs64_f{0,2}_alt_{AB,BA}.npz`;
+- scripts: `rowdiag.py`, `spkdiag.py`, `aggdiag.py`, `drill.py`, `attract.py`, `contrast.py`;
+- runner `run_spk.sh`.
