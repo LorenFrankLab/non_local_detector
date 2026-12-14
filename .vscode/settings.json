@@ -11,4 +11,5 @@
         "--profile",
         "black"
     ],
+    "r.lsp.promptToInstall": false,
 }
