@@ -155,8 +155,10 @@ def test_default_posterior_has_no_false_peak_at_last_bin(monkeypatch):
         raise RuntimeError(msg)
 
     monkeypatch.setattr(figurl_2D, "create_2D_decode_view", fake_decode_view)
+    # The grid of the results' 3 x 2 positions.
     env = _types.SimpleNamespace(
-        is_track_interior_=np.ones(1, dtype=bool), place_bin_centers_=np.zeros((1, 2))
+        is_track_interior_=np.ones((3, 2), dtype=bool),
+        place_bin_centers_=np.zeros((6, 2)),
     )
 
     with pytest.raises(RuntimeError, match="stop after"):
@@ -211,7 +213,8 @@ def test_probability_panel_shows_the_one_state_of_a_decoder(monkeypatch):
     results["acausal_state_probabilities"] = ("time", np.ones(n_time))
     results = results.assign_coords(states="Continuous")
     env = _types.SimpleNamespace(
-        is_track_interior_=np.ones(4, dtype=bool), place_bin_centers_=np.zeros((4, 2))
+        is_track_interior_=np.ones((2, 2), dtype=bool),
+        place_bin_centers_=np.zeros((4, 2)),
     )
 
     figurl_2D.create_interactive_2D_decoding_figurl(

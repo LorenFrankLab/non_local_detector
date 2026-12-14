@@ -10,7 +10,8 @@ from typing import Any, cast
 import numpy as np
 import xarray as xr
 
-from non_local_detector.analysis.posterior import _environment_names
+from non_local_detector.analysis.posterior import _environment_names, to_full_grid
+from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.models._defaults import (
     _initialize_params,
@@ -44,6 +45,7 @@ def _get_conditional_non_local_posterior(
     results: xr.Dataset,
     state_names: Sequence[str],
     observation_models: Sequence[ObservationModel],
+    environments: Sequence[Environment] | None = None,
 ) -> xr.DataArray:
     """Posterior over position given that activity is non-local.
 
@@ -60,6 +62,10 @@ def _get_conditional_non_local_posterior(
         The detector's state names, as labelled in ``results``.
     observation_models : list of ObservationModel, length n_states
         The detector's observation models, in the same order.
+    environments : sequence of Environment, optional
+        The detector's fitted environments. With them the posterior is over
+        every place bin of the non-local states' environment, whichever bins
+        ``results`` list; by default over the bins of ``results``.
 
     Returns
     -------
@@ -68,7 +74,8 @@ def _get_conditional_non_local_posterior(
         ``(time, position)`` for 1-D environments and ``(time, state_bins)``
         otherwise, where ``state_bins`` stays stacked: ``x_position`` and
         ``y_position`` are its levels, not dimensions. Rows where the
-        non-local states have no posterior mass are NaN.
+        non-local states have no posterior mass are NaN, and so are bins off
+        the track interior.
 
     Raises
     ------
@@ -103,24 +110,23 @@ def _get_conditional_non_local_posterior(
             hint="Pass results from this detector's predict method.",
         )
 
-    if "environment" in results.acausal_posterior.coords:
-        is_non_local = results.acausal_posterior["state"].isin(non_local_states)
-        environments = _environment_names(
-            results.acausal_posterior["environment"].isel(state_bins=is_non_local)
-        )
-        if len(environments) > 1:
+    is_non_local = results.acausal_posterior["state"].isin(non_local_states)
+    posterior = results.acausal_posterior.isel(state_bins=is_non_local)
+    if "environment" in posterior.coords:
+        names = _environment_names(posterior["environment"])
+        if len(names) > 1:
             msg = "positions in different environments cannot be summed"
             raise ValidationError(
                 msg,
                 expected="non-local states in one environment",
-                got=f"non-local states in environments {environments}",
+                got=f"non-local states in environments {names}",
                 hint="Normalize one environment's states yourself: "
                 "get_spatial_posterior(results.acausal_posterior, states=[...]).",
             )
+    if environments is not None:
+        posterior = to_full_grid(posterior, environments)
 
-    acausal_posterior = sum(
-        results.acausal_posterior.sel(state=name) for name in non_local_states
-    )
+    acausal_posterior = sum(posterior.sel(state=name) for name in non_local_states)
 
     # Marginalize over position. After .sel(state=...), the position bins stay
     # stacked under the single "state_bins" dim (2D+) or appear as the unstacked
@@ -167,10 +173,14 @@ class _NonLocalMixin:
         """Posterior over position given that activity is non-local.
 
         The non-local states are those whose observation model is neither
-        Local nor No-Spike, wherever they are listed. See
+        Local nor No-Spike, wherever they are listed. The posterior is over
+        every place bin of their environment, NaN off the track interior,
+        whichever bins ``results`` list. See
         :func:`_get_conditional_non_local_posterior` for full documentation.
         """
-        return _get_conditional_non_local_posterior(results, *fitted_states(self))
+        return _get_conditional_non_local_posterior(
+            results, *fitted_states(self), vars(self).get("environments_")
+        )
 
 
 class NonLocalSortedSpikesDetector(_NonLocalMixin, SortedSpikesDetector):

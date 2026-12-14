@@ -12,6 +12,7 @@ import xarray as xr
 from mpl_toolkits.axes_grid1.anchored_artists import AnchoredSizeBar  # type: ignore[import-untyped]  # mpl_toolkits ships no stubs
 
 from non_local_detector.analysis.posterior import (
+    _on_environment_grid,
     get_position_posterior,
     maximum_a_posteriori_estimate,
 )
@@ -25,6 +26,7 @@ from non_local_detector.visualization.static import get_multiunit_firing_rate
 if TYPE_CHECKING:
     from matplotlib.figure import Figure
 
+    from non_local_detector.environment import Environment
     from non_local_detector.models.base import _DetectorBase
 
 __all__ = [
@@ -124,8 +126,9 @@ def make_single_environment_movie(
     )
 
     # Prepare data
-    is_track_interior = classifier.environments_[0].is_track_interior_
-    posterior = _spatial_posterior_for_movie(results, time_slice, is_track_interior)
+    posterior = _spatial_posterior_for_movie(
+        results, time_slice, classifier.environments_[0]
+    )
     # NaN (no dot) for frames with no mass on a position bin.
     map_position = maximum_a_posteriori_estimate(posterior)
 
@@ -185,7 +188,7 @@ def make_single_environment_movie(
 
 # Define these at MODULE LEVEL (required for pickle-ability)
 def _spatial_posterior_for_movie(
-    results: xr.Dataset, time_slice: slice, is_track_interior: np.ndarray | None
+    results: xr.Dataset, time_slice: slice, environment: Environment
 ) -> xr.DataArray:
     """Posterior over position, summed over the states that have a position.
 
@@ -195,10 +198,12 @@ def _spatial_posterior_for_movie(
     Returns
     -------
     xr.DataArray, shape (n_time, n_x_bins, n_y_bins)
+        Over every place bin of ``environment``, NaN off the track interior.
     """
-    return get_position_posterior(
-        results.acausal_posterior.isel(time=time_slice)
-    ).where(is_track_interior)
+    return _on_environment_grid(
+        get_position_posterior(results.acausal_posterior.isel(time=time_slice)),
+        environment,
+    ).where(environment.is_track_interior_)
 
 
 def _setup_single_env_figure() -> tuple[Figure, dict[str, Any]]:

@@ -221,7 +221,7 @@ if sortingview_available():
         # Decode the states that are neither Local nor No-Spike, found from
         # the detector's observation models rather than the state names.
         posterior = _get_conditional_non_local_posterior(
-            results, *fitted_states(detector)
+            results, *fitted_states(detector), vars(detector).get("environments_")
         )
         decode_view = create_1D_decode_view(
             posterior=posterior,

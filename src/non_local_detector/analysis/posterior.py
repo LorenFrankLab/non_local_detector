@@ -387,6 +387,83 @@ def get_position_posterior(posterior: xr.DataArray) -> xr.DataArray:
     return posterior
 
 
+def _on_environment_grid(
+    posterior: xr.DataArray, environment: Environment
+) -> xr.DataArray:
+    """Place a position posterior on every place bin of an environment.
+
+    Parameters
+    ----------
+    posterior : xr.DataArray, shape (..., *n_position_bins)
+        Over position dimensions labelled by bin centers, such as the result
+        of :func:`get_position_posterior`: every place bin of the
+        environment's grid, or those on the track.
+    environment : Environment
+        Fitted environment the posterior was decoded in. Its
+        ``is_track_interior_`` gives the grid's shape; its
+        ``place_bin_centers_`` is read only for a posterior of another size.
+
+    Returns
+    -------
+    grid_posterior : xr.DataArray, shape (..., *n_grid_bins)
+        The position dimensions last, over every bin center of the grid in
+        ascending order, 0 at the bins ``posterior`` does not hold (as
+        off-track bins are in a posterior summed over states). A posterior
+        already the size of the grid is returned as it is.
+
+    Raises
+    ------
+    ValueError
+        If ``posterior`` has not the environment's position dimensions, or a
+        position of it is not a bin center of the environment.
+    """
+    grid_shape = np.shape(environment.is_track_interior_)
+    position_dims = get_position_dim_names(len(grid_shape))
+    if set(position_dims) != set(get_position_dims(posterior)):
+        msg = (
+            f"posterior has position dimensions {get_position_dims(posterior)}, "
+            f"but the environment's are {position_dims}."
+        )
+        raise ValueError(msg)
+    if tuple(posterior.sizes[dim] for dim in position_dims) == grid_shape:
+        return posterior
+    centers = np.asarray(environment.place_bin_centers_, dtype=float)
+    axes = [np.unique(centers[:, dim]) for dim in range(centers.shape[1])]
+    found = []
+    for dim, axis in zip(position_dims, axes, strict=True):
+        positions = np.asarray(posterior[dim].values, dtype=float)
+        index = np.abs(axis[:, np.newaxis] - positions).argmin(axis=0)
+        # A grid rebuilt from a saved model matches its original to 1e-6.
+        is_center = np.abs(axis[index] - positions) <= 1e-6 * np.abs(axis).max()
+        if not is_center.all():
+            msg = (
+                f"posterior's '{dim}' values {positions[~is_center][:3]} are not "
+                "place bin centers of the environment, so its bins cannot be "
+                "placed on the environment's grid."
+            )
+            raise ValueError(msg)
+        found.append(index)
+    values = posterior.transpose(..., *position_dims)
+    n_leading = values.ndim - len(position_dims)
+    grid = np.zeros(
+        (*values.shape[:n_leading], *(len(axis) for axis in axes)), dtype=values.dtype
+    )
+    grid[(..., *np.ix_(*found))] = values.values
+    return xr.DataArray(
+        grid,
+        dims=values.dims,
+        coords={
+            **{
+                name: coordinate
+                for name, coordinate in values.coords.items()
+                if not set(coordinate.dims) & set(position_dims)
+            },
+            **dict(zip(position_dims, axes, strict=True)),
+        },
+        name=posterior.name,
+    )
+
+
 def _state_probabilities(results: xr.Dataset) -> dict[str, xr.DataArray]:
     """Acausal probability of each state, by name.
 
