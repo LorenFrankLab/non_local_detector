@@ -1601,15 +1601,25 @@ def test_stacked_covariances_factor_as_each_alone(covariance_rank, full_rank_flo
     assert not np.allclose(lam[0], lam[1])
 
 
-def test_sample_covariances_are_factored_onto_each_components_own_slots():
+@pytest.mark.parametrize(
+    ("covariance_rank", "full_rank_floor"),
+    [
+        pytest.param(2, None, id="two factors"),
+        pytest.param(None, 1e-3, id="full covariance with a floor"),
+    ],
+)
+def test_covariances_are_factored_onto_each_components_own_slots(
+    covariance_rank, full_rank_floor
+):
     """Components are factored in groups of equal support size and written
     back to their own valid slots: one with a padding slot gets a smaller
-    factor there and keeps zeros in the padding row, one without a sample
-    covariance is left untouched, and each factor uses the noise variance of
-    the component's own channels."""
+    factor there (with a full covariance, one column fewer than the others)
+    and keeps zeros in the padding row, one without a covariance is left
+    untouched, and each factor uses the noise variance of the component's
+    own channels."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _eigendecompose_local_covariance,
-        _factor_sample_covariances,
+        _eigendecompose_local_covariances,
+        _factor_local_covariances,
     )
 
     rng = np.random.default_rng(6)
@@ -1621,39 +1631,26 @@ def test_sample_covariances_are_factored_onto_each_components_own_slots():
         [[True] * 3, [True] * 3, [True, False, True], [True] * 3, [True] * 3]
     )
     n_comp, c_loc = support_indices.shape
-    rank = 2
-    mixture = ProbeMarkMixture(
-        weights=np.full(n_comp, 1.0 / n_comp),
-        means=np.zeros((n_comp, c_loc)),
-        basis=np.zeros((n_comp, c_loc, rank)),
-        basis_variances=np.ones((n_comp, rank)),
-        support_indices=support_indices,
-        support_mask=support_mask,
-        noise_variance=np.ones(n_ch),
-        background_mean=np.zeros(n_ch),
-        noise_whitener=None,
-        log_det_whitener=0.0,
-        contact_positions=None,
-        component_peak_channels=support_indices[:, 0].copy(),
-    )
+    rank = c_loc if covariance_rank is None else covariance_rank
     noise_variance = rng.uniform(0.5, 2.0, n_ch)
-    sample_covs = []
+    covariances = []
     for k in range(n_comp):
         m = int(support_mask[k].sum())
         draws = rng.normal(size=(4 * m, m))
-        sample_covs.append(None if k == 3 else draws.T @ draws / (4 * m))
+        covariances.append(None if k == 3 else draws.T @ draws / (4 * m))
     basis = np.full((n_comp, c_loc, rank), 7.0)
     basis[~support_mask] = 0.0
     basis_variances = np.full((n_comp, rank), 7.0)
+    options = {"covariance_rank": covariance_rank, "full_rank_floor": full_rank_floor}
 
-    _factor_sample_covariances(
+    _factor_local_covariances(
         basis,
         basis_variances,
-        mixture,
-        sample_covs,
+        support_indices,
+        support_mask,
+        covariances,
         noise_variance,
-        covariance_rank=rank,
-        full_rank_floor=None,
+        **options,
     )
 
     for k in range(n_comp):
@@ -1661,16 +1658,19 @@ def test_sample_covariances_are_factored_onto_each_components_own_slots():
             np.testing.assert_array_equal(basis[k], 7.0)
             np.testing.assert_array_equal(basis_variances[k], 7.0)
             continue
-        q_k, lam_k = _eigendecompose_local_covariance(
-            sample_covs[k],
-            noise_variance[support_indices[k, support_mask[k]]],
-            covariance_rank=rank,
+        q_k, lam_k = _eigendecompose_local_covariances(
+            covariances[k][None],
+            noise_variance[support_indices[k, support_mask[k]]][None],
             max_rank=rank,
-            full_rank_floor=None,
+            **options,
         )
-        np.testing.assert_array_equal(basis[k, support_mask[k]], q_k)
-        np.testing.assert_array_equal(basis_variances[k], lam_k)
+        np.testing.assert_array_equal(basis[k, support_mask[k]], q_k[0])
+        np.testing.assert_array_equal(basis_variances[k], lam_k[0])
     np.testing.assert_array_equal(basis[2, 1], 0.0)
+    if covariance_rank is None:
+        # Two valid channels give two factors; the third column is unused.
+        np.testing.assert_array_equal(basis[2, :, 2], 0.0)
+        assert basis_variances[2, 2] == 1.0
     assert not np.array_equal(basis[0], basis[4])
 
 
