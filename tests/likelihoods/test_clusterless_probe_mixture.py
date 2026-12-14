@@ -1472,6 +1472,478 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
     )
 
 
+def _covariances_of_factors(q, lam, noise):
+    """The covariances the factors stand for: ``Psi^{1/2} (I + Q (lam - 1) Q^T)
+    Psi^{1/2}``, shape (n, m, m)."""
+    standardized = np.eye(q.shape[1]) + np.einsum("ncr,nr,ndr->ncd", q, lam - 1.0, q)
+    scale = np.sqrt(noise)
+    return scale[:, :, None] * standardized * scale[:, None, :]
+
+
+@pytest.mark.parametrize("spare_columns", [0, 2])
+@pytest.mark.parametrize(
+    ("covariance_rank", "full_rank_floor"),
+    [
+        pytest.param(None, 0.5, id="full covariance with a floor"),
+        pytest.param(2, None, id="two factors"),
+        pytest.param(None, None, id="every factor"),
+    ],
+)
+def test_factors_give_the_floored_or_truncated_covariance(
+    covariance_rank, full_rank_floor, spare_columns
+):
+    """The factors of covariances built from known eigenvectors and
+    eigenvalues stand for the covariance the route is defined to give. With
+    a floor: the covariance with its eigenvalues below the floor raised to
+    it, whatever the noise variance (rows in unit noise and not, one all
+    zero, one of rank 1, and eigenvalues tied at the floor). Without one: the
+    noise plus the leading factors of the covariance in noise units, each
+    factor's variance at least the noise's (some leading eigenvalues are
+    below 1). The kept columns are orthonormal with descending variances;
+    the columns beyond them (unused factors, and spare columns) are zero
+    with unit variance."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _eigendecompose_local_covariances,
+    )
+
+    rng = np.random.default_rng(8)
+    n, m = 8, 5
+    vectors = np.linalg.qr(rng.normal(size=(n, m, m)))[0]
+    values = np.sort(rng.uniform(0.05, 4.0, (n, m)), axis=1)[:, ::-1]
+    values[1] = 0.0
+    values[2, 1:] = 0.0
+    values[3] = [0.9, 0.8, 0.3, 0.2, 0.1]  # every factor at or below the noise
+    noise = rng.uniform(0.5, 2.0, (n, m))
+    noise[::2] = 1.0
+    known = np.einsum("ncr,nr,ndr->ncd", vectors, values, vectors)
+    if full_rank_floor is None:
+        # The eigenvalues are those of the covariance in noise units.
+        scale = np.sqrt(noise)
+        covs = scale[:, :, None] * known * scale[:, None, :]
+        n_factors = m if covariance_rank is None else covariance_rank
+        kept = np.zeros(m, dtype=bool)
+        kept[:n_factors] = True
+        expected = _covariances_of_factors(
+            vectors, np.where(kept, np.maximum(values, 1.0), 1.0), noise
+        )
+    else:
+        covs = known
+        assert np.sum(values < full_rank_floor) > m  # the floor binds, with ties
+        n_factors = m
+        expected = np.einsum(
+            "ncr,nr,ndr->ncd", vectors, np.maximum(values, full_rank_floor), vectors
+        )
+    max_rank = n_factors + spare_columns
+
+    q, lam = _eigendecompose_local_covariances(
+        covs,
+        noise,
+        covariance_rank=covariance_rank,
+        max_rank=max_rank,
+        full_rank_floor=full_rank_floor,
+    )
+
+    assert q.shape == (n, m, max_rank)
+    assert lam.shape == (n, max_rank)
+    np.testing.assert_allclose(
+        _covariances_of_factors(q, lam, noise), expected, rtol=0, atol=1e-12
+    )
+    gram = np.einsum("ncr,ncs->nrs", q[:, :, :n_factors], q[:, :, :n_factors])
+    np.testing.assert_allclose(
+        gram, np.broadcast_to(np.eye(n_factors), gram.shape), rtol=0, atol=1e-12
+    )
+    assert np.all(np.diff(lam[:, :n_factors], axis=1) <= 0.0)
+    np.testing.assert_array_equal(q[:, :, n_factors:], 0.0)
+    np.testing.assert_array_equal(lam[:, n_factors:], 1.0)
+
+
+@pytest.mark.parametrize(
+    ("covariance_rank", "full_rank_floor"),
+    [
+        pytest.param(None, 1e-3, id="full covariance with a floor"),
+        pytest.param(2, None, id="two factors"),
+        pytest.param(None, None, id="every factor"),
+    ],
+)
+def test_stacked_covariances_factor_as_each_alone(covariance_rank, full_rank_floor):
+    """Covariances factored in one stack come out exactly as each factored
+    alone. Under a floor, rows with unit noise (the direct
+    eigendecomposition) are mixed with rows whose noise is not. Two all-zero
+    and two rank-1 covariances are in the stack."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _eigendecompose_local_covariances,
+    )
+
+    rng = np.random.default_rng(5)
+    n, m = 7, 5
+    draws = rng.normal(size=(n, 3 * m, m))
+    covs = np.einsum("nsc,nsd->ncd", draws, draws) / (3 * m)
+    covs[2:4] = 0.0
+    covs[4:6] = np.einsum("nc,nd->ncd", draws[4:6, 0], draws[4:6, 0])
+    noise = rng.uniform(0.5, 2.0, (n, m))
+    noise[::2] = 1.0
+    options = {
+        "covariance_rank": covariance_rank,
+        "max_rank": m,
+        "full_rank_floor": full_rank_floor,
+    }
+
+    q, lam = _eigendecompose_local_covariances(covs, noise, **options)
+
+    assert q.shape == (n, m, m)
+    assert lam.shape == (n, m)
+    for i in range(n):
+        q_i, lam_i = _eigendecompose_local_covariances(
+            covs[i : i + 1], noise[i : i + 1], **options
+        )
+        np.testing.assert_array_equal(q[i], q_i[0])
+        np.testing.assert_array_equal(lam[i], lam_i[0])
+    # Not the same factors in every row.
+    assert not np.allclose(lam[0], lam[1])
+
+
+def _supports_of_five_components(kind, n_channels=6):
+    """Five components' supports: on all channels, or on three slots each
+    with two of them padded in different slots."""
+    if kind == "full":
+        indices = np.tile(np.arange(n_channels, dtype=np.int32), (5, 1))
+        return indices, np.ones((5, n_channels), dtype=bool)
+    indices = np.array(
+        [[0, 1, 2], [2, 3, 4], [4, 5, 0], [1, 2, 3], [3, 4, 5]], dtype=np.int32
+    )
+    mask = np.array(
+        [[True] * 3, [True, True, False], [False, True, True], [True] * 3, [True] * 3]
+    )
+    return indices, mask
+
+
+@pytest.mark.parametrize(
+    ("covariance_rank", "full_rank_floor"),
+    [
+        pytest.param(2, None, id="two factors"),
+        pytest.param(None, 1e-3, id="full covariance with a floor"),
+    ],
+)
+def test_covariances_are_factored_onto_each_components_own_slots(
+    covariance_rank, full_rank_floor
+):
+    """Components are factored in groups of equal support size and written
+    back to their own valid slots: two with a padding slot, in different
+    places, get a smaller factor (with a full covariance, one column fewer
+    than the others) and keep zeros in their padding rows, one without a
+    covariance is left untouched, and each factor uses the noise variance
+    of the component's own channels."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _eigendecompose_local_covariances,
+        _factor_local_covariances,
+    )
+
+    rng = np.random.default_rng(6)
+    support_indices, support_mask = _supports_of_five_components("local")
+    n_comp, c_loc = support_indices.shape
+    rank = c_loc if covariance_rank is None else covariance_rank
+    noise_variance = rng.uniform(0.5, 2.0, 6)
+    covariances = []
+    for k in range(n_comp):
+        m = int(support_mask[k].sum())
+        draws = rng.normal(size=(4 * m, m))
+        covariances.append(None if k == 3 else draws.T @ draws / (4 * m))
+    basis = np.full((n_comp, c_loc, rank), 7.0)
+    basis[~support_mask] = 0.0
+    basis_variances = np.full((n_comp, rank), 7.0)
+    options = {"covariance_rank": covariance_rank, "full_rank_floor": full_rank_floor}
+
+    _factor_local_covariances(
+        basis,
+        basis_variances,
+        support_indices,
+        support_mask,
+        covariances,
+        noise_variance,
+        **options,
+    )
+
+    for k in range(n_comp):
+        if k == 3:
+            np.testing.assert_array_equal(basis[k], 7.0)
+            np.testing.assert_array_equal(basis_variances[k], 7.0)
+            continue
+        q_k, lam_k = _eigendecompose_local_covariances(
+            covariances[k][None],
+            noise_variance[support_indices[k, support_mask[k]]][None],
+            max_rank=rank,
+            **options,
+        )
+        np.testing.assert_array_equal(basis[k, support_mask[k]], q_k[0])
+        np.testing.assert_array_equal(basis_variances[k], lam_k[0])
+    np.testing.assert_array_equal(basis[~support_mask], 0.0)
+    if covariance_rank is None:
+        # Two valid channels give two factors; the third column is unused.
+        padded = ~support_mask.all(axis=1)
+        np.testing.assert_array_equal(basis[padded, :, 2], 0.0)
+        np.testing.assert_array_equal(basis_variances[padded, 2], 1.0)
+
+
+def _constrained_covariance(cov, noise, covariance_rank, floor):
+    """One covariance under a route's constraint, by a direct eigendecomposition.
+
+    A full covariance (``covariance_rank`` None) has its eigenvalues below
+    ``floor`` raised to it. Otherwise it is the noise plus the
+    ``covariance_rank`` leading factors of the covariance in noise units,
+    each with at least the noise's variance.
+    """
+    if covariance_rank is None:
+        values, vectors = np.linalg.eigh(cov)
+        return (vectors * np.maximum(values, floor)) @ vectors.T
+    scale = np.sqrt(noise)
+    values, vectors = np.linalg.eigh(cov / np.outer(scale, scale))
+    leading = vectors[:, -covariance_rank:]
+    gain = np.maximum(values[-covariance_rank:], 1.0) - 1.0
+    return np.outer(scale, scale) * (np.eye(len(cov)) + (leading * gain) @ leading.T)
+
+
+_MARK_UPDATE_ROUTES = pytest.mark.parametrize(
+    ("supports", "covariance_rank", "whitened", "mark_reg_covar"),
+    [
+        pytest.param("local", None, True, 1e-3, id="local supports, full covariance"),
+        pytest.param(
+            "local",
+            None,
+            False,
+            1.5,
+            id="local supports, full covariance, noise fitted",
+        ),
+        pytest.param(
+            "local", 2, False, 1e-3, id="local supports, two factors, noise fitted"
+        ),
+        pytest.param(
+            "full", 2, False, 1e-3, id="full support, two factors, noise fitted"
+        ),
+        pytest.param("full", None, False, 1.5, id="full support, full covariance"),
+    ],
+)
+
+
+def _mark_update_case(supports, covariance_rank, whitened, mark_reg_covar):
+    """One mark update of five components from random spikes.
+
+    The channels' variances run from 0.25 to 9, on both sides of the floors,
+    and the last component gets no responsibility. Returns the previous
+    mixture, the update's moments, the updated mixture and the options.
+    """
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _mark_moments,
+        _mark_update,
+    )
+
+    rng = np.random.default_rng(12)
+    n_spikes, n_ch = 600, 6
+    support_indices, support_mask = _supports_of_five_components(supports)
+    n_comp, c_loc = support_indices.shape
+    rank = c_loc if covariance_rank is None else covariance_rank
+    basis = np.tile(np.eye(c_loc, rank), (n_comp, 1, 1))
+    basis[~support_mask] = 0.0
+    previous = ProbeMarkMixture(
+        weights=np.full(n_comp, 1.0 / n_comp),
+        means=np.where(support_mask, rng.normal(4.0, 2.0, (n_comp, c_loc)), 0.0),
+        basis=basis,
+        basis_variances=np.full((n_comp, rank), 2.0),
+        support_indices=support_indices,
+        support_mask=support_mask,
+        noise_variance=np.ones(n_ch) if whitened else rng.uniform(0.5, 2.0, n_ch),
+        background_mean=rng.normal(size=n_ch),
+        noise_whitener=np.eye(n_ch) if whitened else None,
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=support_indices[:, 0].copy(),
+    )
+    marks = rng.normal(size=(n_spikes, n_ch)) * np.linspace(0.5, 3.0, n_ch)
+    weights = rng.uniform(0.2, 1.0, n_spikes)
+    responsibilities = np.concatenate(
+        [rng.dirichlet(np.ones(n_comp - 1), size=n_spikes), np.zeros((n_spikes, 1))],
+        axis=1,
+    )
+    options = {"covariance_rank": covariance_rank, "mark_reg_covar": mark_reg_covar}
+    moments = _mark_moments(marks, weights, responsibilities, previous)
+    return previous, moments, _mark_update(previous, moments, **options), options
+
+
+@_MARK_UPDATE_ROUTES
+def test_mark_update_constrains_each_components_own_covariance(
+    supports, covariance_rank, whitened, mark_reg_covar
+):
+    """The mark update gives each component, on its own channels, its sample
+    covariance under the route's constraint in the updated noise variance:
+    for a full covariance the eigenvalues below the floor (1 with measured
+    noise, otherwise ``mark_reg_covar``) raised to it, otherwise the noise
+    plus the leading factors. Supports of two sizes are updated together and
+    a component without mass keeps its factors."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _local_covariances,
+    )
+
+    previous, moments, updated, _ = _mark_update_case(
+        supports, covariance_rank, whitened, mark_reg_covar
+    )
+
+    floor = 1.0 if whitened else mark_reg_covar
+    covariances = _local_covariances(updated)
+    smallest = np.inf
+    for k, sample_cov in enumerate(moments.covariances):
+        mask = previous.support_mask[k]
+        if sample_cov is None:
+            assert k == previous.n_components - 1
+            np.testing.assert_array_equal(updated.basis[k], previous.basis[k])
+            continue
+        np.testing.assert_allclose(
+            covariances[k][np.ix_(mask, mask)],
+            _constrained_covariance(
+                sample_cov,
+                updated.noise_variance[previous.support_indices[k, mask]],
+                covariance_rank,
+                floor,
+            ),
+            rtol=0,
+            atol=1e-10,
+            err_msg=f"component {k}",
+        )
+        smallest = min(smallest, np.linalg.eigvalsh(sample_cov)[0])
+    if covariance_rank is None:
+        assert smallest < floor
+    if not (whitened or (supports == "full" and covariance_rank is None)):
+        # The factors are taken in the fitted noise variance, not the old one.
+        assert np.all(updated.noise_variance != previous.noise_variance)
+
+
+@_MARK_UPDATE_ROUTES
+def test_updated_mixture_comes_back_from_its_parameter_vector(
+    supports, covariance_rank, whitened, mark_reg_covar
+):
+    """An updated mixture, on padded local supports or on all channels, comes
+    back from its parameter vector with the same weights, means, variances
+    and covariances, to float64 rounding."""
+    _, _, updated, options = _mark_update_case(
+        supports, covariance_rank, whitened, mark_reg_covar
+    )
+
+    _assert_mixtures_match(
+        _vector_to_mixture(_mixture_to_vector(updated), updated, **options), updated
+    )
+
+
+@pytest.mark.parametrize(
+    ("covariance_rank", "whitened"),
+    [
+        pytest.param(None, True, id="full covariance, measured noise"),
+        pytest.param(2, False, id="two factors, noise estimated"),
+    ],
+)
+def test_one_group_initial_mixture_constrains_each_covariance_on_its_support(
+    covariance_rank, whitened
+):
+    """A fitted mark mixture becomes a probe mixture whose components keep,
+    on their own channels (two supports padded in different slots), the
+    fitted means and the fitted covariance under the route's constraint."""
+    from non_local_detector.likelihoods.clusterless_mark_glm import MarkMixture
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _local_covariances,
+        _mark_mixture_to_probe_mixture,
+    )
+
+    rng = np.random.default_rng(13)
+    n_ch, mark_reg_covar = 6, 1.5
+    support_indices, support_mask = _supports_of_five_components("local")
+    n_comp = len(support_indices)
+    draws = rng.normal(size=(n_comp, 3 * n_ch, n_ch)) * np.linspace(0.5, 3.0, n_ch)
+    fitted_covs = np.einsum("ksc,ksd->kcd", draws, draws) / (3 * n_ch)
+    fitted = MarkMixture(
+        weights=np.full(n_comp, 1.0 / n_comp),
+        means=rng.normal(4.0, 2.0, (n_comp, n_ch)),
+        precisions_cholesky=np.linalg.cholesky(np.linalg.inv(fitted_covs)),
+    )
+
+    mixture = _mark_mixture_to_probe_mixture(
+        fitted,
+        n_channels=n_ch,
+        support_indices=support_indices,
+        support_mask=support_mask,
+        covariance_rank=covariance_rank,
+        mark_reg_covar=mark_reg_covar,
+        noise_whitener=np.eye(n_ch) if whitened else None,
+        log_det_whitener=0.0,
+        contact_positions=None,
+        # Without spikes the noise variance stays the one the factors were
+        # taken in.
+        marks_whitened=np.zeros((0, n_ch)),
+        spike_weights=np.zeros(0),
+    )
+
+    floor = 1.0 if whitened else mark_reg_covar
+    covariances = _local_covariances(mixture)
+    for k in range(n_comp):
+        mask = support_mask[k]
+        channels = support_indices[k, mask]
+        np.testing.assert_array_equal(mixture.means[k, mask], fitted.means[k, channels])
+        np.testing.assert_allclose(
+            covariances[k][np.ix_(mask, mask)],
+            _constrained_covariance(
+                fitted_covs[k][np.ix_(channels, channels)],
+                mixture.noise_variance[channels],
+                covariance_rank,
+                floor,
+            ),
+            rtol=0,
+            atol=1e-9,
+            err_msg=f"component {k}",
+        )
+    np.testing.assert_array_equal(mixture.basis[~support_mask], 0.0)
+
+
+def test_merged_tiles_initial_mixture_factors_padded_supports():
+    """On a shank of several tiles whose edge contacts have fewer neighbours
+    than the widest support, the merged initial mixture has padded supports:
+    its factors are zero on the padding slots and orthonormal on each
+    component's own channels, with variances at least the noise's."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _initialize_probe_mixture,
+    )
+
+    rec = _make_dense_probe_recording(n_channels=32, n_units=4, duration=12.0, seed=2)
+    marks = rec["spike_waveform_features"][0]
+    positions = rec["contact_positions"][0]
+    radius = 45.0
+    assert (
+        len(build_probe_tiles(positions, radius=radius, max_local_channels=None)[0]) > 1
+    )
+
+    mixture = _initialize_probe_mixture(
+        marks,
+        np.ones(len(marks)),
+        contact_positions=positions,
+        noise_covariance=None,
+        neighborhood_radius=radius,
+        max_local_channels=None,
+        covariance_rank=3,
+        n_mark_components=6,
+        mark_weight_concentration=None,
+        mark_reg_covar=1.0,
+        mark_fit_max_spikes=20_000,
+        mark_max_iter=100,
+        mark_tol=1e-4,
+        mark_random_state=0,
+    )
+
+    n_valid = mixture.support_mask.sum(axis=1)
+    assert len(np.unique(n_valid)) > 1
+    assert n_valid.min() >= mixture.basis_rank
+    np.testing.assert_array_equal(mixture.basis[~mixture.support_mask], 0.0)
+    gram = np.einsum("kcr,kcs->krs", mixture.basis, mixture.basis)
+    np.testing.assert_allclose(
+        gram, np.broadcast_to(np.eye(mixture.basis_rank), gram.shape), atol=1e-12
+    )
+    assert np.all(mixture.basis_variances >= 1.0)
+
+
 def _support_sums_from_responsibilities(
     marks, left_share, right_share, resp_left, resp_right, mixture, n_components, block
 ):
