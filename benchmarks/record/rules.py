@@ -469,15 +469,37 @@ def _refusal(
     )
 
 
+def _ok_groups(case_rows: list[Row]) -> list[list[Row]]:
+    """Group the ok plain rows of one case at one point by comparability key.
+
+    The group of the latest-started row comes first (even with fewer than two
+    ok rows); the others follow only with two or more.
+    """
+    first = group_key(max(case_rows, key=lambda r: r["run_started"]))
+    groups: dict[tuple[Any, ...], list[Row]] = {first: []}
+    for row in case_rows:
+        if _is_ok_plain(row):
+            groups.setdefault(group_key(row), []).append(row)
+    return [
+        groups.pop(first),
+        *(group for group in groups.values() if len(group) >= 2),
+    ]
+
+
 def _compare_ranges(
     case: str,
     target: Point,
-    target_ok: list[Row],
+    target_groups: list[list[Row]],
     baseline: Point,
     role: str,
     measurements: Sequence[str],
 ) -> tuple[list[Flag], list[NotCompared]]:
-    """Compare one case's range measurements with one baseline point."""
+    """Compare one case's range measurements with one baseline point.
+
+    ``target_groups`` comes from ``_ok_groups``. The first group comparable
+    with a baseline row is used: a point recorded again under a new
+    environment (a bridge) is compared with its baselines in the old one.
+    """
     baseline_rows = [
         r for r in baseline.rows if r.get("kind") == "run" and r["case"] == case
     ]
@@ -490,11 +512,15 @@ def _compare_ranges(
             baseline.commit,
         )
         return [], [note]
+    baseline_keys = {group_key(r) for r in baseline_rows}
+    target_ok = next(
+        (g for g in target_groups if group_key(g[0]) in baseline_keys), None
+    )
+    if target_ok is None:
+        latest = latest_group(baseline_rows)[0]
+        return [], [_refusal(case, role, baseline, target_groups[0][0], latest)]
     key = group_key(target_ok[0])
     matching = [r for r in baseline_rows if group_key(r) == key]
-    if not matching:
-        latest = latest_group(baseline_rows)[0]
-        return [], [_refusal(case, role, baseline, target_ok[0], latest)]
     baseline_ok = [r for r in matching if _is_ok_plain(r)]
     if len(baseline_ok) < 2:
         note = NotCompared(
@@ -748,7 +774,8 @@ def compare_point(
             for r in group
         ):
             found.append(Flag(case, INVARIANTS, "worse", target.commit, None, None))
-        target_ok = [r for r in group if _is_ok_plain(r)]
+        target_groups = _ok_groups(case_rows)
+        target_ok = target_groups[0]
         bad_scores = {
             m for m in SCORES if any(_is_undefined(r.get(m)) for r in target_ok)
         }
@@ -770,7 +797,7 @@ def compare_point(
             continue
         if case_previous is not None:
             flags, notes = _compare_ranges(
-                case, target, target_ok, case_previous, "previous", measurements
+                case, target, target_groups, case_previous, "previous", measurements
             )
             found += flags
             comparison.not_compared += notes
@@ -793,7 +820,7 @@ def compare_point(
             by_reference.setdefault(ref.commit, (ref, []))[1].append(measurement)
         for ref, measurements in by_reference.values():
             flags, notes = _compare_ranges(
-                case, target, target_ok, ref, "reference", measurements
+                case, target, target_groups, ref, "reference", measurements
             )
             found += flags
             if ref.commit != (case_previous.commit if case_previous else None):

@@ -623,3 +623,26 @@ def test_a_case_no_earlier_point_holds_reads_as_new() -> None:
     notes = {n.case: n for n in rules.compare_point(rows, B).not_compared}
     assert notes[OTHER["case"]].kind == "new"
     assert notes[OTHER["case"]].reason.startswith("new")
+
+
+def test_a_bridged_point_is_compared_in_the_environment_it_shares() -> None:
+    """B recorded again under a new JAX: no request to record A again."""
+    new_jax = [
+        dict(r, run_started=f"2026-02-01T00:0{i}:00")
+        for i, r in enumerate(point(B, {"fit_first_s": [1.0, 1.0]}, jax="0.10.0"))
+    ]
+    rows = (
+        point(A, {"fit_first_s": [1.0, 1.0]})
+        + point(B, {"fit_first_s": [1.0, 1.0]})
+        + new_jax
+        + point(C, {"fit_first_s": [2.0, 2.0]}, jax="0.10.0")
+    )
+    at_b = rules.compare_point(rows, B, reference_commit=A)
+    assert at_b.not_compared == []
+    assert at_b.flags == []
+    at_c = rules.compare_point(rows, C, reference_commit=A)
+    assert [(f.against_role, f.against_commit) for f in at_c.flags] == [("previous", B)]
+    # The reference has no rows under the new JAX: recording it again is the
+    # bridge, and that is all that is asked.
+    (refusal,) = at_c.not_compared
+    assert (refusal.against_role, refusal.bridge_commit) == ("reference", A)
