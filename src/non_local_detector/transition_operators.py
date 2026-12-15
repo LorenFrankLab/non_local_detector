@@ -11,7 +11,7 @@ import itertools
 import operator
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields, replace
-from typing import Any, ClassVar, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
+from typing import Any, Protocol, TypeAlias, TypeVar, cast, runtime_checkable
 
 import jax
 import jax.numpy as jnp
@@ -633,6 +633,18 @@ class RestrictedBlock:
         )
 
 
+def _batches_forward(block: Block) -> bool:
+    """Whether ``jax.vmap`` is known to batch the block's ``forward``.
+
+    True for the block classes of this module only. A subclass may replace a
+    product with one that has no ``jax.vmap`` rule, so its rows are predicted
+    one at a time.
+    """
+    if type(block) is RestrictedBlock:
+        return _batches_forward(block.original)
+    return type(block) in (UniformBlock, IdentityBlock, GaussianGridBlock, DenseBlock)
+
+
 @_register_operator
 @dataclass(frozen=True)
 class BlockTransitionOperator(TransitionOperator):
@@ -654,11 +666,14 @@ class BlockTransitionOperator(TransitionOperator):
         default None (all ones).
     """
 
-    vmappable_forward: ClassVar[bool] = True
-
     blocks: tuple[tuple[Block, ...], ...]
     state_sizes: tuple[int, ...] = field(metadata={"static": True})
     discrete_weights: _Array | None = None
+
+    @property
+    def vmappable_forward(self) -> bool:
+        """Whether ``jax.vmap`` batches ``forward``: every block's is batched."""
+        return all(_batches_forward(block) for row in self.blocks for block in row)
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -1198,8 +1213,6 @@ class FusedBlockTransition(TransitionOperator):
         Stationary discrete transition probabilities, by default None (all ones).
     """
 
-    vmappable_forward: ClassVar[bool] = True
-
     rank_one: _Array
     source_masks: _Array
     destination_masks: _Array
@@ -1209,6 +1222,11 @@ class FusedBlockTransition(TransitionOperator):
     block_positions: tuple[tuple[int, int], ...] = field(metadata={"static": True})
     state_sizes: tuple[int, ...] = field(metadata={"static": True})
     discrete_weights: _Array | None = None
+
+    @property
+    def vmappable_forward(self) -> bool:
+        """Whether ``jax.vmap`` batches ``forward``: every kept block's is batched."""
+        return all(_batches_forward(block) for block in self.blocks)
 
     @property
     def shape(self) -> tuple[int, ...]:
