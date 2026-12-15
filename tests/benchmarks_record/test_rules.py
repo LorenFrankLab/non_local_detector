@@ -641,6 +641,34 @@ def test_a_point_where_the_case_only_failed_is_not_its_previous() -> None:
     ]
 
 
+def test_a_row_that_died_before_its_environment_does_not_hide_ok_rows() -> None:
+    """Two ok repetitions, then a process killed before it knew its JAX."""
+    died = make_row(
+        B,
+        run_started="2026-01-01T00:09:00",
+        repetition=2,
+        commit_date=DATES[B],
+        exit_status="error",
+        error="the process ended before the case finished (killed or crashed)",
+        fit_first_s=None,
+        host=None,
+        jax=None,
+        device_kind=None,
+        x64=None,
+    )
+    rows = (
+        point(A, {"fit_first_s": [10.0, 10.1]})
+        + point(B, {"fit_first_s": [20.0, 20.1]})
+        + [died]
+    )
+    comparison = rules.compare_point(rows, B)
+    assert [(f.measurement, f.against_commit) for f in comparison.flags] == [
+        ("fit_first_s", A)
+    ]
+    assert comparison.failed_rows == [died]
+    assert all(n.kind != "too_few" for n in comparison.not_compared)
+
+
 def test_previous_in_effect_is_per_case() -> None:
     rows = partial_rows()
     assert rules.previous_in_effect(rows, OTHER["case"], C) == A

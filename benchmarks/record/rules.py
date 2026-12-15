@@ -422,10 +422,24 @@ def group_key(row: Row) -> tuple[Any, ...]:
     return tuple(row.get(f) for f in COMPARABILITY_FIELDS)
 
 
+def _defining_row(rows: list[Row]) -> Row:
+    """Return the latest-started row that reached its environment fields.
+
+    A process that died before it knew its JAX or device (killed while
+    starting) has nulls there, so it cannot say which rows it is comparable
+    with; the latest row of all is used only when no row reached them.
+    """
+    reached = [r for r in rows if all(r.get(f) is not None for f in ENVIRONMENT_FIELDS)]
+    return max(reached or rows, key=lambda r: r["run_started"])
+
+
 def latest_group(rows: list[Row]) -> list[Row]:
-    """Return the rows sharing the comparability key of the latest-started row."""
-    latest = max(rows, key=lambda r: r["run_started"])
-    key = group_key(latest)
+    """Return the rows sharing the comparability key of the latest-started row.
+
+    The latest-started row that reached its environment fields
+    (``_defining_row``).
+    """
+    key = group_key(_defining_row(rows))
     return [r for r in rows if group_key(r) == key]
 
 
@@ -552,10 +566,11 @@ def _recording_change(
 def _ok_groups(case_rows: list[Row]) -> list[list[Row]]:
     """Group the ok plain rows of one case at one point by comparability key.
 
-    The group of the latest-started row comes first (even with fewer than two
-    ok rows); the others follow only with two or more.
+    The group of the latest-started row that reached its environment fields
+    (``_defining_row``) comes first, even with fewer than two ok rows; the
+    others follow only with two or more.
     """
-    first = group_key(max(case_rows, key=lambda r: r["run_started"]))
+    first = group_key(_defining_row(case_rows))
     groups: dict[tuple[Any, ...], list[Row]] = {first: []}
     for row in case_rows:
         if _is_ok_plain(row):
