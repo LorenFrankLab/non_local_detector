@@ -1,7 +1,7 @@
-"""The smoother predicts a block of rows at a time; its results do not change.
+"""The smoother predicts a block of rows at a time for structured operators.
 
-Row counts on both sides of the block size, against a float64 NumPy smoother
-that predicts one row per step.
+Row counts on both sides of the block size, against the float64 NumPy smoother
+of ``test_smoother_reference``, which predicts one row per step.
 """
 
 import itertools
@@ -13,93 +13,15 @@ import pytest
 
 from non_local_detector import core
 from non_local_detector.transition_operators import BlockTransitionOperator, DenseBlock
+from tests.core.test_smoother_reference import (
+    N_STATES,
+    STATE_IND,
+    _model,
+    _reference,
+)
 
 BLOCK = core._SMOOTHER_BLOCK_ROWS
 ROW_COUNTS = [BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK + 77]
-N_STATES = 3
-STATE_IND = np.array([0, 1, 1, 1, 2, 2, 2, 2])
-N_BINS = len(STATE_IND)
-
-
-def _model(n_rows: int, seed: int = 0):
-    """Continuous and per-row discrete transitions, and filtered rows.
-
-    Returns
-    -------
-    continuous : np.ndarray, shape (n_bins, n_bins)
-    discrete : np.ndarray, shape (n_rows, n_states, n_states)
-    filtered : np.ndarray, shape (n_rows, n_bins)
-    """
-    rng = np.random.default_rng(seed)
-    continuous = rng.random((N_BINS, N_BINS)) + 0.05
-    for state in range(N_STATES):
-        columns = np.equal(STATE_IND, state)
-        continuous[:, columns] /= continuous[:, columns].sum(axis=1, keepdims=True)
-    discrete = rng.random((n_rows, N_STATES, N_STATES)) + 0.1
-    discrete /= discrete.sum(axis=2, keepdims=True)
-    filtered = rng.random((n_rows, N_BINS)) ** 3
-    filtered /= filtered.sum(axis=1, keepdims=True)
-    return continuous, discrete, filtered.astype(np.float32)
-
-
-def _reference(continuous, discrete, filtered):
-    """Float64 smoother and expected discrete transitions, one row per step.
-
-    Returns
-    -------
-    smoothed : np.ndarray, shape (n_rows, n_bins)
-    pairs : np.ndarray, shape (n_rows, n_states, n_states)
-    """
-    filtered = filtered.astype(np.float64)
-    n_rows = len(filtered)
-    one_hot = (STATE_IND[None, :] == np.arange(N_STATES)[:, None]).astype(float)
-    smoothed = np.empty_like(filtered)
-    pairs = np.zeros((n_rows, N_STATES, N_STATES))
-    smoothed[-1] = filtered[-1]
-    for t in range(n_rows - 2, -1, -1):
-        joint = continuous * discrete[t][STATE_IND][:, STATE_IND]
-        predicted = filtered[t] @ joint
-        ratio = smoothed[t + 1] / predicted
-        unnormalized = filtered[t] * (joint @ ratio)
-        smoothed[t] = unnormalized / unnormalized.sum()
-        pairs[t] = one_hot @ (filtered[t][:, None] * joint * ratio[None, :]) @ one_hot.T
-    return smoothed, pairs
-
-
-@pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
-def test_stationary_smoother_matches_a_row_by_row_reference(n_rows):
-    continuous, discrete, filtered = _model(n_rows)
-    stationary = np.repeat(discrete[:1], n_rows, axis=0)
-    joint = continuous * stationary[0][STATE_IND][:, STATE_IND]
-    expected, _ = _reference(continuous, stationary, filtered)
-
-    smoothed = core._smoother_jit(jnp.asarray(joint, jnp.float32), filtered)
-
-    np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
-
-
-@pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
-def test_covariate_smoother_matches_a_row_by_row_reference(n_rows):
-    continuous, discrete, filtered = _model(n_rows)
-    expected, expected_pairs = _reference(continuous, discrete, filtered)
-
-    smoothed, pairs = core._smoother_covariate_dependent_jit(
-        jnp.asarray(discrete, jnp.float32),
-        jnp.asarray(continuous, jnp.float32),
-        jnp.asarray(STATE_IND),
-        filtered,
-        pair_statistics=True,
-    )
-    alone = core._smoother_covariate_dependent_jit(
-        jnp.asarray(discrete, jnp.float32),
-        jnp.asarray(continuous, jnp.float32),
-        jnp.asarray(STATE_IND),
-        filtered,
-    )
-
-    np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
-    np.testing.assert_allclose(np.asarray(alone), expected, rtol=0, atol=2e-6)
-    np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)
 
 
 @pytest.mark.parametrize("fused", [False, True], ids=["block", "fused"])

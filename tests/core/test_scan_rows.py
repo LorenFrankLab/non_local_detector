@@ -97,6 +97,31 @@ def test_init_takes_the_dtype_of_the_carry(n_rows, reverse, x64):
         np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
 
 
+@pytest.mark.parametrize("n_rows", [1, 8, 9, 16], ids=lambda n: f"{n}-rows")
+def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
+    """The smoothed rows take the promoted dtype with and without leftover rows."""
+    rng = np.random.default_rng(0)
+    transition = rng.random((N_BINS, N_BINS))
+    transition /= transition.sum(axis=1, keepdims=True)
+    filtered = rng.random((n_rows, N_BINS)).astype(np.float32)
+    filtered /= filtered.sum(axis=1, keepdims=True)
+    state_ind = jnp.asarray([0, 0, 1, 1, 1])
+    discrete = jnp.full((n_rows, 2, 2), 0.5)
+
+    for rows in (jnp.asarray(filtered), jnp.asarray(filtered, jnp.float64)):
+        smoothed = core.smoother(jnp.asarray(transition), rows)
+        covariate = core.smoother_covariate_dependent(
+            discrete, jnp.asarray(transition), state_ind, rows
+        )
+        if rows.dtype == jnp.float32:
+            mixed = smoothed, covariate
+    for actual, expected in zip(mixed, (smoothed, covariate), strict=True):
+        assert actual.dtype == jnp.float64
+        np.testing.assert_allclose(
+            np.asarray(actual), np.asarray(expected), rtol=1e-12, atol=0
+        )
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("n_rows", [9, 16, 17], ids=lambda n: f"{n}-rows")
 def test_inputs_of_different_lengths_are_refused(n_rows, reverse):
