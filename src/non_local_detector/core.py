@@ -718,8 +718,7 @@ def _scan_rows(
 
     # A carry leaf can take its dtype from another leaf of the incoming carry
     # (the filter's evidence follows its predicted row), so one cast can
-    # change what the step returns. Each pass promotes a leaf or ends; a step
-    # whose carry never settles is left for ``lax.scan`` to report.
+    # change what the step returns. Each pass promotes a leaf or ends.
     carry = init
     for _ in range(4 * len(tree_leaves(init)) + 1):
         # Abstractly, so that the step adds nothing to the program.
@@ -1121,8 +1120,7 @@ class _StationaryTransition(TransitionOperator):
         states = jax.nn.one_hot(self.state_ind, self.n_states, dtype=filtered.dtype)
         precision = jax.lax.Precision.HIGHEST
         # ``T @ ratio`` split by target state, the products ``backward``
-        # takes, so the terms sum to ``filtered . backward(ratio)`` in
-        # floating point too.
+        # takes: where those underflow, these lose the same terms.
         per_target = jnp.matmul(
             self.matrix, states * ratio[:, None], precision=precision
         )
