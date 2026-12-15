@@ -86,10 +86,12 @@ def _unit(measurement: str) -> str:
     return " (MiB)" if measurement.endswith("_bytes") else ""
 
 
-def _flag_table(flags: Sequence[rules.Flag]) -> list[str]:
+def _flag_table(flags: Sequence[rules.Flag], point_column: bool = False) -> list[str]:
+    """Markdown table of flags; ``point_column`` adds the point each is raised at."""
+    point = "| point " if point_column else ""
     lines = [
-        "| case | measurement | direction | against | this point | baseline |",
-        "| --- | --- | --- | --- | --- | --- |",
+        f"| case {point}| measurement | direction | against | this point | baseline |",
+        "| --- " * (6 + point_column) + "|",
     ]
     for f in flags:
         if f.against_commit is None:
@@ -112,8 +114,9 @@ def _flag_table(flags: Sequence[rules.Flag]) -> list[str]:
                 if f.floor is not None
                 else _range_text(f.measurement, f.baseline_range)
             )
+        at = f"| {rules.short(f.commit)} " if point_column else ""
         lines.append(
-            f"| {f.case} | {f.measurement}{_unit(f.measurement)} | {f.direction} "
+            f"| {f.case} {at}| {f.measurement}{_unit(f.measurement)} | {f.direction} "
             f"| {against} | {this} | {baseline} |"
         )
     return lines
@@ -296,7 +299,7 @@ def _header(comparison: rules.Comparison) -> list[str]:
         if comparison.reference_commit
         else "none"
     )
-    return [
+    lines = [
         (
             f"Commit {comparison.commit} ({comparison.ref_kind}: {comparison.ref_name}), "
             f"dated {comparison.commit_date}."
@@ -306,6 +309,18 @@ def _header(comparison: rules.Comparison) -> list[str]:
             f"Cases at this point: {len(comparison.cases)}."
         ),
     ]
+    elsewhere = [
+        f"{case} ({rules.short(commit)})"
+        for case, commit in comparison.previous_by_case.items()
+        if commit is not None and commit != comparison.previous_commit
+    ]
+    if elsewhere:
+        lines.append(
+            "Compared with an earlier main point, the latest that holds them: "
+            + ", ".join(elsewhere)
+            + "."
+        )
+    return lines
 
 
 def render_report(comparison: rules.Comparison, rows: Iterable[rules.Row]) -> str:
@@ -354,6 +369,18 @@ def _cell(measurement: str, rows: list[rules.Row]) -> str:
     return median if low == high else f"{median} [{low} to {high}]"
 
 
+def _latest_by_case(points: Sequence[rules.Point]) -> dict[str, rules.Point]:
+    """Map each case to the latest ``main`` point that holds it."""
+    latest: dict[str, rules.Point] = {}
+    for point in points:
+        if point.ref_kind != "main":
+            continue
+        for row in point.rows:
+            if row.get("kind") == "run":
+                latest[row["case"]] = point
+    return latest
+
+
 def render_latest(
     rows: Iterable[rules.Row],
     reference_commit: str | None,
@@ -373,30 +400,71 @@ def render_latest(
     Returns
     -------
     str
-        Markdown for the newest ``main`` point; branch points are ignored.
+        Markdown headed by the newest ``main`` point. Each case's flags,
+        notes and numbers come from the latest ``main`` point that holds the
+        case, so a point holding only some cases (a follow-up run) does not
+        hide the others; each line names its point. Branch points are
+        ignored.
     """
     rows = list(rows)
-    main_points = [p for p in rules.build_points(rows) if p.ref_kind == "main"]
+    points = rules.build_points(rows)
+    main_points = [p for p in points if p.ref_kind == "main"]
     if not main_points:
         return "# Benchmark record: latest\n\nNo main point has been recorded yet.\n"
-    latest = main_points[-1]
-    comparison = rules.compare_point(
-        rows, latest.commit, reference_commit, acknowledged
+    newest = main_points[-1]
+    latest = _latest_by_case(main_points)
+    cases_at: dict[str, set[str]] = {newest.commit: set()}
+    for case, point in latest.items():
+        cases_at.setdefault(point.commit, set()).add(case)
+    comparisons = {
+        commit: rules.compare_point(rows, commit, reference_commit, acknowledged)
+        for commit in cases_at
+    }
+    header = comparisons[newest.commit]
+    merged = rules.Comparison(
+        commit=header.commit,
+        commit_date=header.commit_date,
+        ref_kind=header.ref_kind,
+        ref_name=header.ref_name,
+        previous_commit=header.previous_commit,
+        reference_commit=header.reference_commit,
+        cases=sorted(latest),
+        unplaced_rows=header.unplaced_rows,
+        acknowledgements_in_effect=header.acknowledgements_in_effect,
     )
-    lines = ["# Benchmark record: latest", "", *_header(comparison)]
+    for commit, comparison in comparisons.items():
+        mine = cases_at[commit]
+        merged.flags += [f for f in comparison.flags if f.case in mine]
+        merged.not_compared += [
+            n
+            for n in comparison.not_compared
+            if n.case in mine or (n.case == "*" and commit == newest.commit)
+        ]
+        merged.failed_rows += [r for r in comparison.failed_rows if r["case"] in mine]
+    from_earlier = len(latest) - len(cases_at[newest.commit])
+    lines = ["# Benchmark record: latest", "", *_header(header)]
+    if from_earlier:
+        lines.append(
+            f"{from_earlier} case(s) are not at this point; their flags and numbers "
+            "come from the latest main point that holds them."
+        )
     lines += ["", "## Open flags", ""]
-    lines += _flag_table(comparison.flags) if comparison.flags else ["No open flags."]
+    lines += (
+        _flag_table(merged.flags, point_column=True)
+        if merged.flags
+        else ["No open flags."]
+    )
     lines += ["", "## Not compared", ""]
-    lines += _not_compared_lines(comparison) or ["Everything present was compared."]
+    lines += _not_compared_lines(merged) or ["Everything present was compared."]
     in_effect = [
         f"- {a['case']} {a['measurement']} at {rules.short(a['commit'])}: "
         f"{a.get('reason', '')} ({a.get('date', '')})"
-        for a in comparison.acknowledgements_in_effect
+        for a in merged.acknowledgements_in_effect
     ]
     if in_effect:
         lines += ["", "## Acknowledged", "", *in_effect]
     groups: dict[str, list[str]] = {}
-    for case in comparison.cases:
+    for case in merged.cases:
         groups.setdefault(case.split("/", 1)[0] if "/" in case else "other", []).append(
             case
         )
@@ -406,17 +474,21 @@ def render_latest(
             "",
             f"## {group}",
             "",
-            "Median [range] over the ok plain repetitions.",
+            (
+                "Median [range] over the ok plain repetitions of the case's "
+                "latest main point."
+            ),
             "",
-            f"| case | {headings} |",
-            "| --- |" + " --- |" * len(LATEST_COLUMNS),
+            f"| case | point | {headings} |",
+            "| --- | --- |" + " --- |" * len(LATEST_COLUMNS),
         ]
         for case in groups[group]:
+            point = latest[case]
             case_rows = [
-                r for r in latest.rows if r.get("kind") == "run" and r["case"] == case
+                r for r in point.rows if r.get("kind") == "run" and r["case"] == case
             ]
             key = rules.group_key(rules.latest_group(case_rows)[0])
-            ok = _ok_plain(latest, case, key)
+            ok = _ok_plain(point, case, key)
             cells = " | ".join(_cell(m, ok) for _, m in LATEST_COLUMNS)
-            lines.append(f"| {case} | {cells} |")
+            lines.append(f"| {case} | {rules.short(point.commit)} | {cells} |")
     return "\n".join(lines) + "\n"

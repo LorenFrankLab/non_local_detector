@@ -577,3 +577,49 @@ def test_a_row_that_belongs_to_no_point_is_listed_not_fatal(
         ("fit_first_s", A)
     ]
     assert [p.commit for p in rules.build_points([*rows, unplaced])] == [A, B]
+
+
+OTHER = {"case": "spine/sorted_spikes_kde", "case_key": "bbbbbbbbbbbb"}
+
+
+def partial_rows() -> list[dict[str, Any]]:
+    """A and C hold two cases; B, between them, holds one (a follow-up)."""
+    return (
+        point(A, {"fit_first_s": [10.0, 10.1]})
+        + point(A, {"fit_first_s": [10.0, 10.1]}, **OTHER)
+        + point(B, {"fit_first_s": [10.0, 10.1]})
+        + point(C, {"fit_first_s": [10.0, 10.1]})
+        + point(C, {"fit_first_s": [20.0, 20.1]}, **OTHER)
+    )
+
+
+def test_each_case_is_compared_with_the_latest_point_that_holds_it() -> None:
+    comparison = rules.compare_point(partial_rows(), C)
+    assert comparison.previous_commit == B
+    assert comparison.previous_by_case == {CASE: B, OTHER["case"]: A}
+    (flag,) = comparison.flags
+    assert (flag.case, flag.direction, flag.against_role, flag.against_commit) == (
+        OTHER["case"],
+        "worse",
+        "previous",
+        A,
+    )
+    assert comparison.not_compared == []
+
+
+def test_previous_in_effect_is_per_case() -> None:
+    rows = partial_rows()
+    assert rules.previous_in_effect(rows, OTHER["case"], C) == A
+    assert rules.previous_in_effect(rows, CASE, C) == B
+    assert rules.previous_in_effect(rows, CASE, A) is None
+    with pytest.raises(ValueError, match="no rows"):
+        rules.previous_in_effect(rows, CASE, D)
+
+
+def test_a_case_no_earlier_point_holds_reads_as_new() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(
+        B, {"fit_first_s": [1.0, 1.0]}, **OTHER
+    )
+    notes = {n.case: n for n in rules.compare_point(rows, B).not_compared}
+    assert notes[OTHER["case"]].kind == "new"
+    assert notes[OTHER["case"]].reason.startswith("new")

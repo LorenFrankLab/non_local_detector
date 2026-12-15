@@ -153,7 +153,14 @@ class Point:
 
 @dataclass
 class Comparison:
-    """Everything known about one point after comparing it with its baselines."""
+    """Everything known about one point after comparing it with its baselines.
+
+    ``previous_commit`` is the latest ``main`` point before this one;
+    ``previous_by_case`` holds, per case, the previous point it was actually
+    compared with: the latest ``main`` point before this one that holds the
+    case (None when none does). They differ when a point holds only some
+    cases, such as a follow-up run of one case.
+    """
 
     commit: str
     commit_date: str
@@ -162,6 +169,7 @@ class Comparison:
     previous_commit: str | None
     reference_commit: str | None
     cases: list[str]
+    previous_by_case: dict[str, str | None] = field(default_factory=dict)
     flags: list[Flag] = field(default_factory=list)
     acknowledged: list[Acknowledged] = field(default_factory=list)
     acknowledgements_in_effect: list[Mapping[str, Any]] = field(default_factory=list)
@@ -367,6 +375,64 @@ def latest_group(rows: list[Row]) -> list[Row]:
     latest = max(rows, key=lambda r: r["run_started"])
     key = group_key(latest)
     return [r for r in rows if group_key(r) == key]
+
+
+def _holds(point: Point, case: str) -> bool:
+    return any(r.get("kind") == "run" and r["case"] == case for r in point.rows)
+
+
+def _previous_holding(
+    points: Sequence[Point], target: Point, case: str
+) -> Point | None:
+    """Return the latest ``main`` point before ``target`` that holds ``case``."""
+    previous = None
+    for point in points:
+        if (
+            point.ref_kind == "main"
+            and point.order < target.order
+            and _holds(point, case)
+        ):
+            previous = point
+    return previous
+
+
+def previous_in_effect(
+    rows: Iterable[Row], case: str, target_commit: str
+) -> str | None:
+    """Return the commit that ``case`` at ``target_commit`` is compared with as previous.
+
+    This is the latest ``main`` point ordered before the target that holds
+    the case, so a point holding only some cases (a follow-up run) does not
+    hide the others' history. Movement rows with role ``"previous"`` are
+    written against it.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Every row of the record; it must include rows of ``target_commit``.
+    case : str
+        Case name.
+    target_commit : str
+        The point being measured: a full SHA or a prefix of at least seven
+        characters.
+
+    Returns
+    -------
+    str or None
+        Full SHA; None when no earlier main point holds the case.
+
+    Raises
+    ------
+    ValueError
+        If the record has no rows for ``target_commit``.
+    """
+    points = build_points(rows)
+    target = _find_point(points, target_commit)
+    if target is None:
+        msg = f"no rows for commit {target_commit}"
+        raise ValueError(msg)
+    previous = _previous_holding(points, target, case)
+    return None if previous is None else previous.commit
 
 
 def _find_point(points: Sequence[Point], commit: str) -> Point | None:
@@ -623,10 +689,11 @@ def compare_point(
 
     Notes
     -----
-    The previous point is the latest ``main`` point ordered before this one by
-    commit date. A branch point is compared with ``main`` like any other but is
-    never chosen as previous or reference. Nothing is raised or returned that
-    should change a process exit status.
+    Each case is compared with the latest ``main`` point ordered before this
+    one by commit date that holds the case (``previous_in_effect``). A branch
+    point is compared with ``main`` like any other but is never chosen as
+    previous or reference. Nothing is raised or returned that should change a
+    process exit status.
     """
     rows = list(rows)
     points = build_points(rows)
@@ -671,6 +738,10 @@ def compare_point(
         comparison.failed_rows.extend(
             r for r in case_rows if r.get("exit_status") != "ok"
         )
+        case_previous = _previous_holding(main_points, target, case)
+        comparison.previous_by_case[case] = (
+            None if case_previous is None else case_previous.commit
+        )
         group = latest_group(case_rows)
         if any(
             r.get("process_kind") == "plain" and r.get("invariants_ok") is False
@@ -697,12 +768,21 @@ def compare_point(
                 )
             )
             continue
-        if previous is not None:
+        if case_previous is not None:
             flags, notes = _compare_ranges(
-                case, target, target_ok, previous, "previous", measurements
+                case, target, target_ok, case_previous, "previous", measurements
             )
             found += flags
             comparison.not_compared += notes
+        elif previous is not None:
+            comparison.not_compared.append(
+                NotCompared(
+                    case,
+                    "new",
+                    "new: no earlier main point holds this case",
+                    "previous",
+                )
+            )
         by_reference: dict[str, tuple[Point, list[str]]] = {}
         for measurement in measurements:
             ref = _effective_reference(
@@ -716,7 +796,7 @@ def compare_point(
                 case, target, target_ok, ref, "reference", measurements
             )
             found += flags
-            if ref.commit != (previous.commit if previous else None):
+            if ref.commit != (case_previous.commit if case_previous else None):
                 comparison.not_compared += notes
 
     _movement_flags(points, target, reference, acknowledged, found, comparison)

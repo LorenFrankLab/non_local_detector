@@ -314,3 +314,28 @@ def test_a_row_that_belongs_to_no_point_is_listed() -> None:
     )
     assert "ImportError: broken" in line
     assert "ImportError: broken" in report.render_latest([*rows, unplaced], None, [])
+
+
+def test_latest_takes_each_case_from_the_latest_point_that_holds_it() -> None:
+    other = {"case": "spine/sorted_spikes_kde", "case_key": "bbbbbbbbbbbb"}
+    rows = (
+        point(A, {"fit_first_s": [10.0, 10.0]})
+        + point(A, {"fit_first_s": [30.0, 30.0]}, **other)
+        + point(B, {"fit_first_s": [10.0, 10.0]})
+        + point(B, {"fit_first_s": [40.0, 40.0]}, **other)
+        + point(C, {"fit_first_s": [11.0, 11.0]})  # a follow-up of one case
+    )
+    text = report.render_latest(rows, reference_commit=None, acknowledged=[])
+    assert C[:7] in text.splitlines()[2]
+    table = {
+        line.split("|")[1].strip(): line
+        for line in text.split("## spine")[1].splitlines()
+        if line.startswith("| spine/")
+    }
+    assert set(table) == {CASE, other["case"]}
+    assert f"| {C[:7]} | 11.00 |" in table[CASE]
+    assert f"| {B[:7]} | 40.00 |" in table[other["case"]]
+    # B's flag on the other case stays open although C does not hold it.
+    flags = text.split("## Open flags")[1].split("## Not compared")[0]
+    assert other["case"] in flags
+    assert f"| {B[:7]} |" in flags
