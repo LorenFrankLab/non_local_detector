@@ -709,15 +709,25 @@ def _scan_rows(
         msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
         raise ValueError(msg)
     (n_rows,) = lengths
-    if n_rows == 0:
-        return jax.lax.scan(step, init, xs, reverse=reverse, unroll=unroll)
 
-    tree_map = jax.tree_util.tree_map
-    # Abstractly, so that reading the first row adds nothing to the program.
-    carry_type, output_type = jax.eval_shape(
-        lambda carry, xs: step(carry, tree_map(lambda x: x[0], xs)), init, xs
-    )
-    carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), init, carry_type)
+    tree_map, tree_leaves = jax.tree_util.tree_map, jax.tree_util.tree_leaves
+
+    def one_step(carry: Any, xs: Any) -> tuple[Any, Any]:
+        # On a row of the right types, not a row of ``xs``: there need be none.
+        return step(carry, tree_map(lambda x: jnp.zeros(x.shape[1:], x.dtype), xs))
+
+    # A carry leaf can take its dtype from another leaf of the incoming carry
+    # (the filter's evidence follows its predicted row), so one cast can
+    # change what the step returns. Each pass promotes a leaf or ends; a step
+    # whose carry never settles is left for ``lax.scan`` to report.
+    carry = init
+    for _ in range(4 * len(tree_leaves(init)) + 1):
+        # Abstractly, so that the step adds nothing to the program.
+        carry_type, output_type = jax.eval_shape(one_step, carry, xs)
+        given = [getattr(leaf, "dtype", None) for leaf in tree_leaves(carry)]
+        carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), carry, carry_type)
+        if given == [leaf.dtype for leaf in tree_leaves(carry_type)]:
+            break
     n_trips, n_leftover = divmod(n_rows, unroll)
     if n_leftover == 0 or n_trips == 0:
         return jax.lax.scan(step, carry, xs, reverse=reverse, unroll=unroll)

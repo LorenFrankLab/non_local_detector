@@ -96,6 +96,75 @@ def test_init_takes_the_dtype_of_the_carry(n_rows, reverse, x64):
         np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
 
 
+def _lagging_step(carry, row):
+    """A step whose carried total follows the state it is given, as the filter's does.
+
+    The row promotes the state, and the total is promoted by the incoming
+    state one step later; both per-row outputs are the incoming carry.
+    """
+    total, state = carry
+    return (total + state.sum(), 0.5 * state + row), (state, total)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [0, 1, 7, 8, 9, 16, 17], ids=lambda n: f"{n}-rows")
+def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
+    """Every carry leaf, and an output that returns the carry, takes the settled dtype."""
+    values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
+    init = (0.0, jnp.ones(N_BINS, jnp.float32))
+
+    expected = jax.lax.scan(
+        _lagging_step,
+        (jnp.zeros(()), jnp.ones(N_BINS)),
+        values,
+        reverse=reverse,
+        unroll=core._HMM_SCAN_UNROLL,
+    )
+    actual = core._scan_rows(_lagging_step, init, values, reverse=reverse)
+
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == jnp.float64
+        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize("likelihood_dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("n_rows", [1, 8, 9, 16], ids=lambda n: f"{n}-rows")
+def test_filters_promote_a_float32_start_with_a_float64_transition(
+    n_rows, likelihood_dtype, x64
+):
+    """The filters return the promoted dtype with and without leftover rows."""
+    rng = np.random.default_rng(0)
+    transition = rng.random((N_BINS, N_BINS))
+    transition /= transition.sum(axis=1, keepdims=True)
+    log_likelihoods = rng.normal(size=(n_rows, N_BINS)).astype(likelihood_dtype)
+    initial = np.full(N_BINS, 1 / N_BINS, np.float32)
+    state_ind = jnp.asarray([0, 0, 1, 1, 1])
+    discrete = jnp.full((n_rows, 2, 2), 0.5)
+
+    def run(initial, log_likelihoods):
+        return (
+            core.filter(initial, jnp.asarray(transition), log_likelihoods),
+            core.filter_covariate_dependent(
+                initial, discrete, jnp.asarray(transition), state_ind, log_likelihoods
+            ),
+        )
+
+    mixed = run(jnp.asarray(initial), jnp.asarray(log_likelihoods))
+    expected = run(
+        jnp.asarray(initial, jnp.float64), jnp.asarray(log_likelihoods, jnp.float64)
+    )
+
+    # A float32 likelihood is exponentiated in float32 before it is promoted.
+    rtol = 1e-12 if likelihood_dtype is np.float64 else 1e-6
+    for actual_pass, expected_pass in zip(mixed, expected, strict=True):
+        (_, _), (actual, _) = actual_pass
+        (_, _), (wanted, _) = expected_pass
+        assert actual.dtype == jnp.float64
+        np.testing.assert_allclose(
+            np.asarray(actual), np.asarray(wanted), rtol=rtol, atol=0
+        )
+
+
 @pytest.mark.parametrize("n_rows", [1, 8, 9, 16], ids=lambda n: f"{n}-rows")
 def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
     """The smoothed rows take the promoted dtype with and without leftover rows."""
