@@ -1476,7 +1476,9 @@ def _newton_directions_float64(
     """Newton directions of some cells, solved in float64 on the device.
 
     Call inside ``_float64_context()``. The penalized Hessian is assembled
-    exactly as ``fit_poisson_regressions`` does on the host.
+    exactly as ``fit_poisson_regressions`` does on the host and solved by
+    its Cholesky factor: it is symmetric, and positive definite unless the
+    system is degenerate, where the factor, and so the direction, is NaN.
 
     Parameters
     ----------
@@ -1496,10 +1498,11 @@ def _newton_directions_float64(
     -------
     direction : jax.Array, shape (n_chunk, n_coefficients)
         float64 ``-hessian^-1 @ gradient`` of each cell; not finite where the
-        Hessian is singular.
+        Hessian is not positive definite.
     """
     hessian = (data_hessian[cells].astype(jnp.float64) + penalty_hessian) / weight_sum
-    return cast(jax.Array, -jnp.linalg.solve(hessian, gradient[..., None])[..., 0])
+    factor = jax.scipy.linalg.cho_factor(hessian, lower=True)
+    return -jax.scipy.linalg.cho_solve(factor, gradient[..., None])[..., 0]
 
 
 @partial(jax.jit, static_argnames=("block_rows",))
@@ -2161,8 +2164,9 @@ def _fit_poisson_regressions(
         On an accelerator the Hessians stay on the device and are solved
         there in float64, in chunks of a fixed size (one compiled solve),
         so only the directions come back; a cell whose device solve is not
-        finite (a singular Hessian) is solved on the host instead, as on
-        the CPU, where every cell is.
+        finite (a Hessian that is not positive definite, such as a singular
+        one) is solved on the host instead, as on the CPU, where every cell
+        is.
 
         Parameters
         ----------

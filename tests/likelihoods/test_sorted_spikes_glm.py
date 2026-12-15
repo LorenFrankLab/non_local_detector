@@ -709,6 +709,46 @@ class TestBatchedPoissonRegression:
         assert device_singular == host_singular
         assert bool(host_singular) == unsupported_column
 
+    def test_device_newton_directions_solve_positive_definite_systems_only(self):
+        """The device solve of positive definite systems is the float64 solve
+        of the same penalized Hessians; an indefinite or a singular system
+        gives a non-finite direction, which sends that cell to the host solve.
+        """
+        rng = np.random.default_rng(11)
+        n_cells, n_coefficients = 6, 5
+        factors = rng.normal(size=(n_cells, n_coefficients, n_coefficients))
+        data_hessian = (
+            factors @ factors.transpose(0, 2, 1) + 0.5 * np.eye(n_coefficients)
+        ).astype(np.float32)
+        # Indefinite but invertible: the solve that is not a Cholesky solve
+        # would return a finite direction.
+        data_hessian[4] = np.diag([2.0, 1.0, -3.0, 1.0, 1.0])
+        # Exactly singular: no data curvature along the unpenalized intercept.
+        data_hessian[5, 0, :] = 0.0
+        data_hessian[5, :, 0] = 0.0
+        penalty_hessian = np.diag([0.0, *np.full(n_coefficients - 1, 1e-2)])
+        weight_sum = 3.0
+        cells = np.array([3, 0, 1, 4, 5])
+        gradient = rng.normal(size=(len(cells), n_coefficients))
+
+        with sorted_spikes_glm._float64_context():
+            direction = np.asarray(
+                sorted_spikes_glm._newton_directions_float64(
+                    jnp.asarray(data_hessian),
+                    jnp.asarray(cells),
+                    jnp.asarray(gradient),
+                    jnp.asarray(penalty_hessian),
+                    jnp.asarray(weight_sum, dtype=jnp.float64),
+                )
+            )
+        hessian = (
+            data_hessian[cells].astype(np.float64) + penalty_hessian
+        ) / weight_sum
+        expected = -np.linalg.solve(hessian[:3], gradient[:3, :, None])[..., 0]
+        # float64 rounding of well-conditioned 5 x 5 solves: observed 1e-16.
+        np.testing.assert_allclose(direction[:3], expected, rtol=1e-12, atol=0)
+        assert not np.any(np.isfinite(direction[3:]))
+
     def test_device_newton_solve_takes_the_penalty_matrix(self, problem, monkeypatch):
         """With a dense ``penalty_matrix`` (the rate-map smoothness prior), the
         device solve adds the same penalty Hessian as the host solve.
