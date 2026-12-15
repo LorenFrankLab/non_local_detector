@@ -11,7 +11,8 @@ grid is cut into consecutive blocks of about ``FOLD_BLOCK_SECONDS``
 (``fold_blocks``), and fold ``f`` of ``N_FOLDS`` holds out the blocks whose
 index is ``f`` modulo ``N_FOLDS`` (``heldout_blocks``), so every bin is held
 out by exactly one fold. ``fit_inputs`` gives a fold's fit the whole
-recording with the held-out blocks' tracking samples out of ``is_training``;
+recording with the held-out blocks' tracking samples, and the sample on
+each side of a block, out of ``is_training``;
 ``decode_inputs`` selects a block's spikes half-open, ``[start edge, stop
 edge)``.
 """
@@ -475,8 +476,11 @@ def fit_inputs(
     """``fit`` (or ``estimate_parameters``) arguments for one fold.
 
     The whole recording's tracking samples and spikes. The samples faster
-    than ``SPEED_THRESHOLD`` and outside every held-out block,
-    ``[edges[block.start], edges[block.stop])``, train the encoding models.
+    than ``SPEED_THRESHOLD`` train the encoding models, except those in a
+    held-out block, ``[edges[block.start], edges[block.stop])``, and the
+    sample on each side of it: a spike takes the training weight
+    interpolated from its two bracketing samples, so with the neighbours out
+    no spike inside a held-out block has any.
 
     Parameters
     ----------
@@ -496,7 +500,10 @@ def fit_inputs(
     time = recording.position_time
     outside = np.ones(len(time), dtype=bool)
     for block in heldout:
-        outside &= (time < edges[block.start]) | (time >= edges[block.stop])
+        # From the last sample before the block to the first at or after its end.
+        first = max(int(np.searchsorted(time, edges[block.start], side="left")) - 1, 0)
+        last = int(np.searchsorted(time, edges[block.stop], side="left"))
+        outside[first : last + 1] = False
     speed = recording.speed
     inputs: dict[str, Any] = {
         "position_time": time,

@@ -73,8 +73,10 @@ uv run python benchmarks/record/run_case.py --instrumented \
   is cut into consecutive blocks of about 30 s (at least five), and block `b`
   is held out by fold `b % 5`, so every bin is held out by exactly one fold.
   A fold's fit gets the whole recording, with the tracking samples inside
-  its held-out blocks left out of `is_training` (running samples elsewhere
-  train the encoding models).
+  its held-out blocks, and the sample on each side of a block, left out of
+  `is_training` (running samples elsewhere train the encoding models). A
+  spike takes the weight interpolated from its two bracketing samples, so no
+  spike inside a held-out block has training weight.
 - A plain run times fold 0: its first `fit` (an EM case instead times its
   first `estimate_parameters`, at its default options, which fits the
   detector itself) and the first `predict` of the case's decode window (the

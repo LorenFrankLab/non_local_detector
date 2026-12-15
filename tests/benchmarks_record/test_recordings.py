@@ -46,12 +46,23 @@ def test_no_training_sample_of_a_fold_is_in_its_held_out_blocks(simulated, fold)
     time = fit["position_time"]
     held_out = np.zeros(len(time), dtype=bool)
     for block in blocks:
-        held_out |= (time >= edges[block.start]) & (time < edges[block.stop])
-    assert held_out.any()
+        inside = np.flatnonzero(
+            (time >= edges[block.start]) & (time < edges[block.stop])
+        )
+        # The samples bracketing the block's first and last spikes.
+        held_out[max(inside[0] - 1, 0) : inside[-1] + 2] = True
     assert not np.any(fit["is_training"] & held_out)
-    # Outside the held-out blocks the speed rule alone decides.
+    # Outside the held-out blocks and their neighbours the speed rule decides.
     running = simulated.speed > recordings.SPEED_THRESHOLD
     np.testing.assert_array_equal(fit["is_training"][~held_out], running[~held_out])
+    # A spike takes the weight interpolated from its bracketing samples.
+    spikes = np.concatenate(fit["spike_times"])
+    in_blocks = np.zeros(len(spikes), dtype=bool)
+    for block in blocks:
+        in_blocks |= (spikes >= edges[block.start]) & (spikes < edges[block.stop])
+    assert in_blocks.any()
+    weight = np.interp(spikes[in_blocks], time, fit["is_training"].astype(float))
+    np.testing.assert_array_equal(weight, 0.0)
     # The fit gets the whole recording; marks travel with their spikes.
     np.testing.assert_array_equal(time, simulated.position_time)
     assert sum(map(len, fit["spike_times"])) == sum(map(len, simulated.spike_times))
