@@ -44,6 +44,7 @@ HOST_MEMORY = ("fit_host_peak_bytes", "predict_host_peak_bytes")
 DEVICE_MEMORY = ("fit_device_peak_bytes", "predict_device_peak_bytes")
 HIGHER_IS_BETTER = ("heldout_log_likelihood_per_s",)
 LOWER_IS_BETTER_SCORES = ("position_error_cm",)
+SCORES = HIGHER_IS_BETTER + LOWER_IS_BETTER_SCORES
 RANGE_MEASUREMENTS = (
     TIMING + HOST_MEMORY + DEVICE_MEMORY + HIGHER_IS_BETTER + LOWER_IS_BETTER_SCORES
 )
@@ -159,6 +160,7 @@ class Comparison:
     cases: list[str]
     flags: list[Flag] = field(default_factory=list)
     acknowledged: list[Acknowledged] = field(default_factory=list)
+    acknowledgements_in_effect: list[Mapping[str, Any]] = field(default_factory=list)
     not_compared: list[NotCompared] = field(default_factory=list)
     failed_rows: list[Row] = field(default_factory=list)
 
@@ -291,6 +293,10 @@ def value_range(
     if not values:
         return None
     return min(values), statistics.median(values), max(values)
+
+
+def _is_finite(value: Any) -> bool:
+    return value is not None and math.isfinite(value)
 
 
 def _separation(
@@ -456,16 +462,75 @@ def _effective_reference(
     """Return the reference for one case and measurement, after acknowledgements.
 
     An acknowledgement moves the reference to the acknowledged commit when that
-    commit is a main point not later than the target.
+    commit is a main point strictly before the target. An acknowledgement at the
+    target itself leaves the reference alone, so the flag it accepts is still
+    computed (and then listed as acknowledged).
     """
     best = reference
     for ack in _acks_for(acknowledged, case, measurement):
         point = _find_point(points, ack["commit"])
-        if point is None or point.ref_kind != "main" or point.order > target.order:
+        if point is None or point.ref_kind != "main" or point.order >= target.order:
             continue
         if best is None or point.order > best.order:
             best = point
     return best
+
+
+def reference_in_effect(
+    rows: Iterable[Row],
+    acknowledged: Sequence[Mapping[str, Any]],
+    case: str,
+    measurement: str,
+    target_commit: str,
+    reference_commit: str | None = None,
+) -> str | None:
+    """Return the commit that ``case`` and ``measurement`` are compared against.
+
+    This is the reference a point is judged by: ``reference_commit`` moved
+    forward by the acknowledgements of that case and measurement whose commit
+    is a ``main`` point strictly before the target.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Every row of the record; it must include rows of ``target_commit``.
+    acknowledged : sequence of dict
+        Lines of ``acknowledged.jsonl``.
+    case, measurement : str
+        What is being compared.
+    target_commit : str
+        The point being measured: a full SHA or a prefix of at least seven
+        characters.
+    reference_commit : str, optional
+        The reference from ``reference.json``.
+
+    Returns
+    -------
+    str or None
+        Full SHA of the reference in effect; None when there is none, or when
+        the target is itself that reference or older.
+
+    Raises
+    ------
+    ValueError
+        If the record has no rows for ``target_commit``.
+    """
+    points = build_points(rows)
+    target = _find_point(points, target_commit)
+    if target is None:
+        msg = f"no rows for commit {target_commit}"
+        raise ValueError(msg)
+    reference = None
+    if reference_commit is not None:
+        reference = _find_point(
+            [p for p in points if p.ref_kind == "main"], reference_commit
+        )
+    effective = _effective_reference(
+        points, reference, acknowledged, case, measurement, target
+    )
+    if effective is None or effective.order >= target.order:
+        return None
+    return effective.commit
 
 
 def compare_point(
@@ -557,6 +622,15 @@ def compare_point(
         ):
             found.append(Flag(case, INVARIANTS, "worse", target.commit, None, None))
         target_ok = [r for r in group if _is_ok_plain(r)]
+        bad_scores = {
+            m for m in SCORES if any(not _is_finite(r.get(m)) for r in target_ok)
+        }
+        found += [
+            Flag(case, m, "worse", target.commit, None, None)
+            for m in SCORES
+            if m in bad_scores
+        ]
+        measurements = [m for m in RANGE_MEASUREMENTS if m not in bad_scores]
         if len(target_ok) < 2:
             comparison.not_compared.append(
                 NotCompared(
@@ -569,12 +643,12 @@ def compare_point(
             continue
         if previous is not None:
             flags, notes = _compare_ranges(
-                case, target, target_ok, previous, "previous", RANGE_MEASUREMENTS
+                case, target, target_ok, previous, "previous", measurements
             )
             found += flags
             comparison.not_compared += notes
         by_reference: dict[str, tuple[Point, list[str]]] = {}
-        for measurement in RANGE_MEASUREMENTS:
+        for measurement in measurements:
             ref = _effective_reference(
                 points, reference, acknowledged, case, measurement, target
             )
@@ -591,6 +665,12 @@ def compare_point(
 
     _movement_flags(points, target, reference, acknowledged, found, comparison)
     _split_acknowledged(found, acknowledged, comparison)
+    comparison.acknowledgements_in_effect = [
+        a
+        for a in acknowledged
+        if (point := _find_point(points, a["commit"])) is not None
+        and point.order <= target.order
+    ]
     _list_missing(previous, run_rows, comparison)
     return comparison
 

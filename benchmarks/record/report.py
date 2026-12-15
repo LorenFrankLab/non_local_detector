@@ -91,8 +91,13 @@ def _flag_table(flags: Sequence[rules.Flag]) -> list[str]:
     ]
     for f in flags:
         if f.against_commit is None:
-            against = "invariant check"
-            this, baseline = "a plain row has invariants_ok false", ""
+            against = "this point"
+            this = (
+                "a plain row has invariants_ok false"
+                if f.measurement == rules.INVARIANTS
+                else "non-finite or null value in an ok row"
+            )
+            baseline = ""
         else:
             against = f"{f.against_role} {rules.short(f.against_commit)}"
             this = _range_text(f.measurement, f.target_range)
@@ -370,9 +375,13 @@ def render_latest(
     lines += _flag_table(comparison.flags) if comparison.flags else ["No open flags."]
     lines += ["", "## Not compared", ""]
     lines += _not_compared_lines(comparison) or ["Everything present was compared."]
-    acknowledged_lines = _acknowledged_lines(comparison)
-    if acknowledged_lines:
-        lines += ["", "## Acknowledged", "", *acknowledged_lines]
+    in_effect = [
+        f"- {a['case']} {a['measurement']} at {rules.short(a['commit'])}: "
+        f"{a.get('reason', '')} ({a.get('date', '')})"
+        for a in comparison.acknowledgements_in_effect
+    ]
+    if in_effect:
+        lines += ["", "## Acknowledged", "", *in_effect]
     groups: dict[str, list[str]] = {}
     for case in comparison.cases:
         groups.setdefault(case.split("/", 1)[0] if "/" in case else "other", []).append(

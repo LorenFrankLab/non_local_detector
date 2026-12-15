@@ -253,7 +253,8 @@ def test_acknowledged_change_is_not_flagged_at_the_next_point_but_a_further_one_
     assert (CASE, "fit_first_s", "previous") in flags_of(rows, B, reference=A)
     at_b = rules.compare_point(rows, B, reference_commit=A, acknowledged=ack)
     assert at_b.flags == []
-    assert [a.flag.measurement for a in at_b.acknowledged] == ["fit_first_s"]
+    assert {a.flag.measurement for a in at_b.acknowledged} == {"fit_first_s"}
+    assert {a.flag.against_role for a in at_b.acknowledged} == {"previous", "reference"}
     assert at_b.acknowledged[0].reason == "intended"
     # same numbers one point later: nothing, against previous or reference
     assert flags_of(rows[:6], C, reference=A) != {}  # without the ack the drift shows
@@ -382,3 +383,85 @@ def test_parse_jsonl_skips_blank_lines() -> None:
 def test_unknown_commit_is_an_error() -> None:
     with pytest.raises(ValueError, match="no rows"):
         rules.compare_point(point(A, {"fit_first_s": [1.0, 1.0]}), B)
+
+
+def drift_rows() -> list[dict[str, Any]]:
+    return (
+        point(A, {"fit_first_s": [10.0, 10.5]})
+        + point(B, {"fit_first_s": [10.4, 11.0]})
+        + point(C, {"fit_first_s": [10.9, 11.5]})
+        + point(D, {"fit_first_s": [11.3, 12.0]})
+    )
+
+
+def drift_ack(commit: str) -> list[dict[str, str]]:
+    return [
+        {
+            "case": CASE,
+            "measurement": "fit_first_s",
+            "commit": commit,
+            "reason": "accepted drift",
+            "date": "d",
+        }
+    ]
+
+
+def test_drift_acknowledged_at_its_own_point_is_acknowledged_not_lost() -> None:
+    comparison = rules.compare_point(
+        drift_rows(), D, reference_commit=A, acknowledged=drift_ack(D)
+    )
+    assert comparison.flags == []
+    assert [
+        (a.flag.measurement, a.flag.against_role) for a in comparison.acknowledged
+    ] == [("fit_first_s", "reference")]
+
+
+def test_acknowledgements_in_effect_cover_earlier_points_only() -> None:
+    rows = drift_rows()
+    at_d = rules.compare_point(rows, D, reference_commit=A, acknowledged=drift_ack(B))
+    assert [a["commit"] for a in at_d.acknowledgements_in_effect] == [B]
+    at_c = rules.compare_point(rows, C, reference_commit=A, acknowledged=drift_ack(D))
+    assert at_c.acknowledgements_in_effect == []
+
+
+def test_reference_in_effect_follows_acknowledgements_before_the_target() -> None:
+    rows = drift_rows()
+    args = (rows, drift_ack(B), CASE, "fit_first_s")
+    assert rules.reference_in_effect(*args, target_commit=A, reference_commit=A) is None
+    assert rules.reference_in_effect(*args, target_commit=B, reference_commit=A) == A
+    assert rules.reference_in_effect(*args, target_commit=C, reference_commit=A) == B
+    other = (rows, drift_ack(B), CASE, "predict_first_s")
+    assert rules.reference_in_effect(*other, target_commit=D, reference_commit=A) == A
+    assert rules.reference_in_effect(*args, target_commit=D) == B
+    assert rules.reference_in_effect(rows, [], CASE, "fit_first_s", D) is None
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), None])
+@pytest.mark.parametrize(
+    "measurement", ["position_error_cm", "heldout_log_likelihood_per_s"]
+)
+def test_non_finite_score_in_an_ok_row_is_flagged_worse(
+    bad: float | None, measurement: str
+) -> None:
+    rows = point(A, {measurement: [12.0, 12.1]}) + point(B, {measurement: [12.0, 12.1]})
+    rows[-1][measurement] = bad
+    comparison = rules.compare_point(rows, B)
+    (flag,) = [f for f in comparison.flags if f.measurement == measurement]
+    assert flag.direction == "worse"
+    assert flag.against_commit is None
+    assert not any(n.kind == "one_sided" for n in comparison.not_compared)
+
+
+def test_non_finite_score_is_flagged_even_when_the_baseline_is_too() -> None:
+    rows = point(A, {"position_error_cm": [float("nan")] * 2}) + point(
+        B, {"position_error_cm": [float("nan")] * 2}
+    )
+    flags = rules.compare_point(rows, B).flags
+    assert [f.measurement for f in flags] == ["position_error_cm"]
+
+
+def test_null_timing_that_the_contract_allows_is_not_flagged() -> None:
+    rows = point(A, {"em_first_s": [None, None]}) + point(
+        B, {"em_first_s": [None, None]}
+    )
+    assert rules.compare_point(rows, B).flags == []

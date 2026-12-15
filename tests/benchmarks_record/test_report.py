@@ -215,3 +215,35 @@ def test_load_record_reads_the_branch_layout(tmp_path: Path) -> None:
 def test_load_record_tolerates_missing_optional_files(tmp_path: Path) -> None:
     (tmp_path / "rows").mkdir()
     assert report.load_record(tmp_path) == ([], None, [])
+
+
+def test_latest_keeps_listing_an_acknowledgement_after_a_newer_point() -> None:
+    rows = regressed_rows() + point(
+        C, {"fit_first_s": [14.0, 14.4], "predict_first_s": [30.0, 30.1]}
+    )
+    ack = [
+        {
+            "case": CASE,
+            "measurement": m,
+            "commit": B,
+            "reason": "faster algorithm",
+            "date": "2026-01-02",
+        }
+        for m in ("fit_first_s", "predict_first_s")
+    ]
+    text = report.render_latest(rows, reference_commit=A, acknowledged=ack)
+    assert C[:7] in text.splitlines()[2]
+    section = text.split("## Acknowledged")[1].split("\n## ")[0]
+    assert "faster algorithm" in section
+    assert "fit_first_s" in section
+    assert text.index("## Open flags") < text.index("## Acknowledged")
+
+
+def test_non_finite_score_flag_reads_as_such() -> None:
+    rows = point(A, {"position_error_cm": [12.0, 12.1]}) + point(
+        B, {"position_error_cm": [float("nan")] * 2}
+    )
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    line = next(line for line in text.splitlines() if "position_error_cm" in line)
+    assert "non-finite" in line
+    assert "invariants" not in line
