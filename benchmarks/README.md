@@ -100,10 +100,13 @@ uv run python benchmarks/record/run_case.py --instrumented \
 - The real cases read their recordings from `/cumulus/edeno/` and run on a GPU
   except the `cpu/` ones. The `simulated/` cases run on CPU in seconds and are
   not part of the record.
-- `--list` shows each case's `case_key`, a hash of its settings (including the
-  place bin size, where a case sets it rather than taking the recording's
-  own): changing a case's settings gives it a new key, so rows measured under
-  different settings are never compared.
+- `--list` shows each case's `case_key`, a hash of the settings it sets away
+  from their defaults (including the place bin size, where a case sets it
+  rather than taking the recording's own): changing a case's settings gives it
+  a new key, so rows measured under different settings are never compared.
+  Adding a `Case` field with a default leaves every key alone; changing a
+  default changes what cases run without changing their keys, so raise
+  `METHOD_VERSION` in `record/run_case.py` with it.
 
 ## Scripts
 

@@ -34,6 +34,23 @@ def test_case_key_changes_when_any_field_changes(case, field):
     assert cases.case_key(changed) != cases.case_key(case)
 
 
+@pytest.mark.parametrize(
+    "case", [cases.CASES[0], cases.CASES[-1]], ids=lambda c: c.name
+)
+def test_a_new_field_with_a_default_leaves_the_key_alone(case):
+    extended = dataclasses.make_dataclass(
+        "Extended",
+        [("new_option", int, dataclasses.field(default=0))],
+        bases=(cases.Case,),
+        frozen=True,
+    )
+    fields = {
+        field.name: getattr(case, field.name) for field in dataclasses.fields(case)
+    }
+    assert cases.case_key(extended(**fields)) == cases.case_key(case)
+    assert cases.case_key(extended(**fields, new_option=1)) != cases.case_key(case)
+
+
 def test_case_key_is_the_same_in_another_process():
     # Rows from different processes, hosts and days must share a case's key,
     # so the key cannot depend on per-process state such as string hashing.

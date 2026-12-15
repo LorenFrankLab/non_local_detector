@@ -5,9 +5,10 @@ model class and likelihood algorithm, the recording, the environment, the
 device, the decode window, the prediction mode and whether EM runs. Every
 other setting is the package default.
 
-``case_key`` hashes every field, so editing a case gives it a new key and
-starts its history afresh; nothing needs to be raised by hand. Adding a case
-is one more entry in ``CASES``.
+``case_key`` hashes the fields a case sets away from their defaults, so
+editing a case gives it a new key and starts its history afresh, while adding
+a field with a default leaves every existing key alone. Adding a case is one
+more entry in ``CASES``.
 
 The list is a spine (every likelihood algorithm once, as a non-local detector
 on a GPU, 1-D track, dense prediction, no EM) and variations of one
@@ -90,7 +91,13 @@ class Case:
 
 
 def case_key(case: Case) -> str:
-    """First 12 hex characters of a SHA-256 over every field of ``case``.
+    """First 12 hex characters of a SHA-256 over the non-default fields of ``case``.
+
+    A field enters the hash, by name and value, when it has no default or its
+    value differs from the default. A new field with a default therefore
+    leaves every existing key alone. Changing a field's default changes what
+    every case left at that default runs without changing its key, so such a
+    change needs a ``METHOD_VERSION`` bump in ``run_case.py``.
 
     Parameters
     ----------
@@ -101,8 +108,14 @@ def case_key(case: Case) -> str:
     -------
     key : str
     """
-    fields = json.dumps(dataclasses.asdict(case), sort_keys=True)
-    return hashlib.sha256(fields.encode()).hexdigest()[:12]
+    fields = {
+        field.name: getattr(case, field.name)
+        for field in dataclasses.fields(case)
+        if field.default is dataclasses.MISSING
+        or getattr(case, field.name) != field.default
+    }
+    text = json.dumps(fields, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
 
 
 def _detector(algorithm: str) -> str:
