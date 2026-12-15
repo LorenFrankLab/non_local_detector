@@ -79,17 +79,18 @@ Parts of the E-step on the A100 (µs per bin, 514 bins, JAX 0.9.0):
 
 So (b) is inherently a little slower on the GPU, because its statistics are computed inside the scan, while the estimator does one batched contraction afterwards. It is also 38% lighter on device memory.
 
-## Running job
+## CPU result (finished)
 
-**breeze, tmux `pr345_cpuem`:** dense stationary EM on the x86 CPU (cores 80–83, nice 19), 3 iterations, JAX 0.12.1 then 0.9.0, the #345 head (`simp`) against (b) with the shared product (`statproto`).
+breeze x86 CPU, 4 cores at nice 19, 3 iterations, same recording; output in `/cumulus/edeno/pr345_review/cpu_em/`, runner `run_cpu_em.sh`. The CUDA plugin traceback in the logs is harmless: no GPU is visible to these runs.
 
-- **Output:** `/cumulus/edeno/pr345_review/cpu_em/`: `cpu_<jax>_<tree>.log` and `.npz`, plus `progress.log`.
-- **Runner:** `/cumulus/edeno/pr345_review/run_cpu_em.sh`.
-- **Finished when** `cpu_em/ALL_DONE` exists, or the tmux session is gone.
-- **When it finishes, check** that each log has a `SUMMARY` line with no traceback. Compare `e_step_seconds` (ignore the first iteration, which compiles), the base against new for each JAX version, and the count totals.
-- **This answers:** is (b) slower on CPU on real data? The component timings predicted about +24% at 514 bins (Mac: the head's filter, smoother and estimator total 36.7 µs/bin, (b) 45.5 µs/bin), and no change at 2,452.
+| JAX | #345 head E-steps 2–3 | (b), shared product, E-steps 2–3 |
+|---|---|---|
+| 0.12.1 | 42.4, 45.7 s (load about 19.6) | 61.6, 61.6 s |
+| 0.9.0 | 40.1, 46.9 s | 74.1, 74.5 s |
 
-All the other breeze runs are finished: `statem/`, `statsep_em/`, `components/`, `forms/`, `forms2/`.
+- Taking the counts from the smoother is **35–85% slower per E-step on the x86 CPU**, worse than the +24% the component timings predicted.
+- Count totals for each iteration (expected 709,320): the estimator gives 709,319.93–709,320.19, and (b) gives 709,319.999–709,320.004.
+- No breeze jobs from this work are still running.
 
 ## Next steps, in order
 
@@ -113,7 +114,7 @@ All the other breeze runs are finished: `statem/`, `statsep_em/`, `components/`,
 2. **Smoother counts (b), or fix the estimator?**
    - (b): GPU E-step about 1–8% slower on the real recording, 38% less device memory, statistics that sum to one by construction, one statistics path for every EM variant, and the estimator code deleted.
    - Fix the estimator: keeps the current speed and memory, but makes the estimator more complex.
-   - The CPU cost of (b) is pending `pr345_cpuem`.
+   - On the x86 CPU, (b) is 35–85% slower per E-step on the real recording (see "CPU result"), which favours keeping or fixing the estimator for CPU users.
 3. **Tolerance sign-off for #345's tests** (still open): sums at atol 1e-6 and 1e-5, rtol 1e-6 against float64.
 4. #345 needs an Ubuntu CI job before merging, because it changes numeric results.
 
