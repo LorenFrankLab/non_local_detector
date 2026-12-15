@@ -132,7 +132,11 @@ def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
 def test_filters_promote_a_float32_start_with_a_float64_transition(
     n_rows, likelihood_dtype, x64
 ):
-    """The filters return the promoted dtype with and without leftover rows."""
+    """The filters return the promoted dtype with and without leftover rows.
+
+    Every result is checked: the evidence total is the carry leaf that takes
+    its dtype from the predicted row it is given.
+    """
     rng = np.random.default_rng(0)
     transition = rng.random((N_BINS, N_BINS))
     transition /= transition.sum(axis=1, keepdims=True)
@@ -156,9 +160,9 @@ def test_filters_promote_a_float32_start_with_a_float64_transition(
 
     # A float32 likelihood is exponentiated in float32 before it is promoted.
     rtol = 1e-12 if likelihood_dtype is np.float64 else 1e-6
-    for actual_pass, expected_pass in zip(mixed, expected, strict=True):
-        (_, _), (actual, _) = actual_pass
-        (_, _), (wanted, _) = expected_pass
+    for actual, wanted in zip(
+        jax.tree.leaves(mixed), jax.tree.leaves(expected), strict=True
+    ):
         assert actual.dtype == jnp.float64
         np.testing.assert_allclose(
             np.asarray(actual), np.asarray(wanted), rtol=rtol, atol=0

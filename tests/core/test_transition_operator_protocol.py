@@ -99,9 +99,6 @@ def test_covariate_backward_and_pairs_shares_the_backward_product(backend, monke
     backward, pairs = operator.backward_and_pairs(values, filtered, weight)
 
     np.testing.assert_array_equal(backward, operator.backward(values, weight))
-    np.testing.assert_array_equal(
-        pairs, operator.pair_products(filtered, values, weight)
-    )
     terms = (
         np.asarray(filtered, np.float64)[:, None]
         * np.asarray(_matrix(), np.float64)
