@@ -69,22 +69,25 @@ uv run python benchmarks/record/run_case.py --instrumented \
     --case simulated/sorted_spikes_kde --repetition 0 --output results/sorted
 ```
 
-- Scores are cross-validated over five folds of time blocks: the decode grid
-  is cut into consecutive blocks of about 30 s (at least five), and block `b`
-  is held out by fold `b % 5`, so every bin is held out by exactly one fold.
-  A fold's fit gets the whole recording, with the tracking samples inside
-  its held-out blocks, and the sample on each side of a block, left out of
-  `is_training` (running samples elsewhere train the encoding models). A
-  spike takes the weight interpolated from its two bracketing samples, so no
-  spike inside a held-out block has training weight.
+- Scores are cross-validated over five folds: fold `k` holds out the `k`-th
+  contiguous fifth of the decode grid, bins `[k·n/5, (k+1)·n/5)`, so every
+  bin is held out by exactly one fold. A fold's fit gets the whole
+  recording, with the tracking samples inside its held-out fifth, and the
+  sample on each side of it, left out of `is_training` (running samples
+  elsewhere train the encoding models). A spike takes the weight
+  interpolated from its two bracketing samples, so no spike inside the
+  held-out fifth has training weight.
 - A plain run times fold 0: its first `fit` (an EM case instead times its
   first `estimate_parameters`, at its default options, which fits the
   detector itself) and the first `predict` of the case's decode window (the
   whole recording, or for the `cpu/` cases its first 100,000 bins), with
   compilation, then a repeated `predict`. It checks that decode's invariants
-  and saves its arrays. Then every fold's model decodes each of its held-out
-  blocks inside the window on its own, so each scored bin is scored once, by
-  a model whose encoding never saw it. The scores pool those decodes:
+  and saves its arrays. Then every fold's model decodes the part of its
+  held-out fifth inside the window on its own, so each scored bin is scored
+  once, by a model whose encoding never saw it. A fold whose fifth has no
+  bin in the window is neither fitted nor scored: the `cpu/` cases' window
+  lies inside the first fifth, so they fit once. The scores pool those
+  decodes:
   log-likelihood per second (summed over the held-out seconds), median
   position error while running over the pooled bins and the bins it had to
   leave out, and non-local probability share. On a track the position error
@@ -95,14 +98,14 @@ uv run python benchmarks/record/run_case.py --instrumented \
   non-local share of a decoder); a score computed but undefined is NaN.
 - In EM cases each fold runs `estimate_parameters` over the whole session
   with that fold's `is_training`, so the transition parameters have seen the
-  held-out blocks' spikes; the encoding models have not. EM has then already
+  held-out fifth's spikes; the encoding models have not. EM has then already
   decoded the bins the timed decode covers, so that decode reuses EM's
   compiled programs: it is recorded as `predict_repeat_s`, `predict_first_s`
   is null, and `predict_host_peak_bytes` / `predict_device_peak_bytes` are
   the peaks of a decode EM already compiled. The decode steps of an
   instrumented EM row are likewise those of an already compiled decode.
-- A plain run fits five times, so it takes several times as long as one fit
-  and decode; the timings and peaks are fold 0's, measured before the other
+- A plain run fits once per scored fold (five times when the window is the
+  whole recording), so it takes several times as long as one fit and decode; the timings and peaks are fold 0's, measured before the other
   folds run, and each fold's model is released before the next is fitted.
 - Rows are written by Python's `json` and may hold a bare `NaN`, which strict
   JSON readers such as `jq` reject; read them with Python's `json` or pandas.

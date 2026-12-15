@@ -6,21 +6,19 @@ loaders read real recordings on ``/cumulus``; two build small simulated
 sessions (a linear track with place-tuned units) that run on a laptop CPU.
 
 Every recording is decoded on one grid of uniform bins at
-``SAMPLING_FREQUENCY`` from its first tracking sample (``time_edges``). The
-grid is cut into consecutive blocks of about ``FOLD_BLOCK_SECONDS``
-(``fold_blocks``), and fold ``f`` of ``N_FOLDS`` holds out the blocks whose
-index is ``f`` modulo ``N_FOLDS`` (``heldout_blocks``), so every bin is held
-out by exactly one fold. ``fit_inputs`` gives a fold's fit the whole
-recording with the held-out blocks' tracking samples, and the sample on
-each side of a block, out of ``is_training``;
-``decode_inputs`` selects a block's spikes half-open, ``[start edge, stop
-edge)``.
+``SAMPLING_FREQUENCY`` from its first tracking sample (``time_edges``). Fold
+``k`` of ``N_FOLDS`` holds out the ``k``-th contiguous fifth of the grid
+(``heldout_rows``), so every bin is held out by exactly one fold.
+``fit_inputs`` gives a fold's fit the whole recording with the held-out
+bins' tracking samples, and the sample on each side of them, out of
+``is_training``; ``decode_inputs`` selects the spikes of a run of bins
+half-open, ``[start edge, stop edge)``.
 """
 
 import hashlib
 import itertools
 import pickle
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -34,9 +32,8 @@ SAMPLING_FREQUENCY = 500.0
 # Tracking samples faster than this (cm/s) train the encoding models, and
 # held-out bins faster than this are scored.
 SPEED_THRESHOLD = 4.0
-# Cross-validation folds, and the length of the blocks they hold out.
+# Cross-validation folds: each holds out one contiguous fifth of the grid.
 N_FOLDS = 5
-FOLD_BLOCK_SECONDS = 30.0
 
 
 @dataclass(frozen=True)
@@ -409,30 +406,12 @@ def time_edges(position_time: NDArray[np.float64]) -> NDArray[np.float64]:
     )
 
 
-def fold_blocks(n_bins: int) -> list[slice]:
-    """Cut the decode grid into consecutive blocks for cross-validation.
+def heldout_rows(n_bins: int, fold: int) -> slice:
+    """Return the bins fold ``fold`` holds out: its fifth of the decode grid.
 
-    The blocks have equal bin counts (to one bin) of about
-    ``FOLD_BLOCK_SECONDS`` each; a recording shorter than ``N_FOLDS`` such
-    blocks gets ``N_FOLDS`` shorter ones, so every fold holds something out.
-
-    Parameters
-    ----------
-    n_bins : int
-        Bins in the decode grid.
-
-    Returns
-    -------
-    blocks : list of slice
-        Adjacent row ranges covering ``0 .. n_bins``, in time order.
-    """
-    n_blocks = max(N_FOLDS, round(n_bins / (FOLD_BLOCK_SECONDS * SAMPLING_FREQUENCY)))
-    bounds = [block * n_bins // n_blocks for block in range(n_blocks + 1)]
-    return [slice(start, stop) for start, stop in itertools.pairwise(bounds)]
-
-
-def heldout_blocks(n_bins: int, fold: int) -> list[slice]:
-    """Return the blocks fold ``fold`` holds out: index ``fold`` modulo ``N_FOLDS``.
+    Fold ``k`` of ``N_FOLDS`` holds out ``[k * n_bins // N_FOLDS, (k + 1) *
+    n_bins // N_FOLDS)``, so the folds are contiguous, in time order, and
+    hold out every bin exactly once.
 
     Parameters
     ----------
@@ -443,14 +422,10 @@ def heldout_blocks(n_bins: int, fold: int) -> list[slice]:
 
     Returns
     -------
-    blocks : list of slice
-        In time order.
+    rows : slice
+        The held-out bins.
     """
-    return [
-        block
-        for index, block in enumerate(fold_blocks(n_bins))
-        if index % N_FOLDS == fold
-    ]
+    return slice(fold * n_bins // N_FOLDS, (fold + 1) * n_bins // N_FOLDS)
 
 
 def _spikes_between(
@@ -471,16 +446,16 @@ def _spikes_between(
 
 
 def fit_inputs(
-    recording: Recording, edges: NDArray[np.float64], heldout: Sequence[slice]
+    recording: Recording, edges: NDArray[np.float64], heldout: slice
 ) -> dict[str, Any]:
     """``fit`` (or ``estimate_parameters``) arguments for one fold.
 
     The whole recording's tracking samples and spikes. The samples faster
-    than ``SPEED_THRESHOLD`` train the encoding models, except those in a
-    held-out block, ``[edges[block.start], edges[block.stop])``, and the
-    sample on each side of it: a spike takes the training weight
+    than ``SPEED_THRESHOLD`` train the encoding models, except those in the
+    held-out bins, ``[edges[heldout.start], edges[heldout.stop])``, and the
+    sample on each side of them: a spike takes the training weight
     interpolated from its two bracketing samples, so with the neighbours out
-    no spike inside a held-out block has any.
+    no spike inside the held-out bins has any.
 
     Parameters
     ----------
@@ -488,8 +463,8 @@ def fit_inputs(
         The recording.
     edges : NDArray, shape (n_bins + 1,)
         The recording's decode grid (``time_edges``).
-    heldout : sequence of slice
-        The fold's held-out blocks of bins (``heldout_blocks``).
+    heldout : slice
+        The fold's held-out bins (``heldout_rows``).
 
     Returns
     -------
@@ -499,11 +474,11 @@ def fit_inputs(
     """
     time = recording.position_time
     outside = np.ones(len(time), dtype=bool)
-    for block in heldout:
-        # From the last sample before the block to the first at or after its end.
-        first = max(int(np.searchsorted(time, edges[block.start], side="left")) - 1, 0)
-        last = int(np.searchsorted(time, edges[block.stop], side="left"))
-        outside[first : last + 1] = False
+    # From the last sample before the held-out bins to the first at or after
+    # their end.
+    first = max(int(np.searchsorted(time, edges[heldout.start], side="left")) - 1, 0)
+    last = int(np.searchsorted(time, edges[heldout.stop], side="left"))
+    outside[first : last + 1] = False
     speed = recording.speed
     inputs: dict[str, Any] = {
         "position_time": time,

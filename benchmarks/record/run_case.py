@@ -7,8 +7,9 @@ a plain process, ``<output>/plain-r<repetition>.npz`` with the decode's state
 probabilities and posterior rows. Run every repetition in its own process:
 first-call times and memory peaks must not be shared.
 
-The scores are cross-validated over ``recordings.N_FOLDS`` folds of time
-blocks (``recordings.fold_blocks``). Fold 0's fit is the timed one: a plain
+The scores are cross-validated over ``recordings.N_FOLDS`` folds, each
+holding out one contiguous fifth of the decode grid
+(``recordings.heldout_rows``). Fold 0's fit is the timed one: a plain
 process times, through the public API only, the first ``fit`` of fold 0 (or,
 for an EM case, its first ``estimate_parameters`` instead, which fits the
 detector itself), then that model's first ``predict`` over the case's decode
@@ -17,14 +18,15 @@ window (the whole recording, or its first ``decode_rows`` bins) and the same
 ``estimate_parameters`` has already decoded the same bins, so the decode
 after it reuses EM's compiled programs: it is recorded as the repeat
 (``predict_repeat_s``), ``predict_first_s`` is null and no second decode
-runs; its peaks are those of a decode EM already compiled. It records peak host
-RSS and device bytes of those phases, checks the timed decode's invariants
-and saves its arrays. Then each fold's model decodes each of the fold's
-held-out blocks inside the window on its own, so every scored bin is scored
+runs; its peaks are those of a decode EM already compiled. It records peak
+host RSS and device bytes of those phases, checks the timed decode's invariants
+and saves its arrays. Then each fold's model decodes the part of its
+held-out fifth inside the window on its own, so every scored bin is scored
 once, by a model whose encoding never saw it: marginal log-likelihood per
 second over all held-out decodes, the median position error while running
 over their pooled bins (along the track on a track graph) and the non-local
-share. Each fold's model is released before the next is fitted.
+share. A fold whose fifth has no bin in the window is neither fitted nor
+scored. Each fold's model is released before the next is fitted.
 
 An instrumented process (``--instrumented``) makes fold 0's first calls with
 each internal step timed (``stages.py``), waiting for the device at every
@@ -557,9 +559,9 @@ def measure(
         )
 
     def fit(model: Any, fold: int) -> Callable[[], Any]:
-        """Return the call that fits ``model`` without the fold's held-out blocks."""
+        """Return the call that fits ``model`` without the fold's held-out bins."""
         kwargs = recordings.fit_inputs(
-            recording, edges, recordings.heldout_blocks(n_bins, fold)
+            recording, edges, recordings.heldout_rows(n_bins, fold)
         )
         if case.em_iterations is not None:
             # estimate_parameters fits the detector itself; a fit before it
@@ -576,22 +578,19 @@ def measure(
             **recordings.decode_inputs(recording, edges, rows), **predict_options
         )
 
-    def score(model: Any, fold: int) -> list[dict[str, Any]]:
-        """Decode and score each of the fold's held-out blocks in the window."""
-        parts = []
-        for block in recordings.heldout_blocks(n_bins, fold):
-            rows = slice(
-                max(block.start, decode_rows.start), min(block.stop, decode_rows.stop)
-            )
-            if rows.start < rows.stop:
-                arrays = _decode_arrays(predict(model, rows))
-                parts.append(
-                    _window_scores(
-                        arrays, model, recording, edges[rows.start : rows.stop + 1]
-                    )
-                )
-                del arrays
-        return parts
+    def scored_rows(fold: int) -> slice:
+        """Return the fold's held-out bins inside the decode window, maybe none."""
+        heldout = recordings.heldout_rows(n_bins, fold)
+        return slice(
+            heldout.start, max(min(heldout.stop, decode_rows.stop), heldout.start)
+        )
+
+    def score(model: Any, rows: slice) -> dict[str, Any]:
+        """Decode ``rows`` on their own with ``model`` and score them."""
+        arrays = _decode_arrays(predict(model, rows))
+        return _window_scores(
+            arrays, model, recording, edges[rows.start : rows.stop + 1]
+        )
 
     model = build_model(case, recording)
     model_class = type(model)
@@ -678,14 +677,20 @@ def measure(
             _, row["predict_repeat_s"], _, _ = _timed(
                 lambda: predict(model, decode_rows), host_peak, device
             )
-        parts = score(model, 0)
-        for fold in range(1, recordings.N_FOLDS):
-            del model
-            gc.collect()
-            model = build_model(case, recording)
-            fitted = fit(model, fold)()
-            del fitted
-            parts += score(model, fold)
+        parts = []
+        for fold in range(recordings.N_FOLDS):
+            rows = scored_rows(fold)
+            # A fold with no held-out bin in the window is neither fitted
+            # nor scored.
+            if rows.start == rows.stop:
+                continue
+            if fold > 0:
+                del model
+                gc.collect()
+                model = build_model(case, recording)
+                fitted = fit(model, fold)()
+                del fitted
+            parts.append(score(model, rows))
         row.update(_combine_scores(parts))
 
 
