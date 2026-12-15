@@ -715,3 +715,9 @@ def test_an_acknowledgement_naming_no_recorded_point_is_listed() -> None:
     )
     assert comparison.unmatched_acknowledgements == unmatched
     assert [a["commit"] for a in comparison.acknowledgements_in_effect] == [B]
+
+
+def test_a_truncated_line_names_its_file_and_line() -> None:
+    text = '{"a": 1}\n\n{"a": 2, "b"\n'
+    with pytest.raises(ValueError, match=r"rows/x\.jsonl, line 3"):
+        rules.parse_jsonl(text, "rows/x.jsonl")

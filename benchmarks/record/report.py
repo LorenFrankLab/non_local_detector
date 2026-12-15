@@ -62,7 +62,7 @@ def load_record(directory: Path) -> tuple[list[rules.Row], str | None, list[rule
     """
     rows: list[rules.Row] = []
     for path in sorted((directory / "rows").glob("*.jsonl")):
-        rows += rules.parse_jsonl(path.read_text())
+        rows += rules.parse_jsonl(path.read_text(), str(path))
     reference_path = directory / "reference.json"
     reference = (
         json.loads(reference_path.read_text())["commit"]
@@ -70,7 +70,11 @@ def load_record(directory: Path) -> tuple[list[rules.Row], str | None, list[rule
         else None
     )
     ack_path = directory / "acknowledged.jsonl"
-    acknowledged = rules.parse_jsonl(ack_path.read_text()) if ack_path.exists() else []
+    acknowledged = (
+        rules.parse_jsonl(ack_path.read_text(), str(ack_path))
+        if ack_path.exists()
+        else []
+    )
     return rows, reference, acknowledged
 
 

@@ -467,3 +467,10 @@ def test_a_flag_against_previous_and_reference_at_one_commit_is_one_line() -> No
     text = report.render_report(comparison, rows)
     (line,) = [line for line in text.splitlines() if "slower on purpose" in line]
     assert f"previous and reference {A[:7]}" in line
+
+
+def test_load_record_names_the_file_with_a_truncated_line(tmp_path: Path) -> None:
+    (tmp_path / "rows").mkdir()
+    (tmp_path / "rows" / "2026-01-01_aaaaaaa.jsonl").write_text('{"commit": "a"\n')
+    with pytest.raises(ValueError, match=r"2026-01-01_aaaaaaa\.jsonl, line 1"):
+        report.load_record(tmp_path)

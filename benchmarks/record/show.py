@@ -52,7 +52,9 @@ def _read_rows(repo: Path, ref: str) -> list[rules.Row]:
     rows: list[rules.Row] = []
     for path in sorted(listing.stdout.splitlines()):
         if path.endswith(".jsonl"):
-            rows += rules.parse_jsonl(_show_file(repo, ref, path) or "")
+            rows += rules.parse_jsonl(
+                _show_file(repo, ref, path) or "", f"{ref}:{path}"
+            )
     return rows
 
 

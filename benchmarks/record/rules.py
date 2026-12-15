@@ -180,19 +180,36 @@ class Comparison:
     unplaced_rows: list[Row] = field(default_factory=list)
 
 
-def parse_jsonl(text: str) -> list[Row]:
+def parse_jsonl(text: str, source: str = "<text>") -> list[Row]:
     """Parse JSON lines, skipping blank lines.
 
     Parameters
     ----------
     text : str
         File content, one JSON object per line.
+    source : str, optional
+        The file's name, for the error message.
 
     Returns
     -------
     list of dict
+
+    Raises
+    ------
+    ValueError
+        If a line is not JSON (a truncated file, for instance), naming
+        ``source`` and the line number.
     """
-    return [json.loads(line) for line in text.splitlines() if line.strip()]
+    rows = []
+    for number, line in enumerate(text.splitlines(), start=1):
+        if not line.strip():
+            continue
+        try:
+            rows.append(json.loads(line))
+        except json.JSONDecodeError as error:
+            msg = f"{source}, line {number}: not a JSON row ({error})"
+            raise ValueError(msg) from error
+    return rows
 
 
 def short(commit: str) -> str:
