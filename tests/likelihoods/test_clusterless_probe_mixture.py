@@ -2985,7 +2985,8 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     which the host reads back without the padding channels. With inner
     validation, a validation run scores both shanks' held-out spikes in one
     batch of the wider shank's channels, whichever shank comes first, and
-    the validation log likelihoods match too."""
+    the validation log likelihoods match too, like the training ones to
+    float32 rounding."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(
@@ -3023,20 +3024,27 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
 
     validation_trace = shared["em_diagnostics"]["validation_log_likelihood"]
     assert bool(validation_trace) == bool(em_validation_blocks)
+    # The single-product densities sum over the batch's channels in float32,
+    # and padding channels change how that sum rounds.
     for trace in ("train_log_likelihood", "validation_log_likelihood"):
         np.testing.assert_allclose(
             shared["em_diagnostics"][trace],
             separate["em_diagnostics"][trace],
-            rtol=1e-9,
+            rtol=1e-6,
         )
+    # On a GPU the padded and unpadded products round differently, by a
+    # few float32 roundings that five EM iterations carry into the mixtures
+    # and rate maps.
     for padded, own in zip(
         shared["mark_mixtures"], separate["mark_mixtures"], strict=True
     ):
-        _assert_mixtures_match(padded, own, of_largest=float(np.finfo(np.float32).eps))
+        _assert_mixtures_match(
+            padded, own, of_largest=8 * float(np.finfo(np.float32).eps)
+        )
     for padded, own in zip(
         shared["log_rate_maps"], separate["log_rate_maps"], strict=True
     ):
-        np.testing.assert_allclose(padded, own, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(padded, own, rtol=0, atol=1e-5)
 
 
 class TestNestedLimitAndJointEM:
