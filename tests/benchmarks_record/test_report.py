@@ -413,12 +413,15 @@ def test_command_prints_the_report_without_a_file(
     assert capsys.readouterr().out.startswith(f"# Benchmark report: {B[:7]}")
 
 
-def test_command_with_an_unknown_commit_exits_non_zero(
+def test_command_with_an_unknown_commit_rewrites_latest_and_exits_non_zero(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    write_record(tmp_path, regressed_rows())
+    rows = regressed_rows()
+    write_record(tmp_path, rows)
+    (tmp_path / "LATEST.md").write_text("stale\n")
     assert report.main([str(tmp_path), "--commit", "e" * 40]) == 1
     assert "no rows" in capsys.readouterr().err
+    assert (tmp_path / "LATEST.md").read_text() == report.render_latest(rows, A, [])
 
 
 def test_steps_without_a_target_are_named_per_point_not_as_one_step() -> None:

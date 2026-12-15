@@ -593,7 +593,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     Returns
     -------
     int
-        0 on success; 1 when ``--commit`` names no recorded point.
+        0 on success; 1 when ``--commit`` names no recorded point
+        (``LATEST.md`` is rewritten first either way).
     """
     parser = argparse.ArgumentParser(
         description="Rewrite LATEST.md of a benchmark-record checkout and "
@@ -612,6 +613,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.report_file is not None and args.commit is None:
         parser.error("--report-file needs --commit")
     rows, reference, acknowledged = load_record(args.record)
+    (args.record / "LATEST.md").write_text(render_latest(rows, reference, acknowledged))
     if args.commit is not None:
         try:
             comparison = rules.compare_point(rows, args.commit, reference, acknowledged)
@@ -624,7 +626,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             args.report_file.parent.mkdir(parents=True, exist_ok=True)
             args.report_file.write_text(text)
-    (args.record / "LATEST.md").write_text(render_latest(rows, reference, acknowledged))
     return 0
 
 
