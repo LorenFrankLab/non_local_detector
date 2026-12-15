@@ -136,6 +136,28 @@ uv run python benchmarks/record/run_case.py --instrumented \
   default changes what cases run without changing their keys, so raise
   `METHOD_VERSION` in `record/run_case.py` with it.
 
+### Reading the benchmark record
+
+The record of speed, memory, accuracy and per-step time lives on the `benchmark-record` branch, never merged into `main`. Fetch it and read it from any branch or worktree, without a checkout:
+
+```bash
+git fetch origin benchmark-record
+uv run python benchmarks/record/show.py        # LATEST.md: open flags, acknowledged flags, current numbers
+uv run python benchmarks/record/show.py --case spine/clusterless_kde --measurement fit_first_s   # history across points
+```
+
+If the branch has not been fetched the command prints the fetch command and exits non-zero. Use it before stating that a change made something faster, smaller or more accurate, when asked whether something regressed, and before opening a performance PR.
+
+A flag means the ranges over the ok repetitions of two points do not overlap (timing, memory, scores), an output moved by more than its floor, or an invariant failed. Each point is compared with the previous `main` point and with the reference. Direction is `worse`, `better` or `changed`. Flags are information; nothing fails because one exists. Rows measured in a different environment (JAX, x64, host, device) are not compared: the report names the commit to record again under the new environment.
+
+Acknowledging a flag (the change was intended): append one line to `acknowledged.jsonl` on the record branch,
+
+```json
+{"case": "spine/clusterless_kde", "measurement": "fit_first_s", "commit": "<sha of the commit that caused it>", "reason": "why it is accepted", "date": "2026-12-15"}
+```
+
+For that case and measurement the reference then moves to that commit; the change stops being reported at later points, and a further change is reported.
+
 ## Scripts
 
 | Script | Measures | Typical use |
