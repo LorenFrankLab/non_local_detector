@@ -126,8 +126,17 @@ def _row(output, process_kind):
 def simulated_rows(request, tmp_path_factory):
     """Plain and instrumented rows of one simulated case, each its own process."""
     output = tmp_path_factory.mktemp(request.param.replace("/", "-"))
-    explicit = ["--commit", "0" * 40, "--commit-date", "2026-12-14T16:02:11-08:00"]
-    plain = _run(request.param, output, "--ref-name", "main", *explicit)
+    explicit = [
+        "--commit",
+        "0" * 40,
+        "--commit-date",
+        "2026-12-14T16:02:11-08:00",
+        "--ref-kind",
+        "main",
+        "--ref-name",
+        "main",
+    ]
+    plain = _run(request.param, output, *explicit)
     instrumented = _run(request.param, output, "--instrumented")
     for process in (plain, instrumented):
         assert process.returncode == 0, process.stdout[-3000:] + process.stderr[-3000:]
@@ -356,6 +365,26 @@ def test_undefined_scores_are_nan_and_excluded_bins_counted():
     assert fields["nonlocal_probability_share"] == 0.0
     # Written as JSON NaN, read back as a float NaN.
     assert np.isnan(json.loads(json.dumps(fields))["position_error_cm"])
+
+
+def test_caller_supplied_identity_needs_no_git(monkeypatch):
+    """A ``git archive`` tree has no git metadata: the caller's values are used."""
+
+    def no_git(*arguments):
+        msg = f"git called: {arguments}"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(run_case, "_git", no_git)
+    fields = run_case.identity(
+        "0" * 40, "2026-12-14T16:02:11-08:00", "branch", "feature/x"
+    )
+    assert (fields["commit"], fields["commit_date"]) == (
+        "0" * 40,
+        "2026-12-14T16:02:11-08:00",
+    )
+    assert (fields["ref_kind"], fields["ref_name"]) == ("branch", "feature/x")
+    # The caller's kind wins over the one a name would suggest.
+    assert run_case.identity("0" * 40, "x", "branch", "main")["ref_kind"] == "branch"
 
 
 @pytest.mark.parametrize("place_bin_size", [None, 5.0])

@@ -132,18 +132,22 @@ def _runner_sha256() -> str:
 
 
 def identity(
-    commit: str | None, commit_date: str | None, ref_name: str | None
+    commit: str | None,
+    commit_date: str | None,
+    ref_kind: str | None,
+    ref_name: str | None,
 ) -> dict[str, Any]:
     """Identity fields of the row: the measured package and the environment.
 
     Parameters
     ----------
-    commit, commit_date, ref_name : str or None
+    commit, commit_date, ref_kind, ref_name : str or None
         As the caller knows them; None asks git about the imported package's
         checkout (a ``git archive`` tree has none, so its caller passes all
-        three). ``commit_date`` is the committer time with its offset, as
+        four). ``commit_date`` is the committer time with its offset, as
         ``git log -1 --format=%cI`` prints it. A derived ``ref_name`` is the
-        checkout's branch, marked when the package has uncommitted changes.
+        checkout's branch, marked when the package has uncommitted changes;
+        a derived ``ref_kind`` is "main" for the name "main", else "branch".
 
     Returns
     -------
@@ -166,7 +170,7 @@ def identity(
     return {
         "commit": commit,
         "commit_date": commit_date,
-        "ref_kind": "main" if ref_name == "main" else "branch",
+        "ref_kind": ref_kind or ("main" if ref_name == "main" else "branch"),
         "ref_name": ref_name,
         "host": socket.gethostname(),
         "device_kind": "cpu"
@@ -538,6 +542,7 @@ def run(
     *,
     commit: str | None = None,
     commit_date: str | None = None,
+    ref_kind: str | None = None,
     ref_name: str | None = None,
     refusal: str | None = None,
 ) -> int:
@@ -553,7 +558,7 @@ def run(
         Directory for the row and the saved arrays.
     process_kind : {"plain", "instrumented"}
         Headline numbers, or step times.
-    commit, commit_date, ref_name : str or None, optional
+    commit, commit_date, ref_kind, ref_name : str or None, optional
         Identity of the measured package; see ``identity``.
     refusal : str or None, optional
         Write an error row with this reason instead of measuring.
@@ -580,7 +585,7 @@ def run(
     output.mkdir(parents=True, exist_ok=True)
     stem = f"{process_kind}-r{repetition}"
     try:
-        row.update(identity(commit, commit_date, ref_name))
+        row.update(identity(commit, commit_date, ref_kind, ref_name))
         if refusal is not None:
             raise RuntimeError(refusal)
         measure(case, output, stem, process_kind == "instrumented", row)
@@ -631,6 +636,11 @@ def main(argv: list[str] | None = None) -> int:
         "(default: ask git)",
     )
     parser.add_argument(
+        "--ref-kind",
+        choices=("main", "branch"),
+        help='"main" or "branch" (default: "main" when the ref name is main)',
+    )
+    parser.add_argument(
         "--ref-name",
         help='"main" or the branch name (default: the checkout\'s branch)',
     )
@@ -653,6 +663,7 @@ def main(argv: list[str] | None = None) -> int:
         "instrumented" if args.instrumented else "plain",
         commit=args.commit,
         commit_date=args.commit_date,
+        ref_kind=args.ref_kind,
         ref_name=args.ref_name,
         refusal=configure_process(case),
     )
