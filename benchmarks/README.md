@@ -69,19 +69,34 @@ uv run python benchmarks/record/run_case.py --instrumented \
     --case simulated/sorted_spikes_kde --repetition 0 --output results/sorted
 ```
 
-- A plain run times the first `fit` (an EM case instead times the first
-  `estimate_parameters`, at its default options, which fits the detector
-  itself) and the first `predict`, with compilation, then a repeated
-  `predict`. It checks the decode's invariants and scores the held-out bins of
-  the decode window, which the fit never sees: the last fifth of the bins, or
-  for the `cpu/` cases the first 100,000 of them (log-likelihood per second,
-  median position error while running and the bins it had to leave out,
-  non-local probability share). On a track the position error is the distance
-  along the track between the centres of the two positions' bins
-  (`Environment.get_manifold_distances`), not the difference in linear
-  position, which is no distance between arms; in 2-D it is Euclidean. A score the case cannot give is null
-  (position error of a compact decode, non-local share of a decoder); a score
-  computed but undefined is NaN.
+- Scores are cross-validated over five folds of time blocks: the decode grid
+  is cut into consecutive blocks of about 30 s (at least five), and block `b`
+  is held out by fold `b % 5`, so every bin is held out by exactly one fold.
+  A fold's fit gets the whole recording, with the tracking samples inside
+  its held-out blocks left out of `is_training` (running samples elsewhere
+  train the encoding models).
+- A plain run times fold 0: its first `fit` (an EM case instead times its
+  first `estimate_parameters`, at its default options, which fits the
+  detector itself) and the first `predict` of the case's decode window (the
+  whole recording, or for the `cpu/` cases its first 100,000 bins), with
+  compilation, then a repeated `predict`. It checks that decode's invariants
+  and saves its arrays. Then every fold's model decodes each of its held-out
+  blocks inside the window on its own, so each scored bin is scored once, by
+  a model whose encoding never saw it. The scores pool those decodes:
+  log-likelihood per second (summed over the held-out seconds), median
+  position error while running over the pooled bins and the bins it had to
+  leave out, and non-local probability share. On a track the position error
+  is the distance along the track between the centres of the two positions'
+  bins (`Environment.get_manifold_distances`), not the difference in linear
+  position, which is no distance between arms; in 2-D it is Euclidean. A
+  score the case cannot give is null (position error of a compact decode,
+  non-local share of a decoder); a score computed but undefined is NaN.
+- In EM cases each fold runs `estimate_parameters` over the whole session
+  with that fold's `is_training`, so the transition parameters have seen the
+  held-out blocks' spikes; the encoding models have not.
+- A plain run fits five times, so it takes several times as long as one fit
+  and decode; the timings and peaks are fold 0's, measured before the other
+  folds run, and each fold's model is released before the next is fitted.
 - Rows are written by Python's `json` and may hold a bare `NaN`, which strict
   JSON readers such as `jq` reject; read them with Python's `json` or pandas.
 - Host peaks are per phase. Device peaks are cumulative: JAX cannot reset

@@ -456,7 +456,7 @@ def test_undefined_scores_are_nan_and_excluded_bins_counted():
         **recordings.environment_kwargs(recording, "track", None)
     ).fit_place_grid()
     edges = recordings.time_edges(recording.position_time)
-    _, heldout = recordings.split_rows(len(edges) - 1)
+    (heldout, *_) = recordings.heldout_blocks(len(edges) - 1, 0)
     window_edges = edges[heldout.start : heldout.stop + 1]
     n_bins, grid = len(window_edges) - 1, environment.place_bin_centers_
     n_grid = len(grid)
@@ -481,7 +481,9 @@ def test_undefined_scores_are_nan_and_excluded_bins_counted():
         ),
     }
     model = types.SimpleNamespace(environments_=[environment])
-    fields = run_case._scores(arrays, model, recording, window_edges)
+    fields = run_case._combine_scores(
+        [run_case._window_scores(arrays, model, recording, window_edges)]
+    )
     _, speed = recordings.animal_at_bins(recording, window_edges)
     assert np.isnan(fields["position_error_cm"])
     assert fields["position_error_excluded_bins"] == int(
@@ -507,7 +509,7 @@ def test_position_error_on_a_branched_track_is_along_the_track():
         place_bin_size=2.0,
     ).fit_place_grid()
     edges = recordings.time_edges(recording.position_time)
-    _, heldout = recordings.split_rows(len(edges) - 1)
+    (heldout, *_) = recordings.heldout_blocks(len(edges) - 1, 0)
     window_edges = edges[heldout.start : heldout.stop + 1]
     n_bins, grid = len(window_edges) - 1, environment.place_bin_centers_
     n_grid = len(grid)
@@ -529,7 +531,9 @@ def test_position_error_on_a_branched_track_is_along_the_track():
         "bin_positions": np.concatenate([np.full((1, 1), np.nan), grid, grid]),
     }
     model = types.SimpleNamespace(environments_=[environment])
-    fields = run_case._scores(arrays, model, recording, window_edges)
+    fields = run_case._combine_scores(
+        [run_case._window_scores(arrays, model, recording, window_edges)]
+    )
 
     animal, speed = recordings.animal_at_bins(recording, window_edges)
     scored = (speed > recordings.SPEED_THRESHOLD) & np.all(np.isfinite(animal), axis=1)
@@ -544,6 +548,96 @@ def test_position_error_on_a_branched_track_is_along_the_track():
 def test_position_error_off_a_track_is_euclidean():
     environment = non_local_detector.Environment(place_bin_size=2.0)
     assert run_case.position_distance(environment) is scores.euclidean_distance
+
+
+def _late_new_arm_session():
+    """20 s on a 100 cm track: 0-50 cm for 16 s, then 50-100 cm, never visited."""
+    rng = np.random.default_rng(1)
+    dt = 1 / recordings.SAMPLING_FREQUENCY
+    time = np.arange(10_002) * dt
+    x = np.where(
+        time < 16.0,
+        25.0 * np.abs(time % 4.0 - 2.0),  # 50 -> 0 -> 50, every 4 s
+        100.0 - 25.0 * np.abs((time - 16.0) % 4.0 - 2.0),  # 50 -> 100 -> 50
+    )
+    centers = np.linspace(3.0, 97.0, 24)
+    rates = 1.0 + 40.0 * np.exp(-0.5 * ((x[:, None] - centers) / 5.0) ** 2)
+    counts = rng.poisson(rates * dt)
+    spikes = [
+        np.sort(
+            np.repeat(time, counts[:, cell]) + rng.uniform(0, dt, counts[:, cell].sum())
+        )
+        for cell in range(len(centers))
+    ]
+    return recordings.Recording(
+        position_time=time,
+        position=np.column_stack((x, np.zeros_like(x))),
+        speed=np.abs(np.gradient(x, time)),
+        spike_times=spikes,
+        spike_waveform_features=None,
+        track_graph=recordings._track_graph(
+            np.array([[0.0, 0.0], [100.0, 0.0]]), np.array([[0, 1]])
+        ),
+        edge_order=[(0, 1)],
+        edge_spacing=0.0,
+        place_bin_size=2.0,
+        sha256="late-new-arm",
+    )
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_cross_validation_scores_a_part_of_the_track_first_visited_last(
+    tmp_path, monkeypatch
+):
+    """A single fit on the first four fifths never saw 50-100 cm; the folds did."""
+    recording = _late_new_arm_session()
+    monkeypatch.setitem(recordings.SIMULATED, "late_new_arm", lambda: recording)
+    # 1 s blocks, so the last fifth is spread over every fold.
+    monkeypatch.setattr(recordings, "FOLD_BLOCK_SECONDS", 1.0)
+    case = dataclasses.replace(
+        cases.find("simulated/sorted_spikes_kde"),
+        model_class="SortedSpikesDecoder",
+        recording="late_new_arm",
+    )
+    edges = recordings.time_edges(recording.position_time)
+    n_bins = len(edges) - 1
+    last_fifth = slice(4 * n_bins // 5, n_bins)
+    # Keep the parts that score the last fifth, which only the folds can.
+    late_parts = []
+    window_scores = run_case._window_scores
+
+    def keep_late_parts(arrays, model, recording, window_edges):
+        part = window_scores(arrays, model, recording, window_edges)
+        if window_edges[0] >= edges[last_fifth.start]:
+            late_parts.append(part)
+        return part
+
+    monkeypatch.setattr(run_case, "_window_scores", keep_late_parts)
+    row = {}
+    run_case.measure(case, tmp_path, "plain-r0", False, row)
+    monkeypatch.setattr(run_case, "_window_scores", window_scores)
+    # Every 1 s block of the last fifth, each scored by a different fold.
+    assert len(late_parts) == 4
+    cross_validated = run_case._combine_scores(late_parts)["position_error_cm"]
+
+    single = run_case.build_model(case, recording)
+    single.fit(**recordings.fit_inputs(recording, edges, [last_fifth]))
+    arrays = run_case._decode_arrays(
+        single.predict(**recordings.decode_inputs(recording, edges, last_fifth))
+    )
+    single_split = run_case._combine_scores(
+        [
+            run_case._window_scores(
+                arrays,
+                single,
+                recording,
+                edges[last_fifth.start : last_fifth.stop + 1],
+            )
+        ]
+    )["position_error_cm"]
+    assert cross_validated < 5.0
+    assert single_split > 20.0
+    assert row["position_error_cm"] < 5.0
 
 
 def test_caller_supplied_identity_needs_no_git(monkeypatch):

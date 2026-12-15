@@ -58,8 +58,8 @@ class Case:
         The CPU cores the process must be pinned to (checked where the
         operating system reports affinity), or None.
     decode_rows : int or None
-        Decode bins measured for speed and memory, starting at the held-out
-        part; None decodes the whole recording.
+        Decode bins measured for speed and memory and scored, the first
+        ``decode_rows`` of the recording; None decodes the whole recording.
     n_chunks : int
         ``predict(n_chunks=...)``; more than 1 is chunked prediction.
     inference : {"dense", "checkpointed_compact"}

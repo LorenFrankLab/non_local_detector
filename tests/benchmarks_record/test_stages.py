@@ -31,9 +31,9 @@ PATCHED_OWNERS = (
 def session():
     recording = recordings.load("simulated_sorted", None)
     edges = recordings.time_edges(recording.position_time)
-    fit_rows, heldout_rows = recordings.split_rows(len(edges) - 1)
-    fit = recordings.fit_inputs(recording, edges, fit_rows)
-    decode = recordings.decode_inputs(recording, edges, heldout_rows)
+    (heldout, *_) = recordings.heldout_blocks(len(edges) - 1, 0)
+    fit = recordings.fit_inputs(recording, edges, [heldout])
+    decode = recordings.decode_inputs(recording, edges, heldout)
     environment = recordings.environment_kwargs(recording, "track", None)
     return fit, decode, environment
 

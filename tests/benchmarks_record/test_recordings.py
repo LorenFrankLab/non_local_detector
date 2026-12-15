@@ -5,18 +5,32 @@ import pytest
 from record import recordings
 
 
-@pytest.mark.parametrize("n_bins", [5, 6, 9, 11, 13, 10_001])
-def test_split_rows_never_overlap_and_cover_every_row(n_bins):
-    fit, heldout = recordings.split_rows(n_bins)
-    assert fit.start == 0
-    assert fit.stop == heldout.start
-    assert heldout.stop == n_bins
-    assert set(range(n_bins)) == set(range(fit.start, fit.stop)) | set(
-        range(heldout.start, heldout.stop)
-    )
-    assert not set(range(fit.start, fit.stop)) & set(range(heldout.start, heldout.stop))
-    # The held-out part is the last fifth, rounded up to whole bins.
-    assert heldout.stop - heldout.start == n_bins - (4 * n_bins) // 5
+@pytest.mark.parametrize("n_bins", [5, 6, 13, 10_001, 709_321])
+def test_every_bin_is_held_out_by_exactly_one_fold(n_bins):
+    held_out = np.zeros(n_bins, dtype=int)
+    for fold in range(recordings.N_FOLDS):
+        blocks = recordings.heldout_blocks(n_bins, fold)
+        assert blocks  # every fold holds something out
+        for block in blocks:
+            held_out[block] += 1
+    np.testing.assert_array_equal(held_out, 1)
+    blocks = recordings.fold_blocks(n_bins)
+    assert len(blocks) >= recordings.N_FOLDS
+    assert [b.start for b in blocks[1:]] == [b.stop for b in blocks[:-1]]
+    sizes = {b.stop - b.start for b in blocks}
+    assert max(sizes) - min(sizes) <= 1
+    block_bins = recordings.FOLD_BLOCK_SECONDS * recordings.SAMPLING_FREQUENCY
+    if n_bins >= recordings.N_FOLDS * block_bins:
+        assert all(0.5 * block_bins < size < 1.5 * block_bins for size in sizes)
+
+
+def test_blocks_alternate_between_folds():
+    blocks = recordings.fold_blocks(709_321)
+    for fold in range(recordings.N_FOLDS):
+        assert (
+            recordings.heldout_blocks(709_321, fold)
+            == blocks[fold :: recordings.N_FOLDS]
+        )
 
 
 @pytest.fixture(scope="module")
@@ -24,44 +38,42 @@ def simulated():
     return recordings.load("simulated_clusterless", None)
 
 
-def test_fit_inputs_hold_no_held_out_data(simulated):
+@pytest.mark.parametrize("fold", range(recordings.N_FOLDS))
+def test_no_training_sample_of_a_fold_is_in_its_held_out_blocks(simulated, fold):
     edges = recordings.time_edges(simulated.position_time)
-    n_bins = len(edges) - 1
-    assert n_bins % 5 != 0  # the split must round, not divide exactly
-    fit_rows, heldout_rows = recordings.split_rows(n_bins)
-    fit = recordings.fit_inputs(simulated, edges, fit_rows)
-    heldout = recordings.decode_inputs(simulated, edges, heldout_rows)
-    boundary = edges[heldout_rows.start]
-
-    fit_spikes = np.concatenate(fit["spike_times"])
-    heldout_spikes = np.concatenate(heldout["spike_times"])
-    assert fit_spikes.max() < boundary
-    assert heldout_spikes.min() >= boundary
-    assert np.all(fit["position_time"] < boundary)
-    assert len(fit["is_training"]) == len(fit["position_time"])
-    # Marks travel with their spikes.
+    blocks = recordings.heldout_blocks(len(edges) - 1, fold)
+    fit = recordings.fit_inputs(simulated, edges, blocks)
+    time = fit["position_time"]
+    held_out = np.zeros(len(time), dtype=bool)
+    for block in blocks:
+        held_out |= (time >= edges[block.start]) & (time < edges[block.stop])
+    assert held_out.any()
+    assert not np.any(fit["is_training"] & held_out)
+    # Outside the held-out blocks the speed rule alone decides.
+    running = simulated.speed > recordings.SPEED_THRESHOLD
+    np.testing.assert_array_equal(fit["is_training"][~held_out], running[~held_out])
+    # The fit gets the whole recording; marks travel with their spikes.
+    np.testing.assert_array_equal(time, simulated.position_time)
+    assert sum(map(len, fit["spike_times"])) == sum(map(len, simulated.spike_times))
     for times, marks in zip(
         fit["spike_times"], fit["spike_waveform_features"], strict=True
     ):
         assert len(times) == len(marks)
-    # Together the two parts hold every spike inside the decode grid once.
-    inside = [
-        times[(times >= edges[0]) & (times < edges[-1])]
-        for times in simulated.spike_times
-    ]
-    assert len(fit_spikes) + len(heldout_spikes) == sum(map(len, inside))
-    np.testing.assert_array_equal(
-        heldout["time_edges"], edges[heldout_rows.start : heldout_rows.stop + 1]
-    )
 
 
-def test_decode_tracking_covers_every_bin_center(simulated):
+def test_a_block_decode_holds_its_spikes_and_covers_its_bins(simulated):
     edges = recordings.time_edges(simulated.position_time)
-    _, heldout_rows = recordings.split_rows(len(edges) - 1)
-    heldout = recordings.decode_inputs(simulated, edges, heldout_rows)
-    centers = (heldout["time_edges"][:-1] + heldout["time_edges"][1:]) / 2
-    assert heldout["position_time"][0] <= centers[0]
-    assert heldout["position_time"][-1] >= centers[-1]
+    block = recordings.heldout_blocks(len(edges) - 1, 2)[0]
+    decode = recordings.decode_inputs(simulated, edges, block)
+    np.testing.assert_array_equal(
+        decode["time_edges"], edges[block.start : block.stop + 1]
+    )
+    spikes = np.concatenate(decode["spike_times"])
+    assert spikes.min() >= edges[block.start]
+    assert spikes.max() < edges[block.stop]
+    centers = (decode["time_edges"][:-1] + decode["time_edges"][1:]) / 2
+    assert decode["position_time"][0] <= centers[0]
+    assert decode["position_time"][-1] >= centers[-1]
 
 
 def test_time_edges_are_uniform_at_the_sampling_frequency(simulated):

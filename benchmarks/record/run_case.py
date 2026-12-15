@@ -7,21 +7,24 @@ a plain process, ``<output>/plain-r<repetition>.npz`` with the decode's state
 probabilities and posterior rows. Run every repetition in its own process:
 first-call times and memory peaks must not be shared.
 
-A plain process times, through the public API only, the first ``fit`` (or,
-for an EM case, the first ``estimate_parameters`` instead, which fits the
-detector itself), the first ``predict`` over the case's decode window (the
-whole recording, or ``decode_rows`` bins from the start of the held-out
-part) and the same ``predict`` again, with compilation in the first calls.
-It records peak host RSS and device bytes per phase, checks the decode's
-invariants, and scores the held-out bins of the decode window (the last
-fifth of the bins, which the fit never saw; for a ``decode_rows`` case only
-its first ``decode_rows`` held-out bins): marginal log-likelihood per second,
-the median position error while running (along the track on a track graph)
-and the non-local share.
+The scores are cross-validated over ``recordings.N_FOLDS`` folds of time
+blocks (``recordings.fold_blocks``). Fold 0's fit is the timed one: a plain
+process times, through the public API only, the first ``fit`` of fold 0 (or,
+for an EM case, its first ``estimate_parameters`` instead, which fits the
+detector itself), then that model's first ``predict`` over the case's decode
+window (the whole recording, or its first ``decode_rows`` bins) and the same
+``predict`` again, with compilation in the first calls. It records peak host
+RSS and device bytes of those phases, checks the timed decode's invariants
+and saves its arrays. Then each fold's model decodes each of the fold's
+held-out blocks inside the window on its own, so every scored bin is scored
+once, by a model whose encoding never saw it: marginal log-likelihood per
+second over all held-out decodes, the median position error while running
+over their pooled bins (along the track on a track graph) and the non-local
+share. Each fold's model is released before the next is fitted.
 
-An instrumented process (``--instrumented``) makes the same first calls with
+An instrumented process (``--instrumented``) makes fold 0's first calls with
 each internal step timed (``stages.py``), waiting for the device at every
-step boundary; its row holds the steps and no headline numbers.
+step boundary; its row holds the steps and no headline numbers or scores.
 
 A failing case still writes a row, with ``exit_status`` "error", and exits
 non-zero. The row is first written before measuring, as an error saying the
@@ -346,28 +349,35 @@ def position_distance(
     return environment.get_manifold_distances
 
 
-def _scores(
+def _window_scores(
     arrays: dict[str, Any],
     model: Any,
     recording: recordings.Recording,
     window_edges: np.ndarray,
 ) -> dict[str, Any]:
-    """Held-out log-likelihood per second, position error and non-local share.
+    """Score one held-out decode, to be pooled by ``_combine_scores``.
 
-    A score the case's output cannot give is None: position error without a
-    posterior (compact output), the non-local share without non-local states
-    (a decoder). A score computed but undefined, because no bin could be
-    scored, is NaN.
+    Parameters
+    ----------
+    arrays : dict
+        From ``_decode_arrays`` of the decode.
+    model
+        The fitted detector or decoder that made it.
+    recording : recordings.Recording
+        The recording.
+    window_edges : NDArray, shape (n_bins + 1,)
+        Edges of the decoded bins.
+
+    Returns
+    -------
+    part : dict
+        ``marginal_log_likelihood`` and ``n_bins``; ``error`` (a
+        ``scores.PositionError``, None without a posterior) and ``states``,
+        the states it sums; ``share`` (None without non-local states) over
+        ``share_bins`` running bins with a tracked position; and
+        ``untracked_running_bins``.
     """
     n_bins = len(window_edges) - 1
-    fields: dict[str, Any] = {
-        "heldout_log_likelihood_per_s": scores.log_likelihood_per_second(
-            arrays["marginal_log_likelihood"], n_bins, 1 / recordings.SAMPLING_FREQUENCY
-        ),
-        "position_error_cm": None,
-        "position_error_excluded_bins": None,
-        "nonlocal_probability_share": None,
-    }
     animal, speed = recordings.animal_at_bins(recording, window_edges)
     known = np.all(np.isfinite(animal), axis=1)
     environment = model.environments_[0]
@@ -377,6 +387,15 @@ def _scores(
     position[known] = environment.decoding_position(animal[known])
     running = speed > recordings.SPEED_THRESHOLD
     non_local = set(scores.NON_LOCAL_STATES) <= set(arrays["state_names"])
+    part: dict[str, Any] = {
+        "marginal_log_likelihood": arrays["marginal_log_likelihood"],
+        "n_bins": n_bins,
+        "error": None,
+        "states": (),
+        "share": None,
+        "share_bins": int(np.count_nonzero(running & known)),
+        "untracked_running_bins": int(np.count_nonzero(running & ~known)),
+    }
     if arrays["posterior"] is not None:
         if non_local:
             states: tuple[str, ...] = scores.NON_LOCAL_STATES
@@ -386,7 +405,8 @@ def _scores(
         summed, positions = scores.position_posterior(
             arrays["posterior"], arrays["bin_states"], arrays["bin_positions"], states
         )
-        error = scores.position_error(
+        part["states"] = states
+        part["error"] = scores.position_error(
             summed,
             positions,
             position,
@@ -394,21 +414,67 @@ def _scores(
             recordings.SPEED_THRESHOLD,
             position_distance(environment),
         )
-        fields["position_error_cm"] = error.median_cm
-        fields["position_error_excluded_bins"] = error.n_excluded
-        print(
-            f"position error over {int(error.scored.sum())} running held-out "
-            f"bins; {error.n_excluded} excluded (no probability in "
-            f"{', '.join(states)}); "
-            f"{int(np.count_nonzero(running & ~known))} without a tracked position",
-            flush=True,
-        )
     if non_local:
-        fields["nonlocal_probability_share"] = scores.probability_share(
+        part["share"] = scores.probability_share(
             arrays["state_probabilities"],
             arrays["state_names"],
             scores.NON_LOCAL_STATES,
             running & known,
+        )
+    return part
+
+
+def _combine_scores(parts: list[dict[str, Any]]) -> dict[str, Any]:
+    """Pool held-out log-likelihood per second, position error and non-local share.
+
+    Pooled over the held-out decodes of every fold: the log-likelihoods
+    summed over the seconds decoded, the median error over every scored bin,
+    the share averaged over every running bin with a tracked position.
+
+    A score the case's output cannot give is None: position error without a
+    posterior (compact output), the non-local share without non-local states
+    (a decoder). A score computed but undefined, because no bin could be
+    scored, is NaN.
+
+    Parameters
+    ----------
+    parts : list of dict
+        From ``_window_scores``, one per held-out decode.
+
+    Returns
+    -------
+    fields : dict
+        The row's score fields.
+    """
+    fields: dict[str, Any] = {
+        "heldout_log_likelihood_per_s": scores.log_likelihood_per_second(
+            sum(part["marginal_log_likelihood"] for part in parts),
+            sum(part["n_bins"] for part in parts),
+            1 / recordings.SAMPLING_FREQUENCY,
+        ),
+        "position_error_cm": None,
+        "position_error_excluded_bins": None,
+        "nonlocal_probability_share": None,
+    }
+    if parts[0]["error"] is not None:
+        error = scores.pooled_position_error([part["error"] for part in parts])
+        fields["position_error_cm"] = error.median_cm
+        fields["position_error_excluded_bins"] = error.n_excluded
+        print(
+            f"position error over {len(error.distances)} running held-out "
+            f"bins of {len(parts)} decodes; {error.n_excluded} excluded (no "
+            f"probability in {', '.join(parts[0]['states'])}); "
+            f"{sum(part['untracked_running_bins'] for part in parts)} without a "
+            "tracked position",
+            flush=True,
+        )
+    if parts[0]["share"] is not None:
+        counted = [part for part in parts if part["share_bins"]]
+        total = sum(part["share_bins"] for part in counted)
+        fields["nonlocal_probability_share"] = (
+            sum(part["share"] * part["share_bins"] for part in counted) / total
+            if total
+            else float("nan")
         )
     return fields
 
@@ -472,36 +538,57 @@ def measure(
     row["recording_sha256"] = recording.sha256
     edges = recordings.time_edges(recording.position_time)
     n_bins = len(edges) - 1
-    fit_rows, heldout_rows = recordings.split_rows(n_bins)
-    if case.decode_rows is None:
-        decode_rows = slice(0, n_bins)
-    else:
-        decode_rows = slice(
-            heldout_rows.start, min(heldout_rows.start + case.decode_rows, n_bins)
-        )
-    score_rows = slice(
-        max(decode_rows.start, heldout_rows.start),
-        min(decode_rows.stop, heldout_rows.stop),
+    decode_rows = slice(
+        0, n_bins if case.decode_rows is None else min(case.decode_rows, n_bins)
     )
-
-    model = build_model(case, recording)
-    model_class = type(model)
-    fit_kwargs = recordings.fit_inputs(recording, edges, fit_rows)
     predict_options: dict[str, Any] = {"n_chunks": case.n_chunks}
     checkpoints = output / f"{stem}-checkpoints"
     if case.inference == "checkpointed_compact":
-        fit_kwargs["transition_representation"] = "auto"
         predict_options.update(
             inference_mode="checkpointed",
             output_mode="compact",
             checkpoint_dir=checkpoints,
         )
 
-    def predict(rows: slice) -> Any:
+    def fit(model: Any, fold: int) -> Callable[[], Any]:
+        """Return the call that fits ``model`` without the fold's held-out blocks."""
+        kwargs = recordings.fit_inputs(
+            recording, edges, recordings.heldout_blocks(n_bins, fold)
+        )
+        if case.em_iterations is not None:
+            # estimate_parameters fits the detector itself; a fit before it
+            # would compile that fit and EM would no longer be a first call.
+            return lambda: model.estimate_parameters(
+                **kwargs, time_edges=edges, max_iter=case.em_iterations
+            )
+        if case.inference == "checkpointed_compact":
+            kwargs["transition_representation"] = "auto"
+        return lambda: model.fit(**kwargs)
+
+    def predict(model: Any, rows: slice) -> Any:
         return model.predict(
             **recordings.decode_inputs(recording, edges, rows), **predict_options
         )
 
+    def score(model: Any, fold: int) -> list[dict[str, Any]]:
+        """Decode and score each of the fold's held-out blocks in the window."""
+        parts = []
+        for block in recordings.heldout_blocks(n_bins, fold):
+            rows = slice(
+                max(block.start, decode_rows.start), min(block.stop, decode_rows.stop)
+            )
+            if rows.start < rows.stop:
+                arrays = _decode_arrays(predict(model, rows))
+                parts.append(
+                    _window_scores(
+                        arrays, model, recording, edges[rows.start : rows.stop + 1]
+                    )
+                )
+                del arrays
+        return parts
+
+    model = build_model(case, recording)
+    model_class = type(model)
     device = None if jax.default_backend() == "cpu" else stages.DevicePeak(jax)
     host_peak = stages.HostPeak()
     with ExitStack() as stack:
@@ -513,43 +600,21 @@ def measure(
             stack.enter_context(stages.attributing_compiles(profiler))
             stack.enter_context(stages.instrumented(profiler, model_class))
 
-        if case.em_iterations is None:
-            _, seconds, host, peak = _timed(
-                lambda: model.fit(**fit_kwargs), host_peak, device
+        # Fold 0 is timed; the other folds only score.
+        fitted, seconds, host, peak = _timed(fit(model, 0), host_peak, device)
+        # Released so an EM result does not count in the predict peak.
+        del fitted
+        if not instrumented:
+            phase = "fit" if case.em_iterations is None else "em"
+            row.update(
+                {
+                    f"{phase}_first_s": seconds,
+                    f"{phase}_host_peak_bytes": host,
+                    f"{phase}_device_peak_bytes": peak,
+                }
             )
-            if not instrumented:
-                row.update(
-                    fit_first_s=seconds,
-                    fit_host_peak_bytes=host,
-                    fit_device_peak_bytes=peak,
-                )
-        else:
-            # estimate_parameters fits the detector itself; a fit before it
-            # would compile that fit and EM would no longer be a first call.
-            em_kwargs = {
-                key: value
-                for key, value in fit_kwargs.items()
-                if key != "transition_representation"
-            }
-            em_result, seconds, host, peak = _timed(
-                lambda: model.estimate_parameters(
-                    **em_kwargs,
-                    time_edges=edges[fit_rows.start : fit_rows.stop + 1],
-                    max_iter=case.em_iterations,
-                ),
-                host_peak,
-                device,
-            )
-            # Released so it does not count in the predict peak.
-            del em_result
-            if not instrumented:
-                row.update(
-                    em_first_s=seconds,
-                    em_host_peak_bytes=host,
-                    em_device_peak_bytes=peak,
-                )
         result, seconds, host, peak = _timed(
-            lambda: predict(decode_rows), host_peak, device
+            lambda: predict(model, decode_rows), host_peak, device
         )
         if instrumented:
             stack.close()
@@ -596,30 +661,20 @@ def measure(
         )
         (output / f"{stem}.tmp.npz").replace(saved)
         row["saved_output"] = str(saved.resolve())
-        if score_rows == decode_rows:
-            row.update(
-                _scores(
-                    arrays,
-                    model,
-                    recording,
-                    edges[score_rows.start : score_rows.stop + 1],
-                )
-            )
         del arrays, posterior
 
         _, row["predict_repeat_s"], _, _ = _timed(
-            lambda: predict(decode_rows), host_peak, device
+            lambda: predict(model, decode_rows), host_peak, device
         )
-        if score_rows != decode_rows:
-            arrays = _decode_arrays(predict(score_rows))
-            row.update(
-                _scores(
-                    arrays,
-                    model,
-                    recording,
-                    edges[score_rows.start : score_rows.stop + 1],
-                )
-            )
+        parts = score(model, 0)
+        for fold in range(1, recordings.N_FOLDS):
+            del model
+            gc.collect()
+            model = build_model(case, recording)
+            fitted = fit(model, fold)()
+            del fitted
+            parts += score(model, fold)
+        row.update(_combine_scores(parts))
 
 
 def _write_row(path: Path, row: dict[str, Any]) -> None:
