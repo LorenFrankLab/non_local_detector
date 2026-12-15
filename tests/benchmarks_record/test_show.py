@@ -142,3 +142,17 @@ def test_case_without_measurement_is_a_usage_error(record_repo: Path) -> None:
     with pytest.raises(SystemExit) as excinfo:
         show.main(["--repo", str(record_repo), "--case", CASE])
     assert excinfo.value.code == 2
+
+
+@pytest.mark.parametrize("measurement", ["host", "fit_frist_s"])
+def test_an_unknown_measurement_lists_the_valid_names(
+    record_repo: Path, capsys: pytest.CaptureFixture[str], measurement: str
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        show.main(
+            ["--repo", str(record_repo), "--case", CASE, "--measurement", measurement]
+        )
+    assert excinfo.value.code == 2
+    err = capsys.readouterr().err
+    assert "fit_first_s" in err
+    assert "posterior_max_abs" in err

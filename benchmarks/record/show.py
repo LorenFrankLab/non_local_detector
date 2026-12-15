@@ -23,6 +23,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from record import report, rules
 
 DEFAULT_REF = "origin/benchmark-record"
+# The numbers a history can show.
+HISTORY_MEASUREMENTS = (
+    rules.RANGE_MEASUREMENTS + rules.CONTEXT_MEASUREMENTS + rules.MOVEMENT
+)
 FETCH_HINT = (
     "The record branch is not available here. Fetch it with:\n"
     "    git fetch origin benchmark-record"
@@ -62,7 +66,8 @@ def history_lines(rows: Sequence[rules.Row], case: str, measurement: str) -> lis
     case : str
         Case name.
     measurement : str
-        A range measurement (``fit_first_s``, ...) or a movement measurement
+        One of ``HISTORY_MEASUREMENTS``: a range or context measurement
+        (``fit_first_s``, ...) or a movement measurement
         (``state_probability_max_abs``, ``posterior_max_abs``).
 
     Returns
@@ -156,6 +161,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if (args.case is None) != (args.measurement is None):
         parser.error("--case and --measurement go together")
+    if args.measurement is not None and args.measurement not in HISTORY_MEASUREMENTS:
+        parser.error(
+            f"no measurement {args.measurement!r}; choose one of: "
+            + ", ".join(HISTORY_MEASUREMENTS)
+        )
 
     exists = _git(
         args.repo, "rev-parse", "--verify", "--quiet", f"{args.ref}^{{commit}}"
