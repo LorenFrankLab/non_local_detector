@@ -288,6 +288,27 @@ def _acknowledged_lines(comparison: rules.Comparison) -> list[str]:
     return lines
 
 
+def _unmatched_lines(comparison: rules.Comparison) -> list[str]:
+    if not comparison.unmatched_acknowledgements:
+        return []
+    return [
+        "",
+        "## Acknowledgements that match no recorded point",
+        "",
+        (
+            "These have no effect: an acknowledgement names the recorded point "
+            "where the flag first appears."
+        ),
+        "",
+        *(
+            f"- {a.get('case')} {a.get('measurement')} at "
+            f"{rules.short(str(a.get('commit')))}: {a.get('reason', '')} "
+            f"({a.get('date', '')})"
+            for a in comparison.unmatched_acknowledgements
+        ),
+    ]
+
+
 def _header(comparison: rules.Comparison) -> list[str]:
     previous = (
         rules.short(comparison.previous_commit)
@@ -358,6 +379,7 @@ def render_report(comparison: rules.Comparison, rows: Iterable[rules.Row]) -> st
     acknowledged = _acknowledged_lines(comparison)
     if acknowledged:
         lines += ["", "## Acknowledged", "", *acknowledged]
+    lines += _unmatched_lines(comparison)
     return "\n".join(lines) + "\n"
 
 
@@ -431,6 +453,7 @@ def render_latest(
         cases=sorted(latest),
         unplaced_rows=header.unplaced_rows,
         acknowledgements_in_effect=header.acknowledgements_in_effect,
+        unmatched_acknowledgements=header.unmatched_acknowledgements,
     )
     for commit, comparison in comparisons.items():
         mine = cases_at[commit]
@@ -463,6 +486,7 @@ def render_latest(
     ]
     if in_effect:
         lines += ["", "## Acknowledged", "", *in_effect]
+    lines += _unmatched_lines(merged)
     groups: dict[str, list[str]] = {}
     for case in merged.cases:
         groups.setdefault(case.split("/", 1)[0] if "/" in case else "other", []).append(

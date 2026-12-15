@@ -174,6 +174,7 @@ class Comparison:
     flags: list[Flag] = field(default_factory=list)
     acknowledged: list[Acknowledged] = field(default_factory=list)
     acknowledgements_in_effect: list[Mapping[str, Any]] = field(default_factory=list)
+    unmatched_acknowledgements: list[Mapping[str, Any]] = field(default_factory=list)
     not_compared: list[NotCompared] = field(default_factory=list)
     failed_rows: list[Row] = field(default_factory=list)
     unplaced_rows: list[Row] = field(default_factory=list)
@@ -703,8 +704,10 @@ def compare_point(
         comparison is made.
     acknowledged : sequence of dict
         Lines of ``acknowledged.jsonl`` (``case``, ``measurement``,
-        ``commit``, ``reason``, ``date``). An acknowledgement of a flag at
-        ``commit`` moves that case and measurement's reference to it.
+        ``commit``, ``reason``, ``date``). ``commit`` names the recorded
+        point where the flag first appears; an acknowledgement of a flag at
+        ``commit`` moves that case and measurement's reference to it. One
+        naming no recorded point has no effect and is listed.
 
     Returns
     -------
@@ -838,6 +841,9 @@ def compare_point(
         for a in acknowledged
         if (point := _find_point(points, a["commit"])) is not None
         and point.order <= target.order
+    ]
+    comparison.unmatched_acknowledgements = [
+        a for a in acknowledged if _find_point(points, a["commit"]) is None
     ]
     _list_missing(previous, run_rows, comparison)
     return comparison

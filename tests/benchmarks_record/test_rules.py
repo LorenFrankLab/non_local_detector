@@ -705,3 +705,13 @@ def test_one_movement_acknowledgement_accepts_both_flags_at_its_point() -> None:
     comparison = rules.compare_point(rows, C, acknowledged=ack)
     assert comparison.flags == []
     assert {a.flag.measurement for a in comparison.acknowledged} == set(rules.MOVEMENT)
+
+
+def test_an_acknowledgement_naming_no_recorded_point_is_listed() -> None:
+    rows = drift_rows()
+    unmatched = drift_ack("e" * 40)
+    comparison = rules.compare_point(
+        rows, D, reference_commit=A, acknowledged=[*drift_ack(B), *unmatched]
+    )
+    assert comparison.unmatched_acknowledgements == unmatched
+    assert [a["commit"] for a in comparison.acknowledgements_in_effect] == [B]

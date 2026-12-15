@@ -153,10 +153,10 @@ A flag means the ranges over the ok repetitions of two points do not overlap (ti
 Acknowledging a flag (the change was intended): append one line to `acknowledged.jsonl` on the record branch,
 
 ```json
-{"case": "spine/clusterless_kde", "measurement": "fit_first_s", "commit": "<sha of the commit that caused it>", "reason": "why it is accepted", "date": "2026-12-15"}
+{"case": "spine/clusterless_kde", "measurement": "fit_first_s", "commit": "<sha of the recorded point where the flag first appears>", "reason": "why it is accepted", "date": "2026-12-15"}
 ```
 
-For that case and measurement the reference then moves to that commit; the change stops being reported at later points, and a further change is reported. The two output-movement numbers (`state_probability_max_abs`, `posterior_max_abs`) come from one comparison, so acknowledging either covers both.
+That is the point whose report first lists the flag, not necessarily the commit that caused it (the record holds only the commits it measured); an acknowledgement naming a commit with no rows has no effect and is listed in the report and `LATEST.md`. For that case and measurement the reference then moves to that point; the change stops being reported at later points, and a further change is reported. The two output-movement numbers (`state_probability_max_abs`, `posterior_max_abs`) come from one comparison, so acknowledging either covers both.
 
 ## Scripts
 

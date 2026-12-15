@@ -339,3 +339,25 @@ def test_latest_takes_each_case_from_the_latest_point_that_holds_it() -> None:
     flags = text.split("## Open flags")[1].split("## Not compared")[0]
     assert other["case"] in flags
     assert f"| {B[:7]} |" in flags
+
+
+def test_an_acknowledgement_naming_no_recorded_point_is_shown() -> None:
+    rows = regressed_rows()
+    ack = [
+        {
+            "case": CASE,
+            "measurement": "fit_first_s",
+            "commit": "e" * 40,
+            "reason": "the commit that caused it",
+            "date": "2026-01-02",
+        }
+    ]
+    for text in (
+        report.render_report(
+            rules.compare_point(rows, B, reference_commit=A, acknowledged=ack), rows
+        ),
+        report.render_latest(rows, reference_commit=A, acknowledged=ack),
+    ):
+        section = text.split("## Acknowledgements that match no recorded point")[1]
+        assert "eeeeeee" in section
+        assert "the commit that caused it" in section
