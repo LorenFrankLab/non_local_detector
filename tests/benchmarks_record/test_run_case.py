@@ -542,6 +542,30 @@ def test_each_fold_is_scored_by_the_model_fitted_without_it(tmp_path, monkeypatc
         np.testing.assert_array_equal(mask, expected)
 
 
+@pytest.mark.filterwarnings("ignore")
+def test_a_shorter_window_scores_only_its_held_out_bins(tmp_path, monkeypatch):
+    simulated = recordings.load("simulated_sorted", None)
+    n_bins = len(recordings.time_edges(simulated.position_time)) - 1
+    window = slice(0, int(0.3 * n_bins))
+    _, edges, masks, decodes = _measure_recording_calls(
+        monkeypatch, tmp_path, decode_rows=window.stop
+    )
+    scored = _scoring_decodes(edges, decodes, window)
+    # Folds 0 and 1 reach into the window; the others are neither fitted
+    # nor scored.
+    assert len(masks) == 2
+    second = recordings.heldout_rows(n_bins, 1)
+    assert [rows for _, rows in scored] == [
+        recordings.heldout_rows(n_bins, 0),
+        slice(second.start, window.stop),
+    ]
+    held_out = np.zeros(n_bins, dtype=int)
+    for _, rows in scored:
+        held_out[rows] += 1
+    np.testing.assert_array_equal(held_out[window], 1)
+    assert not held_out[window.stop :].any()
+
+
 def test_undefined_scores_are_nan_and_excluded_bins_counted():
     """A posterior with no non-local probability: computed but undefined."""
     recording = recordings.load("simulated_sorted", None)
