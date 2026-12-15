@@ -3201,6 +3201,114 @@ class TestNestedLimitAndJointEM:
         assert ll_joint > ll0 + 10.0
 
 
+def _environment_of_kind(kind: str) -> Environment:
+    """A fitted open field, 1-D line or track-graph environment."""
+    if kind == "open field":
+        position = np.random.default_rng(0).uniform(0.0, 40.0, size=(2000, 2))
+        return Environment(place_bin_size=5.0).fit_place_grid(position)
+    position = np.linspace(0.0, 50.0, 200)[:, np.newaxis]
+    if kind == "line":
+        return Environment(place_bin_size=5.0).fit_place_grid(position)
+    import networkx as nx
+
+    graph = nx.Graph()
+    graph.add_node(0, pos=(0.0, 0.0))
+    graph.add_node(1, pos=(50.0, 0.0))
+    graph.add_edge(0, 1, distance=50.0, edge_id=0)
+    return Environment(
+        place_bin_size=5.0, track_graph=graph, edge_order=[(0, 1)], edge_spacing=0.0
+    ).fit_place_grid(position)
+
+
+class TestSmoothnessPriorAndValidationDefaults:
+    """The ``"auto"`` defaults: a 10-unit smoothness prior on open fields, and
+    inner validation only for a fit without a smoothness prior."""
+
+    def test_both_options_default_to_auto(self):
+        import inspect
+
+        parameters = inspect.signature(
+            fit_clusterless_probe_mixture_encoding_model
+        ).parameters
+        assert parameters["log_rate_smoothness_length"].default == "auto"
+        assert parameters["em_validation_blocks"].default == "auto"
+
+    @pytest.mark.parametrize(
+        ("kind", "length", "blocks", "expected"),
+        [
+            # Both left at "auto": the environment decides the prior, and the
+            # prior decides inner validation.
+            ("open field", "auto", "auto", (10.0, 0)),
+            ("line", "auto", "auto", (None, 4)),
+            ("track graph", "auto", "auto", (None, 4)),
+            # A prior the caller chose switches inner validation off too.
+            ("line", 5.0, "auto", (5.0, 0)),
+            ("track graph", "reml", "auto", ("reml", 0)),
+            ("open field", "reml", "auto", ("reml", 0)),
+            # No prior on an open field keeps inner validation.
+            ("open field", None, "auto", (None, 4)),
+            # A block count the caller chose is never replaced.
+            ("open field", "auto", 4, (10.0, 4)),
+            ("line", "auto", 0, (None, 0)),
+            ("open field", None, 2, (None, 2)),
+        ],
+    )
+    def test_auto_follows_the_environment_and_the_prior(
+        self, kind, length, blocks, expected
+    ):
+        from non_local_detector.likelihoods.clusterless_probe_mixture import (
+            _resolve_smoothness_and_validation,
+        )
+
+        assert (
+            _resolve_smoothness_and_validation(
+                length, blocks, _environment_of_kind(kind)
+            )
+            == expected
+        )
+
+    def test_default_fit_on_a_line_is_the_ridge_fit_with_inner_validation(self):
+        env, time, position, spike_times, marks = _make_overlapping_marks_recording()
+        common = {
+            "n_mark_components": 2,
+            "n_em_iterations": 2,
+            "disable_progress_bar": True,
+        }
+        default = fit_clusterless_probe_mixture_encoding_model(
+            time, position, spike_times, marks, env, **common
+        )
+        explicit = fit_clusterless_probe_mixture_encoding_model(
+            time,
+            position,
+            spike_times,
+            marks,
+            env,
+            log_rate_smoothness_length=None,
+            em_validation_blocks=4,
+            **common,
+        )
+        diagnostics = default["em_diagnostics"]
+        assert diagnostics["log_rate_smoothness_length"] is None
+        assert diagnostics["validation_blocks"] == 4
+        assert len(diagnostics["validation_runs"]) == 4
+        np.testing.assert_array_equal(
+            default["log_rate_maps"][0], explicit["log_rate_maps"][0]
+        )
+
+    def test_an_unknown_string_for_the_block_count_is_refused(self):
+        env, time, position, spike_times, marks = _make_overlapping_marks_recording()
+        with pytest.raises(ValidationError, match="em_validation_blocks"):
+            fit_clusterless_probe_mixture_encoding_model(
+                time,
+                position,
+                spike_times,
+                marks,
+                env,
+                em_validation_blocks="automatic",
+                disable_progress_bar=True,
+            )
+
+
 class TestDenseProbeAndCandidatePruning:
     """High-channel probe decoding, local support bounds, and top-k candidate LUT."""
 

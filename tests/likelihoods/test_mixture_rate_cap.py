@@ -46,7 +46,14 @@ ALGORITHMS = {
     "clusterless_probe_mixture": (
         fit_clusterless_probe_mixture_encoding_model,
         predict_clusterless_probe_mixture_log_likelihood,
-        {"n_em_iterations": 2, "em_validation_blocks": 0},
+        # The ridge alone: these tests assert rates far above the cap inside the
+        # unvisited square, and the default smoothness prior for this
+        # environment shrinks that excess below the margins they assert.
+        {
+            "n_em_iterations": 2,
+            "em_validation_blocks": 0,
+            "log_rate_smoothness_length": None,
+        },
     ),
 }
 
@@ -495,6 +502,9 @@ def test_inner_validation_scores_the_capped_rates(hole_recording):
             recording["features"],
             recording["environment"],
             log_rate_prior_std=10.0,
+            # The ridge alone, so that the maps extrapolate far enough above
+            # their caps for the margin asserted below.
+            log_rate_smoothness_length=None,
             disable_progress_bar=True,
             **kwargs,
         )
