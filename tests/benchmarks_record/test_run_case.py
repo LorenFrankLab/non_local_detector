@@ -1,0 +1,286 @@
+import dataclasses
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from record import cases, run_case
+
+RUN_CASE = Path(run_case.__file__)
+SIMULATED = [case.name for case in cases.CASES if not case.in_record]
+
+IDENTITY = {
+    "kind": str,
+    "case": str,
+    "case_key": str,
+    "method_version": int,
+    "commit": str,
+    "commit_date": str,
+    "ref_kind": str,
+    "ref_name": str,
+    "host": str,
+    "device_kind": str,
+    "jax": str,
+    "numpy": str,
+    "python": str,
+    "x64": bool,
+    "xla_flags": str,
+    "run_started": str,
+}
+NONE = type(None)
+RUN = {
+    "repetition": int,
+    "process_kind": str,
+    "exit_status": str,
+    "error": (str, NONE),
+    "runner_sha256": str,
+    "recording_sha256": str,
+    "package_path": str,
+    "fit_first_s": float,
+    "predict_first_s": float,
+    "predict_repeat_s": float,
+    "em_first_s": (float, NONE),
+    "fit_host_peak_bytes": int,
+    "predict_host_peak_bytes": int,
+    "fit_device_peak_bytes": (int, NONE),
+    "predict_device_peak_bytes": (int, NONE),
+    "heldout_log_likelihood_per_s": float,
+    "position_error_cm": float,
+    "nonlocal_probability_share": (float, NONE),
+    "invariants": dict,
+    "invariants_ok": bool,
+    "saved_output": str,
+    "steps": (list, NONE),
+    "steps_combined": list,
+}
+# Null in an instrumented row: its purpose is the steps.
+MEASURED = {
+    "fit_first_s",
+    "predict_first_s",
+    "predict_repeat_s",
+    "em_first_s",
+    "fit_host_peak_bytes",
+    "predict_host_peak_bytes",
+    "fit_device_peak_bytes",
+    "predict_device_peak_bytes",
+    "heldout_log_likelihood_per_s",
+    "position_error_cm",
+    "nonlocal_probability_share",
+    "invariants",
+    "invariants_ok",
+    "saved_output",
+}
+
+
+def _environment(**extra):
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key != "JAX_COMPILATION_CACHE_DIR"
+    }
+    environment.update(JAX_PLATFORMS="cpu", **extra)
+    return environment
+
+
+def _run(case, output, *options, environment=None):
+    return subprocess.run(
+        [
+            sys.executable,
+            str(RUN_CASE),
+            "--case",
+            case,
+            "--repetition",
+            "0",
+            "--output",
+            str(output),
+            *options,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=600,
+        env=environment or _environment(),
+        check=False,
+    )
+
+
+def _row(output, process_kind):
+    lines = (output / f"{process_kind}-r0.json").read_text().splitlines()
+    assert len(lines) == 1
+    return json.loads(lines[0])
+
+
+@pytest.fixture(scope="module", params=SIMULATED)
+def simulated_rows(request, tmp_path_factory):
+    """Plain and instrumented rows of one simulated case, each its own process."""
+    output = tmp_path_factory.mktemp(request.param.replace("/", "-"))
+    explicit = ["--commit", "0" * 40, "--commit-date", "2026-12-14T16:02:11-08:00"]
+    plain = _run(request.param, output, "--ref-name", "main", *explicit)
+    instrumented = _run(request.param, output, "--instrumented")
+    for process in (plain, instrumented):
+        assert process.returncode == 0, process.stdout[-3000:] + process.stderr[-3000:]
+    return request.param, _row(output, "plain"), _row(output, "instrumented")
+
+
+def _check_types(row, expected):
+    for field, kind in expected.items():
+        assert field in row, field
+        assert isinstance(row[field], kind), (field, row[field])
+        assert not (kind in (int, float) and isinstance(row[field], bool)), field
+
+
+def test_plain_row_has_every_field(simulated_rows):
+    name, plain, _ = simulated_rows
+    _check_types(plain, {**IDENTITY, **RUN})
+    assert plain["case"] == name
+    assert plain["case_key"] == cases.case_key(cases.find(name))
+    assert plain["kind"] == "run"
+    assert plain["process_kind"] == "plain"
+    assert plain["exit_status"] == "ok"
+    assert plain["error"] is None
+    assert plain["device_kind"] == "cpu"
+    assert plain["fit_device_peak_bytes"] is None
+    assert plain["em_first_s"] is None
+    assert plain["steps"] is None
+    assert plain["steps_combined"] == []
+    assert plain["invariants_ok"] is True
+    assert set(plain["invariants"]) == {
+        "rows_sum_to_one_max_deviation",
+        "state_probabilities_in_range",
+        "nan_outside_off_track",
+        "inf_count",
+    }
+    assert np.isfinite(plain["position_error_cm"])
+    assert 0.0 <= plain["nonlocal_probability_share"] <= 1.0
+    assert plain["predict_first_s"] > 0
+    assert plain["fit_host_peak_bytes"] > 0
+
+
+def test_caller_supplied_identity_is_used(simulated_rows):
+    _, plain, instrumented = simulated_rows
+    assert plain["commit"] == "0" * 40
+    assert plain["commit_date"] == "2026-12-14T16:02:11-08:00"
+    assert (plain["ref_kind"], plain["ref_name"]) == ("main", "main")
+    # Without them the runner asks git about the imported package.
+    assert re.fullmatch(r"[0-9a-f]{40}", instrumented["commit"])
+    assert re.fullmatch(
+        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", instrumented["commit_date"]
+    )
+    assert instrumented["ref_kind"] in {"main", "branch"}
+
+
+def test_saved_arrays(simulated_rows):
+    _, plain, _ = simulated_rows
+    with np.load(plain["saved_output"]) as saved:
+        assert set(saved.files) == {
+            "state_probabilities",
+            "posterior_rows",
+            "posterior_row_index",
+        }
+        n_time, n_states = saved["state_probabilities"].shape
+        assert n_states == 4
+        np.testing.assert_array_equal(saved["posterior_row_index"], np.arange(n_time))
+        assert saved["posterior_rows"].shape[0] == n_time
+
+
+def test_instrumented_row_has_steps_and_no_measurements(simulated_rows):
+    _, plain, instrumented = simulated_rows
+    _check_types(
+        instrumented,
+        {**IDENTITY, **{k: v for k, v in RUN.items() if k not in MEASURED}},
+    )
+    assert instrumented["process_kind"] == "instrumented"
+    assert instrumented["exit_status"] == "ok"
+    assert all(instrumented[field] is None for field in MEASURED)
+    assert instrumented["steps_combined"] == []
+    steps = {step["name"]: step for step in instrumented["steps"]}
+    for step in instrumented["steps"]:
+        assert set(step) == {"name", "seconds", "compile_seconds", "compile_count"}
+        assert 0.0 <= step["compile_seconds"] <= step["seconds"] + 1e-9
+    assert {
+        "fit",
+        "fit/encoding_fit",
+        "predict",
+        "predict/decode/filter_smoother/likelihood",
+        "predict/decode/filter_smoother/filter",
+        "predict/decode/filter_smoother/smoother",
+    } <= set(steps)
+    # The first calls compile.
+    assert steps["predict"]["compile_count"] > 0
+    assert plain["recording_sha256"] == instrumented["recording_sha256"]
+
+
+def test_a_failing_case_still_writes_a_row(tmp_path):
+    case = cases.Case(
+        name="simulated/failing",
+        model_class="NonLocalSortedSpikesDetector",
+        algorithm="no_such_algorithm",
+        recording="simulated_sorted",
+        recording_path=None,
+        device="cpu",
+        in_record=False,
+    )
+    status = run_case.run(case, 0, tmp_path, "plain")
+    assert status != 0
+    row = _row(tmp_path, "plain")
+    assert row["exit_status"] == "error"
+    assert "no_such_algorithm" in row["error"]
+    assert "\n" not in row["error"]
+    assert row["case_key"] == cases.case_key(case)
+    assert row["fit_first_s"] is None
+    assert row["steps_combined"] == []
+    _check_types(row, IDENTITY)
+
+
+def test_a_persistent_compile_cache_is_refused(tmp_path):
+    process = _run(
+        SIMULATED[0],
+        tmp_path,
+        environment=_environment(JAX_COMPILATION_CACHE_DIR=str(tmp_path / "cache")),
+    )
+    assert process.returncode != 0
+    row = _row(tmp_path, "plain")
+    assert row["exit_status"] == "error"
+    assert "JAX_COMPILATION_CACHE_DIR" in row["error"]
+    assert row["fit_first_s"] is None
+
+
+def test_list_prints_every_case_with_its_key(capsys):
+    assert run_case.main(["--list"]) == 0
+    out = capsys.readouterr().out
+    for case in cases.CASES:
+        assert re.search(
+            rf"^{cases.case_key(case)}\s+{re.escape(case.name)}\b", out, re.MULTILINE
+        )
+
+
+@pytest.mark.slow
+# The runner measures the package as a user runs it; warnings are the
+# package's to report (EM convergence, missing noise covariances, ...).
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize(
+    "case", [case for case in cases.CASES if case.in_record], ids=lambda c: c.name
+)
+def test_every_record_case_runs_on_simulated_data(case, tmp_path):
+    simulated = dataclasses.replace(
+        case,
+        recording=(
+            "simulated_sorted"
+            if "Sorted" in case.model_class
+            else "simulated_clusterless"
+        ),
+        recording_path=None,
+        device="cpu",
+        cpu_cores=None,
+    )
+    for process_kind in run_case.PROCESS_KINDS:
+        status = run_case.run(simulated, 0, tmp_path, process_kind)
+        row = _row(tmp_path, process_kind)
+        assert status == 0, row["error"]
+        assert row["steps_combined"] == []
+        if process_kind == "plain":
+            assert row["invariants_ok"] is True
+            assert row["heldout_log_likelihood_per_s"] is not None
