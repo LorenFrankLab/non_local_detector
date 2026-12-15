@@ -357,22 +357,29 @@ def test_branch_point_cannot_be_the_reference() -> None:
     assert comparison.previous_commit is None
 
 
-def test_no_reference_is_said_not_silent() -> None:
-    rows = point(A, {"fit_first_s": [1.0, 1.0]})
-    comparison = rules.compare_point(rows, A)
-    assert comparison.previous_commit is None
+def test_a_reference_with_no_main_rows_is_said_not_silent() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(B, {"fit_first_s": [1.0, 1.0]})
+    comparison = rules.compare_point(rows, B, reference_commit="e" * 40)
+    (note,) = comparison.not_compared
+    assert (note.kind, note.against_role) == ("no_baseline", "reference")
+    assert "eeeeeee" in note.reason
     assert comparison.reference_commit is None
 
 
 def test_instrumented_rows_do_not_enter_ranges() -> None:
     from tests.benchmarks_record.helpers import make_steps
 
+    # Were the instrumented row's 1.0 in B's range, it would touch A's and
+    # hide the flag.
+    instrumented = make_steps(B, [("likelihood", 1.0, 0.1)], commit_date=DATES[B])
+    instrumented["fit_first_s"] = 1.0
     rows = (
         point(A, {"fit_first_s": [1.0, 1.0]})
-        + point(B, {"fit_first_s": [1.0, 1.0]})
-        + [make_steps(B, [("likelihood", 1.0, 0.1)], commit_date=DATES[B])]
+        + point(B, {"fit_first_s": [2.0, 2.0]})
+        + [instrumented]
     )
-    assert rules.compare_point(rows, B).flags == []
+    (flag,) = rules.compare_point(rows, B).flags
+    assert (flag.measurement, flag.target_range) == ("fit_first_s", (2.0, 2.0))
 
 
 def test_parse_jsonl_skips_blank_lines() -> None:

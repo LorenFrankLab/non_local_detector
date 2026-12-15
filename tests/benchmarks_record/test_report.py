@@ -530,3 +530,9 @@ def test_a_changed_recording_is_noted_in_the_report_and_latest() -> None:
         B, {"fit_first_s": [1.0, 1.0]}, recording_sha256="1" * 64
     )
     assert rules.compare_point(same, B, reference_commit=A).notes == []
+
+
+def test_no_previous_point_or_reference_is_said_not_silent() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]})
+    text = report.render_report(rules.compare_point(rows, A), rows)
+    assert "Previous main point: none. Reference: none." in text
