@@ -206,3 +206,36 @@ def test_sampled_rows_of_a_large_posterior():
         | set(range(n_rows - 2048, n_rows))
         | set(range(0, n_rows, step))
     )
+
+
+def _error_with(distances):
+    distances = np.asarray(distances, dtype=float)
+    summed = np.zeros((len(distances), len(distances)))
+    summed[np.arange(len(distances)), np.arange(len(distances))] = 1.0
+    positions = distances[:, None]  # bin i at the distance itself
+    return scores.position_error(
+        summed,
+        positions,
+        np.zeros((len(distances), 1)),
+        np.full(len(distances), 5.0),
+        4.0,
+    )
+
+
+def test_pooled_position_error_is_the_median_of_the_pooled_bins():
+    first, second = _error_with([1.0, 2.0, 3.0]), _error_with([10.0])
+    assert (first.median_cm, second.median_cm) == (2.0, 10.0)
+    pooled = scores.pooled_position_error([first, second])
+    # Pooled bins 1, 2, 3, 10: median 2.5; the mean of medians would be 6.
+    assert pooled.median_cm == pytest.approx(2.5)
+    assert pooled.n_excluded == first.n_excluded + second.n_excluded
+    np.testing.assert_array_equal(pooled.distances, [1.0, 2.0, 3.0, 10.0])
+
+
+def test_pooled_position_error_without_scored_bins_is_nan():
+    empty = scores.position_error(
+        np.zeros((2, 1)), np.zeros((1, 1)), np.zeros((2, 1)), [5.0, 5.0], 4.0
+    )
+    pooled = scores.pooled_position_error([empty, empty])
+    assert np.isnan(pooled.median_cm)
+    assert pooled.n_excluded == 4

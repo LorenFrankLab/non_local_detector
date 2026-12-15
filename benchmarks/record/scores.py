@@ -5,7 +5,8 @@
 - Position error: the posterior summed over the states that carry position
   content (for a non-local detector, the two non-local states), renormalized
   over position in each bin; the median distance between its most probable
-  position and the animal over the bins where the animal runs. The caller
+  position and the animal over the bins where the animal runs, pooled over
+  several decodes by ``pooled_position_error``. The caller
   chooses the distance (along the track on a track graph), so this module
   needs nothing from the package.
 - Invariants: posterior and state-probability rows sum to one, state
@@ -46,11 +47,14 @@ class PositionError:
         Running bins with a known animal position left out because the
         summed states carry no probability (zero or non-finite total), so
         their renormalized posterior is undefined.
+    distances : NDArray, shape (n_scored,)
+        The distance in each scored bin, in time order.
     """
 
     median_cm: float
     scored: NDArray[np.bool_]
     n_excluded: int
+    distances: NDArray[np.float64]
 
 
 def position_posterior(
@@ -164,11 +168,39 @@ def position_error(
     scored = candidates & np.isfinite(mass) & (mass > 0)
     n_excluded = int(np.count_nonzero(candidates & ~scored))
     if not scored.any():
-        return PositionError(float("nan"), scored, n_excluded)
+        return PositionError(float("nan"), scored, n_excluded, np.zeros(0))
     rows = summed[scored]
     most_probable = np.argmax(np.where(np.isnan(rows), -np.inf, rows), axis=1)
-    distances = distance(positions[most_probable], animal_position[scored])
-    return PositionError(float(np.median(distances)), scored, n_excluded)
+    distances = np.asarray(
+        distance(positions[most_probable], animal_position[scored]), dtype=np.float64
+    )
+    return PositionError(float(np.median(distances)), scored, n_excluded, distances)
+
+
+def pooled_position_error(errors: Sequence[PositionError]) -> PositionError:
+    """Pool the position errors of several decodes into one.
+
+    The median is over every scored bin of every decode, not a mean of the
+    decodes' medians.
+
+    Parameters
+    ----------
+    errors : sequence of PositionError
+        One per decode, in time order.
+
+    Returns
+    -------
+    error : PositionError
+        ``scored`` and ``distances`` concatenated, ``n_excluded`` summed;
+        the median is NaN when no bin is scored.
+    """
+    distances = np.concatenate([e.distances for e in errors])
+    return PositionError(
+        float(np.median(distances)) if len(distances) else float("nan"),
+        np.concatenate([e.scored for e in errors]),
+        sum(e.n_excluded for e in errors),
+        distances,
+    )
 
 
 def probability_share(
