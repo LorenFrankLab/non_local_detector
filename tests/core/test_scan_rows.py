@@ -72,6 +72,31 @@ def test_matches_lax_scan_in_64_bit_mode(reverse, x64):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [1, 7, 8, 16, 17], ids=lambda n: f"{n}-rows")
+def test_init_takes_the_dtype_of_the_carry(n_rows, reverse, x64):
+    """A float32 start for a float64 carry, with and without leftover rows."""
+    values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
+    init = jnp.ones(N_BINS, jnp.float32)
+
+    def step(state, row):
+        state = 0.5 * state + row
+        return state, state.sum()
+
+    expected = jax.lax.scan(
+        step,
+        init.astype(jnp.float64),
+        values,
+        reverse=reverse,
+        unroll=core._HMM_SCAN_UNROLL,
+    )
+    actual = core._scan_rows(step, init, values, reverse=reverse)
+
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == jnp.float64
+        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("n_rows", [9, 16, 17], ids=lambda n: f"{n}-rows")
 def test_inputs_of_different_lengths_are_refused(n_rows, reverse):
     """A shorter input raises, as in ``lax.scan``, instead of reusing its rows."""

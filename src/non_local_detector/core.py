@@ -718,8 +718,7 @@ def _scan_rows(
     """
     unroll = _HMM_SCAN_UNROLL
     n_rows = _scan_length(xs)
-    n_trips, n_leftover = divmod(n_rows, unroll)
-    if n_leftover == 0 or n_trips == 0:
+    if n_rows == 0:
         return jax.lax.scan(step, init, xs, reverse=reverse, unroll=unroll)
 
     tree_map = jax.tree_util.tree_map
@@ -728,6 +727,9 @@ def _scan_rows(
         lambda carry, xs: step(carry, tree_map(lambda x: x[0], xs)), init, xs
     )
     carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), init, carry_type)
+    n_trips, n_leftover = divmod(n_rows, unroll)
+    if n_leftover == 0 or n_trips == 0:
+        return jax.lax.scan(step, carry, xs, reverse=reverse, unroll=unroll)
     outputs = tree_map(lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type)
 
     def run_rows(carry: Any, outputs: Any, start: Any, n: int) -> tuple[Any, Any]:
