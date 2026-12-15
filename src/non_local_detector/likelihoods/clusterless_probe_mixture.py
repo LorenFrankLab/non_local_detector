@@ -1848,7 +1848,7 @@ class _BatchParameters(NamedTuple):
 def _batch_parameters(
     mixtures: Sequence[ProbeMarkMixture],
     n_components: int,
-    n_channels: int | None = None,
+    n_channels: int,
 ) -> _BatchParameters:
     """Stack one batch's mixtures on the device (call inside ``_float64_context()``).
 
@@ -1858,16 +1858,14 @@ def _batch_parameters(
         Mixtures of one ``_batch_signature``.
     n_components : int
         Component count each mixture is padded to.
-    n_channels : int, optional
-        Channel count each mixture is padded to; by default the largest
-        among the mixtures.
+    n_channels : int
+        Channel count each mixture is padded to, at least the largest among
+        the mixtures.
 
     Returns
     -------
     parameters : _BatchParameters
     """
-    if n_channels is None:
-        n_channels = max(m.n_channels for m in mixtures)
     local_width = mixtures[0].local_width
     rank = mixtures[0].basis_rank
     padding = {
@@ -3744,6 +3742,8 @@ class _ElectrodeBatch(NamedTuple):
     """
 
     fit_indices: tuple[int, ...]  # the electrodes' positions in the run's fitted list
+    # Channels of the batch's marks and parameters: its widest mixture's
+    n_channels: int
     # (n_electrodes, n_components) int32 rate map of each component, 0 for
     # padding components; n_components is the batch's padded count
     columns: jax.Array
@@ -3774,10 +3774,16 @@ class _DeviceMixtures(NamedTuple):
 
 
 def _shared_channel_count(mixture: ProbeMarkMixture) -> int:
-    """Channel count that mixtures on local supports with similar counts share.
+    """Channel-count bucket of a mixture: its own count rounded up to a power of two.
 
-    The mixture's own rounded up to a power of two, so at most half is
-    padding. A mixture whose components span every channel keeps its own.
+    Mixtures on local supports in one bucket share a batch
+    (``_batch_signature``), which is padded only to its widest mixture to
+    save device memory (``_EMRun._start_batches``). The position-free
+    responsibilities run one electrode at a time and have no batch, so
+    they pad to the bucket itself, at most half of it padding. A mixture
+    whose components span every channel keeps its own count:
+    ``_batch_parameters`` gives it no channel mask, and the full-rank
+    densities take every channel as real.
     """
     if mixture.all_full_support:
         return mixture.n_channels
@@ -3790,7 +3796,7 @@ def _batch_signature(mixture: ProbeMarkMixture) -> tuple[Any, ...]:
     Their component counts are padded to one of a few sizes
     (``padded_tile_count``). On local supports their channel counts may
     differ within a power of two (``_shared_channel_count``): the batch has
-    the channels of its largest mixture (``_batch_parameters``).
+    the channels of its widest mixture (``_ElectrodeBatch.n_channels``).
     """
     return (
         padded_tile_count(mixture.n_components),
@@ -4185,12 +4191,12 @@ class _EMRun:
         groups: dict[tuple[Any, ...], list[int]] = {}
         for fit_idx, mixture in enumerate(self.fitted):
             groups.setdefault(_batch_signature(mixture), []).append(fit_idx)
-        # Each electrode's marks have its batch's channels.
-        n_channels = [0] * len(self.fitted)
-        for fit_indices in groups.values():
-            widest = max(self.fitted[i].n_channels for i in fit_indices)
-            for fit_idx in fit_indices:
-                n_channels[fit_idx] = widest
+        # Each batch's marks and parameters have its widest mixture's channels.
+        widest = {
+            signature: max(self.fitted[i].n_channels for i in fit_indices)
+            for signature, fit_indices in groups.items()
+        }
+        n_channels = [widest[_batch_signature(mixture)] for mixture in self.fitted]
         uploads = [
             _spike_batch(
                 [
@@ -4260,13 +4266,14 @@ class _EMRun:
                         )
                     ]
         self.batches = []
-        for fit_indices, variance_floor in zip(
-            groups.values(), variance_floors, strict=True
+        for (signature, fit_indices), variance_floor in zip(
+            groups.items(), variance_floors, strict=True
         ):
             first = self.fitted[fit_indices[0]]
             self.batches.append(
                 _ElectrodeBatch(
                     fit_indices=tuple(fit_indices),
+                    n_channels=widest[signature],
                     columns=_batch_columns(
                         offsets[fit_indices],
                         [self.fitted[i].n_components for i in fit_indices],
@@ -4279,7 +4286,7 @@ class _EMRun:
                     validation=(
                         _spike_batch(
                             [validation_spikes[i] for i in fit_indices],
-                            n_channels[fit_indices[0]],
+                            widest[signature],
                         )
                         if validation_spikes is not None
                         and any(validation_spikes[i] is not None for i in fit_indices)
@@ -4426,6 +4433,7 @@ class _EMRun:
                     _batch_parameters(
                         [self.fitted[i] for i in batch.fit_indices],
                         batch.columns.shape[1],
+                        batch.n_channels,
                     )
                     for batch in self.batches
                 ]

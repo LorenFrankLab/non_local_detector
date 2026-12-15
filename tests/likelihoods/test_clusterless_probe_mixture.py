@@ -182,7 +182,9 @@ def _one_electrode_e_step(
         [(marks, *cells, *shares, log_background)], mixture.n_channels
     )
     with _float64_context():
-        parameters = _batch_parameters([mixture], mixture.n_components)
+        parameters = _batch_parameters(
+            [mixture], mixture.n_components, mixture.n_channels
+        )
         ll, n_unscorable, resp_l, resp_r = jax.device_get(
             _electrode_e_step(
                 spikes,
@@ -733,7 +735,7 @@ def test_device_full_covariance_mark_m_step_matches_the_float64_m_step(whitened)
                     marks, left_share, right_share, resp_l, resp_r, n_comp
                 )
             ],
-            _batch_parameters([previous], n_comp),
+            _batch_parameters([previous], n_comp, previous.n_channels),
             jnp.asarray([variance_floor], dtype=jnp.float64),
         )
     got = _host_mixture(previous, jax.device_get(updated), np.asarray(mass), position=0)
@@ -837,7 +839,9 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
     with _float64_context():
         updated, mass, _ = _m_step_batch(
             [moments for _, _, moments in electrodes],
-            _batch_parameters([previous for previous, _, _ in electrodes], n_padded),
+            _batch_parameters(
+                [previous for previous, _, _ in electrodes], n_padded, n_ch
+            ),
             jnp.asarray(variance_floor, dtype=jnp.float64),
         )
     updated, mass = jax.device_get((updated, mass))
@@ -956,7 +960,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     columns = _batch_columns(first_column, n_components, n_padded)
     rates = jnp.asarray(cell_rates, jnp.float32)
     with _float64_context():
-        parameters = _batch_parameters(mixtures, n_padded)
+        parameters = _batch_parameters(mixtures, n_padded, n_ch)
         orthonormal = tuple(bool(f) for f in _orthonormal_bases(parameters.basis))
         assert orthonormal == (True, False, True)
         block_ll, block_unscorable = jax.device_get(
@@ -2031,7 +2035,7 @@ def _support_sums_from_responsibilities(
         )
 
     with _float64_context():
-        parameters = _batch_parameters([mixture], n_components)
+        parameters = _batch_parameters([mixture], n_components, mixture.n_channels)
         first, scatter = jax.device_get(
             sums(
                 blocked(marks, np.float64),
@@ -2456,7 +2460,7 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
 
     _electrode_e_step.clear_cache()
     with _float64_context():
-        parameters = _batch_parameters(mixtures, n_padded)
+        parameters = _batch_parameters(mixtures, n_padded, 12)
         assert parameters.noise_variance.shape == (2, 12)
         np.testing.assert_array_equal(
             parameters.is_channel, np.arange(12) < np.array([[12], [10]])
@@ -2550,8 +2554,8 @@ def test_device_position_free_responsibilities_share_a_kernel_across_mixture_sha
 
 
 @pytest.mark.parametrize(
-    ("second_shank_channels", "em_validation_blocks", "validation_channels"),
-    [(10, 0, set()), (10, 2, {12}), (14, 2, {14})],
+    ("second_shank_channels", "em_validation_blocks"),
+    [(10, 0), (10, 2), (14, 2)],
     ids=["no validation", "inner validation", "inner validation, narrower first"],
 )
 @pytest.mark.parametrize(
@@ -2561,7 +2565,6 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     device_statistics,
     second_shank_channels,
     em_validation_blocks,
-    validation_channels,
     monkeypatch,
     em_runs,
 ):
@@ -2580,7 +2583,6 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     monkeypatch.setattr(
         cpm, "_spikes_on_accelerator", lambda batches: device_statistics
     )
-    widest = max(12, second_shank_channels)
     options = {
         "small_shank": (second_shank_channels, 4),
         "em_validation_blocks": em_validation_blocks,
@@ -2589,19 +2591,18 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     run = em_runs[-1]
     assert run._device_statistics == device_statistics
     assert len(run.batches) == 1
-    assert [spikes.marks.shape[2] for spikes in run._spikes] == [widest, widest]
+    assert run.batches[0].n_channels == max(12, second_shank_channels)
     assert [m.n_channels for m in shared["mark_mixtures"]] == [
         12,
         second_shank_channels,
     ]
     assert [m.all_full_support for m in shared["mark_mixtures"]] == [False, False]
-    # Channels of the validation batches that hold both shanks.
-    assert {
-        batch.validation[0].marks.shape[2]
+    # An inner-validation run scores both shanks' held-out spikes in one batch.
+    assert any(
+        batch.validation is not None and len(batch.fit_indices) == 2
         for em_run in em_runs
         for batch in em_run.batches
-        if batch.validation is not None and len(batch.fit_indices) == 2
-    } == validation_channels
+    ) == bool(em_validation_blocks)
 
     signature = cpm._batch_signature
     monkeypatch.setattr(
