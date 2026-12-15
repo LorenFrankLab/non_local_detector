@@ -5,8 +5,26 @@ import jax
 import pytest
 from record import recordings, stages
 
-from non_local_detector import Environment, NonLocalSortedSpikesDetector
+from non_local_detector import (
+    Environment,
+    NonLocalSortedSpikesDetector,
+    checkpointed_inference,
+    core,
+)
 from non_local_detector.exceptions import NumericalWarning
+from non_local_detector.models import _em, _results, base
+
+# Owners of the patched attributes: the detector's classes, the Environment
+# and the modules whose functions the profiler wraps.
+PATCHED_OWNERS = (
+    *NonLocalSortedSpikesDetector.__mro__,
+    Environment,
+    base,
+    core,
+    checkpointed_inference,
+    _em,
+    _results,
+)
 
 
 @pytest.fixture(scope="module")
@@ -26,8 +44,13 @@ def profiled(session):
     fit, decode, environment = session
     profiler = stages.StageProfiler(jax, True, None)
     detector_class = NonLocalSortedSpikesDetector
-    originals = dict(vars(detector_class))
+    originals = [dict(vars(owner)) for owner in PATCHED_OWNERS]
     with stages.instrumented(profiler, detector_class):
+        n_patched = sum(
+            vars(owner).get(name) is not value
+            for owner, saved in zip(PATCHED_OWNERS, originals, strict=True)
+            for name, value in saved.items()
+        )
         model = detector_class(environments=Environment(**environment))
         model.fit(**fit)
         replaced_during_profiling = model._replaced_log_likelihood()
@@ -42,11 +65,14 @@ def profiled(session):
                 max_iter=1,
                 estimate_encoding_model=True,
             )
-    restored = all(
-        vars(detector_class).get(name) is value for name, value in originals.items()
-    )
+    unrestored = [
+        f"{getattr(owner, '__name__', owner)}.{name}"
+        for owner, saved in zip(PATCHED_OWNERS, originals, strict=True)
+        for name, value in saved.items()
+        if vars(owner).get(name) is not value
+    ]
     paths = {re.sub(r"\[\d+\]", "", r["path"]) for r in profiler.records}
-    return profiler, paths, replaced_during_profiling, restored
+    return profiler, paths, replaced_during_profiling, (n_patched, unrestored)
 
 
 def test_profiling_keeps_the_package_decode_path(profiled):
@@ -57,9 +83,10 @@ def test_profiling_keeps_the_package_decode_path(profiled):
     assert replaced is None
 
 
-def test_profiling_restores_the_detector(profiled):
-    _, _, _, restored = profiled
-    assert restored
+def test_profiling_restores_every_patched_attribute(profiled):
+    _, _, _, (n_patched, unrestored) = profiled
+    assert n_patched > 20  # the owners checked are the ones patched
+    assert unrestored == []
 
 
 def test_predict_steps_are_found(profiled):

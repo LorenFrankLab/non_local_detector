@@ -1,5 +1,9 @@
 import dataclasses
+import os
 import re
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 from record import cases, recordings
@@ -28,11 +32,24 @@ def test_case_key_changes_when_any_field_changes(case, field):
     assert cases.case_key(changed) != cases.case_key(case)
 
 
-def test_case_key_does_not_depend_on_list_order():
-    forward = {case.name: cases.case_key(case) for case in cases.CASES}
-    backward = {case.name: cases.case_key(case) for case in reversed(cases.CASES)}
-    assert forward == backward
-    assert all(re.fullmatch(r"[0-9a-f]{12}", key) for key in forward.values())
+def test_case_key_is_the_same_in_another_process():
+    # Rows from different processes, hosts and days must share a case's key,
+    # so the key cannot depend on per-process state such as string hashing.
+    script = (
+        "import sys; sys.path.insert(0, sys.argv[1]); from record import cases; "
+        "print('\\n'.join(cases.case_key(case) for case in cases.CASES))"
+    )
+    keys = [cases.case_key(case) for case in cases.CASES]
+    for seed in ("1", "2"):
+        other = subprocess.run(
+            [sys.executable, "-c", script, str(Path(cases.__file__).parents[1])],
+            capture_output=True,
+            text=True,
+            check=True,
+            env={**os.environ, "PYTHONHASHSEED": seed},
+        )
+        assert other.stdout.split() == keys
+    assert all(re.fullmatch(r"[0-9a-f]{12}", key) for key in keys)
 
 
 def test_case_names_and_keys_are_unique():
