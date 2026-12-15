@@ -2493,6 +2493,25 @@ class PreparedRateMapBasis:
         beta = np.asarray(coefficients, dtype=np.float64)
         return float(np.sum(beta * (beta @ self.penalty_matrix)))
 
+    def map_coefficient_penalties(self, coefficients: np.ndarray) -> np.ndarray:
+        """Each map's coefficient penalty, as the fit subtracts it.
+
+        Parameters
+        ----------
+        coefficients : np.ndarray, shape (n_maps, n_coefficients)
+            Coefficients of each map.
+
+        Returns
+        -------
+        penalties : np.ndarray, shape (n_maps,)
+            float64 terms of ``coefficient_penalty``, which they sum to up
+            to rounding.
+        """
+        beta = np.asarray(coefficients, dtype=np.float64)
+        if self.penalty_matrix is None:
+            return cast(np.ndarray, self.l2_penalty * np.sum(beta[:, 1:] ** 2, axis=1))
+        return cast(np.ndarray, np.sum(beta * (beta @ self.penalty_matrix), axis=1))
+
 
 def prepare_rate_map_basis(
     environment: Environment,

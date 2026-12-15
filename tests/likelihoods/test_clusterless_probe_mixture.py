@@ -157,6 +157,47 @@ def _make_overlapping_marks_recording(seed: int = 3):
     return env, time, position, [t_all[order]], [m_all[order]]
 
 
+def _make_two_electrode_recording(
+    separations=(30.0, 18.0), duration: float = 75.0, seed: int = 0
+):
+    """Two 4-channel electrodes on one trajectory, each with two units.
+
+    The units of each electrode have opposite place fields and marks whose
+    means are ``separations`` apart (noise SD 10), so the electrodes' EM
+    runs converge at different speeds.
+    """
+    rng = np.random.default_rng(seed)
+    fs = 100.0
+    time = np.arange(int(duration * fs)) / fs
+    position = (50.0 + 45.0 * np.sin(2.0 * np.pi * time / 8.0))[:, None]
+    rates = 0.2 + 30.0 * np.exp(
+        -0.5 * ((position - np.array([[20.0, 80.0]])) / 7.0) ** 2
+    )
+    spike_times, marks = [], []
+    for separation in separations:
+        mark_means = np.array([[0.0, 0.0, 0.0, 0.0], [separation, 0.0, 0.0, 0.0]])
+        times_list, marks_list = [], []
+        for unit in range(2):
+            counts = rng.poisson(rates[:, unit] / fs)
+            times_list.append(
+                np.clip(
+                    np.repeat(time, counts)
+                    + rng.uniform(-0.5 / fs, 0.5 / fs, counts.sum()),
+                    time[0],
+                    time[-1],
+                )
+            )
+            marks_list.append(
+                mark_means[unit] + rng.normal(0.0, 10.0, size=(counts.sum(), 4))
+            )
+        t_all = np.concatenate(times_list)
+        order = np.argsort(t_all)
+        spike_times.append(t_all[order])
+        marks.append(np.concatenate(marks_list)[order])
+    env = Environment(place_bin_size=5.0).fit_place_grid(position)
+    return env, time, position, spike_times, marks
+
+
 def _one_electrode_e_step(
     mixture, cell_log_rates, marks, cells, shares, log_background
 ):
@@ -3076,6 +3117,110 @@ class TestNestedLimitAndJointEM:
         # Cycles stop at 20 map evaluations (a cycle uses at most 3), plus
         # the final full-convergence step.
         assert 20 <= accelerated["em_diagnostics"]["n_map_evaluations"] <= 23
+
+    def test_squarem_steps_each_electrode_as_if_fit_alone(self):
+        """Electrodes are independent in the likelihood, so with per-electrode
+        SQUAREM step lengths each electrode of a two-electrode fit follows the
+        trajectory of a fit of that electrode alone (the other given no
+        spikes): the same step lengths and fallbacks, mixtures, rate maps and
+        held-out log likelihood. The electrodes' step lengths differ, so a
+        step length shared by both would fail this."""
+        env, time, pos, spikes, marks = _make_two_electrode_recording()
+        split = 6000
+        t_cut = time[split]
+        tr_spikes = [s[s < t_cut] for s in spikes]
+        tr_marks = [m[s < t_cut] for s, m in zip(spikes, marks, strict=True)]
+        te_spikes = [s[s >= t_cut] for s in spikes]
+        te_marks = [m[s >= t_cut] for s, m in zip(spikes, marks, strict=True)]
+        reference = fit_mark_references(tr_marks, kernel_scale=1.0)
+        te_edges = time_edges_from_centers(time[split:])
+
+        def fit(electrodes):
+            return fit_clusterless_probe_mixture_encoding_model(
+                time[:split],
+                pos[:split],
+                [s if e in electrodes else s[:0] for e, s in enumerate(tr_spikes)],
+                [m if e in electrodes else m[:0] for e, m in enumerate(tr_marks)],
+                env,
+                n_mark_components=3,
+                n_em_iterations=12,
+                em_validation_blocks=1,
+                em_acceleration="squarem",
+                disable_progress_bar=True,
+            )
+
+        def held_out_log_likelihood(model, electrode):
+            def own(values):
+                return [v if e == electrode else None for e, v in enumerate(values)]
+
+            electrode_model = {
+                **model,
+                "mark_mixtures": own(model["mark_mixtures"]),
+                "rate_coefficients": own(model["rate_coefficients"]),
+                "log_rate_maps": own(model["log_rate_maps"]),
+                "rate_caps": own(model["rate_caps"]),
+                "summed_ground_process_intensity": np.exp(
+                    model["log_rate_maps"][electrode]
+                ).sum(axis=1),
+                "mean_rates": np.where(
+                    np.arange(2) == electrode, model["mean_rates"], 0.0
+                ).astype(np.float32),
+            }
+            log_likelihood = predict_clusterless_probe_mixture_log_likelihood(
+                time[split:],
+                pos[split:],
+                [s if e == electrode else s[:0] for e, s in enumerate(te_spikes)],
+                [m if e == electrode else m[:0] for e, m in enumerate(te_marks)],
+                time_edges=te_edges,
+                mark_reference=reference,
+                is_local=True,
+                **electrode_model,
+            )
+            return float(np.sum(np.asarray(log_likelihood), dtype=np.float64))
+
+        joint = fit({0, 1})
+        steplengths = joint["em_diagnostics"]["squarem_steplengths"]
+        # Clearly different step lengths: no shared step length fits both.
+        assert np.max(np.abs(np.subtract(*steplengths))) > 0.5
+        # A fit alone has half the rate maps, so its float32 rate-map
+        # products have other shapes, which may round differently: bitwise
+        # equal on Apple silicon, an A100 and x86 with JAX 0.9 and 0.6.2; on
+        # x86 with JAX 0.12.1, step lengths 7.3e-5 relative, mixtures 4.2e-6
+        # of the largest, log rate maps 3.0e-5 and held-out 6.3e-8 relative.
+        for electrode in (0, 1):
+            with pytest.warns(DataQualityWarning, match="no effective encoding"):
+                alone = fit({electrode})
+            diagnostics = alone["em_diagnostics"]
+            assert (
+                diagnostics["n_map_evaluations"]
+                == (joint["em_diagnostics"]["n_map_evaluations"])
+            )
+            np.testing.assert_allclose(
+                steplengths[electrode],
+                diagnostics["squarem_steplengths"][electrode],
+                rtol=5e-4,
+            )
+            assert diagnostics["squarem_steplengths"][1 - electrode] == []
+            assert (
+                joint["em_diagnostics"]["squarem_fallbacks"][electrode]
+                == diagnostics["squarem_fallbacks"][electrode]
+            )
+            _assert_mixtures_match(
+                joint["mark_mixtures"][electrode],
+                alone["mark_mixtures"][electrode],
+                of_largest=3e-5,
+            )
+            np.testing.assert_allclose(
+                joint["log_rate_maps"][electrode],
+                alone["log_rate_maps"][electrode],
+                rtol=0,
+                atol=1e-4,
+            )
+            np.testing.assert_allclose(
+                held_out_log_likelihood(joint, electrode),
+                held_out_log_likelihood(alone, electrode),
+                rtol=1e-6,
+            )
 
     def test_em_validation_runs_limits_inner_validation_fits(self):
         rec = _make_dense_probe_recording(
