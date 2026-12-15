@@ -48,8 +48,10 @@ RUN = {
     "predict_repeat_s": float,
     "em_first_s": (float, NONE),
     "fit_host_peak_bytes": int,
+    "em_host_peak_bytes": (int, NONE),
     "predict_host_peak_bytes": int,
     "fit_device_peak_bytes": (int, NONE),
+    "em_device_peak_bytes": (int, NONE),
     "predict_device_peak_bytes": (int, NONE),
     "heldout_log_likelihood_per_s": float,
     "position_error_cm": float,
@@ -68,8 +70,10 @@ MEASURED = {
     "predict_repeat_s",
     "em_first_s",
     "fit_host_peak_bytes",
+    "em_host_peak_bytes",
     "predict_host_peak_bytes",
     "fit_device_peak_bytes",
+    "em_device_peak_bytes",
     "predict_device_peak_bytes",
     "heldout_log_likelihood_per_s",
     "position_error_cm",
@@ -149,6 +153,8 @@ def test_plain_row_has_every_field(simulated_rows):
     assert plain["device_kind"] == "cpu"
     assert plain["fit_device_peak_bytes"] is None
     assert plain["em_first_s"] is None
+    assert plain["em_host_peak_bytes"] is None
+    assert plain["em_device_peak_bytes"] is None
     assert plain["steps"] is None
     assert plain["steps_combined"] == []
     assert plain["invariants_ok"] is True
@@ -294,10 +300,18 @@ def test_every_record_case_runs_on_simulated_data(case, tmp_path):
             no_posterior = case.inference == "checkpointed_compact"
             assert (row["position_error_cm"] is None) == no_posterior
             assert (row["position_error_excluded_bins"] is None) == no_posterior
+            em = case.em_iterations is not None
+            # An EM case's first call is estimate_parameters: no fit before it.
+            for phase in ("first_s", "host_peak_bytes"):
+                assert (row[f"fit_{phase}"] is None) == em, phase
+                assert (row[f"em_{phase}"] is None) == (not em), phase
+            assert row["fit_device_peak_bytes"] is None  # CPU
+            assert row["em_device_peak_bytes"] is None
         elif case.em_iterations is not None:
-            # EM at its defaults does not refit the encoding model.
             names = {step["name"] for step in row["steps"]}
-            assert "estimate_parameters" in names
+            assert "estimate_parameters/fit" in names
+            assert "fit" not in names
+            # EM at its defaults does not refit the encoding model.
             assert not any("encoding_m_step" in name for name in names)
 
 

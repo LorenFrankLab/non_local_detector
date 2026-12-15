@@ -71,8 +71,10 @@ _MEASUREMENTS = (
     "predict_repeat_s",
     "em_first_s",
     "fit_host_peak_bytes",
+    "em_host_peak_bytes",
     "predict_host_peak_bytes",
     "fit_device_peak_bytes",
+    "em_device_peak_bytes",
     "predict_device_peak_bytes",
     "heldout_log_likelihood_per_s",
     "position_error_cm",
@@ -421,22 +423,25 @@ def measure(
             stack.enter_context(stages.attributing_compiles(profiler))
             stack.enter_context(stages.instrumented(profiler, model_class))
 
-        _, seconds, host, peak = _timed(
-            lambda: model.fit(**fit_kwargs), host_peak, device
-        )
-        if not instrumented:
-            row.update(
-                fit_first_s=seconds,
-                fit_host_peak_bytes=host,
-                fit_device_peak_bytes=peak,
+        if case.em_iterations is None:
+            _, seconds, host, peak = _timed(
+                lambda: model.fit(**fit_kwargs), host_peak, device
             )
-        if case.em_iterations is not None:
+            if not instrumented:
+                row.update(
+                    fit_first_s=seconds,
+                    fit_host_peak_bytes=host,
+                    fit_device_peak_bytes=peak,
+                )
+        else:
+            # estimate_parameters fits the detector itself; a fit before it
+            # would compile that fit and EM would no longer be a first call.
             em_kwargs = {
                 key: value
                 for key, value in fit_kwargs.items()
                 if key != "transition_representation"
             }
-            _, seconds, _, _ = _timed(
+            _, seconds, host, peak = _timed(
                 lambda: model.estimate_parameters(
                     **em_kwargs,
                     time_edges=edges[fit_rows.start : fit_rows.stop + 1],
@@ -446,7 +451,11 @@ def measure(
                 device,
             )
             if not instrumented:
-                row["em_first_s"] = seconds
+                row.update(
+                    em_first_s=seconds,
+                    em_host_peak_bytes=host,
+                    em_device_peak_bytes=peak,
+                )
         result, seconds, host, peak = _timed(
             lambda: predict(decode_rows), host_peak, device
         )
