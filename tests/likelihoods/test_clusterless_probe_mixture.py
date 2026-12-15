@@ -1987,6 +1987,100 @@ def test_merged_tiles_initial_mixture_factors_padded_supports():
     assert np.all(mixture.basis_variances >= 1.0)
 
 
+def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
+    monkeypatch,
+):
+    """The tiles of a shank split the electrode's mark components by their
+    spikes, so their initial fits have different component counts. On an
+    accelerator every tile's fit is compiled for the electrode's count, so
+    tiles with the same number of contacts share one compiled fit, and the
+    merged initial mixture changes only by rounding."""
+    import jax
+
+    from non_local_detector.likelihoods import clusterless_mark_glm
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _initialize_probe_mixture,
+    )
+
+    variational_fit = clusterless_mark_glm._fit_variational_mixture
+    fits = []
+
+    def spy(*args, **kwargs):
+        fits.append((args[0].shape[1], int(args[7]), kwargs["n_components"]))
+        return variational_fit(*args, **kwargs)
+
+    monkeypatch.setattr(clusterless_mark_glm, "_fit_variational_mixture", spy)
+    rec = _make_dense_probe_recording(n_channels=32, n_units=4, duration=12.0, seed=2)
+    marks = rec["spike_waveform_features"][0]
+
+    def initial_mixture():
+        fits.clear()
+        mixture = _initialize_probe_mixture(
+            marks,
+            np.ones(len(marks)),
+            contact_positions=rec["contact_positions"][0],
+            noise_covariance=None,
+            neighborhood_radius=45.0,
+            max_local_channels=None,
+            covariance_rank=3,
+            n_mark_components=6,
+            mark_weight_concentration=None,
+            mark_reg_covar=1.0,
+            mark_fit_max_spikes=20_000,
+            mark_max_iter=100,
+            mark_tol=1e-4,
+            mark_random_state=0,
+        )
+        return mixture, list(fits)
+
+    # On the CPU each tile's fit is compiled for its own component count.
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    own_count, own_count_fits = initial_mixture()
+    tile_sizes = {n_contacts for n_contacts, _, _ in own_count_fits}
+    assert all(fitted == compiled for _, fitted, compiled in own_count_fits)
+    assert len(set(own_count_fits)) > len(tile_sizes)
+
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    variational_fit.clear_cache()
+    shared_count, shared_count_fits = initial_mixture()
+    assert shared_count_fits == [
+        (n_contacts, fitted, 6) for n_contacts, fitted, _ in own_count_fits
+    ]
+    assert variational_fit._cache_size() == len(tile_sizes)
+
+    np.testing.assert_array_equal(
+        shared_count.support_indices, own_count.support_indices
+    )
+    np.testing.assert_array_equal(shared_count.support_mask, own_count.support_mask)
+    # Measured max|diff| on a CPU: 6e-17 (weights), 7e-15 (means up to 105),
+    # 2e-13 (variances up to 10); on an A100 6e-17, 1e-14 and 6e-14. The
+    # noise variances and background means are equal.
+    for name, atol in (
+        ("weights", 1e-12),
+        ("means", 1e-9),
+        ("basis_variances", 1e-9),
+        ("noise_variance", 1e-9),
+        ("background_mean", 1e-9),
+    ):
+        np.testing.assert_allclose(
+            getattr(shared_count, name),
+            getattr(own_count, name),
+            rtol=0,
+            atol=atol,
+            err_msg=name,
+        )
+    # A factor's direction is arbitrary where the component's variances equal
+    # the noise's (on an A100 one component's factors differ), so the factors
+    # are compared through the component densities they give at the marks.
+    # Measured max relative difference: 4e-15 on a CPU, 3e-15 on an A100.
+    np.testing.assert_allclose(
+        shared_count.log_component_density(marks),
+        own_count.log_component_density(marks),
+        rtol=1e-9,
+        atol=0,
+    )
+
+
 def _support_sums_from_responsibilities(
     marks, left_share, right_share, resp_left, resp_right, mixture, n_components, block
 ):
