@@ -52,6 +52,43 @@ that commit. Alternatively, put the old `src/` first on `PYTHONPATH` and run
 the current script; scripts that inspect the package handle older function
 names.
 
+## The benchmark record
+
+`benchmarks/record/` measures a fixed list of cases, so results can be
+compared across commits: the package's models and likelihoods on three real
+recordings, plus variations (CPU, 2-D, chunked, compact, EM, decoder).
+`record/run_case.py` measures one case once and writes one JSON row to
+`<output>/<plain|instrumented>-r<repetition>.json`; a plain run also saves the
+decode's state probabilities and sampled posterior rows next to it (`.npz`).
+
+```bash
+uv run python benchmarks/record/run_case.py --list
+uv run python benchmarks/record/run_case.py \
+    --case simulated/sorted_spikes_kde --repetition 0 --output results/sorted
+uv run python benchmarks/record/run_case.py --instrumented \
+    --case simulated/sorted_spikes_kde --repetition 0 --output results/sorted
+```
+
+- A plain run times the first `fit`, `estimate_parameters` (EM cases) and
+  `predict` with compilation, then a repeated `predict`; it records host and
+  device peaks, checks the decode's invariants and scores the held-out last
+  fifth of the bins, which the fit never sees (log-likelihood per second,
+  median position error while running, non-local probability share).
+- `--instrumented` times each internal step instead (`record/stages.py`, the
+  same profiler `profile_em.py` uses) and leaves the headline numbers empty.
+- Run every repetition in its own process. A persistent compile cache
+  (`JAX_COMPILATION_CACHE_DIR`) is refused, BLAS threads default to 4 and
+  device preallocation is off.
+- To measure another commit, put its `src/` first on `PYTHONPATH` and pass
+  `--commit`, `--commit-date` (as `git log -1 --format=%cI` prints it) and
+  `--ref-name`; without them the runner asks git about the imported package.
+- The real cases read their recordings from `/cumulus/edeno/` and run on a GPU
+  except the `cpu/` ones. The `simulated/` cases run on CPU in seconds and are
+  not part of the record.
+- `--list` shows each case's `case_key`, a hash of its settings: changing a
+  case's settings gives it a new key, so rows measured under different settings
+  are never compared.
+
 ## Scripts
 
 | Script | Measures | Typical use |
@@ -59,7 +96,7 @@ names.
 | `compare_model_formats.py` | For a fitted detector pickle: file size and median save and load times as a pickle and in the `save_model` format, `read_model_summary` time, and with `--predict-inputs` (a pickled dict of `predict` arguments) the largest posterior difference between the two loaded detectors. | `python benchmarks/compare_model_formats.py detector.pkl --predict-inputs inputs.pkl` |
 | `compare_prediction_modes.py` | One fit and prediction of a simulated 2-D recording: fit time, compile and warm prediction time, peak host RSS and device memory, saved state probabilities and actual output dtypes. Modes are `dense`, `chunked` (`n_chunks`), checkpointed `compact`, and benchmark-only `reference64` HMM inference with fixed float32 observations. `--algorithm` selects a likelihood and `--rate-spread` gives units different spike rates. Works on older checkouts via `PYTHONPATH` and refuses modes they lack. | One configuration per process: `--family --mode --duration --arena --bin-size` |
 | `benchmark_em.py` | EM parameter estimation (`estimate_parameters`) on the same simulated session: first and warm wall time, iterations, marginal log-likelihoods, peak host RSS and device memory. EM uses the dense filter/smoother. | `--family --duration --bin-size --max-iter [--algorithm]` |
-| `profile_em.py` | Splits EM (`estimate_parameters`) into nested stages: the internal fit (environment and all-pairs distances, transitions, encoding fit), each E-step's likelihood and filter/smoother (dense, or the checkpointed driver with `--transition-representation`), and the encoding and discrete M-steps. Records inclusive and exclusive seconds, XLA compiles attributed to the triggering stage, and device/host peak increases, for a compiling run, an uninstrumented warm run and an instrumented warm run. Runs on a real recording `.npz` (linearized track or `--environment 2d`) or the simulated session; `--xprof-dir` traces one warm iteration with stage annotations, `--cprofile` lists host hot spots. | `--recording FILE --duration --bin-size --max-iter`, or `--simulated {sorted,clusterless}` |
+| `profile_em.py` | Splits EM (`estimate_parameters`) into nested stages: the internal fit (environment and all-pairs distances, transitions, encoding fit), each E-step's likelihood and filter/smoother (its filter and smoother passes; dense, or the checkpointed driver with `--transition-representation`), the encoding and discrete M-steps, and the conversion of results. The profiler lives in `record/stages.py`. Records inclusive and exclusive seconds, XLA compiles attributed to the triggering stage, and device/host peak increases, for a compiling run, an uninstrumented warm run and an instrumented warm run. Runs on a real recording `.npz` (linearized track or `--environment 2d`) or the simulated session; `--xprof-dir` traces one warm iteration with stage annotations, `--cprofile` lists host hot spots. | `--recording FILE --duration --bin-size --max-iter`, or `--simulated {sorted,clusterless}` |
 | `profile_checkpointed_prediction.py` | Splits one warm checkpointed compact prediction into stages: local, non-local and no-spike likelihoods (forward pass and replay), forward/backward kernels, checkpoint I/O and the remainder. Uses the `compare_prediction_modes.py` workload. | Finding bottlenecks: `--family --duration --bin-size` |
 | `profile_compilations.py` | XLA compilations during a first checkpointed compact prediction of the same workload, by function (count and seconds), then warm prediction time; saves state probabilities for comparison between source trees. `--algorithm` selects a likelihood. | Compile-time changes: `--family --algorithm --encoding-duration` |
 | `benchmark_checkpoint_scan_steps.py` | Per-step cost of the jitted forward/backward chunk kernels with the restricted structured transition operator of the same detector workload, plus fusions and cuBLAS calls launched per step. `--xprof-dir` traces one warm chunk of each. | Transition-operator changes: `--chunk-size --bin-size` |
