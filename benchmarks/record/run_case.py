@@ -498,7 +498,7 @@ def measure(
                 for key, value in fit_kwargs.items()
                 if key != "transition_representation"
             }
-            _, seconds, host, peak = _timed(
+            em_result, seconds, host, peak = _timed(
                 lambda: model.estimate_parameters(
                     **em_kwargs,
                     time_edges=edges[fit_rows.start : fit_rows.stop + 1],
@@ -507,6 +507,8 @@ def measure(
                 host_peak,
                 device,
             )
+            # Released so it does not count in the predict peak.
+            del em_result
             if not instrumented:
                 row.update(
                     em_first_s=seconds,

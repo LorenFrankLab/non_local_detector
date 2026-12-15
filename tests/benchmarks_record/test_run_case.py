@@ -1,4 +1,5 @@
 import dataclasses
+import gc
 import json
 import os
 import re
@@ -6,6 +7,7 @@ import subprocess
 import sys
 import time
 import types
+import weakref
 from pathlib import Path
 
 import numpy as np
@@ -410,6 +412,41 @@ def test_every_record_case_runs_on_simulated_data(case, tmp_path):
             assert "fit" not in names
             # EM at its defaults does not refit the encoding model.
             assert not any("encoding_m_step" in name for name in names)
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_the_em_result_is_released_before_predict(tmp_path, monkeypatch):
+    """Otherwise it would count in ``predict_host_peak_bytes``."""
+    case = dataclasses.replace(
+        cases.find("em/sorted_spikes_kde"),
+        recording="simulated_sorted",
+        recording_path=None,
+        device="cpu",
+        cpu_cores=None,
+    )
+    results = []
+    timed = run_case._timed
+
+    def keep_a_reference(call, host_peak, device):
+        out = timed(call, host_peak, device)
+        results.append(weakref.ref(out[0]))
+        return out
+
+    alive_at_predict = []
+    predict = non_local_detector.NonLocalSortedSpikesDetector.predict
+
+    def checked_predict(self, *args, **kwargs):
+        gc.collect()
+        alive_at_predict.append(results[0]() is not None)
+        return predict(self, *args, **kwargs)
+
+    monkeypatch.setattr(run_case, "_timed", keep_a_reference)
+    monkeypatch.setattr(
+        non_local_detector.NonLocalSortedSpikesDetector, "predict", checked_predict
+    )
+    run_case.measure(case, tmp_path, "plain-r0", False, {})
+    assert alive_at_predict
+    assert not any(alive_at_predict)
 
 
 def test_undefined_scores_are_nan_and_excluded_bins_counted():
