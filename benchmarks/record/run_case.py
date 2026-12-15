@@ -609,7 +609,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         case = cases.find(args.case)
     except KeyError as error:
-        parser.error(str(error))
+        parser.error(error.args[0])
     return run(
         case,
         args.repetition,
