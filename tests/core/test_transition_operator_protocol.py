@@ -12,6 +12,7 @@ from non_local_detector.core import (
     TransitionProducts,
     _check_operator_rows,
     _CovariateTransition,
+    _smoother_covariate_dependent_impl,
     _StationaryTransition,
     row_slice_aware,
 )
@@ -60,13 +61,11 @@ def test_operators_satisfy_the_protocol(name):
     assert isinstance(operator, TransitionProducts)
 
 
-@pytest.mark.parametrize("name", ["stationary", "covariate", "block"])
+@pytest.mark.parametrize("name", ["stationary", "block"])
 def test_default_backward_and_pairs_is_backward_and_pair_products(name):
     """Operators without a fused form inherit the unfused pair of products."""
     operator = OPERATORS[name]()
-    weight = None if name == "stationary" else jnp.full((2, 2), 0.5)
-    if name == "block":
-        weight = jnp.ones((1, 1))
+    weight = None if name == "stationary" else jnp.ones((1, 1))
     n_bins = int(operator.forward(jnp.ones(N_BINS), weight).shape[0])
     rng = np.random.default_rng(4)
     values = jnp.asarray(rng.random(n_bins, dtype=np.float32))
@@ -78,6 +77,60 @@ def test_default_backward_and_pairs_is_backward_and_pair_products(name):
     np.testing.assert_array_equal(
         pairs, operator.pair_products(filtered, values, weight)
     )
+
+
+@pytest.mark.parametrize("backend", ["cpu", "gpu"])
+def test_covariate_backward_and_pairs_shares_the_backward_product(backend, monkeypatch):
+    """The fused form returns ``backward`` itself and the same pair terms.
+
+    The pair terms come from the backward product, ``f @ (C @ r)`` per state
+    pair instead of ``(f @ C) @ r``, so they match to rounding, in the form
+    each backend is given.
+    """
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    operator = OPERATORS["covariate"]()
+    rng = np.random.default_rng(4)
+    weight = jnp.asarray(rng.random((2, 2), dtype=np.float32))
+    values = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
+    filtered = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
+
+    backward, pairs = operator.backward_and_pairs(values, filtered, weight)
+
+    np.testing.assert_array_equal(backward, operator.backward(values, weight))
+    np.testing.assert_allclose(
+        pairs, operator.pair_products(filtered, values, weight), rtol=1e-6
+    )
+    # The pair terms are the step's joint mass split by discrete state pair.
+    np.testing.assert_allclose(
+        pairs.sum(), filtered @ operator.backward(values, weight), rtol=1e-6
+    )
+
+
+@pytest.mark.parametrize("backend", ["cpu", "gpu"])
+def test_covariate_pair_statistics_hold_no_term_per_state_pair_and_bin(
+    backend, monkeypatch
+):
+    """With many discrete states, the smoother's workspace stays below one
+    value per (source state, bin, target state)."""
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    n_time, n_bins, n_states = 8, 1024, 64
+    workspace = (
+        jax.jit(
+            lambda *args: _smoother_covariate_dependent_impl(
+                *args, pair_statistics=True
+            )
+        )
+        .lower(
+            jax.ShapeDtypeStruct((n_time, n_states, n_states), jnp.float32),
+            jax.ShapeDtypeStruct((n_bins, n_bins), jnp.float32),
+            jax.ShapeDtypeStruct((n_bins,), jnp.int32),
+            jax.ShapeDtypeStruct((n_time, n_bins), jnp.float32),
+        )
+        .compile()
+        .memory_analysis()
+        .temp_size_in_bytes
+    )
+    assert workspace < n_states * n_bins * n_states * 4
 
 
 @jax.tree_util.register_pytree_node_class

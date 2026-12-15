@@ -1137,6 +1137,12 @@ def _require_weight(weight: jax.Array | None) -> jax.Array:
     return weight
 
 
+# Most discrete states for which an accelerator sums the covariate transition
+# statistics as a reduction instead of a matrix product (see
+# ``_CovariateTransition.backward_and_pairs``).
+_PAIR_SUM_MAX_STATES = 32
+
+
 @jax.tree_util.register_pytree_node_class
 class _CovariateTransition(TransitionOperator):
     """Joint transition ``T[i, j] = C[i, j] * D_t[s_i, s_j]``, never built.
@@ -1207,6 +1213,44 @@ class _CovariateTransition(TransitionOperator):
         return _require_weight(weight) * jnp.matmul(
             per_source, (self.one_hot * ratio).T, precision=precision
         )
+
+    def backward_and_pairs(
+        self, values: jax.Array, filtered: jax.Array, weight: jax.Array | None
+    ) -> tuple[jax.Array, jax.Array]:
+        """``backward(values)`` and ``pair_products(filtered, values)`` together.
+
+        Both read ``C @ (values * (s == l))``, the continuous transition into
+        each discrete state ``l``, so the two cost one product with ``C``.
+
+        Returns
+        -------
+        backward : jax.Array, shape (n_state_bins,)
+        pairs : jax.Array, shape (n_states, n_states)
+        """
+        weight = _require_weight(weight)
+        per_target = jnp.matmul(
+            self.continuous,
+            (self.one_hot * values).T,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        backward = jnp.sum(weight[self.state_ind, :] * per_target, axis=1)
+        # ``(one_hot * filtered) @ per_target``. On an accelerator with few
+        # states, a second matrix product per step costs more than the same
+        # sums as a reduction over each source state's bins. The reduction
+        # has a term per (source state, bin, target state), which a CPU holds
+        # in memory and which outgrows the product as states are added.
+        n_states = self.one_hot.shape[0]
+        if jax.default_backend() != "cpu" and n_states <= _PAIR_SUM_MAX_STATES:
+            sums = jnp.sum(
+                self.one_hot[:, :, None] * (filtered[:, None] * per_target), axis=1
+            )
+        else:
+            sums = jnp.matmul(
+                self.one_hot * filtered,
+                per_target,
+                precision=jax.lax.Precision.HIGHEST,
+            )
+        return backward, weight * sums
 
     def log(self) -> _LogCovariateTransition:
         """Log-domain twin for Viterbi."""
