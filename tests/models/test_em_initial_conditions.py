@@ -120,6 +120,11 @@ def test_every_em_path_leaves_the_initial_conditions_as_fit_set_them(
     np.testing.assert_allclose(initial.sum(dtype=np.float64), 1.0, rtol=1e-6)
 
 
+# By the last iterations the transitions into the non-local states are so near
+# zero that the passes move to float64, which EM reports.
+@pytest.mark.filterwarnings(
+    "ignore:EM iteration \\d+. the estimated discrete transitions"
+)
 def test_non_local_states_stay_reachable_at_the_start_of_a_decode(recording):
     """After a long EM every state can still start a decode, so the posterior
     given a non-local state is defined from the first bin of any window.

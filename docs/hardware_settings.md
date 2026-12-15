@@ -290,9 +290,20 @@ transition at zero does not do it while another route remains. The default
 transition prior of the ContFrag, NoSpikeContFrag and MultiEnvironment
 classes (`discrete_transition_concentration=1.1`) adds 0.1 to every expected
 transition count, which keeps every transition above about 0.1 divided by
-the number of time bins; the NonLocal detectors' default
-(`discrete_transition_concentration=1.0`) adds nothing, so their transitions
-can fall that far.
+the number of time bins. The NonLocal detectors' default
+(`discrete_transition_concentration=1.0`) adds nothing. Their No-Spike row
+is frozen by default (`frozen_discrete_transition_rows="no_spike"`), which
+keeps the way back out of that state open, so their passes change only once
+the transition from the random-walk state into No-Spike has fallen to about
+1e-27 and the routes through the other states have closed.
+
+That happens when EM is run far past its default tolerance on data in which
+a non-local state never occurs: each iteration then shrinks the transitions
+into that state by orders of magnitude. When an M-step does move a float32
+model's passes to float64, `estimate_parameters` warns with a
+`NumericalWarning` naming the iteration, because the passes' arrays double
+from the next E-step on while dense EM's memory warning and structured EM's
+default `chunk_size` were sized for float32 when the fit began.
 
 ## Where the numbers come from
 

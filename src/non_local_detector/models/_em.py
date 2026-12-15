@@ -55,6 +55,7 @@ from non_local_detector.models._checkpointed import (
 from non_local_detector.models._input_validation import (
     _normalize_return_outputs,
 )
+from non_local_detector.models._pass_precision import pass_dtype
 from non_local_detector.models._results import convert_results_to_xarray
 from non_local_detector.result_store import DEFAULT_MAX_READ_BYTES
 from non_local_detector.time_edges import (
@@ -590,6 +591,8 @@ class _EMState:
 
     Attributes
     ----------
+    pass_dtype : np.dtype
+        Working dtype of the passes under the current transitions.
     marginal_log_likelihoods : list of float
         Each in-loop E-step's marginal log-likelihood.
     objectives : list of float
@@ -619,6 +622,7 @@ class _EMState:
         Iterations (1-based) whose objective decreased.
     """
 
+    pass_dtype: np.dtype[Any]
     marginal_log_likelihoods: list[float] = field(default_factory=list)
     objectives: list[float] = field(default_factory=list)
     previous_objectives: list[float] = field(default_factory=list)
@@ -1037,11 +1041,12 @@ class _EMMixin:
         # Without encoding refits the likelihood is the same in every E-step,
         # so structured EM keeps its rows where they fit.
         state = _EMState(
+            pass_dtype=self._em_pass_dtype(settings),
             kept_likelihoods=(
                 {}
                 if settings.checkpointed and not settings.estimate_encoding_model
                 else None
-            )
+            ),
         )
 
         try:
@@ -1066,6 +1071,8 @@ class _EMMixin:
                     log_prior_before,
                     log_prior_after,
                 )
+                if settings.estimate_discrete_transition:
+                    self._em_warn_if_passes_switch_to_float64(settings, state)
 
             if (
                 settings.estimate_discrete_transition
@@ -1668,6 +1675,50 @@ class _EMMixin:
         # against this E-step, both under this M-step's prior.
         state.previous_objectives.append(marginal_log_likelihood + log_prior_before)
         state.next_log_prior = log_prior_after
+
+    def _em_pass_dtype(  # type: ignore[misc]
+        self: "non_local_detector.models.base._DetectorBase",
+        settings: _EMSettings,
+    ) -> np.dtype[Any]:
+        """Working dtype of the passes under the current discrete transitions."""
+        if settings.interior_continuous_transition is None:
+            return self._pass_dtype(self.discrete_state_transitions_)
+        # Dense EM from counts already holds the interior matrix.
+        return pass_dtype(
+            settings.interior_continuous_transition,
+            self.discrete_state_transitions_,
+            cast("np.ndarray", settings.interior_state_ind),
+        )
+
+    def _em_warn_if_passes_switch_to_float64(  # type: ignore[misc]
+        self: "non_local_detector.models.base._DetectorBase",
+        settings: _EMSettings,
+        state: _EMState,
+    ) -> None:
+        """Warn when an M-step's transitions move the passes to float64.
+
+        The passes' time-by-state-bin arrays double from the next E-step on,
+        after EM's memory was sized for float32.
+        """
+        dtype = self._em_pass_dtype(settings)
+        if dtype != state.pass_dtype and dtype == np.float64:
+            remedy = (
+                "pass a smaller chunk_size"
+                if settings.checkpointed
+                else 'pass transition_representation="structured"'
+            )
+            warnings.warn(
+                f"EM iteration {state.n_iter}: the estimated discrete transitions "
+                "no longer return probability to every state bin within two "
+                "time bins, so the filter and smoother run in float64 from the "
+                "next E-step on and their time-by-state-bin arrays take twice "
+                f"the memory. If that runs out of memory, {remedy} to "
+                "estimate_parameters; a discrete_transition_concentration above "
+                "1 keeps the estimated transitions away from zero.",
+                NumericalWarning,
+                stacklevel=user_stacklevel(),
+            )
+        state.pass_dtype = dtype
 
     def _em_update_transition_covariance(  # type: ignore[misc]
         self: "non_local_detector.models.base._DetectorBase",

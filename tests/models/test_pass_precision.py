@@ -6,6 +6,8 @@ smallest number between visits. A replay that then favours that bin has to
 find the probability still there.
 """
 
+import warnings
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -13,17 +15,19 @@ import pytest
 
 from non_local_detector import (
     ContFragSortedSpikesClassifier,
+    Environment,
     MultiEnvironmentSortedSpikesClassifier,
     NonLocalSortedSpikesDetector,
     NoSpikeContFragSortedSpikesClassifier,
     SortedSpikesDecoder,
+    time_edges_from_centers,
 )
 from non_local_detector.checkpointed_inference import default_chunk_size
 from non_local_detector.core import accepts_row_slice, row_slice_aware
 from non_local_detector.discrete_state_transitions import (
     DiscreteNonStationaryDiagonal,
 )
-from non_local_detector.exceptions import ParameterWarning
+from non_local_detector.exceptions import NumericalWarning, ParameterWarning
 from non_local_detector.models._pass_precision import pass_dtype, working_precision
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from tests.models._detector_reference import forward_backward
@@ -302,3 +306,36 @@ def test_structured_em_default_chunk_counts_float64_passes(replay_recording):
     n_bins = int(decoder.state_space_.is_track_interior.sum())
     assert results.attrs["em_chunk_size"] == default_chunk_size(n_bins, np.float64)
     assert results.attrs["em_chunk_size"] < default_chunk_size(n_bins, np.float32)
+
+
+@pytest.mark.parametrize("representation", ["dense", "structured"])
+def test_em_warns_when_its_transitions_switch_the_passes_to_float64(representation):
+    """EM run far past the default tolerance on a recording without non-local
+    events empties the transitions into the non-local states, and says so at
+    the iteration whose passes are the last in float32.
+    """
+    _, position, spike_times, time, *_ = make_simulated_data(n_neurons=12, seed=0)
+    time = np.asarray(time)[:4_500]
+    detector = NonLocalSortedSpikesDetector(
+        environments=Environment(place_bin_size=5.0, position_range=((0.0, 175.0),)),
+        infer_track_interior=False,
+        sampling_frequency=1 / np.diff(time[:2]).item(),
+    )
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        detector.estimate_parameters(
+            time,
+            np.asarray(position)[:4_500],
+            [spikes[spikes <= time[-1]] for spikes in spike_times],
+            time_edges=time_edges_from_centers(time),
+            transition_representation=representation,
+            estimate_encoding_model=False,
+            max_iter=20,
+            tolerance=1e-12,
+        )
+    switches = [w for w in caught if "run in float64" in str(w.message)]
+    assert len(switches) == 1
+    assert issubclass(switches[0].category, NumericalWarning)
+    assert detector._pass_dtype(detector.discrete_state_transitions_) == np.float64
+    iteration = int(str(switches[0].message).split(":")[0].removeprefix("EM iteration"))
+    assert 1 < iteration <= detector.n_iter_
