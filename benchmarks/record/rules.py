@@ -1,0 +1,695 @@
+"""Comparability and flag rules for benchmark-record rows.
+
+Everything here is a pure function of rows (dictionaries read from the
+``rows/*.jsonl`` files of the record branch). Nothing reads a file, a device or
+the network, and nothing here decides an exit status: a flag is information.
+
+Terms
+-----
+point
+    All rows whose ``commit`` is the same. Only a point with
+    ``ref_kind == "main"`` can be a baseline.
+range
+    The smallest and largest value of one measurement over the ``"ok"`` plain
+    repetitions of one case at one point.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import statistics
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+Row = dict[str, Any]
+
+# Rows are comparable when they agree on all of these; anything else is refused.
+COMPARABILITY_FIELDS = (
+    "case",
+    "case_key",
+    "method_version",
+    "host",
+    "device_kind",
+    "jax",
+    "x64",
+)
+# A difference in one of these is answered by recording an earlier commit again.
+ENVIRONMENT_FIELDS = ("jax", "x64", "host", "device_kind")
+
+TIMING = ("fit_first_s", "predict_first_s", "em_first_s")
+HOST_MEMORY = ("fit_host_peak_bytes", "predict_host_peak_bytes")
+DEVICE_MEMORY = ("fit_device_peak_bytes", "predict_device_peak_bytes")
+HIGHER_IS_BETTER = ("heldout_log_likelihood_per_s",)
+LOWER_IS_BETTER_SCORES = ("position_error_cm",)
+RANGE_MEASUREMENTS = (
+    TIMING + HOST_MEMORY + DEVICE_MEMORY + HIGHER_IS_BETTER + LOWER_IS_BETTER_SCORES
+)
+MOVEMENT = ("state_probability_max_abs", "posterior_max_abs")
+INVARIANTS = "invariants_ok"
+# Printed beside a flag, never a reason for one.
+CONTEXT_MEASUREMENTS = ("predict_repeat_s", "nonlocal_probability_share")
+
+# The allocator reports whole blocks, so a smaller device-peak change is not real.
+DEVICE_BLOCK_BYTES = 128 * 2**20
+
+_FLOOR_FIELD = {
+    "state_probability_max_abs": "floor_state_probability_max_abs",
+    "posterior_max_abs": "floor_posterior_max_abs",
+}
+
+
+@dataclass(frozen=True)
+class Flag:
+    """One change worth a person's attention.
+
+    Parameters
+    ----------
+    case, measurement : str
+        What moved.
+    direction : {"worse", "better", "changed"}
+        ``"changed"`` is used where better or worse is not defined (output
+        movement) and for a failed invariant, which is reported as ``"worse"``.
+    commit : str
+        The point the flag is raised at.
+    against_commit : str or None
+        The baseline's commit; None for a failed invariant.
+    against_role : {"previous", "reference"} or None
+        Which baseline; None for a failed invariant.
+    target_range, baseline_range : tuple of float or None
+        ``(smallest, largest)`` over the ok repetitions of each side. For
+        movement, ``target_range`` is the single value.
+    floor : float or None
+        Movement only: the floor the value exceeded.
+    """
+
+    case: str
+    measurement: str
+    direction: str
+    commit: str
+    against_commit: str | None
+    against_role: str | None
+    target_range: tuple[float, float] | None = None
+    baseline_range: tuple[float, float] | None = None
+    floor: float | None = None
+
+
+@dataclass(frozen=True)
+class Acknowledged:
+    """A flag that a line of ``acknowledged.jsonl`` has accepted."""
+
+    flag: Flag
+    reason: str
+    date: str
+
+
+@dataclass(frozen=True)
+class NotCompared:
+    """Something that could not be compared, and why.
+
+    Parameters
+    ----------
+    kind : str
+        ``"refused"`` (rows not comparable), ``"too_few"`` (fewer than two ok
+        repetitions), ``"new"``, ``"missing"``, ``"one_sided"`` (a measurement
+        present on one side only), ``"stale_reference"`` (a movement row
+        against a reference that an acknowledgement has since moved) or
+        ``"no_baseline"``.
+    fields : list of str
+        For ``"refused"``, the fields that differ.
+    bridge_commit : str or None
+        For an environment difference, the commit to record again under the
+        new environment.
+    """
+
+    case: str
+    kind: str
+    reason: str
+    against_role: str | None = None
+    against_commit: str | None = None
+    measurement: str | None = None
+    fields: list[str] = field(default_factory=list)
+    bridge_commit: str | None = None
+
+
+@dataclass(frozen=True)
+class Point:
+    """All rows for one commit."""
+
+    commit: str
+    commit_date: str
+    ref_kind: str
+    ref_name: str
+    rows: list[Row]
+    order: tuple[datetime, str, str]
+
+
+@dataclass
+class Comparison:
+    """Everything known about one point after comparing it with its baselines."""
+
+    commit: str
+    commit_date: str
+    ref_kind: str
+    ref_name: str
+    previous_commit: str | None
+    reference_commit: str | None
+    cases: list[str]
+    flags: list[Flag] = field(default_factory=list)
+    acknowledged: list[Acknowledged] = field(default_factory=list)
+    not_compared: list[NotCompared] = field(default_factory=list)
+    failed_rows: list[Row] = field(default_factory=list)
+
+
+def parse_jsonl(text: str) -> list[Row]:
+    """Parse JSON lines, skipping blank lines.
+
+    Parameters
+    ----------
+    text : str
+        File content, one JSON object per line.
+
+    Returns
+    -------
+    list of dict
+    """
+    return [json.loads(line) for line in text.splitlines() if line.strip()]
+
+
+def short(commit: str) -> str:
+    """Return the first seven characters of a commit."""
+    return commit[:7]
+
+
+def same_commit(a: str, b: str) -> bool:
+    """Whether two commit strings name one commit, allowing a short prefix.
+
+    Parameters
+    ----------
+    a, b : str
+        Commit SHAs, either full or at least seven characters.
+    """
+    a, b = a.lower(), b.lower()
+    return min(len(a), len(b)) >= 7 and (a.startswith(b) or b.startswith(a))
+
+
+def differing_fields(a: Mapping[str, Any], b: Mapping[str, Any]) -> list[str]:
+    """Return the comparability fields on which two rows differ.
+
+    Parameters
+    ----------
+    a, b : mapping
+        Rows.
+
+    Returns
+    -------
+    list of str
+        In the order of ``COMPARABILITY_FIELDS``; empty when comparable.
+    """
+    return [f for f in COMPARABILITY_FIELDS if a.get(f) != b.get(f)]
+
+
+def _instant(text: str) -> datetime:
+    parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def build_points(rows: Iterable[Row]) -> list[Point]:
+    """Group rows into points, oldest first.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Run and movement rows.
+
+    Returns
+    -------
+    list of Point
+        Ordered by commit date, then by the first run time, then by commit.
+    """
+    by_commit: dict[str, list[Row]] = {}
+    for row in rows:
+        by_commit.setdefault(row["commit"], []).append(row)
+    points = []
+    for commit, group in by_commit.items():
+        first = min(group, key=lambda r: r["run_started"])
+        points.append(
+            Point(
+                commit=commit,
+                commit_date=group[0]["commit_date"],
+                ref_kind=group[0]["ref_kind"],
+                ref_name=group[0]["ref_name"],
+                rows=group,
+                order=(_instant(group[0]["commit_date"]), first["run_started"], commit),
+            )
+        )
+    return sorted(points, key=lambda p: p.order)
+
+
+def _is_ok_plain(row: Row) -> bool:
+    return (
+        row.get("kind") == "run"
+        and row.get("process_kind") == "plain"
+        and row.get("exit_status") == "ok"
+    )
+
+
+def values_of(rows: Iterable[Row], measurement: str) -> list[float]:
+    """Return a measurement's non-null, non-NaN values over rows.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Rows.
+    measurement : str
+        Field name.
+    """
+    out = []
+    for row in rows:
+        value = row.get(measurement)
+        if value is None or math.isnan(value):
+            continue
+        out.append(float(value))
+    return out
+
+
+def value_range(
+    rows: Iterable[Row], measurement: str
+) -> tuple[float, float, float] | None:
+    """Return ``(smallest, median, largest)`` of a measurement, or None if absent.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Rows, already restricted to the ones that count.
+    measurement : str
+        Field name.
+    """
+    values = values_of(rows, measurement)
+    if not values:
+        return None
+    return min(values), statistics.median(values), max(values)
+
+
+def _separation(
+    target: Sequence[float], baseline: Sequence[float]
+) -> tuple[str, float] | None:
+    """Return ``("above" | "below", gap)`` when the ranges do not overlap.
+
+    Ranges that touch at one value overlap and give None.
+    """
+    if min(target) > max(baseline):
+        return "above", min(target) - max(baseline)
+    if max(target) < min(baseline):
+        return "below", min(baseline) - max(target)
+    return None
+
+
+def _range_direction(measurement: str, side: str) -> str:
+    higher_is_better = measurement in HIGHER_IS_BETTER
+    if side == "above":
+        return "better" if higher_is_better else "worse"
+    return "worse" if higher_is_better else "better"
+
+
+def _group_key(row: Row) -> tuple[Any, ...]:
+    return tuple(row.get(f) for f in COMPARABILITY_FIELDS)
+
+
+def _latest_group(rows: list[Row]) -> list[Row]:
+    """Return the rows sharing the comparability key of the latest-started row."""
+    latest = max(rows, key=lambda r: r["run_started"])
+    key = _group_key(latest)
+    return [r for r in rows if _group_key(r) == key]
+
+
+def _find_point(points: Sequence[Point], commit: str) -> Point | None:
+    for point in points:
+        if same_commit(point.commit, commit):
+            return point
+    return None
+
+
+def _refusal(
+    case: str, role: str, baseline: Point, target_row: Row, baseline_row: Row
+) -> NotCompared:
+    fields = differing_fields(target_row, baseline_row)
+    detail = ", ".join(
+        f"{f} (this {target_row.get(f)!r}, baseline {baseline_row.get(f)!r})"
+        for f in fields
+    )
+    reason = f"not comparable with the {role} point {short(baseline.commit)}: {detail} differ"
+    bridge = None
+    if any(f in ENVIRONMENT_FIELDS for f in fields):
+        bridge = baseline.commit
+        reason += (
+            f"; record {short(baseline.commit)} again under the new environment "
+            "to bridge the gap"
+        )
+    return NotCompared(
+        case=case,
+        kind="refused",
+        reason=reason,
+        against_role=role,
+        against_commit=baseline.commit,
+        fields=fields,
+        bridge_commit=bridge,
+    )
+
+
+def _compare_ranges(
+    case: str,
+    target: Point,
+    target_ok: list[Row],
+    baseline: Point,
+    role: str,
+    measurements: Sequence[str],
+) -> tuple[list[Flag], list[NotCompared]]:
+    """Compare one case's range measurements with one baseline point."""
+    baseline_rows = [
+        r for r in baseline.rows if r.get("kind") == "run" and r["case"] == case
+    ]
+    if not baseline_rows:
+        note = NotCompared(
+            case,
+            "new",
+            f"not in the {role} point {short(baseline.commit)}",
+            role,
+            baseline.commit,
+        )
+        return [], [note]
+    key = _group_key(target_ok[0])
+    matching = [r for r in baseline_rows if _group_key(r) == key]
+    if not matching:
+        latest = _latest_group(baseline_rows)[0]
+        return [], [_refusal(case, role, baseline, target_ok[0], latest)]
+    baseline_ok = [r for r in matching if _is_ok_plain(r)]
+    if len(baseline_ok) < 2:
+        note = NotCompared(
+            case,
+            "too_few",
+            f"{len(baseline_ok)} ok repetition(s) at the {role} point "
+            f"{short(baseline.commit)}; two are needed",
+            role,
+            baseline.commit,
+        )
+        return [], [note]
+    flags: list[Flag] = []
+    notes: list[NotCompared] = []
+    for measurement in measurements:
+        mine = values_of(target_ok, measurement)
+        theirs = values_of(baseline_ok, measurement)
+        if not mine and not theirs:
+            continue
+        if not mine or not theirs:
+            notes.append(
+                NotCompared(
+                    case,
+                    "one_sided",
+                    f"{measurement} is recorded at only one of {short(target.commit)} "
+                    f"and the {role} point {short(baseline.commit)}",
+                    role,
+                    baseline.commit,
+                    measurement,
+                )
+            )
+            continue
+        separated = _separation(mine, theirs)
+        if separated is None:
+            continue
+        side, gap = separated
+        if measurement in DEVICE_MEMORY and gap < DEVICE_BLOCK_BYTES:
+            continue
+        flags.append(
+            Flag(
+                case=case,
+                measurement=measurement,
+                direction=_range_direction(measurement, side),
+                commit=target.commit,
+                against_commit=baseline.commit,
+                against_role=role,
+                target_range=(min(mine), max(mine)),
+                baseline_range=(min(theirs), max(theirs)),
+            )
+        )
+    return flags, notes
+
+
+def _acks_for(
+    acknowledged: Sequence[Mapping[str, Any]], case: str, measurement: str
+) -> list[Mapping[str, Any]]:
+    return [
+        a for a in acknowledged if a["case"] == case and a["measurement"] == measurement
+    ]
+
+
+def _effective_reference(
+    points: Sequence[Point],
+    reference: Point | None,
+    acknowledged: Sequence[Mapping[str, Any]],
+    case: str,
+    measurement: str,
+    target: Point,
+) -> Point | None:
+    """Return the reference for one case and measurement, after acknowledgements.
+
+    An acknowledgement moves the reference to the acknowledged commit when that
+    commit is a main point not later than the target.
+    """
+    best = reference
+    for ack in _acks_for(acknowledged, case, measurement):
+        point = _find_point(points, ack["commit"])
+        if point is None or point.ref_kind != "main" or point.order > target.order:
+            continue
+        if best is None or point.order > best.order:
+            best = point
+    return best
+
+
+def compare_point(
+    rows: Iterable[Row],
+    commit: str,
+    reference_commit: str | None = None,
+    acknowledged: Sequence[Mapping[str, Any]] = (),
+) -> Comparison:
+    """Compare one point with the previous ``main`` point and with the reference.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Every row of the record (all points), run and movement rows.
+    commit : str
+        The point to examine: a full SHA or a prefix of at least seven
+        characters.
+    reference_commit : str, optional
+        The reference from ``reference.json``. None means no reference
+        comparison is made.
+    acknowledged : sequence of dict
+        Lines of ``acknowledged.jsonl`` (``case``, ``measurement``,
+        ``commit``, ``reason``, ``date``). An acknowledgement of a flag at
+        ``commit`` moves that case and measurement's reference to it.
+
+    Returns
+    -------
+    Comparison
+        Flags (open), flags that an acknowledgement has accepted, what could
+        not be compared, and the failed or contaminated rows of the point.
+
+    Raises
+    ------
+    ValueError
+        If the record has no rows for ``commit``.
+
+    Notes
+    -----
+    The previous point is the latest ``main`` point ordered before this one by
+    commit date. A branch point is compared with ``main`` like any other but is
+    never chosen as previous or reference. Nothing is raised or returned that
+    should change a process exit status.
+    """
+    points = build_points(rows)
+    target = _find_point(points, commit)
+    if target is None:
+        msg = f"no rows for commit {commit}"
+        raise ValueError(msg)
+    main_points = [p for p in points if p.ref_kind == "main"]
+    previous = None
+    for p in main_points:
+        if p.order < target.order:
+            previous = p
+    reference = None
+    if reference_commit is not None:
+        reference = _find_point(main_points, reference_commit)
+
+    run_rows = [r for r in target.rows if r.get("kind") == "run"]
+    cases = sorted({r["case"] for r in run_rows})
+    comparison = Comparison(
+        commit=target.commit,
+        commit_date=target.commit_date,
+        ref_kind=target.ref_kind,
+        ref_name=target.ref_name,
+        previous_commit=previous.commit if previous else None,
+        reference_commit=reference.commit if reference else None,
+        cases=cases,
+    )
+    if reference_commit is not None and reference is None:
+        comparison.not_compared.append(
+            NotCompared(
+                "*",
+                "no_baseline",
+                f"reference {short(reference_commit)} has no rows on the main line",
+                "reference",
+            )
+        )
+
+    found: list[Flag] = []
+    for case in cases:
+        case_rows = [r for r in run_rows if r["case"] == case]
+        comparison.failed_rows.extend(
+            r for r in case_rows if r.get("exit_status") != "ok"
+        )
+        group = _latest_group(case_rows)
+        if any(
+            r.get("process_kind") == "plain" and r.get("invariants_ok") is False
+            for r in group
+        ):
+            found.append(Flag(case, INVARIANTS, "worse", target.commit, None, None))
+        target_ok = [r for r in group if _is_ok_plain(r)]
+        if len(target_ok) < 2:
+            comparison.not_compared.append(
+                NotCompared(
+                    case,
+                    "too_few",
+                    f"{len(target_ok)} ok repetition(s) at {short(target.commit)}; "
+                    "two are needed",
+                )
+            )
+            continue
+        if previous is not None:
+            flags, notes = _compare_ranges(
+                case, target, target_ok, previous, "previous", RANGE_MEASUREMENTS
+            )
+            found += flags
+            comparison.not_compared += notes
+        by_reference: dict[str, tuple[Point, list[str]]] = {}
+        for measurement in RANGE_MEASUREMENTS:
+            ref = _effective_reference(
+                points, reference, acknowledged, case, measurement, target
+            )
+            if ref is None or ref.order >= target.order:
+                continue
+            by_reference.setdefault(ref.commit, (ref, []))[1].append(measurement)
+        for ref, measurements in by_reference.values():
+            flags, notes = _compare_ranges(
+                case, target, target_ok, ref, "reference", measurements
+            )
+            found += flags
+            if ref.commit != (previous.commit if previous else None):
+                comparison.not_compared += notes
+
+    _movement_flags(points, target, reference, acknowledged, found, comparison)
+    _split_acknowledged(found, acknowledged, comparison)
+    _list_missing(previous, run_rows, comparison)
+    return comparison
+
+
+def _movement_flags(
+    points: Sequence[Point],
+    target: Point,
+    reference: Point | None,
+    acknowledged: Sequence[Mapping[str, Any]],
+    found: list[Flag],
+    comparison: Comparison,
+) -> None:
+    movement = [r for r in target.rows if r.get("kind") == "movement"]
+    stale: set[tuple[str, str]] = set()
+    for case in sorted({r["case"] for r in movement}):
+        for role in ("previous", "reference"):
+            rows = [
+                r for r in movement if r["case"] == case and r["against_role"] == role
+            ]
+            if not rows:
+                continue
+            row = max(rows, key=lambda r: r["run_started"])
+            for measurement in MOVEMENT:
+                if role == "reference":
+                    ref = _effective_reference(
+                        points, reference, acknowledged, case, measurement, target
+                    )
+                    if ref is None or ref.order >= target.order:
+                        continue
+                    if not same_commit(ref.commit, row["against_commit"]):
+                        if (case, ref.commit) not in stale:
+                            stale.add((case, ref.commit))
+                            comparison.not_compared.append(
+                                NotCompared(
+                                    case,
+                                    "stale_reference",
+                                    f"output movement was measured against "
+                                    f"{short(row['against_commit'])}, but the "
+                                    f"reference for {measurement} is now "
+                                    f"{short(ref.commit)}",
+                                    role,
+                                    row["against_commit"],
+                                    measurement,
+                                )
+                            )
+                        continue
+                value = float(row[measurement])
+                floor = float(row[_FLOOR_FIELD[measurement]])
+                if value > floor:
+                    found.append(
+                        Flag(
+                            case=case,
+                            measurement=measurement,
+                            direction="changed",
+                            commit=target.commit,
+                            against_commit=row["against_commit"],
+                            against_role=role,
+                            target_range=(value, value),
+                            floor=floor,
+                        )
+                    )
+
+
+def _split_acknowledged(
+    found: list[Flag],
+    acknowledged: Sequence[Mapping[str, Any]],
+    comparison: Comparison,
+) -> None:
+    for flag in found:
+        match = next(
+            (
+                a
+                for a in _acks_for(acknowledged, flag.case, flag.measurement)
+                if same_commit(a["commit"], flag.commit)
+            ),
+            None,
+        )
+        if match is None:
+            comparison.flags.append(flag)
+        else:
+            comparison.acknowledged.append(
+                Acknowledged(flag, match.get("reason", ""), match.get("date", ""))
+            )
+
+
+def _list_missing(
+    previous: Point | None, run_rows: list[Row], comparison: Comparison
+) -> None:
+    if previous is None:
+        return
+    here = {r["case"] for r in run_rows}
+    gone = sorted({r["case"] for r in previous.rows if r.get("kind") == "run"} - here)
+    for case in gone:
+        comparison.not_compared.append(
+            NotCompared(
+                case,
+                "missing",
+                f"in the previous point {short(previous.commit)} but not here",
+                "previous",
+                previous.commit,
+            )
+        )

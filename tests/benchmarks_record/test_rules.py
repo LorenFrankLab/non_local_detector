@@ -1,0 +1,384 @@
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from record import rules
+
+from tests.benchmarks_record.helpers import MIB, make_movement, make_reps
+
+A, B, C, D = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+DATES = {
+    A: "2026-01-01T00:00:00+00:00",
+    B: "2026-01-02T00:00:00+00:00",
+    C: "2026-01-03T00:00:00+00:00",
+    D: "2026-01-04T00:00:00+00:00",
+}
+
+
+def point(
+    commit: str, values: dict[str, list[float]], **fields: Any
+) -> list[dict[str, Any]]:
+    fields.setdefault("commit_date", DATES[commit])
+    return make_reps(commit, values, **fields)
+
+
+def flags_of(
+    rows: list[dict[str, Any]], commit: str, reference: str | None = None, **kw: Any
+) -> dict[tuple[str, str, str | None], rules.Flag]:
+    comparison = rules.compare_point(rows, commit, reference_commit=reference, **kw)
+    return {(f.case, f.measurement, f.against_role): f for f in comparison.flags}
+
+
+CASE = "spine/clusterless_kde"
+
+
+def test_timing_ranges_that_separate_are_flagged_both_ways() -> None:
+    rows = point(A, {"fit_first_s": [10.0, 10.2, 10.1]}) + point(
+        B, {"fit_first_s": [12.0, 12.3, 12.1]}
+    )
+    flag = flags_of(rows, B)[(CASE, "fit_first_s", "previous")]
+    assert flag.direction == "worse"
+    assert flag.target_range == (12.0, 12.3)
+    assert flag.baseline_range == (10.0, 10.2)
+    assert (flag.commit, flag.against_commit) == (B, A)
+
+    rows = point(A, {"fit_first_s": [12.0, 12.3, 12.1]}) + point(
+        B, {"fit_first_s": [10.0, 10.2, 10.1]}
+    )
+    assert flags_of(rows, B)[(CASE, "fit_first_s", "previous")].direction == "better"
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        [10.2, 10.5, 10.4],  # touches at one end
+        [10.1, 10.6, 10.3],  # overlaps
+        [9.0, 9.5, 10.0],  # touches from below
+        [10.0, 10.2, 10.1],  # identical
+    ],
+)
+def test_timing_ranges_that_touch_or_overlap_are_not_flagged(new: list[float]) -> None:
+    rows = point(A, {"fit_first_s": [10.0, 10.2, 10.1]}) + point(
+        B, {"fit_first_s": new}
+    )
+    assert not any(f.measurement == "fit_first_s" for f in flags_of(rows, B).values())
+
+
+def test_device_peak_under_one_block_is_not_flagged_but_larger_is() -> None:
+    base = {"fit_device_peak_bytes": [1000 * MIB, 1001 * MIB]}
+    small = {"fit_device_peak_bytes": [1100 * MIB, 1101 * MIB]}  # gap 99 MiB
+    large = {"fit_device_peak_bytes": [1200 * MIB, 1201 * MIB]}  # gap 199 MiB
+    rows = point(A, base) + point(B, small)
+    assert (CASE, "fit_device_peak_bytes", "previous") not in flags_of(rows, B)
+    rows = point(A, base) + point(B, large)
+    flag = flags_of(rows, B)[(CASE, "fit_device_peak_bytes", "previous")]
+    assert flag.direction == "worse"
+
+
+def test_host_peak_has_no_block_threshold() -> None:
+    rows = point(A, {"fit_host_peak_bytes": [1000 * MIB, 1001 * MIB]}) + point(
+        B, {"fit_host_peak_bytes": [1010 * MIB, 1011 * MIB]}
+    )
+    assert (
+        flags_of(rows, B)[(CASE, "fit_host_peak_bytes", "previous")].direction
+        == "worse"
+    )
+
+
+def test_null_device_peaks_on_cpu_are_skipped() -> None:
+    cpu = {
+        "device_kind": "cpu",
+        "fit_device_peak_bytes": None,
+        "predict_device_peak_bytes": None,
+    }
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}, **cpu) + point(
+        B, {"fit_first_s": [1.0, 1.0]}, **cpu
+    )
+    comparison = rules.compare_point(rows, B)
+    assert comparison.flags == []
+    assert comparison.not_compared == []
+
+
+def test_cpu_score_change_in_last_digit_is_flagged() -> None:
+    cpu = {"device_kind": "cpu"}
+    same = {"heldout_log_likelihood_per_s": [-50.0, -50.0, -50.0]}
+    nudged = {"heldout_log_likelihood_per_s": [-50.00000000000001] * 3}
+    rows = point(A, same, **cpu) + point(B, nudged, **cpu)
+    flag = flags_of(rows, B)[(CASE, "heldout_log_likelihood_per_s", "previous")]
+    assert flag.direction == "worse"
+    rows = point(A, same, **cpu) + point(B, same, **cpu)
+    assert flags_of(rows, B) == {}
+
+
+def test_score_directions() -> None:
+    up = {"heldout_log_likelihood_per_s": [-40.0, -40.5]}
+    down = {"heldout_log_likelihood_per_s": [-50.0, -50.5]}
+    f = flags_of(point(A, down) + point(B, up), B)
+    assert f[(CASE, "heldout_log_likelihood_per_s", "previous")].direction == "better"
+    err_up = {"position_error_cm": [15.0, 15.5]}
+    err_down = {"position_error_cm": [12.0, 12.5]}
+    f = flags_of(point(A, err_down) + point(B, err_up), B)
+    assert f[(CASE, "position_error_cm", "previous")].direction == "worse"
+
+
+def test_non_flagging_measurements_never_flag() -> None:
+    rows = point(
+        A, {"predict_repeat_s": [1.0, 1.1], "nonlocal_probability_share": [0.1, 0.1]}
+    ) + point(
+        B, {"predict_repeat_s": [9.0, 9.1], "nonlocal_probability_share": [0.5, 0.5]}
+    )
+    assert flags_of(rows, B) == {}
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(0.011, True), (0.01, False), (0.005, False)],
+)
+def test_movement_flagged_only_above_its_floor(value: float, expected: bool) -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(B, {"fit_first_s": [1.0, 1.0]})
+    rows.append(make_movement(B, A, "previous", value, 0.0, floor_state=0.01))
+    flags = flags_of(rows, B)
+    flag = flags.get((CASE, "state_probability_max_abs", "previous"))
+    assert (flag is not None) is expected
+    if flag is not None:
+        assert flag.direction == "changed"
+        assert flag.floor == 0.01
+    assert (CASE, "posterior_max_abs", "previous") not in flags
+
+
+def test_movement_with_zero_floor_flags_any_change() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(B, {"fit_first_s": [1.0, 1.0]})
+    rows.append(make_movement(B, A, "previous", 0.0, 1e-12))
+    assert (CASE, "posterior_max_abs", "previous") in flags_of(rows, B)
+
+
+def test_invariant_failure_in_a_plain_row_is_flagged() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(B, {"fit_first_s": [1.0, 1.0]})
+    rows[-1]["invariants_ok"] = False
+    flag = flags_of(rows, B)[(CASE, "invariants_ok", None)]
+    assert flag.direction == "worse"
+
+
+@pytest.mark.parametrize(
+    "field", ["case_key", "method_version", "host", "device_kind", "jax", "x64"]
+)
+def test_rows_differing_in_one_field_are_refused_naming_it(field: str) -> None:
+    other = {
+        "case_key": "bbbbbbbbbbbb",
+        "method_version": 2,
+        "host": "zephyr",
+        "device_kind": "cpu",
+        "jax": "0.10.0",
+        "x64": True,
+    }[field]
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(
+        B, {"fit_first_s": [5.0, 5.0]}, **{field: other}
+    )
+    comparison = rules.compare_point(rows, B)
+    assert comparison.flags == []
+    (refusal,) = [n for n in comparison.not_compared if n.kind == "refused"]
+    assert refusal.fields == [field]
+    assert field in refusal.reason
+    assert refusal.against_commit == A
+
+
+@pytest.mark.parametrize("field", ["jax", "x64", "host", "device_kind"])
+def test_environment_change_names_the_commit_to_record_again(field: str) -> None:
+    other = {"jax": "0.10.0", "x64": True, "host": "zephyr", "device_kind": "cpu"}[
+        field
+    ]
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(
+        B, {"fit_first_s": [5.0, 5.0]}, **{field: other}
+    )
+    (refusal,) = rules.compare_point(rows, B).not_compared
+    assert refusal.bridge_commit == A
+    assert "record" in refusal.reason
+    assert A[:7] in refusal.reason
+
+
+def test_case_definition_change_does_not_ask_for_environment_bridge() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(
+        B, {"fit_first_s": [1.0, 1.0]}, method_version=2
+    )
+    (refusal,) = rules.compare_point(rows, B).not_compared
+    assert refusal.fields == ["method_version"]
+
+
+def test_rerun_under_new_environment_makes_the_baseline_comparable() -> None:
+    old_env = {"jax": "0.9.0"}
+    new_env = {"jax": "0.10.0"}
+    rows = (
+        point(A, {"fit_first_s": [1.0, 1.0]}, **old_env)
+        + make_reps(A, {"fit_first_s": [1.0, 1.0]}, commit_date=DATES[A], jax="0.10.0")
+        + point(B, {"fit_first_s": [2.0, 2.0]}, **new_env)
+    )
+    comparison = rules.compare_point(rows, B)
+    assert comparison.not_compared == []
+    assert [f.direction for f in comparison.flags] == ["worse"]
+
+
+def test_drift_is_flagged_against_the_reference_only() -> None:
+    rows = (
+        point(A, {"fit_first_s": [10.0, 10.5]})
+        + point(B, {"fit_first_s": [10.4, 11.0]})
+        + point(C, {"fit_first_s": [10.9, 11.5]})
+        + point(D, {"fit_first_s": [11.3, 12.0]})
+    )
+    flags = flags_of(rows, D, reference=A)
+    assert (CASE, "fit_first_s", "previous") not in flags
+    assert flags[(CASE, "fit_first_s", "reference")].direction == "worse"
+    assert flags[(CASE, "fit_first_s", "reference")].against_commit == A
+
+
+def test_acknowledged_change_is_not_flagged_at_the_next_point_but_a_further_one_is() -> (
+    None
+):
+    rows = (
+        point(A, {"fit_first_s": [10.0, 10.1]})
+        + point(B, {"fit_first_s": [12.0, 12.1]})
+        + point(C, {"fit_first_s": [12.0, 12.1]})
+        + point(D, {"fit_first_s": [15.0, 15.1]})
+    )
+    ack = [
+        {
+            "case": CASE,
+            "measurement": "fit_first_s",
+            "commit": B[:7],
+            "reason": "intended",
+            "date": "2026-01-02",
+        }
+    ]
+    # at B itself: open before the acknowledgement, acknowledged after it
+    assert (CASE, "fit_first_s", "previous") in flags_of(rows, B, reference=A)
+    at_b = rules.compare_point(rows, B, reference_commit=A, acknowledged=ack)
+    assert at_b.flags == []
+    assert [a.flag.measurement for a in at_b.acknowledged] == ["fit_first_s"]
+    assert at_b.acknowledged[0].reason == "intended"
+    # same numbers one point later: nothing, against previous or reference
+    assert flags_of(rows[:6], C, reference=A) != {}  # without the ack the drift shows
+    assert flags_of(rows[:6], C, reference=A, acknowledged=ack) == {}
+    # a further change is flagged against both baselines
+    flags = flags_of(rows, D, reference=A, acknowledged=ack)
+    assert set(flags) == {
+        (CASE, "fit_first_s", "previous"),
+        (CASE, "fit_first_s", "reference"),
+    }
+    assert flags[(CASE, "fit_first_s", "reference")].against_commit == B
+
+
+def test_acknowledgement_is_per_case_and_measurement() -> None:
+    rows = (
+        point(A, {"fit_first_s": [10.0, 10.1], "predict_first_s": [20.0, 20.1]})
+        + point(B, {"fit_first_s": [12.0, 12.1], "predict_first_s": [25.0, 25.1]})
+        + point(C, {"fit_first_s": [12.0, 12.1], "predict_first_s": [25.0, 25.1]})
+    )
+    ack = [
+        {
+            "case": CASE,
+            "measurement": "fit_first_s",
+            "commit": B,
+            "reason": "r",
+            "date": "d",
+        }
+    ]
+    flags = flags_of(rows, C, reference=A, acknowledged=ack)
+    assert set(flags) == {(CASE, "predict_first_s", "reference")}
+
+
+def test_case_at_one_point_only_is_listed_new_or_missing() -> None:
+    rows = (
+        point(
+            A, {"fit_first_s": [1.0, 1.0]}, case="spine/gone", case_key="111111111111"
+        )
+        + point(A, {"fit_first_s": [1.0, 1.0]})
+        + point(B, {"fit_first_s": [1.0, 1.0]})
+        + point(
+            B, {"fit_first_s": [1.0, 1.0]}, case="spine/added", case_key="222222222222"
+        )
+    )
+    comparison = rules.compare_point(rows, B)
+    kinds = {n.case: n.kind for n in comparison.not_compared}
+    assert kinds == {"spine/gone": "missing", "spine/added": "new"}
+
+
+def test_case_with_an_error_row_or_one_ok_repetition_is_not_compared() -> None:
+    errored = point(B, {"fit_first_s": [50.0, 50.0]})
+    errored[1].update(exit_status="error", error="ValueError: boom", fit_first_s=None)
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + errored
+    comparison = rules.compare_point(rows, B)
+    assert comparison.flags == []
+    (n,) = comparison.not_compared
+    assert n.kind == "too_few"
+    assert "1" in n.reason
+    (failed,) = comparison.failed_rows
+    assert failed["error"] == "ValueError: boom"
+
+    rows = point(A, {"fit_first_s": [1.0]}) + point(B, {"fit_first_s": [1.0, 1.0]})
+    (n,) = rules.compare_point(rows, B).not_compared
+    assert n.kind == "too_few"
+    assert n.against_commit == A
+
+
+def test_error_and_contaminated_rows_do_not_enter_the_ranges() -> None:
+    new = point(B, {"fit_first_s": [10.0, 10.1, 99.0]})
+    new[2].update(exit_status="contaminated")
+    rows = point(A, {"fit_first_s": [10.0, 10.1]}) + new
+    comparison = rules.compare_point(rows, B)
+    assert comparison.flags == []
+    assert [r["exit_status"] for r in comparison.failed_rows] == ["contaminated"]
+
+
+def test_branch_point_is_compared_with_main_and_never_a_baseline() -> None:
+    branch = {"ref_kind": "branch", "ref_name": "perf/x"}
+    rows = (
+        point(A, {"fit_first_s": [10.0, 10.1]})
+        + point(B, {"fit_first_s": [20.0, 20.1]}, **branch)
+        + point(C, {"fit_first_s": [10.0, 10.1]})
+    )
+    at_branch = rules.compare_point(rows, B, reference_commit=A)
+    assert {(f.against_role, f.against_commit) for f in at_branch.flags} == {
+        ("previous", A),
+        ("reference", A),
+    }
+    at_c = rules.compare_point(rows, C, reference_commit=A)
+    assert at_c.previous_commit == A
+    assert at_c.flags == []
+
+
+def test_branch_point_cannot_be_the_reference() -> None:
+    branch = {"ref_kind": "branch", "ref_name": "perf/x"}
+    rows = point(A, {"fit_first_s": [10.0, 10.1]}, **branch) + point(
+        B, {"fit_first_s": [20.0, 20.1]}
+    )
+    comparison = rules.compare_point(rows, B, reference_commit=A)
+    assert comparison.flags == []
+    assert comparison.previous_commit is None
+
+
+def test_no_reference_is_said_not_silent() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]})
+    comparison = rules.compare_point(rows, A)
+    assert comparison.previous_commit is None
+    assert comparison.reference_commit is None
+
+
+def test_instrumented_rows_do_not_enter_ranges() -> None:
+    from tests.benchmarks_record.helpers import make_steps
+
+    rows = (
+        point(A, {"fit_first_s": [1.0, 1.0]})
+        + point(B, {"fit_first_s": [1.0, 1.0]})
+        + [make_steps(B, [("likelihood", 1.0, 0.1)], commit_date=DATES[B])]
+    )
+    assert rules.compare_point(rows, B).flags == []
+
+
+def test_parse_jsonl_skips_blank_lines() -> None:
+    text = '{"a": 1}\n\n{"a": 2}\n'
+    assert rules.parse_jsonl(text) == [{"a": 1}, {"a": 2}]
+
+
+def test_unknown_commit_is_an_error() -> None:
+    with pytest.raises(ValueError, match="no rows"):
+        rules.compare_point(point(A, {"fit_first_s": [1.0, 1.0]}), B)
