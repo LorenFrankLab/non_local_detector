@@ -64,8 +64,8 @@ class Case:
         ``transition_representation="auto"`` (structured blocks where the
         transitions have them; a track's random walk has none).
     em_iterations : int or None
-        Run ``estimate_parameters`` with this ``max_iter`` (encoding model
-        re-estimated) before predicting; None runs no EM.
+        Run ``estimate_parameters`` with this ``max_iter`` and its other
+        options at their defaults before predicting; None runs no EM.
     in_record : bool
         False for cases that test the runner and never enter the record.
     """

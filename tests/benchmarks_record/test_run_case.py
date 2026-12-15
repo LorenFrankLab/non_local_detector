@@ -294,6 +294,11 @@ def test_every_record_case_runs_on_simulated_data(case, tmp_path):
             no_posterior = case.inference == "checkpointed_compact"
             assert (row["position_error_cm"] is None) == no_posterior
             assert (row["position_error_excluded_bins"] is None) == no_posterior
+        elif case.em_iterations is not None:
+            # EM at its defaults does not refit the encoding model.
+            names = {step["name"] for step in row["steps"]}
+            assert "estimate_parameters" in names
+            assert not any("encoding_m_step" in name for name in names)
 
 
 def test_undefined_scores_are_nan_and_excluded_bins_counted():

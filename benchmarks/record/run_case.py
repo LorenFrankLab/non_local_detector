@@ -421,7 +421,6 @@ def measure(
                     **em_kwargs,
                     time_edges=edges[fit_rows.start : fit_rows.stop + 1],
                     max_iter=case.em_iterations,
-                    estimate_encoding_model=True,
                 ),
                 host_peak,
                 device,
