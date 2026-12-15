@@ -539,3 +539,24 @@ def test_no_previous_point_or_reference_is_said_not_silent() -> None:
     rows = point(A, {"fit_first_s": [1.0, 1.0]})
     text = report.render_report(rules.compare_point(rows, A), rows)
     assert "Previous main point: none. Reference: none." in text
+
+
+def test_latest_shows_a_case_that_failed_at_its_newest_point_as_failing() -> None:
+    """The failed point is not the case's baseline, but LATEST.md shows it."""
+    failed = [
+        make_row(
+            B,
+            run_started=f"2026-01-01T00:0{i}:00",
+            repetition=i,
+            commit_date=DATES[B],
+            exit_status="error",
+            error="RuntimeError: x",
+            fit_first_s=None,
+        )
+        for i in range(2)
+    ]
+    rows = [*point(A, {"fit_first_s": [10.0, 10.1]}), *failed]
+    text = report.render_latest(rows, None, [])
+    assert "repetition 0 (plain) was error: RuntimeError: x" in text
+    (line,) = [x for x in text.splitlines() if x.startswith(f"| {CASE} |")]
+    assert line.startswith(f"| {CASE} | {B[:7]} | - |")

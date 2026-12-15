@@ -398,7 +398,7 @@ def _header(comparison: rules.Comparison) -> list[str]:
     ]
     if elsewhere:
         lines.append(
-            "Compared with an earlier main point, the latest that holds them: "
+            "Compared with an earlier main point, the latest with an ok run of them: "
             + ", ".join(elsewhere)
             + "."
         )
@@ -485,10 +485,10 @@ def render_latest(
     -------
     str
         Markdown headed by the newest ``main`` point. Each case's flags,
-        notes and numbers come from the latest ``main`` point that holds the
-        case, so a point holding only some cases (a follow-up run) does not
-        hide the others; each line names its point. Branch points are
-        ignored.
+        notes and numbers come from the latest ``main`` point with a row of
+        the case, ok or not (a case that failed there shows as failing), so a
+        point holding only some cases (a follow-up run) does not hide the
+        others; each line names its point. Branch points are ignored.
     """
     rows = list(rows)
     points = rules.build_points(rows)

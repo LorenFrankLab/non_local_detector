@@ -176,9 +176,10 @@ class Comparison:
 
     ``previous_commit`` is the latest ``main`` point before this one;
     ``previous_by_case`` holds, per case, the previous point it was actually
-    compared with: the latest ``main`` point before this one that holds the
-    case (None when none does). They differ when a point holds only some
-    cases, such as a follow-up run of one case.
+    compared with: the latest ``main`` point before this one with an ok run
+    of the case (None when none has). They differ when a point holds only
+    some cases, such as a follow-up run of one case, or when the case only
+    failed there.
     """
 
     commit: str
@@ -429,13 +430,14 @@ def latest_group(rows: list[Row]) -> list[Row]:
 
 
 def _holds(point: Point, case: str) -> bool:
-    return any(r.get("kind") == "run" and r["case"] == case for r in point.rows)
+    """Whether ``point`` has an ok plain row of ``case``, so can be its baseline."""
+    return any(_is_ok_plain(r) and r["case"] == case for r in point.rows)
 
 
 def _previous_holding(
     points: Sequence[Point], target: Point, case: str
 ) -> Point | None:
-    """Return the latest ``main`` point before ``target`` that holds ``case``."""
+    """Return the latest ``main`` point before ``target`` with an ok run of ``case``."""
     previous = None
     for point in points:
         if (
@@ -452,10 +454,11 @@ def previous_in_effect(
 ) -> str | None:
     """Return the commit that ``case`` at ``target_commit`` is compared with as previous.
 
-    This is the latest ``main`` point ordered before the target that holds
-    the case, so a point holding only some cases (a follow-up run) does not
-    hide the others' history. Movement rows with role ``"previous"`` are
-    written against it.
+    This is the latest ``main`` point ordered before the target with an ok
+    plain row of the case, so a point holding only some cases (a follow-up
+    run), or one where the case only failed, does not hide the case's last
+    good point. Movement rows with role ``"previous"`` are written against
+    it.
 
     Parameters
     ----------
@@ -470,7 +473,7 @@ def previous_in_effect(
     Returns
     -------
     str or None
-        Full SHA; None when no earlier main point holds the case.
+        Full SHA; None when no earlier main point has an ok run of the case.
 
     Raises
     ------
@@ -799,7 +802,7 @@ def compare_point(
     Notes
     -----
     Each case is compared with the latest ``main`` point ordered before this
-    one by commit date that holds the case (``previous_in_effect``). A branch
+    one by commit date that has an ok run of the case (``previous_in_effect``). A branch
     point is compared with ``main`` like any other but is never chosen as
     previous or reference. Nothing is raised or returned that should change a
     process exit status.
@@ -909,7 +912,7 @@ def compare_point(
                 NotCompared(
                     case,
                     "new",
-                    "new: no earlier main point holds this case",
+                    "new: no earlier main point has an ok run of this case",
                     "previous",
                 )
             )

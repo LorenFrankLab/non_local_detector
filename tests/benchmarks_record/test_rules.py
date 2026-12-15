@@ -614,6 +614,33 @@ def test_each_case_is_compared_with_the_latest_point_that_holds_it() -> None:
     assert comparison.not_compared == []
 
 
+def test_a_point_where_the_case_only_failed_is_not_its_previous() -> None:
+    """A full; B, a follow-up where the case only failed; C full."""
+    failed = [
+        make_row(
+            B,
+            run_started=f"2026-01-01T00:0{i}:00",
+            repetition=i,
+            commit_date=DATES[B],
+            exit_status="error",
+            error="RuntimeError: x",
+            fit_first_s=None,
+        )
+        for i in range(2)
+    ]
+    rows = (
+        point(A, {"fit_first_s": [10.0, 10.1]})
+        + failed
+        + point(C, {"fit_first_s": [20.0, 20.1]})
+    )
+    assert rules.previous_in_effect(rows, CASE, C) == A
+    comparison = rules.compare_point(rows, C)
+    assert comparison.previous_by_case == {CASE: A}
+    assert [(f.measurement, f.against_commit) for f in comparison.flags] == [
+        ("fit_first_s", A)
+    ]
+
+
 def test_previous_in_effect_is_per_case() -> None:
     rows = partial_rows()
     assert rules.previous_in_effect(rows, OTHER["case"], C) == A
