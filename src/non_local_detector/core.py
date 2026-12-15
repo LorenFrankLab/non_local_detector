@@ -936,11 +936,13 @@ def _covariate_backward_product(
     continuous_transition_matrix: ConcreteArray,
     state_ind: ConcreteArray,
     one_hot: ConcreteArray,
-) -> jax.Array:
+) -> tuple[jax.Array, jax.Array]:
     """Pull values backward through one covariate-dependent step.
 
     Computes ``T @ values`` for ``T[i, j] = C[i, j] * D[s_i, s_j]`` without
     building ``T``: ``out[i] = sum_k D[s_i, k] * C[i, :] @ (values * (s == k))``.
+    The products with ``C``, one per target state, are returned too: the
+    smoother's transition statistics are sums of them.
 
     Parameters
     ----------
@@ -958,13 +960,16 @@ def _covariate_backward_product(
     Returns
     -------
     pulled : jax.Array, shape (n_state_bins,)
+    per_state : jax.Array, shape (n_state_bins, n_states)
+        ``C @ (values * (s == k))`` for each target state ``k``.
     """
     per_state = jnp.matmul(
         continuous_transition_matrix,
         (one_hot * values).T,
         precision=jax.lax.Precision.HIGHEST,
     )
-    return jnp.sum(discrete_transition_matrix_t[state_ind, :] * per_state, axis=1)
+    pulled = jnp.sum(discrete_transition_matrix_t[state_ind, :] * per_state, axis=1)
+    return pulled, per_state
 
 
 class _LogStationaryTransition(NamedTuple):
@@ -1217,7 +1222,7 @@ class _CovariateTransition(TransitionOperator):
             self.continuous,
             self.state_ind,
             self.one_hot,
-        )
+        )[0]
 
     def pair_products(
         self, filtered: jax.Array, ratio: jax.Array, weight: jax.Array | None
@@ -1225,15 +1230,10 @@ class _CovariateTransition(TransitionOperator):
         """Per-state-pair terms of ``filtered @ T * ratio``, (n_states, n_states).
 
         ``sum_{i in k, j in l} f_i C[i, j] D[k, l] r_j = D[k, l] *
-        ((f * (s == k)) @ C @ (r * (s == l)))``.
+        ((f * (s == k)) @ C @ (r * (s == l)))``, as ``backward_and_pairs``
+        computes them.
         """
-        precision = jax.lax.Precision.HIGHEST
-        per_source = jnp.matmul(
-            self.one_hot * filtered, self.continuous, precision=precision
-        )
-        return _require_weight(weight) * jnp.matmul(
-            per_source, (self.one_hot * ratio).T, precision=precision
-        )
+        return self.backward_and_pairs(ratio, filtered, weight)[1]
 
     def backward_and_pairs(
         self, values: jax.Array, filtered: jax.Array, weight: jax.Array | None
@@ -1249,17 +1249,17 @@ class _CovariateTransition(TransitionOperator):
         pairs : jax.Array, shape (n_states, n_states)
         """
         weight = _require_weight(weight)
-        per_target = jnp.matmul(
-            self.continuous,
-            (self.one_hot * values).T,
-            precision=jax.lax.Precision.HIGHEST,
+        backward, per_target = _covariate_backward_product(
+            values, weight, self.continuous, self.state_ind, self.one_hot
         )
-        backward = jnp.sum(weight[self.state_ind, :] * per_target, axis=1)
         # ``(one_hot * filtered) @ per_target``. On an accelerator with few
         # states, a second matrix product per step costs more than the same
         # sums as a reduction over each source state's bins. The reduction
         # has a term per (source state, bin, target state), which a CPU holds
         # in memory and which outgrows the product as states are added.
+        # The device is the default backend's, as elsewhere in the package:
+        # a pass placed on the CPU of a host whose default backend is an
+        # accelerator takes the reduction too.
         n_states = self.one_hot.shape[0]
         if jax.default_backend() != "cpu" and n_states <= _PAIR_SUM_MAX_STATES:
             sums = jnp.sum(

@@ -83,11 +83,11 @@ def test_default_backward_and_pairs_is_backward_and_pair_products(name):
 
 @pytest.mark.parametrize("backend", ["cpu", "gpu"])
 def test_covariate_backward_and_pairs_shares_the_backward_product(backend, monkeypatch):
-    """The fused form returns ``backward`` itself and the same pair terms.
+    """The fused form returns ``backward`` itself and the pair terms.
 
     The pair terms come from the backward product, ``f @ (C @ r)`` per state
-    pair instead of ``(f @ C) @ r``, so they match to rounding, in the form
-    each backend is given.
+    pair, and match the terms summed bin by bin in float64, in the form each
+    backend is given.
     """
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
     operator = OPERATORS["covariate"]()
@@ -99,9 +99,22 @@ def test_covariate_backward_and_pairs_shares_the_backward_product(backend, monke
     backward, pairs = operator.backward_and_pairs(values, filtered, weight)
 
     np.testing.assert_array_equal(backward, operator.backward(values, weight))
-    np.testing.assert_allclose(
-        pairs, operator.pair_products(filtered, values, weight), rtol=1e-6
+    np.testing.assert_array_equal(
+        pairs, operator.pair_products(filtered, values, weight)
     )
+    terms = (
+        np.asarray(filtered, np.float64)[:, None]
+        * np.asarray(_matrix(), np.float64)
+        * np.asarray(values, np.float64)[None, :]
+    )
+    in_state = [np.equal(STATE_IND, state) for state in range(2)]
+    expected = np.array(
+        [
+            [terms[np.ix_(source, target)].sum() for target in in_state]
+            for source in in_state
+        ]
+    ) * np.asarray(weight, np.float64)
+    np.testing.assert_allclose(pairs, expected, rtol=1e-6)
     # The pair terms are the step's joint mass split by discrete state pair.
     np.testing.assert_allclose(
         pairs.sum(), filtered @ operator.backward(values, weight), rtol=1e-6
