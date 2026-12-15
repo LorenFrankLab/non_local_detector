@@ -245,8 +245,8 @@ def _not_compared_lines(comparison: rules.Comparison) -> list[str]:
     for row in comparison.failed_rows:
         detail = row.get("error") or row.get("exit_status")
         lines.append(
-            f"- {row['case']} repetition {row.get('repetition')} "
-            f"({row.get('process_kind')}): {row.get('exit_status')}, {detail}"
+            f"- {row['case']}: run not used, repetition {row.get('repetition')} "
+            f"({row.get('process_kind')}) was {row.get('exit_status')}: {detail}"
         )
     return lines
 
