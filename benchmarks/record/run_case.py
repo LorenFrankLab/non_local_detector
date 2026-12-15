@@ -668,6 +668,22 @@ def run(
     return 0 if row["exit_status"] == "ok" else 1
 
 
+def _commit_date(text: str) -> str:
+    """Return ``text`` if it is an ISO time with an offset, else refuse it.
+
+    Readers order points by this time, so a value they cannot parse would
+    break every comparison later.
+    """
+    try:
+        offset = dt.datetime.fromisoformat(text).utcoffset()
+    except ValueError:
+        offset = None
+    if offset is None:
+        msg = f"{text!r} is not a time with an offset, as git log -1 --format=%cI prints it"
+        raise argparse.ArgumentTypeError(msg)
+    return text
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse arguments and run one case, or list the cases.
 
@@ -697,6 +713,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--commit-date",
+        type=_commit_date,
         help="its committer time, as git log -1 --format=%%cI prints it "
         "(default: ask git)",
     )

@@ -337,6 +337,26 @@ def test_a_package_that_fails_to_import_keeps_the_callers_identity(tmp_path):
     assert row["package_path"] is None
 
 
+@pytest.mark.parametrize("date", ["2026-12-14", "yesterday", "2026-12-14T16:02:11"])
+def test_a_commit_date_without_time_and_offset_is_refused(tmp_path, capsys, date):
+    with pytest.raises(SystemExit) as stopped:
+        run_case.main(
+            [
+                "--case",
+                SIMULATED[0],
+                "--repetition",
+                "0",
+                "--output",
+                str(tmp_path),
+                "--commit-date",
+                date,
+            ]
+        )
+    assert stopped.value.code == 2
+    assert "--format=%cI" in capsys.readouterr().err
+    assert not any(tmp_path.iterdir())
+
+
 def test_list_prints_every_case_with_its_key(capsys):
     assert run_case.main(["--list"]) == 0
     out = capsys.readouterr().out
