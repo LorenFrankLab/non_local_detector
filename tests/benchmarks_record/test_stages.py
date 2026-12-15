@@ -34,7 +34,7 @@ def session():
     fit_rows, heldout_rows = recordings.split_rows(len(edges) - 1)
     fit = recordings.fit_inputs(recording, edges, fit_rows)
     decode = recordings.decode_inputs(recording, edges, heldout_rows)
-    environment = recordings.environment_kwargs(recording, "track")
+    environment = recordings.environment_kwargs(recording, "track", None)
     return fit, decode, environment
 
 

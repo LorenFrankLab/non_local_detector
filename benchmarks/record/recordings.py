@@ -54,8 +54,10 @@ class Recording:
         Order of the graph's edges along the linearized track.
     edge_spacing : float or list of float
         Gaps (cm) between consecutive edges on the linearized track.
-    place_bin_size : float
-        Position bin size in cm, for the track and the 2-D environment.
+    place_bin_size : float or None
+        The recording's own position bin size in cm (for the track and the
+        2-D environment), used when the case sets none; None when the file
+        has none.
     sha256 : str
         SHA-256 of the recording file, or of a simulated session's arrays.
     """
@@ -68,7 +70,7 @@ class Recording:
     track_graph: nx.Graph
     edge_order: list[tuple[int, ...]]
     edge_spacing: float | list[float]
-    place_bin_size: float
+    place_bin_size: float | None
     sha256: str
 
 
@@ -154,7 +156,7 @@ def _load_j16_sorted(path: str) -> Recording:
             ),
             edge_order=[tuple(map(int, edge)) for edge in data["linear_edge_order"]],
             edge_spacing=float(data["linear_edge_spacing"]),
-            place_bin_size=2.0,
+            place_bin_size=None,
             sha256=file_sha256(path),
         )
 
@@ -211,7 +213,7 @@ def _load_rs58_probe(path: str) -> Recording:
             track_graph=_track_graph(data["node_positions"], data["edges"]),
             edge_order=[tuple(map(int, edge)) for edge in data["linear_edge_order"]],
             edge_spacing=data["linear_edge_spacing"].tolist(),
-            place_bin_size=2.0,
+            place_bin_size=None,
             sha256=file_sha256(path),
         )
 
@@ -338,7 +340,9 @@ def load(recording: str, path: str | None) -> Recording:
     return LOADERS[recording](path)
 
 
-def environment_kwargs(recording: Recording, environment: str) -> dict[str, Any]:
+def environment_kwargs(
+    recording: Recording, environment: str, place_bin_size: float | None
+) -> dict[str, Any]:
     """``Environment`` arguments: the linearized track or a 2-D grid.
 
     Parameters
@@ -348,18 +352,30 @@ def environment_kwargs(recording: Recording, environment: str) -> dict[str, Any]
     environment : {"track", "2d"}
         The track graph, or a 2-D grid of the head position with an inferred
         track interior.
+    place_bin_size : float or None
+        Position bin size in cm; None uses the recording's own.
 
     Returns
     -------
     kwargs : dict
+
+    Raises
+    ------
+    ValueError
+        If neither the case nor the recording gives a bin size.
     """
+    if place_bin_size is None:
+        place_bin_size = recording.place_bin_size
+    if place_bin_size is None:
+        msg = "the recording has no place_bin_size of its own; the case must set one"
+        raise ValueError(msg)
     if environment == "2d":
-        return {"place_bin_size": recording.place_bin_size}
+        return {"place_bin_size": place_bin_size}
     return {
         "track_graph": recording.track_graph,
         "edge_order": recording.edge_order,
         "edge_spacing": recording.edge_spacing,
-        "place_bin_size": recording.place_bin_size,
+        "place_bin_size": place_bin_size,
     }
 
 

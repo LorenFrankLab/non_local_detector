@@ -305,7 +305,7 @@ def test_undefined_scores_are_nan_and_excluded_bins_counted():
     """A posterior with no non-local probability: computed but undefined."""
     recording = recordings.load("simulated_sorted", None)
     environment = non_local_detector.Environment(
-        **recordings.environment_kwargs(recording, "track")
+        **recordings.environment_kwargs(recording, "track", None)
     ).fit_place_grid()
     edges = recordings.time_edges(recording.position_time)
     _, heldout = recordings.split_rows(len(edges) - 1)
@@ -342,3 +342,14 @@ def test_undefined_scores_are_nan_and_excluded_bins_counted():
     assert fields["nonlocal_probability_share"] == 0.0
     # Written as JSON NaN, read back as a float NaN.
     assert np.isnan(json.loads(json.dumps(fields))["position_error_cm"])
+
+
+@pytest.mark.parametrize("place_bin_size", [None, 5.0])
+def test_the_model_uses_the_cases_place_bin_size(place_bin_size):
+    recording = recordings.load("simulated_sorted", None)
+    case = dataclasses.replace(
+        cases.find("simulated/sorted_spikes_kde"), place_bin_size=place_bin_size
+    )
+    model = run_case.build_model(case, recording)
+    expected = recording.place_bin_size if place_bin_size is None else 5.0
+    assert model.environments[0].place_bin_size == expected

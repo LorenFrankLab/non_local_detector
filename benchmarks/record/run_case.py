@@ -321,6 +321,38 @@ def _scores(
     return fields
 
 
+def build_model(case: cases.Case, recording: recordings.Recording) -> Any:
+    """Build the case's unfitted detector or decoder, package defaults otherwise.
+
+    Parameters
+    ----------
+    case : cases.Case
+        The case.
+    recording : recordings.Recording
+        Its recording.
+
+    Returns
+    -------
+    model
+        An instance of ``case.model_class``.
+    """
+    import non_local_detector
+
+    family = (
+        "sorted_spikes_algorithm"
+        if recording.spike_waveform_features is None
+        else "clusterless_algorithm"
+    )
+    return getattr(non_local_detector, case.model_class)(
+        environments=non_local_detector.Environment(
+            **recordings.environment_kwargs(
+                recording, case.environment, case.place_bin_size
+            )
+        ),
+        **{family: case.algorithm},
+    )
+
+
 def measure(
     case: cases.Case, output: Path, stem: str, instrumented: bool, row: dict[str, Any]
 ) -> None:
@@ -341,8 +373,6 @@ def measure(
     """
     import jax
 
-    import non_local_detector
-
     if case.device == "gpu" and jax.default_backend() != "gpu":
         msg = f"case runs on a GPU but JAX's default backend is {jax.default_backend()}"
         raise RuntimeError(msg)
@@ -362,18 +392,8 @@ def measure(
         min(decode_rows.stop, heldout_rows.stop),
     )
 
-    model_class = getattr(non_local_detector, case.model_class)
-    family = (
-        "sorted_spikes_algorithm"
-        if recording.spike_waveform_features is None
-        else "clusterless_algorithm"
-    )
-    model = model_class(
-        environments=non_local_detector.Environment(
-            **recordings.environment_kwargs(recording, case.environment)
-        ),
-        **{family: case.algorithm},
-    )
+    model = build_model(case, recording)
+    model_class = type(model)
     fit_kwargs = recordings.fit_inputs(recording, edges, fit_rows)
     predict_options: dict[str, Any] = {"n_chunks": case.n_chunks}
     checkpoints = output / f"{stem}-checkpoints"

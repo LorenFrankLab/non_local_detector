@@ -14,6 +14,8 @@ def _changed(value):
         return not value
     if isinstance(value, int):
         return value + 1
+    if isinstance(value, float):
+        return value + 1.0
     if isinstance(value, str):
         return value + "-changed"
     if value is None:

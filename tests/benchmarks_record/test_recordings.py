@@ -1,3 +1,5 @@
+import dataclasses
+
 import numpy as np
 import pytest
 from record import recordings
@@ -77,3 +79,19 @@ def test_simulated_recordings_are_deterministic():
     assert first.sha256 == second.sha256
     assert first.spike_waveform_features is None
     assert len(first.spike_times) <= 30
+
+
+@pytest.mark.parametrize("environment", ["track", "2d"])
+def test_place_bin_size_is_the_cases_else_the_recordings(simulated, environment):
+    assert simulated.place_bin_size is not None
+    own = recordings.environment_kwargs(simulated, environment, None)
+    assert own["place_bin_size"] == simulated.place_bin_size
+    given = recordings.environment_kwargs(simulated, environment, 5.0)
+    assert given["place_bin_size"] == 5.0
+    without = dataclasses.replace(simulated, place_bin_size=None)
+    assert (
+        recordings.environment_kwargs(without, environment, 3.0)["place_bin_size"]
+        == 3.0
+    )
+    with pytest.raises(ValueError, match="place_bin_size"):
+        recordings.environment_kwargs(without, environment, None)

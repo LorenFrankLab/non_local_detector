@@ -48,6 +48,9 @@ class Case:
         The recording file; None for a simulated recording.
     environment : {"track", "2d"}
         The linearized track graph, or a 2-D grid of the head position.
+    place_bin_size : float or None
+        Position bin size in cm; None uses the recording's own (only
+        recordings whose file defines one have it).
     device : {"gpu", "cpu"}
         The JAX platform the case must run on.
     cpu_cores : int or None
@@ -76,6 +79,7 @@ class Case:
     recording: str
     recording_path: str | None
     environment: str = "track"
+    place_bin_size: float | None = None
     device: str = "gpu"
     cpu_cores: int | None = None
     decode_rows: int | None = None
@@ -109,13 +113,16 @@ def _detector(algorithm: str) -> str:
     )
 
 
-def _spine(algorithm: str, recording: str, path: str) -> Case:
+def _spine(
+    algorithm: str, recording: str, path: str, place_bin_size: float | None
+) -> Case:
     return Case(
         name=f"spine/{algorithm}",
         model_class=_detector(algorithm),
         algorithm=algorithm,
         recording=recording,
         recording_path=path,
+        place_bin_size=place_bin_size,
     )
 
 
@@ -142,7 +149,7 @@ def _variations(base: Case, decoder: str) -> list[Case]:
 
 _SPINE = [
     *(
-        _spine(algorithm, "j16_sorted", J16_SORTED)
+        _spine(algorithm, "j16_sorted", J16_SORTED, 2.0)
         for algorithm in (
             "sorted_spikes_glm",
             "sorted_spikes_kde",
@@ -151,7 +158,8 @@ _SPINE = [
         )
     ),
     *(
-        _spine(algorithm, "wilbur_tetrodes", WILBUR_TETRODES)
+        # The pickle holds the bin size of the decode it was exported from.
+        _spine(algorithm, "wilbur_tetrodes", WILBUR_TETRODES, None)
         for algorithm in (
             "clusterless_kde",
             "clusterless_gmm",
@@ -159,7 +167,7 @@ _SPINE = [
             "clusterless_mark_glm",
         )
     ),
-    _spine("clusterless_probe_mixture", "rs58_probe", RS58_PROBE),
+    _spine("clusterless_probe_mixture", "rs58_probe", RS58_PROBE, 2.0),
 ]
 _BY_NAME = {case.name: case for case in _SPINE}
 
