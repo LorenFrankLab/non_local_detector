@@ -60,7 +60,9 @@ class Case:
         ``predict(n_chunks=...)``; more than 1 is chunked prediction.
     inference : {"dense", "checkpointed_compact"}
         Dense prediction, or ``inference_mode="checkpointed"`` with
-        ``output_mode="compact"`` after a structured fit.
+        ``output_mode="compact"`` after a fit with
+        ``transition_representation="auto"`` (structured blocks where the
+        transitions have them; a track's random walk has none).
     em_iterations : int or None
         Run ``estimate_parameters`` with this ``max_iter`` (encoding model
         re-estimated) before predicting; None runs no EM.
