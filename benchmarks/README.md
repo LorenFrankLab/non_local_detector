@@ -76,7 +76,10 @@ uv run python benchmarks/record/run_case.py --instrumented \
   the decode window, which the fit never sees: the last fifth of the bins, or
   for the `cpu/` cases the first 100,000 of them (log-likelihood per second,
   median position error while running and the bins it had to leave out,
-  non-local probability share). A score the case cannot give is null
+  non-local probability share). On a track the position error is the distance
+  along the track between the centres of the two positions' bins
+  (`Environment.get_manifold_distances`), not the difference in linear
+  position, which is no distance between arms; in 2-D it is Euclidean. A score the case cannot give is null
   (position error of a compact decode, non-local share of a decoder); a score
   computed but undefined is NaN.
 - Rows are written by Python's `json` and may hold a bare `NaN`, which strict

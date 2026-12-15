@@ -492,6 +492,60 @@ def test_undefined_scores_are_nan_and_excluded_bins_counted():
     assert np.isnan(json.loads(json.dumps(fields))["position_error_cm"])
 
 
+def test_position_error_on_a_branched_track_is_along_the_track():
+    """On a side arm, linear difference and track distance disagree."""
+    recording = recordings.load("simulated_sorted", None)
+    length = float(np.nanmax(recording.position[:, 0]))
+    graph = recordings._track_graph(
+        np.array([[0.0, 0.0], [length / 2, 0.0], [length, 0.0], [length / 2, 100.0]]),
+        np.array([[0, 1], [1, 2], [1, 3]]),
+    )
+    environment = non_local_detector.Environment(
+        track_graph=graph,
+        edge_order=[(0, 1), (1, 2), (1, 3)],
+        edge_spacing=0.0,
+        place_bin_size=2.0,
+    ).fit_place_grid()
+    edges = recordings.time_edges(recording.position_time)
+    _, heldout = recordings.split_rows(len(edges) - 1)
+    window_edges = edges[heldout.start : heldout.stop + 1]
+    n_bins, grid = len(window_edges) - 1, environment.place_bin_centers_
+    n_grid = len(grid)
+    far = int(np.argmax(grid[:, 0]))  # the end of the side arm
+    posterior = np.zeros((n_bins, 1 + 2 * n_grid))
+    posterior[:, 1 + far] = 1.0  # every bin's peak there, in Non-Local Continuous
+    arrays = {
+        "state_names": ["Local", *scores.NON_LOCAL_STATES],
+        "state_probabilities": np.tile([0.0, 1.0, 0.0], (n_bins, 1)),
+        "marginal_log_likelihood": -1.0,
+        "posterior": posterior,
+        "bin_states": np.array(
+            [
+                "Local",
+                *[scores.NON_LOCAL_STATES[0]] * n_grid,
+                *[scores.NON_LOCAL_STATES[1]] * n_grid,
+            ]
+        ),
+        "bin_positions": np.concatenate([np.full((1, 1), np.nan), grid, grid]),
+    }
+    model = types.SimpleNamespace(environments_=[environment])
+    fields = run_case._scores(arrays, model, recording, window_edges)
+
+    animal, speed = recordings.animal_at_bins(recording, window_edges)
+    scored = (speed > recordings.SPEED_THRESHOLD) & np.all(np.isfinite(animal), axis=1)
+    linear = environment.decoding_position(animal[scored])
+    peak = np.repeat(grid[far][None], len(linear), axis=0)
+    along = np.median(environment.get_manifold_distances(peak, linear))
+    linear_difference = np.median(np.abs(peak - linear))
+    assert fields["position_error_cm"] == pytest.approx(along)
+    assert abs(along - linear_difference) > 10.0
+
+
+def test_position_error_off_a_track_is_euclidean():
+    environment = non_local_detector.Environment(place_bin_size=2.0)
+    assert run_case.position_distance(environment) is scores.euclidean_distance
+
+
 def test_caller_supplied_identity_needs_no_git(monkeypatch):
     """A ``git archive`` tree has no git metadata: the caller's values are used."""
 

@@ -16,7 +16,8 @@ It records peak host RSS and device bytes per phase, checks the decode's
 invariants, and scores the held-out bins of the decode window (the last
 fifth of the bins, which the fit never saw; for a ``decode_rows`` case only
 its first ``decode_rows`` held-out bins): marginal log-likelihood per second,
-the median position error while running and the non-local share.
+the median position error while running (along the track on a track graph)
+and the non-local share.
 
 An instrumented process (``--instrumented``) makes the same first calls with
 each internal step timed (``stages.py``), waiting for the device at every
@@ -318,6 +319,33 @@ def _decode_arrays(result: Any) -> dict[str, Any]:
     return arrays
 
 
+def position_distance(
+    environment: Any,
+) -> Callable[[np.ndarray, np.ndarray], Any]:
+    """Return the distance the position error is measured in.
+
+    Along the track for an environment with a track graph: on several arms
+    the difference in linear position is not a distance.
+    ``Environment.get_manifold_distances`` assigns both points to their
+    position bins and measures between those bins' centres. Euclidean in the
+    grid's coordinates otherwise.
+
+    Parameters
+    ----------
+    environment : non_local_detector.Environment
+        The fitted environment of the decode.
+
+    Returns
+    -------
+    distance : callable
+        ``distance(position1, position2)`` for paired positions of shape
+        (n_points, n_position_dims), returning shape (n_points,).
+    """
+    if environment.track_graph is None:
+        return scores.euclidean_distance
+    return environment.get_manifold_distances
+
+
 def _scores(
     arrays: dict[str, Any],
     model: Any,
@@ -359,7 +387,12 @@ def _scores(
             arrays["posterior"], arrays["bin_states"], arrays["bin_positions"], states
         )
         error = scores.position_error(
-            summed, positions, position, speed, recordings.SPEED_THRESHOLD
+            summed,
+            positions,
+            position,
+            speed,
+            recordings.SPEED_THRESHOLD,
+            position_distance(environment),
         )
         fields["position_error_cm"] = error.median_cm
         fields["position_error_excluded_bins"] = error.n_excluded

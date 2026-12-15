@@ -5,13 +5,15 @@
 - Position error: the posterior summed over the states that carry position
   content (for a non-local detector, the two non-local states), renormalized
   over position in each bin; the median distance between its most probable
-  position and the animal over the bins where the animal runs.
+  position and the animal over the bins where the animal runs. The caller
+  chooses the distance (along the track on a track graph), so this module
+  needs nothing from the package.
 - Invariants: posterior and state-probability rows sum to one, state
   probabilities lie in [0, 1], NaN appears only in off-track columns, and no
   value is infinite.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -97,12 +99,32 @@ def position_posterior(
     return summed, positions
 
 
+def euclidean_distance(
+    position1: NDArray[np.float64], position2: NDArray[np.float64]
+) -> NDArray[np.float64]:
+    """Euclidean distance between paired positions.
+
+    Parameters
+    ----------
+    position1, position2 : NDArray, shape (n_points, n_position_dims)
+        Paired positions.
+
+    Returns
+    -------
+    distance : NDArray, shape (n_points,)
+    """
+    return np.asarray(np.linalg.norm(position1 - position2, axis=1), dtype=np.float64)
+
+
 def position_error(
     summed: NDArray[np.float64],
     positions: NDArray[np.float64],
     animal_position: ArrayLike,
     speed: ArrayLike,
     speed_threshold: float,
+    distance: Callable[
+        [NDArray[np.float64], NDArray[np.float64]], ArrayLike
+    ] = euclidean_distance,
 ) -> PositionError:
     """Median distance from the most probable position to the animal while running.
 
@@ -122,12 +144,16 @@ def position_error(
         The animal's speed at each bin.
     speed_threshold : float
         Bins faster than this are scored.
+    distance : callable, optional
+        ``distance(most_probable, animal)``, two arrays of shape
+        (n_scored, n_position_dims), returns the (n_scored,) distances.
+        Euclidean by default. On a linearized track the difference in linear
+        position is not a distance between arms, so pass the distance along
+        the track (``Environment.get_manifold_distances``).
 
     Returns
     -------
     error : PositionError
-        Distances are Euclidean in the grid's coordinates (on a linearized
-        track, the difference in linear position).
     """
     animal_position = np.asarray(animal_position, dtype=np.float64)
     speed = np.asarray(speed, dtype=np.float64)
@@ -141,10 +167,8 @@ def position_error(
         return PositionError(float("nan"), scored, n_excluded)
     rows = summed[scored]
     most_probable = np.argmax(np.where(np.isnan(rows), -np.inf, rows), axis=1)
-    distance = np.linalg.norm(
-        positions[most_probable] - animal_position[scored], axis=1
-    )
-    return PositionError(float(np.median(distance)), scored, n_excluded)
+    distances = distance(positions[most_probable], animal_position[scored])
+    return PositionError(float(np.median(distances)), scored, n_excluded)
 
 
 def probability_share(
