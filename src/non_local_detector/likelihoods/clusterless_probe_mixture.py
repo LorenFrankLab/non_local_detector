@@ -49,6 +49,7 @@ sub-linear scoring on Neuropixels-scale component counts.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import time
 import warnings
 from collections.abc import Callable, Sequence
@@ -2258,6 +2259,29 @@ def _expected_count(cell_rates: jax.Array, cell_exposure: jax.Array) -> jax.Arra
     )
 
 
+@jax.jit
+def _map_expected_counts(cell_rates: jax.Array, cell_exposure: jax.Array) -> jax.Array:
+    """float64 expected spike count of each rate map (inside ``_float64_context()``).
+
+    Parameters
+    ----------
+    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+        Rates in Hz.
+    cell_exposure : jax.Array, shape (n_cells,)
+        float64 exposure of each cell, in seconds.
+
+    Returns
+    -------
+    expected : jax.Array, shape (n_rate_maps,)
+        They sum to ``_expected_count`` up to rounding.
+    """
+    return jnp.matmul(
+        cell_exposure,
+        cell_rates.astype(jnp.float64),
+        precision=jax.lax.Precision.HIGHEST,
+    )
+
+
 def _weighted_full_support_moments(
     marks_whitened: np.ndarray,
     gamma: np.ndarray,
@@ -3897,12 +3921,18 @@ class _EMRun:
         # expected count and the coefficient penalty), then, once those are
         # read back, the penalized LL.
         self._e_step_result: tuple[list[Any], jax.Array, float] | float | None = None
+        # Each fitted electrode's spike log likelihood, read back with the
+        # penalized LL.
+        self._electrode_spike_log_likelihoods = np.zeros(0)
         self._current_vector: np.ndarray | None = None
-        self._snapshots: list[tuple[np.ndarray, list[ProbeMarkMixture], Any]] = []
-        self._steplength = SquaremSteplength()
+        self._snapshots: list[tuple[np.ndarray, list[ProbeMarkMixture]]] = []
+        # One per fitted electrode, set by ``start``.
+        self._steplengths: list[SquaremSteplength] = []
         self.n_map_evaluations = 0
-        self.squarem_steplengths: list[float] = []
-        self.squarem_fallbacks = 0
+        # Per electrode (empty for one without spikes): its step length in
+        # each SQUAREM cycle and its count of fallbacks.
+        self.squarem_steplengths: list[list[float]] = [[] for _ in spike_times]
+        self.squarem_fallbacks: list[int] = [0] * len(spike_times)
         weight_sum = float(exposure_weights.sum())
         # With "reml" the prior is selected on the iteration-0 rate maps
         # (``start``); until then the basis carries the ridge.
@@ -4092,6 +4122,7 @@ class _EMRun:
             self.fitted_indices.append(fit.electrode)
             self.fitted.append(fit.mixture)
             self.events.append(fit.events)
+        self._steplengths = [SquaremSteplength() for _ in initial]
 
         self.total_spike_weight = sum(
             float(np.sum(ev.total_weight)) for ev in self.events
@@ -4641,11 +4672,62 @@ class _EMRun:
             log_likelihoods, expected, penalty = self._e_step_result
             host, expected_count = jax.device_get((log_likelihoods, expected))
             _refuse_unscorable(sum(int(out[1]) for out in host))
+            electrode_ll = [
+                _electrode_log_likelihoods(out[0], layout)[0]
+                for out, layout in zip(host, self._layouts, strict=True)
+            ]
             spike_ll = 0.0
-            for out, layout in zip(host, self._layouts, strict=True):
-                spike_ll += _electrode_log_likelihoods(out[0], layout)[0]
+            for value in electrode_ll:
+                spike_ll += value
+            self._electrode_spike_log_likelihoods = np.array(electrode_ll)
             self._e_step_result = spike_ll - float(expected_count) - penalty
         return cast(float, self._e_step_result)
+
+    def _map_offsets(self) -> np.ndarray:
+        """First rate map of each fitted electrode, then the number of maps."""
+        return np.cumsum([0, *(m.n_components for m in self._templates)])
+
+    def _electrode_objectives(self) -> np.ndarray:
+        """Each fitted electrode's term of the penalized LL (nats) of the last E-step.
+
+        Its spikes' log likelihood less its rate maps' expected count and
+        coefficient penalty: a function of its own mixture and rate maps
+        only. The terms sum to ``_penalized_log_likelihood`` up to rounding.
+        """
+        self._penalized_log_likelihood()
+        with _float64_context():
+            map_expected = np.asarray(
+                _map_expected_counts(self.cell_rates, self._cell_exposure)
+            )
+        map_terms = map_expected + self.prepared.map_coefficient_penalties(
+            self.coefficients
+        )
+        offsets = self._map_offsets()
+        electrode_terms = np.array(
+            [
+                np.sum(map_terms[first:last])
+                for first, last in itertools.pairwise(offsets)
+            ]
+        )
+        return cast(np.ndarray, self._electrode_spike_log_likelihoods - electrode_terms)
+
+    def _parameter_blocks(self) -> list[np.ndarray]:
+        """Return the indices of each fitted electrode's entries in a ``parameters`` vector.
+
+        Its mixture's entries and the coefficients of its rate maps.
+        """
+        mixture_bounds = np.cumsum([0, *(_mixture_vector_size(m) for m in self.fitted)])
+        n_coefficients = self.coefficients.shape[1]
+        coefficient_bounds = mixture_bounds[-1] + n_coefficients * self._map_offsets()
+        return [
+            np.concatenate(
+                [
+                    np.arange(mixture_bounds[i], mixture_bounds[i + 1]),
+                    np.arange(coefficient_bounds[i], coefficient_bounds[i + 1]),
+                ]
+            )
+            for i in range(len(self.fitted_indices))
+        ]
 
     def parameters(self) -> np.ndarray:
         """Return the run's parameters as one unconstrained float64 vector.
@@ -4653,7 +4735,7 @@ class _EMRun:
         Each electrode's mixture (log weights, means, log-Cholesky factors of
         the local covariances, log residual variances, silent-channel means)
         followed by the rate-map coefficients. The vector of the current
-        state is cached, and the last few vectors' states are kept so that
+        state is cached, and the last few vectors' mixtures are kept so that
         ``set_parameters`` restores them exactly.
         """
         if self._current_vector is None:
@@ -4662,37 +4744,44 @@ class _EMRun:
                 + [np.asarray(self.coefficients, dtype=np.float64).ravel()]
             )
             self._current_vector = vector
-            self._snapshots = [
-                *self._snapshots[-2:],
-                (vector, list(self.fitted), self.coefficients),
-            ]
+            self._snapshots = [*self._snapshots[-2:], (vector, list(self.fitted))]
         return self._current_vector
 
     def set_parameters(self, vector: np.ndarray) -> None:
         """Set the state from a ``parameters`` vector (e.g. an extrapolated one).
 
-        Covariances are projected onto the model's constraint set exactly as
-        the mark M-step does (eigenvalue floor or factor-analysis rank).
+        An electrode whose mixture entries are those of a kept vector
+        (``parameters``) takes that vector's mixture. Otherwise its
+        covariances are projected onto the model's constraint set exactly as
+        the mark M-step does (eigenvalue floor or factor-analysis rank). The
+        coefficients come back exactly from any vector of float32 values.
         """
-        saved = next((s for s in self._snapshots if s[0] is vector), None)
-        if saved is not None:
-            _, fitted, coefficients = saved
-        else:
-            fitted = []
-            start = 0
-            for mixture in self.fitted:
-                size = _mixture_vector_size(mixture)
-                fitted.append(
-                    _vector_to_mixture(
-                        vector[start : start + size],
-                        mixture,
-                        covariance_rank=self.covariance_rank,
-                        mark_reg_covar=self.mark_reg_covar,
-                    )
+        fitted = []
+        start = 0
+        for fit_idx, mixture in enumerate(self.fitted):
+            size = _mixture_vector_size(mixture)
+            entries = vector[start : start + size]
+            kept = next(
+                (
+                    mixtures[fit_idx]
+                    for saved, mixtures in reversed(self._snapshots)
+                    if np.array_equal(saved[start : start + size], entries)
+                ),
+                None,
+            )
+            fitted.append(
+                kept
+                if kept is not None
+                else _vector_to_mixture(
+                    entries,
+                    mixture,
+                    covariance_rank=self.covariance_rank,
+                    mark_reg_covar=self.mark_reg_covar,
                 )
-                start += size
-            coefficients = vector[start:].reshape(self.coefficients.shape)
-            coefficients = coefficients.astype(self.coefficients.dtype)
+            )
+            start += size
+        coefficients = vector[start:].reshape(self.coefficients.shape)
+        coefficients = coefficients.astype(self.coefficients.dtype)
         self.fitted = fitted
         self.coefficients = coefficients
         coef = jnp.asarray(coefficients)
@@ -4700,20 +4789,22 @@ class _EMRun:
         self._current_vector = vector
         self._e_step_result = None
 
-    def _e_step_at(self, vector: np.ndarray) -> float:
-        """Penalized LL (nats) at ``vector``, leaving the state there, E-step done."""
+    def _e_step_at(self, vector: np.ndarray) -> None:
+        """Move the state to ``vector`` and run its E-step, unless both are done."""
         if vector is not self._current_vector:
             self.set_parameters(vector)
         if self._e_step_result is None:
             self._e_step()
-        return self._penalized_log_likelihood()
 
     def squarem_step(self, *, max_glm_steps: int) -> None:
         """One SQUAREM cycle of the generalized-EM map, leaving the E-step done.
 
         The map is ``step`` (warm-started, ``max_glm_steps`` GLM steps) from the
-        E-step at its input; the objective is the penalized training LL, which
-        the next map evaluation's E-step reuses.
+        E-step at its input. Each electrode is one block of the cycle, with
+        its own steplength and fallback: its block of the map's output
+        depends only on its own mixture and rate maps, and its objective is
+        its term of the penalized training LL (``_electrode_objectives``),
+        whose E-step the next map evaluation reuses.
         """
 
         def em_map(vector: np.ndarray) -> np.ndarray:
@@ -4721,18 +4812,24 @@ class _EMRun:
             self.step(max_glm_steps=max_glm_steps, warn_glm=False)
             return self.parameters()
 
+        def objectives(vector: np.ndarray) -> np.ndarray:
+            self._e_step_at(vector)
+            return self._electrode_objectives()
+
         start = self.parameters()
         cycle = squarem_cycle(
             start,
-            self._e_step_at(start),
+            objectives(start),
             em_map,
-            self._e_step_at,
-            self._steplength,
+            objectives,
+            self._steplengths,
+            blocks=self._parameter_blocks(),
             tol=0.0,
         )
         self._e_step_at(cycle.parameters)
-        self.squarem_steplengths.append(cycle.steplength)
-        self.squarem_fallbacks += int(not cycle.extrapolated)
+        for fit_idx, electrode in enumerate(self.fitted_indices):
+            self.squarem_steplengths[electrode].append(float(cycle.steplength[fit_idx]))
+            self.squarem_fallbacks[electrode] += int(not cycle.extrapolated[fit_idx])
 
     def _variance_floor(self, mixture: ProbeMarkMixture) -> float:
         """Smallest covariance eigenvalue of the device mark M-step."""
@@ -5424,10 +5521,24 @@ def fit_clusterless_probe_mixture_encoding_model(
         safeguard): two EM map evaluations, an extrapolation in unconstrained
         coordinates (log weights, log-Cholesky covariances, log residual
         variances, rate-map coefficients) projected onto the model's
-        constraints, and one stabilizing map evaluation. Inner validation and
-        ``em_tol`` then count cycles, ``n_em_iterations`` bounds each run's
-        map evaluations, and the full-data run ends with one EM step that
-        solves the rate maps to full GLM convergence.
+        constraints, and one stabilizing map evaluation. Electrodes are
+        independent in the likelihood, so each electrode takes its own step
+        length from its own mixture and rate maps, keeps its own step-length
+        bounds from cycle to cycle, and is checked on its own term of the
+        penalized training log likelihood: an electrode whose extrapolation
+        lowers that term falls back to two plain EM steps while the others
+        keep theirs. Each cycle then moves an electrode as a cycle of a fit
+        of that electrode alone would; the number of cycles, set by the
+        run's map evaluations and stopping rules, is shared. One map
+        evaluation serves every electrode, and the stabilizing evaluation
+        runs when any electrode needs it.
+        ``em_diagnostics["squarem_steplengths"]`` holds, per electrode, its
+        step length in each cycle (an empty list for an electrode without
+        spikes), and ``em_diagnostics["squarem_fallbacks"]`` its number of
+        fallbacks. Inner validation and ``em_tol`` count cycles,
+        ``n_em_iterations`` bounds each run's map evaluations, and the
+        full-data run ends with one EM step that solves the rate maps to full
+        GLM convergence.
     emission_knot_spacing : float, optional
         Requested spacing of rate-map spline knots in position units, by
         default ``sqrt(12.5) * 2``.
