@@ -6,7 +6,13 @@ from typing import Any
 
 from record import report, rules
 
-from tests.benchmarks_record.helpers import MIB, make_movement, make_reps, make_steps
+from tests.benchmarks_record.helpers import (
+    MIB,
+    make_movement,
+    make_reps,
+    make_row,
+    make_steps,
+)
 
 A, B, C = "a" * 40, "b" * 40, "c" * 40
 DATES = {
@@ -292,3 +298,19 @@ def test_em_memory_flag_is_reported_in_mib() -> None:
     assert "(MiB)" in line
     assert "1400" in line
     assert "worse" in line
+
+
+def test_a_row_that_belongs_to_no_point_is_listed() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]})
+    unplaced = make_row(
+        None, commit_date=None, exit_status="error", error="ImportError: broken"
+    )
+    comparison = rules.compare_point([*rows, unplaced], A)
+    text = report.render_report(comparison, [*rows, unplaced])
+    line = next(
+        line
+        for line in text.split("## Not compared")[1].splitlines()
+        if "no point" in line
+    )
+    assert "ImportError: broken" in line
+    assert "ImportError: broken" in report.render_latest([*rows, unplaced], None, [])

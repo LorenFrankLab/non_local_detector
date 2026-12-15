@@ -259,6 +259,13 @@ def _not_compared_lines(comparison: rules.Comparison) -> list[str]:
             f"- {row['case']}: run not used, repetition {row.get('repetition')} "
             f"({row.get('process_kind')}) was {row.get('exit_status')}: {detail}"
         )
+    lines += [
+        f"- {row.get('case')}: a row with commit {row.get('commit')!r} and "
+        f"commit date {row.get('commit_date')!r} belongs to no point and was "
+        f"not used (repetition {row.get('repetition')}, "
+        f"{row.get('exit_status')}: {row.get('error')})"
+        for row in comparison.unplaced_rows
+    ]
     return lines
 
 

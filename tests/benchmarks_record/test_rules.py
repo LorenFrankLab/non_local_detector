@@ -5,7 +5,7 @@ from typing import Any
 import pytest
 from record import rules
 
-from tests.benchmarks_record.helpers import MIB, make_movement, make_reps
+from tests.benchmarks_record.helpers import MIB, make_movement, make_reps, make_row
 
 A, B, C, D = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 DATES = {
@@ -551,3 +551,29 @@ def test_timing_null_at_the_target_but_finite_at_the_baseline_is_not_compared() 
     assert comparison.flags == []
     (note,) = comparison.not_compared
     assert (note.kind, note.measurement) == ("one_sided", "fit_first_s")
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [
+        {"commit": None, "commit_date": None, "ref_kind": None, "ref_name": None},
+        {"commit": C, "commit_date": None},
+        {"commit": C, "commit_date": "2026-01"},
+    ],
+    ids=["no-identity", "no-date", "bad-date"],
+)
+def test_a_row_that_belongs_to_no_point_is_listed_not_fatal(
+    identity: dict[str, Any],
+) -> None:
+    rows = point(A, {"fit_first_s": [10.0, 10.1]}) + point(
+        B, {"fit_first_s": [12.0, 12.1]}
+    )
+    unplaced = make_row(
+        identity.pop("commit"), exit_status="error", error="ImportError: x", **identity
+    )
+    comparison = rules.compare_point([*rows, unplaced], B)
+    assert comparison.unplaced_rows == [unplaced]
+    assert [(f.measurement, f.against_commit) for f in comparison.flags] == [
+        ("fit_first_s", A)
+    ]
+    assert [p.commit for p in rules.build_points([*rows, unplaced])] == [A, B]

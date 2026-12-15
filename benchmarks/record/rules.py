@@ -167,6 +167,7 @@ class Comparison:
     acknowledgements_in_effect: list[Mapping[str, Any]] = field(default_factory=list)
     not_compared: list[NotCompared] = field(default_factory=list)
     failed_rows: list[Row] = field(default_factory=list)
+    unplaced_rows: list[Row] = field(default_factory=list)
 
 
 def parse_jsonl(text: str) -> list[Row]:
@@ -222,13 +223,44 @@ def _instant(text: str) -> datetime:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+def _placeable(row: Row) -> bool:
+    """Whether a row names its commit and a commit date that can be ordered."""
+    if not row.get("commit") or not isinstance(row.get("commit_date"), str):
+        return False
+    try:
+        _instant(row["commit_date"])
+    except ValueError:
+        return False
+    return True
+
+
+def unplaced_rows(rows: Iterable[Row]) -> list[Row]:
+    """Return the rows that belong to no point.
+
+    A row without a commit, or whose commit date is missing or not an ISO
+    time, cannot be placed in the record's order. ``build_points`` leaves it
+    out; reports list it.
+
+    Parameters
+    ----------
+    rows : iterable of dict
+        Rows.
+
+    Returns
+    -------
+    list of dict
+    """
+    return [row for row in rows if not _placeable(row)]
+
+
 def build_points(rows: Iterable[Row]) -> list[Point]:
     """Group rows into points, oldest first.
 
     Parameters
     ----------
     rows : iterable of dict
-        Run and movement rows.
+        Run and movement rows. Rows that ``unplaced_rows`` returns are left
+        out.
 
     Returns
     -------
@@ -237,7 +269,8 @@ def build_points(rows: Iterable[Row]) -> list[Point]:
     """
     by_commit: dict[str, list[Row]] = {}
     for row in rows:
-        by_commit.setdefault(row["commit"], []).append(row)
+        if _placeable(row):
+            by_commit.setdefault(row["commit"], []).append(row)
     points = []
     for commit, group in by_commit.items():
         first = min(group, key=lambda r: r["run_started"])
@@ -580,7 +613,8 @@ def compare_point(
     -------
     Comparison
         Flags (open), flags that an acknowledgement has accepted, what could
-        not be compared, and the failed or contaminated rows of the point.
+        not be compared, the failed or contaminated rows of the point, and
+        the record's rows that belong to no point.
 
     Raises
     ------
@@ -594,6 +628,7 @@ def compare_point(
     never chosen as previous or reference. Nothing is raised or returned that
     should change a process exit status.
     """
+    rows = list(rows)
     points = build_points(rows)
     target = _find_point(points, commit)
     if target is None:
@@ -618,6 +653,7 @@ def compare_point(
         previous_commit=previous.commit if previous else None,
         reference_commit=reference.commit if reference else None,
         cases=cases,
+        unplaced_rows=unplaced_rows(rows),
     )
     if reference_commit is not None and reference is None:
         comparison.not_compared.append(
