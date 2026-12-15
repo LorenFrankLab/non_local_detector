@@ -128,19 +128,20 @@ for owner in "$LR/gpulock_$HOST"/*/owner; do
     log "removed the lock of dead runner $pid: $(dirname "$owner")"
   fi
 done
-idle() {  # GPU -> 0 if idle for 60 s (7 checks 10 s apart) and not locked by another queue
-  local i
-  for i in 0 1 2 3 4 5 6; do
+idle() {  # GPU [CHECKS] -> 0 if idle at CHECKS checks 10 s apart (default 7: 60 s), not locked by another queue
+  local i n=${2:-7}
+  for (( i = 1; i <= n; i++ )); do
     [[ -d $LR/gpulock_$HOST/$1 ]] && ! mine "$1" && return 1
     [[ "$(util "$1")" == "0" && $(foreign_mem "$1") -lt 2048 ]] || return 1
-    [[ $i -lt 6 ]] && sleep 10
+    (( i < n )) && sleep 10
   done
+  return 0
 }
-acquire() {  # sets LOCK to an idle GPU of ours, keeping the current one while it stays idle
+acquire() {  # sets LOCK to an idle GPU of ours, keeping the current one while it is idle
   local g logged=0
   while true; do
     if [[ -n $LOCK ]]; then
-      idle "$LOCK" && return 0
+      idle "$LOCK" 1 && return 0
       log "gpu $LOCK no longer idle (util $(util "$LOCK"), foreign $(foreign_mem "$LOCK") MiB); releasing"
       release
     fi
