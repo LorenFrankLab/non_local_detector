@@ -156,7 +156,7 @@ Acknowledging a flag (the change was intended): append one line to `acknowledged
 {"case": "spine/clusterless_kde", "measurement": "fit_first_s", "commit": "<sha of the commit that caused it>", "reason": "why it is accepted", "date": "2026-12-15"}
 ```
 
-For that case and measurement the reference then moves to that commit; the change stops being reported at later points, and a further change is reported.
+For that case and measurement the reference then moves to that commit; the change stops being reported at later points, and a further change is reported. The two output-movement numbers (`state_probability_max_abs`, `posterior_max_abs`) come from one comparison, so acknowledging either covers both.
 
 ## Scripts
 

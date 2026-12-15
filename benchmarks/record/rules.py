@@ -592,9 +592,13 @@ def _compare_ranges(
 def _acks_for(
     acknowledged: Sequence[Mapping[str, Any]], case: str, measurement: str
 ) -> list[Mapping[str, Any]]:
-    return [
-        a for a in acknowledged if a["case"] == case and a["measurement"] == measurement
-    ]
+    """Acknowledgements that cover ``case`` and ``measurement``.
+
+    The two movement measurements come from one movement row against one
+    baseline, so an acknowledgement of either covers both.
+    """
+    names = MOVEMENT if measurement in MOVEMENT else (measurement,)
+    return [a for a in acknowledged if a["case"] == case and a["measurement"] in names]
 
 
 def _effective_reference(

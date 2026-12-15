@@ -675,3 +675,33 @@ def test_movement_against_a_commit_other_than_the_previous_is_listed() -> None:
     (note,) = comparison.not_compared
     assert (note.kind, note.against_commit) == ("stale_previous", A)
     assert B[:7] in note.reason
+
+
+def test_one_movement_acknowledgement_moves_the_reference_of_both_numbers() -> None:
+    ack = movement_ack("posterior_max_abs", B)
+    against_b = [*three_points(), make_movement(C, B, "reference", 0.5, 0.0)]
+    comparison = rules.compare_point(against_b, C, reference_commit=A, acknowledged=ack)
+    assert not any(n.kind == "stale_reference" for n in comparison.not_compared)
+    assert [(f.measurement, f.against_commit) for f in comparison.flags] == [
+        ("state_probability_max_abs", B)
+    ]
+    assert (
+        rules.reference_in_effect(
+            against_b, ack, CASE, "state_probability_max_abs", C, A
+        )
+        == B
+    )
+
+    against_a = [*three_points(), make_movement(C, A, "reference", 0.5, 0.0)]
+    comparison = rules.compare_point(against_a, C, reference_commit=A, acknowledged=ack)
+    stale = [n for n in comparison.not_compared if n.kind == "stale_reference"]
+    assert len(stale) == 1
+    assert comparison.flags == []
+
+
+def test_one_movement_acknowledgement_accepts_both_flags_at_its_point() -> None:
+    rows = [*three_points(), make_movement(C, B, "previous", 0.5, 0.5)]
+    ack = movement_ack("state_probability_max_abs", C)
+    comparison = rules.compare_point(rows, C, acknowledged=ack)
+    assert comparison.flags == []
+    assert {a.flag.measurement for a in comparison.acknowledged} == set(rules.MOVEMENT)
