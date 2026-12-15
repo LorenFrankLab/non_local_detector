@@ -95,7 +95,12 @@ uv run python benchmarks/record/run_case.py --instrumented \
   non-local share of a decoder); a score computed but undefined is NaN.
 - In EM cases each fold runs `estimate_parameters` over the whole session
   with that fold's `is_training`, so the transition parameters have seen the
-  held-out blocks' spikes; the encoding models have not.
+  held-out blocks' spikes; the encoding models have not. EM has then already
+  decoded the bins the timed decode covers, so that decode reuses EM's
+  compiled programs: it is recorded as `predict_repeat_s`, `predict_first_s`
+  is null, and `predict_host_peak_bytes` / `predict_device_peak_bytes` are
+  the peaks of a decode EM already compiled. The decode steps of an
+  instrumented EM row are likewise those of an already compiled decode.
 - A plain run fits five times, so it takes several times as long as one fit
   and decode; the timings and peaks are fold 0's, measured before the other
   folds run, and each fold's model is released before the next is fitted.

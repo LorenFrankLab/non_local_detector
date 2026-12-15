@@ -404,6 +404,9 @@ def test_every_record_case_runs_on_simulated_data(case, tmp_path):
             for phase in ("first_s", "host_peak_bytes"):
                 assert (row[f"fit_{phase}"] is None) == em, phase
                 assert (row[f"em_{phase}"] is None) == (not em), phase
+            # EM compiled the decode's programs: its one decode is the repeat.
+            assert (row["predict_first_s"] is None) == em
+            assert row["predict_repeat_s"] > 0
             assert row["fit_device_peak_bytes"] is None  # CPU
             assert row["em_device_peak_bytes"] is None
         elif case.em_iterations is not None:
@@ -447,6 +450,39 @@ def test_the_em_result_is_released_before_predict(tmp_path, monkeypatch):
     run_case.measure(case, tmp_path, "plain-r0", False, {})
     assert alive_at_predict
     assert not any(alive_at_predict)
+
+
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize(
+    "name", ["simulated/sorted_spikes_kde", "em/sorted_spikes_kde"]
+)
+def test_an_em_case_has_no_first_decode_and_times_one_repeat(
+    name, tmp_path, monkeypatch
+):
+    """EM decodes the same bins first, so the decode after it is a repeat."""
+    case = dataclasses.replace(
+        cases.find(name),
+        recording="simulated_sorted",
+        recording_path=None,
+        device="cpu",
+        cpu_cores=None,
+    )
+    em = case.em_iterations is not None
+    timed_calls = []
+    timed = run_case._timed
+
+    def counted(call, host_peak, device):
+        timed_calls.append(call)
+        return timed(call, host_peak, device)
+
+    monkeypatch.setattr(run_case, "_timed", counted)
+    row = {}
+    run_case.measure(case, tmp_path, "plain-r0", False, row)
+    assert (row.get("predict_first_s") is None) == em
+    assert row["predict_repeat_s"] > 0
+    assert row["predict_host_peak_bytes"] > 0
+    # Fit (or EM), the first decode, and a repeat only where the first is timed.
+    assert len(timed_calls) == (2 if em else 3)
 
 
 def test_undefined_scores_are_nan_and_excluded_bins_counted():

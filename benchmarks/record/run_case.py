@@ -13,7 +13,11 @@ process times, through the public API only, the first ``fit`` of fold 0 (or,
 for an EM case, its first ``estimate_parameters`` instead, which fits the
 detector itself), then that model's first ``predict`` over the case's decode
 window (the whole recording, or its first ``decode_rows`` bins) and the same
-``predict`` again, with compilation in the first calls. It records peak host
+``predict`` again, with compilation in the first calls. In an EM case,
+``estimate_parameters`` has already decoded the same bins, so the decode
+after it reuses EM's compiled programs: it is recorded as the repeat
+(``predict_repeat_s``), ``predict_first_s`` is null and no second decode
+runs; its peaks are those of a decode EM already compiled. It records peak host
 RSS and device bytes of those phases, checks the timed decode's invariants
 and saves its arrays. Then each fold's model decodes each of the fold's
 held-out blocks inside the window on its own, so every scored bin is scored
@@ -25,6 +29,8 @@ share. Each fold's model is released before the next is fitted.
 An instrumented process (``--instrumented``) makes fold 0's first calls with
 each internal step timed (``stages.py``), waiting for the device at every
 step boundary; its row holds the steps and no headline numbers or scores.
+In an EM case its decode steps are those of a decode whose programs EM
+already compiled.
 
 A failing case still writes a row, with ``exit_status`` "error", and exits
 non-zero. The row is first written before measuring, as an error saying the
@@ -625,10 +631,15 @@ def measure(
             # step that encloses them (filter and smoother in filter_smoother).
             row["steps_combined"] = list(profiler.missing_steps)
             return
+        # EM decoded the same bins, so this decode reuses its compiled
+        # programs: there is no first call to time, and this is the repeat.
+        em = case.em_iterations is not None
         row.update(
-            predict_first_s=seconds,
-            predict_host_peak_bytes=host,
-            predict_device_peak_bytes=peak,
+            {
+                "predict_repeat_s" if em else "predict_first_s": seconds,
+                "predict_host_peak_bytes": host,
+                "predict_device_peak_bytes": peak,
+            }
         )
 
         arrays = _decode_arrays(result)
@@ -663,9 +674,10 @@ def measure(
         row["saved_output"] = str(saved.resolve())
         del arrays, posterior
 
-        _, row["predict_repeat_s"], _, _ = _timed(
-            lambda: predict(model, decode_rows), host_peak, device
-        )
+        if not em:
+            _, row["predict_repeat_s"], _, _ = _timed(
+                lambda: predict(model, decode_rows), host_peak, device
+            )
         parts = score(model, 0)
         for fold in range(1, recordings.N_FOLDS):
             del model
