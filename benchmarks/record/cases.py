@@ -1,0 +1,210 @@
+"""The cases the benchmark record measures, one entry per case.
+
+A case is everything that defines one measurement apart from the commit: the
+model class and likelihood algorithm, the recording, the environment, the
+device, the decode window, the prediction mode and whether EM runs. Every
+other setting is the package default.
+
+``case_key`` hashes every field, so editing a case gives it a new key and
+starts its history afresh; nothing needs to be raised by hand. Adding a case
+is one more entry in ``CASES``.
+
+The list is a spine (every likelihood algorithm once, as a non-local detector
+on a GPU, 1-D track, dense prediction, no EM) and variations of one
+sorted-spikes and one clusterless algorithm along one axis at a time. Two
+small simulated cases run on a laptop CPU for testing the runner; they are
+not part of the record (``in_record=False``).
+"""
+
+import dataclasses
+import hashlib
+import json
+from dataclasses import dataclass
+
+J16_SORTED = "/cumulus/edeno/pr_realdata/data/j1620210710_02_r1_sorted182.npz"
+WILBUR_TETRODES = (
+    "/cumulus/edeno/nld-version-compare/wilbur20210403_10_r5_HPC_inputs.pkl"
+)
+# RS58 epoch 6 (06_r3) amplitude marks of every sort group, DLC position and
+# the W-track graph, from /cumulus/edeno/lowocc/rs58/rs58_cache.py.
+RS58_PROBE = "/cumulus/edeno/lowocc/rs58/rs58_ep6.npz"
+
+
+@dataclass(frozen=True)
+class Case:
+    """One measurement: a model on a recording, run one way.
+
+    Attributes
+    ----------
+    name : str
+        Unique name, ``<group>/<algorithm>``.
+    model_class : str
+        A detector or decoder class exported by ``non_local_detector``.
+    algorithm : str
+        The likelihood algorithm, a registry key.
+    recording : str
+        A loader name in ``recordings.LOADERS`` or ``recordings.SIMULATED``.
+    recording_path : str or None
+        The recording file; None for a simulated recording.
+    environment : {"track", "2d"}
+        The linearized track graph, or a 2-D grid of the head position.
+    device : {"gpu", "cpu"}
+        The JAX platform the case must run on.
+    cpu_cores : int or None
+        The CPU cores the process must be pinned to (checked where the
+        operating system reports affinity), or None.
+    decode_rows : int or None
+        Decode bins measured for speed and memory, starting at the held-out
+        part; None decodes the whole recording.
+    n_chunks : int
+        ``predict(n_chunks=...)``; more than 1 is chunked prediction.
+    inference : {"dense", "checkpointed_compact"}
+        Dense prediction, or ``inference_mode="checkpointed"`` with
+        ``output_mode="compact"`` after a structured fit.
+    em_iterations : int or None
+        Run ``estimate_parameters`` with this ``max_iter`` (encoding model
+        re-estimated) before predicting; None runs no EM.
+    in_record : bool
+        False for cases that test the runner and never enter the record.
+    """
+
+    name: str
+    model_class: str
+    algorithm: str
+    recording: str
+    recording_path: str | None
+    environment: str = "track"
+    device: str = "gpu"
+    cpu_cores: int | None = None
+    decode_rows: int | None = None
+    n_chunks: int = 1
+    inference: str = "dense"
+    em_iterations: int | None = None
+    in_record: bool = True
+
+
+def case_key(case: Case) -> str:
+    """First 12 hex characters of a SHA-256 over every field of ``case``.
+
+    Parameters
+    ----------
+    case : Case
+        The case.
+
+    Returns
+    -------
+    key : str
+    """
+    fields = json.dumps(dataclasses.asdict(case), sort_keys=True)
+    return hashlib.sha256(fields.encode()).hexdigest()[:12]
+
+
+def _detector(algorithm: str) -> str:
+    return (
+        "NonLocalSortedSpikesDetector"
+        if algorithm.startswith("sorted_spikes")
+        else "NonLocalClusterlessDetector"
+    )
+
+
+def _spine(algorithm: str, recording: str, path: str) -> Case:
+    return Case(
+        name=f"spine/{algorithm}",
+        model_class=_detector(algorithm),
+        algorithm=algorithm,
+        recording=recording,
+        recording_path=path,
+    )
+
+
+def _variations(base: Case, decoder: str) -> list[Case]:
+    """Vary ``base`` along one axis at a time."""
+    algorithm = base.algorithm
+    return [
+        dataclasses.replace(
+            base,
+            name=f"cpu/{algorithm}",
+            device="cpu",
+            cpu_cores=8,
+            decode_rows=100_000,
+        ),
+        dataclasses.replace(base, name=f"2d/{algorithm}", environment="2d"),
+        dataclasses.replace(base, name=f"chunked/{algorithm}", n_chunks=32),
+        dataclasses.replace(
+            base, name=f"compact/{algorithm}", inference="checkpointed_compact"
+        ),
+        dataclasses.replace(base, name=f"em/{algorithm}", em_iterations=3),
+        dataclasses.replace(base, name=f"decoder/{algorithm}", model_class=decoder),
+    ]
+
+
+_SPINE = [
+    *(
+        _spine(algorithm, "j16_sorted", J16_SORTED)
+        for algorithm in (
+            "sorted_spikes_glm",
+            "sorted_spikes_kde",
+            "sorted_spikes_diffusion",
+            "sorted_spikes_mrf",
+        )
+    ),
+    *(
+        _spine(algorithm, "wilbur_tetrodes", WILBUR_TETRODES)
+        for algorithm in (
+            "clusterless_kde",
+            "clusterless_gmm",
+            "clusterless_diffusion",
+            "clusterless_mark_glm",
+        )
+    ),
+    _spine("clusterless_probe_mixture", "rs58_probe", RS58_PROBE),
+]
+_BY_NAME = {case.name: case for case in _SPINE}
+
+CASES: tuple[Case, ...] = (
+    *_SPINE,
+    *_variations(_BY_NAME["spine/sorted_spikes_kde"], "SortedSpikesDecoder"),
+    *_variations(_BY_NAME["spine/clusterless_kde"], "ClusterlessDecoder"),
+    Case(
+        name="simulated/sorted_spikes_kde",
+        model_class="NonLocalSortedSpikesDetector",
+        algorithm="sorted_spikes_kde",
+        recording="simulated_sorted",
+        recording_path=None,
+        device="cpu",
+        in_record=False,
+    ),
+    Case(
+        name="simulated/clusterless_kde",
+        model_class="NonLocalClusterlessDetector",
+        algorithm="clusterless_kde",
+        recording="simulated_clusterless",
+        recording_path=None,
+        device="cpu",
+        in_record=False,
+    ),
+)
+
+
+def find(name: str) -> Case:
+    """Return the case called ``name``.
+
+    Parameters
+    ----------
+    name : str
+        A case name.
+
+    Returns
+    -------
+    case : Case
+
+    Raises
+    ------
+    KeyError
+        If no case has that name.
+    """
+    for case in CASES:
+        if case.name == name:
+            return case
+    msg = f"no case {name!r}; --list shows the cases"
+    raise KeyError(msg)
