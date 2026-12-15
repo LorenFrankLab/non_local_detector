@@ -251,13 +251,19 @@ def _step_tables(
             change = f"{b['seconds'] - a['seconds']:+.2f}" if a and b else "-"
             compiled = f"{b['compile_seconds']:.2f}" if b else "-"
             lines.append(f"| {name} | {a_s} | {b_s} | {change} | {compiled} |")
-        combined = {
-            " + ".join(map(str, names_))
-            for names_ in (now.get("steps_combined"), before.get("steps_combined"))
-            if names_
-        }
-        if combined:
-            lines += ["", "Recorded as one step: " + "; ".join(sorted(combined)) + "."]
+        untimed = [
+            f"at {rules.short(row['commit'])}: {', '.join(map(str, row['steps_combined']))}"
+            for row in (before, now)
+            if row.get("steps_combined")
+        ]
+        if untimed:
+            lines += [
+                "",
+                "Steps with no target on the commit, so not timed on their own; "
+                "their time is inside the step that encloses them: "
+                + "; ".join(untimed)
+                + ".",
+            ]
     return lines
 
 

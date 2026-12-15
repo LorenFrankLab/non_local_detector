@@ -419,3 +419,26 @@ def test_command_with_an_unknown_commit_exits_non_zero(
     write_record(tmp_path, regressed_rows())
     assert report.main([str(tmp_path), "--commit", "e" * 40]) == 1
     assert "no rows" in capsys.readouterr().err
+
+
+def test_steps_without_a_target_are_named_per_point_not_as_one_step() -> None:
+    rows = [
+        *point(A, {"fit_first_s": [10.0, 10.2]}),
+        make_steps(
+            A,
+            [("predict/decode/filter_smoother", 6.0, 2.0)],
+            commit_date=DATES[A],
+            steps_combined=["discrete_m_step", "filter", "smoother"],
+        ),
+        *point(B, {"fit_first_s": [14.0, 14.4]}),
+        make_steps(
+            B,
+            [("predict/decode/filter_smoother/filter", 3.0, 1.0)],
+            commit_date=DATES[B],
+        ),
+    ]
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    assert "one step" not in text
+    line = next(line for line in text.splitlines() if "not timed on their own" in line)
+    assert f"at {A[:7]}: discrete_m_step, filter, smoother" in line
+    assert f"at {B[:7]}" not in line
