@@ -164,11 +164,16 @@ acquire() {  # sets LOCK to an idle GPU of ours, keeping the current one while i
   done
 ) &
 LOADPID=$!
-trap 'kill $LOADPID 2>/dev/null; release' EXIT
+# timeout runs the case in its own process group, so a hangup of the tmux
+# session does not reach it: stop it here, or it runs on without a lock.
+CHILD=""
+trap 'kill $LOADPID 2>/dev/null; [[ -n $CHILD ]] && kill -TERM "$CHILD" 2>/dev/null; release' EXIT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
 
 # --- one process ---------------------------------------------------------------
 run_step() {  # case device kind repetition pass
-  local case=$1 device=$2 kind=$3 rep=$4 pass=$5 dir id envs pin flags start_foreign child rc now fm contaminated t0
+  local case=$1 device=$2 kind=$3 rep=$4 pass=$5 dir id envs pin flags start_foreign rc now fm contaminated t0
   dir=${case//\//__}
   id=$dir/$kind-r$rep
   [[ -e $STATUS/$id.done ]] && return 0
@@ -182,6 +187,7 @@ run_step() {  # case device kind repetition pass
     pin=()
     start_foreign=$(foreign_pids "$LOCK")
   else
+    release  # a CPU step holds no GPU
     envs=(CUDA_VISIBLE_DEVICES= JAX_PLATFORMS=cpu)
     pin=(taskset -c "$CPU_CORES")
     start_foreign=""
@@ -194,17 +200,18 @@ run_step() {  # case device kind repetition pass
     "$PY" "$TOOLS/benchmarks/record/run_case.py" --case "$case" --repetition "$rep" "${flags[@]}" \
     --output "$RAW/$dir" --commit "$SHA" --commit-date "$DATE" --ref-kind "$KIND" --ref-name "$REFNAME" \
     > "$ROOT/logs/$SHA/$id.pass$pass.log" 2>&1 < /dev/null &
-  child=$!
+  CHILD=$!
   contaminated=""
-  while kill -0 "$child" 2>/dev/null; do
+  while kill -0 "$CHILD" 2>/dev/null; do
     sleep 10
     if [[ $device == gpu ]]; then
       now=$(foreign_pids "$LOCK"); fm=$(foreign_mem "$LOCK")
       [[ "$now" != "$start_foreign" || $fm -ge 2048 ]] && contaminated="foreign now=[$now] start=[$start_foreign] mem=${fm}MiB"
     fi
   done
-  wait "$child"
+  wait "$CHILD"
   rc=$?
+  CHILD=""
   log "end $id pass $pass rc=$rc seconds=$(( $(date +%s) - t0 )) gpu=${LOCK:-cpu} ${contaminated:+CONTAMINATED $contaminated}"
   echo "$rc" > "$STATUS/$id.rc"
   if [[ -n $contaminated ]]; then
