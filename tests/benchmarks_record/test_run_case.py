@@ -485,6 +485,63 @@ def test_an_em_case_has_no_first_decode_and_times_one_repeat(
     assert len(timed_calls) == (2 if em else 3)
 
 
+def _measure_recording_calls(monkeypatch, tmp_path, decode_rows=None):
+    """Run ``measure`` on a simulated case, recording each fit's mask and decode.
+
+    Returns the decode grid, the training masks in fit order, and for every
+    decode the mask of the model that made it and the decoded time edges.
+    """
+    case = dataclasses.replace(
+        cases.find("simulated/sorted_spikes_kde"), decode_rows=decode_rows
+    )
+    detector = non_local_detector.NonLocalSortedSpikesDetector
+    fit, predict = detector.fit, detector.predict
+    masks, decodes = [], []
+
+    def recorded_fit(self, *args, **kwargs):
+        self.recorded_mask = np.asarray(kwargs["is_training"])
+        masks.append(self.recorded_mask)
+        return fit(self, *args, **kwargs)
+
+    def recorded_predict(self, *args, **kwargs):
+        decodes.append((self.recorded_mask, np.asarray(kwargs["time_edges"])))
+        return predict(self, *args, **kwargs)
+
+    monkeypatch.setattr(detector, "fit", recorded_fit)
+    monkeypatch.setattr(detector, "predict", recorded_predict)
+    run_case.measure(case, tmp_path, "plain-r0", False, {})
+    recording = recordings.load(case.recording, None)
+    return recording, recordings.time_edges(recording.position_time), masks, decodes
+
+
+def _scoring_decodes(edges, decodes, window):
+    """The decodes after the two timed ones, as (fold mask, rows)."""
+    out = []
+    for mask, decoded in decodes[2:]:
+        start = int(np.flatnonzero(edges == decoded[0])[0])
+        out.append((mask, slice(start, start + len(decoded) - 1)))
+    # The two timed decodes cover the case's window.
+    for _, decoded in decodes[:2]:
+        np.testing.assert_array_equal(decoded, edges[window.start : window.stop + 1])
+    return out
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_each_fold_is_scored_by_the_model_fitted_without_it(tmp_path, monkeypatch):
+    recording, edges, masks, decodes = _measure_recording_calls(monkeypatch, tmp_path)
+    n_bins = len(edges) - 1
+    scored = _scoring_decodes(edges, decodes, slice(0, n_bins))
+    assert len(masks) == recordings.N_FOLDS
+    assert [rows for _, rows in scored] == [
+        recordings.heldout_rows(n_bins, fold) for fold in range(recordings.N_FOLDS)
+    ]
+    for fold, (mask, rows) in enumerate(scored):
+        # The model that decodes a fifth is the one fitted for that fold.
+        assert mask is masks[fold]
+        expected = recordings.fit_inputs(recording, edges, rows)["is_training"]
+        np.testing.assert_array_equal(mask, expected)
+
+
 def test_undefined_scores_are_nan_and_excluded_bins_counted():
     """A posterior with no non-local probability: computed but undefined."""
     recording = recordings.load("simulated_sorted", None)
