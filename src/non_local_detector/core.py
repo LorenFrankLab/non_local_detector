@@ -1523,12 +1523,9 @@ def _smoother_scan(
 
         The prediction from a filtered row does not depend on the backward
         recursion, so a block's rows are propagated together in one batched
-        call. An operator that does not declare ``vmappable_forward`` gets
-        no predictions here; its rows are predicted one per step.
+        call.
         """
         current, weight, row = block
-        if not predict_blocks:
-            return current, weight, row, None
         if weight is None:
             predicted = jax.vmap(
                 lambda probabilities: operator.forward(probabilities, None)
@@ -1564,8 +1561,16 @@ def _smoother_scan(
             pairs = jnp.where(row < n_time - 1, pairs, 0)
             return smoothed, (smoothed, pairs)
 
-        return _scan_row_blocks(
-            step, next_smoothed, (filtered, weights, rows), predict, reverse=True
+        xs = (filtered, weights, rows)
+        if predict_blocks:
+            return _scan_row_blocks(step, next_smoothed, xs, predict, reverse=True)
+        # ``forward`` cannot be batched: the operator's rows are predicted one
+        # per step, in the plain row scan.
+        return _scan_rows(
+            lambda following, row: step(following, (*row, None)),
+            next_smoothed,
+            xs,
+            reverse=True,
         )
 
     result = scan(scaled=False)
