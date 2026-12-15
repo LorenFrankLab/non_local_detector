@@ -82,19 +82,22 @@ def test_default_backward_and_pairs_is_backward_and_pair_products(name):
 
 
 @pytest.mark.parametrize("backend", ["cpu", "gpu"])
-def test_covariate_backward_and_pairs_shares_the_backward_product(backend, monkeypatch):
-    """The fused form returns ``backward`` itself and the pair terms.
+@pytest.mark.parametrize("name", ["stationary", "covariate"])
+def test_dense_pair_terms_match_a_float64_sum_in_either_form(
+    name, backend, monkeypatch
+):
+    """``backward`` itself, and ``f * (T @ r)`` summed per state pair.
 
-    The pair terms come from the backward product, ``f @ (C @ r)`` per state
-    pair, and match the terms summed bin by bin in float64, in the form each
-    backend is given.
+    The sums over each source state's bins are a reduction or a product by
+    backend; both match the terms summed in float64.
     """
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
-    operator = OPERATORS["covariate"]()
+    operator = OPERATORS[name]()
     rng = np.random.default_rng(4)
     weight = jnp.asarray(rng.random((2, 2), dtype=np.float32))
     values = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
     filtered = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
+    weight = weight if name == "covariate" else None
 
     backward, pairs = operator.backward_and_pairs(values, filtered, weight)
 
@@ -104,18 +107,11 @@ def test_covariate_backward_and_pairs_shares_the_backward_product(backend, monke
         * np.asarray(_matrix(), np.float64)
         * np.asarray(values, np.float64)[None, :]
     )
-    in_state = [np.equal(STATE_IND, state) for state in range(2)]
-    expected = np.array(
-        [
-            [terms[np.ix_(source, target)].sum() for target in in_state]
-            for source in in_state
-        ]
-    ) * np.asarray(weight, np.float64)
+    one_hot = np.equal.outer(np.arange(2), STATE_IND).astype(np.float64)
+    expected = one_hot @ terms @ one_hot.T
+    if weight is not None:
+        expected = expected * np.asarray(weight, np.float64)
     np.testing.assert_allclose(pairs, expected, rtol=1e-6)
-    # The pair terms are the step's joint mass split by discrete state pair.
-    np.testing.assert_allclose(
-        pairs.sum(), filtered @ operator.backward(values, weight), rtol=1e-6
-    )
 
 
 @pytest.mark.parametrize("backend", ["cpu", "gpu"])

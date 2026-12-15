@@ -888,6 +888,44 @@ def _state_one_hot(
     return (state_ind[None, :] == jnp.arange(n_states)[:, None]).astype(dtype)
 
 
+# Most discrete states for which an accelerator sums the transition statistics
+# as a reduction instead of a matrix product (see ``_state_pair_sums``).
+_PAIR_SUM_MAX_STATES = 32
+
+
+def _state_pair_sums(
+    one_hot: jax.Array, filtered: jax.Array, per_target: jax.Array
+) -> jax.Array:
+    """Sum ``filtered[:, None] * per_target`` over each source state's bins.
+
+    Parameters
+    ----------
+    one_hot : jax.Array, shape (n_states, n_state_bins)
+        Discrete-state membership of each state bin.
+    filtered : jax.Array, shape (n_state_bins,)
+        One filtered row.
+    per_target : jax.Array, shape (n_state_bins, n_states)
+        The backward product into each target state.
+
+    Returns
+    -------
+    sums : jax.Array, shape (n_states, n_states)
+        ``(one_hot * filtered) @ per_target``.
+    """
+    # On an accelerator with few states, a second matrix product per step
+    # costs more than the same sums as a reduction over each source state's
+    # bins. The reduction has a term per (source state, bin, target state),
+    # which a CPU holds in memory and which outgrows the product as states
+    # are added. The device is the default backend's, as elsewhere in the
+    # package: a pass placed on the CPU of a host whose default backend is an
+    # accelerator takes the reduction too.
+    if jax.default_backend() != "cpu" and one_hot.shape[0] <= _PAIR_SUM_MAX_STATES:
+        return jnp.sum(one_hot[:, :, None] * (filtered[:, None] * per_target), axis=1)
+    return jnp.matmul(
+        one_hot * filtered, per_target, precision=jax.lax.Precision.HIGHEST
+    )
+
+
 def _covariate_forward_product(
     probs: ConcreteArray,
     discrete_transition_matrix_t: ConcreteArray,
@@ -1117,16 +1155,13 @@ class _StationaryTransition(TransitionOperator):
         if self.state_ind is None or self.n_states is None:
             msg = "pair_products needs state_ind and n_states"
             raise ValueError(msg)
-        states = jax.nn.one_hot(self.state_ind, self.n_states, dtype=filtered.dtype)
-        precision = jax.lax.Precision.HIGHEST
+        one_hot = _state_one_hot(self.state_ind, self.n_states, filtered.dtype)
         # ``T @ ratio`` split by target state, the products ``backward``
         # takes: where those underflow, these lose the same terms.
         per_target = jnp.matmul(
-            self.matrix, states * ratio[:, None], precision=precision
+            self.matrix, (one_hot * ratio).T, precision=jax.lax.Precision.HIGHEST
         )
-        return jnp.matmul(
-            (states * filtered[:, None]).T, per_target, precision=precision
-        )
+        return _state_pair_sums(one_hot, filtered, per_target)
 
     def log(self) -> _LogStationaryTransition:
         """Log-domain twin for Viterbi."""
@@ -1159,12 +1194,6 @@ def _require_weight(weight: jax.Array | None) -> jax.Array:
         msg = "A covariate-dependent transition needs each row's discrete weights"
         raise TypeError(msg)
     return weight
-
-
-# Most discrete states for which an accelerator sums the covariate transition
-# statistics as a reduction instead of a matrix product (see
-# ``_CovariateTransition.backward_and_pairs``).
-_PAIR_SUM_MAX_STATES = 32
 
 
 @jax.tree_util.register_pytree_node_class
@@ -1250,26 +1279,7 @@ class _CovariateTransition(TransitionOperator):
         backward, per_target = _covariate_backward_product(
             values, weight, self.continuous, self.state_ind, self.one_hot
         )
-        # ``(one_hot * filtered) @ per_target``. On an accelerator with few
-        # states, a second matrix product per step costs more than the same
-        # sums as a reduction over each source state's bins. The reduction
-        # has a term per (source state, bin, target state), which a CPU holds
-        # in memory and which outgrows the product as states are added.
-        # The device is the default backend's, as elsewhere in the package:
-        # a pass placed on the CPU of a host whose default backend is an
-        # accelerator takes the reduction too.
-        n_states = self.one_hot.shape[0]
-        if jax.default_backend() != "cpu" and n_states <= _PAIR_SUM_MAX_STATES:
-            sums = jnp.sum(
-                self.one_hot[:, :, None] * (filtered[:, None] * per_target), axis=1
-            )
-        else:
-            sums = jnp.matmul(
-                self.one_hot * filtered,
-                per_target,
-                precision=jax.lax.Precision.HIGHEST,
-            )
-        return backward, weight * sums
+        return backward, weight * _state_pair_sums(self.one_hot, filtered, per_target)
 
     def log(self) -> _LogCovariateTransition:
         """Log-domain twin for Viterbi."""
