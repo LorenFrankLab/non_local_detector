@@ -76,6 +76,7 @@ _MEASUREMENTS = (
     "predict_device_peak_bytes",
     "heldout_log_likelihood_per_s",
     "position_error_cm",
+    "position_error_excluded_bins",
     "nonlocal_probability_share",
     "invariants",
     "invariants_ok",
@@ -264,13 +265,20 @@ def _scores(
     recording: recordings.Recording,
     window_edges: np.ndarray,
 ) -> dict[str, Any]:
-    """Held-out log-likelihood per second, position error and non-local share."""
+    """Held-out log-likelihood per second, position error and non-local share.
+
+    A score the case's output cannot give is None: position error without a
+    posterior (compact output), the non-local share without non-local states
+    (a decoder). A score computed but undefined, because no bin could be
+    scored, is NaN.
+    """
     n_bins = len(window_edges) - 1
     fields: dict[str, Any] = {
         "heldout_log_likelihood_per_s": scores.log_likelihood_per_second(
             arrays["marginal_log_likelihood"], n_bins, 1 / recordings.SAMPLING_FREQUENCY
         ),
         "position_error_cm": None,
+        "position_error_excluded_bins": None,
         "nonlocal_probability_share": None,
     }
     animal, speed = recordings.animal_at_bins(recording, window_edges)
@@ -280,6 +288,7 @@ def _scores(
         (n_bins, environment.decoding_position(animal[:1]).shape[1]), np.nan
     )
     position[known] = environment.decoding_position(animal[known])
+    running = speed > recordings.SPEED_THRESHOLD
     non_local = set(scores.NON_LOCAL_STATES) <= set(arrays["state_names"])
     if arrays["posterior"] is not None:
         if non_local:
@@ -293,22 +302,21 @@ def _scores(
         error = scores.position_error(
             summed, positions, position, speed, recordings.SPEED_THRESHOLD
         )
-        scored = error.scored
         fields["position_error_cm"] = error.median_cm
+        fields["position_error_excluded_bins"] = error.n_excluded
         print(
-            f"position error over {int(scored.sum())} running held-out bins; "
-            f"{error.n_excluded} running bins excluded (no probability in "
-            f"{', '.join(states)}, or no tracked position)",
+            f"position error over {int(error.scored.sum())} running held-out "
+            f"bins; {error.n_excluded} excluded (no probability in "
+            f"{', '.join(states)}); "
+            f"{int(np.count_nonzero(running & ~known))} without a tracked position",
             flush=True,
         )
-    else:  # compact output: no posterior, so no position error
-        scored = known & (speed > recordings.SPEED_THRESHOLD)
     if non_local:
         fields["nonlocal_probability_share"] = scores.probability_share(
             arrays["state_probabilities"],
             arrays["state_names"],
             scores.NON_LOCAL_STATES,
-            scored,
+            running & known,
         )
     return fields
 

@@ -4,11 +4,14 @@ import os
 import re
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import numpy as np
 import pytest
-from record import cases, run_case
+from record import cases, recordings, run_case, scores
+
+import non_local_detector
 
 RUN_CASE = Path(run_case.__file__)
 SIMULATED = [case.name for case in cases.CASES if not case.in_record]
@@ -50,6 +53,7 @@ RUN = {
     "predict_device_peak_bytes": (int, NONE),
     "heldout_log_likelihood_per_s": float,
     "position_error_cm": float,
+    "position_error_excluded_bins": int,
     "nonlocal_probability_share": (float, NONE),
     "invariants": dict,
     "invariants_ok": bool,
@@ -69,6 +73,7 @@ MEASURED = {
     "predict_device_peak_bytes",
     "heldout_log_likelihood_per_s",
     "position_error_cm",
+    "position_error_excluded_bins",
     "nonlocal_probability_share",
     "invariants",
     "invariants_ok",
@@ -154,6 +159,7 @@ def test_plain_row_has_every_field(simulated_rows):
         "inf_count",
     }
     assert np.isfinite(plain["position_error_cm"])
+    assert plain["position_error_excluded_bins"] == 0
     assert 0.0 <= plain["nonlocal_probability_share"] <= 1.0
     assert plain["predict_first_s"] > 0
     assert plain["fit_host_peak_bytes"] > 0
@@ -284,3 +290,50 @@ def test_every_record_case_runs_on_simulated_data(case, tmp_path):
         if process_kind == "plain":
             assert row["invariants_ok"] is True
             assert row["heldout_log_likelihood_per_s"] is not None
+            # Null: the output has no posterior to score, by design.
+            no_posterior = case.inference == "checkpointed_compact"
+            assert (row["position_error_cm"] is None) == no_posterior
+            assert (row["position_error_excluded_bins"] is None) == no_posterior
+
+
+def test_undefined_scores_are_nan_and_excluded_bins_counted():
+    """A posterior with no non-local probability: computed but undefined."""
+    recording = recordings.load("simulated_sorted", None)
+    environment = non_local_detector.Environment(
+        **recordings.environment_kwargs(recording, "track")
+    ).fit_place_grid()
+    edges = recordings.time_edges(recording.position_time)
+    _, heldout = recordings.split_rows(len(edges) - 1)
+    window_edges = edges[heldout.start : heldout.stop + 1]
+    n_bins, grid = len(window_edges) - 1, environment.place_bin_centers_
+    n_grid = len(grid)
+    posterior = np.zeros((n_bins, 1 + 2 * n_grid))
+    posterior[:, 0] = 1.0  # every bin's probability in the Local state
+    state_probabilities = np.zeros((n_bins, 4))
+    state_probabilities[:, 0] = 1.0
+    arrays = {
+        "state_names": ["Local", "No-Spike", *scores.NON_LOCAL_STATES],
+        "state_probabilities": state_probabilities,
+        "marginal_log_likelihood": -1.0,
+        "posterior": posterior,
+        "bin_states": np.array(
+            [
+                "Local",
+                *[scores.NON_LOCAL_STATES[0]] * n_grid,
+                *[scores.NON_LOCAL_STATES[1]] * n_grid,
+            ]
+        ),
+        "bin_positions": np.concatenate(
+            [np.full((1, grid.shape[1]), np.nan), grid, grid]
+        ),
+    }
+    model = types.SimpleNamespace(environments_=[environment])
+    fields = run_case._scores(arrays, model, recording, window_edges)
+    _, speed = recordings.animal_at_bins(recording, window_edges)
+    assert np.isnan(fields["position_error_cm"])
+    assert fields["position_error_excluded_bins"] == int(
+        np.count_nonzero(speed > recordings.SPEED_THRESHOLD)
+    )
+    assert fields["nonlocal_probability_share"] == 0.0
+    # Written as JSON NaN, read back as a float NaN.
+    assert np.isnan(json.loads(json.dumps(fields))["position_error_cm"])

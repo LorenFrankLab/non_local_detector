@@ -30,7 +30,7 @@ def hand_built():
             _row(1.0, 0.0, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
             # Below the speed threshold: not scored.
             _row(0.0, 0.0, [1.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
-            # Animal position unknown: excluded and counted.
+            # Animal position unknown: not scored, and not an excluded bin.
             _row(0.0, 0.0, [0.0, 1.0, 0.0], [0.0, 0.0, 0.0]),
         ],
         dtype=np.float32,
@@ -52,7 +52,8 @@ def test_position_error_on_a_hand_built_posterior(hand_built):
     # Errors 2, 0 and 4 cm in the three scored bins.
     assert error.median_cm == pytest.approx(2.0)
     np.testing.assert_array_equal(error.scored, [True, True, True, False, False, False])
-    assert error.n_excluded == 2
+    # Only the running bin with no non-local probability.
+    assert error.n_excluded == 1
     assert np.isfinite(error.median_cm)
 
 
@@ -67,14 +68,25 @@ def test_position_error_is_euclidean_in_two_dimensions():
     assert error.median_cm == pytest.approx(5.0)
 
 
-def test_position_error_is_none_without_scored_bins(hand_built):
+def test_position_error_is_nan_without_scored_bins(hand_built):
+    # Computed but undefined: NaN, not None (None means no posterior at all).
     posterior, animal, _ = hand_built
     summed, positions = scores.position_posterior(
         posterior, BIN_STATES, BIN_POSITIONS, scores.NON_LOCAL_STATES
     )
     error = scores.position_error(summed, positions, animal, np.zeros(6), 4.0)
-    assert error.median_cm is None
+    assert isinstance(error.median_cm, float)
+    assert np.isnan(error.median_cm)
     assert error.n_excluded == 0
+
+
+def test_position_error_is_nan_when_every_running_bin_is_excluded():
+    summed = np.zeros((3, 2))
+    error = scores.position_error(
+        summed, np.array([[0.0], [1.0]]), np.zeros((3, 1)), [5.0, 5.0, 0.0], 4.0
+    )
+    assert np.isnan(error.median_cm)
+    assert error.n_excluded == 2
 
 
 def test_summed_states_must_share_one_grid():
@@ -97,6 +109,14 @@ def test_probability_share_over_the_scored_bins():
         np.array([True, True, False]),
     )
     assert share == pytest.approx((0.4 + 0.1) / 2)
+
+
+def test_probability_share_is_nan_without_scored_bins():
+    share = scores.probability_share(
+        np.full((2, 4), 0.25), STATE_NAMES, scores.NON_LOCAL_STATES, np.zeros(2, bool)
+    )
+    assert isinstance(share, float)
+    assert np.isnan(share)
 
 
 def test_log_likelihood_per_second():

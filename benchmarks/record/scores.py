@@ -35,18 +35,18 @@ class PositionError:
 
     Attributes
     ----------
-    median_cm : float or None
-        Median distance over the scored bins; None when no bin is scored.
+    median_cm : float
+        Median distance over the scored bins; NaN when no bin is scored.
     scored : NDArray, shape (n_time,)
         The bins scored: running, with a known animal position and positive
         probability in the summed states.
     n_excluded : int
-        Running bins not scored, because the summed states carry no
-        probability (their renormalized posterior is undefined) or the
-        animal's position is unknown.
+        Running bins with a known animal position left out because the
+        summed states carry no probability (zero or non-finite total), so
+        their renormalized posterior is undefined.
     """
 
-    median_cm: float | None
+    median_cm: float
     scored: NDArray[np.bool_]
     n_excluded: int
 
@@ -132,16 +132,13 @@ def position_error(
     animal_position = np.asarray(animal_position, dtype=np.float64)
     speed = np.asarray(speed, dtype=np.float64)
     mass = np.nansum(summed, axis=1)
-    running = speed > speed_threshold
-    scored = (
-        running
-        & np.all(np.isfinite(animal_position), axis=1)
-        & np.isfinite(mass)
-        & (mass > 0)
+    candidates = (speed > speed_threshold) & np.all(
+        np.isfinite(animal_position), axis=1
     )
-    n_excluded = int(np.count_nonzero(running & ~scored))
+    scored = candidates & np.isfinite(mass) & (mass > 0)
+    n_excluded = int(np.count_nonzero(candidates & ~scored))
     if not scored.any():
-        return PositionError(None, scored, n_excluded)
+        return PositionError(float("nan"), scored, n_excluded)
     rows = summed[scored]
     most_probable = np.argmax(np.where(np.isnan(rows), -np.inf, rows), axis=1)
     distance = np.linalg.norm(
@@ -155,7 +152,7 @@ def probability_share(
     state_names: Sequence[str],
     states: Sequence[str],
     scored: NDArray[np.bool_],
-) -> float | None:
+) -> float:
     """Mean probability of ``states`` together over the scored bins.
 
     Parameters
@@ -171,11 +168,11 @@ def probability_share(
 
     Returns
     -------
-    share : float or None
-        None when no bin is scored.
+    share : float
+        NaN when no bin is scored.
     """
     if not scored.any():
-        return None
+        return float("nan")
     columns = [list(state_names).index(state) for state in states]
     selected = np.asarray(state_probabilities, dtype=np.float64)[scored][:, columns]
     return float(selected.sum(axis=1).mean())
