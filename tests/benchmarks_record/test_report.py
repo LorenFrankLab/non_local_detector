@@ -247,3 +247,13 @@ def test_non_finite_score_flag_reads_as_such() -> None:
     line = next(line for line in text.splitlines() if "position_error_cm" in line)
     assert "non-finite" in line
     assert "invariants" not in line
+
+
+def test_score_that_stopped_being_measured_reads_as_not_measured() -> None:
+    rows = point(A, {"position_error_cm": [12.0, 12.1]}) + point(
+        B, {"position_error_cm": [None, None]}
+    )
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    line = next(line for line in text.splitlines() if "position_error_cm" in line)
+    assert "not measured" in line
+    assert "12.00" in line

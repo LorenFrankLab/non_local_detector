@@ -95,12 +95,16 @@ def _flag_table(flags: Sequence[rules.Flag]) -> list[str]:
             this = (
                 "a plain row has invariants_ok false"
                 if f.measurement == rules.INVARIANTS
-                else "non-finite or null value in an ok row"
+                else "non-finite value in an ok row"
             )
             baseline = ""
         else:
             against = f"{f.against_role} {rules.short(f.against_commit)}"
-            this = _range_text(f.measurement, f.target_range)
+            this = (
+                _range_text(f.measurement, f.target_range)
+                if f.target_range
+                else "not measured (null)"
+            )
             baseline = (
                 f"floor {format_value(f.measurement, f.floor)}"
                 if f.floor is not None

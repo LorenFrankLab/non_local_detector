@@ -436,12 +436,12 @@ def test_reference_in_effect_follows_acknowledgements_before_the_target() -> Non
     assert rules.reference_in_effect(rows, [], CASE, "fit_first_s", D) is None
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), None])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
 @pytest.mark.parametrize(
     "measurement", ["position_error_cm", "heldout_log_likelihood_per_s"]
 )
 def test_non_finite_score_in_an_ok_row_is_flagged_worse(
-    bad: float | None, measurement: str
+    bad: float, measurement: str
 ) -> None:
     rows = point(A, {measurement: [12.0, 12.1]}) + point(B, {measurement: [12.0, 12.1]})
     rows[-1][measurement] = bad
@@ -465,3 +465,39 @@ def test_null_timing_that_the_contract_allows_is_not_flagged() -> None:
         B, {"em_first_s": [None, None]}
     )
     assert rules.compare_point(rows, B).flags == []
+
+
+NULL_SCORE = {"position_error_cm": [None, None]}
+
+
+def test_null_score_at_both_points_is_not_a_measurement() -> None:
+    rows = point(A, NULL_SCORE) + point(B, NULL_SCORE)
+    comparison = rules.compare_point(rows, B, reference_commit=A)
+    assert comparison.flags == []
+    assert comparison.not_compared == []
+
+
+def test_null_score_at_the_first_point_is_nothing() -> None:
+    comparison = rules.compare_point(point(A, NULL_SCORE), A, reference_commit=A)
+    assert comparison.flags == []
+    assert comparison.not_compared == []
+
+
+def test_score_that_stopped_being_measured_is_flagged_against_the_baseline() -> None:
+    rows = point(A, {"position_error_cm": [12.0, 12.2]}) + point(B, NULL_SCORE)
+    comparison = rules.compare_point(rows, B, reference_commit=A)
+    flags = {f.against_role: f for f in comparison.flags}
+    assert set(flags) == {"previous", "reference"}
+    flag = flags["previous"]
+    assert (flag.measurement, flag.direction) == ("position_error_cm", "worse")
+    assert (flag.against_commit, flag.target_range) == (A, None)
+    assert flag.baseline_range == (12.0, 12.2)
+    assert comparison.not_compared == []
+
+
+def test_nan_score_with_a_null_baseline_is_flagged() -> None:
+    rows = point(A, NULL_SCORE) + point(B, {"position_error_cm": [float("nan")] * 2})
+    flags = rules.compare_point(rows, B, reference_commit=A).flags
+    assert [(f.measurement, f.against_commit) for f in flags] == [
+        ("position_error_cm", None)
+    ]

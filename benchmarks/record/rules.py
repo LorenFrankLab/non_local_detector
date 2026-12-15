@@ -295,8 +295,9 @@ def value_range(
     return min(values), statistics.median(values), max(values)
 
 
-def _is_finite(value: Any) -> bool:
-    return value is not None and math.isfinite(value)
+def _is_undefined(value: Any) -> bool:
+    """Whether a value was computed and came out NaN or infinite (null is not)."""
+    return value is not None and not math.isfinite(value)
 
 
 def _separation(
@@ -408,6 +409,21 @@ def _compare_ranges(
         mine = values_of(target_ok, measurement)
         theirs = values_of(baseline_ok, measurement)
         if not mine and not theirs:
+            continue
+        if not mine and measurement in SCORES:
+            # Null at the target is a score that stopped being measured; it is
+            # reported only because the baseline had a finite value.
+            flags.append(
+                Flag(
+                    case=case,
+                    measurement=measurement,
+                    direction="worse",
+                    commit=target.commit,
+                    against_commit=baseline.commit,
+                    against_role=role,
+                    baseline_range=(min(theirs), max(theirs)),
+                )
+            )
             continue
         if not mine or not theirs:
             notes.append(
@@ -623,7 +639,7 @@ def compare_point(
             found.append(Flag(case, INVARIANTS, "worse", target.commit, None, None))
         target_ok = [r for r in group if _is_ok_plain(r)]
         bad_scores = {
-            m for m in SCORES if any(not _is_finite(r.get(m)) for r in target_ok)
+            m for m in SCORES if any(_is_undefined(r.get(m)) for r in target_ok)
         }
         found += [
             Flag(case, m, "worse", target.commit, None, None)
