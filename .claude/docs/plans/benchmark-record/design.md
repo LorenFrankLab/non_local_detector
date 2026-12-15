@@ -96,9 +96,18 @@ These would make the record a failure even if it runs:
 A case names: an algorithm, a model class, a recording, an environment (1-D
 track or 2-D), a device, a prediction mode, and whether EM runs.
 
-Every case fits on one part of the recording and is scored on a part the fit
-never saw. **(proposed: fit on the first four fifths, score on the last fifth,
-one fixed split; this is regression tracking, not model selection.)**
+Every score comes from a part of the recording the fit never saw, by
+five-fold cross-validation over contiguous fifths of the session: each fifth
+is decoded by a model fitted on the other four, and the scores pool all five.
+(Decided by the user on 2026-12-15, replacing a single split that fitted the
+first four fifths and scored the last. On the wilbur recording the animal
+spends the last fifth on two arms it visited for 12–16 s earlier, and the
+single split gave a detector position error of 37 cm along the track (68.5 cm
+by difference in linear position) against 8.0 cm cross-validated.) Timings come from the first fold's fit and its decode of
+the whole recording. In EM cases estimation runs over the whole session with
+the held-out fifth masked from the encoding fit, so the encoding models have
+not seen it but the transition parameters have, and the decode that follows
+is not a first call (no first-decode time is recorded for those cases).
 
 ### Speed
 
@@ -144,7 +153,10 @@ How the two scores are defined for a non-local detector:
     **(proposed)**
   - The number recorded is the median distance over held-out bins where speed
     is above 4 cm/s, the threshold the 2026-12-13 bench script used for
-    encoding. **(proposed)**
+    encoding, pooled over the five folds. On a track the distance is along
+    the track graph (`Environment.get_manifold_distances`), because a
+    difference in linear position is not a distance across arms; elsewhere
+    it is Euclidean.
   - The share of probability in the two non-local states over those bins is
     stored beside it, so a change in the error can be told apart from a
     change in how much weight the non-local states carry. **(proposed)**
