@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+from record import report, rules
+
+from tests.benchmarks_record.helpers import MIB, make_movement, make_reps, make_steps
+
+A, B, C = "a" * 40, "b" * 40, "c" * 40
+DATES = {
+    A: "2026-01-01T00:00:00+00:00",
+    B: "2026-01-02T00:00:00+00:00",
+    C: "2026-01-03T00:00:00+00:00",
+}
+CASE = "spine/clusterless_kde"
+
+
+def point(
+    commit: str, values: dict[str, list[float]], **fields: Any
+) -> list[dict[str, Any]]:
+    fields.setdefault("commit_date", DATES[commit])
+    return make_reps(commit, values, **fields)
+
+
+def regressed_rows() -> list[dict[str, Any]]:
+    return [
+        *point(
+            A,
+            {
+                "fit_first_s": [10.0, 10.2],
+                "predict_first_s": [20.0, 20.1],
+                "predict_repeat_s": [5.0, 5.1],
+            },
+        ),
+        make_steps(
+            A, [("likelihood", 6.0, 2.0), ("filter", 1.0, 0.0)], commit_date=DATES[A]
+        ),
+        *point(
+            B,
+            {
+                "fit_first_s": [14.0, 14.4],
+                "predict_first_s": [30.0, 30.1],
+                "predict_repeat_s": [7.0, 7.1],
+            },
+        ),
+        make_steps(
+            B, [("likelihood", 9.0, 2.5), ("filter", 1.1, 0.0)], commit_date=DATES[B]
+        ),
+    ]
+
+
+def test_report_orders_open_flags_not_compared_steps_acknowledged() -> None:
+    rows = regressed_rows() + point(
+        B, {"fit_first_s": [1.0, 1.0]}, case="spine/new", case_key="999999999999"
+    )
+    ack = [
+        {
+            "case": CASE,
+            "measurement": "predict_first_s",
+            "commit": B,
+            "reason": "r",
+            "date": "d",
+        }
+    ]
+    comparison = rules.compare_point(rows, B, reference_commit=A, acknowledged=ack)
+    text = report.render_report(comparison, rows)
+    headings = [line for line in text.splitlines() if line.startswith("## ")]
+    assert headings == [
+        "## Open flags",
+        "## Not compared",
+        f"## Steps: {CASE} against {A[:7]}",
+        "## Acknowledged",
+    ]
+
+
+def test_open_flag_line_carries_direction_ranges_commits_and_context() -> None:
+    rows = regressed_rows()
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    flag_line = next(
+        line for line in text.splitlines() if "fit_first_s" in line and "worse" in line
+    )
+    for expected in [CASE, "previous", A[:7], "14", "10"]:
+        assert expected in flag_line
+    # predict_repeat_s is shown beside the flag, never as one
+    assert "predict_repeat_s" in text
+    assert not any(
+        "predict_repeat_s" in line and "worse" in line for line in text.splitlines()
+    )
+
+
+def test_step_table_shows_both_points() -> None:
+    rows = regressed_rows()
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    table = [line for line in text.splitlines() if line.startswith("| likelihood")]
+    assert len(table) == 1
+    assert "6.00" in table[0]
+    assert "9.00" in table[0]
+
+
+def test_no_flags_says_so_and_has_no_step_tables() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(B, {"fit_first_s": [1.0, 1.0]})
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    assert "No open flags." in text
+    assert "## Steps" not in text
+    assert "## Acknowledged" not in text
+
+
+def test_refusal_and_failures_are_listed_with_the_bridge() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(
+        B, {"fit_first_s": [1.0, 1.0, 1.0]}, jax="0.10.0"
+    )
+    rows[-1].update(exit_status="error", error="ValueError: boom")
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    assert "jax" in text
+    assert f"record {A[:7]} again" in text
+    assert "ValueError: boom" in text
+
+
+def test_movement_flag_prints_value_and_floor() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(B, {"fit_first_s": [1.0, 1.0]})
+    rows.append(make_movement(B, A, "previous", 0.5, 0.0, floor_state=0.01))
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    line = next(
+        line for line in text.splitlines() if "state_probability_max_abs" in line
+    )
+    assert "5.00e-01" in line
+    assert "1.00e-02" in line
+
+
+def test_latest_has_a_table_per_group_with_median_and_range() -> None:
+    rows = (
+        point(
+            A,
+            {
+                "fit_first_s": [10.0, 10.2, 10.1],
+                "fit_device_peak_bytes": [1000 * MIB] * 3,
+            },
+        )
+        + point(
+            B,
+            {
+                "fit_first_s": [10.0, 10.4, 10.2],
+                "fit_device_peak_bytes": [1000 * MIB] * 3,
+            },
+        )
+        + point(
+            B,
+            {"fit_first_s": [3.0, 3.0]},
+            case="variation/em",
+            case_key="777777777777",
+        )
+    )
+    text = report.render_latest(rows, reference_commit=A, acknowledged=[])
+    assert "## spine" in text
+    assert "## variation" in text
+    spine_row = next(line for line in text.splitlines() if line.startswith(f"| {CASE}"))
+    assert "10.20 [10.00 to 10.40]" in spine_row
+    assert "1000" in spine_row
+    assert text.index("Open flags") < text.index("## spine")
+
+
+def test_latest_uses_the_newest_main_point_and_ignores_branches() -> None:
+    rows = (
+        point(A, {"fit_first_s": [10.0, 10.0]})
+        + point(B, {"fit_first_s": [11.0, 11.0]})
+        + point(C, {"fit_first_s": [99.0, 99.0]}, ref_kind="branch", ref_name="x")
+    )
+    text = report.render_latest(rows, reference_commit=A, acknowledged=[])
+    assert B[:7] in text
+    assert "99.00" not in text
+
+
+def test_latest_lists_open_then_acknowledged_flags() -> None:
+    rows = regressed_rows()
+    text = report.render_latest(rows, reference_commit=A, acknowledged=[])
+    assert "fit_first_s" in text.split("## spine")[0]
+    ack = [
+        {
+            "case": CASE,
+            "measurement": m,
+            "commit": B,
+            "reason": "faster algorithm",
+            "date": "2026-01-02",
+        }
+        for m in ("fit_first_s", "predict_first_s")
+    ]
+    text = report.render_latest(rows, reference_commit=A, acknowledged=ack)
+    assert "faster algorithm" in text
+    assert "No open flags." in text
+
+
+def test_load_record_reads_the_branch_layout(tmp_path: Path) -> None:
+    (tmp_path / "rows").mkdir()
+    rows = point(A, {"fit_first_s": [1.0, 1.0]})
+    (tmp_path / "rows" / "2026-01-01_aaaaaaa.jsonl").write_text(
+        "\n".join(json.dumps(r) for r in rows) + "\n"
+    )
+    (tmp_path / "reference.json").write_text(json.dumps({"commit": A}))
+    ack = {
+        "case": CASE,
+        "measurement": "fit_first_s",
+        "commit": A,
+        "reason": "r",
+        "date": "d",
+    }
+    (tmp_path / "acknowledged.jsonl").write_text(json.dumps(ack) + "\n")
+    loaded_rows, reference, acknowledged = report.load_record(tmp_path)
+    assert loaded_rows == rows
+    assert reference == A
+    assert acknowledged == [ack]
+
+
+def test_load_record_tolerates_missing_optional_files(tmp_path: Path) -> None:
+    (tmp_path / "rows").mkdir()
+    assert report.load_record(tmp_path) == ([], None, [])

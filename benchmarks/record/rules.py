@@ -314,15 +314,15 @@ def _range_direction(measurement: str, side: str) -> str:
     return "worse" if higher_is_better else "better"
 
 
-def _group_key(row: Row) -> tuple[Any, ...]:
+def group_key(row: Row) -> tuple[Any, ...]:
     return tuple(row.get(f) for f in COMPARABILITY_FIELDS)
 
 
-def _latest_group(rows: list[Row]) -> list[Row]:
+def latest_group(rows: list[Row]) -> list[Row]:
     """Return the rows sharing the comparability key of the latest-started row."""
     latest = max(rows, key=lambda r: r["run_started"])
-    key = _group_key(latest)
-    return [r for r in rows if _group_key(r) == key]
+    key = group_key(latest)
+    return [r for r in rows if group_key(r) == key]
 
 
 def _find_point(points: Sequence[Point], commit: str) -> Point | None:
@@ -380,10 +380,10 @@ def _compare_ranges(
             baseline.commit,
         )
         return [], [note]
-    key = _group_key(target_ok[0])
-    matching = [r for r in baseline_rows if _group_key(r) == key]
+    key = group_key(target_ok[0])
+    matching = [r for r in baseline_rows if group_key(r) == key]
     if not matching:
-        latest = _latest_group(baseline_rows)[0]
+        latest = latest_group(baseline_rows)[0]
         return [], [_refusal(case, role, baseline, target_ok[0], latest)]
     baseline_ok = [r for r in matching if _is_ok_plain(r)]
     if len(baseline_ok) < 2:
@@ -550,7 +550,7 @@ def compare_point(
         comparison.failed_rows.extend(
             r for r in case_rows if r.get("exit_status") != "ok"
         )
-        group = _latest_group(case_rows)
+        group = latest_group(case_rows)
         if any(
             r.get("process_kind") == "plain" and r.get("invariants_ok") is False
             for r in group
