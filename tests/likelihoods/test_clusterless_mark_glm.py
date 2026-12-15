@@ -528,6 +528,8 @@ def test_components_beyond_the_fitted_ones_are_finite_with_a_singular_prior(
         ("gpu", 900, 12, 12, 12),
         # Fewer spikes than components fit one component per spike.
         ("gpu", 3, 5, 8, 3),
+        # The count may be a NumPy integer, as from a sweep over an array.
+        ("gpu", 900, np.int64(8), 8, 8),
         # The CPU does not share spike counts, so a shared component count
         # would save no compile there.
         ("cpu", 900, 2, 2, 2),
@@ -550,6 +552,8 @@ def test_component_count_is_shared_only_on_an_accelerator(
     )
     ((args, kwargs, fit),) = calls
     assert kwargs["n_components"] == expected_compiled
+    # The compiled fit is cached per type of the count as well as its value.
+    assert type(kwargs["n_components"]) is int
     assert int(args[7]) == expected_fitted
     assert fit.weights.shape == (expected_compiled,)
     assert mixture.n_components <= expected_fitted

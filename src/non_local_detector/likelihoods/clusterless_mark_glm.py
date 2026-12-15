@@ -761,10 +761,11 @@ def fit_mark_mixture(
             precisions_cholesky=np.eye(n_features)[None] / np.sqrt(reg_covar),
         )
     n_components = min(n_components, n_spikes)
-    n_compiled = (
+    # The counts may be NumPy integers, and a compiled fit is cached per type.
+    n_compiled = int(
         n_components
         if shared_n_components is None or jax.default_backend() == "cpu"
-        else max(n_components, int(shared_n_components))
+        else max(n_components, shared_n_components)
     )
     labels = (
         KMeans(n_clusters=n_components, n_init=1, random_state=random_state)
