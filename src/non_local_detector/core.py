@@ -788,6 +788,8 @@ def _scan_rows(
 # Rows per block of the smoother scan. Each block's predicted rows are one
 # matrix product instead of one per step. Larger blocks cost slightly less per
 # row, but on GPU their product is rounded worse and takes longer to compile.
+# A multiple of ``_HMM_SCAN_UNROLL``, so a full block's unrolled scan has no
+# leftover rows, each of which would be one more compiled copy of the step.
 _SMOOTHER_BLOCK_ROWS = 32
 
 
@@ -931,11 +933,11 @@ class TransitionProducts(Protocol):
     Expected discrete transition counts need a :class:`TransitionOperator`.
 
     The products are called with one row at a time. An operator whose
-    ``forward`` also runs under ``jax.vmap`` can say so with a class attribute
+    ``forward`` also runs under ``jax.vmap`` can say so with an attribute
     ``vmappable_forward = True``, as the structured operators in
-    ``transition_operators`` do: the smoother then predicts a block of rows
-    with one batched call instead of one call per row. Without the attribute
-    ``forward`` is never batched.
+    ``transition_operators`` do when all their blocks are the module's own:
+    the smoother then predicts a block of rows with one batched call instead
+    of one call per row. Without the attribute ``forward`` is never batched.
     """
 
     def forward(
