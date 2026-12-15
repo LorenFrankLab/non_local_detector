@@ -148,6 +148,16 @@ class NotCompared:
 
 
 @dataclass(frozen=True)
+class Note:
+    """Something a reader should know about a comparison that was made."""
+
+    case: str
+    reason: str
+    against_role: str | None = None
+    against_commit: str | None = None
+
+
+@dataclass(frozen=True)
 class Point:
     """All rows for one commit."""
 
@@ -183,6 +193,7 @@ class Comparison:
     acknowledgements_in_effect: list[Mapping[str, Any]] = field(default_factory=list)
     unmatched_acknowledgements: list[Mapping[str, Any]] = field(default_factory=list)
     not_compared: list[NotCompared] = field(default_factory=list)
+    notes: list[Note] = field(default_factory=list)
     failed_rows: list[Row] = field(default_factory=list)
     unplaced_rows: list[Row] = field(default_factory=list)
 
@@ -492,6 +503,32 @@ def _refusal(
         against_commit=baseline.commit,
         fields=fields,
         bridge_commit=bridge,
+    )
+
+
+def _recording_change(
+    case: str, target: Point, baseline: Point, role: str
+) -> Note | None:
+    """Return a note when the case's recording file differs between two points."""
+
+    def digests(point: Point) -> set[str]:
+        return {
+            r["recording_sha256"]
+            for r in point.rows
+            if _is_ok_plain(r) and r["case"] == case and r.get("recording_sha256")
+        }
+
+    mine, theirs = digests(target), digests(baseline)
+    if not mine or not theirs or mine == theirs:
+        return None
+    return Note(
+        case,
+        f"the recording differs from the {role} point {short(baseline.commit)} "
+        f"(sha256 {', '.join(sorted(d[:12] for d in theirs))} there, "
+        f"{', '.join(sorted(d[:12] for d in mine))} here): a change may come from "
+        "the recording, not the package",
+        role,
+        baseline.commit,
     )
 
 
@@ -850,6 +887,9 @@ def compare_point(
             )
             found += flags
             comparison.not_compared += notes
+            change = _recording_change(case, target, case_previous, "previous")
+            if change is not None:
+                comparison.notes.append(change)
         elif previous is not None:
             comparison.not_compared.append(
                 NotCompared(
@@ -874,6 +914,9 @@ def compare_point(
             found += flags
             if ref.commit != (case_previous.commit if case_previous else None):
                 comparison.not_compared += notes
+                change = _recording_change(case, target, ref, "reference")
+                if change is not None:
+                    comparison.notes.append(change)
 
     _movement_flags(points, target, reference, acknowledged, found, comparison)
     _split_acknowledged(found, acknowledged, comparison)

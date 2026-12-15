@@ -327,6 +327,12 @@ def _acknowledged_lines(comparison: rules.Comparison) -> list[str]:
     return lines
 
 
+def _note_lines(comparison: rules.Comparison) -> list[str]:
+    if not comparison.notes:
+        return []
+    return ["", "## Notes", "", *(f"- {n.case}: {n.reason}" for n in comparison.notes)]
+
+
 def _unmatched_lines(comparison: rules.Comparison) -> list[str]:
     if not comparison.unmatched_acknowledgements:
         return []
@@ -397,8 +403,8 @@ def render_report(comparison: rules.Comparison, rows: Iterable[rules.Row]) -> st
     Returns
     -------
     str
-        Open flags, what could not be compared, a step table per flagged case,
-        then acknowledged flags.
+        Open flags, what could not be compared, notes (a changed recording),
+        a step table per flagged case, then acknowledged flags.
     """
     points = {p.commit: p for p in rules.build_points(rows)}
     lines = [f"# Benchmark report: {rules.short(comparison.commit)}", ""]
@@ -414,6 +420,7 @@ def render_report(comparison: rules.Comparison, rows: Iterable[rules.Row]) -> st
     lines += ["", "## Not compared", ""]
     not_compared = _not_compared_lines(comparison)
     lines += not_compared or ["Everything present was compared."]
+    lines += _note_lines(comparison)
     lines += _step_tables(comparison, points)
     acknowledged = _acknowledged_lines(comparison)
     if acknowledged:
@@ -503,6 +510,7 @@ def render_latest(
             if n.case in mine or (n.case == "*" and commit == newest.commit)
         ]
         merged.failed_rows += [r for r in comparison.failed_rows if r["case"] in mine]
+        merged.notes += [n for n in comparison.notes if n.case in mine]
     from_earlier = len(latest) - len(cases_at[newest.commit])
     lines = ["# Benchmark record: latest", "", *_header(header)]
     if from_earlier:
@@ -518,6 +526,7 @@ def render_latest(
     )
     lines += ["", "## Not compared", ""]
     lines += _not_compared_lines(merged) or ["Everything present was compared."]
+    lines += _note_lines(merged)
     in_effect = [
         f"- {a['case']} {a['measurement']} at {rules.short(a['commit'])}: "
         f"{a.get('reason', '')} ({a.get('date', '')})"

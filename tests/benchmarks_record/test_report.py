@@ -510,3 +510,23 @@ def test_a_failed_invariant_names_the_failing_check() -> None:
     assert "repetition 1" in line
     assert "rows_sum_to_one_max_deviation 0.2" in line
     assert "inf_count 3" in line
+
+
+def test_a_changed_recording_is_noted_in_the_report_and_latest() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}, recording_sha256="1" * 64) + point(
+        B, {"fit_first_s": [1.0, 1.0]}, recording_sha256="2" * 64
+    )
+    comparison = rules.compare_point(rows, B, reference_commit=A)
+    (note,) = comparison.notes
+    assert (note.case, note.against_commit) == (CASE, A)
+    for text in (
+        report.render_report(comparison, rows),
+        report.render_latest(rows, reference_commit=A, acknowledged=[]),
+    ):
+        section = text.split("## Notes")[1]
+        assert "1" * 12 in section
+        assert "2" * 12 in section
+    same = point(A, {"fit_first_s": [1.0, 1.0]}, recording_sha256="1" * 64) + point(
+        B, {"fit_first_s": [1.0, 1.0]}, recording_sha256="1" * 64
+    )
+    assert rules.compare_point(same, B, reference_commit=A).notes == []
