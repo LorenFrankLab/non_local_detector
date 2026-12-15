@@ -166,6 +166,18 @@ REF_KIND=main REF_NAME=main bash .../queue_runner.sh <sha> main_<sha7>   # a pas
   `record/push_loop.sh`, in tmux on zephyr, pushes the record branch, and
   only that branch, whenever the clone is ahead.
 
+To find which merge moved one case between two points, `record/follow_up.py
+--case <name> --measurement <measurement> --between <earlier> <later>`
+bisects the first-parent commits between them. At each midpoint it records
+that case only, then compares the midpoint with the earlier point under the
+same rules as the reports. Each midpoint is a full run of one case, so run it
+in tmux on the measuring host (the command is in its docstring).
+
+The timer is `record/start_if_main_moved.py` run weekly from a tmux loop
+(the command is in its docstring). It starts a run of `main` only when `main`
+has moved since the record's newest `main` point. It is off unless that loop
+is running.
+
 The directory layout and the current runs are described in
 `/cumulus/edeno/nld-benchmark-record/README.md` and `STATUS.md`.
 

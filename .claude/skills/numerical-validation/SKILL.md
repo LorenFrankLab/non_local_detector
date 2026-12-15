@@ -281,6 +281,10 @@ new_result = [0.342156023, 0.657843977]  # Posterior at time 10
 - **Use with scientific-tdd:** After implementing new feature, validate numerics
 - **Use with safe-refactoring:** Verify no numerical changes during refactoring
 - **Use with jax:** After JAX optimizations, verify numerical equivalence
+- **Benchmark record:** for how speed, memory, held-out scores and outputs moved across
+  merged commits on real recordings, read the record (`benchmarks/record/show.py`; see
+  "Benchmark Record" in `CLAUDE.md`). It complements this skill's checks; it does not
+  replace them.
 
 ## Tolerance Guidelines
 
