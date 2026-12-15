@@ -8,6 +8,7 @@ import pytest
 from non_local_detector.checkpointed_inference import checkpointed_forward_backward
 from non_local_detector.continuous_state_transitions import RandomWalk, Uniform
 from non_local_detector.core import (
+    _PAIR_SUM_MAX_STATES,
     TransitionOperator,
     TransitionProducts,
     _check_operator_rows,
@@ -25,6 +26,7 @@ from non_local_detector.transition_operators import (
     build_transition_operator,
 )
 from tests.conftest import precision_mode, set_place_grid
+from tests.likelihoods._sorted_spikes_helpers import dot_general_precisions
 
 STATE_IND = np.array([0, 0, 1, 1])
 N_BINS = STATE_IND.size
@@ -107,12 +109,41 @@ def test_covariate_backward_and_pairs_shares_the_backward_product(backend, monke
 
 
 @pytest.mark.parametrize("backend", ["cpu", "gpu"])
-def test_covariate_pair_statistics_hold_no_term_per_state_pair_and_bin(
-    backend, monkeypatch
+@pytest.mark.parametrize("extra_states", [0, 1])
+def test_covariate_pair_sums_are_a_reduction_only_on_an_accelerator_with_few_states(
+    backend, extra_states, monkeypatch
 ):
-    """With many discrete states, the smoother's workspace stays below one
-    value per (source state, bin, target state)."""
+    """Up to ``_PAIR_SUM_MAX_STATES`` states off the CPU: one product with ``C``.
+
+    Otherwise a second, small product takes the sums over each source state's
+    bins. Every product requests HIGHEST precision, in either form.
+    """
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    n_states = _PAIR_SUM_MAX_STATES + extra_states
+    n_bins = 2 * n_states
+    operator = _CovariateTransition.create(
+        jnp.full((n_bins, n_bins), 1 / n_bins, jnp.float32),
+        np.repeat(np.arange(n_states), 2),
+        n_states,
+    )
+    row = jnp.full(n_bins, 1 / n_bins, jnp.float32)
+    weight = jnp.full((n_states, n_states), 1 / n_states, jnp.float32)
+
+    with jax.default_matmul_precision("default"):
+        traced = jax.make_jaxpr(operator.backward_and_pairs)(row, row, weight)
+
+    precisions = dot_general_precisions(traced.jaxpr)
+    reduction = backend != "cpu" and extra_states == 0
+    assert len(precisions) == (1 if reduction else 2)
+    highest = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+    assert all(precision == highest for precision in precisions), precisions
+
+
+@pytest.mark.slow
+def test_covariate_pair_statistics_hold_no_term_per_state_pair_and_bin(monkeypatch):
+    """With many discrete states, the smoother's workspace stays below one
+    value per (source state, bin, target state), on an accelerator too."""
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
     n_time, n_bins, n_states = 8, 1024, 64
     workspace = (
         jax.jit(
