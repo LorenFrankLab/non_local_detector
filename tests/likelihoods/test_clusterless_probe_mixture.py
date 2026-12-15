@@ -1173,7 +1173,6 @@ def _small_probe_mixture(
     covariance_rank=3,
     tail_df=None,
     n_channels=12,
-    max_local_channels=8,
 ):
     """A short dense-probe recording's marks and their initial 6-component mixture."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -1190,7 +1189,7 @@ def _small_probe_mixture(
         contact_positions=rec["contact_positions"][0] if use_geometry else None,
         noise_covariance=None,
         neighborhood_radius=None,
-        max_local_channels=max_local_channels,
+        max_local_channels=8,
         covariance_rank=covariance_rank,
         n_mark_components=6,
         mark_weight_concentration=None,
@@ -2316,15 +2315,12 @@ def test_device_statistics_for_local_supports_need_what_the_sums_cover(
 
 
 @pytest.mark.parametrize("tail_df", [None, 8.0], ids=["gaussian", "heavy tails"])
-def test_padding_channels_slots_and_basis_columns_leave_the_densities_unchanged(
-    tail_df,
-):
-    """Marks padded with channels that ``is_channel`` marks as padding,
-    supports padded with slots off the support and bases padded with zero
-    columns of unit variance give the unpadded mixture's component log
-    densities to float64 rounding: Gaussian components, and heavy-tailed
-    ones, whose off-support channels each add a term of their own. Without
-    padding, the channel mask changes nothing."""
+def test_padding_channels_leave_the_component_densities_unchanged(tail_df):
+    """Marks padded with channels that ``is_channel`` marks as padding give
+    the unpadded mixture's component log densities to float64 rounding:
+    Gaussian components, and heavy-tailed ones, whose off-support channels
+    each add a term of their own. Without padding, the channel mask changes
+    nothing."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _woodbury_log_density,
     )
@@ -2334,34 +2330,24 @@ def test_padding_channels_slots_and_basis_columns_leave_the_densities_unchanged(
     assert not mixture.all_full_support
     whitened = mixture.whiten_marks(marks)[:300]
 
-    def log_density(channels=0, slots=0, columns=0, *, masked=True):
-        n_channels = mixture.n_channels + channels
+    def log_density(extra=0, *, masked=True):
+        n_channels = mixture.n_channels + extra
         with _float64_context():
             return np.asarray(
                 _woodbury_log_density(
                     # Padding channels hold values the densities must not read.
                     jnp.asarray(
-                        np.pad(whitened, ((0, 0), (0, channels)), constant_values=7.0)
+                        np.pad(whitened, ((0, 0), (0, extra)), constant_values=7.0)
                     ),
-                    jnp.asarray(np.pad(mixture.means, ((0, 0), (0, slots)))),
+                    jnp.asarray(mixture.means),
+                    jnp.asarray(mixture.basis),
+                    jnp.asarray(mixture.basis_variances),
+                    jnp.asarray(mixture.support_indices),
+                    jnp.asarray(mixture.support_mask),
                     jnp.asarray(
-                        np.pad(mixture.basis, ((0, 0), (0, slots), (0, columns)))
+                        np.pad(mixture.noise_variance, (0, extra), constant_values=1.0)
                     ),
-                    jnp.asarray(
-                        np.pad(
-                            mixture.basis_variances,
-                            ((0, 0), (0, columns)),
-                            constant_values=1.0,
-                        )
-                    ),
-                    jnp.asarray(np.pad(mixture.support_indices, ((0, 0), (0, slots)))),
-                    jnp.asarray(np.pad(mixture.support_mask, ((0, 0), (0, slots)))),
-                    jnp.asarray(
-                        np.pad(
-                            mixture.noise_variance, (0, channels), constant_values=1.0
-                        )
-                    ),
-                    jnp.asarray(np.pad(mixture.background_mean, (0, channels))),
+                    jnp.asarray(np.pad(mixture.background_mean, (0, extra))),
                     jnp.ones(mixture.n_components, dtype=bool),
                     all_full_support=False,
                     tail_df=tail_df,
@@ -2375,18 +2361,16 @@ def test_padding_channels_slots_and_basis_columns_leave_the_densities_unchanged(
     assert own.dtype == np.float64
     assert np.all(np.isfinite(own))
     np.testing.assert_array_equal(log_density(), own)
-    np.testing.assert_allclose(
-        log_density(channels=3, slots=2, columns=1), own, rtol=1e-12
-    )
+    np.testing.assert_allclose(log_density(3), own, rtol=1e-12)
 
 
 def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
-    """Two electrodes on local supports whose channel counts, support widths
-    and basis ranks differ within a power of two form one batch, each padded
-    to the batch's largest: the training E-step compiles once for both, and
-    their validation spikes go through one call. Each electrode's
-    responsibilities and log likelihood are those of a call on its own
-    unpadded arrays, up to float32 rounding of the sums over the channels."""
+    """Two electrodes on local supports whose channel counts differ within a
+    power of two form one batch with the larger's channels: the training
+    E-step compiles once for both, and their validation spikes go through
+    one call. Each electrode's responsibilities and log likelihood are those
+    of a call on its own unpadded arrays, up to float32 rounding of the sums
+    over the channels."""
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -2405,15 +2389,12 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
 
     rng = np.random.default_rng(5)
     n_cells, n_spikes = 17, 250
-    cases = [
-        _small_probe_mixture(),
-        _small_probe_mixture(n_channels=10, max_local_channels=6, covariance_rank=4),
-    ]
+    cases = [_small_probe_mixture(), _small_probe_mixture(n_channels=10)]
     mixtures = [mixture for _, mixture in cases]
     assert [
         (m.n_channels, m.local_width, m.basis_rank, m.all_full_support)
         for m in mixtures
-    ] == [(12, 8, 3, False), (10, 6, 4, False)]
+    ] == [(12, 8, 3, False), (10, 8, 3, False)]
     assert _batch_signature(mixtures[0]) == _batch_signature(mixtures[1])
 
     n_components = [m.n_components for m in mixtures]
@@ -2441,7 +2422,9 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
     with _float64_context():
         parameters = _batch_parameters(mixtures, n_padded)
         assert parameters.noise_variance.shape == (2, 12)
-        assert parameters.basis.shape == (2, n_padded, 8, 4)
+        np.testing.assert_array_equal(
+            parameters.is_channel, np.arange(12) < np.array([[12], [10]])
+        )
         electrode_parameters, log_rates = _electrode_inputs(parameters, rates, columns)
         shared = [
             jax.device_get(
@@ -2497,16 +2480,13 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
 def test_device_position_free_responsibilities_share_a_kernel_across_mixture_shapes(
     monkeypatch,
 ):
-    """Mixtures on local supports whose channel counts, support widths and
-    basis ranks round up to the same powers of two share one compiled device
-    kernel (the dispatch is forced each way), and each one's responsibilities
-    equal the host's."""
+    """Mixtures on local supports whose channel counts round up to the same
+    power of two share one compiled device kernel (the dispatch is forced
+    each way), and each one's responsibilities equal the host's."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    cases = [
-        _small_probe_mixture(),
-        _small_probe_mixture(n_channels=10, max_local_channels=6, covariance_rank=4),
-    ]
+    cases = [_small_probe_mixture(), _small_probe_mixture(n_channels=10)]
+    assert len({mixture.n_components for _, mixture in cases}) == 1
     log_rate = np.log(12.0)
     kernel = cpm._position_free_responsibilities_block
     kernel.clear_cache()

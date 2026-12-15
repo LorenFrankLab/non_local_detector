@@ -1791,12 +1791,9 @@ def _spike_batch(
             if values is not None:
                 start = first * block
                 value = values[index]
-                rows[
-                    (
-                        slice(start, start + len(value)),
-                        *map(slice, value.shape[1:]),
-                    )
-                ] = value
+                # Marks fill the electrode's own channels, the batch's first.
+                own = (slice(start, start + len(value)), *map(slice, value.shape[1:]))
+                rows[own] = value
         return jnp.asarray(rows.reshape(total_blocks, block, *tail))
 
     block_electrode = np.zeros(total_blocks, dtype=np.int32)
@@ -1829,12 +1826,9 @@ class _BatchParameters(NamedTuple):
     (``is_component`` False) with a mean of 0 and the identity covariance,
     which score no spike and so never gain mass.
 
-    Mixtures on local supports may also be smaller than the batch in their
-    channels, support slots and basis columns. Their padding channels
-    (``is_channel`` False) have a noise variance of 1 and are on no support;
-    their padding slots are off the support (``support_mask`` False), and
-    their padding basis columns are 0 with a variance of 1. None of them
-    changes a density.
+    Mixtures on local supports may also have fewer channels than the batch.
+    Their padding channels (``is_channel`` False) have a noise variance of 1
+    and are on no support, so they change no density.
     """
 
     means: jax.Array  # (n_electrodes, n_components, local_width)
@@ -1854,7 +1848,7 @@ class _BatchParameters(NamedTuple):
 def _batch_parameters(
     mixtures: Sequence[ProbeMarkMixture],
     n_components: int,
-    shape: tuple[int, int, int] | None = None,
+    n_channels: int | None = None,
 ) -> _BatchParameters:
     """Stack one batch's mixtures on the device (call inside ``_float64_context()``).
 
@@ -1864,50 +1858,35 @@ def _batch_parameters(
         Mixtures of one ``_batch_signature``.
     n_components : int
         Component count each mixture is padded to.
-    shape : tuple of int, optional
-        ``(n_channels, local_width, rank)`` each mixture is padded to; by
-        default the largest of each among the mixtures.
+    n_channels : int, optional
+        Channel count each mixture is padded to; by default the largest
+        among the mixtures.
 
     Returns
     -------
     parameters : _BatchParameters
     """
-    n_channels, local_width, rank = shape or (
-        max(getattr(m, name) for m in mixtures)
-        for name in ("n_channels", "local_width", "basis_rank")
-    )
-    padding_component = {
+    if n_channels is None:
+        n_channels = max(m.n_channels for m in mixtures)
+    local_width = mixtures[0].local_width
+    rank = mixtures[0].basis_rank
+    padding = {
         "means": np.zeros(local_width),
         "basis": np.eye(local_width, rank),
         "basis_variances": np.ones(rank),
         "support_indices": np.arange(local_width),
         "support_mask": np.ones(local_width, dtype=bool),
     }
-    # Of a mixture's own components: its padding slots and basis columns.
-    padding_value = {"basis_variances": 1.0}
 
     def stacked(name: str) -> np.ndarray:
-        target = padding_component[name].shape
         return np.stack(
             [
                 np.concatenate(
                     [
-                        np.pad(
-                            values := getattr(m, name),
-                            [
-                                (0, 0),
-                                *(
-                                    (0, wide - own)
-                                    for wide, own in zip(
-                                        target, values.shape[1:], strict=True
-                                    )
-                                ),
-                            ],
-                            constant_values=padding_value.get(name, 0),
-                        ),
+                        getattr(m, name),
                         np.broadcast_to(
-                            padding_component[name],
-                            (n_components - m.n_components, *target),
+                            padding[name],
+                            (n_components - m.n_components, *padding[name].shape),
                         ),
                     ]
                 )
@@ -1915,14 +1894,14 @@ def _batch_parameters(
             ]
         )
 
-    def channels(name: str, padding: float) -> jax.Array:
+    def channels(name: str, value: float) -> jax.Array:
         return jnp.asarray(
             np.stack(
                 [
                     np.pad(
                         getattr(m, name),
                         (0, n_channels - m.n_channels),
-                        constant_values=padding,
+                        constant_values=value,
                     )
                     for m in mixtures
                 ]
@@ -2795,18 +2774,15 @@ def _mark_moments_from_sums(
     first : np.ndarray, shape (n_padded_components, n_padded_channels)
         float64 share-weighted sums of the marks, over all channels.
     scatter : np.ndarray, shape (n_padded_components, c_loc, c_loc)
-        As ``_support_block_moments`` returns it, ``c_loc`` at least the
-        mixture's support width.
+        As ``_support_block_moments`` returns it.
 
     Returns
     -------
     moments : _MarkMoments
     """
     n_comp = previous.n_components
-    width = previous.local_width
     comp_mass = np.asarray(mass[:n_comp], dtype=np.float64)
     first = np.asarray(first[:n_comp, : previous.n_channels], dtype=np.float64)
-    scatter = scatter[:n_comp, :width, :width]
     if previous.all_full_support:
         bg_mean = previous.background_mean.copy()
     else:
@@ -3797,34 +3773,33 @@ class _DeviceMixtures(NamedTuple):
     m_step_mass: list[jax.Array] | None
 
 
-def _shared_sizes(mixture: ProbeMarkMixture) -> tuple[int, int, int, int]:
-    """Sizes that mixtures of similar shape share, each at least the mixture's own.
+def _shared_channel_count(mixture: ProbeMarkMixture) -> int:
+    """Channel count that mixtures on local supports with similar counts share.
 
-    Returns
-    -------
-    n_components : int
-        One of a few sizes (``padded_tile_count``).
-    n_channels, local_width, rank : int
-        On local supports, each rounded up to a power of two, so at most
-        half of any is padding. A mixture whose components span every
-        channel keeps its own.
+    The mixture's own rounded up to a power of two, so at most half is
+    padding. A mixture whose components span every channel keeps its own.
     """
-    n_components = padded_tile_count(mixture.n_components)
-    sizes = (mixture.n_channels, mixture.local_width, mixture.basis_rank)
     if mixture.all_full_support:
-        return n_components, *sizes
-    n_channels, local_width, rank = map(padded_repair_count, sizes)
-    return n_components, n_channels, local_width, rank
+        return mixture.n_channels
+    return padded_repair_count(mixture.n_channels)
 
 
 def _batch_signature(mixture: ProbeMarkMixture) -> tuple[Any, ...]:
     """Mixtures with equal signatures share one batch, and so compiled calls.
 
-    They have the same ``_shared_sizes``. A batch's component count is that
-    size; its channels, support slots and basis columns are those of its
-    largest mixture (``_batch_parameters``), not the powers of two.
+    Their component counts are padded to one of a few sizes
+    (``padded_tile_count``). On local supports their channel counts may
+    differ within a power of two (``_shared_channel_count``): the batch has
+    the channels of its largest mixture (``_batch_parameters``).
     """
-    return (*_shared_sizes(mixture), mixture.all_full_support, mixture.tail_df)
+    return (
+        padded_tile_count(mixture.n_components),
+        _shared_channel_count(mixture),
+        mixture.local_width,
+        mixture.basis_rank,
+        mixture.all_full_support,
+        mixture.tail_df,
+    )
 
 
 def _refuse_unscorable(n_unscorable: int) -> None:
@@ -5207,19 +5182,19 @@ def _position_free_responsibilities_device(
     block padded to a power of two (``padded_spike_count``) when there are
     fewer, so electrodes with different spike counts share compiled kernels.
     Each row is computed independently and the padding rows are dropped.
-    The mixture is padded to its ``_shared_sizes``, so mixtures of similar
-    shape share them too.
+    The mixture's components are padded to one of a few sizes
+    (``padded_tile_count``) and its channels to ``_shared_channel_count``,
+    so mixtures of similar size share them too.
     """
     n_spikes = len(marks_whitened)
     block = padded_spike_count(
         min(n_spikes, _POSITION_FREE_BLOCK), _POSITION_FREE_BLOCK
     )
     n_padded = -(-n_spikes // block) * block
-    n_components, n_channels, local_width, rank = _shared_sizes(mixture)
+    n_components = padded_tile_count(mixture.n_components)
+    n_channels = _shared_channel_count(mixture)
     with _accelerator_turn(), _float64_context():
-        parameters = _batch_parameters(
-            [mixture], n_components, (n_channels, local_width, rank)
-        )
+        parameters = _batch_parameters([mixture], n_components, n_channels)
         log_weights, rate = (
             jnp.asarray(value, dtype=jnp.float64)
             for value in (
