@@ -3183,9 +3183,10 @@ class TestNestedLimitAndJointEM:
         # Clearly different step lengths: no shared step length fits both.
         assert np.max(np.abs(np.subtract(*steplengths))) > 0.5
         # A fit alone has half the rate maps, so its float32 rate-map
-        # products have other shapes, which a CPU may round differently
-        # (on Apple silicon the fits are bitwise equal); the tolerances allow
-        # float32 rounding grown by a few extrapolations.
+        # products have other shapes, which may round differently: bitwise
+        # equal on Apple silicon, an A100 and x86 with JAX 0.9 and 0.6.2; on
+        # x86 with JAX 0.12.1, step lengths 7.3e-5 relative, mixtures 4.2e-6
+        # of the largest, log rate maps 3.0e-5 and held-out 6.3e-8 relative.
         for electrode in (0, 1):
             with pytest.warns(DataQualityWarning, match="no effective encoding"):
                 alone = fit({electrode})
@@ -3197,7 +3198,7 @@ class TestNestedLimitAndJointEM:
             np.testing.assert_allclose(
                 steplengths[electrode],
                 diagnostics["squarem_steplengths"][electrode],
-                rtol=1e-5,
+                rtol=5e-4,
             )
             assert diagnostics["squarem_steplengths"][1 - electrode] == []
             assert (
@@ -3207,13 +3208,13 @@ class TestNestedLimitAndJointEM:
             _assert_mixtures_match(
                 joint["mark_mixtures"][electrode],
                 alone["mark_mixtures"][electrode],
-                of_largest=1e-5,
+                of_largest=3e-5,
             )
             np.testing.assert_allclose(
                 joint["log_rate_maps"][electrode],
                 alone["log_rate_maps"][electrode],
                 rtol=0,
-                atol=1e-5,
+                atol=1e-4,
             )
             np.testing.assert_allclose(
                 held_out_log_likelihood(joint, electrode),
