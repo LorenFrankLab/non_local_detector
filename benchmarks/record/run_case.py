@@ -7,14 +7,16 @@ a plain process, ``<output>/plain-r<repetition>.npz`` with the decode's state
 probabilities and posterior rows. Run every repetition in its own process:
 first-call times and memory peaks must not be shared.
 
-A plain process times, through the public API only, the first ``fit``, the
-first ``estimate_parameters`` (EM cases), the first ``predict`` over the
-case's decode window (the whole recording, or ``decode_rows`` bins from the
-start of the held-out part) and the same ``predict`` again, with compilation
-in the first calls. It records peak host RSS and device bytes per phase,
-checks the decode's invariants, and scores a decode of the held-out part
-(the last fifth of the bins, which the fit never saw): marginal
-log-likelihood per second and the median position error while running.
+A plain process times, through the public API only, the first ``fit`` (or,
+for an EM case, the first ``estimate_parameters`` instead, which fits the
+detector itself), the first ``predict`` over the case's decode window (the
+whole recording, or ``decode_rows`` bins from the start of the held-out
+part) and the same ``predict`` again, with compilation in the first calls.
+It records peak host RSS and device bytes per phase, checks the decode's
+invariants, and scores the held-out bins of the decode window (the last
+fifth of the bins, which the fit never saw; for a ``decode_rows`` case only
+its first ``decode_rows`` held-out bins): marginal log-likelihood per second,
+the median position error while running and the non-local share.
 
 An instrumented process (``--instrumented``) makes the same first calls with
 each internal step timed (``stages.py``), waiting for the device at every
@@ -206,7 +208,7 @@ def configure_process(case: cases.Case) -> str | None:
         )
     if case.device == "cpu" and os.environ.setdefault("JAX_PLATFORMS", "cpu") != "cpu":
         return f"case runs on cpu but JAX_PLATFORMS={os.environ['JAX_PLATFORMS']}"
-    # Device peaks then count what the process uses, not a preallocated pool.
+    # The GPUs are shared: by default JAX would reserve most of a card.
     os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
     if case.cpu_cores is not None and hasattr(os, "sched_getaffinity"):
         n_cores = len(os.sched_getaffinity(0))

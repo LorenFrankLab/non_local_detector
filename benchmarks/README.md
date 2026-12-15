@@ -69,31 +69,41 @@ uv run python benchmarks/record/run_case.py --instrumented \
     --case simulated/sorted_spikes_kde --repetition 0 --output results/sorted
 ```
 
-- A plain run times the first `fit`, `estimate_parameters` (EM cases, at its
-  default options) and `predict` with compilation, then a repeated `predict`;
-  it checks the decode's invariants and scores the held-out last fifth of the
-  bins, which the fit never sees (log-likelihood per second, median position
-  error while running and the bins it had to leave out, non-local probability
-  share). A score the case cannot give is null (position error of a compact
-  decode, non-local share of a decoder); a score computed but undefined is
-  NaN.
+- A plain run times the first `fit` (an EM case instead times the first
+  `estimate_parameters`, at its default options, which fits the detector
+  itself) and the first `predict`, with compilation, then a repeated
+  `predict`. It checks the decode's invariants and scores the held-out bins of
+  the decode window, which the fit never sees: the last fifth of the bins, or
+  for the `cpu/` cases the first 100,000 of them (log-likelihood per second,
+  median position error while running and the bins it had to leave out,
+  non-local probability share). A score the case cannot give is null
+  (position error of a compact decode, non-local share of a decoder); a score
+  computed but undefined is NaN.
+- Rows are written by Python's `json` and may hold a bare `NaN`, which strict
+  JSON readers such as `jq` reject; read them with Python's `json` or pandas.
 - Host peaks are per phase. Device peaks are cumulative: JAX cannot reset
   `peak_bytes_in_use`, so `predict_device_peak_bytes` is the largest of the
-  fit, EM and predict peaks.
+  fit (or EM) and predict peaks.
 - `--instrumented` times each internal step instead (`record/stages.py`, the
   same profiler `profile_em.py` uses) and leaves the headline numbers empty.
+  `steps_combined` lists the steps with no target on the measured commit;
+  their time is folded into the step that encloses them (for example `filter`
+  and `smoother` into `filter_smoother`).
 - Run every repetition in its own process. A persistent compile cache
-  (`JAX_COMPILATION_CACHE_DIR`) is refused, BLAS threads default to 4 and
-  device preallocation is off.
+  (`JAX_COMPILATION_CACHE_DIR`) is refused and BLAS threads default to 4.
+  Device preallocation is turned off because the GPUs are shared and JAX's
+  default would reserve most of a card.
 - To measure another commit, put its `src/` first on `PYTHONPATH` and pass
-  `--commit`, `--commit-date` (as `git log -1 --format=%cI` prints it) and
-  `--ref-name`; without them the runner asks git about the imported package.
+  `--commit`, `--commit-date` (as `git log -1 --format=%cI` prints it),
+  `--ref-kind` and `--ref-name`; git is asked about the imported package only
+  for the ones not given, and a `git archive` tree has no git metadata.
 - The real cases read their recordings from `/cumulus/edeno/` and run on a GPU
   except the `cpu/` ones. The `simulated/` cases run on CPU in seconds and are
   not part of the record.
-- `--list` shows each case's `case_key`, a hash of its settings: changing a
-  case's settings gives it a new key, so rows measured under different settings
-  are never compared.
+- `--list` shows each case's `case_key`, a hash of its settings (including the
+  place bin size, where a case sets it rather than taking the recording's
+  own): changing a case's settings gives it a new key, so rows measured under
+  different settings are never compared.
 
 ## Scripts
 
