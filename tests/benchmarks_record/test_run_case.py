@@ -269,6 +269,43 @@ def test_a_persistent_compile_cache_is_refused(tmp_path):
     assert row["fit_first_s"] is None
 
 
+def test_a_package_that_fails_to_import_keeps_the_callers_identity(tmp_path):
+    broken = tmp_path / "tree"
+    (broken / "non_local_detector").mkdir(parents=True)
+    (broken / "non_local_detector" / "__init__.py").write_text(
+        "raise ImportError('broken tree')\n"
+    )
+    pythonpath = os.pathsep.join(
+        filter(None, [str(broken), os.environ.get("PYTHONPATH")])
+    )
+    process = _run(
+        SIMULATED[0],
+        tmp_path / "out",
+        "--commit",
+        "1" * 40,
+        "--commit-date",
+        "2026-12-14T16:02:11-08:00",
+        "--ref-kind",
+        "main",
+        "--ref-name",
+        "main",
+        environment=_environment(PYTHONPATH=pythonpath),
+    )
+    assert process.returncode != 0
+    row = _row(tmp_path / "out", "plain")
+    assert row["error"] == "ImportError: broken tree"
+    assert (row["commit"], row["commit_date"]) == (
+        "1" * 40,
+        "2026-12-14T16:02:11-08:00",
+    )
+    assert (row["ref_kind"], row["ref_name"]) == ("main", "main")
+    # The environment needs only JAX, so it is known too.
+    assert row["host"]
+    assert row["jax"]
+    assert row["device_kind"] == "cpu"
+    assert row["package_path"] is None
+
+
 def test_list_prints_every_case_with_its_key(capsys):
     assert run_case.main(["--list"]) == 0
     out = capsys.readouterr().out

@@ -133,13 +133,73 @@ def _runner_sha256() -> str:
     return digest.hexdigest()
 
 
+def _ref_kind(ref_kind: str | None, ref_name: str | None) -> str | None:
+    """Return the caller's ref kind, or "main" for the name "main", else "branch"."""
+    if ref_kind is not None or ref_name is None:
+        return ref_kind
+    return "main" if ref_name == "main" else "branch"
+
+
+def known_identity(
+    commit: str | None,
+    commit_date: str | None,
+    ref_kind: str | None,
+    ref_name: str | None,
+) -> dict[str, Any]:
+    """Identity fields known without importing anything: the caller's and the host.
+
+    Stored first, so a row whose package or JAX fails to import still says
+    which commit it was for and where it ran.
+
+    Parameters
+    ----------
+    commit, commit_date, ref_kind, ref_name : str or None
+        As in ``identity``; a None is left out.
+
+    Returns
+    -------
+    fields : dict
+    """
+    fields = {
+        "commit": commit,
+        "commit_date": commit_date,
+        "ref_kind": _ref_kind(ref_kind, ref_name),
+        "ref_name": ref_name,
+        "host": socket.gethostname(),
+    }
+    return {key: value for key, value in fields.items() if value is not None}
+
+
+def environment_identity() -> dict[str, Any]:
+    """Identity fields of the environment: JAX, its device and the runner.
+
+    Returns
+    -------
+    fields : dict
+    """
+    import jax
+
+    backend = jax.default_backend()
+    return {
+        "device_kind": "cpu"
+        if backend == "cpu"
+        else jax.local_devices()[0].device_kind,
+        "jax": jax.__version__,
+        "numpy": np.__version__,
+        "python": platform.python_version(),
+        "x64": jax.dtypes.canonicalize_dtype(np.float64) == np.float64,
+        "xla_flags": os.environ.get("XLA_FLAGS", ""),
+        "runner_sha256": _runner_sha256(),
+    }
+
+
 def identity(
     commit: str | None,
     commit_date: str | None,
     ref_kind: str | None,
     ref_name: str | None,
 ) -> dict[str, Any]:
-    """Identity fields of the row: the measured package and the environment.
+    """Identity fields of the measured package.
 
     Parameters
     ----------
@@ -155,8 +215,6 @@ def identity(
     -------
     fields : dict
     """
-    import jax
-
     import non_local_detector
 
     package = Path(non_local_detector.__file__).resolve().parent
@@ -168,22 +226,11 @@ def identity(
         ref_name = _git(package, "rev-parse", "--abbrev-ref", "HEAD")
         if _git(package, "status", "--porcelain", "--", "."):
             ref_name += " (uncommitted changes)"
-    backend = jax.default_backend()
     return {
         "commit": commit,
         "commit_date": commit_date,
-        "ref_kind": ref_kind or ("main" if ref_name == "main" else "branch"),
+        "ref_kind": _ref_kind(ref_kind, ref_name),
         "ref_name": ref_name,
-        "host": socket.gethostname(),
-        "device_kind": "cpu"
-        if backend == "cpu"
-        else jax.local_devices()[0].device_kind,
-        "jax": jax.__version__,
-        "numpy": np.__version__,
-        "python": platform.python_version(),
-        "x64": jax.dtypes.canonicalize_dtype(np.float64) == np.float64,
-        "xla_flags": os.environ.get("XLA_FLAGS", ""),
-        "runner_sha256": _runner_sha256(),
         "package_path": str(package),
     }
 
@@ -561,7 +608,9 @@ def run(
     process_kind : {"plain", "instrumented"}
         Headline numbers, or step times.
     commit, commit_date, ref_kind, ref_name : str or None, optional
-        Identity of the measured package; see ``identity``.
+        Identity of the measured package; see ``identity``. What the caller
+        gives is stored before anything is imported, so it is in the row even
+        when the package fails to import.
     refusal : str or None, optional
         Write an error row with this reason instead of measuring.
 
@@ -584,9 +633,11 @@ def run(
         **dict.fromkeys(_MEASUREMENTS),
         "steps_combined": [],
     }
+    row.update(known_identity(commit, commit_date, ref_kind, ref_name))
     output.mkdir(parents=True, exist_ok=True)
     stem = f"{process_kind}-r{repetition}"
     try:
+        row.update(environment_identity())
         row.update(identity(commit, commit_date, ref_kind, ref_name))
         if refusal is not None:
             raise RuntimeError(refusal)
