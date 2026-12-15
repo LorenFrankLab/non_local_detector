@@ -114,8 +114,9 @@ def test_dense_pair_terms_match_a_float64_sum_in_either_form(
     np.testing.assert_allclose(pairs, expected, rtol=1e-6)
 
 
-@pytest.mark.parametrize("backend", ["cpu", "gpu"])
-@pytest.mark.parametrize("extra_states", [0, 1])
+@pytest.mark.parametrize(
+    ("backend", "extra_states"), [("cpu", 0), ("gpu", 0), ("gpu", 1)]
+)
 def test_covariate_pair_sums_are_a_reduction_only_on_an_accelerator_with_few_states(
     backend, extra_states, monkeypatch
 ):

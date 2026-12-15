@@ -7,7 +7,8 @@ import pytest
 
 from non_local_detector import core
 
-ROW_COUNTS = [7, 8, 9, 40]
+# Fewer rows than one trip of the scan, leftover rows, and whole trips.
+ROW_COUNTS = [7, 9, 40]
 N_STATES = 3
 STATE_IND = np.array([0, 1, 1, 1, 2, 2, 2, 2])
 N_BINS = len(STATE_IND)

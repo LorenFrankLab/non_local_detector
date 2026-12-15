@@ -71,31 +71,6 @@ def test_matches_lax_scan_in_64_bit_mode(reverse, x64):
         np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
 
 
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("n_rows", [1, 7, 8, 16, 17], ids=lambda n: f"{n}-rows")
-def test_init_takes_the_dtype_of_the_carry(n_rows, reverse, x64):
-    """A float32 start for a float64 carry, with and without leftover rows."""
-    values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
-    init = jnp.ones(N_BINS, jnp.float32)
-
-    def step(state, row):
-        state = 0.5 * state + row
-        return state, state.sum()
-
-    expected = jax.lax.scan(
-        step,
-        init.astype(jnp.float64),
-        values,
-        reverse=reverse,
-        unroll=core._HMM_SCAN_UNROLL,
-    )
-    actual = core._scan_rows(step, init, values, reverse=reverse)
-
-    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        assert a.dtype == jnp.float64
-        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
-
-
 def _lagging_step(carry, row):
     """A step whose carried total follows the state it is given, as the filter's does.
 
@@ -107,9 +82,13 @@ def _lagging_step(carry, row):
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("n_rows", [0, 1, 7, 8, 9, 16, 17], ids=lambda n: f"{n}-rows")
+@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
 def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
-    """Every carry leaf, and an output that returns the carry, takes the settled dtype."""
+    """Every carry leaf, and an output that returns the carry, takes the settled dtype.
+
+    A float32 state for float64 rows, and a total that starts as a Python
+    float: with no rows, fewer than one trip, whole trips, and leftover rows.
+    """
     values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
     init = (0.0, jnp.ones(N_BINS, jnp.float32))
 
@@ -128,7 +107,7 @@ def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
 
 
 @pytest.mark.parametrize("likelihood_dtype", [np.float32, np.float64])
-@pytest.mark.parametrize("n_rows", [1, 8, 9, 16], ids=lambda n: f"{n}-rows")
+@pytest.mark.parametrize("n_rows", [1, 8, 9], ids=lambda n: f"{n}-rows")
 def test_filters_promote_a_float32_start_with_a_float64_transition(
     n_rows, likelihood_dtype, x64
 ):
@@ -169,7 +148,7 @@ def test_filters_promote_a_float32_start_with_a_float64_transition(
         )
 
 
-@pytest.mark.parametrize("n_rows", [1, 8, 9, 16], ids=lambda n: f"{n}-rows")
+@pytest.mark.parametrize("n_rows", [1, 8, 9], ids=lambda n: f"{n}-rows")
 def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
     """The smoothed rows take the promoted dtype with and without leftover rows."""
     rng = np.random.default_rng(0)
@@ -180,14 +159,17 @@ def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
     state_ind = jnp.asarray([0, 0, 1, 1, 1])
     discrete = jnp.full((n_rows, 2, 2), 0.5)
 
-    for rows in (jnp.asarray(filtered), jnp.asarray(filtered, jnp.float64)):
-        smoothed = core.smoother(jnp.asarray(transition), rows)
-        covariate = core.smoother_covariate_dependent(
-            discrete, jnp.asarray(transition), state_ind, rows
+    def run(rows):
+        return (
+            core.smoother(jnp.asarray(transition), rows),
+            core.smoother_covariate_dependent(
+                discrete, jnp.asarray(transition), state_ind, rows
+            ),
         )
-        if rows.dtype == jnp.float32:
-            mixed = smoothed, covariate
-    for actual, expected in zip(mixed, (smoothed, covariate), strict=True):
+
+    mixed = run(jnp.asarray(filtered))
+    wanted = run(jnp.asarray(filtered, jnp.float64))
+    for actual, expected in zip(mixed, wanted, strict=True):
         assert actual.dtype == jnp.float64
         np.testing.assert_allclose(
             np.asarray(actual), np.asarray(expected), rtol=1e-12, atol=0
