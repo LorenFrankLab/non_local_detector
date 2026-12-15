@@ -79,8 +79,9 @@ class Flag:
     case, measurement : str
         What moved.
     direction : {"worse", "better", "changed"}
-        ``"changed"`` is used where better or worse is not defined (output
-        movement) and for a failed invariant, which is reported as ``"worse"``.
+        ``"changed"`` only for output movement, where better or worse is not
+        defined. A failed invariant, a non-finite score and a score that
+        stopped being measured are ``"worse"``.
     commit : str
         The point the flag is raised at.
     against_commit : str or None
@@ -404,6 +405,19 @@ def _range_direction(measurement: str, side: str) -> str:
 
 
 def group_key(row: Row) -> tuple[Any, ...]:
+    """Return a row's values of ``COMPARABILITY_FIELDS``, in that order.
+
+    Rows with equal keys are comparable.
+
+    Parameters
+    ----------
+    row : dict
+        A row.
+
+    Returns
+    -------
+    tuple
+    """
     return tuple(row.get(f) for f in COMPARABILITY_FIELDS)
 
 

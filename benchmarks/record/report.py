@@ -80,6 +80,22 @@ def load_record(directory: Path) -> tuple[list[rules.Row], str | None, list[rule
 
 
 def format_value(measurement: str, value: float) -> str:
+    """Return a measurement's value as printed in the report and ``LATEST.md``.
+
+    Parameters
+    ----------
+    measurement : str
+        Field name; it sets the unit and precision: bytes in whole MiB, bin
+        counts whole, movement in scientific notation, the held-out
+        log-likelihood to four significant digits, the non-local share to
+        three decimals, everything else to two.
+    value : float
+        The value, in the row's units.
+
+    Returns
+    -------
+    str
+    """
     if measurement.endswith("_bytes"):
         return f"{value / MIB:.0f}"
     if measurement.endswith("_bins"):
