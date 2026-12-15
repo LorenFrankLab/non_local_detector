@@ -120,8 +120,9 @@ class NotCompared:
         ``"refused"`` (rows not comparable), ``"too_few"`` (fewer than two ok
         repetitions), ``"new"``, ``"missing"``, ``"one_sided"`` (a measurement
         present on one side only), ``"stale_reference"`` (a movement row
-        against a reference that an acknowledgement has since moved) or
-        ``"no_baseline"``.
+        against a reference that an acknowledgement has since moved),
+        ``"stale_previous"`` (a movement row against a commit that is not the
+        previous main point holding the case) or ``"no_baseline"``.
     fields : list of str
         For ``"refused"``, the fields that differ.
     bridge_commit : str or None
@@ -856,6 +857,24 @@ def _movement_flags(
             if not rows:
                 continue
             row = max(rows, key=lambda r: r["run_started"])
+            if role == "previous":
+                previous = _previous_holding(points, target, case)
+                if previous is None or not same_commit(
+                    previous.commit, row["against_commit"]
+                ):
+                    expected = "none" if previous is None else short(previous.commit)
+                    comparison.not_compared.append(
+                        NotCompared(
+                            case,
+                            "stale_previous",
+                            f"output movement was measured against "
+                            f"{short(row['against_commit'])}, but the previous "
+                            f"main point holding this case is {expected}",
+                            role,
+                            row["against_commit"],
+                        )
+                    )
+                    continue
             for measurement in MOVEMENT:
                 if role == "reference":
                     ref = _effective_reference(

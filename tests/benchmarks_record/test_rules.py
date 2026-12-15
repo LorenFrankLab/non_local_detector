@@ -646,3 +646,32 @@ def test_a_bridged_point_is_compared_in_the_environment_it_shares() -> None:
     # bridge, and that is all that is asked.
     (refusal,) = at_c.not_compared
     assert (refusal.against_role, refusal.bridge_commit) == ("reference", A)
+
+
+def three_points() -> list[dict[str, Any]]:
+    return (
+        point(A, {"fit_first_s": [1.0, 1.0]})
+        + point(B, {"fit_first_s": [1.0, 1.0]})
+        + point(C, {"fit_first_s": [1.0, 1.0]})
+    )
+
+
+def movement_ack(measurement: str, commit: str) -> list[dict[str, str]]:
+    return [
+        {
+            "case": CASE,
+            "measurement": measurement,
+            "commit": commit,
+            "reason": "output changed on purpose",
+            "date": "d",
+        }
+    ]
+
+
+def test_movement_against_a_commit_other_than_the_previous_is_listed() -> None:
+    rows = [*three_points(), make_movement(C, A, "previous", 0.5, 0.5)]
+    comparison = rules.compare_point(rows, C)
+    assert comparison.flags == []
+    (note,) = comparison.not_compared
+    assert (note.kind, note.against_commit) == ("stale_previous", A)
+    assert B[:7] in note.reason
