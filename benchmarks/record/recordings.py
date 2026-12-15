@@ -217,7 +217,9 @@ def _load_rs58_probe(path: str) -> Recording:
 
 
 # Simulated sessions: a 100 cm linear track, laps of 4 s running at 25 cm/s
-# and 1 s pauses at each end, 500 Hz tracking, place-tuned Poisson units.
+# and 1 s pauses at each end, 500 Hz tracking, place-tuned Poisson units. The
+# head drifts up to 3 cm across the track, slowly enough that pauses stay
+# below the running threshold, so a 2-D grid of it is not flat.
 _SIMULATED_SAMPLES = 10_002  # 10,001 decode bins: not a multiple of five
 _TRACK_LENGTH = 100.0
 _RUN_SECONDS = 4.0
@@ -247,7 +249,8 @@ def _simulated_session(*, clusterless: bool) -> Recording:
     out = np.clip(phase / _RUN_SECONDS, 0.0, 1.0)
     back = np.clip((phase - _RUN_SECONDS - _PAUSE_SECONDS) / _RUN_SECONDS, 0.0, 1.0)
     x = _TRACK_LENGTH * (out - back)
-    speed = np.abs(np.gradient(x, position_time))
+    y = 3.0 * np.sin(2 * np.pi * position_time / 10.0)
+    speed = np.hypot(np.gradient(x, position_time), np.gradient(y, position_time))
 
     centers = np.linspace(5.0, _TRACK_LENGTH - 5.0, _N_PLACE_CELLS)
     rates = 0.5 + 20.0 * np.exp(-0.5 * ((x[:, None] - centers) / 6.0) ** 2)
@@ -284,11 +287,11 @@ def _simulated_session(*, clusterless: bool) -> Recording:
         spike_times, features = cell_spikes, None
 
     digest = hashlib.sha256()
-    for array in [position_time, x, *spike_times, *(features or [])]:
+    for array in [position_time, x, y, *spike_times, *(features or [])]:
         digest.update(np.ascontiguousarray(array).tobytes())
     return Recording(
         position_time=position_time,
-        position=np.column_stack((x, np.zeros_like(x))),
+        position=np.column_stack((x, y)),
         speed=speed,
         spike_times=spike_times,
         spike_waveform_features=features,
