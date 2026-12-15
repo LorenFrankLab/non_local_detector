@@ -4,6 +4,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -254,6 +255,36 @@ def test_a_failing_case_still_writes_a_row(tmp_path):
     assert row["fit_first_s"] is None
     assert row["steps_combined"] == []
     _check_types(row, IDENTITY)
+
+
+def test_a_killed_process_leaves_an_error_row(tmp_path):
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            str(RUN_CASE),
+            "--case",
+            SIMULATED[0],
+            "--repetition",
+            "0",
+            "--output",
+            str(tmp_path),
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=_environment(),
+    )
+    row_path = tmp_path / "plain-r0.json"
+    deadline = time.monotonic() + 120
+    while not row_path.exists() and process.poll() is None:
+        assert time.monotonic() < deadline
+        time.sleep(0.01)
+    process.kill()
+    process.wait()
+    row = _row(tmp_path, "plain")
+    assert row["exit_status"] == "error"
+    assert row["error"] == run_case.UNFINISHED
+    assert row["case"] == SIMULATED[0]
+    assert row["fit_first_s"] is None
 
 
 def test_a_persistent_compile_cache_is_refused(tmp_path):

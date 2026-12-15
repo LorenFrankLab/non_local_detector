@@ -23,7 +23,9 @@ each internal step timed (``stages.py``), waiting for the device at every
 step boundary; its row holds the steps and no headline numbers.
 
 A failing case still writes a row, with ``exit_status`` "error", and exits
-non-zero. A persistent JAX compile cache (``JAX_COMPILATION_CACHE_DIR``) is
+non-zero. The row is first written before measuring, as an error saying the
+process did not finish, so a process killed by the system (out of memory)
+leaves that row. A persistent JAX compile cache (``JAX_COMPILATION_CACHE_DIR``) is
 refused: the first call must compile.
 
 Example::
@@ -66,6 +68,8 @@ from record import cases, recordings, scores, stages
 # Raised by hand only when what a row measures changes.
 METHOD_VERSION = 1
 PROCESS_KINDS = ("plain", "instrumented")
+# The error of the row written before measuring, left by a killed process.
+UNFINISHED = "the process ended before the case finished (killed or crashed)"
 # Fields a row always has; measurements stay None unless measured.
 _MEASUREMENTS = (
     "fit_first_s",
@@ -583,6 +587,13 @@ def measure(
             )
 
 
+def _write_row(path: Path, row: dict[str, Any]) -> None:
+    """Replace the row file at ``path`` in one step."""
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(row) + "\n")
+    temporary.replace(path)
+
+
 def run(
     case: cases.Case,
     repetition: int,
@@ -629,29 +640,30 @@ def run(
         "repetition": repetition,
         "process_kind": process_kind,
         "exit_status": "error",
-        "error": None,
+        # Replaced when the process ends normally; a killed process leaves it.
+        "error": UNFINISHED,
         **dict.fromkeys(_MEASUREMENTS),
         "steps_combined": [],
     }
     row.update(known_identity(commit, commit_date, ref_kind, ref_name))
     output.mkdir(parents=True, exist_ok=True)
     stem = f"{process_kind}-r{repetition}"
+    _write_row(output / f"{stem}.json", row)
     try:
         row.update(environment_identity())
         row.update(identity(commit, commit_date, ref_kind, ref_name))
+        _write_row(output / f"{stem}.json", row)
         if refusal is not None:
             raise RuntimeError(refusal)
         measure(case, output, stem, process_kind == "instrumented", row)
-        row["exit_status"] = "ok"
+        row.update(exit_status="ok", error=None)
     except Exception as error:  # the row records the failure
         traceback.print_exc()
         # The traceback's last line, first line only: messages can span lines.
         message = (str(error).splitlines() or [""])[0]
         row["error"] = f"{type(error).__name__}: {message}"
     finally:
-        temporary = output / f"{stem}.json.tmp"
-        temporary.write_text(json.dumps(row) + "\n")
-        temporary.replace(output / f"{stem}.json")
+        _write_row(output / f"{stem}.json", row)
         print(json.dumps({k: v for k, v in row.items() if k != "steps"}), flush=True)
     return 0 if row["exit_status"] == "ok" else 1
 
