@@ -56,7 +56,9 @@ names.
 
 `benchmarks/record/` measures a fixed list of cases, so results can be
 compared across commits: the package's models and likelihoods on three real
-recordings, plus variations (CPU, 2-D, chunked, compact, EM, decoder).
+recordings, plus variations of the two KDE algorithms (CPU, 2-D, chunked,
+compact, EM, decoder, and float64 detectors and decoders) and EM with the
+probe mixture.
 `record/run_case.py` measures one case once and writes one JSON row to
 `<output>/<plain|instrumented>-r<repetition>.json`; a plain run also saves the
 decode's state probabilities and sampled posterior rows next to it (`.npz`).

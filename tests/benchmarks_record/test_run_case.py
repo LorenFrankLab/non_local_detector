@@ -289,6 +289,32 @@ def test_a_killed_process_leaves_an_error_row(tmp_path):
     assert row["fit_first_s"] is None
 
 
+@pytest.mark.parametrize("x64", [True, False])
+def test_the_case_sets_the_precision_whatever_the_caller_set(x64):
+    # A fresh interpreter: JAX reads the setting once, when it starts.
+    script = (
+        "import dataclasses, sys\n"
+        f"sys.path.insert(0, {str(RUN_CASE.parents[1])!r})\n"
+        "import numpy as np\n"
+        "from record import cases, run_case\n"
+        "case = dataclasses.replace(cases.find('simulated/sorted_spikes_kde'),"
+        f" x64={x64})\n"
+        "assert run_case.configure_process(case) is None\n"
+        "import jax\n"
+        "print(jax.dtypes.canonicalize_dtype(np.float64))\n"
+    )
+    env = {**os.environ, "JAX_ENABLE_X64": "0" if x64 else "1", "JAX_PLATFORMS": "cpu"}
+    env.pop("JAX_COMPILATION_CACHE_DIR", None)
+    out = subprocess.run(
+        [sys.executable, "-c", script],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+    assert out == ("float64" if x64 else "float32")
+
+
 def test_a_persistent_compile_cache_is_refused(tmp_path):
     process = _run(
         SIMULATED[0],
