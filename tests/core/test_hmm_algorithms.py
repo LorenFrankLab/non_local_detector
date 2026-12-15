@@ -372,7 +372,7 @@ class TestSmootherRatioRange:
             )
 
         # The same model as an operator whose rows are predicted a block at
-        # a time, which the dense operators' are not.
+        # a time, which the dense covariate operator's are not.
         operator = BlockTransitionOperator(
             ((DenseBlock(np.ones((1, 1))),) * 2,) * 2, (1, 1)
         )

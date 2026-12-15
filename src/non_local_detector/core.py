@@ -1190,6 +1190,12 @@ class _LogCovariateTransition(NamedTuple):
         return self.log_continuous + next_score_by_source_state[self.state_ind]
 
 
+# Most state bins for which an accelerator predicts a block of the smoother's
+# rows from the dense joint transition with one matrix product (see
+# ``_StationaryTransition.vmappable_forward``).
+_DENSE_BLOCK_MAX_STATE_BINS = 4096
+
+
 @jax.tree_util.register_pytree_node_class
 class _StationaryTransition(TransitionOperator):
     """Time-invariant joint transition between state bins, ``T[i, j]``.
@@ -1216,6 +1222,22 @@ class _StationaryTransition(TransitionOperator):
         n_states: int | None = None,
     ) -> None:
         self.matrix, self.state_ind, self.n_states = matrix, state_ind, n_states
+
+    @property
+    def vmappable_forward(self) -> bool:
+        """Whether the smoother predicts a block of rows with one product.
+
+        A block of predictions is one (rows, n_state_bins) @ (n_state_bins,
+        n_state_bins) product. An accelerator makes it faster than a product
+        per row, but rounds it worse as the state space grows, so the rows of
+        a matrix past ``_DENSE_BLOCK_MAX_STATE_BINS`` are predicted one per
+        step. So are all rows on CPU, where the block product is faster or
+        several times slower depending on the processor and the JAX version.
+        """
+        return (
+            jax.default_backend() != "cpu"
+            and self.matrix.shape[-1] <= _DENSE_BLOCK_MAX_STATE_BINS
+        )
 
     def forward(
         self, probabilities: jax.Array, weight: jax.Array | None = None

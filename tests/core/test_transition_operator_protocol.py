@@ -247,10 +247,11 @@ def test_checkpointed_smoother_accepts_a_forward_that_cannot_be_vmapped():
 
 @pytest.mark.parametrize("name", OPERATORS)
 def test_package_operators_predict_rows_together(name):
-    """``jax.vmap`` batches each ``forward``; the structured ones declare it."""
+    """``jax.vmap`` batches each ``forward``; the structured ones always declare it."""
     operator = OPERATORS[name]()
-    declared = getattr(operator, "vmappable_forward", False)
-    assert declared == (name in ("block", "fused"))
+    if name != "stationary":  # which declares it by device and size
+        declared = getattr(operator, "vmappable_forward", False)
+        assert declared == (name in ("block", "fused"))
     rng = np.random.default_rng(6)
     rows = jnp.asarray(rng.random((3, N_BINS), dtype=np.float32))
     if name == "stationary":
