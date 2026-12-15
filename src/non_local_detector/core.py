@@ -1149,18 +1149,36 @@ class _StationaryTransition(TransitionOperator):
     def pair_products(
         self, filtered: jax.Array, ratio: jax.Array, weight: jax.Array | None = None
     ) -> jax.Array:
-        """Per-state-pair terms of ``filtered * (T @ ratio)``, (n_states, n_states)."""
+        """Per-state-pair terms of ``filtered * (T @ ratio)``, (n_states, n_states).
+
+        As ``backward_and_pairs`` computes them.
+        """
+        return self.backward_and_pairs(ratio, filtered, weight)[1]
+
+    def backward_and_pairs(
+        self, values: jax.Array, filtered: jax.Array, weight: jax.Array | None = None
+    ) -> tuple[jax.Array, jax.Array]:
+        """``backward(values)`` and ``pair_products(filtered, values)`` together.
+
+        Both are sums of ``T @ (values * (s == l))``, the transition into
+        each discrete state ``l``, so the two cost one product with ``T``.
+
+        Returns
+        -------
+        backward : jax.Array, shape (n_state_bins,)
+        pairs : jax.Array, shape (n_states, n_states)
+        """
         _reject_weight(weight)
         if self.state_ind is None or self.n_states is None:
             msg = "pair_products needs state_ind and n_states"
             raise ValueError(msg)
         one_hot = _state_one_hot(self.state_ind, self.n_states, filtered.dtype)
-        # ``T @ ratio`` split by target state, the products ``backward``
-        # takes: where those underflow, these lose the same terms.
         per_target = jnp.matmul(
-            self.matrix, (one_hot * ratio).T, precision=jax.lax.Precision.HIGHEST
+            self.matrix, (one_hot * values).T, precision=jax.lax.Precision.HIGHEST
         )
-        return _state_pair_sums(one_hot, filtered, per_target)
+        return jnp.sum(per_target, axis=1), _state_pair_sums(
+            one_hot, filtered, per_target
+        )
 
     def log(self) -> _LogStationaryTransition:
         """Log-domain twin for Viterbi."""
@@ -1854,7 +1872,11 @@ def _smoother_impl(
     initial: ConcreteArray | None = None,
     ind: ConcreteArray | None = None,
     n_time: int | None = None,
-) -> jax.Array:
+    *,
+    state_ind: ConcreteArray | None = None,
+    n_states: int | None = None,
+    pair_statistics: bool = False,
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Smoother step.
 
     Parameters
@@ -1870,11 +1892,19 @@ def _smoother_impl(
     n_time : int, optional
         Rows in the whole recording; by default the length of
         ``filtered_probs``.
+    state_ind : jax.Array, shape (n_state_bins,), optional, keyword-only
+        Discrete state of each state bin; needed with ``pair_statistics``.
+    n_states : int, optional, keyword-only
+        Number of discrete states; needed with ``pair_statistics``.
+    pair_statistics : bool, optional, keyword-only
+        Also return each row's expected discrete transitions to the next
+        row (see :func:`_smoother_scan`). By default False.
 
     Returns
     -------
     smoothed_probs : jax.Array, shape (n_time, n_states)
-        Smoothed state probabilities
+        Smoothed state probabilities; with ``pair_statistics``, a tuple of
+        them and the transitions, shape (n_time, n_states, n_states).
     """
     if n_time is None:
         n_time = filtered_probs.shape[0]
@@ -1884,19 +1914,24 @@ def _smoother_impl(
     if initial is None:
         initial = filtered_probs[-1]
     return cast(
-        jax.Array,
+        "jax.Array | tuple[jax.Array, jax.Array]",
         _smoother_scan(
             filtered_probs,
             None,
-            _StationaryTransition(transition_matrix),
+            _StationaryTransition(
+                transition_matrix,
+                None if state_ind is None else jnp.asarray(state_ind),
+                n_states,
+            ),
             initial,
             ind,
             n_time,
+            pair_statistics=pair_statistics,
         )[1],
     )
 
 
-_smoother_jit = jax.jit(_smoother_impl)
+_smoother_jit = jax.jit(_smoother_impl, static_argnames=("n_states", "pair_statistics"))
 
 
 def smoother(
@@ -3439,6 +3474,7 @@ def chunked_filter_smoother(
     *,
     accumulate_log_likelihoods: bool = False,
     host_outputs: bool = True,
+    transition_responses: bool = False,
     outputs: Collection[str] = _OPTIONAL_POSTERIORS,
 ) -> FilterSmootherResult:
     """Filter and smooth the state probabilities in chunks.
@@ -3506,8 +3542,15 @@ def chunked_filter_smoother(
         are never held next to the smoothed posterior; unrequested predicted
         rows are never built. Their state probabilities are still returned,
         computed from the filtered rows, and can differ in the last float32
-        places from those of a returned predictive posterior. By default
-        both.
+        places from those of a returned predictive posterior.
+        ``transition_responses=True`` drops the predictive posterior whatever
+        this names. By default both.
+    transition_responses : bool, optional, keyword-only
+        If True, the smoother also returns the expected discrete transitions
+        between consecutive rows as ``transition_responses``. They are
+        computed in the smoother's scan from the filtered rows, so no
+        posterior is read again, and ``predictive_posterior`` is None. By
+        default False.
 
     Returns
     -------
@@ -3515,8 +3558,9 @@ def chunked_filter_smoother(
         Named tuple of ``acausal_posterior``, ``acausal_state_probabilities``,
         ``marginal_log_likelihood``, ``causal_state_probabilities``,
         ``predictive_state_probabilities``, ``log_likelihoods``,
-        ``causal_posterior``, ``predictive_posterior`` and
-        ``degenerate_indices``; see :class:`FilterSmootherResult` for shapes.
+        ``causal_posterior``, ``predictive_posterior``,
+        ``degenerate_indices`` and ``transition_responses``; see
+        :class:`FilterSmootherResult` for shapes.
 
     Raises
     ------
@@ -3539,13 +3583,17 @@ def chunked_filter_smoother(
         log_likelihoods=log_likelihoods,
     )
     transition_matrix_jax = jnp.asarray(transition_matrix, dtype=dtype)
+    state_ind_jax = jnp.asarray(state_ind)
+    # The pair statistics need no predictive posterior, so it is dropped.
+    if transition_responses:
+        outputs = set(outputs) - {"predictive_posterior"}
     # Probability each state bin sends to each discrete state in one step,
     # needed only when the predicted rows are not built.
     bin_to_state = None
     if "predictive_posterior" not in outputs:
         bin_to_state = _state_marginals(
             transition_matrix_jax,
-            jax.nn.one_hot(jnp.asarray(state_ind), cast(int, n_states), dtype=dtype),
+            jax.nn.one_hot(state_ind_jax, cast(int, n_states), dtype=dtype),
         )
 
     def filter_chunk(
@@ -3582,14 +3630,19 @@ def chunked_filter_smoother(
         initial: jax.Array,
         time_inds: jax.Array,
         n_time: int,
-    ) -> tuple[jax.Array, None]:
+    ) -> tuple[jax.Array, jax.Array | None]:
         smoothed = _smoother_jit(
             transition_matrix=transition_matrix_jax,
             filtered_probs=filtered_probs,
             initial=initial,
             ind=time_inds,
             n_time=n_time,
+            state_ind=state_ind_jax,
+            n_states=cast(int, n_states),
+            pair_statistics=transition_responses,
         )
+        if transition_responses:
+            return cast("tuple[jax.Array, jax.Array]", smoothed)
         return cast(jax.Array, smoothed), None
 
     return _chunked_filter_smoother(

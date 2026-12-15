@@ -2490,10 +2490,9 @@ class _DetectorBase(
             likelihood; when the likelihood is not requested the chunk arrays
             are not retained. By default False.
         transition_responses : bool, optional
-            If True, the covariate-dependent smoother also returns the
-            expected discrete transitions between consecutive bins (EM's
-            responses). Only for covariate-dependent transitions. By default
-            False.
+            If True, the smoother also returns the expected discrete
+            transitions between consecutive bins (EM's responses, and summed,
+            its stationary counts). By default False.
         outputs : collection of str, optional
             Names of the requested outputs, as ``_driver_outputs`` returns
             them. Only ``"causal_posterior"`` and ``"predictive_posterior"``
@@ -2571,6 +2570,7 @@ class _DetectorBase(
                 cache_log_likelihoods=cache_likelihood,
                 accumulate_log_likelihoods=accumulate_log_likelihoods,
                 host_outputs=False,
+                transition_responses=transition_responses,
                 outputs=outputs,
             )
         else:

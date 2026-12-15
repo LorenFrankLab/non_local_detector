@@ -38,10 +38,7 @@ from non_local_detector.checkpointed_inference import (
     default_chunk_size,
     default_replay_cache_bytes,
 )
-from non_local_detector.core import _OPTIONAL_POSTERIORS, check_converged
-from non_local_detector.discrete_state_transitions import (
-    estimate_discrete_transition_counts_from_factorized_posteriors,
-)
+from non_local_detector.core import check_converged
 from non_local_detector.exceptions import (
     DataError,
     NumericalWarning,
@@ -670,6 +667,30 @@ class _EMFinalEStep:
 
     posterior: _PosteriorOutputs
     stored: xr.Dataset | None = None
+
+
+def _stationary_counts_from_responses(
+    responses: np.ndarray, n_states: int
+) -> np.ndarray:
+    """Sum the smoother's per-row statistics into expected transition counts.
+
+    Parameters
+    ----------
+    responses : np.ndarray, shape (n_time - 1, n_bin_states, n_bin_states)
+        Each row's expected transitions; ``n_bin_states`` counts the states
+        up to the last one that has state bins.
+    n_states : int
+        Number of discrete states the transition declares. A state after the
+        last with bins gets zero counts.
+
+    Returns
+    -------
+    counts : np.ndarray, shape (n_states, n_states)
+    """
+    counts = np.zeros((n_states, n_states))
+    n_bin_states = responses.shape[-1]
+    counts[:n_bin_states, :n_bin_states] = responses.sum(axis=0, dtype=np.float64)
+    return counts
 
 
 def _require_observed_bins(is_missing: np.ndarray | None) -> None:
@@ -1359,9 +1380,6 @@ class _EMMixin:
             log_likelihood = None
             transition_statistics = e_step.transition_statistics
         else:
-            # Device arrays. Only the stationary counts read the filtered and
-            # predictive posteriors.
-            counts = settings.transition_statistics == "counts"
             posterior = self._predict(
                 time_edges=settings.time_edges,
                 log_likelihood_args=settings.log_likelihood_args,
@@ -1369,30 +1387,22 @@ class _EMMixin:
                 cache_likelihood=settings.cache_likelihood,
                 log_likelihoods=state.run_log_likelihoods,
                 n_chunks=settings.n_chunks,
-                transition_responses=settings.transition_statistics == "responses",
-                outputs=_OPTIONAL_POSTERIORS if counts else (),
+                transition_responses=settings.transition_statistics is not None,
+                outputs=(),
             )
             acausal_state_probabilities = cast(
                 "np.ndarray", posterior.acausal_state_probabilities
             )
             marginal_log_likelihood = posterior.marginal_log_likelihood
             log_likelihood = posterior.log_likelihood
-            # Covariate responses come from the smoother. Stationary counts
-            # need only these posteriors, so take them now; the device arrays
-            # are released on return, before the M-step (an encoding refit
-            # allocates on the device too).
-            transition_statistics = (
-                estimate_discrete_transition_counts_from_factorized_posteriors(
-                    posterior.causal_posterior,
-                    posterior.predictive_posterior,
-                    posterior.acausal_posterior,
-                    cast("np.ndarray", settings.interior_continuous_transition),
-                    self.discrete_state_transitions_,
-                    cast("np.ndarray", settings.interior_state_ind),
+            # Both kinds come from the smoother, one row at a time; stationary
+            # counts are their sum.
+            transition_statistics = posterior.transition_responses
+            if settings.transition_statistics == "counts":
+                transition_statistics = _stationary_counts_from_responses(
+                    cast("np.ndarray", transition_statistics),
+                    len(self.discrete_state_transitions_),
                 )
-                if counts
-                else posterior.transition_responses
-            )
         # Reusable by the next iteration: the likelihood depends only on the
         # data and the encoding model, and the encoding M-step clears this when
         # it updates the encoding model. ``None`` when the likelihood was not
