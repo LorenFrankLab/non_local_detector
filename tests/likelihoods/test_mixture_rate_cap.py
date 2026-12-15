@@ -46,7 +46,13 @@ ALGORITHMS = {
     "clusterless_probe_mixture": (
         fit_clusterless_probe_mixture_encoding_model,
         predict_clusterless_probe_mixture_log_likelihood,
-        {"n_em_iterations": 2, "em_validation_blocks": 0},
+        # The ridge alone: the open-field default smoothness prior would hold
+        # the maps down inside the unvisited square, and the cap would not bind.
+        {
+            "n_em_iterations": 2,
+            "em_validation_blocks": 0,
+            "log_rate_smoothness_length": None,
+        },
     ),
 }
 
@@ -495,6 +501,8 @@ def test_inner_validation_scores_the_capped_rates(hole_recording):
             recording["features"],
             recording["environment"],
             log_rate_prior_std=10.0,
+            # The ridge alone, so that the maps extrapolate above their caps.
+            log_rate_smoothness_length=None,
             disable_progress_bar=True,
             **kwargs,
         )

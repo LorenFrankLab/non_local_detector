@@ -447,6 +447,40 @@ def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):
         assert np.all(np.isfinite(log_likelihood))
 
 
+def test_probe_mixture_default_on_an_open_field_is_the_smoothness_prior_without_validation(
+    u_arena,
+):
+    """Left at their defaults on an open field, the smoothness length is 10
+    position units and there is no inner validation."""
+    environment = u_arena["environment"]
+    time, spike_times, marks = _clusterless_recording(u_arena)
+    data = (time, u_arena["position"], spike_times, marks, environment)
+    common = {
+        "n_mark_components": 2,
+        "covariance_rank": None,
+        "n_em_iterations": 2,
+        "emission_knot_spacing": KNOT_SPACING,
+        "disable_progress_bar": True,
+    }
+    default = fit_clusterless_probe_mixture_encoding_model(*data, **common)
+    explicit = fit_clusterless_probe_mixture_encoding_model(
+        *data, log_rate_smoothness_length=10.0, em_validation_blocks=0, **common
+    )
+    ridge_only = fit_clusterless_probe_mixture_encoding_model(
+        *data, log_rate_smoothness_length=None, em_validation_blocks=0, **common
+    )
+    diagnostics = default["em_diagnostics"]
+    assert diagnostics["log_rate_smoothness_length"] == 10.0
+    assert diagnostics["validation_blocks"] == 0
+    assert diagnostics["validation_runs"] == []
+    np.testing.assert_array_equal(
+        default["log_rate_maps"][0], explicit["log_rate_maps"][0]
+    )
+    assert not np.array_equal(
+        default["log_rate_maps"][0], ridge_only["log_rate_maps"][0]
+    )
+
+
 def _two_width_grid():
     """A 2-D grid of 2 cm then 1 cm wide columns, so bin areas are unequal."""
     x_edges = np.r_[np.arange(0.0, 20.0 + 1e-9, 2.0), np.arange(21.0, 30.0 + 1e-9)]

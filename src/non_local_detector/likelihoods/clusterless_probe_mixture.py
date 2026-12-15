@@ -154,6 +154,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
+    is_open_field,
     pad_rate_caps,
     prepare_rate_map_basis,
     rate_map_design,
@@ -172,6 +173,12 @@ __all__ = [
     "fit_clusterless_probe_mixture_encoding_model",
     "predict_clusterless_probe_mixture_log_likelihood",
 ]
+
+# What ``log_rate_smoothness_length="auto"`` gives an open-field fit, in
+# position units: 10 cm for positions in cm.
+OPEN_FIELD_LOG_RATE_SMOOTHNESS_LENGTH = 10.0
+# What ``em_validation_blocks="auto"`` gives a fit without a smoothness prior.
+EM_VALIDATION_BLOCKS_WITHOUT_SMOOTHNESS_PRIOR = 4
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
@@ -274,6 +281,52 @@ def _validate_nonnegative_int(name: str, value: Any) -> int:
         msg = f"{name} must be a non-negative integer"
         raise ValidationError(msg, expected="int >= 0", got=repr(value))
     return int(value)
+
+
+def _resolve_smoothness_and_validation(
+    log_rate_smoothness_length: float | Literal["reml", "auto"] | None,
+    em_validation_blocks: Any,
+    environment: Environment,
+) -> tuple[float | Literal["reml"] | None, Any]:
+    """Replace ``"auto"`` in the smoothness length and the validation blocks.
+
+    Parameters
+    ----------
+    log_rate_smoothness_length : float, "reml", "auto" or None
+        The fit's smoothness-length option.
+    em_validation_blocks : int or "auto"
+        The fit's inner-validation block count option.
+    environment : Environment
+        The fitted environment.
+
+    Returns
+    -------
+    log_rate_smoothness_length : float, "reml" or None
+        For ``"auto"``, ``OPEN_FIELD_LOG_RATE_SMOOTHNESS_LENGTH`` in 2-D or
+        more without a track graph and None otherwise; any other value as given.
+    em_validation_blocks : int
+        For ``"auto"``, 0 when the returned smoothness length is not None and
+        ``EM_VALIDATION_BLOCKS_WITHOUT_SMOOTHNESS_PRIOR`` when it is; any other
+        value as given, unchecked.
+    """
+    smoothness_length: float | Literal["reml"] | None
+    if isinstance(log_rate_smoothness_length, str) and (
+        log_rate_smoothness_length == "auto"
+    ):
+        smoothness_length = (
+            OPEN_FIELD_LOG_RATE_SMOOTHNESS_LENGTH
+            if is_open_field(environment)
+            else None
+        )
+    else:
+        smoothness_length = log_rate_smoothness_length
+    if isinstance(em_validation_blocks, str) and em_validation_blocks == "auto":
+        em_validation_blocks = (
+            EM_VALIDATION_BLOCKS_WITHOUT_SMOOTHNESS_PRIOR
+            if smoothness_length is None
+            else 0
+        )
+    return smoothness_length, em_validation_blocks
 
 
 def _validate_predict_options(
@@ -5272,7 +5325,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,
     n_em_iterations: int = 100,
-    em_validation_blocks: int = 4,
+    em_validation_blocks: int | Literal["auto"] = "auto",
     em_validation_runs: int | None = None,
     em_patience: int = 5,
     em_tol: float = 1e-4,
@@ -5280,7 +5333,7 @@ def fit_clusterless_probe_mixture_encoding_model(
     em_acceleration: str | None = None,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-    log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_length: float | Literal["reml", "auto"] | None = "auto",
     log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
@@ -5392,15 +5445,19 @@ def fit_clusterless_probe_mixture_encoding_model(
     n_em_iterations : int, optional
         Maximum joint generalized-EM iterations after iteration 0, by default
         100. Set 0 for pure two-stage fitting.
-    em_validation_blocks : int, optional
+    em_validation_blocks : int or "auto", optional
         Number of contiguous equal-exposure inner validation blocks used to
-        choose the EM iteration count, by default 4. Each block is scored
-        under the fit to the other blocks with its rate maps clamped at that
-        fit's ``rate_caps``, as prediction clamps them. Set 0 to run directly on
+        choose the EM iteration count. Each block is scored under the fit to
+        the other blocks with its rate maps clamped at that fit's
+        ``rate_caps``, as prediction clamps them. With 0, EM runs directly on
         all encoding data (useful for matched flat refits), stopping when the
         training gain per spike falls below ``em_tol``. With 1, or too little
         exposure to form 2 blocks, there is no inner validation either, and
-        EM runs all ``n_em_iterations`` without early stopping.
+        EM runs all ``n_em_iterations`` without early stopping. By default
+        ``"auto"``: 0 when the fit has a smoothness prior
+        (``log_rate_smoothness_length`` resolves to a number or ``"reml"``)
+        and 4 when it has none. The value used is recorded in
+        ``em_diagnostics["validation_blocks"]``.
     em_validation_runs : int or None, optional
         Experimental. Hold out only the first ``em_validation_runs`` of the
         ``em_validation_blocks`` blocks, one inner-validation fit each, by
@@ -5434,19 +5491,21 @@ def fit_clusterless_probe_mixture_encoding_model(
     log_rate_prior_std : float, optional
         Prior SD (nats) of each component's log-rate deviation from baseline,
         by default ``GLM_LOG_RATE_PRIOR_STD``.
-    log_rate_smoothness_length : float, optional
+    log_rate_smoothness_length : float, "reml", "auto" or None, optional
         Length scale ``ell``, in position units, of a Whittle-Matern smoothness
         prior on each component's log-rate map, added to the ridge the fit uses
-        without it, by default None (the ridge alone). The ridge, set by
+        without it; None is the ridge alone. By default ``"auto"``: ``10.0``
+        in 2-D or more without a track graph, and None on a track graph or in
+        1-D. The default assumes positions in cm; pass the length yourself for
+        other units (``0.1`` for 10 cm in metres). The value used is recorded
+        in ``em_diagnostics["log_rate_smoothness_length"]``. The ridge, set by
         ``log_rate_prior_std``, pulls a map toward its baseline where no data
         constrain it; the Whittle-Matern term, with marginal SD
         ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
         about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
         ``ell`` in 2-D); see
         :mod:`~non_local_detector.likelihoods.rate_map_prior`. ``ell`` is in
-        the units of the position data. About 10 cm (``10.0`` for positions in
-        cm, ``0.1`` in metres) is a reasonable starting value on 2-D
-        environments with sparse coverage.
+        the units of the position data.
         Every EM refit of the rate maps uses it and the EM objective
         subtracts it. ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by
         restricted maximum likelihood, pooled over components, with
@@ -5534,6 +5593,11 @@ def fit_clusterless_probe_mixture_encoding_model(
     validate_positive_int("em_glm_steps", em_glm_steps)
     validate_positive_int("covariance_rank", covariance_rank, allow_none=True)
     tail_df = _validate_tail_df(tail_df)
+    log_rate_smoothness_length, em_validation_blocks = (
+        _resolve_smoothness_and_validation(
+            log_rate_smoothness_length, em_validation_blocks, environment
+        )
+    )
     rate_map_prior.validate_penalty_options(
         None,
         log_rate_smoothness_length,
@@ -5895,6 +5959,8 @@ def fit_clusterless_probe_mixture_encoding_model(
         "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
         "validation_log_likelihood": [float(v) for v in validation_trace],
         "acceleration": em_acceleration,
+        "log_rate_smoothness_length": log_rate_smoothness_length,
+        "validation_blocks": em_validation_blocks,
         "n_map_evaluations": int(full_run.n_map_evaluations),
         "train_seconds": train_seconds,
         "validation_seconds": validation_seconds,

@@ -847,6 +847,13 @@ def make_track_graph_basis(
 RateMapBasis = Literal["spline", "eigenmodes"]
 
 
+def is_open_field(environment: Environment) -> bool:
+    """Whether a fitted environment has 2 or more dimensions and no track graph."""
+    return (
+        environment.track_graph is None and environment.place_bin_centers_.shape[1] >= 2
+    )
+
+
 def default_rate_map_basis(
     rate_map_basis: RateMapBasis | None, environment: Environment
 ) -> RateMapBasis:
@@ -859,10 +866,7 @@ def default_rate_map_basis(
     """
     if rate_map_basis is not None:
         return rate_map_basis
-    is_open_field = (
-        environment.track_graph is None and environment.place_bin_centers_.shape[1] >= 2
-    )
-    return "eigenmodes" if is_open_field else "spline"
+    return "eigenmodes" if is_open_field(environment) else "spline"
 
 
 def _validate_rate_map_basis(
