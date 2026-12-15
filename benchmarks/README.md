@@ -69,11 +69,17 @@ uv run python benchmarks/record/run_case.py --instrumented \
     --case simulated/sorted_spikes_kde --repetition 0 --output results/sorted
 ```
 
-- A plain run times the first `fit`, `estimate_parameters` (EM cases) and
-  `predict` with compilation, then a repeated `predict`; it records host and
-  device peaks, checks the decode's invariants and scores the held-out last
-  fifth of the bins, which the fit never sees (log-likelihood per second,
-  median position error while running, non-local probability share).
+- A plain run times the first `fit`, `estimate_parameters` (EM cases, at its
+  default options) and `predict` with compilation, then a repeated `predict`;
+  it checks the decode's invariants and scores the held-out last fifth of the
+  bins, which the fit never sees (log-likelihood per second, median position
+  error while running and the bins it had to leave out, non-local probability
+  share). A score the case cannot give is null (position error of a compact
+  decode, non-local share of a decoder); a score computed but undefined is
+  NaN.
+- Host peaks are per phase. Device peaks are cumulative: JAX cannot reset
+  `peak_bytes_in_use`, so `predict_device_peak_bytes` is the largest of the
+  fit, EM and predict peaks.
 - `--instrumented` times each internal step instead (`record/stages.py`, the
   same profiler `profile_em.py` uses) and leaves the headline numbers empty.
 - Run every repetition in its own process. A persistent compile cache
