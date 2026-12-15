@@ -12,12 +12,14 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from record import cases, recordings, run_case, scores
+from record import cases, recordings, rules, run_case, scores
 
 import non_local_detector
 
 RUN_CASE = Path(run_case.__file__)
 SIMULATED = [case.name for case in cases.CASES if not case.in_record]
+# git log --format=%cI: an offset, or "Z" for UTC in newer git.
+COMMIT_DATE = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)"
 
 IDENTITY = {
     "kind": str,
@@ -190,9 +192,7 @@ def test_caller_supplied_identity_is_used(simulated_rows):
     assert (plain["ref_kind"], plain["ref_name"]) == ("main", "main")
     # Without them the runner asks git about the imported package.
     assert re.fullmatch(r"[0-9a-f]{40}", instrumented["commit"])
-    assert re.fullmatch(
-        r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d", instrumented["commit_date"]
-    )
+    assert re.fullmatch(COMMIT_DATE, instrumented["commit_date"])
     assert instrumented["ref_kind"] in {"main", "branch"}
 
 
@@ -383,6 +383,62 @@ def test_a_commit_date_without_time_and_offset_is_refused(tmp_path, capsys, date
     assert stopped.value.code == 2
     assert "--format=%cI" in capsys.readouterr().err
     assert not any(tmp_path.iterdir())
+
+
+def _utc_commit_date(repository):
+    """The committer date git prints for a commit made in UTC."""
+    subprocess.run(["git", "init", "-q", str(repository)], check=True)
+    utc = {"GIT_COMMITTER_DATE": "2026-12-15T19:50:56+0000", "TZ": "UTC"}
+    subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repository),
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "utc",
+        ],
+        env={**os.environ, **utc, "GIT_AUTHOR_DATE": utc["GIT_COMMITTER_DATE"]},
+        check=True,
+    )
+    return subprocess.run(
+        ["git", "-C", str(repository), "log", "-1", "--format=%cI"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.strip()
+
+
+def test_the_date_git_prints_for_a_utc_commit_is_accepted_and_ordered(tmp_path):
+    date = _utc_commit_date(tmp_path / "repository")
+    assert re.fullmatch(COMMIT_DATE, date)
+    assert run_case._commit_date(date) == date
+    # 19:50:56 UTC is after 14:00 at -05:00 (19:00 UTC), before 15:00 at -05:00.
+    points = rules.build_points(
+        [
+            {**row, "ref_kind": "main", "ref_name": "main", "run_started": "x"}
+            for row in (
+                {"commit": "b", "commit_date": date},
+                {"commit": "a", "commit_date": "2026-12-15T14:00:00-05:00"},
+                {"commit": "c", "commit_date": "2026-12-15T15:00:00-05:00"},
+            )
+        ]
+    )
+    assert [point.commit for point in points] == ["a", "b", "c"]
+
+
+@pytest.mark.parametrize(
+    "date",
+    ["2026-12-15T19:50:56Z", "2026-12-15T19:50:56+00:00", "2026-12-14T16:02:11-08:00"],
+)
+def test_a_commit_date_with_an_offset_or_z_is_accepted(date):
+    assert run_case._commit_date(date) == date
 
 
 def test_list_prints_every_case_with_its_key(capsys):

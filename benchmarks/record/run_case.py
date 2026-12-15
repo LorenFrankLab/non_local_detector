@@ -781,10 +781,11 @@ def _commit_date(text: str) -> str:
     """Return ``text`` if it is an ISO time with an offset, else refuse it.
 
     Readers order points by this time, so a value they cannot parse would
-    break every comparison later.
+    break every comparison later. Newer git prints a UTC time with "Z",
+    which ``fromisoformat`` reads only from Python 3.11.
     """
     try:
-        offset = dt.datetime.fromisoformat(text).utcoffset()
+        offset = dt.datetime.fromisoformat(text.replace("Z", "+00:00")).utcoffset()
     except ValueError:
         offset = None
     if offset is None:
