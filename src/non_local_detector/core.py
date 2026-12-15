@@ -712,9 +712,9 @@ def _scan_rows(
 
     tree_map, tree_leaves = jax.tree_util.tree_map, jax.tree_util.tree_leaves
 
-    def one_step(carry: Any, xs: Any) -> tuple[Any, Any]:
+    def one_step(carry: Any, rows: Any) -> tuple[Any, Any]:
         # On a row of the right types, not a row of ``xs``: there need be none.
-        return step(carry, tree_map(lambda x: jnp.zeros(x.shape[1:], x.dtype), xs))
+        return step(carry, tree_map(lambda x: jnp.zeros(x.shape[1:], x.dtype), rows))
 
     # A carry leaf can take its dtype from another leaf of the incoming carry
     # (the filter's evidence follows its predicted row), so one cast can
@@ -838,17 +838,16 @@ class TransitionOperator(TransitionProducts, Protocol):
     def pair_products(
         self, filtered: jax.Array, ratio: jax.Array, weight: jax.Array | None, /
     ) -> jax.Array:
-        """Per discrete-state-pair terms of ``filtered @ T * ratio``.
+        """Per discrete-state-pair terms of ``filtered * (T @ ratio)``.
 
         With a filtered row and the smoother ratio ``smoothed_{t+1} /
         predicted_{t+1}`` these are one step's expected discrete transition
         counts, shape (n_states, n_states), before the smoother divides them
         by ``sum(filtered * backward(ratio))``.
 
-        Multiply as ``backward`` does: ``filtered . (T @ ratio)`` split by
-        state pair, not ``(filtered @ T) . ratio``. The two orders differ
-        where products underflow, and only the first sums to
-        ``sum(filtered * backward(ratio))`` there.
+        Multiply as ``backward`` does, not as ``(filtered @ T) * ratio``: the
+        two orders differ where products underflow, and only the first sums
+        to ``sum(filtered * backward(ratio))`` there.
         """
         ...
 
@@ -1150,7 +1149,7 @@ class _StationaryTransition(TransitionOperator):
     def pair_products(
         self, filtered: jax.Array, ratio: jax.Array, weight: jax.Array | None = None
     ) -> jax.Array:
-        """Per-state-pair terms of ``filtered @ T * ratio``, (n_states, n_states)."""
+        """Per-state-pair terms of ``filtered * (T @ ratio)``, (n_states, n_states)."""
         _reject_weight(weight)
         if self.state_ind is None or self.n_states is None:
             msg = "pair_products needs state_ind and n_states"
@@ -1254,7 +1253,7 @@ class _CovariateTransition(TransitionOperator):
     def pair_products(
         self, filtered: jax.Array, ratio: jax.Array, weight: jax.Array | None
     ) -> jax.Array:
-        """Per-state-pair terms of ``filtered @ T * ratio``, (n_states, n_states).
+        """Per-state-pair terms of ``filtered * (T @ ratio)``, (n_states, n_states).
 
         ``sum_{i in k, j in l} f_i C[i, j] D[k, l] r_j = D[k, l] *
         ((f * (s == k)) @ C @ (r * (s == l)))``, as ``backward_and_pairs``
@@ -1407,18 +1406,17 @@ def _smoother_scan(
     row has mass over a subnormal prediction, which GPUs keep (CPUs flush
     them to zero); the infinity then makes that row, and every earlier one,
     NaN. Its scale cancels in the normalized smoothed row and in the pair
-    statistics, which share that row's normalizer, so if any smoothed row is
-    not finite the pass is run again with each step's ratio divided by the
-    power of two that keeps it in range (:func:`_ratio_exponent`).
+    statistics, so if any smoothed row is not finite the pass is run again
+    with each step's ratio divided by the power of two that keeps it in
+    range (:func:`_ratio_exponent`).
     Scaling every step instead cost a third more time per step on an A100
     (an extra reduction per step) and changed results by a float32 ulp.
 
     The pair statistics are ``current * backward`` split by state pair, the
     smoothed row before it is normalized, so they are divided by the same
-    sum. Near the smallest normal number the forward prediction loses terms
-    (CPUs drop subnormal products, GPUs keep them with few bits) that the
-    backward product of the ratio keeps; dividing by the row's own sum
-    keeps the counts summing to one there.
+    sum. That sum is not one near the smallest normal number, where the
+    forward prediction loses terms (CPUs drop subnormal products, GPUs keep
+    them with few bits) that the backward product of the ratio keeps.
     """
     paired: TransitionOperator | None = None
     if pair_statistics:
@@ -1451,9 +1449,7 @@ def _smoother_scan(
             smoothed, total = _normalize(smoothed, axis=-1)
             if not pair_statistics:
                 return smoothed, smoothed
-            # ``current * backward`` split by state pair: the smoothed row's
-            # normalizer is theirs too.
-            pairs = pairs / jnp.where(total == 0.0, 1.0, total)
+            pairs = _divide_safe(pairs, total)
             pairs = jnp.where(row < n_time - 1, pairs, 0)
             return smoothed, (smoothed, pairs)
 
@@ -2569,8 +2565,8 @@ def _check_operator_adjoint(
                 got=f"u @ backward(v) = {reference:.8g}, {side} = {value:.8g}",
                 hint="forward must be the transpose product of backward "
                 "(probabilities @ T and T @ values with the same T and "
-                "weight), and pair_products must split probabilities @ T * "
-                "values by discrete state pair.",
+                "weight), and pair_products must split probabilities * (T @ "
+                "values) by discrete state pair.",
             )
 
 
