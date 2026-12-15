@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 from typing import Any
 
+import pytest
 from record import report, rules
 
 from tests.benchmarks_record.helpers import (
@@ -361,3 +364,58 @@ def test_an_acknowledgement_naming_no_recorded_point_is_shown() -> None:
         section = text.split("## Acknowledgements that match no recorded point")[1]
         assert "eeeeeee" in section
         assert "the commit that caused it" in section
+
+
+REPORT_PY = Path(report.__file__)
+
+
+def write_record(directory: Path, rows: list[dict[str, Any]]) -> None:
+    (directory / "rows").mkdir(parents=True)
+    (directory / "rows" / "points.jsonl").write_text(
+        "".join(json.dumps(r) + "\n" for r in rows)
+    )
+    (directory / "reference.json").write_text(json.dumps({"commit": A}))
+
+
+def test_command_rewrites_latest_and_writes_the_report(tmp_path: Path) -> None:
+    rows = regressed_rows()
+    write_record(tmp_path / "record", rows)
+    (tmp_path / "record" / "LATEST.md").write_text("stale\n")
+    out = tmp_path / "reports" / "b.md"
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPORT_PY),
+            str(tmp_path / "record"),
+            "--commit",
+            B[:7],
+            "--report-file",
+            str(out),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    comparison = rules.compare_point(rows, B, reference_commit=A)
+    assert out.read_text() == report.render_report(comparison, rows)
+    assert (tmp_path / "record" / "LATEST.md").read_text() == report.render_latest(
+        rows, A, []
+    )
+
+
+def test_command_prints_the_report_without_a_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = regressed_rows()
+    write_record(tmp_path, rows)
+    assert report.main([str(tmp_path), "--commit", B]) == 0
+    assert capsys.readouterr().out.startswith(f"# Benchmark report: {B[:7]}")
+
+
+def test_command_with_an_unknown_commit_exits_non_zero(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write_record(tmp_path, regressed_rows())
+    assert report.main([str(tmp_path), "--commit", "e" * 40]) == 1
+    assert "no rows" in capsys.readouterr().err

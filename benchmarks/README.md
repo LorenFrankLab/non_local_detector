@@ -158,6 +158,13 @@ Acknowledging a flag (the change was intended): append one line to `acknowledged
 
 That is the point whose report first lists the flag, not necessarily the commit that caused it (the record holds only the commits it measured); an acknowledgement naming a commit with no rows has no effect and is listed in the report and `LATEST.md`. For that case and measurement the reference then moves to that point; the change stops being reported at later points, and a further change is reported. The two output-movement numbers (`state_probability_max_abs`, `posterior_max_abs`) come from one comparison, so acknowledging either covers both.
 
+After editing `acknowledged.jsonl` or adding rows, regenerate `LATEST.md` in a checkout of the record branch, and optionally write one point's report:
+
+```bash
+uv run python benchmarks/record/report.py <record checkout>
+uv run python benchmarks/record/report.py <record checkout> --commit <sha> --report-file <record checkout>/reports/<date>_<sha7>.md
+```
+
 ## Scripts
 
 | Script | Measures | Typical use |

@@ -2,14 +2,24 @@
 
 Both documents are built from the same :class:`record.rules.Comparison`, so a
 flag reads the same in each.
+
+Run as a script on a checkout of the record branch, it rewrites
+``LATEST.md`` there and, with ``--commit``, writes that point's report::
+
+    python benchmarks/record/report.py RECORD_DIR
+    python benchmarks/record/report.py RECORD_DIR --commit SHA --report-file PATH
 """
 
 from __future__ import annotations
 
+import argparse
 import json
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from record import rules
 
@@ -516,3 +526,53 @@ def render_latest(
             cells = " | ".join(_cell(m, ok) for _, m in LATEST_COLUMNS)
             lines.append(f"| {case} | {rules.short(point.commit)} | {cells} |")
     return "\n".join(lines) + "\n"
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Rewrite ``LATEST.md`` of a record checkout; write or print one report.
+
+    Parameters
+    ----------
+    argv : sequence of str, optional
+        Arguments; ``sys.argv[1:]`` when omitted.
+
+    Returns
+    -------
+    int
+        0 on success; 1 when ``--commit`` names no recorded point.
+    """
+    parser = argparse.ArgumentParser(
+        description="Rewrite LATEST.md of a benchmark-record checkout and "
+        "write one point's report."
+    )
+    parser.add_argument(
+        "record", type=Path, help="checkout of the record branch (rows/, ...)"
+    )
+    parser.add_argument("--commit", help="a recorded point to report on")
+    parser.add_argument(
+        "--report-file",
+        type=Path,
+        help="where to write the report (default: print it); needs --commit",
+    )
+    args = parser.parse_args(argv)
+    if args.report_file is not None and args.commit is None:
+        parser.error("--report-file needs --commit")
+    rows, reference, acknowledged = load_record(args.record)
+    if args.commit is not None:
+        try:
+            comparison = rules.compare_point(rows, args.commit, reference, acknowledged)
+        except ValueError as error:
+            print(error, file=sys.stderr)
+            return 1
+        text = render_report(comparison, rows)
+        if args.report_file is None:
+            print(text, end="")
+        else:
+            args.report_file.parent.mkdir(parents=True, exist_ok=True)
+            args.report_file.write_text(text)
+    (args.record / "LATEST.md").write_text(render_latest(rows, reference, acknowledged))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
