@@ -3637,6 +3637,32 @@ def _electrode_e_step(
     return log_likelihood, n_unscorable, counts[:n_cells], mass, moments
 
 
+@partial(jax.jit, static_argnames=("n_components",))
+def _device_count_matrix(
+    cell_counts: tuple[jax.Array, ...], n_components: tuple[int, ...]
+) -> jax.Array:
+    """Join the electrodes' position-cell counts on the device, one row per rate map.
+
+    Call inside ``_float64_context()``.
+
+    Parameters
+    ----------
+    cell_counts : tuple of jax.Array, shape (n_cells, n_padded_components)
+        Each electrode's float64 counts (``_electrode_e_step``).
+    n_components : tuple of int
+        Each electrode's own component count; its later columns are padding.
+
+    Returns
+    -------
+    counts : jax.Array, shape (n_rate_maps, n_cells)
+        float64 counts of every rate map, the electrodes' in order.
+    """
+    return jnp.concatenate(
+        [counts[:, :n].T for counts, n in zip(cell_counts, n_components, strict=True)],
+        axis=0,
+    )
+
+
 def _spikes_on_accelerator(batches: Sequence[_SpikeBatch]) -> bool:
     """Whether every batch's E-step spikes live on an accelerator.
 
@@ -4320,7 +4346,7 @@ class _EMRun:
         selection = rate_map_prior.select_log_rate_prior(
             self.prepared,
             self._environment,
-            self._cell_count_matrix(statistics),
+            np.asarray(self._cell_count_matrix(statistics)),
             cast(float, self._reml_prior_std),
         )
         predict_matrix = np.asarray(self.prepared.emission_predict_matrix)
@@ -4357,13 +4383,25 @@ class _EMRun:
             responsibilities=responsibilities,
         )
 
-    def _cell_count_matrix(self, statistics: list[_ElectrodeStatistics]) -> np.ndarray:
-        """float64 position-cell counts of every rate map, (n_rate_maps, n_cells)."""
-        counts = jax.device_get([stats.cell_counts for stats in statistics])
+    def _cell_count_matrix(
+        self, statistics: list[_ElectrodeStatistics]
+    ) -> np.ndarray | jax.Array:
+        """float64 position-cell counts of every rate map, (n_rate_maps, n_cells).
+
+        On the device where the E-step left the counts there, so they reach
+        the rate-map fit without a read-back; NumPy otherwise.
+        """
+        counts = [stats.cell_counts for stats in statistics]
+        n_components = tuple(template.n_components for template in self._templates)
+        if isinstance(counts[0], jax.Array):
+            with _float64_context():
+                return cast(
+                    jax.Array, _device_count_matrix(tuple(counts), n_components)
+                )
         return np.concatenate(
             [
-                np.asarray(c[:, : template.n_components], dtype=np.float64).T
-                for c, template in zip(counts, self._templates, strict=True)
+                np.asarray(c[:, :n], dtype=np.float64).T
+                for c, n in zip(counts, n_components, strict=True)
             ],
             axis=0,
         )

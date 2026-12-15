@@ -1747,7 +1747,7 @@ def _poisson_data_change_sums(
 
 
 def _row_blocks(
-    design_matrix: np.ndarray, spikes: np.ndarray, weights: np.ndarray
+    design_matrix: np.ndarray, spikes: np.ndarray | jax.Array, weights: np.ndarray
 ) -> tuple[jax.Array, jax.Array, jax.Array, int]:
     """Pad the rows to whole blocks for ``_poisson_regression_sums``.
 
@@ -1755,8 +1755,9 @@ def _row_blocks(
     ----------
     design_matrix : np.ndarray, shape (n_time, n_coefficients)
         float32 design.
-    spikes : np.ndarray, shape (n_cells, n_time)
-        float32 event mass per row and cell.
+    spikes : np.ndarray or jax.Array, shape (n_cells, n_time)
+        float32 event mass per row and cell. A device array is padded on
+        its device, without a read-back.
     weights : np.ndarray, shape (n_time,)
         float32 exposure per row.
 
@@ -1777,7 +1778,11 @@ def _row_blocks(
     n_padded = -(-n_time // block_rows) * block_rows
     padding = n_padded - n_time
     design = jnp.asarray(np.pad(design_matrix, ((0, padding), (0, 0))))
-    counts = jnp.asarray(np.pad(spikes, ((0, 0), (0, padding))))
+    counts = (
+        jnp.pad(spikes, ((0, 0), (0, padding)))
+        if isinstance(spikes, jax.Array)
+        else jnp.asarray(np.pad(spikes, ((0, 0), (0, padding))))
+    )
     exposure = jnp.asarray(np.pad(weights, (0, padding)))
     return design, counts, exposure, block_rows
 
@@ -1964,7 +1969,7 @@ def fit_poisson_regressions(
 
 def _fit_poisson_regressions(
     design_matrix: np.ndarray | jax.Array,
-    spikes: np.ndarray,
+    spikes: np.ndarray | jax.Array,
     weights: np.ndarray,
     l2_penalty: float,
     *,
@@ -1978,10 +1983,20 @@ def _fit_poisson_regressions(
 
     ``penalty_matrix`` is None or a matrix ``_validate_penalty_matrix``
     returned, so repeated fits on one penalty (generalized-EM M-steps) check
-    it once. See ``fit_poisson_regressions`` for the arguments and result.
+    it once. ``spikes`` given as a JAX array stays on its device: it is
+    rounded to float32 and each cell's float64 total is summed there. See
+    ``fit_poisson_regressions`` for the arguments and result.
     """
     design_matrix = np.asarray(design_matrix, dtype=np.float32)
-    spikes = np.asarray(spikes, dtype=np.float32)
+    if isinstance(spikes, jax.Array):
+        with _float64_context():
+            spikes = spikes.astype(jnp.float32)
+            # A call of its own on the float32 array: in one program with
+            # the rounding, XLA may sum the float64 values instead.
+            spike_sum = np.asarray(jnp.sum(spikes, axis=1, dtype=jnp.float64))
+    else:
+        spikes = np.asarray(spikes, dtype=np.float32)
+        spike_sum = spikes.sum(axis=1, dtype=np.float64)
     weights = np.asarray(weights, dtype=np.float32)
     n_cells = spikes.shape[0]
     n_coefficients = design_matrix.shape[1]
@@ -2001,7 +2016,7 @@ def _fit_poisson_regressions(
         return jnp.asarray(coefficients)
     weight_sum = max(total_exposure, EPS)
     cold_coefficients = np.zeros((n_cells, n_coefficients))
-    average_rate = np.sum(spikes, axis=1, dtype=np.float64) / total_exposure
+    average_rate = spike_sum / total_exposure
     cold_coefficients[:, 0] = np.log(np.maximum(average_rate, rate_floor)).astype(
         np.float32
     )
@@ -2272,7 +2287,6 @@ def _fit_poisson_regressions(
         # strictly lowers the penalized objective unblocks such cells while
         # guaranteeing monotonic non-increase of the objective.
         cold_rate = np.maximum(np.exp(cold_coefficients[:, 0]), rate_floor)
-        spike_sum = np.sum(spikes, axis=1, dtype=np.float64)
         cold_data = (
             np.where(spike_sum > 0.0, spike_sum * np.log(cold_rate), 0.0)
             - total_exposure * cold_rate
@@ -2763,7 +2777,7 @@ def prepare_rate_map_basis(
 
 def fit_prepared_rate_maps(
     prepared: PreparedRateMapBasis,
-    cell_event_counts: np.ndarray,
+    cell_event_counts: np.ndarray | jax.Array,
     *,
     initial_coefficients: np.ndarray | jax.Array | None = None,
     max_steps: int | None = None,
@@ -2775,8 +2789,10 @@ def fit_prepared_rate_maps(
     ----------
     prepared : PreparedRateMapBasis
         Basis and position-cell exposure returned by :func:`prepare_rate_map_basis`.
-    cell_event_counts : np.ndarray, shape (n_maps, n_position_cells)
-        Weighted soft event counts summed into each position cell.
+    cell_event_counts : np.ndarray or jax.Array, shape (n_maps, n_position_cells)
+        Weighted soft event counts summed into each position cell. A JAX
+        array is not read back: the fit rounds it to float32 and sums each
+        map's total on its device.
     initial_coefficients : np.ndarray or jax.Array, shape (n_maps, n_coefficients), optional
         Optional warm-start coefficients from a previous EM iteration.
     max_steps : int, optional

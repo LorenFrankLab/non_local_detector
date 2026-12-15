@@ -6,6 +6,7 @@ basis generation, model fitting, and likelihood prediction.
 
 import warnings
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -708,6 +709,62 @@ class TestBatchedPoissonRegression:
         np.testing.assert_allclose(device, host, rtol=0, atol=1e-5)
         assert device_singular == host_singular
         assert bool(host_singular) == unsupported_column
+
+    def test_counts_on_the_device_give_the_fit_of_the_same_host_counts(
+        self, problem, monkeypatch
+    ):
+        """float64 soft counts given as a device array are rounded to float32
+        on the device and fit there without a read-back; the fit is the fit of
+        the same counts given as a NumPy array, from a cold start and from a
+        warm start that resets a cell stuck at the rate floor. Only each
+        cell's float64 total is summed in another order, and it moves the
+        float32 cold-start intercept only at a float32 rounding boundary.
+        """
+        design_matrix, spikes, weights = problem
+        rng = np.random.default_rng(5)
+        counts = spikes * rng.uniform(0.0, 1.0, spikes.shape)  # soft counts
+        l2_penalty = 1e-3 * weights.sum()
+        row_counts = []
+        row_blocks = sorted_spikes_glm._row_blocks
+
+        def recorded(design, counts, exposure):
+            row_counts.append(counts)
+            return row_blocks(design, counts, exposure)
+
+        monkeypatch.setattr(sorted_spikes_glm, "_row_blocks", recorded)
+
+        def fit(counts, initial_coefficients=None, max_steps=None):
+            # One capped warm step is not meant to converge.
+            return np.asarray(
+                sorted_spikes_glm._fit_poisson_regressions(
+                    design_matrix,
+                    counts,
+                    weights,
+                    l2_penalty,
+                    penalty_matrix=None,
+                    rate_floor=EPS,
+                    initial_coefficients=initial_coefficients,
+                    max_steps=max_steps,
+                    warn_on_nonconvergence=max_steps is None,
+                )
+            )
+
+        with sorted_spikes_glm._float64_context():
+            device_counts = jnp.asarray(counts, dtype=jnp.float64)
+        host = fit(counts)
+        device = fit(device_counts)
+        np.testing.assert_array_equal(device, host)
+        assert isinstance(row_counts[0], np.ndarray)
+        assert isinstance(row_counts[1], jax.Array)
+        assert row_counts[1].dtype == jnp.float32
+
+        warm = host.copy()
+        warm[2] = 0.0
+        warm[2, 0] = np.log(EPS)  # at the floor: the clipped gradient is zero
+        host_warm = fit(counts, initial_coefficients=warm, max_steps=1)
+        device_warm = fit(device_counts, initial_coefficients=warm, max_steps=1)
+        np.testing.assert_array_equal(device_warm, host_warm)
+        assert np.abs(host_warm[2] - warm[2]).max() > 1.0  # the cell was reset
 
     def test_device_newton_directions_solve_positive_definite_systems_only(self):
         """The device solve of positive definite systems is the float64 solve
