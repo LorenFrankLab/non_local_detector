@@ -545,8 +545,8 @@ def test_component_count_is_shared_only_on_an_accelerator(
     calls = _capture_variational_fits(monkeypatch)
     marks, weights = _three_cluster_marks(seed=9)
     mixture = fit_mark_mixture(
-        marks[:: len(marks) // n_spikes][:n_spikes],
-        weights[:: len(marks) // n_spikes][:n_spikes],
+        marks[:n_spikes],
+        weights[:n_spikes],
         n_components=n_components,
         shared_n_components=8,
     )
