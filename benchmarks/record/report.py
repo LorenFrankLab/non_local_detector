@@ -22,8 +22,10 @@ LATEST_COLUMNS = (
     ("EM first (s)", "em_first_s"),
     ("fit host peak (MiB)", "fit_host_peak_bytes"),
     ("predict host peak (MiB)", "predict_host_peak_bytes"),
+    ("EM host peak (MiB)", "em_host_peak_bytes"),
     ("fit device peak (MiB)", "fit_device_peak_bytes"),
     ("predict device peak (MiB)", "predict_device_peak_bytes"),
+    ("EM device peak (MiB)", "em_device_peak_bytes"),
     ("held-out log-lik per s", "heldout_log_likelihood_per_s"),
     ("position error (cm)", "position_error_cm"),
 )

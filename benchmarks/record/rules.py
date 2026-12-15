@@ -40,8 +40,12 @@ COMPARABILITY_FIELDS = (
 ENVIRONMENT_FIELDS = ("jax", "x64", "host", "device_kind")
 
 TIMING = ("fit_first_s", "predict_first_s", "em_first_s")
-HOST_MEMORY = ("fit_host_peak_bytes", "predict_host_peak_bytes")
-DEVICE_MEMORY = ("fit_device_peak_bytes", "predict_device_peak_bytes")
+HOST_MEMORY = ("fit_host_peak_bytes", "predict_host_peak_bytes", "em_host_peak_bytes")
+DEVICE_MEMORY = (
+    "fit_device_peak_bytes",
+    "predict_device_peak_bytes",
+    "em_device_peak_bytes",
+)
 HIGHER_IS_BETTER = ("heldout_log_likelihood_per_s",)
 LOWER_IS_BETTER_SCORES = ("position_error_cm",)
 SCORES = HIGHER_IS_BETTER + LOWER_IS_BETTER_SCORES

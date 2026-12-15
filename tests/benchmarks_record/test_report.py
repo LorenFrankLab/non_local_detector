@@ -257,3 +257,38 @@ def test_score_that_stopped_being_measured_reads_as_not_measured() -> None:
     line = next(line for line in text.splitlines() if "position_error_cm" in line)
     assert "not measured" in line
     assert "12.00" in line
+
+
+def test_latest_shows_em_memory_columns_with_null_as_a_dash() -> None:
+    rows = point(
+        A,
+        {"em_device_peak_bytes": [2000 * MIB] * 2, "em_host_peak_bytes": [None, None]},
+    )
+    text = report.render_latest(rows, reference_commit=None, acknowledged=[])
+    header = next(line for line in text.splitlines() if line.startswith("| case"))
+    assert "EM host peak (MiB)" in header
+    assert "EM device peak (MiB)" in header
+    cells = [
+        c.strip()
+        for c in next(
+            row_line
+            for row_line in text.splitlines()
+            if row_line.startswith(f"| {CASE}")
+        )
+        .strip("|")
+        .split("|")
+    ]
+    columns = [c.strip() for c in header.strip("|").split("|")]
+    assert cells[columns.index("EM device peak (MiB)")] == "2000"
+    assert cells[columns.index("EM host peak (MiB)")] == "-"
+
+
+def test_em_memory_flag_is_reported_in_mib() -> None:
+    rows = point(A, {"em_device_peak_bytes": [1000 * MIB] * 2}) + point(
+        B, {"em_device_peak_bytes": [1400 * MIB] * 2}
+    )
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    line = next(line for line in text.splitlines() if "em_device_peak_bytes" in line)
+    assert "(MiB)" in line
+    assert "1400" in line
+    assert "worse" in line

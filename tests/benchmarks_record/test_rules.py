@@ -501,3 +501,53 @@ def test_nan_score_with_a_null_baseline_is_flagged() -> None:
     assert [(f.measurement, f.against_commit) for f in flags] == [
         ("position_error_cm", None)
     ]
+
+
+def test_em_host_peak_is_flagged_without_a_block_threshold() -> None:
+    rows = point(A, {"em_host_peak_bytes": [1000 * MIB, 1001 * MIB]}) + point(
+        B, {"em_host_peak_bytes": [1010 * MIB, 1011 * MIB]}
+    )
+    flag = flags_of(rows, B)[(CASE, "em_host_peak_bytes", "previous")]
+    assert flag.direction == "worse"
+
+
+def test_em_device_peak_needs_a_gap_of_one_block() -> None:
+    base = {"em_device_peak_bytes": [1000 * MIB, 1001 * MIB]}
+    small = {"em_device_peak_bytes": [1100 * MIB, 1101 * MIB]}
+    large = {"em_device_peak_bytes": [1200 * MIB, 1201 * MIB]}
+    assert (CASE, "em_device_peak_bytes", "previous") not in flags_of(
+        point(A, base) + point(B, small), B
+    )
+    flag = flags_of(point(A, base) + point(B, large), B)[
+        (CASE, "em_device_peak_bytes", "previous")
+    ]
+    assert flag.direction == "worse"
+
+
+def test_fields_null_on_both_sides_in_an_em_case_give_no_flag_and_no_note() -> None:
+    em_case = {
+        "fit_first_s": None,
+        "fit_host_peak_bytes": None,
+        "fit_device_peak_bytes": None,
+        "em_first_s": 30.0,
+        "em_host_peak_bytes": 2000 * MIB,
+        "em_device_peak_bytes": 3000 * MIB,
+    }
+    rows = make_reps(
+        A, {"em_first_s": [30.0, 30.1]}, **{**em_case, "commit_date": DATES[A]}
+    ) + make_reps(
+        B, {"em_first_s": [30.0, 30.1]}, **{**em_case, "commit_date": DATES[B]}
+    )
+    comparison = rules.compare_point(rows, B, reference_commit=A)
+    assert comparison.flags == []
+    assert comparison.not_compared == []
+
+
+def test_timing_null_at_the_target_but_finite_at_the_baseline_is_not_compared() -> None:
+    rows = point(A, {"fit_first_s": [10.0, 10.1]}) + point(
+        B, {"fit_first_s": [None, None]}
+    )
+    comparison = rules.compare_point(rows, B)
+    assert comparison.flags == []
+    (note,) = comparison.not_compared
+    assert (note.kind, note.measurement) == ("one_sided", "fit_first_s")
