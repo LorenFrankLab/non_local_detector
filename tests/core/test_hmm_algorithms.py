@@ -280,9 +280,9 @@ class TestSmootherRatioRange:
 
     The ratio is the largest when a later row puts mass where the prediction
     has almost none. Its scale does not matter (each smoothed row is
-    normalized), so a pass that is not finite runs again with the ratio
-    scaled down by a power of two, and the pair statistics, which do keep
-    its scale, scaled back up.
+    normalized, and the pair statistics share its normalizer), so a pass
+    that is not finite runs again with the ratio scaled down by a power of
+    two.
     """
 
     # One row whose prediction for state 1 is 2**-21; with ``following``
@@ -304,8 +304,8 @@ class TestSmootherRatioRange:
         # Scaling by a power of two is exact: measured difference 0.
         np.testing.assert_array_equal(scaled, expected)
 
-    def test_pair_statistics_keep_the_scale_of_the_following_row(self):
-        """Expected transitions are proportional to the following row's mass."""
+    def test_pair_statistics_do_not_depend_on_the_scale_of_initial(self):
+        """Expected transitions are normalized with the smoothed row."""
         ind, n_time = np.arange(3), 4
         discrete = np.broadcast_to(self.transition, (3, 2, 2))
         continuous = np.ones((2, 2), np.float32)  # one bin per state
@@ -328,9 +328,9 @@ class TestSmootherRatioRange:
 
         assert np.all(np.isfinite(scaled_pairs))
         np.testing.assert_array_equal(scaled_smoothed, smoothed)
-        # Only the last row's pairs see ``initial``; exact powers of two.
-        np.testing.assert_array_equal(scaled_pairs[:2], pairs[:2])
-        np.testing.assert_array_equal(scaled_pairs[2], pairs[2] * self.big)
+        # Scaling by a power of two is exact.
+        np.testing.assert_array_equal(scaled_pairs, pairs)
+        np.testing.assert_allclose(np.sum(pairs, axis=(1, 2)), 1.0, atol=1e-6)
 
     def test_subnormal_prediction_does_not_turn_the_smoother_nan(self):
         """A later row in a bin predicted at 2**-140 gives a ratio of 2**140.

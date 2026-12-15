@@ -833,7 +833,13 @@ class TransitionOperator(TransitionProducts, Protocol):
 
         With a filtered row and the smoother ratio ``smoothed_{t+1} /
         predicted_{t+1}`` these are one step's expected discrete transition
-        counts, shape (n_states, n_states).
+        counts, shape (n_states, n_states), before the smoother divides them
+        by ``sum(filtered * backward(ratio))``.
+
+        Multiply as ``backward`` does: ``filtered . (T @ ratio)`` split by
+        state pair, not ``(filtered @ T) . ratio``. The two orders differ
+        where products underflow, and only the first sums to
+        ``sum(filtered * backward(ratio))`` there.
         """
         ...
 
@@ -1099,10 +1105,15 @@ class _StationaryTransition(TransitionOperator):
             raise ValueError(msg)
         states = jax.nn.one_hot(self.state_ind, self.n_states, dtype=filtered.dtype)
         precision = jax.lax.Precision.HIGHEST
-        source_rows = jnp.matmul(
-            (states * filtered[:, None]).T, self.matrix, precision=precision
+        # ``T @ ratio`` split by target state, the products ``backward``
+        # takes, so the terms sum to ``filtered . backward(ratio)`` in
+        # floating point too.
+        per_target = jnp.matmul(
+            self.matrix, states * ratio[:, None], precision=precision
         )
-        return jnp.matmul(source_rows, states * ratio[:, None], precision=precision)
+        return jnp.matmul(
+            (states * filtered[:, None]).T, per_target, precision=precision
+        )
 
     def log(self) -> _LogStationaryTransition:
         """Log-domain twin for Viterbi."""
@@ -1360,8 +1371,10 @@ def _smoother_scan(
     pair_statistics : bool
         Also return each row's expected discrete transition counts to the
         next row, ``operator.pair_products`` of the filtered row and
-        ``smoothed_{t+1} / predicted_{t+1}`` (zero on the terminal row),
-        computed with ``operator.backward_and_pairs``.
+        ``smoothed_{t+1} / predicted_{t+1}`` divided by the smoothed row's
+        normalizer (zero on the terminal row), computed with
+        ``operator.backward_and_pairs``. Each row's counts sum to one, and
+        each source state's counts to its smoothed probability.
 
     Returns
     -------
@@ -1375,12 +1388,19 @@ def _smoother_scan(
     The ratio ``smoothed_{t+1} / predicted_{t+1}`` overflows where a later
     row has mass over a subnormal prediction, which GPUs keep (CPUs flush
     them to zero); the infinity then makes that row, and every earlier one,
-    NaN. Its scale cancels in the normalized smoothed row, so if any smoothed
-    row is not finite the pass is run again with each step's ratio divided
-    by the power of two that keeps it in range (:func:`_ratio_exponent`),
-    and the pair statistics, which keep the ratio's scale, multiplied back.
+    NaN. Its scale cancels in the normalized smoothed row and in the pair
+    statistics, which share that row's normalizer, so if any smoothed row is
+    not finite the pass is run again with each step's ratio divided by the
+    power of two that keeps it in range (:func:`_ratio_exponent`).
     Scaling every step instead cost a third more time per step on an A100
     (an extra reduction per step) and changed results by a float32 ulp.
+
+    The pair statistics are ``current * backward`` split by state pair, the
+    smoothed row before it is normalized, so they are divided by the same
+    sum. Near the smallest normal number the forward prediction loses terms
+    (CPUs drop subnormal products, GPUs keep them with few bits) that the
+    backward product of the ratio keeps; dividing by the row's own sum
+    keeps the counts summing to one there.
     """
     paired: TransitionOperator | None = None
     if pair_statistics:
@@ -1410,11 +1430,12 @@ def _smoother_scan(
             smoothed = current * backward * (row < n_time - 1) + current * (
                 row == n_time - 1
             )
-            smoothed, _ = _normalize(smoothed, axis=-1)
+            smoothed, total = _normalize(smoothed, axis=-1)
             if not pair_statistics:
                 return smoothed, smoothed
-            if scaled:
-                pairs = pairs * jnp.ldexp(one, exponent)
+            # ``current * backward`` split by state pair: the smoothed row's
+            # normalizer is theirs too.
+            pairs = pairs / jnp.where(total == 0.0, 1.0, total)
             pairs = jnp.where(row < n_time - 1, pairs, 0)
             return smoothed, (smoothed, pairs)
 
