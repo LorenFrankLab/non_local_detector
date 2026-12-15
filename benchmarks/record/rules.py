@@ -55,7 +55,11 @@ RANGE_MEASUREMENTS = (
 MOVEMENT = ("state_probability_max_abs", "posterior_max_abs")
 INVARIANTS = "invariants_ok"
 # Printed beside a flag, never a reason for one.
-CONTEXT_MEASUREMENTS = ("predict_repeat_s", "nonlocal_probability_share")
+CONTEXT_MEASUREMENTS = (
+    "predict_repeat_s",
+    "nonlocal_probability_share",
+    "position_error_excluded_bins",
+)
 
 # The allocator reports whole blocks, so a smaller device-peak change is not real.
 DEVICE_BLOCK_BYTES = 128 * 2**20

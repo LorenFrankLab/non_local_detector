@@ -39,6 +39,7 @@ LATEST_COLUMNS = (
     ("EM device peak (MiB)", "em_device_peak_bytes"),
     ("held-out log-lik per s", "heldout_log_likelihood_per_s"),
     ("position error (cm)", "position_error_cm"),
+    ("position error excluded bins", "position_error_excluded_bins"),
 )
 
 
@@ -81,6 +82,8 @@ def load_record(directory: Path) -> tuple[list[rules.Row], str | None, list[rule
 def format_value(measurement: str, value: float) -> str:
     if measurement.endswith("_bytes"):
         return f"{value / MIB:.0f}"
+    if measurement.endswith("_bins"):
+        return f"{value:.0f}"
     if measurement.endswith("_max_abs"):
         return f"{value:.2e}"
     if measurement == "heldout_log_likelihood_per_s":

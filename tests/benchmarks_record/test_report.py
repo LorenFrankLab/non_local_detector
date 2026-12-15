@@ -474,3 +474,21 @@ def test_load_record_names_the_file_with_a_truncated_line(tmp_path: Path) -> Non
     (tmp_path / "rows" / "2026-01-01_aaaaaaa.jsonl").write_text('{"commit": "a"\n')
     with pytest.raises(ValueError, match=r"2026-01-01_aaaaaaa\.jsonl, line 1"):
         report.load_record(tmp_path)
+
+
+def test_excluded_bins_are_shown_beside_a_flag_and_in_latest() -> None:
+    rows = point(
+        A, {"position_error_cm": [12.0, 12.1], "position_error_excluded_bins": [0, 0]}
+    ) + point(
+        B, {"position_error_cm": [30.0, 30.1], "position_error_excluded_bins": [7, 7]}
+    )
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    beside = text.split("Beside the flags")[1].split("##")[0]
+    assert "position_error_excluded_bins 0 → 7" in beside
+    latest = report.render_latest(rows, reference_commit=None, acknowledged=[])
+    latest = latest.split("## spine")[1]
+    header = next(line for line in latest.splitlines() if line.startswith("| case"))
+    columns = [c.strip() for c in header.strip("|").split("|")]
+    row = next(line for line in latest.splitlines() if line.startswith(f"| {CASE}"))
+    cells = [c.strip() for c in row.strip("|").split("|")]
+    assert cells[columns.index("position error excluded bins")] == "7"
