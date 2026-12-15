@@ -735,12 +735,11 @@ def fit_mark_mixture(
     electrodes' fits run at once, a fit is padded only to the next of four
     spike counts per octave.
 
-    With ``shared_n_components``, a fit on an accelerator is likewise
-    compiled for that many components, of which only ``n_components`` are
-    fitted: the others get no responsibility and no weight, and change the
-    mixture only by float rounding. The fit then takes the time and memory
-    of a fit with ``shared_n_components`` components. On the CPU, where the
-    spike counts are not shared either, it is ignored.
+    With ``shared_n_components``, the components beyond ``n_components``
+    get no responsibility and no weight, and change the mixture only by
+    float rounding. The fit takes the time and memory of a fit with
+    ``shared_n_components`` components. On the CPU, where the spike counts
+    are not shared either, it is ignored.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -815,8 +814,7 @@ def fit_mark_mixture(
             max_iter=max_iter,
         )
         fit = jax.device_get(fit)
-    precisions_cholesky = np.asarray(fit.mixture.precisions_cholesky)[:n_components]
-    if not np.all(np.isfinite(precisions_cholesky)):
+    if not np.all(np.isfinite(fit.mixture.precisions_cholesky)):
         msg = (
             "Fitting the mark mixture failed because some components have "
             "ill-defined empirical covariance (for instance caused by "
@@ -832,13 +830,14 @@ def fit_mark_mixture(
             NumericalWarning,
             stacklevel=user_stacklevel(),
         )
-    counts = np.asarray(fit.counts)[:n_components]
+    # A component beyond the fitted ones has a count of zero, so it is dropped.
+    counts = np.asarray(fit.counts)
     kept = counts >= min(_MIN_COMPONENT_SPIKES, counts.max())
-    weights_kept = np.asarray(fit.weights)[:n_components][kept]
+    weights_kept = np.asarray(fit.weights)[kept]
     return MarkMixture(
         weights=weights_kept / weights_kept.sum(),
-        means=np.asarray(fit.mixture.means)[:n_components][kept] + mean_prior,
-        precisions_cholesky=precisions_cholesky[kept],
+        means=np.asarray(fit.mixture.means)[kept] + mean_prior,
+        precisions_cholesky=np.asarray(fit.mixture.precisions_cholesky)[kept],
     )
 
 
