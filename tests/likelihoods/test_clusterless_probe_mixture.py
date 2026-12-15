@@ -870,6 +870,141 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
         )
 
 
+def test_device_local_support_mark_m_step_matches_the_host_m_step():
+    """From the same float64 sums (``_support_block_moments``), the device
+    M-step of whitened full-covariance mixtures on local supports is the
+    host's (``_mark_update`` of ``_mark_moments_from_sums``) to float64
+    rounding: a batch of two electrodes of 11 and 10 channels (the second's
+    padded) and 5 and 4 components (the second's padded), supports of 3 to 8
+    of the 8 slots with padding slots among them, covariances floored at 1
+    where they fall below it, one
+    of them singular on a support with a padding slot, the silent channels'
+    background means, and a component without mass, which keeps its
+    previous parameters. The bases span their supports, so the full-rank
+    E-step can score the result."""
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_parameters,
+        _host_mixture,
+        _local_m_step_batch,
+        _mark_moments_from_sums,
+        _mark_update,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(53)
+    width, n_padded_components, n_batch_channels = 8, 5, 11
+    electrodes = []
+    for n_ch, n_valid, n_spikes in (
+        (11, (8, 6, 8, 3, 7), 8000),
+        (10, (8, 8, 4, 6), 6000),
+    ):
+        parameters, _ = _local_support_components(
+            rng, n_channels=n_ch, local_width=width, n_valid=n_valid
+        )
+        n_comp = len(n_valid)
+        # Padding slots among the channels, not only after them.
+        slots = np.stack([rng.permutation(width) for _ in range(n_comp)])
+        for name in ("means", "basis", "support_indices", "support_mask"):
+            parameters[name] = np.take_along_axis(
+                parameters[name],
+                slots.reshape(slots.shape + (1,) * (parameters[name].ndim - 2)),
+                axis=1,
+            )
+        previous = ProbeMarkMixture(
+            weights=np.full(n_comp, 1.0 / n_comp),
+            **{**parameters, "noise_variance": np.ones(n_ch)},
+            noise_whitener=np.eye(n_ch),
+            log_det_whitener=0.0,
+            contact_positions=None,
+            component_peak_channels=np.zeros(n_comp, dtype=np.int32),
+        )
+        # Spikes about each component's own mean on its support, with
+        # variances below and above the floor of 1; the last component gets
+        # no mass.
+        labels = rng.integers(n_comp - 1, size=n_spikes)
+        marks = rng.normal(0.0, 1.5, (n_spikes, n_ch))
+        for k in range(n_comp - 1):
+            own = labels == k
+            channels = previous.support_indices[k, previous.support_mask[k]]
+            marks[np.ix_(own, channels)] = rng.normal(
+                20.0, 1.0, len(channels)
+            ) + rng.normal(size=(own.sum(), len(channels))) * rng.uniform(
+                0.5, 3.0, len(channels)
+            )
+        gamma = np.zeros((n_spikes, n_padded_components))
+        gamma[:, : n_comp - 1] = rng.dirichlet(np.ones(n_comp - 1), n_spikes) * 0.2
+        gamma[np.arange(n_spikes), labels] += 0.8
+        gamma *= rng.uniform(0.2, 1.0, n_spikes)[:, None]  # the spikes' shares
+        # Component 1 (a support of 6 of 8 slots on the first electrode)
+        # takes only its own spikes, which are 0 on its first channel: its
+        # covariance has a zero eigenvalue there.
+        gamma[labels != 1, 1] = 0.0
+        marks[labels == 1, previous.support_indices[1, 0]] = 0.0
+        padded_marks = np.pad(marks, ((0, 0), (0, n_batch_channels - n_ch)))
+        mass = gamma.sum(axis=0)
+        first = gamma.T @ padded_marks
+        scatter = np.zeros((n_padded_components, width, width))
+        for k in range(n_comp):
+            if mass[k] == 0.0:
+                continue
+            mask = previous.support_mask[k]
+            support = previous.support_indices[k]
+            dev = (padded_marks[:, support] - first[k, support] / mass[k]) * mask
+            scatter[k] = (gamma[:, k, None] * dev).T @ dev
+        expected = _mark_update(
+            previous,
+            _mark_moments_from_sums(previous, mass, first, scatter),
+            covariance_rank=None,
+            mark_reg_covar=1e-3,
+        )
+        electrodes.append((previous, expected, (mass, first, scatter)))
+
+    floored = np.concatenate(
+        [
+            expected.basis_variances[expected.basis_variances <= 1.0]
+            for _, expected, _ in electrodes
+        ]
+    )
+    assert np.any(floored == 1.0)  # the floor binds somewhere
+    with _float64_context():
+        updated, mass, orthonormal = _local_m_step_batch(
+            [
+                tuple(jnp.asarray(part, dtype=jnp.float64) for part in sums)
+                for _, _, sums in electrodes
+            ],
+            _batch_parameters(
+                [previous for previous, _, _ in electrodes],
+                n_padded_components,
+                n_batch_channels,
+            ),
+            jnp.ones(2, dtype=jnp.float64),
+        )
+    updated, mass, orthonormal = jax.device_get((updated, mass, orthonormal))
+    assert np.all(orthonormal)
+    for position, (previous, expected, _) in enumerate(electrodes):
+        got = _host_mixture(previous, updated, mass, position)
+        assert got.n_components == previous.n_components
+        assert got.n_channels == previous.n_channels
+        _assert_mixtures_match(got, expected)
+        # The background means of the silent channels moved.
+        assert not np.allclose(got.background_mean, previous.background_mean)
+        # The massless component keeps its previous parameters.
+        np.testing.assert_array_equal(got.means[-1], previous.means[-1])
+        np.testing.assert_array_equal(got.basis[-1], previous.basis[-1])
+        np.testing.assert_array_equal(
+            got.basis_variances[-1], previous.basis_variances[-1]
+        )
+        # Each basis spans its support: zero on padding slots and in the
+        # columns past the support's size.
+        for k in range(previous.n_components):
+            n = int(previous.support_mask[k].sum())
+            np.testing.assert_array_equal(got.basis[k][~previous.support_mask[k]], 0.0)
+            np.testing.assert_array_equal(got.basis[k][:, n:], 0.0)
+            np.testing.assert_array_equal(got.basis_variances[k, n:], 1.0)
+
+
 def test_batched_e_step_matches_a_per_electrode_reference():
     """The batched E-steps equal each electrode scored on its own by
     ``_e_step_block``, for electrodes with unequal spike counts (one short
@@ -2498,39 +2633,58 @@ def _fit_local_support_probe(mixed=False, small_shank=(6, 2), **options):
 
 
 @pytest.mark.parametrize(
-    ("mixed", "options", "full_support"),
+    ("mixed", "options", "full_support", "device_m_step", "of_largest", "trace_rtol"),
     [
-        pytest.param(False, {}, [False], id="one shank"),
-        pytest.param(True, {}, [False, True], id="mixed shanks"),
+        pytest.param(False, {}, [False], True, 1.0, 1e-9, id="one shank"),
+        # The full-support shank's device M-step takes float32 moments:
+        # mixtures within 3.2 epsilons on Apple silicon and 2.4 on an A100,
+        # the trace within 1.05e-8 relative on an A100.
+        pytest.param(True, {}, [False, True], True, 4.0, 1e-6, id="mixed shanks"),
         pytest.param(
             False,
             {"max_local_channels": 12, "covariance_rank": 3},
             [True],
+            False,
+            1.0,
+            1e-9,
             id="low rank on full supports",
         ),
         pytest.param(
             False,
             {"max_local_channels": 12, "covariance_rank": 3, "noise_covariances": None},
             [True],
+            False,
+            1.0,
+            1e-9,
             id="low rank on full supports, noise variance updated",
         ),
     ],
 )
 def test_fit_with_device_statistics_matches_the_host_fit(
-    mixed, options, full_support, monkeypatch, em_runs
+    mixed,
+    options,
+    full_support,
+    device_m_step,
+    of_largest,
+    trace_rtol,
+    monkeypatch,
+    em_runs,
 ):
     """With Gaussian components whose mark M-step needs only sums over the
     spikes, the E-step on an accelerator (forced on the CPU) returns the
-    M-step's float64 sums and the host finishes the M-step from them: the
-    responsibilities are not read back, the host keeps no whitened marks, and
-    after five EM iterations the fit is the host fit to within one float32
-    rounding step of each array's largest value. The two routes score the
-    spikes in different compiled programs, whose float32 responsibilities
-    can differ in the last bit; from the same responsibilities the sums give
-    the host M-step to float64 rounding (the test above). For local supports
-    with measured noise, also when another shank's components span all its
-    channels, and for low-rank components that span all channels, with or
-    without measured noise."""
+    M-step's sums and the M-step runs from them: the responsibilities are
+    not read back, the host keeps no whitened marks, and after five EM
+    iterations the fit is the host fit to within ``of_largest`` float32
+    rounding steps of each array's largest value and ``trace_rtol`` in the
+    training log likelihood. The two routes score the spikes in different
+    compiled programs, whose float32 responsibilities can differ in the last
+    bit; from the same responsibilities the sums give the host M-step to
+    float64 rounding (the tests above). Full-covariance
+    components take the device mark M-step: on local supports with measured
+    noise from the float64 sums, and on a shank whose components span all
+    its channels from its float32 moments. Low-rank components, which span
+    all channels, with or without measured noise, take the host M-step from
+    the float64 sums."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     # The reference takes the host M-step also where the spikes are on an
@@ -2548,31 +2702,38 @@ def test_fit_with_device_statistics_matches_the_host_fit(
         return e_step(spikes, parameters, log_rates, layout, **kwargs)
 
     def refuse(*args, **kwargs):
-        msg = "the host mark M-step ran on the responsibilities"
+        msg = "a host mark M-step ran"
         raise AssertionError(msg)
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
     monkeypatch.setattr(cpm, "_electrode_e_step", recorded)
     monkeypatch.setattr(cpm, "_mark_m_step", refuse)
+    if device_m_step:
+        monkeypatch.setattr(cpm, "_mark_update", refuse)
     device = _fit_local_support_probe(mixed, **options)
 
     run = em_runs[-1]
     assert run._device_statistics
-    assert not run._device_mark_m_step
+    assert run._device_mark_m_step == device_m_step
     assert run._marks_whitened == []
     # One call per electrode and E-step (iteration 0 and five more), each
-    # with a count layout and the float64 marks of the M-step's sums.
-    assert calls == [(True, True)] * (6 * (1 + mixed))
+    # with a count layout, and the float64 marks of the M-step's sums except
+    # for the device M-step of a shank whose components span all its
+    # channels.
+    float64_sums = [not (device_m_step and full) for full in full_support]
+    assert sorted(calls) == sorted([(True, sums) for sums in float64_sums] * 6)
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
-        rtol=1e-9,
+        rtol=trace_rtol,
     )
     for from_device, from_host in zip(
         device["mark_mixtures"], host["mark_mixtures"], strict=True
     ):
         _assert_mixtures_match(
-            from_device, from_host, of_largest=float(np.finfo(np.float32).eps)
+            from_device,
+            from_host,
+            of_largest=of_largest * float(np.finfo(np.float32).eps),
         )
     for from_device, from_host in zip(
         device["log_rate_maps"], host["log_rate_maps"], strict=True
@@ -2581,27 +2742,34 @@ def test_fit_with_device_statistics_matches_the_host_fit(
 
 
 @pytest.mark.parametrize(
-    ("options", "device_statistics"),
+    ("options", "device_statistics", "device_m_step"),
     [
-        pytest.param({}, True, id="measured noise"),
-        pytest.param({"noise_covariances": None}, False, id="noise variance updated"),
-        pytest.param({"tail_df": 5.0}, False, id="heavy tails"),
+        pytest.param({}, True, True, id="measured noise"),
+        pytest.param(
+            {"covariance_rank": 3}, True, False, id="measured noise, low rank"
+        ),
+        pytest.param(
+            {"noise_covariances": None}, False, False, id="noise variance updated"
+        ),
+        pytest.param({"tail_df": 5.0}, False, False, id="heavy tails"),
         pytest.param(
             {"mixed": True, "noise_covariances": [None, np.eye(6) * 25.0]},
+            False,
             False,
             id="one shank without measured noise",
         ),
     ],
 )
 def test_device_statistics_for_local_supports_need_what_the_sums_cover(
-    options, device_statistics, monkeypatch, em_runs
+    options, device_statistics, device_m_step, monkeypatch, em_runs
 ):
     """On an accelerator (forced on the CPU), the E-step computes the mark
     M-step's sums for local supports only where they are all the M-step needs
     from the spikes: not when it updates the noise variance from the silent
     channels' residuals (no measured noise), nor with heavy tails, whose
     weights are per spike, and only where that holds for every shank of the
-    run. The mark M-step itself stays on the host."""
+    run. The mark M-step runs on the device too for full-covariance
+    components, and on the host from the sums for low-rank ones."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
@@ -2609,7 +2777,7 @@ def test_device_statistics_for_local_supports_need_what_the_sums_cover(
     assert not model["mark_mixtures"][0].all_full_support
     run = em_runs[-1]
     assert run._device_statistics == device_statistics
-    assert not run._device_mark_m_step
+    assert run._device_mark_m_step == device_m_step
     assert len(run._marks_whitened) == (
         0 if device_statistics else len(model["mark_mixtures"])
     )
@@ -2967,7 +3135,7 @@ def test_device_position_free_responsibilities_share_a_kernel_across_mixture_sha
     ids=["no validation", "inner validation", "inner validation, narrower first"],
 )
 @pytest.mark.parametrize(
-    "device_statistics", [False, True], ids=["host M-step", "device sums"]
+    "device_statistics", [False, True], ids=["host M-step", "device M-step"]
 )
 def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     device_statistics,
@@ -2981,8 +3149,9 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     After five EM iterations the fit is the one in which each shank has a
     batch of its own and nothing is padded, to within float32 rounding of
     each array's largest value: with the host mark M-step on the
-    responsibilities, and with the E-step's device sums (forced on the CPU),
-    which the host reads back without the padding channels. With inner
+    responsibilities, and with the E-step's device sums and the device mark
+    M-step (forced on the CPU), whose mixtures the host reads back without
+    the padding channels. With inner
     validation, a validation run scores both shanks' held-out spikes in one
     batch of the wider shank's channels, whichever shank comes first, and
     the validation log likelihoods match too, like the training ones to
@@ -2999,6 +3168,7 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     shared = _fit_local_support_probe(mixed=True, **options)
     run = em_runs[-1]
     assert run._device_statistics == device_statistics
+    assert run._device_mark_m_step == device_statistics
     assert len(run.batches) == 1
     assert run.batches[0].n_channels == max(12, second_shank_channels)
     assert [m.n_channels for m in shared["mark_mixtures"]] == [
