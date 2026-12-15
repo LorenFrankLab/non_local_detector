@@ -75,7 +75,8 @@ def history_lines(rows: Sequence[rules.Row], case: str, measurement: str) -> lis
     list of str
         Table lines, oldest point first; empty when the record holds no value.
         Run rows are grouped by comparability key, so a change of environment
-        shows as columns changing, not as one number moving.
+        shows as columns changing, not as one number moving; ``n`` counts the
+        values, not the rows.
     """
     lines: list[str] = []
     if measurement in rules.MOVEMENT:
@@ -116,6 +117,7 @@ def history_lines(rows: Sequence[rules.Row], case: str, measurement: str) -> lis
         for row in runs:
             groups.setdefault(rules.group_key(row), []).append(row)
         for group in groups.values():
+            values = rules.values_of(group, measurement)
             summary = rules.value_range(group, measurement)
             if summary is None:
                 continue
@@ -124,7 +126,7 @@ def history_lines(rows: Sequence[rules.Row], case: str, measurement: str) -> lis
             lines.append(
                 f"| {rules.short(point.commit)} | {point.commit_date[:10]} "
                 f"| {point.ref_kind} | {first['host']} | {first['device_kind']} "
-                f"| {first['jax']} | {first['x64']} | {len(group)} "
+                f"| {first['jax']} | {first['x64']} | {len(values)} "
                 f"| {median} | {low} to {high} |"
             )
     return lines if len(lines) > 2 else []

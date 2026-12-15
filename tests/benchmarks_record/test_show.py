@@ -156,3 +156,13 @@ def test_an_unknown_measurement_lists_the_valid_names(
     err = capsys.readouterr().err
     assert "fit_first_s" in err
     assert "posterior_max_abs" in err
+
+
+def test_history_counts_values_not_rows() -> None:
+    rows = make_reps(
+        A,
+        {"position_error_cm": [12.0, None, 12.5]},
+        commit_date="2026-01-01T00:00:00+00:00",
+    )
+    (line,) = show.history_lines(rows, CASE, "position_error_cm")[2:]
+    assert "| 2 | 12.25 |" in line
