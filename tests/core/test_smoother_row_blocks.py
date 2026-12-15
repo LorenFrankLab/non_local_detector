@@ -4,11 +4,15 @@ Row counts on both sides of the block size, against a float64 NumPy smoother
 that predicts one row per step.
 """
 
+import itertools
+
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from non_local_detector import core
+from non_local_detector.transition_operators import BlockTransitionOperator, DenseBlock
 
 BLOCK = core._SMOOTHER_BLOCK_ROWS
 ROW_COUNTS = [BLOCK - 1, BLOCK, BLOCK + 1, 2 * BLOCK + 77]
@@ -95,6 +99,43 @@ def test_covariate_smoother_matches_a_row_by_row_reference(n_rows):
 
     np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
     np.testing.assert_allclose(np.asarray(alone), expected, rtol=0, atol=2e-6)
+    np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["block", "fused"])
+@pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
+def test_structured_smoother_matches_a_row_by_row_reference(n_rows, fused):
+    """An operator whose rows are predicted a block at a time."""
+    continuous, discrete, filtered = _model(n_rows)
+    expected, expected_pairs = _reference(continuous, discrete, filtered)
+    edges = np.flatnonzero(np.diff(STATE_IND, prepend=-1, append=N_STATES))
+    spans = [slice(start, stop) for start, stop in itertools.pairwise(edges)]
+    operator = BlockTransitionOperator(
+        tuple(
+            tuple(DenseBlock(continuous[source, target]) for target in spans)
+            for source in spans
+        ),
+        tuple(int(span.stop - span.start) for span in spans),
+    )
+    if fused:
+        operator = operator.fused()
+    assert operator.vmappable_forward
+
+    @jax.jit
+    def smooth(filtered, discrete):
+        return core._smoother_scan(
+            filtered,
+            discrete,
+            operator,
+            filtered[-1],
+            jnp.arange(n_rows),
+            n_rows,
+            pair_statistics=True,
+        )[1]
+
+    smoothed, pairs = smooth(filtered, jnp.asarray(discrete, jnp.float32))
+
+    np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
     np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)
 
 

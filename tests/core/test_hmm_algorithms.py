@@ -35,6 +35,7 @@ from non_local_detector.core import (
     viterbi_covariate_dependent,
 )
 from non_local_detector.exceptions import DataError
+from non_local_detector.transition_operators import BlockTransitionOperator, DenseBlock
 from tests.conftest import precision_mode
 
 
@@ -370,18 +371,40 @@ class TestSmootherRatioRange:
                 pair_statistics=True,
             )
 
-        smoothed, pairs = with_pairs(self.initial)
-        scaled_smoothed, scaled_pairs = with_pairs(self.initial * self.big)
-
-        assert np.all(np.isfinite(scaled))
-        assert np.all(np.isfinite(scaled_pairs))
-        np.testing.assert_allclose(scaled, expected, rtol=1e-6, atol=0)
-        np.testing.assert_allclose(scaled_smoothed, smoothed, rtol=1e-6, atol=0)
-        # Only the last row's pairs see ``initial``.
-        np.testing.assert_allclose(scaled_pairs[:-1], pairs[:-1], rtol=1e-6, atol=0)
-        np.testing.assert_allclose(
-            scaled_pairs[-1], pairs[-1] * self.big, rtol=1e-6, atol=0
+        # The same model as an operator whose rows are predicted a block at
+        # a time, which the dense operators' are not.
+        operator = BlockTransitionOperator(
+            ((DenseBlock(np.ones((1, 1))),) * 2,) * 2, (1, 1)
         )
+        assert operator.vmappable_forward
+
+        def blocked(initial):
+            return core_module._smoother_scan(
+                filtered,
+                discrete,
+                operator,
+                initial,
+                ind,
+                n_time,
+                pair_statistics=True,
+            )[1]
+
+        smoothed, pairs = with_pairs(self.initial)
+        assert np.all(np.isfinite(scaled))
+        np.testing.assert_allclose(scaled, expected, rtol=1e-6, atol=0)
+        for run in (with_pairs, blocked):
+            unscaled_smoothed, unscaled_pairs = run(self.initial)
+            scaled_smoothed, scaled_pairs = run(self.initial * self.big)
+
+            assert np.all(np.isfinite(scaled_pairs))
+            np.testing.assert_allclose(unscaled_smoothed, smoothed, rtol=1e-6, atol=0)
+            np.testing.assert_allclose(unscaled_pairs, pairs, rtol=1e-6, atol=0)
+            np.testing.assert_allclose(scaled_smoothed, smoothed, rtol=1e-6, atol=0)
+            # Only the last row's pairs see ``initial``.
+            np.testing.assert_allclose(scaled_pairs[:-1], pairs[:-1], rtol=1e-6, atol=0)
+            np.testing.assert_allclose(
+                scaled_pairs[-1], pairs[-1] * self.big, rtol=1e-6, atol=0
+            )
 
     @pytest.mark.parametrize("n_rows", [3, 2 * block + 5], ids=lambda n: f"{n}-rows")
     def test_subnormal_prediction_does_not_turn_the_smoother_nan(self, n_rows):
