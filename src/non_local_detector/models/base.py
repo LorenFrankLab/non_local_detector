@@ -128,6 +128,11 @@ from non_local_detector.models._input_validation import (
     _validate_spike_structure,
     _ValidatedInputs,
 )
+from non_local_detector.models._pass_precision import (
+    as_output,
+    pass_dtype,
+    working_precision,
+)
 from non_local_detector.models._persistence import (
     _ModelUnpickler,  # noqa: F401 -- stored-artifact compatibility tests import it from base
     _PersistenceMixin,
@@ -2554,57 +2559,68 @@ class _DetectorBase(
                 time_edges, log_likelihood_args
             )
 
-        if discrete_transitions.ndim == 2:
-            result = chunked_filter_smoother(
-                time_edges=time_edges,
-                state_ind=state_ind,
-                initial_distribution=self.initial_conditions_[is_track_interior],
-                transition_matrix=(
-                    state_space.continuous_transitions[cross_is_track_interior]
-                    * discrete_transitions[np.ix_(state_ind, state_ind)]
+        continuous_transitions = state_space.continuous_transitions[
+            cross_is_track_interior
+        ]
+        dtype = pass_dtype(continuous_transitions, discrete_transitions, state_ind)
+        with working_precision(dtype) as in_callers_mode:
+            if discrete_transitions.ndim == 2:
+                result = chunked_filter_smoother(
+                    time_edges=time_edges,
+                    state_ind=state_ind,
+                    initial_distribution=self.initial_conditions_[is_track_interior],
+                    transition_matrix=(
+                        continuous_transitions
+                        * discrete_transitions[np.ix_(state_ind, state_ind)]
+                    ),
+                    log_likelihood_func=in_callers_mode(log_likelihood_func),
+                    log_likelihood_args=log_likelihood_args,
+                    is_missing=is_missing,
+                    n_chunks=n_chunks,
+                    log_likelihoods=log_likelihoods,
+                    cache_log_likelihoods=cache_likelihood,
+                    accumulate_log_likelihoods=accumulate_log_likelihoods,
+                    dtype=dtype,
+                    host_outputs=False,
+                    outputs=outputs,
+                )
+            else:
+                result = chunked_filter_smoother_covariate_dependent(
+                    time_edges=time_edges,
+                    state_ind=state_ind,
+                    initial_distribution=self.initial_conditions_[is_track_interior],
+                    discrete_transition_matrix=discrete_transitions,
+                    continuous_transition_matrix=continuous_transitions,
+                    log_likelihood_func=in_callers_mode(log_likelihood_func),
+                    log_likelihood_args=log_likelihood_args,
+                    is_missing=is_missing,
+                    n_chunks=n_chunks,
+                    log_likelihoods=log_likelihoods,
+                    cache_log_likelihoods=cache_likelihood,
+                    accumulate_log_likelihoods=accumulate_log_likelihoods,
+                    dtype=dtype,
+                    host_outputs=False,
+                    transition_responses=transition_responses,
+                    outputs=outputs,
+                )
+            # Converted inside the block: a float64 device array is not
+            # usable once JAX's 64-bit mode is off again.
+            return _PosteriorOutputs(
+                marginal_log_likelihood=result.marginal_log_likelihood,
+                degenerate_indices=np.asarray(result.degenerate_indices, dtype=int),
+                acausal_posterior=as_output(result.acausal_posterior),
+                acausal_state_probabilities=as_output(
+                    result.acausal_state_probabilities
                 ),
-                log_likelihood_func=log_likelihood_func,
-                log_likelihood_args=log_likelihood_args,
-                is_missing=is_missing,
-                n_chunks=n_chunks,
-                log_likelihoods=log_likelihoods,
-                cache_log_likelihoods=cache_likelihood,
-                accumulate_log_likelihoods=accumulate_log_likelihoods,
-                host_outputs=False,
-                outputs=outputs,
+                causal_state_probabilities=as_output(result.causal_state_probabilities),
+                predictive_state_probabilities=as_output(
+                    result.predictive_state_probabilities
+                ),
+                log_likelihood=as_output(result.log_likelihoods),
+                causal_posterior=as_output(result.causal_posterior),
+                predictive_posterior=as_output(result.predictive_posterior),
+                transition_responses=as_output(result.transition_responses),
             )
-        else:
-            result = chunked_filter_smoother_covariate_dependent(
-                time_edges=time_edges,
-                state_ind=state_ind,
-                initial_distribution=self.initial_conditions_[is_track_interior],
-                discrete_transition_matrix=discrete_transitions,
-                continuous_transition_matrix=state_space.continuous_transitions[
-                    cross_is_track_interior
-                ],
-                log_likelihood_func=log_likelihood_func,
-                log_likelihood_args=log_likelihood_args,
-                is_missing=is_missing,
-                n_chunks=n_chunks,
-                log_likelihoods=log_likelihoods,
-                cache_log_likelihoods=cache_likelihood,
-                accumulate_log_likelihoods=accumulate_log_likelihoods,
-                host_outputs=False,
-                transition_responses=transition_responses,
-                outputs=outputs,
-            )
-        return _PosteriorOutputs(
-            marginal_log_likelihood=result.marginal_log_likelihood,
-            degenerate_indices=np.asarray(result.degenerate_indices, dtype=int),
-            acausal_posterior=result.acausal_posterior,
-            acausal_state_probabilities=result.acausal_state_probabilities,
-            causal_state_probabilities=result.causal_state_probabilities,
-            predictive_state_probabilities=result.predictive_state_probabilities,
-            log_likelihood=result.log_likelihoods,
-            causal_posterior=result.causal_posterior,
-            predictive_posterior=result.predictive_posterior,
-            transition_responses=result.transition_responses,
-        )
 
     @contextmanager
     def _restore_state_on_error(self) -> Iterator[None]:

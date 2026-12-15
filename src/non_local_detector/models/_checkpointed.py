@@ -32,6 +32,11 @@ from non_local_detector.checkpointed_inference import (
 )
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.models._input_validation import _decode_time_edges
+from non_local_detector.models._pass_precision import (
+    OUTPUT_DTYPE,
+    pass_dtype,
+    working_precision,
+)
 from non_local_detector.models._results import (
     label_checkpointed_result,
     state_bin_positions,
@@ -45,10 +50,6 @@ except ImportError:
 
 if TYPE_CHECKING:
     import non_local_detector.models.base
-
-
-# The likelihood and state-probability dtype both entry points pass the driver.
-_DRIVER_DTYPE = np.float32
 
 
 def _driver_outputs(requested_outputs: set[str], *, spatial: bool) -> set[str]:
@@ -170,6 +171,22 @@ class _PosteriorOutputs:
 class _CheckpointedPredictionMixin:
     """Checkpointed-prediction methods of ``_DetectorBase``."""
 
+    def _pass_dtype(  # type: ignore[misc]
+        self: "non_local_detector.models.base._DetectorBase",
+        discrete: np.ndarray,
+    ) -> np.dtype[Any]:
+        """Working dtype of the fitted model's passes with ``discrete`` transitions."""
+        state_space = self.state_space_
+        interior = state_space.is_track_interior
+        operator = state_space.transition_operator
+        return pass_dtype(
+            state_space.continuous_transitions[np.ix_(interior, interior)]
+            if operator is None
+            else operator.restricted(interior),
+            discrete,
+            state_space.interior_state_ind,
+        )
+
     def _checkpointed_transition_args(  # type: ignore[misc]
         self: "non_local_detector.models.base._DetectorBase",
         discrete: np.ndarray,
@@ -179,7 +196,8 @@ class _CheckpointedPredictionMixin:
 
         Structured fits pass the fused operator; dense fits pass the dense
         interior matrices. Covariate transitions pass their per-row discrete
-        matrices separately and must have one row per decode bin.
+        matrices separately and must have one row per decode bin. With them
+        goes the working ``dtype`` these transitions need.
         """
         if discrete.ndim == 3 and discrete.shape[0] != n_rows:
             msg = "Predict covariate transitions must have one row per decode bin"
@@ -191,6 +209,7 @@ class _CheckpointedPredictionMixin:
         operator = state_space.transition_operator
         if operator is not None:
             operator = operator.restricted(interior)
+            transition_args["dtype"] = pass_dtype(operator, discrete, states)
             if discrete.ndim == 2:
                 operator = operator.bind_discrete(discrete)
             else:
@@ -200,6 +219,7 @@ class _CheckpointedPredictionMixin:
             )
         else:
             continuous = state_space.continuous_transitions[np.ix_(interior, interior)]
+            transition_args["dtype"] = pass_dtype(continuous, discrete, states)
             if discrete.ndim == 2:
                 transition_args["transition_matrix"] = (
                     continuous * discrete[np.ix_(states, states)]
@@ -262,25 +282,28 @@ class _CheckpointedPredictionMixin:
         )
         interior = self.state_space_.is_track_interior
         output_names = set(outputs)
-        return checkpointed_forward_backward(
-            edges,
-            self.initial_conditions_[interior],
-            self._decode_likelihood_callback(edges, log_likelihood_args),
-            log_likelihood_args=log_likelihood_args,
-            state_ind=self.state_space_.interior_state_ind,
-            n_states=self.state_space_.n_states,
-            is_missing=is_missing,
-            chunk_size=chunk_size,
-            output_mode="spatial" if output_names & _SPATIAL else "compact",
-            return_outputs=output_names,
-            dtype=_DRIVER_DTYPE,
-            transition_statistics=transition_statistics,
-            replay_cache_bytes=replay_cache_bytes,
-            kept_likelihoods=kept_likelihoods,
-            **self._checkpointed_transition_args(
-                self.discrete_state_transitions_, len(centers)
-            ),
+        transition_args = self._checkpointed_transition_args(
+            self.discrete_state_transitions_, len(centers)
         )
+        likelihood = self._decode_likelihood_callback(edges, log_likelihood_args)
+        with working_precision(transition_args["dtype"]) as in_callers_mode:
+            return checkpointed_forward_backward(
+                edges,
+                self.initial_conditions_[interior],
+                in_callers_mode(likelihood),
+                log_likelihood_args=log_likelihood_args,
+                state_ind=self.state_space_.interior_state_ind,
+                n_states=self.state_space_.n_states,
+                is_missing=is_missing,
+                chunk_size=chunk_size,
+                output_mode="spatial" if output_names & _SPATIAL else "compact",
+                return_outputs=output_names,
+                output_dtype=OUTPUT_DTYPE,
+                transition_statistics=transition_statistics,
+                replay_cache_bytes=replay_cache_bytes,
+                kept_likelihoods=kept_likelihoods,
+                **transition_args,
+            )
 
     def _predict_checkpointed(  # type: ignore[misc]
         self: "non_local_detector.models.base._DetectorBase",
@@ -350,16 +373,16 @@ class _CheckpointedPredictionMixin:
         state_space = self.state_space_
         interior = state_space.is_track_interior
         states = state_space.interior_state_ind
-        if chunk_size is None:
-            chunk_size = default_chunk_size(
-                cast("int", np.count_nonzero(interior)), _DRIVER_DTYPE
-            )
         discrete = (
             self.discrete_state_transitions_
             if discrete_transitions is None
             else discrete_transitions
         )
         transition_args = self._checkpointed_transition_args(discrete, len(centers))
+        if chunk_size is None:
+            chunk_size = default_chunk_size(
+                cast("int", np.count_nonzero(interior)), transition_args["dtype"]
+            )
         likelihood = self._decode_likelihood_callback(edges, log_likelihood_args)
         selected: np.ndarray | None = None
         if selected_intervals is not None:
@@ -438,31 +461,32 @@ class _CheckpointedPredictionMixin:
             "recording_rows": len(centers),
             "transition_representation": state_space.transition_representation,
         }
-        result = checkpointed_forward_backward(
-            edges,
-            self.initial_conditions_[interior],
-            likelihood,
-            log_likelihood_args=log_likelihood_args,
-            state_ind=states,
-            n_states=state_space.n_states,
-            is_missing=is_missing,
-            chunk_size=chunk_size,
-            output_mode=output_mode,
-            result_path=result_path,
-            checkpoint_dir=checkpoint_dir,
-            return_outputs=outputs,
-            selected_rows=selected,
-            dtype=_DRIVER_DTYPE,
-            max_read_bytes=max_read_bytes,
-            result_attrs=(
-                attrs
-                if em_attrs is None
-                else lambda marginal: {**attrs, **em_attrs(marginal)}
-            ),
-            replay_cache_bytes=replay_cache_bytes,
-            kept_likelihoods=kept_likelihoods,
-            **transition_args,
-        )
+        with working_precision(transition_args["dtype"]) as in_callers_mode:
+            result = checkpointed_forward_backward(
+                edges,
+                self.initial_conditions_[interior],
+                in_callers_mode(likelihood),
+                log_likelihood_args=log_likelihood_args,
+                state_ind=states,
+                n_states=state_space.n_states,
+                is_missing=is_missing,
+                chunk_size=chunk_size,
+                output_mode=output_mode,
+                result_path=result_path,
+                checkpoint_dir=checkpoint_dir,
+                return_outputs=outputs,
+                selected_rows=selected,
+                output_dtype=OUTPUT_DTYPE,
+                max_read_bytes=max_read_bytes,
+                result_attrs=(
+                    attrs
+                    if em_attrs is None
+                    else lambda marginal: {**attrs, **em_attrs(marginal)}
+                ),
+                replay_cache_bytes=replay_cache_bytes,
+                kept_likelihoods=kept_likelihoods,
+                **transition_args,
+            )
         degenerate_indices = np.asarray(
             result.diagnostics.get("degenerate_indices", []), dtype=int
         )

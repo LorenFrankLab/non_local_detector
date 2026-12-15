@@ -55,6 +55,7 @@ from non_local_detector.models._checkpointed import (
 from non_local_detector.models._input_validation import (
     _normalize_return_outputs,
 )
+from non_local_detector.models._pass_precision import pass_dtype
 from non_local_detector.models._results import convert_results_to_xarray
 from non_local_detector.result_store import DEFAULT_MAX_READ_BYTES
 from non_local_detector.time_edges import (
@@ -119,9 +120,10 @@ def _validate_encoding_update_damping(encoding_update_damping: float) -> None:
 _AUTO_DENSE_TRANSITION_BYTES = 16 * 2**20
 
 
-# Dense EM holds about this many float32 (time bins x state bins) arrays on the
-# device (measured device peak 10.0 GB, about seven 709k x 498 arrays, on the
-# clusterless track recording).
+# Dense EM holds about this many (time bins x state bins) arrays of the
+# passes' working dtype on the device (measured with float32 passes: device
+# peak 10.0 GB, about seven 709k x 498 arrays, on the clusterless track
+# recording).
 _DENSE_EM_WORKING_ARRAYS = 8
 
 
@@ -253,11 +255,14 @@ def _validate_em_options(
         raise FileExistsError(msg)
 
 
-def _dense_em_memory(n_time: int, n_bins: int) -> tuple[int, int | None, str]:
+def _dense_em_memory(
+    n_time: int, n_bins: int, dtype: np.dtype[Any]
+) -> tuple[int, int | None, str]:
     """Bytes one-chunk dense EM holds, the memory it draws on, and where.
 
-    ``_DENSE_EM_WORKING_ARRAYS`` float32 time-by-state-bin arrays, against the
-    device limit, or the available host memory on CPU (None if unknown).
+    ``_DENSE_EM_WORKING_ARRAYS`` time-by-state-bin arrays of the passes'
+    working dtype, against the device limit, or the available host memory on
+    CPU (None if unknown).
 
     Parameters
     ----------
@@ -265,6 +270,8 @@ def _dense_em_memory(n_time: int, n_bins: int) -> tuple[int, int | None, str]:
         Decode bins.
     n_bins : int
         Interior state bins.
+    dtype : np.dtype
+        Working dtype of the passes.
 
     Returns
     -------
@@ -272,14 +279,16 @@ def _dense_em_memory(n_time: int, n_bins: int) -> tuple[int, int | None, str]:
     limit : int or None
     where : {"device", "host"}
     """
-    needed = _DENSE_EM_WORKING_ARRAYS * n_time * n_bins * 4
+    needed = _DENSE_EM_WORKING_ARRAYS * n_time * n_bins * dtype.itemsize
     limit = _device_memory_limit()
     if limit is not None:
         return needed, limit, "device"
     return needed, _available_host_bytes(), "host"
 
 
-def _warn_if_dense_em_exceeds_memory(n_time: int, n_bins: int) -> None:
+def _warn_if_dense_em_exceeds_memory(
+    n_time: int, n_bins: int, dtype: np.dtype[Any]
+) -> None:
     """Warn before one-chunk dense EM whose arrays exceed half the memory.
 
     The line "auto" uses (see ``_dense_em_memory``). On the 23.6 min 2-D
@@ -294,8 +303,10 @@ def _warn_if_dense_em_exceeds_memory(n_time: int, n_bins: int) -> None:
         Decode bins.
     n_bins : int
         Interior state bins.
+    dtype : np.dtype
+        Working dtype of the passes.
     """
-    needed, limit, where = _dense_em_memory(n_time, n_bins)
+    needed, limit, where = _dense_em_memory(n_time, n_bins, dtype)
     if limit is None or needed <= limit // 2:
         return
     warnings.warn(
@@ -580,6 +591,8 @@ class _EMState:
 
     Attributes
     ----------
+    pass_dtype : np.dtype
+        Working dtype of the passes under the current transitions.
     marginal_log_likelihoods : list of float
         Each in-loop E-step's marginal log-likelihood.
     objectives : list of float
@@ -609,6 +622,7 @@ class _EMState:
         Iterations (1-based) whose objective decreased.
     """
 
+    pass_dtype: np.dtype[Any]
     marginal_log_likelihoods: list[float] = field(default_factory=list)
     objectives: list[float] = field(default_factory=list)
     previous_objectives: list[float] = field(default_factory=list)
@@ -802,7 +816,9 @@ class _EMMixin:
         """
         state_space = self.state_space_
         n_bins = int(np.count_nonzero(state_space.is_track_interior))
-        working, limit, where = _dense_em_memory(n_time, n_bins)
+        working, limit, where = _dense_em_memory(
+            n_time, n_bins, self._pass_dtype(self.discrete_state_transitions_)
+        )
         n_total = state_space.n_state_bins
         dense_preferred = (
             n_bins * n_bins * 4 <= _AUTO_DENSE_TRANSITION_BYTES
@@ -1025,11 +1041,12 @@ class _EMMixin:
         # Without encoding refits the likelihood is the same in every E-step,
         # so structured EM keeps its rows where they fit.
         state = _EMState(
+            pass_dtype=self._em_pass_dtype(settings),
             kept_likelihoods=(
                 {}
                 if settings.checkpointed and not settings.estimate_encoding_model
                 else None
-            )
+            ),
         )
 
         try:
@@ -1054,6 +1071,8 @@ class _EMMixin:
                     log_prior_before,
                     log_prior_after,
                 )
+                if settings.estimate_discrete_transition:
+                    self._em_warn_if_passes_switch_to_float64(settings, state)
 
             if (
                 settings.estimate_discrete_transition
@@ -1166,7 +1185,7 @@ class _EMMixin:
             if chunk_size is None:
                 chunk_size = default_chunk_size(
                     cast("int", np.count_nonzero(state_space.is_track_interior)),
-                    np.float32,
+                    self._pass_dtype(self.discrete_state_transitions_),
                 )
             if replay_cache_bytes is None:
                 replay_cache_bytes = default_replay_cache_bytes()
@@ -1184,6 +1203,7 @@ class _EMMixin:
                 _warn_if_dense_em_exceeds_memory(
                     len(time_edges) - 1,
                     int(np.count_nonzero(state_space.is_track_interior)),
+                    self._pass_dtype(self.discrete_state_transitions_),
                 )
         # Subclasses have already combined ``is_missing`` with the bins
         # without tracked position via ``_missing_bins``.
@@ -1655,6 +1675,50 @@ class _EMMixin:
         # against this E-step, both under this M-step's prior.
         state.previous_objectives.append(marginal_log_likelihood + log_prior_before)
         state.next_log_prior = log_prior_after
+
+    def _em_pass_dtype(  # type: ignore[misc]
+        self: "non_local_detector.models.base._DetectorBase",
+        settings: _EMSettings,
+    ) -> np.dtype[Any]:
+        """Working dtype of the passes under the current discrete transitions."""
+        if settings.interior_continuous_transition is None:
+            return self._pass_dtype(self.discrete_state_transitions_)
+        # Dense EM from counts already holds the interior matrix.
+        return pass_dtype(
+            settings.interior_continuous_transition,
+            self.discrete_state_transitions_,
+            cast("np.ndarray", settings.interior_state_ind),
+        )
+
+    def _em_warn_if_passes_switch_to_float64(  # type: ignore[misc]
+        self: "non_local_detector.models.base._DetectorBase",
+        settings: _EMSettings,
+        state: _EMState,
+    ) -> None:
+        """Warn when an M-step's transitions move the passes to float64.
+
+        The passes' time-by-state-bin arrays double from the next E-step on,
+        after EM's memory was sized for float32.
+        """
+        dtype = self._em_pass_dtype(settings)
+        if dtype != state.pass_dtype and dtype == np.float64:
+            remedy = (
+                "pass a smaller chunk_size"
+                if settings.checkpointed
+                else 'pass transition_representation="structured"'
+            )
+            warnings.warn(
+                f"EM iteration {state.n_iter}: the estimated discrete transitions "
+                "no longer return probability to every state bin within two "
+                "time bins, so the filter and smoother run in float64 from the "
+                "next E-step on and their time-by-state-bin arrays take twice "
+                f"the memory. If that runs out of memory, {remedy} to "
+                "estimate_parameters; a discrete_transition_concentration above "
+                "1 keeps the estimated transitions away from zero.",
+                NumericalWarning,
+                stacklevel=user_stacklevel(),
+            )
+        state.pass_dtype = dtype
 
     def _em_update_transition_covariance(  # type: ignore[misc]
         self: "non_local_detector.models.base._DetectorBase",
