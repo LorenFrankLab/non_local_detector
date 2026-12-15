@@ -17,10 +17,11 @@ glue between them):
 - ``fit``: the internal refit, split into environment setup (grid and
   all-pairs graph distances), state index, discrete and continuous
   transitions, and the encoding fit;
-- ``e_step``: likelihood (``compute_log_likelihood``) and the
+- ``e_step``: likelihood (the detector's likelihood rows) and the
   filter/smoother (dense, or the checkpointed driver with
-  ``--transition-representation``), whose exclusive time includes the host
-  copies of its posteriors;
+  ``--transition-representation``), split into its compiled ``filter`` and
+  ``smoother`` passes; its exclusive time includes the host copies of its
+  posteriors;
 - ``encoding_m_step`` and ``discrete_m_step`` (dense EM's expected
   transition statistics, which structured EM accumulates in its E-step, and
   the transition update);

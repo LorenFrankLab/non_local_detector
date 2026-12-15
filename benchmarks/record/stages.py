@@ -10,6 +10,7 @@ when they happen. Synchronizing at step boundaries removes asynchronous
 overlap, so instrumented totals run slightly longer than uninstrumented ones.
 """
 
+import importlib
 import logging
 import re
 import threading
@@ -18,6 +19,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from functools import wraps
+from types import ModuleType
 from typing import Any
 
 import psutil
@@ -99,6 +101,7 @@ class StageProfiler(logging.Handler):
         self.device = DevicePeak(jax)
         self.records: list[dict[str, Any]] = []
         self.missing_stages: list[str] = []
+        self.missing_steps: list[str] = []
         self.stack: list[dict[str, Any]] = []
         self.e_steps = 0
 
@@ -117,7 +120,9 @@ class StageProfiler(logging.Handler):
         Parameters
         ----------
         name : str
-            Stage name; ``"e_step"`` calls are numbered ``e_step[k]``.
+            Stage name. ``"e_step"`` (the detector's decode) is numbered
+            ``e_step[k]`` inside ``estimate_parameters`` and is ``decode``
+            elsewhere.
         function : callable
             The function or method to time.
 
@@ -131,8 +136,11 @@ class StageProfiler(logging.Handler):
         def timed(*args: Any, **kwargs: Any) -> Any:
             label = name
             if name == "e_step":
-                self.e_steps += 1
-                label = f"e_step[{self.e_steps}]"
+                if any(f["label"] == "estimate_parameters" for f in self.stack):
+                    self.e_steps += 1
+                    label = f"e_step[{self.e_steps}]"
+                else:
+                    label = "decode"
             if self.synchronize:
                 sync()
             frame: dict[str, Any] = {
@@ -232,38 +240,66 @@ def attributing_compiles(profiler: StageProfiler) -> Iterator[None]:
         yield
 
 
+def _module(name: str) -> ModuleType | None:
+    """Import a package module, or None where a checkout lacks it."""
+    try:
+        return importlib.import_module(name)
+    except ImportError:
+        return None
+
+
 @contextmanager
 def instrumented(profiler: StageProfiler, detector_class: type) -> Iterator[None]:
-    """Patch the EM stages of ``detector_class`` and ``models.base`` in place.
+    """Patch the steps of ``detector_class`` and the package in place.
+
+    Each target is a method (patched on the class in the detector's MRO
+    that defines it) or a module function (patched in the module that looks
+    it up), named by its step. A target missing on the measured checkout is
+    added to ``profiler.missing_stages``, and a step none of whose targets
+    exist to ``profiler.missing_steps``; its time stays in the enclosing
+    step. A target whose attribute is a tuple wraps the first that exists.
 
     Parameters
     ----------
     profiler : StageProfiler
         Times every patched call.
     detector_class : type
-        The detector class whose methods are patched (on the class that
-        defines each one).
+        The detector class whose methods are patched.
 
     Yields
     ------
     None
         The originals are restored on exit.
     """
-    import non_local_detector.checkpointed_inference as checkpointed
-    import non_local_detector.environment as environment_module
-    import non_local_detector.models.base as base
+    package = "non_local_detector"
+    base = _module(f"{package}.models.base")
+    core = _module(f"{package}.core")
+    checkpointed = _module(f"{package}.checkpointed_inference")
+    environment_module = _module(f"{package}.environment")
+    em = _module(f"{package}.models._em")
+    results = _module(f"{package}.models._results")
 
     def defining_class(cls: type, attribute: str) -> type | None:
         return next(
             (owner for owner in cls.__mro__ if attribute in owner.__dict__), None
         )
 
-    targets = [
+    def owner_of(source: Any, attribute: str) -> Any:
+        if source is None:
+            return None
+        owner = (
+            defining_class(source, attribute) if isinstance(source, type) else source
+        )
+        return owner if owner is not None and attribute in vars(owner) else None
+
+    environment_class = getattr(environment_module, "Environment", None)
+    targets: list[tuple[Any, str | tuple[str, ...], str]] = [
         (detector_class, "estimate_parameters", "estimate_parameters"),
         (detector_class, "fit", "fit"),
+        (detector_class, "predict", "predict"),
         (detector_class, "_fit_environments", "environments"),
         (detector_class, "initialize_environments", "environments"),  # older checkouts
-        (environment_module.Environment, "fit_place_grid", "fit_place_grid"),
+        (environment_class, "fit_place_grid", "fit_place_grid"),
         (base, "state_layout", "state_index"),
         (detector_class, "_initialize_state_index", "state_index"),  # older checkouts
         (
@@ -280,37 +316,65 @@ def instrumented(profiler: StageProfiler, detector_class: type) -> Iterator[None
         (detector_class, "fit_encoding_model", "encoding_fit"),
         (detector_class, "_predict", "e_step"),
         (detector_class, "_checkpointed_e_step", "e_step"),
-        (detector_class, "compute_log_likelihood", "likelihood"),
+        # The rows the package's decode evaluates. Wrapping the public
+        # compute_log_likelihood instead makes decoding treat it as a user's
+        # replacement and call it through another path; older checkouts
+        # without the row method decode through compute_log_likelihood.
+        (
+            detector_class,
+            ("_log_likelihood_rows", "compute_log_likelihood"),
+            "likelihood",
+        ),
         (base, "chunked_filter_smoother", "filter_smoother"),
         (base, "chunked_filter_smoother_covariate_dependent", "filter_smoother"),
-        (base, "_estimate_discrete_transition", "discrete_m_step"),  # older checkouts
-        (base, "_discrete_transition_statistics", "discrete_m_step"),
-        (base, "_discrete_transition_from_statistics", "discrete_m_step"),
-        (base, "_transition_log_prior", "transition_log_prior"),
         (checkpointed, "checkpointed_forward_backward", "filter_smoother"),
-        (detector_class, "_convert_results_to_xarray", "results"),
-        (detector_class, "_create_masked_posterior", "masked_posterior"),
+        # The compiled forward and backward passes the chunked drivers call
+        # per chunk (the checkpointed backward pass also replays forward
+        # chunks).
+        (core, "_filter_jit", "filter"),
+        (core, "_filter_covariate_dependent_jit", "filter"),
+        (checkpointed, "_forward_chunk", "filter"),
+        (core, "_smoother_jit", "smoother"),
+        (core, "_smoother_covariate_dependent_jit", "smoother"),
+        (checkpointed, "_backward_chunk", "smoother"),
+        (detector_class, "_refit_encoding_model", "encoding_m_step"),
+        (detector_class, "_em_update_discrete_transitions", "discrete_m_step"),
+        (base, "_estimate_discrete_transition", "discrete_m_step"),  # older checkouts
+        (base, "_discrete_transition_statistics", "discrete_m_step"),  # older
+        (base, "_discrete_transition_from_statistics", "discrete_m_step"),  # older
+        (detector_class, "_em_transition_log_prior", "transition_log_prior"),
+        (base, "_transition_log_prior", "transition_log_prior"),  # older checkouts
+        (base, "convert_results_to_xarray", "results"),
+        (em, "convert_results_to_xarray", "results"),
+        (results, "create_masked_posterior", "masked_posterior"),
+        (detector_class, "_convert_results_to_xarray", "results"),  # older checkouts
+        (detector_class, "_create_masked_posterior", "masked_posterior"),  # older
     ]
+    found: set[str] = set()
     saved = []
     try:
-        for source, attribute, name in targets:
-            # Methods are patched on the class that defines them, which the
-            # detector inherits from; module functions where EM looks them up.
-            owner = (
-                defining_class(source, attribute)
-                if isinstance(source, type)
-                else source
+        for source, attributes, name in targets:
+            candidates = (attributes,) if isinstance(attributes, str) else attributes
+            owner, attribute = next(
+                (
+                    (owner_of(source, candidate), candidate)
+                    for candidate in candidates
+                    if owner_of(source, candidate) is not None
+                ),
+                (None, candidates[0]),
             )
-            if owner is None or attribute not in owner.__dict__:
-                profiler.missing_stages.append(attribute)  # older checkouts
+            if owner is None:
+                profiler.missing_stages.extend(candidates)
                 continue
-            original = owner.__dict__[attribute]
+            found.add(name)
+            original = vars(owner)[attribute]
             saved.append((owner, attribute, original))
             if isinstance(original, staticmethod):
                 wrapped: Any = staticmethod(profiler.wrap(name, original.__func__))
             else:
                 wrapped = profiler.wrap(name, original)
             setattr(owner, attribute, wrapped)
+        profiler.missing_steps.extend(sorted({name for _, _, name in targets} - found))
         yield
     finally:
         for owner, attribute, original in reversed(saved):
@@ -336,3 +400,36 @@ def relabel_m_step_fits(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
             parts[-1] = "encoding_m_step"
             record["path"] = "/".join(parts)
     return records
+
+
+def step_totals(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Seconds and compilations per step, iterations pooled.
+
+    Parameters
+    ----------
+    records : list of dict
+        ``StageProfiler.records`` (after ``relabel_m_step_fits``).
+
+    Returns
+    -------
+    steps : list of dict
+        One ``{name, seconds, compile_seconds, compile_count}`` per step path,
+        sorted by name, with ``e_step[k]`` pooled as ``e_step``. ``seconds``
+        and the compile figures include the step's nested steps, so
+        ``compile_seconds`` is the part of ``seconds`` spent in XLA
+        compilation (tracing and lowering are not included).
+    """
+    pooled = [(re.sub(r"\[\d+\]", "", record["path"]), record) for record in records]
+    totals: dict[str, dict[str, Any]] = {}
+    for path, record in pooled:
+        entry = totals.setdefault(
+            path,
+            {"name": path, "seconds": 0.0, "compile_seconds": 0.0, "compile_count": 0},
+        )
+        entry["seconds"] += record["seconds"]
+    for path, entry in totals.items():
+        for inner, record in pooled:
+            if inner == path or inner.startswith(path + "/"):
+                entry["compile_seconds"] += record["compile_seconds"]
+                entry["compile_count"] += record["compiles"]
+    return [totals[path] for path in sorted(totals)]
