@@ -2,7 +2,9 @@ import dataclasses
 
 import numpy as np
 import pytest
-from record import recordings
+from record import cases, recordings, run_case
+
+import non_local_detector
 
 
 @pytest.mark.parametrize("n_bins", [5, 6, 13, 10_001, 709_321])
@@ -102,3 +104,98 @@ def test_place_bin_size_is_the_cases_else_the_recordings(simulated, environment)
     )
     with pytest.raises(ValueError, match="place_bin_size"):
         recordings.environment_kwargs(without, environment, None)
+
+
+def _rs58_cache_with_a_gap(recording, path, gap):
+    """Write ``recording`` in the RS58 cache's format, without the samples in ``gap``.
+
+    RS58 epoch 6 has one such gap: 0.62 s between two 30 Hz samples.
+    """
+    keep = (recording.position_time < gap[0]) | (recording.position_time > gap[1])
+    graph = recording.track_graph
+    np.savez(
+        path,
+        time=recording.position_time[keep],
+        xy=recording.position[keep],
+        speed=recording.speed[keep],
+        sort_groups=np.arange(len(recording.spike_times)),
+        node_positions=np.array([graph.nodes[node]["pos"] for node in graph.nodes]),
+        edges=np.array(list(graph.edges)),
+        linear_edge_order=np.array(recording.edge_order),
+        linear_edge_spacing=np.float64(recording.edge_spacing),
+        **{f"times_{i}": times for i, times in enumerate(recording.spike_times)},
+        **{
+            f"marks_{i}": marks
+            for i, marks in enumerate(recording.spike_waveform_features)
+        },
+    )
+
+
+def test_rs58_tracking_intervals_leave_out_its_gap(simulated, tmp_path):
+    path = tmp_path / "rs58.npz"
+    _rs58_cache_with_a_gap(simulated, path, (2.0, 2.6))
+    recording = recordings.load("rs58_probe", str(path))
+    time = recording.position_time
+    before = time[time < 2.0][-1]
+    after = time[time > 2.6][0]
+    np.testing.assert_array_equal(
+        recording.valid_position_intervals,
+        [[time[0], before], [after, time[-1]]],
+    )
+    edges = recordings.time_edges(time)
+    n_bins = len(edges) - 1
+    for fold in range(recordings.N_FOLDS):
+        rows = recordings.heldout_rows(n_bins, fold)
+        for inputs in (
+            recordings.fit_inputs(recording, edges, rows),
+            recordings.decode_inputs(recording, edges, rows),
+        ):
+            np.testing.assert_array_equal(
+                inputs["valid_position_intervals"], recording.valid_position_intervals
+            )
+
+
+def test_uniform_tracking_is_one_interval_from_first_to_last_sample(simulated):
+    time = simulated.position_time
+    np.testing.assert_array_equal(
+        recordings.tracking_intervals(time), [[time[0], time[-1]]]
+    )
+
+
+@pytest.mark.parametrize("name", ["simulated_sorted", "simulated_clusterless"])
+def test_recordings_without_declared_intervals_pass_none(name):
+    recording = recordings.load(name, None)
+    assert recording.valid_position_intervals is None
+    edges = recordings.time_edges(recording.position_time)
+    rows = recordings.heldout_rows(len(edges) - 1, 0)
+    assert "valid_position_intervals" not in recordings.fit_inputs(
+        recording, edges, rows
+    )
+    assert "valid_position_intervals" not in recordings.decode_inputs(
+        recording, edges, rows
+    )
+
+
+@pytest.mark.filterwarnings("error::non_local_detector.exceptions.DataQualityWarning")
+def test_a_recording_with_a_gap_fits_and_decodes_the_gap_as_missing(
+    simulated, tmp_path
+):
+    """Without the intervals the fit refuses the gap; with them the decode
+    does not read position across it (no gap warning)."""
+    path = tmp_path / "rs58.npz"
+    _rs58_cache_with_a_gap(simulated, path, (2.0, 2.6))
+    recording = recordings.load("rs58_probe", str(path))
+    edges = recordings.time_edges(recording.position_time)
+    rows = recordings.heldout_rows(len(edges) - 1, 0)  # holds the gap
+    case = dataclasses.replace(
+        cases.find("simulated/clusterless_kde"),
+        recording="rs58_probe",
+        recording_path=str(path),
+        place_bin_size=2.0,
+    )
+    model = run_case.build_model(case, recording)
+    assert isinstance(model, non_local_detector.NonLocalClusterlessDetector)
+    model.fit(**recordings.fit_inputs(recording, edges, rows))
+    result = model.predict(**recordings.decode_inputs(recording, edges, rows))
+    assert result.acausal_state_probabilities.shape[0] == rows.stop - rows.start
+    assert np.all(np.isfinite(result.acausal_state_probabilities.values))

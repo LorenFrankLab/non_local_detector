@@ -12,7 +12,8 @@ Every recording is decoded on one grid of uniform bins at
 ``fit_inputs`` gives a fold's fit the whole recording with the held-out
 bins' tracking samples, and the sample on each side of them, out of
 ``is_training``; ``decode_inputs`` selects the spikes of a run of bins
-half-open, ``[start edge, stop edge)``.
+half-open, ``[start edge, stop edge)``. A recording whose tracking stops
+(RS58) declares its continuous-tracking intervals, and both pass them on.
 """
 
 import hashlib
@@ -34,6 +35,9 @@ SAMPLING_FREQUENCY = 500.0
 SPEED_THRESHOLD = 4.0
 # Cross-validation folds: each holds out one contiguous fifth of the grid.
 N_FOLDS = 5
+# A step between tracking samples longer than this many median steps is a
+# gap in tracking: 1.5 is halfway between a regular step and one missed sample.
+TRACKING_GAP_STEPS = 1.5
 
 
 @dataclass(frozen=True)
@@ -65,6 +69,10 @@ class Recording:
         has none.
     sha256 : str
         SHA-256 of the recording file, or of a simulated session's arrays.
+    valid_position_intervals : NDArray, shape (n_intervals, 2), or None
+        Continuous-tracking intervals in seconds (``tracking_intervals``),
+        passed to ``fit``, ``estimate_parameters`` and ``predict``; None
+        passes none, for uniformly sampled tracking.
     """
 
     position_time: NDArray[np.float64]
@@ -77,6 +85,7 @@ class Recording:
     edge_spacing: float | list[float]
     place_bin_size: float | None
     sha256: str
+    valid_position_intervals: NDArray[np.float64] | None = None
 
 
 def file_sha256(path: str | Path) -> str:
@@ -135,6 +144,32 @@ def _track_graph(
         )
         graph.add_edge(int(u), int(v), distance=distance, edge_id=edge_id)
     return graph
+
+
+def tracking_intervals(position_time: NDArray[np.float64]) -> NDArray[np.float64]:
+    """Continuous-tracking intervals: the samples, split at gaps in time.
+
+    A step longer than ``TRACKING_GAP_STEPS`` median steps ends one interval
+    and starts the next. Each interval runs from its first sample to its last.
+    ``predict`` decodes a bin as missing when it owns a time more than half a
+    sample outside every interval, so the bins inside a gap decode as missing
+    and those within half a sample of its samples do not.
+
+    Parameters
+    ----------
+    position_time : NDArray, shape (n_samples,)
+        Tracking timestamps in seconds, increasing.
+
+    Returns
+    -------
+    intervals : NDArray, shape (n_intervals, 2)
+        ``(start, stop)`` in seconds, in time order.
+    """
+    steps = np.diff(position_time)
+    gaps = np.flatnonzero(steps > TRACKING_GAP_STEPS * np.median(steps))
+    first = position_time[np.concatenate(([0], gaps + 1))]
+    last = position_time[np.concatenate((gaps, [len(position_time) - 1]))]
+    return np.column_stack((first, last))
 
 
 def _load_j16_sorted(path: str) -> Recording:
@@ -200,12 +235,14 @@ def _load_rs58_probe(path: str) -> Recording:
 
     The cache written by ``/cumulus/edeno/lowocc/rs58/rs58_cache.py``: one
     stream per sort group (``times_{i}``, ``marks_{i}``, channel amplitudes),
-    with no contact geometry.
+    with no contact geometry. Tracking is 30 Hz with one 0.62 s gap near the
+    start, so the recording declares its ``tracking_intervals``.
     """
     with np.load(path, allow_pickle=False) as data:
         n_streams = len(data["sort_groups"])
+        position_time = np.asarray(data["time"], dtype=np.float64)
         return Recording(
-            position_time=np.asarray(data["time"], dtype=np.float64),
+            position_time=position_time,
             position=np.asarray(data["xy"], dtype=np.float64),
             speed=np.asarray(data["speed"], dtype=np.float64),
             spike_times=[
@@ -220,6 +257,7 @@ def _load_rs58_probe(path: str) -> Recording:
             edge_spacing=data["linear_edge_spacing"].tolist(),
             place_bin_size=None,
             sha256=file_sha256(path),
+            valid_position_intervals=tracking_intervals(position_time),
         )
 
 
@@ -470,7 +508,8 @@ def fit_inputs(
     -------
     kwargs : dict
         ``position_time``, ``position``, ``spike_times``, marks for a
-        clusterless recording, and ``is_training``.
+        clusterless recording, ``is_training``, and the recording's
+        ``valid_position_intervals`` when it declares them.
     """
     time = recording.position_time
     outside = np.ones(len(time), dtype=bool)
@@ -488,6 +527,8 @@ def fit_inputs(
     }
     if recording.spike_waveform_features is not None:
         inputs["spike_waveform_features"] = list(recording.spike_waveform_features)
+    if recording.valid_position_intervals is not None:
+        inputs["valid_position_intervals"] = recording.valid_position_intervals
     return inputs
 
 
@@ -520,17 +561,23 @@ def decode_inputs(
     Returns
     -------
     kwargs : dict
-        ``time_edges`` of the rows, their spikes (and marks), and the
-        tracking samples that cover them.
+        ``time_edges`` of the rows, their spikes (and marks), the tracking
+        samples that cover them, and the recording's
+        ``valid_position_intervals`` when it declares them: bins in a gap
+        then decode as missing instead of on a position interpolated across
+        it.
     """
     window_edges = edges[rows.start : rows.stop + 1]
     tracking = _tracking_indices(recording, window_edges[0], window_edges[-1])
-    return {
+    inputs = {
         "time_edges": window_edges,
         **_spikes_between(recording, window_edges[0], window_edges[-1]),
         "position_time": recording.position_time[tracking],
         "position": recording.position[tracking],
     }
+    if recording.valid_position_intervals is not None:
+        inputs["valid_position_intervals"] = recording.valid_position_intervals
+    return inputs
 
 
 def animal_at_bins(
