@@ -477,6 +477,47 @@ def test_components_beyond_the_fitted_ones_change_a_fit_only_by_rounding(
         )
 
 
+def test_components_beyond_the_fitted_ones_are_finite_with_a_singular_prior(
+    monkeypatch,
+):
+    """Marks that sum to zero across channels (a common average reference)
+    have a singular covariance prior, which rounding can leave slightly
+    indefinite. A fitted component adds its spikes and the regularization to
+    the prior. A component beyond the fitted ones adds nothing, so it must
+    not factor the prior: its NaN would fail the fit under ``jax_debug_nans``."""
+    calls = _capture_variational_fits(monkeypatch)
+    rng = np.random.default_rng(12)
+    centers = rng.uniform(-60.0, 60.0, size=(3, 4))
+    marks = np.concatenate(
+        [center + MARK_STD * rng.standard_normal((300, 4)) for center in centers]
+    )
+    marks -= marks.mean(axis=1, keepdims=True)
+    fit_mark_mixture(marks, rng.uniform(0.5, 1.5, len(marks)), n_components=3)
+    ((args, kwargs, _),) = calls
+    # The prior's zero eigenvalue (the common mode), pushed just below zero.
+    n_features = marks.shape[1]
+    indefinite_prior = np.asarray(args[3]) - 1e-6 / n_features
+    assert np.linalg.eigvalsh(indefinite_prior)[0] < 0.0
+
+    with clusterless_mark_glm._float64_context(), jax.debug_nans(True):
+        args = (*args[:3], jnp.asarray(indefinite_prior), *args[4:])
+        own, compiled_for_more = (
+            jax.device_get(
+                clusterless_mark_glm._fit_variational_mixture(
+                    *args, n_components=n_compiled, max_iter=kwargs["max_iter"]
+                )
+            )
+            for n_compiled in (3, 16)
+        )
+
+    for name, expected in own.mixture._asdict().items():
+        got = getattr(compiled_for_more.mixture, name)
+        assert np.all(np.isfinite(got)), name
+        np.testing.assert_allclose(
+            got[:3], expected, rtol=1e-9, atol=1e-9, err_msg=name
+        )
+
+
 @pytest.mark.parametrize(
     ("backend", "n_spikes", "n_components", "expected_compiled", "expected_fitted"),
     [

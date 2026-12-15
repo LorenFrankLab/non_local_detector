@@ -271,7 +271,7 @@ class _VariationalFit(NamedTuple):
     ----------
     mixture : _VariationalMixture
         The fitted variational posterior. Components beyond the fitted ones
-        hold the prior.
+        are placeholders with identity precision factors.
     weights : jax.Array, shape (n_components,)
         Expected mixture weights (``weights_``); zero beyond the fitted
         components.
@@ -315,7 +315,9 @@ def _variational_m_step(
 
     ``fitted``, shape (n_components,), is True for the leading components
     being fitted. The others must have no responsibility: they are left out
-    of the stick-breaking sums, so they change no fitted component.
+    of the stick-breaking sums, so they change no fitted component. They get
+    identity precision factors, because nothing is added to their prior
+    covariance, which may be singular.
     """
     n_features = marks.shape[1]
     rows, cols = np.triu_indices(n_features)
@@ -343,8 +345,8 @@ def _variational_m_step(
         + nk[:, None, None] * covariances
         + (nk / mean_precision)[:, None, None] * outer_means
     ) / degrees_of_freedom[:, None, None]
-    cholesky = jnp.linalg.cholesky(wishart)
     identity = jnp.broadcast_to(jnp.eye(n_features, dtype=marks.dtype), wishart.shape)
+    cholesky = jnp.linalg.cholesky(jnp.where(fitted[:, None, None], wishart, identity))
     precisions_cholesky = jnp.swapaxes(
         jax.scipy.linalg.solve_triangular(cholesky, identity, lower=True), 1, 2
     )
