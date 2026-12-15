@@ -124,7 +124,7 @@ def _flag_table(flags: Sequence[rules.Flag], point_column: bool = False) -> list
         if f.against_commit is None:
             against = "this point"
             this = (
-                "a plain row has invariants_ok false"
+                f"invariants_ok false in {f.detail}"
                 if f.measurement == rules.INVARIANTS
                 else "non-finite value in an ok row"
             )

@@ -92,6 +92,8 @@ class Flag:
         movement, ``target_range`` is the single value.
     floor : float or None
         Movement only: the floor the value exceeded.
+    detail : str or None
+        A failed invariant only: the failing repetitions and their checks.
     """
 
     case: str
@@ -103,6 +105,7 @@ class Flag:
     target_range: tuple[float, float] | None = None
     baseline_range: tuple[float, float] | None = None
     floor: float | None = None
+    detail: str | None = None
 
 
 @dataclass(frozen=True)
@@ -798,11 +801,28 @@ def compare_point(
             None if case_previous is None else case_previous.commit
         )
         group = latest_group(case_rows)
-        if any(
-            r.get("process_kind") == "plain" and r.get("invariants_ok") is False
+        failing = [
+            r
             for r in group
-        ):
-            found.append(Flag(case, INVARIANTS, "worse", target.commit, None, None))
+            if r.get("process_kind") == "plain" and r.get("invariants_ok") is False
+        ]
+        if failing:
+            detail = "; ".join(
+                f"repetition {r.get('repetition')}: "
+                + ", ".join(f"{k} {v}" for k, v in (r.get("invariants") or {}).items())
+                for r in failing
+            )
+            found.append(
+                Flag(
+                    case,
+                    INVARIANTS,
+                    "worse",
+                    target.commit,
+                    None,
+                    None,
+                    detail=detail,
+                )
+            )
         target_groups = _ok_groups(case_rows)
         target_ok = target_groups[0]
         bad_scores = {

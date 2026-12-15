@@ -492,3 +492,21 @@ def test_excluded_bins_are_shown_beside_a_flag_and_in_latest() -> None:
     row = next(line for line in latest.splitlines() if line.startswith(f"| {CASE}"))
     cells = [c.strip() for c in row.strip("|").split("|")]
     assert cells[columns.index("position error excluded bins")] == "7"
+
+
+def test_a_failed_invariant_names_the_failing_check() -> None:
+    rows = point(A, {"fit_first_s": [1.0, 1.0]}) + point(B, {"fit_first_s": [1.0, 1.0]})
+    rows[-1].update(
+        invariants_ok=False,
+        invariants={
+            "rows_sum_to_one_max_deviation": 0.2,
+            "state_probabilities_in_range": True,
+            "nan_outside_off_track": 0,
+            "inf_count": 3,
+        },
+    )
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    line = next(line for line in text.splitlines() if "| invariants_ok |" in line)
+    assert "repetition 1" in line
+    assert "rows_sum_to_one_max_deviation 0.2" in line
+    assert "inf_count 3" in line
