@@ -442,3 +442,28 @@ def test_steps_without_a_target_are_named_per_point_not_as_one_step() -> None:
     line = next(line for line in text.splitlines() if "not timed on their own" in line)
     assert f"at {A[:7]}: discrete_m_step, filter, smoother" in line
     assert f"at {B[:7]}" not in line
+
+
+def test_a_flag_against_previous_and_reference_at_one_commit_is_one_line() -> None:
+    rows = point(A, {"fit_first_s": [10.0, 10.1]}) + point(
+        B, {"fit_first_s": [12.0, 12.1]}
+    )
+    comparison = rules.compare_point(rows, B, reference_commit=A)
+    assert {f.against_role for f in comparison.flags} == {"previous", "reference"}
+    text = report.render_report(comparison, rows)
+    (line,) = [line for line in text.splitlines() if "| fit_first_s |" in line]
+    assert f"previous and reference {A[:7]}" in line
+
+    ack = [
+        {
+            "case": CASE,
+            "measurement": "fit_first_s",
+            "commit": B,
+            "reason": "slower on purpose",
+            "date": "d",
+        }
+    ]
+    comparison = rules.compare_point(rows, B, reference_commit=A, acknowledged=ack)
+    text = report.render_report(comparison, rows)
+    (line,) = [line for line in text.splitlines() if "slower on purpose" in line]
+    assert f"previous and reference {A[:7]}" in line

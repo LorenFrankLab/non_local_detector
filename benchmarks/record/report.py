@@ -13,6 +13,7 @@ Run as a script on a checkout of the record branch, it rewrites
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import sys
 from collections.abc import Iterable, Mapping, Sequence
@@ -97,13 +98,22 @@ def _unit(measurement: str) -> str:
 
 
 def _flag_table(flags: Sequence[rules.Flag], point_column: bool = False) -> list[str]:
-    """Markdown table of flags; ``point_column`` adds the point each is raised at."""
+    """Markdown table of flags; ``point_column`` adds the point each is raised at.
+
+    A flag raised the same way against the previous point and the reference,
+    when they are one commit, is one line.
+    """
     point = "| point " if point_column else ""
     lines = [
         f"| case {point}| measurement | direction | against | this point | baseline |",
         "| --- " * (6 + point_column) + "|",
     ]
+    roles: dict[rules.Flag, list[str]] = {}
     for f in flags:
+        roles.setdefault(dataclasses.replace(f, against_role=None), []).append(
+            str(f.against_role)
+        )
+    for f, flag_roles in roles.items():
         if f.against_commit is None:
             against = "this point"
             this = (
@@ -113,7 +123,7 @@ def _flag_table(flags: Sequence[rules.Flag], point_column: bool = False) -> list
             )
             baseline = ""
         else:
-            against = f"{f.against_role} {rules.short(f.against_commit)}"
+            against = f"{' and '.join(flag_roles)} {rules.short(f.against_commit)}"
             this = (
                 _range_text(f.measurement, f.target_range)
                 if f.target_range
@@ -289,11 +299,17 @@ def _not_compared_lines(comparison: rules.Comparison) -> list[str]:
 
 
 def _acknowledged_lines(comparison: rules.Comparison) -> list[str]:
-    lines = []
+    roles: dict[rules.Acknowledged, list[str]] = {}
     for item in comparison.acknowledged:
+        merged = dataclasses.replace(
+            item, flag=dataclasses.replace(item.flag, against_role=None)
+        )
+        roles.setdefault(merged, []).append(str(item.flag.against_role))
+    lines = []
+    for item, item_roles in roles.items():
         f = item.flag
         against = (
-            f"{f.against_role} {rules.short(f.against_commit)}"
+            f"{' and '.join(item_roles)} {rules.short(f.against_commit)}"
             if f.against_commit
             else "invariants"
         )
