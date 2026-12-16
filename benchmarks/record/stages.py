@@ -72,17 +72,21 @@ class HostPeak:
     def __init__(self) -> None:
         self.process = psutil.Process()
         self.peak = self.process.memory_info().rss
+        # A sample running while ``reset`` is called would write the old peak back.
+        self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._sample, daemon=True)
         self._thread.start()
 
     def _sample(self) -> None:
         while not self._stop.wait(0.02):
-            self.peak = max(self.peak, self.process.memory_info().rss)
+            with self._lock:
+                self.peak = max(self.peak, self.process.memory_info().rss)
 
     def reset(self) -> None:
         """Start a new peak from the current resident set size."""
-        self.peak = self.process.memory_info().rss
+        with self._lock:
+            self.peak = self.process.memory_info().rss
 
     def stop(self) -> None:
         """Stop sampling."""

@@ -130,7 +130,9 @@ class NotCompared:
         present on one side only), ``"stale_reference"`` (a movement row
         against a reference that an acknowledgement has since moved),
         ``"stale_previous"`` (a movement row against a commit that is not the
-        previous main point holding the case) or ``"no_baseline"``.
+        previous main point holding the case), ``"no_movement"`` (the point
+        saved its outputs but has no movement row against a baseline it was
+        otherwise compared with) or ``"no_baseline"``.
     fields : list of str
         For ``"refused"``, the fields that differ.
     bridge_commit : str or None
@@ -975,12 +977,17 @@ def _movement_flags(
 ) -> None:
     movement = [r for r in target.rows if r.get("kind") == "movement"]
     stale: set[tuple[str, str]] = set()
-    for case in sorted({r["case"] for r in movement}):
+    for case in sorted({r["case"] for r in movement} | set(comparison.cases)):
         for role in ("previous", "reference"):
             rows = [
                 r for r in movement if r["case"] == case and r["against_role"] == role
             ]
             if not rows:
+                note = _missing_movement(
+                    points, target, reference, acknowledged, case, role, comparison
+                )
+                if note is not None:
+                    comparison.not_compared.append(note)
                 continue
             row = max(rows, key=lambda r: r["run_started"])
             if role == "previous":
@@ -1040,6 +1047,55 @@ def _movement_flags(
                             floor=floor,
                         )
                     )
+
+
+def _missing_movement(
+    points: Sequence[Point],
+    target: Point,
+    reference: Point | None,
+    acknowledged: Sequence[Mapping[str, Any]],
+    case: str,
+    role: str,
+    comparison: Comparison,
+) -> NotCompared | None:
+    """Return a note when saved outputs were not compared with a baseline.
+
+    None when the point saved no output of the case, when there is no such
+    baseline (or the reference is the previous point, noted once), and when
+    the case is already listed as not comparable with it.
+    """
+    if not any(
+        _is_ok_plain(r) and r["case"] == case and r.get("saved_output")
+        for r in target.rows
+    ):
+        return None
+    previous = _previous_holding(points, target, case)
+    baseline = previous
+    if role == "reference":
+        baseline = _effective_reference(
+            points, reference, acknowledged, case, MOVEMENT[0], target
+        )
+        if baseline is not None and (
+            baseline.order >= target.order or baseline is previous
+        ):
+            return None
+    if baseline is None or any(
+        n.case == case
+        and n.kind in ("refused", "too_few")
+        and n.against_commit in (None, baseline.commit)
+        for n in comparison.not_compared
+    ):
+        return None
+    return NotCompared(
+        case,
+        "no_movement",
+        f"output movement against the {role} point {short(baseline.commit)} was "
+        "not measured; finish the point again (finish_point.py) while both "
+        "points' saved outputs exist",
+        role,
+        baseline.commit,
+        MOVEMENT[0],
+    )
 
 
 def _split_acknowledged(

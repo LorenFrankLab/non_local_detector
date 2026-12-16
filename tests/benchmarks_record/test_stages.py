@@ -1,5 +1,7 @@
 import re
+import threading
 import warnings
+from types import SimpleNamespace
 
 import jax
 import pytest
@@ -163,3 +165,26 @@ def test_step_totals_pool_iterations_and_include_children():
     assert totals["estimate_parameters"]["compile_seconds"] == 0.25
     assert totals["fit_place_grid"]["compile_count"] == 0
     assert list(totals) == sorted(totals)
+
+
+def test_a_host_peak_reset_during_a_sample_is_not_undone(monkeypatch) -> None:
+    """A phase's host peak must not inherit the previous phase's."""
+    sampling, was_reset = threading.Event(), threading.Event()
+
+    class Process:
+        rss = 1000  # the previous phase
+
+        def memory_info(self) -> SimpleNamespace:
+            if threading.current_thread() is not threading.main_thread():
+                sampling.set()
+                was_reset.wait(0.2)
+            return SimpleNamespace(rss=Process.rss)
+
+    monkeypatch.setattr(stages.psutil, "Process", Process)
+    host_peak = stages.HostPeak()
+    assert sampling.wait(5)
+    Process.rss = 10
+    host_peak.reset()
+    was_reset.set()
+    host_peak.stop()
+    assert host_peak.peak == 10
