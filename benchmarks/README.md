@@ -136,6 +136,35 @@ uv run python benchmarks/record/run_case.py --instrumented \
   default changes what cases run without changing their keys, so raise
   `METHOD_VERSION` in `record/run_case.py` with it.
 
+### Reading the benchmark record
+
+The record of speed, memory, accuracy and per-step time lives on the `benchmark-record` branch, never merged into `main`. Fetch it and read it from any branch or worktree, without a checkout:
+
+```bash
+git fetch origin benchmark-record
+uv run python benchmarks/record/show.py        # LATEST.md: open flags, acknowledged flags, current numbers
+uv run python benchmarks/record/show.py --case spine/clusterless_kde --measurement fit_first_s   # history across points
+```
+
+If the branch has not been fetched the command prints the fetch command and exits non-zero. Use it before stating that a change made something faster, smaller or more accurate, when asked whether something regressed, and before opening a performance PR.
+
+A flag means the ranges over the ok repetitions of two points do not overlap (timing, memory, scores), an output moved by more than its floor, or an invariant failed. When the two ranges print alike, the flag states how far apart they are. Saved outputs that were not compared with a baseline are listed under "Not compared", not passed over. Each case is compared with the latest earlier `main` point that has an ok run of it (a follow-up run of one case makes a point that holds only that case; a point where the case only failed is skipped) and with the reference; `LATEST.md` shows each case's flags and numbers from the latest `main` point with a row of it, ok or failing, and names that point. A case removed from the case list stays in `LATEST.md` with its last numbers until its rows are removed from the record. Direction is `worse`, `better` or `changed`. Flags are information; nothing fails because one exists. Rows measured in a different environment (JAX, x64, host, device) are not compared: the report names the commit to record again under the new environment.
+
+Acknowledging a flag (the change was intended): append one line to `acknowledged.jsonl` on the record branch,
+
+```json
+{"case": "spine/clusterless_kde", "measurement": "fit_first_s", "commit": "<sha of the recorded point where the flag first appears>", "reason": "why it is accepted", "date": "2026-12-15"}
+```
+
+That is the point whose report first lists the flag, not necessarily the commit that caused it (the record holds only the commits it measured); an acknowledgement naming a commit with no rows has no effect and is listed in the report and `LATEST.md`. For that case and measurement the reference then moves to that point; the change stops being reported at later points, and a further change is reported. The two output-movement numbers (`state_probability_max_abs`, `posterior_max_abs`) come from one comparison, so acknowledging either covers both.
+
+After editing `acknowledged.jsonl` or adding rows, regenerate `LATEST.md` in a checkout of the record branch, and optionally write one point's report:
+
+```bash
+uv run python benchmarks/record/report.py <record checkout>
+uv run python benchmarks/record/report.py <record checkout> --commit <sha> --report-file <record checkout>/reports/<date>_<sha7>.md
+```
+
 ## Scripts
 
 | Script | Measures | Typical use |
