@@ -52,6 +52,90 @@ that commit. Alternatively, put the old `src/` first on `PYTHONPATH` and run
 the current script; scripts that inspect the package handle older function
 names.
 
+## The benchmark record
+
+`benchmarks/record/` measures a fixed list of cases, so results can be
+compared across commits: the package's models and likelihoods on three real
+recordings, plus variations (CPU, 2-D, chunked, compact, EM, decoder).
+`record/run_case.py` measures one case once and writes one JSON row to
+`<output>/<plain|instrumented>-r<repetition>.json`; a plain run also saves the
+decode's state probabilities and sampled posterior rows next to it (`.npz`).
+
+```bash
+uv run python benchmarks/record/run_case.py --list
+uv run python benchmarks/record/run_case.py \
+    --case simulated/sorted_spikes_kde --repetition 0 --output results/sorted
+uv run python benchmarks/record/run_case.py --instrumented \
+    --case simulated/sorted_spikes_kde --repetition 0 --output results/sorted
+```
+
+- Scores are cross-validated over five folds: fold `k` holds out the `k`-th
+  contiguous fifth of the decode grid, bins `[k·n/5, (k+1)·n/5)`, so every
+  bin is held out by exactly one fold. A fold's fit gets the whole
+  recording, with the tracking samples inside its held-out fifth, and the
+  sample on each side of it, left out of `is_training` (running samples
+  elsewhere train the encoding models). A spike takes the weight
+  interpolated from its two bracketing samples, so no spike inside the
+  held-out fifth has training weight.
+- A plain run times fold 0: its first `fit` (an EM case instead times its
+  first `estimate_parameters`, at its default options, which fits the
+  detector itself) and the first `predict` of the case's decode window (the
+  whole recording, or for the `cpu/` cases its first 100,000 bins), with
+  compilation, then a repeated `predict`. It checks that decode's invariants
+  and saves its arrays. Then every fold's model decodes the part of its
+  held-out fifth inside the window on its own, so each scored bin is scored
+  once, by a model whose encoding never saw it. A fold whose fifth has no
+  bin in the window is neither fitted nor scored: the `cpu/` cases' window
+  lies inside the first fifth, so they fit once. The scores pool those
+  decodes:
+  log-likelihood per second (summed over the held-out seconds), median
+  position error while running over the pooled bins and the bins it had to
+  leave out, and non-local probability share. On a track the position error
+  is the distance along the track between the centres of the two positions'
+  bins (`Environment.get_manifold_distances`), not the difference in linear
+  position, which is no distance between arms; in 2-D it is Euclidean. A
+  score the case cannot give is null (position error of a compact decode,
+  non-local share of a decoder); a score computed but undefined is NaN.
+- In EM cases each fold runs `estimate_parameters` over the whole session
+  with that fold's `is_training`, so the transition parameters have seen the
+  held-out fifth's spikes; the encoding models have not. EM has then already
+  decoded the bins the timed decode covers, so that decode reuses EM's
+  compiled programs: it is recorded as `predict_repeat_s`, `predict_first_s`
+  is null, and `predict_host_peak_bytes` / `predict_device_peak_bytes` are
+  the peaks of a decode EM already compiled. The decode steps of an
+  instrumented EM row are likewise those of an already compiled decode.
+- A plain run fits once per scored fold (five times when the window is the
+  whole recording), so it takes several times as long as one fit and decode; the timings and peaks are fold 0's, measured before the other
+  folds run, and each fold's model is released before the next is fitted.
+- Rows are written by Python's `json` and may hold a bare `NaN`, which strict
+  JSON readers such as `jq` reject; read them with Python's `json` or pandas.
+- Host peaks are per phase. Device peaks are cumulative: JAX cannot reset
+  `peak_bytes_in_use`, so `predict_device_peak_bytes` is the largest of the
+  fit (or EM) and predict peaks.
+- `--instrumented` times each internal step instead (`record/stages.py`, the
+  same profiler `profile_em.py` uses) and leaves the headline numbers empty.
+  `steps_combined` lists the steps with no target on the measured commit;
+  their time is folded into the step that encloses them (for example `filter`
+  and `smoother` into `filter_smoother`).
+- Run every repetition in its own process. A persistent compile cache
+  (`JAX_COMPILATION_CACHE_DIR`) is refused and BLAS threads default to 4.
+  Device preallocation is turned off because the GPUs are shared and JAX's
+  default would reserve most of a card.
+- To measure another commit, put its `src/` first on `PYTHONPATH` and pass
+  `--commit`, `--commit-date` (as `git log -1 --format=%cI` prints it),
+  `--ref-kind` and `--ref-name`; git is asked about the imported package only
+  for the ones not given, and a `git archive` tree has no git metadata.
+- The real cases read their recordings from `/cumulus/edeno/` and run on a GPU
+  except the `cpu/` ones. The `simulated/` cases run on CPU in seconds and are
+  not part of the record.
+- `--list` shows each case's `case_key`, a hash of the settings it sets away
+  from their defaults (including the place bin size, where a case sets it
+  rather than taking the recording's own): changing a case's settings gives it
+  a new key, so rows measured under different settings are never compared.
+  Adding a `Case` field with a default leaves every key alone; changing a
+  default changes what cases run without changing their keys, so raise
+  `METHOD_VERSION` in `record/run_case.py` with it.
+
 ## Scripts
 
 | Script | Measures | Typical use |
@@ -59,7 +143,7 @@ names.
 | `compare_model_formats.py` | For a fitted detector pickle: file size and median save and load times as a pickle and in the `save_model` format, `read_model_summary` time, and with `--predict-inputs` (a pickled dict of `predict` arguments) the largest posterior difference between the two loaded detectors. | `python benchmarks/compare_model_formats.py detector.pkl --predict-inputs inputs.pkl` |
 | `compare_prediction_modes.py` | One fit and prediction of a simulated 2-D recording: fit time, compile and warm prediction time, peak host RSS and device memory, saved state probabilities and actual output dtypes. Modes are `dense`, `chunked` (`n_chunks`), checkpointed `compact`, and benchmark-only `reference64` HMM inference with fixed float32 observations. `--algorithm` selects a likelihood and `--rate-spread` gives units different spike rates. Works on older checkouts via `PYTHONPATH` and refuses modes they lack. | One configuration per process: `--family --mode --duration --arena --bin-size` |
 | `benchmark_em.py` | EM parameter estimation (`estimate_parameters`) on the same simulated session: first and warm wall time, iterations, marginal log-likelihoods, peak host RSS and device memory. EM uses the dense filter/smoother. | `--family --duration --bin-size --max-iter [--algorithm]` |
-| `profile_em.py` | Splits EM (`estimate_parameters`) into nested stages: the internal fit (environment and all-pairs distances, transitions, encoding fit), each E-step's likelihood and filter/smoother (dense, or the checkpointed driver with `--transition-representation`), and the encoding and discrete M-steps. Records inclusive and exclusive seconds, XLA compiles attributed to the triggering stage, and device/host peak increases, for a compiling run, an uninstrumented warm run and an instrumented warm run. Runs on a real recording `.npz` (linearized track or `--environment 2d`) or the simulated session; `--xprof-dir` traces one warm iteration with stage annotations, `--cprofile` lists host hot spots. | `--recording FILE --duration --bin-size --max-iter`, or `--simulated {sorted,clusterless}` |
+| `profile_em.py` | Splits EM (`estimate_parameters`) into nested stages: the internal fit (environment and all-pairs distances, transitions, encoding fit), each E-step's likelihood and filter/smoother (its filter and smoother passes; dense, or the checkpointed driver with `--transition-representation`), the encoding and discrete M-steps, and the conversion of results. The profiler lives in `record/stages.py`. Records inclusive and exclusive seconds, XLA compiles attributed to the triggering stage, and device/host peak increases, for a compiling run, an uninstrumented warm run and an instrumented warm run. Runs on a real recording `.npz` (linearized track or `--environment 2d`) or the simulated session; `--xprof-dir` traces one warm iteration with stage annotations, `--cprofile` lists host hot spots. | `--recording FILE --duration --bin-size --max-iter`, or `--simulated {sorted,clusterless}` |
 | `profile_checkpointed_prediction.py` | Splits one warm checkpointed compact prediction into stages: local, non-local and no-spike likelihoods (forward pass and replay), forward/backward kernels, checkpoint I/O and the remainder. Uses the `compare_prediction_modes.py` workload. | Finding bottlenecks: `--family --duration --bin-size` |
 | `profile_compilations.py` | XLA compilations during a first checkpointed compact prediction of the same workload, by function (count and seconds), then warm prediction time; saves state probabilities for comparison between source trees. `--algorithm` selects a likelihood. | Compile-time changes: `--family --algorithm --encoding-duration` |
 | `benchmark_checkpoint_scan_steps.py` | Per-step cost of the jitted forward/backward chunk kernels with the restricted structured transition operator of the same detector workload, plus fusions and cuBLAS calls launched per step. `--xprof-dir` traces one warm chunk of each. | Transition-operator changes: `--chunk-size --bin-size` |
