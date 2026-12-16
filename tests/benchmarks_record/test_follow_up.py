@@ -149,6 +149,26 @@ def test_a_midpoint_without_a_comparable_run_stops_the_search() -> None:
         )
 
 
+def test_a_midpoint_not_comparable_with_the_earlier_point_stops_the_search() -> None:
+    # The earlier point is the midpoint's previous point too, so the rules
+    # list the refusal under that role only.
+    record = Record(changed_from=0)
+
+    def measure_under_new_jax(commit: str) -> None:
+        record._add(commit, jax="0.10.0")
+
+    with pytest.raises(ValueError, match=f"cannot place {MERGES[2][:7]}.*jax"):
+        follow_up.search(
+            record.load, CASE, "fit_first_s", BEFORE, MERGES, measure_under_new_jax
+        )
+
+
+def test_points_given_in_the_wrong_order_are_refused() -> None:
+    record = Record(changed_from=4)
+    with pytest.raises(ValueError, match="no first-parent commits"):
+        follow_up.search(record.load, CASE, "fit_first_s", BEFORE, [], record.measure)
+
+
 def _git(repo: Path, *args: str) -> str:
     return subprocess.run(
         ["git", "-C", str(repo), *args], check=True, capture_output=True, text=True

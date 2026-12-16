@@ -97,25 +97,26 @@ def moved(
     """
     run = [r for r in rows if r.get("kind") == "run" and r["case"] == case]
     if measurement in rules.MOVEMENT:
-        run += [
-            r
-            for r in movement.movement_rows(run, before, [], commit)
-            if r["against_role"] == "reference"
-        ]
+        run += movement.movement_rows(run, before, [], commit)
     comparison = rules.compare_point(run, commit, before)
     if any(
         f.measurement == measurement and f.against_role == "reference"
         for f in comparison.flags
     ):
         return True
+    # When ``before`` is also the previous point, what could not be compared
+    # with it is listed once, under that role.
     blocking = [
         n
         for n in comparison.not_compared
-        if n.against_role in (None, "reference")
+        if (
+            n.against_role in (None, "reference")
+            or rules.same_commit(n.against_commit or "", before)
+        )
         and n.measurement in (None, measurement)
     ]
     no_movement = measurement in rules.MOVEMENT and not any(
-        r.get("kind") == "movement" for r in run
+        r.get("kind") == "movement" and r["against_role"] == "reference" for r in run
     )
     if blocking or no_movement:
         why = blocking[0].reason if blocking else "no output movement measured"
@@ -156,9 +157,15 @@ def search(
     Raises
     ------
     ValueError
-        If the later point does not differ from ``before``, or a point cannot
-        be compared.
+        If ``merges`` is empty, the later point does not differ from
+        ``before``, or a point cannot be compared.
     """
+    if not merges:
+        msg = (
+            f"no first-parent commits after {rules.short(before)} up to the later "
+            "point; give the earlier point first"
+        )
+        raise ValueError(msg)
     rows = load()
     if not moved(rows, case, measurement, merges[-1], before):
         msg = (
