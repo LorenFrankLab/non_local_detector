@@ -153,7 +153,9 @@ REF_KIND=main REF_NAME=main bash .../queue_runner.sh <sha> main_<sha7>   # a pas
   later does not change the point. Killed and started again with the same
   arguments, the runner resumes: a process is done when its row file exists,
   and a process that failed or timed out leaves an error row, so it is not
-  run again. A finished run name is refused; give each run its own name.
+  run again under that name. A finished run name is refused; give each run
+  its own name. A new name runs the failed processes of its cases again (all
+  cases, or those in `CASES`) and keeps the ok rows.
 - Each commit is measured from its own `git archive` of `src/` under
   `trees/<sha>`, with the record's own venv and the case code from `tools/`.
   `finish_point.py` refuses a row that imported the package from anywhere else.

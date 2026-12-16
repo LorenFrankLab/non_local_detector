@@ -8,7 +8,9 @@
 #     REF   a branch of origin (main, ...) or a commit; resolved to a commit
 #           once, at the first start, and kept in status/run_NAME.sha
 #     NAME  names this run's status and log files (default: REF with / as _);
-#           a finished NAME is not run again, so each new run needs its own
+#           a finished NAME is not run again, so each new run needs its own;
+#           a new NAME runs again the processes of its cases that left an error
+#           row for this commit, and keeps the ok ones
 #
 #   tmux new -d -s nld_record_main 'bash /cumulus/edeno/nld-benchmark-record/tools/benchmarks/record/queue_runner.sh main'
 #
@@ -29,7 +31,8 @@
 # Environment (defaults in brackets):
 #   RECORD_ROOT [/cumulus/edeno/nld-benchmark-record]  tools/ record/ venv/ trees/ raw/ status/ logs/
 #   LOCK_ROOT [/cumulus/edeno/lowocc/benchmark/eval]   MAX_GPUS, PAUSE, gpulock_<host>/
-#   CASES [every case in the record]   space-separated case names, to run a subset
+#   CASES [every case in the record]   space-separated case names, to run a
+#     subset; a name that is no case is refused
 #   REF_KIND [main for REF=main, else branch]   REF_NAME [REF]   written into the rows;
 #     a past main commit given by SHA: REF_KIND=main REF_NAME=main
 #   GPU_CANDIDATES [9 8 7 6 5 4 3 2 1 0]   CPU_CORES [0-7]   CASE_TIMEOUT [6h]
@@ -63,7 +66,6 @@ else
   SHA=$(git -C "$TOOLS" rev-parse --verify -q "origin/$REF^{commit}" ||
         git -C "$TOOLS" rev-parse --verify -q "$REF^{commit}")
   [[ -n $SHA ]] || { log "cannot resolve $REF"; exit 2; }
-  echo "$SHA" > "$SHAFILE"
 fi
 DATE=$(git -C "$TOOLS" log -1 --format=%cI "$SHA")
 KIND=${REF_KIND:-$([[ $REF == main ]] && echo main || echo branch)}
@@ -74,7 +76,9 @@ STATUS=$ROOT/status/$SHA
 log "runner $NAME start pid=$$ ref=$REF sha=$SHA date=$DATE kind=$KIND"
 if [[ ! -d $TREE ]]; then
   mkdir -p "$TREE.tmp" && git -C "$TOOLS" archive "$SHA" src | tar -x -C "$TREE.tmp" && mv "$TREE.tmp" "$TREE"
-  log "tree $TREE written (rc=$?)"
+  rc=$?
+  log "tree $TREE written (rc=$rc)"
+  [[ $rc == 0 ]] || exit 1
 fi
 
 # --- the cases -----------------------------------------------------------------
@@ -85,14 +89,32 @@ import os, sys
 sys.path.insert(0, sys.argv[1])
 from record import cases
 wanted = os.environ["CASES"].split()
+unknown = sorted(set(wanted) - {case.name for case in cases.CASES})
+if unknown:
+    sys.exit(f"no case {', '.join(unknown)}; run_case.py --list shows the cases")
 for case in cases.CASES:
     if (case.name in wanted) if wanted else case.in_record:
         print(case.name, case.device)
 PYEOF
 }
-mapfile -t LIST < <(case_list)
-[[ ${#LIST[@]} -gt 0 ]] || { log "no cases to run"; exit 2; }
+LISTED=$(case_list 2>> "$RUNLOG") || { log "cannot list the cases"; exit 2; }
+mapfile -t LIST <<< "$LISTED"
 log "${#LIST[@]} cases: $(printf '%s ' "${LIST[@]%% *}")"
+if [[ ! -s $SHAFILE ]]; then
+  # The first start of this NAME: an error row left by an earlier run is not
+  # this run's result. Its done mark goes, so the process runs again.
+  for entry in "${LIST[@]}"; do
+    dir=${entry% *}; dir=${dir//\//__}
+    for mark in "$STATUS/$dir"/*.done; do
+      row=$RAW/$dir/$(basename "$mark" .done).json
+      if [[ -e $mark ]] && grep -q '"exit_status": "error"' "$row"; then
+        rm "$mark"
+        log "failed before, to run again: $dir/$(basename "$mark" .done)"
+      fi
+    done
+  done
+  echo "$SHA" > "$SHAFILE"
+fi
 
 # --- GPUs ----------------------------------------------------------------------
 apps() {  # GPU -> "pid MiB ours|foreign" per compute process
@@ -137,9 +159,11 @@ idle() {  # GPU [CHECKS] -> 0 if idle at CHECKS checks 10 s apart (default 7: 60
   done
   return 0
 }
+wait_while_paused() { while [[ -e $LR/PAUSE ]]; do log "PAUSE present"; sleep 120; done; }
 acquire() {  # sets LOCK to an idle GPU of ours, keeping the current one while it is idle
   local g logged=0
   while true; do
+    wait_while_paused
     if [[ -n $LOCK ]]; then
       idle "$LOCK" 1 && return 0
       log "gpu $LOCK no longer idle (util $(util "$LOCK"), foreign $(foreign_mem "$LOCK") MiB); releasing"
@@ -147,7 +171,8 @@ acquire() {  # sets LOCK to an idle GPU of ours, keeping the current one while i
     fi
     for g in "${CANDIDATES[@]}"; do
       [[ -d $LR/gpulock_$HOST/$g ]] && continue
-      if idle "$g" && take "$g"; then log "took gpu $g ($(n_locks) of $(cap) locks)"; return 0; fi
+      # PAUSE can appear during the idle check.
+      if idle "$g" && [[ ! -e $LR/PAUSE ]] && take "$g"; then log "took gpu $g ($(n_locks) of $(cap) locks)"; return 0; fi
     done
     [[ $logged == 0 ]] && { log "no idle gpu within the cap ($(n_locks) of $(cap) locks); waiting"; logged=1; }
     sleep 120
@@ -178,7 +203,7 @@ run_step() {  # case device kind repetition pass
   id=$dir/$kind-r$rep
   [[ -e $STATUS/$id.done ]] && return 0
   mkdir -p "$STATUS/$dir" "$RAW/$dir" "$ROOT/logs/$SHA/$dir"
-  while [[ -e $LR/PAUSE ]]; do log "PAUSE present"; sleep 120; done
+  wait_while_paused
   flags=()
   [[ $kind == instrumented ]] && flags=(--instrumented)
   if [[ $device == gpu ]]; then
