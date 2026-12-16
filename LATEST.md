@@ -1,7 +1,7 @@
 # Benchmark record: latest
 
 Commit 9eaf0c42d8e4ceb5195c2faffb5718625ad0c63e (main: main), dated 2026-12-15T12:50:51-05:00.
-Previous main point: none. Reference: none. Cases at this point: 21.
+Previous main point: none. Reference: none. Cases at this point: 26.
 
 ## Open flags
 
@@ -60,6 +60,15 @@ Median [range] over the ok plain repetitions of the case's latest main point.
 | decoder/clusterless_kde | 9eaf0c4 | 5.90 [5.40 to 6.20] | 30.41 [29.70 to 30.43] | - | 1258 [1255 to 1258] | 2607 [2601 to 2613] | - | 14 | 1163 | - | -4560 | 3.88 | 0 |
 | decoder/sorted_spikes_kde | 9eaf0c4 | 12.23 [10.05 to 12.72] | 30.46 [30.23 to 31.07] | - | 1285 [1285 to 1286] | 2975 [2969 to 2983] | - | 48 | 2093 | - | -2638 | 1.99 | 0 |
 
+## decoder_float64
+
+Median [range] over the ok plain repetitions of the case's latest main point.
+
+| case | point | fit first (s) | predict first (s) | EM first (s) | fit host peak (MiB) | predict host peak (MiB) | EM host peak (MiB) | fit device peak (MiB) | predict device peak (MiB) | EM device peak (MiB) | held-out log-lik per s | position error (cm) | position error excluded bins |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| decoder_float64/clusterless_kde | 9eaf0c4 | 7.23 [7.05 to 7.44] | 31.43 [30.84 to 31.48] | - | 1263 [1261 to 1264] | 2667 [2655 to 2670] | - | 43 | 2152 | - | -4560 | 3.88 | 0 |
+| decoder_float64/sorted_spikes_kde | 9eaf0c4 | 12.68 [11.93 to 13.42] | 31.34 [29.58 to 31.48] | - | 1302 | 3099 [3093 to 3110] | - | 63 | 4187 | - | -2638 | 1.99 | 0 |
+
 ## em
 
 Median [range] over the ok plain repetitions of the case's latest main point.
@@ -67,7 +76,17 @@ Median [range] over the ok plain repetitions of the case's latest main point.
 | case | point | fit first (s) | predict first (s) | EM first (s) | fit host peak (MiB) | predict host peak (MiB) | EM host peak (MiB) | fit device peak (MiB) | predict device peak (MiB) | EM device peak (MiB) | held-out log-lik per s | position error (cm) | position error excluded bins |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | em/clusterless_kde | 9eaf0c4 | - | - | 100.94 [98.30 to 102.60] | - | 4170 [4166 to 4174] | 4138 [4137 to 4140] | - | 5558 | 5558 | -4526 | 9.95 | 0 |
+| em/clusterless_probe_mixture | 9eaf0c4 | - | - | 349.39 [339.93 to 357.68] | - | 7275 [7246 to 7288] | 7126 [7105 to 7150] | - | 4319 | 4319 | -9.398e+04 | 3.91 | 0 |
 | em/sorted_spikes_kde | 9eaf0c4 | - | - | 117.27 [114.63 to 117.31] | - | 4671 [4659 to 4684] | 4659 [4649 to 4662] | - | 6765 | 6765 | -2567 | 5.94 | 0 |
+
+## float64
+
+Median [range] over the ok plain repetitions of the case's latest main point.
+
+| case | point | fit first (s) | predict first (s) | EM first (s) | fit host peak (MiB) | predict host peak (MiB) | EM host peak (MiB) | fit device peak (MiB) | predict device peak (MiB) | EM device peak (MiB) | held-out log-lik per s | position error (cm) | position error excluded bins |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| float64/clusterless_kde | 9eaf0c4 | 7.06 [6.89 to 7.70] | 50.22 [49.71 to 53.31] | - | 1264 [1262 to 1264] | 4196 [4186 to 4197] | - | 43 | 4285 | - | -4529 | 8.00 | 0 |
+| float64/sorted_spikes_kde | 9eaf0c4 | 12.13 [11.40 to 12.37] | 49.19 [49.14 to 49.47] | - | 1302 [1302 to 1303] | 4679 [4678 to 4681] | - | 63 | 5463 | - | -2572 | 5.94 | 0 |
 
 ## spine
 
