@@ -560,3 +560,18 @@ def test_latest_shows_a_case_that_failed_at_its_newest_point_as_failing() -> Non
     assert "repetition 0 (plain) was error: RuntimeError: x" in text
     (line,) = [x for x in text.splitlines() if x.startswith(f"| {CASE} |")]
     assert line.startswith(f"| {CASE} | {B[:7]} | - |")
+
+
+def test_a_flag_whose_ranges_print_alike_states_the_difference() -> None:
+    score = "heldout_log_likelihood_per_s"
+    rows = point(A, {score: [-4528.7, -4528.7]}) + point(
+        B, {score: [-4528.70002, -4528.70001]}
+    )
+    text = report.render_report(rules.compare_point(rows, B), rows)
+    (line,) = [row for row in text.splitlines() if f"| {score} |" in row]
+    assert "| -4529 (differs by 1.0e-05) | -4529 |" in line
+
+
+def test_a_flag_whose_ranges_print_differently_states_no_difference() -> None:
+    rows = regressed_rows()
+    assert "differs by" not in report.render_report(rules.compare_point(rows, B), rows)

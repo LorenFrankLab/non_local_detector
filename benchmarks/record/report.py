@@ -157,6 +157,14 @@ def _flag_table(flags: Sequence[rules.Flag], point_column: bool = False) -> list
                 if f.floor is not None
                 else _range_text(f.measurement, f.baseline_range)
             )
+            if this == baseline and f.target_range and f.baseline_range:
+                # The gap between the ranges is smaller than the printed digits.
+                gap = max(
+                    f.target_range[0] - f.baseline_range[1],
+                    f.baseline_range[0] - f.target_range[1],
+                )
+                unit = MIB if f.measurement.endswith("_bytes") else 1
+                this += f" (differs by {gap / unit:.1e})"
         at = f"| {rules.short(f.commit)} " if point_column else ""
         lines.append(
             f"| {f.case} {at}| {f.measurement}{_unit(f.measurement)} | {f.direction} "
