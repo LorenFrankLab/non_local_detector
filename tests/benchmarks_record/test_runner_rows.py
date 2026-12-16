@@ -54,7 +54,8 @@ def test_one_runner_point_against_an_identical_one_raises_nothing(
     assert comparison.cases == [CASE]
     assert comparison.previous_by_case == {CASE: FIRST}
     assert comparison.flags == []
-    assert comparison.not_compared == []
+    # The outputs were saved, but no movement rows were written for them.
+    assert [n.kind for n in comparison.not_compared] == ["no_movement"]
     assert comparison.notes == []
     assert comparison.failed_rows == []
     assert comparison.unplaced_rows == []

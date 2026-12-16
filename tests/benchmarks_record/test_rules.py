@@ -783,3 +783,41 @@ def test_a_truncated_line_names_its_file_and_line() -> None:
     text = '{"a": 1}\n\n{"a": 2, "b"\n'
     with pytest.raises(ValueError, match=r"rows/x\.jsonl, line 3"):
         rules.parse_jsonl(text, "rows/x.jsonl")
+
+
+def saving(commit: str, **fields: Any) -> list[dict[str, Any]]:
+    """Two ok repetitions that saved their decode."""
+    return point(commit, {"fit_first_s": [1.0, 1.0]}, saved_output="r.npz", **fields)
+
+
+def test_outputs_saved_but_never_compared_are_listed() -> None:
+    rows = saving(A) + saving(B)
+    (note,) = rules.compare_point(rows, B, reference_commit=A).not_compared
+    assert (note.kind, note.against_role, note.against_commit) == (
+        "no_movement",
+        "previous",
+        A,
+    )
+    rows.append(make_movement(B, A, "previous", 0.0, 0.0))
+    assert rules.compare_point(rows, B).not_compared == []
+
+
+def test_missing_movement_against_a_separate_reference_is_listed() -> None:
+    rows = [
+        *saving(A),
+        *saving(B),
+        *saving(C),
+        make_movement(C, B, "previous", 0.0, 0.0),
+    ]
+    (note,) = rules.compare_point(rows, C, reference_commit=A).not_compared
+    assert (note.kind, note.against_role, note.against_commit) == (
+        "no_movement",
+        "reference",
+        A,
+    )
+
+
+def test_a_refused_comparison_is_not_also_listed_as_missing_movement() -> None:
+    rows = saving(A, jax="0.8.0") + saving(B)
+    comparison = rules.compare_point(rows, B, reference_commit=A)
+    assert [n.kind for n in comparison.not_compared] == ["refused"]
