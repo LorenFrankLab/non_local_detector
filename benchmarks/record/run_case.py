@@ -273,6 +273,8 @@ def configure_process(case: cases.Case) -> str | None:
         return f"case runs on cpu but JAX_PLATFORMS={os.environ['JAX_PLATFORMS']}"
     # The GPUs are shared: by default JAX would reserve most of a card.
     os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
+    # The case, not the caller's environment, sets the precision.
+    os.environ["JAX_ENABLE_X64"] = "1" if case.x64 else "0"
     if case.cpu_cores is not None and hasattr(os, "sched_getaffinity"):
         n_cores = len(os.sched_getaffinity(0))
         if n_cores != case.cpu_cores:
@@ -779,10 +781,11 @@ def _commit_date(text: str) -> str:
     """Return ``text`` if it is an ISO time with an offset, else refuse it.
 
     Readers order points by this time, so a value they cannot parse would
-    break every comparison later.
+    break every comparison later. Newer git prints a UTC time with "Z",
+    which ``fromisoformat`` reads only from Python 3.11.
     """
     try:
-        offset = dt.datetime.fromisoformat(text).utcoffset()
+        offset = dt.datetime.fromisoformat(text.replace("Z", "+00:00")).utcoffset()
     except ValueError:
         offset = None
     if offset is None:

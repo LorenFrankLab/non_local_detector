@@ -12,7 +12,9 @@ more entry in ``CASES``.
 
 The list is a spine (every likelihood algorithm once, as a non-local detector
 on a GPU, 1-D track, dense prediction, no EM) and variations of one
-sorted-spikes and one clusterless algorithm along one axis at a time. Two
+sorted-spikes and one clusterless algorithm along one axis at a time, plus
+float64 twins of those two algorithms as detectors and as decoders, and EM
+with the probe mixture. Two
 small simulated cases run on a laptop CPU for testing the runner; they are
 not part of the record (``in_record=False``).
 """
@@ -70,6 +72,9 @@ class Case:
     em_iterations : int or None
         Run ``estimate_parameters`` with this ``max_iter`` and its other
         options at their defaults before predicting; None runs no EM.
+    x64 : bool
+        Run with JAX's 64-bit types (``JAX_ENABLE_X64``); False runs in
+        JAX's default 32-bit types.
     in_record : bool
         False for cases that test the runner and never enter the record.
     """
@@ -87,6 +92,7 @@ class Case:
     n_chunks: int = 1
     inference: str = "dense"
     em_iterations: int | None = None
+    x64: bool = False
     in_record: bool = True
 
 
@@ -183,11 +189,27 @@ _SPINE = [
     _spine("clusterless_probe_mixture", "rs58_probe", RS58_PROBE, 2.0),
 ]
 _BY_NAME = {case.name: case for case in _SPINE}
+_VARIED = [
+    *_variations(_BY_NAME["spine/sorted_spikes_kde"], "SortedSpikesDecoder"),
+    *_variations(_BY_NAME["spine/clusterless_kde"], "ClusterlessDecoder"),
+]
+_BY_NAME.update((case.name, case) for case in _VARIED)
 
 CASES: tuple[Case, ...] = (
     *_SPINE,
-    *_variations(_BY_NAME["spine/sorted_spikes_kde"], "SortedSpikesDecoder"),
-    *_variations(_BY_NAME["spine/clusterless_kde"], "ClusterlessDecoder"),
+    *_VARIED,
+    *(
+        dataclasses.replace(
+            _BY_NAME[f"{group}/{algorithm}"], name=f"{twin}/{algorithm}", x64=True
+        )
+        for group, twin in (("spine", "float64"), ("decoder", "decoder_float64"))
+        for algorithm in ("sorted_spikes_kde", "clusterless_kde")
+    ),
+    dataclasses.replace(
+        _BY_NAME["spine/clusterless_probe_mixture"],
+        name="em/clusterless_probe_mixture",
+        em_iterations=3,
+    ),
     Case(
         name="simulated/sorted_spikes_kde",
         model_class="NonLocalSortedSpikesDetector",

@@ -56,7 +56,9 @@ names.
 
 `benchmarks/record/` measures a fixed list of cases, so results can be
 compared across commits: the package's models and likelihoods on three real
-recordings, plus variations (CPU, 2-D, chunked, compact, EM, decoder).
+recordings, plus variations of the two KDE algorithms (CPU, 2-D, chunked,
+compact, EM, decoder, and float64 detectors and decoders) and EM with the
+probe mixture.
 `record/run_case.py` measures one case once and writes one JSON row to
 `<output>/<plain|instrumented>-r<repetition>.json`; a plain run also saves the
 decode's state probabilities and sampled posterior rows next to it (`.npz`).
@@ -135,6 +137,53 @@ uv run python benchmarks/record/run_case.py --instrumented \
   Adding a `Case` field with a default leaves every key alone; changing a
   default changes what cases run without changing their keys, so raise
   `METHOD_VERSION` in `record/run_case.py` with it.
+
+### Recording a point
+
+A point is every case of the record measured for one commit: three plain
+processes and one instrumented process per case. `record/queue_runner.sh` runs
+one point on the measuring host (breeze). Start it in tmux and leave it:
+
+```bash
+tmux new -d -s nld_record_main 'bash /cumulus/edeno/nld-benchmark-record/tools/benchmarks/record/queue_runner.sh main'
+REF_KIND=main REF_NAME=main bash .../queue_runner.sh <sha> main_<sha7>   # a past main commit
+```
+
+- The commit is resolved once, at the first start, and kept; main moving
+  later does not change the point. Killed and started again with the same
+  arguments, the runner resumes: a process is done when its row file exists,
+  and a process that failed or timed out leaves an error row, so it is not
+  run again under that name. A finished run name is refused; give each run
+  its own name. A new name runs the failed processes of its cases again (all
+  cases, or those in `CASES`) and keeps the ok rows.
+- Each commit is measured from its own `git archive` of `src/` under
+  `trees/<sha>`, with the record's own venv and the case code from `tools/`.
+  `finish_point.py` refuses a row that imported the package from anywhere else.
+- GPUs are shared with other queues on the host: a GPU is taken only when it
+  has been idle for 60 s, under the same locks, `MAX_GPUS` cap and `PAUSE`
+  file as those queues. A process during which someone else's job appears
+  on its GPU is set aside and run again in a later pass.
+- At the end, `record/finish_point.py` writes `rows/<date>_<sha7>.jsonl`
+  (the rows, plus the output movement against the previous point and the
+  reference, from `record/movement.py`), the point's report and `LATEST.md`,
+  and commits them in the record clone. The measuring host cannot push;
+  `record/push_loop.sh`, in tmux on zephyr, pushes the record branch, and
+  only that branch, whenever the clone is ahead.
+
+To find which merge moved one case between two points, `record/follow_up.py
+--case <name> --measurement <measurement> --between <earlier> <later>`
+bisects the first-parent commits between them. At each midpoint it records
+that case only, then compares the midpoint with the earlier point under the
+same rules as the reports. Each midpoint is a full run of one case, so run it
+in tmux on the measuring host (the command is in its docstring).
+
+The timer is `record/start_if_main_moved.py` run weekly from a tmux loop
+(the command is in its docstring). It starts a run of `main` only when `main`
+has moved since the record's newest `main` point. It is off unless that loop
+is running.
+
+The directory layout and the current runs are described in
+`/cumulus/edeno/nld-benchmark-record/README.md` and `STATUS.md`.
 
 ### Reading the benchmark record
 
