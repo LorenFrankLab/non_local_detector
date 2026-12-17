@@ -1394,9 +1394,11 @@ def _smoother_scan(
     ratio's errors then cancel the ones the filter made, while a prediction
     recomputed from the filtered row rounds differently, and where the
     discrete states rarely switch each state's difference multiplies over
-    the rows (two dense states that never switched, 4,096 rows on CPU: a
-    smoothed state probability 4.5e-3 from the filtered one, against 3e-7
-    with the filter's predictions).
+    the rows (two states that never switch, each a dense random walk over
+    1,000 bins with a standard deviation of 300 bins, constant likelihoods,
+    4,096 float32 rows on CPU: a state's smoothed probability moved 5.5e-5
+    from its filtered one when the scan recomputed each prediction, and
+    1.2e-7 with the filter's predictions).
 
     Parameters
     ----------

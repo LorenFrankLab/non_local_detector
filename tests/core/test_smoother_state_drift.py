@@ -33,9 +33,10 @@ N_TIME = 8_192
 N_BINS = 2 * BINS_PER_STATE
 STATE_IND = np.repeat([0, 1], BINS_PER_STATE)
 # Dividing by the filter's predictions kept a state's float32 smoothed
-# probability within 2.3e-6 of the filtered one over these rows (CPU);
-# recomputed predictions moved it by up to 4.5e-3 (dense matrix, one row at a
-# time) and 5e-5 (structured operator, a block of rows at a time).
+# probability within 2.3e-6 of the filtered one over these rows (CPU). A
+# smoother that recomputed each prediction in its scan moved it by 5.5e-5
+# (wide random walk) and 2.7e-5 (narrow) over 4,096 rows: see
+# ``test_filter_predictions_cancel_what_recomputed_ones_drift``.
 ATOL = 1e-5
 
 
@@ -49,6 +50,8 @@ def _stay_block(kind: str, n_bins: int = BINS_PER_STATE) -> np.ndarray:
     """A state's spatial transition within itself (float64)."""
     if kind == "uniform":
         return np.full((n_bins, n_bins), 1 / n_bins)
+    if kind == "narrow_random_walk":
+        return _random_walk(n_bins, 3.0)
     return _random_walk(n_bins, 0.3 * n_bins)
 
 
@@ -197,9 +200,7 @@ def test_checkpointed_absorbing_state_keeps_the_most_probable_state(tmp_path, fu
     the rest (0.49797, the stationary share of its switching with state 2),
     so it is the most probable state at every row, by 9.7e-4: a drift of the
     absorbing state's smoothed probability past that changes the decoded
-    state. Smoothed with recomputed predictions a block of rows at a time,
-    it drifted by 2.1e-2 over 8,192 rows on CPU and 7.3e-3 over 32,768 on
-    an A100, and the decoded state was wrong in most rows.
+    state.
     """
     sizes = ABSORBING_SIZES
     state_ind = np.repeat(np.arange(3), sizes)
@@ -236,6 +237,74 @@ def test_checkpointed_absorbing_state_keeps_the_most_probable_state(tmp_path, fu
         smoothed, np.broadcast_to(state_mass, smoothed.shape), rtol=0, atol=1e-4
     )
     assert np.all(smoothed.argmax(axis=1) == 1)
+
+
+RECOMPUTE_TIME = 4_096
+
+
+def _recomputing_smoother(operator, filtered):
+    """The smoother as it was before it took the filter's predictions.
+
+    Each step divides by ``operator.forward`` of the filtered row before,
+    computed in the scan; on CPU this reproduces the previous smoother's
+    drift exactly (5.5e-5 and 2.7e-5 for the cases below).
+    """
+
+    def step(following, current):
+        predicted = operator.forward(current, None)
+        smoothed = current * operator.backward(
+            core._divide_safe(following, predicted), None
+        )
+        smoothed = smoothed / smoothed.sum()
+        return smoothed, smoothed
+
+    _, rows = jax.lax.scan(step, filtered[-1], filtered[:-1], reverse=True)
+    return jnp.concatenate([rows, filtered[-1:]])
+
+
+@pytest.mark.parametrize("kind", ["random_walk", "narrow_random_walk"])
+def test_filter_predictions_cancel_what_recomputed_ones_drift(kind):
+    """Dense random-walk blocks whose recomputed predictions drift.
+
+    The scan the checkpointed driver runs keeps a never-switching state's
+    smoothed probability within ``ATOL`` of its filtered one (measured, CPU:
+    1.2e-7 wide, 6.7e-7 narrow); recomputing each prediction in the scan
+    moved it by 5.5e-5 and 2.7e-5 (checked here on CPU, whose rounding the
+    figures are for).
+    """
+    operator = _two_states(kind, fused=False)
+    (_, predicted_next), (filtered, predicted, _) = jax.jit(
+        lambda initial, log_likelihoods: core._filter_scan(
+            initial, 0.0, log_likelihoods, None, operator, keep_rows=True
+        )
+    )(jnp.asarray(_initial()), jnp.zeros((RECOMPUTE_TIME, N_BINS), jnp.float32))
+    _, smoothed = jax.jit(
+        lambda filtered, predicted, predicted_next: core._smoother_scan(
+            filtered,
+            predicted,
+            None,
+            operator,
+            filtered[-1],
+            predicted_next,
+            jnp.arange(RECOMPUTE_TIME),
+            RECOMPUTE_TIME,
+        )
+    )(filtered, predicted, predicted_next)
+
+    def state_zero(rows):
+        return np.asarray(rows, np.float64)[:, :BINS_PER_STATE].sum(axis=1)
+
+    _assert_state_keeps_filtered_probability(
+        state_zero(smoothed)[:, None],
+        state_zero(filtered)[:, None],
+        n_time=RECOMPUTE_TIME,
+    )
+    if jax.default_backend() == "cpu":
+        recomputed = jax.jit(lambda rows: _recomputing_smoother(operator, rows))(
+            filtered
+        )
+        drift = np.abs(state_zero(recomputed) - state_zero(filtered)).max()
+        assert drift > ATOL
 
 
 @_register_operator
