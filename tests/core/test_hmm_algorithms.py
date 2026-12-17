@@ -405,13 +405,15 @@ class TestSmootherRatioRange:
             np.testing.assert_allclose(scaled_pairs, pairs, rtol=1e-6, atol=0)
             np.testing.assert_allclose(scaled_pairs.sum(axis=(1, 2)), 1.0, atol=1e-6)
 
+    @pytest.mark.parametrize("blocks", [False, True], ids=["dense", "blocks"])
     @pytest.mark.parametrize("n_rows", [3, 2 * block + 5], ids=lambda n: f"{n}-rows")
-    def test_subnormal_prediction_does_not_turn_the_smoother_nan(self, n_rows):
+    def test_subnormal_prediction_does_not_turn_the_smoother_nan(self, n_rows, blocks):
         """A later row in a bin predicted at 2**-140 gives a ratio of 2**140.
 
         CPU backends flush subnormal values to zero, which hides the overflow
         (and drops the bin's mass); GPUs keep them, and the overflowed ratio
-        turned every earlier smoothed row into NaN.
+        turned every earlier smoothed row into NaN. With a structured
+        operator the rows are predicted a block at a time.
         """
         if jax.default_backend() == "cpu":
             pytest.skip("CPU flushes subnormal predictions to zero")
@@ -420,7 +422,27 @@ class TestSmootherRatioRange:
         filtered = np.tile(np.array([1.0, 0.0], np.float32), (n_rows, 1))
         filtered[-1] = [0.0, 1.0]
 
-        smoothed = np.asarray(smoother(transition, filtered))
+        if blocks:
+            operator = BlockTransitionOperator(
+                tuple(
+                    tuple(DenseBlock(transition[i : i + 1, j : j + 1]) for j in (0, 1))
+                    for i in (0, 1)
+                ),
+                (1, 1),
+            )
+            assert operator.vmappable_forward
+            smoothed = np.asarray(
+                core_module._smoother_scan(
+                    filtered,
+                    None,
+                    operator,
+                    filtered[-1],
+                    np.arange(n_rows),
+                    n_rows,
+                )[1]
+            )
+        else:
+            smoothed = np.asarray(smoother(transition, filtered))
 
         assert np.all(np.isfinite(smoothed))
         # Only state 0 is possible before the last row, so it gets all the mass.
