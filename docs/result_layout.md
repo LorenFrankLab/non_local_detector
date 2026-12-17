@@ -109,8 +109,8 @@ store at `result_path`; one read larger than `max_read_bytes` raises an error.
 | `non_local_detector_version` | str | All | Version that made the result |
 | `em_transition_representation` | str | `estimate_parameters` | `"dense"` or `"structured"` EM |
 | `em_objectives`, `em_previous_objectives` | float64 array | `estimate_parameters` | The objectives EM's convergence checks compare (see `estimate_parameters`) |
-| `em_n_chunks` | int | In-memory dense EM | Chunks of the dense E-step held in memory (dense EM without a `result_path`) |
-| `em_chunk_size`, `em_replay_cache_bytes` | int | Checkpointed EM | Checkpoint chunk rows and replay cache of the E-step (structured EM, and dense EM with a `result_path`) |
+| `em_n_chunks` | int | In-memory dense EM | Chunks of the dense E-step held in memory (dense EM without `chunk_size`, `result_path` or `replay_cache_bytes`) |
+| `em_chunk_size`, `em_replay_cache_bytes` | int | Checkpointed EM | Checkpoint chunk rows and replay cache of the E-step (structured EM, and dense EM given `chunk_size`, `result_path` or `replay_cache_bytes`) |
 | `inference_mode`, `output_mode` | str | Checkpointed | `"checkpointed"`; `"compact"` or `"spatial"` |
 | `conditioning` | str | Checkpointed | How selected rows are conditioned: `"whole_recording"` |
 | `whole_recording_conditioning` | bool | Checkpointed | True: selected rows are conditioned on the whole recording |

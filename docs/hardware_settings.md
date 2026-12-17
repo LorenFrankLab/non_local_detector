@@ -52,7 +52,8 @@ Set these environment variables before starting Python:
 ## Decoding
 
 Fit with `transition_representation="structured"` and predict with
-`inference_mode="checkpointed"`, which a `result_path` selects by itself (see
+`inference_mode="checkpointed"`, which a `result_path` (or any other option
+only checkpointed prediction honors, such as `chunk_size`) selects by itself (see
 [performance_prediction.md](performance_prediction.md) and
 [Writing results to disk](#writing-results-to-disk)). The workspace on the
 device then depends on `chunk_size` and the grid, not on recording length, but
@@ -127,9 +128,10 @@ so its memory grows with the session. In a 180 cm open field at 2 cm each
 float32 array takes about 2 GB per minute of recording; at 4 cm, about 0.5 GB.
 A linearized track has far fewer state bins (514 for the track below), about
 0.06 GB per minute. When its arrays are unlikely to fit, it warns before it
-starts. `n_chunks` splits its filter and smoother into row chunks. With a
-`result_path`, dense EM instead runs every E-step on the checkpointed driver
-with its dense transition matrix, and writes its outputs to the store (see
+starts. `n_chunks` splits its filter and smoother into row chunks. With
+`chunk_size`, `result_path` or `replay_cache_bytes`, dense EM instead runs
+every E-step on the checkpointed driver with its dense transition matrix; a
+`result_path` also writes its outputs to the store (see
 [Writing results to disk](#writing-results-to-disk)).
 
 **Structured EM** runs every E-step on the checkpointed driver: the recording

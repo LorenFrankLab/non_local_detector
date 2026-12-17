@@ -227,8 +227,8 @@ grow with recording length (1.3 GiB for 23.6 min on a 2 cm 2-D grid), but the
 rows it keeps for reuse, up to two sets of time bins × state bins per E-step,
 go on the device while it has room (18.3 GiB on that recording with the
 encoding model fixed; `replay_cache_bytes=0` keeps none). Its host memory still holds the returned posterior unless `result_path`
-is given (dense EM given a `result_path` runs on the checkpointed driver too,
-with its dense transition matrix), and the clusterless KDE likelihood's cost grows faster than the
+is given (dense EM given `chunk_size`, a `result_path` or `replay_cache_bytes`
+runs on the checkpointed driver too, with its dense transition matrix), and the clusterless KDE likelihood's cost grows faster than the
 recording during EM. Viterbi stays dense and is not suitable for full-hour
 spatial workloads.
 [hardware_settings.md](hardware_settings.md#parameter-estimation-em) lists

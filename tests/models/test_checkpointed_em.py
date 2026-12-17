@@ -337,13 +337,26 @@ def test_auto_em_with_row_chunks_runs_dense_em():
         )
 
 
-def test_dense_em_rejects_checkpoint_chunks():
-    """chunk_size must not silently run unbounded dense EM."""
+@pytest.mark.parametrize(
+    "options",
+    [{"chunk_size": 29}, {"replay_cache_bytes": 0}],
+    ids=["chunk_size", "replay_cache_bytes"],
+)
+def test_dense_em_with_a_checkpoint_option_runs_in_checkpoint_chunks(
+    options, dense_fit
+):
+    """chunk_size or replay_cache_bytes, options of the checkpointed driver,
+    run dense EM there, held in memory, and the fit matches dense EM in
+    whole-recording rows."""
     model, data = _recording("sorted")
-    with pytest.raises(ValidationError, match="structured"):
-        model.estimate_parameters(
-            **data, max_iter=1, chunk_size=50, transition_representation="dense"
-        )
+    fitted = _fit(model, data, transition_representation="dense", **options)
+    assert not _uses_operator(model)
+    results = fitted[0]
+    assert results.attrs["em_transition_representation"] == "dense"
+    for name, value in options.items():
+        assert results.attrs[f"em_{name}"] == value
+    assert "em_n_chunks" not in results.attrs
+    _assert_same_fit(fitted, dense_fit("sorted"))
 
 
 def _track_recording():
@@ -415,7 +428,7 @@ def test_checkpointed_em_other_models(case):
 @pytest.mark.parametrize(
     "options",
     [
-        {"chunk_size": 50, "transition_representation": "dense"},
+        {"n_chunks": 4, "chunk_size": 50, "transition_representation": "dense"},
         {"n_chunks": 4, "transition_representation": "structured"},
         {"chunk_size": 0, "transition_representation": "structured"},
         {"replay_cache_bytes": -1, "transition_representation": "structured"},
@@ -830,17 +843,6 @@ def test_structured_em_row_placement_does_not_change_results(
         np.testing.assert_array_equal(fitted[name], value)
 
 
-def test_dense_em_rejects_a_replay_cache():
-    model, data = _recording("sorted")
-    with pytest.raises(ValidationError, match="replay_cache_bytes"):
-        model.estimate_parameters(
-            **data,
-            max_iter=1,
-            replay_cache_bytes=2**20,
-            transition_representation="dense",
-        )
-
-
 def _uses_operator(model):
     return model.state_space_.transition_operator is not None
 
@@ -1174,8 +1176,9 @@ def _with_opaque_random_walks(model):
 
 def test_auto_em_falls_back_to_dense_for_transitions_without_an_operator(tmp_path):
     """A transition "auto" cannot build in bounded form runs dense EM, as the
-    dense constructor accepts it, in checkpoint chunks when a result_path
-    asks for a store; asking for structured EM still fails."""
+    dense constructor accepts it, in checkpoint chunks when a checkpoint
+    option (a result_path, or chunk_size) asks for them; asking for
+    structured EM still fails."""
     from non_local_detector.transition_operators import UnsupportedTransitionError
 
     model, data = _recording("sorted")
@@ -1199,7 +1202,18 @@ def test_auto_em_falls_back_to_dense_for_transitions_without_an_operator(tmp_pat
             stored[name].values, results[name].values, rtol=1e-5, atol=1e-6
         )
     model, data = _recording("sorted")
+    chunked = _with_opaque_random_walks(model).estimate_parameters(
+        **data, max_iter=1, transition_representation="auto", chunk_size=50
+    )
+    assert chunked.attrs["em_transition_representation"] == "dense"
+    assert chunked.attrs["em_chunk_size"] == 50
+    assert not _uses_operator(model)
+    for name in results.data_vars:
+        np.testing.assert_allclose(
+            chunked[name].values, results[name].values, rtol=1e-5, atol=1e-6
+        )
+    model, data = _recording("sorted")
     with pytest.raises(UnsupportedTransitionError):
         _with_opaque_random_walks(model).estimate_parameters(
-            **data, max_iter=1, transition_representation="auto", chunk_size=50
+            **data, max_iter=1, transition_representation="structured"
         )

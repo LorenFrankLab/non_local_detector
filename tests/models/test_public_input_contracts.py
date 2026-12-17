@@ -260,6 +260,34 @@ def test_inference_argument_conflicts_raise_validation_error(arguments, message)
         _validate_inference_arguments(**settings)
 
 
+@pytest.mark.parametrize(
+    ("option", "mode"),
+    [
+        ({}, "dense"),
+        ({"output_mode": "compact"}, "checkpointed"),
+        ({"chunk_size": 10}, "checkpointed"),
+        ({"result_path": "store"}, "checkpointed"),
+        ({"checkpoint_dir": "checkpoints"}, "checkpointed"),
+        ({"selected_intervals": np.array([[0.0, 1.0]])}, "checkpointed"),
+        ({"replay_cache_bytes": 0}, "checkpointed"),
+    ],
+)
+def test_an_option_of_checkpointed_prediction_selects_it(option, mode):
+    """inference_mode=None runs checkpointed prediction when given an option
+    only it honors, and dense prediction otherwise."""
+    settings = {
+        "inference_mode": None,
+        "output_mode": "spatial",
+        "cache_likelihood": False,
+        "n_chunks": 1,
+        "chunk_size": None,
+        "result_path": None,
+        "checkpoint_dir": None,
+        "selected_intervals": None,
+    } | option
+    assert _validate_inference_arguments(**settings) == mode
+
+
 def test_direct_log_likelihood_accepts_list_position(fitted_local):
     detector, time, position = fitted_local
     _, _, spike_times = toy_recording()
