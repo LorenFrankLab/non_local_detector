@@ -311,7 +311,9 @@ def _variables_beyond_read_budget(results: xr.Dataset) -> dict[str, int]:
 
     A checkpointed result (one with ``_native_metadata``) reads its spatial
     variables from its result store at most ``max_read_bytes`` at a time.
-    Results read lazily from a netCDF file have no such limit.
+    Results read lazily from a netCDF file have no such limit. Coordinates
+    are in memory (the result store holds data variables only), though
+    xarray reports an index as not.
 
     Returns
     -------
@@ -326,14 +328,16 @@ def _variables_beyond_read_budget(results: xr.Dataset) -> dict[str, int]:
     # reading it; a test checks that this private property still answers
     # (and an xarray without it leaves the error to the read itself).
     return {
-        str(name): variable.nbytes
-        for name, variable in results.variables.items()
-        if not getattr(variable, "_in_memory", True) and variable.nbytes > budget
+        str(name): array.nbytes
+        for name, array in results.data_vars.items()
+        if not getattr(array.variable, "_in_memory", True) and array.nbytes > budget
     }
 
 
 def _block_rows(variable: xr.Variable, budget: int) -> int:
     """Rows along the first dimension that ``budget`` bytes hold; 0 if none."""
+    if not variable.ndim:
+        return 0
     return budget // (variable.nbytes // variable.shape[0])
 
 
@@ -370,7 +374,9 @@ def _require_writable_in_blocks(results: xr.Dataset, too_large: dict[str, int]) 
             "in memory.",
         ) from None
     rows_too_large = [
-        name for name in too_large if not _block_rows(results.variables[name], budget)
+        name
+        for name in too_large
+        if not _block_rows(results.data_vars[name].variable, budget)
     ]
     if rows_too_large:
         raise ValidationError(
@@ -379,14 +385,26 @@ def _require_writable_in_blocks(results: xr.Dataset, too_large: dict[str, int]) 
         )
 
 
+def _encoded_rows(
+    store: "xr.backends.NetCDF4DataStore", name: str, variable: xr.Variable, rows: slice
+) -> xr.Variable:
+    """Rows of ``variable`` along its first dimension, as ``store`` writes them."""
+    cf_encoded = xr.conventions.encode_cf_variable(
+        variable.isel({variable.dims[0]: rows}), name=name
+    )
+    return store.encode_variable(cf_encoded, name=name)  # type: ignore[no-any-return,no-untyped-call]  # untyped in xarray
+
+
 def _write_in_blocks(
     path: Path, dataset: xr.Dataset, names: Sequence[str], budget: int
 ) -> None:
     """Add variables to a netCDF4 file, reading at most ``budget`` bytes at a time.
 
-    Each variable is written as xarray writes it (``_FillValue`` NaN for
-    floating point, its coordinates named in a ``coordinates`` attribute),
-    in blocks of rows along its first dimension.
+    Each variable is written as xarray writes it whole, in blocks of rows
+    along its first dimension: xarray's netCDF4 store creates it from its
+    CF encoding (storage dtype, fill value, compression, chunking and
+    attributes, with its coordinates named in a ``coordinates``
+    attribute), and each block is encoded the same way before it is written.
 
     Parameters
     ----------
@@ -395,36 +413,42 @@ def _write_in_blocks(
     dataset : xr.Dataset
         The results as they are saved.
     names : sequence of str
-        Lazily read variables of ``dataset`` that the file does not hold yet.
+        Lazily read data variables of ``dataset`` that the file does not
+        hold yet.
     budget : int
         Largest read, in bytes; at least one row of each variable.
     """
-    import netCDF4
-
     # xarray names the coordinates of each variable in its attributes, and
     # in the file's the coordinates that no variable has the dimensions of.
     encoded, attributes = encode_dataset_coordinates(dataset)
-    with netCDF4.Dataset(path, mode="a") as file:
+    store = xr.backends.NetCDF4DataStore.open(path, mode="a")  # type: ignore[no-untyped-call]  # untyped in xarray
+    try:
+        file = store.ds
         if "coordinates" in attributes:
             file.setncattr("coordinates", attributes["coordinates"])
         elif "coordinates" in file.ncattrs():
             file.delncattr("coordinates")
         for name in names:
             variable = encoded[name]
-            for dimension, size in variable.sizes.items():
-                if dimension not in file.dimensions:
-                    file.createDimension(dimension, size)
-            target = file.createVariable(
-                name,
-                variable.dtype,
-                variable.dims,
-                fill_value=np.nan if variable.dtype.kind == "f" else None,
+            for dim, size in variable.sizes.items():
+                if dim not in file.dimensions:
+                    file.createDimension(dim, size)
+            # The file's variable takes its form from one encoded row; its
+            # full shape costs no memory.
+            first = _encoded_rows(store, name, variable, slice(0, 1))
+            template = xr.Variable(
+                first.dims,
+                np.broadcast_to(np.zeros((), first.dtype), variable.shape),
+                attrs=first.attrs,
+                encoding=first.encoding,
             )
-            target.setncatts(variable.attrs)
+            target, _ = store.prepare_variable(name, template)
             rows = _block_rows(variable, budget)
             for start in range(0, variable.shape[0], rows):
                 block = slice(start, start + rows)
-                target[block] = variable.isel({variable.dims[0]: block}).values
+                target[block] = _encoded_rows(store, name, variable, block).values
+    finally:
+        store.close()
 
 
 class _PersistenceMixin:

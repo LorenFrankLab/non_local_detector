@@ -53,7 +53,8 @@ def _file_layout(path) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("deferred", "rows"), [("every variable", 3), ("state_bins variables", 7)]
+    ("deferred", "rows"),
+    [("every variable", 1), ("every variable", 3), ("state_bins variables", 7)],
 )
 def test_a_result_beyond_the_read_budget_is_saved_in_blocks(
     stored, tmp_path, deferred, rows
@@ -61,7 +62,8 @@ def test_a_result_beyond_the_read_budget_is_saved_in_blocks(
     """The budget holds a few rows of the posterior, whose 100 rows are
     written in blocks of them; the state probabilities, four values a row,
     are written in blocks under the smaller budget and whole under the
-    larger."""
+    larger. A budget of one row holds less than the state-bin index, which
+    is in memory and written whole."""
     model, store = stored
     whole = model.load_results(store)
     budget = rows * _row_bytes(whole, "acausal_posterior")
@@ -100,6 +102,34 @@ def test_a_result_beyond_the_read_budget_is_saved_in_blocks(
         "store",
         "whole.nc",
     ]
+
+
+def test_a_save_in_blocks_keeps_each_variable_encoding(stored, tmp_path):
+    """A variable's ``encoding`` (compression, storage dtype, fill value)
+    gives the file a save of the whole variable writes."""
+    model, store = stored
+    whole = model.load_results(store)
+    lazy = model.load_results(
+        store, max_read_bytes=3 * _row_bytes(whole, "acausal_posterior")
+    )
+    encoding = {"zlib": True, "complevel": 4, "dtype": "float32", "_FillValue": -1.0}
+    for results in (whole, lazy):
+        results["acausal_posterior"].encoding.update(encoding)
+
+    model.save_results(lazy, tmp_path / "blocks.nc")
+    model.save_results(whole, tmp_path / "whole.nc")
+
+    layout = _file_layout(tmp_path / "blocks.nc")
+    dtype, _, _, filters, attributes = layout["variables"]["acausal_posterior"]
+    assert dtype == np.float32
+    assert filters["zlib"]
+    assert attributes["_FillValue"] == repr(np.float32(-1.0))
+    assert layout == _file_layout(tmp_path / "whole.nc")
+    with (
+        xr.open_dataset(tmp_path / "blocks.nc") as blocks,
+        xr.open_dataset(tmp_path / "whole.nc") as reference,
+    ):
+        xr.testing.assert_identical(blocks, reference)
 
 
 def _assert_refused(model, lazy, tmp_path, match):
