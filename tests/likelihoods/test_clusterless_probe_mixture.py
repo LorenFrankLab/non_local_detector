@@ -1319,6 +1319,57 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     np.testing.assert_allclose(mass, expected_mass, rtol=1e-12)
 
 
+def test_cell_count_matrix_joins_device_counts_on_the_device():
+    """Every electrode's position-cell counts, without its padding components,
+    joined one row per rate map: device counts give the host counts' float64
+    matrix, joined on their device without a read-back. The electrodes'
+    padded widths differ, as electrodes of different batches' may."""
+    import types
+
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _ElectrodeStatistics,
+        _EMRun,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(23)
+    n_cells = 11
+    n_components = (5, 8, 3)
+    host_counts = [rng.uniform(0.0, 3.0, (n_cells, n)) for n in (6, 8, 4)]
+    for counts, n in zip(host_counts, n_components, strict=True):
+        counts[:, n:] = -1.0  # the padding; zero from an E-step, -1 to be seen
+    run = types.SimpleNamespace(
+        _templates=[types.SimpleNamespace(n_components=n) for n in n_components]
+    )
+
+    def count_matrix(counts):
+        statistics = [
+            _ElectrodeStatistics(
+                cell_counts=c, mass=None, moments=None, responsibilities=None
+            )
+            for c in counts
+        ]
+        return _EMRun._cell_count_matrix(run, statistics)
+
+    expected = np.concatenate(
+        [c[:, :n].T for c, n in zip(host_counts, n_components, strict=True)]
+    )
+    host = count_matrix(host_counts)
+    with _float64_context():
+        device_counts = [jnp.asarray(c) for c in host_counts]
+    with jax.transfer_guard_device_to_host("disallow"):
+        device = count_matrix(device_counts)
+
+    assert isinstance(host, np.ndarray)
+    np.testing.assert_array_equal(host, expected)
+    assert isinstance(device, jax.Array)
+    assert device.dtype == jnp.float64
+    assert device.devices() == device_counts[0].devices()
+    np.testing.assert_array_equal(np.asarray(device), expected)
+
+
 def _small_probe_mixture(
     *,
     use_geometry=True,
@@ -1713,6 +1764,47 @@ def test_local_support_projection_densities_match_the_exact_gaussians():
     woodbury_error = np.max(np.abs(woodbury - exact))
     assert woodbury_error < 1e-2
     assert np.max(np.abs(projected - exact)) <= 1.5 * woodbury_error
+
+
+@pytest.mark.parametrize("noise_variance", [1.0, 1e36])
+def test_local_support_projection_densities_survive_a_mark_whose_square_overflows(
+    noise_variance,
+):
+    """A finite mark of 2e19 squares to inf in float32. The component whose
+    support holds that channel, with its mean there, keeps its density (the
+    channel is not outside its support), and the component that scores the
+    channel as background gets the Woodbury form's density: none with unit
+    noise, and a finite one when the noise is as large as the mark."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _full_rank_log_density,
+        _full_rank_projection,
+        _woodbury_log_density,
+    )
+
+    large = 2e19
+    features = jnp.asarray([[large, 0.0], [0.0, 0.0]], jnp.float32)
+    # Component k's support is channel k.
+    parameters = {
+        "means": jnp.asarray([[large], [0.0]], jnp.float32),
+        "basis": jnp.ones((2, 1, 1), jnp.float32),
+        "basis_variances": jnp.ones((2, 1), jnp.float32),
+        "support_indices": jnp.asarray([[0], [1]]),
+        "support_mask": jnp.ones((2, 1), dtype=bool),
+        "noise_variance": jnp.full(2, noise_variance, jnp.float32),
+        "background_mean": jnp.zeros(2, jnp.float32),
+    }
+    projection = _full_rank_projection(
+        **parameters, pivot=jnp.zeros(2, jnp.float32), all_full_support=False
+    )
+    projected = np.asarray(_full_rank_log_density(features, projection))
+    woodbury = np.asarray(
+        _woodbury_log_density(
+            features, **parameters, is_component=jnp.ones(2, dtype=bool)
+        )
+    )
+    assert np.isfinite(projected[0, 0])
+    assert np.isfinite(projected[0, 1]) == (noise_variance > 1.0)
+    np.testing.assert_allclose(projected, woodbury, rtol=1e-6)
 
 
 def test_orthonormal_bases_must_span_their_supports():
@@ -3171,6 +3263,9 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     assert run._device_mark_m_step == device_statistics
     assert len(run.batches) == 1
     assert run.batches[0].n_channels == max(12, second_shank_channels)
+    # Both shanks are scored by the single-product densities, also after the
+    # M-steps: falling back to the Woodbury form would only cost speed.
+    assert run._on_device().full_rank_scoring == [(True, True)]
     assert [m.n_channels for m in shared["mark_mixtures"]] == [
         12,
         second_shank_channels,
