@@ -1110,7 +1110,8 @@ def checkpointed_forward_backward(
                         store[start] = rows
                         diagnostics["replay_cache_device_bytes"] += nbytes
                     else:
-                        store[start] = jax.tree.map(np.asarray, rows)
+                        # One call, so the copies of a pair overlap.
+                        store[start] = jax.device_get(rows)
                         diagnostics["replay_cache_bytes"] += nbytes
                 checkpoint = folder / f"{start}.npz"
                 np.savez(
