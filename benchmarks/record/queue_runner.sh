@@ -10,7 +10,8 @@
 #     NAME  names this run's status and log files (default: REF with / as _);
 #           a finished NAME is not run again, so each new run needs its own;
 #           a new NAME runs again the processes of its cases that left an error
-#           row for this commit, and keeps the ok ones
+#           row for this commit, and keeps the ok ones; after venv/ moved to
+#           another JAX (or a case changed) it runs them all, beside the old rows
 #
 #   tmux new -d -s nld_record_main 'bash /cumulus/edeno/nld-benchmark-record/tools/benchmarks/record/queue_runner.sh main'
 #
@@ -82,29 +83,18 @@ if [[ ! -d $TREE ]]; then
 fi
 
 # --- the cases -----------------------------------------------------------------
-# "name device" per line, for the cases in the record (or those in CASES).
-case_list() {
-  CASES="${CASES:-}" "$PY" - "$TOOLS/benchmarks" <<'PYEOF'
-import os, sys
-sys.path.insert(0, sys.argv[1])
-from record import cases
-wanted = os.environ["CASES"].split()
-unknown = sorted(set(wanted) - {case.name for case in cases.CASES})
-if unknown:
-    sys.exit(f"no case {', '.join(unknown)}; run_case.py --list shows the cases")
-for case in cases.CASES:
-    if (case.name in wanted) if wanted else case.in_record:
-        print(case.name, case.device)
-PYEOF
-}
-LISTED=$(case_list 2>> "$RUNLOG") || { log "cannot list the cases"; exit 2; }
+# "name device directory" per line, for the cases in the record (or those in
+# CASES); the directory, under raw/<sha> and status/<sha>, is a second one for a
+# case whose rows there are of another environment (run_plan.py).
+LISTED=$(CASES="${CASES:-}" "$PY" "$TOOLS/benchmarks/record/run_plan.py" "$RAW" 2>> "$RUNLOG") ||
+  { log "cannot list the cases"; exit 2; }
 mapfile -t LIST <<< "$LISTED"
 log "${#LIST[@]} cases: $(printf '%s ' "${LIST[@]%% *}")"
 if [[ ! -s $SHAFILE ]]; then
   # The first start of this NAME: an error row left by an earlier run is not
   # this run's result. Its done mark goes, so the process runs again.
   for entry in "${LIST[@]}"; do
-    dir=${entry% *}; dir=${dir//\//__}
+    dir=${entry##* }
     for mark in "$STATUS/$dir"/*.done; do
       row=$RAW/$dir/$(basename "$mark" .done).json
       if [[ -e $mark ]] && grep -q '"exit_status": "error"' "$row"; then
@@ -197,9 +187,8 @@ trap 'exit 129' HUP
 trap 'exit 143' TERM
 
 # --- one process ---------------------------------------------------------------
-run_step() {  # case device kind repetition pass
-  local case=$1 device=$2 kind=$3 rep=$4 pass=$5 dir id envs pin flags start_foreign rc now fm contaminated t0
-  dir=${case//\//__}
+run_step() {  # case device directory kind repetition pass
+  local case=$1 device=$2 dir=$3 kind=$4 rep=$5 pass=$6 id envs pin flags start_foreign rc now fm contaminated t0
   id=$dir/$kind-r$rep
   [[ -e $STATUS/$id.done ]] && return 0
   mkdir -p "$STATUS/$dir" "$RAW/$dir" "$ROOT/logs/$SHA/$dir"
@@ -251,13 +240,13 @@ run_step() {  # case device kind repetition pass
 for pass in 1 2 3; do
   missing=0
   for entry in "${LIST[@]}"; do
-    case=${entry% *}; device=${entry#* }
+    read -r case device dir <<< "$entry"
     for rep in $(seq 0 $((REPETITIONS - 1))); do
-      run_step "$case" "$device" plain "$rep" "$pass" || missing=1
-      [[ -e $STATUS/${case//\//__}/plain-r$rep.done ]] || missing=1
+      run_step "$case" "$device" "$dir" plain "$rep" "$pass" || missing=1
+      [[ -e $STATUS/$dir/plain-r$rep.done ]] || missing=1
     done
-    run_step "$case" "$device" instrumented 0 "$pass" || missing=1
-    [[ -e $STATUS/${case//\//__}/instrumented-r0.done ]] || missing=1
+    run_step "$case" "$device" "$dir" instrumented 0 "$pass" || missing=1
+    [[ -e $STATUS/$dir/instrumented-r0.done ]] || missing=1
   done
   [[ $missing == 0 ]] && break
 done

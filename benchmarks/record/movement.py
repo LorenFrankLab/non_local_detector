@@ -210,11 +210,18 @@ def movement_rows(
     started = max((r["run_started"] for r in target_rows), default="")
     found: list[rules.Row] = []
     for case in sorted({r["case"] for r in target_rows}):
-        key = rules.group_key(
-            rules.latest_group([r for r in target_rows if r["case"] == case])[0]
+        case_rows = [r for r in target_rows if r["case"] == case]
+        # The latest environment first; a point recorded again under a new one
+        # is still compared in the old one with a baseline that has only that.
+        keys = dict.fromkeys(
+            rules.group_key(r) for r in [rules.latest_group(case_rows)[0], *case_rows]
         )
-        target = _saved_outputs(target_rows, case, key)
-        if not target:
+        targets = {
+            key: saved
+            for key in keys
+            if (saved := _saved_outputs(case_rows, case, key))
+        }
+        if not targets:
             continue
         baselines = {
             "previous": rules.previous_in_effect(rows, case, commit),
@@ -225,9 +232,12 @@ def movement_rows(
         for role, against in baselines.items():
             if against is None:
                 continue
-            baseline = _saved_outputs(
-                (r for r in rows if rules.same_commit(r["commit"], against)), case, key
-            )
+            against_rows = [r for r in rows if rules.same_commit(r["commit"], against)]
+            baselines_by_key = {
+                key: _saved_outputs(against_rows, case, key) for key in targets
+            }
+            key = next((k for k in targets if baselines_by_key[k]), next(iter(targets)))
+            target, baseline = targets[key], baselines_by_key[key]
             missing = [p for p in baseline + target if not Path(p).exists()]
             if not baseline or missing:
                 why = (

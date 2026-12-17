@@ -171,6 +171,27 @@ def test_missing_arrays_or_another_environment_write_no_row(
     assert movement.movement_rows(other + new, None, [], NEW) == []
 
 
+def test_a_point_recorded_again_keeps_its_movement_in_the_old_environment(
+    tmp_path: Path,
+) -> None:
+    for name in ("old", "new", "again"):
+        (tmp_path / name).mkdir()
+    old = _point(
+        tmp_path / "old", OLD, "2026-01-01T00:00:00+00:00", [0.0] * 3, jax="0.8.0"
+    )
+    new = _point(
+        tmp_path / "new", NEW, "2026-02-01T00:00:00+00:00", [0.1] * 3, jax="0.8.0"
+    )
+    again = _point(
+        tmp_path / "again", NEW, "2026-02-01T00:00:00+00:00", [0.3] * 3, jax="0.9.0"
+    )
+    for row in again:
+        row["run_started"] = f"2026-03-01T00:0{row['repetition']}:00"
+    (row,) = movement.movement_rows(old + new + again, None, [], NEW)
+    assert row["jax"] == "0.8.0"
+    assert row["state_probability_max_abs"] == pytest.approx(0.1)
+
+
 def test_command_line_writes_json_lines(tmp_path: Path) -> None:
     record = tmp_path / "record"
     (record / "rows").mkdir(parents=True)

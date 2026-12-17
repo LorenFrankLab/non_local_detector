@@ -156,6 +156,12 @@ REF_KIND=main REF_NAME=main bash .../queue_runner.sh <sha> main_<sha7>   # a pas
   run again under that name. A finished run name is refused; give each run
   its own name. A new name runs the failed processes of its cases again (all
   cases, or those in `CASES`) and keeps the ok rows.
+- To record a commit again under a new environment, as a report asks when two
+  points differ in JAX version, update the record's venv and start a run of
+  that commit under a new name. Its cases are measured again into directories
+  of their own, and the point then holds the rows of both environments: later
+  points are compared with it in the new one, and it is compared with earlier
+  points in the old one.
 - Each commit is measured from its own `git archive` of `src/` under
   `trees/<sha>`, with the record's own venv and the case code from `tools/`.
   `finish_point.py` refuses a row that imported the package from anywhere else.
@@ -175,7 +181,9 @@ To find which merge moved one case between two points, `record/follow_up.py
 bisects the first-parent commits between them. At each midpoint it records
 that case only, then compares the midpoint with the earlier point under the
 same rules as the reports. Each midpoint is a full run of one case, so run it
-in tmux on the measuring host (the command is in its docstring).
+in tmux on the measuring host (the command is in its docstring). A midpoint
+that cannot be placed stops the search; started again, the search measures
+that midpoint's failed processes again.
 
 The timer is `record/start_if_main_moved.py` run weekly from a tmux loop
 (the command is in its docstring). It starts a run of `main` only when `main`
@@ -197,7 +205,7 @@ uv run python benchmarks/record/show.py --case spine/clusterless_kde --measureme
 
 If the branch has not been fetched the command prints the fetch command and exits non-zero. Use it before stating that a change made something faster, smaller or more accurate, when asked whether something regressed, and before opening a performance PR.
 
-A flag means the ranges over the ok repetitions of two points do not overlap (timing, memory, scores; a device peak must also differ by 128 MiB, and the held-out log-likelihood by 0.1 nats/s), an output moved by more than its floor, or an invariant failed. When the two ranges print alike, the flag states how far apart they are. Saved outputs that were not compared with a baseline are listed under "Not compared", not passed over. Each case is compared with the latest earlier `main` point that has an ok run of it (a follow-up run of one case makes a point that holds only that case; a point where the case only failed is skipped) and with the reference; `LATEST.md` shows each case's flags and numbers from the latest `main` point with a row of it, ok or failing, and names that point. A case removed from the case list stays in `LATEST.md` with its last numbers until its rows are removed from the record. Direction is `worse`, `better` or `changed`. Flags are information; nothing fails because one exists. Rows measured in a different environment (JAX, x64, host, device) are not compared: the report names the commit to record again under the new environment.
+A flag means the ranges over the ok repetitions of two points do not overlap (timing, memory, scores; a device peak must also differ by 128 MiB, and the held-out log-likelihood by 0.1 nats/s), an output moved by more than its floor, or an invariant failed. When the two ranges print alike, the flag states how far apart they are. Saved outputs that were not compared with a baseline are listed under "Not compared", not passed over. A recording or runner code that differs between compared points is listed under "Notes". Each case is compared with the latest earlier `main` point that has an ok run of it (a follow-up run of one case makes a point that holds only that case; a point where the case only failed is skipped) and with the reference; `LATEST.md` shows each case's flags and numbers from the latest `main` point with a row of it, ok or failing, and names that point. A case removed from the case list stays in `LATEST.md` with its last numbers until its rows are removed from the record. Direction is `worse`, `better` or `changed`. Flags are information; nothing fails because one exists. Rows measured in a different environment (JAX, x64, host, device) are not compared: the report names the commit to record again under the new environment.
 
 Acknowledging a flag (the change was intended): append one line to `acknowledged.jsonl` on the record branch,
 
