@@ -18,7 +18,7 @@ import tempfile
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -258,6 +258,16 @@ def default_device_cache_bytes(chunk_bytes: int) -> int:
 
 
 _Placement = Literal["device", "host"]
+
+
+class _ChunkRows(NamedTuple):
+    """A cached chunk's filtered and predicted rows, shape (n_rows, n_state_bins).
+
+    Device arrays in the device cache, NumPy arrays in the host cache.
+    """
+
+    filtered: jax.Array | NDArray[Any]
+    predicted: jax.Array | NDArray[Any]
 
 
 @dataclass
@@ -1054,8 +1064,7 @@ def checkpointed_forward_backward(
                 "predictive_posterior",
                 "predictive_state_probabilities",
             }
-            # Each cached chunk's (filtered, predicted) rows.
-            cached_rows: dict[int, Any] = {}
+            cached_rows: dict[int, _ChunkRows] = {}
             # Prepared likelihood rows: the caller's, kept across calls, or
             # this pass's, kept for its replay when an output needs them.
             persistent = kept_likelihoods is not None
@@ -1089,13 +1098,13 @@ def checkpointed_forward_backward(
                 degenerate: Any,
                 nan: Any,
                 checksum: jax.Array,
-                kept: list[tuple[dict[int, Any], Any, _Placement]],
+                kept: list[tuple[dict[int, Any], jax.Array | _ChunkRows, _Placement]],
                 increments: Any,
             ) -> Any:
                 """Pull one dispatched chunk's results to the host and checkpoint it."""
                 nonlocal n_nan
                 for store, rows, place in kept:
-                    # An array, or a tuple of them.
+                    # An array, or a chunk's filtered and predicted rows.
                     nbytes = sum(leaf.nbytes for leaf in jax.tree.leaves(rows))
                     if place == "device":
                         store[start] = rows
@@ -1129,10 +1138,12 @@ def checkpointed_forward_backward(
                 for start in boundaries:
                     stop = min(start + chunk_size, n_time)
                     nbytes = (stop - start) * n_bins * dtype.itemsize
-                    # Arrays to keep (likelihood rows, or the filtered and
-                    # predicted rows as a pair), with where each goes;
-                    # likelihood rows are placed before the chunk's rows.
-                    kept: list[tuple[dict[int, Any], Any, _Placement]] = []
+                    # Rows to keep (likelihood rows, or the filtered and
+                    # predicted rows), with where each goes; likelihood rows
+                    # are placed before the chunk's filtered and predicted.
+                    kept: list[
+                        tuple[dict[int, Any], jax.Array | _ChunkRows, _Placement]
+                    ] = []
                     if start in likelihood_rows:
                         # Rows an earlier call kept, prepared again for the
                         # diagnostic masks and checksum.
@@ -1167,7 +1178,9 @@ def checkpointed_forward_backward(
                     )
                     if rows_place is not None:
                         filtered, predictive, increments = out
-                        kept.append((cached_rows, (filtered, predictive), rows_place))
+                        kept.append(
+                            (cached_rows, _ChunkRows(filtered, predictive), rows_place)
+                        )
                         del filtered, predictive
                     else:
                         increments = out
@@ -1214,9 +1227,7 @@ def checkpointed_forward_backward(
                 )
                 if start in cached_rows:
                     # No output needs the likelihood or predictive rows here.
-                    filtered, predicted_rows = (
-                        jnp.asarray(rows) for rows in cached_rows.pop(start)
-                    )
+                    filtered, predicted_rows = map(jnp.asarray, cached_rows.pop(start))
                     values = predictive = None
                     checksum = expected_checksum
                 else:
