@@ -147,3 +147,42 @@ def test_statistics_sum_to_one_across_large_position_jumps(name):
     np.testing.assert_allclose(
         pairs[:-1].sum(axis=2), source_state_probability[:-1], atol=1e-5
     )
+
+
+@pytest.mark.parametrize("name", OPERATOR_NAMES)
+def test_statistics_stay_finite_when_their_sum_overflows(name):
+    """A ratio of exactly the largest float32 on every bin of a state is
+    finite, and so is the smoothed row, but the sum of the filtered row (1
+    plus rounding, as ``_normalize`` leaves ten equal bins) times it over the
+    state's bins overflows: the pass is run again scaled, and the statistics
+    are finite and sum to one. The following row is not normalized, as the
+    smoother allows for the row after the last."""
+    n_bins = 10
+    state_ind = np.repeat([0, 1], n_bins)
+    # Each bin of state 0 moves to the same bin of state 1 and back.
+    swap = np.roll(np.eye(2 * n_bins, dtype=np.float32), n_bins, axis=1)
+    discrete_row = np.array([[1 - 2e-37, 2e-37], [0.0, 1.0]], np.float32)
+    operator, weights = _operators(swap, discrete_row, state_ind, 2)[name]
+    filtered = np.zeros((1, 2 * n_bins), np.float32)
+    filtered[0, :n_bins] = 0.1
+    assert filtered.sum(dtype=np.float64) > 1.0
+    predicted = np.asarray(
+        operator.forward(
+            jnp.asarray(filtered[0]), None if weights is None else weights[0]
+        )
+    )
+    following = np.float32(np.finfo(np.float32).max) * predicted
+
+    _, (smoothed, pairs) = _smoother(
+        jnp.asarray(filtered),
+        None if weights is None else weights[:1],
+        operator,
+        jnp.asarray(following),
+        jnp.arange(1),
+        2,
+        pair_statistics=True,
+    )
+
+    assert np.all(np.isfinite(np.asarray(smoothed)))
+    assert np.all(np.isfinite(np.asarray(pairs)))
+    np.testing.assert_allclose(np.asarray(pairs, np.float64).sum(), 1.0, rtol=1e-6)

@@ -1418,7 +1418,9 @@ def _smoother_scan(
     row has mass over a subnormal prediction, which GPUs keep (CPUs flush
     them to zero); the infinity then makes that row, and every earlier one,
     NaN. Its scale cancels in the normalized smoothed row and in the pair
-    statistics, so if any smoothed row is not finite the pass is run again
+    statistics, so if any smoothed row or pair statistic is not finite (the
+    pairs sum over a state's bins, which can overflow where each bin's term
+    is finite) the pass is run again
     with each step's ratio divided by the power of two that keeps it in
     range (:func:`_ratio_exponent`).
     Scaling every step instead cost a third more time per step on an A100
@@ -1468,11 +1470,14 @@ def _smoother_scan(
         return _scan_rows(step, next_smoothed, (filtered, weights, rows), reverse=True)
 
     result = scan(scaled=False)
-    smoothed_rows = result[1][0] if pair_statistics else result[1]
     return cast(
         "tuple[jax.Array, Any]",
         jax.lax.cond(
-            jnp.isfinite(smoothed_rows).all(),
+            # The pairs too: their sums over a state's bins can overflow
+            # where each bin's term, and so the smoothed row, is finite.
+            jnp.all(
+                jnp.stack([jnp.isfinite(x).all() for x in jax.tree.leaves(result[1])])
+            ),
             lambda: result,
             lambda: scan(scaled=True),
         ),
