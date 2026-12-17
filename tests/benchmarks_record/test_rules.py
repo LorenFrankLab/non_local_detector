@@ -100,15 +100,38 @@ def test_null_device_peaks_on_cpu_are_skipped() -> None:
     assert comparison.not_compared == []
 
 
-def test_cpu_score_change_in_last_digit_is_flagged() -> None:
-    cpu = {"device_kind": "cpu"}
-    same = {"heldout_log_likelihood_per_s": [-50.0, -50.0, -50.0]}
-    nudged = {"heldout_log_likelihood_per_s": [-50.00000000000001] * 3}
-    rows = point(A, same, **cpu) + point(B, nudged, **cpu)
-    flag = flags_of(rows, B)[(CASE, "heldout_log_likelihood_per_s", "previous")]
+def test_position_error_change_in_last_digit_is_flagged() -> None:
+    same = {"position_error_cm": [12.0, 12.0, 12.0]}
+    nudged = {"position_error_cm": [12.000000000000002] * 3}
+    rows = point(A, same) + point(B, nudged)
+    flag = flags_of(rows, B)[(CASE, "position_error_cm", "previous")]
     assert flag.direction == "worse"
-    rows = point(A, same, **cpu) + point(B, same, **cpu)
-    assert flags_of(rows, B) == {}
+    assert flags_of(point(A, same) + point(B, same), B) == {}
+
+
+@pytest.mark.parametrize(
+    ("gap", "direction"),
+    [(-0.15, "worse"), (-0.05, None), (0.05, None), (0.15, "better")],
+)
+def test_log_likelihood_is_flagged_only_past_its_smallest_gap(
+    gap: float, direction: str | None
+) -> None:
+    score = "heldout_log_likelihood_per_s"
+    # The gap is between the ranges, not between their medians.
+    near, far = (-4500.0, -4500.3) if gap > 0 else (-4500.0, -4499.7)
+    rows = point(A, {score: [near, far]}) + point(B, {score: [near + gap] * 2})
+    flag = flags_of(rows, B).get((CASE, score, "previous"))
+    assert (flag and flag.direction) == direction
+
+
+def test_small_log_likelihood_steps_are_flagged_once_they_add_up() -> None:
+    score = "heldout_log_likelihood_per_s"
+    rows = [
+        row
+        for commit, value in ((A, -50.0), (B, -50.07), (C, -50.14))
+        for row in point(commit, {score: [value, value]})
+    ]
+    assert list(flags_of(rows, C, reference=A)) == [(CASE, score, "reference")]
 
 
 def test_score_directions() -> None:

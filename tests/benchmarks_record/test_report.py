@@ -563,13 +563,11 @@ def test_latest_shows_a_case_that_failed_at_its_newest_point_as_failing() -> Non
 
 
 def test_a_flag_whose_ranges_print_alike_states_the_difference() -> None:
-    score = "heldout_log_likelihood_per_s"
-    rows = point(A, {score: [-4528.7, -4528.7]}) + point(
-        B, {score: [-4528.70002, -4528.70001]}
-    )
+    score = "position_error_cm"
+    rows = point(A, {score: [8.0, 8.0]}) + point(B, {score: [8.00001, 8.00002]})
     text = report.render_report(rules.compare_point(rows, B), rows)
     (line,) = [row for row in text.splitlines() if f"| {score} |" in row]
-    assert "| -4529 (differs by 1.0e-05) | -4529 |" in line
+    assert "| 8.00 (differs by 1.0e-05) | 8.00 |" in line
 
 
 def test_a_flag_whose_ranges_print_differently_states_no_difference() -> None:

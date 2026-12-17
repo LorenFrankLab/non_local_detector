@@ -63,6 +63,10 @@ CONTEXT_MEASUREMENTS = (
 
 # The allocator reports whole blocks, so a smaller device-peak change is not real.
 DEVICE_BLOCK_BYTES = 128 * 2**20
+# Nats per second. Below this a log-likelihood change is rounding or too small
+# to matter: repetitions of one commit spread by up to 0.03. Absolute, because
+# the total's size depends on the recording, not on how well it is decoded.
+MIN_LOG_LIKELIHOOD_GAP = 0.1
 
 _FLOOR_FIELD = {
     "state_probability_max_abs": "floor_state_probability_max_abs",
@@ -669,6 +673,11 @@ def _compare_ranges(
             continue
         side, gap = separated
         if measurement in DEVICE_MEMORY and gap < DEVICE_BLOCK_BYTES:
+            continue
+        if (
+            measurement == "heldout_log_likelihood_per_s"
+            and gap < MIN_LOG_LIKELIHOOD_GAP
+        ):
             continue
         flags.append(
             Flag(
