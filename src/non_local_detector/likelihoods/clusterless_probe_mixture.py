@@ -2769,10 +2769,9 @@ def _local_m_step_batch(
     has_mass = mass > _MIN_RESPONSIBILITY_MASS
     safe_mass = jnp.where(has_mass, mass, 1.0)
 
-    on_support = jnp.any(
-        (support[..., None] == jnp.arange(n_channels)) & mask[..., None], axis=-2
-    )
-    off_support = jnp.where(on_support, 0.0, 1.0)  # (n_electrodes, K, n_channels)
+    off_support = jax.vmap(_outside_support_mask, in_axes=(0, 0, None, None))(
+        support, mask, n_channels, first.dtype
+    )  # (n_electrodes, K, n_channels)
     silent_sum = jnp.sum(mass[..., None] * off_support, axis=1)
     has_silent = silent_sum > _MIN_RESPONSIBILITY_MASS
     background_mean = jnp.where(
@@ -2782,8 +2781,7 @@ def _local_m_step_batch(
     )
 
     means = jnp.take_along_axis(first, support, axis=-1) / safe_mass[..., None]
-    cov = scatter / safe_mass[..., None, None]
-    cov = 0.5 * (cov + jnp.swapaxes(cov, -1, -2))
+    cov = scatter / safe_mass[..., None, None]  # ``eigh`` symmetrizes it
     # Minus one more than the trace on the padding slots' diagonal (their
     # rows and columns are zero): below every eigenvalue of the covariance
     # by more than ``eigh``'s rounding at any scale, so their eigenvectors
@@ -2793,11 +2791,9 @@ def _local_m_step_batch(
     )
     identity = jnp.eye(width, dtype=cov.dtype)
     cov = cov - jnp.where(mask, 0.0, padding_shift[..., None])[..., None] * identity
-    eigenvalues, eigenvectors = jnp.linalg.eigh(cov)
-    # Descending, ties in reverse slot order (a reversed stable argsort).
-    order = jnp.flip(jnp.argsort(eigenvalues, axis=-1, stable=True), axis=-1)
-    eigenvalues = jnp.take_along_axis(eigenvalues, order, axis=-1)
-    eigenvectors = jnp.take_along_axis(eigenvectors, order[..., None, :], axis=-1)
+    eigenvalues, eigenvectors = jnp.linalg.eigh(cov)  # ascending
+    eigenvalues = eigenvalues[..., ::-1]
+    eigenvectors = eigenvectors[..., ::-1]
     in_rank = jnp.arange(width) < jnp.sum(mask, axis=-1, keepdims=True)
     basis = jnp.where(mask[..., :, None] & in_rank[..., None, :], eigenvectors, 0.0)
     # Columns past a support's size have variance 1, as on the host, so
@@ -5027,11 +5023,11 @@ class _EMRun:
         They cover full-covariance components without heavy tails:
         ``_m_step_batch`` on full supports, ``_local_m_step_batch`` on local
         supports (whose device sums need measured noise,
-        ``_device_sums_apply``).
+        ``_device_sums_apply``). A fit's bases have a column per support
+        channel exactly when its ``covariance_rank`` is None or at least the
+        support width.
         """
-        return _full_rank_on_supports(mixture) and (
-            self.covariance_rank is None or self.covariance_rank >= mixture.local_width
-        )
+        return _full_rank_on_supports(mixture)
 
     def _device_sums_apply(self, mixture: ProbeMarkMixture) -> bool:
         """Whether the E-step's device sums are all this mixture's mark M-step needs.
