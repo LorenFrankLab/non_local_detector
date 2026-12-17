@@ -139,9 +139,7 @@ def test_covariate_smoother_matches_a_row_by_row_reference(
 @filter_predictions
 @pytest.mark.parametrize("fused", [False, True], ids=["block", "fused"])
 @pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
-def test_structured_smoother_matches_a_row_by_row_reference(
-    n_rows, fused, predictions
-):
+def test_structured_smoother_matches_a_row_by_row_reference(n_rows, fused, predictions):
     """The scan the checkpointed driver runs, with a structured operator."""
     continuous, discrete, filtered = _model(n_rows)
     expected, expected_pairs = _reference(continuous, discrete, filtered)

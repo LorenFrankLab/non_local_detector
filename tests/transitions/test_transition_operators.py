@@ -1,7 +1,6 @@
 """Exact structured products against the unchanged dense model constructor."""
 
 import pickle
-from dataclasses import dataclass, fields
 from functools import partial
 from types import SimpleNamespace
 
@@ -30,12 +29,10 @@ from non_local_detector.transition_operators import (
     BlockTransitionOperator,
     DenseBlock,
     DenseTransitionBudgetError,
-    FusedBlockTransition,
     IdentityBlock,
     LazyDenseTransition,
     UniformBlock,
     UnsupportedTransitionError,
-    _register_operator,
     build_transition_operator,
 )
 from tests.conftest import precision_mode, set_place_grid
@@ -880,7 +877,6 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
     covariate, dtype, case, fused
 ):
     from non_local_detector.core import (
-        _SMOOTHER_BLOCK_ROWS,
         _filter_covariate_dependent_impl,
         _filter_impl,
         _filter_scan,
@@ -901,8 +897,7 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
             fused,
         )
         rng = np.random.default_rng(100)
-        # Two blocks of the smoother scan after a short one.
-        n_time = 1 if case == "singleton" else 2 * _SMOOTHER_BLOCK_ROWS + 5
+        n_time = 1 if case == "singleton" else 17
         likelihood = rng.normal(size=(n_time, mask.sum())).astype(dtype)
         discrete = rng.uniform(0.1, 1, (n_time if covariate else 1, 4, 4)).astype(dtype)
         discrete /= discrete.sum(axis=2, keepdims=True)
@@ -1536,142 +1531,6 @@ def test_custom_structured_block_rows_are_checked_before_inference():
             state_ind=np.zeros(12, dtype=int),
         )
     assert calls == []
-
-
-def _host_product(matrix, values):
-    """``values @ matrix`` on the host, as a sparse library's product would be:
-    a ``jax.pure_callback`` without ``vmap_method``, which ``jax.vmap`` cannot
-    batch."""
-    return jax.pure_callback(
-        lambda matrix, values: np.asarray(values @ matrix, values.dtype),
-        jax.ShapeDtypeStruct((matrix.shape[1],), values.dtype),
-        matrix,
-        values,
-    )
-
-
-class HostBlock(DenseBlock):
-    """A dense block whose ``forward`` is computed on the host."""
-
-    def forward(self, values):
-        return _host_product(self.matrix, values)
-
-
-jax.tree_util.register_pytree_node(
-    HostBlock, lambda block: ((block.matrix,), None), lambda _, m: HostBlock(*m)
-)
-
-
-class _HostTransition:
-    """A custom transition whose structured block is a ``HostBlock``."""
-
-    environment_name = ""
-
-    def make_state_transition(self, environments, context=None):
-        matrix = np.random.default_rng(0).random((12, 12))
-        return matrix / matrix.sum(axis=1, keepdims=True)
-
-    def structured_block(self, environments):
-        return HostBlock(self.make_state_transition(environments))
-
-    def dense_block_shape(self, environments):
-        return (12, 12)
-
-    def graph_distance_environment(self, environments):
-        return None
-
-
-@_register_operator
-@dataclass(frozen=True)
-class _HostBlockOperator(BlockTransitionOperator):
-    """A one-state block operator whose ``forward`` is computed on the host."""
-
-    def forward(self, probabilities, discrete_weights=None):
-        return _host_product(self.blocks[0][0].matrix, jnp.asarray(probabilities))
-
-
-@_register_operator
-@dataclass(frozen=True)
-class _HostFusedOperator(FusedBlockTransition):
-    """A one-state fused operator whose ``forward`` is computed on the host."""
-
-    def forward(self, probabilities, discrete_weights=None):
-        return _host_product(self.blocks[0].matrix, jnp.asarray(probabilities))
-
-
-def _assert_smooths_past_one_block_like_dense(operator, matrix):
-    """``operator`` cannot be batched, and the checkpointed smoother, over more
-    than one block of rows, matches the dense ``matrix``'s."""
-    from non_local_detector.checkpointed_inference import (
-        checkpointed_forward_backward,
-    )
-    from non_local_detector.core import _SMOOTHER_BLOCK_ROWS, row_slice_aware
-
-    n_bins = len(matrix)
-    with pytest.raises(NotImplementedError, match="vmap"):
-        jax.vmap(operator.forward)(jnp.ones((2, n_bins)))
-
-    n_time = 2 * _SMOOTHER_BLOCK_ROWS + 5
-    log_likelihoods = np.random.default_rng(1).normal(size=(n_time, n_bins))
-
-    @row_slice_aware
-    def likelihood(**kw):
-        return log_likelihoods[kw["row_slice"]]
-
-    arguments = (
-        np.arange(n_time + 1) * 0.002,
-        np.full(n_bins, 1 / n_bins, dtype=np.float32),
-        likelihood,
-    )
-    # Two groups of bins, so the compact output is not all ones.
-    state_ind = (np.arange(n_bins) >= 6).astype(int)
-    custom = checkpointed_forward_backward(
-        *arguments, transition_operator=operator, state_ind=state_ind
-    )
-    dense = checkpointed_forward_backward(
-        *arguments, transition_matrix=matrix, state_ind=state_ind
-    )
-    np.testing.assert_allclose(
-        custom.dataset.acausal_state_probabilities,
-        dense.dataset.acausal_state_probabilities,
-        rtol=1e-5,
-    )
-
-
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("restricted", [False, True])
-def test_block_subclass_without_a_vmap_rule_smooths_past_one_block(fused, restricted):
-    """A block subclass may override its products with ones ``jax.vmap``
-    cannot batch; the smoother then predicts its rows one at a time."""
-    env = environment((3, 4), holes=False)
-    operator = build_transition_operator([[_HostTransition()]], [env], (12,))
-    matrix = _HostTransition().make_state_transition([env])
-    if restricted:
-        keep = np.arange(12) != 5
-        operator = operator.restricted(keep)
-        matrix = matrix[np.ix_(keep, keep)]
-    operator = product_operator(operator.bind_discrete(np.ones((1, 1))), fused)
-    _assert_smooths_past_one_block_like_dense(operator, matrix)
-
-
-@pytest.mark.parametrize("fused", [False, True])
-def test_operator_subclass_without_a_vmap_rule_smooths_past_one_block(fused):
-    """A subclass of a structured operator may override ``forward`` with a
-    product ``jax.vmap`` cannot batch; only the module's own operator classes
-    have their rows predicted in blocks, and a subclass is predicted one row
-    at a time unless it declares ``vmappable_forward`` itself."""
-    matrix = _HostTransition().make_state_transition(None)
-    operator = BlockTransitionOperator(
-        ((DenseBlock(matrix),),), (12,), discrete_weights=np.ones((1, 1))
-    )
-    if fused:
-        operator = operator.fused()
-    subclass = _HostFusedOperator if fused else _HostBlockOperator
-    host = subclass(
-        **{item.name: getattr(operator, item.name) for item in fields(operator)}
-    )
-    assert operator.vmappable_forward
-    _assert_smooths_past_one_block_like_dense(host, matrix)
 
 
 def test_subclass_overriding_make_state_transition_falls_back_to_dense():

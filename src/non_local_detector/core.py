@@ -659,78 +659,6 @@ def _ratio_exponent(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
 _HMM_SCAN_UNROLL = 8
 
 
-def _scan_length(xs: Any) -> int:
-    """Shared leading length of the scanned inputs, refused if they disagree.
-
-    As ``lax.scan`` refuses them: the row helpers slice their inputs with
-    ``dynamic_slice``, which clamps a slice past the end of a shorter input
-    and would silently reuse its last rows.
-    """
-    lengths = {int(x.shape[0]) for x in jax.tree.leaves(xs)}
-    if len(lengths) != 1:
-        msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
-        raise ValueError(msg)
-    (n_rows,) = lengths
-    return n_rows
-
-
-def _settle_carry(
-    one_step: Callable[[Any, Any], tuple[Any, Any]], init: Any, xs: Any
-) -> tuple[Any, Any]:
-    """Cast a scan's starting carry to the types its step returns.
-
-    A carry leaf can take its dtype from another leaf of the incoming carry
-    (the filter's evidence follows its predicted row), so one cast can
-    change what the step returns. Each pass promotes a leaf or ends; a
-    leaf's dtype only widens, so a few passes per leaf settle it. A leaf
-    already of its type, weak or not, is kept as given, as ``lax.scan``
-    keeps it (a weakly typed carry leaf promotes differently); one that is
-    promoted is cast from ``init``, so it is rounded only to its final dtype.
-
-    Parameters
-    ----------
-    one_step : callable
-        ``one_step(carry, xs) -> (carry, output)``: the scan's step on one
-        row of the types of ``xs``'s rows. Evaluated abstractly only, so it
-        adds nothing to the program.
-    init : pytree
-        The scan's starting carry.
-    xs : pytree of arrays
-        The scan's inputs, each with a leading row axis (of any length).
-
-    Returns
-    -------
-    carry : pytree
-        ``init`` with each leaf cast to the type the step returns for it.
-    output_type : pytree of jax.ShapeDtypeStruct
-        Type of one step's output from that carry.
-    """
-
-    def kind(leaf: Any) -> tuple[Any, bool]:
-        aval = jax.typeof(leaf)
-        return aval.dtype, aval.weak_type
-
-    init_leaves, init_structure = jax.tree.flatten(init)
-    init_kinds = [kind(leaf) for leaf in init_leaves]
-    carry = init
-    for _ in range(4 * len(init_leaves) + 1):
-        carry_type, output_type = jax.eval_shape(one_step, carry, xs)
-        wanted = [(t.dtype, t.weak_type) for t in jax.tree.leaves(carry_type)]
-        given = [kind(leaf) for leaf in jax.tree.leaves(carry)]
-        carry = jax.tree.unflatten(
-            init_structure,
-            [
-                leaf if have == want else jnp.asarray(leaf, want[0])
-                for leaf, have, want in zip(
-                    init_leaves, init_kinds, wanted, strict=True
-                )
-            ],
-        )
-        if given == wanted:
-            break
-    return carry, output_type
-
-
 def _scan_rows(
     step: Callable[[Any, Any], tuple[Any, Any]],
     init: Any,
@@ -774,7 +702,24 @@ def _scan_rows(
         The per-row outputs, in row order.
     """
     unroll = _HMM_SCAN_UNROLL
-    n_rows = _scan_length(xs)
+    lengths = {x.shape[0] for x in jax.tree.leaves(xs)}
+    if len(lengths) != 1:
+        # As ``lax.scan`` does: a slice past the end of a shorter input would
+        # be clamped and silently reuse its last rows.
+        msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
+        raise ValueError(msg)
+    (n_rows,) = lengths
+
+    # A carry leaf can take its dtype from another leaf of the incoming carry
+    # (the filter's evidence follows its predicted row), so one cast can
+    # change what the step returns. Each pass promotes a leaf or ends; a
+    # leaf's dtype only widens, so a few passes per leaf settle it. A leaf
+    # already of its type, weak or not, is kept as given, as ``lax.scan``
+    # keeps it (a weakly typed carry leaf promotes differently); one that is
+    # promoted is cast from ``init``, so it is rounded only to its final dtype.
+    def kind(leaf: Any) -> tuple[Any, bool]:
+        aval = jax.typeof(leaf)
+        return aval.dtype, aval.weak_type
 
     def one_step(carry: Any, rows: Any) -> tuple[Any, Any]:
         # On a row of the right types, not a row of ``xs``: there need be none.
@@ -782,7 +727,25 @@ def _scan_rows(
             carry, jax.tree.map(lambda x: jnp.zeros(x.shape[1:], x.dtype), rows)
         )
 
-    carry, output_type = _settle_carry(one_step, init, xs)
+    init_leaves, init_structure = jax.tree.flatten(init)
+    init_kinds = [kind(leaf) for leaf in init_leaves]
+    carry = init
+    for _ in range(4 * len(init_leaves) + 1):
+        # Abstractly, so that the step adds nothing to the program.
+        carry_type, output_type = jax.eval_shape(one_step, carry, xs)
+        wanted = [(t.dtype, t.weak_type) for t in jax.tree.leaves(carry_type)]
+        given = [kind(leaf) for leaf in jax.tree.leaves(carry)]
+        carry = jax.tree.unflatten(
+            init_structure,
+            [
+                leaf if have == want else jnp.asarray(leaf, want[0])
+                for leaf, have, want in zip(
+                    init_leaves, init_kinds, wanted, strict=True
+                )
+            ],
+        )
+        if given == wanted:
+            break
     n_trips, n_leftover = divmod(n_rows, unroll)
     if n_leftover == 0 or n_trips == 0:
         return jax.lax.scan(step, carry, xs, reverse=reverse, unroll=unroll)
@@ -843,128 +806,6 @@ def _scan_rows(
     return carry, outputs
 
 
-# Rows per block of the smoother scan. Each block's predicted rows are one
-# matrix product instead of one per step. Larger blocks cost slightly less per
-# row, but on GPU their product is rounded worse and takes longer to compile.
-# A multiple of ``_HMM_SCAN_UNROLL``, so a full block's unrolled scan has no
-# leftover rows, each of which would be one more compiled copy of the step.
-_SMOOTHER_BLOCK_ROWS = 32
-
-
-def _scan_row_blocks(
-    step: Callable[[Any, Any], tuple[Any, Any]],
-    init: Any,
-    xs: Any,
-    prepare: Callable[[Any], Any],
-    *,
-    reverse: bool = False,
-) -> tuple[Any, Any]:
-    """Scan over rows in blocks, preparing each block's step inputs at once.
-
-    The rows are cut into blocks of ``_SMOOTHER_BLOCK_ROWS``. ``prepare`` maps
-    a block of ``xs`` to the per-row inputs of ``step``, so work that does not
-    depend on the carry is done once per block for all of its rows. The steps
-    then run in row order (reversed with ``reverse``), unrolled as in
-    :func:`_scan_rows`, and each block's outputs are written into outputs
-    allocated at their full length. The short block, when the row count is not
-    a multiple of the block, is the first in scan order and is not unrolled;
-    fewer rows than one block are a single unrolled scan.
-
-    Parameters
-    ----------
-    step : callable
-        ``step(carry, row) -> (carry, output)``, as for ``lax.scan``; ``row``
-        is one row of what ``prepare`` returns.
-    init : pytree
-        Initial carry, settled to the types ``step`` returns as in
-        :func:`_scan_rows`.
-    xs : pytree of arrays, each with a leading (n_rows,) axis
-        Per-row inputs; ``None`` leaves are passed through.
-    prepare : callable
-        ``prepare(block) -> rows``: from consecutive rows of ``xs`` (any
-        number of them), the inputs of their steps, a pytree of arrays with
-        the same leading axis.
-    reverse : bool, optional
-        Run from the last row to the first.
-
-    Returns
-    -------
-    carry : pytree
-        The carry after the last step.
-    outputs : pytree of arrays, each with a leading (n_rows,) axis
-        The per-row outputs, in row order.
-    """
-    block_rows = _SMOOTHER_BLOCK_ROWS
-    n_rows = _scan_length(xs)
-    n_blocks, n_short = divmod(n_rows, block_rows)
-
-    def scan_block(
-        carry: Any, block: Any, unroll: int = _HMM_SCAN_UNROLL
-    ) -> tuple[Any, Any]:
-        return jax.lax.scan(step, carry, prepare(block), reverse=reverse, unroll=unroll)
-
-    def one_step(carry: Any, rows: Any) -> tuple[Any, Any]:
-        # On a prepared block of one row of the right types: ``xs`` need
-        # have none.
-        block = jax.tree.map(lambda x: jnp.zeros((1, *x.shape[1:]), x.dtype), rows)
-        return step(carry, jax.tree.map(lambda x: x[0], prepare(block)))
-
-    carry, output_type = _settle_carry(one_step, init, xs)
-    if n_blocks == 0:
-        return scan_block(carry, xs)
-    outputs = jax.tree.map(
-        lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type
-    )
-
-    def run_block(
-        carry: Any, outputs: Any, start: Any, n: int, unroll: int = _HMM_SCAN_UNROLL
-    ) -> tuple[Any, Any]:
-        """Step through rows ``start`` to ``start + n`` and store their outputs."""
-        block = jax.tree.map(
-            lambda x: jax.lax.dynamic_slice(
-                x,
-                (start, *([0] * (x.ndim - 1))),
-                (n, *x.shape[1:]),
-                allow_negative_indices=False,
-            ),
-            xs,
-        )
-        carry, rows = scan_block(carry, block, unroll)
-        outputs = jax.tree.map(
-            lambda out, rows: jax.lax.dynamic_update_slice(
-                out,
-                rows,
-                (start, *([0] * (out.ndim - 1))),
-                allow_negative_indices=False,
-            ),
-            outputs,
-            rows,
-        )
-        return carry, outputs
-
-    if n_short:
-        # Fewer than a block of rows: not unrolled, so the step is compiled
-        # once here instead of once per unrolled copy and leftover row.
-        carry, outputs = run_block(
-            carry, outputs, n_blocks * block_rows if reverse else 0, n_short, unroll=1
-        )
-
-    stride = -block_rows if reverse else block_rows
-    first_start = (n_blocks - 1) * block_rows if reverse else n_short
-
-    def trip(
-        state: tuple[jax.Array, Any, Any], _: None
-    ) -> tuple[tuple[jax.Array, Any, Any], None]:
-        start, carry, outputs = state
-        carry, outputs = run_block(carry, outputs, start, block_rows)
-        return (start + stride, carry, outputs), None
-
-    (_, carry, outputs), _ = jax.lax.scan(
-        trip, (jnp.asarray(first_start), carry, outputs), None, length=n_blocks
-    )
-    return carry, outputs
-
-
 ## Transition operators and the shared passes ##
 # Every HMM pass (filter, smoother, Viterbi) has one scan body below. The
 # transition model enters only through an operator: the filter and smoother
@@ -985,15 +826,6 @@ class TransitionProducts(Protocol):
     which scales ``T[i, j]`` by ``weight[s_i, s_j]`` (``s`` the discrete state
     of each bin); the checkpointed driver checks the rows on that convention.
     Expected discrete transition counts need a :class:`TransitionOperator`.
-
-    The products are called with one row at a time. An operator whose
-    ``forward`` also runs under ``jax.vmap`` can say so with an attribute
-    ``vmappable_forward = True``, as the structured operators in
-    ``transition_operators`` do when all their blocks are the module's own:
-    the smoother then predicts a block of rows with one batched call instead
-    of one call per row. The attribute must be the Python ``True`` (a class
-    attribute, a property or a static field), not a pytree leaf, which is
-    traced under ``jax.jit``. Without it ``forward`` is never batched.
     """
 
     def forward(

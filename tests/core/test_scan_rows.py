@@ -6,7 +6,6 @@ import numpy as np
 import pytest
 
 from non_local_detector import core
-from non_local_detector.transition_operators import BlockTransitionOperator, DenseBlock
 
 N_BINS = 5
 
@@ -48,23 +47,6 @@ def _promotion_model(rng, n_rows):
     state_ind = jnp.asarray([0, 0, 1, 1, 1])
     discrete = jnp.full((n_rows, 2, 2), 0.5)
     return jnp.asarray(transition), state_ind, discrete
-
-
-def _block_scan(step, init, xs, *, reverse=False):
-    """``_scan_row_blocks`` with nothing to prepare: a scan like ``_scan_rows``."""
-    return core._scan_row_blocks(step, init, xs, lambda block: block, reverse=reverse)
-
-
-BLOCK = core._SMOOTHER_BLOCK_ROWS
-# Both row scans settle the carry's dtypes before their first step. Row
-# counts: none, fewer than one trip of either, whole trips of the row scan,
-# leftover rows, and a short block before a full one.
-both_scans = pytest.mark.parametrize(
-    "scan", [core._scan_rows, _block_scan], ids=["rows", "blocks"]
-)
-settle_row_counts = pytest.mark.parametrize(
-    "n_rows", [0, 1, 8, 9, BLOCK + 9], ids=lambda n: f"{n}-rows"
-)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -111,10 +93,9 @@ def _lagging_step(carry, row):
     return (total + state.sum(), 0.5 * state + row), (state, total)
 
 
-@both_scans
 @pytest.mark.parametrize("reverse", [False, True])
-@settle_row_counts
-def test_carry_leaves_that_promote_each_other_settle(scan, n_rows, reverse, x64):
+@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
+def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
     """Every carry leaf, and an output that returns the carry, takes the settled dtype.
 
     A float32 state for float64 rows, and a total that starts as a Python
@@ -130,7 +111,7 @@ def test_carry_leaves_that_promote_each_other_settle(scan, n_rows, reverse, x64)
         reverse=reverse,
         unroll=core._HMM_SCAN_UNROLL,
     )
-    actual = scan(_lagging_step, init, values, reverse=reverse)
+    actual = core._scan_rows(_lagging_step, init, values, reverse=reverse)
 
     _assert_leaves_match(actual, expected, dtype=jnp.float64, rtol=1e-12)
 
@@ -143,9 +124,8 @@ def _weak_pair_step(carry, row):
     return (carry[0] + 1.0, carry[0] + carry[1] + row), carry[1]
 
 
-@both_scans
 @pytest.mark.parametrize("reverse", [False, True])
-@settle_row_counts
+@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
 @pytest.mark.parametrize(
     ("step", "init"),
     [
@@ -158,7 +138,7 @@ def _weak_pair_step(carry, row):
     ],
 )
 def test_weakly_typed_carries_keep_the_types_of_lax_scan(
-    scan, step, init, n_rows, reverse, x64
+    step, init, n_rows, reverse, x64
 ):
     """A carry leaf that is a Python number or a weakly typed array stays weak,
     as in ``lax.scan``: float32 rows then give float32 outputs, with no rows,
@@ -167,7 +147,7 @@ def test_weakly_typed_carries_keep_the_types_of_lax_scan(
         np.random.default_rng(0).normal(size=(n_rows, N_BINS)), jnp.float32
     )
     expected = jax.lax.scan(step, init(), values, reverse=reverse)
-    actual = scan(step, init(), values, reverse=reverse)
+    actual = core._scan_rows(step, init(), values, reverse=reverse)
 
     for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         assert (a.dtype, a.weak_type) == (e.dtype, e.weak_type)
@@ -278,6 +258,21 @@ def test_jitted_covariate_filter_refuses_a_short_transition_series():
     with pytest.raises(ValueError, match="leading axis sizes"):
         jax.jit(core.filter_covariate_dependent)(
             initial, discrete, continuous, state_ind, log_likelihoods
+        )
+
+
+def test_jitted_covariate_smoother_refuses_a_short_transition_series():
+    """Under ``jit`` the wrapper skips its shape checks; the scan must still refuse."""
+    n_time, n_states, bins_per_state = 2 * core._HMM_SCAN_UNROLL + 3, 2, 3
+    n_bins = n_states * bins_per_state
+    state_ind = np.repeat(np.arange(n_states), bins_per_state)
+    continuous = np.full((n_bins, n_bins), 1 / n_bins, np.float32)
+    discrete = np.full((n_time - 1, n_states, n_states), 1 / n_states, np.float32)
+    filtered = np.full((n_time, n_bins), 1 / n_bins, np.float32)
+
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        jax.jit(core.smoother_covariate_dependent)(
+            discrete, continuous, state_ind, filtered
         )
 
 
@@ -399,161 +394,3 @@ def test_leftover_rows_do_not_copy_the_outputs(workspace):
     posterior_bytes = n_rows * 64 * 4
     extra = workspace(n_rows + 1) - workspace(n_rows)
     assert extra < 0.25 * posterior_bytes, f"{extra / posterior_bytes:.2f} posteriors"
-
-
-BLOCK_SIZES = [1, 7, BLOCK - 1, BLOCK, BLOCK + 1, BLOCK + 9, 2 * BLOCK, 2 * BLOCK + 77]
-
-
-def _block_step(carry, row):
-    """As ``_step``, with one more per-row input that ``_prepare`` supplies."""
-    total, state = carry
-    _, weight, index, mixed = row
-    assert weight is None
-    state = (3 * state + mixed + index) % 1009
-    return (total + state.sum(), state), (state, None, state.max())
-
-
-def _prepare(block):
-    """Add an input computed from a whole block of rows at once."""
-    values, weight, index = block
-    return values, weight, index, (2 * values + index[:, None]) % 1009
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("n_rows", BLOCK_SIZES, ids=lambda n: f"{n}-rows")
-def test_block_scan_matches_lax_scan_over_prepared_rows(n_rows, reverse):
-    """Same carry and outputs as ``lax.scan`` over all rows prepared at once."""
-    init, xs = _inputs(n_rows)
-    expected = jax.lax.scan(
-        _block_step, init, _prepare(xs), reverse=reverse, unroll=core._HMM_SCAN_UNROLL
-    )
-    actual = core._scan_row_blocks(_block_step, init, xs, _prepare, reverse=reverse)
-
-    assert jax.tree.structure(actual) == jax.tree.structure(expected)
-    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        assert a.dtype == e.dtype
-        np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize(
-    "n_rows", [BLOCK - 15, 2 * BLOCK + 5], ids=lambda n: f"{n}-rows"
-)
-def test_block_scan_matches_lax_scan_in_64_bit_mode(n_rows, reverse, x64):
-    """The carried start row has the default integer type in either mode."""
-    values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
-    assert values.dtype == jnp.float64
-
-    def step(total, row):
-        total = total + row.sum()
-        return total, row * total
-
-    def prepare(block):
-        return jnp.cumsum(block, axis=1)
-
-    expected = jax.lax.scan(
-        step, 0.0, prepare(values), reverse=reverse, unroll=core._HMM_SCAN_UNROLL
-    )
-    actual = core._scan_row_blocks(step, 0.0, values, prepare, reverse=reverse)
-
-    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        assert a.dtype == e.dtype
-        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
-
-
-@pytest.mark.parametrize("n_rows", [BLOCK, BLOCK + 9, 3 * BLOCK + 5])
-def test_block_scan_prepares_one_block_at_a_time(n_rows):
-    """``prepare`` never sees more rows than a block.
-
-    Preparing every row at once would hold the prepared rows of the whole
-    recording: for the smoother, one more posterior.
-    """
-    seen = []
-
-    def prepare(block):
-        seen.append(block[0].shape[0])
-        return _prepare(block)
-
-    init, xs = _inputs(n_rows)
-    core._scan_row_blocks(_block_step, init, xs, prepare, reverse=True)
-
-    assert max(seen) == BLOCK
-    # One row to learn the output types, the short block if any, the block.
-    assert set(seen) <= {1, n_rows % BLOCK, BLOCK}
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize(
-    "n_rows", [BLOCK + 9, 2 * BLOCK, 2 * BLOCK + 77], ids=lambda n: f"{n}-rows"
-)
-def test_block_scan_refuses_inputs_of_different_lengths(n_rows, reverse):
-    """A shorter input raises, as in ``lax.scan``, instead of reusing its rows."""
-    init, (values, weight, index) = _inputs(n_rows)
-    with pytest.raises(ValueError, match="leading axis sizes"):
-        core._scan_row_blocks(
-            _block_step, init, (values, weight, index[:-1]), _prepare, reverse=reverse
-        )
-
-
-def test_jitted_covariate_smoother_refuses_a_short_transition_series():
-    """Under ``jit`` the wrapper skips its shape checks; the scan must still refuse."""
-    n_time, n_states, bins_per_state = 2 * BLOCK + 3, 2, 3
-    n_bins = n_states * bins_per_state
-    state_ind = np.repeat(np.arange(n_states), bins_per_state)
-    continuous = np.full((n_bins, n_bins), 1 / n_bins, np.float32)
-    discrete = np.full((n_time - 1, n_states, n_states), 1 / n_states, np.float32)
-    filtered = np.full((n_time, n_bins), 1 / n_bins, np.float32)
-
-    with pytest.raises(ValueError, match="leading axis sizes"):
-        jax.jit(core.smoother_covariate_dependent)(
-            discrete, continuous, state_ind, filtered
-        )
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize(
-    "n_rows", [BLOCK + 9, 2 * BLOCK + 77], ids=lambda n: f"{n}-rows"
-)
-def test_block_scan_reverse_mode_gradient_matches_lax_scan(n_rows, reverse):
-    """Reverse-differentiable through ``prepare`` and the steps."""
-    rng = np.random.default_rng(0)
-    values = jnp.asarray(rng.normal(size=(n_rows, N_BINS)), jnp.float32)
-    scale = jnp.asarray(1 + rng.random(n_rows), jnp.float32)
-    mixing = jnp.asarray(rng.normal(size=(N_BINS, N_BINS)), jnp.float32)
-
-    def prepare(block):
-        values, scale = block
-        # HIGHEST: at the default GPU precision (TF32) the product of a block
-        # and of all rows round differently, by about 1e-3.
-        mixed = jnp.matmul(values, mixing, precision=jax.lax.Precision.HIGHEST)
-        return jnp.tanh(mixed), scale
-
-    def loss(scan, values, scale):
-        (total, state), (states, peaks) = scan((values, scale))
-        return total + state.sum() + (states**2).sum() + peaks.sum()
-
-    init = (0.0, jnp.zeros(N_BINS, jnp.float32))
-
-    def lax_scan(xs):
-        return jax.lax.scan(
-            _smooth_step,
-            init,
-            prepare(xs),
-            reverse=reverse,
-            unroll=core._HMM_SCAN_UNROLL,
-        )
-
-    def block_scan(xs):
-        return core._scan_row_blocks(_smooth_step, init, xs, prepare, reverse=reverse)
-
-    expected = jax.grad(lambda *args: loss(lax_scan, *args), argnums=(0, 1))(
-        values, scale
-    )
-    actual = jax.grad(lambda *args: loss(block_scan, *args), argnums=(0, 1))(
-        values, scale
-    )
-    for a, e in zip(actual, expected, strict=True):
-        scale_of_gradient = float(np.abs(np.asarray(e)).max())
-        np.testing.assert_allclose(
-            np.asarray(a), np.asarray(e), rtol=0, atol=1e-5 * scale_of_gradient
-        )

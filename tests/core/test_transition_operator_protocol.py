@@ -1,8 +1,5 @@
 """Every transition operator the HMM passes accept satisfies one protocol."""
 
-import dataclasses
-import functools
-
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -13,7 +10,6 @@ from non_local_detector.checkpointed_inference import checkpointed_forward_backw
 from non_local_detector.continuous_state_transitions import RandomWalk, Uniform
 from non_local_detector.core import (
     _PAIR_SUM_MAX_STATES,
-    _SMOOTHER_BLOCK_ROWS,
     TransitionOperator,
     TransitionProducts,
     _check_operator_rows,
@@ -256,10 +252,10 @@ class _SparseProducts:
         return cls(*children)
 
 
-def _assert_smooths_past_one_block_like_dense(operator, matrix):
-    """The checkpointed smoother over more than one block of rows, through
-    ``operator`` and through the dense ``matrix``, agree."""
-    n_time = 2 * _SMOOTHER_BLOCK_ROWS + 5
+def _assert_smooths_like_dense(operator, matrix):
+    """The checkpointed passes through ``operator`` and through the dense
+    ``matrix`` agree, over a row count with leftover rows of the unrolled scan."""
+    n_time = 69
     log_likelihoods = np.random.default_rng(5).normal(size=(n_time, N_BINS))
 
     @row_slice_aware
@@ -285,7 +281,7 @@ def _assert_smooths_past_one_block_like_dense(operator, matrix):
 
 
 def test_checkpointed_smoother_accepts_a_forward_that_cannot_be_vmapped():
-    """The protocol asks for row products only; more than one block of rows."""
+    """The protocol asks for products of one row at a time."""
     matrix = _matrix()
     operator = _SparseProducts(
         sparse.CSR.fromdense(matrix.T), sparse.CSR.fromdense(matrix)
@@ -293,56 +289,7 @@ def test_checkpointed_smoother_accepts_a_forward_that_cannot_be_vmapped():
     with pytest.raises(NotImplementedError, match="csr_matvec"):
         jax.vmap(operator.forward)(jnp.ones((2, N_BINS)))
 
-    _assert_smooths_past_one_block_like_dense(operator, matrix)
-
-
-@functools.partial(
-    jax.tree_util.register_dataclass,
-    data_fields=["matrix", "vmappable_forward"],
-    meta_fields=[],
-)
-@dataclasses.dataclass
-class _TracedFlag:
-    """Products whose ``vmappable_forward`` is a pytree leaf, traced under jit."""
-
-    matrix: jax.Array
-    vmappable_forward: bool = True
-
-    def forward(self, p, weight=None):
-        return p @ self.matrix
-
-    def backward(self, v, weight=None):
-        return self.matrix @ v
-
-
-def test_a_traced_vmappable_forward_is_not_a_declaration():
-    """Only a static Python ``True`` batches ``forward``: a flag that is a leaf
-    of the operator is a tracer under jit, which cannot choose the scan, and
-    the rows are predicted one at a time."""
-    matrix = _matrix()
-    _assert_smooths_past_one_block_like_dense(_TracedFlag(matrix), matrix)
-
-
-@pytest.mark.parametrize("name", OPERATORS)
-def test_package_operators_predict_rows_together(name):
-    """``jax.vmap`` batches each ``forward``; the structured ones declare it."""
-    operator = OPERATORS[name]()
-    declared = getattr(operator, "vmappable_forward", False)
-    assert declared == (name in ("block", "fused"))
-    rng = np.random.default_rng(6)
-    rows = jnp.asarray(rng.random((3, N_BINS), dtype=np.float32))
-    if name == "stationary":
-        together = jax.vmap(lambda row: operator.forward(row, None))(rows)
-        apart = [operator.forward(row, None) for row in rows]
-    else:
-        n_states = 2 if name == "covariate" else 1
-        weights = jnp.asarray(rng.random((3, n_states, n_states), dtype=np.float32))
-        together = jax.vmap(operator.forward)(rows, weights)
-        apart = [
-            operator.forward(row, weight)
-            for row, weight in zip(rows, weights, strict=True)
-        ]
-    np.testing.assert_allclose(together, jnp.stack(apart), rtol=1e-6)
+    _assert_smooths_like_dense(operator, matrix)
 
 
 def test_checkpointed_statistics_reject_products_only_before_any_callback():

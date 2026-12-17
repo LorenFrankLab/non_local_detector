@@ -633,18 +633,6 @@ class RestrictedBlock:
         )
 
 
-def _batches_forward(block: Block) -> bool:
-    """Whether ``jax.vmap`` is known to batch the block's ``forward``.
-
-    True for the block classes of this module only. A subclass may replace a
-    product with one that has no ``jax.vmap`` rule, so its rows are predicted
-    one at a time.
-    """
-    if type(block) is RestrictedBlock:
-        return _batches_forward(block.original)
-    return type(block) in (UniformBlock, IdentityBlock, GaussianGridBlock, DenseBlock)
-
-
 @_register_operator
 @dataclass(frozen=True)
 class BlockTransitionOperator(TransitionOperator):
@@ -669,18 +657,6 @@ class BlockTransitionOperator(TransitionOperator):
     blocks: tuple[tuple[Block, ...], ...]
     state_sizes: tuple[int, ...] = field(metadata={"static": True})
     discrete_weights: _Array | None = None
-
-    @property
-    def vmappable_forward(self) -> bool:
-        """Whether the smoother may batch ``forward``: every block's is batched.
-
-        Only for this class itself: a subclass may replace ``forward`` or a
-        helper it calls with a product that has no ``jax.vmap`` rule, so its
-        rows are predicted one at a time unless it overrides this property.
-        """
-        return type(self) is BlockTransitionOperator and all(
-            _batches_forward(block) for row in self.blocks for block in row
-        )
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -1229,28 +1205,6 @@ class FusedBlockTransition(TransitionOperator):
     block_positions: tuple[tuple[int, int], ...] = field(metadata={"static": True})
     state_sizes: tuple[int, ...] = field(metadata={"static": True})
     discrete_weights: _Array | None = None
-
-    @property
-    def vmappable_forward(self) -> bool:
-        """Whether the smoother may batch ``forward``.
-
-        Only for this class itself, as for ``BlockTransitionOperator``; every
-        kept block's ``forward`` must batch, and there must be no masked
-        source vectors. The smoother's ratio ``smoothed / predicted`` is exact
-        only where it predicts a row as the filter did, to the last bit;
-        nothing else corrects it, so where the discrete states rarely switch
-        each state's rounding difference multiplies over the rows. A masked
-        source sum is one matrix-vector product per row; batched it is a
-        matrix product, which rounds differently, and its error scales all of
-        a state's bins at once. With two states that never switched and
-        constant likelihoods, it moved a smoothed state probability from
-        0.503 to 0.5015 over 4,096 rows on CPU (2,000 bins per state).
-        """
-        return (
-            type(self) is FusedBlockTransition
-            and not self.masked_source_states
-            and all(_batches_forward(block) for block in self.blocks)
-        )
 
     @property
     def shape(self) -> tuple[int, ...]:

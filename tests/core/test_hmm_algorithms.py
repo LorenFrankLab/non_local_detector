@@ -419,7 +419,9 @@ class TestSmootherRatioRange:
             np.testing.assert_allclose(scaled_pairs, pairs, rtol=1e-6, atol=0)
             np.testing.assert_allclose(scaled_pairs.sum(axis=(1, 2)), 1.0, atol=1e-6)
 
-    @pytest.mark.parametrize("blocks", [False, True], ids=["dense", "blocks"])
+    @pytest.mark.parametrize(
+        "blocks", [False, True], ids=["dense-recomputed", "structured-predictions"]
+    )
     @pytest.mark.parametrize("n_rows", [3, 8 * unroll + 5], ids=lambda n: f"{n}-rows")
     def test_subnormal_prediction_does_not_turn_the_smoother_nan(self, n_rows, blocks):
         """A later row in a bin predicted at 2**-140 gives a ratio of 2**140.
