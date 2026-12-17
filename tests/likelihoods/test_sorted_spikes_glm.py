@@ -710,26 +710,42 @@ class TestBatchedPoissonRegression:
         assert device_singular == host_singular
         assert bool(host_singular) == unsupported_column
 
+    @pytest.mark.parametrize("block_rows", [None, 64])
     def test_counts_on_the_device_give_the_fit_of_the_same_host_counts(
-        self, problem, monkeypatch
+        self, problem, monkeypatch, block_rows
     ):
         """float64 soft counts given as a device array are rounded to float32
-        on the device and fit there without a read-back; the fit is the fit of
+        on the device and padded there without a read-back; the fit is the fit of
         the same counts given as a NumPy array, from a cold start and from a
         warm start that resets a cell stuck at the rate floor. Only each
         cell's float64 total is summed in another order, and it moves the
         float32 cold-start intercept only at a float32 rounding boundary.
+        With 64-row blocks the 400 rows are padded to 448 on the device.
         """
         design_matrix, spikes, weights = problem
+        n_cells, n_time = spikes.shape
+        if block_rows is not None:
+            monkeypatch.setattr(
+                sorted_spikes_glm,
+                "_GLM_BLOCK_BYTES",
+                4 * n_cells * design_matrix.shape[1] * block_rows,
+            )
+        n_padded = (
+            n_time if block_rows is None else -(-n_time // block_rows) * block_rows
+        )
         rng = np.random.default_rng(5)
         counts = spikes * rng.uniform(0.0, 1.0, spikes.shape)  # soft counts
         l2_penalty = 1e-3 * weights.sum()
         row_counts = []
+        padded_counts = []
         row_blocks = sorted_spikes_glm._row_blocks
 
         def recorded(design, counts, exposure):
             row_counts.append(counts)
-            return row_blocks(design, counts, exposure)
+            with jax.transfer_guard_device_to_host("disallow"):
+                blocks = row_blocks(design, counts, exposure)
+            padded_counts.append(blocks[1])
+            return blocks
 
         monkeypatch.setattr(sorted_spikes_glm, "_row_blocks", recorded)
 
@@ -757,6 +773,9 @@ class TestBatchedPoissonRegression:
         assert isinstance(row_counts[0], np.ndarray)
         assert isinstance(row_counts[1], jax.Array)
         assert row_counts[1].dtype == jnp.float32
+        for padded in padded_counts[:2]:
+            assert padded.shape == (n_cells, n_padded)
+            np.testing.assert_array_equal(np.asarray(padded[:, n_time:]), 0.0)
 
         warm = host.copy()
         warm[2] = 0.0

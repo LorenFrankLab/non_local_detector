@@ -1477,8 +1477,12 @@ def _newton_directions_float64(
 
     Call inside ``_float64_context()``. The penalized Hessian is assembled
     exactly as ``fit_poisson_regressions`` does on the host and solved by
-    its Cholesky factor: it is symmetric, and positive definite unless the
-    system is degenerate, where the factor, and so the direction, is NaN.
+    its Cholesky factor. It is symmetric, and a positive penalty makes it
+    positive definite. Where it is not numerically positive definite
+    (indefinite, or singular along a direction the penalty leaves free) the
+    factor, and so the direction, is not finite. A nearly singular system
+    may still factor after rounding and give a large finite direction, as
+    the host's LU solve does; only the penalty keeps it well conditioned.
 
     Parameters
     ----------
@@ -1498,7 +1502,7 @@ def _newton_directions_float64(
     -------
     direction : jax.Array, shape (n_chunk, n_coefficients)
         float64 ``-hessian^-1 @ gradient`` of each cell; not finite where the
-        Hessian is not positive definite.
+        Cholesky factorization fails.
     """
     hessian = (data_hessian[cells].astype(jnp.float64) + penalty_hessian) / weight_sum
     factor = jax.scipy.linalg.cho_factor(hessian, lower=True)
