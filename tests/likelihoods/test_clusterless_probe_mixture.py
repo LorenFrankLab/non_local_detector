@@ -2727,17 +2727,20 @@ def _fit_local_support_probe(mixed=False, small_shank=(6, 2), **options):
 @pytest.mark.parametrize(
     ("mixed", "options", "full_support", "device_m_step", "of_largest", "trace_rtol"),
     [
-        pytest.param(False, {}, [False], True, 1.0, 1e-9, id="one shank"),
+        pytest.param(False, {}, [False], True, [1.0], 1e-9, id="one shank"),
         # The full-support shank's device M-step takes float32 moments:
-        # mixtures within 3.2 epsilons on Apple silicon and 2.4 on an A100,
-        # the trace within 1.05e-8 relative on an A100.
-        pytest.param(True, {}, [False, True], True, 4.0, 1e-6, id="mixed shanks"),
+        # mixtures within 3.2 epsilons on Apple silicon and 2.5 on x86 and
+        # an A100, the trace within 1.05e-8 relative on an A100. The local
+        # shank's are bit-identical.
+        pytest.param(
+            True, {}, [False, True], True, [1.0, 4.0], 1e-7, id="mixed shanks"
+        ),
         pytest.param(
             False,
             {"max_local_channels": 12, "covariance_rank": 3},
             [True],
             False,
-            1.0,
+            [1.0],
             1e-9,
             id="low rank on full supports",
         ),
@@ -2746,7 +2749,7 @@ def _fit_local_support_probe(mixed=False, small_shank=(6, 2), **options):
             {"max_local_channels": 12, "covariance_rank": 3, "noise_covariances": None},
             [True],
             False,
-            1.0,
+            [1.0],
             1e-9,
             id="low rank on full supports, noise variance updated",
         ),
@@ -2766,8 +2769,8 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     spikes, the E-step on an accelerator (forced on the CPU) returns the
     M-step's sums and the M-step runs from them: the responsibilities are
     not read back, the host keeps no whitened marks, and after five EM
-    iterations the fit is the host fit to within ``of_largest`` float32
-    rounding steps of each array's largest value and ``trace_rtol`` in the
+    iterations the fit is the host fit to within each shank's ``of_largest``
+    float32 rounding steps of each array's largest value and ``trace_rtol`` in the
     training log likelihood. The two routes score the spikes in different
     compiled programs, whose float32 responsibilities can differ in the last
     bit; from the same responsibilities the sums give the host M-step to
@@ -2819,13 +2822,13 @@ def test_fit_with_device_statistics_matches_the_host_fit(
         host["em_diagnostics"]["train_log_likelihood"],
         rtol=trace_rtol,
     )
-    for from_device, from_host in zip(
-        device["mark_mixtures"], host["mark_mixtures"], strict=True
+    for from_device, from_host, steps in zip(
+        device["mark_mixtures"], host["mark_mixtures"], of_largest, strict=True
     ):
         _assert_mixtures_match(
             from_device,
             from_host,
-            of_largest=of_largest * float(np.finfo(np.float32).eps),
+            of_largest=steps * float(np.finfo(np.float32).eps),
         )
     for from_device, from_host in zip(
         device["log_rate_maps"], host["log_rate_maps"], strict=True
@@ -2839,6 +2842,17 @@ def test_fit_with_device_statistics_matches_the_host_fit(
         pytest.param({}, True, True, id="measured noise"),
         pytest.param(
             {"covariance_rank": 3}, True, False, id="measured noise, low rank"
+        ),
+        # 8-contact supports of 12 contacts: a rank of the support width
+        # covers each support, one less does not.
+        pytest.param(
+            {"covariance_rank": 8}, True, True, id="measured noise, support rank"
+        ),
+        pytest.param(
+            {"covariance_rank": 7},
+            True,
+            False,
+            id="measured noise, one under the support rank",
         ),
         pytest.param(
             {"noise_covariances": None}, False, False, id="noise variance updated"
