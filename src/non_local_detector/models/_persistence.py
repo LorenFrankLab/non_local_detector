@@ -362,7 +362,8 @@ def _require_writable_in_blocks(
     except ImportError:
         raise ValidationError(
             msg + ", and writing a variable in blocks of rows needs netCDF4",
-            hint="Install netCDF4 (pip install netCDF4) to save results of "
+            hint='Install netCDF4 (pip install "non_local_detector[netcdf]") '
+            "to save results of "
             f"any size, or {alternatives} large enough to hold each variable "
             "in memory.",
         ) from None

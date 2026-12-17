@@ -320,7 +320,8 @@ at a time:
 **One file.** `save_results(results, "results.nc")` writes a store-backed
 result of any size to one netCDF file: a variable larger than
 `max_read_bytes` is read and written in blocks of rows within that budget.
-This needs netCDF4 (`pip install netCDF4`); without it, such a result is
+This needs netCDF4 (`pip install "non_local_detector[netcdf]"`); without it,
+such a result is
 refused before anything is written. A 1.24 GiB store (400,000 bins, four
 0.3 GiB spatial variables) reopened with `max_read_bytes` of 32 MiB was saved
 in 1.6 s with a peak of 0.45 GiB of host memory, against 1.9 GiB when the
