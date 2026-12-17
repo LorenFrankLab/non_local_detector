@@ -69,6 +69,33 @@ def _holds(rows: Sequence[rules.Row], commit: str, case: str) -> bool:
     )
 
 
+def run_name(status: Path, case: str, commit: str) -> str:
+    """Name a run of ``case`` at ``commit`` that the runner will accept.
+
+    Parameters
+    ----------
+    status : Path
+        The runner's status directory.
+    case : str
+        Case name.
+    commit : str
+        The midpoint.
+
+    Returns
+    -------
+    str
+        The first name not finished yet: an interrupted run keeps its name
+        and resumes; after a finished one a new name runs the failed
+        processes again.
+    """
+    base = f"follow_up_{case.replace('/', '_')}_{commit[:7]}"
+    name, attempt = base, 1
+    while (status / f"FINISHED_{name}").exists():
+        attempt += 1
+        name = f"{base}_{attempt}"
+    return name
+
+
 def moved(
     rows: Sequence[rules.Row], case: str, measurement: str, commit: str, before: str
 ) -> bool:
@@ -147,7 +174,9 @@ def search(
         The first-parent commits after ``before``, oldest first; the last is
         the later point, which must already be in the record.
     measure : callable
-        Records ``case`` at one commit.
+        Records ``case`` at one commit. A midpoint already in the record is
+        measured only when it cannot be placed as it is (its processes
+        failed, or ran in another environment), and then once.
 
     Returns
     -------
@@ -177,10 +206,18 @@ def search(
     while high - low > 1:
         middle = (low + high) // 2
         commit = merges[middle]
-        if not _holds(rows, commit, case):
+        held = _holds(rows, commit, case)
+        if held:
+            try:
+                differs = moved(rows, case, measurement, commit, before)
+            except ValueError as error:
+                print(f"{error}; measuring it again", flush=True)
+                held = False
+        if not held:
             measure(commit)
             rows = load()
-        if moved(rows, case, measurement, commit, before):
+            differs = moved(rows, case, measurement, commit, before)
+        if differs:
             high = middle
         else:
             low = middle
@@ -227,7 +264,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     merges = merges_between(tools, before, after)
     runner = Path(__file__).resolve().parent / "queue_runner.sh"
-    tag = args.case.replace("/", "_")
 
     def measure(commit: str) -> None:
         env = {
@@ -239,7 +275,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         }
         print(f"recording {args.case} at {rules.short(commit)}", flush=True)
         subprocess.run(
-            ["bash", str(runner), commit, f"follow_up_{tag}_{commit[:7]}"],
+            [
+                "bash",
+                str(runner),
+                commit,
+                run_name(args.root / "status", args.case, commit),
+            ],
             check=True,
             env=env,
         )

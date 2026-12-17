@@ -149,6 +149,36 @@ def test_a_midpoint_without_a_comparable_run_stops_the_search() -> None:
         )
 
 
+def test_a_midpoint_that_failed_in_an_earlier_search_is_measured_again() -> None:
+    record = Record(changed_from=4)
+    record._add(MERGES[2], exit_status="error", error="RuntimeError: boom")
+    found = follow_up.search(
+        record.load, CASE, "fit_first_s", BEFORE, MERGES, record.measure
+    )
+    assert found == MERGES[4]
+    assert record.measured == [MERGES[2], MERGES[4], MERGES[3]]
+
+
+def test_a_midpoint_that_fails_again_is_measured_once() -> None:
+    record = Record(changed_from=4)
+    record._add(MERGES[2], exit_status="error", error="RuntimeError: boom")
+    with pytest.raises(ValueError, match=f"cannot place {MERGES[2][:7]}"):
+        follow_up.search(
+            record.load, CASE, "fit_first_s", BEFORE, MERGES, record.measured.append
+        )
+    assert record.measured == [MERGES[2]]
+
+
+def test_each_run_of_a_midpoint_gets_a_name_the_runner_accepts(tmp_path: Path) -> None:
+    first = follow_up.run_name(tmp_path, CASE, BEFORE)
+    assert first == "follow_up_spine_clusterless_kde_bbbbbbb"
+    # Interrupted: the same name resumes it.
+    (tmp_path / f"run_{first}.sha").touch()
+    assert follow_up.run_name(tmp_path, CASE, BEFORE) == first
+    (tmp_path / f"FINISHED_{first}").touch()
+    assert follow_up.run_name(tmp_path, CASE, BEFORE) == f"{first}_2"
+
+
 def test_a_midpoint_not_comparable_with_the_earlier_point_stops_the_search() -> None:
     # The earlier point is the midpoint's previous point too, so the rules
     # list the refusal under that role only.
