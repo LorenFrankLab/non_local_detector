@@ -1661,9 +1661,17 @@ def test_covariate_smoother_keeps_a_declared_state_without_bins():
         probabilities = getattr(declared, name)
         assert probabilities.shape == (n_time, 3), name
         np.testing.assert_array_equal(probabilities[:, 2], 0.0, err_msg=name)
-        np.testing.assert_array_equal(
-            probabilities[:, :2], getattr(without, name), err_msg=name
-        )
+        if name == "predictive_state_probabilities":
+            # Summed over the discrete states of the previous row, so the
+            # extra state changes the shape of the products and, on some
+            # CPUs, how their terms are rounded.
+            np.testing.assert_allclose(
+                probabilities[:, :2], getattr(without, name), rtol=1e-6, err_msg=name
+            )
+        else:
+            np.testing.assert_array_equal(
+                probabilities[:, :2], getattr(without, name), err_msg=name
+            )
     assert declared.transition_responses.shape == (n_time - 1, 3, 3)
     np.testing.assert_allclose(
         declared.transition_responses[:, :2, :2],
