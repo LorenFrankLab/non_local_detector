@@ -157,13 +157,10 @@ def predict_in_mode(
 ):
     """Predict every output on the mode's driver."""
     _, inference = MODES[mode]
+    # A result_path alone selects the checkpointed driver, which writes every
+    # output to the store and returns it lazily.
     checkpointed = (
-        {
-            "inference_mode": "checkpointed",
-            "output_mode": "spatial",
-            "result_path": tmp_path / "results",
-            "chunk_size": CHUNK_SIZE,
-        }
+        {"result_path": tmp_path / "results", "chunk_size": CHUNK_SIZE}
         if inference == "checkpointed"
         else {}
     )
