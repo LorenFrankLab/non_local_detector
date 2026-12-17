@@ -34,9 +34,9 @@ N_BINS = 2 * BINS_PER_STATE
 STATE_IND = np.repeat([0, 1], BINS_PER_STATE)
 # Dividing by the filter's predictions kept a state's float32 smoothed
 # probability within 2.3e-6 of the filtered one over these rows (CPU). A
-# smoother that recomputed each prediction in its scan moved it by 5.5e-5
-# (wide random walk) and 2.7e-5 (narrow) over 4,096 rows: see
-# ``test_filter_predictions_cancel_what_recomputed_ones_drift``.
+# smoother that recomputed each prediction drifted further on some CPUs
+# (5.5e-5 for a wide random walk over 4,096 rows on one, under 1e-6 on
+# another): see ``test_dense_random_walk_states_keep_their_filtered_probability``.
 ATOL = 1e-5
 
 
@@ -242,35 +242,17 @@ def test_checkpointed_absorbing_state_keeps_the_most_probable_state(tmp_path, fu
 RECOMPUTE_TIME = 4_096
 
 
-def _recomputing_smoother(operator, filtered):
-    """The smoother as it was before it took the filter's predictions.
-
-    Each step divides by ``operator.forward`` of the filtered row before,
-    computed in the scan; on CPU this reproduces the previous smoother's
-    drift exactly (5.5e-5 and 2.7e-5 for the cases below).
-    """
-
-    def step(following, current):
-        predicted = operator.forward(current, None)
-        smoothed = current * operator.backward(
-            core._divide_safe(following, predicted), None
-        )
-        smoothed = smoothed / smoothed.sum()
-        return smoothed, smoothed
-
-    _, rows = jax.lax.scan(step, filtered[-1], filtered[:-1], reverse=True)
-    return jnp.concatenate([rows, filtered[-1:]])
-
-
 @pytest.mark.parametrize("kind", ["random_walk", "narrow_random_walk"])
-def test_filter_predictions_cancel_what_recomputed_ones_drift(kind):
-    """Dense random-walk blocks whose recomputed predictions drift.
+def test_dense_random_walk_states_keep_their_filtered_probability(kind):
+    """Dense random-walk blocks, whose recomputed predictions can drift.
 
-    The scan the checkpointed driver runs keeps a never-switching state's
-    smoothed probability within ``ATOL`` of its filtered one (measured, CPU:
-    1.2e-7 wide, 6.7e-7 narrow); recomputing each prediction in the scan
-    moved it by 5.5e-5 and 2.7e-5 (checked here on CPU, whose rounding the
-    figures are for).
+    Dividing by the filter's own predictions keeps a never-switching state's
+    smoothed probability within ``ATOL`` of its filtered one (1.2e-7 wide,
+    6.7e-7 narrow, measured on CPU). A smoother that recomputed each
+    prediction drifted 5.5e-5 and 2.7e-5 on one CPU but under 1e-6 on
+    another: how far it drifts depends on how the platform rounds, so only
+    the bound is asserted here. ``test_smoother_given_predictions_recomputes_none``
+    checks that no prediction is recomputed.
     """
     operator = _two_states(kind, fused=False)
     (_, predicted_next), (filtered, predicted, _) = jax.jit(
@@ -299,12 +281,6 @@ def test_filter_predictions_cancel_what_recomputed_ones_drift(kind):
         state_zero(filtered)[:, None],
         n_time=RECOMPUTE_TIME,
     )
-    if jax.default_backend() == "cpu":
-        recomputed = jax.jit(lambda rows: _recomputing_smoother(operator, rows))(
-            filtered
-        )
-        drift = np.abs(state_zero(recomputed) - state_zero(filtered)).max()
-        assert drift > ATOL
 
 
 @_register_operator
