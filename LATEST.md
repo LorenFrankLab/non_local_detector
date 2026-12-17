@@ -1,141 +1,100 @@
 # Benchmark record: latest
 
 Commit 9eaf0c42d8e4ceb5195c2faffb5718625ad0c63e (main: main), dated 2026-12-15T12:50:51-05:00.
-Previous main point: adaf60a. Reference: none. Cases at this point: 26.
+Previous main point: 55737bc. Reference: none. Cases at this point: 26.
 
 ## Open flags
 
 | case | point | measurement | direction | against | this point | baseline |
 | --- | --- | --- | --- | --- | --- | --- |
-| 2d/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 12.22 to 13.32 | 30.47 to 31.44 |
-| 2d/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 96.84 to 102.12 | 161.10 to 161.98 |
-| 2d/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 51065 to 51093 | 52430 to 52477 |
-| 2d/clusterless_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 37 | 196 |
-| 2d/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 16341 | 26130 |
-| 2d/clusterless_kde | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous adaf60a | -4517 | -4517 |
-| chunked/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 5.62 to 7.52 | 13.40 to 13.89 |
-| chunked/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 91.78 to 107.06 | 206.20 to 210.69 |
-| chunked/clusterless_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1256 to 1267 | 1352 to 1356 |
-| chunked/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4301 to 4317 | 5149 to 5162 |
-| chunked/clusterless_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 14 | 165 |
-| chunked/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | worse | previous adaf60a | 3571 | 3297 |
-| chunked/clusterless_kde | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous adaf60a | -4529 | -4529 |
-| chunked/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 10.96 to 12.82 | 48.66 to 49.62 |
-| chunked/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 53.73 to 55.96 | 113.43 to 115.20 |
-| chunked/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1282 to 1288 | 1662 to 1668 |
-| chunked/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4665 to 4685 | 6299 to 6333 |
-| chunked/sorted_spikes_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 48 | 182 |
-| chunked/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 4673 | 9090 to 9093 |
-| chunked/sorted_spikes_kde | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -2572 | -2572 |
-| compact/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 5.61 to 6.18 | 13.42 to 13.87 |
-| compact/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 101.10 to 102.99 | 142.49 to 145.80 |
-| compact/clusterless_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1252 to 1264 | 1349 to 1355 |
-| compact/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 2042 to 2051 | 3669 to 3691 |
-| compact/clusterless_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 14 | 165 |
-| compact/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | worse | previous adaf60a | 1685 | 1047 |
-| compact/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 10.69 to 10.88 | 48.85 to 50.92 |
-| compact/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 77.95 to 81.52 | 145.25 to 147.66 |
-| compact/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1285 to 1286 | 1646 to 1662 |
-| compact/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 1864 to 1875 | 5225 to 5366 |
-| compact/sorted_spikes_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 48 | 182 |
-| compact/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 2058 | 9273 |
-| compact/sorted_spikes_kde | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -2572 | -2572 |
-| cpu/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 4.25 to 4.81 | 6.60 to 7.20 |
-| cpu/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 32.30 to 34.95 | 39.56 to 42.09 |
-| cpu/clusterless_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 959 to 984 | 1100 to 1103 |
-| cpu/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 1814 to 1869 | 2586 to 2594 |
-| cpu/clusterless_kde | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous adaf60a | -4547 | -4547 |
-| cpu/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 8.07 to 9.28 | 21.68 to 22.18 |
-| cpu/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 28.57 to 29.58 | 41.08 to 43.77 |
-| cpu/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 966 to 988 | 1118 to 1123 |
-| cpu/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 1779 to 1802 | 28314 to 28343 |
-| cpu/sorted_spikes_kde | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous adaf60a | -2974 | -2974 |
-| decoder/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 5.40 to 6.20 | 12.95 to 13.79 |
-| decoder/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 29.70 to 30.43 | 51.66 to 55.11 |
-| decoder/clusterless_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1255 to 1258 | 1346 to 1352 |
-| decoder/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 2601 to 2613 | 2887 to 2904 |
-| decoder/clusterless_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 14 | 165 |
-| decoder/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 1163 | 2654 |
-| decoder/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 10.05 to 12.72 | 47.76 to 49.79 |
-| decoder/sorted_spikes_kde | 9eaf0c4 | predict_first_s | worse | previous adaf60a | 30.23 to 31.07 | 29.28 to 29.61 |
-| decoder/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1285 to 1286 | 1659 to 1663 |
-| decoder/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 2969 to 2983 | 3429 to 3449 |
-| decoder/sorted_spikes_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 48 | 182 |
-| decoder/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 2093 | 3371 |
-| decoder/sorted_spikes_kde | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -2638 | -2638 |
-| decoder_float64/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 7.05 to 7.44 | 16.38 to 16.91 |
-| decoder_float64/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 30.84 to 31.48 | 57.67 to 57.84 |
-| decoder_float64/clusterless_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1261 to 1264 | 1376 to 1381 |
-| decoder_float64/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 2655 to 2670 | 2917 to 2924 |
-| decoder_float64/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 2152 | 2661 |
-| decoder_float64/clusterless_kde | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -4560 | -4560 |
-| decoder_float64/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 11.93 to 13.42 | 63.23 to 68.09 |
-| decoder_float64/sorted_spikes_kde | 9eaf0c4 | predict_first_s | worse | previous adaf60a | 29.58 to 31.48 | 29.23 to 29.49 |
-| decoder_float64/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1302 | 1760 to 1798 |
-| decoder_float64/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 3093 to 3110 | 3525 to 3561 |
-| em/clusterless_kde | 9eaf0c4 | em_first_s | better | previous adaf60a | 98.30 to 102.60 | 157.29 to 167.49 |
-| em/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4166 to 4174 | 4825 to 4842 |
-| em/clusterless_kde | 9eaf0c4 | em_host_peak_bytes (MiB) | better | previous adaf60a | 4137 to 4140 | 4823 to 4839 |
-| em/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 5558 | 7474 |
-| em/clusterless_kde | 9eaf0c4 | em_device_peak_bytes (MiB) | better | previous adaf60a | 5558 | 7474 |
-| em/clusterless_kde | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous adaf60a | -4526 | -4526 |
-| em/sorted_spikes_kde | 9eaf0c4 | em_first_s | better | previous adaf60a | 114.63 to 117.31 | 230.81 to 236.26 |
-| em/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4659 to 4684 | 6632 to 6989 |
-| em/sorted_spikes_kde | 9eaf0c4 | em_host_peak_bytes (MiB) | better | previous adaf60a | 4649 to 4662 | 6631 to 6987 |
-| em/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 6765 | 9489 to 9542 |
-| em/sorted_spikes_kde | 9eaf0c4 | em_device_peak_bytes (MiB) | better | previous adaf60a | 6765 | 9489 to 9542 |
-| em/sorted_spikes_kde | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -2567 | -2567 |
-| float64/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 6.89 to 7.70 | 16.26 to 17.07 |
-| float64/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 49.71 to 53.31 | 119.09 to 124.22 |
-| float64/clusterless_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1262 to 1264 | 1375 to 1380 |
-| float64/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4186 to 4197 | 4955 to 4992 |
-| float64/clusterless_kde | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -4529 | -4529 |
-| float64/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 11.40 to 12.37 | 61.49 to 67.01 |
-| float64/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 49.14 to 49.47 | 276.72 to 287.00 |
-| float64/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1302 to 1303 | 1778 to 1810 |
-| float64/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4678 to 4681 | 5797 to 5820 |
-| spine/clusterless_diffusion | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4337 to 4344 | 4560 to 4573 |
-| spine/clusterless_diffusion | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 35 | 320 |
-| spine/clusterless_diffusion | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 2668 | 4281 |
-| spine/clusterless_diffusion | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous adaf60a | -4529 | -4529 |
-| spine/clusterless_gmm | 9eaf0c4 | fit_first_s | better | previous adaf60a | 27.97 to 28.45 | 28.91 to 29.18 |
-| spine/clusterless_gmm | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1640 to 1649 | 1650 to 1663 |
-| spine/clusterless_gmm | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4411 to 4419 | 4673 to 4676 |
-| spine/clusterless_gmm | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 2664 | 4275 |
-| spine/clusterless_gmm | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -4147 | -4147 |
-| spine/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 6.27 to 8.18 | 13.26 to 13.46 |
-| spine/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 49.51 to 54.60 | 98.02 to 105.87 |
-| spine/clusterless_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1247 to 1268 | 1348 to 1356 |
-| spine/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4091 to 4100 | 4794 to 4803 |
-| spine/clusterless_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 14 | 165 |
-| spine/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 2700 | 4293 |
-| spine/clusterless_kde | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous adaf60a | -4529 | -4529 |
-| spine/clusterless_mark_glm | 9eaf0c4 | fit_first_s | better | previous adaf60a | 14.62 to 16.66 | 38.12 to 39.51 |
-| spine/clusterless_mark_glm | 9eaf0c4 | fit_host_peak_bytes (MiB) | worse | previous adaf60a | 1657 to 1696 | 1369 to 1372 |
-| spine/clusterless_mark_glm | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 2661 | 4273 |
-| spine/clusterless_mark_glm | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -4126 | -4126 |
-| spine/sorted_spikes_diffusion | 9eaf0c4 | fit_first_s | better | previous adaf60a | 4.37 to 4.46 | 4.72 to 5.47 |
-| spine/sorted_spikes_diffusion | 9eaf0c4 | predict_first_s | better | previous adaf60a | 39.39 to 39.96 | 42.63 to 44.37 |
-| spine/sorted_spikes_diffusion | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous adaf60a | 5276 to 5283 | 5241 to 5246 |
-| spine/sorted_spikes_diffusion | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 3381 | 5450 |
-| spine/sorted_spikes_glm | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1421 to 1428 | 2926 to 2956 |
-| spine/sorted_spikes_glm | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4842 to 4851 | 4985 to 5000 |
-| spine/sorted_spikes_glm | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 3407 | 5450 |
-| spine/sorted_spikes_glm | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -2568 | -2568 |
-| spine/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous adaf60a | 10.92 to 11.74 | 47.43 to 52.56 |
-| spine/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous adaf60a | 44.71 to 46.63 | 145.88 to 146.86 |
-| spine/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous adaf60a | 1287 to 1288 | 1641 to 1667 |
-| spine/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous adaf60a | 4613 to 4618 | 6723 to 6920 |
-| spine/sorted_spikes_kde | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous adaf60a | 48 | 182 |
-| spine/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 3417 | 9025 to 9026 |
-| spine/sorted_spikes_kde | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous adaf60a | -2572 | -2572 |
-| spine/sorted_spikes_mrf | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous adaf60a | 5374 to 5379 | 5345 to 5364 |
-| spine/sorted_spikes_mrf | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous adaf60a | 3406 | 5450 |
+| 2d/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous 55737bc | 12.22 to 13.32 | 14.84 to 19.28 |
+| 2d/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 96.84 to 102.12 | 103.01 to 110.05 |
+| 2d/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 51065 to 51093 | 51937 to 51946 |
+| 2d/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 16341 | 26129 to 26130 |
+| chunked/clusterless_kde | 9eaf0c4 | predict_first_s | worse | previous 55737bc | 91.78 to 107.06 | 88.25 to 89.01 |
+| chunked/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous 55737bc | 4301 to 4317 | 4292 to 4294 |
+| chunked/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | worse | previous 55737bc | 3571 | 3301 |
+| chunked/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous 55737bc | 10.96 to 12.82 | 14.88 to 15.45 |
+| chunked/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 53.73 to 55.96 | 61.27 to 63.56 |
+| chunked/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous 55737bc | 4665 to 4685 | 4659 to 4661 |
+| chunked/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | worse | previous 55737bc | 4673 | 4147 |
+| compact/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous 55737bc | 5.61 to 6.18 | 7.24 to 7.29 |
+| compact/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 101.10 to 102.99 | 108.64 to 111.16 |
+| compact/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 2042 to 2051 | 2066 to 2075 |
+| compact/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 1685 | 1941 |
+| compact/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous 55737bc | 10.69 to 10.88 | 13.94 to 16.09 |
+| compact/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 77.95 to 81.52 | 86.28 to 94.71 |
+| compact/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | worse | previous 55737bc | 1285 to 1286 | 1277 to 1285 |
+| compact/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous 55737bc | 1864 to 1875 | 1848 |
+| compact/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 2058 | 2187 |
+| compact/sorted_spikes_kde | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous 55737bc | -2572 | -2572 |
+| cpu/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 32.30 to 34.95 | 42.15 to 55.31 |
+| cpu/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 28.57 to 29.58 | 29.91 to 34.68 |
+| decoder/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 29.70 to 30.43 | 31.71 to 32.98 |
+| decoder/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 2601 to 2613 | 2649 to 2664 |
+| decoder/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 1163 | 2656 |
+| decoder/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous 55737bc | 10.05 to 12.72 | 13.98 to 17.33 |
+| decoder/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 2969 to 2983 | 3083 to 3099 |
+| decoder/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 2093 | 3372 |
+| decoder_float64/clusterless_kde | 9eaf0c4 | fit_first_s | better | previous 55737bc | 7.05 to 7.44 | 8.37 to 8.89 |
+| decoder_float64/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 30.84 to 31.48 | 33.19 to 35.71 |
+| decoder_float64/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous 55737bc | 2655 to 2670 | 2629 to 2646 |
+| decoder_float64/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 2152 | 2663 |
+| decoder_float64/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | worse | previous 55737bc | 1302 | 1298 to 1302 |
+| decoder_float64/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous 55737bc | 3093 to 3110 | 3077 to 3085 |
+| em/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4166 to 4174 | 4400 to 4437 |
+| em/clusterless_kde | 9eaf0c4 | em_host_peak_bytes (MiB) | better | previous 55737bc | 4137 to 4140 | 4367 to 4383 |
+| em/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 5558 | 7500 |
+| em/clusterless_kde | 9eaf0c4 | em_device_peak_bytes (MiB) | better | previous 55737bc | 5558 | 7500 |
+| em/clusterless_probe_mixture | 9eaf0c4 | em_first_s | better | previous 55737bc | 339.93 to 357.68 | 735.89 to 751.42 |
+| em/clusterless_probe_mixture | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 7246 to 7288 | 7490 to 8540 |
+| em/clusterless_probe_mixture | 9eaf0c4 | em_host_peak_bytes (MiB) | better | previous 55737bc | 7105 to 7150 | 8540 to 8603 |
+| em/clusterless_probe_mixture | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 4319 | 5178 |
+| em/clusterless_probe_mixture | 9eaf0c4 | em_device_peak_bytes (MiB) | better | previous 55737bc | 4319 | 5178 |
+| em/clusterless_probe_mixture | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous 55737bc | -9.398e+04 | -9.398e+04 |
+| em/sorted_spikes_kde | 9eaf0c4 | em_first_s | better | previous 55737bc | 114.63 to 117.31 | 120.86 to 151.40 |
+| em/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4659 to 4684 | 4902 to 4914 |
+| em/sorted_spikes_kde | 9eaf0c4 | em_host_peak_bytes (MiB) | better | previous 55737bc | 4649 to 4662 | 4900 to 4913 |
+| em/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 6765 | 9546 |
+| em/sorted_spikes_kde | 9eaf0c4 | em_device_peak_bytes (MiB) | better | previous 55737bc | 6765 | 9546 |
+| float64/clusterless_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 49.71 to 53.31 | 54.77 to 55.91 |
+| float64/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4186 to 4197 | 4418 to 4436 |
+| float64/sorted_spikes_kde | 9eaf0c4 | fit_first_s | better | previous 55737bc | 11.40 to 12.37 | 12.63 to 14.84 |
+| float64/sorted_spikes_kde | 9eaf0c4 | predict_first_s | better | previous 55737bc | 49.14 to 49.47 | 52.49 to 54.21 |
+| float64/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4678 to 4681 | 4905 to 4924 |
+| spine/clusterless_diffusion | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4337 to 4344 | 4561 to 4576 |
+| spine/clusterless_diffusion | 9eaf0c4 | fit_device_peak_bytes (MiB) | better | previous 55737bc | 35 | 320 |
+| spine/clusterless_diffusion | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 2668 | 4281 |
+| spine/clusterless_diffusion | 9eaf0c4 | heldout_log_likelihood_per_s | worse | previous 55737bc | -4529 | -4529 |
+| spine/clusterless_gmm | 9eaf0c4 | fit_host_peak_bytes (MiB) | better | previous 55737bc | 1640 to 1649 | 1660 to 1673 |
+| spine/clusterless_gmm | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4411 to 4419 | 4665 to 4690 |
+| spine/clusterless_gmm | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 2664 | 4275 |
+| spine/clusterless_gmm | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous 55737bc | -4147 | -4147 |
+| spine/clusterless_kde | 9eaf0c4 | predict_first_s | worse | previous 55737bc | 49.51 to 54.60 | 44.04 to 46.11 |
+| spine/clusterless_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4091 to 4100 | 4332 to 4341 |
+| spine/clusterless_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 2700 | 4319 |
+| spine/clusterless_mark_glm | 9eaf0c4 | fit_host_peak_bytes (MiB) | worse | previous 55737bc | 1657 to 1696 | 1372 to 1375 |
+| spine/clusterless_mark_glm | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 2661 | 4273 |
+| spine/clusterless_mark_glm | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous 55737bc | -4126 | -4126 |
+| spine/sorted_spikes_diffusion | 9eaf0c4 | fit_first_s | worse | previous 55737bc | 4.37 to 4.46 | 3.94 to 4.25 |
+| spine/sorted_spikes_diffusion | 9eaf0c4 | predict_first_s | better | previous 55737bc | 39.39 to 39.96 | 40.01 to 40.39 |
+| spine/sorted_spikes_diffusion | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous 55737bc | 5276 to 5283 | 5241 to 5252 |
+| spine/sorted_spikes_diffusion | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 3381 | 5450 |
+| spine/sorted_spikes_glm | 9eaf0c4 | fit_first_s | worse | previous 55737bc | 7.93 to 8.29 | 6.24 to 7.18 |
+| spine/sorted_spikes_glm | 9eaf0c4 | predict_first_s | worse | previous 55737bc | 36.26 to 36.38 | 34.74 to 36.20 |
+| spine/sorted_spikes_glm | 9eaf0c4 | fit_host_peak_bytes (MiB) | worse | previous 55737bc | 1421 to 1428 | 1346 to 1348 |
+| spine/sorted_spikes_glm | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4842 to 4851 | 4995 to 5011 |
+| spine/sorted_spikes_glm | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 3407 | 5450 |
+| spine/sorted_spikes_glm | 9eaf0c4 | heldout_log_likelihood_per_s | better | previous 55737bc | -2568 | -2568 |
+| spine/sorted_spikes_kde | 9eaf0c4 | fit_host_peak_bytes (MiB) | worse | previous 55737bc | 1287 to 1288 | 1286 to 1287 |
+| spine/sorted_spikes_kde | 9eaf0c4 | predict_host_peak_bytes (MiB) | better | previous 55737bc | 4613 to 4618 | 4862 to 4873 |
+| spine/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 3417 | 5461 |
+| spine/sorted_spikes_mrf | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous 55737bc | 5374 to 5379 | 5307 to 5365 |
+| spine/sorted_spikes_mrf | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 55737bc | 3406 | 5450 |
 
 ## Not compared
 
 - 2d/sorted_spikes_kde (previous): new: no earlier main point has an ok run of this case
-- em/clusterless_probe_mixture (previous): new: no earlier main point has an ok run of this case
 - spine/clusterless_probe_mixture: 0 ok repetition(s) at 9eaf0c4; two are needed
 - spine/clusterless_probe_mixture: run not used, repetition 0 (instrumented) was error: DataError: Irregular position_time requires explicit continuous tracking intervals (data: position_time)
 - spine/clusterless_probe_mixture: run not used, repetition 0 (plain) was error: DataError: Irregular position_time requires explicit continuous tracking intervals (data: position_time)
