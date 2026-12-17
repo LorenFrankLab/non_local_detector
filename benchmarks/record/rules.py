@@ -543,30 +543,50 @@ def _refusal(
     )
 
 
-def _recording_change(
+def _measuring_changes(
     case: str, target: Point, baseline: Point, role: str
-) -> Note | None:
-    """Return a note when the case's recording file differs between two points."""
+) -> list[Note]:
+    """Return notes on what else differs between two points' compared rows.
 
-    def digests(point: Point) -> set[str]:
-        return {
-            r["recording_sha256"]
-            for r in point.rows
-            if _is_ok_plain(r) and r["case"] == case and r.get("recording_sha256")
-        }
+    The recording file, and the code that measured: neither makes rows
+    incomparable, but either can move a number without the package changing.
+    """
 
-    mine, theirs = digests(target), digests(baseline)
-    if not mine or not theirs or mine == theirs:
-        return None
-    return Note(
-        case,
-        f"the recording differs from the {role} point {short(baseline.commit)} "
-        f"(sha256 {', '.join(sorted(d[:12] for d in theirs))} there, "
-        f"{', '.join(sorted(d[:12] for d in mine))} here): a change may come from "
-        "the recording, not the package",
-        role,
-        baseline.commit,
-    )
+    def ok_rows(point: Point) -> list[Row]:
+        return [r for r in point.rows if _is_ok_plain(r) and r["case"] == case]
+
+    mine, theirs = ok_rows(target), ok_rows(baseline)
+    shared = {group_key(r) for r in mine} & {group_key(r) for r in theirs}
+
+    def digests(rows: list[Row], name: str) -> set[str]:
+        return {r[name][:12] for r in rows if group_key(r) in shared and r.get(name)}
+
+    notes = []
+    for name, what, advice in (
+        (
+            "recording_sha256",
+            "the recording differs",
+            "a change may come from the recording, not the package",
+        ),
+        (
+            "runner_sha256",
+            "the runner's code differs",
+            "if it changed what a row measures, METHOD_VERSION should have been raised",
+        ),
+    ):
+        here, there = digests(mine, name), digests(theirs, name)
+        if here and there and here != there:
+            notes.append(
+                Note(
+                    case,
+                    f"{what} from the {role} point {short(baseline.commit)} "
+                    f"(sha256 {', '.join(sorted(there))} there, "
+                    f"{', '.join(sorted(here))} here): {advice}",
+                    role,
+                    baseline.commit,
+                )
+            )
+    return notes
 
 
 def _ok_groups(case_rows: list[Row]) -> list[list[Row]]:
@@ -930,9 +950,9 @@ def compare_point(
             )
             found += flags
             comparison.not_compared += notes
-            change = _recording_change(case, target, case_previous, "previous")
-            if change is not None:
-                comparison.notes.append(change)
+            comparison.notes += _measuring_changes(
+                case, target, case_previous, "previous"
+            )
         elif previous is not None:
             comparison.not_compared.append(
                 NotCompared(
@@ -957,9 +977,7 @@ def compare_point(
             found += flags
             if ref.commit != (case_previous.commit if case_previous else None):
                 comparison.not_compared += notes
-                change = _recording_change(case, target, ref, "reference")
-                if change is not None:
-                    comparison.notes.append(change)
+                comparison.notes += _measuring_changes(case, target, ref, "reference")
 
     _movement_flags(points, target, reference, acknowledged, found, comparison)
     _split_acknowledged(found, acknowledged, comparison)

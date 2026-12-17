@@ -354,7 +354,15 @@ def _acknowledged_lines(comparison: rules.Comparison) -> list[str]:
 def _note_lines(comparison: rules.Comparison) -> list[str]:
     if not comparison.notes:
         return []
-    return ["", "## Notes", "", *(f"- {n.case}: {n.reason}" for n in comparison.notes)]
+    cases_by_reason: dict[str, list[str]] = {}
+    for note in comparison.notes:
+        cases_by_reason.setdefault(note.reason, []).append(note.case)
+    return [
+        "",
+        "## Notes",
+        "",
+        *(f"- {', '.join(cases)}: {why}" for why, cases in cases_by_reason.items()),
+    ]
 
 
 def _unmatched_lines(comparison: rules.Comparison) -> list[str]:

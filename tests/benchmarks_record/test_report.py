@@ -573,3 +573,32 @@ def test_a_flag_whose_ranges_print_alike_states_the_difference() -> None:
 def test_a_flag_whose_ranges_print_differently_states_no_difference() -> None:
     rows = regressed_rows()
     assert "differs by" not in report.render_report(rules.compare_point(rows, B), rows)
+
+
+def test_points_measured_with_different_runner_code_are_noted_in_one_line() -> None:
+    other = {"case": "spine/sorted_spikes_kde", "case_key": "b" * 12}
+    times = {"fit_first_s": [1.0, 1.0]}
+    rows = [
+        row
+        for commit, digest in ((A, "1" * 64), (B, "2" * 64))
+        for case in ({}, other)
+        for row in point(commit, times, runner_sha256=digest, **case)
+    ]
+    text = report.render_report(rules.compare_point(rows, B, reference_commit=A), rows)
+    (line,) = [row for row in text.splitlines() if "runner's code" in row]
+    assert line.startswith(f"- {CASE}, spine/sorted_spikes_kde: ")
+    same = [{**row, "runner_sha256": "1" * 64} for row in rows]
+    assert rules.compare_point(same, B, reference_commit=A).notes == []
+
+
+def test_only_rows_that_are_compared_give_a_note() -> None:
+    times = {"fit_first_s": [1.0, 1.0]}
+    later = [f"2026-02-01T00:0{i}:00" for i in range(2)]
+    again = point(A, times, runner_sha256="2" * 64, jax="0.10.0")
+    again = [{**r, "run_started": t} for r, t in zip(again, later, strict=True)]
+    rows = (
+        point(A, times, runner_sha256="1" * 64)
+        + again
+        + point(B, times, runner_sha256="2" * 64, jax="0.10.0")
+    )
+    assert rules.compare_point(rows, B).notes == []
