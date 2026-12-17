@@ -905,17 +905,17 @@ _PAIR_SUM_MAX_STATES = 32
 
 
 def _state_pair_sums(
-    one_hot: jax.Array, filtered: jax.Array, per_target: jax.Array
+    one_hot: ConcreteArray, filtered: ConcreteArray, per_target: ConcreteArray
 ) -> jax.Array:
     """Sum ``filtered[:, None] * per_target`` over each source state's bins.
 
     Parameters
     ----------
-    one_hot : jax.Array, shape (n_states, n_state_bins)
+    one_hot : array, shape (n_states, n_state_bins)
         Discrete-state membership of each state bin.
-    filtered : jax.Array, shape (n_state_bins,)
+    filtered : array, shape (n_state_bins,)
         One filtered row.
-    per_target : jax.Array, shape (n_state_bins, n_states)
+    per_target : array, shape (n_state_bins, n_states)
         The backward product into each target state.
 
     Returns
@@ -1403,7 +1403,8 @@ def _smoother_scan(
         ``smoothed_{t+1} / predicted_{t+1}`` divided by the smoothed row's
         normalizer (zero on the terminal row), computed with
         ``operator.backward_and_pairs``. Each row's counts sum to one, and
-        each source state's counts to its smoothed probability.
+        each source state's counts to its smoothed probability, to the
+        rounding of the working dtype's sums over the bins.
 
     Returns
     -------
