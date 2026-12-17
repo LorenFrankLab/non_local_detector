@@ -78,9 +78,9 @@ def _fit(model, data, **kwargs):
     results = model.estimate_parameters(**data, tolerance=1e-12, **kwargs)
     # Structured EM, or auto with a checkpoint option, runs on the operator.
     checkpoint_options = {"chunk_size", "result_path", "replay_cache_bytes"}
-    if kwargs.get("transition_representation") == "structured" or (
-        kwargs.get("transition_representation") == "auto"
-        and checkpoint_options & set(kwargs)
+    representation = kwargs.get("transition_representation", "auto")
+    if representation == "structured" or (
+        representation == "auto" and checkpoint_options & set(kwargs)
     ):
         assert model.state_space_.transition_operator is not None
     return results, {

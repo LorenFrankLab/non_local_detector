@@ -26,6 +26,12 @@ def stored(checkpoint_recording, tmp_path):
     return model, store
 
 
+@pytest.fixture
+def needs_netcdf4():
+    """Skip without netCDF4, which writes variables in blocks."""
+    pytest.importorskip("netCDF4")
+
+
 def _row_bytes(results: xr.Dataset, name: str) -> int:
     variable = results[name]
     return variable.nbytes // variable.sizes["time"]
@@ -57,7 +63,7 @@ def _file_layout(path) -> dict:
     [("every variable", 1), ("every variable", 3), ("state_bins variables", 7)],
 )
 def test_a_result_beyond_the_read_budget_is_saved_in_blocks(
-    stored, tmp_path, deferred, rows
+    stored, tmp_path, deferred, rows, needs_netcdf4
 ):
     """The budget holds a few rows of the posterior, whose 100 rows are
     written in blocks of them; the state probabilities, four values a row,
@@ -104,7 +110,7 @@ def test_a_result_beyond_the_read_budget_is_saved_in_blocks(
     ]
 
 
-def test_a_save_in_blocks_keeps_each_variable_encoding(stored, tmp_path):
+def test_a_save_in_blocks_keeps_each_variable_encoding(stored, tmp_path, needs_netcdf4):
     """A variable's ``encoding`` (compression, storage dtype, fill value)
     gives the file a save of the whole variable writes."""
     model, store = stored
@@ -157,7 +163,7 @@ def test_saving_beyond_the_read_budget_needs_netcdf4(stored, tmp_path, monkeypat
     _assert_refused(model, lazy, tmp_path, match="netCDF4")
 
 
-def test_a_row_beyond_the_read_budget_is_refused(stored, tmp_path):
+def test_a_row_beyond_the_read_budget_is_refused(stored, tmp_path, needs_netcdf4):
     """Blocks are whole rows, so a budget below one row leaves nothing to
     write within it."""
     model, store = stored
@@ -166,10 +172,12 @@ def test_a_row_beyond_the_read_budget_is_refused(stored, tmp_path):
         store, max_read_bytes=_row_bytes(whole, "acausal_posterior") - 1
     )
 
-    _assert_refused(model, lazy, tmp_path, match="max_read_bytes")
+    _assert_refused(model, lazy, tmp_path, match="less than one row")
 
 
-def test_a_save_in_blocks_that_fails_keeps_the_previous_file(stored, tmp_path):
+def test_a_save_in_blocks_that_fails_keeps_the_previous_file(
+    stored, tmp_path, needs_netcdf4
+):
     """The blocks are written beside the destination, which is replaced only
     by a complete file: a store chunk that cannot be read fails the save and
     leaves the previous file."""

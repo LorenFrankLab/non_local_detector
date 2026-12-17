@@ -621,9 +621,10 @@ def test_docs_tables_match_checkpointed_spatial_results(fitted, checkpointed):
 @pytest.mark.parametrize(
     ("representation", "stored", "present_in"),
     [
-        ("dense", False, ("Dense EM",)),
-        ("structured", False, ("Structured EM",)),
-        ("structured", True, ("Structured EM", "Checkpointed")),
+        ("dense", False, ("In-memory dense EM",)),
+        ("dense", True, ("Checkpointed EM", "Checkpointed")),
+        ("structured", False, ("Checkpointed EM",)),
+        ("structured", True, ("Checkpointed EM", "Checkpointed")),
     ],
 )
 def test_docs_tables_match_em_results(

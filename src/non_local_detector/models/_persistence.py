@@ -344,9 +344,9 @@ def _block_rows(variable: xr.Variable, budget: int) -> int:
 def _require_writable_in_blocks(results: xr.Dataset, too_large: dict[str, int]) -> None:
     """Raise unless each variable of ``too_large`` can be written in blocks.
 
-    That takes netCDF4, which writes a variable a block of rows at a time
-    (the netCDF3 files xarray writes without it hold each variable whole),
-    and a read budget of at least one row of each variable.
+    That takes netCDF4, the writer the blocks are written with (xarray's
+    other writers, netCDF3 and h5netcdf, write each variable whole), and a
+    read budget of at least one row of each variable.
 
     Raises
     ------
@@ -625,9 +625,10 @@ class _PersistenceMixin:
         A variable of a checkpointed result that is larger than its result
         store's ``max_read_bytes`` cannot be read in one piece. It is read
         and written in blocks of rows within that budget, which needs
-        netCDF4 (the netCDF3 files written without it hold each variable
-        whole), so a result of any size is saved without holding it in
-        memory. The file is the one a save of the whole variables writes.
+        netCDF4 (xarray's other writers, netCDF3 and h5netcdf, write each
+        variable whole), so a result of any size is saved without holding it
+        in memory. The file is the one a save of the whole variables writes,
+        each variable's ``encoding`` included.
 
         The file is written beside ``filename`` and replaces it once
         complete, so a failed save leaves an existing file unchanged.

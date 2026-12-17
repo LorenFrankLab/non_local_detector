@@ -3963,7 +3963,11 @@ class ClusterlessDetector(_DetectorBase):
             permits dense fallback blocks inside a structured fit.
         max_dense_transition_bytes : int, optional
             Byte budget for dense transition blocks or views of a structured
-            fit, by default ``DEFAULT_MAX_DENSE_BYTES``.
+            fit, by default ``DEFAULT_MAX_DENSE_BYTES``. It does not limit
+            dense EM: with "auto", a transition whose structured form exceeds
+            it runs dense EM with the full dense transition, also with a
+            ``result_path``. Pass ``transition_representation="structured"``
+            to raise instead.
         chunk_size : int, optional
             Rows per checkpoint chunk for EM on the checkpointed driver:
             structured EM, and dense EM with a ``result_path``. Working
@@ -4932,7 +4936,11 @@ class SortedSpikesDetector(_DetectorBase):
             permits dense fallback blocks inside a structured fit.
         max_dense_transition_bytes : int, optional
             Byte budget for dense transition blocks or views of a structured
-            fit, by default ``DEFAULT_MAX_DENSE_BYTES``.
+            fit, by default ``DEFAULT_MAX_DENSE_BYTES``. It does not limit
+            dense EM: with "auto", a transition whose structured form exceeds
+            it runs dense EM with the full dense transition, also with a
+            ``result_path``. Pass ``transition_representation="structured"``
+            to raise instead.
         chunk_size : int, optional
             Rows per checkpoint chunk for EM on the checkpointed driver:
             structured EM, and dense EM with a ``result_path``. Working
