@@ -77,7 +77,8 @@ def history_lines(rows: Sequence[rules.Row], case: str, measurement: str) -> lis
     list of str
         Table lines, oldest point first; empty when the record holds no value.
         Run rows are grouped by comparability key, so a change of environment
-        shows as columns changing, not as one number moving; ``n`` counts the
+        or of the case's definition shows as columns changing, not as one
+        number moving; ``n`` counts the
         values, not the rows.
     """
     lines: list[str] = []
@@ -103,8 +104,8 @@ def history_lines(rows: Sequence[rules.Row], case: str, measurement: str) -> lis
                     )
         return lines if len(lines) > 2 else []
     lines += [
-        "| commit | date | ref | host | device | jax | x64 | n | median | range |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| commit | date | ref | case key | host | device | jax | x64 | n | median | range |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     for point in rules.build_points(rows):
         runs = [
@@ -127,7 +128,8 @@ def history_lines(rows: Sequence[rules.Row], case: str, measurement: str) -> lis
             first = group[0]
             lines.append(
                 f"| {rules.short(point.commit)} | {point.commit_date[:10]} "
-                f"| {point.ref_kind} | {first['host']} | {first['device_kind']} "
+                f"| {point.ref_kind} | {first['case_key']} | {first['host']} "
+                f"| {first['device_kind']} "
                 f"| {first['jax']} | {first['x64']} | {len(values)} "
                 f"| {median} | {low} to {high} |"
             )

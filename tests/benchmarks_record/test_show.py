@@ -158,6 +158,17 @@ def test_an_unknown_measurement_lists_the_valid_names(
     assert "posterior_max_abs" in err
 
 
+def test_history_tells_two_definitions_of_a_case_apart() -> None:
+    rows = [
+        row
+        for key in ("a" * 12, "b" * 12)
+        for row in make_reps(A, {"fit_first_s": [1.0, 1.0]}, case_key=key)
+    ]
+    first, second = show.history_lines(rows, CASE, "fit_first_s")[2:]
+    assert "| aaaaaaaaaaaa |" in first
+    assert "| bbbbbbbbbbbb |" in second
+
+
 def test_history_counts_values_not_rows() -> None:
     rows = make_reps(
         A,
