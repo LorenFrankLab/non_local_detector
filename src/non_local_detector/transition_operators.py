@@ -1225,8 +1225,22 @@ class FusedBlockTransition(TransitionOperator):
 
     @property
     def vmappable_forward(self) -> bool:
-        """Whether ``jax.vmap`` batches ``forward``: every kept block's is batched."""
-        return all(_batches_forward(block) for block in self.blocks)
+        """Whether the smoother may batch ``forward``.
+
+        Every kept block's ``forward`` must batch, and there must be no masked
+        source vectors. The smoother's ratio ``smoothed / predicted`` is exact
+        only where it predicts a row as the filter did, to the last bit;
+        nothing else corrects it, so where the discrete states rarely switch
+        each state's rounding difference multiplies over the rows. A masked
+        source sum is one matrix-vector product per row; batched it is a
+        matrix product, which rounds differently, and its error scales all of
+        a state's bins at once. With two states that never switched and
+        constant likelihoods, it moved a smoothed state probability from
+        0.503 to 0.5015 over 4,096 rows on CPU (2,000 bins per state).
+        """
+        return not self.masked_source_states and all(
+            _batches_forward(block) for block in self.blocks
+        )
 
     @property
     def shape(self) -> tuple[int, ...]:
