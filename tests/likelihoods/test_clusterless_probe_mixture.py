@@ -2736,16 +2736,21 @@ def test_mark_m_step_from_device_sums_matches_the_host(
         assert not np.allclose(expected.background_mean, previous.background_mean)
 
 
-def _fit_local_support_probe(mixed=False, small_shank=(6, 2), **options):
+def _fit_local_support_probe(mixed=False, small_shank=(6, 2), stretch=1.0, **options):
     """Fit Gaussian components on local supports with measured noise.
 
-    One 12-contact shank whose components take 8 contacts each. With
+    One 12-contact shank whose components take 8 contacts each, its marks
+    stretched ``stretch``-fold along the contacts' common mode. With
     ``mixed``, also a shank of ``small_shank``'s contacts and units: its
     components span all 6 of it by default, and take 8 of 10.
     """
     rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=30.0, seed=2)
     spike_times = list(rec["spike_times"])
-    marks = list(rec["spike_waveform_features"])
+    common = np.full(12, 1.0 / np.sqrt(12.0))
+    marks = [
+        rec["spike_waveform_features"][0]
+        @ (np.eye(12) + (stretch - 1.0) * np.outer(common, common))
+    ]
     contacts = list(rec["contact_positions"])
     if mixed:
         small = _make_dense_probe_recording(
@@ -2880,6 +2885,46 @@ def test_fit_with_device_statistics_matches_the_host_fit(
         device["log_rate_maps"], host["log_rate_maps"], strict=True
     ):
         np.testing.assert_allclose(from_device, from_host, rtol=0, atol=1e-9)
+
+
+def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
+    monkeypatch, em_runs
+):
+    """A full-support fit whose marks are stretched 1e3-fold along one
+    direction, so each component's largest whitened covariance eigenvalue is
+    5e6 to 2e7 next to others of 1 to 2, takes the same EM iterations
+    (stopping at ``em_tol``) and the same eigenvalues with the device mark
+    M-step (forced on the CPU) as with the host one: each eigenvalue within
+    1e-6 relative, as the training log likelihoods, which the two routes
+    compute in float32 from parameters that differ by float64 rounding. With
+    float32 moments and eigendecomposition the device M-step resolved the
+    small eigenvalues only to about 2: it moved them by up to 40% and EM
+    stopped an iteration later."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    options = {
+        "stretch": 1e3,
+        "max_local_channels": 12,
+        "n_em_iterations": 20,
+        "em_tol": 1e-4,
+    }
+    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: False)
+    host = _fit_local_support_probe(**options)
+    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
+    device = _fit_local_support_probe(**options)
+    assert em_runs[-1]._device_mark_m_step
+
+    (expected,), (got,) = host["mark_mixtures"], device["mark_mixtures"]
+    assert expected.all_full_support
+    largest = np.max(expected.basis_variances, axis=1)
+    assert np.all(largest > 1e6)
+    assert np.all(np.sort(expected.basis_variances, axis=1)[:, -2] < 3.0)
+    np.testing.assert_allclose(got.basis_variances, expected.basis_variances, rtol=1e-6)
+    np.testing.assert_allclose(
+        device["em_diagnostics"]["train_log_likelihood"],
+        host["em_diagnostics"]["train_log_likelihood"],
+        rtol=1e-6,
+    )
 
 
 @pytest.mark.parametrize(
