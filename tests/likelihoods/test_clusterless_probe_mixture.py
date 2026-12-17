@@ -870,7 +870,8 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
         )
 
 
-def test_device_local_support_mark_m_step_matches_the_host_m_step():
+@pytest.mark.parametrize("scale", [1.0, 1e9], ids=["unit scale", "marks times 1e9"])
+def test_device_local_support_mark_m_step_matches_the_host_m_step(scale):
     """From the same float64 sums (``_support_block_moments``), the device
     M-step of whitened full-covariance mixtures on local supports is the
     host's (``_mark_update`` of ``_mark_moments_from_sums``) to float64
@@ -881,7 +882,12 @@ def test_device_local_support_mark_m_step_matches_the_host_m_step():
     of them singular on a support with a padding slot, the silent channels'
     background means, and a component without mass, which keeps its
     previous parameters. The bases span their supports, so the full-rank
-    E-step can score the result."""
+    E-step can score the result. With the marks scaled by 1e9 (covariance
+    entries up to about 1e19, next to the singular covariance's zero
+    eigenvalue off the channel axes) the padding slots' eigenvectors still
+    stay apart from the supports': a shift of the padding diagonal by a
+    constant instead of by the covariance's scale lets one take a support's
+    column on the CPU."""
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
@@ -938,10 +944,13 @@ def test_device_local_support_mark_m_step_matches_the_host_m_step():
         gamma[np.arange(n_spikes), labels] += 0.8
         gamma *= rng.uniform(0.2, 1.0, n_spikes)[:, None]  # the spikes' shares
         # Component 1 (a support of 6 of 8 slots on the first electrode)
-        # takes only its own spikes, which are 0 on its first channel: its
-        # covariance has a zero eigenvalue there.
+        # takes only its own spikes, whose first two channels are equal: its
+        # covariance has a zero eigenvalue along their difference, not along
+        # a channel.
         gamma[labels != 1, 1] = 0.0
-        marks[labels == 1, previous.support_indices[1, 0]] = 0.0
+        first_two = previous.support_indices[1, previous.support_mask[1]][:2]
+        marks[labels == 1, first_two[0]] = marks[labels == 1, first_two[1]]
+        marks *= scale
         padded_marks = np.pad(marks, ((0, 0), (0, n_batch_channels - n_ch)))
         mass = gamma.sum(axis=0)
         first = gamma.T @ padded_marks
@@ -961,13 +970,13 @@ def test_device_local_support_mark_m_step_matches_the_host_m_step():
         )
         electrodes.append((previous, expected, (mass, first, scatter)))
 
-    floored = np.concatenate(
-        [
-            expected.basis_variances[expected.basis_variances <= 1.0]
-            for _, expected, _ in electrodes
-        ]
+    # The floor binds on some column within a support's size (the columns
+    # past it are 1 whatever the floor does) of a component with mass.
+    assert any(
+        np.any(expected.basis_variances[k, : previous.support_mask[k].sum()] == 1.0)
+        for previous, expected, _ in electrodes
+        for k in range(previous.weights.size - 1)
     )
-    assert np.any(floored == 1.0)  # the floor binds somewhere
     with _float64_context():
         updated, mass, orthonormal = _local_m_step_batch(
             [

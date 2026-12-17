@@ -2557,8 +2557,8 @@ def _share_weighted(
     and the spikes' shares, shape (n_blocks, block). ``gamma_at(b)`` is block
     ``b``'s responsibilities weighted by its shares, shape (block,
     n_components), in the shares' dtype: float32 for ``_block_moments``, and
-    with float64 shares the host mark M-step's weighted responsibilities for
-    ``_support_block_moments``.
+    with float64 shares those of ``_support_block_moments``, whose float64
+    sums the host or the local-support device mark M-step takes.
     """
     dtype = share_left.dtype
 
@@ -2784,11 +2784,15 @@ def _local_m_step_batch(
     means = jnp.take_along_axis(first, support, axis=-1) / safe_mass[..., None]
     cov = scatter / safe_mass[..., None, None]
     cov = 0.5 * (cov + jnp.swapaxes(cov, -1, -2))
-    # -1 on the padding slots' diagonal (their rows and columns are zero):
-    # below every eigenvalue of a covariance, so their eigenvectors are the
-    # padding slots' unit vectors and come last in descending order.
+    # Minus one more than the trace on the padding slots' diagonal (their
+    # rows and columns are zero): below every eigenvalue of the covariance
+    # by more than ``eigh``'s rounding at any scale, so their eigenvectors
+    # are the padding slots' unit vectors and come last in descending order.
+    padding_shift = 1.0 + jnp.sum(
+        jnp.maximum(jnp.diagonal(cov, axis1=-2, axis2=-1), 0.0), axis=-1
+    )
     identity = jnp.eye(width, dtype=cov.dtype)
-    cov = cov - jnp.where(mask, 0.0, 1.0)[..., None] * identity
+    cov = cov - jnp.where(mask, 0.0, padding_shift[..., None])[..., None] * identity
     eigenvalues, eigenvectors = jnp.linalg.eigh(cov)
     # Descending, ties in reverse slot order (a reversed stable argsort).
     order = jnp.flip(jnp.argsort(eigenvalues, axis=-1, stable=True), axis=-1)
@@ -2796,9 +2800,11 @@ def _local_m_step_batch(
     eigenvectors = jnp.take_along_axis(eigenvectors, order[..., None, :], axis=-1)
     in_rank = jnp.arange(width) < jnp.sum(mask, axis=-1, keepdims=True)
     basis = jnp.where(mask[..., :, None] & in_rank[..., None, :], eigenvectors, 0.0)
-    # The padding slots' -1 become the floor: the variance of columns past
-    # a support's size, 1 with measured noise as on the host.
-    basis_variances = jnp.maximum(eigenvalues, variance_floor[:, None, None])
+    # Columns past a support's size have variance 1, as on the host, so
+    # they add nothing to the log normalizer.
+    basis_variances = jnp.where(
+        in_rank, jnp.maximum(eigenvalues, variance_floor[:, None, None]), 1.0
+    )
     keep = ~has_mass[..., None]
     updated = parameters._replace(
         means=jnp.where(keep | ~mask, parameters.means, means),
@@ -4193,7 +4199,7 @@ class _EMRun:
         # mixtures (``_device_mixtures``) have not been read back.
         self._fitted: list[ProbeMarkMixture] | None = []
         # The host mixtures the device mixtures were last updated from (their
-        # supports, whitener and background, which the device M-step keeps),
+        # supports and whitener, which the device M-step keeps),
         # or the initial ones: their component counts, which EM keeps, are
         # the fitted mixtures' (the device's are padded).
         self._templates: list[ProbeMarkMixture] = []
