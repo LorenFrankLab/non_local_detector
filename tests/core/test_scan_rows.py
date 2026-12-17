@@ -106,6 +106,70 @@ def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
         np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
 
 
+def _weak_total_step(total, row):
+    return total + 1.0, total + row
+
+
+def _weak_pair_step(carry, row):
+    return (carry[0] + 1.0, carry[0] + carry[1] + row), carry[1]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
+@pytest.mark.parametrize(
+    ("step", "init"),
+    [
+        pytest.param(_weak_total_step, lambda: 0.0, id="python float"),
+        pytest.param(
+            _weak_pair_step,
+            lambda: (jnp.add(0.0, 0.0), jnp.ones(N_BINS, jnp.float32)),
+            id="weakly typed array",
+        ),
+    ],
+)
+def test_weakly_typed_carries_keep_the_types_of_lax_scan(
+    step, init, n_rows, reverse, x64
+):
+    """A carry leaf that is a Python number or a weakly typed array stays weak,
+    as in ``lax.scan``: float32 rows then give float32 outputs, with no rows,
+    fewer than one trip, whole trips, and leftover rows."""
+    values = jnp.asarray(
+        np.random.default_rng(0).normal(size=(n_rows, N_BINS)), jnp.float32
+    )
+    expected = jax.lax.scan(step, init(), values, reverse=reverse)
+    actual = core._scan_rows(step, init(), values, reverse=reverse)
+
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert (a.dtype, a.weak_type) == (e.dtype, e.weak_type)
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
+
+
+@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
+def test_promoted_evidence_is_rounded_only_to_its_final_dtype(n_rows, x64):
+    """Evidence that starts as a Python float is not rounded to float32 on its
+    way to float64: a float32 start whose float64 transition promotes the
+    carry keeps a start of -16777217, which float32 rounds by 1."""
+    operator = core._StationaryTransition(
+        jnp.eye(N_BINS, dtype=jnp.float64), jnp.zeros(N_BINS, jnp.int32), 1
+    )
+
+    def evidence(start):
+        (total, _), _ = core._filter_scan(
+            jnp.full(N_BINS, 1 / N_BINS, jnp.float32),
+            start,
+            jnp.zeros((n_rows, N_BINS), jnp.float32),
+            None,
+            operator,
+            keep_rows=False,
+            keep_predictive=False,
+        )
+        assert total.dtype == jnp.float64
+        return float(total)
+
+    # The rows add log normalizers of about 1e-8 (float32 1 / N_BINS).
+    assert abs(evidence(-16777217.0) - (-16777217.0 + evidence(0.0))) < 1e-6
+
+
 @pytest.mark.parametrize("likelihood_dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("n_rows", [1, 8, 9], ids=lambda n: f"{n}-rows")
 def test_filters_promote_a_float32_start_with_a_float64_transition(
@@ -137,7 +201,7 @@ def test_filters_promote_a_float32_start_with_a_float64_transition(
         jnp.asarray(initial, jnp.float64), jnp.asarray(log_likelihoods, jnp.float64)
     )
 
-    # A float32 likelihood is exponentiated in float32 before it is promoted.
+    # A float32 likelihood is shifted in float32 before it is promoted.
     rtol = 1e-12 if likelihood_dtype is np.float64 else 1e-6
     for actual, wanted in zip(
         jax.tree.leaves(mixed), jax.tree.leaves(expected), strict=True

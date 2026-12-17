@@ -718,14 +718,26 @@ def _scan_rows(
 
     # A carry leaf can take its dtype from another leaf of the incoming carry
     # (the filter's evidence follows its predicted row), so one cast can
-    # change what the step returns. Each pass promotes a leaf or ends.
+    # change what the step returns. Each pass promotes a leaf or ends. A leaf
+    # already of its type, weak or not, is kept as given, as ``lax.scan``
+    # keeps it (a weakly typed carry leaf promotes differently); one that is
+    # promoted is cast from ``init``, so it is rounded only to its final dtype.
+    def kind(leaf: Any) -> tuple[Any, bool]:
+        aval = jax.eval_shape(lambda value: value, leaf)
+        return aval.dtype, aval.weak_type
+
+    def settle(given: Any, wanted: Any) -> Any:
+        if kind(given) == (wanted.dtype, wanted.weak_type):
+            return given
+        return jnp.asarray(given, wanted.dtype)
+
     carry = init
     for _ in range(4 * len(tree_leaves(init)) + 1):
         # Abstractly, so that the step adds nothing to the program.
         carry_type, output_type = jax.eval_shape(one_step, carry, xs)
-        given = [getattr(leaf, "dtype", None) for leaf in tree_leaves(carry)]
-        carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), carry, carry_type)
-        if given == [leaf.dtype for leaf in tree_leaves(carry_type)]:
+        given = [kind(leaf) for leaf in tree_leaves(carry)]
+        carry = tree_map(settle, init, carry_type)
+        if given == [(t.dtype, t.weak_type) for t in tree_leaves(carry_type)]:
             break
     n_trips, n_leftover = divmod(n_rows, unroll)
     if n_leftover == 0 or n_trips == 0:
