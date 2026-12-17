@@ -1051,13 +1051,15 @@ def checkpointed_forward_backward(
             folder = Path(folder_name)
             predicted, evidence = jnp.asarray(initial), jnp.asarray(0, dtype=dtype)
 
-            # Filtered rows suffice unless an output needs the likelihood or the
-            # predictive rows, which only a replayed forward pass gives.
+            # The filtered and predicted rows suffice unless an output needs
+            # the likelihood or the predictive rows, which only a replayed
+            # forward pass gives.
             cache_rows = not outputs & {
                 "log_likelihood",
                 "predictive_posterior",
                 "predictive_state_probabilities",
             }
+            # Each cached chunk's (filtered, predicted) rows.
             cached_rows: dict[int, Any] = {}
             # Prepared likelihood rows: the caller's, kept across calls, or
             # this pass's, kept for its replay when an output needs them.
@@ -1098,12 +1100,14 @@ def checkpointed_forward_backward(
                 """Pull one dispatched chunk's results to the host and checkpoint it."""
                 nonlocal n_nan
                 for store, rows, place in kept:
+                    # An array, or a tuple of them.
+                    nbytes = sum(leaf.nbytes for leaf in jax.tree.leaves(rows))
                     if place == "device":
                         store[start] = rows
-                        diagnostics["replay_cache_device_bytes"] += rows.nbytes
+                        diagnostics["replay_cache_device_bytes"] += nbytes
                     else:
-                        store[start] = np.asarray(rows)
-                        diagnostics["replay_cache_bytes"] += rows.nbytes
+                        store[start] = jax.tree.map(np.asarray, rows)
+                        diagnostics["replay_cache_bytes"] += nbytes
                 checkpoint = folder / f"{start}.npz"
                 np.savez(
                     checkpoint,
@@ -1145,7 +1149,8 @@ def checkpointed_forward_backward(
                         place = budget.place(nbytes) if keep_likelihoods else None
                         if place is not None:
                             kept.append((likelihood_rows, values, place))
-                    rows_place = budget.place(nbytes) if cache_rows else None
+                    # The filtered and the predicted rows.
+                    rows_place = budget.place(2 * nbytes) if cache_rows else None
                     chunk = (
                         start,
                         stop,
@@ -1162,13 +1167,13 @@ def checkpointed_forward_backward(
                         None if weights is None else jnp.asarray(weights[start:stop]),
                         transition_operator,
                         keep_rows=rows_place is not None,
-                        keep_predictive=False,
+                        keep_predictive=rows_place is not None,
                         keep_increments=evidence_accumulation == "stable",
                     )
                     if rows_place is not None:
-                        filtered, _, increments = out
-                        kept.append((cached_rows, filtered, rows_place))
-                        del filtered
+                        filtered, predictive, increments = out
+                        kept.append((cached_rows, (filtered, predictive), rows_place))
+                        del filtered, predictive
                     else:
                         increments = out
                     if pending is not None:
@@ -1192,6 +1197,9 @@ def checkpointed_forward_backward(
                 marginal_log_likelihood=marginal,
             )
             next_smoothed = jnp.asarray(initial)
+            # The predicted row the chunk after starts from (its checkpoint),
+            # which the smoother divides the chunk's last row by.
+            next_predicted = jnp.asarray(initial)
             # Outputs are emitted after the next chunk is dispatched; each chunk's
             # checksum is verified before its outputs are emitted.
             pending = None
@@ -1208,7 +1216,9 @@ def checkpointed_forward_backward(
                 )
                 if start in cached_rows:
                     # No output needs the likelihood or predictive rows here.
-                    filtered = jnp.asarray(cached_rows.pop(start))
+                    filtered, predicted_rows = (
+                        jnp.asarray(rows) for rows in cached_rows.pop(start)
+                    )
                     values = predictive = None
                     checksum = expected_checksum
                 else:
@@ -1221,29 +1231,30 @@ def checkpointed_forward_backward(
                         checksum = expected_checksum
                     else:
                         values, _, _, checksum = likelihood(start, stop)
-                    _, (filtered, predictive, _) = _forward_chunk(
+                    _, (filtered, predicted_rows, _) = _forward_chunk(
                         prior,
                         start_evidence,
                         values,
                         chunk_weights,
                         transition_operator,
                         keep_rows=True,
-                        keep_predictive=bool(
-                            outputs
-                            & {"predictive_posterior", "predictive_state_probabilities"}
-                        ),
+                        keep_predictive=True,
                     )
+                    predictive = predicted_rows
                 if stop == n_time:
                     next_smoothed = filtered[-1]
                 next_smoothed, smoothed = _backward_chunk(
                     filtered,
+                    predicted_rows,
                     chunk_weights,
                     transition_operator,
                     next_smoothed,
+                    next_predicted,
                     jnp.arange(start, stop),
                     n_time,
                     pair_statistics=pair_statistics,
                 )
+                next_predicted = prior
                 chunk_statistics = None
                 if pair_statistics:
                     smoothed, pairs = smoothed
@@ -1278,7 +1289,8 @@ def checkpointed_forward_backward(
                     chunk_outputs[name] = value
                 # Only the requested outputs and the smoothed first-row carry
                 # survive the next iteration.
-                del values, filtered, predictive, smoothed, chunk_weights, prior
+                del values, filtered, predictive, predicted_rows, smoothed
+                del chunk_weights, prior
                 if pending is not None:
                     emit_chunk(*pending)
                 if not np.array_equal(np.asarray(checksum), expected_checksum):

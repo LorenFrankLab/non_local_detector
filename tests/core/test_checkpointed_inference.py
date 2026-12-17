@@ -157,9 +157,10 @@ def test_replay_cache_skips_recomputation(
 ):
     """Forward-pass rows cached in host RAM are not computed again in the replay.
 
-    Outputs that need only filtered rows cache those, so a cached chunk skips
-    both its likelihood and its replayed forward pass; outputs that include the
-    likelihood cache the likelihood instead.
+    Outputs that need only filtered rows cache those and the predicted rows
+    the smoother divides by (twice a chunk's bytes), so a cached chunk skips
+    both its likelihood and its replayed forward pass; outputs that include
+    the likelihood cache the likelihood instead.
     """
     import non_local_detector.checkpointed_inference as checkpointed
 
@@ -194,10 +195,11 @@ def test_replay_cache_skips_recomputation(
         replay_cache_bytes=budget_chunks * chunk_size * ll.shape[1] * 4,
         **kwargs,
     )
-    # The first budget_chunks chunks are cached; the rest are replayed.
-    assert len(calls) == 4 + 4 - budget_chunks
+    # The first chunks that fit are cached; the rest are replayed.
+    cached = budget_chunks if keep_likelihood else budget_chunks // 2
+    assert len(calls) == 4 + 4 - cached
     assert result.diagnostics["likelihood_evaluations"] == len(calls)
-    assert len(replays) == (4 if keep_likelihood else 4 - budget_chunks)
+    assert len(replays) == (4 if keep_likelihood else 4 - cached)
     np.testing.assert_allclose(
         result.dataset.acausal_posterior, reference[3], rtol=1e-5, atol=1e-6
     )
@@ -250,9 +252,13 @@ def test_kept_rows_go_on_the_device_then_in_host_memory(
 ):
     """Rows are kept on the device within its budget, then in host memory.
 
-    Rows beyond both budgets are recomputed; the outputs are identical.
+    Rows beyond both budgets are recomputed; the outputs are identical. The
+    budgets are in kept chunks: a chunk of likelihood rows, or of filtered
+    and predicted rows (twice the bytes).
     """
     run, calls, chunk = _counted_problem()
+    if not keep_likelihood:
+        chunk *= 2
     outputs = ("acausal_posterior", "causal_posterior") + (
         ("log_likelihood",) if keep_likelihood else ()
     )

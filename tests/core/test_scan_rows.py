@@ -376,30 +376,9 @@ def _smoother_workspace(n_rows: int) -> int:
             initial=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
             ind=jax.ShapeDtypeStruct((n_rows,), jnp.int32),
             n_time=n_rows,
+            predicted_probs=jax.ShapeDtypeStruct((n_rows, n_bins), jnp.float32),
+            predicted_probs_next=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
         )
-        .compile()
-        .memory_analysis()
-    )
-    return int(compiled.temp_size_in_bytes)
-
-
-def _block_smoother_workspace(n_rows: int) -> int:
-    """As ``_smoother_workspace``, for an operator predicted a block at a time."""
-    n_bins = 64
-    matrix = np.full((n_bins, n_bins), 1 / n_bins)
-    operator = BlockTransitionOperator(
-        ((DenseBlock(matrix),),), (n_bins,), np.ones((1, 1))
-    )
-    assert operator.vmappable_forward
-
-    def smooth(filtered):
-        return core._smoother_scan(
-            filtered, None, operator, filtered[-1], jnp.arange(n_rows), n_rows
-        )[1]
-
-    compiled = (
-        jax.jit(smooth)
-        .lower(jax.ShapeDtypeStruct((n_rows, n_bins), jnp.float32))
         .compile()
         .memory_analysis()
     )
@@ -577,20 +556,4 @@ def test_block_scan_reverse_mode_gradient_matches_lax_scan(n_rows, reverse):
         scale_of_gradient = float(np.abs(np.asarray(e)).max())
         np.testing.assert_allclose(
             np.asarray(a), np.asarray(e), rtol=0, atol=1e-5 * scale_of_gradient
-        )
-
-
-@pytest.mark.slow
-def test_smoother_blocks_hold_no_posterior_sized_predictions():
-    """The smoother's predicted rows exist one block at a time.
-
-    On CPU the smoother's workspace is one posterior (its rerun branch) plus
-    the blocks; predicted rows for the whole recording would add another.
-    """
-    n_rows = 16_384
-    posterior_bytes = n_rows * 64 * 4
-    for rows in (n_rows, n_rows + 1):
-        workspace = _block_smoother_workspace(rows)
-        assert workspace < 1.25 * posterior_bytes, (
-            f"{workspace / posterior_bytes:.2f} posteriors"
         )

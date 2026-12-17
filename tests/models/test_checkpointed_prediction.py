@@ -92,8 +92,9 @@ def test_incremental_selected_rows_keep_entire_recording_context(
 def _placed_prediction(model, predict, tmp_path, output_mode, budgets):
     """Checkpointed predict with ``(device, host)`` row budgets in chunks.
 
-    Compact output keeps filtered rows; spatial output with every output
-    keeps likelihood rows. Returns the results and one chunk's bytes.
+    Compact output keeps filtered and predicted rows, two chunks of bytes
+    per kept chunk; spatial output with every output keeps likelihood rows.
+    Returns the results and one chunk of rows' bytes.
     """
     from non_local_detector import checkpointed_inference
 
@@ -140,12 +141,14 @@ def test_checkpointed_prediction_row_placement_does_not_change_results(
     # Five chunks of 20 rows: each is evaluated twice without a kept array.
     assert reference.attrs["likelihood_evaluations"] == 10
     assert reference.attrs["replay_cache_device_bytes"] == 0
-    # (device, host) budgets in chunks; 0.01 is a positive host budget too
-    # small for any chunk.
+    # (device, host) budgets in chunks of rows; 0.01 is a positive host
+    # budget too small for any chunk. Compact output keeps two chunks of rows
+    # per chunk, so a budget of two holds one.
+    per_chunk = 2 if output_mode == "compact" else 1
     for budgets, evaluations, kept in [
-        ((100, 0.01), 5, (5, 0)),
-        ((0, 100), 5, (0, 5)),
-        ((2, 2), 6, (2, 2)),
+        ((100, 0.01), 5, (5 * per_chunk, 0)),
+        ((0, 100), 5, (0, 5 * per_chunk)),
+        ((2, 2), 6 if per_chunk == 1 else 8, (2, 2)),
     ]:
         results, chunk = _placed_prediction(
             model, predict, tmp_path, output_mode, budgets

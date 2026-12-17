@@ -956,7 +956,14 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
                 keep_predictive=True,
             )
             _, smoothed = _smoother_scan(
-                filtered, weights, operator, filtered[-1], jnp.arange(n_time), n_time
+                filtered,
+                predicted,
+                weights,
+                operator,
+                filtered[-1],
+                final[1],
+                jnp.arange(n_time),
+                n_time,
             )
             return final, filtered, predicted, smoothed
 

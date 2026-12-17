@@ -276,6 +276,18 @@ class TestSmoother:
         )
 
 
+def _filter_predictions(filtered, transition):
+    """The predicted rows a filter would have conditioned ``filtered`` on.
+
+    Row ``t`` is ``filtered[t - 1] @ transition``; the first row's is never
+    read by the smoother, and the second output predicts the row after the
+    last.
+    """
+    following = np.asarray(filtered, np.float32) @ np.asarray(transition, np.float32)
+    predicted = np.concatenate([following[:1], following[:-1]])
+    return predicted, following[-1]
+
+
 class TestSmootherRatioRange:
     """The backward ratio ``smoothed_{t+1} / predicted_{t+1}`` must not overflow.
 
@@ -333,15 +345,15 @@ class TestSmootherRatioRange:
         np.testing.assert_array_equal(scaled_pairs, pairs)
         np.testing.assert_allclose(np.sum(pairs, axis=(1, 2)), 1.0, atol=1e-6)
 
-    # The rerun scans every row again, so it also has to be right past one
-    # block of the smoother scan: a full block, and two after a short one.
-    block = core_module._SMOOTHER_BLOCK_ROWS
-    block_row_counts = pytest.mark.parametrize(
-        "n_rows", [block, 2 * block + 5], ids=lambda n: f"{n}-rows"
+    # The rerun scans every row again, so it also has to be right past the
+    # scan's unrolled trips: a whole number of them, and leftover rows.
+    unroll = core_module._HMM_SCAN_UNROLL
+    row_counts = pytest.mark.parametrize(
+        "n_rows", [4 * unroll, 8 * unroll + 5], ids=lambda n: f"{n}-rows"
     )
 
-    @block_row_counts
-    def test_rerun_over_several_blocks_matches_the_unscaled_pass(self, n_rows):
+    @row_counts
+    def test_rerun_over_many_rows_matches_the_unscaled_pass(self, n_rows):
         """As the two tests above, with the overflowing row after many others.
 
         The rerun and the first pass are two compiled programs, so over many
@@ -371,19 +383,21 @@ class TestSmootherRatioRange:
                 pair_statistics=True,
             )
 
-        # The same model as an operator whose rows are predicted a block at
-        # a time, which the dense operators' are not.
+        # The same model as a structured operator, dividing by the filter's
+        # predicted rows instead of recomputing them.
         operator = BlockTransitionOperator(
             ((DenseBlock(np.ones((1, 1))),) * 2,) * 2, (1, 1)
         )
-        assert operator.vmappable_forward
+        predicted, predicted_next = _filter_predictions(filtered, self.transition)
 
-        def blocked(initial):
+        def with_predictions(initial):
             return core_module._smoother_scan(
                 filtered,
+                predicted,
                 discrete,
                 operator,
                 initial,
+                predicted_next,
                 ind,
                 n_time,
                 pair_statistics=True,
@@ -392,7 +406,7 @@ class TestSmootherRatioRange:
         smoothed, pairs = with_pairs(self.initial)
         assert np.all(np.isfinite(scaled))
         np.testing.assert_allclose(scaled, expected, rtol=1e-6, atol=0)
-        for run in (with_pairs, blocked):
+        for run in (with_pairs, with_predictions):
             unscaled_smoothed, unscaled_pairs = run(self.initial)
             scaled_smoothed, scaled_pairs = run(self.initial * self.big)
 
@@ -406,14 +420,15 @@ class TestSmootherRatioRange:
             np.testing.assert_allclose(scaled_pairs.sum(axis=(1, 2)), 1.0, atol=1e-6)
 
     @pytest.mark.parametrize("blocks", [False, True], ids=["dense", "blocks"])
-    @pytest.mark.parametrize("n_rows", [3, 2 * block + 5], ids=lambda n: f"{n}-rows")
+    @pytest.mark.parametrize("n_rows", [3, 8 * unroll + 5], ids=lambda n: f"{n}-rows")
     def test_subnormal_prediction_does_not_turn_the_smoother_nan(self, n_rows, blocks):
         """A later row in a bin predicted at 2**-140 gives a ratio of 2**140.
 
         CPU backends flush subnormal values to zero, which hides the overflow
         (and drops the bin's mass); GPUs keep them, and the overflowed ratio
-        turned every earlier smoothed row into NaN. With a structured
-        operator the rows are predicted a block at a time.
+        turned every earlier smoothed row into NaN. The structured operator
+        divides by the filter's predicted rows, the dense smoother by rows it
+        recomputes.
         """
         if jax.default_backend() == "cpu":
             pytest.skip("CPU flushes subnormal predictions to zero")
@@ -430,13 +445,15 @@ class TestSmootherRatioRange:
                 ),
                 (1, 1),
             )
-            assert operator.vmappable_forward
+            predicted, predicted_next = _filter_predictions(filtered, transition)
             smoothed = np.asarray(
                 core_module._smoother_scan(
                     filtered,
+                    predicted,
                     None,
                     operator,
                     filtered[-1],
+                    predicted_next,
                     np.arange(n_rows),
                     n_rows,
                 )[1]

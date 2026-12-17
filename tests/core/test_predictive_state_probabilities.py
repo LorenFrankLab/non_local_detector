@@ -1,10 +1,8 @@
-"""Without the predictive posterior, the filter builds no predicted rows."""
+"""Predictive state probabilities, returned with or without the predictive posterior."""
 
-import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from non_local_detector import core
 from non_local_detector.core import (
     chunked_filter_smoother,
     chunked_filter_smoother_covariate_dependent,
@@ -101,7 +99,9 @@ def test_predictive_state_probabilities_match_float64_product(
 
 @pytest.mark.parametrize("n_chunks", [1, 3])
 @pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
-def test_other_results_do_not_depend_on_the_predicted_rows(model, covariate, n_chunks):
+def test_results_do_not_depend_on_returning_the_predictive_posterior(
+    model, covariate, n_chunks
+):
     both = {"causal_posterior", "predictive_posterior"}
     kept = _decode(model, covariate, n_chunks, True, both)
     result = _decode(model, covariate, n_chunks, True, {"causal_posterior"})
@@ -110,63 +110,7 @@ def test_other_results_do_not_depend_on_the_predicted_rows(model, covariate, n_c
         "acausal_state_probabilities",
         "causal_posterior",
         "causal_state_probabilities",
+        "predictive_state_probabilities",
         "marginal_log_likelihood",
     ):
         np.testing.assert_array_equal(getattr(result, name), getattr(kept, name))
-
-
-@pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
-def test_filter_kernel_returns_no_predicted_rows(model, covariate):
-    """``keep_predictive=False`` drops the predicted rows and nothing else."""
-    if covariate:
-        kernel = core._filter_covariate_dependent_jit
-        arguments = {
-            "initial_distribution": model["initial"],
-            "discrete_transition_matrix": model["discrete"],
-            "continuous_transition_matrix": model["continuous"],
-            "state_ind": jnp.asarray(STATE_IND),
-            "log_likelihoods": model["log_likelihoods"],
-        }
-    else:
-        kernel = core._filter_jit
-        arguments = {
-            "initial_distribution": model["initial"],
-            "transition_matrix": _joint(model, 0).astype(np.float32),
-            "log_likelihoods": model["log_likelihoods"],
-        }
-    (total, next_predicted), (filtered, predicted, increments) = kernel(**arguments)
-    (
-        (total_only, next_predicted_only),
-        (filtered_only, no_predicted, increments_only),
-    ) = kernel(**arguments, keep_predictive=False)
-
-    assert predicted.shape == filtered.shape
-    assert no_predicted is None
-    np.testing.assert_array_equal(filtered_only, filtered)
-    np.testing.assert_array_equal(increments_only, increments)
-    np.testing.assert_array_equal(next_predicted_only, next_predicted)
-    np.testing.assert_array_equal(total_only, total)
-
-
-@pytest.mark.parametrize(
-    ("outputs", "expected"),
-    [({"predictive_posterior"}, True), (set(), False)],
-    ids=["requested", "not-requested"],
-)
-@pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
-def test_driver_asks_for_predicted_rows_only_when_returned(
-    model, covariate, outputs, expected, monkeypatch
-):
-    name = "_filter_covariate_dependent_jit" if covariate else "_filter_jit"
-    kernel = getattr(core, name)
-    asked = []
-
-    def spy(**kwargs):
-        asked.append(kwargs["keep_predictive"])
-        return kernel(**kwargs)
-
-    monkeypatch.setattr(core, name, spy)
-    result = _decode(model, covariate, 3, False, outputs)
-
-    assert asked == [expected] * 3
-    assert (result.predictive_posterior is not None) == expected

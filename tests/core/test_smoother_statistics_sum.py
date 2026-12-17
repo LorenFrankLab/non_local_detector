@@ -64,11 +64,20 @@ def _statistics(operator, weights, filtered, following=None):
         following, n_time = filtered[-1], n_rows
     else:
         n_time = n_rows + 1
+    filtered = jnp.asarray(filtered)
+    weights = None if weights is None else weights[:n_rows]
+    # What the filter predicts from each filtered row, the smoother's divisor.
+    if weights is None:
+        successors = jax.vmap(lambda row: operator.forward(row, None))(filtered)
+    else:
+        successors = jax.vmap(operator.forward)(filtered, weights)
     _, (smoothed, pairs) = _smoother(
-        jnp.asarray(filtered),
-        None if weights is None else weights[:n_rows],
+        filtered,
+        jnp.concatenate([successors[:1], successors[:-1]]),
+        weights,
         operator,
         jnp.asarray(following),
+        successors[-1],
         jnp.arange(n_rows),
         n_time,
         pair_statistics=True,
