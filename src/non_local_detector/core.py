@@ -1442,6 +1442,12 @@ def _smoother_scan(
         Or ``(smoothed, pairs)`` with ``pair_statistics``, pairs of shape
         (n_rows, n_states, n_states).
 
+    Raises
+    ------
+    TypeError
+        If ``pair_statistics`` is set and ``operator`` is not a
+        :class:`TransitionOperator`.
+
     Notes
     -----
     The ratio ``smoothed_{t+1} / predicted_{t+1}`` overflows where a later
@@ -3605,12 +3611,11 @@ def chunked_filter_smoother(
         Names of the optional posteriors to return, ``"causal_posterior"``
         and ``"predictive_posterior"``; other names are ignored, and the
         other results are always returned. One left out is None and is not
-        held: unrequested filtered rows are not concatenated, and each
-        chunk's rows are released once the smoother has used them, so they
-        are never held next to the smoothed posterior; unrequested predicted
-        rows are never built. Their state probabilities are still returned,
-        computed from the filtered rows, and can differ in the last float32
-        places from those of a returned predictive posterior. By default
+        held: the filter builds the filtered and predicted rows either way,
+        as the smoother divides by the predicted rows, but unrequested rows
+        are not concatenated, and each chunk's rows are released once the
+        smoother has used them, so they are never held next to the smoothed
+        posterior. Their state probabilities are returned either way. By default
         both.
 
     Returns
@@ -4389,18 +4394,17 @@ def chunked_filter_smoother_covariate_dependent(
         If True, the smoother also returns the expected discrete transitions
         between consecutive rows, the responses of the covariate M-step, as
         ``transition_responses``. They are computed in the smoother's scan
-        from the filtered rows, so no posterior is read again, and
-        ``predictive_posterior`` is None. By default False.
+        from the filtered and predicted rows, so no posterior is read again,
+        and ``predictive_posterior`` is None. By default False.
     outputs : collection of str, optional, keyword-only
         Names of the optional posteriors to return, ``"causal_posterior"``
         and ``"predictive_posterior"``; other names are ignored, and the
         other results are always returned. One left out is None and is not
-        held: unrequested filtered rows are not concatenated, and each
-        chunk's rows are released once the smoother has used them, so they
-        are never held next to the smoothed posterior; unrequested predicted
-        rows are never built. Their state probabilities are still returned,
-        computed from the filtered rows, and can differ in the last float32
-        places from those of a returned predictive posterior.
+        held: the filter builds the filtered and predicted rows either way,
+        as the smoother divides by the predicted rows, but unrequested rows
+        are not concatenated, and each chunk's rows are released once the
+        smoother has used them, so they are never held next to the smoothed
+        posterior. Their state probabilities are returned either way.
         ``transition_responses=True`` drops the predictive posterior whatever
         this names. By default both.
 

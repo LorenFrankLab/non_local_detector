@@ -119,9 +119,10 @@ the default, at about the same speed. Pass a smaller `chunk_size` to fit a
 smaller budget.
 
 The replay evaluates each chunk's likelihood again unless the forward pass kept
-it, `n_bins` float32 values per row. When no likelihood or predictive output is
-requested the filtered rows are kept, so a kept chunk is also not filtered
-again; otherwise the likelihood is kept. Rows go on the device while JAX
+its rows. Unless the likelihood output is requested, the filtered and predicted
+rows are kept, `2 * n_bins` float32 values per row, so a kept chunk is neither
+evaluated nor filtered again; with the likelihood output, the likelihood is
+kept, `n_bins` values per row, and the chunk is filtered again from it. Rows go on the device while JAX
 reports memory free there beyond a reserve for the filter and smoother's
 workspace (eight chunks of rows or a quarter of the device's limit, whichever
 is larger; never on CPU), then in host memory within `replay_cache_bytes`, by
@@ -224,9 +225,11 @@ Pickling retains the compact operator. `estimate_parameters` chooses dense or
 structured EM by default (`transition_representation="auto"`); structured EM
 runs every E-step on the checkpointed driver, so its device workspace does not
 grow with recording length (1.3 GiB for 23.6 min on a 2 cm 2-D grid), but the
-rows it keeps for reuse, up to two sets of time bins × state bins per E-step,
-go on the device while it has room (18.3 GiB on that recording with the
-encoding model fixed; `replay_cache_bytes=0` keeps none). Its host memory still holds the returned posterior unless `result_path`
+rows it keeps for reuse, up to three sets of time bins × state bins per E-step
+(the likelihood, filtered and predicted rows), go on the device while it has
+room (18.3 GiB on that recording with the encoding model fixed when two sets
+were kept, before the predicted rows were; `replay_cache_bytes=0` keeps
+none). Its host memory still holds the returned posterior unless `result_path`
 is given (dense EM given `chunk_size`, a `result_path` or `replay_cache_bytes`
 runs on the checkpointed driver too, with its dense transition matrix), and the clusterless KDE likelihood's cost grows faster than the
 recording during EM. Viterbi stays dense and is not suitable for full-hour
