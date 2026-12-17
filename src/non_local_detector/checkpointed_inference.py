@@ -1091,7 +1091,7 @@ def checkpointed_forward_backward(
                 degenerate: Any,
                 nan: Any,
                 checksum: jax.Array,
-                kept: list[tuple[dict[int, Any], jax.Array, _Placement]],
+                kept: list[tuple[dict[int, Any], Any, _Placement]],
                 increments: Any,
             ) -> Any:
                 """Pull one dispatched chunk's results to the host and checkpoint it."""
@@ -1131,9 +1131,10 @@ def checkpointed_forward_backward(
                 for start in boundaries:
                     stop = min(start + chunk_size, n_time)
                     nbytes = (stop - start) * n_bins * dtype.itemsize
-                    # Arrays to keep, with where each goes; likelihood rows
-                    # are placed before the chunk's filtered rows.
-                    kept: list[tuple[dict[int, Any], jax.Array, _Placement]] = []
+                    # Arrays to keep (likelihood rows, or the filtered and
+                    # predicted rows as a pair), with where each goes;
+                    # likelihood rows are placed before the chunk's rows.
+                    kept: list[tuple[dict[int, Any], Any, _Placement]] = []
                     if start in likelihood_rows:
                         # Rows an earlier call kept, prepared again for the
                         # diagnostic masks and checksum.
