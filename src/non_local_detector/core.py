@@ -666,7 +666,7 @@ def _scan_length(xs: Any) -> int:
     ``dynamic_slice``, which clamps a slice past the end of a shorter input
     and would silently reuse its last rows.
     """
-    lengths = {int(x.shape[0]) for x in jax.tree_util.tree_leaves(xs)}
+    lengths = {int(x.shape[0]) for x in jax.tree.leaves(xs)}
     if len(lengths) != 1:
         msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
         raise ValueError(msg)
@@ -718,25 +718,55 @@ def _scan_rows(
     """
     unroll = _HMM_SCAN_UNROLL
     n_rows = _scan_length(xs)
-    if n_rows == 0:
-        return jax.lax.scan(step, init, xs, reverse=reverse, unroll=unroll)
 
-    tree_map = jax.tree_util.tree_map
-    # Abstractly, so that reading the first row adds nothing to the program.
-    carry_type, output_type = jax.eval_shape(
-        lambda carry, xs: step(carry, tree_map(lambda x: x[0], xs)), init, xs
-    )
-    carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), init, carry_type)
+    # A carry leaf can take its dtype from another leaf of the incoming carry
+    # (the filter's evidence follows its predicted row), so one cast can
+    # change what the step returns. Each pass promotes a leaf or ends; a
+    # leaf's dtype only widens, so a few passes per leaf settle it. A leaf
+    # already of its type, weak or not, is kept as given, as ``lax.scan``
+    # keeps it (a weakly typed carry leaf promotes differently); one that is
+    # promoted is cast from ``init``, so it is rounded only to its final dtype.
+    def kind(leaf: Any) -> tuple[Any, bool]:
+        aval = jax.typeof(leaf)
+        return aval.dtype, aval.weak_type
+
+    def one_step(carry: Any, rows: Any) -> tuple[Any, Any]:
+        # On a row of the right types, not a row of ``xs``: there need be none.
+        return step(
+            carry, jax.tree.map(lambda x: jnp.zeros(x.shape[1:], x.dtype), rows)
+        )
+
+    init_leaves, init_structure = jax.tree.flatten(init)
+    init_kinds = [kind(leaf) for leaf in init_leaves]
+    carry = init
+    for _ in range(4 * len(init_leaves) + 1):
+        # Abstractly, so that the step adds nothing to the program.
+        carry_type, output_type = jax.eval_shape(one_step, carry, xs)
+        wanted = [(t.dtype, t.weak_type) for t in jax.tree.leaves(carry_type)]
+        given = [kind(leaf) for leaf in jax.tree.leaves(carry)]
+        carry = jax.tree.unflatten(
+            init_structure,
+            [
+                leaf if have == want else jnp.asarray(leaf, want[0])
+                for leaf, have, want in zip(
+                    init_leaves, init_kinds, wanted, strict=True
+                )
+            ],
+        )
+        if given == wanted:
+            break
     n_trips, n_leftover = divmod(n_rows, unroll)
     if n_leftover == 0 or n_trips == 0:
         return jax.lax.scan(step, carry, xs, reverse=reverse, unroll=unroll)
-    outputs = tree_map(lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type)
+    outputs = jax.tree.map(
+        lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type
+    )
 
     def run_rows(carry: Any, outputs: Any, start: Any, n: int) -> tuple[Any, Any]:
         """Step through rows ``start`` to ``start + n`` and store their outputs."""
         # ``start`` is never negative; saying so spares the compiled program
         # the index wrap-around arithmetic of every slice and write.
-        block = tree_map(
+        block = jax.tree.map(
             lambda x: jax.lax.dynamic_slice(
                 x,
                 (start, *([0] * (x.ndim - 1))),
@@ -747,8 +777,8 @@ def _scan_rows(
         )
         rows: list[Any] = [None] * n
         for k in reversed(range(n)) if reverse else range(n):
-            carry, rows[k] = step(carry, tree_map(lambda x, k=k: x[k], block))
-        outputs = tree_map(
+            carry, rows[k] = step(carry, jax.tree.map(lambda x, k=k: x[k], block))
+        outputs = jax.tree.map(
             lambda out, *rows: jax.lax.dynamic_update_slice(
                 out,
                 jnp.stack(rows),
@@ -971,11 +1001,16 @@ class TransitionOperator(TransitionProducts, Protocol):
     def pair_products(
         self, filtered: jax.Array, ratio: jax.Array, weight: jax.Array | None, /
     ) -> jax.Array:
-        """Per discrete-state-pair terms of ``filtered @ T * ratio``.
+        """Per discrete-state-pair terms of ``filtered * (T @ ratio)``.
 
         With a filtered row and the smoother ratio ``smoothed_{t+1} /
         predicted_{t+1}`` these are one step's expected discrete transition
-        counts, shape (n_states, n_states).
+        counts, shape (n_states, n_states), before the smoother divides them
+        by ``sum(filtered * backward(ratio))``.
+
+        Multiply as ``backward`` does, not as ``(filtered @ T) * ratio``: the
+        two orders differ where products underflow, and only the first sums
+        to ``sum(filtered * backward(ratio))`` there.
         """
         ...
 
@@ -1013,6 +1048,44 @@ def _state_one_hot(
     one_hot : jax.Array, shape (n_states, n_state_bins)
     """
     return (state_ind[None, :] == jnp.arange(n_states)[:, None]).astype(dtype)
+
+
+# Most discrete states for which an accelerator sums the transition statistics
+# as a reduction instead of a matrix product (see ``_state_pair_sums``).
+_PAIR_SUM_MAX_STATES = 32
+
+
+def _state_pair_sums(
+    one_hot: ConcreteArray, filtered: ConcreteArray, per_target: ConcreteArray
+) -> jax.Array:
+    """Sum ``filtered[:, None] * per_target`` over each source state's bins.
+
+    Parameters
+    ----------
+    one_hot : array, shape (n_states, n_state_bins)
+        Discrete-state membership of each state bin.
+    filtered : array, shape (n_state_bins,)
+        One filtered row.
+    per_target : array, shape (n_state_bins, n_states)
+        The backward product into each target state.
+
+    Returns
+    -------
+    sums : jax.Array, shape (n_states, n_states)
+        ``(one_hot * filtered) @ per_target``.
+    """
+    # On an accelerator with few states, a second matrix product per step
+    # costs more than the same sums as a reduction over each source state's
+    # bins. The reduction has a term per (source state, bin, target state),
+    # which a CPU holds in memory and which outgrows the product as states
+    # are added. The device is the default backend's, as elsewhere in the
+    # package: a pass placed on the CPU of a host whose default backend is an
+    # accelerator takes the reduction too.
+    if jax.default_backend() != "cpu" and one_hot.shape[0] <= _PAIR_SUM_MAX_STATES:
+        return jnp.sum(one_hot[:, :, None] * (filtered[:, None] * per_target), axis=1)
+    return jnp.matmul(
+        one_hot * filtered, per_target, precision=jax.lax.Precision.HIGHEST
+    )
 
 
 def _covariate_forward_product(
@@ -1062,11 +1135,13 @@ def _covariate_backward_product(
     continuous_transition_matrix: ConcreteArray,
     state_ind: ConcreteArray,
     one_hot: ConcreteArray,
-) -> jax.Array:
+) -> tuple[jax.Array, jax.Array]:
     """Pull values backward through one covariate-dependent step.
 
     Computes ``T @ values`` for ``T[i, j] = C[i, j] * D[s_i, s_j]`` without
     building ``T``: ``out[i] = sum_k D[s_i, k] * C[i, :] @ (values * (s == k))``.
+    The products with ``C``, one per target state, are returned too: the
+    smoother's transition statistics are sums of them.
 
     Parameters
     ----------
@@ -1084,13 +1159,16 @@ def _covariate_backward_product(
     Returns
     -------
     pulled : jax.Array, shape (n_state_bins,)
+    per_target : jax.Array, shape (n_state_bins, n_states)
+        ``C @ (values * (s == k))`` for each target state ``k``.
     """
-    per_state = jnp.matmul(
+    per_target = jnp.matmul(
         continuous_transition_matrix,
         (one_hot * values).T,
         precision=jax.lax.Precision.HIGHEST,
     )
-    return jnp.sum(discrete_transition_matrix_t[state_ind, :] * per_state, axis=1)
+    pulled = jnp.sum(discrete_transition_matrix_t[state_ind, :] * per_target, axis=1)
+    return pulled, per_target
 
 
 class _LogStationaryTransition(NamedTuple):
@@ -1234,17 +1312,18 @@ class _StationaryTransition(TransitionOperator):
     def pair_products(
         self, filtered: jax.Array, ratio: jax.Array, weight: jax.Array | None = None
     ) -> jax.Array:
-        """Per-state-pair terms of ``filtered @ T * ratio``, (n_states, n_states)."""
+        """Per-state-pair terms of ``filtered * (T @ ratio)``, (n_states, n_states)."""
         _reject_weight(weight)
         if self.state_ind is None or self.n_states is None:
             msg = "pair_products needs state_ind and n_states"
             raise ValueError(msg)
-        states = jax.nn.one_hot(self.state_ind, self.n_states, dtype=filtered.dtype)
-        precision = jax.lax.Precision.HIGHEST
-        source_rows = jnp.matmul(
-            (states * filtered[:, None]).T, self.matrix, precision=precision
+        one_hot = _state_one_hot(self.state_ind, self.n_states, filtered.dtype)
+        # ``T @ ratio`` split by target state, the products ``backward``
+        # takes: where those underflow, these lose the same terms.
+        per_target = jnp.matmul(
+            self.matrix, (one_hot * ratio).T, precision=jax.lax.Precision.HIGHEST
         )
-        return jnp.matmul(source_rows, states * ratio[:, None], precision=precision)
+        return _state_pair_sums(one_hot, filtered, per_target)
 
     def log(self) -> _LogStationaryTransition:
         """Log-domain twin for Viterbi."""
@@ -1277,12 +1356,6 @@ def _require_weight(weight: jax.Array | None) -> jax.Array:
         msg = "A covariate-dependent transition needs each row's discrete weights"
         raise TypeError(msg)
     return weight
-
-
-# Most discrete states for which an accelerator sums the covariate transition
-# statistics as a reduction instead of a matrix product (see
-# ``_CovariateTransition.backward_and_pairs``).
-_PAIR_SUM_MAX_STATES = 32
 
 
 @jax.tree_util.register_pytree_node_class
@@ -1338,23 +1411,18 @@ class _CovariateTransition(TransitionOperator):
             self.continuous,
             self.state_ind,
             self.one_hot,
-        )
+        )[0]
 
     def pair_products(
         self, filtered: jax.Array, ratio: jax.Array, weight: jax.Array | None
     ) -> jax.Array:
-        """Per-state-pair terms of ``filtered @ T * ratio``, (n_states, n_states).
+        """Per-state-pair terms of ``filtered * (T @ ratio)``, (n_states, n_states).
 
         ``sum_{i in k, j in l} f_i C[i, j] D[k, l] r_j = D[k, l] *
-        ((f * (s == k)) @ C @ (r * (s == l)))``.
+        ((f * (s == k)) @ C @ (r * (s == l)))``, as ``backward_and_pairs``
+        computes them.
         """
-        precision = jax.lax.Precision.HIGHEST
-        per_source = jnp.matmul(
-            self.one_hot * filtered, self.continuous, precision=precision
-        )
-        return _require_weight(weight) * jnp.matmul(
-            per_source, (self.one_hot * ratio).T, precision=precision
-        )
+        return self.backward_and_pairs(ratio, filtered, weight)[1]
 
     def backward_and_pairs(
         self, values: jax.Array, filtered: jax.Array, weight: jax.Array | None
@@ -1370,29 +1438,10 @@ class _CovariateTransition(TransitionOperator):
         pairs : jax.Array, shape (n_states, n_states)
         """
         weight = _require_weight(weight)
-        per_target = jnp.matmul(
-            self.continuous,
-            (self.one_hot * values).T,
-            precision=jax.lax.Precision.HIGHEST,
+        backward, per_target = _covariate_backward_product(
+            values, weight, self.continuous, self.state_ind, self.one_hot
         )
-        backward = jnp.sum(weight[self.state_ind, :] * per_target, axis=1)
-        # ``(one_hot * filtered) @ per_target``. On an accelerator with few
-        # states, a second matrix product per step costs more than the same
-        # sums as a reduction over each source state's bins. The reduction
-        # has a term per (source state, bin, target state), which a CPU holds
-        # in memory and which outgrows the product as states are added.
-        n_states = self.one_hot.shape[0]
-        if jax.default_backend() != "cpu" and n_states <= _PAIR_SUM_MAX_STATES:
-            sums = jnp.sum(
-                self.one_hot[:, :, None] * (filtered[:, None] * per_target), axis=1
-            )
-        else:
-            sums = jnp.matmul(
-                self.one_hot * filtered,
-                per_target,
-                precision=jax.lax.Precision.HIGHEST,
-            )
-        return backward, weight * sums
+        return backward, weight * _state_pair_sums(self.one_hot, filtered, per_target)
 
     def log(self) -> _LogCovariateTransition:
         """Log-domain twin for Viterbi."""
@@ -1502,8 +1551,11 @@ def _smoother_scan(
     pair_statistics : bool
         Also return each row's expected discrete transition counts to the
         next row, ``operator.pair_products`` of the filtered row and
-        ``smoothed_{t+1} / predicted_{t+1}`` (zero on the terminal row),
-        computed with ``operator.backward_and_pairs``.
+        ``smoothed_{t+1} / predicted_{t+1}`` divided by the smoothed row's
+        normalizer (zero on the terminal row), computed with
+        ``operator.backward_and_pairs``. Each row's counts sum to one, and
+        each source state's counts to its smoothed probability, to the
+        rounding of the working dtype's sums over the bins.
 
     Returns
     -------
@@ -1517,12 +1569,20 @@ def _smoother_scan(
     The ratio ``smoothed_{t+1} / predicted_{t+1}`` overflows where a later
     row has mass over a subnormal prediction, which GPUs keep (CPUs flush
     them to zero); the infinity then makes that row, and every earlier one,
-    NaN. Its scale cancels in the normalized smoothed row, so if any smoothed
-    row is not finite the pass is run again with each step's ratio divided
-    by the power of two that keeps it in range (:func:`_ratio_exponent`),
-    and the pair statistics, which keep the ratio's scale, multiplied back.
+    NaN. Its scale cancels in the normalized smoothed row and in the pair
+    statistics, so if any smoothed row or pair statistic is not finite (a
+    pair sums a state's bins, which can overflow where each bin's term is
+    finite) the pass is run again
+    with each step's ratio divided by the power of two that keeps it in
+    range (:func:`_ratio_exponent`).
     Scaling every step instead cost a third more time per step on an A100
     (an extra reduction per step) and changed results by a float32 ulp.
+
+    The pair statistics are ``current * backward`` split by state pair, the
+    smoothed row before it is normalized, so they are divided by the same
+    sum. That sum is not one near the smallest normal number, where the
+    forward prediction loses terms (CPUs drop subnormal products, GPUs keep
+    them with few bits) that the backward product of the ratio keeps.
     """
     paired: TransitionOperator | None = None
     if pair_statistics:
@@ -1559,10 +1619,10 @@ def _smoother_scan(
                 predicted = operator.forward(current, weight)
             if scaled:
                 exponent = _ratio_exponent(following, predicted)
-                one = jnp.ones((), following.dtype)
                 # The barrier keeps XLA from dividing before scaling, which
                 # would overflow again.
-                following = optimization_barrier(following * jnp.ldexp(one, -exponent))
+                scale = jnp.ldexp(jnp.ones((), following.dtype), -exponent)
+                following = optimization_barrier(following * scale)
             ratio = _divide_safe(following, predicted)
             if paired is not None:
                 backward, pairs = paired.backward_and_pairs(ratio, current, weight)
@@ -1571,11 +1631,10 @@ def _smoother_scan(
             smoothed = current * backward * (row < n_time - 1) + current * (
                 row == n_time - 1
             )
-            smoothed, _ = _normalize(smoothed, axis=-1)
+            smoothed, total = _normalize(smoothed, axis=-1)
             if not pair_statistics:
                 return smoothed, smoothed
-            if scaled:
-                pairs = pairs * jnp.ldexp(one, exponent)
+            pairs = _divide_safe(pairs, total)
             pairs = jnp.where(row < n_time - 1, pairs, 0)
             return smoothed, (smoothed, pairs)
 
@@ -1592,11 +1651,12 @@ def _smoother_scan(
         )
 
     result = scan(scaled=False)
-    smoothed_rows = result[1][0] if pair_statistics else result[1]
     return cast(
         "tuple[jax.Array, Any]",
         jax.lax.cond(
-            jnp.isfinite(smoothed_rows).all(),
+            jnp.all(
+                jnp.stack([jnp.isfinite(x).all() for x in jax.tree.leaves(result[1])])
+            ),
             lambda: result,
             lambda: scan(scaled=True),
         ),
@@ -2701,8 +2761,8 @@ def _check_operator_adjoint(
                 got=f"u @ backward(v) = {reference:.8g}, {side} = {value:.8g}",
                 hint="forward must be the transpose product of backward "
                 "(probabilities @ T and T @ values with the same T and "
-                "weight), and pair_products must split probabilities @ T * "
-                "values by discrete state pair.",
+                "weight), and pair_products must split probabilities * (T @ "
+                "values) by discrete state pair.",
             )
 
 

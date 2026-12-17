@@ -91,6 +91,24 @@ positive semi-definite covariances, non-negative likelihoods), and the reference
 golden-regression commands to run are in
 `.claude/skills/numerical-validation/SKILL.md` (Steps 4-7).
 
+## Benchmark Record
+
+Speed, memory, accuracy and per-step time of every likelihood algorithm, measured
+at chosen commits on one GPU host, live on the `benchmark-record` branch (never
+merged). Read it from any checkout:
+
+```bash
+git fetch origin benchmark-record
+uv run python benchmarks/record/show.py      # open flags and current numbers (LATEST.md)
+uv run python benchmarks/record/show.py --case <case> --measurement <measurement>   # history
+```
+
+Read it before claiming a change made something faster, smaller or more accurate, when
+asked whether something regressed, and before opening a performance PR. A point is
+recorded before a release. Quote numbers from the record, not from memory. Recording a
+point or running a follow-up search uses the shared lab GPUs: ask first, and follow
+"The benchmark record" in `benchmarks/README.md`.
+
 ## JAX Code Requirements
 
 ### JAX-Specific Validation

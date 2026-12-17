@@ -6,8 +6,10 @@ import numpy as np
 import pytest
 
 from non_local_detector import core
+from tests._transition_statistics import expanded_responses
 
-ROW_COUNTS = [7, 8, 9, 40]
+# Fewer rows than one trip of the scan, leftover rows, and whole trips.
+ROW_COUNTS = [7, 9, 40]
 N_STATES = 3
 STATE_IND = np.array([0, 1, 1, 1, 2, 2, 2, 2])
 N_BINS = len(STATE_IND)
@@ -43,19 +45,18 @@ def _reference(continuous, discrete, filtered):
     pairs : np.ndarray, shape (n_rows, n_states, n_states)
     """
     filtered = filtered.astype(np.float64)
-    n_rows = len(filtered)
-    one_hot = (STATE_IND[None, :] == np.arange(N_STATES)[:, None]).astype(float)
+    joints = continuous * discrete[:, STATE_IND][:, :, STATE_IND]
+    predicted = np.empty_like(filtered)
     smoothed = np.empty_like(filtered)
-    pairs = np.zeros((n_rows, N_STATES, N_STATES))
     smoothed[-1] = filtered[-1]
-    for t in range(n_rows - 2, -1, -1):
-        joint = continuous * discrete[t][STATE_IND][:, STATE_IND]
-        predicted = filtered[t] @ joint
-        ratio = smoothed[t + 1] / predicted
-        unnormalized = filtered[t] * (joint @ ratio)
+    for t in range(len(filtered) - 2, -1, -1):
+        predicted[t + 1] = filtered[t] @ joints[t]
+        ratio = smoothed[t + 1] / predicted[t + 1]
+        unnormalized = filtered[t] * (joints[t] @ ratio)
         smoothed[t] = unnormalized / unnormalized.sum()
-        pairs[t] = one_hot @ (filtered[t][:, None] * joint * ratio[None, :]) @ one_hot.T
-    return smoothed, pairs
+    pairs = expanded_responses(filtered, predicted, smoothed, joints, STATE_IND)
+    # The smoother gives the terminal row zero statistics.
+    return smoothed, np.concatenate([pairs, np.zeros((1, N_STATES, N_STATES))])
 
 
 @pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")

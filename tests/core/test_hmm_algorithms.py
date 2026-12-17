@@ -281,9 +281,9 @@ class TestSmootherRatioRange:
 
     The ratio is the largest when a later row puts mass where the prediction
     has almost none. Its scale does not matter (each smoothed row is
-    normalized), so a pass that is not finite runs again with the ratio
-    scaled down by a power of two, and the pair statistics, which do keep
-    its scale, scaled back up.
+    normalized, and the pair statistics share its normalizer), so a pass
+    that is not finite runs again with the ratio scaled down by a power of
+    two.
     """
 
     # One row whose prediction for state 1 is 2**-21; with ``following``
@@ -305,8 +305,8 @@ class TestSmootherRatioRange:
         # Scaling by a power of two is exact: measured difference 0.
         np.testing.assert_array_equal(scaled, expected)
 
-    def test_pair_statistics_keep_the_scale_of_the_following_row(self):
-        """Expected transitions are proportional to the following row's mass."""
+    def test_pair_statistics_do_not_depend_on_the_scale_of_initial(self):
+        """Expected transitions are normalized with the smoothed row."""
         ind, n_time = np.arange(3), 4
         discrete = np.broadcast_to(self.transition, (3, 2, 2))
         continuous = np.ones((2, 2), np.float32)  # one bin per state
@@ -329,9 +329,9 @@ class TestSmootherRatioRange:
 
         assert np.all(np.isfinite(scaled_pairs))
         np.testing.assert_array_equal(scaled_smoothed, smoothed)
-        # Only the last row's pairs see ``initial``; exact powers of two.
-        np.testing.assert_array_equal(scaled_pairs[:2], pairs[:2])
-        np.testing.assert_array_equal(scaled_pairs[2], pairs[2] * self.big)
+        # Scaling by a power of two is exact.
+        np.testing.assert_array_equal(scaled_pairs, pairs)
+        np.testing.assert_allclose(np.sum(pairs, axis=(1, 2)), 1.0, atol=1e-6)
 
     # The rerun scans every row again, so it also has to be right past one
     # block of the smoother scan: a full block, and two after a short one.
@@ -400,11 +400,10 @@ class TestSmootherRatioRange:
             np.testing.assert_allclose(unscaled_smoothed, smoothed, rtol=1e-6, atol=0)
             np.testing.assert_allclose(unscaled_pairs, pairs, rtol=1e-6, atol=0)
             np.testing.assert_allclose(scaled_smoothed, smoothed, rtol=1e-6, atol=0)
-            # Only the last row's pairs see ``initial``.
-            np.testing.assert_allclose(scaled_pairs[:-1], pairs[:-1], rtol=1e-6, atol=0)
-            np.testing.assert_allclose(
-                scaled_pairs[-1], pairs[-1] * self.big, rtol=1e-6, atol=0
-            )
+            # The pairs share the smoothed row's normalizer, so the scale of
+            # ``initial`` cancels in every row, the last included.
+            np.testing.assert_allclose(scaled_pairs, pairs, rtol=1e-6, atol=0)
+            np.testing.assert_allclose(scaled_pairs.sum(axis=(1, 2)), 1.0, atol=1e-6)
 
     @pytest.mark.parametrize("n_rows", [3, 2 * block + 5], ids=lambda n: f"{n}-rows")
     def test_subnormal_prediction_does_not_turn_the_smoother_nan(self, n_rows):
