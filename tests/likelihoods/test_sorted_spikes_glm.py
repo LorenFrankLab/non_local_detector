@@ -6,6 +6,7 @@ basis generation, model fitting, and likelihood prediction.
 
 import warnings
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -708,6 +709,118 @@ class TestBatchedPoissonRegression:
         np.testing.assert_allclose(device, host, rtol=0, atol=1e-5)
         assert device_singular == host_singular
         assert bool(host_singular) == unsupported_column
+
+    @pytest.mark.parametrize(("block_rows", "n_padded"), [(None, 400), (64, 448)])
+    def test_counts_on_the_device_give_the_fit_of_the_same_host_counts(
+        self, problem, monkeypatch, block_rows, n_padded
+    ):
+        """float64 soft counts given as a device array are rounded to float32
+        on the device and padded there without a read-back; the fit is the fit of
+        the same counts given as a NumPy array, from a cold start and from a
+        warm start that resets a cell stuck at the rate floor. Only each
+        cell's float64 total is summed in another order, and it moves the
+        float32 cold-start intercept only at a float32 rounding boundary.
+        With 64-row blocks the 400 rows are padded to 448 on the device.
+        """
+        design_matrix, spikes, weights = problem
+        n_cells, n_time = spikes.shape
+        if block_rows is not None:
+            monkeypatch.setattr(
+                sorted_spikes_glm,
+                "_GLM_BLOCK_BYTES",
+                4 * n_cells * design_matrix.shape[1] * block_rows,
+            )
+        rng = np.random.default_rng(5)
+        counts = spikes * rng.uniform(0.0, 1.0, spikes.shape)  # soft counts
+        l2_penalty = 1e-3 * weights.sum()
+        row_counts = []
+        padded_counts = []
+        row_blocks = sorted_spikes_glm._row_blocks
+
+        def recorded(design, counts, exposure):
+            row_counts.append(counts)
+            with jax.transfer_guard_device_to_host("disallow"):
+                blocks = row_blocks(design, counts, exposure)
+            padded_counts.append(blocks[1])
+            return blocks
+
+        monkeypatch.setattr(sorted_spikes_glm, "_row_blocks", recorded)
+
+        def fit(counts, initial_coefficients=None, max_steps=None):
+            # One capped warm step is not meant to converge.
+            return np.asarray(
+                sorted_spikes_glm._fit_poisson_regressions(
+                    design_matrix,
+                    counts,
+                    weights,
+                    l2_penalty,
+                    penalty_matrix=None,
+                    rate_floor=EPS,
+                    initial_coefficients=initial_coefficients,
+                    max_steps=max_steps,
+                    warn_on_nonconvergence=max_steps is None,
+                )
+            )
+
+        with sorted_spikes_glm._float64_context():
+            device_counts = jnp.asarray(counts, dtype=jnp.float64)
+        host = fit(counts)
+        device = fit(device_counts)
+        np.testing.assert_array_equal(device, host)
+        assert isinstance(row_counts[0], np.ndarray)
+        assert isinstance(row_counts[1], jax.Array)
+        assert row_counts[1].dtype == jnp.float32
+        for padded in padded_counts[:2]:
+            assert padded.shape == (n_cells, n_padded)
+            np.testing.assert_array_equal(np.asarray(padded[:, n_time:]), 0.0)
+
+        warm = host.copy()
+        warm[2] = 0.0
+        warm[2, 0] = np.log(EPS)  # at the floor: the clipped gradient is zero
+        host_warm = fit(counts, initial_coefficients=warm, max_steps=1)
+        device_warm = fit(device_counts, initial_coefficients=warm, max_steps=1)
+        np.testing.assert_array_equal(device_warm, host_warm)
+        assert np.abs(host_warm[2] - warm[2]).max() > 1.0  # the cell was reset
+
+    def test_device_newton_directions_solve_positive_definite_systems_only(self):
+        """The device solve of positive definite systems is the float64 solve
+        of the same penalized Hessians; an indefinite or a singular system
+        gives a non-finite direction, which sends that cell to the host solve.
+        """
+        rng = np.random.default_rng(11)
+        n_cells, n_coefficients = 6, 5
+        factors = rng.normal(size=(n_cells, n_coefficients, n_coefficients))
+        data_hessian = (
+            factors @ factors.transpose(0, 2, 1) + 0.5 * np.eye(n_coefficients)
+        ).astype(np.float32)
+        # Indefinite but invertible: the solve that is not a Cholesky solve
+        # would return a finite direction.
+        data_hessian[4] = np.diag([2.0, 1.0, -3.0, 1.0, 1.0])
+        # Exactly singular: no data curvature along the unpenalized intercept.
+        data_hessian[5, 0, :] = 0.0
+        data_hessian[5, :, 0] = 0.0
+        penalty_hessian = np.diag([0.0, *np.full(n_coefficients - 1, 1e-2)])
+        weight_sum = 3.0
+        cells = np.array([3, 0, 1, 4, 5])
+        gradient = rng.normal(size=(len(cells), n_coefficients))
+
+        with sorted_spikes_glm._float64_context():
+            direction = np.asarray(
+                sorted_spikes_glm._newton_directions_float64(
+                    jnp.asarray(data_hessian),
+                    jnp.asarray(cells),
+                    jnp.asarray(gradient),
+                    jnp.asarray(penalty_hessian),
+                    jnp.asarray(weight_sum, dtype=jnp.float64),
+                )
+            )
+        hessian = (
+            data_hessian[cells].astype(np.float64) + penalty_hessian
+        ) / weight_sum
+        expected = -np.linalg.solve(hessian[:3], gradient[:3, :, None])[..., 0]
+        # float64 rounding of well-conditioned 5 x 5 solves: observed 1e-16.
+        np.testing.assert_allclose(direction[:3], expected, rtol=1e-12, atol=0)
+        assert not np.any(np.isfinite(direction[3:]))
 
     def test_device_newton_solve_takes_the_penalty_matrix(self, problem, monkeypatch):
         """With a dense ``penalty_matrix`` (the rate-map smoothness prior), the

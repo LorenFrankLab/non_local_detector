@@ -1205,6 +1205,76 @@ def _outside_support_mask(
     return jnp.where(is_channel[None, :], outside, jnp.asarray(0.0, dtype=dtype))
 
 
+def _channel_log_norm(
+    n_channels: int,
+    is_channel: jax.Array | None,
+    dtype: Any,
+    log_det_whitener: float | jax.Array = 0.0,
+) -> jax.Array:
+    """``-0.5 n log(2 pi) + log_det_whitener`` in ``dtype``, ``n`` the channels.
+
+    ``n`` counts the True channels of ``is_channel``, shape (n_channels,),
+    or every channel when it is None: the same float64 value, rounded to
+    ``dtype``, with padding channels as without.
+    """
+    if is_channel is None:
+        return jnp.asarray(
+            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
+        )
+    return jnp.asarray(
+        -0.5 * np.arange(n_channels + 1) * np.log(2.0 * np.pi) + log_det_whitener,
+        dtype=dtype,
+    )[jnp.sum(is_channel)]
+
+
+class _OutsideSupport(NamedTuple):
+    """Terms of the squared distance of the channels outside each support."""
+
+    background_mean: jax.Array  # (n_channels,) mean of a channel off a support
+    inverse_noise_std: jax.Array  # (n_channels,) 1 / its noise standard deviation
+    # (n_components, n_channels) 1 on the channels outside each component's
+    # support, 0 on the support and on padding channels
+    mask: jax.Array
+
+
+def _outside_support_distance(
+    features: jax.Array, outside: _OutsideSupport
+) -> jax.Array:
+    """Squared scaled distance of each mark from the background off each support.
+
+    Parameters
+    ----------
+    features : jax.Array, shape (n_spikes, n_channels)
+        Marks, in channel order.
+    outside : _OutsideSupport
+        Background mean, noise scaling and each component's outside mask.
+
+    Returns
+    -------
+    distance : jax.Array, shape (n_spikes, n_components)
+        ``inf`` where a channel off the component's support has a square
+        that is not finite.
+    """
+    dtype = features.dtype
+    scaled = (features - outside.background_mean[None, :]) * outside.inverse_noise_std[
+        None, :
+    ]
+    squared = scaled * scaled
+    # A square that overflows is infinitely far for the components that score
+    # its channel as background, and nothing to the others: in the product,
+    # inf times their mask of 0 would be NaN.
+    overflows = ~jnp.isfinite(squared)
+    n_overflows = jnp.matmul(
+        overflows.astype(dtype), outside.mask.T, precision=jax.lax.Precision.HIGHEST
+    )
+    distance = jnp.matmul(
+        jnp.where(overflows, jnp.asarray(0.0, dtype=dtype), squared),
+        outside.mask.T,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    return jnp.where(n_overflows > 0.0, jnp.asarray(jnp.inf, dtype=dtype), distance)
+
+
 def _woodbury_log_density(
     features: jax.Array,
     means: jax.Array,
@@ -1234,16 +1304,9 @@ def _woodbury_log_density(
     """
     dtype = features.dtype
     n_channels = features.shape[1]
-    if is_channel is None:
-        log_norm_channels = jnp.asarray(
-            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
-        )
-    else:
-        # The same float64 values, rounded to ``dtype``, as without padding.
-        log_norm_channels = jnp.asarray(
-            -0.5 * np.arange(n_channels + 1) * np.log(2.0 * np.pi) + log_det_whitener,
-            dtype=dtype,
-        )[jnp.sum(is_channel)]
+    log_norm_channels = _channel_log_norm(
+        n_channels, is_channel, dtype, log_det_whitener
+    )
     inv_std = jnp.reciprocal(jnp.sqrt(noise_variance))
     local_inv_std = inv_std[support_indices]
 
@@ -1267,27 +1330,14 @@ def _woodbury_log_density(
         if all_full_support:
             d2_outside: jax.Array | float = jnp.asarray(0.0, dtype=dtype)
         else:
-            bg_std = (features - background_mean[None, :]) * inv_std[None, :]
-            bg_sq = bg_std * bg_std  # (B, C)
-            outside_mask = _outside_support_mask(
-                support_indices, support_mask, n_channels, dtype, is_channel
-            )  # (K, C)
-            safe_bg_sq = jnp.where(
-                jnp.isfinite(bg_sq), bg_sq, jnp.asarray(0.0, dtype=dtype)
-            )
-            has_inf_out = (
-                jnp.matmul(
-                    (~jnp.isfinite(bg_sq)).astype(dtype),
-                    outside_mask.T,
-                    precision=jax.lax.Precision.HIGHEST,
-                )
-                > 0.0
-            )
-            d2_outside = jnp.where(
-                has_inf_out,
-                jnp.asarray(jnp.inf, dtype=dtype),
-                jnp.matmul(
-                    safe_bg_sq, outside_mask.T, precision=jax.lax.Precision.HIGHEST
+            d2_outside = _outside_support_distance(
+                features,
+                _OutsideSupport(
+                    background_mean=background_mean,
+                    inverse_noise_std=inv_std,
+                    mask=_outside_support_mask(
+                        support_indices, support_mask, n_channels, dtype, is_channel
+                    ),
                 ),
             )
 
@@ -1441,8 +1491,8 @@ def _woodbury_candidate_log_density(
                 ),
             )
 
-        log_norm = jnp.asarray(
-            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
+        log_norm = _channel_log_norm(
+            n_channels, None, dtype, log_det_whitener
         ) - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
         log_density = log_norm - jnp.asarray(0.5, dtype=dtype) * (
             log_det_basis + d2_local + d2_outside
@@ -1506,8 +1556,8 @@ def _woodbury_candidate_log_density(
                     precision=jax.lax.Precision.HIGHEST,
                 ),
             )
-        log_norm = jnp.asarray(
-            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
+        log_norm = _channel_log_norm(
+            n_channels, None, dtype, log_det_whitener
         ) - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
         log_density = log_norm + log_p_loc + log_p_off
 
@@ -1536,14 +1586,9 @@ class _FullRankProjection(NamedTuple):
     mean_projection: jax.Array  # (n_components, rank) (mu_k - pivot) scaled Q_k
     inverse_variances: jax.Array  # (n_components, rank)
     log_norm: jax.Array  # (n_components,) log normalizer of each component
-    # Components on local supports only (None when every component spans
-    # every channel): (n_channels,) mean of a channel outside a support,
-    # (n_channels,) reciprocal of its noise standard deviation, and
-    # (n_components, n_channels) 1 on the channels outside each component's
-    # support, 0 on the support and on padding channels
-    background_mean: jax.Array | None
-    inverse_noise_std: jax.Array | None
-    outside_mask: jax.Array | None
+    # Components on local supports only; None when every component spans
+    # every channel
+    outside: _OutsideSupport | None
 
 
 def _full_rank_projection(
@@ -1609,23 +1654,20 @@ def _full_rank_projection(
     )
     inverse_noise_std = jnp.reciprocal(jnp.sqrt(noise_variance))
     scaled_basis = channel_basis * inverse_noise_std[None, :, None]
-    if is_channel is None:
-        log_norm_channels = jnp.asarray(-0.5 * n_ch * np.log(2.0 * np.pi), dtype=dtype)
-    else:
-        # The same float64 values, rounded to ``dtype``, as without padding.
-        log_norm_channels = jnp.asarray(
-            -0.5 * np.arange(n_ch + 1) * np.log(2.0 * np.pi), dtype=dtype
-        )[jnp.sum(is_channel)]
     log_norm = (
-        log_norm_channels
+        _channel_log_norm(n_ch, is_channel, dtype)
         - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
         - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(basis_variances), axis=1)
     )
-    outside_mask = (
+    outside = (
         None
         if all_full_support
-        else _outside_support_mask(
-            support_indices, support_mask, n_ch, dtype, is_channel
+        else _OutsideSupport(
+            background_mean=background_mean,
+            inverse_noise_std=inverse_noise_std,
+            mask=_outside_support_mask(
+                support_indices, support_mask, n_ch, dtype, is_channel
+            ),
         )
     )
     return _FullRankProjection(
@@ -1640,9 +1682,7 @@ def _full_rank_projection(
         ),
         inverse_variances=jnp.reciprocal(basis_variances),
         log_norm=log_norm,
-        background_mean=None if all_full_support else background_mean,
-        inverse_noise_std=None if all_full_support else inverse_noise_std,
-        outside_mask=outside_mask,
+        outside=outside,
     )
 
 
@@ -1685,28 +1725,8 @@ def _full_rank_log_density(
         - projection.mean_projection[None]
     )
     d2 = jnp.sum((proj * proj) * projection.inverse_variances[None], axis=2)
-    if projection.outside_mask is not None:
-        outside = (
-            features - cast(jax.Array, projection.background_mean)[None, :]
-        ) * cast(jax.Array, projection.inverse_noise_std)[None, :]
-        squared = outside * outside
-        # A square that overflows is infinitely far for the components that
-        # score its channel as background, and nothing to the others: in the
-        # product, inf times their mask of 0 would be NaN.
-        overflows = ~jnp.isfinite(squared)
-        distance = jnp.matmul(
-            jnp.where(overflows, jnp.asarray(0.0, dtype=features.dtype), squared),
-            projection.outside_mask.T,
-            precision=jax.lax.Precision.HIGHEST,
-        )
-        n_overflows = jnp.matmul(
-            overflows.astype(features.dtype),
-            projection.outside_mask.T,
-            precision=jax.lax.Precision.HIGHEST,
-        )
-        d2 = d2 + jnp.where(
-            n_overflows > 0.0, jnp.asarray(jnp.inf, dtype=features.dtype), distance
-        )
+    if projection.outside is not None:
+        d2 = d2 + _outside_support_distance(features, projection.outside)
     return projection.log_norm[None, :] - jnp.asarray(0.5, dtype=features.dtype) * d2
 
 
@@ -3751,6 +3771,32 @@ def _electrode_e_step(
     return log_likelihood, n_unscorable, counts[:n_cells], mass, moments
 
 
+@partial(jax.jit, static_argnames=("n_components",))
+def _device_count_matrix(
+    cell_counts: tuple[jax.Array, ...], n_components: tuple[int, ...]
+) -> jax.Array:
+    """Join the electrodes' position-cell counts on the device, one row per rate map.
+
+    Call inside ``_float64_context()``.
+
+    Parameters
+    ----------
+    cell_counts : tuple of jax.Array, shape (n_cells, n_padded_components)
+        Each electrode's float64 counts (``_electrode_e_step``).
+    n_components : tuple of int
+        Each electrode's own component count; its later columns are padding.
+
+    Returns
+    -------
+    counts : jax.Array, shape (n_rate_maps, n_cells)
+        float64 counts of every rate map, the electrodes' in order.
+    """
+    return jnp.concatenate(
+        [counts[:, :n].T for counts, n in zip(cell_counts, n_components, strict=True)],
+        axis=0,
+    )
+
+
 def _spikes_on_accelerator(batches: Sequence[_SpikeBatch]) -> bool:
     """Whether every batch's E-step spikes live on an accelerator.
 
@@ -4432,7 +4478,7 @@ class _EMRun:
         selection = rate_map_prior.select_log_rate_prior(
             self.prepared,
             self._environment,
-            self._cell_count_matrix(statistics),
+            np.asarray(self._cell_count_matrix(statistics)),
             cast(float, self._reml_prior_std),
         )
         predict_matrix = np.asarray(self.prepared.emission_predict_matrix)
@@ -4469,13 +4515,25 @@ class _EMRun:
             responsibilities=responsibilities,
         )
 
-    def _cell_count_matrix(self, statistics: list[_ElectrodeStatistics]) -> np.ndarray:
-        """float64 position-cell counts of every rate map, (n_rate_maps, n_cells)."""
-        counts = jax.device_get([stats.cell_counts for stats in statistics])
+    def _cell_count_matrix(
+        self, statistics: list[_ElectrodeStatistics]
+    ) -> np.ndarray | jax.Array:
+        """float64 position-cell counts of every rate map, (n_rate_maps, n_cells).
+
+        On the device where the E-step left the counts there, so they reach
+        the rate-map fit without a read-back; NumPy otherwise.
+        """
+        counts = [stats.cell_counts for stats in statistics]
+        n_components = tuple(template.n_components for template in self._templates)
+        if isinstance(counts[0], jax.Array):
+            with _float64_context():
+                return cast(
+                    jax.Array, _device_count_matrix(tuple(counts), n_components)
+                )
         return np.concatenate(
             [
-                np.asarray(c[:, : template.n_components], dtype=np.float64).T
-                for c, template in zip(counts, self._templates, strict=True)
+                np.asarray(c[:, :n], dtype=np.float64).T
+                for c, n in zip(counts, n_components, strict=True)
             ],
             axis=0,
         )
