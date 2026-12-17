@@ -954,9 +954,8 @@ class _EMMixin:
         chunk_size : int, optional
             Rows per checkpoint chunk when the model was fit with structured
             transitions (``transition_representation="structured"`` or
-            ``"auto"``), or with dense transitions and a ``result_path`` is
-            given. Such runs take every E-step on the checkpointed
-            driver: one forward pass that keeps a checkpoint per chunk and a
+            ``"auto"``), or with dense transitions and a ``result_path``.
+            Such runs take every E-step on the checkpointed driver: one forward pass that keeps a checkpoint per chunk and a
             backward replay, so working memory scales with ``chunk_size``
             times the state bins instead of the recording length, and the
             M-steps use the expected transition statistics accumulated in
@@ -1189,7 +1188,9 @@ class _EMMixin:
         )
         # Resolved once and recorded on the results, so users can tell which
         # EM path ran and with what chunks.
-        em_attrs: dict[str, Any]
+        em_attrs: dict[str, Any] = {
+            "em_transition_representation": "structured" if structured else "dense"
+        }
         if checkpointed:
             if chunk_size is None:
                 chunk_size = default_chunk_size(
@@ -1198,18 +1199,10 @@ class _EMMixin:
                 )
             if replay_cache_bytes is None:
                 replay_cache_bytes = default_replay_cache_bytes()
-            em_attrs = {
-                "em_transition_representation": (
-                    "structured" if structured else "dense"
-                ),
-                "em_chunk_size": int(chunk_size),
-                "em_replay_cache_bytes": int(replay_cache_bytes),
-            }
+            em_attrs["em_chunk_size"] = int(chunk_size)
+            em_attrs["em_replay_cache_bytes"] = int(replay_cache_bytes)
         else:
-            em_attrs = {
-                "em_transition_representation": "dense",
-                "em_n_chunks": n_chunks,
-            }
+            em_attrs["em_n_chunks"] = n_chunks
             if n_chunks == 1:
                 _warn_if_dense_em_exceeds_memory(
                     len(time_edges) - 1,

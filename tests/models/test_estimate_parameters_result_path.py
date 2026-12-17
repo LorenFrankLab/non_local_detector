@@ -110,7 +110,7 @@ DETECTORS = {
 def _estimate(name: str, **kwargs):
     """One EM iteration of the named detector; returns it with its results."""
     detector_class, constructor_kwargs, estimate_kwargs = DETECTORS[name]
-    if name.endswith("sorted") or name == "sorted_decoder":
+    if "sorted" in name:
         detector = detector_class(
             **constructor_kwargs(), sorted_spikes_algorithm_params=_sorted_params()
         )
@@ -191,10 +191,15 @@ def test_every_detector_estimates_parameters_into_a_result_store(
         )
 
 
-def _long_track_recording(n_time: int):
-    """Eight place cells on a 200 cm track, sampled and decoded in 2 ms bins.
+# Local and No-Spike have one bin each; the two non-local states 100.
+_LONG_TRACK_STATE_BINS = 202
 
-    Returns ``(detector, estimate_parameters keyword arguments, n_state_bins)``.
+
+def _long_track_recording(n_time: int):
+    """Eight place cells on a 200 cm track, sampled and decoded in 2 ms bins,
+    in ``_LONG_TRACK_STATE_BINS`` state bins.
+
+    Returns ``(detector, estimate_parameters keyword arguments)``.
     """
     rng = np.random.default_rng(7)
     time = np.arange(n_time) / 500.0
@@ -214,14 +219,13 @@ def _long_track_recording(n_time: int):
         "spike_times": spike_times,
         "time_edges": time_edges_from_centers(time),
     }
-    # Local and No-Spike have one bin each; the two non-local states 100.
-    return detector, data, 202
+    return detector, data
 
 
 def _peak_host_bytes(n_time: int, **kwargs):
     """One EM iteration's results and the peak of its Python-level host
     allocations, which count NumPy's arrays but not JAX's."""
-    detector, data, _ = _long_track_recording(n_time)
+    detector, data = _long_track_recording(n_time)
     tracemalloc.start()
     try:
         results = detector.estimate_parameters(
@@ -245,7 +249,7 @@ def test_host_memory_of_dense_em_with_a_result_path_follows_the_chunk(tmp_path):
     holds are those the driver reports keeping: none.
     """
     chunk_size, short, long = 1_000, 25_000, 100_000
-    posterior_bytes = 4 * 202
+    posterior_bytes = 4 * _LONG_TRACK_STATE_BINS
     peaks = {}
     for n_time in (short, long):
         results, peaks[n_time] = _peak_host_bytes(

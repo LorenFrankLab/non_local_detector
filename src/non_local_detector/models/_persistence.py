@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Any, TypeVar, cast
 import jax
 import numpy as np
 import xarray as xr
-from xarray.conventions import encode_dataset_coordinates
+from xarray.conventions import encode_cf_variable, encode_dataset_coordinates
 
 import non_local_detector  # resolves load_model's TypeVar bound
 from non_local_detector._formula_grammar import UntrustedFormula
@@ -306,24 +306,18 @@ def _upgrade_state_space(detector: "_DetectorBase", state: dict[str, Any]) -> No
     )
 
 
-def _variables_beyond_read_budget(results: xr.Dataset) -> dict[str, int]:
+def _variables_beyond_read_budget(results: xr.Dataset, budget: int) -> dict[str, int]:
     """Bytes of each variable too large to read from its result store whole.
 
-    A checkpointed result (one with ``_native_metadata``) reads its spatial
-    variables from its result store at most ``max_read_bytes`` at a time.
-    Results read lazily from a netCDF file have no such limit. Coordinates
-    are in memory (the result store holds data variables only), though
-    xarray reports an index as not.
+    A checkpointed result reads its spatial variables from its result store
+    at most ``budget`` (its ``max_read_bytes``) at a time. Coordinates are in
+    memory (the result store holds data variables only), though xarray
+    reports an index as not.
 
     Returns
     -------
     nbytes : dict of str to int
-        Empty for results that are not read from a result store.
     """
-    metadata = results.attrs.get("_native_metadata")
-    if not metadata:
-        return {}
-    budget = int(metadata["max_read_bytes"])
     # xarray has no public way to ask whether a variable is in memory without
     # reading it; a test checks that this private property still answers
     # (and an xarray without it leaves the error to the read itself).
@@ -336,12 +330,12 @@ def _variables_beyond_read_budget(results: xr.Dataset) -> dict[str, int]:
 
 def _block_rows(variable: xr.Variable, budget: int) -> int:
     """Rows along the first dimension that ``budget`` bytes hold; 0 if none."""
-    if not variable.ndim:
-        return 0
     return budget // (variable.nbytes // variable.shape[0])
 
 
-def _require_writable_in_blocks(results: xr.Dataset, too_large: dict[str, int]) -> None:
+def _require_writable_in_blocks(
+    results: xr.Dataset, too_large: dict[str, int], budget: int
+) -> None:
     """Raise unless each variable of ``too_large`` can be written in blocks.
 
     That takes netCDF4, the writer the blocks are written with (xarray's
@@ -353,7 +347,6 @@ def _require_writable_in_blocks(results: xr.Dataset, too_large: dict[str, int]) 
     ValidationError
         Naming each such variable.
     """
-    budget = int(results.attrs["_native_metadata"]["max_read_bytes"])
     msg = (
         f"Cannot save the results: {too_large} (bytes) are read lazily "
         f"from their checkpointed result store, at most max_read_bytes="
@@ -362,7 +355,7 @@ def _require_writable_in_blocks(results: xr.Dataset, too_large: dict[str, int]) 
     alternatives = (
         "keep the result store directory, which load_results reopens, or "
         "save a selection (results.isel(time=...)) of at most max_read_bytes, "
-        "or reopen the store with load_results(path, max_read_bytes=...) "
+        "or reopen the store with load_results(path, max_read_bytes=...)"
     )
     try:
         import netCDF4  # noqa: F401
@@ -370,7 +363,7 @@ def _require_writable_in_blocks(results: xr.Dataset, too_large: dict[str, int]) 
         raise ValidationError(
             msg + ", and writing a variable in blocks of rows needs netCDF4",
             hint="Install netCDF4 (pip install netCDF4) to save results of "
-            f"any size, or {alternatives}large enough to hold each variable "
+            f"any size, or {alternatives} large enough to hold each variable "
             "in memory.",
         ) from None
     rows_too_large = [
@@ -381,7 +374,7 @@ def _require_writable_in_blocks(results: xr.Dataset, too_large: dict[str, int]) 
     if rows_too_large:
         raise ValidationError(
             msg + f", less than one row of {rows_too_large}",
-            hint=f"Either {alternatives}of at least one row of each variable.",
+            hint=f"Either {alternatives} of at least one row of each variable.",
         )
 
 
@@ -389,9 +382,7 @@ def _encoded_rows(
     store: "xr.backends.NetCDF4DataStore", name: str, variable: xr.Variable, rows: slice
 ) -> xr.Variable:
     """Rows of ``variable`` along its first dimension, as ``store`` writes them."""
-    cf_encoded = xr.conventions.encode_cf_variable(
-        variable.isel({variable.dims[0]: rows}), name=name
-    )
+    cf_encoded = encode_cf_variable(variable.isel({variable.dims[0]: rows}), name=name)
     return store.encode_variable(cf_encoded, name=name)  # type: ignore[no-any-return,no-untyped-call]  # untyped in xarray
 
 
@@ -428,14 +419,12 @@ def _write_in_blocks(
             file.setncattr("coordinates", attributes["coordinates"])
         elif "coordinates" in file.ncattrs():
             file.delncattr("coordinates")
+        store.set_dimensions({name: encoded[name] for name in names})
         for name in names:
             variable = encoded[name]
-            for dim, size in variable.sizes.items():
-                if dim not in file.dimensions:
-                    file.createDimension(dim, size)
-            # The file's variable takes its form from one encoded row; its
-            # full shape costs no memory.
-            first = _encoded_rows(store, name, variable, slice(0, 1))
+            # The file's variable takes its form from no rows, encoded, and
+            # its full shape, which costs no memory.
+            first = _encoded_rows(store, name, variable, slice(0, 0))
             template = xr.Variable(
                 first.dims,
                 np.broadcast_to(np.zeros((), first.dtype), variable.shape),
@@ -647,9 +636,13 @@ class _PersistenceMixin:
             result store, is larger than the store's ``max_read_bytes`` and
             netCDF4 is not installed, or one row of it is larger.
         """
-        in_blocks = _variables_beyond_read_budget(results)
+        # Results read lazily from a netCDF file, without the store's
+        # metadata, have no read budget.
+        metadata = results.attrs.get("_native_metadata")
+        budget = int(metadata["max_read_bytes"]) if metadata else 0
+        in_blocks = _variables_beyond_read_budget(results, budget) if metadata else {}
         if in_blocks:
-            _require_writable_in_blocks(results, in_blocks)
+            _require_writable_in_blocks(results, in_blocks, budget)
         export = (
             results.reset_index("state_bins")
             if "state_bins" in results.indexes
@@ -681,12 +674,7 @@ class _PersistenceMixin:
             if in_blocks:
                 # xarray writes the rest, then each block is appended.
                 export.drop_vars(list(in_blocks)).to_netcdf(partial, engine="netcdf4")
-                _write_in_blocks(
-                    partial,
-                    export,
-                    list(in_blocks),
-                    int(results.attrs["_native_metadata"]["max_read_bytes"]),
-                )
+                _write_in_blocks(partial, export, list(in_blocks), budget)
             else:
                 export.to_netcdf(partial)
             partial.replace(path)

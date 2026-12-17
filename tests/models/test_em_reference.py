@@ -57,13 +57,10 @@ from tests.models._detector_reference import (
     environment,
     expected_transitions,
     forward_backward,
-    joint_transition,
     non_local_reference,
     sorted_kde_log_likelihoods,
     sorted_kde_rates,
     time_centers,
-    uniform_block,
-    uniform_density_random_walk,
 )
 
 pytestmark = em_stops_at_max_iter
@@ -219,17 +216,14 @@ def test_final_e_step_is_the_forward_backward_under_the_m_step(mode, tmp_path):
         detector, return_outputs="all", **_mode_arguments(mode, tmp_path)
     )
 
-    initial, _, log_likelihood, sizes = non_local_reference(
+    initial, transition, log_likelihood, sizes = non_local_reference(
         sorted_kde_log_likelihoods(
             decoding_spikes=SORTED_ENCODING_SPIKES, time_edges=EM_TIME_EDGES
         ),
         local_position_std=None,
+        discrete_transitions=reference_stationary_m_step(),
     )
-    blocks = [[uniform_block(n_from, n_to) for n_to in sizes] for n_from in sizes]
-    blocks[2][2] = uniform_density_random_walk()
-    reference = forward_backward(
-        initial, joint_transition(reference_stationary_m_step(), blocks), log_likelihood
-    )
+    reference = forward_backward(initial, transition, log_likelihood)
     assert_matches_reference(
         results, log_likelihood, reference, sizes, SORTED_TOLERANCE, mode
     )
