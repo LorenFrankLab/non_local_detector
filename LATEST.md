@@ -1,7 +1,7 @@
 # Benchmark record: latest
 
 Commit 9eaf0c42d8e4ceb5195c2faffb5718625ad0c63e (main: main), dated 2026-12-15T12:50:51-05:00.
-Previous main point: 67d0cf4. Reference: none. Cases at this point: 26.
+Previous main point: 67d0cf4. Reference: 9eaf0c4. Cases at this point: 26.
 
 ## Open flags
 
@@ -82,6 +82,22 @@ Previous main point: 67d0cf4. Reference: none. Cases at this point: 26.
 | spine/sorted_spikes_kde | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 67d0cf4 | 3417 | 5461 |
 | spine/sorted_spikes_mrf | 9eaf0c4 | predict_host_peak_bytes (MiB) | worse | previous 67d0cf4 | 5374 to 5379 | 5303 to 5329 |
 | spine/sorted_spikes_mrf | 9eaf0c4 | predict_device_peak_bytes (MiB) | better | previous 67d0cf4 | 3406 | 5450 |
+| chunked/sorted_spikes_kde | 9eaf0c4 | state_probability_max_abs | changed | previous 67d0cf4 | 1.91e-06 | floor 1.82e-06 |
+| chunked/sorted_spikes_kde | 9eaf0c4 | posterior_max_abs | changed | previous 67d0cf4 | 1.85e-06 | floor 1.79e-06 |
+| decoder/clusterless_kde | 9eaf0c4 | posterior_max_abs | changed | previous 67d0cf4 | 3.13e-07 | floor 2.91e-07 |
+| em/clusterless_probe_mixture | 9eaf0c4 | state_probability_max_abs | changed | previous 67d0cf4 | 1.20e-01 | floor 9.24e-02 |
+| em/clusterless_probe_mixture | 9eaf0c4 | posterior_max_abs | changed | previous 67d0cf4 | 1.43e-01 | floor 9.03e-02 |
+| spine/clusterless_diffusion | 9eaf0c4 | state_probability_max_abs | changed | previous 67d0cf4 | 6.11e-06 | floor 5.66e-06 |
+| spine/clusterless_diffusion | 9eaf0c4 | posterior_max_abs | changed | previous 67d0cf4 | 5.96e-06 | floor 5.48e-06 |
+| spine/clusterless_gmm | 9eaf0c4 | state_probability_max_abs | changed | previous 67d0cf4 | 3.20e-04 | floor 3.10e-04 |
+| spine/clusterless_gmm | 9eaf0c4 | posterior_max_abs | changed | previous 67d0cf4 | 3.19e-04 | floor 3.10e-04 |
+| spine/clusterless_mark_glm | 9eaf0c4 | state_probability_max_abs | changed | previous 67d0cf4 | 1.47e-03 | floor 2.03e-06 |
+| spine/clusterless_mark_glm | 9eaf0c4 | posterior_max_abs | changed | previous 67d0cf4 | 1.43e-03 | floor 2.04e-06 |
+| spine/sorted_spikes_diffusion | 9eaf0c4 | state_probability_max_abs | changed | previous 67d0cf4 | 2.21e-06 | floor 1.88e-06 |
+| spine/sorted_spikes_diffusion | 9eaf0c4 | posterior_max_abs | changed | previous 67d0cf4 | 2.09e-06 | floor 1.79e-06 |
+| spine/sorted_spikes_glm | 9eaf0c4 | state_probability_max_abs | changed | previous 67d0cf4 | 6.84e-03 | floor 1.85e-06 |
+| spine/sorted_spikes_glm | 9eaf0c4 | posterior_max_abs | changed | previous 67d0cf4 | 6.29e-03 | floor 1.67e-06 |
+| spine/sorted_spikes_kde | 9eaf0c4 | state_probability_max_abs | changed | previous 67d0cf4 | 1.91e-06 | floor 1.85e-06 |
 
 ## Not compared
 
