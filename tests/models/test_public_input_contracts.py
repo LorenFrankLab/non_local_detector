@@ -260,32 +260,51 @@ def test_inference_argument_conflicts_raise_validation_error(arguments, message)
         _validate_inference_arguments(**settings)
 
 
+_INFERENCE_SETTINGS = {
+    "inference_mode": None,
+    "output_mode": "spatial",
+    "cache_likelihood": False,
+    "n_chunks": 1,
+    "chunk_size": None,
+    "result_path": None,
+    "checkpoint_dir": None,
+    "selected_intervals": None,
+}
+
+
 @pytest.mark.parametrize(
     ("option", "mode"),
     [
         ({}, "dense"),
         ({"output_mode": "compact"}, "checkpointed"),
-        ({"chunk_size": 10}, "checkpointed"),
         ({"result_path": "store"}, "checkpointed"),
-        ({"checkpoint_dir": "checkpoints"}, "checkpointed"),
-        ({"selected_intervals": np.array([[0.0, 1.0]])}, "checkpointed"),
-        ({"replay_cache_bytes": 0}, "checkpointed"),
+        ({"chunk_size": 10, "output_mode": "compact"}, "checkpointed"),
     ],
 )
 def test_an_option_of_checkpointed_prediction_selects_it(option, mode):
     """inference_mode=None runs checkpointed prediction when given an option
     only it honors, and dense prediction otherwise."""
-    settings = {
-        "inference_mode": None,
-        "output_mode": "spatial",
-        "cache_likelihood": False,
-        "n_chunks": 1,
-        "chunk_size": None,
-        "result_path": None,
-        "checkpoint_dir": None,
-        "selected_intervals": None,
-    } | option
-    assert _validate_inference_arguments(**settings) == mode
+    assert _validate_inference_arguments(**_INFERENCE_SETTINGS | option) == mode
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        {"chunk_size": 10},
+        {"checkpoint_dir": "checkpoints"},
+        {"selected_intervals": np.array([[0.0, 1.0]])},
+        {"replay_cache_bytes": 0},
+    ],
+    ids=lambda option: next(iter(option)),
+)
+def test_an_option_that_selects_checkpointed_spatial_output_needs_a_store(option):
+    """Checkpointed spatial output is written to a store, so an option that
+    selects it without a result_path is refused, naming the option."""
+    name = next(iter(option))
+    with pytest.raises(
+        ValidationError, match=f"{name}, which selects checkpointed prediction"
+    ):
+        _validate_inference_arguments(**_INFERENCE_SETTINGS | option)
 
 
 def test_direct_log_likelihood_accepts_list_position(fitted_local):

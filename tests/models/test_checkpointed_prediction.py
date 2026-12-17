@@ -167,14 +167,21 @@ def test_checkpointed_prediction_row_placement_does_not_change_results(
 def test_checkpoint_options_do_not_silently_use_dense_prediction(
     checkpoint_recording, tmp_path
 ):
+    """An option only checkpointed prediction honors selects it: compact
+    output runs it in memory, and spatial output needs a result_path, which
+    the refusal names with the option that selected it."""
     model, fit, predict = checkpoint_recording("sorted")
     model.fit(**fit)
-    with pytest.raises(ValueError, match="checkpointed"):
-        model.predict(**predict, output_mode="compact")
-    with pytest.raises(ValueError, match="checkpointed"):
+    compact = model.predict(**predict, output_mode="compact")
+    assert compact.attrs["inference_mode"] == "checkpointed"
+    assert compact.attrs["output_mode"] == "compact"
+    with pytest.raises(ValidationError, match="result_path") as error:
         model.predict(**predict, chunk_size=64)
-    with pytest.raises(ValueError, match="result_path"):
+    assert "chunk_size, which selects checkpointed prediction" in str(error.value)
+    with pytest.raises(ValidationError, match="result_path"):
         model.predict(**predict, inference_mode="checkpointed", output_mode="spatial")
+    with pytest.raises(ValidationError, match="inference_mode='checkpointed'"):
+        model.predict(**predict, inference_mode="dense", chunk_size=64)
 
 
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
@@ -585,7 +592,11 @@ def test_checkpointed_prediction_replay_cache(
 
 
 def test_dense_prediction_rejects_a_replay_cache(checkpoint_recording):
+    """A replay cache is refused by dense prediction, and selects
+    checkpointed prediction, whose spatial output needs a result_path."""
     model, fit, predict = checkpoint_recording("sorted")
     model.fit(**fit)
-    with pytest.raises(ValueError, match="checkpointed"):
+    with pytest.raises(ValidationError, match="inference_mode='checkpointed'"):
+        model.predict(**predict, inference_mode="dense", replay_cache_bytes=2**20)
+    with pytest.raises(ValidationError, match="replay_cache_bytes, which selects"):
         model.predict(**predict, replay_cache_bytes=2**20)

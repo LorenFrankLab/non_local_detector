@@ -148,8 +148,14 @@ def _validate_inference_arguments(
         "selected_intervals": selected_intervals is not None,
         "replay_cache_bytes": replay_cache_bytes is not None,
     }
+    given = [name for name, value in dense_ignored.items() if value]
     if inference_mode is None:
-        inference_mode = "checkpointed" if any(dense_ignored.values()) else "dense"
+        resolved = True
+        inference_mode = "checkpointed" if given else "dense"
+        selected_by = ", ".join(given)
+    else:
+        resolved = False
+        selected_by = f"inference_mode={inference_mode!r}"
     if inference_mode not in get_args(InferenceMode):
         msg = "inference_mode must be dense or checkpointed"
         raise ValidationError(
@@ -159,10 +165,29 @@ def _validate_inference_arguments(
         msg = "Checkpointed prediction uses chunk_size; leave cache_likelihood=False and n_chunks=1"
         raise ValidationError(
             msg,
-            got=f"cache_likelihood={cache_likelihood}, n_chunks={n_chunks}",
-            hint="Checkpointed prediction, which inference_mode='checkpointed' "
-            "or an option only it honors selects, never caches the likelihood "
-            "and sets its chunk rows with chunk_size.",
+            got=f"cache_likelihood={cache_likelihood}, n_chunks={n_chunks} "
+            f"with {selected_by}",
+            hint=f"Checkpointed prediction, which {selected_by} selects, never "
+            "caches the likelihood and sets its chunk rows with chunk_size.",
+        )
+    if (
+        inference_mode == "checkpointed"
+        and output_mode == "spatial"
+        and result_path is None
+    ):
+        msg = "Checkpointed spatial prediction requires result_path"
+        raise ValidationError(
+            msg,
+            got=f"{selected_by}, which selects checkpointed prediction, "
+            "without a result_path",
+            hint="Pass a new directory as result_path to write the spatial "
+            "outputs there, or output_mode='compact' for the state "
+            "probabilities alone"
+            + (
+                f", or drop {selected_by} for dense prediction in memory."
+                if resolved
+                else "."
+            ),
         )
     if inference_mode == "dense" and any(dense_ignored.values()):
         msg = "output selection/storage options require inference_mode='checkpointed'"
