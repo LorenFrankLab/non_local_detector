@@ -672,8 +672,15 @@ class BlockTransitionOperator(TransitionOperator):
 
     @property
     def vmappable_forward(self) -> bool:
-        """Whether ``jax.vmap`` batches ``forward``: every block's is batched."""
-        return all(_batches_forward(block) for row in self.blocks for block in row)
+        """Whether the smoother may batch ``forward``: every block's is batched.
+
+        Only for this class itself: a subclass may replace ``forward`` or a
+        helper it calls with a product that has no ``jax.vmap`` rule, so its
+        rows are predicted one at a time unless it overrides this property.
+        """
+        return type(self) is BlockTransitionOperator and all(
+            _batches_forward(block) for row in self.blocks for block in row
+        )
 
     @property
     def shape(self) -> tuple[int, ...]:
@@ -1227,7 +1234,8 @@ class FusedBlockTransition(TransitionOperator):
     def vmappable_forward(self) -> bool:
         """Whether the smoother may batch ``forward``.
 
-        Every kept block's ``forward`` must batch, and there must be no masked
+        Only for this class itself, as for ``BlockTransitionOperator``; every
+        kept block's ``forward`` must batch, and there must be no masked
         source vectors. The smoother's ratio ``smoothed / predicted`` is exact
         only where it predicts a row as the filter did, to the last bit;
         nothing else corrects it, so where the discrete states rarely switch
@@ -1238,8 +1246,10 @@ class FusedBlockTransition(TransitionOperator):
         constant likelihoods, it moved a smoothed state probability from
         0.503 to 0.5015 over 4,096 rows on CPU (2,000 bins per state).
         """
-        return not self.masked_source_states and all(
-            _batches_forward(block) for block in self.blocks
+        return (
+            type(self) is FusedBlockTransition
+            and not self.masked_source_states
+            and all(_batches_forward(block) for block in self.blocks)
         )
 
     @property

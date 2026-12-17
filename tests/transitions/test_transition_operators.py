@@ -1,6 +1,7 @@
 """Exact structured products against the unchanged dense model constructor."""
 
 import pickle
+from dataclasses import dataclass, fields
 from functools import partial
 from types import SimpleNamespace
 
@@ -29,10 +30,12 @@ from non_local_detector.transition_operators import (
     BlockTransitionOperator,
     DenseBlock,
     DenseTransitionBudgetError,
+    FusedBlockTransition,
     IdentityBlock,
     LazyDenseTransition,
     UniformBlock,
     UnsupportedTransitionError,
+    _register_operator,
     build_transition_operator,
 )
 from tests.conftest import precision_mode, set_place_grid
@@ -1571,6 +1574,24 @@ class _HostTransition:
         return None
 
 
+@_register_operator
+@dataclass(frozen=True)
+class _HostBlockOperator(BlockTransitionOperator):
+    """A one-state block operator whose ``forward`` is computed on the host."""
+
+    def forward(self, probabilities, discrete_weights=None):
+        return _host_product(self.blocks[0][0].matrix, jnp.asarray(probabilities))
+
+
+@_register_operator
+@dataclass(frozen=True)
+class _HostFusedOperator(FusedBlockTransition):
+    """A one-state fused operator whose ``forward`` is computed on the host."""
+
+    def forward(self, probabilities, discrete_weights=None):
+        return _host_product(self.blocks[0].matrix, jnp.asarray(probabilities))
+
+
 def _assert_smooths_past_one_block_like_dense(operator, matrix):
     """``operator`` cannot be batched, and the checkpointed smoother, over more
     than one block of rows, matches the dense ``matrix``'s."""
@@ -1624,6 +1645,26 @@ def test_block_subclass_without_a_vmap_rule_smooths_past_one_block(fused, restri
         matrix = matrix[np.ix_(keep, keep)]
     operator = product_operator(operator.bind_discrete(np.ones((1, 1))), fused)
     _assert_smooths_past_one_block_like_dense(operator, matrix)
+
+
+@pytest.mark.parametrize("fused", [False, True])
+def test_operator_subclass_without_a_vmap_rule_smooths_past_one_block(fused):
+    """A subclass of a structured operator may override ``forward`` with a
+    product ``jax.vmap`` cannot batch; only the module's own operator classes
+    have their rows predicted in blocks, and a subclass is predicted one row
+    at a time unless it declares ``vmappable_forward`` itself."""
+    matrix = _HostTransition().make_state_transition(None)
+    operator = BlockTransitionOperator(
+        ((DenseBlock(matrix),),), (12,), discrete_weights=np.ones((1, 1))
+    )
+    if fused:
+        operator = operator.fused()
+    subclass = _HostFusedOperator if fused else _HostBlockOperator
+    host = subclass(
+        **{item.name: getattr(operator, item.name) for item in fields(operator)}
+    )
+    assert operator.vmappable_forward
+    _assert_smooths_past_one_block_like_dense(host, matrix)
 
 
 def test_subclass_overriding_make_state_transition_falls_back_to_dense():
