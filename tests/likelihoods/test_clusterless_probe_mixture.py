@@ -870,7 +870,72 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
         )
 
 
-@pytest.mark.parametrize("scale", [1.0, 1e9], ids=["unit scale", "marks times 1e9"])
+def test_device_local_support_bases_stay_orthonormal_at_any_scale():
+    """The device M-step's bases span their supports with orthonormal
+    columns however large the covariances are next to a zero eigenvalue:
+    four electrodes of five components on 6 of 8 slots, padding slots among
+    them, whose covariances' eigenvalues run from 0.5 to 1e17 with one zero,
+    in random directions. A shift of the padding diagonal by a constant
+    instead of by the covariance's scale lets padding eigenvectors mix with
+    or take the supports' columns."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_parameters,
+        _local_m_step_batch,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(7)
+    width, n_channels, n_valid, mass = 8, 10, (6,) * 5, 1000.0
+    mixtures, sums = [], []
+    for _ in range(4):
+        parameters, _ = _local_support_components(
+            rng, n_channels=n_channels, local_width=width, n_valid=n_valid
+        )
+        slots = np.stack([rng.permutation(width) for _ in n_valid])
+        for name in ("means", "basis", "support_indices", "support_mask"):
+            parameters[name] = np.take_along_axis(
+                parameters[name],
+                slots.reshape(slots.shape + (1,) * (parameters[name].ndim - 2)),
+                axis=1,
+            )
+        mixtures.append(
+            ProbeMarkMixture(
+                weights=np.full(len(n_valid), 1.0 / len(n_valid)),
+                **{**parameters, "noise_variance": np.ones(n_channels)},
+                noise_whitener=np.eye(n_channels),
+                log_det_whitener=0.0,
+                contact_positions=None,
+                component_peak_channels=np.zeros(len(n_valid), dtype=np.int32),
+            )
+        )
+        scatter = np.zeros((len(n_valid), width, width))
+        for k, n in enumerate(n_valid):
+            q = np.linalg.qr(rng.normal(size=(n, n)))[0]
+            variances = np.r_[np.geomspace(0.5, 1e17, n - 1), 0.0]
+            on = parameters["support_mask"][k]
+            scatter[k][np.ix_(on, on)] = mass * (q * variances) @ q.T
+        sums.append(
+            (
+                np.full(len(n_valid), mass),
+                mass * rng.normal(size=(len(n_valid), n_channels)),
+                scatter,
+            )
+        )
+
+    with _float64_context():
+        updated, _, orthonormal = _local_m_step_batch(
+            [tuple(jnp.asarray(part, dtype=jnp.float64) for part in s) for s in sums],
+            _batch_parameters(mixtures, len(n_valid), n_channels),
+            jnp.ones(len(mixtures), dtype=jnp.float64),
+        )
+    assert np.all(np.asarray(orthonormal))
+    # Each basis is the identity on its support to float64 rounding.
+    basis = np.where(np.asarray(updated.support_mask)[..., None], updated.basis, 0.0)
+    gram = np.einsum("ekcr,ekcs->ekrs", basis, basis)[..., :6, :6]
+    np.testing.assert_allclose(gram, np.broadcast_to(np.eye(6), gram.shape), atol=1e-12)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1e6], ids=["unit scale", "marks times 1e6"])
 def test_device_local_support_mark_m_step_matches_the_host_m_step(scale):
     """From the same float64 sums (``_support_block_moments``), the device
     M-step of whitened full-covariance mixtures on local supports is the
@@ -882,12 +947,10 @@ def test_device_local_support_mark_m_step_matches_the_host_m_step(scale):
     of them singular on a support with a padding slot, the silent channels'
     background means, and a component without mass, which keeps its
     previous parameters. The bases span their supports, so the full-rank
-    E-step can score the result. With the marks scaled by 1e9 (covariance
-    entries up to about 1e19, next to the singular covariance's zero
-    eigenvalue off the channel axes) the padding slots' eigenvectors still
-    stay apart from the supports': a shift of the padding diagonal by a
-    constant instead of by the covariance's scale lets one take a support's
-    column on the CPU."""
+    E-step can score the result. Also with the marks scaled by 1e6
+    (covariance entries up to about 1e13): float64 still resolves the
+    singular covariance's zero eigenvalue (off the channel axes) to about
+    3e-3, well under the floor, which a larger scale would not."""
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
