@@ -594,11 +594,11 @@ def checkpointed_forward_backward(
         :class:`~non_local_detector.core.TransitionOperator`, which adds
         ``pair_products`` and ``backward_and_pairs`` (inherited only by
         subclassing ``TransitionOperator``). The products are called one row
-        at a time unless the operator sets ``vmappable_forward = True``,
-        which lets the smoother batch ``forward`` over a block of rows. Its
-        rows are checked through their sums ``backward(1)``, as
-        ``transition_matrix``'s rows are: at most 1. With
-        ``discrete_transition_matrix``, each bin's row is checked per
+        at a time unless the operator sets ``vmappable_forward = True`` (the
+        Python ``True``, not a pytree leaf), which lets the smoother batch
+        ``forward`` over a block of rows. Its rows are checked through their
+        sums ``backward(1)``, as ``transition_matrix``'s rows are: at most 1.
+        With ``discrete_transition_matrix``, each bin's row is checked per
         discrete state, as ``continuous_transition_matrix``'s is, from the
         product with each weight whose column ``k`` is one.
     discrete_transition_matrix : array_like, shape (n_time, n_states, n_states), optional

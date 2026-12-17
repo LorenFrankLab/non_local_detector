@@ -991,7 +991,9 @@ class TransitionProducts(Protocol):
     ``vmappable_forward = True``, as the structured operators in
     ``transition_operators`` do when all their blocks are the module's own:
     the smoother then predicts a block of rows with one batched call instead
-    of one call per row. Without the attribute ``forward`` is never batched.
+    of one call per row. The attribute must be the Python ``True`` (a class
+    attribute, a property or a static field), not a pytree leaf, which is
+    traced under ``jax.jit``. Without it ``forward`` is never batched.
     """
 
     def forward(
@@ -1618,7 +1620,9 @@ def _smoother_scan(
             raise TypeError(msg)
         paired = operator
 
-    predict_blocks = getattr(operator, "vmappable_forward", False)
+    # A Python ``True`` only: it chooses the scan while tracing, so a flag
+    # that is a traced leaf of the operator cannot declare it.
+    predict_blocks = getattr(operator, "vmappable_forward", False) is True
 
     def predict(block: tuple[Any, Any, Any]) -> tuple[Any, Any, Any, Any]:
         """Add each row's one-step prediction, ``filtered @ T``, to a block.

@@ -1,5 +1,8 @@
 """Every transition operator the HMM passes accept satisfies one protocol."""
 
+import dataclasses
+import functools
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -253,16 +256,11 @@ class _SparseProducts:
         return cls(*children)
 
 
-def test_checkpointed_smoother_accepts_a_forward_that_cannot_be_vmapped():
-    """The protocol asks for row products only; more than one block of rows."""
-    matrix = _matrix()
+def _assert_smooths_past_one_block_like_dense(operator, matrix):
+    """The checkpointed smoother over more than one block of rows, through
+    ``operator`` and through the dense ``matrix``, agree."""
     n_time = 2 * _SMOOTHER_BLOCK_ROWS + 5
     log_likelihoods = np.random.default_rng(5).normal(size=(n_time, N_BINS))
-    operator = _SparseProducts(
-        sparse.CSR.fromdense(matrix.T), sparse.CSR.fromdense(matrix)
-    )
-    with pytest.raises(NotImplementedError, match="csr_matvec"):
-        jax.vmap(operator.forward)(jnp.ones((2, N_BINS)))
 
     @row_slice_aware
     def likelihood(**kw):
@@ -284,6 +282,45 @@ def test_checkpointed_smoother_accepts_a_forward_that_cannot_be_vmapped():
         dense.dataset.acausal_state_probabilities,
         rtol=1e-5,
     )
+
+
+def test_checkpointed_smoother_accepts_a_forward_that_cannot_be_vmapped():
+    """The protocol asks for row products only; more than one block of rows."""
+    matrix = _matrix()
+    operator = _SparseProducts(
+        sparse.CSR.fromdense(matrix.T), sparse.CSR.fromdense(matrix)
+    )
+    with pytest.raises(NotImplementedError, match="csr_matvec"):
+        jax.vmap(operator.forward)(jnp.ones((2, N_BINS)))
+
+    _assert_smooths_past_one_block_like_dense(operator, matrix)
+
+
+@functools.partial(
+    jax.tree_util.register_dataclass,
+    data_fields=["matrix", "vmappable_forward"],
+    meta_fields=[],
+)
+@dataclasses.dataclass
+class _TracedFlag:
+    """Products whose ``vmappable_forward`` is a pytree leaf, traced under jit."""
+
+    matrix: jax.Array
+    vmappable_forward: bool = True
+
+    def forward(self, p, weight=None):
+        return p @ self.matrix
+
+    def backward(self, v, weight=None):
+        return self.matrix @ v
+
+
+def test_a_traced_vmappable_forward_is_not_a_declaration():
+    """Only a static Python ``True`` batches ``forward``: a flag that is a leaf
+    of the operator is a tracer under jit, which cannot choose the scan, and
+    the rows are predicted one at a time."""
+    matrix = _matrix()
+    _assert_smooths_past_one_block_like_dense(_TracedFlag(matrix), matrix)
 
 
 @pytest.mark.parametrize("name", OPERATORS)
