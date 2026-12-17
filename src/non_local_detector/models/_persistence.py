@@ -384,7 +384,9 @@ def _encoded_rows(
 ) -> xr.Variable:
     """Rows of ``variable`` along its first dimension, as ``store`` writes them."""
     cf_encoded = encode_cf_variable(variable.isel({variable.dims[0]: rows}), name=name)
-    return store.encode_variable(cf_encoded, name=name)  # type: ignore[no-any-return,no-untyped-call]  # untyped in xarray
+    # No name: xarray before 2025 takes the variable alone (the name only
+    # labels its string coders' errors).
+    return store.encode_variable(cf_encoded)  # type: ignore[no-any-return,no-untyped-call]  # untyped in xarray
 
 
 def _write_in_blocks(
