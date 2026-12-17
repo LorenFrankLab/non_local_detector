@@ -830,7 +830,7 @@ class BlockTransitionOperator(TransitionOperator):
         ratio: ArrayLike,
         discrete_weights: _Array | None = None,
     ) -> jax.Array:
-        """Per-state-pair terms of ``filtered @ T * ratio``, before summing pairs.
+        """Per-state-pair terms of ``filtered * (T @ ratio)``, before summing pairs.
 
         ``result[i, j] = w[i, j] * filtered[bins of i] . (C_ij @ ratio[bins of
         j])``. With a filtered row and the smoother ratio
