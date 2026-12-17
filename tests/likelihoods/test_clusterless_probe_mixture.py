@@ -653,8 +653,8 @@ def test_device_full_support_mark_m_step_matches_the_host_m_step(whitened, stret
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
+        _device_m_step_batch,
         _host_mixture,
-        _local_m_step_batch,
         _mark_moments_from_sums,
         _mark_update,
     )
@@ -718,7 +718,7 @@ def test_device_full_support_mark_m_step_matches_the_host_m_step(whitened, stret
         assert np.all(largest > 1e8)
         assert np.all(np.sort(expected.basis_variances[:-1], axis=1)[:, -2] < 1e2)
     with _float64_context():
-        updated, mass, orthonormal = _local_m_step_batch(
+        updated, mass, orthonormal = _device_m_step_batch(
             [tuple(jnp.asarray(part, dtype=jnp.float64) for part in sums)],
             _batch_parameters([previous], n_comp, previous.n_channels),
             jnp.asarray([variance_floor], dtype=jnp.float64),
@@ -749,8 +749,8 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
+        _device_m_step_batch,
         _host_mixture,
-        _local_m_step_batch,
         _mark_moments_from_sums,
         _mark_update,
     )
@@ -820,7 +820,7 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode():
     assert np.any((second > 1.0) & (second < mark_reg_covar))
 
     with _float64_context():
-        updated, mass, _ = _local_m_step_batch(
+        updated, mass, _ = _device_m_step_batch(
             [
                 tuple(jnp.asarray(part, dtype=jnp.float64) for part in sums)
                 for _, _, sums in electrodes
@@ -848,7 +848,7 @@ def test_device_local_support_bases_stay_orthonormal_at_any_scale():
     or take the supports' columns."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
-        _local_m_step_batch,
+        _device_m_step_batch,
     )
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
@@ -891,7 +891,7 @@ def test_device_local_support_bases_stay_orthonormal_at_any_scale():
         )
 
     with _float64_context():
-        updated, _, orthonormal = _local_m_step_batch(
+        updated, _, orthonormal = _device_m_step_batch(
             [tuple(jnp.asarray(part, dtype=jnp.float64) for part in s) for s in sums],
             _batch_parameters(mixtures, len(n_valid), n_channels),
             jnp.ones(len(mixtures), dtype=jnp.float64),
@@ -923,8 +923,8 @@ def test_device_local_support_mark_m_step_matches_the_host_m_step(scale):
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
+        _device_m_step_batch,
         _host_mixture,
-        _local_m_step_batch,
         _mark_moments_from_sums,
         _mark_update,
     )
@@ -1009,7 +1009,7 @@ def test_device_local_support_mark_m_step_matches_the_host_m_step(scale):
         for k in range(previous.weights.size - 1)
     )
     with _float64_context():
-        updated, mass, orthonormal = _local_m_step_batch(
+        updated, mass, orthonormal = _device_m_step_batch(
             [
                 tuple(jnp.asarray(part, dtype=jnp.float64) for part in sums)
                 for _, _, sums in electrodes

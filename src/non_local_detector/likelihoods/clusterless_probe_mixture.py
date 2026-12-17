@@ -2500,7 +2500,7 @@ def _support_block_moments(
     """Float64 sums of one electrode for a mark M-step from sums, two-pass.
 
     What ``_mark_moments_from_sums`` (on the host) and
-    ``_local_m_step_batch`` (on the device) need beside the masses: each
+    ``_device_m_step_batch`` (on the device) need beside the masses: each
     component's weighted mark sums, and its weighted scatter on its own
     channels about the mean those sums give. Call inside
     ``_float64_context()``.
@@ -2566,7 +2566,7 @@ def _support_block_moments(
 
 
 @jax.jit
-def _local_m_step_batch(
+def _device_m_step_batch(
     sums: Sequence[tuple[jax.Array, jax.Array, jax.Array]],
     parameters: _BatchParameters,
     variance_floor: jax.Array,
@@ -3792,7 +3792,7 @@ def _host_mixture(
         The mixture the M-step started from: its supports and whitener,
         which the M-step keeps.
     parameters : _BatchParameters
-        ``_local_m_step_batch``'s result, read back to the host.
+        ``_device_m_step_batch``'s result, read back to the host.
     mass : np.ndarray, shape (n_electrodes, n_components)
         float64 responsibility mass of each component; the weights are the
         normalized masses, as on the host.
@@ -4848,7 +4848,7 @@ class _EMRun:
     def _device_m_step_applies(self, mixture: ProbeMarkMixture) -> bool:
         """Whether a device M-step can compute this mixture's M-step, given device sums.
 
-        ``_local_m_step_batch`` covers full-covariance components without
+        ``_device_m_step_batch`` covers full-covariance components without
         heavy tails, on full supports or on local ones (whose device sums
         need measured noise, ``_device_sums_apply``). A fit's bases have a
         column per support
@@ -4904,7 +4904,7 @@ class _EMRun:
                 self.batches, self._on_device().parameters, strict=True
             ):
                 with _float64_context():
-                    values, mass, flags = _local_m_step_batch(
+                    values, mass, flags = _device_m_step_batch(
                         [
                             (
                                 statistics[i].mass,
