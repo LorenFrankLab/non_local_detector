@@ -2728,12 +2728,9 @@ def _fit_local_support_probe(mixed=False, small_shank=(6, 2), **options):
     ("mixed", "options", "full_support", "device_m_step", "of_largest", "trace_rtol"),
     [
         pytest.param(False, {}, [False], True, [1.0], 1e-9, id="one shank"),
-        # The full-support shank's device M-step takes float32 moments:
-        # mixtures within 3.2 epsilons on Apple silicon and 2.5 on x86 and
-        # an A100, the trace within 1.05e-8 relative on an A100. The local
-        # shank's are bit-identical.
+        # A run that mixes full and local supports keeps the host M-step.
         pytest.param(
-            True, {}, [False, True], True, [1.0, 4.0], 1e-7, id="mixed shanks"
+            True, {}, [False, True], False, [1.0, 1.0], 1e-9, id="mixed shanks"
         ),
         pytest.param(
             False,
@@ -2774,12 +2771,12 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     training log likelihood. The two routes score the spikes in different
     compiled programs, whose float32 responsibilities can differ in the last
     bit; from the same responsibilities the sums give the host M-step to
-    float64 rounding (the tests above). Full-covariance
-    components take the device mark M-step: on local supports with measured
-    noise from the float64 sums, and on a shank whose components span all
-    its channels from its float32 moments. Low-rank components, which span
-    all channels, with or without measured noise, take the host M-step from
-    the float64 sums."""
+    float64 rounding (the tests above). Full-covariance components on local
+    supports with measured noise take the device mark M-step from the
+    float64 sums, unless the run also has a shank whose components span all
+    its channels: such a run, and low-rank components, which span all
+    channels, with or without measured noise, take the host M-step from the
+    float64 sums."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     # The reference takes the host M-step also where the spikes are on an

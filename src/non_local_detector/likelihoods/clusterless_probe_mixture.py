@@ -4474,15 +4474,21 @@ class _EMRun:
         # On an accelerator the E-step computes the M-step's statistics on
         # the device where the mark M-step needs only sums over the spikes,
         # and the mark M-step runs there too where the device M-step applies
-        # to every electrode (either holds for every iteration: the
-        # mixtures' supports, ranks and tails do not change).
+        # to every electrode and the electrodes' supports are all full or all
+        # local (either holds for every iteration: the mixtures' supports,
+        # ranks and tails do not change). A run that mixes them keeps the
+        # float64 host M-step, which the full-support device M-step's float32
+        # moments would not reproduce for marks whose covariance eigenvalues
+        # span many orders of magnitude.
         self._device_statistics = (
             bool(self.fitted)
             and _spikes_on_accelerator(self._spikes)
             and all(self._device_sums_apply(mixture) for mixture in self.fitted)
         )
-        self._device_mark_m_step = self._device_statistics and all(
-            self._device_m_step_applies(mixture) for mixture in self.fitted
+        self._device_mark_m_step = (
+            self._device_statistics
+            and all(self._device_m_step_applies(mixture) for mixture in self.fitted)
+            and len({mixture.all_full_support for mixture in self.fitted}) == 1
         )
         self._moment_marks = [None] * len(self.fitted)
         offsets = np.cumsum([0, *(m.n_components for m in self.fitted)])
