@@ -853,3 +853,93 @@ def test_public_smoothers_accept_initial_of_any_positive_scale(name):
 def test_public_smoothers_accept_rows_within_a_longer_recording(name):
     """``ind`` values below a given ``n_time`` pass the range check."""
     _smooth(name, ind=np.arange(N_TIME) + 3, n_time=N_TIME + 3)
+
+
+def _predictions():
+    """The filter's predictions for ``_filtered()``: uniform, as those rows are."""
+    return {
+        "predicted_probs": np.full((N_TIME, N_BINS), 1 / N_BINS, np.float32),
+        "predicted_probs_next": np.full(N_BINS, 1 / N_BINS, np.float32),
+    }
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+@pytest.mark.parametrize("given", ["predicted_probs", "predicted_probs_next"])
+def test_public_smoothers_take_both_predictions_under_jit(name, given):
+    """Under ``jax.jit`` a missing prediction raises when the pass is traced.
+
+    The rows end before the recording does, so the last row is divided by
+    ``predicted_probs_next``: filling it in from ``predicted_probs`` would
+    divide by the wrong row without a word.
+    """
+    smooth = jax.jit(
+        lambda *args, **keywords: PUBLIC_PASSES[name][0](
+            *args, ind=jnp.arange(N_TIME), n_time=N_TIME + 3, **keywords
+        )
+    )
+    with pytest.raises(ValidationError, match=f"{given} needs"):
+        smooth(*_public_args(name), **{given: _predictions()[given]})
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+@pytest.mark.parametrize(
+    ("keyword", "value", "pieces"),
+    [
+        (
+            "predicted_probs",
+            np.full((N_TIME - 1, N_BINS), 1 / N_BINS, np.float32),
+            ("predicted_probs has the wrong shape", f"({N_TIME}, {N_BINS})"),
+        ),
+        (
+            "predicted_probs_next",
+            np.full(N_BINS + 1, 1 / N_BINS, np.float32),
+            ("predicted_probs_next has the wrong shape", f"({N_BINS},)"),
+        ),
+        (
+            "predicted_probs",
+            np.ones((N_TIME, N_BINS), np.int32),
+            ("must be the filter's prediction", "dtype int32"),
+        ),
+        (
+            "predicted_probs_next",
+            np.full(N_BINS, 1 / N_BINS, np.float16),
+            ("must be the filter's prediction", "dtype float16"),
+        ),
+        (
+            "predicted_probs",
+            np.full((N_TIME, N_BINS), np.nan, np.float32),
+            ("must be the filter's prediction", "non-finite entries"),
+        ),
+        (
+            "predicted_probs_next",
+            np.array([0.6, 0.5, -0.1], np.float32),
+            ("must be the filter's prediction", "minimum entry -0.1"),
+        ),
+        (
+            "predicted_probs",
+            np.eye(N_TIME, N_BINS, dtype=np.float32),
+            ("must be the filter's prediction", "zero at row 0, state bin 1"),
+        ),
+    ],
+    ids=[
+        "rows_shape",
+        "next_shape",
+        "integer",
+        "narrower",
+        "nan",
+        "negative",
+        "zero_where_filtered",
+    ],
+)
+def test_public_smoothers_check_predictions(name, keyword, value, pieces):
+    with pytest.raises(ValidationError) as caught:
+        _smooth(name, **{**_predictions(), keyword: value})
+    message = str(caught.value)
+    for piece in pieces:
+        assert piece in message, message
+    assert "Hint:" in message, message
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+def test_public_smoothers_accept_the_filter_predictions(name):
+    _smooth(name, **_predictions())

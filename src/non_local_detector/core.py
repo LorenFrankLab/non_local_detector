@@ -1924,8 +1924,8 @@ def _smoother_impl(
         ``filtered_probs``.
     predicted_probs, predicted_probs_next : jax.Array, optional
         The filter's predicted rows and its prediction of the row after the
-        last (see :func:`smoother`); by default recomputed from the
-        filtered rows.
+        last (see :func:`smoother`), both or neither; by default recomputed
+        from the filtered rows.
 
     Returns
     -------
@@ -1939,9 +1939,6 @@ def _smoother_impl(
         ind = jnp.arange(filtered_probs.shape[0])
     if initial is None:
         initial = filtered_probs[-1]
-    if predicted_probs is not None and predicted_probs_next is None:
-        # Unread: the last row is the recording's last.
-        predicted_probs_next = predicted_probs[-1]
     return cast(
         jax.Array,
         _smoother_scan(
@@ -1997,9 +1994,8 @@ def smoother(
         filter; where the discrete states rarely switch those differences
         multiply over the rows and move the smoothed state probabilities.
     predicted_probs_next : jax.Array, shape (n_states,), optional
-        With ``predicted_probs``, the filter's prediction of the row after
-        the last, as :func:`filter` returns it. Needed unless the last row
-        is the recording's last.
+        The filter's prediction of the row after the last, as :func:`filter`
+        returns it. Given exactly when ``predicted_probs`` is.
 
     Returns
     -------
@@ -2021,6 +2017,7 @@ def smoother(
     skipped so the pass stays composable with no host transfer; check such
     inputs before the transformation.
     """
+    _check_both_predictions(predicted_probs, predicted_probs_next)
     if not _is_traced(
         transition_matrix,
         filtered_probs,
@@ -2029,9 +2026,13 @@ def smoother(
         predicted_probs,
         predicted_probs_next,
     ):
-        n_rows, n_bins = _check_smoother_rows(filtered_probs, initial, ind, n_time)
-        _check_smoother_predictions(
-            predicted_probs, predicted_probs_next, n_rows, n_bins, ind, n_time
+        n_rows, n_bins = _check_smoother_rows(
+            filtered_probs,
+            initial,
+            ind,
+            n_time,
+            predicted_probs=predicted_probs,
+            predicted_probs_next=predicted_probs_next,
         )
         _check_hmm_arrays(
             n_time=n_rows, n_bins=n_bins, transition_matrix=transition_matrix
@@ -2876,7 +2877,13 @@ def _check_hmm_arrays(
 
 
 def _check_smoother_rows(
-    filtered_probs: Any, initial: Any, ind: Any, n_time: Any
+    filtered_probs: Any,
+    initial: Any,
+    ind: Any,
+    n_time: Any,
+    *,
+    predicted_probs: Any = None,
+    predicted_probs_next: Any = None,
 ) -> tuple[int, int]:
     """Check the rows a public smoother pass is given and return their shape.
 
@@ -2892,6 +2899,13 @@ def _check_smoother_rows(
     n_time : int or None
         Rows in the whole recording; None for ``n_rows``. A traced value is
         not checked against ``ind``.
+    predicted_probs : array_like, shape (n_rows, n_state_bins), or None
+        The filter's predicted row of each row: floating, at least as wide
+        as ``filtered_probs``, nonnegative and finite, and nonzero wherever
+        the filtered row is (the filter's own rows always are).
+    predicted_probs_next : array_like, shape (n_state_bins,), or None
+        The filter's prediction of the row after the last: floating, at
+        least as wide as ``filtered_probs``, nonnegative and finite.
 
     Returns
     -------
@@ -2900,8 +2914,8 @@ def _check_smoother_rows(
     Raises
     ------
     ValidationError
-        If ``filtered_probs`` is not a nonempty 2-D array, or ``initial`` or
-        ``ind`` breaks the contract above.
+        If ``filtered_probs`` is not a nonempty 2-D array, or ``initial``,
+        ``ind`` or a prediction breaks the contract above.
     """
     shape = np.shape(filtered_probs)
     if len(shape) != 2 or 0 in shape:
@@ -2955,69 +2969,108 @@ def _check_smoother_rows(
                 "row of filtered_probs, e.g. np.arange(start, stop), and the "
                 "recording's length as n_time.",
             )
+    for name, prediction, prediction_shape in (
+        ("predicted_probs", predicted_probs, (n_rows, n_bins)),
+        ("predicted_probs_next", predicted_probs_next, (n_bins,)),
+    ):
+        if prediction is not None:
+            _check_shape(name, prediction, prediction_shape, shape_hint)
+            _check_prediction(name, np.asarray(prediction), np.asarray(filtered_probs))
     return n_rows, n_bins
 
 
-def _check_smoother_predictions(
-    predicted_probs: Any,
-    predicted_probs_next: Any,
-    n_rows: int,
-    n_bins: int,
-    ind: Any,
-    n_time: Any,
+def _check_prediction(
+    name: str, prediction: np.ndarray, filtered_probs: np.ndarray
 ) -> None:
-    """Check the filter predictions a public smoother pass is given.
+    """Raise unless ``prediction`` could be the filter's prediction.
 
     Parameters
     ----------
-    predicted_probs : array_like, shape (n_rows, n_state_bins), or None
-        The filter's predicted row of each row.
-    predicted_probs_next : array_like, shape (n_state_bins,), or None
-        The filter's prediction of the row after the last; needed with
-        ``predicted_probs`` unless the last row is the recording's last.
-    n_rows, n_bins : int
-        Shape of the filtered rows.
-    ind : array_like of int, shape (n_rows,), or None
-        Recording row index of each row; None for ``arange(n_rows)``.
-    n_time : int or None
-        Rows in the whole recording; None for ``n_rows``.
+    name : str
+        Argument name for the message.
+    prediction : np.ndarray, shape (n_rows, n_state_bins) or (n_state_bins,)
+        The filter's predicted rows, or its prediction of the row after the
+        last.
+    filtered_probs : np.ndarray, shape (n_rows, n_state_bins)
+        The filtered rows. A row's filtered distribution is its prediction
+        times the likelihood, normalized, so a bin a row's prediction gives
+        zero has zero filtered probability; a predicted row that is zero
+        where its filtered row is not is misaligned or was zeroed.
 
     Raises
     ------
     ValidationError
-        If a prediction has the wrong shape, ``predicted_probs_next`` is given
-        without ``predicted_probs``, or is missing where it is read.
+        If ``prediction`` is not floating, is narrower than
+        ``filtered_probs``, has a negative or non-finite entry, or (rows of
+        the same shape as ``filtered_probs``) is zero where the filtered row
+        is positive.
     """
-    shape_hint = (
-        f"filtered_probs sets n_time = {n_rows} rows and n_state_bins = {n_bins}."
-    )
-    if predicted_probs is None:
-        if predicted_probs_next is not None:
-            msg = "predicted_probs_next needs predicted_probs"
-            raise ValidationError(
-                msg,
-                expected="both filter predictions, or neither",
-                got="predicted_probs_next only",
-                hint="Pass the predicted rows the filter returned with it.",
-            )
-        return
-    _check_shape("predicted_probs", predicted_probs, (n_rows, n_bins), shape_hint)
-    if predicted_probs_next is not None:
-        _check_shape(
-            "predicted_probs_next", predicted_probs_next, (n_bins,), shape_hint
+    got = None
+    if prediction.dtype.kind != "f":
+        got = f"dtype {prediction.dtype}"
+    elif prediction.dtype.itemsize < filtered_probs.dtype.itemsize:
+        got = f"dtype {prediction.dtype} with filtered_probs {filtered_probs.dtype}"
+    else:
+        got = _bad_entries(
+            prediction,
+            prediction.sum(axis=-1),
+            lambda where: (
+                f"row {where[0]}, state bin {where[1]}"
+                if len(where) == 2
+                else f"state bin {where[0]}"
+            ),
         )
-        return
-    last_row = n_rows - 1 if ind is None else int(np.asarray(ind)[-1])
-    n_recording = n_rows if n_time is None else n_time
-    if _is_traced(n_recording) or last_row != n_recording - 1:
-        msg = "predicted_probs_next is needed when the last row is not terminal"
+    if got is None and prediction.shape == filtered_probs.shape:
+        lost = (prediction == 0) & (filtered_probs > 0)
+        if lost.any():
+            row, state_bin = np.argwhere(lost)[0]
+            got = (
+                f"zero at row {row}, state bin {state_bin}, where "
+                "filtered_probs is positive"
+            )
+    if got is not None:
+        msg = f"{name} must be the filter's prediction"
         raise ValidationError(
             msg,
-            expected="the filter's prediction of the row after the last",
-            got=f"last row {last_row} of n_time = {n_recording}",
-            hint="Pass the predicted distribution the filter carries past its "
-            "last row, such as filter(...)[0][1].",
+            expected="floating entries, at least as wide as filtered_probs, "
+            "nonnegative and finite, and positive wherever the filtered row "
+            "is",
+            got=got,
+            hint="Pass the predicted rows the filter returned with "
+            "filtered_probs, aligned with them row for row, and its "
+            "prediction of the row after the last: filter(...)[1][1] and "
+            "filter(...)[0][1].",
         )
+
+
+def _check_both_predictions(predicted_probs: Any, predicted_probs_next: Any) -> None:
+    """Raise unless a smoother pass is given both filter predictions or neither.
+
+    A check of which arguments are given, not of their values, so it runs
+    under ``jax.jit`` too: a missing ``predicted_probs_next`` raises when the
+    pass is traced instead of dividing a slice's last row by the wrong row.
+
+    Raises
+    ------
+    ValidationError
+        If exactly one of the two is None.
+    """
+    if (predicted_probs is None) == (predicted_probs_next is None):
+        return
+    given, missing = (
+        ("predicted_probs", "predicted_probs_next")
+        if predicted_probs_next is None
+        else ("predicted_probs_next", "predicted_probs")
+    )
+    msg = f"{given} needs {missing}"
+    raise ValidationError(
+        msg,
+        expected="both filter predictions, or neither",
+        got=f"{given} only",
+        hint="Pass the predicted rows and the prediction of the row after the "
+        "last together, as the filter returns them: filter(...)[1][1] and "
+        "filter(...)[0][1].",
+    )
 
 
 def _chunk_rows(array: jax.Array, rows: np.ndarray) -> jax.Array:
@@ -4136,8 +4189,8 @@ def _smoother_covariate_dependent_impl(
         ``filtered_probs``.
     predicted_probs, predicted_probs_next : jax.Array, optional
         The filter's predicted rows and its prediction of the row after the
-        last (see :func:`smoother_covariate_dependent`); by default
-        recomputed from the filtered rows.
+        last (see :func:`smoother_covariate_dependent`), both or neither; by
+        default recomputed from the filtered rows.
     pair_statistics : bool, optional, keyword-only
         Also return each row's expected discrete transitions to the next row
         (see :func:`_smoother_scan`). By default False.
@@ -4156,9 +4209,6 @@ def _smoother_covariate_dependent_impl(
         ind = jnp.arange(filtered_probs.shape[0])
     if initial is None:
         initial = filtered_probs[-1]
-    if predicted_probs is not None and predicted_probs_next is None:
-        # Unread: the last row is the recording's last.
-        predicted_probs_next = predicted_probs[-1]
     return cast(
         "jax.Array | tuple[jax.Array, jax.Array]",
         _smoother_scan(
@@ -4229,9 +4279,9 @@ def smoother_covariate_dependent(
         differences multiply over the rows and move the smoothed state
         probabilities.
     predicted_probs_next : jax.Array, shape (n_state_bins,), optional
-        With ``predicted_probs``, the filter's prediction of the row after
-        the last, as :func:`filter_covariate_dependent` returns it. Needed
-        unless the last row is the recording's last.
+        The filter's prediction of the row after the last, as
+        :func:`filter_covariate_dependent` returns it. Given exactly when
+        ``predicted_probs`` is.
 
     Returns
     -------
@@ -4251,6 +4301,7 @@ def smoother_covariate_dependent(
     skipped so the pass stays composable with no host transfer; check such
     inputs before the transformation.
     """
+    _check_both_predictions(predicted_probs, predicted_probs_next)
     if not _is_traced(
         discrete_transition_matrix,
         continuous_transition_matrix,
@@ -4261,9 +4312,13 @@ def smoother_covariate_dependent(
         predicted_probs,
         predicted_probs_next,
     ):
-        n_rows, n_bins = _check_smoother_rows(filtered_probs, initial, ind, n_time)
-        _check_smoother_predictions(
-            predicted_probs, predicted_probs_next, n_rows, n_bins, ind, n_time
+        n_rows, n_bins = _check_smoother_rows(
+            filtered_probs,
+            initial,
+            ind,
+            n_time,
+            predicted_probs=predicted_probs,
+            predicted_probs_next=predicted_probs_next,
         )
         _check_hmm_arrays(
             n_time=n_rows,
