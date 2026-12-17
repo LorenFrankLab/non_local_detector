@@ -9,9 +9,12 @@ correct it, so the errors multiply over the rows. The smoother divides by the
 filter's own predictions so that they cancel.
 """
 
+import jax
+import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from non_local_detector import core
 from non_local_detector.checkpointed_inference import checkpointed_forward_backward
 from non_local_detector.core import (
     chunked_filter_smoother,
@@ -22,6 +25,7 @@ from non_local_detector.transition_operators import (
     BlockTransitionOperator,
     DenseBlock,
     UniformBlock,
+    _register_operator,
 )
 
 BINS_PER_STATE = 1_000
@@ -232,3 +236,66 @@ def test_checkpointed_absorbing_state_keeps_the_most_probable_state(tmp_path, fu
         smoothed, np.broadcast_to(state_mass, smoothed.shape), rtol=0, atol=1e-4
     )
     assert np.all(smoothed.argmax(axis=1) == 1)
+
+
+@_register_operator
+class _BackwardOnly(BlockTransitionOperator):
+    """A structured operator whose ``forward`` refuses to run."""
+
+    def forward(self, probabilities, discrete_weights=None):
+        msg = "the smoother recomputed a prediction"
+        raise AssertionError(msg)
+
+
+@pytest.mark.parametrize("pair_statistics", [False, True])
+def test_smoother_given_predictions_recomputes_none(pair_statistics):
+    """Given the filter's predictions, the smoother never calls ``forward``.
+
+    Tracing the scan traces both its pass and its rescaled rerun, so neither
+    recomputes a prediction; without predictions it must.
+    """
+    plain = _two_states("random_walk", fused=False)
+    operator = _BackwardOnly(plain.blocks, plain.state_sizes, plain.discrete_weights)
+    n_time = 2 * core._HMM_SCAN_UNROLL + 3
+    (_, predicted_next), (filtered, predicted, _) = core._filter_scan(
+        jnp.asarray(_initial()),
+        0.0,
+        jnp.zeros((n_time, N_BINS), jnp.float32),
+        None,
+        plain,
+        keep_rows=True,
+        keep_predictive=True,
+    )
+
+    _, smoothed = jax.jit(
+        core._smoother_scan, static_argnames=("n_time", "pair_statistics")
+    )(
+        filtered,
+        predicted,
+        None,
+        operator,
+        filtered[-1],
+        predicted_next,
+        jnp.arange(n_time),
+        n_time=n_time,
+        pair_statistics=pair_statistics,
+    )
+    if pair_statistics:
+        smoothed = smoothed[0]
+
+    _assert_state_keeps_filtered_probability(
+        smoothed[:, :BINS_PER_STATE].sum(axis=1, keepdims=True),
+        filtered[:, :BINS_PER_STATE].sum(axis=1, keepdims=True),
+        n_time=n_time,
+    )
+    with pytest.raises(AssertionError, match="recomputed a prediction"):
+        core._smoother_scan(
+            filtered,
+            None,
+            None,
+            operator,
+            filtered[-1],
+            None,
+            jnp.arange(n_time),
+            n_time,
+        )
