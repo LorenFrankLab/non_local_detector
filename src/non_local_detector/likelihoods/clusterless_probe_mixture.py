@@ -2464,87 +2464,6 @@ def _sum_over_filled_blocks(
     return sums
 
 
-def _block_moments(
-    marks: jax.Array,
-    gamma_at: Any,
-    n_components: int,
-    n_filled: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Responsibility-weighted moments of every component of one electrode, two-pass.
-
-    Parameters
-    ----------
-    marks : jax.Array, shape (n_blocks, block, n_channels)
-        float32 whitened marks of the electrode's E-step blocks.
-    gamma_at : callable
-        ``gamma_at(b)``: share-weighted responsibilities of block ``b``,
-        shape (block, n_components); zero on padding rows.
-    n_components : int
-        Number of components.
-    n_filled : jax.Array, shape ()
-        int32 number of leading blocks holding spikes, at least
-        ``n_blocks // 2``; the sums skip the others, which add nothing.
-
-    Returns
-    -------
-    mass : jax.Array, shape (n_components,)
-    means : jax.Array, shape (n_components, n_channels)
-    eigenvalues : jax.Array, shape (n_components, n_channels)
-        Ascending eigenvalues of each component's weighted covariance.
-    eigenvectors : jax.Array, shape (n_components, n_channels, n_channels)
-        Matching eigenvectors (columns), in channel order.
-
-    Notes
-    -----
-    The sums over each block's spikes are written as broadcast products
-    reduced over the spikes, not as matrix products: with a channel count
-    like 16 the per-component products are far narrower than a GPU's
-    matrix-product tiles, while the reduction fuses into one pass over the
-    block.
-    """
-    dtype = jnp.float32
-    n_blocks, _, n_channels = marks.shape
-
-    def first_pass(
-        b: jax.Array, carry: tuple[jax.Array, jax.Array]
-    ) -> tuple[jax.Array, jax.Array]:
-        mass, first = carry
-        g = gamma_at(b)
-        return (
-            mass + jnp.sum(g, axis=0),
-            first + jnp.sum(g[:, :, None] * marks[b][:, None, :], axis=0),
-        )
-
-    mass, first = _sum_over_filled_blocks(
-        first_pass,
-        n_blocks,
-        n_filled,
-        (
-            jnp.zeros(n_components, dtype),
-            jnp.zeros((n_components, n_channels), dtype),
-        ),
-    )
-    safe_mass = jnp.maximum(mass, jnp.asarray(1e-30, dtype))
-    means = first / safe_mass[:, None]
-
-    def second_pass(b: jax.Array, scatter: jax.Array) -> jax.Array:
-        # Deviations from each component's own mean: no cancellation.
-        dev = marks[b][:, None, :] - means[None, :, :]  # (block, K, C)
-        weighted = gamma_at(b)[:, :, None] * dev
-        return scatter + jnp.sum(weighted[:, :, :, None] * dev[:, :, None, :], axis=0)
-
-    scatter = _sum_over_filled_blocks(
-        second_pass,
-        n_blocks,
-        n_filled,
-        jnp.zeros((n_components, n_channels, n_channels), dtype),
-    )
-    cov = scatter / safe_mass[:, None, None]
-    cov = 0.5 * (cov + jnp.swapaxes(cov, 1, 2))
-    eigenvalues, eigenvectors = jnp.linalg.eigh(cov)
-    return mass, means, eigenvalues, eigenvectors
-
-
 def _share_weighted(
     share_left: jax.Array,
     share_right: jax.Array,
@@ -2556,9 +2475,9 @@ def _share_weighted(
     The responsibilities, float32 of shape (n_blocks, block, n_components),
     and the spikes' shares, shape (n_blocks, block). ``gamma_at(b)`` is block
     ``b``'s responsibilities weighted by its shares, shape (block,
-    n_components), in the shares' dtype: float32 for ``_block_moments``, and
-    with float64 shares those of ``_support_block_moments``, whose float64
-    sums the host or the local-support device mark M-step takes.
+    n_components), in the shares' dtype: float64 for
+    ``_support_block_moments``, whose sums the host or the device mark
+    M-step takes.
     """
     dtype = share_left.dtype
 
@@ -2635,9 +2554,9 @@ def _support_block_moments(
         # Deviations from each component's own mean: no cancellation.
         dev = (marks[b][:, support_indices] - means[None]) * mask[None]
         weighted = gamma_at(b)[:, :, None] * dev  # (block, K, c_loc)
-        # One float64 matrix product per component. A GPU does not fuse
-        # ``_block_moments``'s broadcast product here: it would hold every
-        # spike's outer products and take longer.
+        # One float64 matrix product per component. A GPU does not fuse a
+        # broadcast product reduced over the spikes here: it would hold
+        # every spike's outer products and take longer.
         return scatter + jnp.einsum("bkc,bkd->kcd", weighted, dev, precision=highest)
 
     scatter = _sum_over_filled_blocks(
@@ -2647,88 +2566,19 @@ def _support_block_moments(
 
 
 @jax.jit
-def _m_step_batch(
-    moments: Sequence[tuple[jax.Array, jax.Array, jax.Array, jax.Array]],
-    parameters: _BatchParameters,
-    variance_floor: jax.Array,
-) -> tuple[_BatchParameters, jax.Array, jax.Array]:
-    """Full-support full-covariance mark M-step of a batch's electrodes, on the device.
-
-    Call inside ``_float64_context()``. Each component with responsibility
-    mass takes its weighted mean and covariance (eigenvalues floored at its
-    electrode's ``variance_floor``, basis columns by descending eigenvalue,
-    rows in the component's support order); a component without mass keeps
-    its previous parameters. The residual variances become 1, as on the
-    host. The float32 eigenvectors are orthonormal only to about 1e-6, so
-    each basis is re-orthonormalized in float64 (QR, columns keeping their
-    orientation), which moves its entries by about that much and lets the
-    E-step use the full-rank densities. Otherwise the values are the
-    float64 ones the host M-step computes from the same float32 moments.
-
-    Parameters
-    ----------
-    moments : sequence of tuple of jax.Array
-        ``(mass, means, eigenvalues, eigenvectors)`` of each electrode, as
-        ``_block_moments`` returns them.
-    parameters : _BatchParameters
-        The current float64 mixtures: full support, full-rank bases, no heavy
-        tails.
-    variance_floor : jax.Array, shape (n_electrodes,)
-        float64 smallest covariance eigenvalue of each electrode.
-
-    Returns
-    -------
-    parameters : _BatchParameters
-    mass : jax.Array, shape (n_electrodes, n_components)
-        The moments' float32 masses, stacked.
-    orthonormal : jax.Array, shape (n_electrodes,)
-        ``_orthonormal_bases`` of the new bases.
-    """
-    mass, means, eigenvalues, eigenvectors = (
-        jnp.stack(parts) for parts in zip(*moments, strict=True)
-    )
-    floored = jnp.maximum(
-        eigenvalues.astype(jnp.float64), variance_floor[:, None, None]
-    )
-    # Descending, ties in reverse channel order (a reversed stable argsort).
-    order = jnp.flip(jnp.argsort(floored, axis=-1, stable=True), axis=-1)
-    support = parameters.support_indices
-    rows = jnp.take_along_axis(
-        eigenvectors.astype(jnp.float64), support[..., :, None], axis=-2
-    )
-    q, r = jnp.linalg.qr(jnp.take_along_axis(rows, order[..., None, :], axis=-1))
-    # Q R with R's diagonal positive: each column keeps its eigenvector's sign.
-    sign = jnp.where(jnp.diagonal(r, axis1=-2, axis2=-1) < 0, -1.0, 1.0)
-    basis = q * sign[..., None, :]
-    has_mass = (mass.astype(jnp.float64) > _MIN_RESPONSIBILITY_MASS)[..., None]
-    updated = parameters._replace(
-        means=jnp.where(
-            has_mass,
-            jnp.take_along_axis(means.astype(jnp.float64), support, axis=-1),
-            parameters.means,
-        ),
-        basis=jnp.where(has_mass[..., None], basis, parameters.basis),
-        basis_variances=jnp.where(
-            has_mass,
-            jnp.take_along_axis(floored, order, axis=-1),
-            parameters.basis_variances,
-        ),
-        noise_variance=jnp.ones_like(parameters.noise_variance),
-    )
-    return updated, mass, _orthonormal_bases(updated.basis, updated.support_mask)
-
-
-@jax.jit
 def _local_m_step_batch(
     sums: Sequence[tuple[jax.Array, jax.Array, jax.Array]],
     parameters: _BatchParameters,
     variance_floor: jax.Array,
 ) -> tuple[_BatchParameters, jax.Array, jax.Array]:
-    """Full-covariance mark M-step of a batch's electrodes on local supports, on the device.
+    """Full-covariance mark M-step of a batch's electrodes, on the device.
 
     Call inside ``_float64_context()``. For Gaussian components with a basis
-    column per support channel and measured noise (unit noise variance, which
-    the M-step keeps). From the float64 sums ``_support_block_moments``
+    column per support channel, either on local supports with measured noise
+    (unit noise variance, which the M-step keeps) or spanning every channel
+    (whose noise variance becomes 1, as on the host, and whose variance
+    floor is ``mark_reg_covar`` without measured noise). From the float64
+    sums ``_support_block_moments``
     gives, it computes what the host's ``_mark_update`` of
     ``_mark_moments_from_sums`` does, to float64 rounding: each component
     with responsibility mass takes its weighted mean on its support and the
@@ -2807,6 +2657,13 @@ def _local_m_step_batch(
         basis=jnp.where(keep[..., None], parameters.basis, basis),
         basis_variances=jnp.where(keep, parameters.basis_variances, basis_variances),
         background_mean=background_mean,
+        # A batch has no channel mask exactly when its components span every
+        # channel, where the host sets the noise variance to 1.
+        noise_variance=(
+            jnp.ones_like(parameters.noise_variance)
+            if parameters.is_channel is None
+            else parameters.noise_variance
+        ),
     )
     return updated, mass, _orthonormal_bases(updated.basis, mask)
 
@@ -3801,14 +3658,13 @@ def _electrode_e_step(
     share the call whatever their batch. The arguments are as in
     ``_score_electrode``.
 
-    With a count ``layout`` it returns the M-step's statistics in place of
-    the responsibilities, which stay in the call: the float64 position-cell
+    With a count ``layout`` and the electrode's float64 whitened marks in
+    its E-step blocks (``moment_marks``, shape (n_blocks, block,
+    n_channels)), it returns the M-step's statistics in place of the
+    responsibilities, which stay in the call: the float64 position-cell
     counts and masses, added block by block as the blocks are scored, and
-    the two-pass mark moments. Those are the full-support device mark
-    M-step's (``_block_moments``), or, given the electrode's float64
-    whitened marks in its E-step blocks (``moment_marks``, shape (n_blocks,
-    block, n_channels)), the float64 sums of the other mark M-steps from
-    sums (``_support_block_moments``).
+    the float64 two-pass sums of the mark M-step from sums
+    (``_support_block_moments``).
 
     Returns
     -------
@@ -3825,8 +3681,7 @@ def _electrode_e_step(
         With a ``layout``: float64 share-weighted responsibilities summed
         over the spikes.
     moments : tuple of jax.Array
-        With a ``layout``: as ``_block_moments`` returns them, or with
-        ``moment_marks`` as ``_support_block_moments`` does.
+        With a ``layout``: as ``_support_block_moments`` returns them.
     """
     resp_left, resp_right, log_likelihood, n_unscorable, sums = _score_electrode(
         spikes,
@@ -3840,29 +3695,15 @@ def _electrode_e_step(
     if layout is None:
         return log_likelihood, n_unscorable, resp_left, resp_right
     counts, mass = sums
-    n_cells, n_components = log_rates.shape
-    moments: tuple[jax.Array, ...]
-    if moment_marks is None:
-        moments = _block_moments(
-            spikes.marks,
-            _share_weighted(
-                spikes.left_share, spikes.right_share, resp_left, resp_right
-            ),
-            n_components,
-            spikes.n_filled,
-        )
-    else:
-        moments = _support_block_moments(
-            moment_marks,
-            _share_weighted(
-                layout.share_left, layout.share_right, resp_left, resp_right
-            ),
-            parameters.support_indices[0],
-            parameters.support_mask[0],
-            mass,
-            spikes.n_filled,
-        )
-    return log_likelihood, n_unscorable, counts[:n_cells], mass, moments
+    moments = _support_block_moments(
+        cast(jax.Array, moment_marks),
+        _share_weighted(layout.share_left, layout.share_right, resp_left, resp_right),
+        parameters.support_indices[0],
+        parameters.support_mask[0],
+        mass,
+        spikes.n_filled,
+    )
+    return log_likelihood, n_unscorable, counts[: log_rates.shape[0]], mass, moments
 
 
 @partial(jax.jit, static_argnames=("n_components",))
@@ -3918,9 +3759,7 @@ class _ElectrodeStatistics(NamedTuple):
 
     cell_counts: np.ndarray | jax.Array  # (n_cells, n_components) float64
     mass: np.ndarray | jax.Array  # (n_components,) float64
-    # As _block_moments returns them for the full-support device mark
-    # M-step, or as _support_block_moments does for the others from sums;
-    # None on the host
+    # As _support_block_moments returns them; None on the host
     moments: tuple[jax.Array, ...] | None
     # (n_spikes, n_components) left and right responsibilities
     responsibilities: tuple[np.ndarray, np.ndarray] | None
@@ -3953,12 +3792,10 @@ def _host_mixture(
         The mixture the M-step started from: its supports and whitener,
         which the M-step keeps.
     parameters : _BatchParameters
-        ``_m_step_batch``'s or ``_local_m_step_batch``'s result, read back to
-        the host.
+        ``_local_m_step_batch``'s result, read back to the host.
     mass : np.ndarray, shape (n_electrodes, n_components)
-        Responsibility mass of each component (float32 from
-        ``_m_step_batch``, float64 from ``_local_m_step_batch``); the weights
-        are the normalized masses, as on the host.
+        float64 responsibility mass of each component; the weights are the
+        normalized masses, as on the host.
     position : int
         The electrode's index in the batch.
 
@@ -4476,21 +4313,15 @@ class _EMRun:
         # On an accelerator the E-step computes the M-step's statistics on
         # the device where the mark M-step needs only sums over the spikes,
         # and the mark M-step runs there too where the device M-step applies
-        # to every electrode and the electrodes' supports are all full or all
-        # local (either holds for every iteration: the mixtures' supports,
-        # ranks and tails do not change). A run that mixes them keeps the
-        # float64 host M-step, which the full-support device M-step's float32
-        # moments would not reproduce for marks whose covariance eigenvalues
-        # span many orders of magnitude.
+        # to every electrode (either holds for every iteration: the
+        # mixtures' supports, ranks and tails do not change).
         self._device_statistics = (
             bool(self.fitted)
             and _spikes_on_accelerator(self._spikes)
             and all(self._device_sums_apply(mixture) for mixture in self.fitted)
         )
-        self._device_mark_m_step = (
-            self._device_statistics
-            and all(self._device_m_step_applies(mixture) for mixture in self.fitted)
-            and len({mixture.all_full_support for mixture in self.fitted}) == 1
+        self._device_mark_m_step = self._device_statistics and all(
+            self._device_m_step_applies(mixture) for mixture in self.fitted
         )
         self._moment_marks = [None] * len(self.fitted)
         offsets = np.cumsum([0, *(m.n_components for m in self.fitted)])
@@ -4514,12 +4345,9 @@ class _EMRun:
                         )
                         for fit_indices in groups.values()
                     ]
-                # The float64 marks of the float64 sums, which all but the
-                # device M-step of full supports (``_block_moments``) take.
+                # The float64 marks of the mark M-step's float64 sums.
                 self._moment_marks = [
-                    None
-                    if self._device_mark_m_step and fit.mixture.all_full_support
-                    else jnp.asarray(
+                    jnp.asarray(
                         pad_rows(
                             np.pad(
                                 fit.marks_whitened,
@@ -5020,10 +4848,10 @@ class _EMRun:
     def _device_m_step_applies(self, mixture: ProbeMarkMixture) -> bool:
         """Whether a device M-step can compute this mixture's M-step, given device sums.
 
-        They cover full-covariance components without heavy tails:
-        ``_m_step_batch`` on full supports, ``_local_m_step_batch`` on local
-        supports (whose device sums need measured noise,
-        ``_device_sums_apply``). A fit's bases have a column per support
+        ``_local_m_step_batch`` covers full-covariance components without
+        heavy tails, on full supports or on local ones (whose device sums
+        need measured noise, ``_device_sums_apply``). A fit's bases have a
+        column per support
         channel exactly when its ``covariance_rank`` is None or at least the
         support width.
         """
@@ -5070,33 +4898,23 @@ class _EMRun:
         # accelerator; on the CPU the threaded float64 host M-step is faster.
         statistics = self._e_step_statistics
         if self._device_mark_m_step:
-            # From the moments the E-step computed on the device.
+            # From the float64 sums the E-step computed on the device.
             updated, masses, orthonormal = [], [], []
             for batch, batch_parameters in zip(
                 self.batches, self._on_device().parameters, strict=True
             ):
                 with _float64_context():
-                    if batch.all_full_support:
-                        values, mass, flags = _m_step_batch(
-                            [
-                                cast(tuple[jax.Array, ...], statistics[i].moments)
-                                for i in batch.fit_indices
-                            ],
-                            batch_parameters,
-                            cast(jax.Array, batch.variance_floor),
-                        )
-                    else:
-                        values, mass, flags = _local_m_step_batch(
-                            [
-                                (
-                                    statistics[i].mass,
-                                    *cast(tuple[jax.Array, ...], statistics[i].moments),
-                                )
-                                for i in batch.fit_indices
-                            ],
-                            batch_parameters,
-                            cast(jax.Array, batch.variance_floor),
-                        )
+                    values, mass, flags = _local_m_step_batch(
+                        [
+                            (
+                                statistics[i].mass,
+                                *cast(tuple[jax.Array, ...], statistics[i].moments),
+                            )
+                            for i in batch.fit_indices
+                        ],
+                        batch_parameters,
+                        cast(jax.Array, batch.variance_floor),
+                    )
                 updated.append(values)
                 masses.append(mass)
                 orthonormal.append(flags)
