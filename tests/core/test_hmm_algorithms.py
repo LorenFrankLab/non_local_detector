@@ -35,7 +35,7 @@ from non_local_detector.core import (
     viterbi_covariate_dependent,
 )
 from non_local_detector.exceptions import DataError
-from non_local_detector.transition_operators import BlockTransitionOperator, DenseBlock
+from tests._transition_statistics import dense_block_operator, predicted_rows
 from tests.conftest import precision_mode
 
 
@@ -276,18 +276,6 @@ class TestSmoother:
         )
 
 
-def _filter_predictions(filtered, transition):
-    """The predicted rows a filter would have conditioned ``filtered`` on.
-
-    Row ``t`` is ``filtered[t - 1] @ transition``; the first row's is never
-    read by the smoother, and the second output predicts the row after the
-    last.
-    """
-    following = np.asarray(filtered, np.float32) @ np.asarray(transition, np.float32)
-    predicted = np.concatenate([following[:1], following[:-1]])
-    return predicted, following[-1]
-
-
 class TestSmootherRatioRange:
     """The backward ratio ``smoothed_{t+1} / predicted_{t+1}`` must not overflow.
 
@@ -385,10 +373,8 @@ class TestSmootherRatioRange:
 
         # The same model as a structured operator, dividing by the filter's
         # predicted rows instead of recomputing them.
-        operator = BlockTransitionOperator(
-            ((DenseBlock(np.ones((1, 1))),) * 2,) * 2, (1, 1)
-        )
-        predicted, predicted_next = _filter_predictions(filtered, self.transition)
+        operator = dense_block_operator(continuous, np.array([0, 1]))
+        predicted, predicted_next = predicted_rows(operator, filtered, discrete)
 
         def with_predictions(initial):
             return core_module._smoother_scan(
@@ -440,14 +426,8 @@ class TestSmootherRatioRange:
         filtered[-1] = [0.0, 1.0]
 
         if blocks:
-            operator = BlockTransitionOperator(
-                tuple(
-                    tuple(DenseBlock(transition[i : i + 1, j : j + 1]) for j in (0, 1))
-                    for i in (0, 1)
-                ),
-                (1, 1),
-            )
-            predicted, predicted_next = _filter_predictions(filtered, transition)
+            operator = dense_block_operator(transition, np.array([0, 1]))
+            predicted, predicted_next = predicted_rows(operator, filtered)
             smoothed = np.asarray(
                 core_module._smoother_scan(
                     filtered,

@@ -1,15 +1,16 @@
 """The smoothers against a float64 NumPy smoother, one row per step."""
 
-import itertools
-
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
 from non_local_detector import core
-from non_local_detector.transition_operators import BlockTransitionOperator, DenseBlock
-from tests._transition_statistics import expanded_responses
+from tests._transition_statistics import (
+    dense_block_operator,
+    expanded_responses,
+    predicted_rows,
+)
 
 # Fewer rows than one trip of the scan, leftover rows, and whole trips.
 ROW_COUNTS = [7, 9, 40]
@@ -63,17 +64,11 @@ def _reference(continuous, discrete, filtered):
 
 
 def _predictions(continuous, discrete, filtered):
-    """Float32 predicted rows as a filter gives them: row ``t`` from row ``t - 1``.
-
-    Returns
-    -------
-    predicted : np.ndarray, shape (n_rows, n_bins)
-        The first row is never read by the smoother.
-    predicted_next : np.ndarray, shape (n_bins,)
-    """
-    joints = (continuous * discrete[:, STATE_IND][:, :, STATE_IND]).astype(np.float32)
-    following = np.einsum("ti,tij->tj", filtered, joints)
-    return np.concatenate([following[:1], following[:-1]]), following[-1]
+    """The filter's predicted rows for ``filtered``, and the row after the last."""
+    operator = core._CovariateTransition.create(
+        jnp.asarray(continuous, jnp.float32), STATE_IND, N_STATES
+    )
+    return predicted_rows(operator, filtered, jnp.asarray(discrete, jnp.float32))
 
 
 filter_predictions = pytest.mark.parametrize(
@@ -117,19 +112,22 @@ def test_covariate_smoother_matches_a_row_by_row_reference(
         jnp.asarray(continuous, jnp.float32),
         jnp.asarray(STATE_IND),
         filtered,
-        None,
-        None,
-        None,
-        *(_predictions(continuous, discrete, filtered) if predictions else ()),
     )
+    keywords = {}
+    if predictions:
+        predicted, predicted_next = _predictions(continuous, discrete, filtered)
+        keywords = {
+            "predicted_probs": predicted,
+            "predicted_probs_next": predicted_next,
+        }
 
     # Traced here, so that the statistics take the patched backend's form.
     smoothed, pairs = jax.jit(
-        lambda *args: core._smoother_covariate_dependent_impl(
-            *args, pair_statistics=True
+        lambda *args, **kw: core._smoother_covariate_dependent_impl(
+            *args, **kw, pair_statistics=True
         )
-    )(*arguments)
-    alone = core._smoother_covariate_dependent_jit(*arguments)
+    )(*arguments, **keywords)
+    alone = core._smoother_covariate_dependent_jit(*arguments, **keywords)
 
     np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
     np.testing.assert_allclose(np.asarray(alone), expected, rtol=0, atol=2e-6)
@@ -143,15 +141,7 @@ def test_structured_smoother_matches_a_row_by_row_reference(n_rows, fused, predi
     """The scan the checkpointed driver runs, with a structured operator."""
     continuous, discrete, filtered = _model(n_rows)
     expected, expected_pairs = _reference(continuous, discrete, filtered)
-    edges = np.flatnonzero(np.diff(STATE_IND, prepend=-1, append=N_STATES))
-    spans = [slice(start, stop) for start, stop in itertools.pairwise(edges)]
-    operator = BlockTransitionOperator(
-        tuple(
-            tuple(DenseBlock(continuous[source, target]) for target in spans)
-            for source in spans
-        ),
-        tuple(int(span.stop - span.start) for span in spans),
-    )
+    operator = dense_block_operator(continuous, STATE_IND)
     if fused:
         operator = operator.fused()
     predicted, predicted_next = (

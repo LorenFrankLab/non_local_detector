@@ -196,9 +196,13 @@ class _ForwardBackwardOnly:
         return cls(*children)
 
 
-def _checkpointed(operator, likelihood, **kwargs):
+def _checkpointed(operator, likelihood, n_time=4, **kwargs):
+    """A checkpointed decode of ``n_time`` rows through ``operator``.
+
+    With ``operator`` None, pass ``transition_matrix`` in ``kwargs``.
+    """
     return checkpointed_forward_backward(
-        np.arange(5) * 0.002,
+        np.arange(n_time + 1) * 0.002,
         np.full(N_BINS, 1 / N_BINS, dtype=np.float32),
         likelihood,
         transition_operator=operator,
@@ -210,25 +214,7 @@ def _checkpointed(operator, likelihood, **kwargs):
 def test_checkpointed_prediction_needs_only_the_transition_products():
     """A forward/backward-only operator decodes like the dense matrix."""
     matrix = _matrix()
-    log_likelihoods = np.random.default_rng(5).normal(size=(4, N_BINS))
-
-    @row_slice_aware
-    def likelihood(**kw):
-        return log_likelihoods[kw["row_slice"]]
-
-    products = _checkpointed(_ForwardBackwardOnly(matrix), likelihood)
-    dense = checkpointed_forward_backward(
-        np.arange(5) * 0.002,
-        np.full(N_BINS, 1 / N_BINS, dtype=np.float32),
-        likelihood,
-        transition_matrix=np.asarray(matrix),
-        state_ind=STATE_IND,
-    )
-    np.testing.assert_allclose(
-        products.dataset.acausal_state_probabilities,
-        dense.dataset.acausal_state_probabilities,
-        rtol=1e-5,
-    )
+    _assert_smooths_like_dense(_ForwardBackwardOnly(matrix), matrix, n_time=4)
 
 
 @jax.tree_util.register_pytree_node_class
@@ -252,26 +238,19 @@ class _SparseProducts:
         return cls(*children)
 
 
-def _assert_smooths_like_dense(operator, matrix):
+def _assert_smooths_like_dense(operator, matrix, n_time=69):
     """The checkpointed passes through ``operator`` and through the dense
-    ``matrix`` agree, over a row count with leftover rows of the unrolled scan."""
-    n_time = 69
+    ``matrix`` agree; by default over a row count with leftover rows of the
+    unrolled scan."""
     log_likelihoods = np.random.default_rng(5).normal(size=(n_time, N_BINS))
 
     @row_slice_aware
     def likelihood(**kw):
         return log_likelihoods[kw["row_slice"]]
 
-    arguments = (
-        np.arange(n_time + 1) * 0.002,
-        np.full(N_BINS, 1 / N_BINS, dtype=np.float32),
-        likelihood,
-    )
-    products = checkpointed_forward_backward(
-        *arguments, transition_operator=operator, state_ind=STATE_IND
-    )
-    dense = checkpointed_forward_backward(
-        *arguments, transition_matrix=np.asarray(matrix), state_ind=STATE_IND
+    products = _checkpointed(operator, likelihood, n_time)
+    dense = _checkpointed(
+        None, likelihood, n_time, transition_matrix=np.asarray(matrix)
     )
     np.testing.assert_allclose(
         products.dataset.acausal_state_probabilities,
