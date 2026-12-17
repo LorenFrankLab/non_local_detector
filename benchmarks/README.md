@@ -98,10 +98,11 @@ uv run python benchmarks/record/run_case.py --instrumented \
   position, which is no distance between arms; in 2-D it is Euclidean. A
   score the case cannot give is null (position error of a compact decode,
   non-local share of a decoder); a score computed but undefined is NaN.
-- In EM cases each fold runs `estimate_parameters` over the whole session
-  with that fold's `is_training`, so the transition parameters have seen the
-  held-out fifth's spikes; the encoding models have not. EM has then already
-  decoded the bins the timed decode covers, so that decode reuses EM's
+- In EM cases each fold runs `estimate_parameters` on its training folds
+  only. EM needs one uniform time grid, which the bins around a middle fold
+  are not, so the held-out bins stay in the grid marked `is_missing`: their
+  spikes inform neither the transitions nor the encoding models. EM has then
+  already decoded the bins the timed decode covers, so that decode reuses EM's
   compiled programs: it is recorded as `predict_repeat_s`, `predict_first_s`
   is null, and `predict_host_peak_bytes` / `predict_device_peak_bytes` are
   the peaks of a decode EM already compiled. The decode steps of an
@@ -136,7 +137,9 @@ uv run python benchmarks/record/run_case.py --instrumented \
   a new key, so rows measured under different settings are never compared.
   Adding a `Case` field with a default leaves every key alone; changing a
   default changes what cases run without changing their keys, so raise
-  `METHOD_VERSION` in `record/run_case.py` with it.
+  `METHOD_VERSION` in `record/run_case.py` with it. When the code changes what
+  only some cases measure, raise those cases' `revision` instead: the others
+  stay comparable with their recorded rows.
 
 ### Recording a point
 

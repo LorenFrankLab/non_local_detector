@@ -14,7 +14,8 @@ process times, through the public API only, the first ``fit`` of fold 0 (or,
 for an EM case, its first ``estimate_parameters`` instead, which fits the
 detector itself), then that model's first ``predict`` over the case's decode
 window (the whole recording, or its first ``decode_rows`` bins) and the same
-``predict`` again, with compilation in the first calls. In an EM case,
+``predict`` again, with compilation in the first calls. EM runs with the
+held-out bins missing, so it too learns from the other folds only. In an EM case,
 ``estimate_parameters`` has already decoded the same bins, so the decode
 after it reuses EM's compiled programs: it is recorded as the repeat
 (``predict_repeat_s``), ``predict_first_s`` is null and no second decode
@@ -562,14 +563,21 @@ def measure(
 
     def fit(model: Any, fold: int) -> Callable[[], Any]:
         """Return the call that fits ``model`` without the fold's held-out bins."""
-        kwargs = recordings.fit_inputs(
-            recording, edges, recordings.heldout_rows(n_bins, fold)
-        )
+        heldout = recordings.heldout_rows(n_bins, fold)
+        kwargs = recordings.fit_inputs(recording, edges, heldout)
         if case.em_iterations is not None:
+            # EM needs one uniform time grid, which the training bins around a
+            # middle fold are not, so the held-out bins stay in as missing:
+            # they have no observations, and EM learns only from the others.
+            is_missing = np.zeros(n_bins, dtype=bool)
+            is_missing[heldout] = True
             # estimate_parameters fits the detector itself; a fit before it
             # would compile that fit and EM would no longer be a first call.
             return lambda: model.estimate_parameters(
-                **kwargs, time_edges=edges, max_iter=case.em_iterations
+                **kwargs,
+                time_edges=edges,
+                is_missing=is_missing,
+                max_iter=case.em_iterations,
             )
         if case.inference == "checkpointed_compact":
             kwargs["transition_representation"] = "auto"

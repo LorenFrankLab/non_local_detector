@@ -567,6 +567,63 @@ def test_an_em_case_has_no_first_decode_and_times_one_repeat(
     assert len(timed_calls) == (2 if em else 3)
 
 
+@pytest.mark.filterwarnings("ignore")
+@pytest.mark.parametrize("name", ["em/sorted_spikes_kde", "em/clusterless_kde"])
+def test_em_learns_nothing_from_the_held_out_fold(name, tmp_path, monkeypatch):
+    """Each fold's EM gives the same model whatever its held-out spikes are."""
+    sorted_spikes = "sorted" in name
+    case = dataclasses.replace(
+        cases.find(name),
+        recording="simulated_sorted" if sorted_spikes else "simulated_clusterless",
+        recording_path=None,
+        device="cpu",
+        cpu_cores=None,
+    )
+    detector = getattr(non_local_detector, case.model_class)
+    estimate = detector.estimate_parameters
+    fitted = []
+
+    def recorded_estimate(self, *args, **kwargs):
+        result = estimate(self, *args, **kwargs)
+        fitted.append((kwargs, np.asarray(self.discrete_state_transitions_)))
+        return result
+
+    monkeypatch.setattr(detector, "estimate_parameters", recorded_estimate)
+    run_case.measure(case, tmp_path, "plain-r0", False, {})
+    monkeypatch.undo()
+
+    recording = recordings.load(case.recording, None)
+    edges = recordings.time_edges(recording.position_time)
+    assert len(fitted) == recordings.N_FOLDS
+    for fold in (0, 2):
+        kwargs, transitions = fitted[fold]
+        rows = recordings.heldout_rows(len(edges) - 1, fold)
+        kept = [
+            (times < edges[rows.start]) | (times >= edges[rows.stop])
+            for times in kwargs["spike_times"]
+        ]
+        assert not all(keep.all() for keep in kept)
+        without = {
+            **kwargs,
+            **{
+                key: [v[keep] for v, keep in zip(kwargs[key], kept, strict=True)]
+                for key in ("spike_times", "spike_waveform_features")
+                if key in kwargs
+            },
+        }
+        model = run_case.build_model(case, recording)
+        model.estimate_parameters(**without)
+        # Fewer spikes round float32 sums differently (about 3e-7 relative); EM
+        # that saw the fold's spikes moves the transitions by about 5e-3.
+        np.testing.assert_allclose(
+            model.discrete_state_transitions_, transitions, rtol=1e-5, atol=0
+        )
+        # EM did learn: the transitions are not the ones a plain fit leaves.
+        plain = run_case.build_model(case, recording)
+        plain.fit(**recordings.fit_inputs(recording, edges, rows))
+        assert not np.allclose(plain.discrete_state_transitions_, transitions)
+
+
 def _measure_recording_calls(monkeypatch, tmp_path, decode_rows=None):
     """Run ``measure`` on a simulated case, recording each fit's mask and decode.
 

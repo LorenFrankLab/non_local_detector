@@ -71,10 +71,15 @@ class Case:
         transitions have them; a track's random walk has none).
     em_iterations : int or None
         Run ``estimate_parameters`` with this ``max_iter`` and its other
-        options at their defaults before predicting; None runs no EM.
+        options at their defaults, the held-out bins missing, before
+        predicting; None runs no EM.
     x64 : bool
         Run with JAX's 64-bit types (``JAX_ENABLE_X64``); False runs in
         JAX's default 32-bit types.
+    revision : int
+        Raised by hand when what this case measures changes and no other field
+        says so; the case then gets a new key. A change to what every case
+        measures is a ``METHOD_VERSION`` bump in ``run_case.py`` instead.
     in_record : bool
         False for cases that test the runner and never enter the record.
     """
@@ -93,6 +98,7 @@ class Case:
     inference: str = "dense"
     em_iterations: int | None = None
     x64: bool = False
+    revision: int = 1
     in_record: bool = True
 
 
@@ -122,6 +128,10 @@ def case_key(case: Case) -> str:
     }
     text = json.dumps(fields, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+# EM cases, revision 2: EM no longer sees the held-out fold's observations.
+_EM = {"em_iterations": 3, "revision": 2}
 
 
 def _detector(algorithm: str) -> str:
@@ -161,7 +171,7 @@ def _variations(base: Case, decoder: str) -> list[Case]:
         dataclasses.replace(
             base, name=f"compact/{algorithm}", inference="checkpointed_compact"
         ),
-        dataclasses.replace(base, name=f"em/{algorithm}", em_iterations=3),
+        dataclasses.replace(base, name=f"em/{algorithm}", **_EM),
         dataclasses.replace(base, name=f"decoder/{algorithm}", model_class=decoder),
     ]
 
@@ -208,7 +218,7 @@ CASES: tuple[Case, ...] = (
     dataclasses.replace(
         _BY_NAME["spine/clusterless_probe_mixture"],
         name="em/clusterless_probe_mixture",
-        em_iterations=3,
+        **_EM,
     ),
     Case(
         name="simulated/sorted_spikes_kde",
