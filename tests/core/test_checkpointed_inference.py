@@ -33,17 +33,31 @@ def problem(covariate=False, n_time=13):
         continuous = np.full((n, n), 0.5, dtype=np.float32)
         weights = rng.uniform(0.05, 1, (n_time, 2, 2)).astype(np.float32)
         weights /= weights.sum(2, keepdims=True)
-        (evidence, _), (causal, predictive) = filter_covariate_dependent(
+        (evidence, predicted_next), (causal, predictive) = filter_covariate_dependent(
             initial, weights, continuous, state_ind, ll
         )
-        acausal = smoother_covariate_dependent(weights, continuous, state_ind, causal)
+        acausal = smoother_covariate_dependent(
+            weights,
+            continuous,
+            state_ind,
+            causal,
+            predicted_probs=predictive,
+            predicted_probs_next=predicted_next,
+        )
         kwargs = {
             "discrete_transition_matrix": weights,
             "continuous_transition_matrix": continuous,
         }
     else:
-        (evidence, _), (causal, predictive) = filter(initial, transition, ll)
-        acausal = smoother(transition, causal)
+        (evidence, predicted_next), (causal, predictive) = filter(
+            initial, transition, ll
+        )
+        acausal = smoother(
+            transition,
+            causal,
+            predicted_probs=predictive,
+            predicted_probs_next=predicted_next,
+        )
         kwargs = {"transition_matrix": transition}
     return (
         edges,
@@ -452,8 +466,15 @@ def test_original_degenerate_and_missing_semantics(tmp_path, kind, caplog):
         initial = np.array([1, 0, 0, 0], dtype=np.float32)
         ll[4] = [-np.inf, 0, 0, 0]
     effective = np.where(missing[:, None], 0, ll)
-    (evidence, _), (causal, _) = filter(initial, kwargs["transition_matrix"], effective)
-    acausal = smoother(kwargs["transition_matrix"], causal)
+    (evidence, predicted_next), (causal, predictive) = filter(
+        initial, kwargs["transition_matrix"], effective
+    )
+    acausal = smoother(
+        kwargs["transition_matrix"],
+        causal,
+        predicted_probs=predictive,
+        predicted_probs_next=predicted_next,
+    )
     result = checkpointed_forward_backward(
         edges,
         initial,
@@ -545,10 +566,15 @@ def test_transition_statistics_follow_degenerate_row_semantics(kind):
         transition /= transition.sum(1, keepdims=True)
         kwargs["transition_matrix"] = transition
     effective = np.where(missing[:, None], 0, ll)
-    (_, _), (causal, predictive) = filter(
+    (_, predicted_next), (causal, predictive) = filter(
         initial, kwargs["transition_matrix"], effective
     )
-    acausal = smoother(kwargs["transition_matrix"], causal)
+    acausal = smoother(
+        kwargs["transition_matrix"],
+        causal,
+        predicted_probs=predictive,
+        predicted_probs_next=predicted_next,
+    )
     expected = expanded_counts(
         causal, predictive, acausal, kwargs["transition_matrix"], state_ind
     )
@@ -885,8 +911,10 @@ def test_float64_matches_the_original_dense_precision_path(tmp_path, x64):
     initial = initial.astype("float64")
     ll = ll.astype("float64")
     matrix = kwargs["transition_matrix"].astype("float64")
-    (evidence, _), (causal, _) = filter(initial, matrix, ll)
-    acausal = smoother(matrix, causal)
+    (evidence, predicted_next), (causal, predictive) = filter(initial, matrix, ll)
+    acausal = smoother(
+        matrix, causal, predicted_probs=predictive, predicted_probs_next=predicted_next
+    )
     result = checkpointed_forward_backward(
         edges,
         initial,
@@ -962,7 +990,7 @@ def test_boundary_events_and_global_final_edge_keep_native_ownership(tmp_path):
         result_path=tmp_path / "result",
         return_outputs=["acausal_posterior", "log_likelihood"],
     )
-    (evidence, _), (causal, _) = filter(
+    (evidence, predicted_next), (causal, predictive) = filter(
         np.array([0.5, 0.5], np.float32),
         np.eye(2, dtype=np.float32),
         values.astype(np.float32),
@@ -972,7 +1000,12 @@ def test_boundary_events_and_global_final_edge_keep_native_ownership(tmp_path):
     )
     np.testing.assert_allclose(
         result.dataset.acausal_posterior,
-        smoother(np.eye(2, dtype=np.float32), causal),
+        smoother(
+            np.eye(2, dtype=np.float32),
+            causal,
+            predicted_probs=predictive,
+            predicted_probs_next=predicted_next,
+        ),
         rtol=1e-5,
         atol=1e-6,
     )
@@ -1169,8 +1202,13 @@ def test_stable_preserves_dense_probabilities(
     ll = rng.normal(size=(13, 4)).astype(dtype)
     if kind == "impossible":
         ll[4] = -np.inf
-    (evidence, _), (causal, predictive) = filter(initial, transition, ll)
-    acausal = smoother(transition, causal)
+    (evidence, predicted_next), (causal, predictive) = filter(initial, transition, ll)
+    acausal = smoother(
+        transition,
+        causal,
+        predicted_probs=predictive,
+        predicted_probs_next=predicted_next,
+    )
     result = checkpointed_forward_backward(
         np.arange(14, dtype=float) * 0.002,
         initial,
@@ -1401,10 +1439,15 @@ def test_float64_evidence_overflow_keeps_full_replay_and_cleanup(tmp_path, tail,
         calls.append(row_slice.start)
         return ll[row_slice]
 
-    (reference, _), (causal, _) = filter(
+    (reference, predicted_next), (causal, predictive) = filter(
         np.ones(1, np.float64), np.ones((1, 1), np.float64), ll
     )
-    expected = smoother(np.ones((1, 1), np.float64), causal)
+    expected = smoother(
+        np.ones((1, 1), np.float64),
+        causal,
+        predicted_probs=predictive,
+        predicted_probs_next=predicted_next,
+    )
     result = checkpointed_forward_backward(
         np.arange(len(ll) + 1, dtype=float) * 0.002,
         np.ones(1, np.float64),

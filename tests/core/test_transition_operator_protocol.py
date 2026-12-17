@@ -158,8 +158,8 @@ def test_covariate_pair_statistics_hold_no_term_per_state_pair_and_bin(monkeypat
     n_time, n_bins, n_states = 8, 1024, 64
     workspace = (
         jax.jit(
-            lambda *args: _smoother_covariate_dependent_impl(
-                *args, pair_statistics=True
+            lambda *args, **kw: _smoother_covariate_dependent_impl(
+                *args, **kw, pair_statistics=True
             )
         )
         .lower(
@@ -167,6 +167,8 @@ def test_covariate_pair_statistics_hold_no_term_per_state_pair_and_bin(monkeypat
             jax.ShapeDtypeStruct((n_bins, n_bins), jnp.float32),
             jax.ShapeDtypeStruct((n_bins,), jnp.int32),
             jax.ShapeDtypeStruct((n_time, n_bins), jnp.float32),
+            predicted_probs=jax.ShapeDtypeStruct((n_time, n_bins), jnp.float32),
+            predicted_probs_next=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
         )
         .compile()
         .memory_analysis()

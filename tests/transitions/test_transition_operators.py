@@ -924,7 +924,12 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
                 initial, discrete, dense, state_ind, likelihood
             )
             smoothed = _smoother_covariate_dependent_impl(
-                discrete, dense, state_ind, filtered
+                discrete,
+                dense,
+                state_ind,
+                filtered,
+                predicted_probs=predicted,
+                predicted_probs_next=expected_final[1],
             )
             weights = discrete
         else:
@@ -935,7 +940,12 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
             expected_final, (filtered, predicted, _) = _filter_impl(
                 initial, joint, likelihood
             )
-            smoothed = _smoother_impl(joint, filtered)
+            smoothed = _smoother_impl(
+                joint,
+                filtered,
+                predicted_probs=predicted,
+                predicted_probs_next=expected_final[1],
+            )
             weights = jnp.broadcast_to(discrete[0], (n_time, 4, 4))
 
         # The production scans, run with the structured operator.

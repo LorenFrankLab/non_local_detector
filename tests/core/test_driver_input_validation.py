@@ -536,13 +536,33 @@ def _filtered():
     return np.full((N_TIME, N_BINS), 1 / N_BINS)
 
 
+def _predictions():
+    """The filter's predictions for ``_filtered()``: uniform, as those rows are."""
+    return {
+        "predicted_probs": np.full((N_TIME, N_BINS), 1 / N_BINS, np.float32),
+        "predicted_probs_next": np.full(N_BINS, 1 / N_BINS, np.float32),
+    }
+
+
+def _given_predictions(smoother):
+    """``smoother`` given ``_predictions()``, unless a call overrides them."""
+
+    def smooth(*args, **keywords):
+        return smoother(*args, **{**_predictions(), **keywords})
+
+    return smooth
+
+
 # Each public pass with its inputs, in its positional order.
 PUBLIC_PASSES = {
     "filter": (
         core.filter,
         ("initial_distribution", "transition_matrix", "log_likelihoods"),
     ),
-    "smoother": (core.smoother, ("transition_matrix", "filtered_probs")),
+    "smoother": (
+        _given_predictions(core.smoother),
+        ("transition_matrix", "filtered_probs"),
+    ),
     "viterbi": (
         core.viterbi,
         ("initial_distribution", "transition_matrix", "log_likelihoods"),
@@ -558,7 +578,7 @@ PUBLIC_PASSES = {
         ),
     ),
     "smoother_covariate": (
-        core.smoother_covariate_dependent,
+        _given_predictions(core.smoother_covariate_dependent),
         (
             "discrete_transition_matrix",
             "continuous_transition_matrix",
@@ -855,32 +875,6 @@ def test_public_smoothers_accept_rows_within_a_longer_recording(name):
     _smooth(name, ind=np.arange(N_TIME) + 3, n_time=N_TIME + 3)
 
 
-def _predictions():
-    """The filter's predictions for ``_filtered()``: uniform, as those rows are."""
-    return {
-        "predicted_probs": np.full((N_TIME, N_BINS), 1 / N_BINS, np.float32),
-        "predicted_probs_next": np.full(N_BINS, 1 / N_BINS, np.float32),
-    }
-
-
-@pytest.mark.parametrize("name", SMOOTHERS)
-@pytest.mark.parametrize("given", ["predicted_probs", "predicted_probs_next"])
-def test_public_smoothers_take_both_predictions_under_jit(name, given):
-    """Under ``jax.jit`` a missing prediction raises when the pass is traced.
-
-    The rows end before the recording does, so the last row is divided by
-    ``predicted_probs_next``: filling it in from ``predicted_probs`` would
-    divide by the wrong row without a word.
-    """
-    smooth = jax.jit(
-        lambda *args, **keywords: PUBLIC_PASSES[name][0](
-            *args, ind=jnp.arange(N_TIME), n_time=N_TIME + 3, **keywords
-        )
-    )
-    with pytest.raises(ValidationError, match=f"{given} needs"):
-        smooth(*_public_args(name), **{given: _predictions()[given]})
-
-
 @pytest.mark.parametrize("name", SMOOTHERS)
 @pytest.mark.parametrize(
     ("keyword", "value", "pieces"),
@@ -933,13 +927,8 @@ def test_public_smoothers_take_both_predictions_under_jit(name, given):
 )
 def test_public_smoothers_check_predictions(name, keyword, value, pieces):
     with pytest.raises(ValidationError) as caught:
-        _smooth(name, **{**_predictions(), keyword: value})
+        _smooth(name, **{keyword: value})
     message = str(caught.value)
     for piece in pieces:
         assert piece in message, message
     assert "Hint:" in message, message
-
-
-@pytest.mark.parametrize("name", SMOOTHERS)
-def test_public_smoothers_accept_the_filter_predictions(name):
-    _smooth(name, **_predictions())

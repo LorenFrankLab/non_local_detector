@@ -88,8 +88,15 @@ def worker(args):
             values = ll(
                 time_edges=edges, row_slice=slice(0, args.rows), is_missing=None
             )
-            (evidence, _), (causal, _) = filter(initial, matrix, values)
-            acausal = smoother(matrix, causal)
+            (evidence, predicted_next), (causal, predicted) = filter(
+                initial, matrix, values
+            )
+            acausal = smoother(
+                matrix,
+                causal,
+                predicted_probs=predicted,
+                predicted_probs_next=predicted_next,
+            )
             acausal.block_until_ready()
             result = np.column_stack(
                 [

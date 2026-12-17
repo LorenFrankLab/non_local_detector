@@ -71,21 +71,13 @@ def _predictions(continuous, discrete, filtered):
     return predicted_rows(operator, filtered, jnp.asarray(discrete, jnp.float32))
 
 
-filter_predictions = pytest.mark.parametrize(
-    "predictions", [False, True], ids=["recomputed", "filter-predictions"]
-)
-
-
-@filter_predictions
 @pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
-def test_stationary_smoother_matches_a_row_by_row_reference(n_rows, predictions):
+def test_stationary_smoother_matches_a_row_by_row_reference(n_rows):
     continuous, discrete, filtered = _model(n_rows)
     stationary = np.repeat(discrete[:1], n_rows, axis=0)
     joint = continuous * stationary[0][STATE_IND][:, STATE_IND]
     expected, _ = _reference(continuous, stationary, filtered)
-    predicted, predicted_next = (
-        _predictions(continuous, stationary, filtered) if predictions else (None,) * 2
-    )
+    predicted, predicted_next = _predictions(continuous, stationary, filtered)
 
     smoothed = core._smoother_jit(
         jnp.asarray(joint, jnp.float32),
@@ -97,11 +89,10 @@ def test_stationary_smoother_matches_a_row_by_row_reference(n_rows, predictions)
     np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
 
 
-@filter_predictions
 @pytest.mark.parametrize("backend", ["cpu", "gpu"])
 @pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
 def test_covariate_smoother_matches_a_row_by_row_reference(
-    n_rows, backend, predictions, monkeypatch
+    n_rows, backend, monkeypatch
 ):
     """Smoothed rows and transition statistics, in the form each backend is given."""
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
@@ -113,13 +104,8 @@ def test_covariate_smoother_matches_a_row_by_row_reference(
         jnp.asarray(STATE_IND),
         filtered,
     )
-    keywords = {}
-    if predictions:
-        predicted, predicted_next = _predictions(continuous, discrete, filtered)
-        keywords = {
-            "predicted_probs": predicted,
-            "predicted_probs_next": predicted_next,
-        }
+    predicted, predicted_next = _predictions(continuous, discrete, filtered)
+    keywords = {"predicted_probs": predicted, "predicted_probs_next": predicted_next}
 
     # Traced here, so that the statistics take the patched backend's form.
     smoothed, pairs = jax.jit(
@@ -134,19 +120,16 @@ def test_covariate_smoother_matches_a_row_by_row_reference(
     np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)
 
 
-@filter_predictions
 @pytest.mark.parametrize("fused", [False, True], ids=["block", "fused"])
 @pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
-def test_structured_smoother_matches_a_row_by_row_reference(n_rows, fused, predictions):
+def test_structured_smoother_matches_a_row_by_row_reference(n_rows, fused):
     """The scan the checkpointed driver runs, with a structured operator."""
     continuous, discrete, filtered = _model(n_rows)
     expected, expected_pairs = _reference(continuous, discrete, filtered)
     operator = dense_block_operator(continuous, STATE_IND)
     if fused:
         operator = operator.fused()
-    predicted, predicted_next = (
-        _predictions(continuous, discrete, filtered) if predictions else (None,) * 2
-    )
+    predicted, predicted_next = _predictions(continuous, discrete, filtered)
 
     @jax.jit
     def smooth(filtered, discrete, predicted, predicted_next):

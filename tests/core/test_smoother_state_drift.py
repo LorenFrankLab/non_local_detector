@@ -252,7 +252,7 @@ def test_smoother_given_predictions_recomputes_none(pair_statistics):
     """Given the filter's predictions, the smoother never calls ``forward``.
 
     Tracing the scan traces both its pass and its rescaled rerun, so neither
-    recomputes a prediction; without predictions it must.
+    recomputes a prediction.
     """
     plain = _two_states("random_walk", fused=False)
     operator = _BackwardOnly(plain.blocks, plain.state_sizes, plain.discrete_weights)
@@ -287,14 +287,3 @@ def test_smoother_given_predictions_recomputes_none(pair_statistics):
         filtered[:, :BINS_PER_STATE].sum(axis=1, keepdims=True),
         n_time=n_time,
     )
-    with pytest.raises(AssertionError, match="recomputed a prediction"):
-        core._smoother_scan(
-            filtered,
-            None,
-            None,
-            operator,
-            filtered[-1],
-            None,
-            jnp.arange(n_time),
-            n_time,
-        )

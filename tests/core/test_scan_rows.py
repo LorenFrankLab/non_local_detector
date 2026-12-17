@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from non_local_detector import core
+from tests._transition_statistics import predicted_rows
 
 N_BINS = 5
 
@@ -219,11 +220,32 @@ def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
     transition, state_ind, discrete = _promotion_model(rng, n_rows)
     filtered = rng.random((n_rows, N_BINS)).astype(np.float32)
     filtered /= filtered.sum(axis=1, keepdims=True)
+    # The float64 filter's predictions, given to both runs.
+    stationary = dict(
+        zip(
+            ("predicted_probs", "predicted_probs_next"),
+            predicted_rows(core._StationaryTransition(transition), filtered),
+            strict=True,
+        )
+    )
+    covariate = dict(
+        zip(
+            ("predicted_probs", "predicted_probs_next"),
+            predicted_rows(
+                core._CovariateTransition.create(transition, state_ind, 2),
+                filtered,
+                discrete,
+            ),
+            strict=True,
+        )
+    )
 
     def run(rows):
         return (
-            core.smoother(transition, rows),
-            core.smoother_covariate_dependent(discrete, transition, state_ind, rows),
+            core.smoother(transition, rows, **stationary),
+            core.smoother_covariate_dependent(
+                discrete, transition, state_ind, rows, **covariate
+            ),
         )
 
     mixed = run(jnp.asarray(filtered))
@@ -271,7 +293,12 @@ def test_jitted_covariate_smoother_refuses_a_short_transition_series():
 
     with pytest.raises(ValueError, match="leading axis sizes"):
         jax.jit(core.smoother_covariate_dependent)(
-            discrete, continuous, state_ind, filtered
+            discrete,
+            continuous,
+            state_ind,
+            filtered,
+            predicted_probs=filtered,
+            predicted_probs_next=filtered[0],
         )
 
 
@@ -338,8 +365,15 @@ def test_filter_evidence_gradient_is_the_smoothed_posterior(n_rows):
         log_likelihoods
     )
 
-    _, (filtered, _, _) = core._filter_jit(initial, transition, log_likelihoods)
-    smoothed = core._smoother_jit(transition, filtered)
+    (_, predicted_next), (filtered, predicted, _) = core._filter_jit(
+        initial, transition, log_likelihoods
+    )
+    smoothed = core._smoother_jit(
+        transition,
+        filtered,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
     np.testing.assert_allclose(
         np.asarray(gradient), np.asarray(smoothed), rtol=0, atol=1e-5
     )

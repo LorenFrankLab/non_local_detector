@@ -31,6 +31,7 @@ from non_local_detector.core import (
     most_likely_sequence_covariate_dependent,
     row_slice_aware,
     smoother,
+    smoother_covariate_dependent,
     viterbi,
     viterbi_covariate_dependent,
 )
@@ -206,10 +207,15 @@ class TestSmoother:
         trans = trans / trans.sum(axis=1, keepdims=True)
         log_likes = rng.standard_normal((n_timesteps, n_states))
 
-        (_, (filtered, _)) = filter(
+        (_, predicted_next), (filtered, predicted) = filter(
             jnp.asarray(init), jnp.asarray(trans), jnp.asarray(log_likes)
         )
-        smoothed = smoother(jnp.asarray(trans), filtered)
+        smoothed = smoother(
+            jnp.asarray(trans),
+            filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=predicted_next,
+        )
 
         # Measured error 0 (float32) and 1e-16 (float64); pulling the final
         # row back through the transition changes it by ~1e-1.
@@ -223,10 +229,15 @@ class TestSmoother:
         trans = jnp.array([[0.8, 0.2], [0.2, 0.8]])
         # Alternate between very strong evidence for each state
         log_likes = jnp.array([[0.0, -100.0], [-100.0, 0.0]] * 5)
-        (_, (filtered, _)) = filter(init, trans, log_likes)
+        (_, predicted_next), (filtered, predicted) = filter(init, trans, log_likes)
 
         # Act
-        smoothed = smoother(trans, filtered)
+        smoothed = smoother(
+            trans,
+            filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=predicted_next,
+        )
 
         # Assert
         # Should be very certain at each timestep
@@ -244,10 +255,15 @@ class TestSmoother:
         )
         trans = trans / trans.sum(axis=1, keepdims=True)
         log_likes = jnp.zeros((5, n_states))
-        (_, (filtered, _)) = filter(init, trans, log_likes)
+        (_, predicted_next), (filtered, predicted) = filter(init, trans, log_likes)
 
         # Act
-        smoothed = smoother(trans, filtered)
+        smoothed = smoother(
+            trans,
+            filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=predicted_next,
+        )
 
         # Assert
         assert smoothed.shape == (5, n_states)
@@ -262,10 +278,15 @@ class TestSmoother:
         # Weak evidence at t=0, strong evidence at t=9
         log_likes = jnp.zeros((10, 2))
         log_likes = log_likes.at[9].set(jnp.array([0.0, -10.0]))  # Strong for state 0
-        (_, (filtered, _)) = filter(init, trans, log_likes)
+        (_, predicted_next), (filtered, predicted) = filter(init, trans, log_likes)
 
         # Act
-        smoothed = smoother(trans, filtered)
+        smoothed = smoother(
+            trans,
+            filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=predicted_next,
+        )
 
         # Assert
         # At early times, smoother should be more biased toward state 0 than filter
@@ -274,6 +295,97 @@ class TestSmoother:
             f"Smoother should incorporate future evidence: "
             f"smoothed={float(smoothed[0, 0]):.6f}, filtered={float(filtered[0, 0]):.6f}"
         )
+
+
+@pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
+def test_smoother_slice_under_jit_matches_the_whole_pass(covariate):
+    """Rows before the recording's end, smoothed under ``jax.jit``, are those
+    rows of the whole pass.
+
+    The slice's last row is divided by ``predicted_probs_next``, the
+    prediction of the row after the slice; the slice's own last predicted
+    row in its place moved them by 8.8e-3 (stationary) and 1.6e-2
+    (covariate).
+    """
+    rng = np.random.default_rng(2)
+    n_time, n_slice, n_states = 12, 7, 3
+    initial = np.full(n_states, 1 / n_states, np.float32)
+    discrete = rng.uniform(0.1, 1, (n_time, n_states, n_states)).astype(np.float32)
+    discrete /= discrete.sum(axis=2, keepdims=True)
+    continuous = np.ones((n_states, n_states), np.float32)  # one bin per state
+    state_ind = np.arange(n_states)
+    log_likelihoods = rng.normal(size=(n_time, n_states)).astype(np.float32)
+    if covariate:
+        (_, predicted_next), (filtered, predicted) = filter_covariate_dependent(
+            initial, discrete, continuous, state_ind, log_likelihoods
+        )
+
+        def smooth(*args, **keywords):
+            return smoother_covariate_dependent(
+                discrete[: len(args[0])], continuous, state_ind, *args, **keywords
+            )
+    else:
+        (_, predicted_next), (filtered, predicted) = filter(
+            initial, discrete[0], log_likelihoods
+        )
+
+        def smooth(*args, **keywords):
+            return smoother(discrete[0], *args, **keywords)
+
+    whole = smooth(
+        filtered, predicted_probs=predicted, predicted_probs_next=predicted_next
+    )
+    rows = jnp.arange(n_slice)
+
+    @jax.jit
+    def smooth_slice(following_predicted):
+        return smooth(
+            filtered[:n_slice],
+            whole[n_slice],
+            rows,
+            n_time,
+            predicted_probs=predicted[:n_slice],
+            predicted_probs_next=following_predicted,
+        )
+
+    np.testing.assert_allclose(
+        smooth_slice(predicted[n_slice]), whole[:n_slice], rtol=0, atol=1e-6
+    )
+    wrong_row = np.abs(smooth_slice(predicted[n_slice - 1]) - whole[:n_slice])
+    assert wrong_row.max() > 5e-3
+
+
+def _smooth(transition, filtered, *args):
+    """The public smoother, given the stationary filter's predictions."""
+    predicted, predicted_next = predicted_rows(
+        core_module._StationaryTransition(jnp.asarray(transition)), filtered
+    )
+    return smoother(
+        transition,
+        filtered,
+        *args,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
+
+
+def _smooth_with_pairs(discrete, continuous, state_ind, filtered, *args):
+    """The covariate smoother with its pair statistics, given the filter's
+    predictions."""
+    operator = core_module._CovariateTransition.create(
+        jnp.asarray(continuous), state_ind, discrete.shape[-1]
+    )
+    predicted, predicted_next = predicted_rows(operator, filtered, discrete)
+    return core_module._smoother_covariate_dependent_impl(
+        discrete,
+        continuous,
+        state_ind,
+        filtered,
+        *args,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+        pair_statistics=True,
+    )
 
 
 class TestSmootherRatioRange:
@@ -296,8 +408,8 @@ class TestSmootherRatioRange:
     def test_smoothed_rows_do_not_depend_on_the_scale_of_initial(self):
         """``initial`` is the next smoothed row up to scale; any scale gives one answer."""
         ind, n_time = np.arange(3), 4
-        expected = smoother(self.transition, self.filtered, self.initial, ind, n_time)
-        scaled = smoother(
+        expected = _smooth(self.transition, self.filtered, self.initial, ind, n_time)
+        scaled = _smooth(
             self.transition, self.filtered, self.initial * self.big, ind, n_time
         )
 
@@ -313,15 +425,8 @@ class TestSmootherRatioRange:
         state_ind = np.array([0, 1])
 
         def run(initial):
-            return core_module._smoother_covariate_dependent_impl(
-                discrete,
-                continuous,
-                state_ind,
-                self.filtered,
-                initial,
-                ind,
-                n_time,
-                pair_statistics=True,
+            return _smooth_with_pairs(
+                discrete, continuous, state_ind, self.filtered, initial, ind, n_time
             )
 
         smoothed, pairs = run(self.initial)
@@ -354,25 +459,17 @@ class TestSmootherRatioRange:
         discrete = np.broadcast_to(self.transition, (n_rows, 2, 2))
         continuous = np.ones((2, 2), np.float32)  # one bin per state
 
-        expected = smoother(self.transition, filtered, self.initial, ind, n_time)
-        scaled = smoother(
+        expected = _smooth(self.transition, filtered, self.initial, ind, n_time)
+        scaled = _smooth(
             self.transition, filtered, self.initial * self.big, ind, n_time
         )
 
         def with_pairs(initial):
-            return core_module._smoother_covariate_dependent_impl(
-                discrete,
-                continuous,
-                np.array([0, 1]),
-                filtered,
-                initial,
-                ind,
-                n_time,
-                pair_statistics=True,
+            return _smooth_with_pairs(
+                discrete, continuous, np.array([0, 1]), filtered, initial, ind, n_time
             )
 
-        # The same model as a structured operator, dividing by the filter's
-        # predicted rows instead of recomputing them.
+        # The same model as a structured operator.
         operator = dense_block_operator(continuous, np.array([0, 1]))
         predicted, predicted_next = predicted_rows(operator, filtered, discrete)
 
@@ -405,18 +502,14 @@ class TestSmootherRatioRange:
             np.testing.assert_allclose(scaled_pairs, pairs, rtol=1e-6, atol=0)
             np.testing.assert_allclose(scaled_pairs.sum(axis=(1, 2)), 1.0, atol=1e-6)
 
-    @pytest.mark.parametrize(
-        "blocks", [False, True], ids=["dense-recomputed", "structured-predictions"]
-    )
+    @pytest.mark.parametrize("blocks", [False, True], ids=["dense", "structured"])
     @pytest.mark.parametrize("n_rows", [3, 8 * unroll + 5], ids=lambda n: f"{n}-rows")
     def test_subnormal_prediction_does_not_turn_the_smoother_nan(self, n_rows, blocks):
         """A later row in a bin predicted at 2**-140 gives a ratio of 2**140.
 
         CPU backends flush subnormal values to zero, which hides the overflow
         (and drops the bin's mass); GPUs keep them, and the overflowed ratio
-        turned every earlier smoothed row into NaN. The structured operator
-        divides by the filter's predicted rows, the dense smoother by rows it
-        recomputes.
+        turned every earlier smoothed row into NaN.
         """
         if jax.default_backend() == "cpu":
             pytest.skip("CPU flushes subnormal predictions to zero")
@@ -441,7 +534,7 @@ class TestSmootherRatioRange:
                 )[1]
             )
         else:
-            smoothed = np.asarray(smoother(transition, filtered))
+            smoothed = np.asarray(_smooth(transition, filtered))
 
         assert np.all(np.isfinite(smoothed))
         # Only state 0 is possible before the last row, so it gets all the mass.
@@ -873,8 +966,15 @@ class TestDegenerateMarginalLikelihoodPropagation:
         )
 
         # Act
-        (marginal, _), (filtered, _) = filter(init, trans, log_likes)
-        smoothed = smoother(trans, filtered)
+        (marginal, predicted_next), (filtered, predicted) = filter(
+            init, trans, log_likes
+        )
+        smoothed = smoother(
+            trans,
+            filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=predicted_next,
+        )
 
         # Assert: the impossible step makes the total marginal LL -inf.
         assert jnp.isneginf(marginal)
