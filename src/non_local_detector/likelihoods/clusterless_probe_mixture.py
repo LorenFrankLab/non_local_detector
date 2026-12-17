@@ -1537,11 +1537,13 @@ class _FullRankProjection(NamedTuple):
     inverse_variances: jax.Array  # (n_components, rank)
     log_norm: jax.Array  # (n_components,) log normalizer of each component
     # Components on local supports only (None when every component spans
-    # every channel): (n_channels,) mean of a channel outside a support, and
-    # (n_components, n_channels) its precision there, 0 on the support and on
-    # padding channels
+    # every channel): (n_channels,) mean of a channel outside a support,
+    # (n_channels,) reciprocal of its noise standard deviation, and
+    # (n_components, n_channels) 1 on the channels outside each component's
+    # support, 0 on the support and on padding channels
     background_mean: jax.Array | None
-    outside_precision: jax.Array | None
+    inverse_noise_std: jax.Array | None
+    outside_mask: jax.Array | None
 
 
 def _full_rank_projection(
@@ -1605,9 +1607,8 @@ def _full_rank_projection(
         .at[rows, support_indices]
         .add(jnp.where(support_mask[:, :, None], basis, zero))
     )
-    scaled_basis = (
-        channel_basis * jnp.reciprocal(jnp.sqrt(noise_variance))[None, :, None]
-    )
+    inverse_noise_std = jnp.reciprocal(jnp.sqrt(noise_variance))
+    scaled_basis = channel_basis * inverse_noise_std[None, :, None]
     if is_channel is None:
         log_norm_channels = jnp.asarray(-0.5 * n_ch * np.log(2.0 * np.pi), dtype=dtype)
     else:
@@ -1620,13 +1621,12 @@ def _full_rank_projection(
         - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
         - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(basis_variances), axis=1)
     )
-    outside_precision = (
+    outside_mask = (
         None
         if all_full_support
         else _outside_support_mask(
             support_indices, support_mask, n_ch, dtype, is_channel
         )
-        * jnp.reciprocal(noise_variance)[None, :]
     )
     return _FullRankProjection(
         pivot=pivot,
@@ -1641,7 +1641,8 @@ def _full_rank_projection(
         inverse_variances=jnp.reciprocal(basis_variances),
         log_norm=log_norm,
         background_mean=None if all_full_support else background_mean,
-        outside_precision=outside_precision,
+        inverse_noise_std=None if all_full_support else inverse_noise_std,
+        outside_mask=outside_mask,
     )
 
 
@@ -1655,6 +1656,9 @@ def _full_rank_log_density(
     are one matrix product of the features with all the bases, minus each
     mean's projection; both sides are centred on ``projection.pivot``, a
     point near the marks, so the subtraction cancels no large common offset.
+    It still cancels a component's own distance from the pivot, which the
+    Woodbury form does not: in float32 the density loses accuracy for a
+    component far from the pivot along a basis column of small variance.
     Components on local supports add the squared distance of the channels
     outside each support from the background mean, a second product. A mark
     with a value that is not finite gets no finite density.
@@ -1681,12 +1685,27 @@ def _full_rank_log_density(
         - projection.mean_projection[None]
     )
     d2 = jnp.sum((proj * proj) * projection.inverse_variances[None], axis=2)
-    if projection.outside_precision is not None:
-        outside = features - cast(jax.Array, projection.background_mean)[None, :]
-        d2 = d2 + jnp.matmul(
-            outside * outside,
-            projection.outside_precision.T,
+    if projection.outside_mask is not None:
+        outside = (
+            features - cast(jax.Array, projection.background_mean)[None, :]
+        ) * cast(jax.Array, projection.inverse_noise_std)[None, :]
+        squared = outside * outside
+        # A square that overflows is infinitely far for the components that
+        # score its channel as background, and nothing to the others: in the
+        # product, inf times their mask of 0 would be NaN.
+        overflows = ~jnp.isfinite(squared)
+        distance = jnp.matmul(
+            jnp.where(overflows, jnp.asarray(0.0, dtype=features.dtype), squared),
+            projection.outside_mask.T,
             precision=jax.lax.Precision.HIGHEST,
+        )
+        n_overflows = jnp.matmul(
+            overflows.astype(features.dtype),
+            projection.outside_mask.T,
+            precision=jax.lax.Precision.HIGHEST,
+        )
+        d2 = d2 + jnp.where(
+            n_overflows > 0.0, jnp.asarray(jnp.inf, dtype=features.dtype), distance
         )
     return projection.log_norm[None, :] - jnp.asarray(0.5, dtype=features.dtype) * d2
 

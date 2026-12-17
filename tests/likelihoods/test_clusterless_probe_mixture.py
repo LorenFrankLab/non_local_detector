@@ -1580,6 +1580,47 @@ def test_local_support_projection_densities_match_the_exact_gaussians():
     assert np.max(np.abs(projected - exact)) <= 1.5 * woodbury_error
 
 
+@pytest.mark.parametrize("noise_variance", [1.0, 1e36])
+def test_local_support_projection_densities_survive_a_mark_whose_square_overflows(
+    noise_variance,
+):
+    """A finite mark of 2e19 squares to inf in float32. The component whose
+    support holds that channel, with its mean there, keeps its density (the
+    channel is not outside its support), and the component that scores the
+    channel as background gets the Woodbury form's density: none with unit
+    noise, and a finite one when the noise is as large as the mark."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _full_rank_log_density,
+        _full_rank_projection,
+        _woodbury_log_density,
+    )
+
+    large = 2e19
+    features = jnp.asarray([[large, 0.0], [0.0, 0.0]], jnp.float32)
+    # Component k's support is channel k.
+    parameters = {
+        "means": jnp.asarray([[large], [0.0]], jnp.float32),
+        "basis": jnp.ones((2, 1, 1), jnp.float32),
+        "basis_variances": jnp.ones((2, 1), jnp.float32),
+        "support_indices": jnp.asarray([[0], [1]]),
+        "support_mask": jnp.ones((2, 1), dtype=bool),
+        "noise_variance": jnp.full(2, noise_variance, jnp.float32),
+        "background_mean": jnp.zeros(2, jnp.float32),
+    }
+    projection = _full_rank_projection(
+        **parameters, pivot=jnp.zeros(2, jnp.float32), all_full_support=False
+    )
+    projected = np.asarray(_full_rank_log_density(features, projection))
+    woodbury = np.asarray(
+        _woodbury_log_density(
+            features, **parameters, is_component=jnp.ones(2, dtype=bool)
+        )
+    )
+    assert np.isfinite(projected[0, 0])
+    assert np.isfinite(projected[0, 1]) == (noise_variance > 1.0)
+    np.testing.assert_allclose(projected, woodbury, rtol=1e-6)
+
+
 def test_orthonormal_bases_must_span_their_supports():
     """The full-rank densities need each basis to span its component's
     support with orthonormal columns: a basis with a column of zero past the
@@ -3001,6 +3042,9 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     assert run._device_statistics == device_statistics
     assert len(run.batches) == 1
     assert run.batches[0].n_channels == max(12, second_shank_channels)
+    # Both shanks are scored by the single-product densities, also after the
+    # M-steps: falling back to the Woodbury form would only cost speed.
+    assert run._on_device().full_rank_scoring == [(True, True)]
     assert [m.n_channels for m in shared["mark_mixtures"]] == [
         12,
         second_shank_channels,
