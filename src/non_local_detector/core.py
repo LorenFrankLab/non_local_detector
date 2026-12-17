@@ -1385,7 +1385,7 @@ def _smoother_scan(
     n_time: int,
     *,
     pair_statistics: bool = False,
-) -> tuple[jax.Array, Any]:
+) -> tuple[tuple[jax.Array, jax.Array | None], Any]:
     """Backward pass (smoother) over consecutive rows: the one smoother scan body.
 
     Each smoothed row is ``filtered_t * T (smoothed_{t+1} / predicted_{t+1})``,
@@ -1435,7 +1435,11 @@ def _smoother_scan(
 
     Returns
     -------
-    first_smoothed : array, shape (n_state_bins,)
+    carry : tuple
+        ``(first_smoothed, first_predicted)``: the smoothed and the given
+        predicted distribution of the first row, shape (n_state_bins,) each,
+        which the rows before these take as ``next_smoothed`` and
+        ``next_predicted``. ``first_predicted`` is None when ``predicted`` is.
     smoothed : array, shape (n_rows, n_state_bins)
         Or ``(smoothed, pairs)`` with ``pair_statistics``, pairs of shape
         (n_rows, n_states, n_states).
@@ -1509,8 +1513,8 @@ def _smoother_scan(
         )
 
     result = scan(scaled=False)
-    (first_smoothed, _), outputs = cast(
-        "tuple[Any, Any]",
+    return cast(
+        "tuple[tuple[jax.Array, jax.Array | None], Any]",
         jax.lax.cond(
             jnp.all(
                 jnp.stack([jnp.isfinite(x).all() for x in jax.tree.leaves(result[1])])
@@ -1519,7 +1523,6 @@ def _smoother_scan(
             lambda: scan(scaled=True),
         ),
     )
-    return first_smoothed, outputs
 
 
 def _viterbi_scan(
@@ -3491,8 +3494,11 @@ def _chunked_filter_smoother(
     if keep_predictive_posterior:
         predictive_posterior.clear()
 
-    # Backward pass: accumulate JAX arrays
-    following_predicted: jax.Array | None = None
+    # Backward pass: accumulate JAX arrays. Each chunk's last row is divided
+    # by the prediction of the row after it: the next chunk's first predicted
+    # row, or for the last chunk the filter's final prediction (unread there,
+    # as the recording's last row is its own smoothed row).
+    following_predicted = cast(jax.Array, predicted_probs_next)
     for chunk_id, time_inds_np in enumerate(reversed(time_chunks)):
         time_inds = jnp.asarray(time_inds_np)
 
@@ -3516,11 +3522,7 @@ def _chunked_filter_smoother(
                 if chunk_id == 0
                 else cast(jax.Array, acausal_posterior_chunk)[0]
             ),
-            # The first predicted row of the chunk after; unread for the
-            # recording's last chunk.
-            predicted_probs_next=(
-                predicted_probs[-1] if chunk_id == 0 else following_predicted
-            ),
+            predicted_probs_next=following_predicted,
             time_inds=time_inds,
             n_time=n_time,
         )

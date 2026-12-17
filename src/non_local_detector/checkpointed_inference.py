@@ -1192,9 +1192,12 @@ def checkpointed_forward_backward(
                 marginal_log_likelihood=marginal,
             )
             next_smoothed = jnp.asarray(initial)
-            # The predicted row the chunk after starts from (its checkpoint),
-            # which the smoother divides the chunk's last row by.
-            next_predicted = jnp.asarray(initial)
+            # A chunk's last row is divided by the predicted distribution of
+            # the row after it: the filter's final prediction for the last
+            # chunk (unread, as the recording's last row is its own smoothed
+            # row), then the first predicted row of the chunk after, which
+            # the smoother carries back.
+            next_predicted = predicted
             # Outputs are emitted after the next chunk is dispatched; each chunk's
             # checksum is verified before its outputs are emitted.
             pending = None
@@ -1237,7 +1240,7 @@ def checkpointed_forward_backward(
                     predictive = predicted_rows
                 if stop == n_time:
                     next_smoothed = filtered[-1]
-                next_smoothed, smoothed = _backward_chunk(
+                (next_smoothed, next_predicted), smoothed = _backward_chunk(
                     filtered,
                     predicted_rows,
                     chunk_weights,
@@ -1248,7 +1251,6 @@ def checkpointed_forward_backward(
                     n_time,
                     pair_statistics=pair_statistics,
                 )
-                next_predicted = prior
                 chunk_statistics = None
                 if pair_statistics:
                     smoothed, pairs = smoothed
@@ -1281,8 +1283,8 @@ def checkpointed_forward_backward(
                             axis=1,
                         )
                     chunk_outputs[name] = value
-                # Only the requested outputs and the smoothed first-row carry
-                # survive the next iteration.
+                # Only the requested outputs and the first row's smoothed and
+                # predicted carry survive the next iteration.
                 del values, filtered, predictive, predicted_rows, smoothed
                 del chunk_weights, prior
                 if pending is not None:
