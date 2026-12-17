@@ -1528,56 +1528,57 @@ def test_custom_structured_block_rows_are_checked_before_inference():
     assert calls == []
 
 
-@pytest.mark.parametrize("fused", [False, True])
-@pytest.mark.parametrize("restricted", [False, True])
-def test_block_subclass_without_a_vmap_rule_smooths_past_one_block(fused, restricted):
-    """A block subclass may override its products with ones ``jax.vmap``
-    cannot batch; the smoother then predicts its rows one at a time."""
+def _host_product(matrix, values):
+    """``values @ matrix`` on the host, as a sparse library's product would be:
+    a ``jax.pure_callback`` without ``vmap_method``, which ``jax.vmap`` cannot
+    batch."""
+    return jax.pure_callback(
+        lambda matrix, values: np.asarray(values @ matrix, values.dtype),
+        jax.ShapeDtypeStruct((matrix.shape[1],), values.dtype),
+        matrix,
+        values,
+    )
+
+
+class HostBlock(DenseBlock):
+    """A dense block whose ``forward`` is computed on the host."""
+
+    def forward(self, values):
+        return _host_product(self.matrix, values)
+
+
+jax.tree_util.register_pytree_node(
+    HostBlock, lambda block: ((block.matrix,), None), lambda _, m: HostBlock(*m)
+)
+
+
+class _HostTransition:
+    """A custom transition whose structured block is a ``HostBlock``."""
+
+    environment_name = ""
+
+    def make_state_transition(self, environments, context=None):
+        matrix = np.random.default_rng(0).random((12, 12))
+        return matrix / matrix.sum(axis=1, keepdims=True)
+
+    def structured_block(self, environments):
+        return HostBlock(self.make_state_transition(environments))
+
+    def dense_block_shape(self, environments):
+        return (12, 12)
+
+    def graph_distance_environment(self, environments):
+        return None
+
+
+def _assert_smooths_past_one_block_like_dense(operator, matrix):
+    """``operator`` cannot be batched, and the checkpointed smoother, over more
+    than one block of rows, matches the dense ``matrix``'s."""
     from non_local_detector.checkpointed_inference import (
         checkpointed_forward_backward,
     )
     from non_local_detector.core import _SMOOTHER_BLOCK_ROWS, row_slice_aware
-    from non_local_detector.transition_operators import DenseBlock
 
-    class HostBlock(DenseBlock):
-        """Products computed on the host, as a sparse library's would be."""
-
-        def forward(self, values):
-            return jax.pure_callback(
-                lambda matrix, values: np.asarray(values @ matrix, values.dtype),
-                jax.ShapeDtypeStruct((self.matrix.shape[1],), values.dtype),
-                self.matrix,
-                values,
-            )
-
-    jax.tree_util.register_pytree_node(
-        HostBlock, lambda block: ((block.matrix,), None), lambda _, m: HostBlock(*m)
-    )
-
-    class Custom:
-        environment_name = ""
-
-        def make_state_transition(self, environments, context=None):
-            matrix = np.random.default_rng(0).random((12, 12))
-            return matrix / matrix.sum(axis=1, keepdims=True)
-
-        def structured_block(self, environments):
-            return HostBlock(self.make_state_transition(environments))
-
-        def dense_block_shape(self, environments):
-            return (12, 12)
-
-        def graph_distance_environment(self, environments):
-            return None
-
-    env = environment((3, 4), holes=False)
-    operator = build_transition_operator([[Custom()]], [env], (12,))
-    matrix = Custom().make_state_transition([env])
-    if restricted:
-        keep = np.arange(12) != 5
-        operator = operator.restricted(keep)
-        matrix = matrix[np.ix_(keep, keep)]
-    operator = product_operator(operator.bind_discrete(np.ones((1, 1))), fused)
     n_bins = len(matrix)
     with pytest.raises(NotImplementedError, match="vmap"):
         jax.vmap(operator.forward)(jnp.ones((2, n_bins)))
@@ -1607,6 +1608,22 @@ def test_block_subclass_without_a_vmap_rule_smooths_past_one_block(fused, restri
         dense.dataset.acausal_state_probabilities,
         rtol=1e-5,
     )
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("restricted", [False, True])
+def test_block_subclass_without_a_vmap_rule_smooths_past_one_block(fused, restricted):
+    """A block subclass may override its products with ones ``jax.vmap``
+    cannot batch; the smoother then predicts its rows one at a time."""
+    env = environment((3, 4), holes=False)
+    operator = build_transition_operator([[_HostTransition()]], [env], (12,))
+    matrix = _HostTransition().make_state_transition([env])
+    if restricted:
+        keep = np.arange(12) != 5
+        operator = operator.restricted(keep)
+        matrix = matrix[np.ix_(keep, keep)]
+    operator = product_operator(operator.bind_discrete(np.ones((1, 1))), fused)
+    _assert_smooths_past_one_block_like_dense(operator, matrix)
 
 
 def test_subclass_overriding_make_state_transition_falls_back_to_dense():
