@@ -710,9 +710,9 @@ class TestBatchedPoissonRegression:
         assert device_singular == host_singular
         assert bool(host_singular) == unsupported_column
 
-    @pytest.mark.parametrize("block_rows", [None, 64])
+    @pytest.mark.parametrize(("block_rows", "n_padded"), [(None, 400), (64, 448)])
     def test_counts_on_the_device_give_the_fit_of_the_same_host_counts(
-        self, problem, monkeypatch, block_rows
+        self, problem, monkeypatch, block_rows, n_padded
     ):
         """float64 soft counts given as a device array are rounded to float32
         on the device and padded there without a read-back; the fit is the fit of
@@ -730,9 +730,6 @@ class TestBatchedPoissonRegression:
                 "_GLM_BLOCK_BYTES",
                 4 * n_cells * design_matrix.shape[1] * block_rows,
             )
-        n_padded = (
-            n_time if block_rows is None else -(-n_time // block_rows) * block_rows
-        )
         rng = np.random.default_rng(5)
         counts = spikes * rng.uniform(0.0, 1.0, spikes.shape)  # soft counts
         l2_penalty = 1e-3 * weights.sum()

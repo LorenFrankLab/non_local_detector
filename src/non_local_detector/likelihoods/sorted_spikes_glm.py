@@ -1873,7 +1873,7 @@ def poisson_log_likelihood_and_hessian(
 
 def fit_poisson_regressions(
     design_matrix: np.ndarray | jax.Array,
-    spikes: np.ndarray,
+    spikes: np.ndarray | jax.Array,
     weights: np.ndarray,
     l2_penalty: float = 1e-7,
     *,
@@ -1923,9 +1923,11 @@ def fit_poisson_regressions(
     ----------
     design_matrix : np.ndarray, shape (n_time, n_coefficients)
         Design matrix shared by all cells; its first column is the intercept.
-    spikes : np.ndarray, shape (n_cells, n_time)
+    spikes : np.ndarray or jax.Array, shape (n_cells, n_time)
         Event mass per row and cell: the weighted spike counts from
         ``EncodingSupport.event_counts``, not multiplied by ``weights`` again.
+        A JAX array is not read back: the fit rounds it to float32 and sums
+        each cell's total on its device.
     weights : np.ndarray, shape (n_time,)
         Per-row exposure weight.
     l2_penalty : float, optional
