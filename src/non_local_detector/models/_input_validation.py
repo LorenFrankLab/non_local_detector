@@ -108,7 +108,7 @@ def _validate_transition_arguments(
 
 
 def _validate_inference_arguments(
-    inference_mode: InferenceMode,
+    inference_mode: InferenceMode | None,
     output_mode: OutputMode,
     *,
     cache_likelihood: bool,
@@ -118,31 +118,27 @@ def _validate_inference_arguments(
     checkpoint_dir: str | Path | None,
     selected_intervals: np.ndarray | None,
     replay_cache_bytes: int | None = None,
-) -> None:
-    """Reject prediction-mode settings that the chosen inference mode ignores.
+) -> InferenceMode:
+    """Resolve the inference mode and reject settings that it ignores.
+
+    ``inference_mode=None`` is "checkpointed" when an option only the
+    checkpointed driver honors is given (``output_mode="compact"``,
+    ``chunk_size``, ``result_path``, ``checkpoint_dir``,
+    ``selected_intervals`` or ``replay_cache_bytes``), and "dense" otherwise.
+
+    Returns
+    -------
+    inference_mode : {"dense", "checkpointed"}
 
     Raises
     ------
     ValidationError
         If either mode is unknown or an option does not apply to the mode.
     """
-    if inference_mode not in get_args(InferenceMode):
-        msg = "inference_mode must be dense or checkpointed"
-        raise ValidationError(
-            msg, expected=f"one of {get_args(InferenceMode)}", got=repr(inference_mode)
-        )
     if output_mode not in get_args(OutputMode):
         msg = "output_mode must be compact or spatial"
         raise ValidationError(
             msg, expected=f"one of {get_args(OutputMode)}", got=repr(output_mode)
-        )
-    if inference_mode == "checkpointed" and (cache_likelihood or n_chunks != 1):
-        msg = "Checkpointed prediction uses chunk_size; leave cache_likelihood=False and n_chunks=1"
-        raise ValidationError(
-            msg,
-            got=f"cache_likelihood={cache_likelihood}, n_chunks={n_chunks}",
-            hint="Checkpointed prediction never caches the likelihood and sets "
-            "its chunk rows with chunk_size.",
         )
     dense_ignored = {
         "output_mode": output_mode != "spatial",
@@ -152,6 +148,47 @@ def _validate_inference_arguments(
         "selected_intervals": selected_intervals is not None,
         "replay_cache_bytes": replay_cache_bytes is not None,
     }
+    given = [name for name, value in dense_ignored.items() if value]
+    if inference_mode is None:
+        resolved = True
+        inference_mode = "checkpointed" if given else "dense"
+        selected_by = ", ".join(given)
+    else:
+        resolved = False
+        selected_by = f"inference_mode={inference_mode!r}"
+    if inference_mode not in get_args(InferenceMode):
+        msg = "inference_mode must be dense or checkpointed"
+        raise ValidationError(
+            msg, expected=f"one of {get_args(InferenceMode)}", got=repr(inference_mode)
+        )
+    if inference_mode == "checkpointed" and (cache_likelihood or n_chunks != 1):
+        msg = "Checkpointed prediction uses chunk_size; leave cache_likelihood=False and n_chunks=1"
+        raise ValidationError(
+            msg,
+            got=f"cache_likelihood={cache_likelihood}, n_chunks={n_chunks} "
+            f"with {selected_by}",
+            hint=f"Checkpointed prediction, which {selected_by} selects, never "
+            "caches the likelihood and sets its chunk rows with chunk_size.",
+        )
+    if (
+        inference_mode == "checkpointed"
+        and output_mode == "spatial"
+        and result_path is None
+    ):
+        msg = "Checkpointed spatial prediction requires result_path"
+        raise ValidationError(
+            msg,
+            got=f"{selected_by}, which selects checkpointed prediction, "
+            "without a result_path",
+            hint="Pass a new directory as result_path to write the spatial "
+            "outputs there, or output_mode='compact' for the state "
+            "probabilities alone"
+            + (
+                f", or drop {selected_by} for dense prediction in memory."
+                if resolved
+                else "."
+            ),
+        )
     if inference_mode == "dense" and any(dense_ignored.values()):
         msg = "output selection/storage options require inference_mode='checkpointed'"
         raise ValidationError(
@@ -160,6 +197,7 @@ def _validate_inference_arguments(
             hint="Pass inference_mode='checkpointed', or drop these options for "
             "dense prediction.",
         )
+    return inference_mode
 
 
 def _sample_times(values: ArrayLike) -> np.ndarray:

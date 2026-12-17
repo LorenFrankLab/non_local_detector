@@ -58,6 +58,10 @@ gpu = [
     "jax[cuda12]; python_version < '3.11'",
 ]
 viz = ["sortingview"]
+# save_results writes a checkpointed result larger than its read budget in
+# blocks of rows, which takes netCDF4. 1.7.1 is the first release built for
+# NumPy 2.
+netcdf = ["netCDF4 >=1.7.1"]
 
 [tool.hatch.version]
 source = "vcs"

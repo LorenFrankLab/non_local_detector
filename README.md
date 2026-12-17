@@ -56,6 +56,15 @@ mamba install jaxlib=*=*cuda* jax cuda-nvcc -c conda-forge -c nvidia
 mamba install non_local_detector -c edeno
 ```
 
+### Saving Large Results
+
+`save_results` writes a result read lazily from its result store, of any
+size, to one netCDF file in blocks of rows. That takes netCDF4:
+
+```bash
+pip install "non_local_detector[netcdf]"
+```
+
 ### Development Installation
 
 For development and contributing (see [CONTRIBUTING.md](CONTRIBUTING.md)):

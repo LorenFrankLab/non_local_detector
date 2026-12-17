@@ -52,8 +52,10 @@ Set these environment variables before starting Python:
 ## Decoding
 
 Fit with `transition_representation="structured"` and predict with
-`inference_mode="checkpointed"` (see
-[performance_prediction.md](performance_prediction.md)). The workspace on the
+`inference_mode="checkpointed"`, which a `result_path` (or any other option
+only checkpointed prediction honors, such as `chunk_size`) selects by itself (see
+[performance_prediction.md](performance_prediction.md) and
+[Writing results to disk](#writing-results-to-disk)). The workspace on the
 device then depends on `chunk_size` and the grid, not on recording length, but
 the rows kept for the backward replay (one set of time bins × state bins,
 float32) also go on the device while it has room, so device memory grows with
@@ -90,7 +92,8 @@ that rate is about half an hour, a projection rather than a measured run.
 **Outputs.** Prefer `output_mode="compact"` (state probabilities) unless you
 need the spatial posterior. One spatial posterior for an hour takes about
 122 GB on disk at 2 cm and 477 GB at 1 cm; use `selected_intervals` to keep only
-the times you need.
+the times you need. [Writing results to disk](#writing-results-to-disk) covers
+where to put a spatial result and how to read it back.
 
 **Large populations.** The first prediction includes compilation, which grows
 with the number of distinct electrode and unit sizes. With 128 clusterless
@@ -125,7 +128,11 @@ so its memory grows with the session. In a 180 cm open field at 2 cm each
 float32 array takes about 2 GB per minute of recording; at 4 cm, about 0.5 GB.
 A linearized track has far fewer state bins (514 for the track below), about
 0.06 GB per minute. When its arrays are unlikely to fit, it warns before it
-starts. `n_chunks` splits its filter and smoother into row chunks.
+starts. `n_chunks` splits its filter and smoother into row chunks. With
+`chunk_size`, `result_path` or `replay_cache_bytes`, dense EM instead runs
+every E-step on the checkpointed driver with its dense transition matrix; a
+`result_path` also writes its outputs to the store (see
+[Writing results to disk](#writing-results-to-disk)).
 
 **Structured EM** runs every E-step on the checkpointed driver: the recording
 is filtered in chunks of `chunk_size` time bins, the boundary between chunks
@@ -179,7 +186,9 @@ the full transition (every state bin, float64) fits
 `max_dense_transition_bytes`, and dense EM's arrays fit in half the device
 memory; also when `n_chunks` is given, or when a transition has no bounded
 structured form. It runs structured EM otherwise, or when `chunk_size`,
-`result_path` or `replay_cache_bytes` is given. On a 2-D grid of the recording
+`result_path` or `replay_cache_bytes` is given; with a `result_path`, a
+transition that has no bounded structured form runs dense EM in checkpoint
+chunks instead of raising. On a 2-D grid of the recording
 below, dense EM was faster up to 13.5 MB of interior transition (3 cm, 250 s
 against 276 s) and slower at 21.9 MB (2.5 cm, 348 s against 255 s).
 
@@ -238,6 +247,86 @@ the dense transition matrix alone is 17.6 GB, and each (time bins × state bins)
 array adds 8 GB per minute, so EM doesn't fit on a 24 GB card; the graph
 distances would also take roughly 50 minutes (extrapolated).
 
+## Writing results to disk
+
+Pass `result_path` to `predict` or `estimate_parameters` when the outputs
+(each spatial output is time bins × state bins, float32) would not fit in host
+memory, or when you want them on disk anyway. Nothing else has to change: a
+`result_path` alone selects checkpointed prediction, and EM with a
+`result_path` runs its E-steps in checkpoint chunks whether its transitions are
+structured or dense. Each chunk's outputs are written as it is computed, and
+the call returns the store opened lazily, so host memory holds chunks instead
+of the recording. The rows kept for the backward replay are the exception:
+they stay in device or host memory within `replay_cache_bytes` (see above),
+and `replay_cache_bytes=0` keeps none.
+
+```python
+results = detector.estimate_parameters(
+    position_time=position_time,
+    position=position,
+    spike_times=spike_times,
+    time_edges=time_edges,
+    result_path="session-results",
+)
+ripple = results.acausal_posterior.sel(time=slice(120.0, 120.5)).values
+```
+
+**The destination's file system decides the cost.** On an A100, 3 EM
+iterations of a 2-D clusterless model (300,000 time bins × 2,348 computed
+state bins, second run in the process) took 55.9 s in memory, 52.9 s with a
+`result_path` on a local disk (10.7 GiB peak host memory; the 2.3 GB store
+took 1.4 s to write) and 89.2 s with a `result_path` on a network file system.
+Write the store to a local disk and copy it afterwards if it has to live on a
+network one.
+
+**Dense transitions cost more time in chunks.** With dense transitions, a
+`result_path` moves EM from the in-memory dense driver to the checkpointed
+driver with the dense transition matrix. On an Apple M5 Max CPU with other
+jobs running (a simulated linear track with 202 state bins, 100,000 bins of
+2 ms in chunks of 1,000, 3 EM iterations, median of 3 alternating runs after
+compilation) that took 7.9 s against 4.9 s in memory, and 22.9 s with
+`replay_cache_bytes=0`, which evaluates every chunk's likelihood twice in
+each E-step. The default `"auto"` with a `result_path` uses the structured
+operator when the transitions have one: 4.2 s there, the same as structured EM
+in memory. At 400,000 bins, where each time bins × state bins array is
+0.3 GiB, peak host memory was 3.9 GiB in memory, 1.8 GiB with a `result_path`
+and its kept rows, and 1.0 GiB with `replay_cache_bytes=0`.
+
+On a GPU the order of the two store routes is the other way round for a small
+state space. On an A100, 3 EM iterations of a recording on its 1-D track
+(709,321 time bins, 514 state bins, second run in the process) took 86 to 90 s
+with dense EM in memory (8.3 GiB of host and 9.3 GiB of device memory), 107 to
+112 s with dense EM and a `result_path` (4.7 and 3.5 GiB), and 173 to 177 s
+with `"auto"` and a `result_path`, which runs the structured operator. With a
+few hundred state bins on a GPU, pass `transition_representation="dense"`
+with the `result_path`.
+
+**Reading a store back within a memory budget.** `load_results(result_path)`
+(or the returned results) reads the spatial variables lazily, one store chunk
+at a time:
+
+- Select before converting: `results.acausal_posterior.isel(time=slice(0, 5000)).values`
+  reads only those rows. `isel`, `sel` and `copy` stay lazy; `.values`,
+  `.load()`, reductions and `xr.concat` read.
+- One read larger than `max_read_bytes` (512 MiB by default) raises
+  `MemoryError` instead of filling memory. Raise it in `predict` or by
+  reopening the store, `load_results(result_path, max_read_bytes=...)`, when
+  you have the room.
+- With dask installed, `results.chunk({"time": n})` makes whole-recording
+  reductions run block by block (for example
+  `results.acausal_posterior.chunk({"time": 5000}).mean("time").compute()`),
+  as long as one block fits `max_read_bytes`.
+
+**One file.** `save_results(results, "results.nc")` writes a store-backed
+result of any size to one netCDF file: a variable larger than
+`max_read_bytes` is read and written in blocks of rows within that budget.
+This needs netCDF4 (`pip install "non_local_detector[netcdf]"`); without it,
+such a result is
+refused before anything is written. A 1.24 GiB store (400,000 bins, four
+0.3 GiB spatial variables) reopened with `max_read_bytes` of 32 MiB was saved
+in 1.6 s with a peak of 0.45 GiB of host memory, against 1.9 GiB when the
+variables were read whole (local SSD, the same M5 Max).
+
 ## Precision
 
 The detectors filter and smooth in float32 whether or not JAX's 64-bit mode
@@ -257,3 +346,5 @@ most GPUs other than data-center cards like the A100.
   and `docs/performance_artifacts/` (the `bottlenecks/` and `scaling/` records,
   including `scaling/cpu-chunk-size-runs.json` for CPU chunk sizes).
 - EM, allocator pools and graph-distance timing: `docs/performance_artifacts/em/`.
+- Writing results to disk: the result-path entry of
+  [CHANGELOG.md](https://github.com/LorenFrankLab/non_local_detector/blob/main/CHANGELOG.md).

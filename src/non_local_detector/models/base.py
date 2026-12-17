@@ -102,11 +102,11 @@ from non_local_detector.models._checkpointed import (
 
 # EM looks these names up in models._em: patch them there, not here.
 from non_local_detector.models._em import (
+    _checkpoint_em_options,
     _EMDiagnostics,
     _EMMixin,
     _require_observed_bins,
     _resolve_em_options,
-    _structured_em_options,
     _validate_encoding_update_damping,
     _validate_estimation_arguments,
 )
@@ -2143,7 +2143,7 @@ class _DetectorBase(
         discrete_transition_covariate_data: pd.DataFrame | dict[str, Any] | None,
         cache_likelihood: bool,
         n_chunks: int,
-        inference_mode: InferenceMode,
+        inference_mode: InferenceMode | None,
         output_mode: OutputMode,
         chunk_size: int | None,
         result_path: str | Path | None,
@@ -2178,7 +2178,7 @@ class _DetectorBase(
         # path accumulates the per-chunk rows instead -- which allocates the
         # same full (n_time, n_state_bins) array, the documented exception to
         # per-chunk allocation.
-        _validate_inference_arguments(
+        inference_mode = _validate_inference_arguments(
             inference_mode,
             output_mode,
             cache_likelihood=cache_likelihood,
@@ -2356,8 +2356,8 @@ class _DetectorBase(
                 ),
                 transition_representation,
                 len(time_edges) - 1,
-                structured_required=bool(
-                    _structured_em_options(chunk_size, result_path, replay_cache_bytes)
+                checkpoint_options=_checkpoint_em_options(
+                    chunk_size, result_path, replay_cache_bytes
                 ),
             )
             return self._run_em(
@@ -3569,7 +3569,7 @@ class ClusterlessDetector(_DetectorBase):
         discrete_transition_covariate_data: pd.DataFrame | dict[str, Any] | None = None,
         cache_likelihood: bool = False,
         n_chunks: int = 1,
-        inference_mode: InferenceMode = "dense",
+        inference_mode: InferenceMode | None = None,
         output_mode: OutputMode = "spatial",
         chunk_size: int | None = None,
         result_path: str | Path | None = None,
@@ -3625,24 +3625,36 @@ class ClusterlessDetector(_DetectorBase):
         n_chunks : int, optional
             Splits data into chunks for processing, by default 1.
         inference_mode : {"dense", "checkpointed"}, optional
-            By default "dense", the in-memory driver. "checkpointed" stores
-            boundary messages on disk and replays chunks for exact smoothing;
-            it raises ValueError unless n_chunks=1 and cache_likelihood=False.
+            "dense" is the in-memory driver. "checkpointed" stores boundary
+            messages on disk and replays chunks for exact smoothing; it
+            raises ``ValidationError`` unless n_chunks=1 and
+            cache_likelihood=False. By default None, which is "checkpointed"
+            when an option only it honors is given (``output_mode="compact"``,
+            ``chunk_size``, ``result_path``, ``checkpoint_dir``,
+            ``selected_intervals`` or ``replay_cache_bytes``) and "dense"
+            otherwise.
         output_mode : {"compact", "spatial"}, optional
             By default "spatial", the only output dense prediction accepts.
             Checkpointed "compact" returns state probabilities without
             full-session spatial arrays; checkpointed "spatial" writes lazy
             incremental arrays and requires result_path.
         chunk_size : int, optional
-            Maximum checkpoint/replay rows (checkpointed mode only). By
+            Maximum checkpoint/replay rows (checkpointed mode, which it selects). By
             default, enough rows for one chunk of float32 likelihoods to take
             about 256 MiB, and at least 256. Larger chunks amortize per-chunk
             overhead; working memory grows with chunk rows, to several times
             one likelihood chunk. docs/hardware_settings.md lists measured
             memory and speed.
         result_path : str or Path, optional
-            New directory for atomic incremental output. Existing destinations
-            are never overwritten. Optional for compact, required for spatial.
+            New directory to write the outputs to, in chunks of rows as they
+            are computed. The returned dataset reads them from it lazily
+            (``load_results`` reopens the directory), so host memory does not
+            hold the (n_time, n_state_bins) arrays. It selects checkpointed
+            prediction, with any fitted transition representation, and
+            contradicts ``n_chunks > 1``, ``cache_likelihood=True`` and
+            ``inference_mode="dense"``. Existing destinations are never
+            overwritten. Optional for compact output, required for
+            checkpointed spatial output. By default None.
         checkpoint_dir : str or Path, optional
             Parent directory for temporary boundary files, cleaned after the run.
         selected_intervals : array_like, shape (n_intervals, 2), optional
@@ -3652,7 +3664,7 @@ class ClusterlessDetector(_DetectorBase):
             Maximum bytes in one explicit spatial read, by default 512 MiB.
             Select fewer rows/bins before converting a large lazy array.
         replay_cache_bytes : int, optional
-            Checkpointed mode only: host memory for keeping forward-pass rows
+            Checkpointed mode, which it selects: host memory for keeping forward-pass rows
             (filtered rows, or likelihoods when the likelihood or predictive
             outputs are requested) so the backward replay does not recompute
             them. Rows go on the device first, while JAX reports memory free
@@ -3695,8 +3707,9 @@ class ClusterlessDetector(_DetectorBase):
 
             Memory warning: 'log_likelihood', 'filter' and 'predictive_posterior'
             hold (n_time, n_state_bins) arrays, which can be very large (~400 GB
-            for 1M timepoints × 100k spatial bins). Use checkpointed compact mode
-            to bound spatial memory.
+            for 1M timepoints × 100k spatial bins). Pass ``result_path`` to
+            write them to disk instead, or use checkpointed compact mode to
+            leave them out.
 
         Returns
         -------
@@ -3899,9 +3912,10 @@ class ClusterlessDetector(_DetectorBase):
         store_log_likelihood : bool, optional
             Whether to store the log likelihoods in self.log_likelihood_, by default False.
         n_chunks : int, optional
-            Dense EM only: the number of row chunks the filter and smoother
-            process, by default 1. Structured EM uses ``chunk_size`` (rows per
-            chunk) instead.
+            Dense EM held in memory only: the number of row chunks the filter
+            and smoother process, by default 1. Structured EM, and dense EM
+            with a ``result_path``, use ``chunk_size`` (rows per chunk)
+            instead.
         return_outputs : str, collection of str, or None, optional
             Controls which optional outputs are returned. See predict() for full
             documentation of options. By default None.
@@ -3931,15 +3945,20 @@ class ClusterlessDetector(_DetectorBase):
         transition_representation : {"auto", "dense", "structured"}, optional
             Which EM to run, by default "auto"; keep the default unless you
             need one path. "dense" EM holds several (time bins x state bins)
-            arrays, so its memory grows with the recording. "structured" EM
-            runs on the checkpointed driver (see ``chunk_size``), whose device
-            memory does not grow with the recording. "auto" chooses:
+            arrays, so its memory grows with the recording, unless
+            ``chunk_size``, ``result_path`` or ``replay_cache_bytes`` is
+            given: it then runs on the checkpointed driver with its dense
+            transition matrix. "structured" EM runs on the
+            checkpointed driver (see ``chunk_size``), whose device memory
+            does not grow with the recording. "auto" chooses:
 
             - dense EM when it is faster and fits: the float32 interior
               transition is at most 16 MiB, the full dense transition fits
               ``max_dense_transition_bytes`` and dense EM's arrays fit in half
               the device memory; also when ``n_chunks`` is given, or when a
-              transition has no bounded structured form;
+              transition has no bounded structured form (on the checkpointed
+              driver when ``chunk_size``, ``result_path`` or
+              ``replay_cache_bytes`` is given);
             - structured EM otherwise, or when ``chunk_size``, ``result_path``
               or ``replay_cache_bytes`` is given.
 
@@ -3948,9 +3967,15 @@ class ClusterlessDetector(_DetectorBase):
             permits dense fallback blocks inside a structured fit.
         max_dense_transition_bytes : int, optional
             Byte budget for dense transition blocks or views of a structured
-            fit, by default ``DEFAULT_MAX_DENSE_BYTES``.
+            fit, by default ``DEFAULT_MAX_DENSE_BYTES``. It does not limit
+            dense EM: with "auto", a transition whose structured form exceeds
+            it runs dense EM with the full dense transition, also when a
+            checkpoint option is given. Pass ``transition_representation="structured"``
+            to raise instead.
         chunk_size : int, optional
-            Rows per checkpoint chunk for structured-transition EM. Working
+            Rows per checkpoint chunk for EM on the checkpointed driver,
+            which it selects: structured EM, or dense EM on its dense
+            transition matrix. Working
             memory scales with ``chunk_size`` times the state bins instead of
             the recording length. With ``estimate_encoding_model=False`` the
             likelihood rows of the first E-step are reused by every later one
@@ -3960,15 +3985,22 @@ class ClusterlessDetector(_DetectorBase):
             The final E-step returns the same outputs as dense
             EM, held in memory unless ``result_path`` is given. Selects
             structured EM under "auto" and cannot be combined with
-            ``n_chunks``. By default None, which sizes chunks so one chunk of
-            float32 likelihoods takes about 256 MiB.
+            ``n_chunks``. By default None, which sizes chunks so one
+            chunk of float32 likelihoods takes about 256 MiB.
         result_path : str or Path, optional
-            Structured-transition EM only: write the final outputs to an
-            atomic directory store here and return them lazily, so host memory
-            does not hold the full posterior. Cannot be combined with
-            ``store_log_likelihood``.
+            New directory to write the final outputs to, in chunks of rows as
+            the final E-step computes them. The returned dataset reads them
+            from it lazily (``load_results`` reopens the directory), so host
+            memory does not hold the full posterior. Every E-step then runs
+            on the checkpointed driver (see ``chunk_size``), with any
+            ``transition_representation``: "auto" runs structured EM, or
+            dense EM for a transition without a bounded structured form, and
+            "dense" runs dense EM on its dense transition matrix. Cannot be
+            combined with ``store_log_likelihood`` or ``n_chunks > 1``;
+            existing destinations are never overwritten. By default None.
         replay_cache_bytes : int, optional
-            Structured-transition EM only: host memory for kept rows: each
+            EM on the checkpointed driver only, which it selects (see
+            ``chunk_size``): host memory for kept rows: each
             E-step's forward-pass rows, reused in its backward replay instead
             of filtering and evaluating them again, and, with a fixed encoding
             model, the likelihood rows later E-steps reuse. Rows go on the
@@ -4609,7 +4641,7 @@ class SortedSpikesDetector(_DetectorBase):
         discrete_transition_covariate_data: pd.DataFrame | dict[str, Any] | None = None,
         cache_likelihood: bool = False,
         n_chunks: int = 1,
-        inference_mode: InferenceMode = "dense",
+        inference_mode: InferenceMode | None = None,
         output_mode: OutputMode = "spatial",
         chunk_size: int | None = None,
         result_path: str | Path | None = None,
@@ -4662,24 +4694,36 @@ class SortedSpikesDetector(_DetectorBase):
         n_chunks : int, optional
             Splits data into chunks for processing, by default 1.
         inference_mode : {"dense", "checkpointed"}, optional
-            By default "dense", the in-memory driver. "checkpointed" stores
-            boundary messages on disk and replays chunks for exact smoothing;
-            it raises ValueError unless n_chunks=1 and cache_likelihood=False.
+            "dense" is the in-memory driver. "checkpointed" stores boundary
+            messages on disk and replays chunks for exact smoothing; it
+            raises ``ValidationError`` unless n_chunks=1 and
+            cache_likelihood=False. By default None, which is "checkpointed"
+            when an option only it honors is given (``output_mode="compact"``,
+            ``chunk_size``, ``result_path``, ``checkpoint_dir``,
+            ``selected_intervals`` or ``replay_cache_bytes``) and "dense"
+            otherwise.
         output_mode : {"compact", "spatial"}, optional
             By default "spatial", the only output dense prediction accepts.
             Checkpointed "compact" returns state probabilities without
             full-session spatial arrays; checkpointed "spatial" writes lazy
             incremental arrays and requires result_path.
         chunk_size : int, optional
-            Maximum checkpoint/replay rows (checkpointed mode only). By
+            Maximum checkpoint/replay rows (checkpointed mode, which it selects). By
             default, enough rows for one chunk of float32 likelihoods to take
             about 256 MiB, and at least 256. Larger chunks amortize per-chunk
             overhead; working memory grows with chunk rows, to several times
             one likelihood chunk. docs/hardware_settings.md lists measured
             memory and speed.
         result_path : str or Path, optional
-            New directory for atomic incremental output. Existing destinations
-            are never overwritten. Optional for compact, required for spatial.
+            New directory to write the outputs to, in chunks of rows as they
+            are computed. The returned dataset reads them from it lazily
+            (``load_results`` reopens the directory), so host memory does not
+            hold the (n_time, n_state_bins) arrays. It selects checkpointed
+            prediction, with any fitted transition representation, and
+            contradicts ``n_chunks > 1``, ``cache_likelihood=True`` and
+            ``inference_mode="dense"``. Existing destinations are never
+            overwritten. Optional for compact output, required for
+            checkpointed spatial output. By default None.
         checkpoint_dir : str or Path, optional
             Parent directory for temporary boundary files, cleaned after the run.
         selected_intervals : array_like, shape (n_intervals, 2), optional
@@ -4689,7 +4733,7 @@ class SortedSpikesDetector(_DetectorBase):
             Maximum bytes in one explicit spatial read, by default 512 MiB.
             Select fewer rows/bins before converting a large lazy array.
         replay_cache_bytes : int, optional
-            Checkpointed mode only: host memory for keeping forward-pass rows
+            Checkpointed mode, which it selects: host memory for keeping forward-pass rows
             (filtered rows, or likelihoods when the likelihood or predictive
             outputs are requested) so the backward replay does not recompute
             them. Rows go on the device first, while JAX reports memory free
@@ -4845,9 +4889,10 @@ class SortedSpikesDetector(_DetectorBase):
         store_log_likelihood : bool, optional
             Whether to store the log likelihoods in self.log_likelihood_, by default False.
         n_chunks : int, optional
-            Dense EM only: the number of row chunks the filter and smoother
-            process, by default 1. Structured EM uses ``chunk_size`` (rows per
-            chunk) instead.
+            Dense EM held in memory only: the number of row chunks the filter
+            and smoother process, by default 1. Structured EM, and dense EM
+            with a ``result_path``, use ``chunk_size`` (rows per chunk)
+            instead.
         return_outputs : str, collection of str, or None, optional
             Controls which optional outputs are returned. See predict() for full
             documentation of options. By default None.
@@ -4877,15 +4922,20 @@ class SortedSpikesDetector(_DetectorBase):
         transition_representation : {"auto", "dense", "structured"}, optional
             Which EM to run, by default "auto"; keep the default unless you
             need one path. "dense" EM holds several (time bins x state bins)
-            arrays, so its memory grows with the recording. "structured" EM
-            runs on the checkpointed driver (see ``chunk_size``), whose device
-            memory does not grow with the recording. "auto" chooses:
+            arrays, so its memory grows with the recording, unless
+            ``chunk_size``, ``result_path`` or ``replay_cache_bytes`` is
+            given: it then runs on the checkpointed driver with its dense
+            transition matrix. "structured" EM runs on the
+            checkpointed driver (see ``chunk_size``), whose device memory
+            does not grow with the recording. "auto" chooses:
 
             - dense EM when it is faster and fits: the float32 interior
               transition is at most 16 MiB, the full dense transition fits
               ``max_dense_transition_bytes`` and dense EM's arrays fit in half
               the device memory; also when ``n_chunks`` is given, or when a
-              transition has no bounded structured form;
+              transition has no bounded structured form (on the checkpointed
+              driver when ``chunk_size``, ``result_path`` or
+              ``replay_cache_bytes`` is given);
             - structured EM otherwise, or when ``chunk_size``, ``result_path``
               or ``replay_cache_bytes`` is given.
 
@@ -4894,9 +4944,15 @@ class SortedSpikesDetector(_DetectorBase):
             permits dense fallback blocks inside a structured fit.
         max_dense_transition_bytes : int, optional
             Byte budget for dense transition blocks or views of a structured
-            fit, by default ``DEFAULT_MAX_DENSE_BYTES``.
+            fit, by default ``DEFAULT_MAX_DENSE_BYTES``. It does not limit
+            dense EM: with "auto", a transition whose structured form exceeds
+            it runs dense EM with the full dense transition, also when a
+            checkpoint option is given. Pass ``transition_representation="structured"``
+            to raise instead.
         chunk_size : int, optional
-            Rows per checkpoint chunk for structured-transition EM. Working
+            Rows per checkpoint chunk for EM on the checkpointed driver,
+            which it selects: structured EM, or dense EM on its dense
+            transition matrix. Working
             memory scales with ``chunk_size`` times the state bins instead of
             the recording length. With ``estimate_encoding_model=False`` the
             likelihood rows of the first E-step are reused by every later one
@@ -4906,15 +4962,22 @@ class SortedSpikesDetector(_DetectorBase):
             The final E-step returns the same outputs as dense
             EM, held in memory unless ``result_path`` is given. Selects
             structured EM under "auto" and cannot be combined with
-            ``n_chunks``. By default None, which sizes chunks so one chunk of
-            float32 likelihoods takes about 256 MiB.
+            ``n_chunks``. By default None, which sizes chunks so one
+            chunk of float32 likelihoods takes about 256 MiB.
         result_path : str or Path, optional
-            Structured-transition EM only: write the final outputs to an
-            atomic directory store here and return them lazily, so host memory
-            does not hold the full posterior. Cannot be combined with
-            ``store_log_likelihood``.
+            New directory to write the final outputs to, in chunks of rows as
+            the final E-step computes them. The returned dataset reads them
+            from it lazily (``load_results`` reopens the directory), so host
+            memory does not hold the full posterior. Every E-step then runs
+            on the checkpointed driver (see ``chunk_size``), with any
+            ``transition_representation``: "auto" runs structured EM, or
+            dense EM for a transition without a bounded structured form, and
+            "dense" runs dense EM on its dense transition matrix. Cannot be
+            combined with ``store_log_likelihood`` or ``n_chunks > 1``;
+            existing destinations are never overwritten. By default None.
         replay_cache_bytes : int, optional
-            Structured-transition EM only: host memory for kept rows: each
+            EM on the checkpointed driver only, which it selects (see
+            ``chunk_size``): host memory for kept rows: each
             E-step's forward-pass rows, reused in its backward replay instead
             of filtering and evaluating them again, and, with a fixed encoding
             model, the likelihood rows later E-steps reuse. Rows go on the
