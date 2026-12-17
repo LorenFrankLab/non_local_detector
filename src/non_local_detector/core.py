@@ -702,7 +702,7 @@ def _scan_rows(
         The per-row outputs, in row order.
     """
     unroll = _HMM_SCAN_UNROLL
-    lengths = {x.shape[0] for x in jax.tree_util.tree_leaves(xs)}
+    lengths = {x.shape[0] for x in jax.tree.leaves(xs)}
     if len(lengths) != 1:
         # As ``lax.scan`` does: a slice past the end of a shorter input would
         # be clamped and silently reuse its last rows.
@@ -710,45 +710,54 @@ def _scan_rows(
         raise ValueError(msg)
     (n_rows,) = lengths
 
-    tree_map, tree_leaves = jax.tree_util.tree_map, jax.tree_util.tree_leaves
-
-    def one_step(carry: Any, rows: Any) -> tuple[Any, Any]:
-        # On a row of the right types, not a row of ``xs``: there need be none.
-        return step(carry, tree_map(lambda x: jnp.zeros(x.shape[1:], x.dtype), rows))
-
     # A carry leaf can take its dtype from another leaf of the incoming carry
     # (the filter's evidence follows its predicted row), so one cast can
-    # change what the step returns. Each pass promotes a leaf or ends. A leaf
+    # change what the step returns. Each pass promotes a leaf or ends; a
+    # leaf's dtype only widens, so a few passes per leaf settle it. A leaf
     # already of its type, weak or not, is kept as given, as ``lax.scan``
     # keeps it (a weakly typed carry leaf promotes differently); one that is
     # promoted is cast from ``init``, so it is rounded only to its final dtype.
     def kind(leaf: Any) -> tuple[Any, bool]:
-        aval = jax.eval_shape(lambda value: value, leaf)
+        aval = jax.typeof(leaf)
         return aval.dtype, aval.weak_type
 
-    def settle(given: Any, wanted: Any) -> Any:
-        if kind(given) == (wanted.dtype, wanted.weak_type):
-            return given
-        return jnp.asarray(given, wanted.dtype)
+    def one_step(carry: Any, rows: Any) -> tuple[Any, Any]:
+        # On a row of the right types, not a row of ``xs``: there need be none.
+        return step(
+            carry, jax.tree.map(lambda x: jnp.zeros(x.shape[1:], x.dtype), rows)
+        )
 
+    init_leaves, init_structure = jax.tree.flatten(init)
+    init_kinds = [kind(leaf) for leaf in init_leaves]
     carry = init
-    for _ in range(4 * len(tree_leaves(init)) + 1):
+    for _ in range(4 * len(init_leaves) + 1):
         # Abstractly, so that the step adds nothing to the program.
         carry_type, output_type = jax.eval_shape(one_step, carry, xs)
-        given = [kind(leaf) for leaf in tree_leaves(carry)]
-        carry = tree_map(settle, init, carry_type)
-        if given == [(t.dtype, t.weak_type) for t in tree_leaves(carry_type)]:
+        wanted = [(t.dtype, t.weak_type) for t in jax.tree.leaves(carry_type)]
+        given = [kind(leaf) for leaf in jax.tree.leaves(carry)]
+        carry = jax.tree.unflatten(
+            init_structure,
+            [
+                leaf if have == want else jnp.asarray(leaf, want[0])
+                for leaf, have, want in zip(
+                    init_leaves, init_kinds, wanted, strict=True
+                )
+            ],
+        )
+        if given == wanted:
             break
     n_trips, n_leftover = divmod(n_rows, unroll)
     if n_leftover == 0 or n_trips == 0:
         return jax.lax.scan(step, carry, xs, reverse=reverse, unroll=unroll)
-    outputs = tree_map(lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type)
+    outputs = jax.tree.map(
+        lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type
+    )
 
     def run_rows(carry: Any, outputs: Any, start: Any, n: int) -> tuple[Any, Any]:
         """Step through rows ``start`` to ``start + n`` and store their outputs."""
         # ``start`` is never negative; saying so spares the compiled program
         # the index wrap-around arithmetic of every slice and write.
-        block = tree_map(
+        block = jax.tree.map(
             lambda x: jax.lax.dynamic_slice(
                 x,
                 (start, *([0] * (x.ndim - 1))),
@@ -759,8 +768,8 @@ def _scan_rows(
         )
         rows: list[Any] = [None] * n
         for k in reversed(range(n)) if reverse else range(n):
-            carry, rows[k] = step(carry, tree_map(lambda x, k=k: x[k], block))
-        outputs = tree_map(
+            carry, rows[k] = step(carry, jax.tree.map(lambda x, k=k: x[k], block))
+        outputs = jax.tree.map(
             lambda out, *rows: jax.lax.dynamic_update_slice(
                 out,
                 jnp.stack(rows),
@@ -1008,16 +1017,16 @@ def _covariate_backward_product(
     Returns
     -------
     pulled : jax.Array, shape (n_state_bins,)
-    per_state : jax.Array, shape (n_state_bins, n_states)
+    per_target : jax.Array, shape (n_state_bins, n_states)
         ``C @ (values * (s == k))`` for each target state ``k``.
     """
-    per_state = jnp.matmul(
+    per_target = jnp.matmul(
         continuous_transition_matrix,
         (one_hot * values).T,
         precision=jax.lax.Precision.HIGHEST,
     )
-    pulled = jnp.sum(discrete_transition_matrix_t[state_ind, :] * per_state, axis=1)
-    return pulled, per_state
+    pulled = jnp.sum(discrete_transition_matrix_t[state_ind, :] * per_target, axis=1)
+    return pulled, per_target
 
 
 class _LogStationaryTransition(NamedTuple):
@@ -1419,9 +1428,9 @@ def _smoother_scan(
     row has mass over a subnormal prediction, which GPUs keep (CPUs flush
     them to zero); the infinity then makes that row, and every earlier one,
     NaN. Its scale cancels in the normalized smoothed row and in the pair
-    statistics, so if any smoothed row or pair statistic is not finite (the
-    pairs sum over a state's bins, which can overflow where each bin's term
-    is finite) the pass is run again
+    statistics, so if any smoothed row or pair statistic is not finite (a
+    pair sums a state's bins, which can overflow where each bin's term is
+    finite) the pass is run again
     with each step's ratio divided by the power of two that keeps it in
     range (:func:`_ratio_exponent`).
     Scaling every step instead cost a third more time per step on an A100
@@ -1449,10 +1458,10 @@ def _smoother_scan(
             predicted = operator.forward(current, weight)
             if scaled:
                 exponent = _ratio_exponent(following, predicted)
-                one = jnp.ones((), following.dtype)
                 # The barrier keeps XLA from dividing before scaling, which
                 # would overflow again.
-                following = optimization_barrier(following * jnp.ldexp(one, -exponent))
+                scale = jnp.ldexp(jnp.ones((), following.dtype), -exponent)
+                following = optimization_barrier(following * scale)
             ratio = _divide_safe(following, predicted)
             if paired is not None:
                 backward, pairs = paired.backward_and_pairs(ratio, current, weight)
@@ -1474,8 +1483,6 @@ def _smoother_scan(
     return cast(
         "tuple[jax.Array, Any]",
         jax.lax.cond(
-            # The pairs too: their sums over a state's bins can overflow
-            # where each bin's term, and so the smoothed row, is finite.
             jnp.all(
                 jnp.stack([jnp.isfinite(x).all() for x in jax.tree.leaves(result[1])])
             ),
