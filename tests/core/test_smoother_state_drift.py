@@ -264,7 +264,6 @@ def test_smoother_given_predictions_recomputes_none(pair_statistics):
         None,
         plain,
         keep_rows=True,
-        keep_predictive=True,
     )
 
     _, smoothed = jax.jit(

@@ -171,7 +171,6 @@ def test_promoted_evidence_is_rounded_only_to_its_final_dtype(n_rows, x64):
             None,
             operator,
             keep_rows=False,
-            keep_predictive=False,
         )
         assert total.dtype == jnp.float64
         return float(total)

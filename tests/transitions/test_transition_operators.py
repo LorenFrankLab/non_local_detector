@@ -948,7 +948,6 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
                 weights,
                 operator,
                 keep_rows=True,
-                keep_predictive=True,
             )
             _, smoothed = _smoother_scan(
                 filtered,
@@ -1009,7 +1008,6 @@ def test_hmm_gradients_through_nonuniform_prior_likelihood_and_discrete_paramete
                 transitions,
                 operator,
                 keep_rows=False,
-                keep_predictive=False,
             )[0][0]
 
         def reference(prior, ll, parameters):
@@ -1059,7 +1057,6 @@ def test_hmm_boundary_gradients_match_dense_reference(all_impossible, fused):
                 discrete,
                 operator,
                 keep_rows=False,
-                keep_predictive=False,
             )[0][0]
 
         def reference(initial, likelihood, discrete):

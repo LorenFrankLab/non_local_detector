@@ -304,9 +304,7 @@ def default_chunk_size(n_bins: int, dtype: DTypeLike = np.float32) -> int:
 
 # The chunk kernels are core's filter and smoother scan bodies, compiled
 # without donation: the driver reuses its inputs.
-_forward_chunk = jax.jit(
-    _filter_scan, static_argnames=("keep_rows", "keep_predictive", "keep_increments")
-)
+_forward_chunk = jax.jit(_filter_scan, static_argnames=("keep_rows", "keep_increments"))
 _backward_chunk = jax.jit(_smoother_scan, static_argnames=("pair_statistics",))
 
 
@@ -1165,7 +1163,6 @@ def checkpointed_forward_backward(
                         None if weights is None else jnp.asarray(weights[start:stop]),
                         transition_operator,
                         keep_rows=rows_place is not None,
-                        keep_predictive=rows_place is not None,
                         keep_increments=evidence_accumulation == "stable",
                     )
                     if rows_place is not None:
@@ -1236,7 +1233,6 @@ def checkpointed_forward_backward(
                         chunk_weights,
                         transition_operator,
                         keep_rows=True,
-                        keep_predictive=True,
                     )
                     predictive = predicted_rows
                 if stop == n_time:

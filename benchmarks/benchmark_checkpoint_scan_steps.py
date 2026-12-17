@@ -131,7 +131,6 @@ def main():
             None,
             operator,
             keep_rows=True,
-            keep_predictive=True,
         )
 
     (_, predicted_next), (filtered, predicted, _) = jax.block_until_ready(forward())
@@ -172,7 +171,6 @@ def main():
                 None,
                 operator,
                 keep_rows=True,
-                keep_predictive=True,
             ),
         ),
         (

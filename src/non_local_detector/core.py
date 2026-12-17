@@ -1327,7 +1327,6 @@ def _filter_scan(
     operator: TransitionProducts,
     *,
     keep_rows: bool,
-    keep_predictive: bool,
     keep_increments: bool = False,
 ) -> tuple[tuple[jax.Array, jax.Array], Any]:
     """Forward pass (filter) over consecutive rows: the one filter scan body.
@@ -1345,8 +1344,10 @@ def _filter_scan(
         stationary operator).
     operator : TransitionProducts
         Transition products used to propagate the predicted distribution.
-    keep_rows, keep_predictive, keep_increments : bool
-        Which per-row outputs to emit (static under jit).
+    keep_rows, keep_increments : bool
+        Which per-row outputs to emit (static under jit): ``keep_rows`` the
+        filtered and predicted rows, ``keep_increments`` each row's log
+        normalizer.
 
     Returns
     -------
@@ -1354,9 +1355,9 @@ def _filter_scan(
         ``(evidence, predicted)``: the running evidence total in the working
         dtype and the predicted distribution of the row after the last.
     outputs : tuple, array or None
-        With ``keep_rows``: ``(filtered, predicted or None, increments or
-        None)``, each with a leading (n_rows,) axis. Otherwise the increments
-        (each row's log normalizer) or None.
+        With ``keep_rows``: ``(filtered, predicted, increments or None)``,
+        each with a leading (n_rows,) axis. Otherwise the increments (each
+        row's log normalizer) or None.
     """
 
     def step(carry: tuple[jax.Array, jax.Array], args: tuple[Any, Any]) -> Any:
@@ -1365,11 +1366,7 @@ def _filter_scan(
         filtered, increment = _condition_on(predicted, ll)
         out: Any
         if keep_rows:
-            out = (
-                filtered,
-                predicted if keep_predictive else None,
-                increment if keep_increments else None,
-            )
+            out = (filtered, predicted, increment if keep_increments else None)
         else:
             out = increment if keep_increments else None
         return (total + increment, operator.forward(filtered, weight)), out
@@ -1777,7 +1774,6 @@ def _filter_impl(
         None,
         _StationaryTransition(transition_matrix),
         keep_rows=True,
-        keep_predictive=True,
         keep_increments=True,
     )
 
@@ -3997,7 +3993,6 @@ def _filter_covariate_dependent_impl(
             discrete_transition_matrix.shape[-1],
         ),
         keep_rows=True,
-        keep_predictive=True,
         keep_increments=True,
     )
 
