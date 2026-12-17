@@ -50,6 +50,23 @@ def _promotion_model(rng, n_rows):
     return jnp.asarray(transition), state_ind, discrete
 
 
+def _block_scan(step, init, xs, *, reverse=False):
+    """``_scan_row_blocks`` with nothing to prepare: a scan like ``_scan_rows``."""
+    return core._scan_row_blocks(step, init, xs, lambda block: block, reverse=reverse)
+
+
+BLOCK = core._SMOOTHER_BLOCK_ROWS
+# Both row scans settle the carry's dtypes before their first step. Row
+# counts: none, fewer than one trip of either, whole trips of the row scan,
+# leftover rows, and a short block before a full one.
+both_scans = pytest.mark.parametrize(
+    "scan", [core._scan_rows, _block_scan], ids=["rows", "blocks"]
+)
+settle_row_counts = pytest.mark.parametrize(
+    "n_rows", [0, 1, 8, 9, BLOCK + 9], ids=lambda n: f"{n}-rows"
+)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize(
     "n_rows", [1, 7, 8, 9, 15, 16, 17, 31], ids=lambda n: f"{n}-rows"
@@ -94,9 +111,10 @@ def _lagging_step(carry, row):
     return (total + state.sum(), 0.5 * state + row), (state, total)
 
 
+@both_scans
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
-def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
+@settle_row_counts
+def test_carry_leaves_that_promote_each_other_settle(scan, n_rows, reverse, x64):
     """Every carry leaf, and an output that returns the carry, takes the settled dtype.
 
     A float32 state for float64 rows, and a total that starts as a Python
@@ -112,7 +130,7 @@ def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
         reverse=reverse,
         unroll=core._HMM_SCAN_UNROLL,
     )
-    actual = core._scan_rows(_lagging_step, init, values, reverse=reverse)
+    actual = scan(_lagging_step, init, values, reverse=reverse)
 
     _assert_leaves_match(actual, expected, dtype=jnp.float64, rtol=1e-12)
 
@@ -125,8 +143,9 @@ def _weak_pair_step(carry, row):
     return (carry[0] + 1.0, carry[0] + carry[1] + row), carry[1]
 
 
+@both_scans
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
+@settle_row_counts
 @pytest.mark.parametrize(
     ("step", "init"),
     [
@@ -139,7 +158,7 @@ def _weak_pair_step(carry, row):
     ],
 )
 def test_weakly_typed_carries_keep_the_types_of_lax_scan(
-    step, init, n_rows, reverse, x64
+    scan, step, init, n_rows, reverse, x64
 ):
     """A carry leaf that is a Python number or a weakly typed array stays weak,
     as in ``lax.scan``: float32 rows then give float32 outputs, with no rows,
@@ -148,7 +167,7 @@ def test_weakly_typed_carries_keep_the_types_of_lax_scan(
         np.random.default_rng(0).normal(size=(n_rows, N_BINS)), jnp.float32
     )
     expected = jax.lax.scan(step, init(), values, reverse=reverse)
-    actual = core._scan_rows(step, init(), values, reverse=reverse)
+    actual = scan(step, init(), values, reverse=reverse)
 
     for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         assert (a.dtype, a.weak_type) == (e.dtype, e.weak_type)
@@ -403,7 +422,6 @@ def test_leftover_rows_do_not_copy_the_outputs(workspace):
     assert extra < 0.25 * posterior_bytes, f"{extra / posterior_bytes:.2f} posteriors"
 
 
-BLOCK = core._SMOOTHER_BLOCK_ROWS
 BLOCK_SIZES = [1, 7, BLOCK - 1, BLOCK, BLOCK + 1, BLOCK + 9, 2 * BLOCK, 2 * BLOCK + 77]
 
 
@@ -461,33 +479,6 @@ def test_block_scan_matches_lax_scan_in_64_bit_mode(n_rows, reverse, x64):
 
     for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         assert a.dtype == e.dtype
-        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
-
-
-@pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize(
-    "n_rows", [1, 8, BLOCK - 1, BLOCK, BLOCK + 9], ids=lambda n: f"{n}-rows"
-)
-def test_block_scan_init_takes_the_dtype_of_the_carry(n_rows, reverse, x64):
-    """A float32 start for a float64 carry, below and above one block of rows."""
-    values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
-    init = jnp.ones(N_BINS, jnp.float32)
-
-    def step(state, row):
-        state = 0.5 * state + row
-        return state, state.sum()
-
-    expected = jax.lax.scan(
-        step,
-        init.astype(jnp.float64),
-        values,
-        reverse=reverse,
-        unroll=core._HMM_SCAN_UNROLL,
-    )
-    actual = core._scan_row_blocks(step, init, values, lambda x: x, reverse=reverse)
-
-    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
-        assert a.dtype == jnp.float64
         np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=1e-12, atol=0)
 
 

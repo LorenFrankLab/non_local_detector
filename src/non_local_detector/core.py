@@ -674,6 +674,63 @@ def _scan_length(xs: Any) -> int:
     return n_rows
 
 
+def _settle_carry(
+    one_step: Callable[[Any, Any], tuple[Any, Any]], init: Any, xs: Any
+) -> tuple[Any, Any]:
+    """Cast a scan's starting carry to the types its step returns.
+
+    A carry leaf can take its dtype from another leaf of the incoming carry
+    (the filter's evidence follows its predicted row), so one cast can
+    change what the step returns. Each pass promotes a leaf or ends; a
+    leaf's dtype only widens, so a few passes per leaf settle it. A leaf
+    already of its type, weak or not, is kept as given, as ``lax.scan``
+    keeps it (a weakly typed carry leaf promotes differently); one that is
+    promoted is cast from ``init``, so it is rounded only to its final dtype.
+
+    Parameters
+    ----------
+    one_step : callable
+        ``one_step(carry, xs) -> (carry, output)``: the scan's step on one
+        row of the types of ``xs``'s rows. Evaluated abstractly only, so it
+        adds nothing to the program.
+    init : pytree
+        The scan's starting carry.
+    xs : pytree of arrays
+        The scan's inputs, each with a leading row axis (of any length).
+
+    Returns
+    -------
+    carry : pytree
+        ``init`` with each leaf cast to the type the step returns for it.
+    output_type : pytree of jax.ShapeDtypeStruct
+        Type of one step's output from that carry.
+    """
+
+    def kind(leaf: Any) -> tuple[Any, bool]:
+        aval = jax.typeof(leaf)
+        return aval.dtype, aval.weak_type
+
+    init_leaves, init_structure = jax.tree.flatten(init)
+    init_kinds = [kind(leaf) for leaf in init_leaves]
+    carry = init
+    for _ in range(4 * len(init_leaves) + 1):
+        carry_type, output_type = jax.eval_shape(one_step, carry, xs)
+        wanted = [(t.dtype, t.weak_type) for t in jax.tree.leaves(carry_type)]
+        given = [kind(leaf) for leaf in jax.tree.leaves(carry)]
+        carry = jax.tree.unflatten(
+            init_structure,
+            [
+                leaf if have == want else jnp.asarray(leaf, want[0])
+                for leaf, have, want in zip(
+                    init_leaves, init_kinds, wanted, strict=True
+                )
+            ],
+        )
+        if given == wanted:
+            break
+    return carry, output_type
+
+
 def _scan_rows(
     step: Callable[[Any, Any], tuple[Any, Any]],
     init: Any,
@@ -719,42 +776,13 @@ def _scan_rows(
     unroll = _HMM_SCAN_UNROLL
     n_rows = _scan_length(xs)
 
-    # A carry leaf can take its dtype from another leaf of the incoming carry
-    # (the filter's evidence follows its predicted row), so one cast can
-    # change what the step returns. Each pass promotes a leaf or ends; a
-    # leaf's dtype only widens, so a few passes per leaf settle it. A leaf
-    # already of its type, weak or not, is kept as given, as ``lax.scan``
-    # keeps it (a weakly typed carry leaf promotes differently); one that is
-    # promoted is cast from ``init``, so it is rounded only to its final dtype.
-    def kind(leaf: Any) -> tuple[Any, bool]:
-        aval = jax.typeof(leaf)
-        return aval.dtype, aval.weak_type
-
     def one_step(carry: Any, rows: Any) -> tuple[Any, Any]:
         # On a row of the right types, not a row of ``xs``: there need be none.
         return step(
             carry, jax.tree.map(lambda x: jnp.zeros(x.shape[1:], x.dtype), rows)
         )
 
-    init_leaves, init_structure = jax.tree.flatten(init)
-    init_kinds = [kind(leaf) for leaf in init_leaves]
-    carry = init
-    for _ in range(4 * len(init_leaves) + 1):
-        # Abstractly, so that the step adds nothing to the program.
-        carry_type, output_type = jax.eval_shape(one_step, carry, xs)
-        wanted = [(t.dtype, t.weak_type) for t in jax.tree.leaves(carry_type)]
-        given = [kind(leaf) for leaf in jax.tree.leaves(carry)]
-        carry = jax.tree.unflatten(
-            init_structure,
-            [
-                leaf if have == want else jnp.asarray(leaf, want[0])
-                for leaf, have, want in zip(
-                    init_leaves, init_kinds, wanted, strict=True
-                )
-            ],
-        )
-        if given == wanted:
-            break
+    carry, output_type = _settle_carry(one_step, init, xs)
     n_trips, n_leftover = divmod(n_rows, unroll)
     if n_leftover == 0 or n_trips == 0:
         return jax.lax.scan(step, carry, xs, reverse=reverse, unroll=unroll)
@@ -848,8 +876,8 @@ def _scan_row_blocks(
         ``step(carry, row) -> (carry, output)``, as for ``lax.scan``; ``row``
         is one row of what ``prepare`` returns.
     init : pytree
-        Initial carry. Its leaves take the dtypes of the carry ``step``
-        returns.
+        Initial carry, settled to the types ``step`` returns as in
+        :func:`_scan_rows`.
     xs : pytree of arrays, each with a leading (n_rows,) axis
         Per-row inputs; ``None`` leaves are passed through.
     prepare : callable
@@ -875,28 +903,24 @@ def _scan_row_blocks(
     ) -> tuple[Any, Any]:
         return jax.lax.scan(step, carry, prepare(block), reverse=reverse, unroll=unroll)
 
-    if n_rows == 0:
-        return scan_block(init, xs)
+    def one_step(carry: Any, rows: Any) -> tuple[Any, Any]:
+        # On a prepared block of one row of the right types: ``xs`` need
+        # have none.
+        block = jax.tree.map(lambda x: jnp.zeros((1, *x.shape[1:]), x.dtype), rows)
+        return step(carry, jax.tree.map(lambda x: x[0], prepare(block)))
 
-    tree_map = jax.tree_util.tree_map
-    carry_type, output_type = jax.eval_shape(
-        lambda carry, xs: step(
-            carry,
-            tree_map(lambda x: x[0], prepare(tree_map(lambda x: x[:1], xs))),
-        ),
-        init,
-        xs,
-    )
-    carry = tree_map(lambda c, t: jnp.asarray(c, t.dtype), init, carry_type)
+    carry, output_type = _settle_carry(one_step, init, xs)
     if n_blocks == 0:
         return scan_block(carry, xs)
-    outputs = tree_map(lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type)
+    outputs = jax.tree.map(
+        lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type
+    )
 
     def run_block(
         carry: Any, outputs: Any, start: Any, n: int, unroll: int = _HMM_SCAN_UNROLL
     ) -> tuple[Any, Any]:
         """Step through rows ``start`` to ``start + n`` and store their outputs."""
-        block = tree_map(
+        block = jax.tree.map(
             lambda x: jax.lax.dynamic_slice(
                 x,
                 (start, *([0] * (x.ndim - 1))),
@@ -906,7 +930,7 @@ def _scan_row_blocks(
             xs,
         )
         carry, rows = scan_block(carry, block, unroll)
-        outputs = tree_map(
+        outputs = jax.tree.map(
             lambda out, rows: jax.lax.dynamic_update_slice(
                 out,
                 rows,
