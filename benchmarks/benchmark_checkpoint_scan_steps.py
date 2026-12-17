@@ -121,6 +121,8 @@ def main():
     initial = jnp.full(n_bins, 1 / n_bins, dtype=jnp.float32)
     evidence = jnp.zeros((), jnp.float32)
 
+    # The replayed forward pass: the filtered and predicted rows the
+    # smoother reads.
     def forward():
         return _forward_chunk(
             initial,
@@ -129,18 +131,20 @@ def main():
             None,
             operator,
             keep_rows=True,
-            keep_predictive=False,
+            keep_predictive=True,
         )
 
-    filtered = jax.block_until_ready(forward())[1][0]
+    (_, predicted_next), (filtered, predicted, _) = jax.block_until_ready(forward())
     row_ids = jnp.arange(rows)
 
     def backward():
         return _backward_chunk(
             filtered,
+            predicted,
             None,
             operator,
             filtered[-1],
+            predicted_next,
             row_ids,
             rows,
             pair_statistics=args.pair_statistics,
@@ -168,7 +172,7 @@ def main():
                 None,
                 operator,
                 keep_rows=True,
-                keep_predictive=False,
+                keep_predictive=True,
             ),
         ),
         (
@@ -176,9 +180,11 @@ def main():
             backward,
             _backward_chunk.lower(
                 filtered,
+                predicted,
                 None,
                 operator,
                 filtered[-1],
+                predicted_next,
                 row_ids,
                 rows,
                 pair_statistics=args.pair_statistics,
