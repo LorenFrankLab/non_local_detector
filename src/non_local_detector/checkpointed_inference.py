@@ -547,15 +547,16 @@ def checkpointed_forward_backward(
     and returns them, for attributes that depend on it.
 
     The forward pass keeps chunks' rows for the replay, which uses them
-    instead of recomputing. When the outputs need only filtered rows (no
-    likelihood or predictive output), the filtered rows are kept, so a kept
+    instead of recomputing. Unless the likelihood is an output, the filtered
+    and predicted rows are kept (``2 * n_bins`` values per row), so a kept
     chunk skips both its second likelihood evaluation and its replayed forward
-    pass; otherwise the prepared likelihood is kept. Either costs ``n_bins``
-    values per row. Each chunk's rows go on the device while they fit the
-    remaining ``device_cache_bytes``, then in host memory while they fit the
-    remaining ``replay_cache_bytes``; otherwise they are recomputed. Each
-    chunk's likelihood rows are placed before its filtered rows, so when the
-    budgets run out the last chunks keep neither. ``replay_cache_bytes=0``
+    pass; with the likelihood output, the prepared likelihood is kept
+    (``n_bins`` values per row) and the forward pass is replayed from it. Each
+    chunk's rows go on the device while they fit the remaining
+    ``device_cache_bytes``, then in host memory while they fit the remaining
+    ``replay_cache_bytes``; otherwise they are recomputed. Each chunk's
+    likelihood rows are placed before its filtered and predicted rows, so
+    when the budgets run out the last chunks keep neither. ``replay_cache_bytes=0``
     keeps no rows anywhere, whatever ``device_cache_bytes`` is, and by default
     (0) every chunk is filtered and evaluated twice.
 
@@ -1056,14 +1057,9 @@ def checkpointed_forward_backward(
             folder = Path(folder_name)
             predicted, evidence = jnp.asarray(initial), jnp.asarray(0, dtype=dtype)
 
-            # The filtered and predicted rows suffice unless an output needs
-            # the likelihood or the predictive rows, which only a replayed
-            # forward pass gives.
-            cache_rows = not outputs & {
-                "log_likelihood",
-                "predictive_posterior",
-                "predictive_state_probabilities",
-            }
+            # The filtered and predicted rows serve every output but the
+            # likelihood, which the replay evaluates again.
+            cache_rows = "log_likelihood" not in outputs
             cached_rows: dict[int, _ChunkRows] = {}
             # Prepared likelihood rows: the caller's, kept across calls, or
             # this pass's, kept for its replay when an output needs them.
@@ -1206,11 +1202,12 @@ def checkpointed_forward_backward(
                 marginal_log_likelihood=marginal,
             )
             next_smoothed = jnp.asarray(initial)
-            # A chunk's last row is divided by the predicted distribution of
-            # the row after it: the filter's final prediction for the last
-            # chunk (unread, as the recording's last row is its own smoothed
-            # row), then the first predicted row of the chunk after, which
-            # the smoother carries back.
+            # The smoother divides the smoothed row after a chunk's last row by
+            # that row's prediction: for the last chunk, the filter's final
+            # prediction (unread, as the recording's last row is its own
+            # smoothed row); for the others, the first predicted row of the
+            # chunk after (its checkpointed prediction), which the smoother
+            # carries back.
             next_predicted = predicted
             # Outputs are emitted after the next chunk is dispatched; each chunk's
             # checksum is verified before its outputs are emitted.
@@ -1227,9 +1224,9 @@ def checkpointed_forward_backward(
                     None if weights is None else jnp.asarray(weights[start:stop])
                 )
                 if start in cached_rows:
-                    # No output needs the likelihood or predictive rows here.
+                    # No output needs the likelihood rows here.
                     filtered, predicted_rows = map(jnp.asarray, cached_rows.pop(start))
-                    values = predictive = None
+                    values = None
                     checksum = expected_checksum
                 else:
                     if start in likelihood_rows:
@@ -1249,7 +1246,6 @@ def checkpointed_forward_backward(
                         transition_operator,
                         keep_rows=True,
                     )
-                    predictive = predicted_rows
                 if stop == n_time:
                     next_smoothed = filtered[-1]
                 (next_smoothed, next_predicted), smoothed = _backward_chunk(
@@ -1282,7 +1278,7 @@ def checkpointed_forward_backward(
                         if name == "log_likelihood"
                         else filtered
                         if name.startswith("causal")
-                        else predictive
+                        else predicted_rows
                         if name.startswith("predictive")
                         else smoothed
                     )
@@ -1297,7 +1293,7 @@ def checkpointed_forward_backward(
                     chunk_outputs[name] = value
                 # Only the requested outputs and the first row's smoothed and
                 # predicted carry survive the next iteration.
-                del values, filtered, predictive, predicted_rows, smoothed
+                del values, filtered, predicted_rows, smoothed
                 del chunk_weights, prior
                 if pending is not None:
                     emit_chunk(*pending)
