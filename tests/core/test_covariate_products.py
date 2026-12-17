@@ -33,7 +33,7 @@ def test_products_match_the_dense_transition(n_states, permuted):
     )
 
     forward = _covariate_forward_product(jnp.asarray(vector), *args)
-    backward, per_state = _covariate_backward_product(jnp.asarray(vector), *args)
+    backward, per_target = _covariate_backward_product(jnp.asarray(vector), *args)
 
     np.testing.assert_allclose(np.asarray(forward), vector @ dense, rtol=1e-5)
     np.testing.assert_allclose(np.asarray(backward), dense @ vector, rtol=1e-5)
@@ -42,4 +42,4 @@ def test_products_match_the_dense_transition(n_states, permuted):
         [continuous @ (vector * (state_ind == state)) for state in range(n_states)],
         axis=1,
     )
-    np.testing.assert_allclose(np.asarray(per_state), into_state, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(per_target), into_state, rtol=1e-5)

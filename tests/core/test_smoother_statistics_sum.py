@@ -56,14 +56,20 @@ def _operators(continuous, discrete_row, state_ind, n_time):
     }
 
 
-def _statistics(operator, weights, filtered):
-    n_time = filtered.shape[0]
+def _statistics(operator, weights, filtered, following=None):
+    """The smoother's rows and statistics; with ``following``, the rows are
+    not the last, and ``following`` is the smoothed row after them."""
+    n_rows = filtered.shape[0]
+    if following is None:
+        following, n_time = filtered[-1], n_rows
+    else:
+        n_time = n_rows + 1
     _, (smoothed, pairs) = _smoother(
         jnp.asarray(filtered),
-        weights,
+        None if weights is None else weights[:n_rows],
         operator,
-        jnp.asarray(filtered[-1]),
-        jnp.arange(n_time),
+        jnp.asarray(following),
+        jnp.arange(n_rows),
         n_time,
         pair_statistics=True,
     )
@@ -173,16 +179,8 @@ def test_statistics_stay_finite_when_their_sum_overflows(name):
     )
     following = np.float32(np.finfo(np.float32).max) * predicted
 
-    _, (smoothed, pairs) = _smoother(
-        jnp.asarray(filtered),
-        None if weights is None else weights[:1],
-        operator,
-        jnp.asarray(following),
-        jnp.arange(1),
-        2,
-        pair_statistics=True,
-    )
+    smoothed, pairs = _statistics(operator, weights, filtered, following)
 
-    assert np.all(np.isfinite(np.asarray(smoothed)))
-    assert np.all(np.isfinite(np.asarray(pairs)))
-    np.testing.assert_allclose(np.asarray(pairs, np.float64).sum(), 1.0, rtol=1e-6)
+    assert np.all(np.isfinite(smoothed))
+    assert np.all(np.isfinite(pairs))
+    np.testing.assert_allclose(pairs.sum(), 1.0, rtol=1e-6)

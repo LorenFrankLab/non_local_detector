@@ -94,10 +94,13 @@ def test_dense_pair_terms_match_a_float64_sum_in_either_form(
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
     operator = OPERATORS[name]()
     rng = np.random.default_rng(4)
-    weight = jnp.asarray(rng.random((2, 2), dtype=np.float32))
     values = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
     filtered = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
-    weight = weight if name == "covariate" else None
+    weight = (
+        jnp.asarray(rng.random((2, 2), dtype=np.float32))
+        if name == "covariate"
+        else None
+    )
 
     backward, pairs = operator.backward_and_pairs(values, filtered, weight)
 
