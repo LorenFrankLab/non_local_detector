@@ -1849,7 +1849,7 @@ class _SpikeBatch(NamedTuple):
     # (n_electrodes, n_channels) float32 median mark of each electrode's
     # spikes, the E-step's centring point
     pivot: jax.Array
-    # () int32 number of blocks holding spikes, at least half of n_blocks
+    # () int32 number of blocks holding spikes
     n_filled: jax.Array
 
 
@@ -2252,10 +2252,11 @@ def _filled_block_loop(
 ) -> tuple[Any, Any]:
     """Run ``step`` over blocks ``0, ..., n_filled - 1`` of ``n_blocks``, in order.
 
-    The first ``n_blocks // 2`` blocks, which hold spikes in every batch
-    (``_SpikeBatch.n_filled``), run in a loop of fixed length; only the rest
-    run in a loop of ``n_filled``'s length, whose steps cost an accelerator
-    a host round trip each.
+    The loop has ``n_filled``'s length, so batches of one shape share a
+    compiled loop whatever number of their blocks hold spikes. (Running
+    the first ``n_blocks // 2`` blocks, which hold spikes in a batch of the
+    default size, in a loop of fixed length did not change an RS58 fit's
+    time on an A100.)
 
     Parameters
     ----------
@@ -2265,7 +2266,7 @@ def _filled_block_loop(
     n_blocks : int
         Number of blocks.
     n_filled : jax.Array, shape ()
-        int32 number of leading blocks to run, at least ``n_blocks // 2``.
+        int32 number of leading blocks to run.
     accumulated : pytree
         Initial sums.
 
@@ -2290,9 +2291,10 @@ def _filled_block_loop(
             sums,
         )
 
-    half = n_blocks // 2
-    carry = jax.lax.fori_loop(0, half, body, (outputs, accumulated))
-    return cast(tuple[Any, Any], jax.lax.fori_loop(half, n_filled, body, carry))
+    return cast(
+        tuple[Any, Any],
+        jax.lax.fori_loop(0, n_filled, body, (outputs, accumulated)),
+    )
 
 
 def _batch_columns(
@@ -2577,8 +2579,8 @@ def _support_block_moments(
     mass : jax.Array, shape (n_components,)
         float64 sums of the weighted responsibilities over the spikes.
     n_filled : jax.Array, shape ()
-        int32 number of leading blocks holding spikes, at least
-        ``n_blocks // 2``; the sums skip the others, which add nothing.
+        int32 number of leading blocks holding spikes; the sums skip the
+        others, which add nothing.
 
     Returns
     -------
@@ -3521,6 +3523,33 @@ def _count_layout(
     )
 
 
+@partial(jax.jit, static_argnames=("n_blocks",))
+def _blocks_padded_to(
+    spikes: _SpikeBatch, layout: _CountLayout | None, n_blocks: int
+) -> tuple[_SpikeBatch, _CountLayout | None]:
+    """Return a one-electrode batch and its count layout with zero blocks up to ``n_blocks``.
+
+    Call inside ``_float64_context()``: the layout is float64. The E-step
+    skips the blocks past ``spikes.n_filled`` (``_filled_block_loop``), so
+    their values are never read.
+    """
+
+    def padded(values: jax.Array) -> jax.Array:
+        extra = n_blocks - values.shape[0]
+        return jnp.pad(values, ((0, extra), *[(0, 0)] * (values.ndim - 1)))
+
+    spikes = spikes._replace(
+        marks=padded(spikes.marks),
+        cells_left=padded(spikes.cells_left),
+        cells_right=padded(spikes.cells_right),
+        left_share=padded(spikes.left_share),
+        right_share=padded(spikes.right_share),
+        log_background=padded(spikes.log_background),
+        block_electrode=padded(spikes.block_electrode),
+    )
+    return spikes, None if layout is None else jax.tree.map(padded, layout)
+
+
 def _add_block_counts(
     sums: tuple[jax.Array, jax.Array],
     resp_left: jax.Array,
@@ -4160,6 +4189,9 @@ class _EMRun:
         # them with their initial fits, which ``start`` consumes.
         self.collected = collected
         self.initial: list[_InitialFit] = []
+        # E-step blocks of each electrode whose spikes fill more than one,
+        # shared by the runs (``_fit_initial_mixtures``)
+        self.training_blocks: int
         self._init_kwargs = init_kwargs
         self._support = support
         self._support_position = support_position
@@ -4742,13 +4774,9 @@ class _EMRun:
                         "full_rank": electrode_full_rank,
                         "tail_df": batch.tail_df,
                     }
+                    spikes, layout = self._training_blocks(fit_idx)
                     output: tuple[Any, ...] = _electrode_e_step(
-                        self._spikes[fit_idx],
-                        *inputs,
-                        self._count_layouts[fit_idx]
-                        if self._device_statistics
-                        else None,
-                        **options,
+                        spikes, *inputs, layout, **options
                     )
                     if self._device_statistics:
                         # The responsibilities never leave the device.
@@ -4773,6 +4801,25 @@ class _EMRun:
             log_likelihoods,
             expected,
             self.prepared.coefficient_penalty(self.coefficients),
+        )
+
+    def _training_blocks(self, fit_idx: int) -> tuple[_SpikeBatch, _CountLayout | None]:
+        """Return an electrode's E-step spikes and count layout, in the runs' shared blocks.
+
+        An electrode whose spikes fill more than one block gets zero blocks
+        up to the runs' ``training_blocks`` for the call, which skips them
+        (``_filled_block_loop``), so the training E-steps of every such
+        electrode share one compiled call; its spikes stay on the device in
+        its own blocks.
+        """
+        spikes = self._spikes[fit_idx]
+        layout = self._count_layouts[fit_idx] if self._device_statistics else None
+        n_blocks, block = spikes.marks.shape[:2]
+        if block < _E_STEP_BLOCK or n_blocks == self.training_blocks:
+            return spikes, layout
+        return cast(
+            tuple[_SpikeBatch, _CountLayout | None],
+            _blocks_padded_to(spikes, layout, self.training_blocks),
         )
 
     def _host_responsibilities(
@@ -5036,7 +5083,9 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     The fits (and each electrode's iteration-0 statistics) are independent,
     and each run's would be bounded by its slowest electrode's, so pooling
     every run's electrodes overlaps the runs. Each run then holds its
-    electrodes' fits (``initial``) in place of the spikes it collected.
+    electrodes' fits (``initial``) in place of the spikes it collected, and
+    the runs' shared ``training_blocks``: the E-step blocks of the runs'
+    largest electrode, rounded up to a power of two.
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
     initial = _map_in_threads(
@@ -5044,11 +5093,13 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         [run for run, _ in tasks],
         [entry for _, entry in tasks],
     )
+    largest = max((len(fit.marks_whitened) for fit in initial), default=0)
     first = 0
     for run in runs:
         run.initial = initial[first : first + len(run.collected)]
         first += len(run.collected)
         run.collected = []
+        run.training_blocks = padded_repair_count(-(-largest // _E_STEP_BLOCK))
 
 
 def _choose_em_iterations(

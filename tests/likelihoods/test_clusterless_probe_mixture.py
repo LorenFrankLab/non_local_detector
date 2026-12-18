@@ -3615,13 +3615,14 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
 
 
 def _fit_full_support_electrodes(
-    channels, *, measured_noise, covariance_rank, **options
+    channels, *, measured_noise, covariance_rank, spike_counts=None, **options
 ):
     """Fit Gaussian components spanning every channel of electrodes of ``channels``.
 
     One simulated shank per entry, without contact positions, so every
     component spans its electrode's channels; with ``measured_noise``, the
-    marks are whitened by a measured noise covariance.
+    marks are whitened by a measured noise covariance. ``spike_counts``
+    keeps each electrode's first spikes only, all where None.
     """
     recordings = [
         _make_dense_probe_recording(
@@ -3629,6 +3630,7 @@ def _fit_full_support_electrodes(
         )
         for n_channels in channels
     ]
+    kept = [slice(n) for n in spike_counts or [None] * len(channels)]
     settings = {
         "noise_covariances": [
             np.eye(n) * 25.0 if measured_noise else None for n in channels
@@ -3647,8 +3649,11 @@ def _fit_full_support_electrodes(
         return fit_clusterless_probe_mixture_encoding_model(
             recordings[0]["position_time"],
             recordings[0]["position"],
-            [t for rec in recordings for t in rec["spike_times"]],
-            [m for rec in recordings for m in rec["spike_waveform_features"]],
+            [rec["spike_times"][0][k] for rec, k in zip(recordings, kept, strict=True)],
+            [
+                rec["spike_waveform_features"][0][k]
+                for rec, k in zip(recordings, kept, strict=True)
+            ],
             recordings[0]["environment"],
             **settings,
         )
@@ -3737,6 +3742,62 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
         shared["log_rate_maps"], separate["log_rate_maps"], strict=True
     ):
         np.testing.assert_allclose(padded, own, rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "device_statistics", [False, True], ids=["host M-step", "device M-step"]
+)
+def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_call(
+    device_statistics, monkeypatch, em_runs
+):
+    """Electrodes whose spikes fill different numbers of E-step blocks (here
+    blocks of 64 spikes: 4 to 16 on the device in the runs) are scored
+    in the runs' largest count, so every training E-step of the fit, the
+    inner-validation runs' included, is one compiled call; the spikes stay
+    on the device in their own blocks. The blocks past an electrode's own
+    are not scored, so the fit is the one with each electrode's own block
+    count, exactly."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    monkeypatch.setattr(
+        cpm, "_spikes_on_accelerator", lambda batches: device_statistics
+    )
+    options = {
+        "measured_noise": True,
+        "covariance_rank": None,
+        "spike_counts": (None, 250),
+        "em_validation_blocks": 2,
+    }
+    cpm._electrode_e_step.clear_cache()
+    shared = _fit_full_support_electrodes((8, 7), **options)
+    assert cpm._electrode_e_step._cache_size() == 1
+    assert {em_run.training_blocks for em_run in em_runs} == {16}
+    own_counts = {
+        spikes.marks.shape[0] for em_run in em_runs for spikes in em_run._spikes
+    }
+    assert own_counts == {4, 8, 16}
+
+    # Each electrode in its own block count, as before they were shared.
+    monkeypatch.setattr(
+        cpm, "_blocks_padded_to", lambda spikes, layout, n_blocks: (spikes, layout)
+    )
+    cpm._electrode_e_step.clear_cache()
+    own = _fit_full_support_electrodes((8, 7), **options)
+    assert cpm._electrode_e_step._cache_size() > 1
+
+    for trace in ("train_log_likelihood", "validation_log_likelihood"):
+        np.testing.assert_allclose(
+            shared["em_diagnostics"][trace], own["em_diagnostics"][trace], rtol=1e-12
+        )
+    for padded, unpadded in zip(
+        shared["mark_mixtures"], own["mark_mixtures"], strict=True
+    ):
+        _assert_mixtures_match(padded, unpadded)
+    for padded, unpadded in zip(
+        shared["log_rate_maps"], own["log_rate_maps"], strict=True
+    ):
+        np.testing.assert_allclose(padded, unpadded, rtol=1e-12)
 
 
 class TestNestedLimitAndJointEM:
