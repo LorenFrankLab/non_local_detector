@@ -179,6 +179,49 @@ def as_array(array: ArrayLike) -> np.ndarray | jax.Array:
     return array if isinstance(array, jax.Array) else np.asarray(array)
 
 
+def host_floating(x: ArrayLike) -> np.ndarray:
+    """``x`` as a host NumPy array, with integer or boolean values as floats.
+
+    Integers and booleans become float64 on the host, then JAX's canonical
+    dtype (float32 unless 64-bit mode is on), so int64 values beyond int32 are
+    not wrapped as they would be by uploading them first. Floating inputs keep
+    their dtype, canonicalized.
+
+    A fit that validates, selects and pads its rows on such an array compiles
+    nothing for a new row count; the device sees only the padded upload.
+
+    Parameters
+    ----------
+    x : array_like
+        The values; not a NumPy masked array.
+
+    Returns
+    -------
+    x : np.ndarray
+        In a floating dtype; ``x`` itself when it is already one.
+
+    Raises
+    ------
+    ValidationError
+        If ``x`` is a NumPy masked array: converting it would drop the mask
+        and fit the masked values.
+    """
+    if isinstance(x, np.ma.MaskedArray):
+        msg = "numpy masked arrays are not supported"
+        raise ValidationError(
+            msg,
+            expected="a plain array with no masked entries",
+            got=f"a numpy masked array with {np.count_nonzero(x.mask)} masked entries",
+            hint="Remove the masked rows (and their weights), or fill them with "
+            "values to fit, before fitting",
+            example="    X = X.filled(fill_value)",
+        )
+    x = np.asarray(x)
+    is_integer = np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_
+    dtype = np.float64 if is_integer else x.dtype
+    return x.astype(jax.dtypes.canonicalize_dtype(dtype), copy=False)
+
+
 def as_arrays(arrays: Sequence[ArrayLike]) -> list[np.ndarray | jax.Array]:
     """Apply ``as_array`` to each array of a per-neuron or per-electrode sequence.
 

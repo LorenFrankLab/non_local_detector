@@ -27,7 +27,7 @@ from threadpoolctl import threadpool_limits
 from non_local_detector._jax_typing import finfo
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.exceptions import NumericalWarning, ValidationError
-from non_local_detector.likelihoods.common import padded_sample_count
+from non_local_detector.likelihoods.common import host_floating, padded_sample_count
 
 # ---------------------------------------------------------------------
 # Type aliases
@@ -40,9 +40,9 @@ CovType = Literal["full", "tied", "diag", "spherical"]
 def as_floating(x: Any) -> Array:
     """``x`` as a JAX array, with integer or boolean measurements as floats.
 
-    A host input (NumPy array, list) is converted on the host as ``fit``
-    converts it (see ``_host_floating``), before upload: uploading an int64
-    array first would wrap values beyond int32 when 64-bit mode is off.
+    A host input (NumPy array, list) is converted as ``fit`` converts it (see
+    ``host_floating``) and then uploaded; a JAX array of integers or booleans
+    gets the same floating dtype.
 
     Raises
     ------
@@ -50,43 +50,10 @@ def as_floating(x: Any) -> Array:
         If ``x`` is a NumPy masked array.
     """
     if not isinstance(x, jax.Array):
-        x = _host_floating(x)
-    x = jnp.asarray(x)
+        return cast(Array, jax.device_put(host_floating(x)))
     if jnp.issubdtype(x.dtype, jnp.integer) or x.dtype == jnp.bool_:
-        x = x.astype(jnp.result_type(x.dtype, jnp.zeros(())))
-    return cast(Array, x)
-
-
-def _host_floating(x: Any) -> np.ndarray:
-    """``x`` as a host NumPy array in the dtype ``as_floating`` gives it.
-
-    Integers and booleans become float64 on the host, then JAX's canonical
-    dtype (float32 unless 64-bit mode is on), so int64 values beyond int32
-    are not wrapped.
-
-    ``fit`` validates, selects and pads rows on the host, where no operation
-    compiles for the input's shape; the device sees only the padded array.
-
-    Raises
-    ------
-    ValidationError
-        If ``x`` is a NumPy masked array: converting it would drop the mask
-        and fit the masked values.
-    """
-    if isinstance(x, np.ma.MaskedArray):
-        msg = "numpy masked arrays are not supported"
-        raise ValidationError(
-            msg,
-            expected="a plain array with no masked entries",
-            got=f"a numpy masked array with {np.count_nonzero(x.mask)} masked entries",
-            hint="Remove the masked rows (and their weights), or fill them with "
-            "values to fit, before fitting",
-            example="    X = X.filled(fill_value)",
-        )
-    x = np.asarray(x)
-    is_integer = np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_
-    dtype = np.float64 if is_integer else x.dtype
-    return cast(np.ndarray, x.astype(jax.dtypes.canonicalize_dtype(dtype), copy=False))
+        return x.astype(jax.dtypes.canonicalize_dtype(np.float64))
+    return x
 
 
 def _has_negative_or_nonfinite(arr: Array) -> bool:
@@ -1415,7 +1382,7 @@ class GaussianMixtureModel:
         # exactly those rows, so the guards and the fitted data agree.
         # Validation, row selection and padding run on the host, where they
         # compile nothing for a new sample count; EM sees one padded upload.
-        X = _host_floating(X)
+        X = host_floating(X)
         host_weights = None if sample_weight is None else np.asarray(sample_weight)
         keep = self._validate_fit_inputs(X, host_weights)
 

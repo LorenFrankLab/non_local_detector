@@ -52,6 +52,7 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_sum,
     environment_grid_fingerprint,
     get_position_at_time,
+    host_floating,
     log_bin_duration_evidence,
     log_nonnegative,
     own_rows,
@@ -79,7 +80,6 @@ from non_local_detector.likelihoods.gmm import (
     CovType,
     GaussianMixtureModel,
     _compute_log_det_cholesky,
-    _host_floating,
     as_floating,
     compute_precision_cholesky,
     effective_sample_count,
@@ -118,22 +118,6 @@ _ACCELERATOR_SHARED_FIT_MAX_ROWS = 2**17
 # ---------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------
-
-
-def _as_jnp(x: Any) -> jax.Array:
-    """Input as a JAX array, with integer or boolean features as floats.
-
-    Parameters
-    ----------
-    x : array-like
-        Input to convert to JAX array.
-
-    Returns
-    -------
-    jax.Array
-        JAX array version of input, in a floating dtype for integer input.
-    """
-    return as_floating(x)
 
 
 def _gmm_logp(gmm: GaussianMixtureModel, X: jax.Array | np.ndarray) -> jax.Array:
@@ -965,7 +949,7 @@ def fit_clusterless_gmm_encoding_model(
     )
     # In the fit's floating dtype, on the host: the occupancy fit and spike
     # placement both use it there.
-    position = _host_floating(position)
+    position = host_floating(position)
     # NOTE: Do NOT convert position_time to JAX! It causes float64→float32 precision loss
     # with large timestamp values (e.g., Unix timestamps), creating apparent duplicates.
     # Keep as numpy for interpolation (scipy.interpolate.interpn requires numpy anyway).
@@ -983,7 +967,7 @@ def fit_clusterless_gmm_encoding_model(
 
     # Occupancy/GPI position: linear position on a track graph. Kept on the
     # host, where the fit validates and pads it.
-    pos_for_occ = _host_floating(environment.decoding_position(position))
+    pos_for_occ = host_floating(environment.decoding_position(position))
 
     # Count the rows the GMM will actually fit on, using the array it fits: its
     # zero-weight cutoff depends on that array's dtype, so counting every
@@ -1055,7 +1039,7 @@ def fit_clusterless_gmm_encoding_model(
         # Clip to encoding window
         in_bounds = support.contains(elect_times)
         elect_times = elect_times[in_bounds]
-        elect_feats = _host_floating(elect_feats[in_bounds])
+        elect_feats = host_floating(elect_feats[in_bounds])
         # Each encoding spike, weighted by the posterior weight at its spike
         # time, sits at its interpolated position or, where its bracketing
         # samples differ in weight, at their share-weighted mean.
@@ -1098,7 +1082,7 @@ def fit_clusterless_gmm_encoding_model(
         )
 
         # Cast before joining, so a float64 placement is not copied at float64.
-        joint_samples = np.concatenate([_host_floating(enc_pos), elect_feats], axis=1)
+        joint_samples = np.concatenate([host_floating(enc_pos), elect_feats], axis=1)
         elect_sample_weight = None if weights_was_none else elect_weights
         n_joint_spikes = effective_sample_count(joint_samples, elect_sample_weight)
         n_joint_components = min(gmm_components_joint, n_joint_spikes)
@@ -1619,7 +1603,7 @@ def compute_local_log_likelihood(
     position_time = np.asarray(position_time)
     position = np.asarray(position)
     position = position if position.ndim > 1 else position[:, None]
-    working_dtype = _as_jnp(position[:0]).dtype
+    working_dtype = as_floating(position[:0]).dtype
 
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
     n_rows = rows.stop - rows.start
@@ -1813,7 +1797,7 @@ def electrode_ground_intensity(
     log_occupancy = electrode_log_occupancy(encoding_model, positions)
     return np.asarray(
         _add_gmm_expected_counts(
-            jnp.zeros(len(points), dtype=_as_jnp(points[:0]).dtype),
+            jnp.zeros(len(points), dtype=as_floating(points[:0]).dtype),
             _gmm_parameters(gpi),
             points,
             log_occupancy,
@@ -1868,7 +1852,7 @@ def electrode_spike_log_intensities(
                 np.asarray(positions), encoding_model["environment"]
             )
         )
-        dtype = _as_jnp(points[:0]).dtype
+        dtype = as_floating(points[:0]).dtype
         n_padded = padded_spike_count(n_spikes, _LOCAL_SPIKE_BLOCK)
         occupancy = encoding_model["occupancy_model"]
         return np.asarray(

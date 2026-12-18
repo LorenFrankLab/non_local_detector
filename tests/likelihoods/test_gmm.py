@@ -15,14 +15,13 @@ import pytest
 from scipy.special import logsumexp
 
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods.common import padded_sample_count
+from non_local_detector.likelihoods.common import host_floating, padded_sample_count
 from non_local_detector.likelihoods.gmm import (
     GaussianMixtureModel,
     _em_fit_checked,
     _em_fit_while_loop,
     _estimate_gaussian_covariances_tied,
     _estimate_gaussian_parameters,
-    _host_floating,
     _zero_weight_padded,
     as_floating,
     compute_precision_cholesky,
@@ -272,7 +271,7 @@ def test_fit_and_as_floating_convert_large_int64_alike(as_list):
     expected = marks.astype(np.float32)
     marks_input = marks.tolist() if as_list else marks
     with precision_mode(False):
-        np.testing.assert_array_equal(_host_floating(marks_input), expected)
+        np.testing.assert_array_equal(host_floating(marks_input), expected)
         converted = as_floating(marks_input)
         assert converted.dtype == jnp.float32
         np.testing.assert_array_equal(np.asarray(converted), expected)
