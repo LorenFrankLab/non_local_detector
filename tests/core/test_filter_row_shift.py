@@ -286,6 +286,62 @@ def test_a_bin_whose_joint_term_underflows_keeps_its_mass(precision, request):
     np.testing.assert_allclose(evidence, expected_increments.sum(), rtol=1e-5)
 
 
+def _mark_guarded_rows(monkeypatch):
+    """Replace the guarded step by one that fills its rows with -1.
+
+    A block the filter runs again then shows in its output.
+    """
+
+    def marked(predicted, ll):
+        return jnp.full_like(predicted, -1.0), jnp.zeros((), predicted.dtype)
+
+    monkeypatch.setattr(core, "_condition_on", marked)
+
+
+def test_ordinary_rows_take_the_shifted_step(monkeypatch):
+    """No block of ordinary rows is run again with the guarded step.
+
+    A row with no possible state shows that a rerun block is seen.
+    """
+    _mark_guarded_rows(monkeypatch)
+    n_rows = 2 * BLOCK + 77
+
+    filtered = _filter(*_model(n_rows))[2]
+    assert (np.asarray(filtered) >= 0).all()
+
+    filtered = _filter(*_with_impossible_row(*_model(n_rows)))[2]
+    np.testing.assert_array_equal(filtered[: n_rows % BLOCK], -1.0)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_a_normalizer_below_the_floor_reruns_its_block(precision, request, monkeypatch):
+    """A normalizer above zero but below ``tiny / eps**2`` reruns its block.
+
+    The first row's largest likelihood is in bin 0, which holds 1e-30 of the
+    prediction (1e-290 in float64), and every other bin's joint term is far
+    below that: the normalizer is a normal number under the floor. Whether a
+    term lost below it would change the result depends on whether the
+    backend keeps subnormal numbers, so the rerun itself is what is checked.
+    """
+    if precision == "float64":
+        request.getfixturevalue("x64")
+        mass, others = 1e-290, -800.0
+    else:
+        mass, others = 1e-30, -100.0
+    _mark_guarded_rows(monkeypatch)
+    transition, initial, log_likelihoods = _model(9)
+    initial = initial.astype(precision)
+    initial[0] = mass
+    initial[1:] = (1 - mass) / (N_BINS - 1)
+    log_likelihoods = log_likelihoods.astype(precision)
+    log_likelihoods[0] = others
+    log_likelihoods[0, 0] = 0.0
+
+    filtered = _filter(transition, initial, log_likelihoods)[2]
+
+    np.testing.assert_array_equal(filtered, -1.0)
+
+
 def _with_zero_prior(transition, initial, log_likelihoods):
     initial[:3] = 0.0
     initial /= initial.sum()
