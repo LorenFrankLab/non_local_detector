@@ -1474,11 +1474,14 @@ def _filter_scan(
     Each row is conditioned on its likelihood shifted by the row's largest
     log likelihood. The shifts do not depend on the recursion, so they are
     taken a block of ``_FILTER_BLOCK_ROWS`` rows at a time and the row loop
-    holds no maximum. That step is exact only while every normalizer stays
-    an ordinary number: a NaN or infinite likelihood, or a row whose
-    likelihood misses the prediction, makes one non-finite or tiny, and its
-    block is then run again with :func:`_condition_on`, which handles those
-    rows.
+    holds no maximum. The step agrees with :func:`_condition_on` to
+    rounding, not bit for bit, while every normalizer of the block is finite
+    and at least ``tiny / eps**2``; below that, terms lost to underflow could
+    matter to the normalizer. A NaN or infinite likelihood, a row with no
+    possible state, or a likelihood whose largest values fall where the
+    prediction has little or no mass gives a normalizer outside that range,
+    and the block is then run again with :func:`_condition_on` from the carry
+    it started with.
 
     Derivatives are those of :func:`_condition_on` on every row. The rerun
     replaces a block's values, not the derivatives taken through the shifted
@@ -1514,7 +1517,14 @@ def _filter_scan(
             ll, weight, shift = args
             joint = predicted * jnp.exp(ll - shift)
             norm = joint.sum()
-            filtered = joint / norm
+            # Not joint / norm: a bin whose joint term underflows can still
+            # hold a filtered probability the dtype represents, and a bin set
+            # to zero here gets no mass back from later rows. Below the floor
+            # (checked next) the block is rerun, so -log(norm) stays below
+            # -log(tiny / eps**2) and the exponential cannot overflow. Not
+            # ll - (shift + log(norm)), which rounds the sum to the scale of
+            # a large shift.
+            filtered = predicted * jnp.exp((ll - shift) - jnp.log(norm))
             increment = jnp.log(norm) + shift
             # A normalizer this far above the smallest normal number leaves
             # every term that matters to the sum a normal number too.

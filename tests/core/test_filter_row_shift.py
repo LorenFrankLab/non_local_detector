@@ -10,6 +10,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from scipy.special import logsumexp
 
 from non_local_detector import core
 
@@ -61,11 +62,37 @@ def _reference(transition, initial, log_likelihoods):
     return filtered, increments, predicted
 
 
+def _log_space_reference(transition, initial, log_likelihoods):
+    """Float64 filter in log space, in which no bin's mass underflows.
+
+    Returns
+    -------
+    filtered : np.ndarray, shape (n_rows, n_bins)
+    increments : np.ndarray, shape (n_rows,)
+        Log normalizer of each row.
+    """
+    with np.errstate(divide="ignore"):
+        log_transition = np.log(np.asarray(transition, np.float64))
+        log_predicted = np.log(np.asarray(initial, np.float64))
+    log_likelihoods = np.asarray(log_likelihoods, np.float64)
+    filtered = np.empty_like(log_likelihoods)
+    increments = np.empty(len(log_likelihoods))
+    for t, row in enumerate(log_likelihoods):
+        log_joint = log_predicted + row
+        increments[t] = logsumexp(log_joint)
+        log_filtered = log_joint - increments[t]
+        filtered[t] = np.exp(log_filtered)
+        log_predicted = logsumexp(log_filtered[:, None] + log_transition, axis=0)
+    return filtered, increments
+
+
 def _filter(transition, initial, log_likelihoods):
-    operator = core._StationaryTransition(jnp.asarray(transition, jnp.float32))
+    """The filter in the dtype of ``initial``."""
+    dtype = initial.dtype
+    operator = core._StationaryTransition(jnp.asarray(transition, dtype))
     (evidence, predicted), (filtered, _, increments) = core._filter_scan(
         jnp.asarray(initial),
-        jnp.zeros((), jnp.float32),
+        jnp.zeros((), dtype),
         jnp.asarray(log_likelihoods),
         None,
         operator,
@@ -203,11 +230,12 @@ def _with_no_overlap(transition, initial, log_likelihoods):
 )
 @pytest.mark.parametrize("n_rows", [9, 100, 2 * BLOCK + 77])
 def test_abnormal_rows_get_the_guarded_step(abnormal, n_rows):
-    """Rows the shifted step cannot handle come out as the guarded step leaves them.
+    """Rows the shifted step cannot handle are conditioned by the guarded step.
 
     Within one block the pass is the guarded pass, bit for bit. With several
-    blocks only the abnormal row's block is rerun, so the others agree with
-    the guarded pass to rounding.
+    blocks only the abnormal row's block is rerun, from the carry the shifted
+    step left it, so the pass agrees with the guarded pass to rounding, not
+    bit for bit.
     """
     transition, initial, log_likelihoods = abnormal(*_model(n_rows, seed=1))
     for actual, expected in zip(
@@ -219,6 +247,43 @@ def test_abnormal_rows_get_the_guarded_step(abnormal, n_rows):
             np.testing.assert_array_equal(actual, expected)
         else:
             np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-6)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_a_bin_whose_joint_term_underflows_keeps_its_mass(precision, request):
+    """A bin is not set to zero because its prediction times likelihood underflows.
+
+    Bin 2 starts with almost no mass and the first row disfavours it, so its
+    joint term underflows while its filtered probability, about 1e-30 (1e-300
+    in float64), does not. The normalizer, about 4e-18 (7e-218), is far above
+    the floor, so that block is not rerun. From the next block on only bin 2
+    fits the data, and with the identity transition nothing refills a bin
+    that was set to zero.
+    """
+    if precision == "float64":
+        request.getfixturevalue("x64")
+        initial = [1e-250, 1.0, 1e-300]
+        first_row, later_rows = [0.0, -500.0, -500.0], [-1000.0, -1000.0, 0.0]
+    else:
+        initial = [1e-20, 1.0, 1e-30]
+        first_row, later_rows = [0.0, -40.0, -40.0], [-200.0, -200.0, 0.0]
+    initial = np.asarray(initial, precision)
+    initial /= initial.sum()
+    n_short = 20
+    log_likelihoods = np.zeros((n_short + BLOCK, 3), precision)
+    log_likelihoods[0] = first_row
+    log_likelihoods[n_short:] = later_rows
+    transition = np.eye(3)
+
+    evidence, _, filtered, increments = _filter(transition, initial, log_likelihoods)
+
+    expected_filtered, expected_increments = _log_space_reference(
+        transition, initial, log_likelihoods
+    )
+    np.testing.assert_allclose(filtered[0], expected_filtered[0], rtol=1e-4)
+    np.testing.assert_allclose(filtered, expected_filtered, rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(increments, expected_increments, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(evidence, expected_increments.sum(), rtol=1e-5)
 
 
 def _with_zero_prior(transition, initial, log_likelihoods):
