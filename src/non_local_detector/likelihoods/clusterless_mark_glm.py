@@ -93,7 +93,6 @@ from non_local_detector.likelihoods.common import (
     own_rows,
     pad_rows,
     padded_sample_count,
-    padded_spike_count,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
@@ -1485,6 +1484,38 @@ def _local_log_rates(
     )
 
 
+# Spikes whose component log rates are computed at once for the local
+# likelihood: every chunk is padded to it, so one compiled shape serves every
+# electrode and decoded chunk of rows.
+_LOCAL_RATE_CHUNK = 16384
+
+
+def spike_log_rates_in_chunks(
+    log_rates: Callable[[np.ndarray, int], jax.Array], positions: np.ndarray
+) -> np.ndarray:
+    """Each spike's component log rates, computed in chunks of one shape.
+
+    Parameters
+    ----------
+    log_rates : callable
+        ``log_rates(positions, n_rows)``, the log rates at up to ``n_rows``
+        positions, padded to ``n_rows`` rows (``_local_log_rates``).
+    positions : np.ndarray, shape (n_spikes, n_position_dims)
+        Each spike's position.
+
+    Returns
+    -------
+    log_rates : np.ndarray, shape (n_spikes, n_components)
+    """
+    chunks = [
+        log_rates(positions[start : start + _LOCAL_RATE_CHUNK], _LOCAL_RATE_CHUNK)
+        for start in range(0, max(len(positions), 1), _LOCAL_RATE_CHUNK)
+    ]
+    # Read back once every chunk is dispatched, so the device computes while
+    # the host evaluates the next chunk's basis.
+    return np.concatenate([np.asarray(chunk) for chunk in chunks])[: len(positions)]
+
+
 def _padded_log_rates(model: _PaddedElectrode, n_components: int) -> np.ndarray:
     """Bin log rates of the components, ``-inf`` for padded components.
 
@@ -1967,6 +1998,12 @@ def predict_clusterless_mark_glm_log_likelihood(
             if model is not None:
                 expected_rate = expected_rate + _expected_rate(row_design, model)
 
+    def electrode_log_rates(electrode: int) -> Callable[[np.ndarray, int], jax.Array]:
+        model = cast(_PaddedElectrode, electrode_models[electrode])
+        return lambda at, n_rows: _local_log_rates(
+            emission_design_info, environment, at, model, n_rows
+        )
+
     def add_fitted(
         log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
     ) -> jax.Array:
@@ -1983,26 +2020,19 @@ def predict_clusterless_mark_glm_log_likelihood(
         )
         if is_local:
             # Each spike's component log rates at its position, from the
-            # electrode's rate maps (padded counts share the compiled rates).
-            spike_log_rates = []
-            for s in electrode_spikes:
-                n_padded = padded_spike_count(s.n_spikes, spike_block_size)
-                spike_log_rates.append(
-                    np.asarray(
-                        _local_log_rates(
-                            emission_design_info,
-                            environment,
-                            get_position_at_time(
-                                local_position_time,
-                                local_position,
-                                select_spike_rows(s.times, s.selection),
-                                environment,
-                            ),
-                            cast(_PaddedElectrode, electrode_models[s.electrode]),
-                            n_padded,
-                        )
-                    )[: s.n_spikes]
+            # electrode's rate maps.
+            spike_log_rates = [
+                spike_log_rates_in_chunks(
+                    electrode_log_rates(s.electrode),
+                    get_position_at_time(
+                        local_position_time,
+                        local_position,
+                        select_spike_rows(s.times, s.selection),
+                        environment,
+                    ),
                 )
+                for s in electrode_spikes
+            ]
             blocks, (block_log_rates,) = _mark_blocks(
                 spikes,
                 n_rows,
@@ -2192,7 +2222,6 @@ def electrode_spike_log_intensities(
     spikes = [(0, marks, log_background, own_rows(n_spikes, n_spikes))]
     mixtures = _stacked_mixtures([model])
     if positions is not None:
-        n_padded = padded_spike_count(n_spikes, block_size)
         blocks, (block_log_rates,) = _mark_blocks(
             spikes,
             n_spikes,
@@ -2200,15 +2229,16 @@ def electrode_spike_log_intensities(
             _LOCAL_SPIKE_BLOCK,
             per_spike=(
                 [
-                    np.asarray(
-                        _local_log_rates(
+                    spike_log_rates_in_chunks(
+                        lambda at, n_rows: _local_log_rates(
                             encoding_model["emission_design_info"],
                             encoding_model["environment"],
-                            np.asarray(positions),
+                            at,
                             model,
-                            n_padded,
-                        )
-                    )[:n_spikes]
+                            n_rows,
+                        ),
+                        np.asarray(positions),
+                    )
                 ],
             ),
         )

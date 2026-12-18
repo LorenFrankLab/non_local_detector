@@ -88,6 +88,7 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     _accelerator_turn,
     _map_in_threads,
     fit_mark_mixture,
+    spike_log_rates_in_chunks,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
@@ -6565,43 +6566,6 @@ def _add_probe_local_terms(
     )
 
 
-def _spike_log_rates(
-    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
-    environment: Environment,
-    positions: np.ndarray,
-    model: _PaddedProbeElectrode,
-    spike_block_size: int,
-) -> np.ndarray:
-    """Every padded component's log rate at each spike's position, on the host.
-
-    ``_local_log_rates`` in blocks of ``spike_block_size`` spikes, so that
-    the rates of electrodes and chunks share a few compiled shapes.
-
-    Returns
-    -------
-    log_rates : np.ndarray, shape (n_spikes, n_padded_components)
-        Float32, in Hz.
-    """
-    n_spikes = len(positions)
-    return np.concatenate(
-        [
-            np.asarray(
-                _local_log_rates(
-                    emission_design_info,
-                    environment,
-                    positions[start : start + spike_block_size],
-                    model,
-                    padded_spike_count(
-                        min(spike_block_size, n_spikes - start), spike_block_size
-                    ),
-                )
-            )[: min(spike_block_size, n_spikes - start)]
-            for start in range(0, n_spikes, spike_block_size)
-        ]
-        or [np.zeros((0, len(model.is_component)), dtype=np.float32)]
-    )
-
-
 def _add_probe_spike_terms(
     log_likelihood: jax.Array,
     spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
@@ -6629,7 +6593,8 @@ def _add_probe_spike_terms(
         Every electrode's padded terms; None for a zero-rate electrode.
     spike_log_rates : sequence of np.ndarray, each (n_spikes, n_components), or None
         For the local likelihood, each electrode's component log rates at its
-        spikes' positions (``_spike_log_rates``), in the order of ``spikes``;
+        spikes' positions (``spike_log_rates_in_chunks``), in the order of
+        ``spikes``;
         None for the non-local one.
     spike_block_size : int
         The most spikes per block.
@@ -6949,6 +6914,12 @@ def predict_clusterless_probe_mixture_log_likelihood(
             if model is not None:
                 expected_rate = expected_rate + _expected_rate(row_design, model)
 
+    def electrode_log_rates(electrode: int) -> Callable[[np.ndarray, int], jax.Array]:
+        model = cast(_PaddedProbeElectrode, electrode_models[electrode])
+        return lambda at, n_rows: _local_log_rates(
+            emission_design_info, environment, at, model, n_rows
+        )
+
     def add_fitted(
         log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
     ) -> jax.Array:
@@ -6964,17 +6935,14 @@ def predict_clusterless_probe_mixture_log_likelihood(
             electrode_models,
             spike_log_rates=(
                 [
-                    _spike_log_rates(
-                        emission_design_info,
-                        environment,
+                    spike_log_rates_in_chunks(
+                        electrode_log_rates(s.electrode),
                         get_position_at_time(
                             local_position_time,
                             local_position,
                             select_spike_rows(s.times, s.selection),
                             environment,
                         ),
-                        cast(_PaddedProbeElectrode, electrode_models[s.electrode]),
-                        spike_block_size,
                     )
                     for s in electrode_spikes
                 ]
@@ -7166,12 +7134,15 @@ def electrode_spike_log_intensities(
                 None
                 if positions is None
                 else [
-                    _spike_log_rates(
-                        encoding_model["emission_design_info"],
-                        encoding_model["environment"],
+                    spike_log_rates_in_chunks(
+                        lambda at, n_rows: _local_log_rates(
+                            encoding_model["emission_design_info"],
+                            encoding_model["environment"],
+                            at,
+                            model,
+                            n_rows,
+                        ),
                         np.asarray(positions),
-                        model,
-                        block_size,
                     )
                 ]
             ),
