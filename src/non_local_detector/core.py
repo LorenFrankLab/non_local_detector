@@ -1736,9 +1736,15 @@ def _smoother_scan(
     NaN. Its scale cancels in the normalized smoothed row and in the pair
     statistics, so if any smoothed row or pair statistic is not finite (a
     pair sums a state's bins, which can overflow where each bin's term is
-    finite) the pass is run again
-    with each step's ratio divided by the power of two that keeps it in
-    range (:func:`_ratio_exponent`).
+    finite), or any smoothed row sums to zero, the pass is run again with
+    each step's ratio divided by the power of two that keeps it in range
+    (:func:`_ratio_exponent`). A row's normalizer can overflow where each of
+    its terms is finite, and dividing by it leaves the row all zeros, which
+    are finite. Every row is checked, not only the first: the earlier rows
+    need not inherit the zeros (the row carried to the next step is a
+    separate value, which the compiler may round differently from the
+    stored one). A row that is zero for another reason is the same after
+    the rerun.
     Scaling every step instead cost a third more time per step on an A100
     (an extra reduction per step) and changed results by a float32 ulp.
 
@@ -1803,12 +1809,15 @@ def _smoother_scan(
         return first_smoothed, outputs
 
     result = scan(scaled=False)
+    finite = jnp.all(
+        jnp.stack([jnp.isfinite(x).all() for x in jax.tree.leaves(result[1])])
+    )
+    smoothed = result[1][0] if pair_statistics else result[1]
+    # Checked once after the pass rather than at each step.
     return cast(
         "tuple[jax.Array, Any]",
         jax.lax.cond(
-            jnp.all(
-                jnp.stack([jnp.isfinite(x).all() for x in jax.tree.leaves(result[1])])
-            ),
+            finite & jnp.all(smoothed.sum(axis=-1) > 0),
             lambda: result,
             lambda: scan(scaled=True),
         ),

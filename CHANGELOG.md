@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Smoothing: a time bin whose normalizer overflows is rescaled
+
+- **Fixed:** the smoother could return all-zero smoothed probabilities for a time bin, and on CPU for every time bin before it, without any error or warning. When the sum of a time bin's unnormalized smoothed row overflowed while each of its terms was finite (the ratio of the next smoothed row to its prediction near the largest float32 on the bins with mass), the row was divided by infinity to zeros, and the rescaled rerun that already handled infinite or NaN rows did not run, because zeros are finite. This reached every smoother: `smoother`, `smoother_covariate_dependent`, the chunked drivers, and the checkpointed fit and predict with every transition operator, with and without transition statistics. `core._smoother_scan` now also reruns the pass with each time bin's ratio rescaled when any smoothed row sums to zero, checked once after the pass. Where no normalizer overflows, results are unchanged (bit-identical on CPU).
+
 ### Filtering: fewer device kernels per time bin
 
 - **Changed:** `filter`, `filter_covariate_dependent`, `chunked_filter_smoother`, `chunked_filter_smoother_covariate_dependent` and the checkpointed fit and predict (and so the models' `fit` and `predict`) condition each time bin on its likelihood shifted by that time bin's largest log likelihood, and take those maxima 256 time bins at a time outside the loop over time bins. The previous step took two maxima per time bin inside the loop; on a GPU each is a kernel launch, and a filter step's time is mostly launches. This holds with dense and structured transitions alike.
