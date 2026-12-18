@@ -270,7 +270,10 @@ def test_fine_padded_spike_counts_add_at_most_a_quarter():
 
 
 @pytest.mark.slow
-def test_electrodes_with_nearby_spike_counts_share_compiled_kernels():
+def test_electrodes_share_one_compiled_pass():
+    """Electrodes with different spike and feature counts share one compiled
+    pass per path, where a kernel per electrode compiled once per padded
+    spike count and feature count."""
     rng = np.random.default_rng(22)
     env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
     position_time = np.arange(0, 30.0, 1 / 30)
@@ -278,8 +281,12 @@ def test_electrodes_with_nearby_spike_counts_share_compiled_kernels():
         (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
     )
     env = env.fit_place_grid(position, infer_track_interior=False)
-    encoding_times = [np.sort(rng.uniform(0, 30, n)) for n in (200, 210)]
-    encoding_marks = [rng.normal(0, 30, (len(t), 4)) for t in encoding_times]
+    dims = (4, 3, 4)
+    encoding_times = [np.sort(rng.uniform(0, 30, n)) for n in (200, 210, 230)]
+    encoding_marks = [
+        rng.normal(0, 30, (len(t), d))
+        for t, d in zip(encoding_times, dims, strict=True)
+    ]
     encoding = fit_clusterless_gmm_encoding_model(
         position_time=position_time,
         position=position,
@@ -289,12 +296,7 @@ def test_electrodes_with_nearby_spike_counts_share_compiled_kernels():
         disable_progress_bar=True,
         **GMM_COMPONENTS,
     )
-    # 41 and 47 decoding spikes share one padded size in both kernels.
-    assert padded_spike_count(41, 1000, fine=True) == padded_spike_count(
-        47, 1000, fine=True
-    )
-    assert padded_spike_count(41, 1000) == padded_spike_count(47, 1000)
-    decode_times = [np.sort(rng.uniform(0, 2, n)) for n in (41, 47)]
+    decode_times = [np.sort(rng.uniform(0, 2, n)) for n in (41, 300, 1500)]
     recording = (
         env,
         position_time,
@@ -302,12 +304,15 @@ def test_electrodes_with_nearby_spike_counts_share_compiled_kernels():
         encoding,
         fit_reference(position_time, encoding_times, encoding_marks),
         decode_times,
-        [rng.normal(0, 30, (len(t), 4)) for t in decode_times],
+        [
+            rng.normal(0, 30, (len(t), d))
+            for t, d in zip(decode_times, dims, strict=True)
+        ],
         np.arange(0, 2.0 + 1e-9, 0.002),
     )
     kernels = (
-        clusterless_gmm._add_electrode_gmm_intensities,
-        clusterless_gmm._add_electrode_gmm_spike_terms,
+        clusterless_gmm._add_gmm_intensities,
+        clusterless_gmm._add_gmm_spike_terms,
         clusterless_gmm._add_gmm_expected_counts,
     )
     for kernel in kernels:

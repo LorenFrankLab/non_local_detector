@@ -111,6 +111,7 @@ from non_local_detector.likelihoods.common.reductions import (
 )
 from non_local_detector.likelihoods.common.spike_blocks import (
     SpikeBlocks,
+    block_electrode,
     pad_with_last_row,
     shared_block_rows,
     spike_blocks,
@@ -206,6 +207,7 @@ __all__ = [
     "as_array",
     "as_arrays",
     "as_std_array",
+    "block_electrode",
     "block_kde",
     "block_log_kde",
     "blocked_nonlocal_poisson_log_likelihood",

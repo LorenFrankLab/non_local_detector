@@ -212,3 +212,68 @@ def add_electrode_spike_terms(
             log_likelihood, spikes, electrode_models[spikes.electrode]
         )
     return log_likelihood
+
+
+def add_batched_electrode_spike_terms(
+    log_likelihood: jax.Array,
+    spike_times: Sequence[np.ndarray | jax.Array],
+    spike_waveform_features: Sequence[np.ndarray | jax.Array],
+    mark_reference: Sequence[MarkReference | None],
+    is_fitted: Sequence[bool],
+    add_fitted: Callable[[jax.Array, list[ElectrodeSpikes]], jax.Array],
+    *,
+    rows: DecodeRows,
+    log_background_floor: float,
+    desc: str,
+    disable_progress_bar: bool,
+) -> jax.Array:
+    """Add every electrode's spike terms, the fitted electrodes' in one pass.
+
+    Each electrode with spikes in ``rows`` (see ``electrode_spikes_in_rows``)
+    and no fitted model adds its background alone (``add_background_only``);
+    the fitted ones are passed to ``add_fitted`` together, in electrode
+    order.
+
+    Parameters
+    ----------
+    log_likelihood : jax.Array, shape (n_rows,) or (n_rows, n_bins)
+        The starting log likelihood, usually the expected-count term.
+    spike_times : sequence of array, each shape (n_spikes,)
+        Decoding spike times per electrode, in seconds.
+    spike_waveform_features : sequence of array, each shape (n_spikes, n_features)
+        Decoding waveform features per electrode, row-paired with the times.
+    mark_reference : sequence of MarkReference or None
+        Reference mark density per electrode (None: the bare background rate).
+    is_fitted : sequence of bool
+        Whether each electrode has a fitted model.
+    add_fitted : callable
+        ``add_fitted(log_likelihood, spikes)`` returns ``log_likelihood``
+        plus the spike terms of ``spikes``, at least one electrode's.
+    rows : DecodeRows
+        The prediction's decode grid, requested rows and spike preparation.
+    log_background_floor : float
+        Log background rate in the algorithm's intensity units.
+    desc : str
+        Progress bar label.
+    disable_progress_bar : bool
+        Whether to hide the progress bar.
+
+    Returns
+    -------
+    log_likelihood : jax.Array, same shape as the input
+    """
+    fitted = []
+    for spikes in electrode_spikes_in_rows(
+        spike_times,
+        spike_waveform_features,
+        mark_reference,
+        rows=rows,
+        log_background_floor=log_background_floor,
+        desc=desc,
+        disable_progress_bar=disable_progress_bar,
+    ):
+        if is_fitted[spikes.electrode]:
+            fitted.append(spikes)
+        else:
+            log_likelihood = add_background_only(log_likelihood, spikes)
+    return add_fitted(log_likelihood, fitted) if fitted else log_likelihood

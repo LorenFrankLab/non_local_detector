@@ -195,3 +195,20 @@ def spike_blocks(
         tuple(blocked(list(arrays), 0) for arrays in per_spike),
     )
 
+
+def block_electrode(first_block: jax.Array, block: jax.Array) -> jax.Array:
+    """Return the electrode whose spikes ``block`` holds, traced.
+
+    Parameters
+    ----------
+    first_block : jax.Array of int32, shape (n_electrodes + 1,)
+        ``SpikeBlocks.first_block``.
+    block : jax.Array, scalar int
+        A block before ``first_block[-1]``.
+
+    Returns
+    -------
+    electrode : jax.Array, scalar int32
+        The ``e`` with ``first_block[e] <= block < first_block[e + 1]``.
+    """
+    return jnp.sum(first_block[1:] <= block, dtype=jnp.int32)
