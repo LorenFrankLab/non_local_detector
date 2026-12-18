@@ -19,7 +19,7 @@ import warnings
 from collections.abc import Sequence
 from dataclasses import replace
 from functools import partial
-from typing import Any, TypedDict, cast
+from typing import Any, NamedTuple, TypedDict, cast
 
 import jax
 import jax.numpy as jnp
@@ -57,7 +57,6 @@ from non_local_detector.likelihoods.common import (
     log_nonnegative,
     own_rows,
     pad_rows,
-    padded_sample_count,
     padded_spike_count,
     place_encoding_spikes,
     prepare_decode_rows,
@@ -118,6 +117,16 @@ _ACCELERATOR_SHARED_FIT_MAX_ROWS = 2**17
 # ---------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------
+
+
+class _JointFit(NamedTuple):
+    """One electrode's joint GMM fit inputs, placed before any is fitted."""
+
+    electrode: int
+    samples: np.ndarray  # (n_spikes, n_position_dims + n_features)
+    sample_weight: np.ndarray | None  # (n_spikes,)
+    n_spikes: int  # effective (positive-weight) spike count
+    n_position_dims: int
 
 
 def _gmm_logp(gmm: GaussianMixtureModel, X: jax.Array | np.ndarray) -> jax.Array:
@@ -720,8 +729,8 @@ def _position_marginal(
         covariance = covariance[:, :n_position_dims]
     marginal = replace(joint)
     marginal.weights_ = joint.weights_
-    marginal.means_ = jnp.asarray(np.asarray(joint.means_)[:, :n_position_dims])
-    marginal.covariances_ = jnp.asarray(covariance)
+    marginal.means_ = jax.device_put(np.asarray(joint.means_)[:, :n_position_dims])
+    marginal.covariances_ = jax.device_put(covariance)
     marginal.precisions_chol_ = compute_precision_cholesky(
         marginal.covariances_, joint.covariance_type
     )
@@ -1022,9 +1031,7 @@ def fit_clusterless_gmm_encoding_model(
     # Place every electrode's encoding spikes before fitting any, so the fits
     # can share one padded size. The joint samples stay on the host, where the
     # fit selects and pads their rows without compiling for each count.
-    # (electrode, joint samples, sample weight, effective spike count,
-    # position dimensions)
-    joint_fits: list[tuple[int, np.ndarray, np.ndarray | None, int, int]] = []
+    joint_fits: list[_JointFit] = []
     for electrode, (elect_feats, elect_times) in enumerate(
         tqdm(
             zip(spike_waveform_features, spike_times, strict=True),
@@ -1097,7 +1104,7 @@ def fit_clusterless_gmm_encoding_model(
                 stacklevel=user_stacklevel(),
             )
         joint_fits.append(
-            (
+            _JointFit(
                 electrode,
                 joint_samples,
                 elect_sample_weight,
@@ -1112,27 +1119,26 @@ def fit_clusterless_gmm_encoding_model(
     # An electrode above the cap keeps its own size, and so does every fit on
     # the CPU, where the rows cost more than the compiles saved.
     shared_counts = [
-        n_spikes
-        for _, _, _, n_spikes, _ in joint_fits
-        if n_spikes <= _ACCELERATOR_SHARED_FIT_MAX_ROWS
+        joint_fit.n_spikes
+        for joint_fit in joint_fits
+        if joint_fit.n_spikes <= _ACCELERATOR_SHARED_FIT_MAX_ROWS
     ]
     min_padded_samples = (
-        0
-        if jax.default_backend() == "cpu" or not shared_counts
-        else padded_sample_count(max(shared_counts))
+        0 if jax.default_backend() == "cpu" or not shared_counts else max(shared_counts)
     )
 
     # Fit per-electrode models
-    for electrode, joint_samples, elect_sample_weight, _, n_position_dims in tqdm(
+    for joint_fit in tqdm(
         joint_fits,
         desc="Encoding models (GMM)",
         unit="electrode",
         disable=disable_progress_bar,
     ):
+        electrode = joint_fit.electrode
         # Joint GMM over [position, waveform]
         joint_gmm = _fit_gmm_density(
-            X=joint_samples,
-            weights=elect_sample_weight,
+            X=joint_fit.samples,
+            weights=joint_fit.sample_weight,
             n_components=effective_joint_components[electrode],
             random_state=gmm_random_state,
             covariance_type=gmm_covariance_type_joint,
@@ -1142,7 +1148,7 @@ def fit_clusterless_gmm_encoding_model(
             min_padded_samples=min_padded_samples,
         )
         joint_models[electrode] = joint_gmm
-        gpi_gmm = _position_marginal(joint_gmm, n_position_dims)
+        gpi_gmm = _position_marginal(joint_gmm, joint_fit.n_position_dims)
         gpi_models[electrode] = gpi_gmm
 
         # Expected-counts term at bins: mean_rate * (gpi / occupancy), in log
