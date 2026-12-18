@@ -22,8 +22,11 @@ from non_local_detector.likelihoods.gmm import (
     _em_fit_while_loop,
     _estimate_gaussian_covariances_tied,
     _estimate_gaussian_parameters,
+    _host_floating,
+    as_floating,
     compute_precision_cholesky,
 )
+from tests.conftest import precision_mode
 from tests.likelihoods.conftest import count_compilations
 
 
@@ -257,6 +260,21 @@ def test_masked_X_raises_validation_error(key, weighted):
             key,
             sample_weight=np.ones(len(X)) if weighted else None,
         )
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["ndarray", "list"])
+def test_fit_and_as_floating_convert_large_int64_alike(as_list):
+    """With 64-bit mode off, ``as_floating`` gives int64 values beyond int32
+    the float values ``fit`` converts them to on the host, instead of
+    wrapping them to int32 on upload (2**33 would become 0)."""
+    marks = np.arange(6, dtype=np.int64).reshape(3, 2) * 1024 + 2**33
+    expected = marks.astype(np.float32)
+    marks_input = marks.tolist() if as_list else marks
+    with precision_mode(False):
+        np.testing.assert_array_equal(_host_floating(marks_input), expected)
+        converted = as_floating(marks_input)
+        assert converted.dtype == jnp.float32
+        np.testing.assert_array_equal(np.asarray(converted), expected)
 
 
 def test_means_init_wrong_n_components_raises():

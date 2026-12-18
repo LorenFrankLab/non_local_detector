@@ -37,7 +37,19 @@ CovType = Literal["full", "tied", "diag", "spherical"]
 
 
 def as_floating(x: Any) -> Array:
-    """``x`` as a JAX array, with integer or boolean measurements as floats."""
+    """``x`` as a JAX array, with integer or boolean measurements as floats.
+
+    A host input (NumPy array, list) is converted on the host as ``fit``
+    converts it (see ``_host_floating``), before upload: uploading an int64
+    array first would wrap values beyond int32 when 64-bit mode is off.
+
+    Raises
+    ------
+    ValidationError
+        If ``x`` is a NumPy masked array.
+    """
+    if not isinstance(x, jax.Array):
+        x = _host_floating(x)
     x = jnp.asarray(x)
     if jnp.issubdtype(x.dtype, jnp.integer) or x.dtype == jnp.bool_:
         x = x.astype(jnp.result_type(x.dtype, jnp.zeros(())))
@@ -46,6 +58,10 @@ def as_floating(x: Any) -> Array:
 
 def _host_floating(x: Any) -> np.ndarray:
     """``x`` as a host NumPy array in the dtype ``as_floating`` gives it.
+
+    Integers and booleans become float64 on the host, then JAX's canonical
+    dtype (float32 unless 64-bit mode is on), so int64 values beyond int32
+    are not wrapped.
 
     ``fit`` validates, selects and pads rows on the host, where no operation
     compiles for the input's shape; the device sees only the padded array.
