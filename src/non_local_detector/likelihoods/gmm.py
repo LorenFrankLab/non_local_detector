@@ -25,7 +25,7 @@ from threadpoolctl import threadpool_limits
 
 from non_local_detector._jax_typing import finfo
 from non_local_detector._warnings import user_stacklevel
-from non_local_detector.exceptions import NumericalWarning
+from non_local_detector.exceptions import NumericalWarning, ValidationError
 from non_local_detector.likelihoods.common import padded_sample_count
 
 # ---------------------------------------------------------------------
@@ -49,7 +49,23 @@ def _host_floating(x: Any) -> np.ndarray:
 
     ``fit`` validates, selects and pads rows on the host, where no operation
     compiles for the input's shape; the device sees only the padded array.
+
+    Raises
+    ------
+    ValidationError
+        If ``x`` is a NumPy masked array: converting it would drop the mask
+        and fit the masked values.
     """
+    if isinstance(x, np.ma.MaskedArray):
+        msg = "numpy masked arrays are not supported"
+        raise ValidationError(
+            msg,
+            expected="a plain array with no masked entries",
+            got=f"a numpy masked array with {np.count_nonzero(x.mask)} masked entries",
+            hint="Remove the masked rows (and their weights), or fill them with "
+            "values to fit, before fitting",
+            example="    X = X.filled(fill_value)",
+        )
     x = np.asarray(x)
     is_integer = np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_
     dtype = np.float64 if is_integer else x.dtype
@@ -1322,11 +1338,12 @@ class GaussianMixtureModel:
         Raises
         ------
         ValidationError
-            If ``X`` is not 2-D, a fitted row of ``X`` is non-finite,
-            ``sample_weight`` is negative, all-zero or the wrong length, fewer
-            rows are fitted than there are components (with or without
-            ``sample_weight``) and not every init array is supplied, or any
-            user-provided init array is inconsistent with ``X``.
+            If ``X`` is a NumPy masked array or not 2-D, a fitted row of
+            ``X`` is non-finite, ``sample_weight`` is negative, all-zero or
+            the wrong length, fewer rows are fitted than there are components
+            (with or without ``sample_weight``) and not every init array is
+            supplied, or any user-provided init array is inconsistent with
+            ``X``.
         RuntimeError
             If every restart fails to produce a finite lower bound (e.g. a
             component's covariance became singular). The message names the

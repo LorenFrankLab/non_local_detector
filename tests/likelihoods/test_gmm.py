@@ -242,6 +242,23 @@ def test_nonfinite_X_raises_validation_error(key):
         model.fit(jnp.asarray(X), key)
 
 
+@pytest.mark.parametrize("weighted", [False, True])
+def test_masked_X_raises_validation_error(key, weighted):
+    """A NumPy masked ``X`` is rejected: converting it would drop the mask and
+    fit the masked values, here a far-off sentinel."""
+    X = np.array(_two_clusters())
+    mask = np.zeros(X.shape, dtype=bool)
+    mask[:5] = True
+    X[mask] = -9999.0
+    model = GaussianMixtureModel(n_components=2, random_state=0)
+    with pytest.raises(ValidationError, match="numpy masked arrays are not supported"):
+        model.fit(
+            np.ma.masked_array(X, mask=mask),
+            key,
+            sample_weight=np.ones(len(X)) if weighted else None,
+        )
+
+
 def test_means_init_wrong_n_components_raises():
     """``means_init`` with the wrong leading dimension is rejected at
     construction."""
