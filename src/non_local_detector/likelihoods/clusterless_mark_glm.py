@@ -44,7 +44,7 @@ from __future__ import annotations
 import os
 import threading
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -95,6 +95,7 @@ from non_local_detector.likelihoods.common import (
     prepare_decode_rows,
     require_position,
     select_spike_rows,
+    shared_sample_count,
     snap_off_track_positions,
     spike_row_ids,
     validate_encoding_contract,
@@ -148,8 +149,9 @@ __all__ = [
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
 
-# The default cap on the spikes of a mark-mixture fit, and the spike count
-# that smaller fits are padded to on an accelerator (``fit_mark_mixture``).
+# The default cap on the spikes of a mark-mixture fit, and the largest spike
+# count that sets the fits' shared padded size on an accelerator
+# (``_shared_mark_fit_spike_count``).
 DEFAULT_MARK_FIT_MAX_SPIKES = 20_000
 
 # Spikes whose mark responsibilities are held at once while soft counts are
@@ -722,6 +724,7 @@ def fit_mark_mixture(
     random_state: int = 0,
     shared_n_components: int | None = None,
     shared_n_features: int | None = None,
+    shared_n_spikes: int | None = None,
 ) -> MarkMixture:
     """Fit a Dirichlet-process variational Bayes mixture to weighted marks.
 
@@ -762,6 +765,11 @@ def fit_mark_mixture(
         features, so that fits of marks with fewer features share one
         compiled fit (see Notes). By default None: the fit is compiled for
         the marks' own feature count.
+    shared_n_spikes : int, optional
+        On an accelerator, pad the fit with zero-weight spikes to at least
+        this many spikes, so that fits of up to this many spikes share one
+        compiled fit (see Notes). By default None: the fit is padded to its
+        own size.
 
     Returns
     -------
@@ -783,14 +791,15 @@ def fit_mark_mixture(
     come from scikit-learn, so the starting point is scikit-learn's.
 
     The fit is compiled per spike count, mark dimension, component count and
-    ``max_iter``. On an accelerator, fits of up to the default ``max_spikes``
-    (``max_spikes``, if it is lower) are padded with zero-weight spikes to
-    one spike count, so fits that differ only in their number of spikes
-    share one compiled fit. The padding changes the mixture only by float
-    rounding, and a small fit then takes the memory of a fit at that count.
-    On the CPU, where a fit's time grows with its padded spikes and the
-    electrodes' fits run at once, a fit is padded only to the next of four
-    spike counts per octave.
+    ``max_iter``. A fit is padded with zero-weight spikes to the next of four
+    spike counts per octave. On an accelerator, with ``shared_n_spikes``, it
+    is padded to at least that count, so fits that differ only in their
+    number of spikes share one compiled fit
+    (``_shared_mark_fit_spike_count`` gives the count for a set of fits).
+    The padding changes the mixture only by float rounding, and a small fit
+    then takes the memory of a fit at that count. On the CPU, where a fit's
+    time grows with its padded spikes and the electrodes' fits run at once,
+    ``shared_n_spikes`` is ignored.
 
     With ``shared_n_components``, the components beyond ``n_components``
     get no responsibility and no weight, and change the mixture only by
@@ -859,10 +868,10 @@ def fit_mark_mixture(
     # fits take turns. On the CPU the rows cost more than the compiles saved.
     n_rows = (
         n_spikes
-        if on_cpu
-        else max(n_spikes, min(max_spikes, DEFAULT_MARK_FIT_MAX_SPIKES))
+        if shared_n_spikes is None or on_cpu
+        else max(n_spikes, shared_n_spikes)
     )
-    # The cap may be a NumPy integer.
+    # The shared count may be a NumPy integer.
     n_padded = padded_sample_count(int(n_rows))
     # Zero padding features, uncorrelated with the others a priori.
     padded_marks = np.zeros((n_padded, n_padded_features))
@@ -917,6 +926,38 @@ def fit_mark_mixture(
         weights=weights_kept / weights_kept.sum(),
         means=means[kept] + mean_prior,
         precisions_cholesky=precisions_cholesky[kept],
+    )
+
+
+def _shared_mark_fit_spike_count(
+    spike_weights: Iterable[np.ndarray], *, max_spikes: int
+) -> int:
+    """Spike count that ``fit_mark_mixture`` fits pad to, to share a compiled fit.
+
+    Each fit uses its positive-weight spikes, at most ``max_spikes`` of them.
+    On an accelerator the fits of up to ``DEFAULT_MARK_FIT_MAX_SPIKES`` such
+    spikes pad to the largest of them, and larger fits keep their own size
+    (``shared_sample_count``).
+
+    Parameters
+    ----------
+    spike_weights : iterable of np.ndarray, each shape (n_spikes,)
+        Each fit's spike weights.
+    max_spikes : int
+        The fits' ``max_spikes``.
+
+    Returns
+    -------
+    shared_n_spikes : int
+        The fits' ``shared_n_spikes``; 0 (no shared size) on the CPU or when
+        every fit has more spikes than ``DEFAULT_MARK_FIT_MAX_SPIKES``.
+    """
+    return shared_sample_count(
+        (
+            min(int(np.count_nonzero(np.asarray(weights) > 0.0)), max_spikes)
+            for weights in spike_weights
+        ),
+        max_rows=DEFAULT_MARK_FIT_MAX_SPIKES,
     )
 
 
@@ -1206,6 +1247,10 @@ def fit_clusterless_mark_glm_encoding_model(
             )
         )
 
+    # Zero-weight padding spikes let the electrodes share a compiled fit.
+    shared_n_spikes = _shared_mark_fit_spike_count(
+        (spikes[2] for spikes in fitted_spikes), max_spikes=mark_fit_max_spikes
+    )
     # The electrodes' mark mixtures are independent fits: run them together.
     fitted_mixtures = _map_in_threads(
         lambda marks, spike_weight: fit_mark_mixture(
@@ -1220,6 +1265,7 @@ def fit_clusterless_mark_glm_encoding_model(
             random_state=mark_random_state,
             # Electrodes with a few features fewer share the compiled fit.
             shared_n_features=padded_repair_count(marks.shape[1]),
+            shared_n_spikes=shared_n_spikes,
         ),
         [spikes[1] for spikes in fitted_spikes],
         [spikes[2] for spikes in fitted_spikes],
