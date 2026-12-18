@@ -127,6 +127,36 @@ def validate_positive_int(name: str, value: Any, *, allow_none: bool = False) ->
         raise ValidationError(msg, expected=expected, got=repr(value))
 
 
+def validate_nonnegative_int(name: str, value: Any) -> int:
+    """Reject a setting that is not a nonnegative integer.
+
+    Parameters
+    ----------
+    name : str
+        The parameter name, for the error message.
+    value : object
+        Setting to check.
+
+    Returns
+    -------
+    value : int
+        ``value`` as a Python ``int``.
+
+    Raises
+    ------
+    ValidationError
+        If ``value`` is a bool, not an integer, or below 0.
+    """
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, np.integer))
+        or value < 0
+    ):
+        msg = f"{name} must be a nonnegative integer"
+        raise ValidationError(msg, expected="a nonnegative integer", got=repr(value))
+    return int(value)
+
+
 def validate_finite(array: np.ndarray | jax.Array, name: str) -> None:
     """Raise if ``array`` contains any non-finite (NaN/inf) value.
 

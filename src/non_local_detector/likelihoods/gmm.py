@@ -11,7 +11,6 @@ leveraging JAX for efficient computation on both CPU and GPU.
 
 from __future__ import annotations
 
-import operator
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -26,8 +25,12 @@ from threadpoolctl import threadpool_limits
 
 from non_local_detector._jax_typing import finfo
 from non_local_detector._warnings import user_stacklevel
-from non_local_detector.exceptions import NumericalWarning, ValidationError
-from non_local_detector.likelihoods.common import host_floating, padded_sample_count
+from non_local_detector.exceptions import NumericalWarning
+from non_local_detector.likelihoods.common import (
+    host_floating,
+    padded_sample_count,
+    validate_nonnegative_int,
+)
 
 # ---------------------------------------------------------------------
 # Type aliases
@@ -1360,21 +1363,9 @@ class GaussianMixtureModel:
             component's covariance became singular). The message names the
             likely cause and remedy.
         """
-        is_count = not isinstance(min_padded_samples, bool | np.bool_)
-        if is_count:
-            try:
-                min_padded_samples = operator.index(min_padded_samples)
-            except TypeError:
-                is_count = False
-        if not is_count or min_padded_samples < 0:
-            msg = "min_padded_samples must be a nonnegative integer"
-            raise ValidationError(
-                msg,
-                expected="an integer >= 0",
-                got=f"{min_padded_samples!r}",
-                hint="Pass a row count that fits of different sizes share",
-                example="    model.fit(X, key, sample_weight=w, min_padded_samples=4096)",
-            )
+        min_padded_samples = validate_nonnegative_int(
+            "min_padded_samples", min_padded_samples
+        )
 
         # Validate and normalize on the host before JAX arithmetic can flush
         # subnormal weights to zero or narrow finite float64 weights to float32.
