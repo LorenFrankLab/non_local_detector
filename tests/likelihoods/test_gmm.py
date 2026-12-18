@@ -18,7 +18,6 @@ from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common import host_floating, padded_sample_count
 from non_local_detector.likelihoods.gmm import (
     GaussianMixtureModel,
-    _em_fit_checked,
     _em_fit_while_loop,
     _em_inputs,
     _estimate_gaussian_covariances_tied,
@@ -28,7 +27,7 @@ from non_local_detector.likelihoods.gmm import (
     compute_precision_cholesky,
 )
 from tests.conftest import precision_mode
-from tests.likelihoods.conftest import count_compilations
+from tests.likelihoods.conftest import assert_same_gmm_fit, count_compilations
 
 
 @pytest.fixture
@@ -457,23 +456,52 @@ def test_gmm_diag_variance_floor_warns(key):
 # Weighted refits share compiled kernels
 
 
-def test_weighted_refits_with_nearby_kept_counts_share_compiled_kernels(key):
-    """EM weights change which rows a weighted fit keeps. Refits whose kept
-    counts pad to the same size reuse the compiled estimate and EM loop."""
-    X = _three_clusters(n=100)
-    first = np.ones(X.shape[0])
-    first[:30] = 0.0
-    second = np.ones(X.shape[0])
-    second[:10] = 0.0
-    assert padded_sample_count(270) == padded_sample_count(290)
-    kernels = (_estimate_gaussian_parameters, _em_fit_checked)
-    for kernel in kernels:
-        kernel.clear_cache()
-    for weights in (first, second):
+@pytest.mark.parametrize(
+    ("first", "second", "subset_by", "min_padded_samples"),
+    [
+        # Refits during EM: zero weights keep the last 270 and then 290 of
+        # the 300 rows, counts that pad to one size on their own.
+        pytest.param(
+            slice(30, None), slice(10, None), "weights", 0, id="nearby-kept-counts"
+        ),
+        # Fits of 300 and 150 samples, which pad to different sizes on their
+        # own, given one min_padded_samples: a padded size, or one that is not.
+        pytest.param(
+            slice(None), slice(None, None, 2), "samples", 320, id="padded-size"
+        ),
+        pytest.param(
+            slice(None), slice(None, None, 2), "samples", 319, id="not-padded-size"
+        ),
+    ],
+)
+def test_weighted_fits_padded_to_one_size_share_compiled_kernels(
+    key, first, second, subset_by, min_padded_samples
+):
+    """Weighted fits whose kept rows pad to one size, on their own or given
+    one ``min_padded_samples``, share the compiled estimate and EM and compile
+    nothing else for their sizes."""
+    X = np.asarray(_three_clusters(n=100))
+    n_first, n_second = (len(X[rows]) for rows in (first, second))
+    own_sizes_match = padded_sample_count(n_first) == padded_sample_count(n_second)
+    assert own_sizes_match == (min_padded_samples == 0)
+
+    def fit(rows):
+        if subset_by == "samples":
+            samples, weights = X[rows], np.ones(len(X[rows]))
+        else:
+            samples, weights = X, np.zeros(len(X))
+            weights[rows] = 1.0
         GaussianMixtureModel(n_components=3, random_state=0).fit(
-            X, key, sample_weight=weights
+            samples,
+            key,
+            sample_weight=weights,
+            min_padded_samples=min_padded_samples,
         )
-    assert [kernel._cache_size() for kernel in kernels] == [1, 1]
+
+    fit(first)
+    with count_compilations() as compiled:
+        fit(second)
+    assert compiled == []
 
 
 @pytest.mark.parametrize("init_params", ["kmeans", "random"])
@@ -518,13 +546,6 @@ def test_padded_weighted_fit_matches_em_on_the_kept_rows(key, init_params):
         np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
 
 
-def _partly_weighted(n_rows: int) -> np.ndarray:
-    """Positive weights of varied size, with every seventh row zero."""
-    weights = np.random.default_rng(5).uniform(0.2, 1.0, n_rows)
-    weights[::7] = 0.0
-    return weights
-
-
 @pytest.mark.parametrize("covariance_type", ["full", "tied", "diag", "spherical"])
 def test_fit_padded_to_a_larger_shared_size_matches_its_own_size(
     key, x64, covariance_type
@@ -532,55 +553,19 @@ def test_fit_padded_to_a_larger_shared_size_matches_its_own_size(
     """Padding a weighted fit to a size shared with larger fits adds only
     zero-weight rows: the fit, its iterations and its convergence match."""
     X = np.asarray(_three_clusters(n=100))
-    weights = _partly_weighted(X.shape[0])
+    # Positive weights of varied size, with every seventh row zero.
+    weights = np.random.default_rng(5).uniform(0.2, 1.0, X.shape[0])
+    weights[::7] = 0.0
     n_kept = int(np.count_nonzero(weights))
     shared_size = padded_sample_count(4 * n_kept)
     assert shared_size > padded_sample_count(n_kept)
-    fits = [
+    own, shared = (
         GaussianMixtureModel(
             n_components=3, covariance_type=covariance_type, random_state=0
         ).fit(X, key, sample_weight=weights, min_padded_samples=min_padded_samples)
         for min_padded_samples in (0, shared_size)
-    ]
-    own, shared = fits
-    assert (shared.n_iter_, shared.converged_) == (own.n_iter_, own.converged_)
-    for attribute in ("weights_", "means_", "covariances_", "precisions_chol_"):
-        np.testing.assert_allclose(
-            getattr(shared, attribute), getattr(own, attribute), rtol=1e-10, atol=1e-10
-        )
-    np.testing.assert_allclose(shared.lower_bound_, own.lower_bound_, rtol=1e-10)
-
-
-@pytest.mark.parametrize("below_padded_size", [0, 1])
-def test_weighted_fits_padded_to_one_size_share_compiled_kernels(
-    key, below_padded_size
-):
-    """Fits of different sizes, whose kept counts pad to different sizes on
-    their own, share the compiled estimate and EM when given one
-    ``min_padded_samples``, even one that is not itself a padded size, and
-    compile nothing else for their sizes."""
-    X = np.asarray(_three_clusters(n=100))
-    half = X[::2]
-    assert padded_sample_count(len(X)) != padded_sample_count(len(half))
-    min_padded_samples = padded_sample_count(len(X)) - below_padded_size
-    assert min_padded_samples >= len(X)
-    kernels = (_estimate_gaussian_parameters, _em_fit_checked)
-    for kernel in kernels:
-        kernel.clear_cache()
-
-    def fit(samples):
-        GaussianMixtureModel(n_components=3, random_state=0).fit(
-            samples,
-            key,
-            sample_weight=np.ones(len(samples)),
-            min_padded_samples=min_padded_samples,
-        )
-
-    fit(X)
-    with count_compilations() as compiled:
-        fit(half)
-    assert compiled == []
-    assert [kernel._cache_size() for kernel in kernels] == [1, 1]
+    )
+    assert_same_gmm_fit(shared, own, rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize("n_samples", [10, 150, 300])
@@ -623,13 +608,13 @@ def test_fit_rejects_a_min_padded_samples_that_is_not_a_nonnegative_integer(
 def test_fit_accepts_a_numpy_integer_min_padded_samples(key):
     X = np.asarray(_two_clusters())
     weights = np.ones(len(X))
-    fits = [
+    python_int, numpy_int = (
         GaussianMixtureModel(n_components=2, random_state=0).fit(
             X, key, sample_weight=weights, min_padded_samples=min_padded_samples
         )
         for min_padded_samples in (500, np.int64(500))
-    ]
-    np.testing.assert_array_equal(fits[0].means_, fits[1].means_)
+    )
+    np.testing.assert_array_equal(numpy_int.means_, python_int.means_)
 
 
 def test_unweighted_fit_of_a_new_shape_compiles_only_its_estimate_and_em(key):
