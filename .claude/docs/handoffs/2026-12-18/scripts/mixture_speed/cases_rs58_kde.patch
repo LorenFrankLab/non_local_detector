@@ -1,0 +1,13 @@
+--- benchmarks/record/cases.py	2026-12-15 16:11:17.789269778 -0800
++++ benchmarks/record/cases.py	2026-12-18 06:54:28.039146379 -0800
+@@ -187,6 +187,10 @@
+         )
+     ),
+     _spine("clusterless_probe_mixture", "rs58_probe", RS58_PROBE, 2.0),
++    dataclasses.replace(
++        _spine("clusterless_kde", "rs58_probe", RS58_PROBE, 2.0),
++        name="rs58/clusterless_kde",
++    ),
+ ]
+ _BY_NAME = {case.name: case for case in _SPINE}
+ _VARIED = [
