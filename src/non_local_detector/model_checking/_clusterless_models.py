@@ -364,6 +364,11 @@ class DiffusionElectrode(_MarkKernelMixture):
     each position.
     """
 
+    unresolved_occupancy_rule = (
+        "zero or below the heat kernel's resolution (diffusion.FIELD_RESOLUTION "
+        "of its maximum over the place bins)"
+    )
+
     def __init__(
         self,
         model: dict[str, Any],
@@ -391,6 +396,9 @@ class DiffusionElectrode(_MarkKernelMixture):
         self.full_to_local = full_to_local_index(
             node_order, len(self.environment.place_bin_centers_)
         )
+        self.bin_centers = np.asarray(self.environment.place_bin_centers_, float)[
+            node_order
+        ]
         self.marks = np.asarray(model["encoding_marks"][electrode], float)
         self.weights = np.asarray(model["encoding_weights"][electrode], float)
         self._set_reference(mark_reference, self.marks.shape[1])
@@ -425,6 +433,26 @@ class DiffusionElectrode(_MarkKernelMixture):
 
     def bin_indices(self, positions: np.ndarray) -> np.ndarray:
         return _require_interior_bins(self.environment, positions, self.full_to_local)
+
+    def unresolved_positions(self, positions: np.ndarray) -> np.ndarray:
+        """Whether each position's bin has occupancy the fit does not resolve.
+
+        The place intensity is zero in those bins, so without the background
+        the model gives a spike there no probability; the transforms then
+        refuse those spikes.
+
+        Parameters
+        ----------
+        positions : np.ndarray, shape (n_positions, n_position_dims)
+            Positions (or place bin centers), linearized as the fit's.
+
+        Returns
+        -------
+        unresolved : np.ndarray of bool, shape (n_positions,)
+        """
+        return cast(
+            np.ndarray, np.isneginf(self._log_bin_scale[self.bin_indices(positions)])
+        )
 
     def _model_ground(self, positions: np.ndarray) -> np.ndarray:
         # In JAX's working precision, as the fit forms the ground intensity.
@@ -512,6 +540,11 @@ class GMMElectrode(_Background):
     ``electrode_log_occupancy`` and ``electrode_spike_log_intensities``), at
     positions moved onto the track.
     """
+
+    unresolved_occupancy_rule = (
+        "below the encoding model's log_occupancy_threshold (1e-6 of its "
+        "maximum over the place bins)"
+    )
 
     def __init__(
         self,
@@ -915,9 +948,18 @@ def _log_weighted_mixture_cdf(
     mark. A component of tiny mass can dominate once the first marks are
     observed, so only components of zero mass are dropped. A ``background``
     density with log mass ``log_background_mass``, on the components' scale,
-    joins the mixture.
+    joins the mixture. Where no component has mass, as on a trajectory that
+    stays where the place intensity is zero, the background alone gives the
+    CDFs.
     """
     keep = ~np.isneginf(log_weights)
+    if background is not None and not keep.any():
+        # One component of zero mass keeps the mixture's shapes; its log
+        # ratio below is then +inf, which leaves the background alone.
+        n_features = marks.shape[1]
+        log_weights, keep = np.array([-np.inf]), np.array([True])
+        means, covariances = np.zeros((1, n_features)), np.ones((1, n_features))
+        covariance_type = "diag"
     log_weights = log_weights[keep]
     n_components = log_weights.size
     # Full covariances regress on every coordinate: a block holds rows x
