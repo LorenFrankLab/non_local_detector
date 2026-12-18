@@ -180,7 +180,11 @@ def test_replay_cache_skips_recomputation(
         return original(*args, keep_rows=keep_rows, **kw)
 
     monkeypatch.setattr(checkpointed, "_forward_chunk", forward)
-    outputs = ("acausal_posterior",) + (("log_likelihood",) if keep_likelihood else ())
+    outputs = (
+        "acausal_posterior",
+        "predictive_posterior",
+        "predictive_state_probabilities",
+    ) + (("log_likelihood",) if keep_likelihood else ())
     result = checkpointed_forward_backward(
         edges,
         initial,
@@ -200,6 +204,16 @@ def test_replay_cache_skips_recomputation(
     assert len(replays) == (4 if keep_likelihood else 4 - cached)
     np.testing.assert_allclose(
         result.dataset.acausal_posterior, reference[3], rtol=1e-5, atol=1e-6
+    )
+    # The predicted rows, cached or replayed, are the filter's.
+    np.testing.assert_allclose(
+        result.dataset.predictive_posterior, reference[2], rtol=1e-5, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        result.dataset.predictive_state_probabilities[:, 0],
+        reference[2][:, state_ind == 0].sum(1),
+        rtol=1e-5,
+        atol=1e-6,
     )
     if keep_likelihood:
         np.testing.assert_array_equal(result.dataset.log_likelihood, ll)
@@ -345,8 +359,10 @@ def test_kept_likelihoods_are_reused_by_later_calls():
     outputs = ("acausal_posterior", "log_likelihood")
     reference = run(return_outputs=outputs)
     kept = {}
-    # Chunks 0 and 1 keep their likelihood and filtered rows in the first
-    # call; chunks 2 and 3 are evaluated again in its replay.
+    # In the first call, of the four chunks of budget, chunk 0 keeps its
+    # likelihood rows (one chunk) and its filtered and predicted rows (two),
+    # and chunk 1 its likelihood rows (the last one); its filtered rows are
+    # replayed from those, and chunks 2 and 3 are evaluated again.
     calls.clear()
     first = run(
         return_outputs="acausal_posterior",
@@ -355,7 +371,9 @@ def test_kept_likelihoods_are_reused_by_later_calls():
     )
     assert calls == [0, 4, 8, 9, 9, 8]
     assert sorted(kept) == [0, 4]
-    # Two chunks of the budget remain, for chunks 0 and 1's filtered rows.
+    # The kept likelihood rows count against the budget, so two chunks of it
+    # remain: chunk 0's filtered and predicted rows. Chunk 1 replays from its
+    # kept likelihood rows; chunks 2 and 3 are evaluated again.
     calls.clear()
     second = run(
         return_outputs="acausal_posterior",

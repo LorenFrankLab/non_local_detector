@@ -168,18 +168,27 @@ def test_checkpointed_driver_smooths_with_the_filter_predictions(
             ).bind_discrete(discrete[0])
         }
     )
-    result = checkpointed_forward_backward(
-        np.arange(N_TIME + 1, dtype=float),
-        initial,
-        row_slice_aware(lambda **kwargs: log_likelihoods[kwargs["row_slice"]]),
-        state_ind=STATE_IND,
-        chunk_size=chunk_size,
-        output_mode="spatial",
-        checkpoint_dir=tmp_path,
-        return_outputs=("acausal_posterior", "predictive_posterior"),
-        replay_cache_bytes=cache,
-        **transition,
+    outputs = (
+        "acausal_posterior",
+        "predictive_posterior",
+        "predictive_state_probabilities",
     )
+
+    def run(replay_cache_bytes):
+        return checkpointed_forward_backward(
+            np.arange(N_TIME + 1, dtype=float),
+            initial,
+            row_slice_aware(lambda **kwargs: log_likelihoods[kwargs["row_slice"]]),
+            state_ind=STATE_IND,
+            chunk_size=chunk_size,
+            output_mode="spatial",
+            checkpoint_dir=tmp_path,
+            return_outputs=outputs,
+            replay_cache_bytes=replay_cache_bytes,
+            **transition,
+        )
+
+    result = run(cache)
 
     assert len(calls) == n_chunks
     # The forward pass's calls come first; its last carries the final
@@ -189,6 +198,17 @@ def test_checkpointed_driver_smooths_with_the_filter_predictions(
         np.asarray(result.dataset.predictive_posterior),
         forward_carries[n_chunks - 1],
     )
+    # The cached rows serve the predictive outputs too: the replay neither
+    # runs the forward pass nor evaluates the likelihood again.
+    passes = 1 if cache else 2
+    assert len(forward_carries) == passes * n_chunks
+    assert result.diagnostics["likelihood_evaluations"] == passes * n_chunks
+    if cache:
+        replayed = run(0)
+        for name in outputs:
+            np.testing.assert_array_equal(
+                result.dataset[name], replayed.dataset[name], err_msg=name
+            )
 
 
 @pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
