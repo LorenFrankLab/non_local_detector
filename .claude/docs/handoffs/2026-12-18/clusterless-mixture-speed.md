@@ -69,7 +69,7 @@ All are measured with `jax_log_compiles`; the "Compiling jit(f) with global shap
 |---|---|---|---|
 | 1. Probe fit: shared channel width, padded variational mixture (masked D terms), shared block-count shape | `perf/probe-mixture-shared-channel-width` | 1 | 3 local commits (mark mixtures of different widths share a compiled fit; full-support electrodes of different channel counts share a batch); in progress; no PR yet |
 | 2. Predict: one batched pass over all electrodes (GMM, mark GLM, probe) | `perf/mixture-batched-electrode-pass` | 3 | 4 local commits (KDE spike blocks moved to `likelihoods.common`; GMM and mark GLM batched); probe in progress; no PR yet |
-| 3. GMM fit: shared EM kernels | `perf/gmm-fit-shared-kernels` | 6 | 3 local commits. First A100 run: spine GMM fit 26.1 → 15.3 s, compile 18.6 → 7.0 s (102 → 32); numerical checks pending; no PR yet |
+| 3. GMM fit: shared EM kernels | `perf/gmm-fit-shared-kernels` | 6 | **PR #359, CI green, not merged.** Encoding fit 26.6–26.9 → 14.4–14.7 s; compile 18.5 → 7.3 s (102 → 32 programs). CPU bit-identical to main; GPU same EM iterations, covariances within 1.0e-4 of scale; held-out LL and position error unchanged. Remaining ~7 s not compile: KMeans 2.2 s, linearization 2–3 s, EM 1.5 s. Follow-ups not done: feature-dimension padding (~1.7 s), initial estimate inside the EM program (~1.2 s), KMeans overlapped with EM (~1.5 s). Found: main's float32 GPU GMM fit is not deterministic between identical runs (one EM iteration on one electrode, 2.5 nats) |
 
 PR numbers, final timings and numerical comparisons get added here when each agent finishes.
 
