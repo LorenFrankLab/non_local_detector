@@ -27,6 +27,7 @@ from non_local_detector.transition_operators import (
     UniformBlock,
     _register_operator,
 )
+from tests._transition_statistics import dense_block_operator
 
 BINS_PER_STATE = 1_000
 N_TIME = 8_192
@@ -52,6 +53,13 @@ def _stay_block(kind: str, n_bins: int = BINS_PER_STATE) -> np.ndarray:
     if kind == "narrow_random_walk":
         return _random_walk(n_bins, 3.0)
     return _random_walk(n_bins, 0.3 * n_bins)
+
+
+def _continuous(kind: str) -> np.ndarray:
+    """Each state's spatial block within itself, none between them (float32)."""
+    stay = _stay_block(kind)
+    zero = np.zeros_like(stay)
+    return np.block([[stay, zero], [zero, stay]]).astype(np.float32)
 
 
 def _initial(mask: np.ndarray | None = None) -> np.ndarray:
@@ -81,9 +89,7 @@ def _zero_likelihood(n_time: int, n_bins: int):
 @pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
 def test_in_memory_drivers(kind, n_chunks, covariate):
     """Dense transitions, held in memory."""
-    stay = _stay_block(kind)
-    zero = np.zeros_like(stay)
-    continuous = np.block([[stay, zero], [zero, stay]]).astype(np.float32)
+    continuous = _continuous(kind)
     common = {
         "time_edges": np.arange(N_TIME + 1, dtype=float),
         "state_ind": STATE_IND,
@@ -113,21 +119,20 @@ def test_in_memory_drivers(kind, n_chunks, covariate):
 def _two_states(kind: str, fused: bool, mask: np.ndarray | None = None):
     """Two states that never switch, each with the same spatial block."""
     if mask is None:
-        stay = DenseBlock(_stay_block(kind).astype(np.float32))
-        leave = DenseBlock(np.zeros((BINS_PER_STATE, BINS_PER_STATE), np.float32))
+        operator = dense_block_operator(_continuous(kind), STATE_IND)
     else:
         stay = UniformBlock(mask, mask, np.float32(1 / mask.sum()))
         leave = UniformBlock(mask, mask, np.float32(0.0))
-    operator = BlockTransitionOperator(
-        ((stay, leave), (leave, stay)),
-        (BINS_PER_STATE, BINS_PER_STATE),
-        discrete_weights=np.eye(2, dtype=np.float32),
-    )
+        operator = BlockTransitionOperator(
+            ((stay, leave), (leave, stay)), (BINS_PER_STATE, BINS_PER_STATE)
+        )
+    operator = operator.bind_discrete(np.eye(2, dtype=np.float32))
     return operator.fused() if fused else operator
 
 
-def _checkpointed(tmp_path, operator, initial, state_ind=STATE_IND, **kwargs):
-    n_time = kwargs.pop("n_time", N_TIME)
+def _checkpointed(
+    tmp_path, operator, initial, state_ind=STATE_IND, n_time=N_TIME, **kwargs
+):
     return checkpointed_forward_backward(
         np.arange(n_time + 1, dtype=float),
         initial,
