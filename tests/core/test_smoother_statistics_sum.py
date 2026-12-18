@@ -51,9 +51,10 @@ def _operators(continuous, discrete_row, state_ind, n_time):
     }
 
 
-def _statistics(operator, weights, filtered, following=None):
-    """The smoother's rows and statistics; with ``following``, the rows are
-    not the last, and ``following`` is the smoothed row after them."""
+def _smooth(operator, weights, filtered, following=None, pair_statistics=True):
+    """The smoother's first row, rows and statistics; with ``following``, the
+    rows are not the last, and ``following`` is the smoothed row after them.
+    Without ``pair_statistics`` the statistics are None."""
     n_rows = filtered.shape[0]
     if following is None:
         following, n_time = filtered[-1], n_rows
@@ -62,7 +63,7 @@ def _statistics(operator, weights, filtered, following=None):
     filtered = jnp.asarray(filtered)
     weights = None if weights is None else weights[:n_rows]
     predicted, predicted_next = predicted_rows(operator, filtered, weights)
-    _, (smoothed, pairs) = _smoother(
+    first, outputs = _smoother(
         filtered,
         predicted,
         weights,
@@ -71,9 +72,20 @@ def _statistics(operator, weights, filtered, following=None):
         predicted_next,
         jnp.arange(n_rows),
         n_time,
-        pair_statistics=True,
+        pair_statistics=pair_statistics,
     )
-    return np.asarray(smoothed, np.float64), np.asarray(pairs, np.float64)
+    smoothed, pairs = outputs if pair_statistics else (outputs, None)
+    return (
+        np.asarray(first),
+        np.asarray(smoothed),
+        None if pairs is None else np.asarray(pairs, np.float64),
+    )
+
+
+def _statistics(operator, weights, filtered, following=None):
+    """The smoother's rows and statistics (see :func:`_smooth`)."""
+    _, smoothed, pairs = _smooth(operator, weights, filtered, following)
+    return np.asarray(smoothed, np.float64), pairs
 
 
 OPERATOR_NAMES = ["covariate", "stationary", "block", "fused"]
@@ -184,3 +196,43 @@ def test_statistics_stay_finite_when_their_sum_overflows(name):
     assert np.all(np.isfinite(smoothed))
     assert np.all(np.isfinite(pairs))
     np.testing.assert_allclose(pairs.sum(), 1.0, rtol=1e-6)
+
+
+@pytest.mark.parametrize("pair_statistics", [False, True])
+@pytest.mark.parametrize("name", OPERATOR_NAMES)
+def test_smoothed_rows_are_rescaled_when_their_normalizer_overflows(
+    name, pair_statistics
+):
+    """Each smoothed term is finite, and so is each state pair's statistic,
+    but the last row's normalizer overflows: the filtered rows sum to 2 and
+    the ratio of the following row to its prediction is three quarters of
+    the largest float32 on every bin, so the last row's exact sum is 1.5
+    times the largest float32, which overflows in any summation order (the
+    rows before it divide normalized rows and stay finite). Divided by that
+    infinite sum, the row would be all zeros, which is finite: the pass must
+    still be run again scaled. One bin per state keeps every state's sum of
+    the ratio, which the fused structured operator takes, finite too."""
+    n_states, n_rows = 10, 3
+    state_ind = np.arange(n_states)
+    identity = np.eye(n_states, dtype=np.float32)
+    operator, weights = _operators(identity, identity, state_ind, n_rows)[name]
+    filtered = np.full((n_rows, n_states), 0.2, np.float32)
+    _, predicted_next = predicted_rows(operator, filtered, weights)
+    following = np.float32(0.75 * np.finfo(np.float32).max) * np.asarray(predicted_next)
+    assert np.all(np.isfinite(following))
+
+    first, smoothed, pairs = _smooth(
+        operator, weights, filtered, following, pair_statistics=pair_statistics
+    )
+
+    # The identity moves no mass, so every row smooths to its filtered row,
+    # normalized.
+    np.testing.assert_allclose(smoothed, filtered / 2, rtol=1e-6)
+    # The row handed on to the rows before these is the first one checked.
+    # This guards the wiring only: on CPU the scan's carry and the stored row
+    # are the same value, so it cannot fail there.
+    np.testing.assert_array_equal(first, smoothed[0])
+    if pair_statistics:
+        np.testing.assert_allclose(
+            pairs, np.broadcast_to(np.diag(smoothed[0]), pairs.shape), atol=1e-6
+        )
