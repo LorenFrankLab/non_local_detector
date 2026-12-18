@@ -334,7 +334,8 @@ def test_smoother_slice_under_jit_matches_the_whole_pass(covariate):
 
 
 def _smooth(transition, filtered, *args):
-    """The public smoother, given the stationary filter's predictions."""
+    """The public smoother of hand-built filtered rows, given their predictions
+    recomputed through the transition (``predicted_rows``)."""
     predicted, predicted_next = predicted_rows(
         core_module._StationaryTransition(jnp.asarray(transition)), filtered
     )
@@ -348,8 +349,9 @@ def _smooth(transition, filtered, *args):
 
 
 def _smooth_with_pairs(discrete, continuous, state_ind, filtered, *args):
-    """The covariate smoother with its pair statistics, given the filter's
-    predictions."""
+    """The covariate smoother of hand-built filtered rows with its pair
+    statistics, given their predictions recomputed through the transition
+    (``predicted_rows``)."""
     operator = core_module._CovariateTransition.create(
         jnp.asarray(continuous), state_ind, discrete.shape[-1]
     )

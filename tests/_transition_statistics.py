@@ -39,7 +39,13 @@ from non_local_detector.transition_operators import BlockTransitionOperator, Den
 
 
 def predicted_rows(operator, filtered, weights=None):
-    """The predictions a filter through ``operator`` conditioned ``filtered`` on.
+    """Predictions of hand-built filtered rows, recomputed through ``operator``.
+
+    Not a filter's own predictions, which round differently from these: use
+    :func:`filter_and_smooth` for rows a filter returns. For rows built by
+    hand there is no filter pass whose rounding could cancel, and these are
+    the predictions a filter would have conditioned the rows on, to float32
+    rounding.
 
     Parameters
     ----------

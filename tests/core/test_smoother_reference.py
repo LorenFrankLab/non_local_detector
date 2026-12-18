@@ -64,7 +64,8 @@ def _reference(continuous, discrete, filtered):
 
 
 def _predictions(continuous, discrete, filtered):
-    """The filter's predicted rows for ``filtered``, and the row after the last."""
+    """Predicted rows of the hand-built ``filtered`` rows, and the row after the
+    last, recomputed through the transition (``predicted_rows``)."""
     operator = core._CovariateTransition.create(
         jnp.asarray(continuous, jnp.float32), STATE_IND, N_STATES
     )
