@@ -4,6 +4,8 @@ import jax
 import numpy as np
 import pytest
 
+import non_local_detector.likelihoods.clusterless_gmm as clusterless_gmm_module
+import non_local_detector.likelihoods.gmm as gmm_module
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.clusterless_gmm import (
     fit_clusterless_gmm_encoding_model,
@@ -151,3 +153,53 @@ def test_accelerator_shared_padding_matches_per_electrode_padding(monkeypatch):
         rtol=1e-10,
         atol=1e-10,
     )
+
+
+@pytest.fixture
+def em_row_counts(monkeypatch):
+    """(padded rows, kept rows) of every joint EM run, in fit order.
+
+    Joint fits have the two position columns and at least three marks; the
+    occupancy fit (position only) is left out. Kept rows are the rows with
+    positive weight, the rest being zero-weight padding.
+    """
+    runs = []
+    em_fit_checked = gmm_module._em_fit_checked
+
+    def recording_em(X, *args):
+        if X.shape[1] > 2:
+            runs.append((X.shape[0], int(np.count_nonzero(np.asarray(args[-1])))))
+        return em_fit_checked(X, *args)
+
+    monkeypatch.setattr(gmm_module, "_em_fit_checked", recording_em)
+    return runs
+
+
+@pytest.mark.filterwarnings("ignore:Clusterless GMM")
+def test_accelerator_electrodes_above_the_cap_keep_their_own_size(
+    accelerator_padding, monkeypatch, em_row_counts
+):
+    """An electrode with more rows than the cap neither sets the others'
+    shared size nor is padded to it: the electrodes at or under the cap pad
+    to the largest of their sizes, and those above keep their own."""
+    monkeypatch.setattr(clusterless_gmm_module, "_ACCELERATOR_SHARED_FIT_MAX_ROWS", 300)
+    fit(recording())
+    kept = [n_kept for _, n_kept in em_row_counts]
+    assert len(kept) == len(SPIKE_COUNTS)
+    under_cap = [n for n in kept if n <= 300]
+    assert 2 <= len(under_cap) < len(kept)
+    shared_size = padded_sample_count(max(under_cap))
+    assert shared_size <= padded_sample_count(300)
+    for n_padded, n_kept in em_row_counts:
+        expected = shared_size if n_kept <= 300 else padded_sample_count(n_kept)
+        assert n_padded == expected, em_row_counts
+
+
+@pytest.mark.filterwarnings("ignore:Clusterless GMM")
+def test_cpu_electrodes_keep_their_own_sizes(monkeypatch, em_row_counts):
+    monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
+    fit(recording())
+    assert len(em_row_counts) == len(SPIKE_COUNTS)
+    assert len({n_padded for n_padded, _ in em_row_counts}) == len(SPIKE_COUNTS)
+    for n_padded, n_kept in em_row_counts:
+        assert n_padded == padded_sample_count(n_kept)

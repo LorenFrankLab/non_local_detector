@@ -1116,18 +1116,19 @@ def fit_clusterless_gmm_encoding_model(
         )
 
     # Zero-weight padding rows let weighted fits share a compiled EM. An
-    # accelerator pads the electrodes to one size (up to a cap): compiling
-    # costs far more there than the rows. On the CPU the rows cost more than
-    # the compiles saved, so each fit keeps its own size.
+    # accelerator pads the electrodes with at most the cap's rows to the
+    # largest of their sizes: compiling costs far more there than the rows.
+    # An electrode above the cap keeps its own size, and so does every fit on
+    # the CPU, where the rows cost more than the compiles saved.
+    shared_counts = [
+        n_spikes
+        for _, _, _, n_spikes, _ in joint_fits
+        if n_spikes <= _ACCELERATOR_SHARED_FIT_MAX_ROWS
+    ]
     min_padded_samples = (
         0
-        if jax.default_backend() == "cpu" or not joint_fits
-        else padded_sample_count(
-            min(
-                max(n_spikes for _, _, _, n_spikes, _ in joint_fits),
-                _ACCELERATOR_SHARED_FIT_MAX_ROWS,
-            )
-        )
+        if jax.default_backend() == "cpu" or not shared_counts
+        else padded_sample_count(max(shared_counts))
     )
 
     # Fit per-electrode models
