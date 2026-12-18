@@ -2475,7 +2475,7 @@ def _share_weighted(
     The responsibilities, float32 of shape (n_blocks, block, n_components),
     and the spikes' shares, shape (n_blocks, block). ``gamma_at(b)`` is block
     ``b``'s responsibilities weighted by its shares, shape (block,
-    n_components), in the shares' dtype: float64 for
+    n_components), in the shares' dtype (float64), for
     ``_support_block_moments``, whose sums the host or the device mark
     M-step takes.
     """
@@ -2578,15 +2578,14 @@ def _device_m_step_batch(
     (unit noise variance, which the M-step keeps) or spanning every channel
     (whose noise variance becomes 1, as on the host, and whose variance
     floor is ``mark_reg_covar`` without measured noise). From the float64
-    sums ``_support_block_moments``
-    gives, it computes what the host's ``_mark_update`` of
-    ``_mark_moments_from_sums`` does, to float64 rounding: each component
-    with responsibility mass takes its weighted mean on its support and the
-    eigenvectors of its weighted covariance there (eigenvalues floored at
-    its electrode's ``variance_floor``, columns by descending eigenvalue,
-    zero on the support's padding slots and past its size, where the
-    variances are 1, as on the host); a component without mass keeps its previous
-    parameters. Each channel outside some support takes as background mean
+    sums ``_support_block_moments`` gives, it computes what the host's
+    ``_mark_update`` of ``_mark_moments_from_sums`` does, to float64
+    rounding: each component with responsibility mass takes its weighted
+    mean on its support and the eigenvectors of its weighted covariance
+    there (eigenvalues floored at its electrode's ``variance_floor``,
+    columns by descending eigenvalue, zero on the support's padding slots
+    and past its size, where the variances are 1, as on the host); a
+    component without mass keeps its previous parameters. Each channel outside some support takes as background mean
     its marks' mean weighted by the mass of the components it is outside
     of. Columns whose floored eigenvalues tie may come in another order than
     on the host, which leaves the covariance unchanged.
