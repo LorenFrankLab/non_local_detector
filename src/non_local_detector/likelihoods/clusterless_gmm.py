@@ -55,6 +55,7 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_add,
     environment_grid_fingerprint,
     get_position_at_time,
+    host_floating,
     log_bin_duration_evidence,
     log_nonnegative,
     own_rows,
@@ -63,6 +64,7 @@ from non_local_detector.likelihoods.common import (
     require_position,
     select_spike_rows,
     shared_block_rows,
+    shared_sample_count,
     snap_off_track_positions,
     spike_blocks,
     spike_row_ids,
@@ -103,25 +105,28 @@ __all__ = [
 # Default covariance regularization, in squared feature units.
 DEFAULT_GMM_REG_COVAR = 1.0
 
+# On an accelerator the electrodes' weighted joint fits pad their rows to one
+# shared size, up to this many, so they share one compiled EM. An iteration
+# there costs about the same for any size up to about this (launch-bound: on
+# an A100, with 64 components and 5 features -- a linear position and 4
+# marks -- 3 ms at 40k rows and 6 ms at 160k), while each extra compile costs
+# about a second. Larger fits keep their own sizes so they do not slow every
+# other electrode.
+_ACCELERATOR_SHARED_FIT_MAX_ROWS = 2**17
+
 # ---------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------
 
 
-def _as_jnp(x: Any) -> jax.Array:
-    """Input as a JAX array, with integer or boolean features as floats.
+class _JointFit(NamedTuple):
+    """One electrode's joint GMM fit inputs, placed before any is fitted."""
 
-    Parameters
-    ----------
-    x : array-like
-        Input to convert to JAX array.
-
-    Returns
-    -------
-    jax.Array
-        JAX array version of input, in a floating dtype for integer input.
-    """
-    return as_floating(x)
+    electrode: int
+    samples: np.ndarray  # (n_spikes, n_position_dims + n_features)
+    sample_weight: np.ndarray | None  # (n_spikes,)
+    n_spikes: int  # effective (positive-weight) spike count
+    n_position_dims: int
 
 
 def _gmm_logp(gmm: GaussianMixtureModel, X: jax.Array | np.ndarray) -> jax.Array:
@@ -845,7 +850,7 @@ def _log_occupancy_threshold(log_occupancy: jax.Array) -> float:
 
 
 def _fit_gmm_density(
-    X: jax.Array,
+    X: jax.Array | np.ndarray,
     weights: jax.Array | np.ndarray | None,
     n_components: int,
     random_state: int | None,
@@ -853,6 +858,7 @@ def _fit_gmm_density(
     reg_covar: float = 1e-6,
     max_iter: int = 200,
     tol: float = 1e-3,
+    min_padded_samples: int = 0,
 ) -> GaussianMixtureModel:
     """Fit a GMM density model on samples X (optionally weighted).
 
@@ -879,13 +885,15 @@ def _fit_gmm_density(
         Maximum EM iterations, by default 200.
     tol : float, optional
         Convergence threshold, by default 1e-3.
+    min_padded_samples : int, optional
+        Minimum padded row count of a weighted fit, by default 0 (see
+        ``GaussianMixtureModel.fit``).
 
     Returns
     -------
     gmm : GaussianMixtureModel
         Fitted Gaussian mixture model.
     """
-    X = _as_jnp(X)
     key = jax.random.PRNGKey(0 if random_state is None else random_state)
     gmm = GaussianMixtureModel(
         n_components=n_components,
@@ -898,7 +906,7 @@ def _fit_gmm_density(
         kmeans_n_init=1,
         random_state=random_state,
     )
-    gmm.fit(X, key, sample_weight=weights)
+    gmm.fit(X, key, sample_weight=weights, min_padded_samples=min_padded_samples)
     return gmm
 
 
@@ -925,7 +933,8 @@ def _position_marginal(
     """
     assert joint.means_ is not None
     assert joint.covariances_ is not None
-    covariance = joint.covariances_
+    # Sliced on the host: an eager device slice compiles for every shape.
+    covariance = np.asarray(joint.covariances_)
     if joint.covariance_type == "full":
         covariance = covariance[:, :n_position_dims, :n_position_dims]
     elif joint.covariance_type == "tied":
@@ -934,10 +943,10 @@ def _position_marginal(
         covariance = covariance[:, :n_position_dims]
     marginal = replace(joint)
     marginal.weights_ = joint.weights_
-    marginal.means_ = joint.means_[:, :n_position_dims]
-    marginal.covariances_ = covariance
+    marginal.means_ = jax.device_put(np.asarray(joint.means_)[:, :n_position_dims])
+    marginal.covariances_ = jax.device_put(covariance)
     marginal.precisions_chol_ = compute_precision_cholesky(
-        covariance, joint.covariance_type
+        marginal.covariances_, joint.covariance_type
     )
     marginal.converged_ = joint.converged_
     marginal.n_iter_ = joint.n_iter_
@@ -1161,7 +1170,8 @@ def fit_clusterless_gmm_encoding_model(
         spike_times=spike_times,
         spike_waveform_features=spike_waveform_features,
     )
-    position = _as_jnp(position)
+    # The occupancy fit and spike placement both use it on the host.
+    position = host_floating(position)
     # NOTE: Do NOT convert position_time to JAX! It causes float64→float32 precision loss
     # with large timestamp values (e.g., Unix timestamps), creating apparent duplicates.
     # Keep as numpy for interpolation (scipy.interpolate.interpn requires numpy anyway).
@@ -1178,7 +1188,7 @@ def fit_clusterless_gmm_encoding_model(
     is_track_interior = environment.is_track_interior_flat_
 
     # Occupancy/GPI position: linear position on a track graph.
-    pos_for_occ = _as_jnp(environment.decoding_position(position))
+    pos_for_occ = host_floating(environment.decoding_position(position))
 
     # Count the rows the GMM will actually fit on, using the array it fits: its
     # zero-weight cutoff depends on that array's dtype, so counting every
@@ -1204,6 +1214,8 @@ def fit_clusterless_gmm_encoding_model(
         )
 
     interior_place_bin_centers = environment.place_bin_centers_[is_track_interior]
+    # Uploaded once: every density below is evaluated at the bin centers.
+    device_bin_centers = jax.device_put(interior_place_bin_centers)
 
     # Fit occupancy GMM and precompute per-bin terms
     occupancy_model = _fit_gmm_density(
@@ -1216,28 +1228,29 @@ def fit_clusterless_gmm_encoding_model(
         max_iter=gmm_max_iter,
         tol=gmm_tol,
     )
-    log_occupancy = _gmm_logp(occupancy_model, interior_place_bin_centers)
+    log_occupancy = _gmm_logp(occupancy_model, device_bin_centers)
     log_occupancy_threshold = _log_occupancy_threshold(log_occupancy)
     place_log_occupancy = _place_log_occupancy(log_occupancy, log_occupancy_threshold)
 
-    gpi_models: list[GaussianMixtureModel | None] = []
-    joint_models: list[GaussianMixtureModel | None] = []
-    mean_rates: list[float | jax.Array] = []
-    effective_gpi_components: list[int] = []
-    effective_joint_components: list[int] = []
+    n_electrodes = len(spike_times)
+    gpi_models: list[GaussianMixtureModel | None] = [None] * n_electrodes
+    joint_models: list[GaussianMixtureModel | None] = [None] * n_electrodes
+    mean_rates: list[float | jax.Array] = [0.0] * n_electrodes
+    # The position marginal keeps the joint fit's components.
+    effective_joint_components: list[int] = [0] * n_electrodes
     mark_dimensions: list[int] = []
 
     summed_ground_process_intensity = jnp.zeros_like(log_occupancy)
-    # Spike placement runs on the host, on the same position values the
-    # occupancy fit uses.
-    host_position = np.asarray(position)
 
-    # Fit per-electrode models
+    # Place every electrode's encoding spikes before fitting any, so the fits
+    # can share one padded size.
+    joint_fits: list[_JointFit] = []
     for electrode, (elect_feats, elect_times) in enumerate(
         tqdm(
             zip(spike_waveform_features, spike_times, strict=True),
-            desc="Encoding models (GMM)",
+            desc="Encoding spike positions (GMM)",
             unit="electrode",
+            total=n_electrodes,
             disable=disable_progress_bar,
         )
     ):
@@ -1246,13 +1259,13 @@ def fit_clusterless_gmm_encoding_model(
         # Clip to encoding window
         in_bounds = support.contains(elect_times)
         elect_times = elect_times[in_bounds]
-        elect_feats = _as_jnp(elect_feats[in_bounds])
+        elect_feats = host_floating(elect_feats[in_bounds])
         # Each encoding spike, weighted by the posterior weight at its spike
         # time, sits at its interpolated position or, where its bracketing
         # samples differ in weight, at their share-weighted mean.
         enc_pos, elect_weights = place_encoding_spikes(
             position_time,
-            host_position,
+            position,
             elect_times,
             weights,
             environment,
@@ -1281,23 +1294,19 @@ def fit_clusterless_gmm_encoding_model(
                 DataQualityWarning,
                 stacklevel=user_stacklevel(),
             )
-            mean_rates.append(0.0)
-            gpi_models.append(None)
-            joint_models.append(None)
-            effective_gpi_components.append(0)
-            effective_joint_components.append(0)
             continue
 
         # Weighted mean firing rate: weighted spike count / weighted occupancy time.
-        mean_rate = jnp.asarray(weighted_mean_rate(elect_weights, weight_sum))
-        mean_rates.append(mean_rate)
+        mean_rates[electrode] = jnp.asarray(
+            weighted_mean_rate(elect_weights, weight_sum)
+        )
 
-        joint_samples = jnp.concatenate([enc_pos, elect_feats], axis=1)
+        # Cast before joining, so a float64 placement is not copied at float64.
+        joint_samples = np.concatenate([host_floating(enc_pos), elect_feats], axis=1)
         elect_sample_weight = None if weights_was_none else elect_weights
         n_joint_spikes = effective_sample_count(joint_samples, elect_sample_weight)
         n_joint_components = min(gmm_components_joint, n_joint_spikes)
-        effective_gpi_components.append(n_joint_components)
-        effective_joint_components.append(n_joint_components)
+        effective_joint_components[electrode] = n_joint_components
         if n_joint_components < gmm_components_joint:
             warnings.warn(
                 f"Clusterless GMM: electrode {electrode} has {n_joint_spikes} "
@@ -1306,27 +1315,51 @@ def fit_clusterless_gmm_encoding_model(
                 ParameterWarning,
                 stacklevel=user_stacklevel(),
             )
+        joint_fits.append(
+            _JointFit(
+                electrode,
+                joint_samples,
+                elect_sample_weight,
+                n_joint_spikes,
+                enc_pos.shape[1],
+            )
+        )
 
+    # Zero-weight padding rows let weighted fits share a compiled EM.
+    min_padded_samples = shared_sample_count(
+        (joint_fit.n_spikes for joint_fit in joint_fits),
+        max_rows=_ACCELERATOR_SHARED_FIT_MAX_ROWS,
+    )
+
+    # Fit per-electrode models
+    for joint_fit in tqdm(
+        joint_fits,
+        desc="Encoding models (GMM)",
+        unit="electrode",
+        disable=disable_progress_bar,
+    ):
+        electrode = joint_fit.electrode
         # Joint GMM over [position, waveform]
         joint_gmm = _fit_gmm_density(
-            X=joint_samples,
-            weights=elect_sample_weight,
-            n_components=n_joint_components,
+            X=joint_fit.samples,
+            weights=joint_fit.sample_weight,
+            n_components=effective_joint_components[electrode],
             random_state=gmm_random_state,
             covariance_type=gmm_covariance_type_joint,
             reg_covar=gmm_reg_covar,
             max_iter=gmm_max_iter,
             tol=gmm_tol,
+            min_padded_samples=min_padded_samples,
         )
-        joint_models.append(joint_gmm)
-        gpi_gmm = _position_marginal(joint_gmm, enc_pos.shape[1])
-        gpi_models.append(gpi_gmm)
+        joint_models[electrode] = joint_gmm
+        gpi_gmm = _position_marginal(joint_gmm, joint_fit.n_position_dims)
+        gpi_models[electrode] = gpi_gmm
 
         # Expected-counts term at bins: mean_rate * (gpi / occupancy), in log
         # space; zero at unresolved bins.
         summed_ground_process_intensity += _ground_process_intensity(
-            mean_rate,
-            _gmm_logp(gpi_gmm, interior_place_bin_centers),
+            mean_rates[electrode],
+            _gmm_logp(gpi_gmm, device_bin_centers),
             place_log_occupancy,
         )
 
@@ -1352,7 +1385,7 @@ def fit_clusterless_gmm_encoding_model(
         },
         "gmm_effective_components": {
             "occupancy": effective_occupancy_components,
-            "gpi": effective_gpi_components,
+            "gpi": list(effective_joint_components),
             "joint": effective_joint_components,
         },
         "mark_dimensions": mark_dimensions,
@@ -1822,7 +1855,7 @@ def compute_local_log_likelihood(
     position_time = np.asarray(position_time)
     position = np.asarray(position)
     position = position if position.ndim > 1 else position[:, None]
-    working_dtype = _as_jnp(position[:0]).dtype
+    working_dtype = as_floating(position[:0]).dtype
 
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
     n_rows = rows.stop - rows.start
@@ -2019,7 +2052,7 @@ def electrode_ground_intensity(
     log_occupancy = electrode_log_occupancy(encoding_model, positions)
     return np.asarray(
         _add_gmm_expected_counts(
-            jnp.zeros(len(points), dtype=_as_jnp(points[:0]).dtype),
+            jnp.zeros(len(points), dtype=as_floating(points[:0]).dtype),
             _gmm_parameters(gpi),
             points,
             log_occupancy,
@@ -2076,7 +2109,7 @@ def electrode_spike_log_intensities(
                 np.asarray(positions), encoding_model["environment"]
             )
         )
-        dtype = _as_jnp(points[:0]).dtype
+        dtype = as_floating(points[:0]).dtype
         blocks, (block_positions,) = spike_blocks(
             spikes,
             n_spikes,

@@ -34,7 +34,10 @@ from non_local_detector._warnings import user_stacklevel
 from non_local_detector.discrete_state_transitions import _float64_jax
 from non_local_detector.exceptions import DataQualityWarning
 from non_local_detector.likelihoods import _CLUSTERLESS_ALGORITHMS
-from non_local_detector.likelihoods.common import get_position_at_time
+from non_local_detector.likelihoods.common import (
+    get_position_at_time,
+    interior_bin_indices,
+)
 from non_local_detector.likelihoods.mark_reference import MarkReference
 from non_local_detector.model_checking import _clusterless_models
 from non_local_detector.model_checking.conditional_marks import (
@@ -289,10 +292,10 @@ def _refuse_unresolved_spikes(
 ) -> None:
     """Raise if spikes sit where the model's occupancy is unresolved.
 
-    Only an intensity whose place term is zero below an occupancy threshold
-    (the clusterless GMM's ``unresolved_positions``) is checked; the model
-    gives such spikes no probability, so neither transform is defined for
-    them.
+    Only an intensity whose place term is zero where its occupancy is
+    unresolved (the clusterless GMM's and diffusion's
+    ``unresolved_positions``) is checked; the model gives such spikes no
+    probability, so neither transform is defined for them.
 
     Parameters
     ----------
@@ -323,9 +326,8 @@ def _refuse_unresolved_spikes(
         where = "place bins" if binned else "positions"
         msg = (
             f"{n_unresolved} of {len(points)} spikes are at {where} whose "
-            "occupancy density is below the encoding model's "
-            "log_occupancy_threshold (1e-6 of its maximum over the place bins): "
-            "the occupancy mixture does not resolve them, so the model gives "
+            f"occupancy density is {model.unresolved_occupancy_rule}: the "
+            "encoding model does not resolve them, so the model gives "
             "those spikes zero place intensity and no probability. Pass the "
             "detector's mark_reference to check the decoder's intensity, "
             "whose background gives them probability, or exclude those "
@@ -577,6 +579,10 @@ def mdci_transform(
     if mark_reference is None:
         _refuse_unresolved_spikes(model, spike_positions, binned=True)
     sample_bins = model.bin_indices(positions)
+    # -1 off the track interior, where MDCI does not read the intensity.
+    spike_bins = interior_bin_indices(
+        model.environment, spike_positions, model.full_to_local
+    )
     total_time = _time_in_bins(time, sample_bins, model.n_bins, time[-1:])[0]
     with np.errstate(divide="ignore"):
         log_total_time = np.log(total_time)
@@ -593,6 +599,15 @@ def mdci_transform(
             msg = (
                 "the fitted intensity of some spike marks is zero over the whole "
                 "trajectory, so the model gives those spikes no probability"
+            )
+            raise ValueError(msg)
+        (on_track,) = np.nonzero(spike_bins[first:last] >= 0)
+        at_spike_bins = log_intensity[spike_bins[first:last][on_track], on_track]
+        if not np.all(np.isfinite(at_spike_bins)):
+            msg = (
+                "the fitted intensity of some spike marks is zero or invalid at "
+                "the spikes' own place bins, so the model gives those spikes "
+                "no probability"
             )
             raise ValueError(msg)
         u[first:last] = np.exp(

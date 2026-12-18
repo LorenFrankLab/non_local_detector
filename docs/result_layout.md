@@ -172,3 +172,9 @@ selection, or reopen the store with a larger `max_read_bytes`.
 `most_likely_sequence` returns a pandas `DataFrame` indexed by `time`, with
 one row per bin and columns `state`, the position dimensions, `environment`
 and `encoding_group_names` for the most likely state bin.
+
+The sequence is the joint state-and-position MAP path, which under-calls
+states spread over many position bins, such as the non-local states. Read
+state occupancy and per-bin state labels from `acausal_state_probabilities`
+instead; bouts read from its per-bin argmax merge, so they come out too few
+and too long.

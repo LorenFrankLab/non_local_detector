@@ -423,6 +423,7 @@ def fit_clusterless_diffusion_encoding_model(
     position_std = _validate_diffusion_params(
         position_std, waveform_std, heat_kernel_rank, memory_budget, block_size
     )
+    memory_budget, block_size = int(memory_budget), int(block_size)
 
     # dV = per-interior-bin measure (uniform grid -> constant; linearized track ->
     # per-bin width), aligned with node_order.
