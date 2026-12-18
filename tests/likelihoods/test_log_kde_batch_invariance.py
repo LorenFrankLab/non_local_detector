@@ -116,7 +116,6 @@ def _single_bin_terms(
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("tiling", [{}, {"enc_tile_size": 1}, STREAMED])
 def test_tail_intensity_is_independent_of_other_decoding_spikes(tiling):
     """A representable density ratio survives beside a much larger mark kernel."""
@@ -139,7 +138,6 @@ def test_tail_intensity_is_independent_of_other_decoding_spikes(tiling):
     np.testing.assert_allclose(together[1], alone[0], atol=3e-5, rtol=1e-5)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("tiling", [{}, {"enc_tile_size": 1}, STREAMED])
 @pytest.mark.parametrize(
     ("n_features", "gap"),
@@ -177,7 +175,6 @@ def test_opposing_mark_and_position_support_preserves_joint_density(
     np.testing.assert_allclose(out[0, 0], expected, atol=1e-4, rtol=1e-5)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "tiling",
     [{}, {"enc_tile_size": 256}, {"enc_tile_size": 256, "pos_tile_size": 70}, STREAMED],
@@ -205,7 +202,6 @@ def test_estimates_are_exact_wherever_they_change_the_background_term(tiling):
     )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("use_streaming", [False, True], ids=["held", "streamed"])
 def test_gemm_matches_float64_reference_where_linear_kernels_underflow(use_streaming):
     """Intensities below float32's range above a lower background stay exact.
@@ -272,7 +268,6 @@ def test_gemm_matches_float64_reference_where_linear_kernels_underflow(use_strea
     np.testing.assert_allclose(result, expected, rtol=1e-6, atol=1e-4)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     ("n_dec", "tiling", "group_size"),
     [
@@ -342,7 +337,6 @@ def _exact_rows(rows, scale=1.0):
     return scale * jnp.broadcast_to(1000.0 + rows[:, None], (rows.shape[0], 3))
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n", [7, 64, 100])
 @pytest.mark.parametrize("group_size", [1, 3, 5, 32])
 def test_grouped_repair_replaces_exactly_the_flagged_rows(n, group_size):
@@ -379,7 +373,6 @@ def test_grouped_repair_replaces_exactly_the_flagged_rows(n, group_size):
         )
 
 
-@pytest.mark.unit
 def test_grouped_repair_gradient_through_every_group():
     """With more flags than slots, gradients reach the exact values of each group.
 
@@ -408,7 +401,6 @@ def test_grouped_repair_gradient_through_every_group():
     np.testing.assert_allclose(float(d_scale), expected, rtol=1e-6)
 
 
-@pytest.mark.unit
 def test_mark_kernel_preserves_distances_after_large_translation():
     decoded = jnp.asarray([[1.0]])
     encoded = jnp.asarray([[0.0]])
@@ -418,7 +410,6 @@ def test_mark_kernel_preserves_distances_after_large_translation():
     np.testing.assert_allclose(translated, ordinary, atol=1e-6, rtol=1e-6)
 
 
-@pytest.mark.unit
 def test_broadcast_bandwidth_normalizes_every_mark_dimension():
     kernel = compute_log_mark_kernel_gemm(
         jnp.zeros((1, 2)), jnp.zeros((1, 2)), jnp.asarray([2.0])
@@ -427,7 +418,6 @@ def test_broadcast_bandwidth_normalizes_every_mark_dimension():
     np.testing.assert_allclose(kernel, expected, rtol=1e-6, atol=1e-6)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("use_streaming", [False, True])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_reduction_dtypes_stay_consistent_with_x64_enabled(dtype, use_streaming):
@@ -469,7 +459,6 @@ def test_reduction_dtypes_stay_consistent_with_x64_enabled(dtype, use_streaming)
     np.testing.assert_allclose(out, expected, atol=1e-4, rtol=0)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("tiling", [{}, {"enc_tile_size": 1}, STREAMED])
 def test_mixed_precision_exact_path_does_not_overflow(tiling):
     """float32 marks beside float64 position kernels share one exponent shift."""
@@ -495,7 +484,6 @@ def test_mixed_precision_exact_path_does_not_overflow(tiling):
     np.testing.assert_allclose(np.asarray(out)[0, 0], expected, atol=1e-4, rtol=1e-5)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("n_flagged", [3, 40])
 @pytest.mark.parametrize(
     "tiling",

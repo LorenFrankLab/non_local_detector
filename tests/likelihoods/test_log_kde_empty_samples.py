@@ -10,7 +10,6 @@ are checked against the background for every algorithm in
 
 import jax.numpy as jnp
 import numpy as np
-import pytest
 from numpy.testing import assert_allclose
 
 from non_local_detector.likelihoods.common import (
@@ -20,7 +19,6 @@ from non_local_detector.likelihoods.common import (
 )
 
 
-@pytest.mark.unit
 def test_log_kde_empty_samples_floors_to_log_eps():
     """The empty-KDE NaN source is guarded at the ``log_kde`` level.
 

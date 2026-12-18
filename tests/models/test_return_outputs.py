@@ -40,7 +40,6 @@ def simple_fitted_detector(sorted_sim):
     return detector, spike_times, time, position
 
 
-@pytest.mark.integration
 class TestReturnOutputsParameter:
     """Test the return_outputs parameter with various inputs.
 
@@ -339,17 +338,16 @@ def _rows_held_per_chunk(detector, spike_times, time, position, monkeypatch, **k
     return readings, results
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("n_chunks", [1, 2])
 def test_unrequested_posteriors_are_not_held(
     simple_fitted_detector, monkeypatch, n_chunks
 ):
     """The default outputs hold neither the filtered nor the predictive posterior.
 
-    The predictive posterior is not kept past its chunk, and the filtered one
-    is released by the time the smoothed posterior is concatenated, so both
-    the peak and the smoothed concatenation hold fewer posterior rows than a
-    decode that returns the two. The returned arrays are the same.
+    The filtered and predicted rows are built for the smoother, which
+    releases each chunk of them as it goes, so both the peak and the smoothed
+    concatenation hold fewer posterior rows than a decode that returns the
+    two. The returned arrays are the same.
     """
     detector, spike_times, time, position = simple_fitted_detector
     n_time = len(time)
@@ -370,8 +368,8 @@ def test_unrequested_posteriors_are_not_held(
     assert len(default_rows) == len(requested_rows) == 3 * n_chunks
     # Without them, the smoothed concatenation holds two posteriors fewer...
     assert default_rows[-1] <= requested_rows[-1] - 2 * n_time
-    # ...and the peak at least one fewer: the filter itself returns its
-    # chunk's predictive rows alongside the filtered ones.
+    # ...and the peak at least one fewer: the returned ones are concatenated
+    # and held through the backward pass.
     assert max(default_rows) <= max(requested_rows) - n_time
     for name in ("acausal_posterior", "acausal_state_probabilities"):
         np.testing.assert_array_equal(default[name].values, requested[name].values)

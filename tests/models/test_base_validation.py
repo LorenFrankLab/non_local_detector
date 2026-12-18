@@ -60,7 +60,6 @@ def _two_state_decoder(environments, **overrides):
     return SortedSpikesDecoder(**kwargs)
 
 
-@pytest.mark.unit
 class TestValidateInitialConditions:
     """Test _validate_initial_conditions method."""
 
@@ -135,7 +134,6 @@ class TestValidateInitialConditions:
         assert len(decoder.discrete_initial_conditions) == 2
 
 
-@pytest.mark.unit
 class TestValidateProbabilityDistributions:
     """Test _validate_probability_distributions method."""
 
@@ -197,7 +195,6 @@ class TestValidateProbabilityDistributions:
         assert np.allclose(decoder.discrete_initial_conditions.sum(), 1.0)
 
 
-@pytest.mark.unit
 class TestValidateNumericalParameters:
     """Test _validate_numerical_parameters method."""
 
@@ -259,7 +256,6 @@ class TestValidateNumericalParameters:
         assert decoder.no_spike_rate == 1e-10
 
 
-@pytest.mark.unit
 class TestValidatePriorWeight:
     """``discrete_transition_prior_weight`` is checked by the constructor.
 
@@ -310,7 +306,6 @@ class TestValidatePriorWeight:
         assert decoder.discrete_transition_prior_weight is prior_weight
 
 
-@pytest.mark.unit
 class TestValidateDiscreteTransitionType:
     """Test _validate_discrete_transition_type method."""
 
@@ -461,7 +456,6 @@ class TestValidateDiscreteTransitionType:
             decoder._initialize_discrete_state_transition()
 
 
-@pytest.mark.unit
 class TestContinuousTransitionGridShape:
     """The continuous transition grid has one row of n_states entries per state.
 
@@ -493,7 +487,6 @@ class TestContinuousTransitionGridShape:
         assert detector.continuous_transition_types is grid
 
 
-@pytest.mark.unit
 def test_environments_of_different_dimensionality_are_refused_at_fit(monkeypatch):
     """A track graph decodes in 1-D and an open field in 2-D; the results hold
     one position axis for every state, so fit refuses the pair before it fits
@@ -551,7 +544,6 @@ def test_environments_of_different_dimensionality_are_refused_at_fit(monkeypatch
     assert "'field' (2-D)" in message
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "stickiness",
     [0, 1, np.int64(3), np.float32(0.5), np.float64(2.0), np.asarray(1.5)],
@@ -566,7 +558,6 @@ def test_any_real_scalar_stickiness_is_accepted(stickiness):
     assert other.discrete_transition_stickiness is stickiness
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "stickiness",
     ["abc", "ab", "0.5", np.asarray("1"), 1j, True, {}],
@@ -592,7 +583,6 @@ def test_scalar_stickiness_that_is_not_a_real_number_is_refused(stickiness):
         )
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "position",
     [np.linspace(0, 100, 50), np.linspace(0, 100, 50)[:, np.newaxis]],

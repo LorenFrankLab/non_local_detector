@@ -59,7 +59,6 @@ def _make_cont_frag_results(
     )
 
 
-@pytest.mark.unit
 def test_custom_initial_conditions_override():
     """Custom initial conditions override the variant's defaults."""
     ic = np.array([0.5, 0.5])
@@ -69,7 +68,6 @@ def test_custom_initial_conditions_override():
     np.testing.assert_array_equal(model.discrete_initial_conditions, ic)
 
 
-@pytest.mark.unit
 class TestContFragGetPosterior:
     """``get_posterior`` must marginalize all position dims across env shapes."""
 

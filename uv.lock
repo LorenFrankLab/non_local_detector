@@ -2895,6 +2895,11 @@ gpu = [
     { name = "jax", version = "0.6.2", source = { registry = "https://pypi.org/simple" }, extra = ["cuda12"], marker = "python_full_version < '3.11'" },
     { name = "jax", version = "0.9.0", source = { registry = "https://pypi.org/simple" }, extra = ["cuda13"], marker = "python_full_version >= '3.11'" },
 ]
+netcdf = [
+    { name = "netcdf4", version = "1.7.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11' and platform_machine == 'ARM64' and sys_platform == 'win32'" },
+    { name = "netcdf4", version = "1.7.4", source = { registry = "https://pypi.org/simple" }, marker = "(python_full_version < '3.11' and platform_machine != 'ARM64') or (python_full_version < '3.11' and sys_platform != 'win32')" },
+    { name = "netcdf4", version = "1.7.5.1.post1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.11'" },
+]
 viz = [
     { name = "sortingview" },
 ]
@@ -2946,6 +2951,7 @@ requires-dist = [
     { name = "jax", extras = ["cuda12"], marker = "python_full_version < '3.11' and extra == 'gpu'" },
     { name = "jax", extras = ["cuda13"], marker = "python_full_version >= '3.11' and extra == 'gpu'", specifier = ">=0.7" },
     { name = "matplotlib", specifier = ">=3.10" },
+    { name = "netcdf4", marker = "extra == 'netcdf'", specifier = ">=1.7.1" },
     { name = "networkx", specifier = ">=3.4" },
     { name = "numpy", specifier = ">=2.2" },
     { name = "pandas", specifier = ">=2.3" },
@@ -2958,7 +2964,7 @@ requires-dist = [
     { name = "track-linearization", specifier = ">=2.4.0" },
     { name = "xarray", specifier = ">=2024.11" },
 ]
-provides-extras = ["gpu", "viz"]
+provides-extras = ["gpu", "netcdf", "viz"]
 
 [package.metadata.requires-dev]
 dev = [

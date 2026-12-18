@@ -80,7 +80,6 @@ def _fit_state_space(detector, position, transition_representation="dense"):
     )
 
 
-@pytest.mark.unit
 class TestLocalPositionStdValidation:
     """Test local_position_std parameter validation."""
 
@@ -140,7 +139,6 @@ class TestLocalPositionStdValidation:
         assert detector.local_position_std == f32_min_sigma
 
 
-@pytest.mark.unit
 class TestMultiBinLocalStateIndex:
     """Test the fitted state bins with multi-bin local."""
 
@@ -191,7 +189,6 @@ class TestMultiBinLocalStateIndex:
         np.testing.assert_array_equal(local_interior, expected_interior)
 
 
-@pytest.mark.unit
 class TestMultiBinLocalInitialConditions:
     """Test the fitted initial conditions with multi-bin local."""
 
@@ -223,7 +220,6 @@ class TestMultiBinLocalInitialConditions:
         assert np.isclose(local_ic.sum(), 1.0, atol=1e-10)
 
 
-@pytest.mark.unit
 class TestMultiBinLocalContinuousTransitions:
     """Test continuous state transitions with multi-bin local."""
 
@@ -358,7 +354,6 @@ def _with_block_into(detector_cls, from_state, to_state, transition):
     return types
 
 
-@pytest.mark.unit
 class TestMultiBinLocalRequiresUniformEntry:
     """The multi-bin Local likelihood adds ``log(n_interior_bins)`` to cancel a
     1/n chance of entering each Local bin. A block into Local that is not
@@ -509,7 +504,6 @@ class TestMultiBinLocalRequiresUniformEntry:
         )
 
 
-@pytest.mark.unit
 class TestComputeLocalPositionKernel:
     """Test _compute_local_position_kernel method."""
 
@@ -780,7 +774,6 @@ class TestComputeLocalPositionKernel:
         assert np.all(np.isneginf(log_kernel[~on_arm]))
 
 
-@pytest.mark.unit
 class TestDeltaKernel:
     """Delta kernel (local_position_std=0) tests.
 
@@ -1040,7 +1033,6 @@ def test_uniform_blocks_and_initial_conditions_are_per_bin_on_unequal_track_bins
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("local_position_std", [0.0, 5.0])
 def test_decoding_through_a_tracking_gap_stays_finite(local_position_std):
     """A tracking gap never reaches the Local kernel or the Non-Local penalty.
@@ -1092,7 +1084,6 @@ def test_decoding_through_a_tracking_gap_stays_finite(local_position_std):
     np.testing.assert_allclose(posterior.sum(axis=1), 1.0, rtol=1e-4)
 
 
-@pytest.mark.integration
 def test_save_refuses_a_held_block_into_multibin_local_it_would_not_rebuild(tmp_path):
     """A load rebuilds a stored block as itself and would refuse one into a
     multi-bin Local state, so the save refuses it and writes nothing. A

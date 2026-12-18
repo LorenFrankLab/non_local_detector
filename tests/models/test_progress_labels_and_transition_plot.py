@@ -11,8 +11,6 @@ from tests.models._helpers import ALGORITHMS, _decoder
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture(scope="module")
 def fitted_decoder_and_data():

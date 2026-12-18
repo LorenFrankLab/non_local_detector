@@ -8,10 +8,14 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.integration
-
 BENCHMARKS = Path(__file__).resolve().parents[1] / "benchmarks"
-SCRIPTS = sorted(BENCHMARKS.glob("*.py")) if BENCHMARKS.is_dir() else []
+# The top-level scripts, and the entry scripts of the packages beside them
+# (``record/run_case.py``); a package's other modules are imported, not run.
+SCRIPTS = sorted(BENCHMARKS.glob("*.py")) + sorted(
+    path
+    for path in BENCHMARKS.glob("*/*.py")
+    if 'if __name__ == "__main__":' in path.read_text()
+)
 # Reads ``--devices`` from ``sys.argv`` and sets ``XLA_FLAGS`` before it imports
 # JAX, so only a fresh interpreter runs it the way a user does.
 FRESH_INTERPRETER_SCRIPT = BENCHMARKS / "benchmark_chunk_likelihood_memory.py"
@@ -22,7 +26,8 @@ def isolated_script_state(monkeypatch):
     """Undo what running a script as ``__main__`` leaves behind.
 
     The scripts put their own directory on ``sys.path``, set environment
-    defaults such as ``TQDM_DISABLE`` and import sibling scripts as modules.
+    defaults such as ``TQDM_DISABLE`` and import sibling scripts and the
+    ``benchmarks/`` packages as modules.
     """
     saved_environ = dict(os.environ)
     saved_modules = set(sys.modules)
@@ -33,12 +38,14 @@ def isolated_script_state(monkeypatch):
     os.environ.update(saved_environ)
     for name in set(sys.modules) - saved_modules:
         module_file = getattr(sys.modules[name], "__file__", None) or ""
-        if Path(module_file).parent == BENCHMARKS:
+        if Path(module_file).is_relative_to(BENCHMARKS):
             del sys.modules[name]
 
 
 @pytest.mark.skipif(not SCRIPTS, reason="benchmarks/ is not part of this checkout")
-@pytest.mark.parametrize("script", SCRIPTS, ids=lambda path: path.name)
+@pytest.mark.parametrize(
+    "script", SCRIPTS, ids=lambda path: str(path.relative_to(BENCHMARKS))
+)
 def test_benchmark_script_help_runs(script, isolated_script_state, capsys):
     """``python <script> --help`` prints the usage and exits 0.
 

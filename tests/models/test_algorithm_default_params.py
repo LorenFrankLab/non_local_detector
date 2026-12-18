@@ -25,8 +25,6 @@ from non_local_detector.models import ClusterlessDecoder, SortedSpikesDecoder
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
-pytestmark = pytest.mark.unit
-
 # Fit arguments the detector supplies itself, not from the algorithm params.
 _DETECTOR_SUPPLIED = {
     "position_time",

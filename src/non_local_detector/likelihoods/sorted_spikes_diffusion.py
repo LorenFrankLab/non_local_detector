@@ -144,8 +144,14 @@ def _linear_interpolation_safe_mask(
     is_track_interior: np.ndarray,
     node_order: np.ndarray | None,
     axes: tuple[np.ndarray, ...],
+    verdict_cache: dict[tuple[int, ...], bool] | None = None,
 ) -> np.ndarray:
-    """Rows where local interpolation cannot mix across invalid or disconnected bins."""
+    """Rows where local interpolation cannot mix across invalid or disconnected bins.
+
+    ``verdict_cache``, if given, maps each stencil's descriptor to its verdict
+    and is filled in; it must only be shared between calls with the same
+    environment, interior mask, node order and axes.
+    """
     centers_shape = tuple(environment.centers_shape_)
     is_interior = np.asarray(is_track_interior, dtype=bool).ravel()
     if int(np.prod(centers_shape)) != is_interior.shape[0]:
@@ -200,10 +206,16 @@ def _linear_interpolation_safe_mask(
     for stencil_ind in range(unique_desc.shape[0]):
         if unique_desc[stencil_ind, -1]:  # out-of-bounds group
             continue
+        key = tuple(unique_desc[stencil_ind].tolist())
+        if verdict_cache is not None and key in verdict_cache:
+            verdicts[stencil_ind] = verdict_cache[key]
+            continue
         corners = _interpolation_corner_indices(
             positions[first_ind[stencil_ind]], axes, centers_shape
         )
         verdicts[stencil_ind] = _stencil_is_safe(corners)
+        if verdict_cache is not None:
+            verdict_cache[key] = bool(verdicts[stencil_ind])
 
     return verdicts[inverse]
 
@@ -220,7 +232,8 @@ def _local_place_field_rates(
 
     ``nearest`` is the historical bin lookup. ``linear`` uses multilinear
     interpolation only where the interpolation stencil is interior and connected;
-    every unsafe row falls back to the nearest-bin value.
+    every unsafe row falls back to the nearest-bin value. A row with a
+    non-finite position has no rate: it is NaN in both modes.
     """
     local_interpolation = validate_local_interpolation(local_interpolation)
     positions = np.asarray(positions, dtype=float)
@@ -232,32 +245,41 @@ def _local_place_field_rates(
     if n_neurons == 0:
         return jnp.zeros((positions.shape[0], 0))
 
-    safe_positions = np.nan_to_num(positions, nan=0.0)
-    bin_inds = environment.get_bin_ind(safe_positions)
-    nearest_rates = place_fields_np[:, bin_inds].T
+    # Only rows with a position are looked up: a placeholder coordinate for the
+    # others would be snapped onto the track, and warned about as off-track data.
+    has_position = np.all(np.isfinite(positions), axis=1)
+    found_positions = positions[has_position]
+    bin_inds = environment.get_bin_ind(found_positions)
+    found_rates = place_fields_np[:, bin_inds].T
 
-    if local_interpolation == "nearest":
-        return jnp.clip(jnp.asarray(nearest_rates), min=RATE_EPS_HZ, max=None)
+    if local_interpolation == "linear":
+        axes = _grid_axes(environment)
+        values_grid = np.moveaxis(
+            place_fields_np.reshape((n_neurons, *[axis.size for axis in axes])),
+            0,
+            -1,
+        )
+        interpolated_rates = scipy.interpolate.interpn(
+            axes,
+            values_grid,
+            found_positions,
+            method="linear",
+            bounds_error=False,
+            fill_value=np.nan,
+        )
+        safe = _linear_interpolation_safe_mask(
+            environment, found_positions, is_track_interior, node_order, axes
+        )
+        safe = safe & np.all(np.isfinite(interpolated_rates), axis=1)
+        found_rates = np.where(safe[:, np.newaxis], interpolated_rates, found_rates)
 
-    axes = _grid_axes(environment)
-    values_grid = np.moveaxis(
-        place_fields_np.reshape((n_neurons, *[axis.size for axis in axes])),
-        0,
-        -1,
+    # NaN needs a floating dtype, which integer-valued place fields do not have.
+    rates = np.full(
+        (positions.shape[0], n_neurons),
+        np.nan,
+        dtype=np.result_type(found_rates.dtype, np.float32),
     )
-    interpolated_rates = scipy.interpolate.interpn(
-        axes,
-        values_grid,
-        positions,
-        method="linear",
-        bounds_error=False,
-        fill_value=np.nan,
-    )
-    safe = _linear_interpolation_safe_mask(
-        environment, positions, is_track_interior, node_order, axes
-    )
-    safe = safe & np.all(np.isfinite(interpolated_rates), axis=1)
-    rates = np.where(safe[:, np.newaxis], interpolated_rates, nearest_rates)
+    rates[has_position] = found_rates
     return jnp.clip(jnp.asarray(rates), min=RATE_EPS_HZ, max=None)
 
 

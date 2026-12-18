@@ -291,8 +291,9 @@ class DataQualityWarning(NonLocalDetectorWarning, UserWarning):
 
     For example tracking that moves farther between samples than
     ``position_std``, positions snapped to the nearest bin, decode bins
-    outside the tracked period, and encoding groups or electrodes with zero
-    exposure or no encoding spikes. Also a ``UserWarning``.
+    outside the tracked period, encoding groups or electrodes with zero
+    exposure or no encoding spikes, and probe contacts far apart whose noise
+    is the same signal. Also a ``UserWarning``.
     """
 
 

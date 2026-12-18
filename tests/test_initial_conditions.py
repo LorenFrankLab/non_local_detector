@@ -15,7 +15,6 @@ from tests.conftest import set_place_grid
 from tests.models._helpers import SORTED_SIM_RATE
 
 
-@pytest.mark.unit
 def test_uniform_initial_conditions_local_and_no_spike(simple_1d_environment):
     ic = UniformInitialConditions()
     envs = (simple_1d_environment,)
@@ -38,7 +37,6 @@ def test_uniform_initial_conditions_local_and_no_spike(simple_1d_environment):
     assert np.isclose(arr2[0], 1.0)
 
 
-@pytest.mark.unit
 def test_uniform_initial_conditions_nonlocal_with_mask(simple_1d_environment):
     env = simple_1d_environment
     # Mask out last two bins
@@ -57,7 +55,6 @@ def test_uniform_initial_conditions_nonlocal_with_mask(simple_1d_environment):
     assert np.allclose(arr[:-2], 1.0 / (env.place_bin_centers_.shape[0] - 2))
 
 
-@pytest.mark.unit
 def test_uniform_initial_conditions_unfitted_environment_raises(simple_1d_environment):
     """An environment without a fitted track interior is an error, not a
     one-bin distribution."""
@@ -67,7 +64,6 @@ def test_uniform_initial_conditions_unfitted_environment_raises(simple_1d_enviro
         UniformInitialConditions().make_initial_conditions(obs, (env,))
 
 
-@pytest.mark.unit
 def test_uniform_initial_conditions_without_interior_bins_raises(
     simple_1d_environment,
 ):
@@ -120,7 +116,6 @@ def em_fit_with_unreachable_states():
     return _one_em_step(np.array([0.5, 0.0, 0.5, 0.0]))
 
 
-@pytest.mark.integration
 class TestContinuousICUpdate:
     """After EM each state's ``continuous_initial_conditions_`` is as
     configured, and the joint initial conditions are it times the state's
@@ -211,7 +206,6 @@ def _scaled(scale=1.0, shift=0.0, extra_bins=0):
     return CustomInitialConditions()
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("initial_conditions", "got"),
     [
@@ -248,7 +242,6 @@ def test_fit_names_the_state_of_an_invalid_initial_condition(
     assert "Hint:" in message, message
 
 
-@pytest.mark.integration
 def test_fit_accepts_any_initial_mass_for_a_zero_weight_state(short_recording):
     """A state with zero discrete initial probability adds nothing to the
     joint initial distribution, so its values need not sum to 1."""
@@ -266,7 +259,6 @@ def test_fit_accepts_any_initial_mass_for_a_zero_weight_state(short_recording):
     np.testing.assert_allclose(detector.initial_conditions_.sum(), 1.0, rtol=1e-6)
 
 
-@pytest.mark.integration
 def test_fit_checks_entries_of_a_zero_weight_state(short_recording):
     time, position, spike_times = short_recording
     detector = NonLocalSortedSpikesDetector(

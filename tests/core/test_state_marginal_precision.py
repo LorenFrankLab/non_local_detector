@@ -16,8 +16,6 @@ from non_local_detector.core import (
 from tests.conftest import precision_mode
 from tests.likelihoods._sorted_spikes_helpers import dot_general_precisions
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize("n_chunks", [1, 3])
@@ -73,9 +71,13 @@ def _transition_passes():
     discrete = jnp.full((n_time, 2, 2), 0.5, jnp.float32)
     log_likelihoods = jnp.zeros((n_time, n_bins), jnp.float32)
     probabilities = jnp.full((n_time, n_bins), 1 / n_bins, jnp.float32)
+    predictions = {"predicted_probs": probabilities, "predicted_probs_next": initial}
     return {
         "filter": (core.filter, (initial, transition, log_likelihoods)),
-        "smoother": (core.smoother, (transition, probabilities)),
+        "smoother": (
+            lambda *args: core.smoother(*args, **predictions),
+            (transition, probabilities),
+        ),
         "pair_products": (
             lambda f, r: core._StationaryTransition(
                 transition, state_ind, 2
@@ -90,16 +92,19 @@ def _transition_passes():
         ),
         # The kernels the chunked drivers call.
         "chunked_filter": (
-            core._filter_internal,
+            core._filter_jit,
             (initial, transition, log_likelihoods),
         ),
-        "chunked_smoother": (core._smoother_internal, (transition, probabilities)),
+        "chunked_smoother": (
+            lambda *args: core._smoother_jit(*args, **predictions),
+            (transition, probabilities),
+        ),
         "covariate_filter": (
             core.filter_covariate_dependent,
             (initial, discrete, transition, state_ind, log_likelihoods),
         ),
         "covariate_smoother": (
-            core.smoother_covariate_dependent,
+            lambda *args: core.smoother_covariate_dependent(*args, **predictions),
             (discrete, transition, state_ind, probabilities),
         ),
     }
@@ -186,16 +191,23 @@ def test_checkpointed_products_request_highest_precision(covariate, monkeypatch)
     assert all(precision == highest for precision in precisions), precisions
 
 
+@pytest.mark.parametrize(
+    "outputs",
+    [core._OPTIONAL_POSTERIORS, frozenset()],
+    ids=["all-posteriors", "smoothed-only"],
+)
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize(
     ("x64", "dtype"),
     [(False, np.float32), (True, np.float32), (True, np.float64)],
 )
-def test_state_probabilities_have_the_posterior_dtype(covariate, x64, dtype):
+def test_state_probabilities_have_the_posterior_dtype(covariate, x64, dtype, outputs):
     """JAX's 64-bit mode alone does not change the state probabilities' dtype.
 
     The state probabilities are sums of the posterior rows, so they are in the
-    working dtype; checkpointed inference returns them in it too.
+    working dtype; checkpointed inference returns them in it too. Without
+    predicted rows, the predictive state probabilities, computed from the
+    filtered rows, are in it as well.
     """
     n_rows, n_bins = 6, 3
     labels = np.array([0, 1, 1])
@@ -208,6 +220,7 @@ def test_state_probabilities_have_the_posterior_dtype(covariate, x64, dtype):
         "log_likelihood_args": (),
         "log_likelihoods": likelihood,
         "dtype": dtype,
+        "outputs": outputs,
     }
     with precision_mode(x64):
         if covariate:
@@ -225,5 +238,5 @@ def test_state_probabilities_have_the_posterior_dtype(covariate, x64, dtype):
         (result.causal_posterior, result.causal_state_probabilities),
         (result.predictive_posterior, result.predictive_state_probabilities),
     ]:
-        assert posterior.dtype == dtype
+        assert posterior is None or posterior.dtype == dtype
         assert state_probabilities.dtype == dtype

@@ -14,8 +14,6 @@ from non_local_detector.models import (
 )
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.fixture(scope="module")
 def simulated_data():

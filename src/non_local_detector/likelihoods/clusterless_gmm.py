@@ -52,11 +52,12 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_sum,
     environment_grid_fingerprint,
     get_position_at_time,
-    interpolate_weights_at_spike_times,
     log_bin_duration_evidence,
     log_nonnegative,
+    own_rows,
     pad_rows,
     padded_spike_count,
+    place_encoding_spikes,
     prepare_decode_rows,
     require_position,
     select_decode_marks,
@@ -76,6 +77,7 @@ from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingMod
 from non_local_detector.likelihoods.gmm import (
     CovType,
     GaussianMixtureModel,
+    _compute_log_det_cholesky,
     as_floating,
     compute_precision_cholesky,
     effective_sample_count,
@@ -195,6 +197,156 @@ def _gmm_score(
     )
 
 
+# Joint-GMM components reduced together per step of the product evaluation.
+# Each step compiles to one elementwise pass whose size, and GPU compile time,
+# grows with the group size times the feature dimension.
+_COMPONENT_GROUP = 2
+
+
+def _gmm_score_bins_by_marks(
+    bin_centers: jax.Array,
+    marks: jax.Array,
+    parameters: tuple[jax.Array, ...],
+    covariance_type: CovType,
+) -> jax.Array:
+    """Joint GMM log density at every (mark, bin) pair, without forming the pairs.
+
+    The whitened residual of a point ``[x, m]`` is linear in it, so for each
+    component it splits into a position part, formed once per bin, and a
+    mark part, formed once per spike: ``([x, m] - mu) R = (x - mu_x) R_x +
+    (m - mu_m) R_m`` (exact for full and tied covariances, including
+    position-mark correlation). Their broadcast sum is squared, never
+    expanded, so no large terms cancel. Diagonal and spherical Mahalanobis
+    distances are the sum of a position and a mark distance.
+
+    Components are reduced ``_COMPONENT_GROUP`` at a time into a running
+    log density (one log-sum-exp per group), so the working arrays are a few
+    ``(n_marks, n_bins)`` arrays whatever the component count and feature
+    dimension. The result can differ from ``score_samples`` on the formed
+    points by a few roundings in the working dtype.
+
+    Parameters
+    ----------
+    bin_centers : jax.Array, shape (n_bins, n_position_dims)
+        Place bin centers.
+    marks : jax.Array, shape (n_marks, n_features)
+        Waveform features of the spikes.
+    parameters : tuple of jax.Array
+        The joint GMM's means, Cholesky precisions and weights; the first
+        ``n_position_dims`` dimensions are position.
+    covariance_type : {"full", "tied", "diag", "spherical"}
+        Covariance structure of the joint GMM.
+
+    Returns
+    -------
+    log_density : jax.Array, shape (n_marks, n_bins)
+    """
+    means, precisions_chol, weights = parameters
+    n_components, n_dims = means.shape
+    n_position_dims = bin_centers.shape[1]
+    log_det = jnp.broadcast_to(
+        _compute_log_det_cholesky(precisions_chol, covariance_type, n_dims),
+        (n_components,),
+    )
+    log_weights = jnp.log(weights)
+    log_normalizer = n_dims * jnp.log(2.0 * jnp.pi)
+
+    def mahalanobis(mean: jax.Array, chol: jax.Array) -> jax.Array:
+        position = bin_centers - mean[:n_position_dims]  # (n_bins, n_position_dims)
+        mark = marks - mean[n_position_dims:]  # (n_marks, n_features)
+        if covariance_type in ("full", "tied"):
+            # Whitened as elementwise products summed in a fixed order, not as
+            # a matrix product, whose rounding can depend on how many spikes
+            # are in the block.
+            a = jnp.sum(position.T[:, None, :] * chol[:n_position_dims, :, None], 0)
+            b = jnp.sum(mark.T[:, None, :] * chol[n_position_dims:, :, None], 0)
+            # The squares are added one whitened dimension at a time, which
+            # compiles to one elementwise pass. A reduction over a broadcast
+            # (n_dims, n_marks, n_bins) array would also fuse, but the CPU
+            # backend rewrites reductions over more than 32 elements into a
+            # tree that materializes that array.
+            distance = jnp.square(b[0][:, None] + a[0][None, :])
+            for dim in range(1, n_dims):
+                distance = distance + jnp.square(b[dim][:, None] + a[dim][None, :])
+            return distance  # (n_marks, n_bins)
+        if covariance_type == "diag":
+            a = position * chol[:n_position_dims]
+            b = mark * chol[n_position_dims:]
+            return jnp.sum(b * b, axis=1)[:, None] + jnp.sum(a * a, axis=1)[None, :]
+        return (
+            jnp.sum(mark * mark, axis=1)[:, None]
+            + jnp.sum(position * position, axis=1)[None, :]
+        ) * chol**2
+
+    # Pad to whole groups with zero-weight components, which add nothing.
+    n_groups = -(-n_components // _COMPONENT_GROUP)
+    n_pad = n_groups * _COMPONENT_GROUP - n_components
+    group_shape = (n_groups, _COMPONENT_GROUP)
+    means = jnp.concatenate([means, jnp.broadcast_to(means[:1], (n_pad, n_dims))])
+    log_det = jnp.concatenate([log_det, jnp.zeros((n_pad,), log_det.dtype)])
+    log_weights = jnp.concatenate(
+        [log_weights, jnp.full((n_pad,), -jnp.inf, log_weights.dtype)]
+    )
+    if covariance_type == "tied":
+        chols = jnp.broadcast_to(
+            precisions_chol, (n_groups * _COMPONENT_GROUP, *precisions_chol.shape)
+        )
+    else:
+        chols = jnp.concatenate(
+            [
+                precisions_chol,
+                jnp.broadcast_to(
+                    precisions_chol[:1], (n_pad, *precisions_chol.shape[1:])
+                ),
+            ]
+        )
+
+    def add_group(
+        log_density: jax.Array, group: tuple[jax.Array, ...]
+    ) -> tuple[jax.Array, None]:
+        group_means, group_chols, group_log_det, group_log_weights = group
+        # The group's components are unrolled and only the log density is
+        # carried, so each step compiles to one elementwise pass that forms
+        # each component's density once. The constants are applied in
+        # estimate_log_gaussian_prob's order and the weight last, as in
+        # score_samples, so equal residuals give equal log densities.
+        values = [
+            (
+                -0.5
+                * (
+                    log_normalizer
+                    + mahalanobis(group_means[member], group_chols[member])
+                )
+                + group_log_det[member]
+            )
+            + group_log_weights[member]
+            for member in range(_COMPONENT_GROUP)
+        ]  # each (n_marks, n_bins)
+        peak = log_density
+        for value in values:
+            peak = jnp.maximum(peak, value)
+        # An all -inf peak shifts by 0, so the sum is 0 and the result -inf.
+        shift = jnp.where(jnp.isneginf(peak), 0.0, peak)
+        total = jnp.exp(log_density - shift)
+        for value in values:
+            total = total + jnp.exp(value - shift)
+        return shift + jnp.log(total), None
+
+    shape = (marks.shape[0], bin_centers.shape[0])
+    dtype = jnp.result_type(marks, bin_centers, means)
+    log_density, _ = jax.lax.scan(
+        add_group,
+        jnp.full(shape, -jnp.inf, dtype),
+        (
+            means.reshape(*group_shape, n_dims),
+            chols.reshape(*group_shape, *chols.shape[1:]),
+            log_det.reshape(group_shape),
+            log_weights.reshape(group_shape),
+        ),
+    )
+    return log_density
+
+
 @partial(
     jax.jit,
     static_argnames=("covariance_type", "block_size", "indices_are_sorted"),
@@ -246,19 +398,14 @@ def _add_electrode_gmm_intensities(
     -------
     log_likelihood : jax.Array, shape (n_rows, n_bins)
     """
-    n_bins = bin_centers.shape[0]
-    tiled_bins = jnp.tile(bin_centers, (block_size, 1))
 
     def add_block(number: jax.Array, log_likelihood: jax.Array) -> jax.Array:
         first = number * block_size
         block = jax.lax.dynamic_slice_in_dim(features, first, block_size)
         rows = jax.lax.dynamic_slice_in_dim(row_ids, first, block_size)
         background = jax.lax.dynamic_slice_in_dim(log_background, first, block_size)
-        points = jnp.concatenate(
-            [tiled_bins, jnp.repeat(block, n_bins, axis=0)], axis=1
-        )
-        log_density = _gmm_score(points, parameters, covariance_type).reshape(
-            block_size, n_bins
+        log_density = _gmm_score_bins_by_marks(
+            bin_centers, block, parameters, covariance_type
         )
         # Density difference first (see _accumulate_log_likelihood_block).
         return deterministic_row_add(
@@ -416,14 +563,11 @@ def _ground_process_intensity(
         density propagates. Unresolved points (``+inf`` log occupancy) give
         zero. The threshold does not bound the ratio at resolved points: just
         above it the two mixtures' tails can already differ by several orders
-        of magnitude (in a 1-D simulation, 25 Hz at a never-visited bin
-        center and about 400 Hz half a bin further, where a KDE gives 1 Hz).
-        Without a
-        threshold (an encoding model stored before fits kept one, or a direct
-        caller leaving ``log_occupancy_threshold`` as None) a ratio beyond the
-        dtype's range overflows to ``inf``, a ``-inf`` log likelihood. Both
-        the fit-time bin intensities and the local expected counts use this
-        function.
+        of magnitude. Without a threshold (an encoding model stored before
+        fits kept one, or a direct caller leaving ``log_occupancy_threshold``
+        as None) a ratio beyond the dtype's range overflows to ``inf``, a
+        ``-inf`` log likelihood. Both the fit-time bin intensities and the
+        local expected counts use this function.
     """
     # Difference first: two nearly equal large log densities subtract exactly,
     # whereas adding log(rate) to one of them first rounds at their magnitude.
@@ -468,10 +612,8 @@ def _log_occupancy_threshold(log_occupancy: jax.Array) -> float:
     (``resolved_occupancy``). The constant is shared on purpose, so both treat
     a position as unvisited below the same fraction of peak occupancy; a change
     to it changes GMM fits too. The maximum is taken at the bin centers, so
-    it depends on where the grid falls relative to the occupancy components:
-    in a 1-D simulation shifting the grid moved it by 0.04 nats at the default
-    ``gmm_reg_covar`` and by 0.6 nats at ``gmm_reg_covar=1e-2``, more for
-    sharper components.
+    it depends on where the grid falls relative to the occupancy components,
+    the more so the sharper they are (the smaller ``gmm_reg_covar``).
 
     Parameters
     ----------
@@ -714,6 +856,11 @@ def fit_clusterless_gmm_encoding_model(
         Per-sample weights (e.g. posterior state probabilities during EM). None means
         uniform. Weights the occupancy and joint (position+mark) GMMs (via
         ``sample_weight``), and the mean firing rate. GPI is the joint marginal.
+        Each spike's weight is the weight interpolated to its time. A spike
+        sits at its interpolated position, except where its two bracketing
+        samples differ in weight: there it sits at the mean of their positions
+        weighted by its share of each sample's weight, so a spike next to an
+        unweighted sample sits on its weighted sample.
     gmm_components_occupancy : int, default=32
         Number of mixture components for occupancy GMM.
     gmm_components_joint : int, default=64
@@ -868,6 +1015,9 @@ def fit_clusterless_gmm_encoding_model(
     mark_dimensions: list[int] = []
 
     summed_ground_process_intensity = jnp.zeros_like(log_occupancy)
+    # Spike placement runs on the host, on the same position values the
+    # occupancy fit uses.
+    host_position = np.asarray(position)
 
     # Fit per-electrode models
     for electrode, (elect_feats, elect_times) in enumerate(
@@ -884,9 +1034,16 @@ def fit_clusterless_gmm_encoding_model(
         in_bounds = support.contains(elect_times)
         elect_times = elect_times[in_bounds]
         elect_feats = _as_jnp(elect_feats[in_bounds])
-        # Weight each encoding spike by the posterior weight at its spike time.
-        elect_weights = interpolate_weights_at_spike_times(
-            elect_times, position_time, np.asarray(weights), encoding_support=support
+        # Each encoding spike, weighted by the posterior weight at its spike
+        # time, sits at its interpolated position or, where its bracketing
+        # samples differ in weight, at their share-weighted mean.
+        enc_pos, elect_weights = place_encoding_spikes(
+            position_time,
+            host_position,
+            elect_times,
+            weights,
+            environment,
+            support,
         )
 
         # An electrode with no effective encoding spikes has no data to fit, so
@@ -921,11 +1078,6 @@ def fit_clusterless_gmm_encoding_model(
         # Weighted mean firing rate: weighted spike count / weighted occupancy time.
         mean_rate = jnp.asarray(weighted_mean_rate(elect_weights, weight_sum))
         mean_rates.append(mean_rate)
-
-        # Positions at spike times
-        enc_pos = get_position_at_time(
-            position_time, position, elect_times, environment, encoding_support=support
-        )
 
         joint_samples = jnp.concatenate([enc_pos, elect_feats], axis=1)
         elect_sample_weight = None if weights_was_none else elect_weights
@@ -1528,3 +1680,179 @@ def compute_local_log_likelihood(
     )
 
     return log_likelihood[:, None]
+
+
+def _electrode_models(
+    encoding_model: dict[str, Any], electrode: int
+) -> tuple[GaussianMixtureModel, GaussianMixtureModel, float, float]:
+    """One electrode's joint and ground-process GMMs, mean rate and threshold."""
+    joint = encoding_model["joint_models"][electrode]
+    if joint is None:
+        msg = f"electrode {electrode} has no fitted encoding spikes"
+        raise ValueError(msg)
+    threshold = encoding_model.get("log_occupancy_threshold")
+    return (
+        joint,
+        encoding_model["gpi_models"][electrode],
+        float(encoding_model["mean_rates"][electrode]),
+        -np.inf if threshold is None else float(threshold),
+    )
+
+
+def electrode_log_occupancy(
+    encoding_model: dict[str, Any], positions: ArrayLike
+) -> np.ndarray:
+    """Log occupancy density at positions for the place ratios, as the local likelihood.
+
+    At the positions moved onto the track; ``+inf`` where the occupancy is
+    below the fit's ``log_occupancy_threshold`` (``_place_log_occupancy``),
+    where the intensity is zero.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless GMM encoding model.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions.
+
+    Returns
+    -------
+    log_occupancy : np.ndarray, shape (n_positions,)
+    """
+    threshold = encoding_model.get("log_occupancy_threshold")
+    points = snap_off_track_positions(
+        np.asarray(positions), encoding_model["environment"]
+    )
+    return np.asarray(
+        _place_log_occupancy(
+            _gmm_logp(encoding_model["occupancy_model"], points),
+            -np.inf if threshold is None else threshold,
+        )
+    )
+
+
+def electrode_ground_intensity(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """One electrode's expected spike rate at positions, as the local likelihood.
+
+    ``mean_rate * p_gpi(x) / p_occupancy(x)`` (``_add_gmm_expected_counts``)
+    at the positions moved onto the track, zero where the occupancy is
+    unresolved; without the background rate.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless GMM encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions.
+
+    Returns
+    -------
+    ground_intensity : np.ndarray, shape (n_positions,)
+        Hz.
+    """
+    _, gpi, mean_rate, _ = _electrode_models(encoding_model, electrode)
+    points = snap_off_track_positions(
+        np.asarray(positions), encoding_model["environment"]
+    )
+    log_occupancy = electrode_log_occupancy(encoding_model, positions)
+    return np.asarray(
+        _add_gmm_expected_counts(
+            jnp.zeros(len(points), dtype=_as_jnp(points[:0]).dtype),
+            _gmm_parameters(gpi),
+            points,
+            log_occupancy,
+            mean_rate,
+            gpi_type=gpi.covariance_type,
+        )
+    )
+
+
+def electrode_spike_log_intensities(
+    encoding_model: dict[str, Any],
+    electrode: int,
+    marks: ArrayLike,
+    log_background: ArrayLike,
+    positions: ArrayLike | None = None,
+) -> np.ndarray:
+    """Each spike's log marked intensity plus its background, as predict scores it.
+
+    ``log(mean_rate * p_joint(x, m) / p_occupancy(x) + exp(log_background))``
+    at each spike's position moved onto the track (the local likelihood's
+    spike term, ``_add_electrode_gmm_spike_terms``) or at every interior bin
+    (the non-local one, ``_add_electrode_gmm_intensities``); zero intensity
+    where the occupancy is unresolved.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted clusterless GMM encoding model.
+    electrode : int
+        Electrode index.
+    marks : array_like, shape (n_spikes, n_features)
+        Waveform features of the spikes.
+    log_background : array_like, shape (n_spikes,)
+        Log background intensity of each spike in Hz, ``-inf`` for none
+        (predict uses ``background_log_intensity`` with ``LOG_RATE_EPS_HZ``).
+    positions : array_like, shape (n_spikes, n_position_dims), optional
+        Each spike's position for the local term. None for every interior
+        bin.
+
+    Returns
+    -------
+    log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
+        Hz.
+    """
+    joint, _, mean_rate, threshold = _electrode_models(encoding_model, electrode)
+    marks = np.asarray(marks)
+    log_background = np.asarray(log_background, dtype=float)
+    n_spikes = len(marks)
+    if positions is not None:
+        points = np.asarray(
+            snap_off_track_positions(
+                np.asarray(positions), encoding_model["environment"]
+            )
+        )
+        dtype = _as_jnp(points[:0]).dtype
+        n_padded = padded_spike_count(n_spikes, _LOCAL_SPIKE_BLOCK)
+        occupancy = encoding_model["occupancy_model"]
+        return np.asarray(
+            _add_electrode_gmm_spike_terms(
+                jnp.zeros((n_spikes,), dtype=dtype),
+                jnp.asarray(pad_rows(points, n_padded), dtype=dtype),
+                jnp.asarray(pad_rows(marks, n_padded)),
+                jnp.asarray(own_rows(n_spikes, n_padded)),
+                _gmm_parameters(joint),
+                _gmm_parameters(occupancy),
+                jnp.asarray(threshold, dtype=dtype),
+                mean_rate,
+                jnp.asarray(pad_rows(log_background, n_padded), dtype=dtype),
+                joint_type=joint.covariance_type,
+                occupancy_type=occupancy.covariance_type,
+                indices_are_sorted=True,
+            )
+        )
+    block_size = int(encoding_model.get("spike_block_size", 1000))
+    log_occupancy = jnp.asarray(encoding_model["log_occupancy"])
+    if encoding_model.get("log_occupancy_threshold") is not None:
+        log_occupancy = _place_log_occupancy(log_occupancy, threshold)
+    bin_centers = jnp.asarray(encoding_model["interior_place_bin_centers"])
+    n_padded = padded_spike_count(n_spikes, block_size, fine=True)
+    return np.asarray(
+        _add_electrode_gmm_intensities(
+            jnp.zeros((n_spikes, bin_centers.shape[0])),
+            jnp.asarray(pad_rows(marks, n_padded)),
+            jnp.asarray(own_rows(n_spikes, n_padded)),
+            bin_centers,
+            _gmm_parameters(joint),
+            log_nonnegative(jnp.asarray(mean_rate)),
+            log_occupancy,
+            jnp.asarray(pad_rows(log_background, n_padded)),
+            covariance_type=joint.covariance_type,
+            block_size=min(block_size, n_padded),
+            indices_are_sorted=True,
+        )
+    )

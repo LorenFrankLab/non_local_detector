@@ -43,7 +43,7 @@ from non_local_detector.likelihoods.common import DEFAULT_WAVEFORM_STD
 from tests.likelihoods._sorted_spikes_helpers import poisson_log_likelihood_reference
 
 pytestmark = [
-    pytest.mark.integration,
+    pytest.mark.slow,
     # The 2-D MRF keeps its default reduced rank (250 of 600 bins).
     pytest.mark.filterwarnings("ignore:MRF basis auto-capped"),
 ]

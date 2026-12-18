@@ -23,6 +23,11 @@ where every component ``k`` has:
   ``S_k``);
 - a Poisson GLM rate map ``lambda_ek(x)`` on ``sorted_spikes_glm``'s spline
   basis (branch splines on track graphs, picklable tensor splines in 1-D/2-D).
+  Every rate the model reports is the fitted map clamped at the component's
+  rate cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate
+  over the fit's training positions (see ``training_rate_caps``), since the
+  basis can extrapolate far above that where the fit had no data.
+  ``rate_coefficients`` hold the unclamped maps.
 
 In ``Psi_e``-standardized coordinates, each component's covariance on ``S_k``
 is stored in orthonormal eigenbasis form ``(I - Q_k Q_k^T) + Q_k diag(lam_k)
@@ -44,22 +49,21 @@ sub-linear scoring on Neuropixels-scale component counts.
 from __future__ import annotations
 
 import dataclasses
-import os
+import time
 import warnings
-from collections.abc import Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, NamedTuple, cast
+from typing import Any, Literal, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 import scipy.sparse
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 from scipy.special import gammaincinv, logsumexp
-from threadpoolctl import threadpool_limits
 
+from non_local_detector._squarem import SquaremSteplength, squarem_cycle
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.encoding_time import (
     EncodingSupport,
@@ -72,10 +76,17 @@ from non_local_detector.exceptions import (
     ParameterWarning,
     ValidationError,
 )
+from non_local_detector.likelihoods import rate_map_prior
+from non_local_detector.likelihoods._mark_stationarity import (
+    warn_on_transient_mark_blocks,
+)
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
+    DEFAULT_MARK_FIT_MAX_SPIKES,
     MarkMixture,
+    _accelerator_turn,
+    _map_in_threads,
     fit_mark_mixture,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
@@ -94,8 +105,11 @@ from non_local_detector.likelihoods.common import (
     environment_grid_fingerprint,
     get_position_at_time,
     log_bin_duration_evidence,
+    own_rows,
     pad_rows,
+    padded_repair_count,
     padded_spike_count,
+    padded_tile_count,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
@@ -116,24 +130,34 @@ from non_local_detector.likelihoods.mark_reference import (
     fit_mark_references,
 )
 from non_local_detector.likelihoods.probe_geometry import (
+    COPIED_CONTACT_MIN_CORRELATION,
+    COPIED_CONTACT_MIN_DISTANCE_UM,
     DEFAULT_MAX_LOCAL_CHANNELS,
     ProbeGeometry,
     build_probe_tiles,
     compute_local_neighborhoods,
     compute_zca_whitener,
+    find_copied_contacts,
     resolve_probe_geometry,
 )
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
     EigenmodeBasis,
+    RateCapsKey,
     RateMapBasis,
+    StencilDesign,
     TensorSplineBasis,
     TrackGraphBasis,
+    _float64_context,
+    _validate_penalty_matrix,
+    capped_rates,
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
-    make_spline_predict_matrix,
+    pad_rate_caps,
     prepare_rate_map_basis,
+    rate_map_design,
+    training_rate_caps,
 )
 from non_local_detector.time_edges import (
     _DecodeTimeGrid,
@@ -151,6 +175,9 @@ __all__ = [
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
+# Spikes per block of the device position-free responsibilities (bounds the
+# float64 (block, n_components, n_channels) workspace).
+_POSITION_FREE_BLOCK = 8192
 # Target float64 elements in the (block, n_channel_pairs) outer-product block
 # of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
 # slower on 32 channels).
@@ -235,12 +262,6 @@ def _gsm_expected_scale(
         den += w
         num += w * scales_q[m]
     return num / den
-
-
-def _power_of_two(n: int) -> int:
-    """Smallest power of two >= max(n, 1)."""
-    n = max(int(n), 1)
-    return 1 << (n - 1).bit_length()
 
 
 def _validate_nonnegative_int(name: str, value: Any) -> int:
@@ -471,22 +492,26 @@ class ProbeMarkMixture:
         )
 
 
-def _eigendecompose_local_covariance(
-    cov: np.ndarray,
-    local_noise_var: np.ndarray,
+def _eigendecompose_local_covariances(
+    covs: np.ndarray,
+    local_noise_vars: np.ndarray,
     *,
     covariance_rank: int | None,
     max_rank: int,
     full_rank_floor: float | None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Factor a local covariance ``cov`` into orthonormal ``(Q, lam)`` in noise units.
+    """Factor local covariances into orthonormal ``(Q, lam)`` in noise units.
+
+    Each covariance is factored independently of the others in the stack.
+    The whole stack takes one eigendecomposition call, or two when a floor
+    applies and some covariance's noise variance is not 1.
 
     Parameters
     ----------
-    cov : np.ndarray, shape (m, m)
-        Symmetric positive semi-definite sample covariance on the ``m`` valid
-        channels of component ``k``.
-    local_noise_var : np.ndarray, shape (m,)
+    covs : np.ndarray, shape (n, m, m)
+        Symmetric positive semi-definite sample covariances, each on the
+        ``m`` valid channels of its component.
+    local_noise_vars : np.ndarray, shape (n, m)
         Diagonal residual noise variance ``Psi_{S_k}`` on those channels.
     covariance_rank : int or None
         Requested factor rank; None (or ``>= m``) keeps all ``m`` eigenmodes.
@@ -494,56 +519,119 @@ def _eigendecompose_local_covariance(
         Padded output rank ``R >= min(m, covariance_rank or m)``.
     full_rank_floor : float or None
         When not None and full-rank mode applies (``covariance_rank is None``
-        or ``covariance_rank >= m``), adds ``full_rank_floor * I`` to ``cov``
-        and allows arbitrary positive eigenvalues ``lam > 0`` (exact unconstrained
-        full covariance). Otherwise applies the Tipping-Bishop factor-analysis
-        floor ``lam >= 1.0`` (i.e. ``Sigma_k = Psi + U_k U_k^T``).
+        or ``covariance_rank >= m``), raises the eigenvalues of each of
+        ``covs`` that are below ``full_rank_floor`` to it (the Gaussian
+        maximum-likelihood covariance under ``Sigma >= full_rank_floor * I``)
+        and allows arbitrary positive eigenvalues ``lam > 0`` in noise units
+        (exact unconstrained full covariance). Otherwise applies the
+        Tipping-Bishop factor-analysis floor ``lam >= 1.0`` (i.e.
+        ``Sigma_k = Psi + U_k U_k^T``).
 
     Returns
     -------
-    q_padded : np.ndarray, shape (m, max_rank)
-        Orthonormal columns in ``local_noise_var``-standardized coordinates.
-    lam_padded : np.ndarray, shape (max_rank,)
+    q_padded : np.ndarray, shape (n, m, max_rank)
+        Orthonormal columns in ``local_noise_vars``-standardized coordinates.
+    lam_padded : np.ndarray, shape (n, max_rank)
         Positive eigenvalues (1.0 on unused columns).
     """
-    m = cov.shape[0]
-    q_out = np.zeros((m, max_rank), dtype=np.float64)
-    lam_out = np.ones(max_rank, dtype=np.float64)
+    n, m, _ = covs.shape
+    q_out = np.zeros((n, m, max_rank), dtype=np.float64)
+    lam_out = np.ones((n, max_rank), dtype=np.float64)
     is_full = covariance_rank is None or covariance_rank >= m
-    inv_sqrt = 1.0 / np.sqrt(local_noise_var)
 
+    def leading(
+        values: np.ndarray, vectors: np.ndarray, keep: int
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the ``keep`` largest eigenvalues, descending, and their vectors."""
+        order = np.argsort(values, axis=1)[:, ::-1][:, :keep]
+        return (
+            np.take_along_axis(values, order, axis=1),
+            np.take_along_axis(vectors, order[:, None, :], axis=2),
+        )
+
+    def in_noise_units(sym: np.ndarray, noise_vars: np.ndarray) -> np.ndarray:
+        inv_sqrt = 1.0 / np.sqrt(noise_vars)
+        std_cov = (inv_sqrt[:, :, None] * sym) * inv_sqrt[:, None, :]
+        return cast(np.ndarray, 0.5 * (std_cov + std_cov.transpose(0, 2, 1)))
+
+    sym = 0.5 * (covs + covs.transpose(0, 2, 1))
     if is_full and full_rank_floor is not None:
         # Exact constrained Gaussian MLE under Sigma >= full_rank_floor * I:
         # clamp eigenvalues in the coordinate system where the floor is defined
         # rather than shifting eigenvalues that already exceed the floor.
-        sym = 0.5 * (cov + cov.T)
-        raw_vals, raw_vecs = np.linalg.eigh(sym)
-        clamped_vals = np.maximum(raw_vals, float(full_rank_floor))
-        if np.allclose(local_noise_var, 1.0, rtol=0.0, atol=1e-12):
-            order = np.argsort(clamped_vals)[::-1]
-            q_out[:, :m] = raw_vecs[:, order]
-            lam_out[:m] = clamped_vals[order]
-            return q_out, lam_out
-        sym_clamped = (raw_vecs * clamped_vals[None, :]) @ raw_vecs.T
-        std_cov = (inv_sqrt[:, None] * sym_clamped) * inv_sqrt[None, :]
-        std_cov = 0.5 * (std_cov + std_cov.T)
-        eigvals, eigvecs = np.linalg.eigh(std_cov)
-        order = np.argsort(eigvals)[::-1]
-        q_out[:, :m] = eigvecs[:, order]
-        lam_out[:m] = np.maximum(eigvals[order], 1e-12)
+        eigvals, eigvecs = np.linalg.eigh(sym)
+        eigvals = np.maximum(eigvals, float(full_rank_floor))
+        # A covariance in unit noise is in noise units already; the others
+        # are rebuilt from their clamped eigenvalues and factored there.
+        unit_noise = np.all(np.abs(local_noise_vars - 1.0) <= 1e-12, axis=1)
+        rescaled = np.flatnonzero(~unit_noise)
+        if rescaled.size:
+            vecs = eigvecs[rescaled]
+            clamped = (vecs * eigvals[rescaled, None, :]) @ vecs.transpose(0, 2, 1)
+            eigvals[rescaled], eigvecs[rescaled] = np.linalg.eigh(
+                in_noise_units(clamped, local_noise_vars[rescaled])
+            )
+        lam_out[:, :m], q_out[:, :, :m] = leading(eigvals, eigvecs, m)
+        # After the sort: sorting the raised values could order ties differently.
+        lam_out[rescaled, :m] = np.maximum(lam_out[rescaled, :m], 1e-12)
         return q_out, lam_out
 
     r_eff = m if covariance_rank is None else min(int(covariance_rank), m)
-    sym = 0.5 * (cov + cov.T)
-    std_cov = (inv_sqrt[:, None] * sym) * inv_sqrt[None, :]
-    std_cov = 0.5 * (std_cov + std_cov.T)
-    eigvals, eigvecs = np.linalg.eigh(std_cov)
-    order = np.argsort(eigvals)[::-1][:r_eff]
-    top_vals = np.maximum(eigvals[order], 1.0)
-    top_vecs = eigvecs[:, order]
-    q_out[:, :r_eff] = top_vecs
-    lam_out[:r_eff] = top_vals
+    eigvals, eigvecs = np.linalg.eigh(in_noise_units(sym, local_noise_vars))
+    lam, q_out[:, :, :r_eff] = leading(eigvals, eigvecs, r_eff)
+    lam_out[:, :r_eff] = np.maximum(lam, 1.0)
     return q_out, lam_out
+
+
+def _factor_local_covariances(
+    basis: np.ndarray,
+    basis_variances: np.ndarray,
+    support_indices: np.ndarray,
+    support_mask: np.ndarray,
+    covariances: Sequence[np.ndarray | None],
+    noise_variance: np.ndarray,
+    *,
+    covariance_rank: int | None,
+    full_rank_floor: float | None,
+) -> None:
+    """Write the factors of the components' local covariances, in place.
+
+    Components whose supports hold the same number of channels are factored
+    together (``_eigendecompose_local_covariances``); those without a
+    covariance are left as they are.
+
+    Parameters
+    ----------
+    basis : np.ndarray, shape (n_components, c_loc, rank)
+        Written on each component's valid support slots.
+    basis_variances : np.ndarray, shape (n_components, rank)
+        Written for each component that has a covariance.
+    support_indices : np.ndarray, shape (n_components, c_loc)
+        Each component's channels.
+    support_mask : np.ndarray, shape (n_components, c_loc)
+        True on each component's valid support slots.
+    covariances : sequence of np.ndarray or None
+        Per component, its covariance on its valid channels, or None.
+    noise_variance : np.ndarray, shape (n_channels,)
+        The noise variance the factors are taken in units of.
+    covariance_rank, full_rank_floor
+        As in ``_eigendecompose_local_covariances``.
+    """
+    n_valid = np.sum(support_mask, axis=1)
+    with_cov = np.array([cov is not None for cov in covariances], dtype=bool)
+    for m in np.unique(n_valid[with_cov]):
+        group = np.flatnonzero(with_cov & (n_valid == m))
+        # Each component's valid support slots, in order.
+        slots = np.nonzero(support_mask[group])[1].reshape(len(group), m)
+        q, lam = _eigendecompose_local_covariances(
+            np.stack([cast(np.ndarray, covariances[k]) for k in group.tolist()]),
+            noise_variance[support_indices[group[:, None], slots]],
+            covariance_rank=covariance_rank,
+            max_rank=basis.shape[2],
+            full_rank_floor=full_rank_floor,
+        )
+        basis[group[:, None], slots] = q
+        basis_variances[group] = lam
 
 
 def _mark_mixture_to_probe_mixture(
@@ -655,20 +743,23 @@ def _mark_mixture_to_probe_mixture(
     peaks = np.zeros(n_comp, dtype=np.int32)
     full_floor = effective_reg if covariance_rank is None else None
 
+    local_covs: list[np.ndarray] = []
     for k in range(n_comp):
         mask_k = support_mask[k]
         ch_k = support_indices[k, mask_k]
         means[k, mask_k] = mixture.means[k, ch_k]
         peaks[k] = int(np.argmax(np.abs(mixture.means[k] - bg_mean)))
-        q_k, lam_k = _eigendecompose_local_covariance(
-            covs[k][np.ix_(ch_k, ch_k)],
-            noise_var[ch_k],
-            covariance_rank=covariance_rank,
-            max_rank=rank,
-            full_rank_floor=full_floor,
-        )
-        basis[k, mask_k, :] = q_k
-        basis_variances[k, :] = lam_k
+        local_covs.append(covs[k][np.ix_(ch_k, ch_k)])
+    _factor_local_covariances(
+        basis,
+        basis_variances,
+        support_indices,
+        support_mask,
+        local_covs,
+        noise_var,
+        covariance_rank=covariance_rank,
+        full_rank_floor=full_floor,
+    )
 
     # For local-support models, initialize silent-channel background mean and
     # noise variance directly from the data outside each component's support.
@@ -898,6 +989,7 @@ def _initialize_probe_mixture(
             max_iter=mark_max_iter,
             tol=mark_tol,
             random_state=mark_random_state,
+            shared_n_components=n_mark_components,
         )
         peaks = np.argmax(np.abs(base_mixture.means - init_bg[None, :]), axis=1).astype(
             np.int32
@@ -977,6 +1069,8 @@ def _initialize_probe_mixture(
             max_iter=mark_max_iter,
             tol=mark_tol,
             random_state=mark_random_state + tile_idx,
+            # The tiles' budgets differ, and change with the fitted spikes.
+            shared_n_components=n_mark_components,
         )
         # Map tile-support index -> channel index, and look up permanent S_k.
         support_lookup = {int(ch): pos for pos, ch in enumerate(support_ch)}
@@ -1061,19 +1155,16 @@ def _initialize_probe_mixture(
 
     basis = np.zeros((n_comp, c_loc, rank), dtype=np.float64)
     basis_variances = np.ones((n_comp, rank), dtype=np.float64)
-    full_floor = effective_reg_covar if covariance_rank is None else None
-    for k in range(n_comp):
-        mask_k = sup_mask_arr[k]
-        ch_k = sup_idx_arr[k, mask_k]
-        q_k, lam_k = _eigendecompose_local_covariance(
-            comp_covs_local[k],
-            noise_var[ch_k],
-            covariance_rank=covariance_rank,
-            max_rank=rank,
-            full_rank_floor=full_floor,
-        )
-        basis[k, mask_k, :] = q_k
-        basis_variances[k, :] = lam_k
+    _factor_local_covariances(
+        basis,
+        basis_variances,
+        sup_idx_arr,
+        sup_mask_arr,
+        comp_covs_local,
+        noise_var,
+        covariance_rank=covariance_rank,
+        full_rank_floor=effective_reg_covar if covariance_rank is None else None,
+    )
 
     return ProbeMarkMixture(
         weights=w_arr,
@@ -1097,14 +1188,91 @@ def _outside_support_mask(
     support_mask: jax.Array,
     n_channels: int,
     dtype: Any,
+    is_channel: jax.Array | None = None,
 ) -> jax.Array:
-    """Return ``(K, C)`` mask with 1.0 on channels outside ``S_k`` and 0.0 inside."""
+    """Return ``(K, C)`` mask with 1.0 on channels outside ``S_k`` and 0.0 inside.
+
+    With ``is_channel``, shape (C,), also 0.0 on its False (padding) channels.
+    """
     n_comp = support_indices.shape[0]
     in_sup = jnp.zeros((n_comp, n_channels + 1), dtype=dtype)
     idx = jnp.where(support_mask, support_indices, n_channels)
     k_idx = jnp.arange(n_comp)[:, None]
     in_sup = in_sup.at[k_idx, idx].set(jnp.asarray(1.0, dtype=dtype))
-    return jnp.asarray(1.0, dtype=dtype) - in_sup[:, :n_channels]
+    outside = jnp.asarray(1.0, dtype=dtype) - in_sup[:, :n_channels]
+    if is_channel is None:
+        return outside
+    return jnp.where(is_channel[None, :], outside, jnp.asarray(0.0, dtype=dtype))
+
+
+def _channel_log_norm(
+    n_channels: int,
+    is_channel: jax.Array | None,
+    dtype: Any,
+    log_det_whitener: float | jax.Array = 0.0,
+) -> jax.Array:
+    """``-0.5 n log(2 pi) + log_det_whitener`` in ``dtype``, ``n`` the channels.
+
+    ``n`` counts the True channels of ``is_channel``, shape (n_channels,),
+    or every channel when it is None: the same float64 value, rounded to
+    ``dtype``, with padding channels as without.
+    """
+    if is_channel is None:
+        return jnp.asarray(
+            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
+        )
+    return jnp.asarray(
+        -0.5 * np.arange(n_channels + 1) * np.log(2.0 * np.pi) + log_det_whitener,
+        dtype=dtype,
+    )[jnp.sum(is_channel)]
+
+
+class _OutsideSupport(NamedTuple):
+    """Terms of the squared distance of the channels outside each support."""
+
+    background_mean: jax.Array  # (n_channels,) mean of a channel off a support
+    inverse_noise_std: jax.Array  # (n_channels,) 1 / its noise standard deviation
+    # (n_components, n_channels) 1 on the channels outside each component's
+    # support, 0 on the support and on padding channels
+    mask: jax.Array
+
+
+def _outside_support_distance(
+    features: jax.Array, outside: _OutsideSupport
+) -> jax.Array:
+    """Squared scaled distance of each mark from the background off each support.
+
+    Parameters
+    ----------
+    features : jax.Array, shape (n_spikes, n_channels)
+        Marks, in channel order.
+    outside : _OutsideSupport
+        Background mean, noise scaling and each component's outside mask.
+
+    Returns
+    -------
+    distance : jax.Array, shape (n_spikes, n_components)
+        ``inf`` where a channel off the component's support has a square
+        that is not finite.
+    """
+    dtype = features.dtype
+    scaled = (features - outside.background_mean[None, :]) * outside.inverse_noise_std[
+        None, :
+    ]
+    squared = scaled * scaled
+    # A square that overflows is infinitely far for the components that score
+    # its channel as background, and nothing to the others: in the product,
+    # inf times their mask of 0 would be NaN.
+    overflows = ~jnp.isfinite(squared)
+    n_overflows = jnp.matmul(
+        overflows.astype(dtype), outside.mask.T, precision=jax.lax.Precision.HIGHEST
+    )
+    distance = jnp.matmul(
+        jnp.where(overflows, jnp.asarray(0.0, dtype=dtype), squared),
+        outside.mask.T,
+        precision=jax.lax.Precision.HIGHEST,
+    )
+    return jnp.where(n_overflows > 0.0, jnp.asarray(jnp.inf, dtype=dtype), distance)
 
 
 def _woodbury_log_density(
@@ -1121,6 +1289,7 @@ def _woodbury_log_density(
     log_det_whitener: float = 0.0,
     all_full_support: bool = False,
     tail_df: float | None = None,
+    is_channel: jax.Array | None = None,
 ) -> jax.Array:
     """Evaluate exact component log-densities via cancellation-free orthonormal Woodbury.
 
@@ -1128,9 +1297,16 @@ def _woodbury_log_density(
     ``tail_df`` is set (``> 3.0``), evaluates the factored heavy-tailed density
     (5-point Gamma-quantile Gaussian scale mixture on ``S_k`` times independent
     1-D 5-point Gamma-quantile Gaussian scale mixtures outside ``S_k``).
+
+    ``is_channel``, shape (C,), is False on padding channels, which no
+    support holds and whose ``noise_variance`` is 1: the densities are then
+    those of the True channels alone. None when every channel is one.
     """
     dtype = features.dtype
     n_channels = features.shape[1]
+    log_norm_channels = _channel_log_norm(
+        n_channels, is_channel, dtype, log_det_whitener
+    )
     inv_std = jnp.reciprocal(jnp.sqrt(noise_variance))
     local_inv_std = inv_std[support_indices]
 
@@ -1154,33 +1330,20 @@ def _woodbury_log_density(
         if all_full_support:
             d2_outside: jax.Array | float = jnp.asarray(0.0, dtype=dtype)
         else:
-            bg_std = (features - background_mean[None, :]) * inv_std[None, :]
-            bg_sq = bg_std * bg_std  # (B, C)
-            outside_mask = _outside_support_mask(
-                support_indices, support_mask, n_channels, dtype
-            )  # (K, C)
-            safe_bg_sq = jnp.where(
-                jnp.isfinite(bg_sq), bg_sq, jnp.asarray(0.0, dtype=dtype)
-            )
-            has_inf_out = (
-                jnp.matmul(
-                    (~jnp.isfinite(bg_sq)).astype(dtype),
-                    outside_mask.T,
-                    precision=jax.lax.Precision.HIGHEST,
-                )
-                > 0.0
-            )
-            d2_outside = jnp.where(
-                has_inf_out,
-                jnp.asarray(jnp.inf, dtype=dtype),
-                jnp.matmul(
-                    safe_bg_sq, outside_mask.T, precision=jax.lax.Precision.HIGHEST
+            d2_outside = _outside_support_distance(
+                features,
+                _OutsideSupport(
+                    background_mean=background_mean,
+                    inverse_noise_std=inv_std,
+                    mask=_outside_support_mask(
+                        support_indices, support_mask, n_channels, dtype, is_channel
+                    ),
                 ),
             )
 
-        log_norm = jnp.asarray(
-            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
-        ) - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
+        log_norm = log_norm_channels - jnp.asarray(0.5, dtype=dtype) * jnp.sum(
+            jnp.log(noise_variance)
+        )
         log_density = log_norm - jnp.asarray(0.5, dtype=dtype) * (
             log_det_basis[None, :] + d2_local + d2_outside
         )
@@ -1210,7 +1373,7 @@ def _woodbury_log_density(
             bg_std = (features - background_mean[None, :]) * inv_std[None, :]
             bg_sq = bg_std * bg_std
             outside_mask = _outside_support_mask(
-                support_indices, support_mask, n_channels, dtype
+                support_indices, support_mask, n_channels, dtype, is_channel
             )
             safe_bg_sq = jnp.where(
                 jnp.isfinite(bg_sq), bg_sq, jnp.asarray(0.0, dtype=dtype)
@@ -1239,9 +1402,9 @@ def _woodbury_log_density(
                     per_ch_log, outside_mask.T, precision=jax.lax.Precision.HIGHEST
                 ),
             )
-        log_norm = jnp.asarray(
-            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
-        ) - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
+        log_norm = log_norm_channels - jnp.asarray(0.5, dtype=dtype) * jnp.sum(
+            jnp.log(noise_variance)
+        )
         log_density = log_norm + log_p_loc + log_p_off
 
     valid = is_component[None, :] & jnp.isfinite(log_density)
@@ -1328,8 +1491,8 @@ def _woodbury_candidate_log_density(
                 ),
             )
 
-        log_norm = jnp.asarray(
-            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
+        log_norm = _channel_log_norm(
+            n_channels, None, dtype, log_det_whitener
         ) - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
         log_density = log_norm - jnp.asarray(0.5, dtype=dtype) * (
             log_det_basis + d2_local + d2_outside
@@ -1393,8 +1556,8 @@ def _woodbury_candidate_log_density(
                     precision=jax.lax.Precision.HIGHEST,
                 ),
             )
-        log_norm = jnp.asarray(
-            -0.5 * n_channels * np.log(2.0 * np.pi) + log_det_whitener, dtype=dtype
+        log_norm = _channel_log_norm(
+            n_channels, None, dtype, log_det_whitener
         ) - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
         log_density = log_norm + log_p_loc + log_p_off
 
@@ -1403,6 +1566,168 @@ def _woodbury_candidate_log_density(
         log_density,
         jnp.asarray(-jnp.inf, dtype=dtype),
     )
+
+
+class _FullRankProjection(NamedTuple):
+    """Per-electrode terms of ``_full_rank_log_density``, computed once per E-step.
+
+    For components without heavy tails whose orthonormal bases span their
+    supports: the Woodbury residual is then zero, and the Mahalanobis
+    distance of a mark ``y`` from component ``k`` on its support is ``sum_r
+    proj_r**2 / basis_variances_r`` with ``proj = (y - mu_k)
+    diag(noise_variance)**-0.5 Q_k``. In channel order ``Q_k`` is zero
+    outside the support, so the product takes the whole mark.
+    """
+
+    pivot: jax.Array  # (n_channels,) centring point, in channel order
+    # (n_channels, n_components * rank) noise-scaled bases, channel order, 0
+    # on the channels outside each component's support
+    bases: jax.Array
+    mean_projection: jax.Array  # (n_components, rank) (mu_k - pivot) scaled Q_k
+    inverse_variances: jax.Array  # (n_components, rank)
+    log_norm: jax.Array  # (n_components,) log normalizer of each component
+    # Components on local supports only; None when every component spans
+    # every channel
+    outside: _OutsideSupport | None
+
+
+def _full_rank_projection(
+    means: jax.Array,
+    basis: jax.Array,
+    basis_variances: jax.Array,
+    support_indices: jax.Array,
+    support_mask: jax.Array,
+    noise_variance: jax.Array,
+    background_mean: jax.Array,
+    pivot: jax.Array,
+    is_channel: jax.Array | None = None,
+    *,
+    all_full_support: bool,
+) -> _FullRankProjection:
+    """Terms of ``_full_rank_log_density`` for components of full rank on their supports.
+
+    Parameters
+    ----------
+    means : jax.Array, shape (n_components, local_width)
+        In each component's support order (``support_indices``).
+    basis : jax.Array, shape (n_components, local_width, rank)
+        Rows in support order; the columns are an orthonormal basis of the
+        component's support, and zero past its size.
+    basis_variances : jax.Array, shape (n_components, rank)
+        Variance along each basis column.
+    support_indices : jax.Array, shape (n_components, local_width)
+        Each component's channels.
+    support_mask : jax.Array, shape (n_components, local_width)
+        bool, False on the padding slots of ``support_indices``.
+    noise_variance : jax.Array, shape (n_channels,)
+        Per-channel noise variance that scales the marks.
+    background_mean : jax.Array, shape (n_channels,)
+        Mean of each channel outside a component's support.
+    pivot : jax.Array, shape (n_channels,)
+        Centring point near the marks, in channel order.
+    is_channel : jax.Array or None, shape (n_channels,)
+        As in ``_woodbury_log_density``.
+    all_full_support : bool
+        Whether every component spans every channel.
+
+    Returns
+    -------
+    projection : _FullRankProjection
+    """
+    dtype = means.dtype
+    n_comp, _, rank = basis.shape
+    n_ch = noise_variance.shape[0]
+    zero = jnp.asarray(0.0, dtype=dtype)
+    rows = jnp.arange(n_comp)[:, None]
+    # Means and bases in channel order, with the noise scaling folded into
+    # the bases. Each channel of a support takes one value and padding slots
+    # add zero, so the sums round nothing.
+    channel_means = (
+        jnp.zeros((n_comp, n_ch), dtype)
+        .at[rows, support_indices]
+        .add(jnp.where(support_mask, means, zero))
+    )
+    channel_basis = (
+        jnp.zeros((n_comp, n_ch, rank), dtype)
+        .at[rows, support_indices]
+        .add(jnp.where(support_mask[:, :, None], basis, zero))
+    )
+    inverse_noise_std = jnp.reciprocal(jnp.sqrt(noise_variance))
+    scaled_basis = channel_basis * inverse_noise_std[None, :, None]
+    log_norm = (
+        _channel_log_norm(n_ch, is_channel, dtype)
+        - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
+        - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(basis_variances), axis=1)
+    )
+    outside = (
+        None
+        if all_full_support
+        else _OutsideSupport(
+            background_mean=background_mean,
+            inverse_noise_std=inverse_noise_std,
+            mask=_outside_support_mask(
+                support_indices, support_mask, n_ch, dtype, is_channel
+            ),
+        )
+    )
+    return _FullRankProjection(
+        pivot=pivot,
+        bases=jnp.transpose(scaled_basis, (1, 0, 2)).reshape(n_ch, n_comp * rank),
+        # Off a support the basis is zero, so the pivot there adds nothing.
+        mean_projection=jnp.einsum(
+            "kc,kcr->kr",
+            channel_means - pivot[None, :],
+            scaled_basis,
+            precision=jax.lax.Precision.HIGHEST,
+        ),
+        inverse_variances=jnp.reciprocal(basis_variances),
+        log_norm=log_norm,
+        outside=outside,
+    )
+
+
+def _full_rank_log_density(
+    features: jax.Array, projection: _FullRankProjection
+) -> jax.Array:
+    """Component log densities when every component is of full rank on its support.
+
+    The same Gaussian densities as ``_woodbury_log_density`` without heavy
+    tails (see ``_FullRankProjection``). The projections of every component
+    are one matrix product of the features with all the bases, minus each
+    mean's projection; both sides are centred on ``projection.pivot``, a
+    point near the marks, so the subtraction cancels no large common offset.
+    It still cancels a component's own distance from the pivot, which the
+    Woodbury form does not: in float32 the density loses accuracy for a
+    component far from the pivot along a basis column of small variance.
+    Components on local supports add the squared distance of the channels
+    outside each support from the background mean, a second product. A mark
+    with a value that is not finite gets no finite density.
+
+    Parameters
+    ----------
+    features : jax.Array, shape (n_spikes, n_channels)
+        Marks, in channel order.
+    projection : _FullRankProjection
+        From ``_full_rank_projection``.
+
+    Returns
+    -------
+    log_density : jax.Array, shape (n_spikes, n_components)
+        Log density without ``log_det_whitener``.
+    """
+    n_comp, rank = projection.mean_projection.shape
+    proj = (
+        jnp.matmul(
+            features - projection.pivot[None, :],
+            projection.bases,
+            precision=jax.lax.Precision.HIGHEST,
+        ).reshape(-1, n_comp, rank)
+        - projection.mean_projection[None]
+    )
+    d2 = jnp.sum((proj * proj) * projection.inverse_variances[None], axis=2)
+    if projection.outside is not None:
+        d2 = d2 + _outside_support_distance(features, projection.outside)
+    return projection.log_norm[None, :] - jnp.asarray(0.5, dtype=features.dtype) * d2
 
 
 @partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
@@ -1424,7 +1749,9 @@ def _e_step_block(
     log_background: jax.Array,
     *,
     all_full_support: bool,
+    full_rank: _FullRankProjection | None = None,
     tail_df: float | None = None,
+    is_channel: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Split-position responsibilities and weighted spike log-likelihood for one block.
 
@@ -1435,22 +1762,30 @@ def _e_step_block(
     A signal intensity that is not finite (a density that overflowed float32)
     counts as no signal. Returns the number of positive-share spikes whose
     total intensity is still not finite, for the caller to refuse.
+    With ``full_rank`` (components without heavy tails whose orthonormal
+    bases span their supports) the densities are ``_full_rank_log_density``'s.
+    ``is_channel`` is ``_woodbury_log_density``'s.
     """
     dtype = features.dtype
-    log_dens = _woodbury_log_density(
-        features,
-        means,
-        basis,
-        basis_variances,
-        support_indices,
-        support_mask,
-        noise_variance,
-        background_mean,
-        is_component,
-        log_det_whitener=0.0,
-        all_full_support=all_full_support,
-        tail_df=tail_df,
-    ) + log_det_whitener.astype(dtype)
+    if full_rank is not None:
+        log_dens = _full_rank_log_density(features, full_rank)
+    else:
+        log_dens = _woodbury_log_density(
+            features,
+            means,
+            basis,
+            basis_variances,
+            support_indices,
+            support_mask,
+            noise_variance,
+            background_mean,
+            is_component,
+            log_det_whitener=0.0,
+            all_full_support=all_full_support,
+            tail_df=tail_df,
+            is_channel=is_channel,
+        )
+    log_dens = log_dens + log_det_whitener.astype(dtype)
     log_dens = jnp.where(
         is_component[None, :] & jnp.isfinite(log_dens),
         log_dens,
@@ -1486,180 +1821,568 @@ def _e_step_block(
     return resp_l, resp_r, weighted_ll, n_unscorable
 
 
-class _DeviceSpikes(NamedTuple):
-    """One electrode's EM spikes on the device, in zero-padded E-step blocks.
+class _SpikeBatch(NamedTuple):
+    """Several electrodes' EM spikes on the device, concatenated in E-step blocks.
 
-    Every block holds ``block`` rows; the last is zero-padded (padded rows
-    have zero shares, so they add nothing to the log likelihood).
+    Each electrode's spikes fill whole blocks of ``block`` rows, its last
+    block zero-padded, and the electrodes' blocks follow one another in
+    electrode order. The batch ends in zero blocks (electrode 0's) up to a
+    power of two, a size that batches of similar size share; the E-step
+    skips those blocks (``_filled_block_loop``). Padding rows have zero
+    shares, so they add nothing to the log likelihood or to the M-step
+    statistics.
     """
 
-    marks: list[jax.Array]  # each (block, n_channels) float32, noise-whitened
-    cells_left: list[jax.Array]  # each (block,) int32 position cell
-    cells_right: list[jax.Array]
-    left_share: list[jax.Array]  # each (block,) float32
-    right_share: list[jax.Array]
-    log_background: list[jax.Array]  # each (block,) float32 log beta q(m)
-    n_spikes: int
+    # (n_blocks, block, n_channels) float32, noise-whitened; 0 on the
+    # padding channels of an electrode with fewer than the batch
+    marks: jax.Array
+    cells_left: jax.Array  # (n_blocks, block) int32 position cell
+    cells_right: jax.Array
+    left_share: jax.Array  # (n_blocks, block) float32
+    right_share: jax.Array
+    log_background: jax.Array  # (n_blocks, block) float32 log beta q(m)
+    block_electrode: jax.Array  # (n_blocks,) int32 electrode of each block
+    # (n_electrodes, n_channels) float32 median mark of each electrode's
+    # spikes, the E-step's centring point
+    pivot: jax.Array
+    # () int32 number of blocks holding spikes, at least half of n_blocks
+    n_filled: jax.Array
 
 
-def _device_spikes(
-    marks_whitened: np.ndarray,
-    cells_left: np.ndarray,
-    cells_right: np.ndarray,
-    left_share: np.ndarray,
-    right_share: np.ndarray,
-    log_background: np.ndarray,
-) -> _DeviceSpikes:
-    """Upload one electrode's EM spikes once, split into E-step blocks.
+class _BatchLayout(NamedTuple):
+    """Where each electrode's spikes are in a ``_SpikeBatch``, on the host."""
+
+    n_spikes: tuple[int, ...]
+    first_block: tuple[int, ...]
+    n_blocks: tuple[int, ...]
+
+
+def _spike_batch(
+    electrodes: Sequence[tuple[np.ndarray, ...] | None], n_channels: int
+) -> tuple[_SpikeBatch, _BatchLayout]:
+    """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
     Parameters
     ----------
-    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
-        Noise-whitened marks.
-    cells_left, cells_right : np.ndarray, shape (n_spikes,)
-        Position cell of each spike's bracketing tracking samples.
-    left_share, right_share : np.ndarray, shape (n_spikes,)
-        Each spike's weight on its bracketing samples.
-    log_background : np.ndarray, shape (n_spikes,)
-        Each spike's background log intensity ``log beta + log q(m)``.
+    electrodes : sequence of tuple of np.ndarray or None
+        Per electrode, ``(marks_whitened, cells_left, cells_right,
+        left_share, right_share, log_background)``: noise-whitened marks
+        (n_spikes, n_channels), the position cells of each spike's bracketing
+        tracking samples, its weights on them, and its background log
+        intensity ``log beta + log q(m)``. None for an electrode without
+        spikes.
+    n_channels : int
+        Number of mark channels of the batch, at least each electrode's own:
+        an electrode with fewer ends in zero (padding) channels.
 
     Returns
     -------
-    spikes : _DeviceSpikes
+    spikes : _SpikeBatch
+    layout : _BatchLayout
     """
-    n_spikes = len(marks_whitened)
-    block = min(_E_STEP_BLOCK, max(n_spikes, 1))
+    n_spikes = tuple(0 if values is None else len(values[0]) for values in electrodes)
+    # Rows per block and blocks per batch are powers of two, so batches of
+    # similar size share compiled calls.
+    block = min(_E_STEP_BLOCK, padded_repair_count(max(*n_spikes, 1)))
+    n_blocks = tuple(-(-n // block) for n in n_spikes)
+    first_block = tuple(int(f) for f in np.cumsum((0, *n_blocks[:-1])))
+    total_blocks = padded_repair_count(sum(n_blocks))
 
-    def blocks(values: np.ndarray, dtype: type) -> list[jax.Array]:
-        return [
-            jnp.asarray(
-                pad_rows(np.asarray(values[start : start + block], dtype), block)
+    def blocks(index: int, dtype: DTypeLike, tail: tuple[int, ...] = ()) -> jax.Array:
+        rows: np.ndarray = np.zeros((total_blocks * block, *tail), dtype=dtype)
+        for values, first in zip(electrodes, first_block, strict=True):
+            if values is not None:
+                start = first * block
+                value = values[index]
+                # Marks fill the electrode's own channels, the batch's first.
+                own = (slice(start, start + len(value)), *map(slice, value.shape[1:]))
+                rows[own] = value
+        return jnp.asarray(rows.reshape(total_blocks, block, *tail))
+
+    block_electrode = np.zeros(total_blocks, dtype=np.int32)
+    block_electrode[: sum(n_blocks)] = np.repeat(np.arange(len(n_blocks)), n_blocks)
+    # The median, so a few artifact marks do not move the centring point.
+    pivot = np.zeros((len(electrodes), n_channels))
+    for row, values in zip(pivot, electrodes, strict=True):
+        if values is not None and len(values[0]):
+            row[: values[0].shape[1]] = np.median(values[0], axis=0)
+    spikes = _SpikeBatch(
+        marks=blocks(0, np.float32, (n_channels,)),
+        cells_left=blocks(1, np.int32),
+        cells_right=blocks(2, np.int32),
+        left_share=blocks(3, np.float32),
+        right_share=blocks(4, np.float32),
+        log_background=blocks(5, np.float32),
+        block_electrode=jnp.asarray(block_electrode),
+        pivot=jnp.asarray(pivot, dtype=jnp.float32),
+        n_filled=jnp.asarray(sum(n_blocks), dtype=jnp.int32),
+    )
+    return spikes, _BatchLayout(n_spikes, first_block, n_blocks)
+
+
+class _BatchParameters(NamedTuple):
+    """Mark mixtures of a batch's electrodes, stacked on the device in float64.
+
+    The E-step scores spikes with their float32 roundings; the M-step writes
+    the float64 values the host M-step would hold. Mixtures with fewer
+    components than the batch's ``n_components`` end in padding components
+    (``is_component`` False) with a mean of 0 and the identity covariance,
+    which score no spike and so never gain mass.
+
+    Mixtures on local supports may also have fewer channels than the batch.
+    Their padding channels (``is_channel`` False) have a noise variance of 1
+    and are on no support, so they change no density.
+    """
+
+    means: jax.Array  # (n_electrodes, n_components, local_width)
+    basis: jax.Array  # (n_electrodes, n_components, local_width, rank)
+    basis_variances: jax.Array  # (n_electrodes, n_components, rank)
+    support_indices: jax.Array  # (n_electrodes, n_components, local_width) int32
+    support_mask: jax.Array  # (n_electrodes, n_components, local_width) bool
+    noise_variance: jax.Array  # (n_electrodes, n_channels)
+    background_mean: jax.Array  # (n_electrodes, n_channels)
+    log_det_whitener: jax.Array  # (n_electrodes,)
+    is_component: jax.Array  # (n_electrodes, n_components) bool, False on padding
+    # (n_electrodes, n_channels) bool, False on padding; None for mixtures
+    # whose components span every channel, which have none
+    is_channel: jax.Array | None
+
+
+def _batch_parameters(
+    mixtures: Sequence[ProbeMarkMixture],
+    n_components: int,
+    n_channels: int,
+) -> _BatchParameters:
+    """Stack one batch's mixtures on the device (call inside ``_float64_context()``).
+
+    Parameters
+    ----------
+    mixtures : sequence of ProbeMarkMixture
+        Mixtures of one ``_batch_signature``.
+    n_components : int
+        Component count each mixture is padded to.
+    n_channels : int
+        Channel count each mixture is padded to, at least the largest among
+        the mixtures.
+
+    Returns
+    -------
+    parameters : _BatchParameters
+    """
+    local_width = mixtures[0].local_width
+    rank = mixtures[0].basis_rank
+    padding = {
+        "means": np.zeros(local_width),
+        "basis": np.eye(local_width, rank),
+        "basis_variances": np.ones(rank),
+        "support_indices": np.arange(local_width),
+        "support_mask": np.ones(local_width, dtype=bool),
+    }
+
+    def stacked(name: str) -> np.ndarray:
+        return np.stack(
+            [
+                np.concatenate(
+                    [
+                        getattr(m, name),
+                        np.broadcast_to(
+                            padding[name],
+                            (n_components - m.n_components, *padding[name].shape),
+                        ),
+                    ]
+                )
+                for m in mixtures
+            ]
+        )
+
+    def channels(name: str, value: float) -> jax.Array:
+        return jnp.asarray(
+            np.stack(
+                [
+                    np.pad(
+                        getattr(m, name),
+                        (0, n_channels - m.n_channels),
+                        constant_values=value,
+                    )
+                    for m in mixtures
+                ]
+            ),
+            dtype=jnp.float64,
+        )
+
+    return _BatchParameters(
+        means=jnp.asarray(stacked("means"), dtype=jnp.float64),
+        basis=jnp.asarray(stacked("basis"), dtype=jnp.float64),
+        basis_variances=jnp.asarray(stacked("basis_variances"), dtype=jnp.float64),
+        support_indices=jnp.asarray(stacked("support_indices"), dtype=jnp.int32),
+        support_mask=jnp.asarray(stacked("support_mask"), dtype=bool),
+        noise_variance=channels("noise_variance", 1.0),
+        background_mean=channels("background_mean", 0.0),
+        log_det_whitener=jnp.asarray(
+            [m.log_det_whitener for m in mixtures], dtype=jnp.float64
+        ),
+        is_component=jnp.asarray(
+            np.arange(n_components)[None, :]
+            < np.array([m.n_components for m in mixtures])[:, None]
+        ),
+        is_channel=(
+            None
+            if mixtures[0].all_full_support
+            else jnp.asarray(
+                np.arange(n_channels)[None, :]
+                < np.array([m.n_channels for m in mixtures])[:, None]
             )
-            for start in range(0, n_spikes, block)
-        ]
-
-    return _DeviceSpikes(
-        marks=blocks(marks_whitened, np.float32),
-        cells_left=blocks(cells_left, np.int32),
-        cells_right=blocks(cells_right, np.int32),
-        left_share=blocks(left_share, np.float32),
-        right_share=blocks(right_share, np.float32),
-        log_background=blocks(log_background, np.float32),
-        n_spikes=n_spikes,
+        ),
     )
 
 
 @jax.jit
-def _gather_block_log_rates(
-    cell_log_rates: jax.Array, cells_left: jax.Array, cells_right: jax.Array
-) -> tuple[jax.Array, jax.Array]:
-    """Log rates ``(block, n_components)`` at a block's left and right cells.
+def _orthonormal_bases(basis: jax.Array, support_mask: jax.Array) -> jax.Array:
+    """Whether each electrode's bases span their supports, orthonormal to 1e-6.
 
-    One compiled call per block: indexing a device array from Python costs
-    more than the gather itself.
-    """
-    return cell_log_rates[cells_left], cell_log_rates[cells_right]
-
-
-def _e_step_electrode(
-    spikes: _DeviceSpikes,
-    mixture: ProbeMarkMixture,
-    cell_log_rates: jax.Array,
-) -> tuple[jax.Array, jax.Array, float]:
-    """Compute exact split-position responsibilities and weighted spike LL.
+    Call inside ``_float64_context()``.
 
     Parameters
     ----------
-    spikes : _DeviceSpikes
-        The electrode's spikes, from :func:`_device_spikes`.
-    mixture : ProbeMarkMixture
-        The electrode's mark mixture.
-    cell_log_rates : jax.Array, shape (n_position_cells, n_components)
-        float32 log rate of each component in each position cell.
+    basis : jax.Array, shape (n_electrodes, n_components, local_width, rank)
+        float64 bases.
+    support_mask : jax.Array, shape (n_electrodes, n_components, local_width)
+        bool, False on the padding slots of each component's support.
 
     Returns
     -------
-    resp_left, resp_right : jax.Array, shape (n_padded_spikes, n_components)
-        float32 responsibilities at each spike's left and right bracketing
-        sample, on the device; rows past ``spikes.n_spikes`` are padding. They
-        sum to each spike's signal share; the rest is the background's.
-    log_likelihood : float
-        Share-weighted sum of the spikes' log mark intensities, signal plus
-        background, as prediction scores them.
-
-    Raises
-    ------
-    ValidationError
-        If a spike has neither a finite signal nor a finite background
-        intensity.
+    orthonormal : jax.Array, shape (n_electrodes,)
+        Whether, for every component, the basis ``Q_k`` on its support has as
+        many columns as the support has channels with every ``|Q_k^T Q_k -
+        I|`` entry among them at most 1e-6, and its other columns zero to
+        1e-6 (``Q_k Q_k^T`` is then the identity on the support), in float64.
     """
-    n_comp = mixture.n_components
-    all_full = mixture.all_full_support
-    means = jnp.asarray(mixture.means, dtype=jnp.float32)
-    basis = jnp.asarray(mixture.basis, dtype=jnp.float32)
-    basis_var = jnp.asarray(mixture.basis_variances, dtype=jnp.float32)
-    sup_idx = jnp.asarray(mixture.support_indices, dtype=jnp.int32)
-    sup_mask = jnp.asarray(mixture.support_mask)
-    noise_var = jnp.asarray(mixture.noise_variance, dtype=jnp.float32)
-    bg_mean = jnp.asarray(mixture.background_mean, dtype=jnp.float32)
-    is_comp = jnp.ones((n_comp,), dtype=bool)
-    log_det_w = jnp.asarray(mixture.log_det_whitener, dtype=jnp.float32)
+    on_support = jnp.where(support_mask[..., None], basis, 0.0)
+    gram = jnp.einsum(
+        "ekcr,ekcs->ekrs", on_support, on_support, precision=jax.lax.Precision.HIGHEST
+    )
+    used = jnp.diagonal(gram, axis1=-2, axis2=-1) > 0.5
+    identity = jnp.eye(gram.shape[-1], dtype=bool)
+    target = jnp.where(identity & used[..., None, :], 1.0, 0.0)
+    orthonormal = jnp.all(jnp.abs(gram - target) <= 1e-6, axis=(-2, -1))
+    spans = jnp.sum(used, axis=-1) == jnp.sum(support_mask, axis=-1)
+    return jnp.all(orthonormal & spans, axis=1)
 
-    resp_l_blocks: list[jax.Array] = []
-    resp_r_blocks: list[jax.Array] = []
-    ll_blocks: list[jax.Array] = []
-    unscorable_blocks: list[jax.Array] = []
-    # Dispatch every block before reading any result back, so the device
-    # never waits on the host between blocks.
-    for y_blk, cells_l, cells_r, ls_blk, rs_blk, bg_blk in zip(
-        spikes.marks,
-        spikes.cells_left,
-        spikes.cells_right,
-        spikes.left_share,
-        spikes.right_share,
-        spikes.log_background,
-        strict=True,
-    ):
-        log_rates_l, log_rates_r = _gather_block_log_rates(
-            cell_log_rates, cells_l, cells_r
+
+class _ScoringTerms(NamedTuple):
+    """Per-electrode terms of one E-step, shared by every block of a batch."""
+
+    parameters: _BatchParameters  # float32 roundings
+    log_rates: jax.Array  # (n_electrodes, n_cells, n_components) float32
+    # Stacked _full_rank_projection of each electrode, or None when the
+    # batch's mixtures cannot use the full-rank densities.
+    projections: _FullRankProjection | None
+
+
+def _scoring_terms(
+    spikes: _SpikeBatch,
+    parameters: _BatchParameters,
+    log_rates: jax.Array,
+    *,
+    all_full_support: bool,
+    full_rank: bool,
+) -> _ScoringTerms:
+    """Compute a batch's ``_ScoringTerms`` (inside a jit).
+
+    Parameters
+    ----------
+    spikes : _SpikeBatch
+        The batch's spikes (their centring points).
+    parameters : _BatchParameters
+        float64 mixtures.
+    log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
+        float32 log rate of each electrode's components in each position cell.
+    all_full_support : bool
+        Whether every component spans every channel.
+    full_rank : bool
+        Whether to compute the terms of ``_full_rank_log_density``: some
+        electrode's spikes are scored by it (``_score_electrode``).
+
+    Returns
+    -------
+    terms : _ScoringTerms
+    """
+    float_fields = (
+        "means",
+        "basis",
+        "basis_variances",
+        "noise_variance",
+        "background_mean",
+        "log_det_whitener",
+    )
+    single = parameters._replace(
+        **{name: getattr(parameters, name).astype(jnp.float32) for name in float_fields}
+    )
+    projections = (
+        jax.lax.map(
+            lambda args: _full_rank_projection(
+                *args, all_full_support=all_full_support
+            ),
+            (
+                single.means,
+                single.basis,
+                single.basis_variances,
+                single.support_indices,
+                single.support_mask,
+                single.noise_variance,
+                single.background_mean,
+                spikes.pivot,
+                single.is_channel,
+            ),
         )
-        rl_blk, rr_blk, ll_blk, bad_blk = _e_step_block(
-            y_blk,
-            means,
-            basis,
-            basis_var,
-            sup_idx,
-            sup_mask,
-            noise_var,
-            bg_mean,
-            is_comp,
-            log_rates_l,
-            log_rates_r,
-            ls_blk,
-            rs_blk,
-            log_det_w,
-            bg_blk,
-            all_full_support=all_full,
-            tail_df=mixture.tail_df,
+        if full_rank
+        else None
+    )
+    return _ScoringTerms(single, log_rates, projections)
+
+
+def _score_block(
+    spikes: _SpikeBatch,
+    terms: _ScoringTerms,
+    index: jax.Array,
+    electrode: jax.Array | int,
+    *,
+    all_full_support: bool,
+    full_rank: bool,
+    tail_df: float | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``_e_step_block`` on block ``index`` of a batch, scored by ``electrode``'s mixture.
+
+    With ``full_rank``, by the full-rank densities (``terms.projections``).
+    """
+    p = jax.tree.map(lambda values: values[electrode], terms.parameters)
+    log_rates = terms.log_rates[electrode]
+    projection = (
+        jax.tree.map(lambda values: values[electrode], terms.projections)
+        if full_rank
+        else None
+    )
+    out: tuple[jax.Array, jax.Array, jax.Array, jax.Array] = _e_step_block(
+        spikes.marks[index],
+        p.means,
+        p.basis,
+        p.basis_variances,
+        p.support_indices,
+        p.support_mask,
+        p.noise_variance,
+        p.background_mean,
+        p.is_component,
+        log_rates[spikes.cells_left[index]],
+        log_rates[spikes.cells_right[index]],
+        spikes.left_share[index],
+        spikes.right_share[index],
+        p.log_det_whitener,
+        spikes.log_background[index],
+        all_full_support=all_full_support,
+        full_rank=projection,
+        tail_df=tail_df,
+        is_channel=p.is_channel,
+    )
+    return out
+
+
+def _filled_block_loop(
+    step: Callable[[jax.Array, Any], tuple[Any, Any]],
+    n_blocks: int,
+    n_filled: jax.Array,
+    accumulated: Any,
+) -> tuple[Any, Any]:
+    """Run ``step`` over blocks ``0, ..., n_filled - 1`` of ``n_blocks``, in order.
+
+    The first ``n_blocks // 2`` blocks, which hold spikes in every batch
+    (``_SpikeBatch.n_filled``), run in a loop of fixed length; only the rest
+    run in a loop of ``n_filled``'s length, whose steps cost an accelerator
+    a host round trip each.
+
+    Parameters
+    ----------
+    step : callable
+        ``step(index, accumulated) -> (outputs, accumulated)``: a pytree of
+        block ``index``'s outputs, and the sums updated with the block.
+    n_blocks : int
+        Number of blocks.
+    n_filled : jax.Array, shape ()
+        int32 number of leading blocks to run, at least ``n_blocks // 2``.
+    accumulated : pytree
+        Initial sums.
+
+    Returns
+    -------
+    outputs : pytree
+        ``step``'s outputs stacked over the blocks, zeros for those past
+        ``n_filled``.
+    accumulated : pytree
+        The sums over the filled blocks.
+    """
+    shapes, _ = jax.eval_shape(step, jnp.zeros((), jnp.int32), accumulated)
+    outputs = jax.tree.map(
+        lambda shape: jnp.zeros((n_blocks, *shape.shape), shape.dtype), shapes
+    )
+
+    def body(index: jax.Array, carry: tuple[Any, Any]) -> tuple[Any, Any]:
+        stacked, sums = carry
+        values, sums = step(index, sums)
+        return (
+            jax.tree.map(lambda out, value: out.at[index].set(value), stacked, values),
+            sums,
         )
-        resp_l_blocks.append(rl_blk)
-        resp_r_blocks.append(rr_blk)
-        ll_blocks.append(ll_blk)
-        unscorable_blocks.append(bad_blk)
-    n_unscorable = int(np.sum(np.asarray(jnp.stack(unscorable_blocks))))
-    if n_unscorable:
-        msg = (
-            f"{n_unscorable} encoding spikes have a log intensity that is not "
-            "finite (no finite signal or background density)"
-        )
-        raise ValidationError(
-            msg,
-            hint="Check the marks for non-finite or absurd values.",
-        )
-    total_ll = 0.0
-    for ll_blk in np.asarray(jnp.stack(ll_blocks)):
-        total_ll += float(ll_blk)
-    return jnp.concatenate(resp_l_blocks), jnp.concatenate(resp_r_blocks), total_ll
+
+    half = n_blocks // 2
+    carry = jax.lax.fori_loop(0, half, body, (outputs, accumulated))
+    return cast(tuple[Any, Any], jax.lax.fori_loop(half, n_filled, body, carry))
+
+
+def _batch_columns(
+    first_column: ArrayLike, n_components: ArrayLike, n_padded: int
+) -> jax.Array:
+    """Rate map of each component of a batch's electrodes, 0 for padding components.
+
+    Parameters
+    ----------
+    first_column : array_like of int, shape (n_electrodes,)
+        Rate map of each electrode's first component; its others follow.
+    n_components : array_like of int, shape (n_electrodes,)
+        Components of each electrode's mixture.
+    n_padded : int
+        The batch's padded component count.
+
+    Returns
+    -------
+    columns : jax.Array, shape (n_electrodes, n_padded)
+        int32 rate map of each component.
+    """
+    component = np.arange(n_padded)[None, :]
+    return jnp.asarray(
+        np.where(
+            component < np.asarray(n_components)[:, None],
+            np.asarray(first_column)[:, None] + component,
+            0,
+        ),
+        dtype=jnp.int32,
+    )
+
+
+@jax.jit
+def _batch_log_rates(cell_rates: jax.Array, columns: jax.Array) -> jax.Array:
+    """float32 log rates of a batch's components, (n_electrodes, n_cells, n_components).
+
+    Parameters
+    ----------
+    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+        float32 rate of every rate map in each position cell.
+    columns : jax.Array, shape (n_electrodes, n_components)
+        Rate map of each electrode's components.
+    """
+    return jnp.log(jnp.transpose(cell_rates[:, columns], (1, 0, 2)))
+
+
+@partial(jax.jit, static_argnames=("all_full_support", "full_rank_eligible", "tail_df"))
+def _e_step_batch(
+    spikes: _SpikeBatch,
+    parameters: _BatchParameters,
+    log_rates: jax.Array,
+    full_rank_scoring: jax.Array | np.ndarray,
+    *,
+    all_full_support: bool,
+    full_rank_eligible: bool,
+    tail_df: float | None,
+) -> tuple[jax.Array, jax.Array]:
+    """Log likelihoods of every block of a batch, in one compiled call.
+
+    Each block is scored by its electrode's mixture and rate maps (see
+    ``_scoring_terms``); the responsibilities are not kept.
+
+    Parameters
+    ----------
+    spikes : _SpikeBatch
+        The batch's spikes.
+    parameters : _BatchParameters
+        float64 mixtures.
+    log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
+        From ``_batch_log_rates``.
+    full_rank_scoring : jax.Array or np.ndarray, shape (n_electrodes,)
+        bool, per electrode, ``full_rank`` of ``_score_electrode``: each
+        block picks its electrode's density form on the device.
+    all_full_support : bool
+        As in ``_score_electrode``.
+    full_rank_eligible : bool
+        Whether the mixtures can use the full-rank densities
+        (``_full_rank_on_supports``); if not, only the Woodbury form is
+        compiled.
+    tail_df : float or None
+        As in ``_score_electrode``.
+
+    Returns
+    -------
+    log_likelihood : jax.Array, shape (n_blocks,)
+        float32 share-weighted log intensity summed over each block's spikes.
+    n_unscorable : jax.Array, shape (n_blocks,)
+    """
+    terms = _scoring_terms(
+        spikes,
+        parameters,
+        log_rates,
+        all_full_support=all_full_support,
+        full_rank=full_rank_eligible,
+    )
+
+    def one_block(index: jax.Array, _: Any) -> tuple[tuple[jax.Array, jax.Array], Any]:
+        electrode = spikes.block_electrode[index]
+
+        def score(*, use_projection: bool) -> tuple[jax.Array, jax.Array]:
+            _, _, log_likelihood, n_unscorable = _score_block(
+                spikes,
+                terms,
+                index,
+                electrode,
+                all_full_support=all_full_support,
+                full_rank=use_projection,
+                tail_df=tail_df,
+            )
+            return log_likelihood, n_unscorable
+
+        if not full_rank_eligible:
+            return score(use_projection=False), ()
+        return cast(
+            tuple[jax.Array, jax.Array],
+            jax.lax.cond(
+                full_rank_scoring[electrode],
+                lambda: score(use_projection=True),
+                lambda: score(use_projection=False),
+            ),
+        ), ()
+
+    outputs, _ = _filled_block_loop(
+        one_block, spikes.marks.shape[0], spikes.n_filled, ()
+    )
+    return cast(tuple[jax.Array, jax.Array], outputs)
+
+
+@jax.jit
+def _expected_count(cell_rates: jax.Array, cell_exposure: jax.Array) -> jax.Array:
+    """float64 expected spike count of all rate maps (inside ``_float64_context()``).
+
+    Parameters
+    ----------
+    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+        Rates in Hz.
+    cell_exposure : jax.Array, shape (n_cells,)
+        float64 exposure of each cell, in seconds.
+
+    Returns
+    -------
+    expected : jax.Array, shape ()
+    """
+    return jnp.matmul(
+        jnp.sum(cell_rates.astype(jnp.float64), axis=1),
+        cell_exposure,
+        precision=jax.lax.Precision.HIGHEST,
+    )
 
 
 def _weighted_full_support_moments(
@@ -1731,198 +2454,283 @@ def _weighted_full_support_moments(
     return means, covariances
 
 
-@jax.jit
-def _full_moments_device(
-    marks: jax.Array,
-    left_share: jax.Array,
-    right_share: jax.Array,
+def _sum_over_filled_blocks(
+    add_block: Any, n_blocks: int, n_filled: jax.Array, initial: Any
+) -> Any:
+    """Sum over the blocks holding spikes: ``add_block(b, sums)`` for each, from ``initial``."""
+    _, sums = _filled_block_loop(
+        lambda b, sums: ((), add_block(b, sums)), n_blocks, n_filled, initial
+    )
+    return sums
+
+
+def _share_weighted(
+    share_left: jax.Array,
+    share_right: jax.Array,
     resp_left: jax.Array,
     resp_right: jax.Array,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
-    """Responsibility-weighted moments of every component, two-pass, on the device.
+) -> Any:
+    """``gamma_at(b)`` of the E-step's sums: block ``b``'s share-weighted responsibilities.
+
+    The responsibilities, float32 of shape (n_blocks, block, n_components),
+    and the spikes' shares, shape (n_blocks, block). ``gamma_at(b)`` is block
+    ``b``'s responsibilities weighted by its shares, shape (block,
+    n_components), in the shares' dtype (float64), for
+    ``_support_block_moments``, whose sums the host or the device mark
+    M-step takes.
+    """
+    dtype = share_left.dtype
+
+    def gamma(b: jax.Array) -> jax.Array:
+        left = share_left[b][:, None] * resp_left[b].astype(dtype)
+        right = share_right[b][:, None] * resp_right[b].astype(dtype)
+        return left + right
+
+    return gamma
+
+
+def _support_block_moments(
+    marks: jax.Array,
+    gamma_at: Any,
+    support_indices: jax.Array,
+    support_mask: jax.Array,
+    mass: jax.Array,
+    n_filled: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Float64 sums of one electrode for a mark M-step from sums, two-pass.
+
+    What ``_mark_moments_from_sums`` (on the host) and
+    ``_device_m_step_batch`` (on the device) need beside the masses: each
+    component's weighted mark sums, and its weighted scatter on its own
+    channels about the mean those sums give. Call inside
+    ``_float64_context()``.
 
     Parameters
     ----------
     marks : jax.Array, shape (n_blocks, block, n_channels)
-        float32 whitened marks in E-step blocks (zero-share padding rows).
-    left_share, right_share : jax.Array, shape (n_blocks, block)
-        Each spike's weight on its bracketing samples.
-    resp_left, resp_right : jax.Array, shape (n_blocks, block, n_components)
-        E-step responsibilities at the bracketing samples.
+        float64 whitened marks of the electrode's E-step blocks.
+    gamma_at : callable
+        ``gamma_at(b)``: float64 share-weighted responsibilities of block
+        ``b``, shape (block, n_components); zero on padding rows.
+    support_indices : jax.Array, shape (n_components, c_loc)
+        int32 channels of each component's support.
+    support_mask : jax.Array, shape (n_components, c_loc)
+        Whether each support slot is a channel (False on padding).
+    mass : jax.Array, shape (n_components,)
+        float64 sums of the weighted responsibilities over the spikes.
+    n_filled : jax.Array, shape ()
+        int32 number of leading blocks holding spikes, at least
+        ``n_blocks // 2``; the sums skip the others, which add nothing.
 
     Returns
     -------
-    mass : jax.Array, shape (n_components,)
-    means : jax.Array, shape (n_components, n_channels)
-    eigenvalues : jax.Array, shape (n_components, n_channels)
-        Ascending eigenvalues of each component's weighted covariance.
-    eigenvectors : jax.Array, shape (n_components, n_channels, n_channels)
-        Matching eigenvectors (columns), in channel order.
+    first : jax.Array, shape (n_components, n_channels)
+        Weighted sums of the marks, over all channels.
+    scatter : jax.Array, shape (n_components, c_loc, c_loc)
+        Weighted sums of the outer products of each component's deviations
+        on its support from ``first / mass`` there; 0 on padding slots.
     """
+    dtype = jnp.float64
     highest = jax.lax.Precision.HIGHEST
-    n_comp = resp_left.shape[2]
-    n_ch = marks.shape[2]
+    n_blocks, _, n_channels = marks.shape
+    n_components, c_loc = support_indices.shape
 
-    def gamma(i: jax.Array) -> jax.Array:
-        return (
-            left_share[i][:, None] * resp_left[i]
-            + right_share[i][:, None] * resp_right[i]
-        )
-
-    def first_pass(
-        carry: tuple[jax.Array, jax.Array], i: jax.Array
-    ) -> tuple[tuple[jax.Array, jax.Array], None]:
-        mass, first = carry
-        g = gamma(i)
-        return (
-            mass + jnp.sum(g, axis=0),
-            first + jnp.matmul(g.T, marks[i], precision=highest),
-        ), None
-
-    blocks = jnp.arange(marks.shape[0])
-    (mass, first), _ = jax.lax.scan(
-        first_pass,
-        (jnp.zeros(n_comp, marks.dtype), jnp.zeros((n_comp, n_ch), marks.dtype)),
-        blocks,
+    first = _sum_over_filled_blocks(
+        lambda b, first: (
+            first + jnp.einsum("bk,bc->kc", gamma_at(b), marks[b], precision=highest)
+        ),
+        n_blocks,
+        n_filled,
+        jnp.zeros((n_components, n_channels), dtype),
     )
-    safe_mass = jnp.maximum(mass, jnp.asarray(1e-30, marks.dtype))
-    means = first / safe_mass[:, None]
+    # As the host: a component's mean on its support is its sum over its mass.
+    means = (
+        jnp.take_along_axis(first, support_indices, axis=1)
+        / jnp.maximum(mass, jnp.asarray(1e-300, dtype))[:, None]
+    )
+    mask = support_mask.astype(dtype)
 
-    def second_pass(scatter: jax.Array, i: jax.Array) -> tuple[jax.Array, None]:
+    def second_pass(b: jax.Array, scatter: jax.Array) -> jax.Array:
         # Deviations from each component's own mean: no cancellation.
-        dev = marks[i][:, None, :] - means[None, :, :]  # (block, K, C)
-        weighted = gamma(i)[:, :, None] * dev
-        return scatter + jnp.einsum(
-            "bkc,bkd->kcd", weighted, dev, precision=highest
-        ), None
+        dev = (marks[b][:, support_indices] - means[None]) * mask[None]
+        weighted = gamma_at(b)[:, :, None] * dev  # (block, K, c_loc)
+        # One float64 matrix product per component. A GPU does not fuse a
+        # broadcast product reduced over the spikes here: it would hold
+        # every spike's outer products and take longer.
+        return scatter + jnp.einsum("bkc,bkd->kcd", weighted, dev, precision=highest)
 
-    scatter, _ = jax.lax.scan(
-        second_pass, jnp.zeros((n_comp, n_ch, n_ch), marks.dtype), blocks
+    scatter = _sum_over_filled_blocks(
+        second_pass, n_blocks, n_filled, jnp.zeros((n_components, c_loc, c_loc), dtype)
     )
-    cov = scatter / safe_mass[:, None, None]
-    cov = 0.5 * (cov + jnp.swapaxes(cov, 1, 2))
-    eigenvalues, eigenvectors = jnp.linalg.eigh(cov)
-    return mass, means, eigenvalues, eigenvectors
+    return first, scatter
 
 
-def _mark_m_step_full_device(
-    spikes: _DeviceSpikes,
-    resp_left: np.ndarray,
-    resp_right: np.ndarray,
-    previous: ProbeMarkMixture,
-    *,
-    variance_floor: float,
-) -> ProbeMarkMixture:
-    """Mark M-step of a full-support full-covariance mixture on the device.
+@jax.jit
+def _device_m_step_batch(
+    sums: Sequence[tuple[jax.Array, jax.Array, jax.Array]],
+    parameters: _BatchParameters,
+    variance_floor: jax.Array,
+) -> tuple[_BatchParameters, jax.Array, jax.Array]:
+    """Full-covariance mark M-step of a batch's electrodes, on the device.
 
-    The same update as ``_mark_m_step`` in that case (weights, means and the
-    full covariance of each component with eigenvalues floored at
-    ``variance_floor``; a component without responsibility mass keeps its
-    previous parameters), computed from the E-step's device-resident spikes
-    and the E-step's float32 responsibilities (uploaded one electrode at a
-    time, so the device holds no run's responsibilities between steps) in
-    float32 instead of host float64.
+    Call inside ``_float64_context()``. For Gaussian components with a basis
+    column per support channel, either on local supports with measured noise
+    (unit noise variance, which the M-step keeps) or spanning every channel
+    (whose noise variance becomes 1, as on the host, and whose variance
+    floor is ``mark_reg_covar`` without measured noise). From the float64
+    sums ``_support_block_moments`` gives, it computes what the host's
+    ``_mark_update`` of ``_mark_moments_from_sums`` does, to float64
+    rounding: each component with responsibility mass takes its weighted
+    mean on its support and the eigenvectors of its weighted covariance
+    there (eigenvalues floored at its electrode's ``variance_floor``,
+    columns by descending eigenvalue, zero on the support's padding slots
+    and past its size, where the variances are 1, as on the host); a
+    component without mass keeps its previous parameters. Each channel outside some support takes as background mean
+    its marks' mean weighted by the mass of the components it is outside
+    of. Columns whose floored eigenvalues tie may come in another order than
+    on the host, which leaves the covariance unchanged.
 
     Parameters
     ----------
-    spikes : _DeviceSpikes
-        The electrode's E-step spikes.
-    resp_left, resp_right : np.ndarray, shape (n_spikes, n_components)
-        The E-step's responsibilities at each spike's bracketing samples.
-    previous : ProbeMarkMixture
-        The current mixture: full support, full-rank basis, no heavy tails.
-    variance_floor : float
-        Smallest covariance eigenvalue: 1 for whitened marks (the measured
-        noise), otherwise ``mark_reg_covar``, as in ``_mark_m_step``.
+    sums : sequence of tuple of jax.Array
+        ``(mass, first, scatter)`` of each electrode: its float64 component
+        masses, shape (n_components,), and ``_support_block_moments``'s
+        ``first``, shape (n_components, n_channels), and ``scatter``, shape
+        (n_components, local_width, local_width).
+    parameters : _BatchParameters
+        The current float64 mixtures.
+    variance_floor : jax.Array, shape (n_electrodes,)
+        float64 smallest covariance eigenvalue of each electrode.
 
     Returns
     -------
-    mixture : ProbeMarkMixture
+    parameters : _BatchParameters
+    mass : jax.Array, shape (n_electrodes, n_components)
+        The sums' masses, stacked.
+    orthonormal : jax.Array, shape (n_electrodes,)
+        ``_orthonormal_bases`` of the new bases.
     """
-    n_comp, n_ch = previous.n_components, previous.n_channels
-    block = spikes.marks[0].shape[0]
-    n_blocks = len(spikes.marks)
-    # Zero-share blocks pad the count to a power of two, so electrodes and
-    # runs of similar size share one compiled kernel.
-    extra = (1 << max(n_blocks - 1, 0).bit_length()) - n_blocks
+    mass, first, scatter = (jnp.stack(parts) for parts in zip(*sums, strict=True))
+    support = parameters.support_indices
+    mask = parameters.support_mask
+    n_channels = first.shape[-1]
+    width = support.shape[-1]
+    has_mass = mass > _MIN_RESPONSIBILITY_MASS
+    safe_mass = jnp.where(has_mass, mass, 1.0)
 
-    def stacked(arrays: list[jax.Array]) -> jax.Array:
-        out = jnp.stack(arrays)
-        return jnp.pad(out, [(0, extra)] + [(0, 0)] * (out.ndim - 1))
-
-    def blocked(resp: np.ndarray) -> jax.Array:
-        rows = (n_blocks + extra) * block - resp.shape[0]
-        return jnp.pad(jnp.asarray(resp, jnp.float32), ((0, rows), (0, 0))).reshape(
-            n_blocks + extra, block, n_comp
-        )
-
-    mass, means, eigenvalues, eigenvectors = _full_moments_device(
-        stacked(spikes.marks),
-        stacked(spikes.left_share),
-        stacked(spikes.right_share),
-        blocked(resp_left),
-        blocked(resp_right),
-    )
-    mass = np.asarray(mass, dtype=np.float64)
-    means = np.asarray(means, dtype=np.float64)
-    eigenvalues = np.maximum(np.asarray(eigenvalues, dtype=np.float64), variance_floor)
-    eigenvectors = np.asarray(eigenvectors, dtype=np.float64)
-
-    new_means = previous.means.copy()
-    basis = previous.basis.copy()
-    basis_var = previous.basis_variances.copy()
-    for k in np.flatnonzero(mass > _MIN_RESPONSIBILITY_MASS):
-        support = previous.support_indices[k]
-        order = np.argsort(eigenvalues[k])[::-1]
-        new_means[k] = means[k, support]
-        basis[k] = eigenvectors[k][np.ix_(support, order)]
-        basis_var[k] = eigenvalues[k, order]
-    weights = np.maximum(mass, 1e-12)
-    return dataclasses.replace(
-        previous,
-        weights=weights / weights.sum(),
-        means=new_means,
-        basis=basis,
-        basis_variances=basis_var,
-        noise_variance=np.ones(n_ch, dtype=np.float64),
+    off_support = jax.vmap(_outside_support_mask, in_axes=(0, 0, None, None))(
+        support, mask, n_channels, first.dtype
+    )  # (n_electrodes, K, n_channels)
+    silent_sum = jnp.sum(mass[..., None] * off_support, axis=1)
+    has_silent = silent_sum > _MIN_RESPONSIBILITY_MASS
+    background_mean = jnp.where(
+        has_silent,
+        jnp.sum(off_support * first, axis=1) / jnp.where(has_silent, silent_sum, 1.0),
+        parameters.background_mean,
     )
 
+    means = jnp.take_along_axis(first, support, axis=-1) / safe_mass[..., None]
+    cov = scatter / safe_mass[..., None, None]  # ``eigh`` symmetrizes it
+    # Minus one more than the trace on the padding slots' diagonal (their
+    # rows and columns are zero): below every eigenvalue of the covariance
+    # by more than ``eigh``'s rounding at any scale, so their eigenvectors
+    # are the padding slots' unit vectors and come last in descending order.
+    padding_shift = 1.0 + jnp.sum(
+        jnp.maximum(jnp.diagonal(cov, axis1=-2, axis2=-1), 0.0), axis=-1
+    )
+    identity = jnp.eye(width, dtype=cov.dtype)
+    cov = cov - jnp.where(mask, 0.0, padding_shift[..., None])[..., None] * identity
+    eigenvalues, eigenvectors = jnp.linalg.eigh(cov)  # ascending
+    eigenvalues = eigenvalues[..., ::-1]
+    eigenvectors = eigenvectors[..., ::-1]
+    in_rank = jnp.arange(width) < jnp.sum(mask, axis=-1, keepdims=True)
+    basis = jnp.where(mask[..., :, None] & in_rank[..., None, :], eigenvectors, 0.0)
+    # Columns past a support's size have variance 1, as on the host, so
+    # they add nothing to the log normalizer.
+    basis_variances = jnp.where(
+        in_rank, jnp.maximum(eigenvalues, variance_floor[:, None, None]), 1.0
+    )
+    keep = ~has_mass[..., None]
+    updated = parameters._replace(
+        means=jnp.where(keep | ~mask, parameters.means, means),
+        basis=jnp.where(keep[..., None], parameters.basis, basis),
+        basis_variances=jnp.where(keep, parameters.basis_variances, basis_variances),
+        background_mean=background_mean,
+        # A batch has no channel mask exactly when its components span every
+        # channel, where the host sets the noise variance to 1.
+        noise_variance=(
+            jnp.ones_like(parameters.noise_variance)
+            if parameters.is_channel is None
+            else parameters.noise_variance
+        ),
+    )
+    return updated, mass, _orthonormal_bases(updated.basis, mask)
 
-def _mark_m_step(
+
+class _MarkMoments(NamedTuple):
+    """What the mark M-step takes from one electrode's spikes.
+
+    From the spikes and their responsibilities on the host
+    (``_mark_moments``), or from sums the E-step computed on the device
+    (``_mark_moments_from_sums``); ``_mark_update`` turns them into the new
+    mixture.
+    """
+
+    mass: np.ndarray  # (n_components,) float64 weighted responsibility mass
+    background_mean: np.ndarray  # (n_channels,) the new silent-channel mean
+    # (n_components, c_loc) the new local means; the previous ones of
+    # components without mass
+    means: np.ndarray
+    # Per component, its symmetric sample covariance on its valid channels
+    # about its new mean; None without mass
+    covariances: list[np.ndarray | None]
+    # (n_channels,) weighted squared residuals of the silent channels about
+    # the new background mean; None unless the noise variance is updated
+    # from them (local supports without a noise whitener)
+    silent_residual: np.ndarray | None
+
+
+def _off_support(mixture: ProbeMarkMixture) -> np.ndarray:
+    """1 where a channel is outside a component's support, shape (n_components, n_channels)."""
+    off_support = np.ones((mixture.n_components, mixture.n_channels), dtype=np.float64)
+    component = np.nonzero(mixture.support_mask)[0]
+    off_support[component, mixture.support_indices[mixture.support_mask]] = 0.0
+    return off_support
+
+
+def _mark_moments(
     marks_whitened: np.ndarray,
     weights: np.ndarray,
     responsibilities: np.ndarray,
     previous: ProbeMarkMixture,
-    *,
-    covariance_rank: int | None,
-    mark_reg_covar: float,
-) -> ProbeMarkMixture:
-    """Exact monotone ECM mark M-step for fixed local supports ``S_k``.
+) -> _MarkMoments:
+    """Compute the mark M-step's statistics from the spikes and their responsibilities.
 
-    Updates silent ``background_mean``, local means ``mu_{k, S_k}``, shared
-    diagonal noise ``Psi`` (when ``noise_whitener`` is None, via exact
-    constrained FA-EM), and orthonormal basis factors ``(Q_k, lam_k)`` via
-    Tipping-Bishop eigendecomposition (or full covariance when unconstrained).
+    Parameters
+    ----------
+    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
+        Noise-whitened marks.
+    weights : np.ndarray, shape (n_spikes,)
+        Spike weights.
+    responsibilities : np.ndarray, shape (n_spikes, n_components)
+        Mark responsibilities of the components.
+    previous : ProbeMarkMixture
+        The mixture the responsibilities were computed under.
+
+    Returns
+    -------
+    moments : _MarkMoments
     """
     n_comp = previous.n_components
-    n_ch = previous.n_channels
-    c_loc = previous.local_width
-    rank = previous.basis_rank
     all_full = previous.all_full_support
     tail_df = previous.tail_df
-    is_unconstrained_full = all_full and (
-        covariance_rank is None or covariance_rank >= n_ch
-    )
 
     gamma = weights[:, None] * responsibilities  # (N, K)
     comp_mass = np.sum(gamma, axis=0)  # (K,)
-    total_mass = max(float(np.sum(comp_mass)), _MIN_RESPONSIBILITY_MASS)
-    new_weights = np.maximum(comp_mass, 1e-12)
-    new_weights = new_weights / np.sum(new_weights)
-    psi_old = previous.noise_variance
-    inv_std_old = 1.0 / np.sqrt(psi_old)
 
     if tail_df is not None:
+        psi_old = previous.noise_variance
+        inv_std_old = 1.0 / np.sqrt(psi_old)
         log_w_q, scales_q = _tail_scale_quadrature(tail_df)
         log_s_q = np.log(scales_q)
 
@@ -1932,11 +2740,11 @@ def _mark_m_step(
         silent_weight_per_spike = np.empty((0, 0), dtype=np.float64)
         silent_scale_weight = np.empty((0, 0), dtype=np.float64)
     else:
-        in_support = np.zeros((n_comp, n_ch), dtype=np.float64)
-        for k in range(n_comp):
-            in_support[k, previous.support_indices[k, previous.support_mask[k]]] = 1.0
-        active_w = gamma @ in_support  # (N, C)
-        silent_weight_per_spike = np.maximum(0.0, weights[:, None] - active_w)
+        off_support = _off_support(previous)
+        # Channel c of spike i is silent under the components that leave c off
+        # their support. The background beta q(m) has no silent channels, so
+        # its share of the spike (1 - sum_k responsibilities) is left out.
+        silent_weight_per_spike = gamma @ off_support  # (N, C)
         if tail_df is not None:
             # Exact E[s | y_{ic}] for the 1-D 5-point Gamma scale mixture on off-support channels.
             bg_z2 = ((marks_whitened - previous.background_mean[None, :]) ** 2) / (
@@ -2013,27 +2821,122 @@ def _mark_m_step(
             cov_k = (diff * g_k[:, None]).T @ diff / n_k
         sample_covs.append(0.5 * (cov_k + cov_k.T))
 
+    silent_residual = None
+    if previous.noise_whitener is None and not all_full:
+        silent_residual = np.sum(
+            silent_scale_weight * (marks_whitened - bg_mean[None, :]) ** 2,
+            axis=0,
+        )
+    return _MarkMoments(comp_mass, bg_mean, means, sample_covs, silent_residual)
+
+
+def _mark_moments_from_sums(
+    previous: ProbeMarkMixture,
+    mass: np.ndarray,
+    first: np.ndarray,
+    scatter: np.ndarray,
+) -> _MarkMoments:
+    """Assemble the mark M-step's statistics from the E-step's device sums.
+
+    For Gaussian components (no heavy tails) whose noise variance the M-step
+    does not update from the silent channels' residuals (on local supports,
+    only with a noise whitener); equal to ``_mark_moments`` of the same
+    responsibilities up to float64 rounding.
+
+    Parameters
+    ----------
+    previous : ProbeMarkMixture
+        The mixture the responsibilities were computed under.
+    mass : np.ndarray, shape (n_padded_components,)
+        float64 share-weighted responsibility mass of each component.
+    first : np.ndarray, shape (n_padded_components, n_padded_channels)
+        float64 share-weighted sums of the marks, over all channels.
+    scatter : np.ndarray, shape (n_padded_components, c_loc, c_loc)
+        As ``_support_block_moments`` returns it.
+
+    Returns
+    -------
+    moments : _MarkMoments
+    """
+    n_comp = previous.n_components
+    comp_mass = np.asarray(mass[:n_comp], dtype=np.float64)
+    first = np.asarray(first[:n_comp, : previous.n_channels], dtype=np.float64)
+    if previous.all_full_support:
+        bg_mean = previous.background_mean.copy()
+    else:
+        # A channel's silent weight is the mass of the components that leave
+        # it off their support, and its weighted mark sum theirs.
+        off_support = _off_support(previous)
+        silent_sum = comp_mass @ off_support
+        has_silent = silent_sum > _MIN_RESPONSIBILITY_MASS
+        bg_mean = np.where(
+            has_silent,
+            np.sum(off_support * first, axis=0) / np.where(has_silent, silent_sum, 1.0),
+            previous.background_mean,
+        )
+    means = previous.means.copy()
+    sample_covs: list[np.ndarray | None] = []
+    every_slot = np.all(previous.support_mask, axis=1)
+    for k in range(n_comp):
+        mask_k = previous.support_mask[k]
+        ch_k = previous.support_indices[k, mask_k]
+        n_k = float(comp_mass[k])
+        if n_k <= _MIN_RESPONSIBILITY_MASS:
+            sample_covs.append(None)
+            continue
+        means[k, mask_k] = first[k, ch_k] / n_k
+        scatter_k = scatter[k] if every_slot[k] else scatter[k][np.ix_(mask_k, mask_k)]
+        cov_k = scatter_k / n_k
+        sample_covs.append(0.5 * (cov_k + cov_k.T))
+    return _MarkMoments(comp_mass, bg_mean, means, sample_covs, None)
+
+
+def _mark_update(
+    previous: ProbeMarkMixture,
+    moments: _MarkMoments,
+    *,
+    covariance_rank: int | None,
+    mark_reg_covar: float,
+) -> ProbeMarkMixture:
+    """Return the mark M-step's new mixture from its statistics.
+
+    The weights from the masses, and the factors (and, without a noise
+    whitener, the shared noise variance) from the sample covariances, as
+    ``_mark_m_step`` describes.
+    """
+    n_comp = previous.n_components
+    n_ch = previous.n_channels
+    all_full = previous.all_full_support
+    tail_df = previous.tail_df
+    is_unconstrained_full = all_full and (
+        covariance_rank is None or covariance_rank >= n_ch
+    )
+    comp_mass = moments.mass
+    total_mass = max(float(np.sum(comp_mass)), _MIN_RESPONSIBILITY_MASS)
+    new_weights = np.maximum(comp_mass, 1e-12)
+    new_weights = new_weights / np.sum(new_weights)
+    psi_old = previous.noise_variance
+    bg_mean = moments.background_mean
+    means = moments.means
+    sample_covs = moments.covariances
+
     # 3. Unconstrained full-covariance case (all channels, full rank).
     effective_reg = 1.0 if previous.noise_whitener is not None else mark_reg_covar
     if is_unconstrained_full:
         noise_var = np.ones(n_ch, dtype=np.float64)
-        basis = np.zeros((n_comp, c_loc, rank), dtype=np.float64)
-        basis_var = np.ones((n_comp, rank), dtype=np.float64)
-        for k in range(n_comp):
-            cov_k = sample_covs[k]
-            if cov_k is None:
-                basis[k] = previous.basis[k]
-                basis_var[k] = previous.basis_variances[k]
-                continue
-            q_k, lam_k = _eigendecompose_local_covariance(
-                cov_k,
-                noise_var,
-                covariance_rank=None,
-                max_rank=rank,
-                full_rank_floor=effective_reg,
-            )
-            basis[k] = q_k
-            basis_var[k] = lam_k
+        # A component without a covariance keeps its previous factors.
+        basis = np.array(previous.basis, dtype=np.float64)
+        basis_var = np.array(previous.basis_variances, dtype=np.float64)
+        _factor_local_covariances(
+            basis,
+            basis_var,
+            previous.support_indices,
+            previous.support_mask,
+            sample_covs,
+            noise_var,
+            covariance_rank=None,
+            full_rank_floor=effective_reg,
+        )
         return ProbeMarkMixture(
             weights=new_weights,
             means=means,
@@ -2053,35 +2956,27 @@ def _mark_m_step(
     # 4. Factor-analysis / local-support ECM step.
     # Step 4a: Tipping-Bishop update at old Psi (guarantees exact FA-EM residual).
     full_floor = effective_reg if covariance_rank is None else None
-    basis = np.zeros((n_comp, c_loc, rank), dtype=np.float64)
-    basis_var = np.ones((n_comp, rank), dtype=np.float64)
-    for k in range(n_comp):
-        mask_k = previous.support_mask[k]
-        ch_k = previous.support_indices[k, mask_k]
-        cov_k = sample_covs[k]
-        if cov_k is None:
-            basis[k] = previous.basis[k]
-            basis_var[k] = previous.basis_variances[k]
-            continue
-        q_k, lam_k = _eigendecompose_local_covariance(
-            cov_k,
-            psi_old[ch_k],
-            covariance_rank=covariance_rank,
-            max_rank=rank,
-            full_rank_floor=full_floor,
-        )
-        basis[k, mask_k, :] = q_k
-        basis_var[k, :] = lam_k
+    # A component without a covariance keeps its previous factors; the
+    # others' padding slots are zero in the previous basis too.
+    basis = np.array(previous.basis, dtype=np.float64)
+    basis_var = np.array(previous.basis_variances, dtype=np.float64)
+    _factor_local_covariances(
+        basis,
+        basis_var,
+        previous.support_indices,
+        previous.support_mask,
+        sample_covs,
+        psi_old,
+        covariance_rank=covariance_rank,
+        full_rank_floor=full_floor,
+    )
 
     # Step 4b: Constrained FA-EM update for shared diagonal Psi >= mark_reg_covar
     # when noise_whitener is None (and covariance_rank is finite, or C_loc < C).
     if previous.noise_whitener is None:
         residual_ss = np.zeros(n_ch, dtype=np.float64)
-        if not all_full:
-            residual_ss += np.sum(
-                silent_scale_weight * (marks_whitened - bg_mean[None, :]) ** 2,
-                axis=0,
-            )
+        if moments.silent_residual is not None:
+            residual_ss += moments.silent_residual
         for k in range(n_comp):
             mask_k = previous.support_mask[k]
             ch_k = previous.support_indices[k, mask_k]
@@ -2107,21 +3002,16 @@ def _mark_m_step(
         psi_new = np.maximum(residual_ss / total_mass, mark_reg_covar)
 
         # Step 4c: Re-project factors via Tipping-Bishop at Psi_new (monotone).
-        for k in range(n_comp):
-            mask_k = previous.support_mask[k]
-            ch_k = previous.support_indices[k, mask_k]
-            cov_k = sample_covs[k]
-            if cov_k is None:
-                continue
-            q_k, lam_k = _eigendecompose_local_covariance(
-                cov_k,
-                psi_new[ch_k],
-                covariance_rank=covariance_rank,
-                max_rank=rank,
-                full_rank_floor=full_floor,
-            )
-            basis[k, mask_k, :] = q_k
-            basis_var[k, :] = lam_k
+        _factor_local_covariances(
+            basis,
+            basis_var,
+            previous.support_indices,
+            previous.support_mask,
+            sample_covs,
+            psi_new,
+            covariance_rank=covariance_rank,
+            full_rank_floor=full_floor,
+        )
     else:
         psi_new = psi_old
 
@@ -2142,39 +3032,38 @@ def _mark_m_step(
     )
 
 
-def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
-    """``list(map(function, *iterables))`` evaluated on a thread pool.
+def _mark_m_step(
+    marks_whitened: np.ndarray,
+    weights: np.ndarray,
+    responsibilities: np.ndarray,
+    previous: ProbeMarkMixture,
+    *,
+    covariance_rank: int | None,
+    mark_reg_covar: float,
+) -> ProbeMarkMixture:
+    """Exact monotone ECM mark M-step for fixed local supports ``S_k``.
 
-    For independent per-electrode NumPy work, which mostly runs outside the
-    GIL, so the electrodes overlap. Results keep the input order.
-
-    BLAS runs single-threaded meanwhile (restored afterwards), for two
-    reasons. Concurrent calls share OpenBLAS's threads, and its float64
-    results depend on how many threads a call gets, which would make the
-    fit differ from run to run. And scikit-learn's k-means limits BLAS to one
-    thread while it runs and then restores the limit it found, which
-    concurrent fits would interleave, leaving the process limited.
+    Updates silent ``background_mean``, local means ``mu_{k, S_k}``, shared
+    diagonal noise ``Psi`` (when ``noise_whitener`` is None, via exact
+    constrained FA-EM), and orthonormal basis factors ``(Q_k, lam_k)`` via
+    Tipping-Bishop eigendecomposition (or full covariance when unconstrained).
     """
-    items = list(zip(*iterables, strict=True))
-    with (
-        threadpool_limits(limits=1, user_api="blas"),
-        ThreadPoolExecutor(
-            max_workers=max(1, min(len(items), os.cpu_count() or 1))
-        ) as pool,
-    ):
-        return list(pool.map(lambda args: function(*args), items))
+    return _mark_update(
+        previous,
+        _mark_moments(marks_whitened, weights, responsibilities, previous),
+        covariance_rank=covariance_rank,
+        mark_reg_covar=mark_reg_covar,
+    )
 
 
 class _ElectrodeEvents(NamedTuple):
     """Positive-weight encoding spikes for one electrode."""
 
-    marks_whitened: np.ndarray
     left: np.ndarray
     right: np.ndarray
     left_share: np.ndarray
     right_share: np.ndarray
     total_weight: np.ndarray
-    primary_sample: np.ndarray
 
 
 def _collect_electrode_events(
@@ -2185,9 +3074,7 @@ def _collect_electrode_events(
     electrode_marks: np.ndarray,
     *,
     allowed_samples: np.ndarray | None = None,
-) -> (
-    tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None
-):
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None:
     """Extract positive-weight encoding spikes and their bracketing shares.
 
     When ``allowed_samples`` is supplied (for inner validation folds), each
@@ -2229,76 +3116,849 @@ def _collect_electrode_events(
         l_sh = np.where(l_in & r_in, l_sh, np.where(l_in, total_sh, 0.0))
         r_sh = np.where(l_in & r_in, r_sh, np.where(r_in, total_sh, 0.0))
 
-    l_pos = support_position[l_orig]
-    r_pos = support_position[r_orig]
-    primary = np.where((r_pos < 0) | ((l_pos >= 0) & (l_sh >= r_sh)), l_pos, r_pos)
     return (
         electrode_marks[sp_idx],
-        l_pos,
-        r_pos,
+        support_position[l_orig],
+        support_position[r_orig],
         l_sh,
         r_sh,
-        primary,
     )
 
 
-def _soft_cell_counts(
-    events_list: list[_ElectrodeEvents],
-    responsibilities_list: list[tuple[np.ndarray, np.ndarray]],
+def _soft_counts_and_mass(
+    events: _ElectrodeEvents,
+    responsibilities: tuple[np.ndarray, np.ndarray],
     sample_cells: np.ndarray,
     n_cells: int,
-) -> np.ndarray:
-    """Sum split-position responsibility-weighted spike shares into position cells."""
-    rows: list[np.ndarray] = []
-    for events, (resp_l, resp_r) in zip(
-        events_list, responsibilities_list, strict=True
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sum an electrode's responsibility-weighted spike shares per position cell and overall.
+
+    Parameters
+    ----------
+    events : _ElectrodeEvents
+        The electrode's spikes: each one's share at its left and at its
+        right bracketing sample.
+    responsibilities : tuple of 2 np.ndarray, each shape (n_spikes, n_components)
+        The spikes' responsibilities at their left and right samples.
+    sample_cells : np.ndarray, shape (n_support_samples,)
+        Position cell of each sample.
+    n_cells : int
+        Number of position cells.
+
+    Returns
+    -------
+    cell_counts : np.ndarray, shape (n_cells, n_components)
+        float64 sums over the spikes' samples in each cell.
+    mass : np.ndarray, shape (n_components,)
+        float64 sums over all the spikes.
+    """
+    n_components = responsibilities[0].shape[1]
+    counts = np.zeros((n_cells, n_components), dtype=np.float64)
+    mass = np.zeros(n_components, dtype=np.float64)
+    for sample, share, resp in (
+        (events.left, events.left_share, responsibilities[0]),
+        (events.right, events.right_share, responsibilities[1]),
     ):
-        n_comp = resp_l.shape[1]
-        counts = np.zeros((n_cells, n_comp), dtype=np.float64)
-        for sample, share, resp in (
-            (events.left, events.left_share, resp_l),
-            (events.right, events.right_share, resp_r),
-        ):
-            inside = (sample >= 0) & (share > 0.0)
-            if not np.any(inside):
-                continue
-            # Sparse (n_cells, n_spikes) share matrix: one product sums every
-            # component's responsibility-weighted shares per cell.
-            spread = scipy.sparse.csr_matrix(
-                (share[inside], (sample_cells[sample[inside]], np.flatnonzero(inside))),
-                shape=(n_cells, len(sample)),
-            )
-            counts += spread @ resp
-        rows.append(counts.T)
-    return np.concatenate(rows, axis=0) if rows else np.zeros((0, n_cells))
+        # One float64 copy for both products: each would otherwise make its
+        # own of float32 responsibilities.
+        resp = np.asarray(resp, dtype=np.float64)
+        mass += share @ resp
+        inside = (sample >= 0) & (share > 0.0)
+        if not np.any(inside):
+            continue
+        # Sparse (n_cells, n_spikes) share matrix: one product sums every
+        # component's responsibility-weighted shares per cell.
+        spread = scipy.sparse.csr_matrix(
+            (share[inside], (sample_cells[sample[inside]], np.flatnonzero(inside))),
+            shape=(n_cells, len(sample)),
+        )
+        counts += spread @ resp
+    return counts, mass
 
 
 def _contiguous_exposure_blocks(
     exposure_weights: np.ndarray, n_blocks: int
 ) -> list[np.ndarray]:
-    """Split positive-exposure samples into ``n_blocks`` contiguous equal-exposure masks."""
+    """Split positive-exposure samples into ``n_blocks`` contiguous equal-exposure masks.
+
+    A sample belongs to the block that holds the midpoint of its exposure,
+    so equal exposures give block sizes within one sample of each other.
+    Every block gets at least one sample: where one sample's exposure spans
+    several blocks' shares, the blocks after it take the next samples.
+
+    Parameters
+    ----------
+    exposure_weights : np.ndarray, shape (n_samples,)
+        Exposure of each sample; samples without exposure are in no block.
+    n_blocks : int
+        Number of blocks.
+
+    Returns
+    -------
+    masks : list of np.ndarray, each shape (n_samples,)
+        One boolean mask per block, in sample order; empty with fewer than
+        two blocks or fewer exposed samples than blocks.
+    """
     positive_idx = np.flatnonzero(exposure_weights > 0.0)
-    if positive_idx.size < n_blocks or n_blocks < 2:
+    n_positive = positive_idx.size
+    if n_positive < n_blocks or n_blocks < 2:
         return []
-    cum = np.cumsum(exposure_weights[positive_idx])
-    total = float(cum[-1])
-    if total <= 0.0:
-        return []
-    block_id = np.minimum(np.floor(cum / total * n_blocks).astype(int), n_blocks - 1)
+    exposure = exposure_weights[positive_idx]
+    cum = np.cumsum(exposure)
+    midpoint = cum - 0.5 * exposure
+    block_id = np.minimum(
+        np.floor(midpoint / cum[-1] * n_blocks).astype(int), n_blocks - 1
+    )
+    # No block is skipped (a block's first sample follows the previous
+    # block's), and the last blocks keep a sample each.
+    order = np.arange(n_positive)
+    block_id = np.minimum(order + np.minimum.accumulate(block_id - order), order)
+    block_id = np.maximum(block_id, n_blocks - n_positive + order)
     masks: list[np.ndarray] = []
     for b in range(n_blocks):
         mask = np.zeros(len(exposure_weights), dtype=bool)
         mask[positive_idx[block_id == b]] = True
-        if np.any(mask):
-            masks.append(mask)
-    return masks if len(masks) >= 2 else []
+        masks.append(mask)
+    return masks
+
+
+def _local_covariances(mixture: ProbeMarkMixture) -> np.ndarray:
+    """Each component's covariance on its padded local support, whitened units.
+
+    Returns
+    -------
+    covariances : np.ndarray, shape (n_components, c_loc, c_loc)
+        ``Psi^{1/2} ((I - Q Q^T) + Q diag(lam) Q^T) Psi^{1/2}`` on the valid
+        channels and the identity on padded slots.
+    """
+    basis = mixture.basis  # (K, c_loc, R); 0 on padded rows
+    standardized = np.einsum(
+        "kcr,kr,kdr->kcd", basis, mixture.basis_variances - 1.0, basis
+    ) + np.eye(mixture.local_width)
+    scale = np.where(
+        mixture.support_mask,
+        np.sqrt(mixture.noise_variance[mixture.support_indices]),
+        1.0,
+    )
+    return cast(np.ndarray, scale[:, :, None] * standardized * scale[:, None, :])
+
+
+def _mixture_vector_size(mixture: ProbeMarkMixture) -> int:
+    k, c_loc, c = mixture.n_components, mixture.local_width, mixture.n_channels
+    return k + k * c_loc + k * c_loc * (c_loc + 1) // 2 + 2 * c
+
+
+def _mixture_to_vector(mixture: ProbeMarkMixture) -> np.ndarray:
+    """Unconstrained coordinates of a mixture's fitted parameters.
+
+    Log weights, means, the log-Cholesky factor (log diagonal, strict lower
+    triangle) of each local covariance, log residual variances and the
+    silent-channel means.
+    """
+    chol = np.linalg.cholesky(_local_covariances(mixture))
+    rows, cols = np.tril_indices(mixture.local_width)
+    lower = chol[:, rows, cols]
+    on_diagonal = rows == cols
+    lower[:, on_diagonal] = np.log(lower[:, on_diagonal])
+    return np.concatenate(
+        [
+            np.log(mixture.weights),
+            mixture.means.ravel(),
+            lower.ravel(),
+            np.log(mixture.noise_variance),
+            mixture.background_mean,
+        ]
+    )
+
+
+def _vector_to_mixture(
+    vector: np.ndarray,
+    template: ProbeMarkMixture,
+    *,
+    covariance_rank: int | None,
+    mark_reg_covar: float,
+) -> ProbeMarkMixture:
+    """Inverse of ``_mixture_to_vector``, projected onto the model's constraints.
+
+    The weights are renormalized, the residual variances floored at
+    ``mark_reg_covar`` (without a noise whitener) and each covariance
+    re-factored by ``_factor_local_covariances`` with the mark M-step's
+    floor and rank, so any vector maps to a valid mixture.
+    """
+    k, c_loc, c = template.n_components, template.local_width, template.n_channels
+    n_tri = c_loc * (c_loc + 1) // 2
+    parts = np.split(
+        vector, np.cumsum([k, k * c_loc, k * n_tri, c])
+    )  # log weights, means, Cholesky, log psi, background mean
+    log_weights = parts[0] - np.max(parts[0])
+    weights = np.exp(log_weights) / np.sum(np.exp(log_weights))
+    is_unconstrained_full = template.all_full_support and (
+        covariance_rank is None or covariance_rank >= c
+    )
+    effective_reg = 1.0 if template.noise_whitener is not None else mark_reg_covar
+    if is_unconstrained_full:
+        # The mark M-step fixes Psi = I here (the floor sits on the covariance).
+        noise_variance = np.ones(c)
+    elif template.noise_whitener is None:
+        noise_variance = np.maximum(np.exp(parts[3]), mark_reg_covar)
+    else:
+        noise_variance = np.exp(parts[3])
+    rows, cols = np.tril_indices(c_loc)
+    lower = parts[2].reshape(k, n_tri).copy()
+    on_diagonal = rows == cols
+    lower[:, on_diagonal] = np.exp(lower[:, on_diagonal])
+    chol = np.zeros((k, c_loc, c_loc))
+    chol[:, rows, cols] = lower
+    covariances = chol @ np.swapaxes(chol, 1, 2)
+    floor = effective_reg if is_unconstrained_full or covariance_rank is None else None
+    basis = np.zeros_like(template.basis)
+    basis_variances = np.ones_like(template.basis_variances)
+    every_slot = np.all(template.support_mask, axis=1)
+    _factor_local_covariances(
+        basis,
+        basis_variances,
+        template.support_indices,
+        template.support_mask,
+        [
+            cov if whole else cov[np.ix_(mask, mask)]
+            for cov, mask, whole in zip(
+                covariances, template.support_mask, every_slot, strict=True
+            )
+        ],
+        noise_variance,
+        covariance_rank=covariance_rank,
+        full_rank_floor=floor,
+    )
+    return dataclasses.replace(
+        template,
+        weights=weights,
+        means=parts[1].reshape(k, c_loc),
+        basis=basis,
+        basis_variances=basis_variances,
+        noise_variance=noise_variance,
+        background_mean=parts[4],
+    )
+
+
+class _CountLayout(NamedTuple):
+    """Where each E-step block's rows add to the position-cell counts, on the device.
+
+    A block's entries are its rows' left sides followed by their right
+    sides, ordered by position cell (stably), so each cell's entries form
+    one run; entries outside the support, and padding, are in a run of the
+    spare cell ``n_cells``. Each entry writes one row of the counts: a real
+    cell's run sum from the entry that ends the run, every other entry to a
+    spare row of its own, so a block's rows are distinct.
+    """
+
+    # (n_blocks, 2 block) int32 entry at each sorted position: row r's left
+    # side is r, its right side block + r
+    order: jax.Array
+    # (n_blocks, 2 block) float64 share of each sorted entry; 0 outside the support
+    weight: jax.Array
+    # (n_blocks, 2 block) bool whether a sorted entry starts its cell's run
+    run_start: jax.Array
+    # (n_blocks, 2 block) int32 counts row a sorted entry writes: the real
+    # cell whose run it ends, else n_cells plus its sorted position
+    run_cell: jax.Array
+    share_left: jax.Array  # (n_blocks, block) float64 left share
+    share_right: jax.Array
+    # (n_blocks, block, n_channels) float64 whitened marks the mark M-step's
+    # float64 sums are taken of
+    marks: jax.Array
+
+
+def _count_layout(
+    events: _ElectrodeEvents,
+    sample_cells: np.ndarray,
+    n_cells: int,
+    marks: np.ndarray,
+    n_blocks: int,
+    block: int,
+) -> _CountLayout:
+    """One electrode's ``_CountLayout`` (call inside ``_float64_context()``).
+
+    Parameters
+    ----------
+    events : _ElectrodeEvents
+        The electrode's EM spikes.
+    sample_cells : np.ndarray, shape (n_samples,)
+        Position cell of each support sample.
+    n_cells : int
+        Number of position cells.
+    marks : np.ndarray, shape (n_spikes, n_channels)
+        The spikes' whitened marks, padded to the batch's channels.
+    n_blocks, block : int
+        The electrode's E-step blocks and rows per block.
+
+    Returns
+    -------
+    layout : _CountLayout
+    """
+    n_rows = n_blocks * block
+
+    def side(sample: np.ndarray, share: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # As _soft_counts_and_mass: only spikes whose sample is in the support.
+        inside = (sample >= 0) & (share > 0.0) & (sample_cells.size > 0)
+        cells = np.where(
+            inside,
+            sample_cells[np.maximum(sample, 0)] if sample_cells.size else 0,
+            n_cells,
+        )
+        return (
+            np.concatenate([cells, np.full(n_rows - len(cells), n_cells)]).reshape(
+                n_blocks, block
+            ),
+            pad_rows(np.where(inside, share, 0.0), n_rows).reshape(n_blocks, block),
+        )
+
+    cells_l, weight_l = side(events.left, events.left_share)
+    cells_r, weight_r = side(events.right, events.right_share)
+    cells = np.concatenate([cells_l, cells_r], axis=1)
+    order = np.argsort(cells, axis=1, kind="stable")
+    sorted_cells = np.take_along_axis(cells, order, axis=1)
+    run_start = np.ones(cells.shape, dtype=bool)
+    run_start[:, 1:] = sorted_cells[:, 1:] != sorted_cells[:, :-1]
+    run_end = np.ones(cells.shape, dtype=bool)
+    run_end[:, :-1] = run_start[:, 1:]
+
+    def shares(values: np.ndarray) -> jax.Array:
+        return jnp.asarray(
+            pad_rows(np.asarray(values, dtype=np.float64), n_rows).reshape(
+                n_blocks, block
+            ),
+            dtype=jnp.float64,
+        )
+
+    return _CountLayout(
+        order=jnp.asarray(order, dtype=jnp.int32),
+        weight=jnp.asarray(
+            np.take_along_axis(
+                np.concatenate([weight_l, weight_r], axis=1), order, axis=1
+            ),
+            dtype=jnp.float64,
+        ),
+        run_start=jnp.asarray(run_start),
+        run_cell=jnp.asarray(
+            np.where(
+                run_end & (sorted_cells < n_cells),
+                sorted_cells,
+                n_cells + np.arange(cells.shape[1]),
+            ),
+            dtype=jnp.int32,
+        ),
+        share_left=shares(events.left_share),
+        share_right=shares(events.right_share),
+        marks=jnp.asarray(
+            pad_rows(np.asarray(marks), n_rows).reshape(n_blocks, block, -1),
+            dtype=jnp.float64,
+        ),
+    )
+
+
+def _add_block_counts(
+    sums: tuple[jax.Array, jax.Array],
+    resp_left: jax.Array,
+    resp_right: jax.Array,
+    layout: _CountLayout,
+    index: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """Add one E-step block to the float64 position-cell counts and masses.
+
+    The sums of ``_soft_counts_and_mass``, in float64 as on the host. Within the block each
+    cell's entries are summed by a segmented scan over the layout's runs,
+    and blocks are added in order, instead of atomically, so the result
+    does not vary from run to run.
+
+    Parameters
+    ----------
+    sums : tuple of jax.Array
+        ``(cell_counts, mass)`` so far: float64 counts, shape
+        (n_cells + 2 block, n_components), the rows past ``n_cells`` spares,
+        and masses, shape (n_components,).
+    resp_left, resp_right : jax.Array, shape (block, n_components)
+        float32 responsibilities of the block's rows, padded rows included.
+    layout : _CountLayout
+        The electrode's count layout.
+    index : jax.Array, shape ()
+        The block.
+
+    Returns
+    -------
+    sums : tuple of jax.Array
+        ``(cell_counts, mass)`` with the block added.
+    """
+    counts, mass = sums
+    highest = jax.lax.Precision.HIGHEST
+    resp_left = resp_left.astype(jnp.float64)
+    resp_right = resp_right.astype(jnp.float64)
+    entries = (
+        jnp.concatenate([resp_left, resp_right])[layout.order[index]]
+        * layout.weight[index][:, None]
+    )
+
+    def add_within_runs(
+        first: tuple[jax.Array, jax.Array], second: tuple[jax.Array, jax.Array]
+    ) -> tuple[jax.Array, jax.Array]:
+        (first_sum, first_starts), (second_sum, second_starts) = first, second
+        return (
+            jnp.where(second_starts[..., None], second_sum, first_sum + second_sum),
+            first_starts | second_starts,
+        )
+
+    # A work-efficient scan, not deterministic_row_sum's Hillis-Steele loop,
+    # whose work grows as n log n over these (2 block, n_components) entries.
+    run_sums, _ = jax.lax.associative_scan(
+        add_within_runs, (entries, layout.run_start[index])
+    )
+    # Each real cell ends one run; the other entries write to spare rows of
+    # their own: on a GPU a scatter that repeats a row is far slower.
+    cells = layout.run_cell[index]
+    counts = counts.at[cells].set(counts[cells] + run_sums, unique_indices=True)
+    mass = (
+        mass
+        + jnp.matmul(layout.share_left[index], resp_left, precision=highest)
+        + jnp.matmul(layout.share_right[index], resp_right, precision=highest)
+    )
+    return counts, mass
+
+
+@jax.jit
+def _electrode_inputs(
+    parameters: _BatchParameters,
+    cell_rates: jax.Array,
+    columns: jax.Array,
+) -> tuple[tuple[_BatchParameters, ...], tuple[jax.Array, ...]]:
+    """Split a batch's mixtures and log rates into ``_electrode_e_step``'s inputs.
+
+    Parameters
+    ----------
+    parameters : _BatchParameters
+        float64 mixtures of the batch's electrodes.
+    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+        float32 rate of every rate map in each position cell.
+    columns : jax.Array, shape (n_electrodes, n_components)
+        Rate map of each electrode's components.
+
+    Returns
+    -------
+    parameters : tuple of _BatchParameters
+        Each electrode's mixture, a one-electrode batch.
+    log_rates : tuple of jax.Array, shape (n_cells, n_components)
+        Each electrode's float32 log rates.
+    """
+    n_electrodes = columns.shape[0]
+    return (
+        tuple(
+            jax.tree.map(lambda values, e=e: values[e : e + 1], parameters)
+            for e in range(n_electrodes)
+        ),
+        tuple(jnp.log(cell_rates[:, columns[e]]) for e in range(n_electrodes)),
+    )
+
+
+def _score_electrode(
+    spikes: _SpikeBatch,
+    parameters: _BatchParameters,
+    log_rates: jax.Array,
+    layout: _CountLayout | None,
+    *,
+    all_full_support: bool,
+    full_rank: bool,
+    tail_df: float | None,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, Any]:
+    """Score one electrode's filled blocks (inside a jit).
+
+    Scores the blocks (``_score_block``), skipping the empty ones
+    (``_filled_block_loop``); with a count ``layout``, adds each block's
+    float64 position-cell counts and masses as it is scored
+    (``_add_block_counts``).
+
+    Parameters
+    ----------
+    spikes : _SpikeBatch
+        The electrode's spikes, a one-electrode batch.
+    parameters : _BatchParameters
+        The electrode's float64 mixture, a one-electrode batch.
+    log_rates : jax.Array, shape (n_cells, n_components)
+        float32 log rate of each component in each position cell.
+    layout : _CountLayout or None
+        The electrode's count layout, ``n_blocks * block`` rows, or None.
+    all_full_support : bool
+        Whether every component spans every channel.
+    full_rank : bool
+        Whether the spikes are scored by the full-rank densities
+        (``_full_rank_log_density``): the components have no heavy tails
+        and as many basis columns as their supports are wide
+        (``_full_rank_on_supports``), and the bases span the supports with
+        orthonormal columns (``_orthonormal_bases``). Otherwise by the
+        Woodbury densities.
+    tail_df : float or None
+        Heavy-tail degrees of freedom of the components.
+
+    Returns
+    -------
+    resp_left, resp_right : jax.Array, shape (n_blocks, block, n_components)
+        float32 responsibilities.
+    log_likelihood : jax.Array, shape (n_blocks,)
+        float32 share-weighted log intensity summed over each block's spikes.
+    n_unscorable : jax.Array, shape ()
+        Positive-share spikes without a finite log intensity.
+    sums : tuple
+        With a ``layout``, ``(cell_counts, mass)`` as ``_add_block_counts``
+        returns them; otherwise empty.
+    """
+    terms = _scoring_terms(
+        spikes,
+        parameters,
+        log_rates[None],
+        all_full_support=all_full_support,
+        full_rank=full_rank,
+    )
+    n_cells, n_components = log_rates.shape
+    initial = (
+        ()
+        if layout is None
+        else (
+            jnp.zeros((n_cells + layout.run_cell.shape[1], n_components), jnp.float64),
+            jnp.zeros(n_components, jnp.float64),
+        )
+    )
+
+    def step(index: jax.Array, sums: Any) -> tuple[Any, Any]:
+        resp_left, resp_right, log_likelihood, n_unscorable = _score_block(
+            spikes,
+            terms,
+            index,
+            0,
+            all_full_support=all_full_support,
+            full_rank=full_rank,
+            tail_df=tail_df,
+        )
+        if layout is not None:
+            sums = _add_block_counts(sums, resp_left, resp_right, layout, index)
+        return (resp_left, resp_right, log_likelihood, n_unscorable), sums
+
+    (resp_left, resp_right, log_likelihood, n_unscorable), sums = _filled_block_loop(
+        step, spikes.marks.shape[0], spikes.n_filled, initial
+    )
+    return resp_left, resp_right, log_likelihood, jnp.sum(n_unscorable), sums
+
+
+@partial(jax.jit, static_argnames=("all_full_support", "full_rank", "tail_df"))
+def _electrode_e_step(
+    spikes: _SpikeBatch,
+    parameters: _BatchParameters,
+    log_rates: jax.Array,
+    layout: _CountLayout | None = None,
+    *,
+    all_full_support: bool,
+    full_rank: bool,
+    tail_df: float | None,
+) -> (
+    tuple[jax.Array, jax.Array, jax.Array, jax.Array]
+    | tuple[jax.Array, jax.Array, jax.Array, jax.Array, tuple[jax.Array, ...]]
+):
+    """Exact split-position E-step of one electrode, in one compiled call.
+
+    Call inside ``_float64_context()``. The inputs are the electrode's own
+    (``_electrode_inputs``), so electrodes of one shape and density form
+    share the call whatever their batch. The arguments are as in
+    ``_score_electrode``.
+
+    With a count ``layout``, it returns the M-step's statistics in place of
+    the responsibilities, which stay in the call: the float64 position-cell
+    counts and masses, added block by block as the blocks are scored, and
+    the float64 two-pass sums of the mark M-step from sums
+    (``_support_block_moments``) of the layout's float64 marks.
+
+    Returns
+    -------
+    log_likelihood : jax.Array, shape (n_blocks,)
+        float32 share-weighted log intensity summed over each block's spikes.
+    n_unscorable : jax.Array, shape ()
+        Positive-share spikes without a finite log intensity.
+    resp_left, resp_right : jax.Array, shape (n_blocks, block, n_components)
+        Without a ``layout``: float32 responsibilities.
+    cell_counts : jax.Array, shape (n_cells, n_components)
+        With a ``layout``: float64 share-weighted responsibilities summed
+        per position cell.
+    mass : jax.Array, shape (n_components,)
+        With a ``layout``: float64 share-weighted responsibilities summed
+        over the spikes.
+    moments : tuple of jax.Array
+        With a ``layout``: as ``_support_block_moments`` returns them.
+    """
+    resp_left, resp_right, log_likelihood, n_unscorable, sums = _score_electrode(
+        spikes,
+        parameters,
+        log_rates,
+        layout,
+        all_full_support=all_full_support,
+        full_rank=full_rank,
+        tail_df=tail_df,
+    )
+    if layout is None:
+        return log_likelihood, n_unscorable, resp_left, resp_right
+    counts, mass = sums
+    moments = _support_block_moments(
+        layout.marks,
+        _share_weighted(layout.share_left, layout.share_right, resp_left, resp_right),
+        parameters.support_indices[0],
+        parameters.support_mask[0],
+        mass,
+        spikes.n_filled,
+    )
+    return log_likelihood, n_unscorable, counts[: log_rates.shape[0]], mass, moments
+
+
+@partial(jax.jit, static_argnames=("n_components",))
+def _device_count_matrix(
+    cell_counts: tuple[jax.Array, ...], n_components: tuple[int, ...]
+) -> jax.Array:
+    """Join the electrodes' position-cell counts on the device, one row per rate map.
+
+    Call inside ``_float64_context()``.
+
+    Parameters
+    ----------
+    cell_counts : tuple of jax.Array, shape (n_cells, n_padded_components)
+        Each electrode's float64 counts (``_electrode_e_step``).
+    n_components : tuple of int
+        Each electrode's own component count; its later columns are padding.
+
+    Returns
+    -------
+    counts : jax.Array, shape (n_rate_maps, n_cells)
+        float64 counts of every rate map, the electrodes' in order.
+    """
+    return jnp.concatenate(
+        [counts[:, :n].T for counts, n in zip(cell_counts, n_components, strict=True)],
+        axis=0,
+    )
+
+
+def _spikes_on_accelerator(batches: Sequence[_SpikeBatch]) -> bool:
+    """Whether every batch's E-step spikes live on an accelerator.
+
+    Only there does the E-step compute the M-step's statistics on the
+    device (and, for full-covariance mixtures, the mark M-step run there);
+    on the CPU the float64 host M-step, threaded over the electrodes, runs
+    on the responsibilities instead because it is faster there.
+    """
+    return all(
+        device.platform != "cpu"
+        for spikes in batches
+        for device in spikes.marks.devices()
+    )
+
+
+class _ElectrodeStatistics(NamedTuple):
+    """What the M-step needs from one electrode's E-step.
+
+    On an accelerator, where the mark M-step needs only sums over the
+    spikes (``_EMRun._device_statistics``), the E-step computes everything
+    on the device and keeps no responsibilities; otherwise the host keeps
+    them until the mark M-step has used them. Iteration 0 (the
+    position-free fit) keeps only the counts and masses.
+    """
+
+    cell_counts: np.ndarray | jax.Array  # (n_cells, n_components) float64
+    mass: np.ndarray | jax.Array  # (n_components,) float64
+    # As _support_block_moments returns them; None on the host
+    moments: tuple[jax.Array, ...] | None
+    # (n_spikes, n_components) left and right responsibilities
+    responsibilities: tuple[np.ndarray, np.ndarray] | None
+
+
+class _InitialFit(NamedTuple):
+    """One electrode's iteration-0 state, from ``_EMRun.fit_initial_mixture``."""
+
+    electrode: int
+    mixture: ProbeMarkMixture
+    marks_whitened: np.ndarray  # (n_spikes, n_channels) float64
+    events: _ElectrodeEvents
+    # Counts and masses of the position-free fit (no responsibilities).
+    statistics: _ElectrodeStatistics
+    mark_reference: MarkReference | None
+    log_background: np.ndarray  # (n_spikes,) log beta + log q(m)
+
+
+def _host_mixture(
+    template: ProbeMarkMixture,
+    parameters: _BatchParameters,
+    mass: np.ndarray,
+    position: int,
+) -> ProbeMarkMixture:
+    """Host mixture of one electrode of a device mark M-step's result.
+
+    Parameters
+    ----------
+    template : ProbeMarkMixture
+        The mixture the M-step started from: its supports and whitener,
+        which the M-step keeps.
+    parameters : _BatchParameters
+        ``_device_m_step_batch``'s result, read back to the host.
+    mass : np.ndarray, shape (n_electrodes, n_components)
+        float64 responsibility mass of each component; the weights are the
+        normalized masses, as on the host.
+    position : int
+        The electrode's index in the batch.
+
+    Returns
+    -------
+    mixture : ProbeMarkMixture
+        Without the batch's padding components.
+    """
+    k = template.n_components
+    n_channels = template.n_channels
+    weights = np.maximum(np.asarray(mass[position, :k], np.float64), 1e-12)
+    return dataclasses.replace(
+        template,
+        weights=weights / weights.sum(),
+        means=np.asarray(parameters.means[position, :k]),
+        basis=np.asarray(parameters.basis[position, :k]),
+        basis_variances=np.asarray(parameters.basis_variances[position, :k]),
+        noise_variance=np.asarray(parameters.noise_variance[position, :n_channels]),
+        background_mean=np.asarray(parameters.background_mean[position, :n_channels]),
+    )
+
+
+def _full_rank_on_supports(mixture: ProbeMarkMixture) -> bool:
+    """Whether the components have no heavy tails and a basis column per support channel.
+
+    Such a mixture's spikes are scored by the full-rank densities
+    (``_full_rank_log_density``) while its bases span the supports with
+    orthonormal columns (``_orthonormal_bases``).
+    """
+    return bool(mixture.tail_df is None and mixture.basis_rank == mixture.local_width)
+
+
+class _ElectrodeBatch(NamedTuple):
+    """A run's electrodes whose mixtures share one padded shape (``_batch_signature``).
+
+    The training E-step runs one call per electrode on its own spikes
+    (``_electrode_e_step``), so each call's scratch is the size of one
+    electrode; the validation E-step runs one call over all of them.
+    """
+
+    fit_indices: tuple[int, ...]  # the electrodes' positions in the run's fitted list
+    # Channels of the batch's marks and parameters: its widest mixture's
+    n_channels: int
+    # (n_electrodes, n_components) int32 rate map of each component, 0 for
+    # padding components; n_components is the batch's padded count
+    columns: jax.Array
+    all_full_support: bool
+    # Whether the mixtures can be scored by the full-rank densities
+    # (``_full_rank_on_supports``)
+    full_rank_eligible: bool
+    tail_df: float | None
+    # Device M-step only: (n_electrodes,) float64 smallest covariance eigenvalue
+    variance_floor: jax.Array | None
+    # The electrodes' validation spikes, one batch; None without validation
+    # spikes
+    validation: tuple[_SpikeBatch, _BatchLayout] | None
+
+
+class _DeviceMixtures(NamedTuple):
+    """A run's mixtures on the device, per batch."""
+
+    parameters: list[_BatchParameters]
+    # Whether each electrode's spikes are scored by the full-rank densities:
+    # those of a ``full_rank_eligible`` batch whose bases span the supports
+    # with orthonormal columns (the others by the Woodbury densities). The
+    # E-step's density forms are chosen from these host flags when it is
+    # traced.
+    full_rank_scoring: list[tuple[bool, ...]]
+    # The component masses of the device M-step that produced the mixtures;
+    # None for mixtures uploaded from the host.
+    m_step_mass: list[jax.Array] | None
+
+
+def _shared_channel_count(mixture: ProbeMarkMixture) -> int:
+    """Channel-count bucket of a mixture: its own count rounded up to a power of two.
+
+    Mixtures on local supports in one bucket share a batch
+    (``_batch_signature``), which is padded only to its widest mixture to
+    save device memory (``_EMRun._start_batches``). The position-free
+    responsibilities run one electrode at a time and have no batch, so
+    they pad to the bucket itself, at most half of it padding. A mixture
+    whose components span every channel keeps its own count:
+    ``_batch_parameters`` gives it no channel mask, so every channel of its
+    batch is its own.
+    """
+    if mixture.all_full_support:
+        return mixture.n_channels
+    return padded_repair_count(mixture.n_channels)
+
+
+def _batch_signature(mixture: ProbeMarkMixture) -> tuple[Any, ...]:
+    """Mixtures with equal signatures share one batch, and so compiled calls.
+
+    Their component counts are padded to one of a few sizes
+    (``padded_tile_count``). On local supports their channel counts may
+    differ within a power of two (``_shared_channel_count``): the batch has
+    the channels of its widest mixture (``_ElectrodeBatch.n_channels``).
+    """
+    return (
+        padded_tile_count(mixture.n_components),
+        _shared_channel_count(mixture),
+        mixture.local_width,
+        mixture.basis_rank,
+        mixture.all_full_support,
+        mixture.tail_df,
+    )
+
+
+def _refuse_unscorable(n_unscorable: int) -> None:
+    """Raise if any positive-share spike has no finite log intensity."""
+    if n_unscorable:
+        msg = (
+            f"{n_unscorable} encoding spikes have a log intensity that is not "
+            "finite (no finite signal or background density)"
+        )
+        raise ValidationError(
+            msg,
+            hint="Check the marks for non-finite or absurd values.",
+        )
+
+
+def _electrode_log_likelihoods(
+    block_log_likelihood: np.ndarray, layout: _BatchLayout
+) -> list[float]:
+    """Each electrode's float64 sum of its blocks' log likelihoods, in block order."""
+    return [
+        float(
+            np.add.accumulate(
+                block_log_likelihood[first : first + count], dtype=np.float64
+            )[-1]
+        )
+        if count
+        else 0.0
+        for first, count in zip(layout.first_block, layout.n_blocks, strict=True)
+    ]
 
 
 class _EMRun:
     """Lockstep generalized-EM state for one full or inner-validation fit.
 
-    Construction collects the run's electrodes; ``_start_runs`` then fits the
-    initial mark mixtures of several runs together and starts each run.
+    Construction collects the run's electrodes; ``_fit_initial_mixtures``
+    then fits the initial mark mixtures of several runs together, and
+    ``start`` sets a run up from its own.
+
+    Electrodes whose mixtures share a shape form a batch
+    (``_ElectrodeBatch``). The training E-step runs one device call per
+    electrode and the validation E-step one per batch. On an accelerator,
+    where the mark M-step needs only sums over the spikes
+    (``_device_sums_apply``: Gaussian components, on local supports only
+    with a noise whitener), the E-step computes the M-step statistics on
+    the device. With full-covariance mixtures (``_device_m_step_applies``)
+    the mark M-step (one call per batch) stays there too
+    (``_device_mixtures``): only the log likelihoods and the position-cell
+    counts are read back, and the host mixtures (``fitted``) only when asked
+    for. With other mixtures the host finishes the mark M-step from each
+    component's float64 mark sums. Otherwise each electrode's
+    responsibilities are read back for the host mark M-step.
     """
 
     def __init__(
@@ -2318,6 +3978,8 @@ class _EMRun:
         init_kwargs: dict[str, Any],
         emission_knot_spacing: float,
         log_rate_prior_std: float,
+        log_rate_smoothness_length: float | Literal["reml"] | None,
+        log_rate_smoothness_std: float | None,
         rate_map_basis: RateMapBasis,
         n_rate_map_modes: int | None,
         covariance_rank: int | None,
@@ -2328,7 +3990,22 @@ class _EMRun:
     ) -> None:
         self.covariance_rank = covariance_rank
         self.mark_reg_covar = mark_reg_covar
+        # Generalized-EM / SQUAREM bookkeeping. The E-step at the current
+        # parameters: None until it runs (and again once the parameters
+        # change), then its queued results (the electrodes' outputs, the
+        # expected count and the coefficient penalty), then, once those are
+        # read back, the penalized LL.
+        self._e_step_result: tuple[list[Any], jax.Array, float] | float | None = None
+        self._current_vector: np.ndarray | None = None
+        self._snapshots: list[tuple[np.ndarray, list[ProbeMarkMixture], Any]] = []
+        self._steplength = SquaremSteplength()
+        self.n_map_evaluations = 0
+        self.squarem_steplengths: list[float] = []
+        self.squarem_fallbacks = 0
         weight_sum = float(exposure_weights.sum())
+        # With "reml" the prior is selected on the iteration-0 rate maps
+        # (``start``); until then the basis carries the ridge.
+        reml = rate_map_prior.is_reml(log_rate_smoothness_length)
         self.prepared = prepare_rate_map_basis(
             environment,
             environment.place_bin_edges_,
@@ -2337,16 +4014,50 @@ class _EMRun:
             exposure_weights[support.indices],
             emission_knot_spacing=emission_knot_spacing,
             log_rate_prior_std=log_rate_prior_std,
+            log_rate_smoothness_length=(
+                None if reml else cast("float | None", log_rate_smoothness_length)
+            ),
+            log_rate_smoothness_std=log_rate_smoothness_std,
             rate_map_basis=rate_map_basis,
             n_rate_map_modes=n_rate_map_modes,
+            sample_weights=weights[support.indices],
+        )
+        self._environment = environment
+        self._reml_prior_std = log_rate_prior_std if reml else None
+        self.log_rate_prior_selection: rate_map_prior.LogRatePriorSelection | None = (
+            None
         )
 
-        self.mark_mixtures: list[ProbeMarkMixture | None] = []
+        self._n_electrodes = len(spike_times)
+        # Rates of the rate maps at the position cells, on the device once
+        # fitted.
+        self.cell_rates: np.ndarray | jax.Array
         self.mean_rates: list[float] = []
         self.fitted_indices: list[int] = []
-        self.fitted: list[ProbeMarkMixture] = []
+        # Host mixtures of the fitted electrodes; None while the device M-step's
+        # mixtures (``_device_mixtures``) have not been read back.
+        self._fitted: list[ProbeMarkMixture] | None = []
+        # The host mixtures the device mixtures were last updated from (their
+        # supports and whitener, which the device M-step keeps),
+        # or the initial ones: their component counts, which EM keeps, are
+        # the fitted mixtures' (the device's are padded).
+        self._templates: list[ProbeMarkMixture] = []
+        self._device_mixtures: _DeviceMixtures | None = None
         self.events: list[_ElectrodeEvents] = []
-        self.device_spikes: list[_DeviceSpikes] = []
+        # Per fitted electrode: its E-step spikes on the device (a
+        # one-electrode batch) and their layout, and with the M-step's
+        # statistics on the device (``_device_statistics``) its count layout.
+        self._spikes: list[_SpikeBatch] = []
+        self._layouts: list[_BatchLayout] = []
+        self._count_layouts: list[_CountLayout] = []
+        # Per fitted electrode, its float64 whitened marks on the device in
+        # its E-step blocks, (n_blocks, block, n_channels), where the E-step
+        # computes _support_block_moments's sums; otherwise None.
+        # Per fitted electrode, its whitened marks, float64 (n_spikes,
+        # n_channels), for the host mark M-step on the responsibilities;
+        # empty with the M-step's statistics on the device.
+        self._marks_whitened: list[np.ndarray] = []
+        self.batches: list[_ElectrodeBatch] = []
 
         collected: list[tuple[int, tuple[np.ndarray, ...], Any, Any]] = []
         for electrode, (times, marks, pos_c, noise_c) in enumerate(
@@ -2366,7 +4077,6 @@ class _EMRun:
                 marks,
                 allowed_samples=train_sample_mask,
             )
-            self.mark_mixtures.append(None)
             if raw is None:
                 if warn_empty:
                     warnings.warn(
@@ -2381,7 +4091,10 @@ class _EMRun:
                 continue
             self.mean_rates.append(weighted_mean_rate(raw[3] + raw[4], weight_sum))
             collected.append((electrode, raw, pos_c, noise_c))
+        # The collected electrodes, until ``_fit_initial_mixtures`` replaces
+        # them with their initial fits, which ``start`` consumes.
         self.collected = collected
+        self.initial: list[_InitialFit] = []
         self._init_kwargs = init_kwargs
         self._support = support
         self._support_position = support_position
@@ -2389,157 +4102,289 @@ class _EMRun:
         self._spike_marks = spike_marks
         self._validation = validation
 
+    @property
+    def fitted(self) -> list[ProbeMarkMixture]:
+        """Mark mixtures of the fitted electrodes, read back from the device if needed."""
+        if self._fitted is None:
+            self._fitted = self._read_device_mixtures()
+        return self._fitted
+
+    @fitted.setter
+    def fitted(self, mixtures: list[ProbeMarkMixture]) -> None:
+        self._fitted = list(mixtures)
+        self._device_mixtures = None
+
+    @property
+    def mark_mixtures(self) -> list[ProbeMarkMixture | None]:
+        """Mark mixture of every electrode (None for those without spikes)."""
+        mixtures: list[ProbeMarkMixture | None] = [None] * self._n_electrodes
+        for fit_idx, electrode in enumerate(self.fitted_indices):
+            mixtures[electrode] = self.fitted[fit_idx]
+        return mixtures
+
     def fit_initial_mixture(
         self, entry: tuple[int, tuple[np.ndarray, ...], Any, Any]
-    ) -> tuple[
-        ProbeMarkMixture, np.ndarray, np.ndarray, MarkReference | None, np.ndarray
-    ]:
+    ) -> _InitialFit:
         """Fit one collected electrode's initial mark mixture.
 
-        Returns the mixture, the electrode's whitened marks, their
-        position-free responsibilities under the mixture (iteration 0), the
-        electrode's reference mark density and its spikes' background log
-        intensities ``log beta + log q(m)``.
+        The statistics are those of the marks' position-free responsibilities
+        under the mixture (iteration 0); the responsibilities are not kept.
         """
         electrode, raw, pos_c, noise_c = entry
+        marks, left, right, left_share, right_share = raw
+        total_weight = left_share + right_share
         mixture = _initialize_probe_mixture(
-            raw[0],
-            raw[3] + raw[4],
+            marks,
+            total_weight,
             contact_positions=pos_c,
             noise_covariance=noise_c,
             covariance_rank=self.covariance_rank,
             mark_reg_covar=self.mark_reg_covar,
             **self._init_kwargs,
         )
-        marks_whitened = mixture.whiten_marks(raw[0])
+        marks_whitened = mixture.whiten_marks(marks)
+        events = _ElectrodeEvents(
+            left=left,
+            right=right,
+            left_share=left_share,
+            right_share=right_share,
+            total_weight=total_weight,
+        )
         # Each spike's background intensity beta q(m), from the same reference
         # mark density the detector fits for No-Spike (fit_mark_references on
         # the training marks at this algorithm's mark_reference_scale), so the
         # EM objective is the likelihood prediction uses.
         reference = fit_mark_references(
-            [raw[0]],
+            [marks],
             mark_reference_scale(mark_reg_covar=self.mark_reg_covar),
-            [raw[3] + raw[4]],
+            [total_weight],
         )[0]
-        log_background = background_log_intensity(reference, raw[0], LOG_RATE_EPS_HZ)
+        log_background = background_log_intensity(reference, marks, LOG_RATE_EPS_HZ)
+        # Identical on both bracketing endpoints.
         responsibilities = _position_free_responsibilities(
             mixture,
             marks_whitened,
             np.log(max(self.mean_rates[electrode], RATE_EPS_HZ)),
             log_background,
         )
-        return mixture, marks_whitened, responsibilities, reference, log_background
+        statistics = self._electrode_statistics(
+            events, (responsibilities, responsibilities)
+        )
+        return _InitialFit(
+            electrode=electrode,
+            mixture=mixture,
+            marks_whitened=marks_whitened,
+            events=events,
+            statistics=statistics._replace(responsibilities=None),
+            mark_reference=reference,
+            log_background=log_background,
+        )
 
-    def start(
-        self,
-        initial: list[
-            tuple[
-                ProbeMarkMixture,
-                np.ndarray,
-                np.ndarray,
-                MarkReference | None,
-                np.ndarray,
-            ]
-        ],
-    ) -> None:
-        """Set up the run from ``fit_initial_mixture``'s results (``collected`` order)."""
-        support = self._support
-        support_position = self._support_position
-        spike_times = self._spike_times
-        spike_marks = self._spike_marks
+    def start(self) -> None:
+        """Set up the run from its electrodes' initial fits, which it takes over."""
         validation = self._validation
+        initial, self.initial = self.initial, []
         self.mark_reference: list[MarkReference | None] = []
-        self.log_background: list[np.ndarray] = []
-        for (electrode, kept, _, _), (
-            mixture,
-            marks_whitened,
-            _,
-            reference,
-            log_background,
-        ) in zip(self.collected, initial, strict=True):
-            _, left, right, l_sh, r_sh, primary = kept
-            self.mark_reference.append(reference)
-            self.log_background.append(log_background)
-            self.mark_mixtures[electrode] = mixture
-            self.fitted_indices.append(electrode)
-            self.fitted.append(mixture)
-            self.events.append(
-                _ElectrodeEvents(
-                    marks_whitened=marks_whitened,
-                    left=left,
-                    right=right,
-                    left_share=l_sh,
-                    right_share=r_sh,
-                    total_weight=l_sh + r_sh,
-                    primary_sample=primary,
-                )
-            )
-            self.device_spikes.append(
-                _device_spikes(
-                    self.events[-1].marks_whitened,
-                    *self._spike_cells(left, right),
-                    l_sh,
-                    r_sh,
-                    self.log_background[-1],
-                )
-            )
+        for fit in initial:
+            self.mark_reference.append(fit.mark_reference)
+            self.fitted_indices.append(fit.electrode)
+            self.fitted.append(fit.mixture)
+            self.events.append(fit.events)
 
         self.total_spike_weight = sum(
             float(np.sum(ev.total_weight)) for ev in self.events
         )
-        # Iteration 0: exact two-stage fit (position-free mark responsibilities,
-        # identical on both bracketing endpoints).
-        init_resp = [(r0, r0) for _, _, r0, _, _ in initial]
-        self._fit_rate_maps(init_resp, warm_start=False, max_steps=None, warn=True)
+        self._templates = list(self.fitted)
+        validation_data = (
+            self._validation_data(validation)
+            if validation is not None and self.fitted
+            else None
+        )
+        self._start_batches(
+            initial, None if validation_data is None else validation_data[0]
+        )
+        # With the M-step's statistics on the device, only the device holds
+        # them.
+        self._marks_whitened = (
+            [] if self._device_statistics else [fit.marks_whitened for fit in initial]
+        )
+        # Iteration 0: exact two-stage fit, from the position-free mark
+        # responsibilities. Only their counts and masses were kept: every
+        # mark M-step follows an E-step, which brings its own statistics.
+        self._e_step_statistics: list[_ElectrodeStatistics] = [
+            fit.statistics for fit in initial
+        ]
+        if self._reml_prior_std is not None and self.fitted:
+            self._select_log_rate_prior(self._e_step_statistics)
+        self._fit_rate_maps(
+            self._e_step_statistics, warm_start=False, max_steps=None, warn=True
+        )
         self.train_log_likelihood: list[float] = []
         self.validation_nats: list[float] = []
         self.validation_log_likelihood: list[float] = []
-        self._responsibilities: list[tuple[np.ndarray, np.ndarray]] = init_resp
-
-        # Prepare validation spikes & validation cell exposure if requested.
-        self._val_data: dict[str, Any] | None = None
-        if validation is not None and self.fitted:
-            val_w, val_exp, val_sample_mask = validation
-            val_events: list[tuple[int, _DeviceSpikes]] = []
-            val_spikes = 0.0
-            for fit_idx, electrode in enumerate(self.fitted_indices):
-                raw_v = _collect_electrode_events(
-                    support,
-                    val_w,
-                    support_position,
-                    spike_times[electrode],
-                    spike_marks[electrode],
-                    allowed_samples=val_sample_mask,
-                )
-                if raw_v is None:
-                    continue
-                v_marks, v_left, v_right, v_l_sh, v_r_sh, _ = raw_v
-                val_spikes += float(np.sum(v_l_sh + v_r_sh))
-                val_events.append(
-                    (
-                        fit_idx,
-                        _device_spikes(
-                            self.fitted[fit_idx].whiten_marks(v_marks),
-                            *self._spike_cells(v_left, v_right),
-                            v_l_sh,
-                            v_r_sh,
-                            background_log_intensity(
-                                self.mark_reference[fit_idx], v_marks, LOG_RATE_EPS_HZ
-                            ),
-                        ),
-                    )
-                )
-            val_exp_support = val_exp[support.indices]
-            val_exp_cells = np.bincount(
-                self.prepared.sample_cells,
-                weights=val_exp_support,
-                minlength=self.prepared.n_position_cells,
+        with _float64_context():
+            self._cell_exposure = jnp.asarray(
+                self.prepared.cell_exposure, dtype=jnp.float64
             )
-            self._val_data = {
-                "events": val_events,
-                "cell_exposure": val_exp_cells,
-                "spikes": val_spikes,
-            }
+
+        self._val_data: dict[str, Any] | None = None
+        if validation_data is not None:
+            _, val_spikes, val_exp_cells = validation_data
+            with _float64_context():
+                val_exposure = jnp.asarray(val_exp_cells, dtype=jnp.float64)
+            self._val_data = {"cell_exposure": val_exposure, "spikes": val_spikes}
+
+    def _validation_data(
+        self, validation: tuple[np.ndarray, np.ndarray, np.ndarray]
+    ) -> tuple[list[tuple[np.ndarray, ...] | None], float, np.ndarray]:
+        """Collect the fitted electrodes' validation spikes and exposure.
+
+        Returns each fitted electrode's validation spikes as ``_spike_batch``
+        takes them (None for an electrode without any), their total weight,
+        and the validation exposure of each position cell.
+        """
+        val_w, val_exp, val_sample_mask = validation
+        val_electrodes: list[tuple[np.ndarray, ...] | None] = []
+        val_spikes = 0.0
+        for fit_idx, electrode in enumerate(self.fitted_indices):
+            raw_v = _collect_electrode_events(
+                self._support,
+                val_w,
+                self._support_position,
+                self._spike_times[electrode],
+                self._spike_marks[electrode],
+                allowed_samples=val_sample_mask,
+            )
+            if raw_v is None:
+                val_electrodes.append(None)
+                continue
+            v_marks, v_left, v_right, v_l_sh, v_r_sh = raw_v
+            val_spikes += float(np.sum(v_l_sh + v_r_sh))
+            val_electrodes.append(
+                (
+                    self.fitted[fit_idx].whiten_marks(v_marks),
+                    *self._spike_cells(v_left, v_right),
+                    v_l_sh,
+                    v_r_sh,
+                    background_log_intensity(
+                        self.mark_reference[fit_idx], v_marks, LOG_RATE_EPS_HZ
+                    ),
+                )
+            )
+        val_exp_cells = np.bincount(
+            self.prepared.sample_cells,
+            weights=val_exp[self._support.indices],
+            minlength=self.prepared.n_position_cells,
+        )
+        return val_electrodes, val_spikes, val_exp_cells
+
+    def _start_batches(
+        self,
+        initial: list[_InitialFit],
+        validation_spikes: list[tuple[np.ndarray, ...] | None] | None,
+    ) -> None:
+        """Upload the fitted electrodes' spikes and batch them by mixture shape.
+
+        ``initial`` are the fitted electrodes' initial fits.
+        ``validation_spikes`` are ``_validation_data``'s, or None without
+        validation.
+        """
+        groups: dict[tuple[Any, ...], list[int]] = {}
+        for fit_idx, mixture in enumerate(self.fitted):
+            groups.setdefault(_batch_signature(mixture), []).append(fit_idx)
+        # Each batch's marks and parameters have its widest mixture's channels.
+        widest = {
+            signature: max(self.fitted[i].n_channels for i in fit_indices)
+            for signature, fit_indices in groups.items()
+        }
+        n_channels = [widest[_batch_signature(mixture)] for mixture in self.fitted]
+        uploads = [
+            _spike_batch(
+                [
+                    (
+                        fit.marks_whitened,
+                        *self._spike_cells(fit.events.left, fit.events.right),
+                        fit.events.left_share,
+                        fit.events.right_share,
+                        fit.log_background,
+                    )
+                ],
+                channels,
+            )
+            for fit, channels in zip(initial, n_channels, strict=True)
+        ]
+        self._spikes = [spikes for spikes, _ in uploads]
+        self._layouts = [layout for _, layout in uploads]
+        # On an accelerator the E-step computes the M-step's statistics on
+        # the device where the mark M-step needs only sums over the spikes,
+        # and the mark M-step runs there too where the device M-step applies
+        # to every electrode (either holds for every iteration: the
+        # mixtures' supports, ranks and tails do not change).
+        self._device_statistics = (
+            bool(self.fitted)
+            and _spikes_on_accelerator(self._spikes)
+            and all(self._device_sums_apply(mixture) for mixture in self.fitted)
+        )
+        self._device_mark_m_step = self._device_statistics and all(
+            self._device_m_step_applies(mixture) for mixture in self.fitted
+        )
+        offsets = np.cumsum([0, *(m.n_components for m in self.fitted)])
+        variance_floors: list[jax.Array | None] = [None] * len(groups)
+        if self._device_statistics:
+            with _float64_context():
+                # Each layout holds the float64 marks of the mark M-step's sums.
+                self._count_layouts = [
+                    _count_layout(
+                        events,
+                        self.prepared.sample_cells,
+                        self.prepared.n_position_cells,
+                        np.pad(
+                            fit.marks_whitened,
+                            ((0, 0), (0, channels - fit.mixture.n_channels)),
+                        ),
+                        *spikes.marks.shape[:2],
+                    )
+                    for events, fit, spikes, channels in zip(
+                        self.events, initial, self._spikes, n_channels, strict=True
+                    )
+                ]
+                if self._device_mark_m_step:
+                    variance_floors = [
+                        jnp.asarray(
+                            [self._variance_floor(self.fitted[i]) for i in fit_indices],
+                            dtype=jnp.float64,
+                        )
+                        for fit_indices in groups.values()
+                    ]
+        self.batches = []
+        for (signature, fit_indices), variance_floor in zip(
+            groups.items(), variance_floors, strict=True
+        ):
+            first = self.fitted[fit_indices[0]]
+            self.batches.append(
+                _ElectrodeBatch(
+                    fit_indices=tuple(fit_indices),
+                    n_channels=widest[signature],
+                    columns=_batch_columns(
+                        offsets[fit_indices],
+                        [self.fitted[i].n_components for i in fit_indices],
+                        padded_tile_count(first.n_components),
+                    ),
+                    all_full_support=first.all_full_support,
+                    full_rank_eligible=_full_rank_on_supports(first),
+                    tail_df=first.tail_df,
+                    variance_floor=variance_floor,
+                    validation=(
+                        _spike_batch(
+                            [validation_spikes[i] for i in fit_indices],
+                            widest[signature],
+                        )
+                        if validation_spikes is not None
+                        and any(validation_spikes[i] is not None for i in fit_indices)
+                        else None
+                    ),
+                )
+            )
 
     def _spike_cells(
         self, left: np.ndarray, right: np.ndarray
@@ -2553,133 +4398,489 @@ class _EMRun:
         zeros = np.zeros(len(left), dtype=np.int64)
         return zeros, zeros
 
+    def _select_log_rate_prior(self, statistics: list[_ElectrodeStatistics]) -> None:
+        """Select the smoothness prior by REML and fix it for the rest of EM.
+
+        The prior is chosen once, from the position-cell counts of
+        ``statistics``, so every M-step refits under the same penalty and the
+        generalized-EM objective stays fixed.
+        """
+        selection = rate_map_prior.select_log_rate_prior(
+            self.prepared,
+            self._environment,
+            np.asarray(self._cell_count_matrix(statistics)),
+            cast(float, self._reml_prior_std),
+        )
+        predict_matrix = np.asarray(self.prepared.emission_predict_matrix)
+        penalty_matrix = _validate_penalty_matrix(
+            rate_map_prior.rate_map_penalty_matrix(
+                self.prepared.emission_design_info,
+                self._environment,
+                predict_matrix,
+                selection.log_rate_smoothness_length,
+                cast(float, self._reml_prior_std),
+                selection.log_rate_smoothness_std,
+            ),
+            predict_matrix.shape[1],
+        )
+        self.prepared = dataclasses.replace(
+            self.prepared, penalty_matrix=penalty_matrix, l2_penalty=0.0
+        )
+        self.log_rate_prior_selection = selection
+
+    def _electrode_statistics(
+        self, events: _ElectrodeEvents, responsibilities: tuple[np.ndarray, np.ndarray]
+    ) -> _ElectrodeStatistics:
+        """M-step statistics of one electrode from its host responsibilities."""
+        cell_counts, mass = _soft_counts_and_mass(
+            events,
+            responsibilities,
+            self.prepared.sample_cells,
+            self.prepared.n_position_cells,
+        )
+        return _ElectrodeStatistics(
+            cell_counts=cell_counts,
+            mass=mass,
+            moments=None,
+            responsibilities=responsibilities,
+        )
+
+    def _cell_count_matrix(
+        self, statistics: list[_ElectrodeStatistics]
+    ) -> np.ndarray | jax.Array:
+        """float64 position-cell counts of every rate map, (n_rate_maps, n_cells).
+
+        On the device where the E-step left the counts there, so they reach
+        the rate-map fit without a read-back; NumPy otherwise.
+        """
+        counts = [stats.cell_counts for stats in statistics]
+        n_components = tuple(template.n_components for template in self._templates)
+        if isinstance(counts[0], jax.Array):
+            with _float64_context():
+                return cast(
+                    jax.Array, _device_count_matrix(tuple(counts), n_components)
+                )
+        return np.concatenate(
+            [
+                np.asarray(c[:, :n], dtype=np.float64).T
+                for c, n in zip(counts, n_components, strict=True)
+            ],
+            axis=0,
+        )
+
+    def component_mass(self, fit_idx: int) -> np.ndarray:
+        """float64 share-weighted responsibility mass of a fitted electrode's components.
+
+        From the last E-step.
+        """
+        mass = self._e_step_statistics[fit_idx].mass
+        return np.asarray(
+            mass[: self._templates[fit_idx].n_components], dtype=np.float64
+        )
+
     def _fit_rate_maps(
         self,
-        responsibilities: list[tuple[np.ndarray, np.ndarray]],
+        statistics: list[_ElectrodeStatistics],
         *,
         warm_start: bool,
         max_steps: int | None,
         warn: bool,
     ) -> None:
-        if not self.fitted:
+        if not self.fitted_indices:
             n_coef = int(self.prepared.emission_predict_matrix.shape[1])
-            n_bins = int(self.prepared.emission_predict_matrix.shape[0])
             self.coefficients = np.zeros((0, n_coef), dtype=np.float32)
-            self.interior_rates = np.zeros((n_bins, 0), dtype=np.float32)
             self.cell_rates = np.zeros(
                 (self.prepared.n_position_cells, 0), dtype=np.float32
             )
             return
-        cell_counts = _soft_cell_counts(
-            self.events,
-            responsibilities,
-            self.prepared.sample_cells,
-            self.prepared.n_position_cells,
-        )
         init_coef = self.coefficients if warm_start else None
-        coef, interior_rates = fit_prepared_rate_maps(
+        coef = fit_prepared_rate_maps(
             self.prepared,
-            cell_counts,
+            self._cell_count_matrix(statistics),
             initial_coefficients=init_coef,
             max_steps=max_steps,
             warn_on_nonconvergence=warn,
         )
         self.coefficients = np.asarray(coef)
-        self.interior_rates = np.asarray(interior_rates)
-        self.cell_rates = np.asarray(
-            glm_rates(self.prepared.emission_design_matrix, coef)
+        # Stay on the device: the E-step reads them there.
+        self.cell_rates = glm_rates(self.prepared.emission_design_matrix, coef)
+
+    def interior_rates(self) -> np.ndarray:
+        """float32 rates of the rate maps at the interior bins, (n_interior_bins, n_rate_maps)."""
+        if not self.fitted_indices:
+            n_bins = int(self.prepared.emission_predict_matrix.shape[0])
+            return np.zeros((n_bins, 0), dtype=np.float32)
+        return np.asarray(
+            glm_rates(
+                self.prepared.emission_predict_matrix, jnp.asarray(self.coefficients)
+            )
         )
+
+    def rate_caps(self) -> np.ndarray:
+        """Each rate map's largest rate over this run's training positions, in Hz."""
+        return training_rate_caps(self.cell_rates, self.prepared.cell_weight)
+
+    def converge_rate_maps(self) -> None:
+        """Solve the rate maps to full GLM convergence at the last E-step's statistics."""
+        self._fit_rate_maps(
+            self._e_step_statistics, warm_start=True, max_steps=None, warn=True
+        )
+        self._current_vector = None
+        self._e_step_result = None
+
+    def _on_device(self) -> _DeviceMixtures:
+        """Return the batches' mixtures on the device, uploaded from the host if needed."""
+        if self._device_mixtures is None:
+            with _float64_context():
+                parameters = [
+                    _batch_parameters(
+                        [self.fitted[i] for i in batch.fit_indices],
+                        batch.columns.shape[1],
+                        batch.n_channels,
+                    )
+                    for batch in self.batches
+                ]
+                orthonormal = [
+                    _orthonormal_bases(p.basis, p.support_mask) for p in parameters
+                ]
+            self._device_mixtures = _DeviceMixtures(
+                parameters, self._full_rank_scoring(jax.device_get(orthonormal)), None
+            )
+        return self._device_mixtures
+
+    def _full_rank_scoring(
+        self, orthonormal: list[np.ndarray]
+    ) -> list[tuple[bool, ...]]:
+        """``_DeviceMixtures.full_rank_scoring`` from ``_orthonormal_bases``'s flags."""
+        return [
+            tuple(batch.full_rank_eligible and bool(flag) for flag in flags)
+            for batch, flags in zip(self.batches, orthonormal, strict=True)
+        ]
+
+    def _read_device_mixtures(self) -> list[ProbeMarkMixture]:
+        """Read the device M-step's mixtures back to the host."""
+        mixtures = list(self._templates)
+        device = cast(_DeviceMixtures, self._device_mixtures)
+        parameters, masses = jax.device_get((device.parameters, device.m_step_mass))
+        for batch, values, mass in zip(self.batches, parameters, masses, strict=True):
+            for position, fit_idx in enumerate(batch.fit_indices):
+                mixtures[fit_idx] = _host_mixture(
+                    self._templates[fit_idx], values, mass, position
+                )
+        return mixtures
 
     def evaluate(self) -> None:
-        """Run exact split-position E-step and record penalized & validation LL."""
-        if not self.fitted:
+        """Record the penalized & validation LL at the current parameters.
+
+        Runs the exact split-position E-step unless it already ran at them.
+        """
+        if not self.fitted_indices:
             return
-        # float32 log rates on the device, gathered there per spike block.
-        cell_log_rates = jnp.asarray(np.log(self.cell_rates))  # (n_cells, total_K)
-        offsets: list[slice] = []
-        offset = 0
-        for mixture in self.fitted:
-            offsets.append(slice(offset, offset + mixture.n_components))
-            offset += mixture.n_components
-        responsibilities: list[tuple[np.ndarray, np.ndarray]] = []
-        spike_ll = 0.0
-        for mixture, spikes, maps in zip(
-            self.fitted, self.device_spikes, offsets, strict=True
-        ):
-            resp_l, resp_r, e_ll = _e_step_electrode(
-                spikes, mixture, cell_log_rates[:, maps]
+        if self._e_step_result is None:
+            self._e_step()
+        validation = self._validation_e_step() if self._val_data is not None else None
+        train_ll = self._penalized_log_likelihood()
+        self.train_log_likelihood.append(train_ll / max(self.total_spike_weight, 1.0))
+        if validation is not None:
+            outputs, expected = validation
+            host, val_expected = jax.device_get((outputs, expected))
+            _refuse_unscorable(
+                sum(int(np.sum(out[1])) for out in host if out is not None)
             )
-            # Kept as float32 on the host: every use promotes them exactly to
-            # float64, and converting first would double the transfer's cost.
-            responsibilities.append(
-                (
-                    np.asarray(resp_l)[: spikes.n_spikes],
-                    np.asarray(resp_r)[: spikes.n_spikes],
-                )
-            )
-            spike_ll += e_ll
-        self._responsibilities = responsibilities
-
-        expected_count = float(
-            np.asarray(self.cell_rates, dtype=np.float64).sum(axis=1)
-            @ np.asarray(self.prepared.cell_exposure, dtype=np.float64)
-        )
-        l2_term = self.prepared.l2_penalty * float(
-            np.sum(np.asarray(self.coefficients[:, 1:], dtype=np.float64) ** 2)
-        )
-        penalized_ll = spike_ll - expected_count - l2_term
-        self.train_log_likelihood.append(
-            penalized_ll / max(self.total_spike_weight, 1.0)
-        )
-
-        if self._val_data is not None:
+            electrode_ll = [0.0] * len(self.fitted_indices)
+            for batch, out in zip(self.batches, host, strict=True):
+                if batch.validation is None:
+                    continue
+                for fit_idx, value in zip(
+                    batch.fit_indices,
+                    _electrode_log_likelihoods(out[0], batch.validation[1]),
+                    strict=True,
+                ):
+                    electrode_ll[fit_idx] = value
             val_ll = 0.0
-            for fit_idx, spikes in self._val_data["events"]:
-                _, _, e_vll = _e_step_electrode(
-                    spikes, self.fitted[fit_idx], cell_log_rates[:, offsets[fit_idx]]
-                )
-                val_ll += e_vll
-            val_expected = float(
-                np.asarray(self.cell_rates, dtype=np.float64).sum(axis=1)
-                @ np.asarray(self._val_data["cell_exposure"], dtype=np.float64)
-            )
-            nats = val_ll - val_expected
+            for value in electrode_ll:
+                val_ll += value
+            nats = val_ll - float(val_expected)
             self.validation_nats.append(nats)
-            self.validation_log_likelihood.append(
-                nats / max(float(self._val_data["spikes"]), 1.0)
+            val_spikes = cast(dict[str, Any], self._val_data)["spikes"]
+            self.validation_log_likelihood.append(nats / max(float(val_spikes), 1.0))
+
+    def _validation_e_step(
+        self,
+    ) -> tuple[list[tuple[jax.Array, jax.Array] | None], jax.Array]:
+        """Start the validation spikes' E-step: per-block LL and the expected count."""
+        mixtures = self._on_device()
+        val_data = cast(dict[str, Any], self._val_data)
+        # Prediction clamps each map at its largest rate over the cells it was
+        # trained on, so the held-out score is of the clamped maps: a map's
+        # extrapolation above that at cells only the held-out block visits
+        # does not count for or against an iteration.
+        val_rates = capped_rates(jnp.asarray(self.cell_rates), self.rate_caps())
+        with _float64_context():
+            outputs = [
+                None
+                if batch.validation is None
+                else _e_step_batch(
+                    batch.validation[0],
+                    batch_parameters,
+                    _batch_log_rates(val_rates, batch.columns),
+                    # Each block picks its electrode's form on the device.
+                    np.array(full_rank),
+                    all_full_support=batch.all_full_support,
+                    full_rank_eligible=batch.full_rank_eligible,
+                    tail_df=batch.tail_df,
+                )
+                for batch, batch_parameters, full_rank in zip(
+                    self.batches,
+                    mixtures.parameters,
+                    mixtures.full_rank_scoring,
+                    strict=True,
+                )
+            ]
+            expected = _expected_count(val_rates, val_data["cell_exposure"])
+        return outputs, expected
+
+    def _e_step(self) -> None:
+        """Start the exact split-position E-step: M-step statistics and penalized LL.
+
+        One device call per electrode. With the M-step's statistics on the
+        device, the calls are queued and each returns the statistics instead
+        of the responsibilities. Otherwise each electrode's responsibilities
+        are read back, and its statistics computed, before the next
+        electrode's call, so the device holds one electrode's at a time.
+        ``_penalized_log_likelihood`` reads back the log likelihoods.
+        """
+        mixtures = self._on_device()
+        n_fitted = len(self.fitted_indices)
+        # Per electrode, the per-block log likelihoods and the unscorable count.
+        log_likelihoods: list[tuple[Any, ...]] = [()] * n_fitted
+        statistics: list[Any] = [None] * n_fitted
+        with _float64_context():
+            for batch, batch_parameters, full_rank in zip(
+                self.batches,
+                mixtures.parameters,
+                mixtures.full_rank_scoring,
+                strict=True,
+            ):
+                electrode_parameters, log_rates = _electrode_inputs(
+                    batch_parameters, self.cell_rates, batch.columns
+                )
+                for fit_idx, *inputs, electrode_full_rank in zip(
+                    batch.fit_indices,
+                    electrode_parameters,
+                    log_rates,
+                    full_rank,
+                    strict=True,
+                ):
+                    options = {
+                        "all_full_support": batch.all_full_support,
+                        "full_rank": electrode_full_rank,
+                        "tail_df": batch.tail_df,
+                    }
+                    output: tuple[Any, ...] = _electrode_e_step(
+                        self._spikes[fit_idx],
+                        *inputs,
+                        self._count_layouts[fit_idx]
+                        if self._device_statistics
+                        else None,
+                        **options,
+                    )
+                    if self._device_statistics:
+                        # The responsibilities never leave the device.
+                        statistics[fit_idx] = _ElectrodeStatistics(
+                            cell_counts=output[2],
+                            mass=output[3],
+                            moments=output[4],
+                            responsibilities=None,
+                        )
+                    else:
+                        output = self._host_responsibilities(fit_idx, output)
+                        # Kept as float32 on the host: every use promotes
+                        # them exactly to float64, and converting first
+                        # would double the transfer.
+                        statistics[fit_idx] = self._electrode_statistics(
+                            self.events[fit_idx], (output[2], output[3])
+                        )
+                    log_likelihoods[fit_idx] = output[:2]
+            expected = _expected_count(self.cell_rates, self._cell_exposure)
+        self._e_step_statistics = statistics
+        self._e_step_result = (
+            log_likelihoods,
+            expected,
+            self.prepared.coefficient_penalty(self.coefficients),
+        )
+
+    def _host_responsibilities(
+        self, fit_idx: int, output: tuple[jax.Array, ...]
+    ) -> tuple[np.ndarray, ...]:
+        """Read back one electrode's ``_electrode_e_step`` output.
+
+        Returns the per-block log likelihoods, the unscorable count and the
+        left and right responsibilities, shape (n_spikes, n_components):
+        without the skipped blocks, the padding rows and the padding
+        components.
+        """
+        layout, template = self._layouts[fit_idx], self._templates[fit_idx]
+        log_likelihood, n_unscorable, *sides = jax.device_get(
+            (
+                *output[:2],
+                *(
+                    side[: layout.n_blocks[0], :, : template.n_components]
+                    for side in output[2:]
+                ),
             )
+        )
+        return (
+            log_likelihood,
+            n_unscorable,
+            *(side.reshape(-1, side.shape[2])[: layout.n_spikes[0]] for side in sides),
+        )
+
+    def _penalized_log_likelihood(self) -> float:
+        """Penalized LL (nats) of the last E-step, reading back its results once."""
+        if isinstance(self._e_step_result, tuple):
+            log_likelihoods, expected, penalty = self._e_step_result
+            host, expected_count = jax.device_get((log_likelihoods, expected))
+            _refuse_unscorable(sum(int(out[1]) for out in host))
+            spike_ll = 0.0
+            for out, layout in zip(host, self._layouts, strict=True):
+                spike_ll += _electrode_log_likelihoods(out[0], layout)[0]
+            self._e_step_result = spike_ll - float(expected_count) - penalty
+        return cast(float, self._e_step_result)
+
+    def parameters(self) -> np.ndarray:
+        """Return the run's parameters as one unconstrained float64 vector.
+
+        Each electrode's mixture (log weights, means, log-Cholesky factors of
+        the local covariances, log residual variances, silent-channel means)
+        followed by the rate-map coefficients. The vector of the current
+        state is cached, and the last few vectors' states are kept so that
+        ``set_parameters`` restores them exactly.
+        """
+        if self._current_vector is None:
+            vector = np.concatenate(
+                [_mixture_to_vector(m) for m in self.fitted]
+                + [np.asarray(self.coefficients, dtype=np.float64).ravel()]
+            )
+            self._current_vector = vector
+            self._snapshots = [
+                *self._snapshots[-2:],
+                (vector, list(self.fitted), self.coefficients),
+            ]
+        return self._current_vector
+
+    def set_parameters(self, vector: np.ndarray) -> None:
+        """Set the state from a ``parameters`` vector (e.g. an extrapolated one).
+
+        Covariances are projected onto the model's constraint set exactly as
+        the mark M-step does (eigenvalue floor or factor-analysis rank).
+        """
+        saved = next((s for s in self._snapshots if s[0] is vector), None)
+        if saved is not None:
+            _, fitted, coefficients = saved
+        else:
+            fitted = []
+            start = 0
+            for mixture in self.fitted:
+                size = _mixture_vector_size(mixture)
+                fitted.append(
+                    _vector_to_mixture(
+                        vector[start : start + size],
+                        mixture,
+                        covariance_rank=self.covariance_rank,
+                        mark_reg_covar=self.mark_reg_covar,
+                    )
+                )
+                start += size
+            coefficients = vector[start:].reshape(self.coefficients.shape)
+            coefficients = coefficients.astype(self.coefficients.dtype)
+        self.fitted = fitted
+        self.coefficients = coefficients
+        coef = jnp.asarray(coefficients)
+        self.cell_rates = glm_rates(self.prepared.emission_design_matrix, coef)
+        self._current_vector = vector
+        self._e_step_result = None
+
+    def _e_step_at(self, vector: np.ndarray) -> float:
+        """Penalized LL (nats) at ``vector``, leaving the state there, E-step done."""
+        if vector is not self._current_vector:
+            self.set_parameters(vector)
+        if self._e_step_result is None:
+            self._e_step()
+        return self._penalized_log_likelihood()
+
+    def squarem_step(self, *, max_glm_steps: int) -> None:
+        """One SQUAREM cycle of the generalized-EM map, leaving the E-step done.
+
+        The map is ``step`` (warm-started, ``max_glm_steps`` GLM steps) from the
+        E-step at its input; the objective is the penalized training LL, which
+        the next map evaluation's E-step reuses.
+        """
+
+        def em_map(vector: np.ndarray) -> np.ndarray:
+            self._e_step_at(vector)
+            self.step(max_glm_steps=max_glm_steps, warn_glm=False)
+            return self.parameters()
+
+        start = self.parameters()
+        cycle = squarem_cycle(
+            start,
+            self._e_step_at(start),
+            em_map,
+            self._e_step_at,
+            self._steplength,
+            tol=0.0,
+        )
+        self._e_step_at(cycle.parameters)
+        self.squarem_steplengths.append(cycle.steplength)
+        self.squarem_fallbacks += int(not cycle.extrapolated)
+
+    def _variance_floor(self, mixture: ProbeMarkMixture) -> float:
+        """Smallest covariance eigenvalue of the device mark M-step."""
+        return 1.0 if mixture.noise_whitener is not None else self.mark_reg_covar
 
     def _device_m_step_applies(self, mixture: ProbeMarkMixture) -> bool:
-        """Whether ``_mark_m_step_full_device`` can compute this mixture's M-step.
+        """Whether a device M-step can compute this mixture's M-step, given device sums.
 
-        It covers the full-support full-covariance case without heavy tails.
+        ``_device_m_step_batch`` covers full-covariance components without
+        heavy tails, on full supports or on local ones (whose device sums
+        need measured noise, ``_device_sums_apply``). A fit's bases have a
+        column per support
+        channel exactly when its ``covariance_rank`` is None or at least the
+        support width.
         """
-        return (
-            mixture.all_full_support
-            and mixture.tail_df is None
-            and mixture.basis_rank == mixture.n_channels
-            and (
-                self.covariance_rank is None
-                or self.covariance_rank >= mixture.n_channels
-            )
+        return _full_rank_on_supports(mixture)
+
+    def _device_sums_apply(self, mixture: ProbeMarkMixture) -> bool:
+        """Whether the E-step's device sums are all this mixture's mark M-step needs.
+
+        They are each component's mass, mark sums and scatter on its support
+        (``_mark_moments_from_sums``). Heavy tails weigh each spike by its
+        own distance, and without a noise whitener the noise variance of
+        components on local supports is updated from the silent channels'
+        residuals about their new mean, so those keep the responsibilities.
+        """
+        return mixture.tail_df is None and (
+            mixture.noise_whitener is not None or mixture.all_full_support
         )
 
     def step(self, *, max_glm_steps: int | None, warn_glm: bool) -> None:
         """Apply one generalized-EM M-step (marks + warm-started GLM rate maps)."""
-        if not self.fitted:
+        if not self.fitted_indices:
             return
 
         def mark_step(
+            marks_whitened: np.ndarray,
             ev: _ElectrodeEvents,
-            responsibilities: tuple[np.ndarray, np.ndarray],
+            stats: _ElectrodeStatistics,
             mixture: ProbeMarkMixture,
         ) -> ProbeMarkMixture:
-            resp_l, resp_r = responsibilities
+            resp_l, resp_r = cast(tuple[np.ndarray, np.ndarray], stats.responsibilities)
             # Combine split-position responsibilities using exact endpoint shares.
             gamma = ev.left_share[:, None] * resp_l + ev.right_share[:, None] * resp_r
             resp_mark = gamma / np.maximum(ev.total_weight[:, None], 1e-300)
             return _mark_m_step(
-                ev.marks_whitened,
+                marks_whitened,
                 ev.total_weight,
                 resp_mark,
                 mixture,
@@ -2687,56 +4888,89 @@ class _EMRun:
                 mark_reg_covar=self.mark_reg_covar,
             )
 
-        # On CPU the threaded float64 host M-step is faster (RS58 scale, 11
-        # electrodes: 0.4-0.6 s against 3.1 s per step), so the device M-step
-        # runs only where the E-step's spikes live on an accelerator.
-        on_accelerator = all(
-            device.platform != "cpu"
-            for spikes in self.device_spikes
-            for device in spikes.marks[0].devices()
-        )
-        if on_accelerator and all(
-            self._device_m_step_applies(mixture) for mixture in self.fitted
-        ):
-            self.fitted = [
-                _mark_m_step_full_device(
-                    spikes,
-                    resp_l,
-                    resp_r,
+        # The device M-step runs only where the E-step's spikes live on an
+        # accelerator; on the CPU the threaded float64 host M-step is faster.
+        statistics = self._e_step_statistics
+        if self._device_mark_m_step:
+            # From the float64 sums the E-step computed on the device.
+            updated, masses, orthonormal = [], [], []
+            for batch, batch_parameters in zip(
+                self.batches, self._on_device().parameters, strict=True
+            ):
+                with _float64_context():
+                    values, mass, flags = _device_m_step_batch(
+                        [
+                            (
+                                statistics[i].mass,
+                                *cast(tuple[jax.Array, ...], statistics[i].moments),
+                            )
+                            for i in batch.fit_indices
+                        ],
+                        batch_parameters,
+                        cast(jax.Array, batch.variance_floor),
+                    )
+                updated.append(values)
+                masses.append(mass)
+                orthonormal.append(flags)
+        elif self._device_statistics:
+            # On the host, from the float64 sums the E-step computed on the
+            # device.
+            sums = jax.device_get(
+                [
+                    (stats.mass, *cast(tuple[jax.Array, ...], stats.moments))
+                    for stats in statistics
+                ]
+            )
+            self.fitted = _map_in_threads(
+                lambda mixture, electrode_sums: _mark_update(
                     mixture,
-                    variance_floor=(
-                        1.0
-                        if mixture.noise_whitener is not None
-                        else self.mark_reg_covar
-                    ),
-                )
-                for spikes, (resp_l, resp_r), mixture in zip(
-                    self.device_spikes,
-                    self._responsibilities,
-                    self.fitted,
-                    strict=True,
-                )
-            ]
+                    _mark_moments_from_sums(mixture, *electrode_sums),
+                    covariance_rank=self.covariance_rank,
+                    mark_reg_covar=self.mark_reg_covar,
+                ),
+                self.fitted,
+                sums,
+            )
         else:
             self.fitted = _map_in_threads(
-                mark_step, self.events, self._responsibilities, self.fitted
+                mark_step,
+                self._marks_whitened,
+                self.events,
+                statistics,
+                self.fitted,
             )
-        for fit_idx, electrode in enumerate(self.fitted_indices):
-            self.mark_mixtures[electrode] = self.fitted[fit_idx]
+            # That was the responsibilities' last use: without them the next
+            # E-step's are not on the host together with these.
+            statistics = self._e_step_statistics = [
+                stats._replace(responsibilities=None) for stats in statistics
+            ]
         self._fit_rate_maps(
-            self._responsibilities,
+            statistics,
             warm_start=True,
             max_steps=max_glm_steps,
             warn=warn_glm,
         )
+        if self._device_mark_m_step:
+            if self._fitted is not None:
+                self._templates = self._fitted
+            self._fitted = None
+            # The flags are read once the rate-map fit has waited for the
+            # device, which ran the mark M-step before it.
+            self._device_mixtures = _DeviceMixtures(
+                updated, self._full_rank_scoring(jax.device_get(orthonormal)), masses
+            )
+        self.n_map_evaluations += 1
+        self._current_vector = None
+        self._e_step_result = None
 
 
-def _start_runs(runs: list[_EMRun]) -> None:
-    """Fit the runs' initial mark mixtures on one thread pool, then start each run.
+def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
+    """Fit the runs' initial mark mixtures on one thread pool.
 
-    The fits (and each electrode's iteration-0 responsibilities) are
-    independent, and each run's would be bounded by its slowest electrode's,
-    so pooling every run's electrodes overlaps the runs.
+    The fits (and each electrode's iteration-0 statistics) are independent,
+    and each run's would be bounded by its slowest electrode's, so pooling
+    every run's electrodes overlaps the runs. Each run then holds its
+    electrodes' fits (``initial``) in place of the spikes it collected.
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
     initial = _map_in_threads(
@@ -2746,8 +4980,112 @@ def _start_runs(runs: list[_EMRun]) -> None:
     )
     first = 0
     for run in runs:
-        run.start(initial[first : first + len(run.collected)])
+        run.initial = initial[first : first + len(run.collected)]
         first += len(run.collected)
+        run.collected = []
+
+
+def _choose_em_iterations(
+    runs: list[_EMRun],
+    *,
+    n_em_iterations: int,
+    accelerate: bool,
+    em_glm_steps: int,
+    em_patience: int,
+    em_tol: float,
+) -> tuple[int, list[float], list[float], list[dict[str, Any]]]:
+    """Choose the EM iteration count by running the inner validation runs in lockstep.
+
+    Parameters
+    ----------
+    runs : list of _EMRun
+        The validation runs, with their initial mixtures fitted
+        (``_fit_initial_mixtures``).
+    n_em_iterations : int
+        Most iterations (map evaluations with SQUAREM) to run.
+    accelerate : bool
+        Whether each iteration is a SQUAREM cycle.
+    em_glm_steps : int
+        Rate-map GLM steps per M-step.
+    em_patience : int
+        Iterations without a better pooled validation log likelihood
+        before stopping.
+    em_tol : float
+        Stop when every run's training log likelihood per spike gains less.
+
+    Returns
+    -------
+    chosen_iterations : int
+        The iteration with the highest pooled validation log likelihood (0
+        when no run has a fitted electrode).
+    validation_trace : list of float
+        Pooled validation log likelihood per validation spike, by iteration.
+    validation_seconds : list of float
+        Seconds from the first E-step to each entry of ``validation_trace``.
+    run_diagnostics : list of dict
+        Each run's count of map evaluations, its traces and its SQUAREM record.
+    """
+    for run in runs:
+        run.start()
+    active_runs = [r for r in runs if r.fitted]
+    if not active_runs:
+        return 0, [], [], []
+    em_start = time.perf_counter()
+    for run in active_runs:
+        run.evaluate()
+    pooled_spikes = max(
+        sum(
+            float(r._val_data["spikes"]) for r in active_runs if r._val_data is not None
+        ),
+        1.0,
+    )
+    pooled0 = sum(r.validation_nats[-1] for r in active_runs)
+    validation_trace = [pooled0 / pooled_spikes]
+    validation_seconds = [time.perf_counter() - em_start]
+    best_iter = 0
+    best_val = pooled0
+    stale = 0
+    for iteration in range(1, n_em_iterations + 1):
+        if (
+            accelerate
+            and max(r.n_map_evaluations for r in active_runs) >= n_em_iterations
+        ):
+            break
+        for run in active_runs:
+            if accelerate:
+                run.squarem_step(max_glm_steps=em_glm_steps)
+            else:
+                run.step(max_glm_steps=em_glm_steps, warn_glm=False)
+            run.evaluate()
+        pooled = sum(r.validation_nats[-1] for r in active_runs)
+        validation_trace.append(pooled / pooled_spikes)
+        validation_seconds.append(time.perf_counter() - em_start)
+        if pooled > best_val + 1e-9:
+            best_val = pooled
+            best_iter = iteration
+            stale = 0
+        else:
+            stale += 1
+        gains = [
+            r.train_log_likelihood[-1] - r.train_log_likelihood[-2]
+            for r in active_runs
+            if len(r.train_log_likelihood) >= 2
+        ]
+        if stale >= em_patience or (gains and all(g < em_tol for g in gains)):
+            break
+    run_diagnostics = [
+        {
+            "n_map_evaluations": int(r.n_map_evaluations),
+            "train_log_likelihood": [float(v) for v in r.train_log_likelihood],
+            "validation_log_likelihood": [
+                float(v) for v in r.validation_log_likelihood
+            ],
+            "squarem_steplengths": r.squarem_steplengths,
+            "squarem_fallbacks": r.squarem_fallbacks,
+        }
+        for r in active_runs
+    ]
+    return best_iter, validation_trace, validation_seconds, run_diagnostics
 
 
 def _log_component_density_whitened(
@@ -2868,7 +5206,17 @@ def _position_free_responsibilities(
     -------
     responsibilities : np.ndarray, shape (n_spikes, n_components)
         Rows sum to each spike's signal share.
+
+    Notes
+    -----
+    On an accelerator the densities are computed there, in float64 as on the
+    host (``_position_free_responsibilities_device``); the two agree to
+    float64 rounding.
     """
+    if _default_device_is_accelerator():
+        return _position_free_responsibilities_device(
+            mixture, marks_whitened, log_mean_rate, log_background
+        )
     log_joint = (
         _log_component_density_whitened(mixture, marks_whitened)
         + np.log(np.maximum(mixture.weights, 1e-300))[None, :]
@@ -2878,7 +5226,120 @@ def _position_free_responsibilities(
     return cast(np.ndarray, np.exp(log_joint - log_total[:, None]))
 
 
-class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel):
+def _default_device_is_accelerator() -> bool:
+    """Whether JAX's default device is an accelerator."""
+    return bool(jax.devices()[0].platform != "cpu")
+
+
+@partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
+def _position_free_responsibilities_block(
+    marks: jax.Array,
+    parameters: _BatchParameters,
+    log_weights: jax.Array,
+    log_mean_rate: jax.Array,
+    log_background: jax.Array,
+    *,
+    all_full_support: bool,
+    tail_df: float | None,
+) -> jax.Array:
+    """Compute one block of ``_position_free_responsibilities``.
+
+    In float64 when called inside ``_float64_context()`` with float64 inputs.
+    ``parameters`` is the electrode's mixture, a one-electrode batch;
+    padding components get no responsibility.
+    """
+    p = jax.tree.map(lambda values: values[0], parameters)
+    log_density = _woodbury_log_density(
+        marks,
+        p.means,
+        p.basis,
+        p.basis_variances,
+        p.support_indices,
+        p.support_mask,
+        p.noise_variance,
+        p.background_mean,
+        p.is_component,
+        all_full_support=all_full_support,
+        tail_df=tail_df,
+        is_channel=p.is_channel,
+    )
+    log_joint = log_density + p.log_det_whitener + log_weights[None, :] + log_mean_rate
+    log_total = jnp.logaddexp(
+        jax.scipy.special.logsumexp(log_joint, axis=1), log_background
+    )
+    return jnp.exp(log_joint - log_total[:, None])
+
+
+def _position_free_responsibilities_device(
+    mixture: ProbeMarkMixture,
+    marks_whitened: np.ndarray,
+    log_mean_rate: float,
+    log_background: np.ndarray,
+) -> np.ndarray:
+    """``_position_free_responsibilities`` computed in float64 on the device.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        The electrode's mark mixture.
+    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
+        Marks as ``mixture.whiten_marks`` returns them.
+    log_mean_rate : float
+        Log mean rate of the electrode, in Hz.
+    log_background : np.ndarray, shape (n_spikes,)
+        Each spike's background log intensity ``log beta + log q(m)``.
+
+    Returns
+    -------
+    responsibilities : np.ndarray, shape (n_spikes, n_components)
+
+    Notes
+    -----
+    The spikes go through in blocks of ``_POSITION_FREE_BLOCK`` rows, or one
+    block padded to a power of two (``padded_spike_count``) when there are
+    fewer, so electrodes with different spike counts share compiled kernels.
+    Each row is computed independently and the padding rows are dropped.
+    The mixture's components are padded to one of a few sizes
+    (``padded_tile_count``) and its channels to ``_shared_channel_count``,
+    so mixtures of similar size share them too.
+    """
+    n_spikes = len(marks_whitened)
+    block = padded_spike_count(
+        min(n_spikes, _POSITION_FREE_BLOCK), _POSITION_FREE_BLOCK
+    )
+    n_padded = -(-n_spikes // block) * block
+    n_components = padded_tile_count(mixture.n_components)
+    n_channels = _shared_channel_count(mixture)
+    with _accelerator_turn(), _float64_context():
+        parameters = _batch_parameters([mixture], n_components, n_channels)
+        log_weights, rate = (
+            jnp.asarray(value, dtype=jnp.float64)
+            for value in (
+                pad_rows(np.log(np.maximum(mixture.weights, 1e-300)), n_components),
+                log_mean_rate,
+            )
+        )
+        marks = np.zeros((n_padded, n_channels))
+        marks[:n_spikes, : mixture.n_channels] = marks_whitened
+        background = pad_rows(np.asarray(log_background, dtype=np.float64), n_padded)
+        parts = [
+            _position_free_responsibilities_block(
+                jnp.asarray(marks[start : start + block]),
+                parameters,
+                log_weights,
+                rate,
+                jnp.asarray(background[start : start + block]),
+                all_full_support=mixture.all_full_support,
+                tail_df=mixture.tail_df,
+            )
+            for start in range(0, n_padded, block)
+        ]
+        return np.concatenate([np.asarray(part) for part in parts])[
+            :n_spikes, : mixture.n_components
+        ]
+
+
+class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel, RateCapsKey):
     """The encoding model ``fit_clusterless_probe_mixture_encoding_model`` returns.
 
     Its keys are the encoding-model parameters of
@@ -2912,17 +5373,21 @@ def fit_clusterless_probe_mixture_encoding_model(
     n_mark_components: int = 64,
     mark_weight_concentration: float | None = None,
     mark_reg_covar: float = DEFAULT_GMM_REG_COVAR,
-    mark_fit_max_spikes: int = 20_000,
+    mark_fit_max_spikes: int = DEFAULT_MARK_FIT_MAX_SPIKES,
     mark_max_iter: int = 500,
     mark_tol: float = 1e-4,
     mark_random_state: int = 0,
     n_em_iterations: int = 100,
     em_validation_blocks: int = 4,
+    em_validation_runs: int | None = None,
     em_patience: int = 5,
     em_tol: float = 1e-4,
     em_glm_steps: int = 2,
+    em_acceleration: str | None = None,
     emission_knot_spacing: float = np.sqrt(12.5) * 2,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
+    log_rate_smoothness_length: float | Literal["reml"] | None = None,
+    log_rate_smoothness_std: float | None = None,
     rate_map_basis: RateMapBasis | None = None,
     n_rate_map_modes: int | None = None,
     spike_block_size: int = 1000,
@@ -2967,7 +5432,11 @@ def fit_clusterless_probe_mixture_encoding_model(
         required for multi-contact shanks: without it the shared residual
         variance is learned from the spikes and absorbs correlated noise and
         neighbouring units' amplitudes, so a fit warns (``ParameterWarning``,
-        once) when an electrode with more than 4 channels has none.
+        once) when an electrode with more than 4 channels has none. When an
+        electrode has both a noise covariance and ``contact_positions``, the
+        fit also warns (``DataQualityWarning``, once per fit) if contacts far
+        apart carry the same signal; see
+        :func:`~non_local_detector.likelihoods.probe_geometry.find_copied_contacts`.
     neighborhood_radius : float or None, optional
         Physical contact radius for each component's local support ``S_k``, in
         micrometers. By default None (260 um, ``DEFAULT_NEIGHBORHOOD_RADIUS_UM``),
@@ -3003,7 +5472,12 @@ def fit_clusterless_probe_mixture_encoding_model(
         are distributed across the tiles with spikes in proportion to their
         spike weight, with at least 1 per tile, so an electrode with more
         active tiles than ``n_mark_components`` starts with one component per
-        tile, more than ``n_mark_components``.
+        tile, more than ``n_mark_components``. On multi-contact probe shanks
+        with waveform-PCA marks, 128 components can be worth trying, most of
+        all at low detection thresholds, where there are many more spikes; on
+        tetrodes 64 is enough. Fit time and memory grow roughly in proportion
+        to the number of components, and components that no spikes claim are
+        left near-empty.
     mark_weight_concentration : float or None, optional
         Dirichlet-process concentration for initialization, by default None.
     mark_reg_covar : float, optional
@@ -3026,11 +5500,19 @@ def fit_clusterless_probe_mixture_encoding_model(
         100. Set 0 for pure two-stage fitting.
     em_validation_blocks : int, optional
         Number of contiguous equal-exposure inner validation blocks used to
-        choose the EM iteration count, by default 4. Set 0 to run directly on
+        choose the EM iteration count, by default 4. Each block is scored
+        under the fit to the other blocks with its rate maps clamped at that
+        fit's ``rate_caps``, as prediction clamps them. Set 0 to run directly on
         all encoding data (useful for matched flat refits), stopping when the
         training gain per spike falls below ``em_tol``. With 1, or too little
         exposure to form 2 blocks, there is no inner validation either, and
         EM runs all ``n_em_iterations`` without early stopping.
+    em_validation_runs : int or None, optional
+        Experimental. Hold out only the first ``em_validation_runs`` of the
+        ``em_validation_blocks`` blocks, one inner-validation fit each, by
+        default None (every block). Each validation fit costs about one
+        full-data fit, so 1 cuts the inner validation's cost by
+        ``em_validation_blocks`` at the price of a noisier stopping choice.
     em_patience : int, optional
         Stop inner validation after this many consecutive iterations without
         validation improvement, by default 5.
@@ -3041,12 +5523,48 @@ def fit_clusterless_probe_mixture_encoding_model(
         Warm-started damped Newton steps per intermediate EM iteration, by
         default 2. Iteration 0 and the final EM iteration solve to full GLM
         convergence.
+    em_acceleration : {None, "squarem"}, optional
+        Experimental. None (default) runs plain generalized EM. ``"squarem"``
+        replaces each EM iteration by one SQUAREM cycle (Varadhan & Roland,
+        2008; S3 steplength with the R ``SQUAREM`` package's monotonicity
+        safeguard): two EM map evaluations, an extrapolation in unconstrained
+        coordinates (log weights, log-Cholesky covariances, log residual
+        variances, rate-map coefficients) projected onto the model's
+        constraints, and one stabilizing map evaluation. Inner validation and
+        ``em_tol`` then count cycles, ``n_em_iterations`` bounds each run's
+        map evaluations, and the full-data run ends with one EM step that
+        solves the rate maps to full GLM convergence.
     emission_knot_spacing : float, optional
         Requested spacing of rate-map spline knots in position units, by
         default ``sqrt(12.5) * 2``.
     log_rate_prior_std : float, optional
         Prior SD (nats) of each component's log-rate deviation from baseline,
         by default ``GLM_LOG_RATE_PRIOR_STD``.
+    log_rate_smoothness_length : float, optional
+        Length scale ``ell``, in position units, of a Whittle-Matern smoothness
+        prior on each component's log-rate map, added to the ridge the fit uses
+        without it, by default None (the ridge alone). The ridge, set by
+        ``log_rate_prior_std``, pulls a map toward its baseline where no data
+        constrain it; the Whittle-Matern term, with marginal SD
+        ``log_rate_smoothness_std`` far from walls, correlates the log-rate over
+        about ``sqrt(8 nu) * ell`` (``nu = 2 - d / 2``: 3.5 ``ell`` in 1-D, 2.8
+        ``ell`` in 2-D); see
+        :mod:`~non_local_detector.likelihoods.rate_map_prior`. ``ell`` is in
+        the units of the position data. About 10 cm (``10.0`` for positions in
+        cm, ``0.1`` in metres) is a reasonable starting value on 2-D
+        environments with sparse coverage.
+        Every EM refit of the rate maps uses it and the EM objective
+        subtracts it. ``"reml"`` selects ``ell`` and ``log_rate_smoothness_std`` together by
+        restricted maximum likelihood, pooled over components, with
+        ``log_rate_prior_std`` the scale of an exponential prior on the SD
+        (see
+        :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`),
+        once per EM run on its iteration-0 rate maps; the selection then stays
+        fixed through EM and is recorded in ``em_diagnostics``.
+    log_rate_smoothness_std : float, optional
+        Marginal SD, in nats, of the Whittle-Matern term of the smoothness
+        prior, by default None: ``log_rate_prior_std``. The ridge always uses
+        ``log_rate_prior_std``. Needs a numeric ``log_rate_smoothness_length``.
     rate_map_basis : {"spline", "eigenmodes"}, optional
         The rate maps' log-rate basis, by default None: ``"eigenmodes"`` in 2-D
         or more without a track graph and ``"spline"`` otherwise (on a track
@@ -3087,6 +5605,32 @@ def fit_clusterless_probe_mixture_encoding_model(
     encoding_model : ClusterlessProbeMixtureEncodingModel
         Fitted encoding model dict accepted by
         :func:`predict_clusterless_probe_mixture_log_likelihood`.
+
+    Warns
+    -----
+    ParameterWarning
+        Once, when an electrode with more than 4 channels has no
+        ``noise_covariances``.
+    DataQualityWarning
+        For an electrode with no positive-weight encoding spikes. Also once,
+        at the end of the fit, when an electrode's training marks have a
+        transient span that does not fit the rest of the recording. This check
+        uses each electrode's spikes with positive weight (counted once each),
+        their times and marks, and its fitted mark mixture, never position. It
+        cuts time into 60 s blocks from the start of the fit's time support,
+        scores up to 600 random spikes (fixed seed) in each 30 s, and takes
+        each scored spike's squared Mahalanobis distance, over all channels, to
+        its best component (largest weighted density). A block with at least
+        30 scored spikes and at least half its time in training is flagged
+        when the binomial upper-tail probability of its count beyond the
+        electrode's 99.9th percentile of that distance, at rate 0.001, is at
+        most 1e-8. Electrodes with fewer than 1,000 training spikes are not
+        checked, nor are fits with ``tail_df`` set, whose densities are not
+        Gaussian, nor fits with soft ``weights`` (any weight strictly between
+        0 and 1, by more than 1e-6 from both, such as a state probability);
+        ``weights=None`` and a 0/1 training mask are checked. The check does
+        not change the fit; if it fails, the warning says so and the fit is
+        returned.
     """
     _validate_predict_options(spike_block_size, max_candidate_components)
     validate_positive_int("n_mark_components", n_mark_components)
@@ -3096,11 +5640,18 @@ def fit_clusterless_probe_mixture_encoding_model(
     validate_positive_int("em_glm_steps", em_glm_steps)
     validate_positive_int("covariance_rank", covariance_rank, allow_none=True)
     tail_df = _validate_tail_df(tail_df)
+    rate_map_prior.validate_penalty_options(
+        None,
+        log_rate_smoothness_length,
+        allow_reml=True,
+        log_rate_smoothness_std=log_rate_smoothness_std,
+    )
     validate_positive_int("max_local_channels", max_local_channels, allow_none=True)
     n_em_iterations = _validate_nonnegative_int("n_em_iterations", n_em_iterations)
     em_validation_blocks = _validate_nonnegative_int(
         "em_validation_blocks", em_validation_blocks
     )
+    validate_positive_int("em_validation_runs", em_validation_runs, allow_none=True)
     if not (np.isfinite(mark_reg_covar) and mark_reg_covar > 0.0):
         msg = "mark_reg_covar must be finite and positive"
         raise ValidationError(msg, expected="> 0", got=repr(mark_reg_covar))
@@ -3110,6 +5661,12 @@ def fit_clusterless_probe_mixture_encoding_model(
     if np.isnan(em_tol):
         msg = "em_tol must not be NaN"
         raise ValidationError(msg, got=repr(em_tol))
+    if em_acceleration not in (None, "squarem"):
+        msg = "em_acceleration must be None or 'squarem'"
+        raise ValidationError(
+            msg, expected="None or 'squarem'", got=repr(em_acceleration)
+        )
+    accelerate = em_acceleration == "squarem"
 
     position_time = as_array(position_time)
     spike_times_raw = as_arrays(spike_times)
@@ -3183,6 +5740,36 @@ def fit_clusterless_probe_mixture_encoding_model(
             ParameterWarning,
             stacklevel=user_stacklevel(),
         )
+    # resolve_probe_geometry matched each electrode's contact positions to its
+    # mark columns, so every covariance with positions is over the contacts.
+    copied_contacts = []
+    for electrode, (positions, covariance) in enumerate(
+        zip(resolved_positions, resolved_covariances, strict=True)
+    ):
+        if positions is None or covariance is None:
+            continue
+        pairs, correlations, distances = find_copied_contacts(covariance, positions)
+        if len(pairs):
+            listed = ", ".join(
+                f"{i} and {j} (r={r:.2f}, {d:.0f} um)"
+                for (i, j), r, d in zip(pairs, correlations, distances, strict=True)
+            )
+            copied_contacts.append(f"electrode {electrode}: contacts {listed}")
+    if copied_contacts:
+        warnings.warn(
+            "Clusterless probe mixture: contacts more than "
+            f"{COPIED_CONTACT_MIN_DISTANCE_UM:.0f} um apart carry the same signal "
+            "(noise correlation above "
+            f"{COPIED_CONTACT_MIN_CORRELATION} after removing the shank "
+            f"average): {'; '.join(copied_contacts)}. Possible causes are a "
+            "channel-map error, bridged contacts, or pickup (such as line "
+            "noise) that only some of the contacts share. The mixture can "
+            "treat what the pair shares as real far-field structure of every "
+            "unit. Check the channel map and the listed contacts' signals; if "
+            "one contact of a pair is a copy of the other, drop one of them.",
+            DataQualityWarning,
+            stacklevel=user_stacklevel(),
+        )
 
     is_track_interior = environment.is_track_interior_flat_
     interior_place_bin_centers = jnp.asarray(
@@ -3217,6 +5804,8 @@ def fit_clusterless_probe_mixture_encoding_model(
         "init_kwargs": init_kwargs,
         "emission_knot_spacing": emission_knot_spacing,
         "log_rate_prior_std": log_rate_prior_std,
+        "log_rate_smoothness_length": log_rate_smoothness_length,
+        "log_rate_smoothness_std": log_rate_smoothness_std,
         "rate_map_basis": default_rate_map_basis(rate_map_basis, environment),
         "n_rate_map_modes": n_rate_map_modes,
         "covariance_rank": covariance_rank,
@@ -3232,6 +5821,7 @@ def fit_clusterless_probe_mixture_encoding_model(
             exposure_weights, em_validation_blocks
         )
         if len(block_masks) >= 2:
+            block_masks = block_masks[:em_validation_runs]
             val_runs = [
                 _EMRun(
                     **run_common,
@@ -3256,51 +5846,59 @@ def fit_clusterless_probe_mixture_encoding_model(
         warn_empty=True,
         validation=None,
     )
-    _start_runs([*val_runs, full_run])
-    if val_runs:
-        active_runs = [r for r in val_runs if r.fitted]
-        if active_runs:
-            for run in active_runs:
-                run.evaluate()
-            pooled_spikes = max(
-                sum(
-                    float(r._val_data["spikes"])
-                    for r in active_runs
-                    if r._val_data is not None
-                ),
-                1.0,
-            )
-            pooled0 = sum(r.validation_nats[-1] for r in active_runs)
-            validation_trace.append(pooled0 / pooled_spikes)
-            best_iter = 0
-            best_val = pooled0
-            stale = 0
-            for iteration in range(1, n_em_iterations + 1):
-                for run in active_runs:
-                    run.step(max_glm_steps=em_glm_steps, warn_glm=False)
-                    run.evaluate()
-                pooled = sum(r.validation_nats[-1] for r in active_runs)
-                validation_trace.append(pooled / pooled_spikes)
-                if pooled > best_val + 1e-9:
-                    best_val = pooled
-                    best_iter = iteration
-                    stale = 0
-                else:
-                    stale += 1
-                gains = [
-                    r.train_log_likelihood[-1] - r.train_log_likelihood[-2]
-                    for r in active_runs
-                    if len(r.train_log_likelihood) >= 2
-                ]
-                if stale >= em_patience or (gains and all(g < em_tol for g in gains)):
-                    break
-            chosen_iterations = best_iter
-        else:
-            chosen_iterations = 0
+    _fit_initial_mixtures([*val_runs, full_run])
+    validated = bool(val_runs)
+    validation_seconds: list[float] = []
+    validation_run_diagnostics: list[dict[str, Any]] = []
+    if validated:
+        (
+            chosen_iterations,
+            validation_trace,
+            validation_seconds,
+            validation_run_diagnostics,
+        ) = _choose_em_iterations(
+            val_runs,
+            n_em_iterations=n_em_iterations,
+            accelerate=accelerate,
+            em_glm_steps=em_glm_steps,
+            em_patience=em_patience,
+            em_tol=em_tol,
+        )
+    # The validation runs' spikes leave the host and the device before the
+    # full-data run's are set up.
+    del val_runs
+    full_run.start()
 
     actual_iterations = 0
-    if full_run.fitted:
+    full_start = time.perf_counter()
+    train_seconds: list[float] = []
+    if full_run.fitted and accelerate:
         full_run.evaluate()
+        train_seconds.append(time.perf_counter() - full_start)
+        while (
+            actual_iterations < chosen_iterations
+            if validated
+            else full_run.n_map_evaluations < n_em_iterations
+        ):
+            full_run.squarem_step(max_glm_steps=em_glm_steps)
+            full_run.evaluate()
+            train_seconds.append(time.perf_counter() - full_start)
+            actual_iterations += 1
+            if (
+                em_validation_blocks == 0
+                and full_run.train_log_likelihood[-1]
+                - full_run.train_log_likelihood[-2]
+                < em_tol
+            ):
+                break
+        if actual_iterations > 0:
+            # Solve the rate maps to full GLM convergence at the final E-step.
+            full_run.step(max_glm_steps=None, warn_glm=True)
+            full_run.evaluate()
+            train_seconds.append(time.perf_counter() - full_start)
+    elif full_run.fitted:
+        full_run.evaluate()
+        train_seconds.append(time.perf_counter() - full_start)
         for iteration in range(1, chosen_iterations + 1):
             is_last = iteration == chosen_iterations
             full_run.step(
@@ -3308,6 +5906,7 @@ def fit_clusterless_probe_mixture_encoding_model(
                 warn_glm=is_last,
             )
             full_run.evaluate()
+            train_seconds.append(time.perf_counter() - full_start)
             actual_iterations = iteration
             if (
                 em_validation_blocks == 0
@@ -3319,13 +5918,13 @@ def fit_clusterless_probe_mixture_encoding_model(
                 < em_tol
             ):
                 if not is_last:
-                    # Polish rate maps to full GLM convergence on early exit.
-                    full_run._fit_rate_maps(
-                        full_run._responsibilities,
-                        warm_start=True,
-                        max_steps=None,
-                        warn=True,
-                    )
+                    # Solve the rate maps to full GLM convergence on early
+                    # exit and redo the E-step, so the trace's last entry and
+                    # the component masses are the returned model's.
+                    full_run.converge_rate_maps()
+                    full_run.train_log_likelihood.pop()
+                    full_run.evaluate()
+                    train_seconds[-1] = time.perf_counter() - full_start
                 break
 
     # Prune dead components supported by fewer than _MIN_COMPONENT_SPIKES
@@ -3333,6 +5932,11 @@ def fit_clusterless_probe_mixture_encoding_model(
     final_mixtures: list[ProbeMarkMixture | None] = []
     rate_coefficients: list[np.ndarray | jax.Array | None] = []
     log_rate_maps: list[np.ndarray | None] = []
+    rate_caps: list[np.ndarray | None] = []
+    # Each map is clamped at its largest rate over the training positions, so
+    # no map extrapolates above it where the fit had no data.
+    training_caps = full_run.rate_caps()
+    capped_interior_rates = np.minimum(full_run.interior_rates(), training_caps)
     first = 0
     fit_pos = 0
     for mixture in full_run.mark_mixtures:
@@ -3340,14 +5944,13 @@ def fit_clusterless_probe_mixture_encoding_model(
             final_mixtures.append(None)
             rate_coefficients.append(None)
             log_rate_maps.append(None)
+            rate_caps.append(None)
             continue
         k_count = mixture.n_components
         maps = slice(first, first + k_count)
         first += k_count
-        ev = full_run.events[fit_pos]
-        resp_l, resp_r = full_run._responsibilities[fit_pos]
+        counts = full_run.component_mass(fit_pos)
         fit_pos += 1
-        counts = ev.left_share @ resp_l + ev.right_share @ resp_r
         keep = counts >= min(_MIN_COMPONENT_SPIKES, float(np.max(counts)))
         if not np.all(keep):
             w_kept = mixture.weights[keep]
@@ -3368,13 +5971,22 @@ def fit_clusterless_probe_mixture_encoding_model(
                 tail_df=mixture.tail_df,
             )
             coef_e = full_run.coefficients[maps][keep]
-            rates_e = full_run.interior_rates[:, maps][:, keep]
+            rates_e = capped_interior_rates[:, maps][:, keep]
+            caps_e = training_caps[maps][keep]
         else:
             coef_e = full_run.coefficients[maps]
-            rates_e = full_run.interior_rates[:, maps]
+            rates_e = capped_interior_rates[:, maps]
+            caps_e = training_caps[maps]
         final_mixtures.append(mixture)
         rate_coefficients.append(np.asarray(coef_e))
-        log_rate_maps.append(np.log(np.asarray(rates_e)))
+        log_rate_maps.append(np.log(rates_e))
+        rate_caps.append(caps_e)
+
+    # Position-free check of each electrode's training marks for transient
+    # spans; it only warns.
+    warn_on_transient_mark_blocks(
+        support, weights_arr, host_times, host_marks, final_mixtures
+    )
 
     kept_rate_arrays = [
         np.exp(lr) for lr in log_rate_maps if lr is not None and lr.size
@@ -3384,6 +5996,22 @@ def fit_clusterless_probe_mixture_encoding_model(
     else:
         summed_gpi = np.zeros(len(interior_place_bin_centers), dtype=np.float32)
 
+    em_diagnostics: dict[str, Any] = {
+        "n_iterations": int(actual_iterations),
+        "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
+        "validation_log_likelihood": [float(v) for v in validation_trace],
+        "acceleration": em_acceleration,
+        "n_map_evaluations": int(full_run.n_map_evaluations),
+        "train_seconds": train_seconds,
+        "validation_seconds": validation_seconds,
+        "validation_runs": validation_run_diagnostics,
+        "squarem_steplengths": full_run.squarem_steplengths,
+        "squarem_fallbacks": full_run.squarem_fallbacks,
+    }
+    if full_run.log_rate_prior_selection is not None:
+        em_diagnostics["log_rate_prior_selection"] = (
+            full_run.log_rate_prior_selection._asdict()
+        )
     return {
         "algorithm": "clusterless_probe_mixture",
         "environment": environment,
@@ -3392,6 +6020,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "mark_mixtures": final_mixtures,
         "rate_coefficients": rate_coefficients,
         "log_rate_maps": log_rate_maps,
+        "rate_caps": rate_caps,
         "summed_ground_process_intensity": np.asarray(summed_gpi),
         "mean_rates": np.asarray(full_run.mean_rates, dtype=np.float32),
         "mark_dimensions": mark_dimensions,
@@ -3400,27 +6029,28 @@ def fit_clusterless_probe_mixture_encoding_model(
         "disable_progress_bar": disable_progress_bar,
         "rate_units": "Hz",
         "encoding_exposure_seconds": float(exposure_weights.sum()),
-        "em_diagnostics": {
-            "n_iterations": int(actual_iterations),
-            "train_log_likelihood": [float(v) for v in full_run.train_log_likelihood],
-            "validation_log_likelihood": [float(v) for v in validation_trace],
-        },
+        "em_diagnostics": em_diagnostics,
     }
 
 
 class _PaddedProbeElectrode(NamedTuple):
-    """Padded per-electrode arrays for shared compiled predict kernels."""
+    """Padded per-electrode arrays for shared compiled predict kernels.
+
+    Host arrays: the compiled kernels take them as arguments, which moves
+    them to the device with the call instead of one transfer each.
+    """
 
     mixture: ProbeMarkMixture
-    means: jax.Array
-    basis: jax.Array
-    basis_variances: jax.Array
-    support_indices: jax.Array
-    support_mask: jax.Array
-    noise_variance: jax.Array
-    background_mean: jax.Array
-    is_component: jax.Array
-    coefficients: jax.Array
+    means: np.ndarray
+    basis: np.ndarray
+    basis_variances: np.ndarray
+    support_indices: np.ndarray
+    support_mask: np.ndarray
+    noise_variance: np.ndarray
+    background_mean: np.ndarray
+    is_component: np.ndarray
+    coefficients: np.ndarray
+    rate_caps: np.ndarray | None
     log_rates: np.ndarray | None
     n_components: int
     all_full_support: bool
@@ -3429,14 +6059,14 @@ class _PaddedProbeElectrode(NamedTuple):
 def _pad_probe_mixture(
     mixture: ProbeMarkMixture, n_comp_pad: int, c_loc_pad: int, rank_pad: int
 ) -> tuple[
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
-    jax.Array,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
 ]:
     """Pad a ``ProbeMarkMixture`` to static ``(n_comp_pad, c_loc_pad, rank_pad)``."""
     k = mixture.n_components
@@ -3455,21 +6085,165 @@ def _pad_probe_mixture(
     sup_mask = np.pad(mixture.support_mask, ((0, dk), (0, dc)), constant_values=False)
     is_comp = np.arange(n_comp_pad) < k
     return (
-        jnp.asarray(means, dtype=jnp.float32),
-        jnp.asarray(basis, dtype=jnp.float32),
-        jnp.asarray(basis_var, dtype=jnp.float32),
-        jnp.asarray(sup_idx, dtype=jnp.int32),
-        jnp.asarray(sup_mask),
-        jnp.asarray(mixture.noise_variance, dtype=jnp.float32),
-        jnp.asarray(mixture.background_mean, dtype=jnp.float32),
-        jnp.asarray(is_comp),
+        means.astype(np.float32),
+        basis.astype(np.float32),
+        basis_var.astype(np.float32),
+        sup_idx,
+        sup_mask,
+        np.asarray(mixture.noise_variance, dtype=np.float32),
+        np.asarray(mixture.background_mean, dtype=np.float32),
+        is_comp,
     )
 
 
-def _device_marks(marks: np.ndarray, n_rows: int) -> jax.Array:
-    """Pad marks to ``n_rows`` on device in float32, ignoring float32 overflow."""
+def _probe_paddings(
+    mark_mixtures: Sequence[ProbeMarkMixture | None],
+) -> tuple[int, int, int]:
+    """Components, local channels and basis rank every electrode is padded to."""
+    fitted = [m for m in mark_mixtures if m is not None]
+    return (
+        padded_repair_count(max((m.n_components for m in fitted), default=1)),
+        padded_repair_count(max((m.local_width for m in fitted), default=1)),
+        padded_repair_count(max((m.basis_rank for m in fitted), default=1)),
+    )
+
+
+def _padded_probe_electrode(
+    mixture: ProbeMarkMixture,
+    coefficients: np.ndarray,
+    rate_caps: np.ndarray | None,
+    log_rates: np.ndarray | None,
+    paddings: tuple[int, int, int],
+) -> _PaddedProbeElectrode:
+    """One fitted electrode's terms, padded to ``paddings`` (see ``_probe_paddings``).
+
+    Padded components get no rate cap.
+    """
+    (
+        means,
+        basis,
+        basis_var,
+        sup_idx,
+        sup_mask,
+        noise_var,
+        bg_mean,
+        is_comp,
+    ) = _pad_probe_mixture(mixture, *paddings)
+    return _PaddedProbeElectrode(
+        mixture=mixture,
+        means=means,
+        basis=basis,
+        basis_variances=basis_var,
+        support_indices=sup_idx,
+        support_mask=sup_mask,
+        noise_variance=noise_var,
+        background_mean=bg_mean,
+        is_component=is_comp,
+        coefficients=pad_rows(coefficients, paddings[0]).astype(np.float32),
+        rate_caps=pad_rate_caps(rate_caps, paddings[0]),
+        log_rates=log_rates,
+        n_components=mixture.n_components,
+        all_full_support=mixture.all_full_support,
+    )
+
+
+def _expected_rate(
+    design: jax.Array | StencilDesign, model: _PaddedProbeElectrode
+) -> jax.Array:
+    """Sum the floored, capped component rates at each design row, in Hz.
+
+    Parameters
+    ----------
+    design : jax.Array, shape (n_rows, n_basis), or StencilDesign
+        Rate-map basis at the positions (``rate_map_design``), float32.
+    model : _PaddedProbeElectrode
+        The electrode's padded terms.
+
+    Returns
+    -------
+    rate : jax.Array, shape (n_rows,)
+    """
+    rates = capped_rates(glm_rates(design, model.coefficients), model.rate_caps)
+    return rates @ model.is_component.astype(rates.dtype)
+
+
+def _local_log_rates(
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
+    environment: Environment,
+    positions: np.ndarray,
+    model: _PaddedProbeElectrode,
+    n_rows: int,
+) -> jax.Array:
+    """Log floored, capped rate of every padded component at positions, in Hz, float32.
+
+    Positions off the track are moved to the nearest interior bin center, as
+    the local likelihood evaluates them.
+
+    Parameters
+    ----------
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        The rate maps' basis.
+    environment : Environment
+        The fitted environment.
+    positions : np.ndarray, shape (n_positions, n_position_dims)
+        Positions, at most ``n_rows``.
+    model : _PaddedProbeElectrode
+        The electrode's padded terms.
+    n_rows : int
+        Rows of the result; rows past the positions are padding.
+
+    Returns
+    -------
+    log_rates : jax.Array, shape (n_rows, n_padded_components)
+    """
+    return jnp.log(
+        capped_rates(
+            glm_rates(
+                rate_map_design(
+                    emission_design_info,
+                    snap_off_track_positions(positions, environment),
+                    n_rows,
+                    dtype=jnp.float32,
+                ),
+                model.coefficients,
+            ),
+            model.rate_caps,
+        )
+    )
+
+
+@jax.jit
+def _scale_bin_rates(log_rates: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """Scale bin log rates by their largest component (see ``_scaled_bin_rates``)."""
+    log_rate_scale = jnp.max(log_rates, axis=1)
+    return jnp.exp(log_rates - log_rate_scale[:, None]).T, log_rate_scale
+
+
+def _scaled_bin_rates(
+    model: _PaddedProbeElectrode, n_comp_pad: int
+) -> tuple[jax.Array, jax.Array]:
+    """Bin rates scaled by their largest component, for the non-local GEMM.
+
+    Returns
+    -------
+    scaled_rates : jax.Array, shape (n_comp_pad, n_bins)
+        ``exp(log lambda_k(x) - b(x))``; zero for padded components.
+    log_rate_scale : jax.Array, shape (n_bins,)
+        ``b(x) = max_k log lambda_k(x)``.
+    """
+    # Padded components get -inf log rates, whose scaled rates are zero.
+    log_rates = np.pad(
+        np.asarray(model.log_rates, dtype=np.float32),
+        ((0, 0), (0, n_comp_pad - model.n_components)),
+        constant_values=-np.inf,
+    )
+    return cast(tuple[jax.Array, jax.Array], _scale_bin_rates(log_rates))
+
+
+def _padded_marks(marks: np.ndarray, n_rows: int) -> np.ndarray:
+    """Pad marks to ``n_rows`` in float32 on the host, ignoring float32 overflow."""
     with np.errstate(over="ignore"):
-        return jnp.asarray(pad_rows(marks, n_rows), dtype=jnp.float32)
+        return pad_rows(marks, n_rows).astype(np.float32)
 
 
 @partial(
@@ -3768,6 +6542,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
     log_rate_maps: list[np.ndarray | None],
     summed_ground_process_intensity: np.ndarray,
     mean_rates: np.ndarray,
+    rate_caps: list[np.ndarray | None] | None = None,
     is_local: bool = False,
     spike_block_size: int = 1000,
     max_candidate_components: int | None = None,
@@ -3810,6 +6585,11 @@ def predict_clusterless_probe_mixture_log_likelihood(
         Summed component rates in Hz, from the fit.
     mean_rates : np.ndarray, shape (n_electrodes,)
         Mean rate per electrode in Hz, from the fit.
+    rate_caps : list of np.ndarray or None, optional
+        Per electrode, shape ``(n_components,)``, in Hz, from the fit: the
+        Local state's rates at the animal's position are clamped at them
+        (``log_rate_maps`` already are). By default None, as models fit
+        before caps were stored have it: no clamp.
     is_local : bool, optional
         If True, evaluate at the animal's interpolated position. By default False.
     spike_block_size : int, optional
@@ -3897,9 +6677,8 @@ def predict_clusterless_probe_mixture_log_likelihood(
             ),
             environment,
         )
-        row_design = jnp.asarray(
-            make_spline_predict_matrix(emission_design_info, row_position),
-            dtype=jnp.float32,
+        row_design = rate_map_design(
+            emission_design_info, row_position, dtype=jnp.float32
         )
         expected_rate = jnp.zeros((n_rows,), dtype=jnp.float32)
         log_likelihood = jnp.zeros((n_rows,), dtype=jnp.float32)
@@ -3909,67 +6688,59 @@ def predict_clusterless_probe_mixture_log_likelihood(
             + background_rate(len(spike_times))
         )
 
-    fitted_mixtures = [m for m in mark_mixtures if m is not None]
-    n_comp_pad = _power_of_two(
-        max((m.n_components for m in fitted_mixtures), default=1)
-    )
-    c_loc_pad = _power_of_two(max((m.local_width for m in fitted_mixtures), default=1))
-    rank_pad = _power_of_two(max((m.basis_rank for m in fitted_mixtures), default=1))
+    paddings = _probe_paddings(mark_mixtures)
+    n_comp_pad = paddings[0]
 
-    electrode_models: list[_PaddedProbeElectrode | None] = []
-    for mixture, coefficients, log_rates in zip(
-        mark_mixtures, rate_coefficients, log_rate_maps, strict=True
-    ):
-        if mixture is None:
-            electrode_models.append(None)
-            continue
-        (
-            means,
-            basis,
-            basis_var,
-            sup_idx,
-            sup_mask,
-            noise_var,
-            bg_mean,
-            is_comp,
-        ) = _pad_probe_mixture(mixture, n_comp_pad, c_loc_pad, rank_pad)
-        padded_coef = jnp.asarray(
-            pad_rows(cast(np.ndarray, coefficients), n_comp_pad), dtype=jnp.float32
+    # The non-local likelihood pads only the electrodes with spikes in the rows.
+    fitted_terms = [
+        None if mixture is None else (mixture, coefficients, caps, log_rates)
+        for mixture, coefficients, caps, log_rates in zip(
+            mark_mixtures,
+            rate_coefficients,
+            rate_caps or [None] * len(mark_mixtures),
+            log_rate_maps,
+            strict=True,
         )
-        if is_local:
-            expected_rate = expected_rate + glm_rates(
-                row_design, padded_coef
-            ) @ is_comp.astype(row_design.dtype)
-        electrode_models.append(
-            _PaddedProbeElectrode(
-                mixture=mixture,
-                means=means,
-                basis=basis,
-                basis_variances=basis_var,
-                support_indices=sup_idx,
-                support_mask=sup_mask,
-                noise_variance=noise_var,
-                background_mean=bg_mean,
-                is_component=is_comp,
-                coefficients=padded_coef,
-                log_rates=log_rates,
-                n_components=mixture.n_components,
-                all_full_support=mixture.all_full_support,
-            )
+    ]
+
+    def padded_model(
+        terms: tuple[ProbeMarkMixture, Any, Any, Any],
+    ) -> _PaddedProbeElectrode:
+        mixture, coefficients, caps, log_rates = terms
+        return _padded_probe_electrode(
+            mixture, cast(np.ndarray, coefficients), caps, log_rates, paddings
         )
+
+    electrode_models: list[
+        _PaddedProbeElectrode | tuple[ProbeMarkMixture, Any, Any, Any] | None
+    ]
+    if is_local:
+        electrode_models = [
+            None if terms is None else padded_model(terms) for terms in fitted_terms
+        ]
+        for model in electrode_models:
+            if model is not None:
+                expected_rate = expected_rate + _expected_rate(
+                    row_design, cast(_PaddedProbeElectrode, model)
+                )
+    else:
+        electrode_models = list(fitted_terms)
 
     def add_electrode(
         ll: jax.Array,
         spikes: ElectrodeSpikes,
-        model: _PaddedProbeElectrode | None,
+        entry: (_PaddedProbeElectrode | tuple[ProbeMarkMixture, Any, Any, Any] | None),
     ) -> jax.Array:
-        if model is None:
+        if entry is None:
             return add_background_only(ll, spikes)
+        model = (
+            entry if isinstance(entry, _PaddedProbeElectrode) else padded_model(entry)
+        )
         # Whiten marks in float64 on host so offset digits are preserved and
         # whitened/unwhitened electrodes share the exact same compiled kernel.
         with np.errstate(over="ignore", invalid="ignore"):
             whitened_marks = model.mixture.whiten_marks(spikes.marks)
-        log_det_w = jnp.asarray(model.mixture.log_det_whitener, dtype=jnp.float32)
+        log_det_w = np.float32(model.mixture.log_det_whitener)
         use_candidates = max_candidate_components is not None
 
         if is_local:
@@ -3987,36 +6758,24 @@ def predict_clusterless_probe_mixture_log_likelihood(
                 stop = min(start + spike_block_size, spikes.n_spikes)
                 n_cur = stop - start
                 n_pad = padded_spike_count(n_cur, spike_block_size)
-                blk_position = snap_off_track_positions(
+                blk_log_rates = _local_log_rates(
+                    emission_design_info,
+                    environment,
                     get_position_at_time(
                         local_position_time,
                         local_position,
                         selected_times[start:stop],
                         environment,
                     ),
-                    environment,
+                    model,
+                    n_pad,
                 )
-                blk_log_rates = jnp.log(
-                    glm_rates(
-                        jnp.asarray(
-                            pad_rows(
-                                make_spline_predict_matrix(
-                                    emission_design_info, blk_position
-                                ),
-                                n_pad,
-                            ),
-                            dtype=jnp.float32,
-                        ),
-                        model.coefficients,
-                    )
-                )
-                blk_marks = _device_marks(whitened_marks[start:stop], n_pad)
+                blk_marks = _padded_marks(whitened_marks[start:stop], n_pad)
                 blk_ids_host = np.full((n_pad,), n_rows, dtype=raw_row_ids.dtype)
                 blk_ids_host[:n_cur] = raw_row_ids[start:stop]
-                blk_row_ids = jnp.asarray(blk_ids_host)
-                blk_bg = jnp.asarray(
-                    pad_rows(spikes.log_background[start:stop], n_pad),
-                    dtype=jnp.float32,
+                blk_row_ids = blk_ids_host
+                blk_bg = pad_rows(spikes.log_background[start:stop], n_pad).astype(
+                    np.float32
                 )
                 if use_candidates:
                     blk_w = whitened_marks[start:stop]
@@ -4036,7 +6795,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
                         _add_electrode_local_candidate_terms(
                             ll,
                             blk_marks,
-                            jnp.asarray(pad_rows(blk_peaks, n_pad), dtype=jnp.int32),
+                            pad_rows(blk_peaks, n_pad),
                             blk_row_ids,
                             cand_tbl_j,
                             cand_msk_j,
@@ -4081,17 +6840,12 @@ def predict_clusterless_probe_mixture_log_likelihood(
                     )
             return ll
 
-        log_rates = jnp.asarray(model.log_rates, dtype=jnp.float32)
-        log_rate_scale = jnp.max(log_rates, axis=1)
-        scaled_rates = jnp.pad(
-            jnp.exp(log_rates - log_rate_scale[:, None]).T,
-            ((0, n_comp_pad - model.n_components), (0, 0)),
-        )
+        scaled_rates, log_rate_scale = _scaled_bin_rates(model, n_comp_pad)
         if use_candidates:
             assert max_candidate_components is not None
             cand_tbl, cand_msk = model.mixture.candidate_table(max_candidate_components)
             k_cand = cand_tbl.shape[1]
-            n_bins = int(log_rates.shape[0])
+            n_bins = int(scaled_rates.shape[1])
             eff_block = max(
                 1,
                 min(
@@ -4116,11 +6870,11 @@ def predict_clusterless_probe_mixture_log_likelihood(
                 jax.Array,
                 _add_electrode_candidate_intensities(
                     ll,
-                    _device_marks(whitened_marks, n_padded),
-                    jnp.asarray(pad_rows(peaks, n_padded), dtype=jnp.int32),
-                    jnp.asarray(spike_row_ids(spikes.selection, n_padded)),
-                    jnp.asarray(cand_tbl, dtype=jnp.int32),
-                    jnp.asarray(cand_msk),
+                    _padded_marks(whitened_marks, n_padded),
+                    pad_rows(peaks, n_padded),
+                    spike_row_ids(spikes.selection, n_padded),
+                    np.asarray(cand_tbl, dtype=np.int32),
+                    cand_msk,
                     model.means,
                     model.basis,
                     model.basis_variances,
@@ -4132,9 +6886,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
                     log_det_w,
                     scaled_rates,
                     log_rate_scale,
-                    jnp.asarray(
-                        pad_rows(spikes.log_background, n_padded), dtype=jnp.float32
-                    ),
+                    pad_rows(spikes.log_background, n_padded).astype(np.float32),
                     block_size=block_size,
                     indices_are_sorted=spikes.selection.indices_are_sorted,
                     all_full_support=model.all_full_support,
@@ -4147,8 +6899,8 @@ def predict_clusterless_probe_mixture_log_likelihood(
             jax.Array,
             _add_electrode_intensities(
                 ll,
-                _device_marks(whitened_marks, n_padded),
-                jnp.asarray(spike_row_ids(spikes.selection, n_padded)),
+                _padded_marks(whitened_marks, n_padded),
+                spike_row_ids(spikes.selection, n_padded),
                 model.means,
                 model.basis,
                 model.basis_variances,
@@ -4160,9 +6912,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
                 log_det_w,
                 scaled_rates,
                 log_rate_scale,
-                jnp.asarray(
-                    pad_rows(spikes.log_background, n_padded), dtype=jnp.float32
-                ),
+                pad_rows(spikes.log_background, n_padded).astype(np.float32),
                 block_size=min(spike_block_size, n_padded),
                 indices_are_sorted=spikes.selection.indices_are_sorted,
                 all_full_support=model.all_full_support,
@@ -4196,3 +6946,190 @@ def predict_clusterless_probe_mixture_log_likelihood(
         )
         return (log_likelihood + duration_evidence)[:, None]
     return log_likelihood + duration_evidence[:, None]
+
+
+def _electrode_model(
+    encoding_model: dict[str, Any], electrode: int
+) -> tuple[_PaddedProbeElectrode, int]:
+    """One electrode's padded terms, padded as predict pads every electrode."""
+    mixtures = encoding_model["mark_mixtures"]
+    mixture = mixtures[electrode]
+    if mixture is None:
+        msg = f"electrode {electrode} has no fitted encoding spikes"
+        raise ValueError(msg)
+    paddings = _probe_paddings(mixtures)
+    rate_caps = encoding_model.get("rate_caps")
+    return (
+        _padded_probe_electrode(
+            mixture,
+            np.asarray(encoding_model["rate_coefficients"][electrode]),
+            None if rate_caps is None else rate_caps[electrode],
+            encoding_model["log_rate_maps"][electrode],
+            paddings,
+        ),
+        paddings[0],
+    )
+
+
+def electrode_ground_intensity(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """One electrode's expected spike rate at positions, as the local likelihood.
+
+    The sum of its components' floored, capped GLM rates at the positions, moved onto
+    the track as ``predict_clusterless_probe_mixture_log_likelihood`` moves
+    them, without the background rate; float32, as predict.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted probe mixture encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions.
+
+    Returns
+    -------
+    ground_intensity : np.ndarray, shape (n_positions,)
+        Hz.
+    """
+    model, _ = _electrode_model(encoding_model, electrode)
+    design = rate_map_design(
+        encoding_model["emission_design_info"],
+        snap_off_track_positions(np.asarray(positions), encoding_model["environment"]),
+        dtype=jnp.float32,
+    )
+    return np.asarray(_expected_rate(design, model))
+
+
+def electrode_component_log_rates(
+    encoding_model: dict[str, Any], electrode: int, positions: ArrayLike
+) -> np.ndarray:
+    """Log rate of each of an electrode's components at positions, as the local likelihood.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted probe mixture encoding model.
+    electrode : int
+        Electrode index.
+    positions : array_like, shape (n_positions, n_position_dims)
+        Positions; off-track positions move to the nearest interior bin center.
+
+    Returns
+    -------
+    log_rates : np.ndarray, shape (n_positions, n_components)
+        Floored, capped log rates in Hz, float32, in the order of the mixture's
+        components.
+    """
+    positions = np.asarray(positions)
+    model, _ = _electrode_model(encoding_model, electrode)
+    log_rates = _local_log_rates(
+        encoding_model["emission_design_info"],
+        encoding_model["environment"],
+        positions,
+        model,
+        len(positions),
+    )
+    return np.asarray(log_rates)[:, : model.n_components]
+
+
+def electrode_spike_log_intensities(
+    encoding_model: dict[str, Any],
+    electrode: int,
+    marks: ArrayLike,
+    log_background: ArrayLike,
+    positions: ArrayLike | None = None,
+) -> np.ndarray:
+    """Each spike's log marked intensity plus its background, as predict scores it.
+
+    ``log(lambda(x, m) + exp(log_background))`` with ``lambda(x, m) = sum_k
+    lambda_k(x) g_k(m)`` over every component: at each spike's position (the
+    local likelihood's spike term) or at every interior bin (the non-local
+    one), from the same compiled float32 kernels as
+    ``predict_clusterless_probe_mixture_log_likelihood`` without
+    ``max_candidate_components``.
+
+    Parameters
+    ----------
+    encoding_model : dict
+        A fitted probe mixture encoding model.
+    electrode : int
+        Electrode index.
+    marks : array_like, shape (n_spikes, n_features)
+        Waveform features of the spikes, in raw (unwhitened) units.
+    log_background : array_like, shape (n_spikes,)
+        Log background intensity of each spike in Hz, ``-inf`` for none
+        (predict uses ``background_log_intensity`` with ``LOG_RATE_EPS_HZ``).
+    positions : array_like, shape (n_spikes, n_position_dims), optional
+        Each spike's position for the local term; off-track positions move to
+        the nearest interior bin center. None for every interior bin.
+
+    Returns
+    -------
+    log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
+        Hz.
+    """
+    model, n_comp_pad = _electrode_model(encoding_model, electrode)
+    mixture = model.mixture
+    with np.errstate(over="ignore", invalid="ignore"):
+        whitened_marks = mixture.whiten_marks(np.asarray(marks))
+    log_det_w = np.float32(mixture.log_det_whitener)
+    log_background = np.asarray(log_background, dtype=float)
+    n_spikes = len(whitened_marks)
+    block_size = int(encoding_model.get("spike_block_size", 1000))
+    if positions is not None:
+        n_padded = padded_spike_count(n_spikes, block_size)
+        return np.asarray(
+            _add_electrode_local_terms(
+                jnp.zeros((n_spikes,), dtype=jnp.float32),
+                _padded_marks(whitened_marks, n_padded),
+                own_rows(n_spikes, n_padded),
+                model.means,
+                model.basis,
+                model.basis_variances,
+                model.support_indices,
+                model.support_mask,
+                model.noise_variance,
+                model.background_mean,
+                model.is_component,
+                log_det_w,
+                _local_log_rates(
+                    encoding_model["emission_design_info"],
+                    encoding_model["environment"],
+                    np.asarray(positions),
+                    model,
+                    n_padded,
+                ),
+                pad_rows(log_background, n_padded).astype(np.float32),
+                indices_are_sorted=True,
+                all_full_support=model.all_full_support,
+                tail_df=mixture.tail_df,
+            )
+        )
+    n_padded = padded_spike_count(n_spikes, block_size, fine=True)
+    scaled_rates, log_rate_scale = _scaled_bin_rates(model, n_comp_pad)
+    return np.asarray(
+        _add_electrode_intensities(
+            jnp.zeros((n_spikes, scaled_rates.shape[1]), dtype=jnp.float32),
+            _padded_marks(whitened_marks, n_padded),
+            own_rows(n_spikes, n_padded),
+            model.means,
+            model.basis,
+            model.basis_variances,
+            model.support_indices,
+            model.support_mask,
+            model.noise_variance,
+            model.background_mean,
+            model.is_component,
+            log_det_w,
+            scaled_rates,
+            log_rate_scale,
+            pad_rows(log_background, n_padded).astype(np.float32),
+            block_size=min(block_size, n_padded),
+            indices_are_sorted=True,
+            all_full_support=model.all_full_support,
+            tail_df=mixture.tail_df,
+        )
+    )

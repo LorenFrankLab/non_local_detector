@@ -49,7 +49,6 @@ from non_local_detector.models.base import ClusterlessDetector
 from tests.models._helpers import ALGORITHMS, _decoder, type_violations
 
 pytestmark = [
-    pytest.mark.unit,
     # The mark GLM initializes its mixture with k-means, which can find fewer
     # distinct points than components on the tiny recording.
     pytest.mark.filterwarnings(
@@ -364,6 +363,9 @@ _PER_ALGORITHM_KEY_TYPES = {
     # (it rejects per-dimension values).
     "position_std",
     "waveform_std",
+    # Rate caps: one array of per-neuron caps for the sorted-spikes GLM, a
+    # per-electrode list of per-component caps for the mark mixtures.
+    "rate_caps",
 }
 
 

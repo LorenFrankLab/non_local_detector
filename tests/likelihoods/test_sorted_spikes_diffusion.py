@@ -7,6 +7,8 @@ Gaussian KDE. These tests pin the encoding-dict shapes, KDE equivalence on a
 wall-less field, weighted-fit parity and the Poisson likelihood values.
 """
 
+import warnings
+
 import networkx as nx
 import numpy as np
 import pytest
@@ -27,6 +29,7 @@ from non_local_detector.likelihoods.diffusion import (
     heat_kernel_rank,
 )
 from non_local_detector.likelihoods.sorted_spikes_diffusion import (
+    _local_place_field_rates,
     fit_sorted_spikes_diffusion_encoding_model,
     pixellate_interior_fields,
     predict_sorted_spikes_diffusion_log_likelihood,
@@ -455,7 +458,6 @@ def _fit_linear_track_with_smoothed_fields(position_std: float = 2.0):
     return encoding, smoothed[:, 0], smoothed[:, 1:], node_order
 
 
-@pytest.mark.unit
 def test_rate_is_smoothed_count_over_smoothed_exposure_on_unequal_bins():
     """rate_i = smoothed spike count_i / smoothed exposure seconds_i (Hz).
 
@@ -471,7 +473,6 @@ def test_rate_is_smoothed_count_over_smoothed_exposure_on_unequal_bins():
     np.testing.assert_allclose(fitted, expected, rtol=1e-5)
 
 
-@pytest.mark.unit
 def test_exposure_weighted_mean_rate_equals_mean_rate_on_unequal_bins():
     """Σ_i exposure_i · rate_i / Σ_i exposure_i equals each neuron's mean rate.
 
@@ -486,7 +487,6 @@ def test_exposure_weighted_mean_rate_equals_mean_rate_on_unequal_bins():
     np.testing.assert_allclose(weighted_mean, encoding["mean_rates"], rtol=1e-5)
 
 
-@pytest.mark.unit
 def test_pixellated_spikes_share_the_exposure_rule_under_sparse_tracking():
     """Spike mass lands only where exposure does, in proportion to it.
 
@@ -515,7 +515,6 @@ def test_pixellated_spikes_share_the_exposure_rule_under_sparse_tracking():
     assert np.max(np.abs(raw_rate / 20.0 - 1.0)) < 0.2
 
 
-@pytest.mark.unit
 def test_uniform_rate_is_recovered_under_sparse_tracking():
     """A 10 Hz neuron tracked 2 bins per sample fits ~10 Hz in every bin."""
     time, position, spike_times, env = simulate_sparse_uniform_tracking()
@@ -780,7 +779,6 @@ def test_no_rate_leak_across_impassable_barrier():
     assert kde_leak > 10 * diffusion_leak
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("full_rank", [False, True])
 def test_unvisited_interior_bins_get_floor_rate(full_rank):
     """Interior bins far from every encoding sample get the floor rate.
@@ -966,7 +964,6 @@ def one_neuron_fit(env_2d, request):
     return _fit_population(env_2d, request.param, n_neurons=1)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [True, False])
 @pytest.mark.parametrize("n_decode_neurons", [0, 2])
 def test_predict_rejects_population_mismatch(
@@ -991,7 +988,6 @@ def test_predict_rejects_population_mismatch(
 
 # default rank cap is incidental here.
 @pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
-@pytest.mark.integration
 @pytest.mark.parametrize("algorithm", ["sorted_spikes_diffusion", "sorted_spikes_mrf"])
 def test_detectors_reject_population_mismatch(env_2d, algorithm):
     """The public decoder and non-local detector raise the package error."""
@@ -1051,7 +1047,6 @@ def test_invariants_place_fields_and_likelihood(env_2d, three_neuron_fit):
     np.testing.assert_allclose(ll, expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize(
     ("algorithm", "algorithm_params"),
     [
@@ -1108,7 +1103,6 @@ def test_end_to_end_sorted_spikes_decoder(algorithm, algorithm_params):
     assert corr > 0.9
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("rows", [None, slice(37, 901), slice(100, 100)])
 def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch):
     """Local spike counts are built in bounded row blocks, bitwise identically
@@ -1142,6 +1136,118 @@ def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch)
     assert max(block_rows, default=0) <= 128
     if stop - start > 128:
         assert len(block_rows) > 1
+
+
+@pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
+def test_local_likelihood_is_nan_where_position_is_missing(
+    three_neuron_fit, local_interpolation
+):
+    """A decoding bin whose interpolated position is NaN has no Local rate, so
+    its Local log likelihood is NaN, as for the sorted KDE and GLM; every other
+    bin is the same as with the gap filled in."""
+    predict, encoding, time, position, spike_times = three_neuron_fit
+    arguments = {
+        **encoding,
+        "local_interpolation": local_interpolation,
+        "is_local": True,
+        "time_edges": time[:1001],
+    }
+    with_gap = position.copy()
+    with_gap[300:400] = np.nan
+    ll_gap = np.asarray(predict(time, with_gap, spike_times, **arguments))
+    ll_full = np.asarray(predict(time, position, spike_times, **arguments))
+
+    centers = 0.5 * (time[:1000] + time[1:1001])
+    is_missing = ~np.all(
+        np.isfinite(
+            get_position_at_time(time, with_gap, centers, encoding["environment"])
+        ),
+        axis=1,
+    )
+    assert is_missing.sum() >= 99
+    np.testing.assert_array_equal(np.isnan(ll_gap[:, 0]), is_missing)
+    np.testing.assert_array_equal(ll_gap[~is_missing], ll_full[~is_missing])
+
+
+@pytest.fixture(scope="module")
+def grid_away_from_origin():
+    """A 2D open field far from coordinate 0, with positions on its track.
+
+    Returns ``(environment, positions)``.
+    """
+    rng = np.random.default_rng(0)
+    environment = Environment(
+        place_bin_size=5.0, position_range=((100.0, 150.0), (100.0, 150.0))
+    ).fit_place_grid(
+        rng.uniform(101.0, 149.0, size=(4000, 2)), infer_track_interior=True
+    )
+    return environment, rng.uniform(105.0, 145.0, size=(50, 2))
+
+
+def _local_rates(environment, positions, place_fields, local_interpolation):
+    """Local rates of full-grid ``place_fields`` at ``positions``, shape
+    (n_rows, n_neurons)."""
+    return np.asarray(
+        _local_place_field_rates(
+            environment,
+            positions,
+            place_fields,
+            environment.is_track_interior_.ravel(),
+            None,
+            local_interpolation,
+        )
+    )
+
+
+@pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
+@pytest.mark.parametrize("missing_value", [np.nan, np.inf])
+@pytest.mark.parametrize("missing_rows", [slice(10, 20), slice(None)])
+def test_local_rates_do_not_look_up_missing_positions(
+    grid_away_from_origin, local_interpolation, missing_value, missing_rows
+):
+    """A row without a finite position is not looked up on the grid: its rates
+    are NaN and nothing warns, where a placeholder coordinate would be far off
+    the track. Rows with a position get the rates they get on their own."""
+    environment, positions = grid_away_from_origin
+    place_fields = np.random.default_rng(1).uniform(
+        1.0, 20.0, size=(3, environment.is_track_interior_.size)
+    )
+    with_gap = positions.copy()
+    with_gap[missing_rows, 0] = missing_value
+    has_position = np.all(np.isfinite(with_gap), axis=1)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        rates = _local_rates(environment, with_gap, place_fields, local_interpolation)
+
+    assert rates.shape == (positions.shape[0], 3)
+    assert np.all(np.isnan(rates[~has_position]))
+    np.testing.assert_array_equal(
+        rates[has_position],
+        _local_rates(
+            environment, positions[has_position], place_fields, local_interpolation
+        ),
+    )
+
+
+@pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
+def test_local_rates_accept_integer_valued_place_fields(
+    grid_away_from_origin, local_interpolation
+):
+    """Place fields stored as integers give the rates of the same fields stored
+    as floats, NaN for a row without a position included."""
+    environment, positions = grid_away_from_origin
+    place_fields = np.random.default_rng(1).integers(
+        1, 20, size=(3, environment.is_track_interior_.size)
+    )
+    with_gap = positions.copy()
+    with_gap[10:20] = np.nan
+    np.testing.assert_array_equal(
+        _local_rates(environment, with_gap, place_fields, local_interpolation),
+        _local_rates(
+            environment, with_gap, place_fields.astype(float), local_interpolation
+        ),
+    )
 
 
 def test_occupancy_spreads_to_uniform_density_across_unequal_bins():

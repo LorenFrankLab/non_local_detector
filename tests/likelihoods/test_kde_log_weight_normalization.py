@@ -7,8 +7,6 @@ import pytest
 
 from non_local_detector.likelihoods.common import LOG_EPS, log_kde
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize("count", [3, 7, 257])
 @pytest.mark.parametrize("point", [200.0, 1040.7, 1457.0])

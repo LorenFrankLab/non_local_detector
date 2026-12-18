@@ -18,7 +18,6 @@ from non_local_detector._position_dims import (
 )
 
 
-@pytest.mark.unit
 class TestGetPositionDimNames:
     """``get_position_dim_names`` builds the canonical names."""
 
@@ -74,7 +73,6 @@ class TestGetPositionDimNames:
             get_position_dim_names(n)
 
 
-@pytest.mark.unit
 class TestGetPositionDims:
     """``get_position_dims`` detects the names on a DataArray, in array order."""
 

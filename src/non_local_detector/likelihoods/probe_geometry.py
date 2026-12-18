@@ -10,7 +10,9 @@ covariances into:
 - greedy physical probe tiles for scalable whole-shank initialization;
 - symmetric ZCA noise whitening ``Sigma_noise^{-1/2}``, which decorrelates
   channel noise without depending on channel ordering and preserves spatial
-  locality.
+  locality;
+- a check for far-apart contacts that carry the same signal (for example a
+  channel-map error or bridged contacts), from the measured noise covariance.
 """
 
 from __future__ import annotations
@@ -19,7 +21,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, NDArray
 
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common import validate_positive_int
@@ -29,6 +31,7 @@ __all__ = [
     "build_probe_tiles",
     "compute_local_neighborhoods",
     "compute_zca_whitener",
+    "find_copied_contacts",
     "resolve_probe_geometry",
     "validate_contact_positions",
     "validate_noise_covariance",
@@ -53,6 +56,17 @@ DEFAULT_MAX_LOCAL_CHANNELS = 16
 # (31 channels, 150 uV spikes, 8 uV noise; median 5e-5), against 9e-3
 # (median 4e-4) at 1e8.
 MAX_NOISE_CONDITION_NUMBER = 1e6
+# Copied-contact rule, on the noise correlation left after removing the
+# shank average, so a shared reference or common pickup does not count.
+# Spike-free noise on contacts within 100 um is correlated by real sources
+# (background units, local field), so only farther pairs are checked. On one
+# probe recording (4,160 pairs beyond 100 um) the residual correlation had
+# median -0.10 and 99th percentile 0.20; six pairs stood apart at 0.64-0.94 and
+# the largest of the rest was 0.48. A second probe recording, with line pickup,
+# had 84 of 5,592 pairs above 0.5 (up to 0.93). A tetrode recording has no
+# contacts that far apart; its largest residual correlation was 0.13.
+COPIED_CONTACT_MIN_DISTANCE_UM = 100.0
+COPIED_CONTACT_MIN_CORRELATION = 0.5
 
 
 def _read_only_copy(array: np.ndarray) -> np.ndarray:
@@ -233,6 +247,116 @@ def compute_zca_whitener(
     whitener = 0.5 * (whitener + whitener.T)
     log_det = -0.5 * float(np.sum(np.log(eigvals)))
     return whitener, log_det
+
+
+def _remove_weighted_average(
+    covariance: np.ndarray, weights: np.ndarray
+) -> NDArray[np.float64]:
+    """Covariance of the channels after subtracting their weighted average.
+
+    Parameters
+    ----------
+    covariance : np.ndarray, shape (n_contacts, n_contacts)
+        Channel covariance.
+    weights : np.ndarray, shape (n_contacts,)
+        Nonnegative weight of each contact in the average, not all zero.
+
+    Returns
+    -------
+    residual : np.ndarray, shape (n_contacts, n_contacts)
+        ``P covariance P^T`` with ``P = I - 1 w^T`` and ``w`` the weights
+        scaled to sum to 1.
+    """
+    projection = np.eye(len(weights)) - weights / np.sum(weights)
+    residual: NDArray[np.float64] = projection @ covariance @ projection.T
+    return residual
+
+
+def find_copied_contacts(
+    noise_covariance: ArrayLike,
+    contact_positions: ArrayLike,
+) -> tuple[NDArray[np.int64], NDArray[np.float64], NDArray[np.float64]]:
+    """Find far-apart contacts whose noise is the same signal.
+
+    Two contacts far apart on a shank should share little noise beyond what
+    every contact shares (the reference, common pickup). A pair that does is
+    either one signal on two channels (a channel-map error, bridged contacts)
+    or pickup that only some of the contacts share, such as line noise. The
+    check does not tell these apart.
+
+    The shank average is removed first, so what every contact shares does not
+    count: ``R = P Sigma P^T`` with ``P = I - 1 w^T`` and weights ``w`` that sum
+    to 1, which is positive semi-definite whenever ``Sigma`` is. The weights
+    keep a noisy contact out of the average, whose noise the subtraction would
+    otherwise put on every other contact and so make independent contacts look
+    copied. With ``v_i`` the variance of contact ``i`` after removing the plain
+    average (``w = 1 / n``) and ``m`` the median of the ``v_i``, ``w_i`` is
+    proportional to ``min(1, m / v_i)``. Adding a uniform component to
+    ``Sigma``, or referencing the recording to the plain shank average
+    beforehand, leaves ``R`` unchanged.
+
+    The residual correlation is ``rho_ij = R_ij / sqrt(R_ii R_jj)``, set to 0
+    where a residual variance is zero (below ``n * eps`` times the largest
+    variance of ``Sigma``). Pairs farther apart than
+    ``COPIED_CONTACT_MIN_DISTANCE_UM`` (100 um) with ``rho_ij`` above
+    ``COPIED_CONTACT_MIN_CORRELATION`` (0.5) are returned.
+
+    Parameters
+    ----------
+    noise_covariance : array_like, shape (n_contacts, n_contacts)
+        Spike-free channel noise covariance of one electrode group's contacts,
+        symmetric positive semi-definite.
+    contact_positions : array_like, shape (n_contacts, n_probe_dims)
+        Contact coordinates in micrometers, in the covariance's channel order.
+
+    Returns
+    -------
+    pairs : NDArray[np.int64], shape (n_pairs, 2)
+        Contact indices ``(i, j)`` with ``i < j`` of each flagged pair, in row-
+        major order.
+    correlations : NDArray[np.float64], shape (n_pairs,)
+        Residual noise correlation of each pair.
+    distances : NDArray[np.float64], shape (n_pairs,)
+        Distance between the two contacts of each pair, in micrometers.
+    """
+    covariance = np.asarray(noise_covariance, dtype=np.float64)
+    positions = np.asarray(contact_positions, dtype=np.float64)
+    n_contacts = covariance.shape[0]
+    zero_tol = n_contacts * np.finfo(np.float64).eps * np.max(np.diag(covariance))
+
+    def residual_variance(residual: np.ndarray) -> NDArray[np.float64]:
+        variance = np.diag(residual)
+        return np.where(variance > zero_tol, variance, 0.0)
+
+    plain_variance = residual_variance(
+        _remove_weighted_average(covariance, np.ones(n_contacts))
+    )
+    weights = np.ones(n_contacts)
+    typical_variance = np.median(plain_variance)
+    np.divide(
+        typical_variance,
+        plain_variance,
+        out=weights,
+        where=plain_variance > typical_variance,
+    )
+    residual = _remove_weighted_average(covariance, weights)
+    sd = np.sqrt(residual_variance(residual))
+    scale = np.outer(sd, sd)
+    correlation = np.divide(
+        residual, scale, out=np.zeros_like(residual), where=scale > 0.0
+    )
+    distance = np.sqrt(
+        np.sum((positions[:, None, :] - positions[None, :, :]) ** 2, axis=-1)
+    )
+    upper = np.triu(np.ones((n_contacts, n_contacts), dtype=bool), k=1)
+    flagged = (
+        upper
+        & (distance > COPIED_CONTACT_MIN_DISTANCE_UM)
+        & (correlation > COPIED_CONTACT_MIN_CORRELATION)
+    )
+    rows, cols = np.nonzero(flagged)
+    pairs = np.column_stack([rows, cols]).astype(np.int64)
+    return pairs, correlation[rows, cols], distance[rows, cols]
 
 
 @dataclass(frozen=True, eq=False)

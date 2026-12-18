@@ -1,9 +1,11 @@
 # Checkpointed prediction
 
 These opt-in APIs build on the 0.7 time/Hz contracts. Existing `fit()` and
-`predict()` calls keep their dense behavior. The modes apply to prediction with
-fitted parameters. Viterbi keeps its dense algorithm; EM runs on the same
-checkpointed driver when its default `"auto"` (or `"structured"`) chooses it (see
+`predict()` calls keep their dense behavior; a `predict()` call given a
+`result_path` runs checkpointed without naming the mode. The modes apply to
+prediction with fitted parameters. Viterbi keeps its dense algorithm; EM runs
+on the same checkpointed driver when its default `"auto"` (or `"structured"`)
+chooses it, or when it is given a `result_path` (see
 [hardware_settings.md](hardware_settings.md#parameter-estimation-em)). For
 suggested settings on 24 GB GPUs, A100s and CPUs, see
 [hardware_settings.md](hardware_settings.md).
@@ -41,7 +43,7 @@ in [time_grid_migration.md](time_grid_migration.md).
 | --- | --- | --- |
 | Default dense prediction | Full smoothed posterior and state probabilities | In memory, proportional to recording length × hidden bins |
 | Checkpointed compact | Smoothed state probabilities; optional filtered and predictive state probabilities | In memory, proportional to recording length × discrete states |
-| Checkpointed spatial | Full smoothed posterior and state probabilities; optional spatial outputs | Incremental directory store; spatial arrays are lazy |
+| Checkpointed spatial (what a `result_path` alone selects) | Full smoothed posterior and state probabilities; optional spatial outputs | Incremental directory store; spatial arrays are lazy |
 
 Compact prediction still runs the complete spatial HMM. It reduces each requested
 output while the spatial chunk is available. Spatial working memory depends on
@@ -117,9 +119,10 @@ the default, at about the same speed. Pass a smaller `chunk_size` to fit a
 smaller budget.
 
 The replay evaluates each chunk's likelihood again unless the forward pass kept
-it, `n_bins` float32 values per row. When no likelihood or predictive output is
-requested the filtered rows are kept, so a kept chunk is also not filtered
-again; otherwise the likelihood is kept. Rows go on the device while JAX
+its rows. Unless the likelihood output is requested, the filtered and predicted
+rows are kept, `2 * n_bins` float32 values per row, so a kept chunk is neither
+evaluated nor filtered again; with the likelihood output, the likelihood is
+kept, `n_bins` values per row, and the chunk is filtered again from it. Rows go on the device while JAX
 reports memory free there beyond a reserve for the filter and smoother's
 workspace (eight chunks of rows or a quarter of the device's limit, whichever
 is larger; never on CPU), then in host memory within `replay_cache_bytes`, by
@@ -149,14 +152,18 @@ results = detector.predict(
     position_time=position_time,
     position=position,
     time_edges=time_edges,
-    inference_mode="checkpointed",
-    output_mode="spatial",
     result_path="session-posterior",
     selected_intervals=[[10.0, 12.0], [90.0, 91.0]],
 )
 window = results.acausal_posterior.sel(time=slice(10.0, 10.5)).values
 reopened = detector.load_results("session-posterior")
 ```
+
+A `result_path` selects checkpointed prediction, and spatial output is the
+default, so the call names neither. It works for every detector, with dense or
+structured transitions. The options of dense prediction that contradict a
+store (`inference_mode="dense"`, `n_chunks` above 1, `cache_likelihood=True`)
+raise a `ValidationError` before anything is written.
 
 Selections are ordered, non-overlapping start/stop intervals. They select bins
 whose **complete edges** lie within an interval. Filtering and smoothing still
@@ -176,9 +183,12 @@ Reading maps and closes one chunk at a time. A single explicit spatial read is
 limited to 512 MiB by default. Select fewer rows/bins before calling `.values`;
 whole-recording NumPy conversion and ordinary xarray reductions can exceed this
 limit. Set `max_read_bytes` in `predict()` or `load_results()` only for a feasible
-explicit read. `save_results(..., "export.nc")` exports a feasible compact or
-spatial result to NetCDF; spatial export reads the requested arrays and retains
-the read limit. Use the directory directly for large recordings.
+explicit read. `save_results(..., "export.nc")` exports a compact or spatial
+result to NetCDF. A spatial variable larger than the read limit is read and
+written in blocks of rows within it, which needs netCDF4; without netCDF4 such
+a result is refused, and the directory is the result to keep.
+[hardware_settings.md](hardware_settings.md#writing-results-to-disk) covers
+where to write a store and how to read it back within a memory budget.
 
 ## Transitions and unsupported configurations
 
@@ -215,10 +225,13 @@ Pickling retains the compact operator. `estimate_parameters` chooses dense or
 structured EM by default (`transition_representation="auto"`); structured EM
 runs every E-step on the checkpointed driver, so its device workspace does not
 grow with recording length (1.3 GiB for 23.6 min on a 2 cm 2-D grid), but the
-rows it keeps for reuse, up to two sets of time bins × state bins per E-step,
-go on the device while it has room (18.3 GiB on that recording with the
-encoding model fixed; `replay_cache_bytes=0` keeps none). Its host memory still holds the returned posterior unless `result_path`
-is given, and the clusterless KDE likelihood's cost grows faster than the
+rows it keeps for reuse, up to three sets of time bins × state bins per E-step
+(the likelihood, filtered and predicted rows), go on the device while it has
+room (18.3 GiB on that recording with the encoding model fixed when two sets
+were kept, before the predicted rows were; `replay_cache_bytes=0` keeps
+none). Its host memory still holds the returned posterior unless `result_path`
+is given (dense EM given `chunk_size`, a `result_path` or `replay_cache_bytes`
+runs on the checkpointed driver too, with its dense transition matrix), and the clusterless KDE likelihood's cost grows faster than the
 recording during EM. Viterbi stays dense and is not suitable for full-hour
 spatial workloads.
 [hardware_settings.md](hardware_settings.md#parameter-estimation-em) lists

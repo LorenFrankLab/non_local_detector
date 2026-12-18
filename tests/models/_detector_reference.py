@@ -644,7 +644,9 @@ def joint_initial(discrete: np.ndarray, sizes: list[int]) -> np.ndarray:
 
 
 def non_local_reference(
-    log_likelihoods: dict[str, np.ndarray], local_position_std: float | None
+    log_likelihoods: dict[str, np.ndarray],
+    local_position_std: float | None,
+    discrete_transitions: np.ndarray = NON_LOCAL_TRANSITIONS,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
     """Reference inputs of the four-state detector from per-state likelihoods.
 
@@ -660,6 +662,8 @@ def non_local_reference(
     local_position_std : float or None
         None for a one-bin Local state; otherwise Local spans every bin and
         scores the Non-Local likelihood plus its position kernel.
+    discrete_transitions : np.ndarray, shape (4, 4), optional
+        Transitions between the states, by default ``NON_LOCAL_TRANSITIONS``.
 
     Returns
     -------
@@ -687,7 +691,7 @@ def non_local_reference(
     blocks[2][2] = uniform_density_random_walk()
     return (
         joint_initial(NON_LOCAL_INITIAL, sizes),
-        joint_transition(NON_LOCAL_TRANSITIONS, blocks),
+        joint_transition(discrete_transitions, blocks),
         log_likelihood,
         sizes,
     )

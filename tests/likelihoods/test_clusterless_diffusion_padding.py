@@ -18,8 +18,6 @@ from non_local_detector.likelihoods.common import (
 )
 from tests.likelihoods.conftest import training_mark_references
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.fixture(scope="module")
 def nearby_sizes_recording():
@@ -59,6 +57,124 @@ def nearby_sizes_recording():
     )
 
 
+@pytest.fixture(scope="module")
+def encoding_recording():
+    """Three electrodes whose spikes fall in very different numbers of bins."""
+    rng = np.random.default_rng(3)
+    position_time = np.arange(0, 20.0, 1 / 30)
+    position = (50 + 45 * np.sin(position_time / 3))[:, None]
+    env = Environment(place_bin_size=2.0, position_range=((0.0, 100.0),))
+    env = env.fit_place_grid(position, infer_track_interior=False)
+    spike_times = [np.sort(rng.uniform(0, 20, n)) for n in (5, 60, 300)]
+    features = [rng.normal(0, 30, (len(t), 4)) for t in spike_times]
+    return position_time, position, env, spike_times, features
+
+
+def _fit_encoding(recording, **kwargs):
+    position_time, position, env, spike_times, features = recording
+    return fit_clusterless_diffusion_encoding_model(
+        position_time,
+        position,
+        spike_times,
+        features,
+        env,
+        position_std=6.0,
+        waveform_std=24.0,
+        disable_progress_bar=True,
+        **kwargs,
+    )
+
+
+@pytest.fixture
+def padded_tile_widths(monkeypatch):
+    """The padded width of each kernel tile requested while the test runs."""
+    widths: list[int] = []
+    pad_sources = clusterless_diffusion._pad_sources
+
+    def recording_pad_sources(sources, n_padded):
+        widths.append(int(n_padded))
+        return pad_sources(sources, n_padded)
+
+    monkeypatch.setattr(clusterless_diffusion, "_pad_sources", recording_pad_sources)
+    return widths
+
+
+def test_the_fit_tile_is_no_wider_than_the_grid(encoding_recording, padded_tile_widths):
+    """With a memory budget that allows more kernel columns than the grid has
+    bins, the fit and the ground intensity compute at most one column per bin."""
+    _, _, env, _, _ = encoding_recording
+    encoding = _fit_encoding(encoding_recording)
+    clusterless_diffusion.electrode_ground_intensity(
+        encoding, 0, env.place_bin_centers_
+    )
+    n_bins = encoding["occupancy"].shape[0]
+    budget_tile = _source_tile_size(
+        encoding["memory_budget"], n_bins, encoding["resolved_rank"]
+    )
+    assert budget_tile > n_bins
+    # One tile for the fit's fields and one for the electrode's field.
+    assert len(padded_tile_widths) == 2
+    assert max(padded_tile_widths) <= n_bins
+
+
+def test_the_fitted_model_does_not_depend_on_the_memory_budget(
+    encoding_recording, padded_tile_widths
+):
+    """Diffusing the fit's fields in many small kernel tiles gives the same model,
+    and the same per-electrode ground intensity, as the default budget."""
+    default = _fit_encoding(encoding_recording)
+    n_bins = default["occupancy"].shape[0]
+    small_budget = 2 * 4 * 4 * (3 * n_bins + default["resolved_rank"])
+    padded_tile_widths.clear()
+    small = _fit_encoding(encoding_recording, memory_budget=small_budget)
+    # The small budget streams the fit's fields in several tiles.
+    assert len(padded_tile_widths) > 4
+    assert set(padded_tile_widths) == {
+        _source_tile_size(small_budget, n_bins, default["resolved_rank"])
+    }
+
+    for key in ("occupancy", "summed_ground_process_intensity"):
+        assert np.all(np.isfinite(default[key])), key
+        np.testing.assert_allclose(small[key], default[key], rtol=1e-5, err_msg=key)
+    _, _, env, spike_times, _ = encoding_recording
+    bin_centers = env.place_bin_centers_
+    for electrode in range(len(spike_times)):
+        default_intensity = clusterless_diffusion.electrode_ground_intensity(
+            default, electrode, bin_centers
+        )
+        assert np.all(np.isfinite(default_intensity)), f"electrode {electrode}"
+        assert default_intensity.max() > 0, f"electrode {electrode}"
+        # The float32 kernel rounds relative to its peak, so the near-zero
+        # intensity far from an electrode's few spikes is compared on the scale
+        # of the largest intensity.
+        np.testing.assert_allclose(
+            clusterless_diffusion.electrode_ground_intensity(
+                small, electrode, bin_centers
+            ),
+            default_intensity,
+            rtol=0,
+            atol=1e-5 * default_intensity.max(),
+            err_msg=f"electrode {electrode}",
+        )
+
+
+@pytest.mark.slow
+def test_fits_and_ground_intensities_share_one_compiled_kernel(encoding_recording):
+    """Refits on a grid and every electrode's ground intensity, whatever its
+    number of occupied bins, reuse one kernel executable."""
+    kernel = clusterless_diffusion._kernel_columns
+    kernel.clear_cache()
+    for _ in range(2):
+        encoding = _fit_encoding(encoding_recording)
+    _, _, env, spike_times, _ = encoding_recording
+    for electrode in range(len(spike_times)):
+        clusterless_diffusion.electrode_ground_intensity(
+            encoding, electrode, env.place_bin_centers_
+        )
+    assert kernel._cache_size() == 1
+
+
+@pytest.mark.slow
 def test_electrodes_with_nearby_sizes_share_compiled_kernels(nearby_sizes_recording):
     (
         position_time,

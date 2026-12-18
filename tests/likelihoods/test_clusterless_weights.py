@@ -209,7 +209,6 @@ def test_weights_shift_the_clusterless_gmm_occupancy(simple_1d_environment):
     assert left_share(weighted) > 0.7
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("is_local", [False, True])
 def test_constant_weights_predict_like_unweighted_clusterless_gmm(
     simple_1d_environment, is_local
@@ -270,7 +269,6 @@ def test_constant_weights_predict_like_unweighted_clusterless_gmm(
     np.testing.assert_allclose(constant, unweighted, **FLOAT32_ROUNDING)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("bad_feature", [np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize("spike_weight", [0.0, 1.0])
 def test_gmm_nonfinite_features_are_ignored_only_at_zero_weight(
@@ -403,7 +401,6 @@ def test_per_electrode_zero_weights_are_finite_clusterless_gmm(simple_1d_environ
 _FIT_EPS = float(np.finfo(jax.dtypes.canonicalize_dtype(np.float64)).eps)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize("vanishing_weight", [1e-60, 1e-2 * _FIT_EPS])
 def test_vanishing_spike_weight_does_not_create_a_phantom_component(
     simple_1d_environment, vanishing_weight
@@ -459,7 +456,6 @@ def test_vanishing_spike_weight_does_not_create_a_phantom_component(
             )
 
 
-@pytest.mark.unit
 def test_gmm_component_counts_use_the_fitted_array_dtype(simple_1d_environment):
     """Component counts must be sized with the dtype of the arrays actually fit.
 
@@ -490,6 +486,49 @@ def test_gmm_component_counts_use_the_fitted_array_dtype(simple_1d_environment):
     assert encoding["joint_models"][0].means_.dtype == np.float64
     assert encoding["gmm_effective_components"]["gpi"] == [4]
     assert encoding["gmm_effective_components"]["joint"] == [4]
+
+
+def test_gmm_excluded_sample_positions_do_not_move_the_fit(simple_1d_environment):
+    """Positions of zero-weight samples must not enter the GMM fit.
+
+    Every other tracking sample has weight 0, so every spike lies between an
+    included sample (near 5) and an excluded one. Each spike sits on its
+    included sample, so moving the excluded samples from 5 to 9 leaves the
+    fit unchanged. Interpolating spike positions across the excluded samples
+    moved the joint mean position to 6.2.
+    """
+    rng = np.random.default_rng(0)
+    n_samples = 400
+    t_pos = np.arange(n_samples, dtype=float)
+    weights = (np.arange(n_samples) % 2 == 0).astype(float)
+    included = rng.normal(5.0, 0.3, n_samples)
+    spikes = [np.sort(rng.uniform(0.0, n_samples - 1.0, 300))]
+    feats = [rng.normal(0.0, 1.0, (300, 2))]
+
+    def fit(excluded_position):
+        position = np.where(weights > 0, included, excluded_position)[:, None]
+        return fit_clusterless_gmm_encoding_model(
+            position_time=t_pos,
+            position=position,
+            spike_times=spikes,
+            spike_waveform_features=feats,
+            environment=simple_1d_environment,
+            weights=weights,
+            gmm_components_occupancy=1,
+            gmm_components_joint=1,
+            gmm_random_state=0,
+            disable_progress_bar=True,
+        )
+
+    near, far = fit(5.0), fit(9.0)
+    assert float(far["joint_models"][0].means_[0, 0]) == pytest.approx(5.0, abs=0.1)
+    for key in ("log_occupancy", "mean_rates", "summed_ground_process_intensity"):
+        np.testing.assert_array_equal(far[key], near[key])
+    for key in ("gpi_models", "joint_models"):
+        for attribute in ("weights_", "means_", "covariances_"):
+            np.testing.assert_array_equal(
+                getattr(far[key][0], attribute), getattr(near[key][0], attribute)
+            )
 
 
 # all-zero weights give zero exposure by design.

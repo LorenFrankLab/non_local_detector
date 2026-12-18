@@ -10,8 +10,6 @@ from non_local_detector import (
 from non_local_detector.core import row_slice_aware
 from non_local_detector.exceptions import ValidationError
 
-pytestmark = pytest.mark.integration
-
 
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
 @pytest.mark.parametrize("representation", ["dense", "structured", "auto"])
@@ -94,8 +92,9 @@ def test_incremental_selected_rows_keep_entire_recording_context(
 def _placed_prediction(model, predict, tmp_path, output_mode, budgets):
     """Checkpointed predict with ``(device, host)`` row budgets in chunks.
 
-    Compact output keeps filtered rows; spatial output with every output
-    keeps likelihood rows. Returns the results and one chunk's bytes.
+    Compact output keeps filtered and predicted rows, two chunks of bytes
+    per kept chunk; spatial output with every output keeps likelihood rows.
+    Returns the results and one chunk of rows' bytes.
     """
     from non_local_detector import checkpointed_inference
 
@@ -142,12 +141,14 @@ def test_checkpointed_prediction_row_placement_does_not_change_results(
     # Five chunks of 20 rows: each is evaluated twice without a kept array.
     assert reference.attrs["likelihood_evaluations"] == 10
     assert reference.attrs["replay_cache_device_bytes"] == 0
-    # (device, host) budgets in chunks; 0.01 is a positive host budget too
-    # small for any chunk.
+    # (device, host) budgets in chunks of rows; 0.01 is a positive host
+    # budget too small for any chunk. Compact output keeps two chunks of rows
+    # per chunk, so a budget of two holds one.
+    per_chunk = 2 if output_mode == "compact" else 1
     for budgets, evaluations, kept in [
-        ((100, 0.01), 5, (5, 0)),
-        ((0, 100), 5, (0, 5)),
-        ((2, 2), 6, (2, 2)),
+        ((100, 0.01), 5, (5 * per_chunk, 0)),
+        ((0, 100), 5, (0, 5 * per_chunk)),
+        ((2, 2), 6 if per_chunk == 1 else 8, (2, 2)),
     ]:
         results, chunk = _placed_prediction(
             model, predict, tmp_path, output_mode, budgets
@@ -169,14 +170,73 @@ def test_checkpointed_prediction_row_placement_does_not_change_results(
 def test_checkpoint_options_do_not_silently_use_dense_prediction(
     checkpoint_recording, tmp_path
 ):
+    """An option only checkpointed prediction honors selects it: compact
+    output runs it in memory, and spatial output needs a result_path, which
+    the refusal names with the option that selected it."""
     model, fit, predict = checkpoint_recording("sorted")
     model.fit(**fit)
-    with pytest.raises(ValueError, match="checkpointed"):
-        model.predict(**predict, output_mode="compact")
-    with pytest.raises(ValueError, match="checkpointed"):
+    compact = model.predict(**predict, output_mode="compact")
+    assert compact.attrs["inference_mode"] == "checkpointed"
+    assert compact.attrs["output_mode"] == "compact"
+    with pytest.raises(ValidationError, match="result_path") as error:
         model.predict(**predict, chunk_size=64)
-    with pytest.raises(ValueError, match="result_path"):
+    assert "chunk_size, which selects checkpointed prediction" in str(error.value)
+    with pytest.raises(ValidationError, match="result_path"):
         model.predict(**predict, inference_mode="checkpointed", output_mode="spatial")
+    with pytest.raises(ValidationError, match="inference_mode='checkpointed'"):
+        model.predict(**predict, inference_mode="dense", chunk_size=64)
+
+
+@pytest.mark.parametrize("family", ["sorted", "clusterless"])
+@pytest.mark.parametrize("representation", ["dense", "structured"])
+def test_result_path_alone_selects_checkpointed_spatial_prediction(
+    checkpoint_recording, tmp_path, family, representation
+):
+    """A result_path is enough to write the spatial outputs to a store in
+    chunks and read them back lazily: the same store as naming both modes,
+    and the posterior of the prediction held in memory."""
+    model, fit, predict = checkpoint_recording(family)
+    model.fit(**fit, transition_representation=representation)
+    in_memory = model.predict(**predict, return_outputs="filter")
+    stored = model.predict(
+        **predict,
+        result_path=tmp_path / "store",
+        chunk_size=13,
+        return_outputs="filter",
+    )
+    explicit = model.predict(
+        **predict,
+        inference_mode="checkpointed",
+        output_mode="spatial",
+        result_path=tmp_path / "explicit",
+        chunk_size=13,
+        return_outputs="filter",
+    )
+    assert stored.attrs["inference_mode"] == "checkpointed"
+    assert stored.attrs["output_mode"] == "spatial"
+    assert stored.acausal_posterior.variable._in_memory is False
+    assert set(stored.data_vars) == set(in_memory.data_vars)
+    for name in in_memory.data_vars:
+        np.testing.assert_array_equal(stored[name].values, explicit[name].values)
+        np.testing.assert_allclose(
+            stored[name].values, in_memory[name].values, rtol=1e-6, atol=1e-6
+        )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"n_chunks": 2}, {"cache_likelihood": True}, {"inference_mode": "dense"}],
+)
+def test_result_path_rejects_the_options_of_in_memory_prediction(
+    checkpoint_recording, tmp_path, options
+):
+    """An option that only the in-memory driver honors contradicts a store,
+    and is refused before anything is written."""
+    model, fit, predict = checkpoint_recording("sorted")
+    model.fit(**fit)
+    with pytest.raises(ValidationError, match="result_path"):
+        model.predict(**predict, result_path=tmp_path / "store", **options)
+    assert not (tmp_path / "store").exists()
 
 
 @pytest.mark.parametrize("interval", [[1000.0, 1001.0], [0.0, 1e-6]])
@@ -535,7 +595,11 @@ def test_checkpointed_prediction_replay_cache(
 
 
 def test_dense_prediction_rejects_a_replay_cache(checkpoint_recording):
+    """A replay cache is refused by dense prediction, and selects
+    checkpointed prediction, whose spatial output needs a result_path."""
     model, fit, predict = checkpoint_recording("sorted")
     model.fit(**fit)
-    with pytest.raises(ValueError, match="checkpointed"):
+    with pytest.raises(ValidationError, match="inference_mode='checkpointed'"):
+        model.predict(**predict, inference_mode="dense", replay_cache_bytes=2**20)
+    with pytest.raises(ValidationError, match="replay_cache_bytes, which selects"):
         model.predict(**predict, replay_cache_bytes=2**20)

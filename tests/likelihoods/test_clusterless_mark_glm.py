@@ -8,12 +8,15 @@ Poisson GLM fit to the spikes' component responsibilities.
 from dataclasses import replace
 from itertools import pairwise
 
+import jax
+import jax.numpy as jnp
 import networkx as nx
 import numpy as np
 import pytest
 from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
+from sklearn.utils import parallel as sklearn_parallel  # type: ignore[import-untyped]
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
@@ -23,7 +26,7 @@ from non_local_detector.likelihoods import (
 )
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     MarkMixture,
-    _WeightedBayesianGaussianMixture,
+    _map_in_threads,
     fit_clusterless_mark_glm_encoding_model,
     fit_mark_mixture,
     mark_reference_scale,
@@ -150,14 +153,30 @@ def _component_log_density(mixture, marks):
     return np.stack(columns, axis=-1).reshape(len(marks), -1)
 
 
-@pytest.mark.unit
 def test_registered_with_its_mark_reference_scale():
     record = _CLUSTERLESS_ALGORITHMS["clusterless_mark_glm"]
     assert record.mark_reference_scale is not None
     assert record.mark_reference_scale(mark_reg_covar=4.0) == pytest.approx(2.0)
 
 
-@pytest.mark.unit
+def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
+    monkeypatch,
+):
+    """The pool builds scikit-learn's threadpoolctl controller before its workers run.
+
+    scikit-learn builds the controller on first use, such as a worker's first
+    k-means fit. On Linux, building it runs a Python callback while holding
+    the dynamic loader's lock, which deadlocks with a worker that holds the
+    GIL and waits for that lock (NumPy takes it to decide whether it may reuse
+    a temporary array).
+    """
+    monkeypatch.setattr(sklearn_parallel, "_threadpool_controller", None)
+    built_when_worker_ran = _map_in_threads(
+        lambda _: sklearn_parallel._threadpool_controller is not None, range(4)
+    )
+    assert built_when_worker_ran == [True] * 4
+
+
 def test_mark_mixture_selects_the_number_of_components():
     """Three separated clusters fit with a 16-component cap keep three components."""
     rng = np.random.default_rng(1)
@@ -172,7 +191,6 @@ def test_mark_mixture_selects_the_number_of_components():
     np.testing.assert_allclose(mixture.weights.sum(), 1.0)
 
 
-@pytest.mark.unit
 def test_single_spike_mixture_is_a_regularized_gaussian_at_its_mark():
     mark = np.array([[10.0, 20.0, 30.0, 40.0]])
     mixture = fit_mark_mixture(
@@ -186,7 +204,6 @@ def test_single_spike_mixture_is_a_regularized_gaussian_at_its_mark():
     np.testing.assert_allclose(covariance, 4.0 * np.eye(4))
 
 
-@pytest.mark.unit
 def test_responsibilities_of_overlapping_components_match_scipy():
     """Two overlapping, correlated components with unequal weights: each
     responsibility is ``w_k N(m; mu_k, S_k)`` normalized over components."""
@@ -219,7 +236,47 @@ def test_responsibilities_of_overlapping_components_match_scipy():
     )
 
 
-@pytest.mark.unit
+def test_soft_cell_counts_sum_each_spikes_shares_split_by_responsibility(
+    monkeypatch,
+):
+    """Each spike's left and right shares, split by its responsibilities, are
+    summed into its samples' cells, electrode by electrode; samples outside the
+    support (index -1) add nothing. Blocks of 7 spikes split the 50 spikes
+    unevenly."""
+    monkeypatch.setattr(clusterless_mark_glm, "_SOFT_COUNT_BLOCK", 7)
+    rng = np.random.default_rng(3)
+    n_samples, n_cells = 40, 9
+    cell = rng.integers(n_cells, size=n_samples)
+    events = []
+    for n_components in (2, 3):
+        mixture = MarkMixture(
+            weights=rng.dirichlet(np.ones(n_components)),
+            means=rng.normal(size=(n_components, 2)),
+            precisions_cholesky=np.tile(np.eye(2), (n_components, 1, 1)),
+        )
+        marks = rng.normal(size=(50, 2))
+        left = rng.integers(-1, n_samples, size=50)
+        right = rng.integers(-1, n_samples, size=50)
+        left_share = rng.uniform(size=50)
+        events.append((mixture, marks, left, right, left_share, 1.0 - left_share))
+
+    expected = []
+    for mixture, marks, left, right, left_share, right_share in events:
+        resp = mixture.responsibilities(marks)
+        counts = np.zeros((mixture.n_components, n_cells))
+        for spike in range(len(marks)):
+            for sample, share in (
+                (left[spike], left_share[spike]),
+                (right[spike], right_share[spike]),
+            ):
+                if sample >= 0:
+                    counts[:, cell[sample]] += share * resp[spike]
+        expected.append(counts)
+
+    got = clusterless_mark_glm._soft_cell_counts(events)(cell, n_cells)
+    np.testing.assert_allclose(got, np.concatenate(expected), rtol=1e-12, atol=1e-15)
+
+
 def test_mark_mixture_spikes_count_by_their_weight():
     """Two equal-size clusters, one weighted 1/4, get mixture weights 4 : 1."""
     rng = np.random.default_rng(2)
@@ -233,7 +290,6 @@ def test_mark_mixture_spikes_count_by_their_weight():
     assert ratio == pytest.approx(4.0, rel=0.05)
 
 
-@pytest.mark.unit
 def test_integer_weights_equal_replicated_spikes():
     rng = np.random.default_rng(7)
     marks = np.concatenate(
@@ -257,70 +313,325 @@ def test_integer_weights_equal_replicated_spikes():
     )
 
 
-@pytest.mark.unit
+def _capture_variational_fits(monkeypatch):
+    """Record the arguments and result of every variational fit."""
+    calls = []
+    original = clusterless_mark_glm._fit_variational_mixture
+
+    def spy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append((args, kwargs, result))
+        return result
+
+    monkeypatch.setattr(clusterless_mark_glm, "_fit_variational_mixture", spy)
+    return calls
+
+
 def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
-    """scikit-learn's variational bound is a sum over samples, so the tolerance
-    is scaled by the total weight: fits of any size stop at the same change
-    per spike."""
-    tolerances = []
-    original = _WeightedBayesianGaussianMixture.fit_weighted
-
-    def spy(self, X, sample_weight):
-        tolerances.append((self.tol, float(np.sum(sample_weight))))
-        return original(self, X, sample_weight)
-
-    monkeypatch.setattr(_WeightedBayesianGaussianMixture, "fit_weighted", spy)
+    """The variational bound is a sum over spikes, so the tolerance is scaled
+    by the total weight: fits of any size stop at the same change per spike."""
+    calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(11)
     for n in (200, 2000):
         marks = rng.standard_normal((n, 2))
         fit_mark_mixture(marks, np.full(n, 0.5), n_components=2, tol=1e-4)
-    for tol, total_weight in tolerances:
-        assert tol == pytest.approx(1e-4 * total_weight)
+    assert len(calls) == 2
+    for (args, _, _), n in zip(calls, (200, 2000), strict=True):
+        assert float(args[6]) == pytest.approx(1e-4 * 0.5 * n)
 
 
-@pytest.mark.unit
-def test_bypassed_weighted_m_step_raises(monkeypatch):
-    """If scikit-learn stopped calling the weighted M-step, the fit would ignore
-    the weights; it raises instead."""
-    monkeypatch.setattr(
-        clusterless_mark_glm._OuterProductBayesianGaussianMixture,
-        "_m_step",
-        BayesianGaussianMixture._m_step,
+@pytest.fixture
+def accelerator_backend(monkeypatch):
+    """Report an accelerator as the default backend, wherever the test runs."""
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+
+
+@pytest.mark.parametrize(
+    ("backend", "n_spikes", "max_spikes", "expected_rows"),
+    [
+        # On an accelerator, every fit of up to the shared count has the rows
+        # of a fit at it.
+        ("gpu", 150, 20_000, 20_480),
+        ("gpu", 3_000, 20_000, 20_480),
+        # A lower cap is the shared count: no fit can have more spikes.
+        ("gpu", 150, 1_000, 1_024),
+        # The cap may be a NumPy integer, as from a sweep over an array.
+        ("gpu", 150, np.int64(1_000), 1_024),
+        # A higher cap does not pad small fits beyond the shared count, and
+        # larger fits keep their own padded size.
+        ("gpu", 150, 1_000_000, 20_480),
+        ("gpu", 25_000, 1_000_000, 28_672),
+        # On the CPU a compiled fit's time and memory grow with its padded
+        # rows, and the electrodes' fits run at once, so small fits stay small.
+        ("cpu", 150, 20_000, 160),
+        ("cpu", 3_000, 20_000, 3_072),
+    ],
+)
+def test_padded_spike_count_is_shared_only_on_an_accelerator(
+    monkeypatch, backend, n_spikes, max_spikes, expected_rows
+):
+    """The compiled fit depends on the padded spike count, so fits of
+    different sizes (the tiles of a probe shank, the folds of a session)
+    share it only if they are padded to one size."""
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    calls = _capture_variational_fits(monkeypatch)
+    rng = np.random.default_rng(5)
+    marks = rng.standard_normal((n_spikes, 2))
+    fit_mark_mixture(marks, np.ones(n_spikes), n_components=2, max_spikes=max_spikes)
+    ((args, _, _),) = calls
+    assert args[0].shape == (expected_rows, 2)
+    # Padding rows carry no weight.
+    np.testing.assert_array_equal(np.asarray(args[1])[n_spikes:], 0.0)
+
+
+def test_accelerator_fits_of_different_spike_counts_share_one_compiled_fit(
+    accelerator_backend,
+):
+    """Every argument of the variational fit, not only the marks, has to have
+    the same shape and type for two fits to share a compiled program."""
+    variational_fit = clusterless_mark_glm._fit_variational_mixture
+    variational_fit.clear_cache()
+    rng = np.random.default_rng(5)
+    for n_spikes in (150, 3_000):
+        marks = rng.standard_normal((n_spikes, 2))
+        fit_mark_mixture(marks, np.ones(n_spikes), n_components=2)
+    assert variational_fit._cache_size() == 1
+
+
+def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding(
+    accelerator_backend,
+):
+    """A cap equal to the spike count pads the fit to its own size; the default
+    cap pads it to the shared size. The spikes and labels are the same."""
+    rng = np.random.default_rng(6)
+    marks = np.concatenate(
+        [center + MARK_STD * rng.standard_normal((400, 4)) for center in (0.0, 60.0)]
     )
-    marks = np.random.default_rng(8).standard_normal((50, 2))
-    with pytest.raises(RuntimeError, match="sample weights were not applied"):
-        fit_mark_mixture(marks, np.full(50, 0.5), n_components=2)
+    weights = rng.uniform(0.5, 1.5, len(marks))
+    own_size = fit_mark_mixture(marks, weights, n_components=8, max_spikes=len(marks))
+    shared_size = fit_mark_mixture(marks, weights, n_components=8)
+    assert own_size.n_components == shared_size.n_components
+    # Measured max|diff|: 0 on a CPU; 2e-14 (means up to 60) and 1e-14
+    # (precision factors) on an A100.
+    np.testing.assert_allclose(shared_size.weights, own_size.weights, rtol=1e-9)
+    np.testing.assert_allclose(shared_size.means, own_size.means, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(
+        shared_size.precisions_cholesky,
+        own_size.precisions_cholesky,
+        rtol=1e-8,
+        atol=1e-10,
+    )
 
 
-@pytest.mark.unit
-@pytest.mark.filterwarnings("ignore::sklearn.exceptions.ConvergenceWarning")
-def test_weighted_bound_equals_the_bound_of_replicated_spikes():
+def _three_cluster_marks(seed):
+    """Weighted marks in three well-separated clusters of 300 spikes."""
+    rng = np.random.default_rng(seed)
+    marks = np.concatenate(
+        [
+            center + MARK_STD * rng.standard_normal((300, 4))
+            for center in (0.0, 60.0, -40.0)
+        ]
+    )
+    return marks, rng.uniform(0.5, 1.5, len(marks))
+
+
+@pytest.mark.parametrize("n_components", [1, 3, 8])
+def test_components_beyond_the_fitted_ones_change_a_fit_only_by_rounding(
+    monkeypatch, n_components
+):
+    """A variational fit compiled for 16 components that fits fewer gives the
+    others no responsibility and no weight, and stops at the same iteration
+    with the same mixture as the fit compiled for the fitted count."""
+    calls = _capture_variational_fits(monkeypatch)
+    marks, weights = _three_cluster_marks(seed=8)
+    fit_mark_mixture(marks, weights, n_components=n_components)
+    ((args, kwargs, own),) = calls
+    assert kwargs["n_components"] == n_components
+    with clusterless_mark_glm._float64_context():
+        compiled_for_more = jax.device_get(
+            clusterless_mark_glm._fit_variational_mixture(
+                *args, n_components=16, max_iter=kwargs["max_iter"]
+            )
+        )
+    own = jax.device_get(own)
+
+    assert compiled_for_more.n_iter == own.n_iter
+    assert compiled_for_more.converged == own.converged
+    # Measured on CPUs and an A100: the bound within 5e-16 and the counts
+    # within 5e-15 relative, the weights within 3e-16 and the mixture's arrays
+    # within 6e-13 (concentrations of several hundred).
+    np.testing.assert_allclose(
+        compiled_for_more.lower_bound, own.lower_bound, rtol=1e-11
+    )
+    for name in ("weights", "counts"):
+        got = getattr(compiled_for_more, name)
+        np.testing.assert_allclose(
+            got[:n_components], getattr(own, name), rtol=1e-9, atol=1e-12
+        )
+        np.testing.assert_array_equal(got[n_components:], 0.0)
+    for name, expected in own.mixture._asdict().items():
+        got = getattr(compiled_for_more.mixture, name)
+        assert np.all(np.isfinite(got)), name
+        np.testing.assert_allclose(
+            got[:n_components], expected, rtol=1e-9, atol=1e-9, err_msg=name
+        )
+
+
+def test_components_beyond_the_fitted_ones_are_finite_with_a_singular_prior(
+    monkeypatch,
+):
+    """Marks that sum to zero across channels (a common average reference)
+    have a singular covariance prior, which rounding can leave slightly
+    indefinite. A fitted component adds its spikes and the regularization to
+    the prior. A component beyond the fitted ones adds nothing, so it must
+    not factor the prior: its NaN would fail the fit under ``jax_debug_nans``."""
+    calls = _capture_variational_fits(monkeypatch)
+    rng = np.random.default_rng(12)
+    centers = rng.uniform(-60.0, 60.0, size=(3, 4))
+    marks = np.concatenate(
+        [center + MARK_STD * rng.standard_normal((300, 4)) for center in centers]
+    )
+    marks -= marks.mean(axis=1, keepdims=True)
+    fit_mark_mixture(marks, rng.uniform(0.5, 1.5, len(marks)), n_components=3)
+    ((args, kwargs, _),) = calls
+    # The prior's zero eigenvalue (the common mode), pushed just below zero.
+    n_features = marks.shape[1]
+    indefinite_prior = np.asarray(args[3]) - 1e-6 / n_features
+    assert np.linalg.eigvalsh(indefinite_prior)[0] < 0.0
+
+    with clusterless_mark_glm._float64_context(), jax.debug_nans(True):
+        args = (*args[:3], jnp.asarray(indefinite_prior), *args[4:])
+        own, compiled_for_more = (
+            jax.device_get(
+                clusterless_mark_glm._fit_variational_mixture(
+                    *args, n_components=n_compiled, max_iter=kwargs["max_iter"]
+                )
+            )
+            for n_compiled in (3, 16)
+        )
+
+    for name, expected in own.mixture._asdict().items():
+        got = getattr(compiled_for_more.mixture, name)
+        assert np.all(np.isfinite(got)), name
+        np.testing.assert_allclose(
+            got[:3], expected, rtol=1e-9, atol=1e-9, err_msg=name
+        )
+
+
+@pytest.mark.parametrize(
+    ("backend", "n_spikes", "n_components", "expected_compiled", "expected_fitted"),
+    [
+        # On an accelerator, every fit of up to the shared count is compiled
+        # for it, and a larger fit for its own count.
+        ("gpu", 900, 2, 8, 2),
+        ("gpu", 900, 8, 8, 8),
+        ("gpu", 900, 12, 12, 12),
+        # Fewer spikes than components fit one component per spike.
+        ("gpu", 3, 5, 8, 3),
+        # The count may be a NumPy integer, as from a sweep over an array.
+        ("gpu", 900, np.int64(8), 8, 8),
+        # The CPU does not share spike counts, so a shared component count
+        # would save no compile there.
+        ("cpu", 900, 2, 2, 2),
+    ],
+)
+def test_component_count_is_shared_only_on_an_accelerator(
+    monkeypatch, backend, n_spikes, n_components, expected_compiled, expected_fitted
+):
+    """The compiled fit depends on the component count, so fits of different
+    counts (the tiles of a probe shank share one electrode's components by
+    their spikes) share it only if they are compiled for one count."""
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    calls = _capture_variational_fits(monkeypatch)
+    marks, weights = _three_cluster_marks(seed=9)
+    mixture = fit_mark_mixture(
+        marks[:n_spikes],
+        weights[:n_spikes],
+        n_components=n_components,
+        shared_n_components=8,
+    )
+    ((args, kwargs, fit),) = calls
+    assert kwargs["n_components"] == expected_compiled
+    # The compiled fit is cached per type of the count as well as its value.
+    assert type(kwargs["n_components"]) is int
+    assert int(args[7]) == expected_fitted
+    assert fit.weights.shape == (expected_compiled,)
+    assert mixture.n_components <= expected_fitted
+
+
+def test_accelerator_fits_of_different_component_counts_share_one_compiled_fit(
+    accelerator_backend,
+):
+    """Sharing the component count changes a fit only by rounding: with or
+    without it the spikes, labels and Dirichlet-process concentration
+    (one over the fit's own component count) are the same."""
+    variational_fit = clusterless_mark_glm._fit_variational_mixture
+    marks, weights = _three_cluster_marks(seed=10)
+    own_count = {
+        n_components: fit_mark_mixture(marks, weights, n_components=n_components)
+        for n_components in (1, 3, 8)
+    }
+    variational_fit.clear_cache()
+    for n_components, expected in own_count.items():
+        shared = fit_mark_mixture(
+            marks, weights, n_components=n_components, shared_n_components=8
+        )
+        assert shared.n_components == expected.n_components
+        # Measured max|diff| on CPUs and an A100: 2e-16 (weights), 6e-14
+        # (means up to 60), 7e-16 (precision factors).
+        np.testing.assert_allclose(shared.weights, expected.weights, rtol=1e-9)
+        np.testing.assert_allclose(shared.means, expected.means, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(
+            shared.precisions_cholesky,
+            expected.precisions_cholesky,
+            rtol=1e-8,
+            atol=1e-10,
+        )
+    assert variational_fit._cache_size() == 1
+
+
+@pytest.mark.filterwarnings("ignore:The mark mixture fit did not converge")
+def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
     """Convergence uses the variational bound of the weighted spikes: with integer
     weights it equals the bound of the replicated spikes under the same fitted
     distribution, so the fit stops where a fit to the replicated spikes would."""
+    calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(5)
     marks = np.concatenate(
         [center + MARK_STD * rng.standard_normal((200, 2)) for center in (0.0, 6.0)]
     )
     copies = rng.integers(1, 5, len(marks)).astype(float)
-    model = _WeightedBayesianGaussianMixture(
-        n_components=4,
-        covariance_type="full",
-        weight_concentration_prior_type="dirichlet_process",
-        max_iter=20,
-        random_state=0,
-    ).fit_weighted(marks, copies)
-    replicated = np.repeat(marks, copies.astype(int), axis=0)
-    _, log_resp = model._estimate_log_prob_resp(marks)
-    _, replicated_log_resp = model._estimate_log_prob_resp(replicated)
-    np.testing.assert_allclose(
-        model._compute_lower_bound(log_resp, None),
-        BayesianGaussianMixture._compute_lower_bound(model, replicated_log_resp, None),
-        rtol=1e-12,
-    )
+    fit_mark_mixture(marks, copies, n_components=4, max_iter=20)
+    ((args, _, fit),) = calls
+    centred = np.asarray(args[0])[: len(marks)]
+    all_fitted = jnp.ones(4, dtype=bool)
+    with clusterless_mark_glm._float64_context():
+
+        def bound(points, weights):
+            products = np.stack(
+                [
+                    points[:, i] * points[:, j]
+                    for i, j in zip(*np.triu_indices(2), strict=True)
+                ],
+                axis=1,
+            )
+            log_resp = clusterless_mark_glm._variational_log_resp(
+                jnp.asarray(points), jnp.asarray(products), fit.mixture, all_fitted
+            )
+            return float(
+                clusterless_mark_glm._variational_lower_bound(
+                    log_resp, jnp.asarray(weights), fit.mixture, all_fitted
+                )
+            )
+
+        replicated = np.repeat(centred, copies.astype(int), axis=0)
+        np.testing.assert_allclose(
+            bound(centred, copies),
+            bound(replicated, np.ones(len(replicated))),
+            rtol=1e-12,
+        )
 
 
-@pytest.mark.unit
 def test_negligible_weight_spikes_do_not_shape_the_priors():
     """The mean and covariance priors are weighted like the data, so spikes with
     negligible weight move neither the priors nor the fitted mixture."""
@@ -342,7 +653,6 @@ def test_negligible_weight_spikes_do_not_shape_the_priors():
     np.testing.assert_allclose(covariance(with_far), covariance(alone), rtol=1e-3)
 
 
-@pytest.mark.unit
 @pytest.mark.parametrize(
     "weights", [[1.0, 1e-20], [1.0, 1e-10], [1.0, 1e-10, 1e-10], [1.0, 1.0]]
 )
@@ -364,64 +674,53 @@ def test_mark_mixture_with_fewer_effective_spikes_than_dimensions(weights):
     )
 
 
-@pytest.mark.unit
-@pytest.mark.parametrize(
-    "weights",
-    ["uniform", "fractional", "one_dominant"],
-)
-def test_outer_product_updates_match_the_component_loops(weights):
-    """The outer-product E- and M-steps are the same variational updates, so a
-    fit takes the same iterations to the same mixture up to float rounding,
-    including components left with almost no weight."""
+def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
+    """With unit weights the fit is scikit-learn's BayesianGaussianMixture: the
+    same k-means start, iterations and lower bound, and the same mixture up to
+    float rounding, including components left with almost no weight."""
+    calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(4)
     n_features = 5
-    centers = rng.normal(0.0, 30.0, (4, n_features))
+    centers = 100.0 + rng.normal(0.0, 30.0, (4, n_features))
     mixing = rng.normal(0.0, 1.5, (4, n_features, n_features))
     labels = rng.integers(4, size=1200)
     marks = centers[labels] + np.einsum(
         "nij,nj->ni", mixing[labels], rng.standard_normal((1200, n_features))
     )
-    sample_weight = {
-        "uniform": np.ones(len(marks)),
-        "fractional": rng.uniform(0.05, 2.0, len(marks)),
-        "one_dominant": np.where(np.arange(len(marks)) == 0, 1.0, 1e-9),
-    }[weights]
-    models = {}
-    for flag in (False, True):
-        mixture_class = (
-            clusterless_mark_glm._OuterProductBayesianGaussianMixture
-            if flag
-            else _WeightedBayesianGaussianMixture
-        )
-        models[flag] = mixture_class(
-            n_components=12,
-            covariance_type="full",
-            weight_concentration_prior_type="dirichlet_process",
-            reg_covar=1.0,
-            tol=1e-6 * sample_weight.sum(),
-            max_iter=500,
-            random_state=0,
-        ).fit_weighted(marks, sample_weight)
-    loops, products = models[False], models[True]
-    assert products.converged_
-    assert products.n_iter_ == loops.n_iter_
-    # Differences relative to each array's largest entry, observed up to 3.3e-12
-    # (the precision Cholesky factors with one spike carrying the weight).
-    for name in ("weights_", "means_", "precisions_cholesky_", "degrees_of_freedom_"):
-        expected = getattr(loops, name)
+    fit_mark_mixture(
+        marks, np.ones(len(marks)), n_components=12, reg_covar=1.0, tol=1e-6
+    )
+    ((_, _, fit),) = calls
+    model = BayesianGaussianMixture(
+        n_components=12,
+        covariance_type="full",
+        weight_concentration_prior_type="dirichlet_process",
+        reg_covar=1.0,
+        tol=1e-6 * len(marks),
+        max_iter=500,
+        random_state=0,
+    ).fit(marks)
+    assert bool(fit.converged)
+    assert model.converged_
+    assert int(fit.n_iter) == model.n_iter_
+    # Differences relative to each array's largest entry, observed up to 6.2e-14
+    # (the precision Cholesky factors); summed responsibilities 1.0e-12.
+    mean_prior = marks.mean(axis=0)
+    for got, expected in (
+        (fit.weights, model.weights_),
+        (np.asarray(fit.mixture.means) + mean_prior, model.means_),
+        (fit.mixture.precisions_cholesky, model.precisions_cholesky_),
+        (fit.mixture.degrees_of_freedom, model.degrees_of_freedom_),
+    ):
         np.testing.assert_allclose(
-            getattr(products, name),
-            expected,
-            rtol=0,
-            atol=1e-9 * np.abs(expected).max(),
+            np.asarray(got), expected, rtol=0, atol=1e-9 * np.abs(expected).max()
         )
-    np.testing.assert_allclose(products.lower_bound_, loops.lower_bound_, rtol=1e-12)
+    np.testing.assert_allclose(float(fit.lower_bound), model.lower_bound_, rtol=1e-12)
     np.testing.assert_allclose(
-        products.predict_proba(marks), loops.predict_proba(marks), atol=1e-9
+        np.asarray(fit.counts), model.predict_proba(marks).sum(axis=0), atol=1e-8
     )
 
 
-@pytest.mark.integration
 def test_rate_maps_recover_the_units_place_fields(track_1d):
     encoding = track_1d["encoding"]
     centers = track_1d["environment"].place_bin_centers_[
@@ -437,7 +736,6 @@ def test_rate_maps_recover_the_units_place_fields(track_1d):
             assert estimate[peak] == pytest.approx(truth[peak], rel=0.2)
 
 
-@pytest.mark.integration
 def test_nonlocal_matches_a_direct_computation(track_1d):
     """The compiled predict equals the intensity formula evaluated with SciPy,
     including a spike whose mark is far from every component."""
@@ -526,7 +824,6 @@ def _dwell_data(track_1d):
     return position_time, position, time_edges, spike_times, features, columns
 
 
-@pytest.mark.integration
 def test_local_equals_nonlocal_at_the_animals_bin(track_1d):
     position_time, position, time_edges, spike_times, features, columns = _dwell_data(
         track_1d
@@ -556,7 +853,6 @@ def test_local_equals_nonlocal_at_the_animals_bin(track_1d):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 def test_row_slice_equals_the_full_result_sliced(track_1d, is_local):
     position_time, position, time_edges, spike_times, features, _ = _dwell_data(
@@ -586,7 +882,6 @@ def test_row_slice_equals_the_full_result_sliced(track_1d, is_local):
     np.testing.assert_allclose(part, full[5:17], rtol=1e-6, atol=1e-5)
 
 
-@pytest.mark.integration
 def test_hard_zero_weights_equal_fitting_the_subset(track_1d):
     """Zero-weight samples and their spikes are excluded from the mark mixture
     and the rate maps alike."""
@@ -623,7 +918,6 @@ def test_hard_zero_weights_equal_fitting_the_subset(track_1d):
         )
 
 
-@pytest.mark.integration
 def test_track_graph_seam_does_not_leak_between_arms():
     """With no gap between edges in linear position, a field at the end of one arm
     stays off the start of the next arm in edge_order, which it does not touch."""
@@ -667,7 +961,6 @@ def test_track_graph_seam_does_not_leak_between_arms():
     assert ground[next_arm].max() < 0.5
 
 
-@pytest.mark.integration
 def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
     """On a 2-D random walk, each unit's maps equal the sorted-spikes GLM fit to
     that unit's spikes: separating the units by their marks loses nothing."""
@@ -713,7 +1006,6 @@ def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
         np.testing.assert_allclose(estimate, expected, rtol=1e-5, atol=1e-5)
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 def test_electrode_without_encoding_spikes_is_background_only(track_1d, is_local):
     spike_times = [*track_1d["spike_times"], np.zeros(0)]
@@ -773,7 +1065,6 @@ def test_electrode_without_encoding_spikes_is_background_only(track_1d, is_local
     assert np.all(difference[np.arange(10) != 2] == 0.0)
 
 
-@pytest.mark.integration
 def test_decoder_decodes_a_simulated_run():
     from non_local_detector.models import ClusterlessDecoder
     from non_local_detector.simulate.clusterless_simulation import (
@@ -807,7 +1098,6 @@ def test_decoder_decodes_a_simulated_run():
 
 # max_iter is capped for speed.
 @em_stops_at_max_iter
-@pytest.mark.integration
 def test_detector_em_refits_the_encoding_with_posterior_weights(monkeypatch):
     from non_local_detector.models import NonLocalClusterlessDetector
     from non_local_detector.simulate.clusterless_simulation import (
@@ -859,7 +1149,6 @@ def test_detector_em_refits_the_encoding_with_posterior_weights(monkeypatch):
     )
 
 
-@pytest.mark.integration
 @pytest.mark.parametrize("is_local", [False, True])
 @pytest.mark.parametrize("value", [1e20, 1e40])
 def test_mark_beyond_float32_range_is_background_only(track_1d, value, is_local):
@@ -897,7 +1186,6 @@ def test_mark_beyond_float32_range_is_background_only(track_1d, value, is_local)
     )
 
 
-@pytest.mark.integration
 def test_local_matches_a_direct_computation_for_a_moving_animal(track_1d):
     """While the animal runs, each spike's term uses the position at its own time
     and the expected count the position at its bin's center."""
@@ -956,20 +1244,19 @@ def test_local_matches_a_direct_computation_for_a_moving_animal(track_1d):
     np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-3)
 
 
-@pytest.mark.integration
 def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d):
     """Summed over an electrode's components, the soft counts at each sample are
     the weighted events ``EncodingSupport.event_counts`` assigns it."""
     time, position = track_1d["time"], track_1d["position"]
     weights = np.random.default_rng(10).uniform(0.2, 1.0, time.size)
     captured = {}
-    original = clusterless_mark_glm.fit_rate_maps
+    original = clusterless_mark_glm._soft_cell_counts
 
-    def spy(*args, **kwargs):
-        captured["counts"], captured["n_maps"] = args[4], kwargs["n_maps"]
-        return original(*args, **kwargs)
+    def spy(spike_events):
+        captured["counts"] = original(spike_events)
+        return captured["counts"]
 
-    monkeypatch.setattr(clusterless_mark_glm, "fit_rate_maps", spy)
+    monkeypatch.setattr(clusterless_mark_glm, "_soft_cell_counts", spy)
     encoding = fit_clusterless_mark_glm_encoding_model(
         time,
         position,
@@ -981,7 +1268,8 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
     support, sample_weights, _, _ = prepare_encoding_support(time, position, weights)
     n_support = len(support.indices)
     counts = captured["counts"](np.arange(n_support), n_support)
-    assert counts.shape == (captured["n_maps"], n_support)
+    n_maps = sum(mixture.n_components for mixture in encoding["mark_mixtures"])
+    assert counts.shape == (n_maps, n_support)
     first = 0
     for electrode, mixture in enumerate(encoding["mark_mixtures"]):
         electrode_counts = counts[first : first + mixture.n_components].sum(axis=0)
@@ -990,3 +1278,50 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
             track_1d["spike_times"][electrode], sample_weights
         )[support.indices]
         np.testing.assert_allclose(electrode_counts, expected, rtol=1e-9, atol=1e-12)
+
+
+def test_clusterless_mark_glm_smoothness_length_roundtrip(tmp_path, track_1d):
+    """Opt-in log_rate_smoothness_length reaches the mark GLM's rate maps
+    (they differ from the ridge fit's) and survives an .nld round trip."""
+    from non_local_detector import ClusterlessDecoder
+
+    time, position = track_1d["time"], track_1d["position"]
+
+    def fit(**params):
+        return ClusterlessDecoder(
+            environments=track_1d["environment"],
+            clusterless_algorithm="clusterless_mark_glm",
+            clusterless_algorithm_params={
+                "n_mark_components": 8,
+                "disable_progress_bar": True,
+                **params,
+            },
+        ).fit(
+            position_time=time,
+            position=position,
+            spike_times=track_1d["spike_times"],
+            spike_waveform_features=track_1d["features"],
+        )
+
+    dec = fit(log_rate_smoothness_length=15.0)
+    ridge = fit()
+    smooth_maps = next(iter(dec.encoding_model_.values()))["rate_coefficients"]
+    ridge_maps = next(iter(ridge.encoding_model_.values()))["rate_coefficients"]
+    largest_change = max(
+        float(np.max(np.abs(np.asarray(a) - np.asarray(b))))
+        for a, b in zip(smooth_maps, ridge_maps, strict=True)
+        if a is not None
+    )
+    assert largest_change > 1e-2
+    path = tmp_path / "smooth_mark_glm.nld"
+    dec.save_model(path)
+    reloaded = ClusterlessDecoder.load_model(path)
+    edges = dec.calculate_time_edges([float(time[0]), float(time[99])])
+    r1 = dec.predict(track_1d["spike_times"], track_1d["features"], time_edges=edges)
+    r2 = reloaded.predict(
+        track_1d["spike_times"], track_1d["features"], time_edges=edges
+    )
+    assert np.all(np.isfinite(r1.acausal_posterior.values))
+    np.testing.assert_allclose(
+        r1.acausal_posterior.values, r2.acausal_posterior.values, rtol=0, atol=0
+    )

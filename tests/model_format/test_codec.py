@@ -14,8 +14,6 @@ from non_local_detector.model_format._codec import ArrayWriter, Decoder, Encoder
 from non_local_detector.model_format._container import StoredModel
 from tests.conftest import precision_mode
 
-pytestmark = pytest.mark.unit
-
 
 @pytest.mark.parametrize(
     "tag", ["$_init__", "$_class__", "$_as", "$_type", "$read_array"]

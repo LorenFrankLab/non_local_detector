@@ -28,8 +28,6 @@ from tests.model_format._compare import assert_same_fitted_state
 from tests.model_format.conftest import SORTED_RATE, algorithm_params, decode
 from tests.model_format.test_refusals import _edit_json
 
-pytestmark = pytest.mark.integration
-
 ATTACKS = ["1 + C(speed, breakpoint)", "1 + __import__('os').system('x')"]
 # Every evaluation of SENTINEL_FORMULA appends to SENTINEL_CALLS.
 SENTINEL_CALLS: list[int] = []

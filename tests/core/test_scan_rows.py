@@ -1,0 +1,466 @@
+"""The unrolled scan of the dense passes writes its leftover rows in place."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+
+from non_local_detector import core
+from tests._transition_statistics import predicted_rows
+
+N_BINS = 5
+
+
+def _step(carry, row):
+    """A step with the filter's structure: tuple carry, None among the leaves.
+
+    Integer arithmetic, so the outputs do not depend on how the step is
+    compiled, only on the order of the rows.
+    """
+    total, state = carry
+    values, weight, index = row
+    assert weight is None
+    state = (3 * state + values + index) % 1009
+    return (total + state.sum(), state), (state, None, state.max())
+
+
+def _inputs(n_rows):
+    values = np.random.default_rng(0).integers(0, 1009, size=(n_rows, N_BINS))
+    # The carried total starts as a Python float, as the filter's evidence does.
+    return (0.0, jnp.zeros(N_BINS, jnp.int32)), (
+        jnp.asarray(values, jnp.int32),
+        None,
+        jnp.arange(n_rows, dtype=jnp.int32),
+    )
+
+
+def _assert_leaves_match(actual, expected, *, dtype=None, rtol=0.0):
+    """Leaf by leaf, ``expected``'s values, and its dtype or ``dtype``."""
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert a.dtype == (e.dtype if dtype is None else dtype)
+        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=rtol, atol=0)
+
+
+def _promotion_model(rng, n_rows):
+    """A float64 transition between ``N_BINS`` bins in two discrete states."""
+    transition = rng.random((N_BINS, N_BINS))
+    transition /= transition.sum(axis=1, keepdims=True)
+    state_ind = jnp.asarray([0, 0, 1, 1, 1])
+    discrete = jnp.full((n_rows, 2, 2), 0.5)
+    return jnp.asarray(transition), state_ind, discrete
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "n_rows", [1, 7, 8, 9, 15, 16, 17, 31], ids=lambda n: f"{n}-rows"
+)
+def test_matches_lax_scan(n_rows, reverse):
+    """Same carry and stacked outputs as ``lax.scan`` at the same unroll."""
+    init, xs = _inputs(n_rows)
+    expected = jax.lax.scan(
+        _step, init, xs, reverse=reverse, unroll=core._HMM_SCAN_UNROLL
+    )
+    actual = core._scan_rows(_step, init, xs, reverse=reverse)
+
+    assert jax.tree.structure(actual) == jax.tree.structure(expected)
+    _assert_leaves_match(actual, expected)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_matches_lax_scan_in_64_bit_mode(reverse, x64):
+    """The carried start row has the default integer type in either mode."""
+    values = jnp.asarray(np.random.default_rng(0).normal(size=(17, N_BINS)))
+    assert values.dtype == jnp.float64
+
+    def step(total, row):
+        total = total + row.sum()
+        return total, row * total
+
+    expected = jax.lax.scan(
+        step, 0.0, values, reverse=reverse, unroll=core._HMM_SCAN_UNROLL
+    )
+    actual = core._scan_rows(step, 0.0, values, reverse=reverse)
+
+    _assert_leaves_match(actual, expected, rtol=1e-12)
+
+
+BLOCK = 2 * core._HMM_SCAN_UNROLL + 4
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "n_rows",
+    [1, BLOCK - 1, BLOCK, BLOCK + 9, 3 * BLOCK, 3 * BLOCK + 5],
+    ids=lambda n: f"{n}-rows",
+)
+def test_block_scan_matches_lax_scan(n_rows, reverse):
+    """Blocks of any size, each a ``lax.scan``, give the rows of one ``lax.scan``.
+
+    The block is not a multiple of the unroll, and the block scan sees no
+    more rows than a block at a time.
+    """
+    init, xs = _inputs(n_rows)
+    # As its callers give it: a carry of the types the block returns.
+    init = core._settled_carry(_step, init, xs)
+    seen = []
+
+    def scan_block(carry, block, unroll):
+        seen.append(block[0].shape[0])
+        return jax.lax.scan(_step, carry, block, reverse=reverse, unroll=unroll)
+
+    expected = jax.lax.scan(_step, init, xs, reverse=reverse)
+    actual = core._scan_blocks(scan_block, init, xs, block_rows=BLOCK, reverse=reverse)
+
+    assert jax.tree.structure(actual) == jax.tree.structure(expected)
+    _assert_leaves_match(actual, expected)
+    assert max(seen) <= BLOCK
+
+
+def _lagging_step(carry, row):
+    """A step whose carried total follows the state it is given, as the filter's does.
+
+    The row promotes the state, and the total is promoted by the incoming
+    state one step later; both per-row outputs are the incoming carry.
+    """
+    total, state = carry
+    return (total + state.sum(), 0.5 * state + row), (state, total)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
+def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
+    """Every carry leaf, and an output that returns the carry, takes the settled dtype.
+
+    A float32 state for float64 rows, and a total that starts as a Python
+    float: with no rows, fewer than one trip, whole trips, and leftover rows.
+    """
+    values = jnp.asarray(np.random.default_rng(0).normal(size=(n_rows, N_BINS)))
+    init = (0.0, jnp.ones(N_BINS, jnp.float32))
+
+    expected = jax.lax.scan(
+        _lagging_step,
+        (jnp.zeros(()), jnp.ones(N_BINS)),
+        values,
+        reverse=reverse,
+        unroll=core._HMM_SCAN_UNROLL,
+    )
+    actual = core._scan_rows(_lagging_step, init, values, reverse=reverse)
+
+    _assert_leaves_match(actual, expected, dtype=jnp.float64, rtol=1e-12)
+
+
+def _weak_total_step(total, row):
+    return total + 1.0, total + row
+
+
+def _weak_pair_step(carry, row):
+    return (carry[0] + 1.0, carry[0] + carry[1] + row), carry[1]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
+@pytest.mark.parametrize(
+    ("step", "init"),
+    [
+        pytest.param(_weak_total_step, lambda: 0.0, id="python float"),
+        pytest.param(
+            _weak_pair_step,
+            lambda: (jnp.add(0.0, 0.0), jnp.ones(N_BINS, jnp.float32)),
+            id="weakly typed array",
+        ),
+    ],
+)
+def test_weakly_typed_carries_keep_the_types_of_lax_scan(
+    step, init, n_rows, reverse, x64
+):
+    """A carry leaf that is a Python number or a weakly typed array stays weak,
+    as in ``lax.scan``: float32 rows then give float32 outputs, with no rows,
+    fewer than one trip, whole trips, and leftover rows."""
+    values = jnp.asarray(
+        np.random.default_rng(0).normal(size=(n_rows, N_BINS)), jnp.float32
+    )
+    expected = jax.lax.scan(step, init(), values, reverse=reverse)
+    actual = core._scan_rows(step, init(), values, reverse=reverse)
+
+    for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
+        assert (a.dtype, a.weak_type) == (e.dtype, e.weak_type)
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(e))
+
+
+@pytest.mark.parametrize("n_rows", [0, 1, 8, 9], ids=lambda n: f"{n}-rows")
+def test_promoted_evidence_is_rounded_only_to_its_final_dtype(n_rows, x64):
+    """Evidence that starts as a Python float is not rounded to float32 on its
+    way to float64: a float32 start whose float64 transition promotes the
+    carry keeps a start of -16777217, which float32 rounds by 1."""
+    operator = core._StationaryTransition(
+        jnp.eye(N_BINS, dtype=jnp.float64), jnp.zeros(N_BINS, jnp.int32), 1
+    )
+
+    def evidence(start):
+        (total, _), _ = core._filter_scan(
+            jnp.full(N_BINS, 1 / N_BINS, jnp.float32),
+            start,
+            jnp.zeros((n_rows, N_BINS), jnp.float32),
+            None,
+            operator,
+            keep_rows=False,
+        )
+        assert total.dtype == jnp.float64
+        return float(total)
+
+    # The rows add log normalizers of about 1e-8 (float32 1 / N_BINS).
+    assert abs(evidence(-16777217.0) - (-16777217.0 + evidence(0.0))) < 1e-6
+
+
+@pytest.mark.parametrize("likelihood_dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("n_rows", [1, 8, 9], ids=lambda n: f"{n}-rows")
+def test_filters_promote_a_float32_start_with_a_float64_transition(
+    n_rows, likelihood_dtype, x64
+):
+    """The filters return the promoted dtype with and without leftover rows.
+
+    Every result is checked: the evidence total is the carry leaf that takes
+    its dtype from the predicted row it is given.
+    """
+    rng = np.random.default_rng(0)
+    transition, state_ind, discrete = _promotion_model(rng, n_rows)
+    log_likelihoods = rng.normal(size=(n_rows, N_BINS)).astype(likelihood_dtype)
+    initial = np.full(N_BINS, 1 / N_BINS, np.float32)
+
+    def run(initial, log_likelihoods):
+        return (
+            core.filter(initial, transition, log_likelihoods),
+            core.filter_covariate_dependent(
+                initial, discrete, transition, state_ind, log_likelihoods
+            ),
+        )
+
+    mixed = run(jnp.asarray(initial), jnp.asarray(log_likelihoods))
+    expected = run(
+        jnp.asarray(initial, jnp.float64), jnp.asarray(log_likelihoods, jnp.float64)
+    )
+
+    # A float32 likelihood is shifted in float32 before it is promoted.
+    rtol = 1e-12 if likelihood_dtype is np.float64 else 1e-6
+    _assert_leaves_match(mixed, expected, dtype=jnp.float64, rtol=rtol)
+
+
+@pytest.mark.parametrize("n_rows", [1, 8, 9], ids=lambda n: f"{n}-rows")
+def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
+    """The smoothed rows take the promoted dtype with and without leftover rows."""
+    rng = np.random.default_rng(0)
+    transition, state_ind, discrete = _promotion_model(rng, n_rows)
+    filtered = rng.random((n_rows, N_BINS)).astype(np.float32)
+    filtered /= filtered.sum(axis=1, keepdims=True)
+    # Predictions of the rows' dtype, as a filter returns them; both runs get
+    # the same values.
+    stationary = [
+        np.asarray(rows, np.float32)
+        for rows in predicted_rows(core._StationaryTransition(transition), filtered)
+    ]
+    covariate = [
+        np.asarray(rows, np.float32)
+        for rows in predicted_rows(
+            core._CovariateTransition.create(transition, state_ind, 2),
+            filtered,
+            discrete,
+        )
+    ]
+
+    def run(dtype):
+        def given(predictions):
+            return dict(
+                zip(
+                    ("predicted_probs", "predicted_probs_next"),
+                    (jnp.asarray(rows, dtype) for rows in predictions),
+                    strict=True,
+                )
+            )
+
+        rows = jnp.asarray(filtered, dtype)
+        return (
+            core.smoother(transition, rows, **given(stationary)),
+            core.smoother_covariate_dependent(
+                discrete, transition, state_ind, rows, **given(covariate)
+            ),
+        )
+
+    mixed = run(jnp.float32)
+    wanted = run(jnp.float64)
+    _assert_leaves_match(mixed, wanted, dtype=jnp.float64, rtol=1e-12)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [9, 16, 17], ids=lambda n: f"{n}-rows")
+def test_inputs_of_different_lengths_are_refused(n_rows, reverse):
+    """A shorter input raises, as in ``lax.scan``, instead of reusing its rows."""
+    init, (values, weight, index) = _inputs(n_rows)
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        core._scan_rows(_step, init, (values, weight, index[:-1]), reverse=reverse)
+
+
+def test_jitted_covariate_filter_refuses_a_short_transition_series():
+    """Under ``jit`` the wrapper skips its shape checks; the scan must still refuse.
+
+    With one discrete transition fewer than likelihood rows, reading past the
+    end of the series would reuse its last row and return a wrong posterior.
+    """
+    n_time, n_states, bins_per_state = 9, 2, 3
+    n_bins = n_states * bins_per_state
+    state_ind = np.repeat(np.arange(n_states), bins_per_state)
+    continuous = np.full((n_bins, n_bins), 1 / n_bins, np.float32)
+    discrete = np.full((n_time - 1, n_states, n_states), 1 / n_states, np.float32)
+    log_likelihoods = np.zeros((n_time, n_bins), np.float32)
+    initial = np.full(n_bins, 1 / n_bins, np.float32)
+
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        jax.jit(core.filter_covariate_dependent)(
+            initial, discrete, continuous, state_ind, log_likelihoods
+        )
+
+
+def test_jitted_covariate_smoother_refuses_a_short_transition_series():
+    """Under ``jit`` the wrapper skips its shape checks; the scan must still refuse."""
+    n_time, n_states, bins_per_state = 2 * core._HMM_SCAN_UNROLL + 3, 2, 3
+    n_bins = n_states * bins_per_state
+    state_ind = np.repeat(np.arange(n_states), bins_per_state)
+    continuous = np.full((n_bins, n_bins), 1 / n_bins, np.float32)
+    discrete = np.full((n_time - 1, n_states, n_states), 1 / n_states, np.float32)
+    filtered = np.full((n_time, n_bins), 1 / n_bins, np.float32)
+
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        jax.jit(core.smoother_covariate_dependent)(
+            discrete,
+            continuous,
+            state_ind,
+            filtered,
+            predicted_probs=filtered,
+            predicted_probs_next=filtered[0],
+        )
+
+
+def _smooth_step(carry, row):
+    """A differentiable step with a carried total and two per-row outputs."""
+    total, state = carry
+    values, scale = row
+    state = jnp.tanh(state + values) * scale
+    return (total + state.sum(), state), (state, state.max())
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("n_rows", [9, 17, 31], ids=lambda n: f"{n}-rows")
+def test_reverse_mode_gradient_matches_lax_scan(n_rows, reverse):
+    """The leftover-row path is reverse-differentiable, like ``lax.scan``."""
+    rng = np.random.default_rng(0)
+    values = jnp.asarray(rng.normal(size=(n_rows, N_BINS)), jnp.float32)
+    scale = jnp.asarray(1 + rng.random(n_rows), jnp.float32)
+
+    def loss(scan, values, scale):
+        (total, state), (states, peaks) = scan(
+            _smooth_step, (0.0, jnp.zeros(N_BINS, jnp.float32)), (values, scale)
+        )
+        return total + state.sum() + (states**2).sum() + peaks.sum()
+
+    def lax_scan(step, init, xs):
+        return jax.lax.scan(
+            step, init, xs, reverse=reverse, unroll=core._HMM_SCAN_UNROLL
+        )
+
+    def scan_rows(step, init, xs):
+        return core._scan_rows(step, init, xs, reverse=reverse)
+
+    expected = jax.grad(lambda *args: loss(lax_scan, *args), argnums=(0, 1))(
+        values, scale
+    )
+    actual = jax.grad(lambda *args: loss(scan_rows, *args), argnums=(0, 1))(
+        values, scale
+    )
+    for a, e in zip(actual, expected, strict=True):
+        # Float32 sums of the same terms in another order: equal to rounding
+        # at the gradient's scale, not entry by entry.
+        scale_of_gradient = float(np.abs(np.asarray(e)).max())
+        np.testing.assert_allclose(
+            np.asarray(a), np.asarray(e), rtol=0, atol=1e-5 * scale_of_gradient
+        )
+
+
+@pytest.mark.parametrize("n_rows", [8, 17], ids=lambda n: f"{n}-rows")
+def test_filter_evidence_gradient_is_the_smoothed_posterior(n_rows):
+    """``d log Z / d ll[t, s] = p(s_t = s | y)`` on a row count with leftovers.
+
+    Reverse-mode differentiation through the whole filter, checked against
+    the smoother, which shares none of the differentiation machinery.
+    """
+    rng = np.random.default_rng(1)
+    n_bins = 6
+    transition = rng.random((n_bins, n_bins)).astype(np.float32)
+    transition /= transition.sum(axis=1, keepdims=True)
+    initial = jnp.full(n_bins, 1 / n_bins, jnp.float32)
+    log_likelihoods = jnp.asarray(rng.normal(size=(n_rows, n_bins)), jnp.float32)
+
+    gradient = jax.grad(lambda ll: core._filter_jit(initial, transition, ll)[0][0])(
+        log_likelihoods
+    )
+
+    (_, predicted_next), (filtered, predicted, _) = core._filter_jit(
+        initial, transition, log_likelihoods
+    )
+    smoothed = core._smoother_jit(
+        transition,
+        filtered,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
+    np.testing.assert_allclose(
+        np.asarray(gradient), np.asarray(smoothed), rtol=0, atol=1e-5
+    )
+
+
+def _filter_workspace(n_rows: int) -> int:
+    """Compiled workspace, in bytes, of the filter over ``n_rows`` rows."""
+    n_bins = 64
+    compiled = (
+        core._filter_jit.lower(
+            initial_distribution=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
+            transition_matrix=jax.ShapeDtypeStruct((n_bins, n_bins), jnp.float32),
+            log_likelihoods=jax.ShapeDtypeStruct((n_rows, n_bins), jnp.float32),
+        )
+        .compile()
+        .memory_analysis()
+    )
+    return int(compiled.temp_size_in_bytes)
+
+
+def _smoother_workspace(n_rows: int) -> int:
+    """Compiled workspace, in bytes, of the smoother over ``n_rows`` rows."""
+    n_bins = 64
+    compiled = (
+        core._smoother_jit.lower(
+            transition_matrix=jax.ShapeDtypeStruct((n_bins, n_bins), jnp.float32),
+            filtered_probs=jax.ShapeDtypeStruct((n_rows, n_bins), jnp.float32),
+            initial=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
+            ind=jax.ShapeDtypeStruct((n_rows,), jnp.int32),
+            n_time=n_rows,
+            predicted_probs=jax.ShapeDtypeStruct((n_rows, n_bins), jnp.float32),
+            predicted_probs_next=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
+        )
+        .compile()
+        .memory_analysis()
+    )
+    return int(compiled.temp_size_in_bytes)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("workspace", [_filter_workspace, _smoother_workspace])
+def test_leftover_rows_do_not_copy_the_outputs(workspace):
+    """A row count off a multiple of the unroll costs no posterior-sized copy.
+
+    ``lax.scan`` concatenates its leftover rows onto the stacked outputs: one
+    more (n_rows, n_state_bins) array of workspace per pass, two in the
+    smoother, whose two branches each hold one.
+    """
+    n_rows = 16_384
+    assert n_rows % core._HMM_SCAN_UNROLL == 0
+    posterior_bytes = n_rows * 64 * 4
+    extra = workspace(n_rows + 1) - workspace(n_rows)
+    assert extra < 0.25 * posterior_bytes, f"{extra / posterior_bytes:.2f} posteriors"

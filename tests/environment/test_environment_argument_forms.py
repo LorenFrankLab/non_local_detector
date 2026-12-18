@@ -17,8 +17,6 @@ from track_linearization import make_track_graph
 from non_local_detector.environment import _LEGACY_FITTED_ATTRIBUTES, Environment
 from non_local_detector.exceptions import ValidationError
 
-pytestmark = pytest.mark.unit
-
 # Two 10 cm edges at a right angle, 2 cm bins.
 NODE_POSITIONS = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]
 EDGES = [(0, 1), (1, 2)]
