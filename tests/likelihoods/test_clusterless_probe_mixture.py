@@ -2426,15 +2426,17 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
 ):
     """The tiles of a shank split the electrode's mark components by their
     spikes, so their initial fits have different component counts. On an
-    accelerator every tile's fit is compiled for the electrode's count, so
-    tiles with the same number of contacts share one compiled fit, and the
-    merged initial mixture changes only by rounding."""
+    accelerator every tile's fit is compiled for the electrode's count, and
+    for its contact count rounded up to a power of two, so tiles whose
+    contact counts round up alike share one compiled fit, and the merged
+    initial mixture changes only by rounding."""
     import jax
 
     from non_local_detector.likelihoods import clusterless_mark_glm
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _initialize_probe_mixture,
     )
+    from non_local_detector.likelihoods.common.padding import padded_repair_count
 
     variational_fit = clusterless_mark_glm._fit_variational_mixture
     fits = []
@@ -2478,17 +2480,19 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     variational_fit.clear_cache()
     shared_count, shared_count_fits = initial_mixture()
     assert shared_count_fits == [
-        (n_contacts, fitted, 6) for n_contacts, fitted, _ in own_count_fits
+        (padded_repair_count(n_contacts), fitted, 6)
+        for n_contacts, fitted, _ in own_count_fits
     ]
-    assert variational_fit._cache_size() == len(tile_sizes)
+    shared_sizes = {padded_repair_count(n_contacts) for n_contacts in tile_sizes}
+    assert variational_fit._cache_size() == len(shared_sizes)
 
     np.testing.assert_array_equal(
         shared_count.support_indices, own_count.support_indices
     )
     np.testing.assert_array_equal(shared_count.support_mask, own_count.support_mask)
     # Measured max|diff| on a CPU: 6e-17 (weights), 7e-15 (means up to 105),
-    # 2e-13 (variances up to 10); on an A100 6e-17, 1e-14 and 6e-14. The
-    # noise variances and background means are equal.
+    # 1e-13 (variances up to 10); on an A100 0, 0 and 5e-14. The noise
+    # variances and background means are equal.
     for name, atol in (
         ("weights", 1e-12),
         ("means", 1e-9),
@@ -2506,7 +2510,7 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     # A factor's direction is arbitrary where the component's variances equal
     # the noise's (on an A100 one component's factors differ), so the factors
     # are compared through the component densities they give at the marks.
-    # Measured max relative difference: 4e-15 on a CPU, 3e-15 on an A100.
+    # Measured max relative difference: 2e-15 on a CPU, 1e-15 on an A100.
     np.testing.assert_allclose(
         shared_count.log_component_density(marks),
         own_count.log_component_density(marks),

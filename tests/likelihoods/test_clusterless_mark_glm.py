@@ -590,6 +590,98 @@ def test_accelerator_fits_of_different_component_counts_share_one_compiled_fit(
     assert variational_fit._cache_size() == 1
 
 
+@pytest.mark.parametrize(
+    ("backend", "expected_width"),
+    [
+        ("gpu", 8),
+        # The CPU does not share spike counts, so a shared feature count
+        # would save no compile there.
+        ("cpu", 4),
+    ],
+)
+def test_feature_count_is_shared_only_on_an_accelerator(
+    monkeypatch, backend, expected_width
+):
+    """The compiled fit depends on the mark width, so electrodes with a few
+    features fewer share it only if their marks are padded to one width."""
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    calls = _capture_variational_fits(monkeypatch)
+    marks, weights = _three_cluster_marks(seed=9)
+    mixture = fit_mark_mixture(marks, weights, n_components=3, shared_n_features=8)
+    ((args, _, fit),) = calls
+    assert args[0].shape[1] == expected_width
+    assert args[3].shape == (expected_width, expected_width)
+    assert int(args[8]) == 4
+    assert fit.mixture.means.shape[1] == expected_width
+    # The mixture is over the marks' own features.
+    assert mixture.means.shape[1] == 4
+    assert mixture.precisions_cholesky.shape[1:] == (4, 4)
+
+
+def test_padding_features_changes_a_variational_fit_only_by_rounding(
+    accelerator_backend, monkeypatch
+):
+    """Zero padding features, with an identity prior covariance, change no
+    fitted feature's parameters beyond rounding: the terms that count the
+    features count only the fitted ones. Counting the padding features
+    instead changes the responsibilities through the degrees of freedom,
+    which grow with each component's mass, so the fit would differ."""
+    calls = _capture_variational_fits(monkeypatch)
+    rng = np.random.default_rng(12)
+    n_features = 3
+    marks = np.concatenate(
+        [
+            center + MARK_STD * rng.standard_normal((300, n_features))
+            for center in (0.0, 30.0, -20.0, 45.0)
+        ]
+    )
+    weights = rng.uniform(0.5, 1.5, len(marks))
+    own_width = fit_mark_mixture(marks, weights, n_components=8)
+    padded = fit_mark_mixture(marks, weights, n_components=8, shared_n_features=8)
+    (_, _, own_fit), (padded_args, padded_kwargs, padded_fit) = calls
+    assert padded_args[0].shape[1] == 8
+    assert int(padded_fit.n_iter) == int(own_fit.n_iter)
+    assert padded.n_components == own_width.n_components
+    # Measured max|diff| on a CPU: 1e-15 (weights), 3e-14 (means up to 45),
+    # 7e-15 (precision factors), 2e-11 (bound, a sum over 1,200 spikes); on
+    # an A100 0, 7e-15, 1e-14 and 4e-12.
+    np.testing.assert_allclose(padded.weights, own_width.weights, rtol=1e-9)
+    np.testing.assert_allclose(padded.means, own_width.means, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(
+        padded.precisions_cholesky,
+        own_width.precisions_cholesky,
+        rtol=1e-8,
+        atol=1e-10,
+    )
+    np.testing.assert_allclose(
+        float(padded_fit.lower_bound), float(own_fit.lower_bound), rtol=1e-12
+    )
+
+    # The same padded marks with every feature counted fit another mixture.
+    with clusterless_mark_glm._float64_context():
+        counted = clusterless_mark_glm._fit_variational_mixture(
+            *padded_args[:8], jnp.asarray(8, dtype=jnp.int32), **padded_kwargs
+        )
+    assert not np.allclose(
+        np.asarray(counted.weights), np.asarray(padded_fit.weights), rtol=1e-6
+    )
+
+
+def test_accelerator_fits_of_different_feature_counts_share_one_compiled_fit(
+    accelerator_backend,
+):
+    """Tetrodes with a dead channel (three features) and four share one
+    compiled fit when padded to one width."""
+    variational_fit = clusterless_mark_glm._fit_variational_mixture
+    variational_fit.clear_cache()
+    marks, weights = _three_cluster_marks(seed=13)
+    for n_features in (3, 4):
+        fit_mark_mixture(
+            marks[:, :n_features], weights, n_components=3, shared_n_features=4
+        )
+    assert variational_fit._cache_size() == 1
+
+
 @pytest.mark.filterwarnings("ignore:The mark mixture fit did not converge")
 def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
     """Convergence uses the variational bound of the weighted spikes: with integer
@@ -604,6 +696,7 @@ def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
     fit_mark_mixture(marks, copies, n_components=4, max_iter=20)
     ((args, _, fit),) = calls
     centred = np.asarray(args[0])[: len(marks)]
+    n_features = args[8]
     all_fitted = jnp.ones(4, dtype=bool)
     with clusterless_mark_glm._float64_context():
 
@@ -616,11 +709,15 @@ def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
                 axis=1,
             )
             log_resp = clusterless_mark_glm._variational_log_resp(
-                jnp.asarray(points), jnp.asarray(products), fit.mixture, all_fitted
+                jnp.asarray(points),
+                jnp.asarray(products),
+                fit.mixture,
+                all_fitted,
+                n_features,
             )
             return float(
                 clusterless_mark_glm._variational_lower_bound(
-                    log_resp, jnp.asarray(weights), fit.mixture, all_fitted
+                    log_resp, jnp.asarray(weights), fit.mixture, all_fitted, n_features
                 )
             )
 

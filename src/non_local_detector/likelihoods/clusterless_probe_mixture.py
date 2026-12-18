@@ -990,6 +990,8 @@ def _initialize_probe_mixture(
             tol=mark_tol,
             random_state=mark_random_state,
             shared_n_components=n_mark_components,
+            # Electrodes with a few channels fewer share the compiled fit.
+            shared_n_features=padded_repair_count(n_channels),
         )
         peaks = np.argmax(np.abs(base_mixture.means - init_bg[None, :]), axis=1).astype(
             np.int32
@@ -1071,6 +1073,8 @@ def _initialize_probe_mixture(
             random_state=mark_random_state + tile_idx,
             # The tiles' budgets differ, and change with the fitted spikes.
             shared_n_components=n_mark_components,
+            # So do their supports' widths, at the shank's edges.
+            shared_n_features=padded_repair_count(len(support_ch)),
         )
         # Map tile-support index -> channel index, and look up permanent S_k.
         support_lookup = {int(ch): pos for pos, ch in enumerate(support_ch)}
