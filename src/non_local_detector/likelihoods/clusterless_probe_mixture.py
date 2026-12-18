@@ -1933,9 +1933,13 @@ class _BatchParameters(NamedTuple):
     (``is_component`` False) with a mean of 0 and the identity covariance,
     which score no spike and so never gain mass.
 
-    Mixtures on local supports may also have fewer channels than the batch.
-    Their padding channels (``is_channel`` False) have a noise variance of 1
-    and are on no support, so they change no density.
+    Mixtures may also have fewer channels than the batch. Their padding
+    channels (``is_channel`` False) have a noise variance of 1 and a mark of
+    0, and are on no support, so they change no density. A mixture whose
+    components span every channel spans the batch's channels in its
+    support slots (``_batch_widths``), padding included: the padding slots
+    are False in ``support_mask``, its mean and basis are zero on them, and
+    its basis columns past its own channels have variance 1.
     """
 
     means: jax.Array  # (n_electrodes, n_components, local_width)
@@ -1947,9 +1951,7 @@ class _BatchParameters(NamedTuple):
     background_mean: jax.Array  # (n_electrodes, n_channels)
     log_det_whitener: jax.Array  # (n_electrodes,)
     is_component: jax.Array  # (n_electrodes, n_components) bool, False on padding
-    # (n_electrodes, n_channels) bool, False on padding; None for mixtures
-    # whose components span every channel, which have none
-    is_channel: jax.Array | None
+    is_channel: jax.Array  # (n_electrodes, n_channels) bool, False on padding
 
 
 def _batch_parameters(
@@ -1973,8 +1975,8 @@ def _batch_parameters(
     -------
     parameters : _BatchParameters
     """
-    local_width = mixtures[0].local_width
-    rank = mixtures[0].basis_rank
+    local_width, rank = _batch_widths(mixtures[0], n_channels)
+    components = [_component_arrays(m, local_width, rank) for m in mixtures]
     padding = {
         "means": np.zeros(local_width),
         "basis": np.eye(local_width, rank),
@@ -1988,14 +1990,14 @@ def _batch_parameters(
             [
                 np.concatenate(
                     [
-                        getattr(m, name),
+                        arrays[name],
                         np.broadcast_to(
                             padding[name],
                             (n_components - m.n_components, *padding[name].shape),
                         ),
                     ]
                 )
-                for m in mixtures
+                for m, arrays in zip(mixtures, components, strict=True)
             ]
         )
 
@@ -2029,15 +2031,67 @@ def _batch_parameters(
             np.arange(n_components)[None, :]
             < np.array([m.n_components for m in mixtures])[:, None]
         ),
-        is_channel=(
-            None
-            if mixtures[0].all_full_support
-            else jnp.asarray(
-                np.arange(n_channels)[None, :]
-                < np.array([m.n_channels for m in mixtures])[:, None]
-            )
+        is_channel=jnp.asarray(
+            np.arange(n_channels)[None, :]
+            < np.array([m.n_channels for m in mixtures])[:, None]
         ),
     )
+
+
+def _batch_widths(mixture: ProbeMarkMixture, n_channels: int) -> tuple[int, int]:
+    """Return the support slots and basis columns of a mixture in a batch of ``n_channels``.
+
+    A mixture whose components span every channel spans the batch's
+    channels, so mixtures with different channel counts share a batch's
+    shapes; so does its basis rank if it is of full rank on its channels.
+    A mixture on local supports keeps its own.
+
+    Returns
+    -------
+    local_width, rank : int
+    """
+    if not mixture.all_full_support:
+        return mixture.local_width, mixture.basis_rank
+    if mixture.basis_rank == mixture.local_width:
+        return n_channels, n_channels
+    return n_channels, mixture.basis_rank
+
+
+def _component_arrays(
+    mixture: ProbeMarkMixture, local_width: int, rank: int
+) -> dict[str, np.ndarray]:
+    """Return a mixture's per-component arrays with ``local_width`` slots and ``rank`` columns.
+
+    Slots past the mixture's own are padding (False in ``support_mask``) on
+    the channels past its own, with zero means and bases; columns past its
+    own are zero with variance 1. As on a local support's padding slots,
+    the bases and the marks' deviations are zero there, so they change no
+    density.
+
+    Returns
+    -------
+    arrays : dict of np.ndarray
+        ``means``, ``basis``, ``basis_variances``, ``support_indices`` and
+        ``support_mask``, each with its leading axis over the components.
+    """
+    n_comp, c_loc = mixture.support_indices.shape
+    extra = local_width - c_loc
+    extra_rank = rank - mixture.basis_rank
+    return {
+        "means": np.pad(mixture.means, ((0, 0), (0, extra))),
+        "basis": np.pad(mixture.basis, ((0, 0), (0, extra), (0, extra_rank))),
+        "basis_variances": np.pad(
+            mixture.basis_variances, ((0, 0), (0, extra_rank)), constant_values=1.0
+        ),
+        "support_indices": np.concatenate(
+            [
+                mixture.support_indices,
+                np.broadcast_to(np.arange(c_loc, local_width), (n_comp, extra)),
+            ],
+            axis=1,
+        ),
+        "support_mask": np.pad(mixture.support_mask, ((0, 0), (0, extra))),
+    }
 
 
 @jax.jit
@@ -2569,11 +2623,13 @@ def _support_block_moments(
     return first, scatter
 
 
-@jax.jit
+@partial(jax.jit, static_argnames=("all_full_support",))
 def _device_m_step_batch(
     sums: Sequence[tuple[jax.Array, jax.Array, jax.Array]],
     parameters: _BatchParameters,
     variance_floor: jax.Array,
+    *,
+    all_full_support: bool,
 ) -> tuple[_BatchParameters, jax.Array, jax.Array]:
     """Full-covariance mark M-step of a batch's electrodes, on the device.
 
@@ -2605,6 +2661,8 @@ def _device_m_step_batch(
         The current float64 mixtures.
     variance_floor : jax.Array, shape (n_electrodes,)
         float64 smallest covariance eigenvalue of each electrode.
+    all_full_support : bool
+        Whether the components span every channel of their electrodes.
 
     Returns
     -------
@@ -2660,11 +2718,11 @@ def _device_m_step_batch(
         basis=jnp.where(keep[..., None], parameters.basis, basis),
         basis_variances=jnp.where(keep, parameters.basis_variances, basis_variances),
         background_mean=background_mean,
-        # A batch has no channel mask exactly when its components span every
-        # channel, where the host sets the noise variance to 1.
+        # Where the components span every channel the host sets the noise
+        # variance to 1.
         noise_variance=(
             jnp.ones_like(parameters.noise_variance)
-            if parameters.is_channel is None
+            if all_full_support
             else parameters.noise_variance
         ),
     )
@@ -2855,16 +2913,19 @@ def _mark_moments_from_sums(
         float64 share-weighted responsibility mass of each component.
     first : np.ndarray, shape (n_padded_components, n_padded_channels)
         float64 share-weighted sums of the marks, over all channels.
-    scatter : np.ndarray, shape (n_padded_components, c_loc, c_loc)
-        As ``_support_block_moments`` returns it.
+    scatter : np.ndarray, shape (n_padded_components, padded_width, padded_width)
+        As ``_support_block_moments`` returns it, its support slots past the
+        mixture's own padding (``_batch_widths``).
 
     Returns
     -------
     moments : _MarkMoments
     """
     n_comp = previous.n_components
+    width = previous.local_width
     comp_mass = np.asarray(mass[:n_comp], dtype=np.float64)
     first = np.asarray(first[:n_comp, : previous.n_channels], dtype=np.float64)
+    scatter = scatter[:n_comp, :width, :width]
     if previous.all_full_support:
         bg_mean = previous.background_mean.copy()
     else:
@@ -3812,17 +3873,20 @@ def _host_mixture(
     Returns
     -------
     mixture : ProbeMarkMixture
-        Without the batch's padding components.
+        Without the batch's padding components, channels, support slots and
+        basis columns.
     """
     k = template.n_components
     n_channels = template.n_channels
+    width = template.local_width
+    rank = template.basis_rank
     weights = np.maximum(np.asarray(mass[position, :k], np.float64), 1e-12)
     return dataclasses.replace(
         template,
         weights=weights / weights.sum(),
-        means=np.asarray(parameters.means[position, :k]),
-        basis=np.asarray(parameters.basis[position, :k]),
-        basis_variances=np.asarray(parameters.basis_variances[position, :k]),
+        means=np.asarray(parameters.means[position, :k, :width]),
+        basis=np.asarray(parameters.basis[position, :k, :width, :rank]),
+        basis_variances=np.asarray(parameters.basis_variances[position, :k, :rank]),
         noise_variance=np.asarray(parameters.noise_variance[position, :n_channels]),
         background_mean=np.asarray(parameters.background_mean[position, :n_channels]),
     )
@@ -3882,17 +3946,12 @@ class _DeviceMixtures(NamedTuple):
 def _shared_channel_count(mixture: ProbeMarkMixture) -> int:
     """Channel-count bucket of a mixture: its own count rounded up to a power of two.
 
-    Mixtures on local supports in one bucket share a batch
-    (``_batch_signature``), which is padded only to its widest mixture to
-    save device memory (``_EMRun._start_batches``). The position-free
-    responsibilities run one electrode at a time and have no batch, so
-    they pad to the bucket itself, at most half of it padding. A mixture
-    whose components span every channel keeps its own count:
-    ``_batch_parameters`` gives it no channel mask, so every channel of its
-    batch is its own.
+    Mixtures in one bucket share a batch (``_batch_signature``), which is
+    padded only to its widest mixture to save device memory
+    (``_EMRun._start_batches``). The position-free responsibilities run
+    one electrode at a time and have no batch, so they pad to the bucket
+    itself, at most half of it padding.
     """
-    if mixture.all_full_support:
-        return mixture.n_channels
     return padded_repair_count(mixture.n_channels)
 
 
@@ -3900,15 +3959,17 @@ def _batch_signature(mixture: ProbeMarkMixture) -> tuple[Any, ...]:
     """Mixtures with equal signatures share one batch, and so compiled calls.
 
     Their component counts are padded to one of a few sizes
-    (``padded_tile_count``). On local supports their channel counts may
-    differ within a power of two (``_shared_channel_count``): the batch has
-    the channels of its widest mixture (``_ElectrodeBatch.n_channels``).
+    (``padded_tile_count``), and their channel counts may differ within a
+    power of two (``_shared_channel_count``): the batch has the channels of
+    its widest mixture (``_ElectrodeBatch.n_channels``). Mixtures whose
+    components span every channel then span the batch's channels, with
+    padding slots on the channels past their own (``_batch_widths``).
     """
+    n_channels = _shared_channel_count(mixture)
     return (
         padded_tile_count(mixture.n_components),
-        _shared_channel_count(mixture),
-        mixture.local_width,
-        mixture.basis_rank,
+        n_channels,
+        *_batch_widths(mixture, n_channels),
         mixture.all_full_support,
         mixture.tail_df,
     )
@@ -4912,6 +4973,7 @@ class _EMRun:
                         ],
                         batch_parameters,
                         cast(jax.Array, batch.variance_floor),
+                        all_full_support=batch.all_full_support,
                     )
                 updated.append(values)
                 masses.append(mass)
