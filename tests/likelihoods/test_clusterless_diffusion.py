@@ -1225,6 +1225,19 @@ def test_validation_fit():
     )
 
 
+def test_numpy_integer_memory_budget_fits_like_python_int():
+    """A NumPy integer memory budget passes validation, so the fit accepts it
+    and gives the same model as the same budget as a Python int."""
+    s = _sim(n_elec=1)
+    expected = _fit(s, memory_budget=16384)
+    model = _fit(s, memory_budget=np.int64(16384))
+    np.testing.assert_array_equal(
+        model["summed_ground_process_intensity"],
+        expected["summed_ground_process_intensity"],
+    )
+    assert type(model["memory_budget"]) is int
+
+
 def test_validation_predict():
     """Every predict-time input contract raises (DataError for non-finite time
     edges, ValidationError otherwise), and a non-finite feature on an

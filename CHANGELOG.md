@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Clusterless diffusion: fit settings and model checking
+
+- **Fixed:** `fit_clusterless_diffusion_encoding_model` accepts a NumPy integer `memory_budget`. It passed validation and then raised `AttributeError` while sizing tiles; it now gives the same model as the same budget as a Python `int` (#269).
+
 ### Filtering: fewer device kernels per time bin
 
 - **Changed:** `filter`, `filter_covariate_dependent`, `chunked_filter_smoother`, `chunked_filter_smoother_covariate_dependent` and the checkpointed fit and predict (and so the models' `fit` and `predict`) condition each time bin on its likelihood shifted by that time bin's largest log likelihood, and take those maxima 256 time bins at a time outside the loop over time bins. The previous step took two maxima per time bin inside the loop; on a GPU each is a kernel launch, and a filter step's time is mostly launches. This holds with dense and structured transitions alike.
