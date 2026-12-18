@@ -2597,6 +2597,7 @@ def _support_sums_from_responsibilities(
             mask,
             mass,
             filled,
+            all_full_support=mixture.all_full_support,
         )
 
     with _float64_context():
@@ -2617,6 +2618,212 @@ def _support_sums_from_responsibilities(
             )
         )
     return mass, first, scatter
+
+
+def _scatter_test_mixture(rng, support_indices, support_mask):
+    """A Gaussian mixture on the given supports (only its supports matter)."""
+    n_comp, c_loc = support_indices.shape
+    n_ch = int(support_indices.max()) + 1
+    return ProbeMarkMixture(
+        weights=np.full(n_comp, 1.0 / n_comp),
+        means=np.zeros((n_comp, c_loc)),
+        basis=np.tile(np.eye(c_loc), (n_comp, 1, 1)) * support_mask[:, :, None],
+        basis_variances=np.ones((n_comp, c_loc)),
+        support_indices=support_indices.astype(np.int32),
+        support_mask=support_mask,
+        noise_variance=np.ones(n_ch),
+        background_mean=np.zeros(n_ch),
+        noise_whitener=np.eye(n_ch),
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=support_indices[:, 0].astype(np.int32),
+    )
+
+
+def _two_pass_reference(marks, gamma, mixture, width):
+    """NumPy float64 sums of ``_support_block_moments``, scatter by two passes.
+
+    Each component's weighted scatter on its support about its own weighted
+    mean, ``sum_i gamma_ik (y_iS - mu_kS)(y_iS - mu_kS)^T``, with ``width``
+    support slots (zero past the mixture's own and on its padding slots).
+    Also returns each component's weighted second moment about the spikes'
+    weighted mean on its support (the one-pass form's error scale) and about
+    its own mean (the two-pass form's), shape (n_components,).
+    """
+    mass = gamma.sum(axis=0)
+    first = gamma.T @ marks
+    pivot = first.sum(axis=0) / mass.sum()
+    n_comp = mixture.n_components
+    scatter = np.zeros((n_comp, width, width))
+    about_pivot = np.zeros(n_comp)
+    about_mean = np.zeros(n_comp)
+    for k in range(n_comp):
+        mask = mixture.support_mask[k]
+        channels = mixture.support_indices[k]
+        deviation = (marks[:, channels] - first[k, channels] / mass[k]) * mask
+        c_loc = len(channels)
+        scatter[k, :c_loc, :c_loc] = (gamma[:, k : k + 1] * deviation).T @ deviation
+        about_mean[k] = gamma[:, k] @ np.sum(deviation**2, axis=1)
+        about_pivot[k] = gamma[:, k] @ np.sum(
+            ((marks[:, channels] - pivot[channels]) * mask) ** 2, axis=1
+        )
+    return mass, first, scatter, about_pivot, about_mean
+
+
+def _scatter_inputs(rng, n_spikes, centers, spread, n_comp):
+    """Marks around ``centers`` and float32 responsibilities of ``n_comp``
+    components, shared with a background; a seventh of the spikes have a
+    zero right share and a ninth both shares zero."""
+    labels = rng.integers(len(centers), size=n_spikes)
+    marks = centers[labels] + spread * rng.normal(size=(n_spikes, centers.shape[1]))
+    resp_left, resp_right = (
+        (rng.dirichlet(np.ones(n_comp + 1), size=n_spikes)[:, :n_comp]).astype(
+            np.float32
+        )
+        for _ in range(2)
+    )
+    left_share = rng.uniform(0.0, 1.0, n_spikes)
+    right_share = rng.uniform(0.0, 1.0, n_spikes)
+    right_share[::7] = 0.0
+    left_share[::9] = 0.0
+    right_share[::9] = 0.0
+    gamma = left_share[:, None] * resp_left.astype(np.float64) + right_share[
+        :, None
+    ] * resp_right.astype(np.float64)
+    return marks, left_share, right_share, resp_left, resp_right, gamma
+
+
+@pytest.mark.parametrize(
+    ("supports", "n_spikes", "block", "n_channels"),
+    [
+        pytest.param("full", 700, 128, None, id="full support, ragged blocks"),
+        pytest.param("full", 700, 128, 8, id="full support, permuted, padded channels"),
+        pytest.param("local", 700, 128, None, id="local supports, ragged blocks"),
+        pytest.param("local", 13, 4, None, id="local supports, blocks of 4 spikes"),
+    ],
+)
+def test_support_block_moments_match_a_two_pass_reference(
+    supports, n_spikes, block, n_channels
+):
+    """``_support_block_moments``'s float64 sums are a NumPy two-pass
+    computation's of the same share-weighted float32 responsibilities:
+    full-support components in one pass about the spikes' weighted mean
+    (in their own support order, also padded to more channels), components
+    on local supports (one with a padding slot) in two passes. The spikes
+    fill blocks raggedly (the last filled one partly, then empty blocks up
+    to a power of two), some have zero shares, and the padding components
+    get no mass. The first moments agree to float64 rounding; each
+    component's scatter entries to 1e-12 of its weighted second moment on
+    its support about the spikes' weighted mean (one pass) or its own mean
+    (two passes), the scale of the rounding of each form."""
+    rng = np.random.default_rng(5)
+    n_ch, n_comp = 6, 4
+    if supports == "local":
+        support_indices = np.array([[0, 1, 2], [2, 3, 4], [4, 5, 0], [1, 2, 3]])
+        support_mask = np.array(
+            [[True] * 3, [True] * 3, [True, True, False], [True] * 3]
+        )
+    else:
+        support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
+        support_mask = np.ones((n_comp, n_ch), dtype=bool)
+    mixture = _scatter_test_mixture(rng, support_indices, support_mask)
+    assert mixture.all_full_support == (supports == "full")
+    centers = rng.normal(300.0, 20.0, (n_comp, n_ch))
+    marks, left_share, right_share, resp_left, resp_right, gamma = _scatter_inputs(
+        rng, n_spikes, centers, 3.0, n_comp
+    )
+
+    mass, first, scatter = _support_sums_from_responsibilities(
+        marks,
+        left_share,
+        right_share,
+        resp_left,
+        resp_right,
+        mixture,
+        n_components=6,
+        block=block,
+        n_channels=n_channels,
+    )
+
+    width = scatter.shape[1]
+    _, first_ref, scatter_ref, about_pivot, about_mean = _two_pass_reference(
+        marks, gamma, mixture, width
+    )
+    scale = about_pivot if supports == "full" else about_mean
+    np.testing.assert_allclose(mass[:n_comp], gamma.sum(axis=0), rtol=1e-13)
+    np.testing.assert_array_equal(mass[n_comp:], 0.0)
+    np.testing.assert_allclose(first[:n_comp, :n_ch], first_ref, rtol=1e-13)
+    np.testing.assert_array_equal(first[n_comp:], 0.0)
+    np.testing.assert_array_equal(first[:, n_ch:], 0.0)
+    for k in range(n_comp):
+        np.testing.assert_allclose(
+            scatter[k], scatter_ref[k], rtol=0, atol=1e-12 * scale[k], err_msg=str(k)
+        )
+    np.testing.assert_array_equal(scatter[n_comp:], 0.0)
+    # Padding slots, the local one and those past the mixture's channels.
+    np.testing.assert_array_equal(
+        scatter[:n_comp][
+            ~np.pad(support_mask, ((0, 0), (0, width - support_mask.shape[1])))
+        ],
+        0.0,
+    )
+
+
+def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
+    """The full-support one-pass scatter cancels digits for a component far
+    from the spikes' weighted mean relative to its own spread: about
+    ``eps * |mu_k - pivot|**2`` per spike's weight, as the host M-step's
+    one-pass moments (``_weighted_full_support_moments``), which it equals
+    to that scale. Here a tight component (SD 1e-3, 10 spikes) lies 1e3
+    from the other 1,990, so its scatter keeps only a few digits, yet within
+    1e-12 of its second moment about the pivot, and the component near the
+    pivot keeps its own scatter to 1e-12."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _weighted_full_support_moments,
+    )
+
+    rng = np.random.default_rng(8)
+    n_ch, n_comp, n_spikes = 4, 2, 2000
+    support_indices = np.tile(np.arange(n_ch), (n_comp, 1))
+    mixture = _scatter_test_mixture(
+        rng, support_indices, np.ones((n_comp, n_ch), dtype=bool)
+    )
+    n_far = 10
+    near = rng.normal(size=(n_spikes - n_far, n_ch))
+    far = 1e3 + 1e-3 * rng.normal(size=(n_far, n_ch))
+    marks = np.concatenate([near, far])
+    resp = np.zeros((n_spikes, n_comp), dtype=np.float32)
+    resp[:-n_far, 0] = 1.0
+    resp[-n_far:, 1] = 1.0
+    left_share = rng.uniform(0.2, 1.0, n_spikes)
+    right_share = np.zeros(n_spikes)
+    gamma = left_share[:, None] * resp
+
+    mass, _first, scatter = _support_sums_from_responsibilities(
+        marks, left_share, right_share, resp, resp, mixture, n_components=2, block=256
+    )
+
+    _, _, scatter_ref, about_pivot, about_mean = _two_pass_reference(
+        marks, gamma, mixture, n_ch
+    )
+    # The far component's second moment about the pivot exceeds its scatter
+    # about its own mean by about 1e12.
+    assert about_pivot[1] > 1e11 * about_mean[1]
+    for k in range(n_comp):
+        np.testing.assert_allclose(
+            scatter[k], scatter_ref[k], rtol=0, atol=1e-12 * about_pivot[k]
+        )
+    np.testing.assert_allclose(
+        scatter[0], scatter_ref[0], rtol=0, atol=1e-12 * about_mean[0]
+    )
+    _, host_covariances = _weighted_full_support_moments(marks, gamma, mass)
+    for k in range(n_comp):
+        np.testing.assert_allclose(
+            scatter[k],
+            mass[k] * host_covariances[k],
+            rtol=0,
+            atol=1e-12 * about_pivot[k],
+        )
 
 
 def _assert_mixtures_match(actual, expected, *, of_largest=0.0):
