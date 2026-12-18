@@ -1513,6 +1513,16 @@ def _filter_scan(
     Under ``vmap`` the ``lax.cond`` that chooses the rerun becomes a select,
     so both steps run for every block.
 
+    The shifted step rounds each row's log likelihoods at the scale of the
+    row's largest one, reachable or not, where :func:`_condition_on` shifts
+    by the largest among bins the prediction reaches. Where an unreachable
+    bin holds that maximum, two reachable log likelihoods that differ by
+    less than the rounding at that scale (about ``eps`` times the gap to
+    it) become equal. The loss is at most one rounding step per row, but
+    rows that repeat it exactly add it up: with 2**18 identical rows whose
+    reachable log likelihoods differ by one float32 step, the evidence
+    between them is lost and the most probable bin can change.
+
     In a working dtype narrower than float32 (float16, bfloat16; the
     likelihood's and the prediction's dtypes promoted together) every row
     takes the guarded step, as in :func:`_condition_on`. There the floor
