@@ -1298,3 +1298,49 @@ def test_public_smoothers_accept_the_filters_bfloat16_rows(covariate):
             smooth(filtered, **keywords)
         message = str(caught.value)
         assert f"Got: minimum entry -0.5 at {got}" in message, message
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+def test_public_smoothers_accept_a_large_finite_next_prediction(name):
+    """The next prediction's sum is taken in float64: large finite float32
+    entries, whose float32 sum overflows, are not reported as non-finite."""
+    large = np.full(N_BINS, 3e38, np.float32)
+    assert large.sum(dtype=np.float64) > np.finfo(np.float32).max
+    smoothed = _smooth(
+        name, predicted_probs_next=large, ind=np.arange(N_TIME), n_time=N_TIME + 3
+    )
+    assert np.all(np.isfinite(smoothed))
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+@pytest.mark.parametrize(
+    ("keyword", "value", "expected", "hint"),
+    [
+        (
+            "predicted_probs_next",
+            np.array([0.6, 0.5, -0.1], np.float32),
+            "Expected: nonnegative, finite entries\n",
+            "filter(...)[0][1]",
+        ),
+        (
+            "predicted_probs",
+            np.full((N_TIME, N_BINS), -1.0, np.float32),
+            (
+                "Expected: nonnegative, finite entries, positive wherever the "
+                "filtered row is"
+            ),
+            "filter(...)[1][1]",
+        ),
+    ],
+    ids=["next", "rows"],
+)
+def test_public_smoothers_describe_each_prediction(
+    name, keyword, value, expected, hint
+):
+    """Each prediction's message names its own contract and source: only the
+    predicted rows have filtered rows to be positive with."""
+    with pytest.raises(ValidationError) as caught:
+        _smooth(name, **{keyword: value})
+    message = str(caught.value)
+    assert expected in message, message
+    assert hint in message.split("Hint:")[1], message

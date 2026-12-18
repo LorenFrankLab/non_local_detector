@@ -3274,20 +3274,26 @@ def _check_prediction(
         )
     if filtered_probs is None:
         values = np.asarray(prediction)
-        got = _bad_entries(values, values.sum(), lambda where: f"state bin {where[0]}")
+        got = _bad_entries(
+            values,
+            values.sum(dtype=np.float64),
+            lambda where: f"state bin {where[0]}",
+        )
+        expected = "nonnegative, finite entries"
+        hint = (
+            "Pass the filter's prediction of the row after the last: "
+            "filter(...)[0][1] after the recording's last row, or the first "
+            "predicted row of the following rows."
+        )
     else:
         got = _predicted_rows_fault(prediction, filtered_probs)
-    if got is not None:
-        raise ValidationError(
-            msg,
-            expected="nonnegative, finite entries, positive wherever the "
-            "filtered row is",
-            got=got,
-            hint="Pass the predicted rows the filter returned with "
-            "filtered_probs, aligned with them row for row, and its "
-            "prediction of the row after the last: filter(...)[1][1] and "
-            "filter(...)[0][1].",
+        expected = "nonnegative, finite entries, positive wherever the filtered row is"
+        hint = (
+            "Pass the predicted rows the filter returned with filtered_probs, "
+            "aligned with them row for row: filter(...)[1][1]."
         )
+    if got is not None:
+        raise ValidationError(msg, expected=expected, got=got, hint=hint)
 
 
 def _chunk_rows(array: jax.Array, rows: np.ndarray) -> jax.Array:
