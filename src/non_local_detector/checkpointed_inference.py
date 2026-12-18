@@ -270,6 +270,11 @@ class _ChunkRows(NamedTuple):
     predicted: jax.Array | NDArray[Any]
 
 
+# Rows a forward chunk keeps: the cache they go in, the rows (likelihood rows,
+# or a chunk's filtered and predicted rows) and where they are placed.
+_KeptRows = tuple[dict[int, Any], jax.Array | _ChunkRows, _Placement]
+
+
 @dataclass
 class _RowBudget:
     """Bytes left for keeping rows on the device and in host memory.
@@ -1094,7 +1099,7 @@ def checkpointed_forward_backward(
                 degenerate: Any,
                 nan: Any,
                 checksum: jax.Array,
-                kept: list[tuple[dict[int, Any], jax.Array | _ChunkRows, _Placement]],
+                kept: list[_KeptRows],
                 increments: Any,
             ) -> Any:
                 """Pull one dispatched chunk's results to the host and checkpoint it."""
@@ -1138,9 +1143,7 @@ def checkpointed_forward_backward(
                     # Rows to keep (likelihood rows, or the filtered and
                     # predicted rows), with where each goes; likelihood rows
                     # are placed before the chunk's filtered and predicted.
-                    kept: list[
-                        tuple[dict[int, Any], jax.Array | _ChunkRows, _Placement]
-                    ] = []
+                    kept: list[_KeptRows] = []
                     if start in likelihood_rows:
                         # Rows an earlier call kept, prepared again for the
                         # diagnostic masks and checksum.
