@@ -1496,7 +1496,11 @@ def _filter_scan(
     possible state, or a likelihood whose largest values fall where the
     prediction has little or no mass gives a normalizer outside that range,
     and the block is then run again with :func:`_condition_on` from the carry
-    it started with.
+    it started with. In float16 the floor (64) exceeds every normalizer, so
+    every block is run twice and the result is that of
+    :func:`_condition_on`. A float16 floor that keeps the terms lost to
+    underflow below the rounding of the normalizer would be about
+    ``n_state_bins * tiny / eps``, above 1 beyond 16 state bins.
 
     Derivatives are those of :func:`_condition_on` on every row. The rerun
     replaces a block's values, not the derivatives taken through the shifted
