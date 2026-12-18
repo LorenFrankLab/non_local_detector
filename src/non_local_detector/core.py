@@ -3699,19 +3699,19 @@ def _chunked_filter_smoother(
 
     # Concatenate JAX arrays on device. Unkept, the filtered and predicted
     # chunks are not concatenated: the backward pass consumes them one by one.
-    causal_posterior_jax = (
-        jnp.concatenate(causal_posterior) if keep_causal_posterior else None
-    )
-    causal_state_probabilities_jax = jnp.concatenate(causal_state_probabilities)
-    predictive_posterior_jax = (
-        jnp.concatenate(predictive_posterior) if keep_predictive_posterior else None
-    )
-    predictive_state_probabilities_jax = jnp.concatenate(predictive_state_probabilities)
-    # Release the per-chunk copies so they don't coexist with the concatenations
+    # Each kept list's chunks are released right after their concatenation,
+    # so they never coexist with the other posterior's chunks and its
+    # concatenation.
+    causal_posterior_jax: jax.Array | None = None
     if keep_causal_posterior:
+        causal_posterior_jax = jnp.concatenate(causal_posterior)
         causal_posterior.clear()
+    causal_state_probabilities_jax = jnp.concatenate(causal_state_probabilities)
+    predictive_posterior_jax: jax.Array | None = None
     if keep_predictive_posterior:
+        predictive_posterior_jax = jnp.concatenate(predictive_posterior)
         predictive_posterior.clear()
+    predictive_state_probabilities_jax = jnp.concatenate(predictive_state_probabilities)
 
     # Backward pass: accumulate JAX arrays. Each chunk's last row is divided
     # by the prediction of the row after it: the next chunk's first predicted
