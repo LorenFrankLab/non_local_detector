@@ -73,6 +73,27 @@ All are measured with `jax_log_compiles`; the "Compiling jit(f) with global shap
 
 PR numbers, final timings and numerical comparisons get added here when each agent finishes.
 
+## Probe fit after compile work: where the ~100 s goes (PR #361 head 84a6c9ed, warm cache, A100)
+Warm fit 99.8 s: initial mark mixtures 14.2 s; validation EM (4 folds × 97 iterations, lockstep) 60.7 s, of which training E-step 46.0 s; full-data EM (97 iterations) 16.7 s; `warn_on_transient_mark_blocks` 6.2 s; the rest about 2 s. No run stopped early (held-out LL rose every iteration; all stopped on `em_tol`).
+
+GPU trace: two-thirds of E-step device time is the second-moment scatter in `_support_block_moments` (an fp64 batched GEMM, one 128×64 tile per component, 25% occupancy, plus materialised (4096, 64, 32) fp64 deviation arrays). The device is busy 57–64% of an iteration; idle time is host-driven while loops and the host Newton loop.
+
+Measured what-ifs (monkeypatched in scripts, library unchanged):
+| change | warm fit | output |
+|---|---|---|
+| none | 99.8 s | — |
+| scatter split-K (8 chunks) | 76.7 s | same iterations; 1e-15 per block |
+| scatter one pass about the weighted mean | 69.2 s | same iterations; 2e-13 per block; LL trace within 3e-6 nats/spike |
+| `em_validation_runs=1` (+ one-pass) | 44.0 s (31.7 s) | 83 iterations; scientific choice |
+| `em_validation_blocks=0` (+ one-pass) | 30.5 s (21.4 s) | 92 iterations; final training LL −103.19461 vs −103.19415 |
+| `n_em_iterations=30` | 52.9 s | gives up 0.018 nats/spike held-out (97.5% of the gain kept) |
+| SQUAREM | 136 s | slower; ends at a slightly better held-out LL |
+| transient check on the device (standalone) | −6 s expected | matches the host to 7e-15 |
+
+Not measured: batching the initial variational fits into one device call per shape (estimated 9 → 1–2 s); KMeans contention from 55 threads (inferred, not verified). A second fit in one process crashed once after OpenBLAS's "precompiled NUM_THREADS exceeded" (55 threads per `_map_in_threads` call, OpenBLAS MAX_THREADS=64); seen once, mechanism unconfirmed.
+
+Outputs and scripts: `/cumulus/edeno/nld-review-2026-12-18/pmprof/`.
+
 ## Not started (candidates)
 - a minimum Newton chunk size;
 - a smaller-program segmented scan in `_add_block_counts`;
