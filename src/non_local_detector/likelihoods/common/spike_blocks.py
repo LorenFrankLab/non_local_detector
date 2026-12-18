@@ -183,10 +183,10 @@ def spike_blocks(
     )
     return (
         SpikeBlocks(
-            jnp.asarray(marks),
-            jnp.asarray(blocked([b for _, _, b, _ in spikes], 0)),
-            jnp.asarray(rows),
-            jnp.asarray(first_block.astype(np.int32)),
+            jax.device_put(marks),
+            jax.device_put(blocked([b for _, _, b, _ in spikes], 0)),
+            jax.device_put(rows),
+            jax.device_put(first_block.astype(np.int32)),
         ),
         tuple(blocked(list(arrays), 0) for arrays in per_spike),
     )

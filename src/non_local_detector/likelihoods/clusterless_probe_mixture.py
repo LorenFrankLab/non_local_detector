@@ -6318,7 +6318,7 @@ def _stacked_probe_mixtures(
     stacked = [next(fitted_terms) if model is not None else own[0] for model in models]
     return _StackedProbeMixtures(
         *[
-            cast(Any, None if arrays[0] is None else jnp.asarray(np.stack(arrays)))
+            cast(Any, None if arrays[0] is None else jax.device_put(np.stack(arrays)))
             for arrays in zip(*stacked, strict=True)
         ]
     )
@@ -6625,7 +6625,7 @@ def _add_probe_spike_terms(
         )
     if not is_local:
         # Padded components get -inf log rates, whose scaled rates are zero.
-        log_rates = jnp.asarray(
+        log_rates = jax.device_put(
             np.stack(
                 [
                     np.pad(
@@ -6693,7 +6693,9 @@ def _add_probe_spike_terms(
             pad_with_last=False,
             per_spike=per_spike,
         )
-        peak_channels = None if mixtures.candidates is None else jnp.asarray(blocked[0])
+        peak_channels = (
+            None if mixtures.candidates is None else jax.device_put(blocked[0])
+        )
         # Electrodes on full supports have no channel outside them, which
         # adds exactly zero beside the others too.
         all_full_support = all(
@@ -6718,7 +6720,7 @@ def _add_probe_spike_terms(
                 blocks,
                 peak_channels,
                 mixtures,
-                jnp.asarray(blocked[-1]),
+                jax.device_put(blocked[-1]),
                 indices_are_sorted=indices_are_sorted,
                 all_full_support=all_full_support,
                 tail_df=tail_df,

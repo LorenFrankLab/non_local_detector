@@ -1593,7 +1593,7 @@ def _stacked_mixtures(
     # A zero-rate electrode takes the first fitted electrode's terms.
     stacked = [next(fitted_terms) if model is not None else own[0] for model in models]
     return _StackedMixtures(
-        *(jnp.asarray(np.stack(arrays)) for arrays in zip(*stacked, strict=True))
+        *(jax.device_put(np.stack(arrays)) for arrays in zip(*stacked, strict=True))
     )
 
 
@@ -1610,10 +1610,16 @@ def _stacked_log_rates(models: Sequence[_PaddedElectrode | None]) -> jax.Array:
     n_components = len(fitted[0].is_component)
     own = [_padded_log_rates(model, n_components) for model in fitted]
     fitted_rates = iter(own)
-    return jnp.asarray(
-        np.stack(
-            [next(fitted_rates) if model is not None else own[0] for model in models]
-        )
+    return cast(
+        jax.Array,
+        jax.device_put(
+            np.stack(
+                [
+                    next(fitted_rates) if model is not None else own[0]
+                    for model in models
+                ]
+            )
+        ),
     )
 
 
@@ -2046,7 +2052,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                     log_likelihood,
                     blocks,
                     mixtures,
-                    jnp.asarray(block_log_rates),
+                    jax.device_put(block_log_rates),
                     indices_are_sorted=indices_are_sorted,
                 ),
             )
@@ -2247,7 +2253,7 @@ def electrode_spike_log_intensities(
                 jnp.zeros((n_spikes,)),
                 blocks,
                 mixtures,
-                jnp.asarray(block_log_rates),
+                jax.device_put(block_log_rates),
                 indices_are_sorted=True,
             )
         )

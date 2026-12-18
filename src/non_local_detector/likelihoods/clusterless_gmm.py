@@ -452,10 +452,10 @@ def _stacked_gmms(
     means, chols, weights, n_dims = zip(*stacked, strict=True)
     return (
         _StackedGMMs(
-            jnp.asarray(np.stack(means)),
-            jnp.asarray(np.stack(chols)),
-            jnp.asarray(np.stack(weights)),
-            jnp.asarray(np.asarray(n_dims, dtype=means[0].dtype)),
+            jax.device_put(np.stack(means)),
+            jax.device_put(np.stack(chols)),
+            jax.device_put(np.stack(weights)),
+            jax.device_put(np.asarray(n_dims, dtype=means[0].dtype)),
         ),
         covariance_type,
     )
@@ -1937,7 +1937,7 @@ def compute_local_log_likelihood(
                 blocks._replace(
                     log_background=blocks.log_background.astype(working_dtype)
                 ),
-                jnp.asarray(block_positions, dtype=working_dtype),
+                jax.device_put(block_positions.astype(working_dtype, copy=False)),
                 joint,
                 _gmm_parameters(occupancy_model),
                 jnp.asarray(threshold, dtype=working_dtype),
@@ -2123,7 +2123,7 @@ def electrode_spike_log_intensities(
             _add_gmm_spike_terms(
                 jnp.zeros((n_spikes,), dtype=dtype),
                 blocks._replace(log_background=blocks.log_background.astype(dtype)),
-                jnp.asarray(block_positions, dtype=dtype),
+                jax.device_put(block_positions.astype(dtype, copy=False)),
                 stacked,
                 _gmm_parameters(occupancy),
                 jnp.asarray(threshold, dtype=dtype),
