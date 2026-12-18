@@ -15,7 +15,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods.common.padding import pad_rows, padded_block_count
+from non_local_detector.likelihoods.common.padding import padded_block_count
 
 
 def pad_with_last_row(array: ArrayLike, n_rows: int) -> np.ndarray:
@@ -148,36 +148,32 @@ def spike_blocks(
             )
     n_electrodes, width = len(n_features), max(n_features)
 
-    def pad(array: np.ndarray, n: int) -> np.ndarray:
-        return pad_with_last_row(array, n) if pad_with_last else pad_rows(array, n)
-
     n_blocks = [-(-marks.shape[0] // block_rows) for _, marks, _, _ in spikes]
     n_padded = padded_block_count(sum(n_blocks))
+    starts = block_rows * np.cumsum([0, *n_blocks])
 
-    def blocked(arrays: list[np.ndarray], fill: float) -> np.ndarray:
-        padded = np.concatenate(
-            [pad(a, n * block_rows) for a, n in zip(arrays, n_blocks, strict=True)]
-        )
-        tail = np.full(
-            ((n_padded - sum(n_blocks)) * block_rows, *padded.shape[1:]),
-            fill,
-            padded.dtype,
-        )
-        return np.concatenate([padded, tail]).reshape(
-            n_padded, block_rows, *padded.shape[1:]
-        )
+    def blocked(
+        arrays: Sequence[np.ndarray], fill: float, *, with_last: bool = pad_with_last
+    ) -> np.ndarray:
+        # Written into one buffer: each electrode's rows from its first block,
+        # padded with ``fill`` (or its last row) and zeros past its features.
+        arrays = [np.asarray(a) for a in arrays]
+        shape = np.max([a.shape[1:] for a in arrays], axis=0).astype(int)
+        size, dtype = (n_padded * block_rows, *shape), np.result_type(*arrays)
+        # Zeros are allocated untouched, which most of the padding then stays.
+        padded = np.zeros(size, dtype) if fill == 0 else np.full(size, fill, dtype)
+        for a, start, stop in zip(arrays, starts[:-1], starts[1:], strict=True):
+            columns = tuple(slice(0, size) for size in a.shape[1:])
+            padded[(slice(start, start + len(a)), *columns)] = a
+            if with_last:
+                padded[(slice(start + len(a), stop), *columns)] = a[-1]
+        return padded.reshape(n_padded, block_rows, *shape)
 
     marks = blocked(
         [np.pad(m, ((0, 0), (0, width - m.shape[1]))) for _, m, _, _ in spikes], 0
     )
     # Rows pad with the dropped id n_rows, which keeps sorted rows sorted.
-    rows = blocked(
-        [
-            np.concatenate([r, np.full(n * block_rows - r.size, n_rows, r.dtype)])
-            for (_, _, _, r), n in zip(spikes, n_blocks, strict=True)
-        ],
-        n_rows,
-    )
+    rows = blocked([r for _, _, _, r in spikes], n_rows, with_last=False)
     electrodes = [e for e, _, _, _ in spikes]
     if np.any(np.diff(electrodes) <= 0):
         msg = "electrodes must be listed once each, in increasing order"
