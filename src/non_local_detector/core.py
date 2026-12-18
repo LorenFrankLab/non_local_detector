@@ -658,6 +658,11 @@ def _ratio_exponent(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
 # compile more slowly without further gain.
 _HMM_SCAN_UNROLL = 8
 
+# Rows per block of the filter scan. One row the shifted step cannot condition
+# makes its whole block run again, and the scan's temporaries are a few blocks
+# of rows: smaller blocks cost less of both, larger ones run fewer outer trips.
+_FILTER_BLOCK_ROWS = 256
+
 
 def _scan_length(xs: Any) -> int:
     """Shared leading length of the scanned inputs, refused if they disagree.
@@ -1463,20 +1468,106 @@ def _filter_scan(
         With ``keep_rows``: ``(filtered, predicted, increments or None)``,
         each with a leading (n_rows,) axis. Otherwise the increments (each
         row's log normalizer) or None.
+
+    Notes
+    -----
+    Each row is conditioned on its likelihood shifted by the row's largest
+    log likelihood. The shifts do not depend on the recursion, so they are
+    taken a block of ``_FILTER_BLOCK_ROWS`` rows at a time and the row loop
+    holds no maximum. That step is exact only while every normalizer stays
+    an ordinary number: a NaN or infinite likelihood, or a row whose
+    likelihood misses the prediction, makes one non-finite or tiny, and its
+    block is then run again with :func:`_condition_on`, which handles those
+    rows.
+
+    Derivatives are those of :func:`_condition_on` on every row. The rerun
+    replaces a block's values, not the derivatives taken through the shifted
+    step, which are NaN where a normalizer is zero.
     """
 
-    def step(carry: tuple[jax.Array, jax.Array], args: tuple[Any, Any]) -> Any:
-        total, predicted = carry
-        ll, weight = args
-        filtered, increment = _condition_on(predicted, ll)
-        out: Any
+    def emit(filtered: jax.Array, predicted: jax.Array, increment: jax.Array) -> Any:
         if keep_rows:
-            out = (filtered, predicted, increment if keep_increments else None)
-        else:
-            out = increment if keep_increments else None
-        return (total + increment, operator.forward(filtered, weight)), out
+            return (filtered, predicted, increment if keep_increments else None)
+        return increment if keep_increments else None
 
-    return _scan_rows(step, (evidence, initial), (log_likelihoods, weights))
+    def guarded_step(operator: TransitionProducts) -> Callable[[Any, Any], Any]:
+        def step(carry: tuple[jax.Array, jax.Array], args: tuple[Any, Any]) -> Any:
+            total, predicted = carry
+            ll, weight = args
+            filtered, increment = _condition_on(predicted, ll)
+            return (total + increment, operator.forward(filtered, weight)), emit(
+                filtered, predicted, increment
+            )
+
+        return step
+
+    def shifted_rows(
+        carry: tuple[Any, Any],
+        rows: tuple[Any, Any],
+        operator: TransitionProducts,
+        unroll: int,
+    ) -> Any:
+        def step(
+            carry: tuple[jax.Array, jax.Array, jax.Array], args: tuple[Any, Any, Any]
+        ) -> Any:
+            total, predicted, exact = carry
+            ll, weight, shift = args
+            joint = predicted * jnp.exp(ll - shift)
+            norm = joint.sum()
+            filtered = joint / norm
+            increment = jnp.log(norm) + shift
+            # A normalizer this far above the smallest normal number leaves
+            # every term that matters to the sum a normal number too.
+            limits = finfo(norm.dtype)
+            exact = exact & (norm >= limits.tiny / limits.eps**2) & (norm < jnp.inf)
+            return (
+                total + increment,
+                operator.forward(filtered, weight),
+                exact,
+            ), emit(filtered, predicted, increment)
+
+        values, weights = rows
+        # In the prediction's precision when the likelihood's is lower: the
+        # floor below is the normalizer's, and holds only if no term was lost
+        # to a narrower exponential.
+        values = values.astype(jnp.result_type(values, carry[1]))
+        shifts = values.max(axis=1)
+        shifts = jnp.where(jnp.isfinite(shifts), shifts, 0.0)
+        (total, predicted, exact), outputs = jax.lax.scan(
+            step, (*carry, jnp.ones((), bool)), (values, weights, shifts), unroll=unroll
+        )
+        return jax.lax.cond(
+            exact,
+            lambda: ((total, predicted), outputs),
+            lambda: jax.lax.scan(guarded_step(operator), carry, rows, unroll=unroll),
+        )
+
+    @jax.custom_jvp
+    def filter_rows(
+        carry: tuple[Any, Any], rows: tuple[Any, Any], operator: TransitionProducts
+    ) -> Any:
+        return _scan_blocks(
+            lambda carry, block, unroll: shifted_rows(carry, block, operator, unroll),
+            carry,
+            rows,
+            block_rows=_FILTER_BLOCK_ROWS,
+        )
+
+    @filter_rows.defjvp
+    def filter_rows_jvp(primals: tuple[Any, ...], tangents: tuple[Any, ...]) -> Any:
+        return jax.jvp(
+            lambda carry, rows, operator: _scan_rows(
+                guarded_step(operator), carry, rows
+            ),
+            primals,
+            tangents,
+        )
+
+    rows = (jnp.asarray(log_likelihoods), weights)
+    carry = _settled_carry(guarded_step(operator), (evidence, initial), rows)
+    return cast(
+        "tuple[tuple[jax.Array, jax.Array], Any]", filter_rows(carry, rows, operator)
+    )
 
 
 def _smoother_scan(
