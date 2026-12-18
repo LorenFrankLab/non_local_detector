@@ -1244,6 +1244,143 @@ def test_local_matches_a_direct_computation_for_a_moving_animal(track_1d):
     np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-3)
 
 
+@pytest.fixture(scope="module")
+def mixed_features(track_1d):
+    """``track_1d`` with the second tetrode's marks cut to three features."""
+    features = [
+        np.asarray(track_1d["features"][0]),
+        np.asarray(track_1d["features"][1])[:, :3],
+    ]
+    time, position = track_1d["time"], track_1d["position"]
+    return {
+        **track_1d,
+        "features": features,
+        "encoding": fit_clusterless_mark_glm_encoding_model(
+            time,
+            position,
+            track_1d["spike_times"],
+            features,
+            track_1d["environment"],
+            disable_progress_bar=True,
+        ),
+        "mark_reference": training_mark_references(
+            time, track_1d["spike_times"], features, mark_reference_scale()
+        ),
+    }
+
+
+def _mixed_decoding_spikes(data):
+    """Spikes of both tetrodes in a decoding window: 7 and 300 of them."""
+    rng = np.random.default_rng(5)
+    spike_times = [np.sort(rng.uniform(20.0, 22.0, n)) for n in (7, 300)]
+    features = [
+        np.asarray(f)[rng.integers(0, len(f), len(t))]
+        for f, t in zip(data["features"], spike_times, strict=True)
+    ]
+    return spike_times, features, np.linspace(20.0, 22.0, 51)
+
+
+@pytest.mark.parametrize("is_local", [False, True])
+def test_electrodes_of_different_feature_and_spike_counts_match_a_direct_computation(
+    mixed_features, is_local
+):
+    """One compiled pass over tetrodes with 4 and 3 features and 7 and 300
+    spikes scores each spike as the intensity formula evaluated with SciPy."""
+    data = mixed_features
+    encoding = data["encoding"]
+    time, position = data["time"], data["position"]
+    spike_times, features, time_edges = _mixed_decoding_spikes(data)
+    result = np.asarray(
+        predict_clusterless_mark_glm_log_likelihood(
+            time,
+            position,
+            spike_times,
+            features,
+            time_edges=time_edges,
+            mark_reference=data["mark_reference"],
+            is_local=is_local,
+            **encoding,
+        )
+    )
+    basis = encoding["emission_design_info"]
+
+    def log_rates(electrode, at):
+        x = np.interp(at, time, position[:, 0])[:, None]
+        design = np.asarray(make_spline_predict_matrix(basis, x))
+        rate = np.exp(design @ np.asarray(encoding["rate_coefficients"][electrode]).T)
+        return np.log(np.maximum(rate, RATE_EPS_HZ))
+
+    durations = np.diff(time_edges)
+    if is_local:
+        centers = 0.5 * (time_edges[:-1] + time_edges[1:])
+        expected = -durations * (
+            sum(np.exp(log_rates(e, centers)).sum(axis=1) for e in (0, 1))
+            + background_rate(2)
+        )
+    else:
+        expected = -durations[:, None] * (
+            np.asarray(encoding["summed_ground_process_intensity"])[None]
+            + background_rate(2)
+        )
+    for electrode in (0, 1):
+        log_density = _component_log_density(
+            encoding["mark_mixtures"][electrode], features[electrode]
+        )
+        if is_local:
+            intensity = logsumexp(
+                log_density + log_rates(electrode, spike_times[electrode]), axis=1
+            )
+        else:
+            bin_log_rates = np.asarray(encoding["log_rate_maps"][electrode], float)
+            intensity = logsumexp(log_density[:, None, :] + bin_log_rates[None], axis=2)
+        background = np.asarray(
+            background_log_intensity(
+                data["mark_reference"][electrode], features[electrode], LOG_RATE_EPS_HZ
+            )
+        )
+        if not is_local:
+            background = background[:, None]
+        rows = np.searchsorted(time_edges, spike_times[electrode], side="right") - 1
+        log_durations = np.log(durations[rows])
+        np.add.at(
+            expected,
+            rows,
+            np.logaddexp(intensity, background)
+            + (log_durations if is_local else log_durations[:, None]),
+        )
+    if is_local:
+        result = result[:, 0]
+    assert np.all(np.isfinite(result))
+    np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-3)
+
+
+def test_electrodes_of_different_feature_and_spike_counts_share_one_compiled_pass(
+    mixed_features,
+):
+    """A kernel per electrode compiled once per padded spike count and
+    feature count; one pass per path serves both tetrodes."""
+    data = mixed_features
+    spike_times, features, time_edges = _mixed_decoding_spikes(data)
+    kernels = (
+        clusterless_mark_glm._add_mark_intensities,
+        clusterless_mark_glm._add_mark_local_terms,
+    )
+    for kernel in kernels:
+        kernel.clear_cache()
+    for is_local in (False, True):
+        predict_clusterless_mark_glm_log_likelihood(
+            data["time"],
+            data["position"],
+            spike_times,
+            features,
+            time_edges=time_edges,
+            mark_reference=data["mark_reference"],
+            is_local=is_local,
+            **data["encoding"],
+        )
+    assert [kernel._cache_size() for kernel in kernels] == [1, 1]
+
+
 def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d):
     """Summed over an electrode's components, the soft counts at each sample are
     the weighted events ``EncodingSupport.event_counts`` assigns it."""
