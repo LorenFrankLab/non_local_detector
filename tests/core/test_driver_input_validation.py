@@ -788,6 +788,94 @@ def test_public_smoothers_default_rows_with_n_time(name):
     )
 
 
+def _random_filter_and_smooth(covariate):
+    """A filter pass and its smoothing on random transitions (non-uniform
+    predictions, so the prediction after the last row differs from the
+    last predicted row), with a call that smooths its rows again."""
+    rng = np.random.default_rng(3)
+    inputs = _inputs()
+    initial = jnp.asarray(inputs["initial_distribution"], jnp.float32)
+    log_likelihoods = jnp.asarray(inputs["log_likelihoods"], jnp.float32)
+    continuous = rng.uniform(0.1, 1, (N_BINS, N_BINS))
+    continuous /= continuous.sum(axis=1, keepdims=True)
+    continuous = jnp.asarray(continuous, jnp.float32)
+    if covariate:
+        discrete = rng.uniform(0.1, 1, (N_TIME, N_STATES, N_STATES))
+        discrete = jnp.asarray(discrete / discrete.sum(axis=2, keepdims=True))
+        discrete = discrete.astype(jnp.float32)
+        state_ind = jnp.asarray(STATE_IND, jnp.int32)
+        run = filter_and_smooth_covariate(
+            initial, discrete, continuous, state_ind, log_likelihoods
+        )
+
+        def smooth(**keywords):
+            return core.smoother_covariate_dependent(
+                discrete, continuous, state_ind, run.filtered, **keywords
+            )
+
+    else:
+        run = filter_and_smooth(initial, continuous, log_likelihoods)
+
+        def smooth(**keywords):
+            return core.smoother(continuous, run.filtered, **keywords)
+
+    return run, smooth
+
+
+@pytest.mark.parametrize("covariate", [False, True])
+@pytest.mark.parametrize("n_time", [None, N_TIME])
+def test_public_smoothers_need_no_next_prediction_for_the_whole_recording(
+    covariate, n_time
+):
+    """The prediction after the recording's last row is unread: omitted, the
+    posterior is the one given the filter's, bit for bit."""
+    run, smooth = _random_filter_and_smooth(covariate)
+    assert not np.array_equal(run.predicted_next, run.predicted[-1])
+    np.testing.assert_array_equal(
+        smooth(predicted_probs=run.predicted, n_time=n_time),
+        smooth(
+            predicted_probs=run.predicted,
+            predicted_probs_next=run.predicted_next,
+            n_time=n_time,
+        ),
+    )
+
+
+@pytest.mark.parametrize("covariate", [False, True])
+@pytest.mark.parametrize("jit", [False, True], ids=["eager", "jit"])
+@pytest.mark.parametrize(
+    ("rows", "got"),
+    [
+        ({"ind": np.arange(N_TIME)}, "ind given"),
+        ({"n_time": N_TIME + 3}, f"n_time = {N_TIME + 3}"),
+    ],
+    ids=["ind", "longer_n_time"],
+)
+def test_public_smoothers_require_the_next_prediction_within_a_recording(
+    covariate, jit, rows, got
+):
+    """Rows that may stop before the recording's end need the prediction of
+    the row after them. Whether they may is known from the arguments alone,
+    so a jitted call raises too, instead of dividing by a placeholder."""
+    run, smooth = _random_filter_and_smooth(covariate)
+    if jit:
+        call = jax.jit(lambda predicted: smooth(predicted_probs=predicted, **rows))
+    else:
+
+        def call(predicted):
+            return smooth(predicted_probs=predicted, **rows)
+
+    with pytest.raises(ValidationError) as caught:
+        call(run.predicted)
+    message = str(caught.value)
+    for piece in (
+        "predicted_probs_next must be given for rows within a longer recording",
+        f"Got: predicted_probs_next None with {got}",
+        "Hint:",
+    ):
+        assert piece in message, message
+
+
 @pytest.mark.parametrize("name", SMOOTHERS)
 @pytest.mark.parametrize(
     ("keywords", "pieces"),
