@@ -144,3 +144,77 @@ def test_derivative_is_that_of_the_plain_quotient():
     plain = jax.grad(lambda a, b: a / b, argnums=(0, 1))(a, b)
 
     np.testing.assert_allclose(derivative, plain, rtol=1e-6)
+
+
+@pytest.mark.parametrize("pair_statistics", [False, True])
+def test_smoother_with_the_correction_is_the_correctly_rounded_smoother(
+    monkeypatch, pair_statistics
+):
+    """The smoother's ratio goes through ``_divide_rounded``. With the
+    correction forced, the smoother on CPU is bit-identical to one that
+    divides with the correctly rounded quotient computed on the host: so
+    the correction survives XLA's fusion of the smoother step and its FMA
+    contraction, and the step reads no other quotient. On a GPU two
+    compilations of one smoother can already round its sums differently
+    (autotuned reduction emitters), so there only the ratio's path is
+    checked; ``test_smoother_state_drift`` checks the GPU's results."""
+    rng = np.random.default_rng(0)
+    n_bins, n_time = 12, 40
+    state_ind = np.repeat([0, 1], n_bins // 2)
+    continuous = rng.uniform(0.1, 1, (n_bins, n_bins)).astype(np.float32)
+    discrete = np.array([[0.9, 0.1], [0.2, 0.8]], np.float32)
+    joint = continuous * discrete[state_ind][:, state_ind]
+    joint /= joint.sum(axis=1, keepdims=True)
+    operator = core._StationaryTransition(jnp.asarray(joint), jnp.asarray(state_ind), 2)
+    (_, predicted_next), (filtered, predicted, _) = core._filter_scan(
+        jnp.full(n_bins, 1 / n_bins, jnp.float32),
+        0.0,
+        jnp.asarray(rng.normal(size=(n_time, n_bins)).astype(np.float32)),
+        None,
+        operator,
+        keep_rows=True,
+    )
+
+    def smooth():
+        return jax.jit(
+            lambda: core._smoother_scan(
+                filtered,
+                predicted,
+                None,
+                operator,
+                filtered[-1],
+                predicted_next,
+                jnp.arange(n_time),
+                n_time,
+                pair_statistics=pair_statistics,
+            )
+        )()
+
+    def rounded_on_host(a, b):
+        # A quotient past the float32 range rounds to infinity, as a division.
+        with np.errstate(over="ignore"):
+            return _rounded_quotient(np.asarray(a), np.asarray(b))
+
+    traced = []
+
+    def host_quotient(a, b):
+        traced.append(a.shape)
+        return jax.pure_callback(
+            rounded_on_host,
+            jax.ShapeDtypeStruct(a.shape, jnp.float32),
+            a,
+            b,
+        )
+
+    monkeypatch.setattr(core, "_divide_rounded", core._divide_correctly_rounded_float32)
+    corrected = smooth()
+    monkeypatch.setattr(core, "_divide_rounded", host_quotient)
+    reference = smooth()
+
+    assert traced, "the smoother's ratio does not go through _divide_rounded"
+    if jax.default_backend() != "cpu":
+        return
+    for got, expected in zip(
+        jax.tree.leaves(corrected), jax.tree.leaves(reference), strict=True
+    ):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(expected))

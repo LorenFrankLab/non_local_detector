@@ -1943,7 +1943,11 @@ def _smoother_scan(
                 # would overflow again.
                 scale = jnp.ldexp(jnp.ones((), following.dtype), -exponent)
                 following = optimization_barrier(following * scale)
-            ratio = _divide_safe(following, following_predicted)
+            # Correctly rounded: a GPU's float32 division is not, and where
+            # the same ratio recurs (a state that keeps its probability) its
+            # rounding error repeats at every step, so a state's smoothed
+            # probability drifts by the error times the number of steps.
+            ratio = _divide_safe(following, following_predicted, rounded=True)
             if paired is not None:
                 backward, pairs = paired.backward_and_pairs(ratio, current, weight)
             else:
