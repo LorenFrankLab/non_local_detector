@@ -18,6 +18,7 @@ from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common import padded_sample_count
 from non_local_detector.likelihoods.gmm import (
     GaussianMixtureModel,
+    _em_fit_checked,
     _em_fit_while_loop,
     _estimate_gaussian_covariances_tied,
     _estimate_gaussian_parameters,
@@ -428,7 +429,7 @@ def test_weighted_refits_with_nearby_kept_counts_share_compiled_kernels(key):
     second = np.ones(X.shape[0])
     second[:10] = 0.0
     assert padded_sample_count(270) == padded_sample_count(290)
-    kernels = (_estimate_gaussian_parameters, _em_fit_while_loop)
+    kernels = (_estimate_gaussian_parameters, _em_fit_checked)
     for kernel in kernels:
         kernel.clear_cache()
     for weights in (first, second):

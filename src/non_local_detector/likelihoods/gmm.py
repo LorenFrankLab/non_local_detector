@@ -36,22 +36,24 @@ Params = tuple[Array, Array, Array]  # (weights, means, covariances)
 CovType = Literal["full", "tied", "diag", "spherical"]
 
 
-@jax.jit
-def _fitted_parameters_finite(parameters: tuple[Array, ...]) -> Array:
-    """Reduce returned-parameter validation on device with one scalar transfer.
-
-    Keeping the four checks in one executable avoids materializing means,
-    covariances and precision factors on the host after every restart.
-    """
-    return jnp.all(jnp.stack([jnp.all(jnp.isfinite(value)) for value in parameters]))
-
-
 def as_floating(x: Any) -> Array:
     """``x`` as a JAX array, with integer or boolean measurements as floats."""
     x = jnp.asarray(x)
     if jnp.issubdtype(x.dtype, jnp.integer) or x.dtype == jnp.bool_:
         x = x.astype(jnp.result_type(x.dtype, jnp.zeros(())))
     return cast(Array, x)
+
+
+def _host_floating(x: Any) -> np.ndarray:
+    """``x`` as a host NumPy array in the dtype ``as_floating`` gives it.
+
+    ``fit`` validates, selects and pads rows on the host, where no operation
+    compiles for the input's shape; the device sees only the padded array.
+    """
+    x = np.asarray(x)
+    is_integer = np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_
+    dtype = np.float64 if is_integer else x.dtype
+    return cast(np.ndarray, x.astype(jax.dtypes.canonicalize_dtype(dtype), copy=False))
 
 
 def _has_negative_or_nonfinite(arr: Array) -> bool:
@@ -753,6 +755,54 @@ def _em_fit_while_loop(
     return final_params, final_lb, final_i, converged
 
 
+@partial(jax.jit, static_argnames=("covariance_type",))
+def _em_fit_checked(
+    X: Array,
+    init_params: Params,
+    tol: float | Array,
+    max_iter: int,
+    reg_covar: float,
+    covariance_type: CovType,
+    sample_weight: Array | None = None,
+) -> tuple[Params, Array, Array, Array, Array, Array]:
+    """Run EM, then factor the fitted precisions and check them, in one executable.
+
+    One compiled program per shape, instead of separate ones for the loop, the
+    precision factors and the finiteness check, and one scalar transfer to
+    validate the restart.
+
+    Parameters
+    ----------
+    X, init_params, tol, max_iter, reg_covar, covariance_type, sample_weight
+        As in ``_em_fit_while_loop``.
+
+    Returns
+    -------
+    final_params : tuple(weights, means, covariances)
+    precisions_chol : Array
+        Cholesky factors of the fitted precisions; shape depends on
+        ``covariance_type`` (see ``compute_precision_cholesky``).
+    final_lb, final_i, converged : Array, shape ()
+        As in ``_em_fit_while_loop``.
+    finite : Array, shape ()
+        True if the lower bound, the parameters and the precision factors are
+        all finite. A singular covariance makes them NaN.
+    """
+    final_params, final_lb, final_i, converged = _em_fit_while_loop(
+        X, init_params, tol, max_iter, reg_covar, covariance_type, sample_weight
+    )
+    precisions_chol = compute_precision_cholesky(final_params[2], covariance_type)
+    finite = jnp.all(
+        jnp.stack(
+            [
+                jnp.all(jnp.isfinite(value))
+                for value in (final_lb, *final_params, precisions_chol)
+            ]
+        )
+    )
+    return final_params, precisions_chol, final_lb, final_i, converged, finite
+
+
 def _zero_weight_padded(
     sample_weight: Array | np.ndarray, *arrays: Array | np.ndarray
 ) -> tuple[Array, ...]:
@@ -1056,7 +1106,7 @@ class GaussianMixtureModel:
 
     # ----------------- Public API -----------------
     def _validate_fit_inputs(
-        self, X: Array, sample_weight: Array | np.ndarray | None
+        self, X: np.ndarray, sample_weight: np.ndarray | None
     ) -> np.ndarray | None:
         """
         Validate fit inputs whose constraints depend on ``X``, and select rows.
@@ -1074,9 +1124,9 @@ class GaussianMixtureModel:
 
         Parameters
         ----------
-        X : Array, shape (n_samples, n_features)
-            Samples.
-        sample_weight : Array | np.ndarray | None, shape (n_samples,)
+        X : np.ndarray, shape (n_samples, n_features)
+            Samples, on the host: checking them there compiles nothing.
+        sample_weight : np.ndarray | None, shape (n_samples,)
             Per-sample weights, or None for unweighted fitting.
 
         Returns
@@ -1146,10 +1196,9 @@ class GaussianMixtureModel:
         # A per-row flag, not a gathered copy of X, so a partly de-weighted fit
         # does not copy the kept rows twice (``fit`` gathers them once).
         if keep is None:
-            all_finite = bool(jnp.all(jnp.isfinite(X)))
+            all_finite = bool(np.all(np.isfinite(X)))
         else:
-            finite_rows = np.asarray(jnp.all(jnp.isfinite(X), axis=1))
-            all_finite = bool(np.all(finite_rows[keep]))
+            all_finite = bool(np.all(np.all(np.isfinite(X), axis=1)[keep]))
         if not all_finite:
             msg = "X contains non-finite values"
             raise ValidationError(
@@ -1223,7 +1272,10 @@ class GaussianMixtureModel:
         return keep
 
     def fit(
-        self, X: Array, key: jax.Array, sample_weight: Array | np.ndarray | None = None
+        self,
+        X: Array | np.ndarray,
+        key: jax.Array,
+        sample_weight: Array | np.ndarray | None = None,
     ) -> GaussianMixtureModel:
         """
         Fit the model by EM.
@@ -1247,7 +1299,6 @@ class GaussianMixtureModel:
             excluded from initialization and fitting, and only the kept rows
             are required to be finite. The convergence objective and restart
             ranking use the weighted average log likelihood.
-
         Returns
         -------
         self : GaussianMixtureModel
@@ -1270,7 +1321,9 @@ class GaussianMixtureModel:
         # subnormal weights to zero or narrow finite float64 weights to float32.
         # ``keep`` marks the rows EM will see; the count guards were applied to
         # exactly those rows, so the guards and the fitted data agree.
-        X = as_floating(X)
+        # Validation, row selection and padding run on the host, where they
+        # compile nothing for a new sample count; EM sees one padded upload.
+        X = _host_floating(X)
         host_weights = None if sample_weight is None else np.asarray(sample_weight)
         keep = self._validate_fit_inputs(X, host_weights)
 
@@ -1278,12 +1331,12 @@ class GaussianMixtureModel:
         init_keys = jax.random.split(key, self.n_init)
 
         sw = None
-        X_em, sw_em = X, None
+        X_em: Array | np.ndarray = X
+        sw_em = None
         if keep is not None:  # sample_weight was given
             weights = np.asarray(host_weights, dtype=np.float64)
             if not keep.all():
-                # Select on the host: a device gather compiles for every count.
-                X, weights = np.asarray(X)[keep], weights[keep]
+                X, weights = X[keep], weights[keep]
             # Divide by the maximum first, in float64: the rescaled sum is then
             # bounded by the number of samples, so even huge float64 weights
             # cannot overflow the sum used for the mean-one rescale. The
@@ -1292,9 +1345,10 @@ class GaussianMixtureModel:
             # bounded below. A new array, so the caller's weights are untouched.
             weights = weights / np.max(weights)
             weights *= X.shape[0] / np.sum(weights)
-            # Cast on the host: a device cast compiles for every count.
-            sw = jnp.asarray(weights.astype(X.dtype))
+            sw = weights.astype(X.dtype)
             sw_em, X_em = _zero_weight_padded(sw, X)
+        else:
+            X_em = jnp.asarray(X)
 
         # Reset all fitted attributes so a refit cannot silently retain the
         # previous fit's parameters. If every init returns final_lb == -inf/NaN,
@@ -1319,18 +1373,16 @@ class GaussianMixtureModel:
                 final_w,
                 final_m,
                 final_S,
+                final_precision,
                 final_lb,
                 n_iter,
                 final_converged,
+                valid_final,
             ) = self._fit_single(X_em, params, sample_weight=sw_em)
 
             # A singular covariance makes the Cholesky (and hence the lower
             # bound) NaN; NaN never beats best_lower_bound, so such a restart is
             # discarded. Count it to give an actionable error if all fail.
-            final_precision = compute_precision_cholesky(final_S, self.covariance_type)
-            valid_final = bool(np.isfinite(final_lb)) and bool(
-                _fitted_parameters_finite((final_w, final_m, final_S, final_precision))
-            )
             if not valid_final:
                 n_invalid += 1
                 continue
@@ -1388,7 +1440,7 @@ class GaussianMixtureModel:
         # covariance). Surface it so a collapsed component is not silent.
         if self.covariance_type in ("diag", "spherical") and (
             self.covariances_ is not None
-            and bool(jnp.any(jnp.asarray(self.covariances_) <= 1e-10))
+            and bool(np.any(np.asarray(self.covariances_) <= 1e-10))
         ):
             warnings.warn(
                 "GaussianMixture: a diag/spherical component variance hit the "
@@ -1468,7 +1520,7 @@ class GaussianMixtureModel:
         return cast(Array, log_likelihoods)
 
     # ----------------- Initialization helpers -----------------
-    def _initialize_random(self, X: Array, key: jax.Array) -> Array:
+    def _initialize_random(self, X: Array | np.ndarray, key: jax.Array) -> Array:
         """
         Random soft responsibilities.
 
@@ -1493,11 +1545,11 @@ class GaussianMixtureModel:
 
     def _initialize_kmeans_resp(
         self,
-        X: Array,
+        X: Array | np.ndarray,
         key: jax.Array,
         init_index: int = 0,
         *,
-        sample_weight: Array | None = None,
+        sample_weight: Array | np.ndarray | None = None,
     ) -> Array:
         """
         One-hot responsibilities from sklearn KMeans.
@@ -1575,9 +1627,9 @@ class GaussianMixtureModel:
 
     def _initialize_parameters(
         self,
-        X: Array,
+        X: Array | np.ndarray,
         key: jax.Array,
-        sample_weight: Array | None = None,
+        sample_weight: Array | np.ndarray | None = None,
         init_index: int = 0,
     ) -> Params:
         """
@@ -1649,16 +1701,16 @@ class GaussianMixtureModel:
     # ----------------- Single EM run -----------------
     def _fit_single(
         self,
-        X: Array,
+        X: Array | np.ndarray,
         params: Params,
         sample_weight: Array | None = None,
-    ) -> tuple[Array, Array, Array, float, int, bool]:
+    ) -> tuple[Array, Array, Array, Array, float, int, bool, bool]:
         """
         Run a single EM fit from given initial parameters.
 
         Parameters
         ----------
-        X : Array, shape (n_samples, n_features)
+        X : Array | np.ndarray, shape (n_samples, n_features)
             Samples.
         params : tuple(weights, means, covariances)
             Initial mixture parameters.
@@ -1671,6 +1723,9 @@ class GaussianMixtureModel:
         means : Array, shape (n_components, n_features)
         covariances : Array
             Shape depends on `covariance_type`.
+        precisions_chol : Array
+            Cholesky factors of the fitted precisions, shaped like
+            ``covariances`` except 'tied' (see ``compute_precision_cholesky``).
         lower_bound : float
             Final average log likelihood (weighted when sample_weight is given),
             evaluated before the final M-step.
@@ -1679,22 +1734,33 @@ class GaussianMixtureModel:
         converged : bool
             True if the EM lower-bound delta dropped below ``tol`` before
             hitting ``max_iter``.
+        finite : bool
+            True if the lower bound, parameters and precision factors are all
+            finite; a singular covariance makes them NaN.
         """
-        final_params, final_lb, n_iter, final_converged = _em_fit_while_loop(
-            X=X,
-            init_params=params,
-            tol=self.tol,
-            max_iter=self.max_iter,
-            reg_covar=self.reg_covar,
-            covariance_type=self.covariance_type,
-            sample_weight=sample_weight,
+        (
+            (final_weights, final_means, final_covariances),
+            precisions_chol,
+            final_lb,
+            n_iter,
+            final_converged,
+            finite,
+        ) = _em_fit_checked(
+            X,
+            params,
+            self.tol,
+            self.max_iter,
+            self.reg_covar,
+            self.covariance_type,
+            sample_weight,
         )
-        final_weights, final_means, final_covariances = final_params
         return (
             final_weights,
             final_means,
             final_covariances,
+            precisions_chol,
             float(final_lb),
             int(n_iter),
             bool(final_converged),
+            bool(finite),
         )
