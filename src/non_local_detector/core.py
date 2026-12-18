@@ -2914,30 +2914,78 @@ _NEXT_ROW_HINTS = {
 }
 
 
-def _require_next_rows(
-    filtered_probs: Any, ind: Any, n_time: Any, **next_rows: Any
-) -> None:
-    """Raise if rows within a longer recording lack the row after the last.
+def _check_n_time(n_time: Any, n_rows: int | None) -> None:
+    """Raise unless a concrete ``n_time`` is a positive integer row count.
 
-    The smoother reads the rows after the last row (``next_rows``, by
-    argument name) unless the rows are the whole recording: ``ind`` not
-    given, and ``n_time`` not given or the row count. That is decided from
-    Python values and static shapes alone, so the check runs under
-    ``jax.jit`` too, where a missing row could not be caught later and the
-    scan would read a placeholder. A traced ``n_time`` counts as a longer
-    recording.
+    Parameters
+    ----------
+    n_time : int-like
+        Rows in the whole recording: a Python int (not bool), NumPy integer
+        or 0-d integer array.
+    n_rows : int or None
+        The row count it must reach (rows given without ``ind`` are the
+        recording's first rows); None to check only that it is positive.
 
     Raises
     ------
     ValidationError
-        If a ``next_rows`` value is None and the rows are not the whole
+        If ``n_time`` is not an integer scalar, is not positive, or is below
+        ``n_rows``.
+    """
+    value = np.asarray(n_time)
+    if value.ndim != 0:
+        got = f"shape {value.shape}"
+    elif not np.issubdtype(value.dtype, np.integer):
+        got = f"{n_time!r} of type {type(n_time).__name__}"
+    elif value < 1:
+        got = f"n_time = {value}"
+    elif n_rows is not None and value < n_rows:
+        got = f"n_time = {value} with {n_rows} rows and no ind"
+    else:
+        return
+    msg = "n_time must be the number of rows in the whole recording"
+    raise ValidationError(
+        msg,
+        expected="a positive integer (int, NumPy integer or 0-d integer "
+        "array, not bool)"
+        + ("" if n_rows is None else f", at least the row count ({n_rows})"),
+        got=got,
+        hint="Pass the recording's length as an int, or omit n_time for rows "
+        "that are the whole recording. Rows within a longer recording also "
+        "take ind, their row in it.",
+    )
+
+
+def _require_next_rows(
+    filtered_probs: Any, ind: Any, n_time: Any, **next_rows: Any
+) -> None:
+    """Check ``n_time``; raise if rows within a longer recording lack the next.
+
+    A concrete ``n_time`` must be a positive integer, and without ``ind``
+    (the rows are the recording's first) at least the row count: a smaller
+    one would make the rows from ``n_time`` on zero. The smoother reads the
+    rows after the last row (``next_rows``, by argument name) unless the
+    rows are the whole recording: ``ind`` not given, and ``n_time`` not
+    given or the row count. That is decided from Python values and static
+    shapes alone, so the checks run under ``jax.jit`` too, where a missing
+    row could not be caught later and the scan would read a placeholder. A
+    traced ``n_time`` is not checked and counts as a longer recording.
+
+    Raises
+    ------
+    ValidationError
+        If a concrete ``n_time`` breaks the contract above, or a
+        ``next_rows`` value is None and the rows are not the whole
         recording.
     """
-    missing = [name for name, value in next_rows.items() if value is None]
     shape = np.shape(filtered_probs)
-    if not missing or len(shape) != 2:
-        return  # nothing to require, or a malformed shape to report later
-    n_rows = shape[0]
+    # A malformed shape is reported by the checks of the rows.
+    n_rows = shape[0] if len(shape) == 2 and 0 not in shape else None
+    if n_time is not None and not _is_traced(n_time):
+        _check_n_time(n_time, n_rows if ind is None else None)
+    missing = [name for name, value in next_rows.items() if value is None]
+    if not missing or n_rows is None:
+        return
     if ind is None and (
         n_time is None or (not _is_traced(n_time) and int(n_time) == n_rows)
     ):

@@ -1099,3 +1099,73 @@ def test_public_smoothers_check_concrete_rows_a_jitted_function_closes_over(
                 predicted_probs=nan_rows, predicted_probs_next=run.predicted_next
             )
         )()
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+@pytest.mark.parametrize("jit", [False, True], ids=["eager", "jit"])
+@pytest.mark.parametrize(
+    ("n_time", "got"),
+    [
+        (N_TIME + 0.5, f"Got: {N_TIME + 0.5} of type float"),
+        (float("nan"), "Got: nan of type float"),
+        (np.array([N_TIME, N_TIME]), "Got: shape (2,)"),
+        (str(N_TIME), f"Got: '{N_TIME}' of type str"),
+        (True, "Got: True of type bool"),
+        (0, "Got: n_time = 0"),
+        (-1, "Got: n_time = -1"),
+        (N_TIME - 2, f"Got: n_time = {N_TIME - 2} with {N_TIME} rows and no ind"),
+    ],
+    ids=["fraction", "nan", "array", "string", "bool", "zero", "negative", "short"],
+)
+def test_public_smoothers_check_n_time(name, jit, n_time, got):
+    """``n_time`` is a positive integer, and without ``ind`` at least the
+    row count: a fraction would be truncated to the row count, and a shorter
+    recording would zero the rows from ``n_time`` on. A concrete one is
+    checked under ``jax.jit`` too, the rows traced."""
+    function = PUBLIC_PASSES[name][0]
+
+    def call(*args):
+        return function(*args, n_time=n_time)
+
+    with pytest.raises(ValidationError) as caught:
+        (jax.jit(call) if jit else call)(*_public_args(name))
+    message = str(caught.value)
+    for piece in (
+        "n_time must be the number of rows in the whole recording",
+        "Expected: a positive integer",
+        got,
+        "Hint:",
+    ):
+        assert piece in message, message
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+@pytest.mark.parametrize(
+    "n_time", [np.int64(N_TIME), jnp.asarray(N_TIME)], ids=["numpy", "jax"]
+)
+def test_public_smoothers_accept_integer_scalars_as_n_time(name, n_time):
+    """A NumPy integer or 0-d integer array equal to the row count is the
+    whole recording, as the Python int is."""
+    np.testing.assert_array_equal(
+        _smooth(name, n_time=n_time), _smooth(name, n_time=N_TIME)
+    )
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+def test_public_smoothers_report_empty_rows_given_ind(name):
+    """No rows, ``ind`` given: the shape of the rows is reported, not a
+    missing row after the last."""
+    with pytest.raises(ValidationError) as caught:
+        PUBLIC_PASSES[name][0](
+            *_public_args(name, filtered_probs=np.zeros((0, N_BINS))),
+            predicted_probs=np.zeros((0, N_BINS), np.float32),
+            initial=None,
+            predicted_probs_next=None,
+            ind=np.arange(0),
+        )
+    message = str(caught.value)
+    for piece in (
+        "filtered_probs must have one row of state bins per time bin",
+        f"Got: shape (0, {N_BINS})",
+    ):
+        assert piece in message, message
