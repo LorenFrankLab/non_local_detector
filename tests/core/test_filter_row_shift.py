@@ -14,6 +14,12 @@ import pytest
 from scipy.special import logsumexp
 
 from non_local_detector import core
+from non_local_detector.checkpointed_inference import _forward_chunk
+from non_local_detector.transition_operators import (
+    BlockTransitionOperator,
+    DenseBlock,
+    UniformBlock,
+)
 
 N_BINS = 12
 BLOCK = core._FILTER_BLOCK_ROWS
@@ -477,3 +483,86 @@ def test_float32_likelihoods_with_a_float64_prediction(x64):
         increments[1:], np.log(0.5 + 0.5 * np.exp(-100.0)), rtol=1e-12
     )
     np.testing.assert_allclose(evidence, increments.sum(), rtol=1e-12)
+
+
+def _detector_operator():
+    """A fused block operator shaped like a detector's, with 42 state bins.
+
+    Two one-bin states and two 20-bin states; the first 20-bin state moves
+    by a random walk (a dense block), every other block is uniform. This is
+    the operator of the structured-EM fits whose results once depended on
+    the rows kept.
+
+    Returns
+    -------
+    operator : FusedBlockTransition
+    """
+    sizes = (1, 1, 20, 20)
+    bins = np.arange(sizes[2])
+    walk = np.exp(-0.5 * (bins[:, None] - bins[None]) ** 2 / 6.0)
+    walk /= walk.sum(axis=1, keepdims=True)
+    blocks = tuple(
+        tuple(
+            DenseBlock(walk.astype(np.float32))
+            if (source, target) == (2, 2)
+            else UniformBlock(
+                np.ones(n_source, np.float32),
+                np.ones(n_target, np.float32),
+                np.float32(1 / n_target),
+            )
+            for target, n_target in enumerate(sizes)
+        )
+        for source, n_source in enumerate(sizes)
+    )
+    discrete = np.array(
+        [
+            [0.99, 0.005, 0.0025, 0.0025],
+            [0.0067, 0.98, 0.0067, 0.0067],
+            [0.0175, 0.005, 0.96, 0.0175],
+            [0.0175, 0.005, 0.0175, 0.96],
+        ]
+    )
+    discrete /= discrete.sum(axis=1, keepdims=True)
+    operator = BlockTransitionOperator(
+        blocks, sizes, discrete_weights=discrete.astype(np.float32)
+    )
+    return operator.fused()
+
+
+@pytest.mark.parametrize("n_rows", [50, BLOCK + 9])
+def test_kept_rows_do_not_change_the_carry(n_rows):
+    """The carry and increments do not depend on which rows are emitted.
+
+    The checkpointed drivers filter a chunk keeping its rows or not, as row
+    placement and the replay cache decide, and their results must not
+    depend on that choice. Each choice is its own compiled program.
+    """
+    operator = _detector_operator()
+    n_bins = 42
+    rng = np.random.default_rng(n_rows)
+    initial = rng.random(n_bins).astype(np.float32)
+    initial /= initial.sum()
+    log_likelihoods = (rng.normal(size=(n_rows, n_bins)) * 3 - 10).astype(np.float32)
+    arguments = (
+        jnp.asarray(initial),
+        jnp.zeros((), jnp.float32),
+        jnp.asarray(log_likelihoods),
+        None,
+        operator,
+    )
+
+    (evidence, predicted), (_, _, increments) = _forward_chunk(
+        *arguments, keep_rows=True, keep_increments=True
+    )
+    (evidence_only, predicted_only), increments_only = _forward_chunk(
+        *arguments, keep_rows=False, keep_increments=True
+    )
+    (evidence_none, predicted_none), _ = _forward_chunk(
+        *arguments, keep_rows=False, keep_increments=False
+    )
+
+    np.testing.assert_array_equal(increments_only, increments)
+    for got in (evidence_only, evidence_none):
+        np.testing.assert_array_equal(got, evidence)
+    for got in (predicted_only, predicted_none):
+        np.testing.assert_array_equal(got, predicted)
