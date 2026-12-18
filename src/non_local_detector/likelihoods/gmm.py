@@ -11,6 +11,7 @@ leveraging JAX for efficient computation on both CPU and GPU.
 
 from __future__ import annotations
 
+import operator
 import warnings
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -854,8 +855,8 @@ def _zero_weight_padded(
     *arrays : Array | np.ndarray, shape (n_samples, ...)
         Arrays whose rows are padded the same way as ``sample_weight``.
     min_padded_samples : int, default=0
-        Pad to at least this many rows, so fits of different sizes can share
-        one size.
+        Pad to the size ``max(n_samples, min_padded_samples)`` pads to, so fits
+        of different sizes padded with one value share one size.
 
     Returns
     -------
@@ -865,7 +866,7 @@ def _zero_weight_padded(
     """
     sample_weight = np.asarray(sample_weight)
     n_samples = sample_weight.shape[0]
-    padding = max(padded_sample_count(n_samples), min_padded_samples) - n_samples
+    padding = padded_sample_count(max(n_samples, min_padded_samples)) - n_samples
     rows = np.concatenate([np.arange(n_samples), np.zeros(padding, dtype=int)])
     return (
         jnp.asarray(
@@ -1341,10 +1342,11 @@ class GaussianMixtureModel:
         min_padded_samples : int, default=0
             A weighted fit pads its kept rows with zero-weight rows to one of
             a few sizes, so refits whose kept counts are close share a compiled
-            EM. Pad to at least this many rows, so that fits of different sizes
-            share one compiled EM too. The padding rows carry no weight; the
-            fit changes only by floating-point rounding. Ignored when
-            ``sample_weight`` is None.
+            EM. Pad as if there were at least this many kept rows, so that fits
+            of different sizes given one value share one compiled EM too. The
+            padding rows carry no weight; the fit changes only by
+            floating-point rounding. Must be a nonnegative integer; it has no
+            effect when ``sample_weight`` is None.
 
         Returns
         -------
@@ -1358,13 +1360,29 @@ class GaussianMixtureModel:
             ``X`` is non-finite, ``sample_weight`` is negative, all-zero or
             the wrong length, fewer rows are fitted than there are components
             (with or without ``sample_weight``) and not every init array is
-            supplied, or any user-provided init array is inconsistent with
-            ``X``.
+            supplied, any user-provided init array is inconsistent with
+            ``X``, or ``min_padded_samples`` is not a nonnegative integer.
         RuntimeError
             If every restart fails to produce a finite lower bound (e.g. a
             component's covariance became singular). The message names the
             likely cause and remedy.
         """
+        is_count = not isinstance(min_padded_samples, bool | np.bool_)
+        if is_count:
+            try:
+                min_padded_samples = operator.index(min_padded_samples)
+            except TypeError:
+                is_count = False
+        if not is_count or min_padded_samples < 0:
+            msg = "min_padded_samples must be a nonnegative integer"
+            raise ValidationError(
+                msg,
+                expected="an integer >= 0",
+                got=f"{min_padded_samples!r}",
+                hint="Pass a row count that fits of different sizes share",
+                example="    model.fit(X, key, sample_weight=w, min_padded_samples=4096)",
+            )
+
         # Validate and normalize on the host before JAX arithmetic can flush
         # subnormal weights to zero or narrow finite float64 weights to float32.
         # ``keep`` marks the rows EM will see; the count guards were applied to
