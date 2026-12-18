@@ -1385,7 +1385,7 @@ def _smoother_scan(
     n_time: int,
     *,
     pair_statistics: bool = False,
-) -> tuple[tuple[jax.Array, jax.Array], Any]:
+) -> tuple[jax.Array, Any]:
     """Backward pass (smoother) over consecutive rows: the one smoother scan body.
 
     Each smoothed row is ``filtered_t * T (smoothed_{t+1} / predicted_{t+1})``,
@@ -1435,11 +1435,10 @@ def _smoother_scan(
 
     Returns
     -------
-    carry : tuple
-        ``(first_smoothed, first_predicted)``: the smoothed and the given
-        predicted distribution of the first row, shape (n_state_bins,) each,
-        which the rows before these take as ``next_smoothed`` and
-        ``next_predicted``.
+    first_smoothed : array, shape (n_state_bins,)
+        Smoothed distribution of the first row, which the rows before these
+        take as ``next_smoothed`` (and ``predicted[0]`` as
+        ``next_predicted``).
     smoothed : array, shape (n_rows, n_state_bins)
         Or ``(smoothed, pairs)`` with ``pair_statistics``, pairs of shape
         (n_rows, n_states, n_states).
@@ -1480,7 +1479,7 @@ def _smoother_scan(
             raise TypeError(msg)
         paired = operator
 
-    def scan(*, scaled: bool) -> tuple[Any, Any]:
+    def scan(*, scaled: bool) -> tuple[jax.Array, Any]:
         def step(carry: tuple[Any, Any], args: tuple[Any, Any, Any, Any]) -> Any:
             following, following_predicted = carry
             current, weight, row, current_predicted = args
@@ -1506,16 +1505,17 @@ def _smoother_scan(
             pairs = jnp.where(row < n_time - 1, pairs, 0)
             return carry, (smoothed, pairs)
 
-        return _scan_rows(
+        (first_smoothed, _), outputs = _scan_rows(
             step,
             (next_smoothed, next_predicted),
             (filtered, weights, rows, predicted),
             reverse=True,
         )
+        return first_smoothed, outputs
 
     result = scan(scaled=False)
     return cast(
-        "tuple[tuple[jax.Array, jax.Array], Any]",
+        "tuple[jax.Array, Any]",
         jax.lax.cond(
             jnp.all(
                 jnp.stack([jnp.isfinite(x).all() for x in jax.tree.leaves(result[1])])

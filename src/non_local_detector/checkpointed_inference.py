@@ -1206,8 +1206,7 @@ def checkpointed_forward_backward(
             # that row's prediction: for the last chunk, the filter's final
             # prediction (unread, as the recording's last row is its own
             # smoothed row); for the others, the first predicted row of the
-            # chunk after (its checkpointed prediction), which the smoother
-            # carries back.
+            # chunk after (its checkpointed prediction).
             next_predicted = predicted
             # Outputs are emitted after the next chunk is dispatched; each chunk's
             # checksum is verified before its outputs are emitted.
@@ -1248,7 +1247,7 @@ def checkpointed_forward_backward(
                     )
                 if stop == n_time:
                     next_smoothed = filtered[-1]
-                (next_smoothed, next_predicted), smoothed = _backward_chunk(
+                next_smoothed, smoothed = _backward_chunk(
                     filtered,
                     predicted_rows,
                     chunk_weights,
@@ -1292,7 +1291,8 @@ def checkpointed_forward_backward(
                         )
                     chunk_outputs[name] = value
                 # Only the requested outputs and the first row's smoothed and
-                # predicted carry survive the next iteration.
+                # predicted rows survive the next iteration.
+                next_predicted = predicted_rows[0]
                 del values, filtered, predicted_rows, smoothed
                 del chunk_weights, prior
                 if pending is not None:
