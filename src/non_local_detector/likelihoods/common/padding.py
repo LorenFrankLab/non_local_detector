@@ -1,5 +1,8 @@
 """Padded sizes that let electrodes and chunks of similar size share kernels."""
 
+from collections.abc import Iterable
+
+import jax
 import numpy as np
 from numpy.typing import ArrayLike
 
@@ -13,6 +16,33 @@ def _quarter_octave(n: int) -> int:
 def padded_sample_count(n_samples: int) -> int:
     """Return the padded encoding sample count: four sizes per octave, <=25% padding."""
     return 16 if n_samples <= 16 else _quarter_octave(n_samples)
+
+
+def shared_sample_count(counts: Iterable[int], *, max_rows: int) -> int:
+    """Row count that fits of the given sizes pad up to, to share a compiled fit.
+
+    On an accelerator a compile costs far more than the padding rows, so the
+    fits with at most ``max_rows`` rows pad to the largest of them; larger fits
+    keep their own size, so they do not slow every other fit. On the CPU the
+    padding rows cost more than the compiles saved, and every fit keeps its
+    own size.
+
+    Parameters
+    ----------
+    counts : iterable of int
+        Each fit's row count.
+    max_rows : int
+        Largest row count that sets the shared size.
+
+    Returns
+    -------
+    n_rows : int
+        The largest count at or below ``max_rows`` on an accelerator; 0 (no
+        shared size) on the CPU or when no count is at or below ``max_rows``.
+    """
+    if jax.default_backend() == "cpu":
+        return 0
+    return max((count for count in counts if count <= max_rows), default=0)
 
 
 def padded_tile_count(n_tiles: int) -> int:
