@@ -2901,12 +2901,12 @@ def _check_smoother_rows(
         Rows in the whole recording; None for ``n_rows``. A traced value is
         not checked against ``ind``.
     predicted_probs : array_like, shape (n_rows, n_state_bins)
-        The filter's predicted row of each row: floating, at least as wide
-        as ``filtered_probs``, nonnegative and finite, and nonzero wherever
-        the filtered row is (the filter's own rows always are).
+        The filter's predicted row of each row: of ``filtered_probs``'
+        floating dtype, nonnegative and finite, and nonzero wherever the
+        filtered row is (the filter's own rows always are).
     predicted_probs_next : array_like, shape (n_state_bins,)
-        The filter's prediction of the row after the last: floating, at
-        least as wide as ``filtered_probs``, nonnegative and finite.
+        The filter's prediction of the row after the last: of
+        ``filtered_probs``' floating dtype, nonnegative and finite.
 
     Returns
     -------
@@ -3000,26 +3000,31 @@ def _check_prediction(
     Raises
     ------
     ValidationError
-        If ``prediction`` is not floating, is narrower than
-        ``filtered_probs``, has a negative or non-finite entry, or (rows of
-        the same shape as ``filtered_probs``) is zero where the filtered row
-        is positive.
+        If ``prediction`` is not floating or not of ``filtered_probs``'
+        dtype, has a negative or non-finite entry, or (rows of the same
+        shape as ``filtered_probs``) is zero where the filtered row is
+        positive.
     """
-    got = None
-    if prediction.dtype.kind != "f":
-        got = f"dtype {prediction.dtype}"
-    elif prediction.dtype.itemsize < filtered_probs.dtype.itemsize:
-        got = f"dtype {prediction.dtype} with filtered_probs {filtered_probs.dtype}"
-    else:
-        got = _bad_entries(
-            prediction,
-            prediction.sum(axis=-1),
-            lambda where: (
-                f"row {where[0]}, state bin {where[1]}"
-                if len(where) == 2
-                else f"state bin {where[0]}"
-            ),
+    msg = f"{name} must be the filter's prediction"
+    if prediction.dtype.kind != "f" or prediction.dtype != filtered_probs.dtype:
+        # A wider prediction would silently widen the posterior and the scan.
+        raise ValidationError(
+            msg,
+            expected=f"dtype {filtered_probs.dtype}, the dtype of filtered_probs",
+            got=f"dtype {prediction.dtype}",
+            hint="The filter returns its predictions in the dtype of its "
+            "filtered rows: pass both as filter(...) returned them, without "
+            "casting either.",
         )
+    got = _bad_entries(
+        prediction,
+        prediction.sum(axis=-1),
+        lambda where: (
+            f"row {where[0]}, state bin {where[1]}"
+            if len(where) == 2
+            else f"state bin {where[0]}"
+        ),
+    )
     if got is None and prediction.shape == filtered_probs.shape:
         lost = (prediction == 0) & (filtered_probs > 0)
         if lost.any():
@@ -3029,12 +3034,10 @@ def _check_prediction(
                 "filtered_probs is positive"
             )
     if got is not None:
-        msg = f"{name} must be the filter's prediction"
         raise ValidationError(
             msg,
-            expected="floating entries, at least as wide as filtered_probs, "
-            "nonnegative and finite, and positive wherever the filtered row "
-            "is",
+            expected="nonnegative, finite entries, positive wherever the "
+            "filtered row is",
             got=got,
             hint="Pass the predicted rows the filter returned with "
             "filtered_probs, aligned with them row for row, and its "

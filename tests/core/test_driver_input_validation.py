@@ -932,3 +932,62 @@ def test_public_smoothers_check_predictions(name, keyword, value, pieces):
     for piece in pieces:
         assert piece in message, message
     assert "Hint:" in message, message
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+@pytest.mark.parametrize("keyword", ["predicted_probs", "predicted_probs_next"])
+def test_public_smoothers_refuse_predictions_wider_than_the_rows(name, keyword, x64):
+    """With x64 on, float64 predictions of float32 filtered rows raise.
+
+    They cannot be the filter's own predictions, which take its filtered
+    rows' dtype; accepted, they would silently make the posterior and the
+    smoother's scan float64.
+    """
+    wider = {keyword: _predictions()[keyword].astype(np.float64)}
+    with pytest.raises(ValidationError) as caught:
+        _smooth(name, **wider)
+    message = str(caught.value)
+    for piece in (
+        f"{keyword} must be the filter's prediction",
+        "Expected: dtype float32, the dtype of filtered_probs",
+        "Got: dtype float64",
+        "Hint:",
+    ):
+        assert piece in message, message
+
+
+@pytest.mark.parametrize("covariate", [False, True])
+@pytest.mark.parametrize("dtype", [jnp.float32, jnp.float64])
+def test_public_smoothers_accept_the_filters_rows_in_its_dtype(covariate, dtype, x64):
+    """The filter's own rows pass at either precision; the posterior keeps it."""
+    inputs = _inputs()
+    initial = jnp.asarray(inputs["initial_distribution"], dtype)
+    log_likelihoods = jnp.asarray(inputs["log_likelihoods"], dtype)
+    if covariate:
+        transitions = (
+            jnp.asarray(inputs["discrete_transition_matrix"], dtype),
+            jnp.asarray(inputs["continuous_transition_matrix"], dtype),
+            jnp.asarray(inputs["state_ind"], jnp.int32),
+        )
+        (_, next_prediction), (filtered, predicted) = core.filter_covariate_dependent(
+            initial, *transitions, log_likelihoods
+        )
+        smoothed = core.smoother_covariate_dependent(
+            *transitions,
+            filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=next_prediction,
+        )
+    else:
+        transition = jnp.asarray(inputs["transition_matrix"], dtype)
+        (_, next_prediction), (filtered, predicted) = core.filter(
+            initial, transition, log_likelihoods
+        )
+        smoothed = core.smoother(
+            transition,
+            filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=next_prediction,
+        )
+    assert filtered.dtype == predicted.dtype == next_prediction.dtype == dtype
+    assert smoothed.dtype == dtype

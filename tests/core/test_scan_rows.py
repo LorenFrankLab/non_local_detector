@@ -220,36 +220,41 @@ def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
     transition, state_ind, discrete = _promotion_model(rng, n_rows)
     filtered = rng.random((n_rows, N_BINS)).astype(np.float32)
     filtered /= filtered.sum(axis=1, keepdims=True)
-    # The float64 filter's predictions, given to both runs.
-    stationary = dict(
-        zip(
-            ("predicted_probs", "predicted_probs_next"),
-            predicted_rows(core._StationaryTransition(transition), filtered),
-            strict=True,
+    # Predictions of the rows' dtype, as a filter returns them; both runs get
+    # the same values.
+    stationary = [
+        np.asarray(rows, np.float32)
+        for rows in predicted_rows(core._StationaryTransition(transition), filtered)
+    ]
+    covariate = [
+        np.asarray(rows, np.float32)
+        for rows in predicted_rows(
+            core._CovariateTransition.create(transition, state_ind, 2),
+            filtered,
+            discrete,
         )
-    )
-    covariate = dict(
-        zip(
-            ("predicted_probs", "predicted_probs_next"),
-            predicted_rows(
-                core._CovariateTransition.create(transition, state_ind, 2),
-                filtered,
-                discrete,
-            ),
-            strict=True,
-        )
-    )
+    ]
 
-    def run(rows):
+    def run(dtype):
+        def given(predictions):
+            return dict(
+                zip(
+                    ("predicted_probs", "predicted_probs_next"),
+                    (jnp.asarray(rows, dtype) for rows in predictions),
+                    strict=True,
+                )
+            )
+
+        rows = jnp.asarray(filtered, dtype)
         return (
-            core.smoother(transition, rows, **stationary),
+            core.smoother(transition, rows, **given(stationary)),
             core.smoother_covariate_dependent(
-                discrete, transition, state_ind, rows, **covariate
+                discrete, transition, state_ind, rows, **given(covariate)
             ),
         )
 
-    mixed = run(jnp.asarray(filtered))
-    wanted = run(jnp.asarray(filtered, jnp.float64))
+    mixed = run(jnp.float32)
+    wanted = run(jnp.float64)
     _assert_leaves_match(mixed, wanted, dtype=jnp.float64, rtol=1e-12)
 
 
