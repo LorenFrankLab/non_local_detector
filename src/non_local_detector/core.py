@@ -670,6 +670,21 @@ def _scan_length(xs: Any) -> int:
     As ``lax.scan`` refuses them: the row helpers slice their inputs with
     ``dynamic_slice``, which clamps a slice past the end of a shorter input
     and would silently reuse its last rows.
+
+    Parameters
+    ----------
+    xs : pytree of arrays, each with a leading (n_rows,) axis
+        Per-row inputs; ``None`` leaves are ignored.
+
+    Returns
+    -------
+    n_rows : int
+        The leading length of every leaf.
+
+    Raises
+    ------
+    ValueError
+        If the leaves' leading lengths differ.
     """
     lengths = {x.shape[0] for x in jax.tree.leaves(xs)}
     if len(lengths) != 1:
