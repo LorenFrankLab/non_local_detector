@@ -20,6 +20,7 @@ from typing import Any, Literal, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
+from numpy.typing import ArrayLike
 from sklearn.cluster import KMeans  # type: ignore[import-untyped]
 from threadpoolctl import threadpool_limits
 
@@ -28,6 +29,7 @@ from non_local_detector._warnings import user_stacklevel
 from non_local_detector.exceptions import NumericalWarning
 from non_local_detector.likelihoods.common import (
     host_floating,
+    pad_rows,
     padded_sample_count,
     validate_nonnegative_int,
 )
@@ -771,8 +773,7 @@ def _em_fit_checked(
     """Run EM, then factor the fitted precisions and check them, in one executable.
 
     One compiled program per shape, instead of separate ones for the loop, the
-    precision factors and the finiteness check, and one scalar transfer to
-    validate the restart.
+    precision factors and the finiteness check.
 
     Parameters
     ----------
@@ -807,23 +808,24 @@ def _em_fit_checked(
 
 
 def _zero_weight_padded(
-    sample_weight: Array | np.ndarray,
-    *arrays: Array | np.ndarray,
+    sample_weight: np.ndarray,
+    X: ArrayLike,
+    *,
     min_padded_samples: int = 0,
-) -> tuple[Array, ...]:
-    """Rows padded to a few sizes with zero-weight copies of the first row.
+) -> tuple[Array, Array]:
+    """Rows padded to a few sizes with zero-weight copies of the first row, uploaded.
 
     The rows a weighted fit keeps change with its weights, so refits during EM
     would otherwise compile for every new count. Zero-weight rows add nothing
     to any weighted sum, and copying a kept row keeps their log likelihoods
-    finite. Padding is done on the host so new counts do not compile either.
+    finite.
 
     Parameters
     ----------
-    sample_weight : Array | np.ndarray, shape (n_samples,)
+    sample_weight : np.ndarray, shape (n_samples,)
         Per-sample weights.
-    *arrays : Array | np.ndarray, shape (n_samples, ...)
-        Arrays whose rows are padded the same way as ``sample_weight``.
+    X : array_like, shape (n_samples, n_features)
+        Samples, padded the same way as ``sample_weight``.
     min_padded_samples : int, default=0
         Pad to the size ``max(n_samples, min_padded_samples)`` pads to, so fits
         of different sizes padded with one value share one size.
@@ -832,44 +834,68 @@ def _zero_weight_padded(
     -------
     sample_weight : Array, shape (n_padded,)
         Zero for padding rows.
-    *arrays : Array, shape (n_padded, ...)
+    X : Array, shape (n_padded, n_features)
     """
-    sample_weight = np.asarray(sample_weight)
-    n_samples = sample_weight.shape[0]
-    n_padded = padded_sample_count(max(n_samples, min_padded_samples))
-    padding = n_padded - n_samples
+    n_padded = padded_sample_count(max(len(sample_weight), min_padded_samples))
     return (
-        jax.device_put(
-            np.concatenate([sample_weight, np.zeros(padding, sample_weight.dtype)])
-        ),
-        *(_first_row_padded(array, n_padded) for array in arrays),
+        jax.device_put(pad_rows(sample_weight, n_padded)),
+        jax.device_put(_first_row_padded(X, n_padded)),
     )
 
 
-def _first_row_padded(array: Array | np.ndarray, n_padded: int) -> Array:
-    """``array``'s rows and copies of its first row up to ``n_padded``, uploaded.
+def _first_row_padded(array: ArrayLike, n_padded: int) -> np.ndarray:
+    """``array``'s rows and copies of its first row up to ``n_padded``, on the host.
 
-    The rows ``_zero_weight_padded`` gives each array; padded on the host.
+    The rows ``_zero_weight_padded`` gives each array.
 
     Parameters
     ----------
-    array : Array | np.ndarray, shape (n_samples, ...)
+    array : array_like, shape (n_samples, ...)
         Rows to pad.
     n_padded : int
         Row count after padding, at least ``n_samples``.
 
     Returns
     -------
-    padded : Array, shape (n_padded, ...)
+    padded : np.ndarray, shape (n_padded, ...)
+        ``array`` itself when it needs no padding.
     """
     array = np.asarray(array)
-    n_samples = array.shape[0]
-    rows = np.concatenate(
-        [np.arange(n_samples), np.zeros(n_padded - n_samples, dtype=int)]
+    n_padding = n_padded - array.shape[0]
+    if n_padding == 0:
+        return array
+    return np.concatenate(
+        [array, np.broadcast_to(array[:1], (n_padding, *array.shape[1:]))]
     )
-    # device_put, not jnp.asarray: on newer JAX (0.12) jnp.asarray compiles a
-    # staging program for every new shape, device_put none.
-    return cast(Array, jax.device_put(array[rows]))
+
+
+def _em_inputs(
+    X: ArrayLike, sample_weight: np.ndarray | None, min_padded_samples: int = 0
+) -> tuple[Array | None, Array]:
+    """``(sample_weight, X)`` on the device as EM and the initial estimate take them.
+
+    Uploaded once per fit, with ``jax.device_put``: on JAX 0.12
+    ``jnp.asarray`` compiles a staging program for every new shape. A weighted
+    fit's rows are padded by ``_zero_weight_padded``; an unweighted fit's are
+    not padded.
+
+    Parameters
+    ----------
+    X : array_like, shape (n_samples, n_features)
+        The fitted rows.
+    sample_weight : np.ndarray | None, shape (n_samples,)
+        Their weights, or None for an unweighted fit.
+    min_padded_samples : int, default=0
+        See ``_zero_weight_padded``.
+
+    Returns
+    -------
+    sample_weight : Array | None, shape (n_padded,)
+    X : Array, shape (n_padded, n_features)
+    """
+    if sample_weight is None:
+        return None, jax.device_put(X)
+    return _zero_weight_padded(sample_weight, X, min_padded_samples=min_padded_samples)
 
 
 def _effective_weight_mask(
@@ -1381,7 +1407,6 @@ class GaussianMixtureModel:
         init_keys = jax.random.split(key, self.n_init)
 
         sw = None
-        sw_em: Array | None = None
         if keep is not None:  # sample_weight was given
             weights = np.asarray(host_weights, dtype=np.float64)
             if not keep.all():
@@ -1395,13 +1420,8 @@ class GaussianMixtureModel:
             weights = weights / np.max(weights)
             weights *= X.shape[0] / np.sum(weights)
             sw = weights.astype(X.dtype)
-            sw_em, X_em = _zero_weight_padded(
-                sw, X, min_padded_samples=min_padded_samples
-            )
-        else:
-            X_em = jax.device_put(X)
-        # Uploaded once: the initial estimates and EM all run on these.
-        em_inputs = (sw_em, X_em)
+        em_inputs = _em_inputs(X, sw, min_padded_samples)
+        sw_em, X_em = em_inputs
 
         # Reset all fitted attributes so a refit cannot silently retain the
         # previous fit's parameters. If every init returns final_lb == -inf/NaN,
@@ -1422,16 +1442,16 @@ class GaussianMixtureModel:
             params = self._initialize_parameters(
                 X, init_keys[i], sample_weight=sw, init_index=i, em_inputs=em_inputs
             )
-            (
-                final_w,
-                final_m,
-                final_S,
-                final_precision,
-                final_lb,
-                n_iter,
-                final_converged,
-                valid_final,
-            ) = self._fit_single(X_em, params, sample_weight=sw_em)
+            (final_w, final_m, final_S), final_precision, *scalars = _em_fit_checked(
+                X_em,
+                params,
+                self.tol,
+                self.max_iter,
+                self.reg_covar,
+                self.covariance_type,
+                sw_em,
+            )
+            final_lb, n_iter, final_converged, valid_final = jax.device_get(scalars)
 
             # A singular covariance makes the Cholesky (and hence the lower
             # bound) NaN; NaN never beats best_lower_bound, so such a restart is
@@ -1441,12 +1461,12 @@ class GaussianMixtureModel:
                 continue
 
             if final_lb > best_lower_bound:
-                best_lower_bound = final_lb
+                best_lower_bound = float(final_lb)
                 self.weights_ = final_w
                 self.means_ = final_m
                 self.covariances_ = final_S
                 self.precisions_chol_ = final_precision
-                self.n_iter_ = n_iter
+                self.n_iter_ = int(n_iter)
                 self.converged_ = bool(final_converged)
 
         self.lower_bound_ = float(best_lower_bound)
@@ -1603,6 +1623,7 @@ class GaussianMixtureModel:
         init_index: int = 0,
         *,
         sample_weight: Array | np.ndarray | None = None,
+        n_rows: int | None = None,
     ) -> np.ndarray:
         """
         One-hot responsibilities from sklearn KMeans, on the host.
@@ -1618,10 +1639,14 @@ class GaussianMixtureModel:
             Index of the current restart within ``n_init``.
         sample_weight : Array | None, optional
             Relative sample weights for KMeans centers and initialization.
+        n_rows : int, optional
+            Rows of the result, at least ``n_samples``; the rows after the
+            first ``n_samples`` repeat the first sample's label, as
+            ``_zero_weight_padded`` pads ``X``. By default ``n_samples``.
 
         Returns
         -------
-        resp : np.ndarray, shape (n_samples, n_components)
+        resp : np.ndarray, shape (n_rows, n_components)
             In ``X``'s dtype.
 
         Notes
@@ -1675,8 +1700,12 @@ class GaussianMixtureModel:
                 ),
             )
         labels = km.labels_
-        resp_np = np.zeros((n_samples, self.n_components), dtype=X_np.dtype)
+        resp_np = np.zeros(
+            (n_samples if n_rows is None else n_rows, self.n_components),
+            dtype=X_np.dtype,
+        )
         resp_np[np.arange(n_samples), labels] = 1.0
+        resp_np[n_samples:, labels[0]] = 1.0
         return resp_np
 
     def _initialize_parameters(
@@ -1685,7 +1714,8 @@ class GaussianMixtureModel:
         key: jax.Array,
         sample_weight: Array | np.ndarray | None = None,
         init_index: int = 0,
-        em_inputs: tuple[Array | None, Array] | None = None,
+        *,
+        em_inputs: tuple[Array | None, Array],
     ) -> Params:
         """
         Construct initial (weights, means, covariances).
@@ -1711,13 +1741,10 @@ class GaussianMixtureModel:
             Index of the current restart within ``n_init``; forwarded to
             ``_initialize_kmeans_resp`` so restarts beyond the first get
             distinct KMeans seeds.
-        em_inputs : tuple(Array | None, Array), optional
-            ``(sample_weight, X)`` on the device as EM receives them: a
-            weighted fit's rows padded by ``_zero_weight_padded``, and
-            ``(None, X)`` unweighted. The estimate runs on them, with the
-            responsibilities padded on the host the same way, so ``fit``
-            uploads the samples once. By default they are made from
-            ``sample_weight`` and ``X`` with the default padding.
+        em_inputs : tuple(Array | None, Array)
+            ``_em_inputs(X, sample_weight)``: the rows EM runs on. The
+            estimate runs on them too, with the responsibilities padded on
+            the host the same way.
 
         Returns
         -------
@@ -1732,28 +1759,20 @@ class GaussianMixtureModel:
         if supplied is not None:
             return supplied
 
+        em_sample_weight, em_X = em_inputs
         resp: Array | np.ndarray
         if self.init_params == "kmeans":
             resp = self._initialize_kmeans_resp(
-                X, key, init_index, sample_weight=sample_weight
+                X, key, init_index, sample_weight=sample_weight, n_rows=em_X.shape[0]
             )
         elif self.init_params == "random":
             resp = self._initialize_random(X, key)
+            if em_sample_weight is not None:
+                resp = _first_row_padded(resp, em_X.shape[0])
         else:
             msg = f"Unknown init_params: {self.init_params}"  # type: ignore[unreachable]  # runtime guard for a Literal-typed field
             raise ValueError(msg)
 
-        if em_inputs is None:
-            em_inputs = (
-                (None, jax.device_put(X))
-                if sample_weight is None
-                else cast(tuple[Array, Array], _zero_weight_padded(sample_weight, X))
-            )
-        em_sample_weight, em_X = em_inputs
-        if em_sample_weight is not None:
-            # Responsibilities come from the kept rows; padding them only shares
-            # the compiled estimate between refits (see _zero_weight_padded).
-            resp = _first_row_padded(resp, em_X.shape[0])
         nk, means_est, cov_est = _estimate_gaussian_parameters(
             em_X, resp, self.reg_covar, self.covariance_type, em_sample_weight
         )
@@ -1767,70 +1786,3 @@ class GaussianMixtureModel:
             self.covariances_init if self.covariances_init is not None else cov_est
         )
         return weights, means, covariances
-
-    # ----------------- Single EM run -----------------
-    def _fit_single(
-        self,
-        X: Array | np.ndarray,
-        params: Params,
-        sample_weight: Array | None = None,
-    ) -> tuple[Array, Array, Array, Array, float, int, bool, bool]:
-        """
-        Run a single EM fit from given initial parameters.
-
-        Parameters
-        ----------
-        X : Array | np.ndarray, shape (n_samples, n_features)
-            Samples.
-        params : tuple(weights, means, covariances)
-            Initial mixture parameters.
-        sample_weight : Array | None, shape (n_samples,), default=None
-            Per-sample weights; unweighted when None.
-
-        Returns
-        -------
-        weights : Array, shape (n_components,)
-        means : Array, shape (n_components, n_features)
-        covariances : Array
-            Shape depends on `covariance_type`.
-        precisions_chol : Array
-            Cholesky factors of the fitted precisions, shaped like
-            ``covariances`` (see ``compute_precision_cholesky``).
-        lower_bound : float
-            Final average log likelihood (weighted when sample_weight is given),
-            evaluated before the final M-step.
-        n_iter : int
-            Number of EM iterations performed.
-        converged : bool
-            True if the EM lower-bound delta dropped below ``tol`` before
-            hitting ``max_iter``.
-        finite : bool
-            True if the lower bound, parameters and precision factors are all
-            finite; a singular covariance makes them NaN.
-        """
-        (
-            (final_weights, final_means, final_covariances),
-            precisions_chol,
-            final_lb,
-            n_iter,
-            final_converged,
-            finite,
-        ) = _em_fit_checked(
-            X,
-            params,
-            self.tol,
-            self.max_iter,
-            self.reg_covar,
-            self.covariance_type,
-            sample_weight,
-        )
-        return (
-            final_weights,
-            final_means,
-            final_covariances,
-            precisions_chol,
-            float(final_lb),
-            int(n_iter),
-            bool(final_converged),
-            bool(finite),
-        )

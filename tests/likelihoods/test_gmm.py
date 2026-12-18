@@ -20,6 +20,7 @@ from non_local_detector.likelihoods.gmm import (
     GaussianMixtureModel,
     _em_fit_checked,
     _em_fit_while_loop,
+    _em_inputs,
     _estimate_gaussian_covariances_tied,
     _estimate_gaussian_parameters,
     _zero_weight_padded,
@@ -141,7 +142,7 @@ def test_partial_user_init_only_means_are_respected(key):
     model = GaussianMixtureModel(
         n_components=3, covariance_type="full", means_init=means_init, random_state=0
     )
-    params = model._initialize_parameters(X, key)
+    params = model._initialize_parameters(X, key, em_inputs=_em_inputs(X, None))
     init_weights, init_means, init_cov = params
     # Provided means used as-is at initialization.
     assert np.allclose(np.asarray(init_means), np.asarray(means_init))

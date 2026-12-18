@@ -10,6 +10,7 @@ from sklearn.cluster import KMeans
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.gmm import (
     GaussianMixtureModel,
+    _em_inputs,
     _estimate_gaussian_covariances_diag,
     _estimate_gaussian_covariances_full,
     _estimate_gaussian_covariances_spherical,
@@ -370,7 +371,10 @@ def test_kmeans_initialization_honors_relative_sample_weights():
     weights = np.array([1.0] * 10 + [100.0] * 2, np.float32)
     model = GaussianMixtureModel(n_components=2, random_state=4)
     _, means, _ = model._initialize_parameters(
-        jnp.asarray(X), jax.random.PRNGKey(8), sample_weight=jnp.asarray(weights)
+        X,
+        jax.random.PRNGKey(8),
+        sample_weight=weights,
+        em_inputs=_em_inputs(X, weights),
     )
     labels = (
         KMeans(n_clusters=2, n_init=1, random_state=4)
@@ -393,7 +397,7 @@ def test_weighted_objective_and_restart_selection_use_pre_m_step_parameters(
     model = GaussianMixtureModel(n_components=2, n_init=2, max_iter=1)
     initial_means = [np.array([-1.0, 0.0]), np.array([1.0, 3.0])]
 
-    def initialize(X, key, sample_weight=None, init_index=0, em_inputs=None):
+    def initialize(X, key, sample_weight=None, init_index=0, *, em_inputs):
         return (
             jnp.full(2, 0.5),
             jnp.asarray(initial_means[init_index][:, None]),
