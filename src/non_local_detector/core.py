@@ -1412,11 +1412,13 @@ def _smoother_scan(
         Transition products used to pull the smoothed row backward. A
         :class:`TransitionOperator` when ``pair_statistics`` is set.
     next_smoothed : array, shape (n_state_bins,)
-        Smoothed row after the last row (any row of the right shape for the
-        recording's final row, which is its own smoothed row).
+        Smoothed row after the last row (any row of the right shape, even a
+        non-finite one, for the recording's final row, which is its own
+        smoothed row).
     next_predicted : array, shape (n_state_bins,)
         The filter's predicted distribution of the row after the last (any
-        row of the right shape for the recording's final row).
+        row of the right shape, even a non-finite one, for the recording's
+        final row).
     rows : array of int, shape (n_rows,)
         Recording row indices; the row ``n_time - 1`` is terminal.
     n_time : int
@@ -1475,6 +1477,16 @@ def _smoother_scan(
             )
             raise TypeError(msg)
         paired = operator
+
+    # The recording's last row is its own smoothed row, so the rows after it
+    # are unread: replaced here by a zero ratio (a zero smoothed row over a
+    # unit prediction), so that no value of theirs (an overflow that would
+    # start the scaled rerun, a NaN, or a gradient through their ratio)
+    # reaches the posterior. Masking the carry rather than each step leaves
+    # the step, and so the rounding of every other row, unchanged.
+    ends = rows[-1] == n_time - 1
+    next_smoothed = jnp.where(ends, 0.0, next_smoothed)
+    next_predicted = jnp.where(ends, 1.0, next_predicted)
 
     def scan(*, scaled: bool) -> tuple[jax.Array, Any]:
         def step(carry: tuple[Any, Any], args: tuple[Any, Any, Any, Any]) -> Any:
