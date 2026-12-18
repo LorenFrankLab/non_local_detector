@@ -3364,12 +3364,16 @@ class _CountLayout(NamedTuple):
     run_cell: jax.Array
     share_left: jax.Array  # (n_blocks, block) float64 left share
     share_right: jax.Array
+    # (n_blocks, block, n_channels) float64 whitened marks the mark M-step's
+    # float64 sums are taken of
+    marks: jax.Array
 
 
 def _count_layout(
     events: _ElectrodeEvents,
     sample_cells: np.ndarray,
     n_cells: int,
+    marks: np.ndarray,
     n_blocks: int,
     block: int,
 ) -> _CountLayout:
@@ -3383,6 +3387,8 @@ def _count_layout(
         Position cell of each support sample.
     n_cells : int
         Number of position cells.
+    marks : np.ndarray, shape (n_spikes, n_channels)
+        The spikes' whitened marks, padded to the batch's channels.
     n_blocks, block : int
         The electrode's E-step blocks and rows per block.
 
@@ -3444,6 +3450,10 @@ def _count_layout(
         ),
         share_left=shares(events.left_share),
         share_right=shares(events.right_share),
+        marks=jnp.asarray(
+            pad_rows(np.asarray(marks), n_rows).reshape(n_blocks, block, -1),
+            dtype=jnp.float64,
+        ),
     )
 
 
@@ -3642,7 +3652,6 @@ def _electrode_e_step(
     parameters: _BatchParameters,
     log_rates: jax.Array,
     layout: _CountLayout | None = None,
-    moment_marks: jax.Array | None = None,
     *,
     all_full_support: bool,
     full_rank: bool,
@@ -3658,18 +3667,11 @@ def _electrode_e_step(
     share the call whatever their batch. The arguments are as in
     ``_score_electrode``.
 
-    With a count ``layout`` and the electrode's float64 whitened marks in
-    its E-step blocks (``moment_marks``, shape (n_blocks, block,
-    n_channels)), it returns the M-step's statistics in place of the
-    responsibilities, which stay in the call: the float64 position-cell
+    With a count ``layout``, it returns the M-step's statistics in place of
+    the responsibilities, which stay in the call: the float64 position-cell
     counts and masses, added block by block as the blocks are scored, and
     the float64 two-pass sums of the mark M-step from sums
-    (``_support_block_moments``). A ``layout`` requires ``moment_marks``.
-
-    Raises
-    ------
-    ValueError
-        If ``layout`` is given without ``moment_marks``.
+    (``_support_block_moments``) of the layout's float64 marks.
 
     Returns
     -------
@@ -3699,12 +3701,9 @@ def _electrode_e_step(
     )
     if layout is None:
         return log_likelihood, n_unscorable, resp_left, resp_right
-    if moment_marks is None:
-        msg = "a count layout needs the electrode's float64 moment_marks"
-        raise ValueError(msg)
     counts, mass = sums
     moments = _support_block_moments(
-        moment_marks,
+        layout.marks,
         _share_weighted(layout.share_left, layout.share_right, resp_left, resp_right),
         parameters.support_indices[0],
         parameters.support_mask[0],
@@ -4055,7 +4054,6 @@ class _EMRun:
         # Per fitted electrode, its float64 whitened marks on the device in
         # its E-step blocks, (n_blocks, block, n_channels), where the E-step
         # computes _support_block_moments's sums; otherwise None.
-        self._moment_marks: list[jax.Array | None] = []
         # Per fitted electrode, its whitened marks, float64 (n_spikes,
         # n_channels), for the host mark M-step on the responsibilities;
         # empty with the M-step's statistics on the device.
@@ -4331,19 +4329,25 @@ class _EMRun:
         self._device_mark_m_step = self._device_statistics and all(
             self._device_m_step_applies(mixture) for mixture in self.fitted
         )
-        self._moment_marks = [None] * len(self.fitted)
         offsets = np.cumsum([0, *(m.n_components for m in self.fitted)])
         variance_floors: list[jax.Array | None] = [None] * len(groups)
         if self._device_statistics:
             with _float64_context():
+                # Each layout holds the float64 marks of the mark M-step's sums.
                 self._count_layouts = [
                     _count_layout(
                         events,
                         self.prepared.sample_cells,
                         self.prepared.n_position_cells,
+                        np.pad(
+                            fit.marks_whitened,
+                            ((0, 0), (0, channels - fit.mixture.n_channels)),
+                        ),
                         *spikes.marks.shape[:2],
                     )
-                    for events, spikes in zip(self.events, self._spikes, strict=True)
+                    for events, fit, spikes, channels in zip(
+                        self.events, initial, self._spikes, n_channels, strict=True
+                    )
                 ]
                 if self._device_mark_m_step:
                     variance_floors = [
@@ -4353,22 +4357,6 @@ class _EMRun:
                         )
                         for fit_indices in groups.values()
                     ]
-                # The float64 marks of the mark M-step's float64 sums.
-                self._moment_marks = [
-                    jnp.asarray(
-                        pad_rows(
-                            np.pad(
-                                fit.marks_whitened,
-                                ((0, 0), (0, channels - fit.mixture.n_channels)),
-                            ),
-                            int(np.prod(spikes.marks.shape[:2])),
-                        ).reshape(spikes.marks.shape),
-                        dtype=jnp.float64,
-                    )
-                    for fit, spikes, channels in zip(
-                        initial, self._spikes, n_channels, strict=True
-                    )
-                ]
         self.batches = []
         for (signature, fit_indices), variance_floor in zip(
             groups.items(), variance_floors, strict=True
@@ -4696,7 +4684,6 @@ class _EMRun:
                         self._count_layouts[fit_idx]
                         if self._device_statistics
                         else None,
-                        moment_marks=self._moment_marks[fit_idx],
                         **options,
                     )
                     if self._device_statistics:

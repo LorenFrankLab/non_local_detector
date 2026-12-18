@@ -1075,7 +1075,6 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _spike_batch,
         _weighted_full_support_moments,
     )
-    from non_local_detector.likelihoods.common import pad_rows
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
     rng = np.random.default_rng(11)
@@ -1240,22 +1239,10 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 _electrode_e_step(*arguments, **options)
             )
             count_layout = _count_layout(
-                ev, sample_cells, n_cells, *own_spikes.marks.shape[:2]
+                ev, sample_cells, n_cells, marks, *own_spikes.marks.shape[:2]
             )
-            with pytest.raises(ValueError, match="moment_marks"):
-                _electrode_e_step(*arguments, count_layout, **options)
             statistics = jax.device_get(
-                _electrode_e_step(
-                    *arguments,
-                    count_layout,
-                    moment_marks=jnp.asarray(
-                        pad_rows(
-                            marks, int(np.prod(own_spikes.marks.shape[:2]))
-                        ).reshape(own_spikes.marks.shape),
-                        dtype=jnp.float64,
-                    ),
-                    **options,
-                )
+                _electrode_e_step(*arguments, count_layout, **options)
             )
         assert own_unscorable == 0
         assert statistics[1] == 0
@@ -1347,7 +1334,9 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
         )
 
     with _float64_context():
-        layout = _count_layout(events, sample_cells, n_cells, n_blocks, block)
+        layout = _count_layout(
+            events, sample_cells, n_cells, np.zeros((n_spikes, 1)), n_blocks, block
+        )
         # The scatter is told its rows are distinct: each block's must be.
         for rows in np.asarray(layout.run_cell):
             assert np.unique(rows).size == rows.size
@@ -2856,7 +2845,9 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     e_step = cpm._electrode_e_step
 
     def recorded(spikes, parameters, log_rates, layout=None, **kwargs):
-        calls.append((layout is not None, kwargs["moment_marks"] is not None))
+        calls.append(
+            (layout is not None, layout is not None and layout.marks.dtype == "float64")
+        )
         return e_step(spikes, parameters, log_rates, layout, **kwargs)
 
     def refuse(*args, **kwargs):
