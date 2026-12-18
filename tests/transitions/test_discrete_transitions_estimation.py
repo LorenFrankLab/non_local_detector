@@ -995,9 +995,7 @@ class TestExpandedDiscreteTransitionCounts:
             )
 
         result = smooth(transition_responses=True)
-        # Asking for responses does not keep the predictive posterior.
-        assert result.predictive_posterior is None
-        predictive_posterior = smooth().predictive_posterior
+        predictive_posterior = result.predictive_posterior
         # Each case reaches the structure it is named for.
         if case == "impossible_rows":
             np.testing.assert_array_equal(result.degenerate_indices, [3, 4])

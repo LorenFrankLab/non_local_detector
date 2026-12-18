@@ -3226,8 +3226,7 @@ class FilterSmootherResult(NamedTuple):
     predictive_posterior : np.ndarray or jax.Array, shape (n_time, n_state_bins), or None
         One-step-ahead predicted state probabilities over state bins. A JAX
         array with ``host_outputs=False``; None when ``outputs`` leaves it
-        out, or when :func:`chunked_filter_smoother_covariate_dependent` was
-        asked for ``transition_responses``, which do not read it.
+        out.
     degenerate_indices : np.ndarray of int, shape (n_degenerate,)
         Increasing time indices whose log likelihoods are ``-inf`` in every
         state bin. Found during the forward pass, so they are available even
@@ -4466,8 +4465,8 @@ def chunked_filter_smoother_covariate_dependent(
         If True, the smoother also returns the expected discrete transitions
         between consecutive rows, the responses of the covariate M-step, as
         ``transition_responses``. They are computed in the smoother's scan
-        from the filtered and predicted rows, so no posterior is read again,
-        and ``predictive_posterior`` is None. By default False.
+        from the filtered and predicted rows, so no posterior is read again.
+        By default False.
     outputs : collection of str, optional, keyword-only
         Names of the optional posteriors to return, ``"causal_posterior"``
         and ``"predictive_posterior"``; other names are ignored, and the
@@ -4476,9 +4475,8 @@ def chunked_filter_smoother_covariate_dependent(
         as the smoother divides by the predicted rows, but unrequested rows
         are not concatenated, and each chunk's rows are released once the
         smoother has used them, so they are never held next to the smoothed
-        posterior. Their state probabilities are returned either way.
-        ``transition_responses=True`` drops the predictive posterior whatever
-        this names. By default both.
+        posterior. Their state probabilities are returned either way. By
+        default both.
 
     Returns
     -------
@@ -4538,10 +4536,6 @@ def chunked_filter_smoother_covariate_dependent(
                 log_likelihoods=log_likelihoods,
             ),
         )
-
-    # The pair statistics need no predictive posterior, so it is not returned.
-    if transition_responses:
-        outputs = set(outputs) - {"predictive_posterior"}
 
     def smoother_chunk(
         filtered_probs: jax.Array,
