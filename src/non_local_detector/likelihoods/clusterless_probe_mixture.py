@@ -91,17 +91,17 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
-    add_background_only,
-    add_electrode_spike_terms,
+    add_batched_electrode_spike_terms,
 )
 from non_local_detector.likelihoods.common import (
     LOG_RATE_EPS_HZ,
     RATE_EPS_HZ,
+    SpikeBlocks,
     SpikeTimeOrder,
     as_array,
     as_arrays,
-    deterministic_row_add,
-    deterministic_row_sum,
+    block_electrode,
+    deterministic_row_accumulate,
     environment_grid_fingerprint,
     get_position_at_time,
     log_bin_duration_evidence,
@@ -113,7 +113,9 @@ from non_local_detector.likelihoods.common import (
     prepare_decode_rows,
     require_position,
     select_spike_rows,
+    shared_block_rows,
     snap_off_track_positions,
+    spike_blocks,
     spike_row_ids,
     validate_encoding_contract,
     validate_finite,
@@ -1427,8 +1429,12 @@ def _woodbury_candidate_log_density(
     log_det_whitener: float = 0.0,
     all_full_support: bool = False,
     tail_df: float | None = None,
+    is_channel: jax.Array | None = None,
 ) -> jax.Array:
-    """Evaluate exact Woodbury log-densities only on per-spike candidate components."""
+    """Evaluate exact Woodbury log-densities only on per-spike candidate components.
+
+    ``is_channel`` is ``_woodbury_log_density``'s.
+    """
     dtype = features.dtype
     n_channels = features.shape[1]
     inv_std = jnp.reciprocal(jnp.sqrt(noise_variance))
@@ -1465,7 +1471,7 @@ def _woodbury_candidate_log_density(
             bg_std = (features - background_mean[None, :]) * inv_std[None, :]
             bg_sq = bg_std * bg_std  # (B, C)
             outside_mask = _outside_support_mask(
-                support_indices, support_mask, n_channels, dtype
+                support_indices, support_mask, n_channels, dtype, is_channel
             )
             c_outside = outside_mask[candidate_indices]  # (B, k_cand, C)
             safe_bg_sq = jnp.where(
@@ -1492,7 +1498,7 @@ def _woodbury_candidate_log_density(
             )
 
         log_norm = _channel_log_norm(
-            n_channels, None, dtype, log_det_whitener
+            n_channels, is_channel, dtype, log_det_whitener
         ) - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
         log_density = log_norm - jnp.asarray(0.5, dtype=dtype) * (
             log_det_basis + d2_local + d2_outside
@@ -1523,7 +1529,7 @@ def _woodbury_candidate_log_density(
             bg_std = (features - background_mean[None, :]) * inv_std[None, :]
             bg_sq = bg_std * bg_std
             outside_mask = _outside_support_mask(
-                support_indices, support_mask, n_channels, dtype
+                support_indices, support_mask, n_channels, dtype, is_channel
             )
             c_outside = outside_mask[candidate_indices]
             safe_bg_sq = jnp.where(
@@ -1557,7 +1563,7 @@ def _woodbury_candidate_log_density(
                 ),
             )
         log_norm = _channel_log_norm(
-            n_channels, None, dtype, log_det_whitener
+            n_channels, is_channel, dtype, log_det_whitener
         ) - jnp.asarray(0.5, dtype=dtype) * jnp.sum(jnp.log(noise_variance))
         log_density = log_norm + log_p_loc + log_p_off
 
@@ -6212,197 +6218,276 @@ def _local_log_rates(
     )
 
 
-@jax.jit
-def _scale_bin_rates(log_rates: jax.Array) -> tuple[jax.Array, jax.Array]:
-    """Scale bin log rates by their largest component (see ``_scaled_bin_rates``)."""
-    log_rate_scale = jnp.max(log_rates, axis=1)
-    return jnp.exp(log_rates - log_rate_scale[:, None]).T, log_rate_scale
+class _StackedProbeMixtures(NamedTuple):
+    """Every electrode's padded mixture, padded to shared shapes for one pass.
+
+    Electrodes already share their padded component count, local width and
+    basis rank (``_probe_paddings``). Their channels are padded to the most
+    any electrode has: padded channels have a noise variance of 1, a
+    background mean of 0 and are on no support, and ``is_channel`` keeps
+    them out of every normalizer and outside-support distance, so with
+    zero-padded marks they change no density. Candidate tables are padded
+    with invalid candidates. An electrode without a fitted mixture holds the
+    first fitted electrode's terms, which no spike reads.
+
+    Attributes
+    ----------
+    means : jax.Array, shape (n_electrodes, n_components, local_width)
+    basis : jax.Array, shape (n_electrodes, n_components, local_width, rank)
+    basis_variances : jax.Array, shape (n_electrodes, n_components, rank)
+    support_indices : jax.Array of int32, shape (n_electrodes, n_components, local_width)
+    support_mask : jax.Array of bool, shape (n_electrodes, n_components, local_width)
+    noise_variance : jax.Array, shape (n_electrodes, n_channels)
+    background_mean : jax.Array, shape (n_electrodes, n_channels)
+    is_component : jax.Array of bool, shape (n_electrodes, n_components)
+    is_channel : jax.Array of bool, shape (n_electrodes, n_channels)
+    log_det_whitener : jax.Array, shape (n_electrodes,)
+    candidates : jax.Array of int32, shape (n_electrodes, n_channels, n_candidates), or None
+        Each contact's candidate components (``ProbeMarkMixture.candidate_table``);
+        None without ``max_candidate_components``.
+    candidate_mask : jax.Array of bool, shape (n_electrodes, n_channels, n_candidates), or None
+        False on padded candidates.
+    """
+
+    means: jax.Array
+    basis: jax.Array
+    basis_variances: jax.Array
+    support_indices: jax.Array
+    support_mask: jax.Array
+    noise_variance: jax.Array
+    background_mean: jax.Array
+    is_component: jax.Array
+    is_channel: jax.Array
+    log_det_whitener: jax.Array
+    candidates: jax.Array | None
+    candidate_mask: jax.Array | None
 
 
-def _scaled_bin_rates(
-    model: _PaddedProbeElectrode, n_comp_pad: int
-) -> tuple[jax.Array, jax.Array]:
-    """Bin rates scaled by their largest component, for the non-local GEMM.
+def _stacked_probe_mixtures(
+    models: Sequence[_PaddedProbeElectrode | None],
+    max_candidate_components: int | None,
+) -> _StackedProbeMixtures:
+    """Stack every electrode's padded mixture (see ``_StackedProbeMixtures``) on the host.
+
+    Parameters
+    ----------
+    models : sequence of _PaddedProbeElectrode or None
+        Per electrode; None for a zero-rate electrode. At least one is not.
+    max_candidate_components : int or None
+        Candidates scored per spike; None to score every component.
 
     Returns
     -------
-    scaled_rates : jax.Array, shape (n_comp_pad, n_bins)
-        ``exp(log lambda_k(x) - b(x))``; zero for padded components.
-    log_rate_scale : jax.Array, shape (n_bins,)
-        ``b(x) = max_k log lambda_k(x)``.
+    stacked : _StackedProbeMixtures
     """
-    # Padded components get -inf log rates, whose scaled rates are zero.
-    log_rates = np.pad(
-        np.asarray(model.log_rates, dtype=np.float32),
-        ((0, 0), (0, n_comp_pad - model.n_components)),
-        constant_values=-np.inf,
+    fitted = [model for model in models if model is not None]
+    n_channels = max(len(model.noise_variance) for model in fitted)
+    tables = (
+        None
+        if max_candidate_components is None
+        else [
+            model.mixture.candidate_table(max_candidate_components) for model in fitted
+        ]
     )
-    return cast(tuple[jax.Array, jax.Array], _scale_bin_rates(log_rates))
+    n_candidates = 0 if tables is None else max(table.shape[1] for table, _ in tables)
+
+    def padded(model: _PaddedProbeElectrode, index: int) -> tuple[Any, ...]:
+        channels = (0, n_channels - len(model.noise_variance))
+        terms: tuple[Any, ...] = (
+            model.means,
+            model.basis,
+            model.basis_variances,
+            model.support_indices,
+            model.support_mask,
+            np.pad(model.noise_variance, channels, constant_values=1.0),
+            np.pad(model.background_mean, channels),
+            model.is_component,
+            np.arange(n_channels) < len(model.noise_variance),
+            np.float32(model.mixture.log_det_whitener),
+        )
+        if tables is None:
+            return (*terms, None, None)
+        table, mask = tables[index]
+        pad = ((0, channels[1]), (0, n_candidates - table.shape[1]))
+        return (*terms, np.pad(table, pad), np.pad(mask, pad))
+
+    own = [padded(model, index) for index, model in enumerate(fitted)]
+    fitted_terms = iter(own)
+    # A zero-rate electrode takes the first fitted electrode's terms.
+    stacked = [next(fitted_terms) if model is not None else own[0] for model in models]
+    return _StackedProbeMixtures(
+        *[
+            cast(Any, None if arrays[0] is None else jnp.asarray(np.stack(arrays)))
+            for arrays in zip(*stacked, strict=True)
+        ]
+    )
 
 
-def _padded_marks(marks: np.ndarray, n_rows: int) -> np.ndarray:
-    """Pad marks to ``n_rows`` in float32 on the host, ignoring float32 overflow."""
-    with np.errstate(over="ignore"):
-        return pad_rows(marks, n_rows).astype(np.float32)
-
-
-@partial(
-    jax.jit,
-    static_argnames=("block_size", "indices_are_sorted", "all_full_support", "tail_df"),
-    donate_argnums=0,
-)
-def _add_electrode_intensities(
-    log_likelihood: jax.Array,
-    features: jax.Array,
-    row_ids: jax.Array,
-    means: jax.Array,
-    basis: jax.Array,
-    basis_variances: jax.Array,
-    support_indices: jax.Array,
-    support_mask: jax.Array,
-    noise_variance: jax.Array,
-    background_mean: jax.Array,
-    is_component: jax.Array,
-    log_det_whitener: jax.Array,
-    scaled_rates: jax.Array,
-    log_rate_scale: jax.Array,
-    log_background: jax.Array,
+def _block_log_density(
+    marks: jax.Array,
+    peak_channels: jax.Array | None,
+    mixtures: _StackedProbeMixtures,
+    electrode: jax.Array,
     *,
-    block_size: int,
-    indices_are_sorted: bool,
     all_full_support: bool,
-    tail_df: float | None = None,
-) -> jax.Array:
-    """Add one electrode's non-local log intensities across all K components."""
+    tail_df: float | None,
+) -> tuple[jax.Array, jax.Array | None]:
+    """Log density of a block's spikes under its electrode's components.
 
-    def add_block(number: int, ll: jax.Array) -> jax.Array:
-        first = number * block_size
-        block = jax.lax.dynamic_slice_in_dim(features, first, block_size)
-        rows = jax.lax.dynamic_slice_in_dim(row_ids, first, block_size)
-        background = jax.lax.dynamic_slice_in_dim(log_background, first, block_size)
+    Every component, or with candidate tables (``mixtures.candidates``) each
+    spike's peak contact's candidates.
+
+    Parameters
+    ----------
+    marks : jax.Array, shape (block_rows, n_channels)
+        Whitened marks, zero on padded channels.
+    peak_channels : jax.Array of int32, shape (block_rows,), or None
+        Each spike's peak contact; read with candidate tables.
+    mixtures : _StackedProbeMixtures
+        Every electrode's mixture.
+    electrode : jax.Array, scalar int
+        The block's electrode.
+    all_full_support : bool
+        Whether every electrode's components cover all its channels.
+    tail_df : float or None
+        The mixtures' heavy-tail degrees of freedom; None for Gaussians.
+
+    Returns
+    -------
+    log_density : jax.Array, shape (block_rows, n_components) or (block_rows, n_candidates)
+        ``-inf`` on padded and invalid components and where not finite.
+    candidates : jax.Array of int32, shape (block_rows, n_candidates), or None
+        The components of each column, with candidate tables.
+    """
+    terms = (
+        mixtures.means[electrode],
+        mixtures.basis[electrode],
+        mixtures.basis_variances[electrode],
+        mixtures.support_indices[electrode],
+        mixtures.support_mask[electrode],
+        mixtures.noise_variance[electrode],
+        mixtures.background_mean[electrode],
+        mixtures.is_component[electrode],
+    )
+    is_channel = mixtures.is_channel[electrode]
+    log_det_whitener = mixtures.log_det_whitener[electrode].astype(marks.dtype)
+    if mixtures.candidates is None or mixtures.candidate_mask is None:
         log_density = _woodbury_log_density(
-            block,
-            means,
-            basis,
-            basis_variances,
-            support_indices,
-            support_mask,
-            noise_variance,
-            background_mean,
-            is_component,
-            log_det_whitener=0.0,
+            marks,
+            *terms,
             all_full_support=all_full_support,
             tail_df=tail_df,
-        ) + log_det_whitener.astype(block.dtype)
-        log_density = jnp.where(
-            is_component[None, :] & jnp.isfinite(log_density),
-            log_density,
-            jnp.asarray(-jnp.inf, dtype=block.dtype),
+            is_channel=is_channel,
         )
-        log_scale = jnp.max(log_density, axis=1)
-        log_scale = jnp.where(jnp.isfinite(log_scale), log_scale, 0.0)
-        mixed = jnp.matmul(
-            jnp.exp(log_density - log_scale[:, None]),
-            scaled_rates,
-            precision=jax.lax.Precision.HIGHEST,
-        )
-        log_intensity = jnp.log(mixed) + log_scale[:, None] + log_rate_scale[None]
-        return deterministic_row_add(
-            ll,
-            jnp.logaddexp(log_intensity, background[:, None]),
-            rows,
-            indices_are_sorted=indices_are_sorted,
-        )
-
-    return cast(
-        jax.Array,
-        jax.lax.fori_loop(
-            0, features.shape[0] // block_size, add_block, log_likelihood
-        ),
-    )
-
-
-@partial(
-    jax.jit,
-    static_argnames=("block_size", "indices_are_sorted", "all_full_support", "tail_df"),
-    donate_argnums=0,
-)
-def _add_electrode_candidate_intensities(
-    log_likelihood: jax.Array,
-    features: jax.Array,
-    peak_channels: jax.Array,
-    row_ids: jax.Array,
-    contact_candidates: jax.Array,
-    contact_candidate_mask: jax.Array,
-    means: jax.Array,
-    basis: jax.Array,
-    basis_variances: jax.Array,
-    support_indices: jax.Array,
-    support_mask: jax.Array,
-    noise_variance: jax.Array,
-    background_mean: jax.Array,
-    is_component: jax.Array,
-    log_det_whitener: jax.Array,
-    scaled_rates: jax.Array,
-    log_rate_scale: jax.Array,
-    log_background: jax.Array,
-    *,
-    block_size: int,
-    indices_are_sorted: bool,
-    all_full_support: bool,
-    tail_df: float | None = None,
-) -> jax.Array:
-    """Add one electrode's non-local log intensities via per-contact candidate LUT."""
-
-    def add_block(number: int, ll: jax.Array) -> jax.Array:
-        first = number * block_size
-        block = jax.lax.dynamic_slice_in_dim(features, first, block_size)
-        peaks = jax.lax.dynamic_slice_in_dim(peak_channels, first, block_size)
-        rows = jax.lax.dynamic_slice_in_dim(row_ids, first, block_size)
-        background = jax.lax.dynamic_slice_in_dim(log_background, first, block_size)
-        cand_k = contact_candidates[peaks]  # (block, k_cand)
-        cand_mask = contact_candidate_mask[peaks]  # (block, k_cand)
+        valid = mixtures.is_component[electrode][None, :]
+        candidates = None
+    else:
+        candidates = mixtures.candidates[electrode][peak_channels]
+        valid = mixtures.candidate_mask[electrode][peak_channels]
         log_density = _woodbury_candidate_log_density(
-            block,
-            cand_k,
-            cand_mask,
-            means,
-            basis,
-            basis_variances,
-            support_indices,
-            support_mask,
-            noise_variance,
-            background_mean,
-            is_component,
-            log_det_whitener=0.0,
+            marks,
+            candidates,
+            valid,
+            *terms,
             all_full_support=all_full_support,
             tail_df=tail_df,
-        ) + log_det_whitener.astype(block.dtype)
-        log_density = jnp.where(
-            cand_mask & jnp.isfinite(log_density),
-            log_density,
-            jnp.asarray(-jnp.inf, dtype=block.dtype),
+            is_channel=is_channel,
+        )
+    log_density = log_density + log_det_whitener
+    return jnp.where(
+        valid & jnp.isfinite(log_density),
+        log_density,
+        jnp.asarray(-jnp.inf, dtype=marks.dtype),
+    ), candidates
+
+
+@partial(
+    jax.jit,
+    static_argnames=("indices_are_sorted", "all_full_support", "tail_df"),
+    donate_argnums=0,
+)
+def _add_probe_intensities(
+    log_likelihood: jax.Array,
+    blocks: SpikeBlocks,
+    peak_channels: jax.Array | None,
+    mixtures: _StackedProbeMixtures,
+    log_rates: jax.Array,
+    *,
+    indices_are_sorted: bool,
+    all_full_support: bool,
+    tail_df: float | None,
+) -> jax.Array:
+    """Add every electrode's non-local log intensities to their rows.
+
+    One compiled pass over every electrode's spike blocks, each with its
+    electrode's mixture and bin rates. The intensity is the matrix product
+    of densities and rates, each scaled by its largest component (see
+    ``clusterless_mark_glm._add_mark_intensities``); with candidate tables,
+    over each spike's candidates.
+
+    Parameters
+    ----------
+    log_likelihood : jax.Array, shape (n_rows, n_bins)
+        Running log likelihood; donated.
+    blocks : SpikeBlocks
+        Every electrode's decoding spikes, with whitened float32 marks.
+    peak_channels : jax.Array of int32, shape (n_blocks, block_rows), or None
+        Each spike's peak contact; None without candidate tables.
+    mixtures : _StackedProbeMixtures
+        Every electrode's mixture.
+    log_rates : jax.Array, shape (n_electrodes, n_bins, n_components)
+        Bin log rates in Hz; ``-inf`` for padded components.
+    indices_are_sorted : bool
+        Whether every block's rows are nondecreasing.
+    all_full_support, tail_df
+        As ``_block_log_density``.
+
+    Returns
+    -------
+    log_likelihood : jax.Array, shape (n_rows, n_bins)
+    """
+    log_rate_scale = jnp.max(log_rates, axis=2)
+    scaled_rates = jnp.swapaxes(jnp.exp(log_rates - log_rate_scale[..., None]), 1, 2)
+
+    def add_block(block: jax.Array, log_likelihood: jax.Array) -> jax.Array:
+        electrode = block_electrode(blocks.first_block, block)
+        log_density, candidates = _block_log_density(
+            blocks.marks[block],
+            None if peak_channels is None else peak_channels[block],
+            mixtures,
+            electrode,
+            all_full_support=all_full_support,
+            tail_df=tail_df,
         )
         log_scale = jnp.max(log_density, axis=1)
         log_scale = jnp.where(jnp.isfinite(log_scale), log_scale, 0.0)
-        exp_dens = jnp.exp(log_density - log_scale[:, None])
-        cand_rates = scaled_rates[cand_k]  # (block, k_cand, n_bins)
-        mixed = jnp.einsum(
-            "bj,bjn->bn", exp_dens, cand_rates, precision=jax.lax.Precision.HIGHEST
+        densities = jnp.exp(log_density - log_scale[:, None])
+        if candidates is None:
+            mixed = jnp.matmul(
+                densities,
+                scaled_rates[electrode],
+                precision=jax.lax.Precision.HIGHEST,
+            )
+        else:
+            mixed = jnp.einsum(
+                "bj,bjn->bn",
+                densities,
+                scaled_rates[electrode][candidates],
+                precision=jax.lax.Precision.HIGHEST,
+            )
+        log_intensity = (
+            jnp.log(mixed) + log_scale[:, None] + log_rate_scale[electrode][None]
         )
-        log_intensity = jnp.log(mixed) + log_scale[:, None] + log_rate_scale[None]
-        return deterministic_row_add(
-            ll,
-            jnp.logaddexp(log_intensity, background[:, None]),
-            rows,
+        return deterministic_row_accumulate(
+            log_likelihood,
+            jnp.logaddexp(log_intensity, blocks.log_background[block][:, None]),
+            blocks.rows[block],
             indices_are_sorted=indices_are_sorted,
         )
 
     return cast(
         jax.Array,
-        jax.lax.fori_loop(
-            0, features.shape[0] // block_size, add_block, log_likelihood
-        ),
+        jax.lax.fori_loop(0, blocks.first_block[-1], add_block, log_likelihood),
     )
 
 
@@ -6411,121 +6496,269 @@ def _add_electrode_candidate_intensities(
     static_argnames=("indices_are_sorted", "all_full_support", "tail_df"),
     donate_argnums=0,
 )
-def _add_electrode_local_terms(
+def _add_probe_local_terms(
     log_likelihood: jax.Array,
-    features: jax.Array,
-    row_ids: jax.Array,
-    means: jax.Array,
-    basis: jax.Array,
-    basis_variances: jax.Array,
-    support_indices: jax.Array,
-    support_mask: jax.Array,
-    noise_variance: jax.Array,
-    background_mean: jax.Array,
-    is_component: jax.Array,
-    log_det_whitener: jax.Array,
+    blocks: SpikeBlocks,
+    peak_channels: jax.Array | None,
+    mixtures: _StackedProbeMixtures,
     spike_log_rates: jax.Array,
-    log_background: jax.Array,
     *,
     indices_are_sorted: bool,
     all_full_support: bool,
-    tail_df: float | None = None,
+    tail_df: float | None,
 ) -> jax.Array:
-    """Add one electrode's local spike terms across all K components."""
-    log_density = _woodbury_log_density(
-        features,
-        means,
-        basis,
-        basis_variances,
-        support_indices,
-        support_mask,
-        noise_variance,
-        background_mean,
-        is_component,
-        log_det_whitener=0.0,
-        all_full_support=all_full_support,
-        tail_df=tail_df,
-    ) + log_det_whitener.astype(features.dtype)
-    log_density = jnp.where(
-        is_component[None, :] & jnp.isfinite(log_density),
-        log_density,
-        jnp.asarray(-jnp.inf, dtype=features.dtype),
-    )
-    terms = jnp.logaddexp(
-        jax.scipy.special.logsumexp(log_density + spike_log_rates, axis=1),
-        log_background,
-    )
-    return log_likelihood + deterministic_row_sum(
-        terms,
-        row_ids,
-        log_likelihood.shape[0],
-        indices_are_sorted=indices_are_sorted,
+    """Add every electrode's local spike terms to their rows.
+
+    One compiled pass over every electrode's spike blocks, as
+    ``_add_probe_intensities``, at each spike's own position.
+
+    Parameters
+    ----------
+    log_likelihood : jax.Array, shape (n_rows,)
+        Running log likelihood; donated.
+    blocks : SpikeBlocks
+        Every electrode's decoding spikes, with whitened float32 marks.
+    peak_channels : jax.Array of int32, shape (n_blocks, block_rows), or None
+        Each spike's peak contact; None without candidate tables.
+    mixtures : _StackedProbeMixtures
+        Every electrode's mixture.
+    spike_log_rates : jax.Array, shape (n_blocks, block_rows, n_components)
+        Log rate of each of its electrode's components at each spike's
+        position, in Hz.
+    indices_are_sorted : bool
+        Whether every block's rows are nondecreasing.
+    all_full_support, tail_df
+        As ``_block_log_density``.
+
+    Returns
+    -------
+    log_likelihood : jax.Array, shape (n_rows,)
+    """
+
+    def add_block(block: jax.Array, log_likelihood: jax.Array) -> jax.Array:
+        electrode = block_electrode(blocks.first_block, block)
+        log_density, candidates = _block_log_density(
+            blocks.marks[block],
+            None if peak_channels is None else peak_channels[block],
+            mixtures,
+            electrode,
+            all_full_support=all_full_support,
+            tail_df=tail_df,
+        )
+        log_rates = spike_log_rates[block]
+        if candidates is not None:
+            log_rates = jnp.take_along_axis(log_rates, candidates, axis=1)
+        terms = jnp.logaddexp(
+            jax.scipy.special.logsumexp(log_density + log_rates, axis=1),
+            blocks.log_background[block],
+        )
+        return deterministic_row_accumulate(
+            log_likelihood,
+            terms,
+            blocks.rows[block],
+            indices_are_sorted=indices_are_sorted,
+        )
+
+    return cast(
+        jax.Array,
+        jax.lax.fori_loop(0, blocks.first_block[-1], add_block, log_likelihood),
     )
 
 
-@partial(
-    jax.jit,
-    static_argnames=("indices_are_sorted", "all_full_support", "tail_df"),
-    donate_argnums=0,
-)
-def _add_electrode_local_candidate_terms(
+def _spike_log_rates(
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
+    environment: Environment,
+    positions: np.ndarray,
+    model: _PaddedProbeElectrode,
+    spike_block_size: int,
+) -> np.ndarray:
+    """Every padded component's log rate at each spike's position, on the host.
+
+    ``_local_log_rates`` in blocks of ``spike_block_size`` spikes, so that
+    the rates of electrodes and chunks share a few compiled shapes.
+
+    Returns
+    -------
+    log_rates : np.ndarray, shape (n_spikes, n_padded_components)
+        Float32, in Hz.
+    """
+    n_spikes = len(positions)
+    return np.concatenate(
+        [
+            np.asarray(
+                _local_log_rates(
+                    emission_design_info,
+                    environment,
+                    positions[start : start + spike_block_size],
+                    model,
+                    padded_spike_count(
+                        min(spike_block_size, n_spikes - start), spike_block_size
+                    ),
+                )
+            )[: min(spike_block_size, n_spikes - start)]
+            for start in range(0, n_spikes, spike_block_size)
+        ]
+        or [np.zeros((0, len(model.is_component)), dtype=np.float32)]
+    )
+
+
+def _add_probe_spike_terms(
     log_likelihood: jax.Array,
-    features: jax.Array,
-    peak_channels: jax.Array,
-    row_ids: jax.Array,
-    contact_candidates: jax.Array,
-    contact_candidate_mask: jax.Array,
-    means: jax.Array,
-    basis: jax.Array,
-    basis_variances: jax.Array,
-    support_indices: jax.Array,
-    support_mask: jax.Array,
-    noise_variance: jax.Array,
-    background_mean: jax.Array,
-    is_component: jax.Array,
-    log_det_whitener: jax.Array,
-    spike_log_rates: jax.Array,
-    log_background: jax.Array,
+    spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+    models: Sequence[_PaddedProbeElectrode | None],
     *,
+    spike_log_rates: Sequence[np.ndarray] | None,
+    spike_block_size: int,
+    max_candidate_components: int | None,
     indices_are_sorted: bool,
-    all_full_support: bool,
-    tail_df: float | None = None,
 ) -> jax.Array:
-    """Add one electrode's local spike terms via per-contact candidate LUT."""
-    cand_k = contact_candidates[peak_channels]
-    cand_mask = contact_candidate_mask[peak_channels]
-    log_density = _woodbury_candidate_log_density(
-        features,
-        cand_k,
-        cand_mask,
-        means,
-        basis,
-        basis_variances,
-        support_indices,
-        support_mask,
-        noise_variance,
-        background_mean,
-        is_component,
-        log_det_whitener=0.0,
-        all_full_support=all_full_support,
-        tail_df=tail_df,
-    ) + log_det_whitener.astype(features.dtype)
-    log_density = jnp.where(
-        cand_mask & jnp.isfinite(log_density),
-        log_density,
-        jnp.asarray(-jnp.inf, dtype=features.dtype),
-    )
-    cand_log_rates = jnp.take_along_axis(spike_log_rates, cand_k, axis=1)
-    terms = jnp.logaddexp(
-        jax.scipy.special.logsumexp(log_density + cand_log_rates, axis=1),
-        log_background,
-    )
-    return log_likelihood + deterministic_row_sum(
-        terms,
-        row_ids,
-        log_likelihood.shape[0],
-        indices_are_sorted=indices_are_sorted,
-    )
+    """Add the spike terms of every electrode in ``spikes``, one compiled pass per tail.
+
+    The electrodes whose mixtures share a heavy-tail setting (``tail_df``)
+    are scored by one pass, non-local or, with ``spike_log_rates``, local.
+
+    Parameters
+    ----------
+    log_likelihood : jax.Array, shape (n_rows, n_bins) or (n_rows,)
+        Running log likelihood, float32.
+    spikes : sequence of (electrode, marks, log_background, rows)
+        Each fitted electrode's index, in increasing order, raw marks
+        ``(n_spikes, n_features)``, log background ``(n_spikes,)`` and output
+        rows ``(n_spikes,)``.
+    models : sequence of _PaddedProbeElectrode or None
+        Every electrode's padded terms; None for a zero-rate electrode.
+    spike_log_rates : sequence of np.ndarray, each (n_spikes, n_components), or None
+        For the local likelihood, each electrode's component log rates at its
+        spikes' positions (``_spike_log_rates``), in the order of ``spikes``;
+        None for the non-local one.
+    spike_block_size : int
+        The most spikes per block.
+    max_candidate_components : int or None
+        Candidates scored per spike; None to score every component.
+    indices_are_sorted : bool
+        Whether each electrode's rows are nondecreasing.
+
+    Returns
+    -------
+    log_likelihood : jax.Array, same shape
+    """
+    mixtures = _stacked_probe_mixtures(models, max_candidate_components)
+    fitted = [model for model in models if model is not None]
+    n_channels = [0 if model is None else len(model.noise_variance) for model in models]
+    is_local = spike_log_rates is not None
+    if not is_local and mixtures.candidates is not None:
+        # The candidates' rates are gathered per spike: (block, candidates, bins).
+        spike_block_size = max(
+            1,
+            min(
+                spike_block_size,
+                _CANDIDATE_GATHER_ELEMENTS
+                // max(
+                    mixtures.candidates.shape[2] * max(log_likelihood.shape[1], 1), 1
+                ),
+            ),
+        )
+    if not is_local:
+        # Padded components get -inf log rates, whose scaled rates are zero.
+        log_rates = jnp.asarray(
+            np.stack(
+                [
+                    np.pad(
+                        np.asarray(model.log_rates, dtype=np.float32),
+                        ((0, 0), (0, len(model.is_component) - model.n_components)),
+                        constant_values=-np.inf,
+                    )
+                    for model in (model or fitted[0] for model in models)
+                ]
+            )
+        )
+    for tail_df in dict.fromkeys(model.mixture.tail_df for model in fitted):
+        group = [
+            index
+            for index, (electrode, _, _, _) in enumerate(spikes)
+            if cast(_PaddedProbeElectrode, models[electrode]).mixture.tail_df == tail_df
+        ]
+        if not group:
+            continue
+        whitened, peaks = [], []
+        for index in group:
+            electrode, marks, _, _ = spikes[index]
+            mixture = cast(_PaddedProbeElectrode, models[electrode]).mixture
+            # Whitened in float64 on the host so offset digits are preserved;
+            # a mark beyond float32's range overflows in the cast.
+            with np.errstate(over="ignore", invalid="ignore"):
+                marks = mixture.whiten_marks(marks)
+                if mixtures.candidates is not None:
+                    peaks.append(
+                        np.argmax(
+                            np.abs(
+                                np.where(
+                                    np.isfinite(marks),
+                                    marks - mixture.background_mean[None, :],
+                                    0.0,
+                                )
+                            ),
+                            axis=1,
+                        ).astype(np.int32)
+                    )
+                whitened.append(marks.astype(np.float32))
+        per_spike: list[list[np.ndarray]] = []
+        if mixtures.candidates is not None:
+            per_spike.append(peaks)
+        if spike_log_rates is not None:
+            per_spike.append([spike_log_rates[index] for index in group])
+        blocks, blocked = spike_blocks(
+            [
+                (
+                    spikes[index][0],
+                    marks,
+                    np.asarray(spikes[index][2], dtype=np.float32),
+                    spikes[index][3],
+                )
+                for index, marks in zip(group, whitened, strict=True)
+            ],
+            log_likelihood.shape[0],
+            n_channels,
+            shared_block_rows(
+                [len(whitened_marks) for whitened_marks in whitened],
+                [1] * len(group),
+                spike_block_size,
+                spike_block_size,
+            ),
+            pad_with_last=False,
+            per_spike=per_spike,
+        )
+        peak_channels = None if mixtures.candidates is None else jnp.asarray(blocked[0])
+        # Electrodes on full supports have no channel outside them, which
+        # adds exactly zero beside the others too.
+        all_full_support = all(
+            model.all_full_support
+            for model in fitted
+            if model.mixture.tail_df == tail_df
+        )
+        if spike_log_rates is None:
+            log_likelihood = _add_probe_intensities(
+                log_likelihood,
+                blocks,
+                peak_channels,
+                mixtures,
+                log_rates,
+                indices_are_sorted=indices_are_sorted,
+                all_full_support=all_full_support,
+                tail_df=tail_df,
+            )
+        else:
+            log_likelihood = _add_probe_local_terms(
+                log_likelihood,
+                blocks,
+                peak_channels,
+                mixtures,
+                jnp.asarray(blocked[-1]),
+                indices_are_sorted=indices_are_sorted,
+                all_full_support=all_full_support,
+                tail_df=tail_df,
+            )
+    return log_likelihood
 
 
 @requires_time_edges
@@ -6689,9 +6922,6 @@ def predict_clusterless_probe_mixture_log_likelihood(
         )
 
     paddings = _probe_paddings(mark_mixtures)
-    n_comp_pad = paddings[0]
-
-    # The non-local likelihood pads only the electrodes with spikes in the rows.
     fitted_terms = [
         None if mixture is None else (mixture, coefficients, caps, log_rates)
         for mixture, coefficients, caps, log_rates in zip(
@@ -6711,222 +6941,62 @@ def predict_clusterless_probe_mixture_log_likelihood(
             mixture, cast(np.ndarray, coefficients), caps, log_rates, paddings
         )
 
-    electrode_models: list[
-        _PaddedProbeElectrode | tuple[ProbeMarkMixture, Any, Any, Any] | None
+    electrode_models = [
+        None if terms is None else padded_model(terms) for terms in fitted_terms
     ]
     if is_local:
-        electrode_models = [
-            None if terms is None else padded_model(terms) for terms in fitted_terms
-        ]
         for model in electrode_models:
             if model is not None:
-                expected_rate = expected_rate + _expected_rate(
-                    row_design, cast(_PaddedProbeElectrode, model)
-                )
-    else:
-        electrode_models = list(fitted_terms)
+                expected_rate = expected_rate + _expected_rate(row_design, model)
 
-    def add_electrode(
-        ll: jax.Array,
-        spikes: ElectrodeSpikes,
-        entry: (_PaddedProbeElectrode | tuple[ProbeMarkMixture, Any, Any, Any] | None),
+    def add_fitted(
+        log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
     ) -> jax.Array:
-        if entry is None:
-            return add_background_only(ll, spikes)
-        model = (
-            entry if isinstance(entry, _PaddedProbeElectrode) else padded_model(entry)
-        )
-        # Whiten marks in float64 on host so offset digits are preserved and
-        # whitened/unwhitened electrodes share the exact same compiled kernel.
-        with np.errstate(over="ignore", invalid="ignore"):
-            whitened_marks = model.mixture.whiten_marks(spikes.marks)
-        log_det_w = np.float32(model.mixture.log_det_whitener)
-        use_candidates = max_candidate_components is not None
-
-        if is_local:
-            selected_times = select_spike_rows(spikes.times, spikes.selection)
-            raw_row_ids = spike_row_ids(spikes.selection)
-            if use_candidates:
-                assert max_candidate_components is not None
-                cand_tbl, cand_msk = model.mixture.candidate_table(
-                    max_candidate_components
-                )
-                cand_tbl_j = jnp.asarray(cand_tbl, dtype=jnp.int32)
-                cand_msk_j = jnp.asarray(cand_msk)
-
-            for start in range(0, spikes.n_spikes, spike_block_size):
-                stop = min(start + spike_block_size, spikes.n_spikes)
-                n_cur = stop - start
-                n_pad = padded_spike_count(n_cur, spike_block_size)
-                blk_log_rates = _local_log_rates(
-                    emission_design_info,
-                    environment,
-                    get_position_at_time(
-                        local_position_time,
-                        local_position,
-                        selected_times[start:stop],
+        # Every fitted electrode's spikes, in blocks of one shape, are scored
+        # by one compiled pass; a few block counts and block rows let
+        # electrodes and chunks share it.
+        return _add_probe_spike_terms(
+            log_likelihood,
+            [
+                (s.electrode, s.marks, s.log_background, spike_row_ids(s.selection))
+                for s in electrode_spikes
+            ],
+            electrode_models,
+            spike_log_rates=(
+                [
+                    _spike_log_rates(
+                        emission_design_info,
                         environment,
-                    ),
-                    model,
-                    n_pad,
-                )
-                blk_marks = _padded_marks(whitened_marks[start:stop], n_pad)
-                blk_ids_host = np.full((n_pad,), n_rows, dtype=raw_row_ids.dtype)
-                blk_ids_host[:n_cur] = raw_row_ids[start:stop]
-                blk_row_ids = blk_ids_host
-                blk_bg = pad_rows(spikes.log_background[start:stop], n_pad).astype(
-                    np.float32
-                )
-                if use_candidates:
-                    blk_w = whitened_marks[start:stop]
-                    with np.errstate(over="ignore", invalid="ignore"):
-                        blk_peaks = np.argmax(
-                            np.abs(
-                                np.where(
-                                    np.isfinite(blk_w),
-                                    blk_w - model.mixture.background_mean[None, :],
-                                    0.0,
-                                )
-                            ),
-                            axis=1,
-                        ).astype(np.int32)
-                    ll = cast(
-                        jax.Array,
-                        _add_electrode_local_candidate_terms(
-                            ll,
-                            blk_marks,
-                            pad_rows(blk_peaks, n_pad),
-                            blk_row_ids,
-                            cand_tbl_j,
-                            cand_msk_j,
-                            model.means,
-                            model.basis,
-                            model.basis_variances,
-                            model.support_indices,
-                            model.support_mask,
-                            model.noise_variance,
-                            model.background_mean,
-                            model.is_component,
-                            log_det_w,
-                            blk_log_rates,
-                            blk_bg,
-                            indices_are_sorted=spikes.selection.indices_are_sorted,
-                            all_full_support=model.all_full_support,
-                            tail_df=model.mixture.tail_df,
+                        get_position_at_time(
+                            local_position_time,
+                            local_position,
+                            select_spike_rows(s.times, s.selection),
+                            environment,
                         ),
+                        cast(_PaddedProbeElectrode, electrode_models[s.electrode]),
+                        spike_block_size,
                     )
-                else:
-                    ll = cast(
-                        jax.Array,
-                        _add_electrode_local_terms(
-                            ll,
-                            blk_marks,
-                            blk_row_ids,
-                            model.means,
-                            model.basis,
-                            model.basis_variances,
-                            model.support_indices,
-                            model.support_mask,
-                            model.noise_variance,
-                            model.background_mean,
-                            model.is_component,
-                            log_det_w,
-                            blk_log_rates,
-                            blk_bg,
-                            indices_are_sorted=spikes.selection.indices_are_sorted,
-                            all_full_support=model.all_full_support,
-                            tail_df=model.mixture.tail_df,
-                        ),
-                    )
-            return ll
-
-        scaled_rates, log_rate_scale = _scaled_bin_rates(model, n_comp_pad)
-        if use_candidates:
-            assert max_candidate_components is not None
-            cand_tbl, cand_msk = model.mixture.candidate_table(max_candidate_components)
-            k_cand = cand_tbl.shape[1]
-            n_bins = int(scaled_rates.shape[1])
-            eff_block = max(
-                1,
-                min(
-                    spike_block_size,
-                    _CANDIDATE_GATHER_ELEMENTS // max(k_cand * max(n_bins, 1), 1),
-                ),
-            )
-            n_padded = padded_spike_count(spikes.n_spikes, eff_block, fine=True)
-            block_size = min(eff_block, n_padded)
-            with np.errstate(over="ignore", invalid="ignore"):
-                peaks = np.argmax(
-                    np.abs(
-                        np.where(
-                            np.isfinite(whitened_marks),
-                            whitened_marks - model.mixture.background_mean[None, :],
-                            0.0,
-                        )
-                    ),
-                    axis=1,
-                ).astype(np.int32)
-            return cast(
-                jax.Array,
-                _add_electrode_candidate_intensities(
-                    ll,
-                    _padded_marks(whitened_marks, n_padded),
-                    pad_rows(peaks, n_padded),
-                    spike_row_ids(spikes.selection, n_padded),
-                    np.asarray(cand_tbl, dtype=np.int32),
-                    cand_msk,
-                    model.means,
-                    model.basis,
-                    model.basis_variances,
-                    model.support_indices,
-                    model.support_mask,
-                    model.noise_variance,
-                    model.background_mean,
-                    model.is_component,
-                    log_det_w,
-                    scaled_rates,
-                    log_rate_scale,
-                    pad_rows(spikes.log_background, n_padded).astype(np.float32),
-                    block_size=block_size,
-                    indices_are_sorted=spikes.selection.indices_are_sorted,
-                    all_full_support=model.all_full_support,
-                    tail_df=model.mixture.tail_df,
-                ),
-            )
-
-        n_padded = padded_spike_count(spikes.n_spikes, spike_block_size, fine=True)
-        return cast(
-            jax.Array,
-            _add_electrode_intensities(
-                ll,
-                _padded_marks(whitened_marks, n_padded),
-                spike_row_ids(spikes.selection, n_padded),
-                model.means,
-                model.basis,
-                model.basis_variances,
-                model.support_indices,
-                model.support_mask,
-                model.noise_variance,
-                model.background_mean,
-                model.is_component,
-                log_det_w,
-                scaled_rates,
-                log_rate_scale,
-                pad_rows(spikes.log_background, n_padded).astype(np.float32),
-                block_size=min(spike_block_size, n_padded),
-                indices_are_sorted=spikes.selection.indices_are_sorted,
-                all_full_support=model.all_full_support,
-                tail_df=model.mixture.tail_df,
+                    for s in electrode_spikes
+                ]
+                if is_local
+                else None
+            ),
+            spike_block_size=spike_block_size,
+            max_candidate_components=max_candidate_components,
+            indices_are_sorted=all(
+                s.selection.indices_are_sorted for s in electrode_spikes
             ),
         )
 
-    log_likelihood = add_electrode_spike_terms(
+    # A zero-rate electrode (no fitted mixture): each observed spike is
+    # explained by the background alone, uniformly across position bins.
+    log_likelihood = add_batched_electrode_spike_terms(
         log_likelihood,
         spike_times,
         spike_waveform_features,
         mark_reference,
-        electrode_models,
-        add_electrode,
+        [model is not None for model in electrode_models],
+        add_fitted,
         rows=rows,
         log_background_floor=LOG_RATE_EPS_HZ,
         desc=f"{'Local' if is_local else 'Position-Bin'} Likelihood (probe mixture)",
@@ -7071,65 +7141,42 @@ def electrode_spike_log_intensities(
     log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
         Hz.
     """
-    model, n_comp_pad = _electrode_model(encoding_model, electrode)
-    mixture = model.mixture
-    with np.errstate(over="ignore", invalid="ignore"):
-        whitened_marks = mixture.whiten_marks(np.asarray(marks))
-    log_det_w = np.float32(mixture.log_det_whitener)
-    log_background = np.asarray(log_background, dtype=float)
-    n_spikes = len(whitened_marks)
+    model, _ = _electrode_model(encoding_model, electrode)
+    marks = np.asarray(marks)
+    n_spikes = len(marks)
     block_size = int(encoding_model.get("spike_block_size", 1000))
-    if positions is not None:
-        n_padded = padded_spike_count(n_spikes, block_size)
-        return np.asarray(
-            _add_electrode_local_terms(
-                jnp.zeros((n_spikes,), dtype=jnp.float32),
-                _padded_marks(whitened_marks, n_padded),
-                own_rows(n_spikes, n_padded),
-                model.means,
-                model.basis,
-                model.basis_variances,
-                model.support_indices,
-                model.support_mask,
-                model.noise_variance,
-                model.background_mean,
-                model.is_component,
-                log_det_w,
-                _local_log_rates(
-                    encoding_model["emission_design_info"],
-                    encoding_model["environment"],
-                    np.asarray(positions),
-                    model,
-                    n_padded,
-                ),
-                pad_rows(log_background, n_padded).astype(np.float32),
-                indices_are_sorted=True,
-                all_full_support=model.all_full_support,
-                tail_df=mixture.tail_df,
-            )
-        )
-    n_padded = padded_spike_count(n_spikes, block_size, fine=True)
-    scaled_rates, log_rate_scale = _scaled_bin_rates(model, n_comp_pad)
     return np.asarray(
-        _add_electrode_intensities(
-            jnp.zeros((n_spikes, scaled_rates.shape[1]), dtype=jnp.float32),
-            _padded_marks(whitened_marks, n_padded),
-            own_rows(n_spikes, n_padded),
-            model.means,
-            model.basis,
-            model.basis_variances,
-            model.support_indices,
-            model.support_mask,
-            model.noise_variance,
-            model.background_mean,
-            model.is_component,
-            log_det_w,
-            scaled_rates,
-            log_rate_scale,
-            pad_rows(log_background, n_padded).astype(np.float32),
-            block_size=min(block_size, n_padded),
+        _add_probe_spike_terms(
+            jnp.zeros(
+                (n_spikes,)
+                if positions is not None
+                else (n_spikes, len(cast(np.ndarray, model.log_rates))),
+                dtype=jnp.float32,
+            ),
+            [
+                (
+                    0,
+                    marks,
+                    np.asarray(log_background, dtype=float),
+                    own_rows(n_spikes, n_spikes),
+                )
+            ],
+            [model],
+            spike_log_rates=(
+                None
+                if positions is None
+                else [
+                    _spike_log_rates(
+                        encoding_model["emission_design_info"],
+                        encoding_model["environment"],
+                        np.asarray(positions),
+                        model,
+                        block_size,
+                    )
+                ]
+            ),
+            spike_block_size=block_size,
+            max_candidate_components=None,
             indices_are_sorted=True,
-            all_full_support=model.all_full_support,
-            tail_df=mixture.tail_df,
         )
     )
