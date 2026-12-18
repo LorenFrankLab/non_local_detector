@@ -1513,17 +1513,17 @@ def _filter_scan(
     Under ``vmap`` the ``lax.cond`` that chooses the rerun becomes a select,
     so both steps run for every block.
 
-    In float16 the floor is 64. No shifted log likelihood is above 0, so a
-    normalizer is at most the sum of the prediction, 1: every block is run
-    twice and the result is that of :func:`_condition_on`. A float16 floor
-    that keeps the terms lost to underflow below the rounding of the
-    normalizer would be about ``n_state_bins * tiny / eps``, above 1 beyond
-    16 state bins. In bfloat16 the floor is about 1.9e-34, so the rerun
-    almost never runs, and the rounding of ``log(norm)`` in bfloat16 can
-    leave a filtered row summing to 2% off 1, against under 1% for
-    :func:`_condition_on`. The drivers that take a ``dtype`` accept only
-    float32 and float64; :func:`filter` and :func:`filter_covariate_dependent`
-    take the dtype of their inputs and do not check it.
+    In a working dtype narrower than float32 (float16, bfloat16; the
+    likelihood's and the prediction's dtypes promoted together) every row
+    takes the guarded step, as in :func:`_condition_on`. There the floor
+    does not hold the shifted step to it: in float16 the floor, 64, exceeds
+    every normalizer (each is at most the prediction's sum, 1, since no
+    shifted log likelihood is above 0), and a floor that kept the terms lost
+    to underflow below the normalizer's rounding would be about
+    ``n_state_bins * tiny / eps``, above 1 beyond 16 state bins. In bfloat16
+    the floor, about 1.9e-34, would almost never rerun a block, while the
+    rounding of ``log(norm)`` leaves filtered rows, and the predicted
+    distribution passed to a following call, summing several percent off 1.
 
     Under differentiation, both the values and the derivatives are those of
     :func:`_condition_on` on every row, at its cost: a ``custom_jvp`` runs
@@ -1632,6 +1632,13 @@ def _filter_scan(
 
     rows = (jnp.asarray(log_likelihoods), weights)
     carry = _settled_carry(guarded_step(operator), (evidence, initial), rows)
+    # Narrower than float32, the floor does not hold the shifted step to
+    # _condition_on (see Notes): every row takes the guarded step.
+    if finfo(jnp.result_type(rows[0], carry[1])).eps > finfo(jnp.float32).eps:
+        return cast(
+            "tuple[tuple[jax.Array, jax.Array], Any]",
+            _scan_rows(guarded_step(operator), carry, rows),
+        )
     return cast(
         "tuple[tuple[jax.Array, jax.Array], Any]", filter_rows(carry, rows, operator)
     )

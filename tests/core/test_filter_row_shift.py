@@ -566,3 +566,51 @@ def test_kept_rows_do_not_change_the_carry(n_rows):
         np.testing.assert_array_equal(got, evidence)
     for got in (predicted_only, predicted_none):
         np.testing.assert_array_equal(got, predicted)
+
+
+@pytest.mark.parametrize(
+    ("likelihood_dtype", "prediction_dtype", "guarded"),
+    [
+        (jnp.float16, jnp.float16, True),
+        (jnp.bfloat16, jnp.bfloat16, True),
+        (jnp.float16, jnp.float32, False),
+    ],
+)
+def test_a_narrow_working_dtype_takes_the_guarded_step(
+    likelihood_dtype, prediction_dtype, guarded, monkeypatch
+):
+    """Below float32 precision every row takes the guarded step.
+
+    The working dtype is the likelihood's and the prediction's promoted
+    together, so a float16 likelihood with a float32 prediction still takes
+    the shifted step.
+    """
+    _mark_guarded_rows(monkeypatch)
+    transition, initial, log_likelihoods = _model(2 * BLOCK + 77, offset=-5.0)
+    operator = core._StationaryTransition(jnp.asarray(transition, prediction_dtype))
+    _, (filtered, _, _) = core._filter_scan(
+        jnp.asarray(initial, prediction_dtype),
+        jnp.zeros((), prediction_dtype),
+        jnp.asarray(log_likelihoods, likelihood_dtype),
+        None,
+        operator,
+        keep_rows=True,
+    )
+    filtered = np.asarray(filtered, np.float32)
+    if guarded:
+        np.testing.assert_array_equal(filtered, -1.0)
+    else:
+        assert (filtered >= 0).all()
+
+
+def test_a_bfloat16_prediction_can_start_the_next_call():
+    """The prediction a bfloat16 filter returns is a distribution.
+
+    The shifted step's rounding of ``log(norm)`` would leave it summing to
+    1.0625 here, which the next call's input check rejects.
+    """
+    initial = jnp.array([0.5, 0.5], jnp.bfloat16)
+    transition = jnp.eye(2, dtype=jnp.bfloat16)
+    log_likelihoods = jnp.array([[-30, 0], [0, -60]], jnp.bfloat16)
+    (_, predicted), _ = core.filter(initial, transition, log_likelihoods)
+    core.filter(predicted, transition, log_likelihoods[:1])
