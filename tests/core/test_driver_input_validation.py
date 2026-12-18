@@ -1076,3 +1076,26 @@ def test_public_smoothers_accept_the_filters_rows_in_its_dtype(covariate, dtype,
         )
     assert run.filtered.dtype == run.predicted.dtype == run.predicted_next.dtype
     assert run.filtered.dtype == run.smoothed.dtype == dtype
+
+
+@pytest.mark.parametrize("covariate", [False, True])
+def test_public_smoothers_check_concrete_rows_a_jitted_function_closes_over(
+    covariate,
+):
+    """Rows a jitted function closes over are concrete, so they are checked
+    in its trace: valid rows smooth as they do eagerly, and invalid ones
+    raise instead of failing on a traced summary."""
+    run, smooth = _random_filter_and_smooth(covariate)
+    smoothed = jax.jit(
+        lambda: smooth(
+            predicted_probs=run.predicted, predicted_probs_next=run.predicted_next
+        )
+    )()
+    np.testing.assert_allclose(smoothed, run.smoothed, rtol=1e-6)
+    nan_rows = jnp.full_like(run.predicted, jnp.nan)
+    with pytest.raises(ValidationError, match="non-finite entries"):
+        jax.jit(
+            lambda: smooth(
+                predicted_probs=nan_rows, predicted_probs_next=run.predicted_next
+            )
+        )()

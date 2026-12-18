@@ -3106,9 +3106,19 @@ def _predicted_rows_fault(
     likelihood, normalized, so a bin its prediction gives zero has zero
     filtered probability, and a predicted row that is zero where its
     filtered row is not is misaligned or was zeroed.
+
+    Concrete rows are checked inside a ``jax.jit`` trace too (rows a jitted
+    function closes over); None, unchecked, if the summary cannot be
+    evaluated there.
     """
+    # Concrete rows a jitted function closes over are not tracers, but a
+    # jitted call inside its trace returns tracers: evaluated now instead.
+    with jax.ensure_compile_time_eval():
+        summary = _predicted_rows_summary(predicted_probs, filtered_probs)
+    if _is_traced(*summary):
+        return None  # not evaluable here, as for traced rows
     all_finite, minimum, minimum_row, minimum_bin, lost, lost_row, lost_bin = (
-        jax.device_get(_predicted_rows_summary(predicted_probs, filtered_probs))
+        jax.device_get(summary)
     )
     if not all_finite:
         return "non-finite entries (nan or inf)"
