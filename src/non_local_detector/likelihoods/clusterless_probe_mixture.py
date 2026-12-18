@@ -2585,7 +2585,7 @@ def _device_m_step_batch(
     eigenvectors of its weighted covariance there (eigenvalues floored at
     its electrode's ``variance_floor``, columns by descending eigenvalue,
     zero on the support's padding slots and past its size, where the
-    variances are the floor); a component without mass keeps its previous
+    variances are 1, as on the host); a component without mass keeps its previous
     parameters. Each channel outside some support takes as background mean
     its marks' mean weighted by the mass of the components it is outside
     of. Columns whose floored eigenvalues tie may come in another order than
