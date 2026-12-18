@@ -61,14 +61,17 @@ The smoother divides the next smoothed row by the next predicted row. For a stat
 - The PR #357 drift test passes on the GPU in all three modes.
 - The CPU base case is unchanged.
 
-**The production fix is being built on PR #357** (branch `perf/stationary-fused-pairs`), as Eric chose on 2026-12-18. That work covers:
-- the overflow, subnormal and NaN guards, including the rescaled-rerun path;
-- checking the compiled HLO/PTX that XLA doesn't simplify the correction away or contract it into an FMA;
-- tests of the division itself;
-- CPU bit-identity on the 463-array comparison set;
-- A100 and CPU timings.
+**The production fix is on PR #357** (branch `perf/stationary-fused-pairs`, head 44d20fd4, CI green, not merged), as Eric chose on 2026-12-18:
+- `core._divide_correctly_rounded_float32`: the GPU quotient, one Newton step, then one ulp toward the true quotient if that crosses the midpoint, decided by the exact sign of the midpoint residual. Products are of 12-bit halves split on the bits, so all are exact and the result does not depend on FMA contraction (XLA contracts on CPU, not on the A100). The A100 PTX keeps every term: 28 `sub.rn`, 10 `add.rn`, 10 `mul.rn`, no FMA.
+- Guards: outside 2^-60 ≤ |a| < 2^126, 2^-100 ≤ |b| and 2^-100 ≤ |q| < 2^126 (so NaN, infinities, zeros, subnormals) it returns the plain quotient. A looser first range let subnormal terms through, which CPUs flush, and gave 24,510 wrong results.
+- `core._divide_rounded` uses it for float32 on non-CPU platforms (`lax.platform_dependent`); CPU and float64 divide plainly. Only the smoother's ratio uses it (`_divide_safe(..., rounded=True)`); `_normalize` stays plain. Custom JVP: the plain quotient's derivative.
+- Results: 0 wrong of 4 million pairs per kind on CPU and A100 through the dispatcher. A100 drift 1.29e-8 (minimal case, all lengths) and 4.67e-8 (515 bins, the filter's own error). CPU: 463 arrays bit-identical to main, optimized CPU HLO unchanged.
 
-**Cost:** about 15 extra float32 operations per bin per step. That is small next to the n_bins² matrix product, but not yet measured; PR #357's description will carry the measurement.
+**Cost (A100):**
+- Run time: within noise (≤ about 3% per bin in the in-memory smoother at 514 bins; the recording's predict 44.8/48.4 s before, 48.1/47.4 s after).
+- Compile time: the smoother program takes about 1.3–2.1 s longer to compile (recording `_smoother_impl` 4.2/4.9 → 6.3/6.5 s).
+- CPU: none; the compiled program is the same.
+- The GPU-only integration test checks the ratio goes through `_divide_rounded`, not bits, because two GPU processes can compile the same smoother with different last bits (seen on 5fb69144 too).
 
 ## Impact and open questions
 - **Real recordings: probably small.** Coherent drift needs the same ratio to repeat exactly, step after step, which constant likelihoods produce. With changing data, errors of up to 2 ulp should mostly average out. That is an expectation, not a measurement.
