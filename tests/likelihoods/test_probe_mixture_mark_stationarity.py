@@ -22,6 +22,7 @@ from non_local_detector.likelihoods._mark_stationarity import (
 )
 from non_local_detector.likelihoods.clusterless_probe_mixture import (
     ProbeMarkMixture,
+    _best_component_distance_device,
     fit_clusterless_probe_mixture_encoding_model,
     predict_clusterless_probe_mixture_log_likelihood,
 )
@@ -494,12 +495,17 @@ def test_training_seconds_by_block_leaves_untracked_gaps_out():
 
 
 @pytest.mark.parametrize(
+    "distance",
+    [_best_component_distance, _best_component_distance_device],
+    ids=["host", "device"],
+)
+@pytest.mark.parametrize(
     ("support_size", "rank", "with_whitener"),
     [(6, 6, False), (3, 3, False), (6, 2, False), (3, 2, True)],
     ids=["full support", "local supports", "low rank", "local, low rank, whitened"],
 )
 def test_distance_is_the_mahalanobis_distance_to_the_best_component(
-    support_size, rank, with_whitener
+    support_size, rank, with_whitener, distance
 ):
     rng = np.random.default_rng(7)
     n_channels = 6
@@ -577,9 +583,53 @@ def test_distance_is_the_mahalanobis_distance_to_the_best_component(
     precision = np.linalg.inv(np.asarray(dense_covariances))[best]
     expected = np.einsum("si,sij,sj->s", residual, precision, residual)
 
-    np.testing.assert_allclose(
-        _best_component_distance(mixture, marks), expected, rtol=1e-9, atol=1e-9
-    )
+    np.testing.assert_allclose(distance(mixture, marks), expected, rtol=1e-9, atol=1e-9)
+
+
+def test_device_distance_flags_the_blocks_the_host_distance_flags(
+    planted_recording, planted_fit, monkeypatch
+):
+    """On an accelerator the distances are computed there, in float64 by the
+    fit's density kernel (``_best_component_distance_device``), on the same
+    scored spikes: they agree with the host's to float64 rounding, and every
+    electrode's flagged blocks (the planted minute's on electrode 0) are the
+    host's, counts and tail probabilities included. The device path is
+    forced on whatever JAX's default device is."""
+    model, _ = planted_fit
+    flagged = {}
+    for on_accelerator in (False, True):
+        monkeypatch.setattr(
+            clusterless_probe_mixture,
+            "_default_device_is_accelerator",
+            lambda on_accelerator=on_accelerator: on_accelerator,
+        )
+        flagged[on_accelerator] = [
+            transient_mark_blocks(
+                times - planted_recording["position_time"][0],
+                marks,
+                mixture,
+                np.full(15, BLOCK_SECONDS),
+            )
+            for times, marks, mixture in zip(
+                planted_recording["spike_times"],
+                planted_recording["spike_waveform_features"],
+                model["mark_mixtures"],
+                strict=True,
+            )
+        ]
+    assert [len(blocks) for blocks in flagged[False]] == [1, 0]
+    assert flagged[True] == flagged[False]
+    for marks, mixture in zip(
+        planted_recording["spike_waveform_features"],
+        model["mark_mixtures"],
+        strict=True,
+    ):
+        np.testing.assert_allclose(
+            _best_component_distance_device(mixture, marks),
+            _best_component_distance(mixture, marks),
+            rtol=1e-12,
+            atol=1e-12,
+        )
 
 
 def test_an_error_inside_the_check_warns_and_keeps_the_fit(

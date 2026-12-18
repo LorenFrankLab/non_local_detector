@@ -5530,6 +5530,99 @@ def _position_free_responsibilities_device(
         ]
 
 
+@partial(jax.jit, static_argnames=("all_full_support",))
+def _best_component_distance_block(
+    marks: jax.Array,
+    parameters: _BatchParameters,
+    log_weights: jax.Array,
+    *,
+    all_full_support: bool,
+) -> jax.Array:
+    """Compute one block of ``_best_component_distance_device``.
+
+    In float64 when called inside ``_float64_context()`` with float64 inputs.
+    ``parameters`` is the electrode's Gaussian mixture, a one-electrode
+    batch; padding components are never the best.
+    """
+    p = jax.tree.map(lambda values: values[0], parameters)
+    dtype = marks.dtype
+    log_density = _woodbury_log_density(
+        marks,
+        p.means,
+        p.basis,
+        p.basis_variances,
+        p.support_indices,
+        p.support_mask,
+        p.noise_variance,
+        p.background_mean,
+        p.is_component,
+        all_full_support=all_full_support,
+        is_channel=p.is_channel,
+    )
+    best = jnp.argmax(log_density + p.log_det_whitener + log_weights[None, :], axis=1)
+    log_best = jnp.take_along_axis(log_density, best[:, None], axis=1)[:, 0]
+    log_norm = _channel_log_norm(marks.shape[1], p.is_channel, dtype) - jnp.asarray(
+        0.5, dtype=dtype
+    ) * jnp.sum(jnp.log(p.noise_variance))
+    log_det_basis = jnp.sum(jnp.log(p.basis_variances), axis=1)
+    return jnp.asarray(-2.0, dtype=dtype) * (log_best - log_norm) - log_det_basis[best]
+
+
+def _best_component_distance_device(
+    mixture: ProbeMarkMixture, marks: np.ndarray
+) -> np.ndarray:
+    """``_best_component_distance`` of the mark-stationarity check, on the device.
+
+    The squared Mahalanobis distance of each mark to its best component
+    (largest weighted density), from the float64 densities of the fit's
+    Woodbury kernel (``_woodbury_log_density``); equal to the host's to
+    float64 rounding.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        A Gaussian mixture (``tail_df`` None).
+    marks : np.ndarray, shape (n_spikes, n_channels)
+        Marks in original units.
+
+    Returns
+    -------
+    d2 : np.ndarray, shape (n_spikes,)
+
+    Notes
+    -----
+    Padded as ``_position_free_responsibilities_device`` pads (spikes in
+    blocks of ``_POSITION_FREE_BLOCK`` rows or one block of a power of two,
+    components to ``padded_tile_count``, channels to
+    ``_shared_channel_count``), so electrodes share compiled kernels.
+    """
+    n_spikes = len(marks)
+    block = padded_spike_count(
+        min(n_spikes, _POSITION_FREE_BLOCK), _POSITION_FREE_BLOCK
+    )
+    n_padded = -(-n_spikes // block) * block
+    n_components = padded_tile_count(mixture.n_components)
+    n_channels = _shared_channel_count(mixture)
+    padded = np.zeros((n_padded, n_channels))
+    padded[:n_spikes, : mixture.n_channels] = mixture.whiten_marks(marks)
+    with _accelerator_turn(), _float64_context():
+        parameters = _batch_parameters([mixture], n_components, n_channels)
+        log_weights = jnp.asarray(
+            pad_rows(np.log(np.maximum(mixture.weights, 1e-300)), n_components),
+            dtype=jnp.float64,
+        )
+        parts = [
+            _best_component_distance_block(
+                jnp.asarray(padded[start : start + block]),
+                parameters,
+                log_weights,
+                all_full_support=mixture.all_full_support,
+            )
+            for start in range(0, n_padded, block)
+        ]
+        return np.concatenate([np.asarray(part) for part in parts])[:n_spikes]
+
+
 class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel, RateCapsKey):
     """The encoding model ``fit_clusterless_probe_mixture_encoding_model`` returns.
 

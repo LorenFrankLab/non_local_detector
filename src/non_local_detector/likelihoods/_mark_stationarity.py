@@ -124,6 +124,23 @@ def _best_component_distance(
     return d2
 
 
+def _scored_distance(
+    mixture: ProbeMarkMixture, marks: np.ndarray
+) -> NDArray[np.float64]:
+    """``_best_component_distance``, computed on the accelerator when JAX's default device is one.
+
+    There the fit's float64 density kernel computes it
+    (``_best_component_distance_device``), equal to the host's to float64
+    rounding.
+    """
+    # Imported here: the probe-mixture module imports this one.
+    from non_local_detector.likelihoods import clusterless_probe_mixture
+
+    if clusterless_probe_mixture._default_device_is_accelerator():
+        return clusterless_probe_mixture._best_component_distance_device(mixture, marks)
+    return _best_component_distance(mixture, marks)
+
+
 def _weighted_quantile(values: np.ndarray, weights: np.ndarray, q: float) -> float:
     """Return the first sorted value whose cumulative weight reaches ``q`` of the total."""
     order = np.argsort(values)
@@ -188,7 +205,7 @@ def transient_mark_blocks(
     span_scored = np.minimum(span_counts, _MAX_SCORED_PER_SCORING_SPAN)
     weight = span_counts[span[scored]] / span_scored[span[scored]]
 
-    d2 = _best_component_distance(mixture, marks[scored])
+    d2 = _scored_distance(mixture, marks[scored])
     beyond = d2 > _weighted_quantile(d2, weight, OUTLIER_QUANTILE)
 
     spans_per_block = round(BLOCK_SECONDS / _SCORING_SECONDS)
