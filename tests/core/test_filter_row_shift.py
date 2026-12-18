@@ -302,16 +302,63 @@ def _mark_guarded_rows(monkeypatch):
 def test_ordinary_rows_take_the_shifted_step(monkeypatch):
     """No block of ordinary rows is run again with the guarded step.
 
-    A row with no possible state shows that a rerun block is seen.
+    The rows' scales differ by up to 500 nats, so each row must be shifted
+    by its own largest log likelihood: shifted by the block's, a row far
+    below it underflows. A row with no possible state shows that a rerun
+    block is seen.
     """
     _mark_guarded_rows(monkeypatch)
     n_rows = 2 * BLOCK + 77
+    transition, initial, log_likelihoods = _model(n_rows)
+    rng = np.random.default_rng(0)
+    log_likelihoods += rng.uniform(-500.0, 0.0, (n_rows, 1)).astype(np.float32)
 
-    filtered = _filter(*_model(n_rows))[2]
+    filtered = _filter(transition, initial, log_likelihoods)[2]
     assert (np.asarray(filtered) >= 0).all()
 
     filtered = _filter(*_with_impossible_row(*_model(n_rows)))[2]
     np.testing.assert_array_equal(filtered[: n_rows % BLOCK], -1.0)
+
+
+def _mark_guarded_increments(monkeypatch):
+    """Make the guarded step's increments NaN, keeping its filtered rows.
+
+    A block the filter runs again then shows in its increments, while the
+    carry it hands the next block is the guarded step's own.
+    """
+    condition_on = core._condition_on
+
+    def marked(predicted, ll):
+        filtered, _ = condition_on(predicted, ll)
+        return filtered, jnp.full((), jnp.nan, predicted.dtype)
+
+    monkeypatch.setattr(core, "_condition_on", marked)
+
+
+def test_a_rerun_is_confined_to_its_block(monkeypatch):
+    """Only the block that holds an abnormal row is run again, from its own carry.
+
+    The short block, then a full block with a row of no possible state, then
+    another full block. Every row of the middle block, and no other, carries
+    the guarded step's marked increment; the block after it starts from the
+    rerun's carry, and every filtered row matches the guarded pass.
+    """
+    _mark_guarded_increments(monkeypatch)
+    n_rows = 2 * BLOCK + 77
+    n_short = n_rows % BLOCK
+    transition, initial, log_likelihoods = _model(n_rows, seed=2)
+    log_likelihoods[n_short + BLOCK // 2] = -np.inf
+
+    _, predicted, filtered, increments = _filter(transition, initial, log_likelihoods)
+
+    rerun = np.zeros(n_rows, bool)
+    rerun[n_short : n_short + BLOCK] = True
+    np.testing.assert_array_equal(np.isnan(increments), rerun)
+    _, expected_predicted, expected_filtered, _ = _guarded_filter(
+        transition, initial, log_likelihoods
+    )
+    np.testing.assert_allclose(filtered, expected_filtered, rtol=1e-5, atol=2e-6)
+    np.testing.assert_allclose(predicted, expected_predicted, rtol=1e-5, atol=2e-6)
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
