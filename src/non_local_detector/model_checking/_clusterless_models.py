@@ -948,9 +948,18 @@ def _log_weighted_mixture_cdf(
     mark. A component of tiny mass can dominate once the first marks are
     observed, so only components of zero mass are dropped. A ``background``
     density with log mass ``log_background_mass``, on the components' scale,
-    joins the mixture.
+    joins the mixture. Where no component has mass, as on a trajectory that
+    stays where the place intensity is zero, the background alone gives the
+    CDFs.
     """
     keep = ~np.isneginf(log_weights)
+    if background is not None and not keep.any():
+        # One component of zero mass keeps the mixture's shapes; its log
+        # ratio below is then +inf, which leaves the background alone.
+        n_features = marks.shape[1]
+        log_weights, keep = np.array([-np.inf]), np.array([True])
+        means, covariances = np.zeros((1, n_features)), np.ones((1, n_features))
+        covariance_type = "diag"
     log_weights = log_weights[keep]
     n_components = log_weights.size
     # Full covariances regress on every coordinate: a block holds rows x

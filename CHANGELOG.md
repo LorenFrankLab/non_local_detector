@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Fixed:** `fit_clusterless_diffusion_encoding_model` accepts a NumPy integer `memory_budget`. It passed validation and then raised `AttributeError` while sizing tiles; it now gives the same model as the same budget as a Python `int` (#269).
 - **Fixed:** `mdci_transform` refuses a spike where the fitted intensity of its mark is zero at its own place bin, as `ircm_transform` already did. It returned ordinary-looking coordinates for a spike the model gives no probability, so a goodness-of-fit check could pass it. For clusterless diffusion this happens in a bin whose occupancy the fit does not resolve, and in a resolved bin that no encoding spike of the electrode reaches through the heat kernel. In an unresolved bin both transforms raise the same `ValueError` as for the clusterless GMM, naming the number of such spikes and the occupancy rule of the model being checked; with the detector's `mark_reference` the background gives those spikes probability and they are transformed (#264).
+- **Fixed:** with the detector's `mark_reference`, `mdci_transform` scores a trajectory that never leaves bins of zero place intensity (unresolved clusterless GMM or diffusion occupancy). It raised `ValueError: means must be a finite nonempty component-by-coordinate matrix`; the marks now follow the background alone, as in `ircm_transform`.
 
 ### Filtering: fewer device kernels per time bin
 

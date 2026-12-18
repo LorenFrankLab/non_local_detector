@@ -37,6 +37,7 @@ from non_local_detector.likelihoods.gmm import (
     GaussianMixtureModel,
     compute_precision_cholesky,
 )
+from non_local_detector.likelihoods.mark_reference import MarkReference
 from non_local_detector.model_checking._clusterless_models import (
     _gaussian_log_kernel,
 )
@@ -974,6 +975,31 @@ def test_diffusion_transforms_refuse_spikes_in_resolved_bins_of_zero_intensity(
 
     with pytest.raises(ValueError, match="gives those spikes no probability"):
         transform(model, 0, *EXCURSION)
+
+
+def test_diffusion_transforms_with_the_background_score_unresolved_bins():
+    """With the mark reference the background gives spikes in unresolved bins
+    probability. On a trajectory entirely in unresolved bins only the
+    background has mass, so both transforms give its Student-t CDF for the
+    mark and MDCI the elapsed fraction of the trajectory's time."""
+    model = _diffusion_spiking_at_2_5(np.full(10, 2.5))
+    reference = MarkReference(np.array([0.5]), np.array([2.0]))
+    for position in (EXCURSION[1], np.full((9, 1), 18.5)):
+        arguments = (EXCURSION[0], position, *EXCURSION[2:])
+        for transform in (ircm_transform, mdci_transform):
+            u, v = transform(model, 0, *arguments, mark_reference=reference)
+            assert np.all(np.isfinite(u) & (u >= 0) & (u <= 1))
+            assert np.all(np.isfinite(v) & (v >= 0) & (v <= 1))
+
+    position = np.full((9, 1), 18.5)
+    marks = np.array([[3.0]])
+    arguments = (EXCURSION[0], position, EXCURSION[2], marks)
+    u, v = mdci_transform(model, 0, *arguments, mark_reference=reference)
+    _, ircm_v = ircm_transform(model, 0, *arguments, mark_reference=reference)
+    background_cdf = stats.t.cdf((3.0 - 0.5) / 2.0, reference.degrees_of_freedom)
+    np.testing.assert_allclose(v, [[background_cdf]], rtol=1e-12)
+    np.testing.assert_allclose(ircm_v, [[background_cdf]], rtol=1e-12)
+    np.testing.assert_allclose(u, [4.0 / 8.0], rtol=1e-12)
 
 
 def test_gaussian_log_kernel_subtracts_before_squaring():
