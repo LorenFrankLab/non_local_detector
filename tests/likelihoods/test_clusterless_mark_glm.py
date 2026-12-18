@@ -340,12 +340,6 @@ def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
         assert float(args[6]) == pytest.approx(1e-4 * 0.5 * n)
 
 
-@pytest.fixture
-def accelerator_backend(monkeypatch):
-    """Report an accelerator as the default backend, wherever the test runs."""
-    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
-
-
 @pytest.mark.parametrize(
     ("backend", "n_spikes", "max_spikes", "expected_rows"),
     [

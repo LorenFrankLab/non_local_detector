@@ -140,6 +140,47 @@ def reduction_path(request, monkeypatch):
     return request.param
 
 
+@pytest.fixture
+def use_backend(monkeypatch):
+    """Report a backend as JAX's default, wherever the test runs.
+
+    Returns ``use(name)``, which a test may call again to switch backends.
+    """
+
+    def use(name: str) -> None:
+        monkeypatch.setattr(jax, "default_backend", lambda: name)
+
+    return use
+
+
+@pytest.fixture
+def accelerator_backend(use_backend):
+    """Report an accelerator as the default backend, wherever the test runs."""
+    use_backend("gpu")
+
+
+def assert_same_gmm_fit(actual, expected, *, rtol: float, atol: float) -> None:
+    """Assert two fitted Gaussian mixture models match.
+
+    The iteration counts and convergence flags must be equal; the parameters
+    and precision factors must agree to ``rtol`` and ``atol``, and the lower
+    bounds to ``rtol``.
+    """
+    assert (actual.n_iter_, actual.converged_) == (
+        expected.n_iter_,
+        expected.converged_,
+    )
+    for attribute in ("weights_", "means_", "covariances_", "precisions_chol_"):
+        np.testing.assert_allclose(
+            getattr(actual, attribute),
+            getattr(expected, attribute),
+            rtol=rtol,
+            atol=atol,
+            err_msg=attribute,
+        )
+    np.testing.assert_allclose(actual.lower_bound_, expected.lower_bound_, rtol=rtol)
+
+
 _LOWERING_EVENT = "/jax/core/compile/jaxpr_to_mlir_module_duration"
 
 # The list that ``count_compilations`` is filling, or None outside it.

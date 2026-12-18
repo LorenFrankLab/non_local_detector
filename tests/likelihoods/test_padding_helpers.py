@@ -2,12 +2,14 @@
 compiled clusterless kernels share compilations."""
 
 import numpy as np
+import pytest
 
 from non_local_detector.likelihoods.common import (
     SpikeSelection,
     SpikeTimeOrder,
     padded_sample_count,
     padded_spike_count,
+    shared_sample_count,
     spike_row_ids,
 )
 
@@ -32,6 +34,26 @@ def test_padded_sample_counts_add_at_most_a_quarter():
         assert n <= size <= 1.25 * n
     assert padded_sample_count(0) == padded_sample_count(16) == 16
     assert len({padded_sample_count(n) for n in range(1025, 2049)}) == 4
+
+
+@pytest.mark.parametrize(
+    ("backend", "counts", "expected"),
+    [
+        # On an accelerator, the largest count at or under the cap.
+        ("gpu", [5, 300, 90], 300),
+        ("gpu", [5, 301, 90], 90),
+        # A NumPy integer count, as from an array of counts.
+        ("gpu", np.array([5, 90]), 90),
+        # No count at or under the cap, or no count: no shared size.
+        ("gpu", [301, 800], 0),
+        ("gpu", [], 0),
+        # On the CPU each fit keeps its own size.
+        ("cpu", [5, 300, 90], 0),
+    ],
+)
+def test_shared_sample_count(use_backend, backend, counts, expected):
+    use_backend(backend)
+    assert shared_sample_count(counts, max_rows=300) == expected
 
 
 def test_spike_row_ids_normalize_invalid_rows_and_pad_with_dropped_row():

@@ -127,6 +127,36 @@ def validate_positive_int(name: str, value: Any, *, allow_none: bool = False) ->
         raise ValidationError(msg, expected=expected, got=repr(value))
 
 
+def validate_nonnegative_int(name: str, value: Any) -> int:
+    """Reject a setting that is not a nonnegative integer.
+
+    Parameters
+    ----------
+    name : str
+        The parameter name, for the error message.
+    value : object
+        Setting to check.
+
+    Returns
+    -------
+    value : int
+        ``value`` as a Python ``int``.
+
+    Raises
+    ------
+    ValidationError
+        If ``value`` is a bool, not an integer, or below 0.
+    """
+    if (
+        isinstance(value, (bool, np.bool_))
+        or not isinstance(value, (int, np.integer))
+        or value < 0
+    ):
+        msg = f"{name} must be a nonnegative integer"
+        raise ValidationError(msg, expected="a nonnegative integer", got=repr(value))
+    return int(value)
+
+
 def validate_finite(array: np.ndarray | jax.Array, name: str) -> None:
     """Raise if ``array`` contains any non-finite (NaN/inf) value.
 
@@ -175,8 +205,57 @@ def as_array(array: ArrayLike) -> np.ndarray | jax.Array:
     -------
     array : np.ndarray or jax.Array
         ``array`` if it is a JAX array, else ``np.asarray(array)``.
+
+    Raises
+    ------
+    ValidationError
+        If ``array`` is a NumPy masked array: converting it would drop the
+        mask and use the masked values.
     """
+    if isinstance(array, np.ma.MaskedArray):
+        msg = "numpy masked arrays are not supported"
+        raise ValidationError(
+            msg,
+            expected="a plain array with no masked entries",
+            got=f"a numpy masked array with {np.count_nonzero(array.mask)} masked "
+            "entries",
+            hint="Remove the masked entries (and the values paired with them), "
+            "or fill them, before passing the array",
+            example="    array = array.filled(fill_value)",
+        )
     return array if isinstance(array, jax.Array) else np.asarray(array)
+
+
+def host_floating(x: ArrayLike) -> np.ndarray:
+    """``x`` as a host NumPy array, with integer or boolean values as floats.
+
+    Integers and booleans become float64 on the host, then JAX's canonical
+    dtype (float32 unless 64-bit mode is on), so int64 values beyond int32 are
+    not wrapped as they would be by uploading them first. Floating inputs keep
+    their dtype, canonicalized.
+
+    A fit that validates, selects and pads its rows on such an array compiles
+    nothing for a new row count; the device sees only the padded upload.
+
+    Parameters
+    ----------
+    x : array_like
+        The values; not a NumPy masked array.
+
+    Returns
+    -------
+    x : np.ndarray
+        In a floating dtype; ``x`` itself when it is already one.
+
+    Raises
+    ------
+    ValidationError
+        If ``x`` is a NumPy masked array (see ``as_array``).
+    """
+    x = np.asarray(as_array(x))
+    is_integer = np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_
+    dtype = np.float64 if is_integer else x.dtype
+    return x.astype(jax.dtypes.canonicalize_dtype(dtype), copy=False)
 
 
 def as_arrays(arrays: Sequence[ArrayLike]) -> list[np.ndarray | jax.Array]:
