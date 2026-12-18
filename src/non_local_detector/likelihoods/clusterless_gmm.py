@@ -64,6 +64,7 @@ from non_local_detector.likelihoods.common import (
     select_decode_marks,
     select_spike_rows,
     select_spikes_in_rows,
+    shared_sample_count,
     snap_off_track_positions,
     spike_row_ids,
     sum_spikes_into_rows,
@@ -1111,18 +1112,10 @@ def fit_clusterless_gmm_encoding_model(
             )
         )
 
-    # Zero-weight padding rows let weighted fits share a compiled EM. An
-    # accelerator pads the electrodes with at most the cap's rows to the
-    # largest of their sizes: compiling costs far more there than the rows.
-    # An electrode above the cap keeps its own size, and so does every fit on
-    # the CPU, where the rows cost more than the compiles saved.
-    shared_counts = [
-        joint_fit.n_spikes
-        for joint_fit in joint_fits
-        if joint_fit.n_spikes <= _ACCELERATOR_SHARED_FIT_MAX_ROWS
-    ]
-    min_padded_samples = (
-        0 if jax.default_backend() == "cpu" or not shared_counts else max(shared_counts)
+    # Zero-weight padding rows let weighted fits share a compiled EM.
+    min_padded_samples = shared_sample_count(
+        (joint_fit.n_spikes for joint_fit in joint_fits),
+        max_rows=_ACCELERATOR_SHARED_FIT_MAX_ROWS,
     )
 
     # Fit per-electrode models

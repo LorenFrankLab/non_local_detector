@@ -79,6 +79,7 @@ from non_local_detector.likelihoods.common.padding import (
     padded_spike_count,
     padded_tile_count,
     power_of_two_below,
+    shared_sample_count,
 )
 from non_local_detector.likelihoods.common.poisson import (
     _EMISSION_BLOCK_ROWS,
@@ -252,6 +253,7 @@ __all__ = [
     "select_decode_marks",
     "select_spike_rows",
     "select_spikes_in_rows",
+    "shared_sample_count",
     "snap_off_track_positions",
     "spike_counts_matrix",
     "spike_row_ids",
