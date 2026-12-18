@@ -1717,7 +1717,7 @@ def _smoother_scan(
     first_smoothed : array, shape (n_state_bins,)
         Smoothed distribution of the first row, which the rows before these
         take as ``next_smoothed`` (and ``predicted[0]`` as
-        ``next_predicted``).
+        ``next_predicted``): the first row of ``smoothed``.
     smoothed : array, shape (n_rows, n_state_bins)
         Or ``(smoothed, pairs)`` with ``pair_statistics``, pairs of shape
         (n_rows, n_states, n_states).
@@ -1800,13 +1800,15 @@ def _smoother_scan(
             pairs = jnp.where(row < n_time - 1, pairs, 0)
             return carry, (smoothed, pairs)
 
-        (first_smoothed, _), outputs = _scan_rows(
+        _, outputs = _scan_rows(
             step,
             (next_smoothed, next_predicted),
             (filtered, weights, rows, predicted),
             reverse=True,
         )
-        return first_smoothed, outputs
+        # The first row as stored, not the carry, which the compiler may
+        # round differently: only the stored rows are checked below.
+        return (outputs[0] if pair_statistics else outputs)[0], outputs
 
     result = scan(scaled=False)
     finite = jnp.all(

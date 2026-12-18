@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Smoothing: a time bin whose normalizer overflows is rescaled
 
 - **Fixed:** the smoother could return all-zero smoothed probabilities for a time bin, and on CPU for every time bin before it, without any error or warning. When the sum of a time bin's unnormalized smoothed row overflowed while each of its terms was finite (the ratio of the next smoothed row to its prediction near the largest float32 on the bins with mass), the row was divided by infinity to zeros, and the rescaled rerun that already handled infinite or NaN rows did not run, because zeros are finite. This reached every smoother: `smoother`, `smoother_covariate_dependent`, the chunked drivers, and the checkpointed fit and predict with every transition operator, with and without transition statistics. `core._smoother_scan` now also reruns the pass with each time bin's ratio rescaled when any smoothed row sums to zero, checked once after the pass. Where no normalizer overflows, results are unchanged (bit-identical on CPU).
+- **Changed:** the checkpointed driver hands each chunk's first smoothed row to the chunk before it as the row the smoother stored and checked, rather than the scan's carried copy of it, which the compiler may round differently, so that the row handed on is one the overflow check covered. In the cases checked (CPU, and an A100) the two are the same, and results are unchanged.
 
 ### Filtering: fewer device kernels per time bin
 

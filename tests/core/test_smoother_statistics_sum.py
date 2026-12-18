@@ -220,13 +220,15 @@ def test_smoothed_rows_are_rescaled_when_their_normalizer_overflows(
     following = np.float32(0.75 * np.finfo(np.float32).max) * np.asarray(predicted_next)
     assert np.all(np.isfinite(following))
 
-    _, smoothed, pairs = _smooth(
+    first, smoothed, pairs = _smooth(
         operator, weights, filtered, following, pair_statistics=pair_statistics
     )
 
     # The identity moves no mass, so every row smooths to its filtered row,
     # normalized.
     np.testing.assert_allclose(smoothed, filtered / 2, rtol=1e-6)
+    # The row handed on to the rows before these is the first one checked.
+    np.testing.assert_array_equal(first, smoothed[0])
     if pair_statistics:
         np.testing.assert_allclose(
             pairs, np.broadcast_to(np.diag(smoothed[0]), pairs.shape), atol=1e-6
