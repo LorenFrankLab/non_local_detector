@@ -630,3 +630,18 @@ def test_fit_accepts_a_numpy_integer_min_padded_samples(key):
         for min_padded_samples in (500, np.int64(500))
     ]
     np.testing.assert_array_equal(fits[0].means_, fits[1].means_)
+
+
+def test_unweighted_fit_of_a_new_shape_compiles_only_its_estimate_and_em(key):
+    """An unweighted fit of a new sample count compiles its initial estimate
+    and EM and nothing else: its inputs are converted and checked on the
+    host, with no eager device conversion, ``isfinite`` or reduction."""
+    X = np.asarray(_three_clusters(n=100))
+    jax.clear_caches()
+    GaussianMixtureModel(n_components=3, random_state=0).fit(X, key)
+    with count_compilations() as compiled:
+        GaussianMixtureModel(n_components=3, random_state=0).fit(X[:-7], key)
+    assert sorted(compiled) == [
+        "jit(_em_fit_checked)",
+        "jit(_estimate_gaussian_parameters)",
+    ]
