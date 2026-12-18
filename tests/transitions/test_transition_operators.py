@@ -924,7 +924,12 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
                 initial, discrete, dense, state_ind, likelihood
             )
             smoothed = _smoother_covariate_dependent_impl(
-                discrete, dense, state_ind, filtered
+                discrete,
+                dense,
+                state_ind,
+                filtered,
+                predicted_probs=predicted,
+                predicted_probs_next=expected_final[1],
             )
             weights = discrete
         else:
@@ -935,7 +940,12 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
             expected_final, (filtered, predicted, _) = _filter_impl(
                 initial, joint, likelihood
             )
-            smoothed = _smoother_impl(joint, filtered)
+            smoothed = _smoother_impl(
+                joint,
+                filtered,
+                predicted_probs=predicted,
+                predicted_probs_next=expected_final[1],
+            )
             weights = jnp.broadcast_to(discrete[0], (n_time, 4, 4))
 
         # The production scans, run with the structured operator.
@@ -948,10 +958,16 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
                 weights,
                 operator,
                 keep_rows=True,
-                keep_predictive=True,
             )
             _, smoothed = _smoother_scan(
-                filtered, weights, operator, filtered[-1], jnp.arange(n_time), n_time
+                filtered,
+                predicted,
+                weights,
+                operator,
+                filtered[-1],
+                final[1],
+                jnp.arange(n_time),
+                n_time,
             )
             return final, filtered, predicted, smoothed
 
@@ -1002,7 +1018,6 @@ def test_hmm_gradients_through_nonuniform_prior_likelihood_and_discrete_paramete
                 transitions,
                 operator,
                 keep_rows=False,
-                keep_predictive=False,
             )[0][0]
 
         def reference(prior, ll, parameters):
@@ -1052,7 +1067,6 @@ def test_hmm_boundary_gradients_match_dense_reference(all_impossible, fused):
                 discrete,
                 operator,
                 keep_rows=False,
-                keep_predictive=False,
             )[0][0]
 
         def reference(initial, likelihood, discrete):

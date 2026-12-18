@@ -14,7 +14,7 @@ mixin.
 """
 
 import warnings
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from logging import getLogger
 from pathlib import Path
@@ -139,12 +139,12 @@ def _device_memory_limit() -> int | None:
     return None if not stats else stats.get("bytes_limit")
 
 
-def _structured_em_options(
+def _checkpoint_em_options(
     chunk_size: int | None,
     result_path: str | Path | None,
     replay_cache_bytes: int | None,
 ) -> list[str]:
-    """Names of the structured-EM options that were given."""
+    """Names of the given options of EM in checkpoint chunks."""
     return [
         name
         for name, value in (
@@ -154,6 +154,24 @@ def _structured_em_options(
         )
         if value is not None
     ]
+
+
+def _runs_checkpointed(
+    *,
+    structured: bool,
+    chunk_size: int | None,
+    result_path: str | Path | None,
+    replay_cache_bytes: int | None,
+) -> bool:
+    """Whether EM runs on the checkpointed driver.
+
+    Structured EM always does; dense EM does when an option only that
+    driver honors (``chunk_size``, ``result_path`` or ``replay_cache_bytes``)
+    is given, and is otherwise held in memory.
+    """
+    return structured or bool(
+        _checkpoint_em_options(chunk_size, result_path, replay_cache_bytes)
+    )
 
 
 def _validate_em_options(
@@ -167,20 +185,24 @@ def _validate_em_options(
 ) -> None:
     """Reject options that do not apply to the EM path.
 
+    EM runs in checkpoint chunks on a structured transition operator, and on
+    dense transitions when a checkpoint option is given
+    (``_runs_checkpointed``); other dense EM is held in memory.
+
     Parameters
     ----------
     structured : bool
         Whether EM runs on a structured transition operator.
     n_chunks : int
-        Dense-EM row chunks.
+        Row chunks of dense EM held in memory.
     chunk_size : int or None
-        Checkpoint chunk rows for structured EM.
+        Checkpoint chunk rows.
     result_path : path-like or None
-        Store for structured EM's final outputs.
+        Store for the final outputs.
     store_log_likelihood : bool
         Whether EM keeps the full likelihood in memory.
     replay_cache_bytes : int or None
-        Structured EM's replay cache budget.
+        Replay cache budget of EM in checkpoint chunks.
 
     Raises
     ------
@@ -209,33 +231,28 @@ def _validate_em_options(
                     else "Pass bytes as an integer, e.g. replay_cache_bytes=8 * 2**30."
                 ),
             )
-    if structured and n_chunks != 1:
-        msg = "n_chunks applies only to dense EM"
-        raise ValidationError(
-            msg,
-            got=f"n_chunks={n_chunks} with structured EM",
-            hint=(
-                "Structured EM already bounds memory with checkpoint chunks: set "
-                "chunk_size (rows per chunk) instead, or pass "
-                'transition_representation="dense" to estimate_parameters to '
-                "run dense EM in n_chunks chunks."
-            ),
-        )
-    if not structured:
-        checkpoint_options = _structured_em_options(
+    if n_chunks != 1 and _runs_checkpointed(
+        structured=structured,
+        chunk_size=chunk_size,
+        result_path=result_path,
+        replay_cache_bytes=replay_cache_bytes,
+    ):
+        checkpoint_options = _checkpoint_em_options(
             chunk_size, result_path, replay_cache_bytes
         )
-        if checkpoint_options:
-            msg = f"{', '.join(checkpoint_options)} applies only to structured EM"
-            raise ValidationError(
-                msg,
-                got=f"{', '.join(checkpoint_options)} with dense EM",
-                hint=(
-                    'Pass transition_representation="structured" or "auto" to '
-                    "estimate_parameters, or drop "
-                    f"{', '.join(checkpoint_options)} for dense EM."
-                ),
-            )
+        msg = "n_chunks applies only to dense EM held in memory"
+        raise ValidationError(
+            msg,
+            got=f"n_chunks={n_chunks} with "
+            + ("structured EM" if structured else ", ".join(checkpoint_options)),
+            hint=(
+                "Structured EM, and EM given chunk_size, result_path or "
+                "replay_cache_bytes, already bounds memory with checkpoint "
+                "chunks: set chunk_size (rows per chunk) instead, or pass "
+                'transition_representation="dense" without those options to '
+                "estimate_parameters to run dense EM in n_chunks chunks."
+            ),
+        )
     if result_path is not None and store_log_likelihood:
         msg = "store_log_likelihood cannot be combined with result_path"
         raise ValidationError(
@@ -320,29 +337,31 @@ def _resolve_em_options(
 ) -> TransitionRepresentation:
     """Resolve "auto" with ``n_chunks`` to dense EM, then validate the options.
 
-    ``n_chunks`` is a dense-EM option and ``chunk_size``, ``result_path`` and
-    ``replay_cache_bytes`` are structured-EM options, so with "auto" the one
-    given decides the path; both together are rejected.
+    ``n_chunks`` is an option of dense EM held in memory and ``chunk_size``,
+    ``result_path`` and ``replay_cache_bytes`` are options of EM in checkpoint
+    chunks, so with "auto" the one given decides the path; both together are
+    rejected.
 
     Returns
     -------
     transition_representation : str
     """
-    checkpoint_options = _structured_em_options(
+    checkpoint_options = _checkpoint_em_options(
         chunk_size, result_path, replay_cache_bytes
     )
     if transition_representation == "auto" and n_chunks != 1:
         if checkpoint_options:
             msg = (
-                "n_chunks (dense EM) cannot be combined with "
-                f"{', '.join(checkpoint_options)} (structured EM)"
+                "n_chunks (dense EM held in memory) cannot be combined with "
+                f"{', '.join(checkpoint_options)} (EM in checkpoint chunks)"
             )
             raise ValidationError(
                 msg,
                 got=f"n_chunks={n_chunks} and {', '.join(checkpoint_options)}",
                 hint=(
-                    "Drop n_chunks to run structured EM, or drop "
-                    f"{', '.join(checkpoint_options)} to run dense EM in chunks."
+                    "Drop n_chunks to run EM in checkpoint chunks, or drop "
+                    f"{', '.join(checkpoint_options)} to run dense EM in "
+                    "n_chunks chunks, held in memory."
                 ),
             )
         transition_representation = "dense"
@@ -435,7 +454,8 @@ class _EMSettings:
     n_observed_bins : int
         Decode bins not marked missing; the units of ``tolerance``.
     checkpointed : bool
-        Whether EM runs on the structured transition operator.
+        Whether EM runs in checkpoint chunks: on a structured transition
+        operator, or on dense transitions with a ``result_path``.
     requested_outputs : set of str
         Canonical ``return_outputs``.
     em_attrs : dict
@@ -456,11 +476,11 @@ class _EMSettings:
     frozen_rows, free_rows : np.ndarray, shape (n_states,), or None
         Discrete-transition rows pinned and estimated.
     interior_state_ind : np.ndarray, shape (n_interior_state_bins,), or None
-        Dense EM with estimated stationary transitions: state of each
-        interior bin.
+        In-memory dense EM with estimated stationary transitions: state of
+        each interior bin.
     interior_continuous_transition : np.ndarray or None
-        Dense EM with estimated stationary transitions: the continuous
-        transition over the interior state bins.
+        In-memory dense EM with estimated stationary transitions: the
+        continuous transition over the interior state bins.
     encoding_fit_arguments : dict or None
         Arguments of ``_validated_inputs`` that the encoding M-step
         refits with, besides the posterior weights.
@@ -739,15 +759,17 @@ class _EMMixin:
         transition_representation: TransitionRepresentation,
         n_time: int,
         *,
-        structured_required: bool,
+        checkpoint_options: Sequence[str],
     ) -> None:
         """Run EM's internal fit and, for "auto", choose dense or structured EM.
 
         "auto" cannot build some transitions in bounded form that the dense
         constructor accepts (opaque custom constructors with deferred graph
         distances, or dense fallback blocks over ``max_dense_transition_bytes``).
-        Unless a structured-EM option requires the operator, those run dense EM;
-        otherwise ``_choose_em_representation`` picks the path.
+        Those run dense EM, in checkpoint chunks when a checkpoint option is
+        given. A transition with a bounded form keeps its operator when a
+        checkpoint option is given; otherwise ``_choose_em_representation``
+        picks the path.
 
         Parameters
         ----------
@@ -757,9 +779,9 @@ class _EMMixin:
             Resolved by ``_resolve_em_options``.
         n_time : int
             Decode bins.
-        structured_required : bool
-            Whether ``chunk_size``, ``result_path`` or ``replay_cache_bytes``
-            was given.
+        checkpoint_options : sequence of str
+            Which of ``chunk_size``, ``result_path`` and ``replay_cache_bytes``
+            were given (``_checkpoint_em_options``).
         """
         from non_local_detector.transition_operators import (
             DenseTransitionBudgetError,
@@ -769,12 +791,12 @@ class _EMMixin:
         try:
             fit(transition_representation)
         except (UnsupportedTransitionError, DenseTransitionBudgetError) as error:
-            if transition_representation != "auto" or structured_required:
+            if transition_representation != "auto":
                 raise
             logger.info("EM with transition_representation='auto': dense (%s)", error)
             fit("dense")
             return
-        if transition_representation == "auto" and not structured_required:
+        if transition_representation == "auto" and not checkpoint_options:
             self._choose_em_representation(n_time)
 
     def _choose_em_representation(  # type: ignore[misc]
@@ -906,9 +928,11 @@ class _EMMixin:
         store_log_likelihood : bool, optional
             Whether to store the log likelihoods in self.log_likelihood_, by default False.
         n_chunks : int, optional
-            Dense EM only: the number of row chunks the filter and smoother
-            process, by default 1. Structured EM uses ``chunk_size`` (rows per
-            chunk) instead.
+            Dense EM held in memory only: the number of row chunks the filter
+            and smoother process, by default 1. EM on the checkpointed driver
+            (structured EM, and dense EM given ``chunk_size``, ``result_path``
+            or ``replay_cache_bytes``) uses ``chunk_size`` (rows per chunk)
+            instead.
         return_outputs : str, collection of str, or None, optional
             Controls which optional outputs are returned.
 
@@ -931,11 +955,12 @@ class _EMMixin:
             to update the encoding model. ESS = sum(w)^2 / sum(w^2). If ESS
             is below this threshold, the encoding M-step is skipped. By default 1.0.
         chunk_size : int, optional
-            Rows per checkpoint chunk when the model was fit with structured
-            transitions (``transition_representation="structured"`` or
-            ``"auto"``). Such models run every E-step on the checkpointed
-            driver: one forward pass that keeps a checkpoint per chunk and a
-            backward replay, so working memory scales with ``chunk_size``
+            Rows per checkpoint chunk. EM on a structured transition operator
+            (``transition_representation="structured"`` or ``"auto"``) runs
+            on the checkpointed driver, and so does EM on dense transitions
+            when ``chunk_size``, ``result_path`` or ``replay_cache_bytes`` is
+            given. Such runs take every E-step on that driver: one forward
+            pass that keeps a checkpoint per chunk and a backward replay, so working memory scales with ``chunk_size``
             times the state bins instead of the recording length, and the
             M-steps use the expected transition statistics accumulated in
             the replay. The final E-step returns the same outputs as dense
@@ -948,17 +973,23 @@ class _EMMixin:
             ``replay_cache_bytes``). By default None, which sizes chunks so one
             chunk of float32 likelihoods takes about 256 MiB.
         result_path : str or Path, optional
-            Structured-transition EM only: write the final E-step's outputs
-            (the requested ``return_outputs`` plus the acausal posterior) to
-            an atomic directory store here, as checkpointed ``predict`` does,
-            and return it lazily, so host memory does not hold the full
-            posterior. ``marginal_log_likelihoods`` in the returned attributes
+            Write the final E-step's outputs (the requested
+            ``return_outputs`` plus the acausal posterior) to an atomic
+            directory store here, as checkpointed ``predict`` does, and
+            return it lazily, so host memory does not hold the full
+            posterior. Every E-step then runs on the checkpointed driver
+            (see ``chunk_size``).
+            ``marginal_log_likelihoods`` in the returned attributes
             lists every iteration; the store itself records the final one.
-            ``store_log_likelihood`` cannot be combined with it.
+            ``store_log_likelihood`` and ``n_chunks > 1`` cannot be combined
+            with it.
         replay_cache_bytes : int, optional
-            Structured-transition EM only: host memory for kept rows: each
-            E-step's forward-pass rows (filtered rows, or likelihoods when the
-            final outputs need them), so the backward replay does not filter
+            EM on the checkpointed driver only (see ``chunk_size``): host
+            memory for kept rows: each
+            E-step's forward-pass rows (filtered and predicted rows,
+            ``2 * n_state_bins`` values per time bin, or likelihoods,
+            ``n_state_bins`` values, when the final outputs need them), so the
+            backward replay does not filter
             and evaluate them again, and, with a fixed encoding model, the
             likelihood rows later E-steps reuse. Rows go on the device first,
             while JAX reports memory free there beyond a reserve for the filter
@@ -1023,7 +1054,7 @@ class _EMMixin:
         )
         self._em_reset_fitted_attributes()
         # Without encoding refits the likelihood is the same in every E-step,
-        # so structured EM keeps its rows where they fit.
+        # so EM in checkpoint chunks keeps its rows where they fit.
         state = _EMState(
             kept_likelihoods=(
                 {}
@@ -1150,9 +1181,15 @@ class _EMMixin:
                 "estimate_encoding_model=False.",
             )
         state_space = self.state_space_
-        checkpointed = state_space.transition_operator is not None
+        structured = state_space.transition_operator is not None
+        checkpointed = _runs_checkpointed(
+            structured=structured,
+            chunk_size=chunk_size,
+            result_path=result_path,
+            replay_cache_bytes=replay_cache_bytes,
+        )
         _validate_em_options(
-            structured=checkpointed,
+            structured=structured,
             n_chunks=n_chunks,
             chunk_size=chunk_size,
             result_path=result_path,
@@ -1161,7 +1198,9 @@ class _EMMixin:
         )
         # Resolved once and recorded on the results, so users can tell which
         # EM path ran and with what chunks.
-        em_attrs: dict[str, Any]
+        em_attrs: dict[str, Any] = {
+            "em_transition_representation": "structured" if structured else "dense"
+        }
         if checkpointed:
             if chunk_size is None:
                 chunk_size = default_chunk_size(
@@ -1170,16 +1209,10 @@ class _EMMixin:
                 )
             if replay_cache_bytes is None:
                 replay_cache_bytes = default_replay_cache_bytes()
-            em_attrs = {
-                "em_transition_representation": "structured",
-                "em_chunk_size": int(chunk_size),
-                "em_replay_cache_bytes": int(replay_cache_bytes),
-            }
+            em_attrs["em_chunk_size"] = int(chunk_size)
+            em_attrs["em_replay_cache_bytes"] = int(replay_cache_bytes)
         else:
-            em_attrs = {
-                "em_transition_representation": "dense",
-                "em_n_chunks": n_chunks,
-            }
+            em_attrs["em_n_chunks"] = n_chunks
             if n_chunks == 1:
                 _warn_if_dense_em_exceeds_memory(
                     len(time_edges) - 1,
@@ -1212,9 +1245,10 @@ class _EMMixin:
 
         covariate_transitions = not self.discrete_transition_type.is_stationary
         # The discrete M-step's statistics: per-row responses for covariate
-        # transitions, accumulated in the smoother's scan (structured EM's
-        # replay or dense EM's smoother); else counts, which dense EM sums from
-        # the posteriors in one product over all rows.
+        # transitions, accumulated in the smoother's scan (the checkpointed
+        # replay or in-memory dense EM's smoother); else counts, which the
+        # replay accumulates too and in-memory dense EM sums from the
+        # posteriors in one product over all rows.
         transition_statistics: TransitionStatistics | None = None
         if estimate_discrete_transition:
             transition_statistics = "responses" if covariate_transitions else "counts"

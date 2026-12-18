@@ -4,7 +4,8 @@ Decoding on the checkpointed forward-backward driver
 (``non_local_detector.checkpointed_inference``), which keeps one checkpoint
 per chunk of decode bins and replays the backward pass, so working memory
 scales with the chunk rather than the recording: ``predict`` with
-``inference_mode="checkpointed"`` and the E-steps of structured EM.
+``inference_mode="checkpointed"`` or a ``result_path``, and the E-steps of
+structured EM and of dense EM with a ``result_path``.
 ``_DetectorBase`` inherits the methods of ``_CheckpointedPredictionMixin``.
 Also here are the outputs of one forward-backward pass
 (``_PosteriorOutputs``), which dense prediction and EM return too, and the

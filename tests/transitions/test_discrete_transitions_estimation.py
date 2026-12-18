@@ -95,12 +95,17 @@ def posterior_data():
     log_likelihoods = np.log(emission[:, observations].T)
 
     with precision_mode(True):
-        _, (causal_posterior, predictive_distribution) = hmm_filter(
+        (_, predicted_next), (causal_posterior, predictive_distribution) = hmm_filter(
             jnp.asarray(initial_distribution),
             jnp.asarray(transition_matrix),
             jnp.asarray(log_likelihoods),
         )
-        acausal_posterior = smoother(jnp.asarray(transition_matrix), causal_posterior)
+        acausal_posterior = smoother(
+            jnp.asarray(transition_matrix),
+            causal_posterior,
+            predicted_probs=predictive_distribution,
+            predicted_probs_next=predicted_next,
+        )
         causal_posterior = np.asarray(causal_posterior, dtype=np.float64)
         predictive_distribution = np.asarray(predictive_distribution, dtype=np.float64)
         acausal_posterior = np.asarray(acausal_posterior, dtype=np.float64)
@@ -681,10 +686,15 @@ class TestExpandedDiscreteTransitionCounts:
         log_likelihoods = np.zeros((n_time, 2), np.float32)
         log_likelihoods[0::2, 1] = -1e4
         log_likelihoods[1::2, 0] = -1e4
-        (_, _), (causal, predictive) = filter(
+        (_, predicted_next), (causal, predictive) = filter(
             np.array([1.0, 0.0], np.float32), transition, log_likelihoods
         )
-        acausal = smoother(transition, causal)
+        acausal = smoother(
+            transition,
+            causal,
+            predicted_probs=predictive,
+            predicted_probs_next=predicted_next,
+        )
         state_ind = np.array([0, 1])
         if factorized:
             counts = estimate_discrete_transition_counts_from_factorized_posteriors(
@@ -985,9 +995,7 @@ class TestExpandedDiscreteTransitionCounts:
             )
 
         result = smooth(transition_responses=True)
-        # Asking for responses does not keep the predictive posterior.
-        assert result.predictive_posterior is None
-        predictive_posterior = smooth().predictive_posterior
+        predictive_posterior = result.predictive_posterior
         # Each case reaches the structure it is named for.
         if case == "impossible_rows":
             np.testing.assert_array_equal(result.degenerate_indices, [3, 4])

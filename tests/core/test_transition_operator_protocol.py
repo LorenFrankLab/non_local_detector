@@ -4,14 +4,17 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental import sparse
 
 from non_local_detector.checkpointed_inference import checkpointed_forward_backward
 from non_local_detector.continuous_state_transitions import RandomWalk, Uniform
 from non_local_detector.core import (
+    _PAIR_SUM_MAX_STATES,
     TransitionOperator,
     TransitionProducts,
     _check_operator_rows,
     _CovariateTransition,
+    _smoother_covariate_dependent_impl,
     _StationaryTransition,
     row_slice_aware,
 )
@@ -24,6 +27,7 @@ from non_local_detector.transition_operators import (
     build_transition_operator,
 )
 from tests.conftest import precision_mode, set_place_grid
+from tests.likelihoods._sorted_spikes_helpers import dot_general_precisions
 
 STATE_IND = np.array([0, 0, 1, 1])
 N_BINS = STATE_IND.size
@@ -60,13 +64,11 @@ def test_operators_satisfy_the_protocol(name):
     assert isinstance(operator, TransitionProducts)
 
 
-@pytest.mark.parametrize("name", ["stationary", "covariate", "block"])
+@pytest.mark.parametrize("name", ["stationary", "block"])
 def test_default_backward_and_pairs_is_backward_and_pair_products(name):
     """Operators without a fused form inherit the unfused pair of products."""
     operator = OPERATORS[name]()
-    weight = None if name == "stationary" else jnp.full((2, 2), 0.5)
-    if name == "block":
-        weight = jnp.ones((1, 1))
+    weight = None if name == "stationary" else jnp.ones((1, 1))
     n_bins = int(operator.forward(jnp.ones(N_BINS), weight).shape[0])
     rng = np.random.default_rng(4)
     values = jnp.asarray(rng.random(n_bins, dtype=np.float32))
@@ -78,6 +80,101 @@ def test_default_backward_and_pairs_is_backward_and_pair_products(name):
     np.testing.assert_array_equal(
         pairs, operator.pair_products(filtered, values, weight)
     )
+
+
+@pytest.mark.parametrize("backend", ["cpu", "gpu"])
+@pytest.mark.parametrize("name", ["stationary", "covariate"])
+def test_dense_pair_terms_match_a_float64_sum_in_either_form(
+    name, backend, monkeypatch
+):
+    """``backward`` itself, and ``f * (T @ r)`` summed per state pair.
+
+    The sums over each source state's bins are a reduction or a product by
+    backend; both match the terms summed in float64.
+    """
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    operator = OPERATORS[name]()
+    rng = np.random.default_rng(4)
+    values = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
+    filtered = jnp.asarray(rng.random(N_BINS, dtype=np.float32))
+    weight = (
+        jnp.asarray(rng.random((2, 2), dtype=np.float32))
+        if name == "covariate"
+        else None
+    )
+
+    backward, pairs = operator.backward_and_pairs(values, filtered, weight)
+
+    np.testing.assert_array_equal(backward, operator.backward(values, weight))
+    terms = (
+        np.asarray(filtered, np.float64)[:, None]
+        * np.asarray(_matrix(), np.float64)
+        * np.asarray(values, np.float64)[None, :]
+    )
+    one_hot = np.equal.outer(np.arange(2), STATE_IND).astype(np.float64)
+    expected = one_hot @ terms @ one_hot.T
+    if weight is not None:
+        expected = expected * np.asarray(weight, np.float64)
+    np.testing.assert_allclose(pairs, expected, rtol=1e-6)
+
+
+@pytest.mark.parametrize(
+    ("backend", "extra_states"), [("cpu", 0), ("gpu", 0), ("gpu", 1)]
+)
+def test_covariate_pair_sums_are_a_reduction_only_on_an_accelerator_with_few_states(
+    backend, extra_states, monkeypatch
+):
+    """Up to ``_PAIR_SUM_MAX_STATES`` states off the CPU: one product with ``C``.
+
+    Otherwise a second, small product takes the sums over each source state's
+    bins. Every product requests HIGHEST precision, in either form.
+    """
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
+    n_states = _PAIR_SUM_MAX_STATES + extra_states
+    n_bins = 2 * n_states
+    operator = _CovariateTransition.create(
+        jnp.full((n_bins, n_bins), 1 / n_bins, jnp.float32),
+        np.repeat(np.arange(n_states), 2),
+        n_states,
+    )
+    row = jnp.full(n_bins, 1 / n_bins, jnp.float32)
+    weight = jnp.full((n_states, n_states), 1 / n_states, jnp.float32)
+
+    with jax.default_matmul_precision("default"):
+        traced = jax.make_jaxpr(operator.backward_and_pairs)(row, row, weight)
+
+    precisions = dot_general_precisions(traced.jaxpr)
+    reduction = backend != "cpu" and extra_states == 0
+    assert len(precisions) == (1 if reduction else 2)
+    highest = (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+    assert all(precision == highest for precision in precisions), precisions
+
+
+@pytest.mark.slow
+def test_covariate_pair_statistics_hold_no_term_per_state_pair_and_bin(monkeypatch):
+    """With many discrete states, the smoother's workspace stays below one
+    value per (source state, bin, target state), on an accelerator too."""
+    monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
+    n_time, n_bins, n_states = 8, 1024, 64
+    workspace = (
+        jax.jit(
+            lambda *args, **kw: _smoother_covariate_dependent_impl(
+                *args, **kw, pair_statistics=True
+            )
+        )
+        .lower(
+            jax.ShapeDtypeStruct((n_time, n_states, n_states), jnp.float32),
+            jax.ShapeDtypeStruct((n_bins, n_bins), jnp.float32),
+            jax.ShapeDtypeStruct((n_bins,), jnp.int32),
+            jax.ShapeDtypeStruct((n_time, n_bins), jnp.float32),
+            predicted_probs=jax.ShapeDtypeStruct((n_time, n_bins), jnp.float32),
+            predicted_probs_next=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
+        )
+        .compile()
+        .memory_analysis()
+        .temp_size_in_bytes
+    )
+    assert workspace < n_states * n_bins * n_states * 4
 
 
 @jax.tree_util.register_pytree_node_class
@@ -101,9 +198,13 @@ class _ForwardBackwardOnly:
         return cls(*children)
 
 
-def _checkpointed(operator, likelihood, **kwargs):
+def _checkpointed(operator, likelihood, n_time=4, **kwargs):
+    """A checkpointed decode of ``n_time`` rows through ``operator``.
+
+    With ``operator`` None, pass ``transition_matrix`` in ``kwargs``.
+    """
     return checkpointed_forward_backward(
-        np.arange(5) * 0.002,
+        np.arange(n_time + 1) * 0.002,
         np.full(N_BINS, 1 / N_BINS, dtype=np.float32),
         likelihood,
         transition_operator=operator,
@@ -115,25 +216,61 @@ def _checkpointed(operator, likelihood, **kwargs):
 def test_checkpointed_prediction_needs_only_the_transition_products():
     """A forward/backward-only operator decodes like the dense matrix."""
     matrix = _matrix()
-    log_likelihoods = np.random.default_rng(5).normal(size=(4, N_BINS))
+    _assert_smooths_like_dense(_ForwardBackwardOnly(matrix), matrix, n_time=4)
+
+
+@jax.tree_util.register_pytree_node_class
+class _SparseProducts:
+    """Products through CSR matrices, whose product has no ``jax.vmap`` rule."""
+
+    def __init__(self, transposed, matrix):
+        self.transposed, self.matrix = transposed, matrix
+
+    def forward(self, p, weight=None):
+        return self.transposed @ p
+
+    def backward(self, v, weight=None):
+        return self.matrix @ v
+
+    def tree_flatten(self):
+        return (self.transposed, self.matrix), None
+
+    @classmethod
+    def tree_unflatten(cls, aux, children):
+        return cls(*children)
+
+
+def _assert_smooths_like_dense(operator, matrix, n_time=69):
+    """The checkpointed passes through ``operator`` and through the dense
+    ``matrix`` agree; by default over a row count with leftover rows of the
+    unrolled scan."""
+    log_likelihoods = np.random.default_rng(5).normal(size=(n_time, N_BINS))
 
     @row_slice_aware
     def likelihood(**kw):
         return log_likelihoods[kw["row_slice"]]
 
-    products = _checkpointed(_ForwardBackwardOnly(matrix), likelihood)
-    dense = checkpointed_forward_backward(
-        np.arange(5) * 0.002,
-        np.full(N_BINS, 1 / N_BINS, dtype=np.float32),
-        likelihood,
-        transition_matrix=np.asarray(matrix),
-        state_ind=STATE_IND,
+    products = _checkpointed(operator, likelihood, n_time)
+    dense = _checkpointed(
+        None, likelihood, n_time, transition_matrix=np.asarray(matrix)
     )
     np.testing.assert_allclose(
         products.dataset.acausal_state_probabilities,
         dense.dataset.acausal_state_probabilities,
         rtol=1e-5,
     )
+
+
+def test_checkpointed_smoother_accepts_a_forward_that_cannot_be_vmapped():
+    """The protocol asks for products of one row at a time."""
+    matrix = _matrix()
+    operator = _SparseProducts(
+        sparse.CSR.fromdense(matrix.T), sparse.CSR.fromdense(matrix)
+    )
+    with pytest.raises(NotImplementedError, match="csr_matvec"):
+        jax.vmap(operator.forward)(jnp.ones((2, N_BINS)))
+
+    _assert_smooths_like_dense(operator, matrix)
 
 
 def test_checkpointed_statistics_reject_products_only_before_any_callback():

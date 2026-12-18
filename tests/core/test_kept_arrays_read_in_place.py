@@ -225,7 +225,8 @@ def test_device_copy_of_host_log_likelihoods_is_released_before_smoothing(
     """Given as host rows, the device log likelihoods are the driver's alone.
 
     They are not read after the filter, so the backward pass holds no
-    (n_time, n_state_bins) array but the filtered rows of one chunk it smooths.
+    (n_time, n_state_bins) array but the filtered and predicted rows of the
+    chunk it smooths.
     """
 
     def n_posterior_sized():
@@ -249,5 +250,6 @@ def test_device_copy_of_host_log_likelihoods_is_released_before_smoothing(
         model, covariate, model["log_likelihoods"], n_chunks=n_chunks, outputs=set()
     )
 
-    # One chunk smooths all the filtered rows; three smooth a third each.
-    assert held == [1 if n_chunks == 1 else 0] * n_chunks
+    # One chunk smooths all the filtered and predicted rows; three smooth a
+    # third each.
+    assert held == [2 if n_chunks == 1 else 0] * n_chunks

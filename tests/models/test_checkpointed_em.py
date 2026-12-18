@@ -78,8 +78,9 @@ def _fit(model, data, **kwargs):
     results = model.estimate_parameters(**data, tolerance=1e-12, **kwargs)
     # Structured EM, or auto with a checkpoint option, runs on the operator.
     checkpoint_options = {"chunk_size", "result_path", "replay_cache_bytes"}
-    if kwargs.get("transition_representation") == "structured" or (
-        "transition_representation" in kwargs and checkpoint_options & set(kwargs)
+    representation = kwargs.get("transition_representation", "auto")
+    if representation == "structured" or (
+        representation == "auto" and checkpoint_options & set(kwargs)
     ):
         assert model.state_space_.transition_operator is not None
     return results, {
@@ -183,8 +184,16 @@ def test_checkpointed_em_returns_the_requested_outputs():
     )
 
 
-@pytest.mark.parametrize("variant", ["plain", "missing_and_store"])
-def test_checkpointed_em_with_covariate_transitions(variant, tmp_path):
+@pytest.mark.parametrize(
+    ("variant", "representation"),
+    [
+        ("plain", "structured"),
+        ("missing_and_store", "structured"),
+        # Dense transitions run in checkpoint chunks only with a store.
+        ("missing_and_store", "dense"),
+    ],
+)
+def test_checkpointed_em_with_covariate_transitions(variant, representation, tmp_path):
     covariates = {"speed": np.sin(np.arange(N_BINS) / 7)}
     extra = {}
     structured_extra = {}
@@ -208,7 +217,9 @@ def test_checkpointed_em_with_covariate_transitions(variant, tmp_path):
         )
 
     _assert_same_fit(
-        run(transition_representation="structured", chunk_size=50, **structured_extra),
+        run(
+            transition_representation=representation, chunk_size=50, **structured_extra
+        ),
         run(),
     )
 
@@ -326,13 +337,26 @@ def test_auto_em_with_row_chunks_runs_dense_em():
         )
 
 
-def test_dense_em_rejects_checkpoint_chunks():
-    """chunk_size must not silently run unbounded dense EM."""
+@pytest.mark.parametrize(
+    "options",
+    [{"chunk_size": 29}, {"replay_cache_bytes": 0}],
+    ids=["chunk_size", "replay_cache_bytes"],
+)
+def test_dense_em_with_a_checkpoint_option_runs_in_checkpoint_chunks(
+    options, dense_fit
+):
+    """chunk_size or replay_cache_bytes, options of the checkpointed driver,
+    run dense EM there, held in memory, and the fit matches dense EM in
+    whole-recording rows."""
     model, data = _recording("sorted")
-    with pytest.raises(ValidationError, match="structured"):
-        model.estimate_parameters(
-            **data, max_iter=1, chunk_size=50, transition_representation="dense"
-        )
+    fitted = _fit(model, data, transition_representation="dense", **options)
+    assert not _uses_operator(model)
+    results = fitted[0]
+    assert results.attrs["em_transition_representation"] == "dense"
+    for name, value in options.items():
+        assert results.attrs[f"em_{name}"] == value
+    assert "em_n_chunks" not in results.attrs
+    _assert_same_fit(fitted, dense_fit("sorted"))
 
 
 def _track_recording():
@@ -404,14 +428,19 @@ def test_checkpointed_em_other_models(case):
 @pytest.mark.parametrize(
     "options",
     [
-        {"chunk_size": 50, "transition_representation": "dense"},
+        {"n_chunks": 4, "chunk_size": 50, "transition_representation": "dense"},
         {"n_chunks": 4, "transition_representation": "structured"},
         {"chunk_size": 0, "transition_representation": "structured"},
         {"replay_cache_bytes": -1, "transition_representation": "structured"},
+        # A store is written in checkpoint chunks, which n_chunks does not set.
+        {"n_chunks": 4, "result_path": "store", "transition_representation": "dense"},
+        {"n_chunks": 4, "result_path": "store"},
     ],
 )
-def test_rejected_chunk_options_leave_the_fitted_model_unchanged(options):
+def test_rejected_chunk_options_leave_the_fitted_model_unchanged(options, tmp_path):
     """Invalid chunking is rejected before the internal fit replaces state."""
+    if "result_path" in options:
+        options = options | {"result_path": tmp_path / options["result_path"]}
     model, data = _recording("sorted")
     model.estimate_parameters(**data, max_iter=1, store_log_likelihood=True)
     transitions = np.array(model.discrete_state_transitions_)
@@ -424,6 +453,7 @@ def test_rejected_chunk_options_leave_the_fitted_model_unchanged(options):
     np.testing.assert_array_equal(model.discrete_state_transitions_, transitions)
     assert model.encoding_model_ is encoding
     assert model.log_likelihood_ is log_likelihood
+    assert not list(tmp_path.iterdir())
 
 
 def _assert_store_keeps_em_traces(in_memory, stored, loaded, n_iter):
@@ -521,25 +551,47 @@ def test_existing_result_path_is_refused_before_anything_runs(tmp_path, monkeypa
     assert not list(path.iterdir())
 
 
-def test_result_path_rejects_dense_em_and_a_stored_likelihood(tmp_path):
+@pytest.mark.parametrize("family", ["sorted", "clusterless"])
+def test_dense_em_with_a_result_path_runs_in_checkpoint_chunks(
+    family, tmp_path, dense_fit
+):
+    """Dense transitions with a result_path: every E-step runs in checkpoint
+    chunks on the dense matrix, the final outputs go to the store, and the
+    fit matches dense EM held in memory."""
+    model, data = _recording(family)
+    stored = _fit(
+        model,
+        data,
+        transition_representation="dense",
+        result_path=tmp_path / "em",
+        chunk_size=29,
+        replay_cache_bytes=0,
+    )
+    assert not _uses_operator(model)
+    results = stored[0]
+    assert results["acausal_posterior"].variable._in_memory is False
+    assert results.attrs["em_transition_representation"] == "dense"
+    assert results.attrs["em_chunk_size"] == 29
+    assert results.attrs["em_replay_cache_bytes"] == 0
+    assert "em_n_chunks" not in results.attrs
+    _assert_same_fit(stored, dense_fit(family))
+    loaded = model.load_results(tmp_path / "em")
+    for name in results.data_vars:
+        np.testing.assert_array_equal(loaded[name].values, results[name].values)
+
+
+@pytest.mark.parametrize("transition_representation", ["dense", "structured"])
+def test_result_path_rejects_a_stored_likelihood(transition_representation, tmp_path):
     model, data = _recording("sorted")
-    with pytest.raises(ValidationError, match="structured"):
-        model.estimate_parameters(
-            **data,
-            max_iter=1,
-            result_path=tmp_path / "a",
-            transition_representation="dense",
-        )
     with pytest.raises(ValidationError, match="store_log_likelihood"):
         model.estimate_parameters(
             **data,
             max_iter=1,
-            transition_representation="structured",
-            result_path=tmp_path / "b",
+            transition_representation=transition_representation,
+            result_path=tmp_path / "store",
             store_log_likelihood=True,
         )
-    assert not (tmp_path / "a").exists()
-    assert not (tmp_path / "b").exists()
+    assert not (tmp_path / "store").exists()
 
 
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
@@ -763,8 +815,9 @@ def test_structured_em_row_placement_does_not_change_results(
     evaluations = [diagnostics["likelihood_evaluations"] for diagnostics in passes]
     device = [diagnostics["replay_cache_device_bytes"] for diagnostics in passes]
     host = [diagnostics["replay_cache_bytes"] for diagnostics in passes]
-    # Six chunks per pass. The first pass keeps likelihood and filtered rows,
-    # the in-loop E-steps after it filtered rows, and the final E-step, which
+    # Six chunks per pass. The first pass keeps likelihood, filtered and
+    # predicted rows (three chunks of bytes per chunk), the in-loop E-steps
+    # after it filtered and predicted rows (two), and the final E-step, which
     # replays from the kept likelihood rows, nothing new.
     if placement == "recompute":
         assert evaluations == [12] * 4
@@ -772,15 +825,16 @@ def test_structured_em_row_placement_does_not_change_results(
     elif placement in ("device", "host"):
         assert evaluations == [6, 0, 0, 0]
         kept, other = (device, host) if placement == "device" else (host, device)
-        assert kept == [12 * chunk, 6 * chunk, 6 * chunk, 0]
+        assert kept == [18 * chunk, 12 * chunk, 12 * chunk, 0]
         assert other == [0] * 4
     else:
-        # Chunk 0's two arrays and chunk 1's likelihood fill the device;
-        # chunk 1's filtered rows and chunk 2's likelihood fill the host.
-        # The replay evaluates chunks 3 to 5 again. The patched device budget
+        # Chunk 0's likelihood and its filtered and predicted rows fill the
+        # device; the likelihoods of chunks 1 and 2 fill the host, where
+        # chunk 1's filtered and predicted rows do not fit. The replay
+        # evaluates chunks 3 to 5 again. The patched device budget
         # is the same in every pass, while the kept host rows shrink the host
         # budget of later passes.
-        assert evaluations == [9, 5, 4, 2]
+        assert evaluations == [9, 5, 3, 1]
         assert (device[0], host[0]) == (3 * chunk, 2 * chunk)
     for name in reference.data_vars:
         np.testing.assert_array_equal(results[name].values, reference[name].values)
@@ -789,17 +843,6 @@ def test_structured_em_row_placement_does_not_change_results(
     assert fitted.keys() == reference_fitted.keys()
     for name, value in reference_fitted.items():
         np.testing.assert_array_equal(fitted[name], value)
-
-
-def test_dense_em_rejects_a_replay_cache():
-    model, data = _recording("sorted")
-    with pytest.raises(ValidationError, match="replay_cache_bytes"):
-        model.estimate_parameters(
-            **data,
-            max_iter=1,
-            replay_cache_bytes=2**20,
-            transition_representation="dense",
-        )
 
 
 def _uses_operator(model):
@@ -1133,9 +1176,11 @@ def _with_opaque_random_walks(model):
     return model
 
 
-def test_auto_em_falls_back_to_dense_for_transitions_without_an_operator():
+def test_auto_em_falls_back_to_dense_for_transitions_without_an_operator(tmp_path):
     """A transition "auto" cannot build in bounded form runs dense EM, as the
-    dense constructor accepts it; asking for structured EM still fails."""
+    dense constructor accepts it, in checkpoint chunks when a checkpoint
+    option (a result_path, or chunk_size) asks for them; asking for
+    structured EM still fails."""
     from non_local_detector.transition_operators import UnsupportedTransitionError
 
     model, data = _recording("sorted")
@@ -1145,7 +1190,32 @@ def test_auto_em_falls_back_to_dense_for_transitions_without_an_operator():
     assert results.attrs["em_transition_representation"] == "dense"
     assert not _uses_operator(model)
     model, data = _recording("sorted")
+    stored = _with_opaque_random_walks(model).estimate_parameters(
+        **data,
+        max_iter=1,
+        transition_representation="auto",
+        result_path=tmp_path / "em",
+    )
+    assert stored.attrs["em_transition_representation"] == "dense"
+    assert stored.attrs["em_chunk_size"] > 0
+    assert not _uses_operator(model)
+    for name in results.data_vars:
+        np.testing.assert_allclose(
+            stored[name].values, results[name].values, rtol=1e-5, atol=1e-6
+        )
+    model, data = _recording("sorted")
+    chunked = _with_opaque_random_walks(model).estimate_parameters(
+        **data, max_iter=1, transition_representation="auto", chunk_size=50
+    )
+    assert chunked.attrs["em_transition_representation"] == "dense"
+    assert chunked.attrs["em_chunk_size"] == 50
+    assert not _uses_operator(model)
+    for name in results.data_vars:
+        np.testing.assert_allclose(
+            chunked[name].values, results[name].values, rtol=1e-5, atol=1e-6
+        )
+    model, data = _recording("sorted")
     with pytest.raises(UnsupportedTransitionError):
         _with_opaque_random_walks(model).estimate_parameters(
-            **data, max_iter=1, transition_representation="auto", chunk_size=50
+            **data, max_iter=1, transition_representation="structured"
         )

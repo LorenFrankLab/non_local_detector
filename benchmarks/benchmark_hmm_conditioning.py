@@ -7,6 +7,7 @@ Timings use precomputed likelihoods and exclude compilation and host diagnostics
 
 import argparse
 import hashlib
+import inspect
 import json
 import os
 import subprocess
@@ -24,24 +25,34 @@ def load_core(source: str, name: str) -> dict:
     return namespace
 
 
-def measure(variants, implementation, args, repetitions, rng):
-    compiled, compile_ms, samples = {}, {}, {}
+def measure(variants, implementation, args, repetitions, rng, keywords=None):
+    """Time ``implementation`` in each variant.
+
+    ``keywords`` go to the variants whose implementation takes them, such as
+    the filter's predictions for a smoother that divides by them.
+    """
+    compiled, compile_ms, samples, given = {}, {}, {}, {}
     for name, namespace in variants.items():
+        function = namespace[implementation]
+        parameters = inspect.signature(function).parameters
+        given[name] = {
+            key: value for key, value in (keywords or {}).items() if key in parameters
+        }
         start = time.perf_counter()
-        compiled[name] = jax.jit(namespace[implementation]).lower(*args).compile()
+        compiled[name] = jax.jit(function).lower(*args, **given[name]).compile()
         compile_ms[name] = 1000 * (time.perf_counter() - start)
         samples[name] = []
 
     for _ in range(4):
-        for function in compiled.values():
-            jax.block_until_ready(function(*args))
+        for name, function in compiled.items():
+            jax.block_until_ready(function(*args, **given[name]))
 
     # Alternate implementations in random order to reduce thermal/load drift.
     # Every result is synchronized, and all inputs already reside on device.
     for _ in range(repetitions):
         for name in rng.permutation(list(variants)):
             start = time.perf_counter()
-            jax.block_until_ready(compiled[name](*args))
+            jax.block_until_ready(compiled[name](*args, **given[name]))
             samples[name].append(1000 * (time.perf_counter() - start))
 
     result = {"compile_ms": compile_ms, "milliseconds": {}}
@@ -146,8 +157,10 @@ def main():
     }
     data_rng, order_rng = np.random.default_rng(640), np.random.default_rng(184)
 
-    def record(name, implementation, args):
-        result = measure(variants, implementation, args, options.repetitions, order_rng)
+    def record(name, implementation, args, keywords=None):
+        result = measure(
+            variants, implementation, args, options.repetitions, order_rng, keywords
+        )
         report["cases"][name] = result
         medians = {
             label: round(values["median"], 3)
@@ -161,8 +174,15 @@ def main():
 
     n_states = options.extra_size
     prior, transition, ll = random_model(data_rng, n_states, options.time_steps)
-    filtered = variants["current"]["_filter_jit"](prior, transition, ll)[1][0]
-    record(f"smoother_{n_states}", "_smoother_impl", (transition, filtered))
+    (_, predicted_next), (filtered, predicted, _) = variants["current"]["_filter_jit"](
+        prior, transition, ll
+    )
+    record(
+        f"smoother_{n_states}",
+        "_smoother_impl",
+        (transition, filtered),
+        {"predicted_probs": predicted, "predicted_probs_next": predicted_next},
+    )
 
     state_ind, continuous = split_into_two_discrete_states(transition)
     discrete = jnp.asarray(

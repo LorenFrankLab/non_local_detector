@@ -708,10 +708,15 @@ class TestMultiStepEnumerationReference:
         initial, transitions, ll = _tiny_model()
         ref = enumerate_reference(initial, transitions[0], ll)
 
-        (evidence, _), (filtered, predicted) = filter(
+        (evidence, predicted_next), (filtered, predicted) = filter(
             jnp.asarray(initial), jnp.asarray(transitions[0]), jnp.asarray(ll)
         )
-        smoothed = smoother(jnp.asarray(transitions[0]), filtered)
+        smoothed = smoother(
+            jnp.asarray(transitions[0]),
+            filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=predicted_next,
+        )
 
         np.testing.assert_allclose(np.asarray(filtered), ref["filtered"], atol=1e-5)
         np.testing.assert_allclose(np.asarray(predicted), ref["predicted"], atol=1e-5)
@@ -740,7 +745,7 @@ class TestMultiStepEnumerationReference:
         initial, discrete, continuous, state_ind, ll, expanded = _covariate_model()
         ref = enumerate_reference(initial, expanded, ll)
 
-        (evidence, _), (filtered, predicted) = filter_covariate_dependent(
+        (evidence, predicted_next), (filtered, predicted) = filter_covariate_dependent(
             jnp.asarray(initial),
             jnp.asarray(discrete),
             jnp.asarray(continuous),
@@ -752,6 +757,8 @@ class TestMultiStepEnumerationReference:
             jnp.asarray(continuous),
             jnp.asarray(state_ind),
             filtered,
+            predicted_probs=predicted,
+            predicted_probs_next=predicted_next,
         )
 
         np.testing.assert_allclose(np.asarray(filtered), ref["filtered"], atol=1e-5)

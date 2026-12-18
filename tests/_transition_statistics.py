@@ -9,10 +9,21 @@ are independent of that code: a NumPy loop over rows, so they can check it.
 ``dirichlet_hessian`` call package code. They give tests the package's
 computation through a convenient signature and are not independent references;
 compare them with finite differences or ``expanded_responses``.
+
+``predicted_rows`` and ``dense_block_operator`` build a smoother's inputs from
+filtered rows and a dense transition; ``filter_and_smooth`` and
+``filter_and_smooth_covariate`` run a public filter and smooth its rows with
+its own predictions.
 """
 
+import itertools
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
 import numpy as np
 
+from non_local_detector import core
 from non_local_detector._transition_estimation import (
     _blocked_hessian,
     _blocked_loss_and_gradient,
@@ -24,6 +35,112 @@ from non_local_detector.discrete_state_transitions import (
     _float64_jax,
     estimate_discrete_transition_counts_from_factorized_posteriors,
 )
+from non_local_detector.transition_operators import BlockTransitionOperator, DenseBlock
+
+
+def predicted_rows(operator, filtered, weights=None):
+    """Predictions of hand-built filtered rows, recomputed through ``operator``.
+
+    Not a filter's own predictions, which round differently from these: use
+    :func:`filter_and_smooth` for rows a filter returns. For rows built by
+    hand there is no filter pass whose rounding could cancel, and these are
+    the predictions a filter would have conditioned the rows on, to float32
+    rounding.
+
+    Parameters
+    ----------
+    operator : TransitionProducts
+        The filter's transition.
+    filtered : array_like, shape (n_rows, n_state_bins)
+        Filtered rows.
+    weights : array_like, shape (n_rows, n_states, n_states), optional
+        Each row's discrete transition to the next, handed to ``operator``.
+
+    Returns
+    -------
+    predicted : jax.Array, shape (n_rows, n_state_bins)
+        Row ``t`` is ``operator.forward`` of filtered row ``t - 1``. Row 0
+        repeats the first filtered row: the filter conditioned it on its
+        initial distribution, which ``filtered`` does not give, and the
+        smoother never divides by it.
+    predicted_next : jax.Array, shape (n_state_bins,)
+        The prediction of the row after the last.
+    """
+    filtered = jnp.asarray(filtered)
+    if weights is None:
+        following = jax.vmap(lambda row: operator.forward(row, None))(filtered)
+    else:
+        following = jax.vmap(operator.forward)(filtered, jnp.asarray(weights))
+    return jnp.concatenate([filtered[:1], following[:-1]]), following[-1]
+
+
+class FilterSmoothed(NamedTuple):
+    """A public filter's outputs and the smoothed rows given its predictions."""
+
+    evidence: jax.Array
+    predicted_next: jax.Array
+    filtered: jax.Array
+    predicted: jax.Array
+    smoothed: jax.Array
+
+
+def filter_and_smooth(initial, transition, log_likelihoods):
+    """:func:`core.filter`, then :func:`core.smoother` given its predictions."""
+    (evidence, predicted_next), (filtered, predicted) = core.filter(
+        initial, transition, log_likelihoods
+    )
+    smoothed = core.smoother(
+        transition,
+        filtered,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
+    return FilterSmoothed(evidence, predicted_next, filtered, predicted, smoothed)
+
+
+def filter_and_smooth_covariate(
+    initial, discrete, continuous, state_ind, log_likelihoods
+):
+    """The covariate-dependent twin of :func:`filter_and_smooth`."""
+    (evidence, predicted_next), (filtered, predicted) = core.filter_covariate_dependent(
+        initial, discrete, continuous, state_ind, log_likelihoods
+    )
+    smoothed = core.smoother_covariate_dependent(
+        discrete,
+        continuous,
+        state_ind,
+        filtered,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
+    return FilterSmoothed(evidence, predicted_next, filtered, predicted, smoothed)
+
+
+def dense_block_operator(continuous, state_ind):
+    """``continuous`` as a block operator of dense blocks, one per state pair.
+
+    Parameters
+    ----------
+    continuous : array_like, shape (n_state_bins, n_state_bins)
+        Transition between state bins.
+    state_ind : array_like of int, shape (n_state_bins,)
+        Discrete state of each bin, sorted (each state's bins contiguous).
+
+    Returns
+    -------
+    BlockTransitionOperator
+        Unbound: bind the discrete transition, or pass it per row.
+    """
+    continuous = np.asarray(continuous)
+    edges = np.flatnonzero(np.diff(state_ind, prepend=-1, append=np.max(state_ind) + 1))
+    spans = [slice(start, stop) for start, stop in itertools.pairwise(edges)]
+    return BlockTransitionOperator(
+        tuple(
+            tuple(DenseBlock(continuous[source, target]) for target in spans)
+            for source in spans
+        ),
+        tuple(int(span.stop - span.start) for span in spans),
+    )
 
 
 def expanded_responses(
