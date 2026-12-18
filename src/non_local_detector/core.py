@@ -766,22 +766,25 @@ def _scan_blocks(
     """Scan over rows one block at a time, writing each block's outputs in place.
 
     The rows are cut into blocks of ``block_rows`` and ``scan_block`` is run
-    on each in row order (reversed with ``reverse``). Each block's outputs are
-    written into outputs allocated at their full length, so the temporaries
-    of ``scan_block`` are the size of a block, not of the recording, and no
-    output is copied to join the blocks. The short block, when the row count
-    is not a multiple of the block, is the first in scan order, so that XLA
-    writes it as it allocates the outputs (one ``pad``) instead of copying
-    the loop's result to update it, and is run with an unroll of 1. Fewer
-    rows than one block are a single call.
+    on the blocks in row order (the last block first with ``reverse``). Each
+    block's outputs are written into outputs allocated at their full length,
+    so the temporaries of ``scan_block`` are the size of a block, not of the
+    recording, and no output is copied to join the blocks. The short block,
+    when the row count is not a multiple of the block, is the first in scan
+    order, so that XLA writes it as it allocates the outputs (one ``pad``)
+    instead of copying the loop's result to update it, and is run with an
+    unroll of 1. Fewer rows than one block are a single call, with an unroll
+    of ``_HMM_SCAN_UNROLL``.
 
     Parameters
     ----------
     scan_block : callable
         ``scan_block(carry, block, unroll) -> (carry, rows)``: steps through
-        the consecutive rows ``block`` of ``xs`` (any number of them, in scan
-        order) and returns their outputs with the same leading axis, in row
-        order. ``unroll`` is the unroll its row loop should use.
+        the consecutive rows ``block`` of ``xs`` (any number of them, given
+        in row order) and returns their outputs with the same leading axis,
+        in row order. ``reverse`` is not passed to it: with ``reverse`` it
+        must step through its rows from the last to the first itself.
+        ``unroll`` is a hint, the unroll its row loop should use.
     init : pytree
         Initial carry, already of the types ``scan_block`` returns (see
         :func:`_settled_carry`).
@@ -1489,22 +1492,45 @@ def _filter_scan(
     Each row is conditioned on its likelihood shifted by the row's largest
     log likelihood. The shifts do not depend on the recursion, so they are
     taken a block of ``_FILTER_BLOCK_ROWS`` rows at a time and the row loop
-    holds no maximum. The step agrees with :func:`_condition_on` to
-    rounding, not bit for bit, while every normalizer of the block is finite
-    and at least ``tiny / eps**2``; below that, terms lost to underflow could
-    matter to the normalizer. A NaN or infinite likelihood, a row with no
-    possible state, or a likelihood whose largest values fall where the
-    prediction has little or no mass gives a normalizer outside that range,
-    and the block is then run again with :func:`_condition_on` from the carry
-    it started with. In float16 the floor (64) exceeds every normalizer, so
-    every block is run twice and the result is that of
-    :func:`_condition_on`. A float16 floor that keeps the terms lost to
-    underflow below the rounding of the normalizer would be about
-    ``n_state_bins * tiny / eps``, above 1 beyond 16 state bins.
+    holds no maximum. While every normalizer of a block is finite and at
+    least ``tiny / eps**2`` (the floor in ``step``), the block's rows agree
+    with :func:`_condition_on` to rounding, not bit for bit, provided there
+    are fewer than ``1 / eps`` state bins (8.4e6 in float32, 4.5e15 in
+    float64, 128 in bfloat16). The terms lost to underflow are each below
+    ``tiny``, so they total at most ``n_state_bins * tiny``, which is below
+    the rounding of a normalizer at the floor only for that many bins.
 
-    Derivatives are those of :func:`_condition_on` on every row. The rerun
-    replaces a block's values, not the derivatives taken through the shifted
-    step, which are NaN where a normalizer is zero.
+    Otherwise the block is run again with :func:`_condition_on` from the
+    carry it started with, at the cost of a second pass over it. A NaN or
+    ``+inf`` log likelihood, a row whose log likelihoods are all ``-inf``,
+    or a row whose likelihood is nonzero only where the prediction has no
+    mass gives a normalizer that is not finite or is zero; a ``-inf`` in
+    some of a row's bins is ordinary and does not. A positive normalizer
+    can fall below the floor too, but only when every bin's log likelihood
+    plus log predicted mass sits more than about 55 nats below the row's
+    largest log likelihood in float32 (about 636 in float64), as where the
+    likelihood's largest values fall where the prediction has little mass.
+    Under ``vmap`` the ``lax.cond`` that chooses the rerun becomes a select,
+    so both steps run for every block.
+
+    In float16 the floor is 64. No shifted log likelihood is above 0, so a
+    normalizer is at most the sum of the prediction, 1: every block is run
+    twice and the result is that of :func:`_condition_on`. A float16 floor
+    that keeps the terms lost to underflow below the rounding of the
+    normalizer would be about ``n_state_bins * tiny / eps``, above 1 beyond
+    16 state bins. In bfloat16 the floor is about 1.9e-34, so the rerun
+    almost never runs, and the rounding of ``log(norm)`` in bfloat16 can
+    leave a filtered row summing to 2% off 1, against under 1% for
+    :func:`_condition_on`. The drivers that take a ``dtype`` accept only
+    float32 and float64; :func:`filter` and :func:`filter_covariate_dependent`
+    take the dtype of their inputs and do not check it.
+
+    Under differentiation, both the values and the derivatives are those of
+    :func:`_condition_on` on every row, at its cost: a ``custom_jvp`` runs
+    the guarded pass in place of the shifted one. Differentiating the
+    shifted step would give NaN where a normalizer is zero, which a rerun
+    would not repair, since it replaces a block's values, not the
+    derivatives taken through the shifted step.
     """
 
     def emit(filtered: jax.Array, predicted: jax.Array, increment: jax.Array) -> Any:
@@ -1534,13 +1560,13 @@ def _filter_scan(
         ) -> Any:
             total, predicted, exact = carry
             ll, weight, shift = args
-            # Stored before it is used. Otherwise, when the program does not
-            # emit the predicted rows, XLA can fuse the transition product
-            # that made this row into the product below and recompute it
-            # there, rounding differently from the stored row (XLA CPU,
-            # jaxlib 0.12.1): the results would then depend on which rows the
-            # caller keeps, which the checkpointed drivers choose by row
-            # placement and replay cache.
+            # The barrier keeps XLA from fusing the transition product that
+            # made this prediction into the shifted product below. Fused, the
+            # product is recomputed there when the program does not emit the
+            # predicted rows, and rounds differently from the stored row
+            # (XLA CPU, jaxlib 0.12.1): the results would then depend on
+            # which rows the caller keeps, which the checkpointed drivers
+            # choose by row placement and replay cache.
             predicted = optimization_barrier(predicted)
             joint = predicted * jnp.exp(ll - shift)
             norm = joint.sum()
@@ -1553,8 +1579,10 @@ def _filter_scan(
             # a large shift.
             filtered = predicted * jnp.exp((ll - shift) - jnp.log(norm))
             increment = jnp.log(norm) + shift
-            # A normalizer this far above the smallest normal number leaves
-            # every term that matters to the sum a normal number too.
+            # The floor. Each term lost to underflow is below tiny, so at or
+            # above it the lost terms total less than the normalizer's
+            # rounding while there are fewer than 1 / eps state bins (8.4e6
+            # in float32): n_state_bins * tiny < eps * tiny / eps**2.
             limits = finfo(norm.dtype)
             exact = exact & (norm >= limits.tiny / limits.eps**2) & (norm < jnp.inf)
             return (
@@ -1565,8 +1593,8 @@ def _filter_scan(
 
         values, weights = rows
         # In the prediction's precision when the likelihood's is lower: the
-        # floor below is the normalizer's, and holds only if no term was lost
-        # to a narrower exponential.
+        # floor in ``step`` is the normalizer's, and holds only if no term was
+        # lost to a narrower exponential.
         values = values.astype(jnp.result_type(values, carry[1]))
         shifts = values.max(axis=1)
         shifts = jnp.where(jnp.isfinite(shifts), shifts, 0.0)
