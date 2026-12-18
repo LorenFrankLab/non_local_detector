@@ -1515,6 +1515,14 @@ def _filter_scan(
         ) -> Any:
             total, predicted, exact = carry
             ll, weight, shift = args
+            # Stored before it is used. Otherwise, when the program does not
+            # emit the predicted rows, XLA can fuse the transition product
+            # that made this row into the product below and recompute it
+            # there, rounding differently from the stored row (XLA CPU,
+            # jaxlib 0.12.1): the results would then depend on which rows the
+            # caller keeps, which the checkpointed drivers choose by row
+            # placement and replay cache.
+            predicted = optimization_barrier(predicted)
             joint = predicted * jnp.exp(ll - shift)
             norm = joint.sum()
             # Not joint / norm: a bin whose joint term underflows can still
