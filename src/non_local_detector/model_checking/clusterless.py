@@ -289,10 +289,10 @@ def _refuse_unresolved_spikes(
 ) -> None:
     """Raise if spikes sit where the model's occupancy is unresolved.
 
-    Only an intensity whose place term is zero below an occupancy threshold
-    (the clusterless GMM's ``unresolved_positions``) is checked; the model
-    gives such spikes no probability, so neither transform is defined for
-    them.
+    Only an intensity whose place term is zero where its occupancy is
+    unresolved (the clusterless GMM's and diffusion's
+    ``unresolved_positions``) is checked; the model gives such spikes no
+    probability, so neither transform is defined for them.
 
     Parameters
     ----------
@@ -323,9 +323,8 @@ def _refuse_unresolved_spikes(
         where = "place bins" if binned else "positions"
         msg = (
             f"{n_unresolved} of {len(points)} spikes are at {where} whose "
-            "occupancy density is below the encoding model's "
-            "log_occupancy_threshold (1e-6 of its maximum over the place bins): "
-            "the occupancy mixture does not resolve them, so the model gives "
+            f"occupancy density is {model.unresolved_occupancy_rule}: the "
+            "encoding model does not resolve them, so the model gives "
             "those spikes zero place intensity and no probability. Pass the "
             "detector's mark_reference to check the decoder's intensity, "
             "whose background gives them probability, or exclude those "

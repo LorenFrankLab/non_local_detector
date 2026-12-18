@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Clusterless diffusion: fit settings and model checking
 
 - **Fixed:** `fit_clusterless_diffusion_encoding_model` accepts a NumPy integer `memory_budget`. It passed validation and then raised `AttributeError` while sizing tiles; it now gives the same model as the same budget as a Python `int` (#269).
+- **Fixed:** `mdci_transform` refuses a spike in a clusterless diffusion bin whose occupancy the fit does not resolve, as `ircm_transform` and both transforms for the clusterless GMM already did. It returned ordinary-looking coordinates for a spike the model gives no probability, so a goodness-of-fit check could pass it. Both transforms now raise the same `ValueError`, naming the number of such spikes and the occupancy rule of the model being checked; with the detector's `mark_reference` the background gives those spikes probability and they are transformed (#264).
 
 ### Filtering: fewer device kernels per time bin
 

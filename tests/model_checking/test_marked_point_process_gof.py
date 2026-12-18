@@ -918,6 +918,36 @@ def test_diffusion_model_without_its_operator_asks_for_a_refit(transform):
         transform(model, 0, time, position, np.array([5.0]), np.zeros((1, 1)))
 
 
+@pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
+def test_diffusion_transforms_refuse_spikes_in_unresolved_bins(transform):
+    """Both transforms refuse a spike in a bin whose diffused occupancy the
+    fit does not resolve, where the model gives it no probability. The
+    trajectory visits resolved bins before and after the spike, so the
+    spike's mark has positive integrated intensity and only the check of the
+    spike's own bin can catch it."""
+    environment = Environment(
+        place_bin_size=1.0, position_range=((0.0, 20.0),)
+    ).fit_place_grid(np.arange(20.0)[:, None], infer_track_interior=False)
+    model = fit_clusterless_diffusion_encoding_model(
+        np.arange(10.0),
+        np.full((10, 1), 2.5),
+        [np.array([1.0, 2.0, 4.0, 5.0])],
+        [np.array([[0.0], [1.0], [0.0], [1.0]])],
+        environment,
+        position_std=1.0,
+        waveform_std=1.0,
+        disable_progress_bar=True,
+    )
+    time = np.arange(9.0)
+    position = np.array([2.5] * 3 + [18.5] * 3 + [2.5] * 3)[:, None]
+    unresolved = model["summed_ground_process_intensity"] == 0.0
+    assert unresolved[18]
+    assert not unresolved[2]
+
+    with pytest.raises(ValueError, match=r"1 of 1 spikes .*heat kernel"):
+        transform(model, 0, time, position, np.array([4.0]), np.array([[0.5]]))
+
+
 def test_gaussian_log_kernel_subtracts_before_squaring():
     """A common offset of 1e8 leaves log kernels unchanged.
 
