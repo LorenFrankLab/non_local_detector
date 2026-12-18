@@ -13,13 +13,13 @@ from non_local_detector.checkpointed_inference import checkpointed_forward_backw
 from non_local_detector.core import (
     chunked_filter_smoother,
     chunked_filter_smoother_covariate_dependent,
-    filter,
-    filter_covariate_dependent,
     row_slice_aware,
-    smoother,
-    smoother_covariate_dependent,
 )
-from tests._transition_statistics import dense_block_operator
+from tests._transition_statistics import (
+    dense_block_operator,
+    filter_and_smooth,
+    filter_and_smooth_covariate,
+)
 
 N_TIME = 23
 STATE_IND = np.array([0, 0, 0, 1, 1, 1])
@@ -188,16 +188,8 @@ def test_public_smoother_given_the_filter_predictions_matches_the_driver(covaria
         "log_likelihoods": log_likelihoods,
     }
     if covariate:
-        (_, predicted_next), (filtered, predicted) = filter_covariate_dependent(
+        _, _, _, predicted, smoothed = filter_and_smooth_covariate(
             initial, discrete, continuous, STATE_IND, log_likelihoods
-        )
-        smoothed = smoother_covariate_dependent(
-            discrete,
-            continuous,
-            STATE_IND,
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=predicted_next,
         )
         expected = chunked_filter_smoother_covariate_dependent(
             discrete_transition_matrix=discrete,
@@ -205,14 +197,8 @@ def test_public_smoother_given_the_filter_predictions_matches_the_driver(covaria
             **common,
         )
     else:
-        (_, predicted_next), (filtered, predicted) = filter(
+        _, _, _, predicted, smoothed = filter_and_smooth(
             initial, joint, log_likelihoods
-        )
-        smoothed = smoother(
-            joint,
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=predicted_next,
         )
         expected = chunked_filter_smoother(transition_matrix=joint, **common)
 

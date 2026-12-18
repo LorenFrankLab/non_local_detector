@@ -26,6 +26,7 @@ from non_local_detector.core import (
     row_slice_aware,
 )
 from non_local_detector.exceptions import ValidationError
+from tests._transition_statistics import filter_and_smooth, filter_and_smooth_covariate
 from tests.conftest import precision_mode
 
 N_TIME, N_STATES = 6, 2
@@ -964,30 +965,16 @@ def test_public_smoothers_accept_the_filters_rows_in_its_dtype(covariate, dtype,
     initial = jnp.asarray(inputs["initial_distribution"], dtype)
     log_likelihoods = jnp.asarray(inputs["log_likelihoods"], dtype)
     if covariate:
-        transitions = (
+        run = filter_and_smooth_covariate(
+            initial,
             jnp.asarray(inputs["discrete_transition_matrix"], dtype),
             jnp.asarray(inputs["continuous_transition_matrix"], dtype),
             jnp.asarray(inputs["state_ind"], jnp.int32),
-        )
-        (_, next_prediction), (filtered, predicted) = core.filter_covariate_dependent(
-            initial, *transitions, log_likelihoods
-        )
-        smoothed = core.smoother_covariate_dependent(
-            *transitions,
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=next_prediction,
+            log_likelihoods,
         )
     else:
-        transition = jnp.asarray(inputs["transition_matrix"], dtype)
-        (_, next_prediction), (filtered, predicted) = core.filter(
-            initial, transition, log_likelihoods
+        run = filter_and_smooth(
+            initial, jnp.asarray(inputs["transition_matrix"], dtype), log_likelihoods
         )
-        smoothed = core.smoother(
-            transition,
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=next_prediction,
-        )
-    assert filtered.dtype == predicted.dtype == next_prediction.dtype == dtype
-    assert smoothed.dtype == dtype
+    assert run.filtered.dtype == run.predicted.dtype == run.predicted_next.dtype
+    assert run.filtered.dtype == run.smoothed.dtype == dtype

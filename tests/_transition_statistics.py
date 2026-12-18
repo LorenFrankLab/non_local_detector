@@ -11,15 +11,19 @@ computation through a convenient signature and are not independent references;
 compare them with finite differences or ``expanded_responses``.
 
 ``predicted_rows`` and ``dense_block_operator`` build a smoother's inputs from
-filtered rows and a dense transition.
+filtered rows and a dense transition; ``filter_and_smooth`` and
+``filter_and_smooth_covariate`` run a public filter and smooth its rows with
+its own predictions.
 """
 
 import itertools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 
+from non_local_detector import core
 from non_local_detector._transition_estimation import (
     _blocked_hessian,
     _blocked_loss_and_gradient,
@@ -62,6 +66,48 @@ def predicted_rows(operator, filtered, weights=None):
     else:
         following = jax.vmap(operator.forward)(filtered, jnp.asarray(weights))
     return jnp.concatenate([filtered[:1], following[:-1]]), following[-1]
+
+
+class FilterSmoothed(NamedTuple):
+    """A public filter's outputs and the smoothed rows given its predictions."""
+
+    evidence: jax.Array
+    predicted_next: jax.Array
+    filtered: jax.Array
+    predicted: jax.Array
+    smoothed: jax.Array
+
+
+def filter_and_smooth(initial, transition, log_likelihoods):
+    """:func:`core.filter`, then :func:`core.smoother` given its predictions."""
+    (evidence, predicted_next), (filtered, predicted) = core.filter(
+        initial, transition, log_likelihoods
+    )
+    smoothed = core.smoother(
+        transition,
+        filtered,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
+    return FilterSmoothed(evidence, predicted_next, filtered, predicted, smoothed)
+
+
+def filter_and_smooth_covariate(
+    initial, discrete, continuous, state_ind, log_likelihoods
+):
+    """The covariate-dependent twin of :func:`filter_and_smooth`."""
+    (evidence, predicted_next), (filtered, predicted) = core.filter_covariate_dependent(
+        initial, discrete, continuous, state_ind, log_likelihoods
+    )
+    smoothed = core.smoother_covariate_dependent(
+        discrete,
+        continuous,
+        state_ind,
+        filtered,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
+    return FilterSmoothed(evidence, predicted_next, filtered, predicted, smoothed)
 
 
 def dense_block_operator(continuous, state_ind):

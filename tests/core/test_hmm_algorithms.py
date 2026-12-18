@@ -36,7 +36,12 @@ from non_local_detector.core import (
     viterbi_covariate_dependent,
 )
 from non_local_detector.exceptions import DataError
-from tests._transition_statistics import dense_block_operator, predicted_rows
+from tests._transition_statistics import (
+    dense_block_operator,
+    filter_and_smooth,
+    filter_and_smooth_covariate,
+    predicted_rows,
+)
 from tests.conftest import precision_mode
 
 
@@ -207,14 +212,8 @@ class TestSmoother:
         trans = trans / trans.sum(axis=1, keepdims=True)
         log_likes = rng.standard_normal((n_timesteps, n_states))
 
-        (_, predicted_next), (filtered, predicted) = filter(
+        _, _, filtered, _, smoothed = filter_and_smooth(
             jnp.asarray(init), jnp.asarray(trans), jnp.asarray(log_likes)
-        )
-        smoothed = smoother(
-            jnp.asarray(trans),
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=predicted_next,
         )
 
         # Measured error 0 (float32) and 1e-16 (float64); pulling the final
@@ -229,15 +228,9 @@ class TestSmoother:
         trans = jnp.array([[0.8, 0.2], [0.2, 0.8]])
         # Alternate between very strong evidence for each state
         log_likes = jnp.array([[0.0, -100.0], [-100.0, 0.0]] * 5)
-        (_, predicted_next), (filtered, predicted) = filter(init, trans, log_likes)
 
         # Act
-        smoothed = smoother(
-            trans,
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=predicted_next,
-        )
+        smoothed = filter_and_smooth(init, trans, log_likes).smoothed
 
         # Assert
         # Should be very certain at each timestep
@@ -255,15 +248,9 @@ class TestSmoother:
         )
         trans = trans / trans.sum(axis=1, keepdims=True)
         log_likes = jnp.zeros((5, n_states))
-        (_, predicted_next), (filtered, predicted) = filter(init, trans, log_likes)
 
         # Act
-        smoothed = smoother(
-            trans,
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=predicted_next,
-        )
+        smoothed = filter_and_smooth(init, trans, log_likes).smoothed
 
         # Assert
         assert smoothed.shape == (5, n_states)
@@ -278,15 +265,9 @@ class TestSmoother:
         # Weak evidence at t=0, strong evidence at t=9
         log_likes = jnp.zeros((10, 2))
         log_likes = log_likes.at[9].set(jnp.array([0.0, -10.0]))  # Strong for state 0
-        (_, predicted_next), (filtered, predicted) = filter(init, trans, log_likes)
 
         # Act
-        smoothed = smoother(
-            trans,
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=predicted_next,
-        )
+        _, _, filtered, _, smoothed = filter_and_smooth(init, trans, log_likes)
 
         # Assert
         # At early times, smoother should be more biased toward state 0 than filter
@@ -316,7 +297,7 @@ def test_smoother_slice_under_jit_matches_the_whole_pass(covariate):
     state_ind = np.arange(n_states)
     log_likelihoods = rng.normal(size=(n_time, n_states)).astype(np.float32)
     if covariate:
-        (_, predicted_next), (filtered, predicted) = filter_covariate_dependent(
+        _, _, filtered, predicted, whole = filter_and_smooth_covariate(
             initial, discrete, continuous, state_ind, log_likelihoods
         )
 
@@ -325,16 +306,13 @@ def test_smoother_slice_under_jit_matches_the_whole_pass(covariate):
                 discrete[: len(args[0])], continuous, state_ind, *args, **keywords
             )
     else:
-        (_, predicted_next), (filtered, predicted) = filter(
+        _, _, filtered, predicted, whole = filter_and_smooth(
             initial, discrete[0], log_likelihoods
         )
 
         def smooth(*args, **keywords):
             return smoother(discrete[0], *args, **keywords)
 
-    whole = smooth(
-        filtered, predicted_probs=predicted, predicted_probs_next=predicted_next
-    )
     rows = jnp.arange(n_slice)
 
     @jax.jit
@@ -966,15 +944,7 @@ class TestDegenerateMarginalLikelihoodPropagation:
         )
 
         # Act
-        (marginal, predicted_next), (filtered, predicted) = filter(
-            init, trans, log_likes
-        )
-        smoothed = smoother(
-            trans,
-            filtered,
-            predicted_probs=predicted,
-            predicted_probs_next=predicted_next,
-        )
+        marginal, _, _, _, smoothed = filter_and_smooth(init, trans, log_likes)
 
         # Assert: the impossible step makes the total marginal LL -inf.
         assert jnp.isneginf(marginal)
