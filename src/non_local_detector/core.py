@@ -1918,7 +1918,8 @@ def _smoother_impl(
     filtered_probs : jax.Array, shape (n_time, n_states)
         Filtered state probabilities.
     initial : jax.Array, optional
-        Initial state distribution, by default None
+        Smoothed row after the last row; by default the last filtered row,
+        a placeholder the public smoothers allow only where it is unread.
     ind : jax.Array, optional
         Row indices of the recording; by default ``arange(n_rows)``.
     n_time : int, optional
@@ -1983,9 +1984,11 @@ def smoother(
         Filtered state probabilities.
     initial : jax.Array, shape (n_states,), optional
         Smoothed row after the last row, up to scale (the smoothed rows are
-        normalized): nonnegative, finite, with a positive sum. By default
-        the last filtered row. Unused when the last row is the recording's
-        last (``ind[-1] == n_time - 1``).
+        normalized): nonnegative, finite, with a positive sum. Unused when
+        the last row is the recording's last (``ind[-1] == n_time - 1``).
+        Required unless the rows are the whole recording (``ind`` and
+        ``n_time`` not given, or ``n_time`` the row count); by default None,
+        allowed only then.
     ind : jax.Array of int, shape (n_time,), optional
         Row indices of the recording, in ``[0, n_time)``; by default
         ``arange(n_time)``, the recording's first rows.
@@ -2030,7 +2033,11 @@ def smoother(
     inputs before the transformation.
     """
     _require_next_rows(
-        filtered_probs, ind, n_time, predicted_probs_next=predicted_probs_next
+        filtered_probs,
+        ind,
+        n_time,
+        initial=initial,
+        predicted_probs_next=predicted_probs_next,
     )
     if not _is_traced(
         transition_matrix,
@@ -2885,6 +2892,16 @@ def _check_hmm_arrays(
     return cast(int, n_states)
 
 
+# What each row after the last row is, for the message of _require_next_rows.
+_NEXT_ROW_HINTS = {
+    "initial": "initial, the smoothed row after the last row (the first "
+    "smoothed row of the following rows)",
+    "predicted_probs_next": "predicted_probs_next, the filter's prediction of "
+    "the row after the last row (the first predicted row of the following "
+    "rows, or filter(...)[0][1] after the recording's last row)",
+}
+
+
 def _require_next_rows(
     filtered_probs: Any, ind: Any, n_time: Any, **next_rows: Any
 ) -> None:
@@ -2921,10 +2938,9 @@ def _require_next_rows(
         f"the row count ({n_rows})",
         got=f"{names} None with "
         + ("ind given" if ind is not None else f"n_time = {n_time}"),
-        hint="Pass the filter's prediction of the row after the last row: "
-        "filter(...)[0][1] after the recording's last row, otherwise the "
-        "predicted row of row ind[-1] + 1. Omit it only when smoothing the "
-        "whole recording.",
+        hint="Pass "
+        + "; and ".join(_NEXT_ROW_HINTS[name] for name in missing)
+        + ". Omit them only when smoothing the whole recording.",
     )
 
 
@@ -4260,7 +4276,8 @@ def _smoother_covariate_dependent_impl(
     filtered_probs : jax.Array, shape (n_time, n_state_bins)
         Filtered distribution of each time bin.
     initial : jax.Array, shape (n_state_bins,), optional
-        Smoothed row after the last row; by default the last filtered row.
+        Smoothed row after the last row; by default the last filtered row,
+        a placeholder the public smoothers allow only where it is unread.
     ind : jax.Array, shape (n_time,), optional
         Row indices of the recording; by default ``arange(n_time)``.
     n_time : int, optional
@@ -4344,9 +4361,11 @@ def smoother_covariate_dependent(
         Filtered distribution of each time bin.
     initial : jax.Array, shape (n_state_bins,), optional
         Smoothed row after the last row, up to scale (the smoothed rows are
-        normalized): nonnegative, finite, with a positive sum. By default
-        the last filtered row. Unused when the last row is the recording's
-        last (``ind[-1] == n_time - 1``).
+        normalized): nonnegative, finite, with a positive sum. Unused when
+        the last row is the recording's last (``ind[-1] == n_time - 1``).
+        Required unless the rows are the whole recording (``ind`` and
+        ``n_time`` not given, or ``n_time`` the row count); by default None,
+        allowed only then.
     ind : jax.Array of int, shape (n_rows,), optional
         Row indices of the recording, in ``[0, n_time)``; by default
         ``arange(n_rows)``, the recording's first rows.
@@ -4387,7 +4406,11 @@ def smoother_covariate_dependent(
     inputs before the transformation.
     """
     _require_next_rows(
-        filtered_probs, ind, n_time, predicted_probs_next=predicted_probs_next
+        filtered_probs,
+        ind,
+        n_time,
+        initial=initial,
+        predicted_probs_next=predicted_probs_next,
     )
     if not _is_traced(
         discrete_transition_matrix,

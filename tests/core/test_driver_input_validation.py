@@ -545,11 +545,14 @@ def _predictions():
     }
 
 
-def _given_predictions(smoother):
-    """``smoother`` given ``_predictions()``, unless a call overrides them."""
+def _given_next_rows(smoother):
+    """``smoother`` given ``_predictions()`` and a uniform ``initial`` (the
+    rows after the last that rows within a longer recording require),
+    unless a call overrides them."""
 
     def smooth(*args, **keywords):
-        return smoother(*args, **{**_predictions(), **keywords})
+        initial = np.full(N_BINS, 1 / N_BINS, np.float32)
+        return smoother(*args, **{**_predictions(), "initial": initial, **keywords})
 
     return smooth
 
@@ -561,7 +564,7 @@ PUBLIC_PASSES = {
         ("initial_distribution", "transition_matrix", "log_likelihoods"),
     ),
     "smoother": (
-        _given_predictions(core.smoother),
+        _given_next_rows(core.smoother),
         ("transition_matrix", "filtered_probs"),
     ),
     "viterbi": (
@@ -579,7 +582,7 @@ PUBLIC_PASSES = {
         ),
     ),
     "smoother_covariate": (
-        _given_predictions(core.smoother_covariate_dependent),
+        _given_next_rows(core.smoother_covariate_dependent),
         (
             "discrete_transition_matrix",
             "continuous_transition_matrix",
@@ -824,11 +827,10 @@ def _random_filter_and_smooth(covariate):
 
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize("n_time", [None, N_TIME])
-def test_public_smoothers_need_no_next_prediction_for_the_whole_recording(
-    covariate, n_time
-):
-    """The prediction after the recording's last row is unread: omitted, the
-    posterior is the one given the filter's, bit for bit."""
+def test_public_smoothers_need_no_next_rows_for_the_whole_recording(covariate, n_time):
+    """The rows after the recording's last row are unread: the prediction
+    omitted (and ``initial``, as always here), the posterior is the one
+    given the filter's prediction, bit for bit."""
     run, smooth = _random_filter_and_smooth(covariate)
     assert not np.array_equal(run.predicted_next, run.predicted[-1])
     np.testing.assert_array_equal(
@@ -851,27 +853,35 @@ def test_public_smoothers_need_no_next_prediction_for_the_whole_recording(
     ],
     ids=["ind", "longer_n_time"],
 )
-def test_public_smoothers_require_the_next_prediction_within_a_recording(
-    covariate, jit, rows, got
+@pytest.mark.parametrize(
+    "missing",
+    [("initial",), ("predicted_probs_next",), ("initial", "predicted_probs_next")],
+    ids=["initial", "next_prediction", "both"],
+)
+def test_public_smoothers_require_the_next_rows_within_a_recording(
+    covariate, jit, rows, got, missing
 ):
-    """Rows that may stop before the recording's end need the prediction of
-    the row after them. Whether they may is known from the arguments alone,
-    so a jitted call raises too, instead of dividing by a placeholder."""
+    """Rows that may stop before the recording's end need the smoothed row
+    and the prediction of the row after them. Whether they may is known from
+    the arguments alone, so a jitted call raises too, instead of reading a
+    placeholder."""
     run, smooth = _random_filter_and_smooth(covariate)
-    if jit:
-        call = jax.jit(lambda predicted: smooth(predicted_probs=predicted, **rows))
-    else:
+    given = {"initial": run.smoothed[-1], "predicted_probs_next": run.predicted_next}
+    for name in missing:
+        del given[name]
 
-        def call(predicted):
-            return smooth(predicted_probs=predicted, **rows)
+    def call(predicted):
+        return smooth(predicted_probs=predicted, **given, **rows)
 
     with pytest.raises(ValidationError) as caught:
-        call(run.predicted)
+        (jax.jit(call) if jit else call)(run.predicted)
+    names = " and ".join(missing)
     message = str(caught.value)
     for piece in (
-        "predicted_probs_next must be given for rows within a longer recording",
-        f"Got: predicted_probs_next None with {got}",
+        f"{names} must be given for rows within a longer recording",
+        f"Got: {names} None with {got}",
         "Hint:",
+        *missing,
     ):
         assert piece in message, message
 
