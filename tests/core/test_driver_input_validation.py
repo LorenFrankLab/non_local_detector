@@ -991,7 +991,11 @@ def test_public_smoothers_accept_rows_within_a_longer_recording(name):
         (
             "predicted_probs",
             np.ones((N_TIME, N_BINS), np.int32),
-            ("must be the filter's prediction", "dtype int32"),
+            (
+                "must be the filter's prediction",
+                "Expected: a floating dtype, float32 as filtered_probs",
+                "Got: dtype int32",
+            ),
         ),
         (
             "predicted_probs_next",
@@ -1213,3 +1217,84 @@ def test_public_smoothers_leave_the_next_rows_unchecked_at_the_recordings_end(
     np.testing.assert_array_equal(
         _smooth(name, **_STRANDED_INITIAL, **rows), _smooth(name, **rows)
     )
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+def test_public_smoothers_ask_for_a_floating_prediction_of_integer_rows(name):
+    """Integer rows and predictions: the message asks for a floating dtype
+    instead of the integer dtype the prediction already has."""
+    integer_rows = np.ones((N_TIME, N_BINS), np.int32)
+    with pytest.raises(ValidationError) as caught:
+        PUBLIC_PASSES[name][0](
+            *_public_args(name)[:-1],
+            integer_rows,
+            predicted_probs=integer_rows,
+        )
+    message = str(caught.value)
+    for piece in (
+        "predicted_probs must be the filter's prediction",
+        "Expected: a floating dtype",
+        "Got: dtype int32",
+    ):
+        assert piece in message, message
+    assert "Expected: dtype int32" not in message, message
+
+
+def _bfloat16_filter(covariate):
+    """A bfloat16 filter pass, its inputs exact in bfloat16, and a call that
+    smooths its rows."""
+    dtype = jnp.bfloat16
+    initial = jnp.asarray([0.5, 0.25, 0.25], dtype)
+    log_likelihoods = jnp.asarray(_inputs()["log_likelihoods"], dtype)
+    if covariate:
+        # Each bin's row sums to 1 over each discrete state's bins.
+        continuous = jnp.asarray(np.tile([0.5, 0.5, 1.0], (N_BINS, 1)), dtype)
+        discrete = jnp.full((N_TIME, N_STATES, N_STATES), 0.5, dtype)
+        state_ind = jnp.asarray(STATE_IND, jnp.int32)
+        (_, predicted_next), (filtered, predicted) = core.filter_covariate_dependent(
+            initial, discrete, continuous, state_ind, log_likelihoods
+        )
+
+        def smooth(rows, **keywords):
+            return core.smoother_covariate_dependent(
+                discrete, continuous, state_ind, rows, **keywords
+            )
+
+    else:
+        transition = jnp.asarray(np.tile([0.5, 0.25, 0.25], (N_BINS, 1)), dtype)
+        (_, predicted_next), (filtered, predicted) = core.filter(
+            initial, transition, log_likelihoods
+        )
+
+        def smooth(rows, **keywords):
+            return core.smoother(transition, rows, **keywords)
+
+    return filtered, predicted, predicted_next, smooth
+
+
+@pytest.mark.parametrize("covariate", [False, True])
+def test_public_smoothers_accept_the_filters_bfloat16_rows(covariate):
+    """bfloat16, whose NumPy kind is not "f", is the filter's floating dtype:
+    its rows smooth, and a fault in them is reported."""
+    filtered, predicted, predicted_next, smooth = _bfloat16_filter(covariate)
+    assert filtered.dtype == predicted.dtype == predicted_next.dtype
+    assert filtered.dtype == jnp.bfloat16
+    smoothed = smooth(
+        filtered, predicted_probs=predicted, predicted_probs_next=predicted_next
+    )
+    assert smoothed.dtype == jnp.bfloat16
+    assert np.all(np.isfinite(np.asarray(smoothed, np.float32)))
+    for keywords, got in (
+        ({"predicted_probs": predicted.at[2, 1].set(-0.5)}, "row 2, state bin 1"),
+        (
+            {
+                "predicted_probs": predicted,
+                "predicted_probs_next": predicted_next.at[0].set(-0.5),
+            },
+            "state bin 0",
+        ),
+    ):
+        with pytest.raises(ValidationError) as caught:
+            smooth(filtered, **keywords)
+        message = str(caught.value)
+        assert f"Got: minimum entry -0.5 at {got}" in message, message

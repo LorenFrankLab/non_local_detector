@@ -2271,7 +2271,9 @@ def _bad_entries(
         return "non-finite entries (nan or inf)"
     if minimum < 0:
         where = np.unravel_index(int(np.argmin(values)), values.shape)
-        return f"minimum entry {minimum:.6g} at {describe(tuple(map(int, where)))}"
+        return (
+            f"minimum entry {float(minimum):.6g} at {describe(tuple(map(int, where)))}"
+        )
     return None
 
 
@@ -3138,7 +3140,7 @@ def _check_next_rows_agree(initial: Any, predicted_probs_next: Any) -> None:
         expected="the smoothed and the filter's predicted row of the same row "
         "after the last: where the filter predicts zero, the row's filtered "
         "and smoothed probabilities are zero too",
-        got=f"initial {initial_values[where]:.6g} at state bin {where}, where "
+        got=f"initial {float(initial_values[where]):.6g} at state bin {where}, where "
         "predicted_probs_next is 0",
         hint="Pass the first smoothed row and the first predicted row of the "
         "following rows, as initial and predicted_probs_next.",
@@ -3209,7 +3211,8 @@ def _predicted_rows_fault(
         return "non-finite entries (nan or inf)"
     if minimum < 0:
         return (
-            f"minimum entry {minimum:.6g} at row {minimum_row}, state bin {minimum_bin}"
+            f"minimum entry {float(minimum):.6g} at row {minimum_row}, "
+            f"state bin {minimum_bin}"
         )
     if lost:
         return (
@@ -3250,11 +3253,20 @@ def _check_prediction(
         where the filtered row is positive.
     """
     msg = f"{name} must be the filter's prediction"
-    if prediction.dtype.kind != "f" or prediction.dtype != dtype:
+    # jnp.issubdtype, as bfloat16's NumPy kind is "V", not "f".
+    floating = jnp.issubdtype(prediction.dtype, jnp.floating)
+    if not floating or prediction.dtype != dtype:
         # A wider prediction would silently widen the posterior and the scan.
         raise ValidationError(
             msg,
-            expected=f"dtype {dtype}, the dtype of filtered_probs",
+            expected=f"dtype {dtype}, the dtype of filtered_probs"
+            if floating
+            else "a floating dtype"
+            + (
+                f", {dtype} as filtered_probs"
+                if jnp.issubdtype(dtype, jnp.floating)
+                else ""
+            ),
             got=f"dtype {prediction.dtype}",
             hint="The filter returns its predictions in the dtype of its "
             "filtered rows: pass both as filter(...) returned them, without "
