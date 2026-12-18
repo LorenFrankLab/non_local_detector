@@ -24,6 +24,7 @@ from non_local_detector.likelihoods.gmm import (
     _estimate_gaussian_parameters,
     compute_precision_cholesky,
 )
+from tests.likelihoods.conftest import count_compilations
 
 
 @pytest.fixture
@@ -479,3 +480,62 @@ def test_padded_weighted_fit_matches_em_on_the_kept_rows(key, init_params):
         (model.lower_bound_, lower_bound),
     ):
         np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+
+
+def _partly_weighted(n_rows: int) -> np.ndarray:
+    """Positive weights of varied size, with every seventh row zero."""
+    weights = np.random.default_rng(5).uniform(0.2, 1.0, n_rows)
+    weights[::7] = 0.0
+    return weights
+
+
+@pytest.mark.parametrize("covariance_type", ["full", "tied", "diag", "spherical"])
+def test_fit_padded_to_a_larger_shared_size_matches_its_own_size(
+    key, x64, covariance_type
+):
+    """Padding a weighted fit to a size shared with larger fits adds only
+    zero-weight rows: the fit, its iterations and its convergence match."""
+    X = np.asarray(_three_clusters(n=100))
+    weights = _partly_weighted(X.shape[0])
+    n_kept = int(np.count_nonzero(weights))
+    shared_size = padded_sample_count(4 * n_kept)
+    assert shared_size > padded_sample_count(n_kept)
+    fits = [
+        GaussianMixtureModel(
+            n_components=3, covariance_type=covariance_type, random_state=0
+        ).fit(X, key, sample_weight=weights, min_padded_samples=min_padded_samples)
+        for min_padded_samples in (0, shared_size)
+    ]
+    own, shared = fits
+    assert (shared.n_iter_, shared.converged_) == (own.n_iter_, own.converged_)
+    for attribute in ("weights_", "means_", "covariances_", "precisions_chol_"):
+        np.testing.assert_allclose(
+            getattr(shared, attribute), getattr(own, attribute), rtol=1e-10, atol=1e-10
+        )
+    np.testing.assert_allclose(shared.lower_bound_, own.lower_bound_, rtol=1e-10)
+
+
+def test_weighted_fits_padded_to_one_size_share_compiled_kernels(key):
+    """Fits of different sizes, whose kept counts pad to different sizes on
+    their own, share the compiled estimate and EM when padded to one size,
+    and compile nothing else for their sizes."""
+    X = np.asarray(_three_clusters(n=100))
+    half = X[::2]
+    assert padded_sample_count(len(X)) != padded_sample_count(len(half))
+    kernels = (_estimate_gaussian_parameters, _em_fit_checked)
+    for kernel in kernels:
+        kernel.clear_cache()
+
+    def fit(samples):
+        GaussianMixtureModel(n_components=3, random_state=0).fit(
+            samples,
+            key,
+            sample_weight=np.ones(len(samples)),
+            min_padded_samples=padded_sample_count(len(X)),
+        )
+
+    fit(X)
+    with count_compilations() as compiled:
+        fit(half)
+    assert compiled == []
+    assert [kernel._cache_size() for kernel in kernels] == [1, 1]

@@ -804,7 +804,9 @@ def _em_fit_checked(
 
 
 def _zero_weight_padded(
-    sample_weight: Array | np.ndarray, *arrays: Array | np.ndarray
+    sample_weight: Array | np.ndarray,
+    *arrays: Array | np.ndarray,
+    min_padded_samples: int = 0,
 ) -> tuple[Array, ...]:
     """Rows padded to a few sizes with zero-weight copies of the first row.
 
@@ -819,6 +821,9 @@ def _zero_weight_padded(
         Per-sample weights.
     *arrays : Array | np.ndarray, shape (n_samples, ...)
         Arrays whose rows are padded the same way as ``sample_weight``.
+    min_padded_samples : int, default=0
+        Pad to at least this many rows, so fits of different sizes can share
+        one size.
 
     Returns
     -------
@@ -828,7 +833,7 @@ def _zero_weight_padded(
     """
     sample_weight = np.asarray(sample_weight)
     n_samples = sample_weight.shape[0]
-    padding = padded_sample_count(n_samples) - n_samples
+    padding = max(padded_sample_count(n_samples), min_padded_samples) - n_samples
     rows = np.concatenate([np.arange(n_samples), np.zeros(padding, dtype=int)])
     return (
         jnp.asarray(
@@ -1276,6 +1281,8 @@ class GaussianMixtureModel:
         X: Array | np.ndarray,
         key: jax.Array,
         sample_weight: Array | np.ndarray | None = None,
+        *,
+        min_padded_samples: int = 0,
     ) -> GaussianMixtureModel:
         """
         Fit the model by EM.
@@ -1299,6 +1306,14 @@ class GaussianMixtureModel:
             excluded from initialization and fitting, and only the kept rows
             are required to be finite. The convergence objective and restart
             ranking use the weighted average log likelihood.
+        min_padded_samples : int, default=0
+            A weighted fit pads its kept rows with zero-weight rows to one of
+            a few sizes, so refits whose kept counts are close share a compiled
+            EM. Pad to at least this many rows, so that fits of different sizes
+            share one compiled EM too. The padding rows carry no weight; the
+            fit changes only by floating-point rounding. Ignored when
+            ``sample_weight`` is None.
+
         Returns
         -------
         self : GaussianMixtureModel
@@ -1346,7 +1361,9 @@ class GaussianMixtureModel:
             weights = weights / np.max(weights)
             weights *= X.shape[0] / np.sum(weights)
             sw = weights.astype(X.dtype)
-            sw_em, X_em = _zero_weight_padded(sw, X)
+            sw_em, X_em = _zero_weight_padded(
+                sw, X, min_padded_samples=min_padded_samples
+            )
         else:
             X_em = jnp.asarray(X)
 
@@ -1367,7 +1384,11 @@ class GaussianMixtureModel:
         n_invalid = 0
         for i in range(self.n_init):
             params = self._initialize_parameters(
-                X, init_keys[i], sample_weight=sw, init_index=i
+                X,
+                init_keys[i],
+                sample_weight=sw,
+                init_index=i,
+                min_padded_samples=min_padded_samples,
             )
             (
                 final_w,
@@ -1631,6 +1652,7 @@ class GaussianMixtureModel:
         key: jax.Array,
         sample_weight: Array | np.ndarray | None = None,
         init_index: int = 0,
+        min_padded_samples: int = 0,
     ) -> Params:
         """
         Construct initial (weights, means, covariances).
@@ -1656,6 +1678,8 @@ class GaussianMixtureModel:
             Index of the current restart within ``n_init``; forwarded to
             ``_initialize_kmeans_resp`` so restarts beyond the first get
             distinct KMeans seeds.
+        min_padded_samples : int, default=0
+            Minimum padded row count of a weighted estimate (see ``fit``).
 
         Returns
         -------
@@ -1683,7 +1707,9 @@ class GaussianMixtureModel:
         if sample_weight is not None:
             # Responsibilities come from the kept rows; padding them only shares
             # the compiled estimate between refits (see _zero_weight_padded).
-            sample_weight, X, resp = _zero_weight_padded(sample_weight, X, resp)
+            sample_weight, X, resp = _zero_weight_padded(
+                sample_weight, X, resp, min_padded_samples=min_padded_samples
+            )
         nk, means_est, cov_est = _estimate_gaussian_parameters(
             X, resp, self.reg_covar, self.covariance_type, sample_weight
         )
