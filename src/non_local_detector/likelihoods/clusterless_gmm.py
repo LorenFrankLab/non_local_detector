@@ -1000,6 +1000,8 @@ def fit_clusterless_gmm_encoding_model(
         )
 
     interior_place_bin_centers = environment.place_bin_centers_[is_track_interior]
+    # Uploaded once: every density below is evaluated at the bin centers.
+    device_bin_centers = jax.device_put(interior_place_bin_centers)
 
     # Fit occupancy GMM and precompute per-bin terms
     occupancy_model = _fit_gmm_density(
@@ -1012,7 +1014,7 @@ def fit_clusterless_gmm_encoding_model(
         max_iter=gmm_max_iter,
         tol=gmm_tol,
     )
-    log_occupancy = _gmm_logp(occupancy_model, interior_place_bin_centers)
+    log_occupancy = _gmm_logp(occupancy_model, device_bin_centers)
     log_occupancy_threshold = _log_occupancy_threshold(log_occupancy)
     place_log_occupancy = _place_log_occupancy(log_occupancy, log_occupancy_threshold)
 
@@ -1020,7 +1022,7 @@ def fit_clusterless_gmm_encoding_model(
     gpi_models: list[GaussianMixtureModel | None] = [None] * n_electrodes
     joint_models: list[GaussianMixtureModel | None] = [None] * n_electrodes
     mean_rates: list[float | jax.Array] = [0.0] * n_electrodes
-    effective_gpi_components: list[int] = [0] * n_electrodes
+    # The position marginal keeps the joint fit's components.
     effective_joint_components: list[int] = [0] * n_electrodes
     mark_dimensions: list[int] = []
 
@@ -1090,7 +1092,6 @@ def fit_clusterless_gmm_encoding_model(
         elect_sample_weight = None if weights_was_none else elect_weights
         n_joint_spikes = effective_sample_count(joint_samples, elect_sample_weight)
         n_joint_components = min(gmm_components_joint, n_joint_spikes)
-        effective_gpi_components[electrode] = n_joint_components
         effective_joint_components[electrode] = n_joint_components
         if n_joint_components < gmm_components_joint:
             warnings.warn(
@@ -1152,7 +1153,7 @@ def fit_clusterless_gmm_encoding_model(
         # space; zero at unresolved bins.
         summed_ground_process_intensity += _ground_process_intensity(
             mean_rates[electrode],
-            _gmm_logp(gpi_gmm, interior_place_bin_centers),
+            _gmm_logp(gpi_gmm, device_bin_centers),
             place_log_occupancy,
         )
 
@@ -1178,7 +1179,7 @@ def fit_clusterless_gmm_encoding_model(
         },
         "gmm_effective_components": {
             "occupancy": effective_occupancy_components,
-            "gpi": effective_gpi_components,
+            "gpi": list(effective_joint_components),
             "joint": effective_joint_components,
         },
         "mark_dimensions": mark_dimensions,
