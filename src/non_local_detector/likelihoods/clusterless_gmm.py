@@ -738,7 +738,7 @@ def _position_marginal(
     marginal.means_ = jnp.asarray(np.asarray(joint.means_)[:, :n_position_dims])
     marginal.covariances_ = jnp.asarray(covariance)
     marginal.precisions_chol_ = compute_precision_cholesky(
-        covariance, joint.covariance_type
+        marginal.covariances_, joint.covariance_type
     )
     marginal.converged_ = joint.converged_
     marginal.n_iter_ = joint.n_iter_
@@ -962,7 +962,9 @@ def fit_clusterless_gmm_encoding_model(
         spike_times=spike_times,
         spike_waveform_features=spike_waveform_features,
     )
-    position = _as_jnp(position)
+    # In the fit's floating dtype, on the host: the occupancy fit and spike
+    # placement both use it there.
+    position = _host_floating(position)
     # NOTE: Do NOT convert position_time to JAX! It causes float64→float32 precision loss
     # with large timestamp values (e.g., Unix timestamps), creating apparent duplicates.
     # Keep as numpy for interpolation (scipy.interpolate.interpn requires numpy anyway).
@@ -1031,9 +1033,6 @@ def fit_clusterless_gmm_encoding_model(
     mark_dimensions: list[int] = []
 
     summed_ground_process_intensity = jnp.zeros_like(log_occupancy)
-    # Spike placement runs on the host, on the same position values the
-    # occupancy fit uses.
-    host_position = np.asarray(position)
 
     # Place every electrode's encoding spikes before fitting any, so the fits
     # can share one padded size. The joint samples stay on the host, where the
@@ -1061,7 +1060,7 @@ def fit_clusterless_gmm_encoding_model(
         # samples differ in weight, at their share-weighted mean.
         enc_pos, elect_weights = place_encoding_spikes(
             position_time,
-            host_position,
+            position,
             elect_times,
             weights,
             environment,
@@ -1097,7 +1096,8 @@ def fit_clusterless_gmm_encoding_model(
             weighted_mean_rate(elect_weights, weight_sum)
         )
 
-        joint_samples = _host_floating(np.concatenate([enc_pos, elect_feats], axis=1))
+        # Cast before joining, so a float64 placement is not copied at float64.
+        joint_samples = np.concatenate([_host_floating(enc_pos), elect_feats], axis=1)
         elect_sample_weight = None if weights_was_none else elect_weights
         n_joint_spikes = effective_sample_count(joint_samples, elect_sample_weight)
         n_joint_components = min(gmm_components_joint, n_joint_spikes)
