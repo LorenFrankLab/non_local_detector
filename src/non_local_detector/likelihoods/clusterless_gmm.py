@@ -956,8 +956,7 @@ def fit_clusterless_gmm_encoding_model(
         spike_times=spike_times,
         spike_waveform_features=spike_waveform_features,
     )
-    # In the fit's floating dtype, on the host: the occupancy fit and spike
-    # placement both use it there.
+    # The occupancy fit and spike placement both use it on the host.
     position = host_floating(position)
     # NOTE: Do NOT convert position_time to JAX! It causes float64→float32 precision loss
     # with large timestamp values (e.g., Unix timestamps), creating apparent duplicates.
@@ -974,8 +973,7 @@ def fit_clusterless_gmm_encoding_model(
 
     is_track_interior = environment.is_track_interior_flat_
 
-    # Occupancy/GPI position: linear position on a track graph. Kept on the
-    # host, where the fit validates and pads it.
+    # Occupancy/GPI position: linear position on a track graph.
     pos_for_occ = host_floating(environment.decoding_position(position))
 
     # Count the rows the GMM will actually fit on, using the array it fits: its
@@ -1029,8 +1027,7 @@ def fit_clusterless_gmm_encoding_model(
     summed_ground_process_intensity = jnp.zeros_like(log_occupancy)
 
     # Place every electrode's encoding spikes before fitting any, so the fits
-    # can share one padded size. The joint samples stay on the host, where the
-    # fit selects and pads their rows without compiling for each count.
+    # can share one padded size.
     joint_fits: list[_JointFit] = []
     for electrode, (elect_feats, elect_times) in enumerate(
         tqdm(

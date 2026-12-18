@@ -1185,7 +1185,7 @@ class GaussianMixtureModel:
         Parameters
         ----------
         X : np.ndarray, shape (n_samples, n_features)
-            Samples, on the host: checking them there compiles nothing.
+            Samples.
         sample_weight : np.ndarray | None, shape (n_samples,)
             Per-sample weights, or None for unweighted fitting.
 
@@ -1393,12 +1393,12 @@ class GaussianMixtureModel:
             "min_padded_samples", min_padded_samples
         )
 
-        # Validate and normalize on the host before JAX arithmetic can flush
-        # subnormal weights to zero or narrow finite float64 weights to float32.
-        # ``keep`` marks the rows EM will see; the count guards were applied to
-        # exactly those rows, so the guards and the fitted data agree.
-        # Validation, row selection and padding run on the host, where they
-        # compile nothing for a new sample count; EM sees one padded upload.
+        # Convert, validate, select and pad on the host: there nothing compiles
+        # for a new sample count, and JAX arithmetic cannot flush subnormal
+        # weights to zero or narrow finite float64 weights to float32. EM sees
+        # one padded upload. ``keep`` marks the rows EM will see; the count
+        # guards were applied to exactly those rows, so the guards and the
+        # fitted data agree.
         X = host_floating(X)
         host_weights = None if sample_weight is None else np.asarray(sample_weight)
         keep = self._validate_fit_inputs(X, host_weights)
