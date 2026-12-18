@@ -1169,3 +1169,47 @@ def test_public_smoothers_report_empty_rows_given_ind(name):
         f"Got: shape (0, {N_BINS})",
     ):
         assert piece in message, message
+
+
+_STRANDED_INITIAL = {
+    "initial": np.array([0.5, 0.5, 0.0], np.float32),
+    "predicted_probs_next": np.zeros(N_BINS, np.float32),
+}
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+@pytest.mark.parametrize(
+    "rows",
+    [{"ind": np.arange(N_TIME), "n_time": N_TIME + 3}, {"n_time": N_TIME + 3}],
+    ids=["ind", "n_time"],
+)
+def test_public_smoothers_refuse_mass_where_the_next_prediction_is_zero(name, rows):
+    """Before the recording's end, a zero prediction of the row after the
+    last makes that row's smoothed probability zero, so ``initial`` positive
+    there cannot be its smoothed row; the posterior would silently be
+    zeroed."""
+    with pytest.raises(ValidationError) as caught:
+        _smooth(name, **_STRANDED_INITIAL, **rows)
+    message = str(caught.value)
+    for piece in (
+        "initial must be zero wherever predicted_probs_next is",
+        "Got: initial 0.5 at state bin 0, where predicted_probs_next is 0",
+        "Hint:",
+    ):
+        assert piece in message, message
+
+
+@pytest.mark.parametrize("name", SMOOTHERS)
+@pytest.mark.parametrize(
+    "rows",
+    [{"ind": np.arange(N_TIME), "n_time": N_TIME}, {"n_time": N_TIME}, {}],
+    ids=["ind", "n_time", "whole"],
+)
+def test_public_smoothers_leave_the_next_rows_unchecked_at_the_recordings_end(
+    name, rows
+):
+    """At the recording's end both rows after the last are unread, and a
+    final prediction can be zero where any placeholder ``initial`` is not."""
+    np.testing.assert_array_equal(
+        _smooth(name, **_STRANDED_INITIAL, **rows), _smooth(name, **rows)
+    )

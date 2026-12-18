@@ -3032,8 +3032,10 @@ def _check_smoother_rows(
         filtered row is (the filter's own rows always are).
     predicted_probs_next : array, shape (n_state_bins,), or None
         The filter's prediction of the row after the last: of
-        ``filtered_probs``' floating dtype, nonnegative and finite. None is
-        not checked (:func:`_require_next_rows` decides when it is allowed).
+        ``filtered_probs``' floating dtype, nonnegative and finite, and for
+        rows before the recording's end zero only where ``initial`` is
+        (:func:`_check_next_rows_agree`). None is not checked
+        (:func:`_require_next_rows` decides when it is allowed).
 
     Returns
     -------
@@ -3105,7 +3107,42 @@ def _check_smoother_rows(
             "predicted_probs_next", predicted_probs_next, (n_bins,), shape_hint
         )
         _check_prediction("predicted_probs_next", predicted_probs_next, dtype)
+        n_recording = n_rows if n_time is None else n_time
+        last = n_rows - 1 if ind is None else int(np.asarray(ind)[-1])
+        if (
+            initial is not None
+            and not _is_traced(n_recording)
+            and last < n_recording - 1
+        ):
+            _check_next_rows_agree(initial, predicted_probs_next)
     return n_rows, n_bins
+
+
+def _check_next_rows_agree(initial: Any, predicted_probs_next: Any) -> None:
+    """Raise unless ``initial`` is zero wherever ``predicted_probs_next`` is.
+
+    Where the filter predicts zero for the row after the last, that row's
+    filtered and smoothed probabilities are zero too, so the two rows after
+    the last disagree, and the smoother would divide the smoothed mass by
+    the zero away, silently zeroing the posterior. Checked only for rows
+    before the recording's end, where both are read.
+    """
+    initial_values = np.asarray(initial)
+    stranded = (np.asarray(predicted_probs_next) == 0) & (initial_values > 0)
+    if not stranded.any():
+        return
+    where = int(np.argmax(stranded))
+    msg = "initial must be zero wherever predicted_probs_next is"
+    raise ValidationError(
+        msg,
+        expected="the smoothed and the filter's predicted row of the same row "
+        "after the last: where the filter predicts zero, the row's filtered "
+        "and smoothed probabilities are zero too",
+        got=f"initial {initial_values[where]:.6g} at state bin {where}, where "
+        "predicted_probs_next is 0",
+        hint="Pass the first smoothed row and the first predicted row of the "
+        "following rows, as initial and predicted_probs_next.",
+    )
 
 
 @jax.jit
