@@ -32,11 +32,10 @@ BINS_PER_STATE = 1_000
 N_TIME = 8_192
 N_BINS = 2 * BINS_PER_STATE
 STATE_IND = np.repeat([0, 1], BINS_PER_STATE)
-# Dividing by the filter's predictions kept a state's float32 smoothed
-# probability within 2.3e-6 of the filtered one over these rows (CPU). A
-# smoother that recomputed each prediction drifted further on some CPUs
-# (5.5e-5 for a wide random walk over 4,096 rows on one, under 1e-6 on
-# another): see ``test_dense_random_walk_states_keep_their_filtered_probability``.
+# Dividing by the filter's predictions keeps a state's float32 smoothed
+# probability close to the filtered one. How far a smoother that recomputed
+# each prediction drifted depends on the platform's rounding: see
+# ``test_dense_random_walk_states_keep_their_filtered_probability``.
 ATOL = 1e-5
 
 
@@ -247,12 +246,13 @@ def test_dense_random_walk_states_keep_their_filtered_probability(kind):
     """Dense random-walk blocks, whose recomputed predictions can drift.
 
     Dividing by the filter's own predictions keeps a never-switching state's
-    smoothed probability within ``ATOL`` of its filtered one (1.2e-7 wide,
-    6.7e-7 narrow, measured on CPU). A smoother that recomputed each
-    prediction drifted 5.5e-5 and 2.7e-5 on one CPU but under 1e-6 on
-    another: how far it drifts depends on how the platform rounds, so only
-    the bound is asserted here. ``test_smoother_given_predictions_recomputes_none``
-    checks that no prediction is recomputed.
+    smoothed probability within ``ATOL`` of its filtered one. Measured on one
+    CPU, it stayed within 1.2e-7 (wide) and 6.7e-7 (narrow), where a
+    smoother that recomputed each prediction drifted 5.5e-5 and 2.7e-5; on
+    another CPU that smoother stayed under 1e-6. How far it drifts depends
+    on how the platform rounds, so only the bound is asserted here.
+    ``test_smoother_given_predictions_recomputes_none`` checks that no
+    prediction is recomputed.
     """
     operator = _two_states(kind, fused=False)
     (_, predicted_next), (filtered, predicted, _) = jax.jit(

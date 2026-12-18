@@ -1394,11 +1394,8 @@ def _smoother_scan(
     ratio's errors then cancel the ones the filter made, while a prediction
     recomputed from the filtered row rounds differently, and where the
     discrete states rarely switch each state's difference multiplies over
-    the rows (two states that never switch, each a dense random walk over
-    1,000 bins with a standard deviation of 300 bins, constant likelihoods,
-    4,096 float32 rows on CPU: a state's smoothed probability moved 5.5e-5
-    from its filtered one when the scan recomputed each prediction, and
-    1.2e-7 with the filter's predictions).
+    the rows, moving the state's smoothed probability away from its filtered
+    one (by how much depends on the platform's rounding).
 
     Parameters
     ----------
@@ -1992,24 +1989,19 @@ def smoother(
         Rows in the whole recording; by default the length of
         ``filtered_probs``.
     predicted_probs : jax.Array, shape (n_time, n_states), keyword-only
-        The predictions the filter conditioned ``filtered_probs`` on, as
-        :func:`filter` returns them (``filter(...)[1][1]``): row ``t`` is
-        ``P(z_t | x_{1:t-1})``, the prediction the filter conditioned row
-        ``t`` on. The smoother divides by these, so the filter's rounding
-        cancels; a prediction recomputed from the filtered rows would round
-        differently, and where the discrete states rarely switch those
-        differences multiply over the rows. They must be the filter's own
-        predictions, of ``filtered_probs``' dtype and aligned with it row
-        for row. ``filtered_probs`` is not a substitute: given as the
-        predictions, it passes the checks and gives a wrong posterior.
-        Alignment cannot be checked from the values, so rows shifted by one
-        or taken from another pass also give a wrong posterior, usually
-        without an error.
+        The predictions the filter conditioned ``filtered_probs`` on
+        (``filter(...)[1][1]``; row ``t`` is ``P(z_t | x_{1:t-1})``), of
+        ``filtered_probs``' dtype and aligned with it row for row; the
+        smoother divides by them. ``filtered_probs`` is not a substitute:
+        given as the predictions, it passes the checks and gives a wrong
+        posterior. Alignment is not checked, so rows shifted by one or taken
+        from another pass also give a wrong posterior, usually without an
+        error.
     predicted_probs_next : jax.Array, shape (n_states,), keyword-only
         The filter's prediction of the row after the last row given
         (``filter(...)[0][1]``); for rows ``ind`` within a longer recording,
-        the prediction of row ``ind[-1] + 1``, the first row of the next
-        slice. Unread when the last row is the recording's last.
+        the prediction of row ``ind[-1] + 1``. Unread when the last row is
+        the recording's last.
 
     Returns
     -------
@@ -4302,26 +4294,18 @@ def smoother_covariate_dependent(
         Rows in the whole recording; by default the length of
         ``filtered_probs``.
     predicted_probs : jax.Array, shape (n_rows, n_state_bins), keyword-only
-        The predictions the filter conditioned ``filtered_probs`` on, as
-        :func:`filter_covariate_dependent` returns them
-        (``filter_covariate_dependent(...)[1][1]``): row ``t`` is
-        ``P(z_t | x_{1:t-1})``, the prediction the filter conditioned row
-        ``t`` on. The smoother divides by these, so the filter's rounding
-        cancels; a prediction recomputed from the filtered rows would round
-        differently, and where the discrete states rarely switch those
-        differences multiply over the rows. They must be the filter's own
-        predictions, of ``filtered_probs``' dtype and aligned with it row
-        for row. ``filtered_probs`` is not a substitute: given as the
-        predictions, it passes the checks and gives a wrong posterior.
-        Alignment cannot be checked from the values, so rows shifted by one
-        or taken from another pass also give a wrong posterior, usually
-        without an error.
+        The predictions the filter conditioned ``filtered_probs`` on
+        (``filter_covariate_dependent(...)[1][1]``), of ``filtered_probs``'
+        dtype and aligned with it row for row, as for :func:`smoother`.
+        ``filtered_probs`` is not a substitute: given as the predictions, it
+        passes the checks and gives a wrong posterior. Alignment is not
+        checked, so rows shifted by one or taken from another pass also give
+        a wrong posterior, usually without an error.
     predicted_probs_next : jax.Array, shape (n_state_bins,), keyword-only
         The filter's prediction of the row after the last row given
         (``filter_covariate_dependent(...)[0][1]``); for rows ``ind`` within
-        a longer recording, the prediction of row ``ind[-1] + 1``, the first
-        row of the next slice. Unread when the last row is the recording's
-        last.
+        a longer recording, the prediction of row ``ind[-1] + 1``. Unread
+        when the last row is the recording's last.
 
     Returns
     -------
