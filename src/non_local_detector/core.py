@@ -2005,7 +2005,8 @@ def smoother(
         Row indices of the recording, in ``[0, n_time)``; by default
         ``arange(n_time)``, the recording's first rows.
     n_time : int, optional
-        Rows in the whole recording; by default the length of
+        Rows in the whole recording: a positive integer, at least the row
+        count when ``ind`` is not given; by default the length of
         ``filtered_probs``.
     predicted_probs : jax.Array, shape (n_time, n_states), keyword-only
         The predictions the filter conditioned ``filtered_probs`` on
@@ -2020,9 +2021,11 @@ def smoother(
         The filter's prediction of the row after the last row given
         (``filter(...)[0][1]``); for rows ``ind`` within a longer recording,
         the prediction of row ``ind[-1] + 1``. Unread when the last row is
-        the recording's last. Required unless the rows are the whole
-        recording (``ind`` and ``n_time`` not given, or ``n_time`` the row
-        count); by default None, allowed only then.
+        the recording's last; otherwise zero only where ``initial`` is (a
+        row the filter predicts zero has a zero smoothed row there).
+        Required unless the rows are the whole recording (``ind`` and
+        ``n_time`` not given, or ``n_time`` the row count); by default None,
+        allowed only then.
 
     Returns
     -------
@@ -2036,13 +2039,19 @@ def smoother(
         (n_time, n_states), ``initial``, ``ind`` or a prediction does not
         match it or breaks its contract above, or the matrix does not have
         shape (n_states, n_states) or breaks the probability contract above.
+        Under ``jax.jit`` too, if a concrete ``n_time`` breaks its contract,
+        or ``initial`` or ``predicted_probs_next`` is None for rows that are
+        not the whole recording.
 
     Notes
     -----
-    The inputs are checked only when they are concrete arrays. Under
-    ``jax.jit``, ``vmap`` or ``grad`` they are tracers, and the checks are
-    skipped so the pass stays composable with no host transfer; check such
-    inputs before the transformation.
+    The input values are checked only when they are concrete arrays (as
+    arrays a jitted function closes over are). Under ``jax.jit``, ``vmap``
+    or ``grad`` they are tracers, and those checks are skipped so the pass
+    stays composable with no host transfer; check such inputs before the
+    transformation. The checks that need only Python values and static
+    shapes, of ``n_time`` and of the rows after the last being given, run
+    under ``jax.jit`` too.
     """
     _require_next_rows(
         filtered_probs,
@@ -4495,8 +4504,8 @@ def smoother_covariate_dependent(
         Row indices of the recording, in ``[0, n_time)``; by default
         ``arange(n_rows)``, the recording's first rows.
     n_time : int, optional
-        Rows in the whole recording; by default the length of
-        ``filtered_probs``.
+        Rows in the whole recording, as for :func:`smoother`; by default the
+        length of ``filtered_probs``.
     predicted_probs : jax.Array, shape (n_rows, n_state_bins), keyword-only
         The predictions the filter conditioned ``filtered_probs`` on
         (``filter_covariate_dependent(...)[1][1]``), of ``filtered_probs``'
@@ -4509,8 +4518,9 @@ def smoother_covariate_dependent(
         The filter's prediction of the row after the last row given
         (``filter_covariate_dependent(...)[0][1]``); for rows ``ind`` within
         a longer recording, the prediction of row ``ind[-1] + 1``. Unread
-        when the last row is the recording's last. Required unless the rows
-        are the whole recording, as for :func:`smoother`.
+        when the last row is the recording's last; otherwise zero only where
+        ``initial`` is. Required unless the rows are the whole recording, as
+        for :func:`smoother`.
 
     Returns
     -------
@@ -4521,14 +4531,19 @@ def smoother_covariate_dependent(
     ------
     ValidationError
         If the inputs are concrete and their shapes disagree or they break
-        the contracts above.
+        the contracts above. Under ``jax.jit`` too, if a concrete ``n_time``
+        breaks its contract, or ``initial`` or ``predicted_probs_next`` is
+        None for rows that are not the whole recording.
 
     Notes
     -----
-    The inputs are checked only when all of them are concrete arrays. Under
-    ``jax.jit``, ``vmap`` or ``grad`` they are tracers, and the checks are
-    skipped so the pass stays composable with no host transfer; check such
-    inputs before the transformation.
+    The input values are checked only when all of them are concrete arrays
+    (as arrays a jitted function closes over are). Under ``jax.jit``,
+    ``vmap`` or ``grad`` they are tracers, and those checks are skipped so
+    the pass stays composable with no host transfer; check such inputs
+    before the transformation. The checks that need only Python values and
+    static shapes, of ``n_time`` and of the rows after the last being given,
+    run under ``jax.jit`` too.
     """
     _require_next_rows(
         filtered_probs,
