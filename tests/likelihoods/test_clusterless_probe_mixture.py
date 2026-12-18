@@ -1239,15 +1239,15 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             own_ll, own_unscorable, resp_l, resp_r = jax.device_get(
                 _electrode_e_step(*arguments, **options)
             )
+            count_layout = _count_layout(
+                ev, sample_cells, n_cells, *own_spikes.marks.shape[:2]
+            )
+            with pytest.raises(ValueError, match="moment_marks"):
+                _electrode_e_step(*arguments, count_layout, **options)
             statistics = jax.device_get(
                 _electrode_e_step(
                     *arguments,
-                    _count_layout(
-                        ev,
-                        sample_cells,
-                        n_cells,
-                        *own_spikes.marks.shape[:2],
-                    ),
+                    count_layout,
                     moment_marks=jnp.asarray(
                         pad_rows(
                             marks, int(np.prod(own_spikes.marks.shape[:2]))

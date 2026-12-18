@@ -3664,7 +3664,12 @@ def _electrode_e_step(
     responsibilities, which stay in the call: the float64 position-cell
     counts and masses, added block by block as the blocks are scored, and
     the float64 two-pass sums of the mark M-step from sums
-    (``_support_block_moments``).
+    (``_support_block_moments``). A ``layout`` requires ``moment_marks``.
+
+    Raises
+    ------
+    ValueError
+        If ``layout`` is given without ``moment_marks``.
 
     Returns
     -------
@@ -3694,9 +3699,12 @@ def _electrode_e_step(
     )
     if layout is None:
         return log_likelihood, n_unscorable, resp_left, resp_right
+    if moment_marks is None:
+        msg = "a count layout needs the electrode's float64 moment_marks"
+        raise ValueError(msg)
     counts, mass = sums
     moments = _support_block_moments(
-        cast(jax.Array, moment_marks),
+        moment_marks,
         _share_weighted(layout.share_left, layout.share_right, resp_left, resp_right),
         parameters.support_indices[0],
         parameters.support_mask[0],
