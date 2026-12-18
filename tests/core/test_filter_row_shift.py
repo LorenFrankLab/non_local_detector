@@ -2,8 +2,9 @@
 
 The shifts are taken a block of rows at a time, so the row loop itself takes
 no maximum. A block with a row that cannot be conditioned that way (a NaN or
-infinite likelihood, no overlap between prediction and likelihood) is rerun
-with the guarded step, whose results it must reproduce.
+``+inf`` log likelihood, a row whose log likelihoods are all ``-inf``, no
+overlap between prediction and likelihood, or a normalizer below the floor)
+is rerun with the guarded step, whose results it must reproduce.
 """
 
 import jax
@@ -258,7 +259,9 @@ def test_a_bin_whose_joint_term_underflows_keeps_its_mass(precision, request):
     in float64), does not. The normalizer, about 4e-18 (7e-218), is far above
     the floor, so that block is not rerun. From the next block on only bin 2
     fits the data, and with the identity transition nothing refills a bin
-    that was set to zero.
+    that was set to zero. That block's first normalizer is bin 2's mass,
+    below the floor, so that block is rerun with the guarded step from the
+    carry the first block left.
     """
     if precision == "float64":
         request.getfixturevalue("x64")
@@ -402,10 +405,10 @@ def test_batched_filter_matches_each_recording():
 def test_float32_likelihoods_with_a_float64_prediction(x64):
     """The shifted likelihood is taken in the prediction's precision.
 
-    In float32, ``exp(-100)`` is zero, and a float64 prediction can still
-    put all but 1e-200 of its mass on that bin: the normalizer, 1e-200,
-    clears the float64 floor although the term that should dominate it was
-    lost.
+    In float32, ``exp(-100)`` underflows: 3.7e-44 is subnormal and flushed
+    to zero on XLA CPU. A float64 prediction can still put all but 1e-200 of
+    its mass on that bin: the normalizer, 1e-200, clears the float64 floor
+    although the term that should dominate it was lost.
     """
     transition = jnp.full((2, 2), 0.5, jnp.float64)
     initial = jnp.asarray([1e-200, 1.0], jnp.float64)
