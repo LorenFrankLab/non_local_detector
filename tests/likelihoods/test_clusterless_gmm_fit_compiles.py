@@ -122,6 +122,9 @@ def test_accelerator_shared_padding_matches_per_electrode_padding(monkeypatch):
     iterations or convergence, beyond float64 rounding."""
     with precision_mode(True):
         data = recording()
+        # The CPU policy (each electrode its own size) on any backend, so the
+        # reference is not itself padded to the shared size on a GPU.
+        monkeypatch.setattr(jax, "default_backend", lambda: "cpu")
         own = fit(data)
         monkeypatch.setattr(jax, "default_backend", lambda: "gpu")
         shared = fit(data)
