@@ -869,7 +869,7 @@ def _zero_weight_padded(
     n_padded = padded_sample_count(max(n_samples, min_padded_samples))
     padding = n_padded - n_samples
     return (
-        jnp.asarray(
+        jax.device_put(
             np.concatenate([sample_weight, np.zeros(padding, sample_weight.dtype)])
         ),
         *(_first_row_padded(array, n_padded) for array in arrays),
@@ -897,7 +897,9 @@ def _first_row_padded(array: Array | np.ndarray, n_padded: int) -> Array:
     rows = np.concatenate(
         [np.arange(n_samples), np.zeros(n_padded - n_samples, dtype=int)]
     )
-    return jnp.asarray(array[rows])
+    # device_put, not jnp.asarray: on newer JAX (0.12) jnp.asarray compiles a
+    # staging program for every new shape, device_put none.
+    return cast(Array, jax.device_put(array[rows]))
 
 
 def _effective_weight_mask(
@@ -1439,7 +1441,7 @@ class GaussianMixtureModel:
                 sw, X, min_padded_samples=min_padded_samples
             )
         else:
-            X_em = jnp.asarray(X)
+            X_em = jax.device_put(X)
         # Uploaded once: the initial estimates and EM all run on these.
         em_inputs = (sw_em, X_em)
 
@@ -1785,7 +1787,7 @@ class GaussianMixtureModel:
 
         if em_inputs is None:
             em_inputs = (
-                (None, jnp.asarray(X))
+                (None, jax.device_put(X))
                 if sample_weight is None
                 else cast(tuple[Array, Array], _zero_weight_padded(sample_weight, X))
             )
