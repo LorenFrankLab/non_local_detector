@@ -2787,6 +2787,13 @@ def _fit_local_support_probe(mixed=False, small_shank=(6, 2), stretch=1.0, **opt
         pytest.param(False, {}, [False], True, id="one shank"),
         pytest.param(True, {}, [False, True], True, id="mixed shanks"),
         pytest.param(
+            True,
+            {"noise_covariances": [np.eye(12) * 25.0, None]},
+            [False, True],
+            True,
+            id="mixed shanks, measured noise on the local one only",
+        ),
+        pytest.param(
             False, {"max_local_channels": 12}, [True], True, id="full supports"
         ),
         pytest.param(
@@ -2831,8 +2838,10 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     bit; from the same responsibilities the sums give the host M-step to
     float64 rounding (the tests above). Full-covariance components on local
     supports with measured noise, on full supports with or without it, and
-    runs that mix the two take the device mark M-step from the float64
-    sums; low-rank components, which span all channels, with or without
+    runs that mix the two (also with measured noise on the local shank
+    only, whose batch keeps its noise variance and a floor of 1 while the
+    full-support batch resets it and floors at ``mark_reg_covar``) take the
+    device mark M-step from the float64 sums; low-rank components, which span all channels, with or without
     measured noise, take the host M-step from them."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
@@ -2914,6 +2923,9 @@ def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
     device = _fit_local_support_probe(**options)
     assert em_runs[-1]._device_mark_m_step
 
+    # EM ran M-steps and stopped on em_tol before its last iteration.
+    n_traced = len(host["em_diagnostics"]["train_log_likelihood"])
+    assert 2 < n_traced < options["n_em_iterations"] + 1
     (expected,), (got,) = host["mark_mixtures"], device["mark_mixtures"]
     assert expected.all_full_support
     largest = np.max(expected.basis_variances, axis=1)
