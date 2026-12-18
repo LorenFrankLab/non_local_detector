@@ -5,6 +5,8 @@ chunk, the prediction of the row after it; the public smoothers take the same
 predictions as keywords.
 """
 
+import inspect
+
 import numpy as np
 import pytest
 
@@ -52,13 +54,30 @@ def _model():
     return initial, continuous, discrete, joint, log_likelihoods
 
 
+def _driver_inputs(initial, log_likelihoods, **extra):
+    """The in-memory drivers' inputs besides the transition, with ``extra``."""
+    return {
+        "time_edges": np.arange(N_TIME + 1, dtype=float),
+        "state_ind": STATE_IND,
+        "initial_distribution": initial,
+        "log_likelihood_func": None,
+        "log_likelihood_args": (),
+        "log_likelihoods": log_likelihoods,
+        **extra,
+    }
+
+
 def _spy(monkeypatch, module, name, record):
-    """Record ``record(args, kwargs, result)`` for each call of ``module.name``."""
+    """Record ``record(arguments, result)`` for each call of ``module.name``.
+
+    ``arguments`` maps each parameter name to the value the call bound to it.
+    """
     kernel, seen = getattr(module, name), []
+    signature = inspect.signature(kernel)
 
     def spy(*args, **kwargs):
         result = kernel(*args, **kwargs)
-        seen.append(record(args, kwargs, result))
+        seen.append(record(signature.bind(*args, **kwargs).arguments, result))
         return result
 
     monkeypatch.setattr(module, name, spy)
@@ -86,28 +105,21 @@ def test_chunked_drivers_smooth_with_the_filter_predictions(monkeypatch, covaria
         monkeypatch,
         core,
         "_filter" + suffix,
-        lambda args, kwargs, result: np.asarray(result[0][1]),
+        lambda arguments, result: np.asarray(result[0][1]),
     )
     calls = _spy(
         monkeypatch,
         core,
         "_smoother" + suffix,
-        lambda args, kwargs, result: (
-            np.asarray(kwargs["ind"]),
-            np.asarray(kwargs["predicted_probs"]),
-            np.asarray(kwargs["predicted_probs_next"]),
+        lambda arguments, result: (
+            np.asarray(arguments["ind"]),
+            np.asarray(arguments["predicted_probs"]),
+            np.asarray(arguments["predicted_probs_next"]),
         ),
     )
-    common = {
-        "time_edges": np.arange(N_TIME + 1, dtype=float),
-        "state_ind": STATE_IND,
-        "initial_distribution": initial,
-        "log_likelihood_func": None,
-        "log_likelihood_args": (),
-        "n_chunks": 3,
-        "log_likelihoods": log_likelihoods,
-        "outputs": {"predictive_posterior"},
-    }
+    common = _driver_inputs(
+        initial, log_likelihoods, n_chunks=3, outputs={"predictive_posterior"}
+    )
     if covariate:
         result = chunked_filter_smoother_covariate_dependent(
             discrete_transition_matrix=discrete,
@@ -134,14 +146,15 @@ def test_checkpointed_driver_smooths_with_the_filter_predictions(
         monkeypatch,
         checkpointed_inference,
         "_forward_chunk",
-        lambda args, kwargs, result: np.asarray(result[0][1]),
+        lambda arguments, result: np.asarray(result[0][1]),
     )
     calls = _spy(
         monkeypatch,
         checkpointed_inference,
         "_backward_chunk",
-        lambda args, kwargs, result: tuple(
-            np.asarray(args[index]) for index in (6, 1, 5)
+        lambda arguments, result: tuple(
+            np.asarray(arguments[name])
+            for name in ("rows", "predicted", "next_predicted")
         ),
     )
     transition = (
@@ -179,14 +192,7 @@ def test_checkpointed_driver_smooths_with_the_filter_predictions(
 @pytest.mark.parametrize("covariate", [False, True], ids=["stationary", "covariate"])
 def test_public_smoother_given_the_filter_predictions_matches_the_driver(covariate):
     initial, continuous, discrete, joint, log_likelihoods = _model()
-    common = {
-        "time_edges": np.arange(N_TIME + 1, dtype=float),
-        "state_ind": STATE_IND,
-        "initial_distribution": initial,
-        "log_likelihood_func": None,
-        "log_likelihood_args": (),
-        "log_likelihoods": log_likelihoods,
-    }
+    common = _driver_inputs(initial, log_likelihoods)
     if covariate:
         _, _, _, predicted, smoothed = filter_and_smooth_covariate(
             initial, discrete, continuous, STATE_IND, log_likelihoods
