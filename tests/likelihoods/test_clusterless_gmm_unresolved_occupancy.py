@@ -529,3 +529,27 @@ def test_transforms_with_the_background_score_spikes_at_unresolved_positions(
             rtol=1e-12,
             atol=1e-15,
         )
+
+
+def test_mdci_with_the_background_scores_a_trajectory_entirely_unresolved(
+    coverage,
+):
+    """On a trajectory that never leaves an unresolved position no place
+    component has mass, so MDCI's marks follow the background alone, as
+    IRCM's do, and its intervals are the elapsed fraction of the time."""
+    position_time = np.arange(0.0, 1.0, DT)
+    position = np.broadcast_to(
+        coverage["far"], (position_time.size, len(coverage["far"]))
+    )
+    spike_times = np.array([0.25, 0.5, 0.75])
+    marks = coverage["decode_marks"][0][:3]
+    arguments = (position_time, position, spike_times, marks)
+    reference = coverage["mark_reference"][0]
+
+    u, v = mdci_transform(coverage["encoding"], 0, *arguments, mark_reference=reference)
+    _, ircm_v = ircm_transform(
+        coverage["encoding"], 0, *arguments, mark_reference=reference
+    )
+
+    np.testing.assert_allclose(v, ircm_v, rtol=1e-12, atol=1e-15)
+    np.testing.assert_allclose(u, spike_times / position_time[-1], rtol=1e-12)

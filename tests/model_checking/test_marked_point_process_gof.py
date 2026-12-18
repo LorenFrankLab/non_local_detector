@@ -32,10 +32,12 @@ from non_local_detector.likelihoods.clusterless_diffusion import (
 from non_local_detector.likelihoods.clusterless_gmm import (
     fit_clusterless_gmm_encoding_model,
 )
+from non_local_detector.likelihoods.diffusion import resolved_occupancy
 from non_local_detector.likelihoods.gmm import (
     GaussianMixtureModel,
     compute_precision_cholesky,
 )
+from non_local_detector.likelihoods.mark_reference import MarkReference
 from non_local_detector.model_checking._clusterless_models import (
     _gaussian_log_kernel,
 )
@@ -916,6 +918,88 @@ def test_diffusion_model_without_its_operator_asks_for_a_refit(transform):
 
     with pytest.raises(ValidationError, match="diffusion operator"):
         transform(model, 0, time, position, np.array([5.0]), np.zeros((1, 1)))
+
+
+def _diffusion_spiking_at_2_5(encoding_position):
+    """Clusterless diffusion on a 20-bin track, encoding spikes all at 2.5."""
+    environment = Environment(
+        place_bin_size=1.0, position_range=((0.0, 20.0),)
+    ).fit_place_grid(np.arange(20.0)[:, None], infer_track_interior=False)
+    return fit_clusterless_diffusion_encoding_model(
+        np.arange(10.0),
+        np.asarray(encoding_position, float)[:, None],
+        [np.array([1.0, 2.0, 4.0, 5.0])],
+        [np.array([[0.0], [1.0], [0.0], [1.0]])],
+        environment,
+        position_std=1.0,
+        waveform_std=1.0,
+        disable_progress_bar=True,
+    )
+
+
+# An excursion from 2.5 to 18.5 and back, with a spike at 18.5.
+EXCURSION = (
+    np.arange(9.0),
+    np.array([2.5] * 3 + [18.5] * 3 + [2.5] * 3)[:, None],
+    np.array([4.0]),
+    np.array([[0.5]]),
+)
+
+
+@pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
+def test_diffusion_transforms_refuse_spikes_in_unresolved_bins(transform):
+    """Both transforms refuse a spike in a bin whose diffused occupancy the
+    fit does not resolve, where the model gives it no probability. The
+    trajectory visits resolved bins before and after the spike, so the
+    spike's mark has positive integrated intensity and only the check of the
+    spike's own bin can catch it."""
+    model = _diffusion_spiking_at_2_5(np.full(10, 2.5))
+    resolved = resolved_occupancy(np.asarray(model["occupancy"]))
+    assert not resolved[18]
+    assert resolved[2]
+
+    with pytest.raises(ValueError, match=r"1 of 1 spikes .*heat kernel"):
+        transform(model, 0, *EXCURSION)
+
+
+@pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
+def test_diffusion_transforms_refuse_spikes_in_resolved_bins_of_zero_intensity(
+    transform,
+):
+    """The animal visited 18.5 while encoding but the electrode never spiked
+    within the heat kernel's reach of it: the occupancy is resolved and the
+    place intensity is zero, so both transforms refuse a spike there."""
+    model = _diffusion_spiking_at_2_5([2.5] * 7 + [18.5] * 3)
+    assert resolved_occupancy(np.asarray(model["occupancy"]))[18]
+    assert model["summed_ground_process_intensity"][18] == 0.0
+
+    with pytest.raises(ValueError, match="gives those spikes no probability"):
+        transform(model, 0, *EXCURSION)
+
+
+def test_diffusion_transforms_with_the_background_score_unresolved_bins():
+    """With the mark reference the background gives spikes in unresolved bins
+    probability. On a trajectory entirely in unresolved bins only the
+    background has mass, so both transforms give its Student-t CDF for the
+    mark and MDCI the elapsed fraction of the trajectory's time."""
+    model = _diffusion_spiking_at_2_5(np.full(10, 2.5))
+    reference = MarkReference(np.array([0.5]), np.array([2.0]))
+    for position in (EXCURSION[1], np.full((9, 1), 18.5)):
+        arguments = (EXCURSION[0], position, *EXCURSION[2:])
+        for transform in (ircm_transform, mdci_transform):
+            u, v = transform(model, 0, *arguments, mark_reference=reference)
+            assert np.all(np.isfinite(u) & (u >= 0) & (u <= 1))
+            assert np.all(np.isfinite(v) & (v >= 0) & (v <= 1))
+
+    position = np.full((9, 1), 18.5)
+    marks = np.array([[3.0]])
+    arguments = (EXCURSION[0], position, EXCURSION[2], marks)
+    u, v = mdci_transform(model, 0, *arguments, mark_reference=reference)
+    _, ircm_v = ircm_transform(model, 0, *arguments, mark_reference=reference)
+    background_cdf = stats.t.cdf((3.0 - 0.5) / 2.0, reference.degrees_of_freedom)
+    np.testing.assert_allclose(v, [[background_cdf]], rtol=1e-12)
+    np.testing.assert_allclose(ircm_v, [[background_cdf]], rtol=1e-12)
+    np.testing.assert_allclose(u, [4.0 / 8.0], rtol=1e-12)
 
 
 def test_gaussian_log_kernel_subtracts_before_squaring():
