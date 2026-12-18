@@ -4095,6 +4095,10 @@ class ClusterlessDetector(_DetectorBase):
     ) -> pd.DataFrame:
         """Find the most likely sequence of states.
 
+        This is the joint state-and-position MAP path, which under-calls the
+        multi-bin (non-local) states: read state occupancy and durations from
+        ``acausal_state_probabilities`` instead.
+
         Parameters
         ----------
         spike_times : list of np.ndarray, len (n_electrodes,)
@@ -5073,6 +5077,10 @@ class SortedSpikesDetector(_DetectorBase):
         n_chunks: int = 1,
     ) -> pd.DataFrame:
         """Find the most likely sequence of states.
+
+        This is the joint state-and-position MAP path, which under-calls the
+        multi-bin (non-local) states: read state occupancy and durations from
+        ``acausal_state_probabilities`` instead.
 
         Parameters
         ----------
