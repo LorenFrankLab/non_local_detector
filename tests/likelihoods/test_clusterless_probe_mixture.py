@@ -3690,12 +3690,21 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
     device sums, without the padding slot's. The variance floor binds at 1
     with measured noise and at ``mark_reg_covar`` without. With inner
     validation, both electrodes' held-out spikes are scored in one batch,
-    and the validation log likelihoods match too."""
+    and the validation log likelihoods match too.
+
+    The rate maps are solved to the precision limit, with no gradient
+    tolerance. A map whose gradient falls just under ``GLM_GRADIENT_TOL``
+    can stop 1e-4 or more in log rate short of its optimum (here up to
+    2.8e-4 on an A100), so whether a step lands just under or just over
+    it, which float32 rounding decides, would move the map by more than
+    the padding does."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods import sorted_spikes_glm
 
     monkeypatch.setattr(
         cpm, "_spikes_on_accelerator", lambda batches: device_statistics
     )
+    monkeypatch.setattr(sorted_spikes_glm, "GLM_GRADIENT_TOL", 0.0)
     options = {
         "measured_noise": measured_noise,
         "covariance_rank": covariance_rank,
