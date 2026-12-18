@@ -1042,7 +1042,13 @@ def fit_clusterless_gmm_encoding_model(
     # position dimensions)
     joint_fits: list[tuple[int, np.ndarray, np.ndarray | None, int, int]] = []
     for electrode, (elect_feats, elect_times) in enumerate(
-        zip(spike_waveform_features, spike_times, strict=True)
+        tqdm(
+            zip(spike_waveform_features, spike_times, strict=True),
+            desc="Encoding spike positions (GMM)",
+            unit="electrode",
+            total=n_electrodes,
+            disable=disable_progress_bar,
+        )
     ):
         validate_spike_feature_pair(elect_times, elect_feats, electrode)
         mark_dimensions.append(elect_feats.shape[1])
