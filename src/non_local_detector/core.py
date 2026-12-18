@@ -1596,8 +1596,10 @@ def _filter_scan(
         # floor in ``step`` is the normalizer's, and holds only if no term was
         # lost to a narrower exponential.
         values = values.astype(jnp.result_type(values, carry[1]))
+        # A row with a NaN or +inf log likelihood, or whose log likelihoods
+        # are all -inf, has a non-finite shift and so a NaN normalizer: its
+        # block is rerun.
         shifts = values.max(axis=1)
-        shifts = jnp.where(jnp.isfinite(shifts), shifts, 0.0)
         (total, predicted, exact), outputs = jax.lax.scan(
             step, (*carry, jnp.ones((), bool)), (values, weights, shifts), unroll=unroll
         )
