@@ -631,53 +631,94 @@ def _two_sum(x: jax.Array, y: jax.Array) -> tuple[jax.Array, jax.Array]:
     return total, (x - (total - y_part)) + (y - y_part)
 
 
-def _in_binades(x: jax.Array, low: int, high: int) -> jax.Array:
-    """Whether ``2**low <= |x| < 2**high`` (False for NaN; ``high`` of 128 means finite)."""
-    magnitude = jnp.abs(x)
-    upper = np.float32(np.inf) if high >= 128 else np.float32(2.0**high)
-    return (magnitude >= np.float32(2.0**low)) & (magnitude < upper)
+_FLOAT32_SIGN = np.uint32(0x80000000)
+_FLOAT32_EXPONENT = np.uint32(0x7F800000)
+_FLOAT32_FRACTION = np.uint32(0x007FFFFF)
+_FLOAT32_ONE = np.uint32(0x3F800000)
 
 
-@jax.custom_jvp
-def _divide_correctly_rounded_float32(
-    numerator: jax.Array, denominator: jax.Array
+def _float32_significand_and_exponent(
+    x: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """``|x| = significand * 2**exponent``, ``significand`` in ``[1, 2)``, exactly.
+
+    For finite nonzero float32 ``x``, subnormal included. Taken on the bits,
+    so it holds where a CPU treats subnormal inputs to float arithmetic as
+    zero.
+
+    Returns
+    -------
+    significand : jax.Array
+        float32, in ``[1, 2)`` (meaningless for zero, infinities and NaN).
+    exponent : jax.Array
+        int32, in ``[-149, 127]``; -150 for zero, 128 for infinities and NaN.
+    """
+    bits = jax.lax.bitcast_convert_type(x, jnp.uint32)
+    biased = ((bits & _FLOAT32_EXPONENT) >> 23).astype(jnp.int32)
+    fraction = bits & _FLOAT32_FRACTION
+    # A subnormal's fraction shifted until its leading one is the implicit bit.
+    shift = jax.lax.clz(fraction) - np.uint32(8)
+    subnormal = biased == 0
+    fraction = jnp.where(subnormal, (fraction << shift) & _FLOAT32_FRACTION, fraction)
+    exponent = jnp.where(subnormal, -126 - shift.astype(jnp.int32), biased - 127)
+    significand = jax.lax.bitcast_convert_type(fraction | _FLOAT32_ONE, jnp.float32)
+    return significand, exponent
+
+
+def _refine_float32_quotient(
+    numerator: jax.Array, denominator: jax.Array, approximate: jax.Array
 ) -> jax.Array:
-    """``numerator / denominator`` rounded to nearest, in float32, on any platform.
+    """Round ``numerator / denominator`` to the nearest float32, from an approximation.
 
-    XLA compiles a float32 division for NVIDIA GPUs to ``div.full.f32``,
-    which is not correctly rounded: about 30% of quotients are off by up to 2
-    units in the last place, and ``x / x`` is not 1 for about 16% of ``x``
-    (``0.499 / 0.499`` gives ``1 - 2**-24``). This takes that quotient and
-    one Newton step, which leaves the correctly rounded quotient or a
-    neighbour of it, and then moves one unit toward the true quotient if
-    that passes the midpoint between them, decided by the exact sign of the
-    residual there (a quotient of two floats is never a midpoint).
+    For ``numerator`` and ``denominator`` in ``[1, 2)`` and ``approximate``
+    within a relative ``2**-7`` of their quotient (so at least ``2**16``
+    units in the last place; a GPU's division is within 2). One Newton step
+    from ``approximate`` leaves the correctly rounded quotient or a
+    neighbour of it; then one unit toward the true quotient if that passes
+    the midpoint between them, decided by the exact sign of the residual
+    there (a quotient of two floats is never a midpoint).
 
-    The residuals are sums of products of 12-bit halves (:func:`_split_float32`),
-    each exact, and ``numerator`` minus the leading product is exact (the
-    two are within a factor of two). The Newton step and the direction use
-    them summed plainly, to about ``2**-34 |numerator|``, far below the
-    residual at a midpoint, about ``2**-24 |numerator|``; the midpoint's
-    sign keeps every rounding error (:func:`_two_sum`), and the shift to
-    the midpoint is a power of two times the denominator. No step multiplies
-    inexactly, so the result is the same where XLA contracts a multiply and
-    an add into an FMA, which it does on CPU.
+    Error bounds, with the quotient ``q`` in ``(1/2, 2)``; the gap between
+    float32 values on either side of ``q`` is at least ``2**-25 q``:
 
-    Elsewhere it is the plain quotient: unless ``2**-60 <= |numerator| <
-    2**126``, ``2**-100 <= |denominator|`` (finite) and ``2**-100 <=
-    |quotient| < 2**126`` (so NaN, infinite and zero inputs and quotients
-    too). Within those bounds no low part, product or rounding error is
-    subnormal, which CPUs flush to zero, and nothing overflows. The
-    derivative is that of the plain quotient.
+    - Residuals ``numerator - x * denominator`` are summed from the products
+      of 12-bit halves (:func:`_split_float32`), each exact. Every term is a
+      multiple of ``2**-49`` and below 4 in magnitude, so nothing is
+      subnormal (flushed to zero on CPU) and nothing overflows.
+    - Newton step: each partial sum of the residual of ``approximate`` is
+      below the residual plus ``2**-8``, so summed plainly it is off by at
+      most ``2**-22`` of the residual plus ``2**-30``. Divided by the
+      denominator (a GPU's division is within ``2**-22`` relative) and added,
+      the step lands within ``2**-20.4 |approximate - q| + 2**-30`` of ``q``
+      before rounding: for the largest tolerated error, ``2**-7 q``, within
+      ``2**-27 q``, under half the gap on either side. So the rounded step is
+      within one gap of ``q``.
+    - The direction toward ``q`` is the sign of the plainly summed residual
+      there. It can be wrong only where ``q`` is within about ``2**-30`` of
+      the step, which is then the correctly rounded quotient, and the
+      midpoint test, on the wrong side, keeps it.
+    - The midpoint's residual is ``numerator`` minus the four products minus
+      half the gap times the denominator (a power of two times it, exact).
+      ``numerator`` minus the leading product is exact (Sterbenz: they are
+      within a factor of two). The rest are added with TwoSum
+      (:func:`_two_sum`), which is exact; its rounding errors are multiples
+      of ``2**-49`` below ``2**-32``, so their plain sum is exact too, and
+      the final sum's sign is the exact residual's.
+
+    No product is inexact, so the result is the same where XLA contracts a
+    multiply and an add into an FMA (it does on CPU).
 
     Parameters
     ----------
     numerator, denominator : jax.Array
-        float32 arrays of the same shape.
+        float32, in ``[1, 2)``, of the same shape.
+    approximate : jax.Array
+        float32, positive, approximately ``numerator / denominator``.
 
     Returns
     -------
     quotient : jax.Array
+        float32, in ``[1/2, 2]``.
     """
     d_hi, d_lo = _split_float32(denominator)
 
@@ -692,18 +733,12 @@ def _divide_correctly_rounded_float32(
             total = total - term
         return total
 
-    plain = numerator / denominator
-    quotient = plain + residual(plain) / denominator
-    # The true quotient is above ``quotient`` when the residual has the
-    # denominator's sign; the neighbour that way is one unit in the last
-    # place away, on the bits (away from zero when that is up for a
-    # positive quotient or down for a negative one).
-    above = (residual(quotient) > 0) == (denominator > 0)
-    away_from_zero = above == (quotient > 0)
+    quotient = approximate + residual(approximate) / denominator
+    # The neighbour toward the true quotient, on the bits.
+    above = residual(quotient) > 0
+    bits = jax.lax.bitcast_convert_type(quotient, jnp.uint32)
     neighbour = jax.lax.bitcast_convert_type(
-        jax.lax.bitcast_convert_type(quotient, jnp.int32)
-        + jnp.where(away_from_zero, 1, -1).astype(jnp.int32),
-        jnp.float32,
+        jnp.where(above, bits + np.uint32(1), bits - np.uint32(1)), jnp.float32
     )
     half_gap = (neighbour - quotient) * np.float32(0.5)
     leading, *rest = products(quotient)
@@ -714,17 +749,80 @@ def _divide_correctly_rounded_float32(
         error = error + term_error
     at_midpoint = total + error
     # Past the midpoint, the true quotient is still on the neighbour's side.
-    past_midpoint = (at_midpoint != 0) & (
-        ((at_midpoint > 0) == (denominator > 0)) == above
-    )
-    rounded = jnp.where(past_midpoint, neighbour, quotient)
+    past_midpoint = jnp.where(above, at_midpoint > 0, at_midpoint < 0)
+    return jnp.where(past_midpoint, neighbour, quotient)
 
-    in_range = (
-        _in_binades(numerator, -60, 126)
-        & _in_binades(denominator, -100, 128)
-        & _in_binades(plain, -100, 126)
+
+@jax.custom_jvp
+def _divide_correctly_rounded_float32(
+    numerator: jax.Array, denominator: jax.Array
+) -> jax.Array:
+    """``numerator / denominator`` rounded to nearest, in float32, on any platform.
+
+    XLA compiles a float32 division for NVIDIA GPUs to ``div.full.f32``,
+    which is not correctly rounded: about 30% of quotients are off by up to 2
+    units in the last place, and ``x / x`` is not 1 for about 16% of ``x``
+    (``0.499 / 0.499`` gives ``1 - 2**-24``). This scales each operand by a
+    power of two into ``[1, 2)`` (on the bits, exactly, subnormals included),
+    divides those, corrects the quotient (:func:`_refine_float32_quotient`),
+    and puts the exponents back on the bits. A power of two commutes with
+    rounding wherever the result is a normal number, so that is the float32
+    nearest ``numerator / denominator``; where the rounded quotient is past
+    the largest float32 it is an infinity, as the true quotient rounds to.
+
+    The plain quotient is returned only where an operand is zero, infinite
+    or NaN, or where the correctly rounded quotient is below the smallest
+    normal float32 (subnormal or zero, which a CPU flushes). That test is on
+    the correctly rounded quotient, not on an approximate one. The
+    derivative is that of the plain quotient.
+
+    Parameters
+    ----------
+    numerator, denominator : jax.Array
+        float32 arrays of the same shape.
+
+    Returns
+    -------
+    quotient : jax.Array
+    """
+    plain = numerator / denominator
+    numerator_bits = jax.lax.bitcast_convert_type(numerator, jnp.uint32)
+    denominator_bits = jax.lax.bitcast_convert_type(denominator, jnp.uint32)
+    numerator_significand, numerator_exponent = _float32_significand_and_exponent(
+        numerator
     )
-    return jnp.where(in_range, rounded, plain)
+    denominator_significand, denominator_exponent = _float32_significand_and_exponent(
+        denominator
+    )
+    scaled = _refine_float32_quotient(
+        numerator_significand,
+        denominator_significand,
+        numerator_significand / denominator_significand,
+    )
+    scaled_bits = jax.lax.bitcast_convert_type(scaled, jnp.uint32)
+    exponent = (
+        ((scaled_bits >> 23).astype(jnp.int32) - 127)
+        + numerator_exponent
+        - denominator_exponent
+    )
+    magnitude = jnp.where(
+        exponent > 127,
+        _FLOAT32_EXPONENT,
+        ((exponent + 127).astype(jnp.uint32) << 23) | (scaled_bits & _FLOAT32_FRACTION),
+    )
+    sign = (numerator_bits ^ denominator_bits) & _FLOAT32_SIGN
+    quotient = jax.lax.bitcast_convert_type(sign | magnitude, jnp.float32)
+    # Zero, infinities and NaN told apart by the exponents, not by testing
+    # the bits against zero, which XLA on CPU compiles to a float comparison
+    # that takes a subnormal for zero.
+    corrected = (
+        (numerator_exponent > -150)
+        & (numerator_exponent < 128)
+        & (denominator_exponent > -150)
+        & (denominator_exponent < 128)
+        & (exponent >= -126)
+    )
+    return jnp.where(corrected, quotient, plain)
 
 
 @_divide_correctly_rounded_float32.defjvp

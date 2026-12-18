@@ -2,10 +2,11 @@
 
 XLA compiles a float32 division for NVIDIA GPUs to an approximate
 instruction, off by up to 2 units in the last place, so
-``core._divide_correctly_rounded_float32`` corrects the quotient with exact
-residuals. These tests run on the default backend: on a CPU they check the
-correction itself (where XLA contracts multiplies and adds into FMAs), on a
-GPU also against the approximate division it replaces.
+``core._divide_correctly_rounded_float32`` scales the operands into
+``[1, 2)`` and corrects their quotient with exact residuals. These tests run
+on the default backend: on a CPU, whose division is already correctly
+rounded, they check the scaling, subnormal operands and the special values;
+on a GPU also the correction of the approximate division.
 """
 
 import jax
@@ -20,12 +21,37 @@ _dispatched = jax.jit(core._divide_rounded)
 _plain = jax.jit(lambda a, b: a / b)
 
 N_PAIRS = 200_000
+SMALLEST_NORMAL = np.finfo(np.float32).tiny
 
 
 def _rounded_quotient(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     """The float32 nearest ``a / b``: a float64 quotient rounds to it, as
     float64 has more than twice float32's significand bits plus two."""
-    return (a.astype(np.float64) / b.astype(np.float64)).astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+        return (a.astype(np.float64) / b.astype(np.float64)).astype(np.float32)
+
+
+def _assert_correctly_rounded(a: np.ndarray, b: np.ndarray) -> None:
+    """The correctly rounded quotient where both operands are finite and
+    nonzero and it is normal or infinite; the plain quotient elsewhere. The
+    dispatcher gives the correction off the CPU and the plain quotient on it."""
+    rounded = _rounded_quotient(a, b)
+    applies = (
+        np.isfinite(a)
+        & np.isfinite(b)
+        & (a != 0)
+        & (b != 0)
+        & (np.abs(rounded) >= SMALLEST_NORMAL)
+    )
+    corrected = np.asarray(_corrected(a, b))
+    plain = np.asarray(_plain(a, b))
+
+    np.testing.assert_array_equal(corrected[applies], rounded[applies])
+    np.testing.assert_array_equal(corrected[~applies], plain[~applies])
+    np.testing.assert_array_equal(
+        np.asarray(_dispatched(a, b)),
+        plain if jax.default_backend() == "cpu" else corrected,
+    )
 
 
 def _signed_log_uniform(rng, low, high, n):
@@ -34,46 +60,48 @@ def _signed_log_uniform(rng, low, high, n):
     return (sign * rng.uniform(1, 2, n) * 2.0**exponent).astype(np.float32)
 
 
+def _finite_bits(rng, n):
+    """Random float32 bit patterns, finite (subnormals and zeros included)."""
+    x = rng.integers(0, 2**32, n, dtype=np.uint64).astype(np.uint32).view(np.float32)
+    return x[np.isfinite(x)]
+
+
 def _pairs(kind: str) -> tuple[np.ndarray, np.ndarray]:
-    rng = np.random.default_rng(
-        ["uniform", "log_uniform", "equal", "midpoint"].index(kind)
-    )
+    rng = np.random.default_rng(100 + PAIR_KINDS.index(kind))
     if kind == "uniform":
         return (
             rng.uniform(0, 1, N_PAIRS).astype(np.float32),
             rng.uniform(0, 1, N_PAIRS).astype(np.float32),
         )
-    if kind == "log_uniform":
-        # Numerator, denominator and quotient within the corrected range.
-        return (
-            _signed_log_uniform(rng, -40, 40, N_PAIRS),
-            _signed_log_uniform(rng, -40, 40, N_PAIRS),
-        )
+    if kind == "bits":
+        a, b = _finite_bits(rng, N_PAIRS), _finite_bits(rng, N_PAIRS)
+        n = min(a.size, b.size)
+        return a[:n], b[:n]
     if kind == "equal":
-        a = rng.uniform(0, 1, N_PAIRS).astype(np.float32)
+        a = _finite_bits(rng, N_PAIRS)
         return a, a
-    # A numerator that rounds the product of a midpoint between two floats
-    # and the denominator: the quotient is within a few units of 2**-48 of
-    # the midpoint, where an approximate quotient rounds either way.
-    quotient = _signed_log_uniform(rng, -20, 20, N_PAIRS)
-    midpoint = quotient.astype(np.float64) + np.spacing(np.abs(quotient)) / 2
-    b = _signed_log_uniform(rng, -20, 20, N_PAIRS)
-    return (midpoint * b).astype(np.float32), b
+    # Small: numerators and denominators from the subnormals to 2**-60, or
+    # one of them moderate.
+    a = _signed_log_uniform(rng, -149, -60, N_PAIRS)
+    b = _signed_log_uniform(rng, -149, -60, N_PAIRS)
+    moderate = _signed_log_uniform(rng, -20, 20, N_PAIRS)
+    which = rng.integers(0, 3, N_PAIRS)
+    return np.where(which == 1, moderate, a), np.where(which == 2, moderate, b)
 
 
-@pytest.mark.parametrize("kind", ["uniform", "log_uniform", "equal", "midpoint"])
+PAIR_KINDS = ["uniform", "bits", "equal", "small"]
+
+
+@pytest.mark.parametrize("kind", PAIR_KINDS)
 def test_quotients_are_correctly_rounded(kind):
-    a, b = _pairs(kind)
-
-    np.testing.assert_array_equal(np.asarray(_corrected(a, b)), _rounded_quotient(a, b))
-    np.testing.assert_array_equal(
-        np.asarray(_dispatched(a, b)), _rounded_quotient(a, b)
-    )
+    _assert_correctly_rounded(*_pairs(kind))
 
 
 def test_a_value_over_itself_is_one():
     """``0.499 / 0.499`` is ``1 - 2**-24`` with a GPU's approximate division."""
-    a = np.float32([0.499, 0.60663575, 0.9350724, 0.81585354, 3e-10, 7e20])
+    a = np.float32(
+        [0.499, 0.60663575, 0.9350724, 0.81585354, 3e-10, 7e20, 1e-33, 1e-40, 3e38]
+    )
 
     np.testing.assert_array_equal(np.asarray(_corrected(a, a)), 1.0)
 
@@ -85,51 +113,58 @@ EDGE_VALUES = np.float32(
         np.inf,
         -np.inf,
         np.nan,
-        1e-45,  # subnormal
+        2.0**-149,  # smallest subnormal
         1e-39,  # subnormal
+        2.0**-127,  # subnormal
+        2.0**-126,  # smallest normal
         2.0**-100,
         2.0**-61,
-        2.0**-60,
         1e-20,
         0.499,
         1.0,
         3.0,
         2.0**100,
         2.0**126,
+        2.0**127,
         np.finfo(np.float32).max,
     ]
 )
 
 
-def test_outside_its_range_it_is_the_plain_quotient():
-    """Every pair of zeros, infinities, NaN, subnormal, tiny and huge values,
-    either sign: inside the range the correctly rounded quotient, outside it
-    the platform's own (NaN where that is NaN)."""
+def test_every_pair_of_edge_values():
+    """Zeros, infinities, NaN, subnormal, tiny and huge values, either sign:
+    the correctly rounded quotient where it is normal or infinite, else the
+    platform's own (NaN where that is NaN)."""
     values = np.concatenate([EDGE_VALUES, -EDGE_VALUES])
     a, b = (x.ravel() for x in np.meshgrid(values, values))
-    with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-        quotient = np.abs(a.astype(np.float64) / b.astype(np.float64))
-        expected = _rounded_quotient(a, b)
-    in_range = (
-        (np.abs(a) >= 2.0**-60)
-        & (np.abs(a) < 2.0**126)
-        & (np.abs(b) >= 2.0**-100)
-        & np.isfinite(b)
-        & (quotient >= 2.0**-100)
-        & (quotient < 2.0**126)
-    )
 
-    corrected = np.asarray(_corrected(a, b))
+    _assert_correctly_rounded(a, b)
 
-    np.testing.assert_array_equal(corrected[in_range], expected[in_range])
-    np.testing.assert_array_equal(
-        corrected[~in_range], np.asarray(_plain(a, b))[~in_range]
-    )
+
+@pytest.mark.skipif(
+    jax.default_backend() == "cpu",
+    reason="a CPU divides plainly, its float32 division correctly rounded",
+)
+def test_small_operands_are_divided_correctly_rounded_on_gpu():
+    """Off the CPU, ``_divide_rounded`` corrects quotients of numerators and
+    denominators down to the subnormals, where the quotient is normal."""
+    rng = np.random.default_rng(7)
+    a = _signed_log_uniform(rng, -149, -60, N_PAIRS)
+    b = _signed_log_uniform(rng, -149, -60, N_PAIRS)
+    unit = _signed_log_uniform(rng, -1, 1, N_PAIRS)
+    for numerator, denominator in ((a, b), (unit, b), (a, unit)):
+        rounded = _rounded_quotient(numerator, denominator)
+        normal = np.isfinite(rounded) & (np.abs(rounded) >= SMALLEST_NORMAL)
+        assert normal.sum() > N_PAIRS // 4
+        np.testing.assert_array_equal(
+            np.asarray(_dispatched(numerator, denominator))[normal], rounded[normal]
+        )
 
 
 def test_float64_is_divided_plainly(x64):
-    a, b = _pairs("log_uniform")
-    a, b = a.astype(np.float64) * (1 + 1e-12), b.astype(np.float64)
+    rng = np.random.default_rng(3)
+    a = _signed_log_uniform(rng, -40, 40, N_PAIRS).astype(np.float64) * (1 + 1e-12)
+    b = _signed_log_uniform(rng, -40, 40, N_PAIRS).astype(np.float64)
 
     quotient = core._divide_rounded(jnp.asarray(a), jnp.asarray(b))
 

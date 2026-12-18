@@ -295,6 +295,46 @@ def test_checkpointed_dense_transition_keeps_its_small_terms(
         )
 
 
+TINY_TIME = 8_192
+
+
+def test_states_with_tiny_predictions_keep_their_later_mass():
+    """States predicted at ``2**-125`` to ``2**-100`` that end with real mass.
+
+    Two states start at 0.499 and 0.501 and eight at tiny priors; none ever
+    switches, and the likelihoods are flat but for the last time bin, which
+    favours each tiny state by the inverse of its prior. Every state's
+    smoothed probability is then its posterior, a ninth, at every time bin,
+    while the smoother divides it by a tiny prediction at every earlier
+    time bin. On an A100 the smoother before the ratio was correctly
+    rounded drifted by more than ``ATOL`` here.
+    """
+    tiny = 2.0 ** np.linspace(-125, -100, 8)
+    prior = np.concatenate([[0.499, 0.501], tiny]).astype(np.float32)
+    log_likelihoods = np.zeros((TINY_TIME, prior.size), np.float32)
+    log_likelihoods[-1, 2:] = -np.log(tiny)
+    transition = jnp.eye(prior.size, dtype=jnp.float32)
+
+    (_, _), (filtered, predicted) = jax.jit(core.filter)(
+        jnp.asarray(prior), transition, jnp.asarray(log_likelihoods)
+    )
+    smoothed = jax.jit(
+        lambda filtered, predicted: core.smoother(
+            transition, filtered, predicted_probs=predicted
+        )
+    )(filtered, predicted)
+
+    assert np.asarray(predicted)[:-1, 2:].max() <= 2.0**-100
+    posterior = prior.astype(np.float64) * np.exp(log_likelihoods[-1])
+    posterior /= posterior.sum()
+    np.testing.assert_allclose(
+        np.asarray(smoothed, np.float64),
+        np.broadcast_to(posterior, smoothed.shape),
+        rtol=0,
+        atol=ATOL,
+    )
+
+
 RECOMPUTE_TIME = 4_096
 
 
