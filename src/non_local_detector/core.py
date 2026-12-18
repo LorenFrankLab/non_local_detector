@@ -2896,7 +2896,7 @@ def _check_smoother_rows(
 
     Parameters
     ----------
-    filtered_probs : array_like, shape (n_rows, n_state_bins)
+    filtered_probs : array, shape (n_rows, n_state_bins)
         Filtered distribution of each row.
     initial : array_like, shape (n_state_bins,), or None
         Smoothed row after the last row, up to scale: nonnegative and finite
@@ -2906,11 +2906,11 @@ def _check_smoother_rows(
     n_time : int or None
         Rows in the whole recording; None for ``n_rows``. A traced value is
         not checked against ``ind``.
-    predicted_probs : array_like, shape (n_rows, n_state_bins)
+    predicted_probs : array, shape (n_rows, n_state_bins)
         The filter's predicted row of each row: of ``filtered_probs``'
         floating dtype, nonnegative and finite, and nonzero wherever the
         filtered row is (the filter's own rows always are).
-    predicted_probs_next : array_like, shape (n_state_bins,)
+    predicted_probs_next : array, shape (n_state_bins,)
         The filter's prediction of the row after the last: of
         ``filtered_probs``' floating dtype, nonnegative and finite.
 
@@ -2976,17 +2976,83 @@ def _check_smoother_rows(
                 "row of filtered_probs, e.g. np.arange(start, stop), and the "
                 "recording's length as n_time.",
             )
-    for name, prediction, prediction_shape in (
-        ("predicted_probs", predicted_probs, (n_rows, n_bins)),
-        ("predicted_probs_next", predicted_probs_next, (n_bins,)),
-    ):
-        _check_shape(name, prediction, prediction_shape, shape_hint)
-        _check_prediction(name, np.asarray(prediction), np.asarray(filtered_probs))
+    dtype = filtered_probs.dtype
+    _check_shape("predicted_probs", predicted_probs, (n_rows, n_bins), shape_hint)
+    _check_prediction("predicted_probs", predicted_probs, dtype, filtered_probs)
+    _check_shape("predicted_probs_next", predicted_probs_next, (n_bins,), shape_hint)
+    _check_prediction("predicted_probs_next", predicted_probs_next, dtype)
     return n_rows, n_bins
 
 
+@jax.jit
+def _predicted_rows_summary(
+    predicted_probs: jax.Array, filtered_probs: jax.Array
+) -> tuple[jax.Array, ...]:
+    """Scalars the checks of the predicted rows read, from one fused device pass.
+
+    Reductions instead of host copies: the rows are posterior-sized, and a
+    device array caches its host copy for its lifetime.
+
+    Returns
+    -------
+    all_finite : bool
+    minimum : scalar
+        The smallest entry, first found (row-major) at ``minimum_row``,
+        ``minimum_bin``.
+    minimum_row, minimum_bin : int
+    lost : bool
+        Whether a predicted entry is zero where its filtered entry is
+        positive, first at ``lost_row``, ``lost_bin``.
+    lost_row, lost_bin : int
+    """
+    row_minimum = predicted_probs.min(axis=1)
+    minimum_row = jnp.argmin(row_minimum)
+    lost_rows = ((predicted_probs == 0) & (filtered_probs > 0)).any(axis=1)
+    lost_row = jnp.argmax(lost_rows)
+    return (
+        jnp.isfinite(predicted_probs).all(),
+        row_minimum[minimum_row],
+        minimum_row,
+        jnp.argmin(predicted_probs[minimum_row]),
+        lost_rows.any(),
+        lost_row,
+        jnp.argmax((predicted_probs[lost_row] == 0) & (filtered_probs[lost_row] > 0)),
+    )
+
+
+def _predicted_rows_fault(
+    predicted_probs: ConcreteArray, filtered_probs: ConcreteArray
+) -> str | None:
+    """Describe the first fault of the predicted rows, or return None.
+
+    A non-finite or negative entry, or a zero where the filtered row is
+    positive: a row's filtered distribution is its prediction times the
+    likelihood, normalized, so a bin its prediction gives zero has zero
+    filtered probability, and a predicted row that is zero where its
+    filtered row is not is misaligned or was zeroed.
+    """
+    all_finite, minimum, minimum_row, minimum_bin, lost, lost_row, lost_bin = (
+        jax.device_get(_predicted_rows_summary(predicted_probs, filtered_probs))
+    )
+    if not all_finite:
+        return "non-finite entries (nan or inf)"
+    if minimum < 0:
+        return (
+            f"minimum entry {minimum:.6g} at row {minimum_row}, state bin {minimum_bin}"
+        )
+    if lost:
+        return (
+            f"zero at row {lost_row}, state bin {lost_bin}, where "
+            "filtered_probs is positive"
+        )
+    return None
+
+
 def _check_prediction(
-    name: str, prediction: np.ndarray, filtered_probs: np.ndarray
+    name: str,
+    prediction: ConcreteArray,
+    dtype: np.dtype[Any],
+    filtered_probs: ConcreteArray | None = None,
 ) -> None:
     """Raise unless ``prediction`` could be the filter's prediction.
 
@@ -2994,51 +3060,40 @@ def _check_prediction(
     ----------
     name : str
         Argument name for the message.
-    prediction : np.ndarray, shape (n_rows, n_state_bins) or (n_state_bins,)
+    prediction : array, shape (n_rows, n_state_bins) or (n_state_bins,)
         The filter's predicted rows, or its prediction of the row after the
         last.
-    filtered_probs : np.ndarray, shape (n_rows, n_state_bins)
-        The filtered rows. A row's filtered distribution is its prediction
-        times the likelihood, normalized, so a bin a row's prediction gives
-        zero has zero filtered probability; a predicted row that is zero
-        where its filtered row is not is misaligned or was zeroed.
+    dtype : np.dtype
+        The dtype of the filtered rows, which the filter's predictions take.
+    filtered_probs : array, shape (n_rows, n_state_bins), optional
+        The filtered rows, given with the predicted rows: those are checked
+        on the device (:func:`_predicted_rows_fault`), and must also be
+        nonzero wherever the filtered row is positive. Without it,
+        ``prediction`` is the small next prediction, checked on the host.
 
     Raises
     ------
     ValidationError
-        If ``prediction`` is not floating or not of ``filtered_probs``'
-        dtype, has a negative or non-finite entry, or (rows of the same
-        shape as ``filtered_probs``) is zero where the filtered row is
-        positive.
+        If ``prediction`` is not floating or not of ``dtype``, has a
+        negative or non-finite entry, or (with ``filtered_probs``) is zero
+        where the filtered row is positive.
     """
     msg = f"{name} must be the filter's prediction"
-    if prediction.dtype.kind != "f" or prediction.dtype != filtered_probs.dtype:
+    if prediction.dtype.kind != "f" or prediction.dtype != dtype:
         # A wider prediction would silently widen the posterior and the scan.
         raise ValidationError(
             msg,
-            expected=f"dtype {filtered_probs.dtype}, the dtype of filtered_probs",
+            expected=f"dtype {dtype}, the dtype of filtered_probs",
             got=f"dtype {prediction.dtype}",
             hint="The filter returns its predictions in the dtype of its "
             "filtered rows: pass both as filter(...) returned them, without "
             "casting either.",
         )
-    got = _bad_entries(
-        prediction,
-        prediction.sum(axis=-1),
-        lambda where: (
-            f"row {where[0]}, state bin {where[1]}"
-            if len(where) == 2
-            else f"state bin {where[0]}"
-        ),
-    )
-    if got is None and prediction.shape == filtered_probs.shape:
-        lost = (prediction == 0) & (filtered_probs > 0)
-        if lost.any():
-            row, state_bin = np.argwhere(lost)[0]
-            got = (
-                f"zero at row {row}, state bin {state_bin}, where "
-                "filtered_probs is positive"
-            )
+    if filtered_probs is None:
+        values = np.asarray(prediction)
+        got = _bad_entries(values, values.sum(), lambda where: f"state bin {where[0]}")
+    else:
+        got = _predicted_rows_fault(prediction, filtered_probs)
     if got is not None:
         raise ValidationError(
             msg,
