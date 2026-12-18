@@ -866,14 +866,38 @@ def _zero_weight_padded(
     """
     sample_weight = np.asarray(sample_weight)
     n_samples = sample_weight.shape[0]
-    padding = padded_sample_count(max(n_samples, min_padded_samples)) - n_samples
-    rows = np.concatenate([np.arange(n_samples), np.zeros(padding, dtype=int)])
+    n_padded = padded_sample_count(max(n_samples, min_padded_samples))
+    padding = n_padded - n_samples
     return (
         jnp.asarray(
             np.concatenate([sample_weight, np.zeros(padding, sample_weight.dtype)])
         ),
-        *(jnp.asarray(np.asarray(array)[rows]) for array in arrays),
+        *(_first_row_padded(array, n_padded) for array in arrays),
     )
+
+
+def _first_row_padded(array: Array | np.ndarray, n_padded: int) -> Array:
+    """``array``'s rows and copies of its first row up to ``n_padded``, uploaded.
+
+    The rows ``_zero_weight_padded`` gives each array; padded on the host.
+
+    Parameters
+    ----------
+    array : Array | np.ndarray, shape (n_samples, ...)
+        Rows to pad.
+    n_padded : int
+        Row count after padding, at least ``n_samples``.
+
+    Returns
+    -------
+    padded : Array, shape (n_padded, ...)
+    """
+    array = np.asarray(array)
+    n_samples = array.shape[0]
+    rows = np.concatenate(
+        [np.arange(n_samples), np.zeros(n_padded - n_samples, dtype=int)]
+    )
+    return jnp.asarray(array[rows])
 
 
 def _effective_weight_mask(
@@ -1397,8 +1421,7 @@ class GaussianMixtureModel:
         init_keys = jax.random.split(key, self.n_init)
 
         sw = None
-        X_em: Array | np.ndarray = X
-        sw_em = None
+        sw_em: Array | None = None
         if keep is not None:  # sample_weight was given
             weights = np.asarray(host_weights, dtype=np.float64)
             if not keep.all():
@@ -1417,6 +1440,8 @@ class GaussianMixtureModel:
             )
         else:
             X_em = jnp.asarray(X)
+        # Uploaded once: the initial estimates and EM all run on these.
+        em_inputs = (sw_em, X_em)
 
         # Reset all fitted attributes so a refit cannot silently retain the
         # previous fit's parameters. If every init returns final_lb == -inf/NaN,
@@ -1435,11 +1460,7 @@ class GaussianMixtureModel:
         n_invalid = 0
         for i in range(self.n_init):
             params = self._initialize_parameters(
-                X,
-                init_keys[i],
-                sample_weight=sw,
-                init_index=i,
-                min_padded_samples=min_padded_samples,
+                X, init_keys[i], sample_weight=sw, init_index=i, em_inputs=em_inputs
             )
             (
                 final_w,
@@ -1622,9 +1643,9 @@ class GaussianMixtureModel:
         init_index: int = 0,
         *,
         sample_weight: Array | np.ndarray | None = None,
-    ) -> Array:
+    ) -> np.ndarray:
         """
-        One-hot responsibilities from sklearn KMeans.
+        One-hot responsibilities from sklearn KMeans, on the host.
 
         Parameters
         ----------
@@ -1640,7 +1661,8 @@ class GaussianMixtureModel:
 
         Returns
         -------
-        resp : Array, shape (n_samples, n_components)
+        resp : np.ndarray, shape (n_samples, n_components)
+            In ``X``'s dtype.
 
         Notes
         -----
@@ -1695,7 +1717,7 @@ class GaussianMixtureModel:
         labels = km.labels_
         resp_np = np.zeros((n_samples, self.n_components), dtype=X_np.dtype)
         resp_np[np.arange(n_samples), labels] = 1.0
-        return jnp.asarray(resp_np, dtype=X.dtype)
+        return resp_np
 
     def _initialize_parameters(
         self,
@@ -1703,7 +1725,7 @@ class GaussianMixtureModel:
         key: jax.Array,
         sample_weight: Array | np.ndarray | None = None,
         init_index: int = 0,
-        min_padded_samples: int = 0,
+        em_inputs: tuple[Array | None, Array] | None = None,
     ) -> Params:
         """
         Construct initial (weights, means, covariances).
@@ -1729,8 +1751,13 @@ class GaussianMixtureModel:
             Index of the current restart within ``n_init``; forwarded to
             ``_initialize_kmeans_resp`` so restarts beyond the first get
             distinct KMeans seeds.
-        min_padded_samples : int, default=0
-            Minimum padded row count of a weighted estimate (see ``fit``).
+        em_inputs : tuple(Array | None, Array), optional
+            ``(sample_weight, X)`` on the device as EM receives them: a
+            weighted fit's rows padded by ``_zero_weight_padded``, and
+            ``(None, X)`` unweighted. The estimate runs on them, with the
+            responsibilities padded on the host the same way, so ``fit``
+            uploads the samples once. By default they are made from
+            ``sample_weight`` and ``X`` with the default padding.
 
         Returns
         -------
@@ -1745,6 +1772,7 @@ class GaussianMixtureModel:
         if supplied is not None:
             return supplied
 
+        resp: Array | np.ndarray
         if self.init_params == "kmeans":
             resp = self._initialize_kmeans_resp(
                 X, key, init_index, sample_weight=sample_weight
@@ -1755,14 +1783,19 @@ class GaussianMixtureModel:
             msg = f"Unknown init_params: {self.init_params}"  # type: ignore[unreachable]  # runtime guard for a Literal-typed field
             raise ValueError(msg)
 
-        if sample_weight is not None:
+        if em_inputs is None:
+            em_inputs = (
+                (None, jnp.asarray(X))
+                if sample_weight is None
+                else cast(tuple[Array, Array], _zero_weight_padded(sample_weight, X))
+            )
+        em_sample_weight, em_X = em_inputs
+        if em_sample_weight is not None:
             # Responsibilities come from the kept rows; padding them only shares
             # the compiled estimate between refits (see _zero_weight_padded).
-            sample_weight, X, resp = _zero_weight_padded(
-                sample_weight, X, resp, min_padded_samples=min_padded_samples
-            )
+            resp = _first_row_padded(resp, em_X.shape[0])
         nk, means_est, cov_est = _estimate_gaussian_parameters(
-            X, resp, self.reg_covar, self.covariance_type, sample_weight
+            em_X, resp, self.reg_covar, self.covariance_type, em_sample_weight
         )
         weights_est = nk / jnp.sum(nk)
 
