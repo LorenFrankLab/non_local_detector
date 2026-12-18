@@ -658,65 +658,71 @@ def _ratio_exponent(numerator: jax.Array, denominator: jax.Array) -> jax.Array:
 # compile more slowly without further gain.
 _HMM_SCAN_UNROLL = 8
 
+# Rows per block of the filter scan. One row the shifted step cannot condition
+# makes its whole block run again, and the scan's temporaries are a few blocks
+# of rows: smaller blocks cost less of both, larger ones run fewer outer trips.
+_FILTER_BLOCK_ROWS = 256
 
-def _scan_rows(
-    step: Callable[[Any, Any], tuple[Any, Any]],
-    init: Any,
-    xs: Any,
-    *,
-    reverse: bool = False,
-) -> tuple[Any, Any]:
-    """``lax.scan`` over rows, unrolled, without a copy for the leftover rows.
 
-    ``jax.lax.scan(step, init, xs, reverse=reverse, unroll=_HMM_SCAN_UNROLL)``
-    runs the rows left over after its last full trip outside the loop and
-    concatenates their outputs onto the stacked outputs: a copy of every
-    per-row output whenever the row count is not a multiple of the unroll.
-    Here the outputs are allocated at their full length and every trip is
-    written into them. The leftover rows are the first to run, not the last,
-    so that XLA writes them as it allocates the outputs (one ``pad``) instead
-    of copying the loop's result to update it.
+def _scan_length(xs: Any) -> int:
+    """Shared leading length of the scanned inputs, refused if they disagree.
 
-    The steps run in row order (reversed with ``reverse``), as in
-    ``lax.scan``; floating-point results can differ from it in the last
-    place, as they do between unrolls, because the step is compiled in a
-    different program.
+    As ``lax.scan`` refuses them: the row helpers slice their inputs with
+    ``dynamic_slice``, which clamps a slice past the end of a shorter input
+    and would silently reuse its last rows.
+
+    Parameters
+    ----------
+    xs : pytree of arrays, each with a leading (n_rows,) axis
+        Per-row inputs; ``None`` leaves are ignored.
+
+    Returns
+    -------
+    n_rows : int
+        The leading length of every leaf.
+
+    Raises
+    ------
+    ValueError
+        If the leaves' leading lengths differ.
+    """
+    lengths = {x.shape[0] for x in jax.tree.leaves(xs)}
+    if len(lengths) != 1:
+        msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
+        raise ValueError(msg)
+    (n_rows,) = lengths
+    return int(n_rows)
+
+
+def _settled_carry(
+    step: Callable[[Any, Any], tuple[Any, Any]], init: Any, xs: Any
+) -> Any:
+    """``init`` cast to the carry types ``step`` returns when given them.
+
+    A carry leaf can take its dtype from another leaf of the incoming carry
+    (the filter's evidence follows its predicted row), so one cast can
+    change what the step returns. Each pass promotes a leaf or ends; a
+    leaf's dtype only widens, so a few passes per leaf settle it. A leaf
+    already of its type, weak or not, is kept as given, as ``lax.scan``
+    keeps it (a weakly typed carry leaf promotes differently); one that is
+    promoted is cast from ``init``, so it is rounded only to its final dtype.
 
     Parameters
     ----------
     step : callable
         ``step(carry, row) -> (carry, output)``, as for ``lax.scan``.
     init : pytree
-        Initial carry. Its leaves take the dtypes of the carry ``step``
-        returns, so a Python scalar may start a carried array total.
+        Initial carry.
     xs : pytree of arrays, each with a leading (n_rows,) axis
-        Per-row inputs; ``None`` leaves are passed through.
-    reverse : bool, optional
-        Run from the last row to the first.
+        Per-row inputs; only their trailing shapes and dtypes are read, so
+        there may be no rows.
 
     Returns
     -------
     carry : pytree
-        The carry after the last step.
-    outputs : pytree of arrays, each with a leading (n_rows,) axis
-        The per-row outputs, in row order.
+        ``init``, with each leaf of the type ``step`` returns for it.
     """
-    unroll = _HMM_SCAN_UNROLL
-    lengths = {x.shape[0] for x in jax.tree.leaves(xs)}
-    if len(lengths) != 1:
-        # As ``lax.scan`` does: a slice past the end of a shorter input would
-        # be clamped and silently reuse its last rows.
-        msg = f"scan got values with different leading axis sizes: {sorted(lengths)}"
-        raise ValueError(msg)
-    (n_rows,) = lengths
 
-    # A carry leaf can take its dtype from another leaf of the incoming carry
-    # (the filter's evidence follows its predicted row), so one cast can
-    # change what the step returns. Each pass promotes a leaf or ends; a
-    # leaf's dtype only widens, so a few passes per leaf settle it. A leaf
-    # already of its type, weak or not, is kept as given, as ``lax.scan``
-    # keeps it (a weakly typed carry leaf promotes differently); one that is
-    # promoted is cast from ``init``, so it is rounded only to its final dtype.
     def kind(leaf: Any) -> tuple[Any, bool]:
         aval = jax.typeof(leaf)
         return aval.dtype, aval.weak_type
@@ -732,7 +738,7 @@ def _scan_rows(
     carry = init
     for _ in range(4 * len(init_leaves) + 1):
         # Abstractly, so that the step adds nothing to the program.
-        carry_type, output_type = jax.eval_shape(one_step, carry, xs)
+        carry_type, _ = jax.eval_shape(one_step, carry, xs)
         wanted = [(t.dtype, t.weak_type) for t in jax.tree.leaves(carry_type)]
         given = [kind(leaf) for leaf in jax.tree.leaves(carry)]
         carry = jax.tree.unflatten(
@@ -746,14 +752,74 @@ def _scan_rows(
         )
         if given == wanted:
             break
-    n_trips, n_leftover = divmod(n_rows, unroll)
-    if n_leftover == 0 or n_trips == 0:
-        return jax.lax.scan(step, carry, xs, reverse=reverse, unroll=unroll)
+    return carry
+
+
+def _scan_blocks(
+    scan_block: Callable[[Any, Any, int], tuple[Any, Any]],
+    init: Any,
+    xs: Any,
+    *,
+    block_rows: int,
+    reverse: bool = False,
+) -> tuple[Any, Any]:
+    """Scan over rows one block at a time, writing each block's outputs in place.
+
+    The rows are cut into blocks of ``block_rows`` and ``scan_block`` is run
+    on the blocks in row order (the last block first with ``reverse``). Each
+    block's outputs are written into outputs allocated at their full length,
+    so the temporaries of ``scan_block`` are the size of a block, not of the
+    recording, and no output is copied to join the blocks. The short block,
+    when the row count is not a multiple of the block, is the first in scan
+    order, so that XLA writes it as it allocates the outputs (one ``pad``)
+    instead of copying the loop's result to update it, and is run with an
+    unroll of 1. Fewer rows than one block are a single call, with an unroll
+    of ``_HMM_SCAN_UNROLL``.
+
+    Parameters
+    ----------
+    scan_block : callable
+        ``scan_block(carry, block, unroll) -> (carry, rows)``: steps through
+        the consecutive rows ``block`` of ``xs`` (any number of them, given
+        in row order) and returns their outputs with the same leading axis,
+        in row order. ``reverse`` is not passed to it: with ``reverse`` it
+        must step through its rows from the last to the first itself.
+        ``unroll`` is a hint, the unroll its row loop should use.
+    init : pytree
+        Initial carry, already of the types ``scan_block`` returns (see
+        :func:`_settled_carry`).
+    xs : pytree of arrays, each with a leading (n_rows,) axis
+        Per-row inputs; ``None`` leaves are passed through.
+    block_rows : int
+        Rows per block.
+    reverse : bool, optional
+        Run from the last block to the first.
+
+    Returns
+    -------
+    carry : pytree
+        The carry after the last block.
+    outputs : pytree of arrays, each with a leading (n_rows,) axis
+        The per-row outputs, in row order.
+    """
+    n_rows = _scan_length(xs)
+    n_blocks, n_short = divmod(n_rows, block_rows)
+    if n_blocks == 0:
+        return scan_block(init, xs, _HMM_SCAN_UNROLL)
+
+    # Abstractly, so that reading the first row adds nothing to the program.
+    _, output_type = jax.eval_shape(
+        lambda carry, xs: scan_block(carry, jax.tree.map(lambda x: x[:1], xs), 1),
+        init,
+        xs,
+    )
     outputs = jax.tree.map(
-        lambda t: jnp.zeros((n_rows, *t.shape), t.dtype), output_type
+        lambda t: jnp.zeros((n_rows, *t.shape[1:]), t.dtype), output_type
     )
 
-    def run_rows(carry: Any, outputs: Any, start: Any, n: int) -> tuple[Any, Any]:
+    def run_block(
+        carry: Any, outputs: Any, start: Any, n: int, unroll: int
+    ) -> tuple[Any, Any]:
         """Step through rows ``start`` to ``start + n`` and store their outputs."""
         # ``start`` is never negative; saying so spares the compiled program
         # the index wrap-around arithmetic of every slice and write.
@@ -766,44 +832,106 @@ def _scan_rows(
             ),
             xs,
         )
-        rows: list[Any] = [None] * n
-        for k in reversed(range(n)) if reverse else range(n):
-            carry, rows[k] = step(carry, jax.tree.map(lambda x, k=k: x[k], block))
+        carry, rows = scan_block(carry, block, unroll)
         outputs = jax.tree.map(
-            lambda out, *rows: jax.lax.dynamic_update_slice(
+            lambda out, rows: jax.lax.dynamic_update_slice(
                 out,
-                jnp.stack(rows),
+                rows,
                 (start, *([0] * (out.ndim - 1))),
                 allow_negative_indices=False,
             ),
             outputs,
-            *rows,
+            rows,
         )
         return carry, outputs
 
-    # The leftover rows are the first in scan order: the first rows, or the
-    # last in reverse. The full trips cover the rest.
-    carry, outputs = run_rows(
-        carry, outputs, n_trips * unroll if reverse else 0, n_leftover
-    )
+    carry = init
+    if n_short:
+        # The short block is the first in scan order: the first rows, or the
+        # last in reverse. Not unrolled, so its step is compiled once here
+        # instead of once per unrolled copy.
+        carry, outputs = run_block(
+            carry, outputs, n_blocks * block_rows if reverse else 0, n_short, 1
+        )
 
-    # A scan over the trips, not a while_loop, which is not
+    # A scan over the blocks, not a while_loop, which is not
     # reverse-differentiable. The start row is carried with the outputs:
     # scanned over, it would be read from an array on every trip.
-    stride = -unroll if reverse else unroll
-    first_start = (n_trips - 1) * unroll if reverse else n_leftover
+    stride = -block_rows if reverse else block_rows
+    first_start = (n_blocks - 1) * block_rows if reverse else n_short
 
     def trip(
         state: tuple[jax.Array, Any, Any], _: None
     ) -> tuple[tuple[jax.Array, Any, Any], None]:
         start, carry, outputs = state
-        carry, outputs = run_rows(carry, outputs, start, unroll)
+        carry, outputs = run_block(carry, outputs, start, block_rows, _HMM_SCAN_UNROLL)
         return (start + stride, carry, outputs), None
 
     (_, carry, outputs), _ = jax.lax.scan(
-        trip, (jnp.asarray(first_start), carry, outputs), None, length=n_trips
+        trip, (jnp.asarray(first_start), carry, outputs), None, length=n_blocks
     )
     return carry, outputs
+
+
+def _scan_rows(
+    step: Callable[[Any, Any], tuple[Any, Any]],
+    init: Any,
+    xs: Any,
+    *,
+    reverse: bool = False,
+) -> tuple[Any, Any]:
+    """``lax.scan`` over rows, unrolled, without a copy for the leftover rows.
+
+    ``jax.lax.scan(step, init, xs, reverse=reverse, unroll=_HMM_SCAN_UNROLL)``
+    runs the rows left over after its last full trip outside the loop and
+    concatenates their outputs onto the stacked outputs: a copy of every
+    per-row output whenever the row count is not a multiple of the unroll.
+    Here each trip is a block of :func:`_scan_blocks`, whose outputs are
+    allocated at their full length and written in place, and the leftover
+    rows are its short block.
+
+    The steps run in row order (reversed with ``reverse``), as in
+    ``lax.scan``; floating-point results can differ from it in the last
+    place, as they do between unrolls, because the step is compiled in a
+    different program.
+
+    Parameters
+    ----------
+    step : callable
+        ``step(carry, row) -> (carry, output)``, as for ``lax.scan``.
+    init : pytree
+        Initial carry. Its leaves take the dtypes of the carry ``step``
+        returns (:func:`_settled_carry`), so a Python scalar may start a
+        carried array total.
+    xs : pytree of arrays, each with a leading (n_rows,) axis
+        Per-row inputs; ``None`` leaves are passed through.
+    reverse : bool, optional
+        Run from the last row to the first.
+
+    Returns
+    -------
+    carry : pytree
+        The carry after the last step.
+    outputs : pytree of arrays, each with a leading (n_rows,) axis
+        The per-row outputs, in row order.
+    """
+    unroll = _HMM_SCAN_UNROLL
+    n_rows = _scan_length(xs)
+    carry = _settled_carry(step, init, xs)
+    n_trips, n_leftover = divmod(n_rows, unroll)
+    if n_leftover == 0 or n_trips == 0:
+        return jax.lax.scan(step, carry, xs, reverse=reverse, unroll=unroll)
+
+    def scan_block(carry: Any, block: Any, _unroll: int) -> tuple[Any, Any]:
+        # Every row of a block is its own copy of the step, as lax.scan's
+        # unroll makes them.
+        n = jax.tree.leaves(block)[0].shape[0]
+        rows: list[Any] = [None] * n
+        for k in reversed(range(n)) if reverse else range(n):
+            carry, rows[k] = step(carry, jax.tree.map(lambda x, k=k: x[k], block))
+        return carry, jax.tree.map(lambda *rows: jnp.stack(rows), *rows)
+
+    return _scan_blocks(scan_block, carry, xs, block_rows=unroll, reverse=reverse)
 
 
 ## Transition operators and the shared passes ##
@@ -1358,20 +1486,172 @@ def _filter_scan(
         With ``keep_rows``: ``(filtered, predicted, increments or None)``,
         each with a leading (n_rows,) axis. Otherwise the increments (each
         row's log normalizer) or None.
+
+    Notes
+    -----
+    Each row is conditioned on its likelihood shifted by the row's largest
+    log likelihood. The shifts do not depend on the recursion, so they are
+    taken a block of ``_FILTER_BLOCK_ROWS`` rows at a time and the row loop
+    holds no maximum. While every normalizer of a block is finite and at
+    least ``tiny / eps**2`` (the floor in ``step``), the block's rows agree
+    with :func:`_condition_on` to rounding, not bit for bit, provided there
+    are fewer than ``1 / eps`` state bins (8.4e6 in float32, 4.5e15 in
+    float64, 128 in bfloat16). The terms lost to underflow are each below
+    ``tiny``, so they total at most ``n_state_bins * tiny``, which is below
+    the rounding of a normalizer at the floor only for that many bins.
+
+    Otherwise the block is run again with :func:`_condition_on` from the
+    carry it started with, at the cost of a second pass over it. A NaN or
+    ``+inf`` log likelihood, a row whose log likelihoods are all ``-inf``,
+    or a row whose likelihood is nonzero only where the prediction has no
+    mass gives a normalizer that is not finite or is zero; a ``-inf`` in
+    some of a row's bins is ordinary and does not. A positive normalizer
+    can fall below the floor too, but only when every bin's log likelihood
+    plus log predicted mass sits more than about 55 nats below the row's
+    largest log likelihood in float32 (about 636 in float64), as where the
+    likelihood's largest values fall where the prediction has little mass.
+    Under ``vmap`` the ``lax.cond`` that chooses the rerun becomes a select,
+    so both steps run for every block.
+
+    The shifted step rounds each row's log likelihoods at the scale of the
+    row's largest one, reachable or not, where :func:`_condition_on` shifts
+    by the largest among bins the prediction reaches. Where an unreachable
+    bin holds that maximum, two reachable log likelihoods that differ by
+    less than the rounding at that scale (about ``eps`` times the gap to
+    it) become equal. The loss is at most one rounding step per row, but
+    rows that repeat it exactly add it up: with 2**18 identical rows whose
+    reachable log likelihoods differ by one float32 step, the evidence
+    between them is lost and the most probable bin can change.
+
+    In a working dtype narrower than float32 (float16, bfloat16; the
+    likelihood's and the prediction's dtypes promoted together) every row
+    takes the guarded step, as in :func:`_condition_on`. There the floor
+    does not hold the shifted step to it: in float16 the floor, 64, exceeds
+    every normalizer (each is at most the prediction's sum, 1, since no
+    shifted log likelihood is above 0), and a floor that kept the terms lost
+    to underflow below the normalizer's rounding would be about
+    ``n_state_bins * tiny / eps``, above 1 beyond 16 state bins. In bfloat16
+    the floor, about 1.9e-34, would almost never rerun a block, while the
+    rounding of ``log(norm)`` leaves filtered rows, and the predicted
+    distribution passed to a following call, summing several percent off 1.
+
+    Under differentiation, both the values and the derivatives are those of
+    :func:`_condition_on` on every row, at its cost: a ``custom_jvp`` runs
+    the guarded pass in place of the shifted one. Differentiating the
+    shifted step would give NaN where a normalizer is zero, which a rerun
+    would not repair, since it replaces a block's values, not the
+    derivatives taken through the shifted step.
     """
 
-    def step(carry: tuple[jax.Array, jax.Array], args: tuple[Any, Any]) -> Any:
-        total, predicted = carry
-        ll, weight = args
-        filtered, increment = _condition_on(predicted, ll)
-        out: Any
+    def emit(filtered: jax.Array, predicted: jax.Array, increment: jax.Array) -> Any:
         if keep_rows:
-            out = (filtered, predicted, increment if keep_increments else None)
-        else:
-            out = increment if keep_increments else None
-        return (total + increment, operator.forward(filtered, weight)), out
+            return (filtered, predicted, increment if keep_increments else None)
+        return increment if keep_increments else None
 
-    return _scan_rows(step, (evidence, initial), (log_likelihoods, weights))
+    def guarded_step(operator: TransitionProducts) -> Callable[[Any, Any], Any]:
+        def step(carry: tuple[jax.Array, jax.Array], args: tuple[Any, Any]) -> Any:
+            total, predicted = carry
+            ll, weight = args
+            filtered, increment = _condition_on(predicted, ll)
+            return (total + increment, operator.forward(filtered, weight)), emit(
+                filtered, predicted, increment
+            )
+
+        return step
+
+    def shifted_rows(
+        carry: tuple[Any, Any],
+        rows: tuple[Any, Any],
+        operator: TransitionProducts,
+        unroll: int,
+    ) -> Any:
+        def step(
+            carry: tuple[jax.Array, jax.Array, jax.Array], args: tuple[Any, Any, Any]
+        ) -> Any:
+            total, predicted, exact = carry
+            ll, weight, shift = args
+            # The barrier keeps XLA from fusing the transition product that
+            # made this prediction into the shifted product below. Fused, the
+            # product is recomputed there when the program does not emit the
+            # predicted rows, and rounds differently from the stored row
+            # (XLA CPU, jaxlib 0.12.1): the results would then depend on
+            # which rows the caller keeps, which the checkpointed drivers
+            # choose by row placement and replay cache.
+            predicted = optimization_barrier(predicted)
+            joint = predicted * jnp.exp(ll - shift)
+            norm = joint.sum()
+            # Not joint / norm: a bin whose joint term underflows can still
+            # hold a filtered probability the dtype represents, and a bin set
+            # to zero here gets no mass back from later rows. Below the floor
+            # (checked next) the block is rerun, so -log(norm) stays below
+            # -log(tiny / eps**2) and the exponential cannot overflow. Not
+            # ll - (shift + log(norm)), which rounds the sum to the scale of
+            # a large shift.
+            filtered = predicted * jnp.exp((ll - shift) - jnp.log(norm))
+            increment = jnp.log(norm) + shift
+            # The floor. Each term lost to underflow is below tiny, so at or
+            # above it the lost terms total less than the normalizer's
+            # rounding while there are fewer than 1 / eps state bins (8.4e6
+            # in float32): n_state_bins * tiny < eps * tiny / eps**2.
+            limits = finfo(norm.dtype)
+            exact = exact & (norm >= limits.tiny / limits.eps**2) & (norm < jnp.inf)
+            return (
+                total + increment,
+                operator.forward(filtered, weight),
+                exact,
+            ), emit(filtered, predicted, increment)
+
+        values, weights = rows
+        # In the prediction's precision when the likelihood's is lower: the
+        # floor in ``step`` is the normalizer's, and holds only if no term was
+        # lost to a narrower exponential.
+        values = values.astype(jnp.result_type(values, carry[1]))
+        # A row with a NaN or +inf log likelihood, or whose log likelihoods
+        # are all -inf, has a non-finite shift and so a NaN normalizer: its
+        # block is rerun.
+        shifts = values.max(axis=1)
+        (total, predicted, exact), outputs = jax.lax.scan(
+            step, (*carry, jnp.ones((), bool)), (values, weights, shifts), unroll=unroll
+        )
+        return jax.lax.cond(
+            exact,
+            lambda: ((total, predicted), outputs),
+            lambda: jax.lax.scan(guarded_step(operator), carry, rows, unroll=unroll),
+        )
+
+    @jax.custom_jvp
+    def filter_rows(
+        carry: tuple[Any, Any], rows: tuple[Any, Any], operator: TransitionProducts
+    ) -> Any:
+        return _scan_blocks(
+            lambda carry, block, unroll: shifted_rows(carry, block, operator, unroll),
+            carry,
+            rows,
+            block_rows=_FILTER_BLOCK_ROWS,
+        )
+
+    @filter_rows.defjvp
+    def filter_rows_jvp(primals: tuple[Any, ...], tangents: tuple[Any, ...]) -> Any:
+        return jax.jvp(
+            lambda carry, rows, operator: _scan_rows(
+                guarded_step(operator), carry, rows
+            ),
+            primals,
+            tangents,
+        )
+
+    rows = (jnp.asarray(log_likelihoods), weights)
+    carry = _settled_carry(guarded_step(operator), (evidence, initial), rows)
+    # Narrower than float32, the floor does not hold the shifted step to
+    # _condition_on (see Notes): every row takes the guarded step.
+    if finfo(jnp.result_type(rows[0], carry[1])).eps > finfo(jnp.float32).eps:
+        return cast(
+            "tuple[tuple[jax.Array, jax.Array], Any]",
+            _scan_rows(guarded_step(operator), carry, rows),
+        )
+    return cast(
+        "tuple[tuple[jax.Array, jax.Array], Any]", filter_rows(carry, rows, operator)
+    )
 
 
 def _smoother_scan(
