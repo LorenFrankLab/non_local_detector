@@ -4095,6 +4095,13 @@ class ClusterlessDetector(_DetectorBase):
     ) -> pd.DataFrame:
         """Find the most likely sequence of states.
 
+        This is the joint state-and-position MAP path. A state spread over
+        many position bins, such as a non-local state, pays a
+        position-transition cost at every step, so the path under-calls it.
+        For state occupancy and per-bin state labels use
+        ``acausal_state_probabilities``; bouts read from its per-bin argmax
+        merge, so they come out too few and too long.
+
         Parameters
         ----------
         spike_times : list of np.ndarray, len (n_electrodes,)
@@ -5073,6 +5080,13 @@ class SortedSpikesDetector(_DetectorBase):
         n_chunks: int = 1,
     ) -> pd.DataFrame:
         """Find the most likely sequence of states.
+
+        This is the joint state-and-position MAP path. A state spread over
+        many position bins, such as a non-local state, pays a
+        position-transition cost at every step, so the path under-calls it.
+        For state occupancy and per-bin state labels use
+        ``acausal_state_probabilities``; bouts read from its per-bin argmax
+        merge, so they come out too few and too long.
 
         Parameters
         ----------
