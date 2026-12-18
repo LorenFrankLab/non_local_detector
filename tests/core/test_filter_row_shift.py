@@ -233,10 +233,11 @@ def _with_no_overlap(transition, initial, log_likelihoods):
 def test_abnormal_rows_get_the_guarded_step(abnormal, n_rows):
     """Rows the shifted step cannot handle are conditioned by the guarded step.
 
-    Within one block the pass is the guarded pass, bit for bit. With several
-    blocks only the abnormal row's block is rerun, from the carry the shifted
-    step left it, so the pass agrees with the guarded pass to rounding, not
-    bit for bit.
+    With several blocks only the abnormal row's block is rerun, from the
+    carry the shifted step left it. Within one block the whole pass is
+    rerun, but in a different compiled program from the guarded pass (inside
+    a ``cond``), so in both cases the pass agrees with the guarded pass to
+    rounding, not bit for bit.
     """
     transition, initial, log_likelihoods = abnormal(*_model(n_rows, seed=1))
     for actual, expected in zip(
@@ -244,10 +245,7 @@ def test_abnormal_rows_get_the_guarded_step(abnormal, n_rows):
         _guarded_filter(transition, initial, log_likelihoods),
         strict=True,
     ):
-        if n_rows < BLOCK:
-            np.testing.assert_array_equal(actual, expected)
-        else:
-            np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-6)
+        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-6)
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
