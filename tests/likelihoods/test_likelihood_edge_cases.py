@@ -319,6 +319,35 @@ def test_clusterless_fit_refuses_marks_not_paired_with_spike_times(name):
             )
 
 
+def test_clusterless_gmm_fit_rejects_masked_marks():
+    """Masked marks are rejected: converting them would drop the mask and fit
+    the masked values (here a far-off sentinel)."""
+    env = _make_env_1d()
+    rng = np.random.default_rng(0)
+    spike_times = [np.sort(rng.uniform(0.0, 10.0, 12))]
+    marks = rng.normal(size=(12, 2))
+    mask = np.zeros(marks.shape, dtype=bool)
+    mask[:3] = True
+    marks[mask] = -9999.0
+    with pytest.raises(ValidationError, match="numpy masked arrays are not supported"):
+        _fit_clusterless_gmm(
+            env, spike_times, [np.ma.masked_array(marks, mask=mask)], n_components=1
+        )
+
+
+def test_sorted_kde_rejects_masked_spike_times_at_fit_and_predict():
+    """A masked spike-time array is rejected by the fit and by prediction,
+    instead of having its mask dropped."""
+    env = _make_env_1d()
+    spike_times = np.array([2.0, 3.0, 7.0])
+    masked = np.ma.masked_array(spike_times, mask=[False, True, False])
+    with pytest.raises(ValidationError, match="numpy masked arrays are not supported"):
+        _fit_sorted_kde(env, [masked])
+    enc, t, pos = _fit_sorted_kde(env, [spike_times])
+    with pytest.raises(ValidationError, match="numpy masked arrays are not supported"):
+        _predict_sorted_kde(enc, env, [masked], t, pos)
+
+
 # ---------------------------------------------------------------------------
 # Single spike per neuron/electrode
 # ---------------------------------------------------------------------------

@@ -205,7 +205,24 @@ def as_array(array: ArrayLike) -> np.ndarray | jax.Array:
     -------
     array : np.ndarray or jax.Array
         ``array`` if it is a JAX array, else ``np.asarray(array)``.
+
+    Raises
+    ------
+    ValidationError
+        If ``array`` is a NumPy masked array: converting it would drop the
+        mask and use the masked values.
     """
+    if isinstance(array, np.ma.MaskedArray):
+        msg = "numpy masked arrays are not supported"
+        raise ValidationError(
+            msg,
+            expected="a plain array with no masked entries",
+            got=f"a numpy masked array with {np.count_nonzero(array.mask)} masked "
+            "entries",
+            hint="Remove the masked entries (and the values paired with them), "
+            "or fill them, before passing the array",
+            example="    array = array.filled(fill_value)",
+        )
     return array if isinstance(array, jax.Array) else np.asarray(array)
 
 
@@ -233,20 +250,9 @@ def host_floating(x: ArrayLike) -> np.ndarray:
     Raises
     ------
     ValidationError
-        If ``x`` is a NumPy masked array: converting it would drop the mask
-        and fit the masked values.
+        If ``x`` is a NumPy masked array (see ``as_array``).
     """
-    if isinstance(x, np.ma.MaskedArray):
-        msg = "numpy masked arrays are not supported"
-        raise ValidationError(
-            msg,
-            expected="a plain array with no masked entries",
-            got=f"a numpy masked array with {np.count_nonzero(x.mask)} masked entries",
-            hint="Remove the masked rows (and their weights), or fill them with "
-            "values to fit, before fitting",
-            example="    X = X.filled(fill_value)",
-        )
-    x = np.asarray(x)
+    x = np.asarray(as_array(x))
     is_integer = np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_
     dtype = np.float64 if is_integer else x.dtype
     return x.astype(jax.dtypes.canonicalize_dtype(dtype), copy=False)
