@@ -320,3 +320,69 @@ def test_electrodes_share_one_compiled_pass():
     for is_local in (False, True):
         predict(recording, is_local, None)
     assert [kernel._cache_size() for kernel in kernels] == [1, 1, 1]
+
+
+@pytest.mark.parametrize(
+    ("is_local", "bin_tile_size"),
+    [(False, None), (False, 2), (True, None)],
+    ids=["non-local", "non-local tiled", "local"],
+)
+def test_predict_converts_large_int64_marks_as_fit_does(is_local, bin_tile_size):
+    """With 64-bit mode off, predict gives int64 marks beyond int32 the float
+    values the fit converted them to, instead of wrapping them to int32 on
+    upload (2**33 would become 0): predicting with the int64 marks equals
+    predicting with the same values as floats."""
+    rng = np.random.default_rng(23)
+    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
+    position_time = np.arange(0, 30.0, 1 / 30)
+    position = np.column_stack(
+        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
+    )
+    env = env.fit_place_grid(position, infer_track_interior=False)
+
+    def large_marks(n_spikes, n_features):
+        # Spaced by float32's resolution at 2**33, so they stay distinct.
+        return 2**33 + 1024 * rng.integers(0, 2**12, (n_spikes, n_features))
+
+    encoding_times = [np.sort(rng.uniform(0, 30, n)) for n in (200, 230)]
+    encoding_marks = [
+        large_marks(len(t), d) for t, d in zip(encoding_times, (2, 3), strict=True)
+    ]
+    decode_times = [np.sort(rng.uniform(0, 2, n)) for n in (40, 60)]
+    decode_marks = [
+        large_marks(len(t), d) for t, d in zip(decode_times, (2, 3), strict=True)
+    ]
+    with precision_mode(False):
+        encoding = fit_clusterless_gmm_encoding_model(
+            position_time=position_time,
+            position=position,
+            spike_times=encoding_times,
+            spike_waveform_features=encoding_marks,
+            environment=env,
+            gmm_covariance_type_joint="diag",
+            disable_progress_bar=True,
+            **GMM_COMPONENTS,
+        )
+        log_likelihoods = [
+            predict_clusterless_gmm_log_likelihood(
+                position_time,
+                position,
+                decode_times,
+                marks,
+                time_edges=np.arange(0, 2.0 + 1e-9, 0.01),
+                **{**encoding, "bin_tile_size": bin_tile_size},
+                mark_reference=[None, None],
+                is_local=is_local,
+            )
+            for marks in (decode_marks, [m.astype(np.float64) for m in decode_marks])
+        ]
+        positions = None if not is_local else position[: len(decode_marks[0])]
+        intensities = [
+            clusterless_gmm.electrode_spike_log_intensities(
+                encoding, 0, marks, np.full(len(marks), -np.inf), positions
+            )
+            for marks in (decode_marks[0], decode_marks[0].astype(np.float64))
+        ]
+    assert np.all(np.isfinite(log_likelihoods[0]))
+    np.testing.assert_array_equal(*log_likelihoods)
+    np.testing.assert_array_equal(*intensities)

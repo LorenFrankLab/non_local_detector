@@ -1641,7 +1641,7 @@ def predict_clusterless_gmm_log_likelihood(
         # Memory: O(spike_block_size × tile_size), with no full block×bins array.
         # Select FIRST, then convert: converting the whole array would
         # device-copy every decoding spike in the recording on every chunk call.
-        elect_feats = jnp.asarray(spikes.marks)
+        elect_feats = as_floating(spikes.marks)
         log_background = jnp.asarray(spikes.log_background)
         for spike_start in range(0, n_spikes, spike_block_size):
             spike_end = min(spike_start + spike_block_size, n_spikes)
@@ -1708,12 +1708,14 @@ def predict_clusterless_gmm_log_likelihood(
             # scored by one compiled pass; a few block counts and block rows
             # let electrodes and chunks share it. Each spike is scored at
             # every bin, so a block holds at most spike_block_size spikes.
+            # Integer marks become floats on the host, as the fit converts
+            # them (``host_floating``), so int64 marks are not wrapped.
             joint, covariance_type = _stacked_gmms(joint_models)
             blocks, _ = spike_blocks(
                 [
                     (
                         spikes.electrode,
-                        spikes.marks,
+                        host_floating(spikes.marks),
                         spikes.log_background,
                         spike_row_ids(spikes.selection),
                     )
@@ -1900,7 +1902,7 @@ def compute_local_log_likelihood(
             [
                 (
                     spikes.electrode,
-                    spikes.marks,
+                    host_floating(spikes.marks),
                     spikes.log_background,
                     spike_row_ids(spikes.selection),
                 )
@@ -2098,7 +2100,7 @@ def electrode_spike_log_intensities(
         Hz.
     """
     joint, _, mean_rate, threshold = _electrode_models(encoding_model, electrode)
-    marks = np.asarray(marks)
+    marks = host_floating(marks)
     log_background = np.asarray(log_background, dtype=float)
     n_spikes = len(marks)
     stacked, covariance_type = _stacked_gmms([joint])
