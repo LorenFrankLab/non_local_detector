@@ -84,6 +84,38 @@ def test_matches_lax_scan_in_64_bit_mode(reverse, x64):
     _assert_leaves_match(actual, expected, rtol=1e-12)
 
 
+BLOCK = 2 * core._HMM_SCAN_UNROLL + 4
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "n_rows",
+    [1, BLOCK - 1, BLOCK, BLOCK + 9, 3 * BLOCK, 3 * BLOCK + 5],
+    ids=lambda n: f"{n}-rows",
+)
+def test_block_scan_matches_lax_scan(n_rows, reverse):
+    """Blocks of any size, each a ``lax.scan``, give the rows of one ``lax.scan``.
+
+    The block is not a multiple of the unroll, and the block scan sees no
+    more rows than a block at a time.
+    """
+    init, xs = _inputs(n_rows)
+    # As its callers give it: a carry of the types the block returns.
+    init = core._settled_carry(_step, init, xs)
+    seen = []
+
+    def scan_block(carry, block, unroll):
+        seen.append(block[0].shape[0])
+        return jax.lax.scan(_step, carry, block, reverse=reverse, unroll=unroll)
+
+    expected = jax.lax.scan(_step, init, xs, reverse=reverse)
+    actual = core._scan_blocks(scan_block, init, xs, block_rows=BLOCK, reverse=reverse)
+
+    assert jax.tree.structure(actual) == jax.tree.structure(expected)
+    _assert_leaves_match(actual, expected)
+    assert max(seen) <= BLOCK
+
+
 def _lagging_step(carry, row):
     """A step whose carried total follows the state it is given, as the filter's does.
 
