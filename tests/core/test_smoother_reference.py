@@ -1,4 +1,4 @@
-"""The dense smoothers against a float64 NumPy smoother, one row per step."""
+"""The smoothers against a float64 NumPy smoother, one row per step."""
 
 import jax
 import jax.numpy as jnp
@@ -6,7 +6,11 @@ import numpy as np
 import pytest
 
 from non_local_detector import core
-from tests._transition_statistics import expanded_responses
+from tests._transition_statistics import (
+    dense_block_operator,
+    expanded_responses,
+    predicted_rows,
+)
 
 # Fewer rows than one trip of the scan, leftover rows, and whole trips.
 ROW_COUNTS = [7, 9, 40]
@@ -59,14 +63,29 @@ def _reference(continuous, discrete, filtered):
     return smoothed, np.concatenate([pairs, np.zeros((1, N_STATES, N_STATES))])
 
 
+def _predictions(continuous, discrete, filtered):
+    """Predicted rows of the hand-built ``filtered`` rows, and the row after the
+    last, recomputed through the transition (``predicted_rows``)."""
+    operator = core._CovariateTransition.create(
+        jnp.asarray(continuous, jnp.float32), STATE_IND, N_STATES
+    )
+    return predicted_rows(operator, filtered, jnp.asarray(discrete, jnp.float32))
+
+
 @pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
 def test_stationary_smoother_matches_a_row_by_row_reference(n_rows):
     continuous, discrete, filtered = _model(n_rows)
     stationary = np.repeat(discrete[:1], n_rows, axis=0)
     joint = continuous * stationary[0][STATE_IND][:, STATE_IND]
     expected, _ = _reference(continuous, stationary, filtered)
+    predicted, predicted_next = _predictions(continuous, stationary, filtered)
 
-    smoothed = core._smoother_jit(jnp.asarray(joint, jnp.float32), filtered)
+    smoothed = core._smoother_jit(
+        jnp.asarray(joint, jnp.float32),
+        filtered,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
 
     np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
 
@@ -86,15 +105,50 @@ def test_covariate_smoother_matches_a_row_by_row_reference(
         jnp.asarray(STATE_IND),
         filtered,
     )
+    predicted, predicted_next = _predictions(continuous, discrete, filtered)
+    keywords = {"predicted_probs": predicted, "predicted_probs_next": predicted_next}
 
     # Traced here, so that the statistics take the patched backend's form.
     smoothed, pairs = jax.jit(
-        lambda *args: core._smoother_covariate_dependent_impl(
-            *args, pair_statistics=True
+        lambda *args, **kw: core._smoother_covariate_dependent_impl(
+            *args, **kw, pair_statistics=True
         )
-    )(*arguments)
-    alone = core._smoother_covariate_dependent_jit(*arguments)
+    )(*arguments, **keywords)
+    alone = core._smoother_covariate_dependent_jit(*arguments, **keywords)
 
     np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
     np.testing.assert_allclose(np.asarray(alone), expected, rtol=0, atol=2e-6)
+    np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)
+
+
+@pytest.mark.parametrize("fused", [False, True], ids=["block", "fused"])
+@pytest.mark.parametrize("n_rows", ROW_COUNTS, ids=lambda n: f"{n}-rows")
+def test_structured_smoother_matches_a_row_by_row_reference(n_rows, fused):
+    """The scan the checkpointed driver runs, with a structured operator."""
+    continuous, discrete, filtered = _model(n_rows)
+    expected, expected_pairs = _reference(continuous, discrete, filtered)
+    operator = dense_block_operator(continuous, STATE_IND)
+    if fused:
+        operator = operator.fused()
+    predicted, predicted_next = _predictions(continuous, discrete, filtered)
+
+    @jax.jit
+    def smooth(filtered, discrete, predicted, predicted_next):
+        return core._smoother_scan(
+            filtered,
+            predicted,
+            discrete,
+            operator,
+            filtered[-1],
+            predicted_next,
+            jnp.arange(n_rows),
+            n_rows,
+            pair_statistics=True,
+        )[1]
+
+    smoothed, pairs = smooth(
+        filtered, jnp.asarray(discrete, jnp.float32), predicted, predicted_next
+    )
+
+    np.testing.assert_allclose(np.asarray(smoothed), expected, rtol=0, atol=2e-6)
     np.testing.assert_allclose(np.asarray(pairs), expected_pairs, rtol=0, atol=2e-6)

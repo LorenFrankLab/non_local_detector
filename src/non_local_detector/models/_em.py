@@ -986,8 +986,10 @@ class _EMMixin:
         replay_cache_bytes : int, optional
             EM on the checkpointed driver only (see ``chunk_size``): host
             memory for kept rows: each
-            E-step's forward-pass rows (filtered rows, or likelihoods when the
-            final outputs need them), so the backward replay does not filter
+            E-step's forward-pass rows (filtered and predicted rows,
+            ``2 * n_state_bins`` values per time bin, or likelihoods,
+            ``n_state_bins`` values, when the final outputs need them), so the
+            backward replay does not filter
             and evaluate them again, and, with a fixed encoding model, the
             likelihood rows later E-steps reuse. Rows go on the device first,
             while JAX reports memory free there beyond a reserve for the filter

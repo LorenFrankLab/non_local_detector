@@ -71,9 +71,13 @@ def _transition_passes():
     discrete = jnp.full((n_time, 2, 2), 0.5, jnp.float32)
     log_likelihoods = jnp.zeros((n_time, n_bins), jnp.float32)
     probabilities = jnp.full((n_time, n_bins), 1 / n_bins, jnp.float32)
+    predictions = {"predicted_probs": probabilities, "predicted_probs_next": initial}
     return {
         "filter": (core.filter, (initial, transition, log_likelihoods)),
-        "smoother": (core.smoother, (transition, probabilities)),
+        "smoother": (
+            lambda *args: core.smoother(*args, **predictions),
+            (transition, probabilities),
+        ),
         "pair_products": (
             lambda f, r: core._StationaryTransition(
                 transition, state_ind, 2
@@ -91,25 +95,17 @@ def _transition_passes():
             core._filter_jit,
             (initial, transition, log_likelihoods),
         ),
-        "chunked_smoother": (core._smoother_jit, (transition, probabilities)),
+        "chunked_smoother": (
+            lambda *args: core._smoother_jit(*args, **predictions),
+            (transition, probabilities),
+        ),
         "covariate_filter": (
             core.filter_covariate_dependent,
             (initial, discrete, transition, state_ind, log_likelihoods),
         ),
         "covariate_smoother": (
-            core.smoother_covariate_dependent,
+            lambda *args: core.smoother_covariate_dependent(*args, **predictions),
             (discrete, transition, state_ind, probabilities),
-        ),
-        # The covariate driver's predictive state probabilities without
-        # predicted rows: the mass each bin sends to each state pair, then
-        # the per-chunk product.
-        "covariate_state_to_state_mass": (
-            core._state_to_state_mass,
-            (transition, jax.nn.one_hot(state_ind, 2, dtype=jnp.float32)),
-        ),
-        "covariate_next_state_rows": (
-            core._next_state_rows_covariate,
-            (probabilities, jnp.ones((n_bins, 4), jnp.float32), discrete),
         ),
     }
 
@@ -125,8 +121,6 @@ def _transition_passes():
         "chunked_smoother",
         "covariate_filter",
         "covariate_smoother",
-        "covariate_state_to_state_mass",
-        "covariate_next_state_rows",
     ],
 )
 def test_transition_products_request_highest_precision(name):

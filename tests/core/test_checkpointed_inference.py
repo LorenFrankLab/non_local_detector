@@ -7,17 +7,15 @@ import pytest
 import xarray as xr
 
 from non_local_detector.checkpointed_inference import checkpointed_forward_backward
-from non_local_detector.core import (
-    TransitionOperator,
-    filter,
-    filter_covariate_dependent,
-    row_slice_aware,
-    smoother,
-    smoother_covariate_dependent,
-)
+from non_local_detector.core import TransitionOperator, row_slice_aware
 from non_local_detector.exceptions import DataError
 from non_local_detector.result_store import open_result_store
-from tests._transition_statistics import expanded_counts, expanded_responses
+from tests._transition_statistics import (
+    expanded_counts,
+    expanded_responses,
+    filter_and_smooth,
+    filter_and_smooth_covariate,
+)
 
 
 def problem(covariate=False, n_time=13):
@@ -33,17 +31,17 @@ def problem(covariate=False, n_time=13):
         continuous = np.full((n, n), 0.5, dtype=np.float32)
         weights = rng.uniform(0.05, 1, (n_time, 2, 2)).astype(np.float32)
         weights /= weights.sum(2, keepdims=True)
-        (evidence, _), (causal, predictive) = filter_covariate_dependent(
+        evidence, _, causal, predictive, acausal = filter_and_smooth_covariate(
             initial, weights, continuous, state_ind, ll
         )
-        acausal = smoother_covariate_dependent(weights, continuous, state_ind, causal)
         kwargs = {
             "discrete_transition_matrix": weights,
             "continuous_transition_matrix": continuous,
         }
     else:
-        (evidence, _), (causal, predictive) = filter(initial, transition, ll)
-        acausal = smoother(transition, causal)
+        evidence, _, causal, predictive, acausal = filter_and_smooth(
+            initial, transition, ll
+        )
         kwargs = {"transition_matrix": transition}
     return (
         edges,
@@ -157,9 +155,10 @@ def test_replay_cache_skips_recomputation(
 ):
     """Forward-pass rows cached in host RAM are not computed again in the replay.
 
-    Outputs that need only filtered rows cache those, so a cached chunk skips
-    both its likelihood and its replayed forward pass; outputs that include the
-    likelihood cache the likelihood instead.
+    Outputs that need only filtered rows cache those and the predicted rows
+    the smoother divides by (twice a chunk's bytes), so a cached chunk skips
+    both its likelihood and its replayed forward pass; outputs that include
+    the likelihood cache the likelihood instead.
     """
     import non_local_detector.checkpointed_inference as checkpointed
 
@@ -181,7 +180,11 @@ def test_replay_cache_skips_recomputation(
         return original(*args, keep_rows=keep_rows, **kw)
 
     monkeypatch.setattr(checkpointed, "_forward_chunk", forward)
-    outputs = ("acausal_posterior",) + (("log_likelihood",) if keep_likelihood else ())
+    outputs = (
+        "acausal_posterior",
+        "predictive_posterior",
+        "predictive_state_probabilities",
+    ) + (("log_likelihood",) if keep_likelihood else ())
     result = checkpointed_forward_backward(
         edges,
         initial,
@@ -194,12 +197,23 @@ def test_replay_cache_skips_recomputation(
         replay_cache_bytes=budget_chunks * chunk_size * ll.shape[1] * 4,
         **kwargs,
     )
-    # The first budget_chunks chunks are cached; the rest are replayed.
-    assert len(calls) == 4 + 4 - budget_chunks
+    # The first chunks that fit are cached; the rest are replayed.
+    cached = budget_chunks if keep_likelihood else budget_chunks // 2
+    assert len(calls) == 4 + 4 - cached
     assert result.diagnostics["likelihood_evaluations"] == len(calls)
-    assert len(replays) == (4 if keep_likelihood else 4 - budget_chunks)
+    assert len(replays) == (4 if keep_likelihood else 4 - cached)
     np.testing.assert_allclose(
         result.dataset.acausal_posterior, reference[3], rtol=1e-5, atol=1e-6
+    )
+    # The predicted rows, cached or replayed, are the filter's.
+    np.testing.assert_allclose(
+        result.dataset.predictive_posterior, reference[2], rtol=1e-5, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        result.dataset.predictive_state_probabilities[:, 0],
+        reference[2][:, state_ind == 0].sum(1),
+        rtol=1e-5,
+        atol=1e-6,
     )
     if keep_likelihood:
         np.testing.assert_array_equal(result.dataset.log_likelihood, ll)
@@ -250,9 +264,13 @@ def test_kept_rows_go_on_the_device_then_in_host_memory(
 ):
     """Rows are kept on the device within its budget, then in host memory.
 
-    Rows beyond both budgets are recomputed; the outputs are identical.
+    Rows beyond both budgets are recomputed; the outputs are identical. The
+    budgets are in kept chunks: a chunk of likelihood rows, or of filtered
+    and predicted rows (twice the bytes).
     """
     run, calls, chunk = _counted_problem()
+    if not keep_likelihood:
+        chunk *= 2
     outputs = ("acausal_posterior", "causal_posterior") + (
         ("log_likelihood",) if keep_likelihood else ()
     )
@@ -341,8 +359,10 @@ def test_kept_likelihoods_are_reused_by_later_calls():
     outputs = ("acausal_posterior", "log_likelihood")
     reference = run(return_outputs=outputs)
     kept = {}
-    # Chunks 0 and 1 keep their likelihood and filtered rows in the first
-    # call; chunks 2 and 3 are evaluated again in its replay.
+    # In the first call, of the four chunks of budget, chunk 0 keeps its
+    # likelihood rows (one chunk) and its filtered and predicted rows (two),
+    # and chunk 1 its likelihood rows (the last one); its filtered rows are
+    # replayed from those, and chunks 2 and 3 are evaluated again.
     calls.clear()
     first = run(
         return_outputs="acausal_posterior",
@@ -351,7 +371,9 @@ def test_kept_likelihoods_are_reused_by_later_calls():
     )
     assert calls == [0, 4, 8, 9, 9, 8]
     assert sorted(kept) == [0, 4]
-    # Two chunks of the budget remain, for chunks 0 and 1's filtered rows.
+    # The kept likelihood rows count against the budget, so two chunks of it
+    # remain: chunk 0's filtered and predicted rows. Chunk 1 replays from its
+    # kept likelihood rows; chunks 2 and 3 are evaluated again.
     calls.clear()
     second = run(
         return_outputs="acausal_posterior",
@@ -446,8 +468,9 @@ def test_original_degenerate_and_missing_semantics(tmp_path, kind, caplog):
         initial = np.array([1, 0, 0, 0], dtype=np.float32)
         ll[4] = [-np.inf, 0, 0, 0]
     effective = np.where(missing[:, None], 0, ll)
-    (evidence, _), (causal, _) = filter(initial, kwargs["transition_matrix"], effective)
-    acausal = smoother(kwargs["transition_matrix"], causal)
+    evidence, _, causal, _, acausal = filter_and_smooth(
+        initial, kwargs["transition_matrix"], effective
+    )
     result = checkpointed_forward_backward(
         edges,
         initial,
@@ -539,10 +562,9 @@ def test_transition_statistics_follow_degenerate_row_semantics(kind):
         transition /= transition.sum(1, keepdims=True)
         kwargs["transition_matrix"] = transition
     effective = np.where(missing[:, None], 0, ll)
-    (_, _), (causal, predictive) = filter(
+    _, _, causal, predictive, acausal = filter_and_smooth(
         initial, kwargs["transition_matrix"], effective
     )
-    acausal = smoother(kwargs["transition_matrix"], causal)
     expected = expanded_counts(
         causal, predictive, acausal, kwargs["transition_matrix"], state_ind
     )
@@ -879,8 +901,7 @@ def test_float64_matches_the_original_dense_precision_path(tmp_path, x64):
     initial = initial.astype("float64")
     ll = ll.astype("float64")
     matrix = kwargs["transition_matrix"].astype("float64")
-    (evidence, _), (causal, _) = filter(initial, matrix, ll)
-    acausal = smoother(matrix, causal)
+    evidence, _, _, _, acausal = filter_and_smooth(initial, matrix, ll)
     result = checkpointed_forward_backward(
         edges,
         initial,
@@ -956,7 +977,7 @@ def test_boundary_events_and_global_final_edge_keep_native_ownership(tmp_path):
         result_path=tmp_path / "result",
         return_outputs=["acausal_posterior", "log_likelihood"],
     )
-    (evidence, _), (causal, _) = filter(
+    evidence, _, _, _, acausal = filter_and_smooth(
         np.array([0.5, 0.5], np.float32),
         np.eye(2, dtype=np.float32),
         values.astype(np.float32),
@@ -965,10 +986,7 @@ def test_boundary_events_and_global_final_edge_keep_native_ownership(tmp_path):
         result.dataset.log_likelihood, values.astype(np.float32)
     )
     np.testing.assert_allclose(
-        result.dataset.acausal_posterior,
-        smoother(np.eye(2, dtype=np.float32), causal),
-        rtol=1e-5,
-        atol=1e-6,
+        result.dataset.acausal_posterior, acausal, rtol=1e-5, atol=1e-6
     )
     np.testing.assert_allclose(
         result.marginal_log_likelihood, evidence, rtol=1e-5, atol=1e-6
@@ -1163,8 +1181,9 @@ def test_stable_preserves_dense_probabilities(
     ll = rng.normal(size=(13, 4)).astype(dtype)
     if kind == "impossible":
         ll[4] = -np.inf
-    (evidence, _), (causal, predictive) = filter(initial, transition, ll)
-    acausal = smoother(transition, causal)
+    evidence, _, causal, predictive, acausal = filter_and_smooth(
+        initial, transition, ll
+    )
     result = checkpointed_forward_backward(
         np.arange(14, dtype=float) * 0.002,
         initial,
@@ -1395,10 +1414,9 @@ def test_float64_evidence_overflow_keeps_full_replay_and_cleanup(tmp_path, tail,
         calls.append(row_slice.start)
         return ll[row_slice]
 
-    (reference, _), (causal, _) = filter(
+    reference, _, _, _, expected = filter_and_smooth(
         np.ones(1, np.float64), np.ones((1, 1), np.float64), ll
     )
-    expected = smoother(np.ones((1, 1), np.float64), causal)
     result = checkpointed_forward_backward(
         np.arange(len(ll) + 1, dtype=float) * 0.002,
         np.ones(1, np.float64),

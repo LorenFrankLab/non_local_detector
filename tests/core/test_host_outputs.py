@@ -135,16 +135,6 @@ def test_posteriors_not_kept_are_none_and_the_rest_unchanged(
     for name in FilterSmootherResult._fields:
         if name in dropped or getattr(kept, name) is None:
             assert getattr(result, name) is None
-        elif (
-            name == "predictive_state_probabilities"
-            and "predictive_posterior" in dropped
-        ):
-            # Computed from the filtered rows instead of summed from predicted
-            # rows that are no longer built: the same float32 quantity by a
-            # different order of operations.
-            np.testing.assert_allclose(
-                getattr(result, name), getattr(kept, name), rtol=0, atol=1e-6
-            )
         else:
             np.testing.assert_array_equal(
                 np.asarray(getattr(result, name)), np.asarray(getattr(kept, name))

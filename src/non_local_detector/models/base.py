@@ -3665,9 +3665,10 @@ class ClusterlessDetector(_DetectorBase):
             Select fewer rows/bins before converting a large lazy array.
         replay_cache_bytes : int, optional
             Checkpointed mode, which it selects: host memory for keeping forward-pass rows
-            (filtered rows, or likelihoods when the likelihood or predictive
-            outputs are requested) so the backward replay does not recompute
-            them. Rows go on the device first, while JAX reports memory free
+            (filtered and predicted rows, ``2 * n_state_bins`` values per
+            time bin, or likelihoods, ``n_state_bins`` values, when the
+            likelihood output is requested) so the backward replay does not
+            recompute them. Rows go on the device first, while JAX reports memory free
             there beyond a reserve for the filter and smoother's workspace
             (never on CPU), then in host memory within this budget; chunks
             beyond both are recomputed. A positive value caps host memory only;
@@ -4001,8 +4002,10 @@ class ClusterlessDetector(_DetectorBase):
         replay_cache_bytes : int, optional
             EM on the checkpointed driver only, which it selects (see
             ``chunk_size``): host memory for kept rows: each
-            E-step's forward-pass rows, reused in its backward replay instead
-            of filtering and evaluating them again, and, with a fixed encoding
+            E-step's forward-pass rows (filtered and predicted rows,
+            ``2 * n_state_bins`` values per time bin), reused in its backward
+            replay instead of filtering and evaluating them again, and, with a
+            fixed encoding
             model, the likelihood rows later E-steps reuse. Rows go on the
             device first, while JAX reports memory free there beyond a reserve
             for the filter and smoother's workspace (never on CPU), then in
@@ -4734,9 +4737,10 @@ class SortedSpikesDetector(_DetectorBase):
             Select fewer rows/bins before converting a large lazy array.
         replay_cache_bytes : int, optional
             Checkpointed mode, which it selects: host memory for keeping forward-pass rows
-            (filtered rows, or likelihoods when the likelihood or predictive
-            outputs are requested) so the backward replay does not recompute
-            them. Rows go on the device first, while JAX reports memory free
+            (filtered and predicted rows, ``2 * n_state_bins`` values per
+            time bin, or likelihoods, ``n_state_bins`` values, when the
+            likelihood output is requested) so the backward replay does not
+            recompute them. Rows go on the device first, while JAX reports memory free
             there beyond a reserve for the filter and smoother's workspace
             (never on CPU), then in host memory within this budget; chunks
             beyond both are recomputed. A positive value caps host memory only;
@@ -4978,8 +4982,10 @@ class SortedSpikesDetector(_DetectorBase):
         replay_cache_bytes : int, optional
             EM on the checkpointed driver only, which it selects (see
             ``chunk_size``): host memory for kept rows: each
-            E-step's forward-pass rows, reused in its backward replay instead
-            of filtering and evaluating them again, and, with a fixed encoding
+            E-step's forward-pass rows (filtered and predicted rows,
+            ``2 * n_state_bins`` values per time bin), reused in its backward
+            replay instead of filtering and evaluating them again, and, with a
+            fixed encoding
             model, the likelihood rows later E-steps reuse. Rows go on the
             device first, while JAX reports memory free there beyond a reserve
             for the filter and smoother's workspace (never on CPU), then in

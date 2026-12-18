@@ -150,23 +150,26 @@ below, on a 2 cm 2-D grid, measured before kept rows went on the device:
 Each E-step keeps forward-pass rows so the backward replay does not recompute
 them, and with `estimate_encoding_model=False` the first E-step also keeps the
 likelihood rows, which every later E-step reuses instead of evaluating the
-likelihood again: up to two sets of time bins × state bins (float32) per
-E-step. Kept rows go on the device while JAX reports memory free there beyond
+likelihood again: up to three sets of time bins × state bins (float32) per
+E-step (the likelihood, filtered and predicted rows). Kept rows go on the device while JAX reports memory free there beyond
 a reserve for the filter and smoother's workspace (eight chunks of rows or a
 quarter of the device's limit, whichever is larger; never on CPU), then in
 host memory within `replay_cache_bytes`: by default up to 16 GiB, or half the
 available host memory if smaller (counting a container's memory limit). A
 positive `replay_cache_bytes` caps host memory only; `replay_cache_bytes=0`
 keeps no rows anywhere. Each chunk's likelihood rows are placed before its
-filtered rows, so when the budgets run out the last chunks keep neither and
-are evaluated twice in every E-step. Chunks beyond the budgets are recomputed,
-so smaller budgets cost time, not correctness. On the recording above each set
-of rows is 9.36 GB: with the encoding model fixed, the A100 peak was 18.3 GiB
-instead of 1.3 GiB, and 3 iterations took 256.5 s instead of 289.0 s (sorted
-KDE) and 330.3 s instead of 378.4 s (clusterless KDE). With host memory only,
-the 16 GiB default holds both sets for 32 of its 35 chunks, so by the rule
-(computed, not measured) the first E-step makes 38 likelihood evaluations (35
-before) and each later one 6.
+filtered and predicted rows, so when the budgets run out the last chunks keep
+neither and are evaluated twice in every E-step. Chunks beyond the budgets are
+recomputed, so smaller budgets cost time, not correctness. On the recording
+above each set of rows is 9.36 GB. When two sets were kept (before the
+predicted rows were), with the encoding model fixed, the A100 peak was
+18.3 GiB instead of 1.3 GiB, and 3 iterations took 256.5 s instead of 289.0 s
+(sorted KDE) and 330.3 s instead of 378.4 s (clusterless KDE); with three sets
+the kept rows take 28.1 GB where they fit on the device. With host memory
+only, the 16 GiB default holds the likelihood rows of 22 of its 35 chunks and
+the filtered and predicted rows of 21, so by the rule (computed, not
+measured) the first E-step makes 48 likelihood evaluations (35 before) and
+each later one 26.
 
 JAX's memory figures do not see memory that other processes hold on the
 same GPU, so on a shared card (for example with

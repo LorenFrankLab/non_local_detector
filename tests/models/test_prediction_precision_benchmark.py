@@ -69,10 +69,17 @@ def test_float64_reference_matches_dense_and_reports_actual_precision(
             .bind_discrete(model.discrete_state_transitions_)
             .to_dense(dtype=np.float64)
         )
-        _, (causal, _) = filter(
+        (_, predicted_next), (causal, predicted) = filter(
             initial, transition, np.asarray(likelihood, dtype=np.float64)
         )
-        dense = np.asarray(smoother(transition, causal))
+        dense = np.asarray(
+            smoother(
+                transition,
+                causal,
+                predicted_probs=predicted,
+                predicted_probs_next=predicted_next,
+            )
+        )
         labels = model.state_ind_[interior]
         expected = np.column_stack(
             [

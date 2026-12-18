@@ -19,7 +19,7 @@ from non_local_detector.core import (
     _StationaryTransition,
     filter_covariate_dependent,
 )
-from non_local_detector.transition_operators import BlockTransitionOperator, DenseBlock
+from tests._transition_statistics import dense_block_operator, predicted_rows
 
 _smoother = jax.jit(_smoother_scan, static_argnames=("pair_statistics",))
 
@@ -32,15 +32,10 @@ def _operators(continuous, discrete_row, state_ind, n_time):
     ``state_ind`` the (sorted) discrete state of each bin.
     """
     n_states = discrete_row.shape[0]
-    bins = [state_ind == state for state in range(n_states)]
     joint = continuous * discrete_row[state_ind][:, state_ind]
-    block_operator = BlockTransitionOperator(
-        tuple(
-            tuple(DenseBlock(continuous[np.ix_(source, target)]) for target in bins)
-            for source in bins
-        ),
-        tuple(int(members.sum()) for members in bins),
-    ).bind_discrete(discrete_row)
+    block_operator = dense_block_operator(continuous, state_ind).bind_discrete(
+        discrete_row
+    )
     discrete = jnp.asarray(np.broadcast_to(discrete_row, (n_time, n_states, n_states)))
     return {
         "covariate": (
@@ -64,11 +59,16 @@ def _statistics(operator, weights, filtered, following=None):
         following, n_time = filtered[-1], n_rows
     else:
         n_time = n_rows + 1
+    filtered = jnp.asarray(filtered)
+    weights = None if weights is None else weights[:n_rows]
+    predicted, predicted_next = predicted_rows(operator, filtered, weights)
     _, (smoothed, pairs) = _smoother(
-        jnp.asarray(filtered),
-        None if weights is None else weights[:n_rows],
+        filtered,
+        predicted,
+        weights,
         operator,
         jnp.asarray(following),
+        predicted_next,
         jnp.arange(n_rows),
         n_time,
         pair_statistics=True,

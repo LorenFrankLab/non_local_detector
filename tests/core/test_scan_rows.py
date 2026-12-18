@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 
 from non_local_detector import core
+from tests._transition_statistics import predicted_rows
 
 N_BINS = 5
 
@@ -171,7 +172,6 @@ def test_promoted_evidence_is_rounded_only_to_its_final_dtype(n_rows, x64):
             None,
             operator,
             keep_rows=False,
-            keep_predictive=False,
         )
         assert total.dtype == jnp.float64
         return float(total)
@@ -220,15 +220,41 @@ def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
     transition, state_ind, discrete = _promotion_model(rng, n_rows)
     filtered = rng.random((n_rows, N_BINS)).astype(np.float32)
     filtered /= filtered.sum(axis=1, keepdims=True)
+    # Predictions of the rows' dtype, as a filter returns them; both runs get
+    # the same values.
+    stationary = [
+        np.asarray(rows, np.float32)
+        for rows in predicted_rows(core._StationaryTransition(transition), filtered)
+    ]
+    covariate = [
+        np.asarray(rows, np.float32)
+        for rows in predicted_rows(
+            core._CovariateTransition.create(transition, state_ind, 2),
+            filtered,
+            discrete,
+        )
+    ]
 
-    def run(rows):
+    def run(dtype):
+        def given(predictions):
+            return dict(
+                zip(
+                    ("predicted_probs", "predicted_probs_next"),
+                    (jnp.asarray(rows, dtype) for rows in predictions),
+                    strict=True,
+                )
+            )
+
+        rows = jnp.asarray(filtered, dtype)
         return (
-            core.smoother(transition, rows),
-            core.smoother_covariate_dependent(discrete, transition, state_ind, rows),
+            core.smoother(transition, rows, **given(stationary)),
+            core.smoother_covariate_dependent(
+                discrete, transition, state_ind, rows, **given(covariate)
+            ),
         )
 
-    mixed = run(jnp.asarray(filtered))
-    wanted = run(jnp.asarray(filtered, jnp.float64))
+    mixed = run(jnp.float32)
+    wanted = run(jnp.float64)
     _assert_leaves_match(mixed, wanted, dtype=jnp.float64, rtol=1e-12)
 
 
@@ -258,6 +284,26 @@ def test_jitted_covariate_filter_refuses_a_short_transition_series():
     with pytest.raises(ValueError, match="leading axis sizes"):
         jax.jit(core.filter_covariate_dependent)(
             initial, discrete, continuous, state_ind, log_likelihoods
+        )
+
+
+def test_jitted_covariate_smoother_refuses_a_short_transition_series():
+    """Under ``jit`` the wrapper skips its shape checks; the scan must still refuse."""
+    n_time, n_states, bins_per_state = 2 * core._HMM_SCAN_UNROLL + 3, 2, 3
+    n_bins = n_states * bins_per_state
+    state_ind = np.repeat(np.arange(n_states), bins_per_state)
+    continuous = np.full((n_bins, n_bins), 1 / n_bins, np.float32)
+    discrete = np.full((n_time - 1, n_states, n_states), 1 / n_states, np.float32)
+    filtered = np.full((n_time, n_bins), 1 / n_bins, np.float32)
+
+    with pytest.raises(ValueError, match="leading axis sizes"):
+        jax.jit(core.smoother_covariate_dependent)(
+            discrete,
+            continuous,
+            state_ind,
+            filtered,
+            predicted_probs=filtered,
+            predicted_probs_next=filtered[0],
         )
 
 
@@ -324,8 +370,15 @@ def test_filter_evidence_gradient_is_the_smoothed_posterior(n_rows):
         log_likelihoods
     )
 
-    _, (filtered, _, _) = core._filter_jit(initial, transition, log_likelihoods)
-    smoothed = core._smoother_jit(transition, filtered)
+    (_, predicted_next), (filtered, predicted, _) = core._filter_jit(
+        initial, transition, log_likelihoods
+    )
+    smoothed = core._smoother_jit(
+        transition,
+        filtered,
+        predicted_probs=predicted,
+        predicted_probs_next=predicted_next,
+    )
     np.testing.assert_allclose(
         np.asarray(gradient), np.asarray(smoothed), rtol=0, atol=1e-5
     )
@@ -356,6 +409,8 @@ def _smoother_workspace(n_rows: int) -> int:
             initial=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
             ind=jax.ShapeDtypeStruct((n_rows,), jnp.int32),
             n_time=n_rows,
+            predicted_probs=jax.ShapeDtypeStruct((n_rows, n_bins), jnp.float32),
+            predicted_probs_next=jax.ShapeDtypeStruct((n_bins,), jnp.float32),
         )
         .compile()
         .memory_analysis()

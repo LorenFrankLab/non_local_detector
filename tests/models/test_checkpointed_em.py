@@ -815,8 +815,9 @@ def test_structured_em_row_placement_does_not_change_results(
     evaluations = [diagnostics["likelihood_evaluations"] for diagnostics in passes]
     device = [diagnostics["replay_cache_device_bytes"] for diagnostics in passes]
     host = [diagnostics["replay_cache_bytes"] for diagnostics in passes]
-    # Six chunks per pass. The first pass keeps likelihood and filtered rows,
-    # the in-loop E-steps after it filtered rows, and the final E-step, which
+    # Six chunks per pass. The first pass keeps likelihood, filtered and
+    # predicted rows (three chunks of bytes per chunk), the in-loop E-steps
+    # after it filtered and predicted rows (two), and the final E-step, which
     # replays from the kept likelihood rows, nothing new.
     if placement == "recompute":
         assert evaluations == [12] * 4
@@ -824,15 +825,16 @@ def test_structured_em_row_placement_does_not_change_results(
     elif placement in ("device", "host"):
         assert evaluations == [6, 0, 0, 0]
         kept, other = (device, host) if placement == "device" else (host, device)
-        assert kept == [12 * chunk, 6 * chunk, 6 * chunk, 0]
+        assert kept == [18 * chunk, 12 * chunk, 12 * chunk, 0]
         assert other == [0] * 4
     else:
-        # Chunk 0's two arrays and chunk 1's likelihood fill the device;
-        # chunk 1's filtered rows and chunk 2's likelihood fill the host.
-        # The replay evaluates chunks 3 to 5 again. The patched device budget
+        # Chunk 0's likelihood and its filtered and predicted rows fill the
+        # device; the likelihoods of chunks 1 and 2 fill the host, where
+        # chunk 1's filtered and predicted rows do not fit. The replay
+        # evaluates chunks 3 to 5 again. The patched device budget
         # is the same in every pass, while the kept host rows shrink the host
         # budget of later passes.
-        assert evaluations == [9, 5, 4, 2]
+        assert evaluations == [9, 5, 3, 1]
         assert (device[0], host[0]) == (3 * chunk, 2 * chunk)
     for name in reference.data_vars:
         np.testing.assert_array_equal(results[name].values, reference[name].values)
