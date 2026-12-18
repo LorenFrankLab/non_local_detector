@@ -8,6 +8,7 @@ Submodules by responsibility, each depending only on those listed before it:
 - ``padding``: padded sizes shared by electrodes and chunks.
 - ``position``: position at spike times, off-track snapping, interior bins.
 - ``reductions``: deterministic segment and row sums.
+- ``spike_blocks``: every electrode's spikes in blocks of one shape.
 - ``spike_rows``: spikes of a decode-row range, per-row sums and counts.
 - ``marks``: mark kernels and masked log-space sums.
 - ``poisson``: Poisson emission terms of sorted spike counts.
@@ -108,6 +109,12 @@ from non_local_detector.likelihoods.common.reductions import (
     deterministic_row_sum,
     deterministic_segment_sum,
 )
+from non_local_detector.likelihoods.common.spike_blocks import (
+    SpikeBlocks,
+    pad_with_last_row,
+    shared_block_rows,
+    spike_blocks,
+)
 from non_local_detector.likelihoods.common.spike_rows import (
     _JAX_SHARDING_ERRORS,
     _KDE_PREPARATION_BYTES,
@@ -172,6 +179,7 @@ __all__ = [
     "DecodeRows",
     "Environment",
     "KDEModel",
+    "SpikeBlocks",
     "SpikeSelection",
     "SpikeTimeOrder",
     "ValidationError",
@@ -230,6 +238,7 @@ __all__ = [
     "masked_logsumexp",
     "own_rows",
     "pad_rows",
+    "pad_with_last_row",
     "padded_block_count",
     "padded_repair_count",
     "padded_sample_count",
@@ -249,7 +258,9 @@ __all__ = [
     "select_decode_marks",
     "select_spike_rows",
     "select_spikes_in_rows",
+    "shared_block_rows",
     "snap_off_track_positions",
+    "spike_blocks",
     "spike_counts_matrix",
     "spike_row_ids",
     "sum_spikes_into_rows",

@@ -8,6 +8,7 @@ from non_local_detector.likelihoods import clusterless_kde
 from non_local_detector.likelihoods.common import (
     _KDE_BLOCK_KERNEL_BYTES,
     _KDE_SAMPLE_TILE,
+    SpikeBlocks,
     padded_block_count,
     padded_tile_count,
 )
@@ -54,7 +55,7 @@ def spike_blocks(spikes, rows, n_position_dims=None):
         sds(len(spikes) + 1, dtype=jnp.int32),
     )
     if n_position_dims is None:
-        return clusterless_kde._SpikeBlocks(*fields)
+        return SpikeBlocks(*fields)
     return clusterless_kde._LocalSpikeBlocks(
         *fields, sds(n_blocks, rows, n_position_dims), sds(n_blocks, rows)
     )
