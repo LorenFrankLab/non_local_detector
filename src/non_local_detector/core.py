@@ -1998,7 +1998,13 @@ def smoother(
         ``t`` on. The smoother divides by these, so the filter's rounding
         cancels; a prediction recomputed from the filtered rows would round
         differently, and where the discrete states rarely switch those
-        differences multiply over the rows.
+        differences multiply over the rows. They must be the filter's own
+        predictions, of ``filtered_probs``' dtype and aligned with it row
+        for row. ``filtered_probs`` is not a substitute: given as the
+        predictions, it passes the checks and gives a wrong posterior.
+        Alignment cannot be checked from the values, so rows shifted by one
+        or taken from another pass also give a wrong posterior, usually
+        without an error.
     predicted_probs_next : jax.Array, shape (n_states,), keyword-only
         The filter's prediction of the row after the last row given
         (``filter(...)[0][1]``); for rows ``ind`` within a longer recording,
@@ -4249,7 +4255,13 @@ def smoother_covariate_dependent(
         ``t`` on. The smoother divides by these, so the filter's rounding
         cancels; a prediction recomputed from the filtered rows would round
         differently, and where the discrete states rarely switch those
-        differences multiply over the rows.
+        differences multiply over the rows. They must be the filter's own
+        predictions, of ``filtered_probs``' dtype and aligned with it row
+        for row. ``filtered_probs`` is not a substitute: given as the
+        predictions, it passes the checks and gives a wrong posterior.
+        Alignment cannot be checked from the values, so rows shifted by one
+        or taken from another pass also give a wrong posterior, usually
+        without an error.
     predicted_probs_next : jax.Array, shape (n_state_bins,), keyword-only
         The filter's prediction of the row after the last row given
         (``filter_covariate_dependent(...)[0][1]``); for rows ``ind`` within
