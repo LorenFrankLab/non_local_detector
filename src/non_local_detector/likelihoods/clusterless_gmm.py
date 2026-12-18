@@ -108,10 +108,11 @@ DEFAULT_GMM_REG_COVAR = 1.0
 
 # On an accelerator the electrodes' weighted joint fits pad their rows to one
 # shared size, up to this many, so they share one compiled EM. An iteration
-# there costs about the same for any size up to about this (launch-bound:
-# 3 ms at 40k rows and 6 ms at 160k on an A100, 5 marks, 64 components),
-# while each extra compile costs about a second. Larger fits keep their own
-# sizes so they do not slow every other electrode.
+# there costs about the same for any size up to about this (launch-bound: on
+# an A100, with 64 components and 5 features -- a linear position and 4
+# marks -- 3 ms at 40k rows and 6 ms at 160k), while each extra compile costs
+# about a second. Larger fits keep their own sizes so they do not slow every
+# other electrode.
 _ACCELERATOR_SHARED_FIT_MAX_ROWS = 2**17
 
 # ---------------------------------------------------------------------

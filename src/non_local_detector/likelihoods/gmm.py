@@ -1835,7 +1835,7 @@ class GaussianMixtureModel:
             Shape depends on `covariance_type`.
         precisions_chol : Array
             Cholesky factors of the fitted precisions, shaped like
-            ``covariances`` except 'tied' (see ``compute_precision_cholesky``).
+            ``covariances`` (see ``compute_precision_cholesky``).
         lower_bound : float
             Final average log likelihood (weighted when sample_weight is given),
             evaluated before the final M-step.
