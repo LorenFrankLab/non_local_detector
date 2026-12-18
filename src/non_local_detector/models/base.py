@@ -4095,9 +4095,12 @@ class ClusterlessDetector(_DetectorBase):
     ) -> pd.DataFrame:
         """Find the most likely sequence of states.
 
-        This is the joint state-and-position MAP path, which under-calls the
-        multi-bin (non-local) states: read state occupancy and durations from
-        ``acausal_state_probabilities`` instead.
+        This is the joint state-and-position MAP path. A state spread over
+        many position bins, such as a non-local state, pays a
+        position-transition cost at every step, so the path under-calls it.
+        For state occupancy and per-bin state labels use
+        ``acausal_state_probabilities``; bouts read from its per-bin argmax
+        merge, so they come out too few and too long.
 
         Parameters
         ----------
@@ -5078,9 +5081,12 @@ class SortedSpikesDetector(_DetectorBase):
     ) -> pd.DataFrame:
         """Find the most likely sequence of states.
 
-        This is the joint state-and-position MAP path, which under-calls the
-        multi-bin (non-local) states: read state occupancy and durations from
-        ``acausal_state_probabilities`` instead.
+        This is the joint state-and-position MAP path. A state spread over
+        many position bins, such as a non-local state, pays a
+        position-transition cost at every step, so the path under-calls it.
+        For state occupancy and per-bin state labels use
+        ``acausal_state_probabilities``; bouts read from its per-bin argmax
+        merge, so they come out too few and too long.
 
         Parameters
         ----------
