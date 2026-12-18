@@ -204,13 +204,14 @@ def test_smoothed_rows_are_rescaled_when_their_normalizer_overflows(
     name, pair_statistics
 ):
     """Each smoothed term is finite, and so is each state pair's statistic,
-    but every row's normalizer overflows: the filtered rows sum to 2 and the
-    ratio is three quarters of the largest float32 on every bin, so the exact
-    sum is 1.5 times the largest float32, which overflows in any summation
-    order. Divided by that infinite sum, a row would be all zeros, which is
-    finite: the pass must still be run again scaled. One bin per state keeps
-    every state's sum of the ratio, which the fused structured operator
-    takes, finite too."""
+    but the last row's normalizer overflows: the filtered rows sum to 2 and
+    the ratio of the following row to its prediction is three quarters of
+    the largest float32 on every bin, so the last row's exact sum is 1.5
+    times the largest float32, which overflows in any summation order (the
+    rows before it divide normalized rows and stay finite). Divided by that
+    infinite sum, the row would be all zeros, which is finite: the pass must
+    still be run again scaled. One bin per state keeps every state's sum of
+    the ratio, which the fused structured operator takes, finite too."""
     n_states, n_rows = 10, 3
     state_ind = np.arange(n_states)
     identity = np.eye(n_states, dtype=np.float32)
@@ -228,6 +229,8 @@ def test_smoothed_rows_are_rescaled_when_their_normalizer_overflows(
     # normalized.
     np.testing.assert_allclose(smoothed, filtered / 2, rtol=1e-6)
     # The row handed on to the rows before these is the first one checked.
+    # This guards the wiring only: on CPU the scan's carry and the stored row
+    # are the same value, so it cannot fail there.
     np.testing.assert_array_equal(first, smoothed[0])
     if pair_statistics:
         np.testing.assert_allclose(
