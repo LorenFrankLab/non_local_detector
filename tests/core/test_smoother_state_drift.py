@@ -243,6 +243,58 @@ def test_checkpointed_absorbing_state_keeps_the_most_probable_state(tmp_path, fu
     assert np.all(smoothed.argmax(axis=1) == 1)
 
 
+SMALL_TERMS_BINS = 515
+SMALL_TERMS_TIME = 1_024
+
+
+@pytest.mark.parametrize("transition_statistics", [None, "counts", "responses"])
+def test_checkpointed_dense_transition_keeps_its_small_terms(
+    tmp_path, transition_statistics
+):
+    """A dense stationary transition with 256 terms of 2**-25 in one row.
+
+    Bin 0 is state 0 and stays put. The rest are state 1: bin 1 stays with
+    probability 1 - 256 * 2**-25 and moves to 256 other bins with 2**-25
+    each, all of which lead back to bin 1 through bin 2. No mass moves
+    between the states, so with constant likelihoods both keep their prior
+    probabilities, 0.499 and 0.501, filtered and smoothed. A product with
+    the transition that added the small terms one at a time to the large one
+    would round each away, a tie to even, and lose them.
+    """
+    n_bins, n_time = SMALL_TERMS_BINS, SMALL_TERMS_TIME
+    state_ind = np.ones(n_bins, dtype=int)
+    state_ind[0] = 0
+    initial = np.zeros(n_bins, np.float32)
+    initial[:2] = [0.499, 0.501]
+    transition = np.zeros((n_bins, n_bins), np.float32)
+    transition[0, 0] = transition[2, 1] = 1
+    transition[1, 1] = 1 - 256 * 2.0**-25
+    transition[1, 4::2] = 2.0**-25
+    transition[3:, 2] = 1
+    assert np.all(transition.sum(axis=1, dtype=np.float64) == 1)
+
+    result = checkpointed_forward_backward(
+        np.arange(n_time + 1, dtype=float),
+        initial,
+        _zero_likelihood(n_time, n_bins),
+        transition_matrix=transition,
+        state_ind=state_ind,
+        transition_statistics=transition_statistics,
+        checkpoint_dir=tmp_path,
+        return_outputs=("acausal_state_probabilities", "causal_state_probabilities"),
+    )
+
+    prior = np.broadcast_to([0.499, 0.501], (n_time, 2))
+    for name in ("causal_state_probabilities", "acausal_state_probabilities"):
+        np.testing.assert_allclose(
+            np.asarray(getattr(result.dataset, name), np.float64),
+            prior,
+            rtol=0,
+            atol=ATOL,
+            err_msg=name,
+        )
+
+
 RECOMPUTE_TIME = 4_096
 
 
