@@ -2832,8 +2832,7 @@ def test_wide_full_support_scatter_takes_two_passes(monkeypatch):
     shanks (32 channels, 64 components) one pass, 384 channels with 64
     components or 512 with 8 two. A full-support electrode of 6 channels
     and 2 components takes two passes, whose scatter is the two-pass
-    reference's to its own-mean rounding scale and the one-pass form's to
-    that form's."""
+    reference's and the one-pass form's to float64 rounding."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     assert cpm._one_pass_scatter_fits(32, 64)
@@ -2876,18 +2875,11 @@ def test_wide_full_support_scatter_takes_two_passes(monkeypatch):
     monkeypatch.setattr(cpm, "_one_pass_scatter_fits", lambda *shape: True)
     _, first_one_pass, one_pass = scatter_sums()
 
-    _, first_ref, scatter_ref, about_pivot, about_mean = _two_pass_reference(
-        marks, gamma, mixture, n_ch
-    )
-    np.testing.assert_allclose(first, first_ref, rtol=1e-13)
+    _, first_ref, scatter_ref, _, _ = _two_pass_reference(marks, gamma, mixture, n_ch)
+    np.testing.assert_allclose(first, first_ref, **tolerance(True))
     np.testing.assert_array_equal(first_one_pass, first)
-    for k in range(n_comp):
-        np.testing.assert_allclose(
-            two_pass[k], scatter_ref[k], rtol=0, atol=1e-12 * about_mean[k]
-        )
-        np.testing.assert_allclose(
-            two_pass[k], one_pass[k], rtol=0, atol=1e-12 * about_pivot[k]
-        )
+    np.testing.assert_allclose(two_pass, scatter_ref, **tolerance(True))
+    np.testing.assert_allclose(two_pass, one_pass, **tolerance(True))
 
 
 def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
@@ -2901,7 +2893,7 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     1,990, so the bound is about 1e12 times its scatter's epsilon, yet still
     a small fraction of the scatter itself: its entries must be within 64
     times the bound, which a zero scatter is not. The component near the
-    pivot keeps its own scatter to 1e-12. Two padding components make the
+    pivot keeps its own scatter to float64 rounding. Two padding components make the
     batch narrow enough for the one pass."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _one_pass_scatter_fits,
@@ -2936,6 +2928,11 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     pivot = first_ref.sum(axis=0) / mass.sum()
     offset = first_ref / mass[:n_comp, None] - pivot
     spread = about_mean / mass[:n_comp]
+    # Not a named bound: the one-pass forms round the far component's scatter
+    # by 2e-4 to 4e-4 of its largest entry here (measured on a CPU, device
+    # and host), which tolerance(True) would refuse, while FLOAT32_ROUNDING's
+    # atol (1e-5) exceeds its entries (about 6e-6), so a zero scatter would
+    # pass it. The documented bound, with a margin of 64, is about 5% of it.
     bound = (
         64
         * np.finfo(np.float64).eps
@@ -2948,9 +2945,7 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     assert bound[1] < 0.1 * np.abs(scatter_ref[1]).max()
     for k in range(n_comp):
         np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
-    np.testing.assert_allclose(
-        scatter[0], scatter_ref[0], rtol=0, atol=1e-12 * about_mean[0]
-    )
+    np.testing.assert_allclose(scatter[0], scatter_ref[0], **tolerance(True))
     _, host_covariances = _weighted_full_support_moments(marks, gamma, mass[:n_comp])
     for k in range(n_comp):
         np.testing.assert_allclose(
