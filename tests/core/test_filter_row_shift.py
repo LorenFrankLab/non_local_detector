@@ -20,10 +20,20 @@ from non_local_detector.transition_operators import (
     DenseBlock,
     UniformBlock,
 )
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    tolerance,
+)
 
 N_BINS = 12
 BLOCK = core._FILTER_BLOCK_ROWS
 ROW_COUNTS = [7, 8, 9, 100, BLOCK, 2 * BLOCK + 77]
+# The float32 filter exponentiates log terms of magnitude up to ~110, which
+# amplifies their rounding by that magnitude: the underflow case's first row
+# is checked relatively (its smallest entry is ~1e-30) at rtol 1e-4.
+UNDERFLOW_ROW_FLOAT32 = {"rtol": 1e-4, "atol": 0.0}
 
 
 def _model(n_rows: int, seed: int = 0, offset: float = -40.0):
@@ -180,13 +190,11 @@ def test_matches_float64_reference(n_rows, offset):
     expected_filtered, expected_increments, expected_predicted = _reference(
         transition, initial, log_likelihoods
     )
-    np.testing.assert_allclose(filtered, expected_filtered, atol=2e-6)
-    np.testing.assert_allclose(predicted, expected_predicted, atol=2e-6)
-    np.testing.assert_allclose(increments, expected_increments, rtol=1e-6, atol=1e-5)
-    np.testing.assert_allclose(filtered.sum(axis=1), 1.0, atol=1e-6)
-    np.testing.assert_allclose(
-        evidence, expected_increments.sum(), rtol=1e-5, atol=1e-4
-    )
+    np.testing.assert_allclose(filtered, expected_filtered, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(predicted, expected_predicted, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(increments, expected_increments, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(filtered.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(evidence, expected_increments.sum(), **FLOAT32_ROUNDING)
 
 
 def _with_nan(transition, initial, log_likelihoods):
@@ -251,7 +259,7 @@ def test_abnormal_rows_get_the_guarded_step(abnormal, n_rows):
         _guarded_filter(transition, initial, log_likelihoods),
         strict=True,
     ):
-        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-6)
+        np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
@@ -287,10 +295,13 @@ def test_a_bin_whose_joint_term_underflows_keeps_its_mass(precision, request):
     expected_filtered, expected_increments = _log_space_reference(
         transition, initial, log_likelihoods
     )
-    np.testing.assert_allclose(filtered[0], expected_filtered[0], rtol=1e-4)
-    np.testing.assert_allclose(filtered, expected_filtered, rtol=1e-4, atol=1e-6)
-    np.testing.assert_allclose(increments, expected_increments, rtol=1e-5, atol=1e-5)
-    np.testing.assert_allclose(evidence, expected_increments.sum(), rtol=1e-5)
+    # The first row holds the underflowing bin's tiny mass: check it relatively.
+    x64 = precision == "float64"
+    relative = FLOAT64_RELATIVE if x64 else UNDERFLOW_ROW_FLOAT32
+    np.testing.assert_allclose(filtered[0], expected_filtered[0], **relative)
+    np.testing.assert_allclose(filtered, expected_filtered, **tolerance(x64))
+    np.testing.assert_allclose(increments, expected_increments, **tolerance(x64))
+    np.testing.assert_allclose(evidence, expected_increments.sum(), **tolerance(x64))
 
 
 def _mark_guarded_rows(monkeypatch):
@@ -363,8 +374,8 @@ def test_a_rerun_is_confined_to_its_block(monkeypatch):
     _, expected_predicted, expected_filtered, _ = _guarded_filter(
         transition, initial, log_likelihoods
     )
-    np.testing.assert_allclose(filtered, expected_filtered, rtol=1e-5, atol=2e-6)
-    np.testing.assert_allclose(predicted, expected_predicted, rtol=1e-5, atol=2e-6)
+    np.testing.assert_allclose(filtered, expected_filtered, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(predicted, expected_predicted, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
@@ -435,8 +446,7 @@ def test_gradient_is_that_of_the_guarded_step(case, n_rows):
     )
     for got, want in zip(actual, expected, strict=True):
         assert np.isfinite(got).all()
-        scale = float(np.abs(np.asarray(want)).max())
-        np.testing.assert_allclose(got, want, rtol=0, atol=1e-6 * scale)
+        np.testing.assert_allclose(got, want, **FLOAT32_ROUNDING)
 
 
 def test_batched_filter_matches_each_recording():
@@ -450,7 +460,7 @@ def test_batched_filter_matches_each_recording():
     batched = jax.vmap(_filter)(transition, initial, log_likelihoods)
     for index, model in enumerate(models):
         for actual, expected in zip(batched, _filter(*model), strict=True):
-            np.testing.assert_allclose(actual[index], expected, rtol=1e-5, atol=2e-6)
+            np.testing.assert_allclose(actual[index], expected, **FLOAT32_ROUNDING)
 
 
 def test_float32_likelihoods_with_a_float64_prediction(x64):
@@ -477,12 +487,14 @@ def test_float32_likelihoods_with_a_float64_prediction(x64):
     )
 
     assert filtered.dtype == jnp.float64
-    np.testing.assert_allclose(increments[0], -100.0, rtol=1e-12)
-    np.testing.assert_allclose(filtered[0], [np.exp(100.0) * 1e-200, 1.0], rtol=1e-12)
+    np.testing.assert_allclose(increments[0], -100.0, **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
-        increments[1:], np.log(0.5 + 0.5 * np.exp(-100.0)), rtol=1e-12
+        filtered[0], [np.exp(100.0) * 1e-200, 1.0], **FLOAT64_RELATIVE
     )
-    np.testing.assert_allclose(evidence, increments.sum(), rtol=1e-12)
+    np.testing.assert_allclose(
+        increments[1:], np.log(0.5 + 0.5 * np.exp(-100.0)), **FLOAT64_ROUNDING
+    )
+    np.testing.assert_allclose(evidence, increments.sum(), **FLOAT64_ROUNDING)
 
 
 def _detector_operator():
