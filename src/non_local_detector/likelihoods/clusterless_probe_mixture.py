@@ -65,6 +65,7 @@ from scipy.special import gammaincinv, logsumexp
 
 from non_local_detector._squarem import SquaremSteplength, squarem_cycle
 from non_local_detector._warnings import user_stacklevel
+from non_local_detector.checkpointed_inference import _default_device
 from non_local_detector.encoding_time import (
     EncodingSupport,
     prepare_encoding_support,
@@ -4348,19 +4349,6 @@ def _device_count_matrix(
     )
 
 
-def _spikes_on_accelerator() -> bool:
-    """Whether the E-step's spikes go to an accelerator.
-
-    ``_spike_batch`` uploads them as JAX places a new array: on the default
-    device, a ``jax.default_device`` context's included. Only on an accelerator does the E-step
-    compute the M-step's statistics on the device (and, for full-covariance
-    mixtures, the mark M-step run there); on the CPU the float64 host
-    M-step, threaded over the electrodes, runs on the responsibilities
-    instead because it is faster there.
-    """
-    return all(device.platform != "cpu" for device in jnp.zeros(()).devices())
-
-
 class _EStepPass(NamedTuple):
     """Whole electrodes of one batch whose training E-step is one call (``_pass_e_step``)."""
 
@@ -5091,7 +5079,7 @@ class _EMRun:
         # and the mark M-step runs there too where the device M-step applies
         # to every electrode (either holds for every iteration: the
         # mixtures' supports, ranks and tails do not change).
-        on_accelerator = _spikes_on_accelerator()
+        on_accelerator = _default_device_is_accelerator()
         self._device_statistics = (
             bool(self.fitted)
             and on_accelerator
@@ -6185,8 +6173,17 @@ def _position_free_responsibilities(
 
 
 def _default_device_is_accelerator() -> bool:
-    """Whether JAX's default device is an accelerator."""
-    return bool(jax.devices()[0].platform != "cpu")
+    """Whether new arrays go to an accelerator.
+
+    JAX's default device, a ``jax.default_device`` context's included:
+    where ``_spike_batch`` uploads the E-step's spikes and the
+    initialization's device paths run. Only on an accelerator does the
+    E-step compute the M-step's statistics on the device (and, for
+    full-covariance mixtures, the mark M-step run there); on the CPU the
+    float64 host M-step, threaded over the electrodes, runs on the
+    responsibilities instead because it is faster there.
+    """
+    return bool(_default_device().platform != "cpu")
 
 
 @partial(jax.jit, static_argnames=("all_full_support", "tail_df"))

@@ -1778,7 +1778,7 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
         calls.append(kwargs["full_rank"])
         return e_step(*args, **kwargs)
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     monkeypatch.setattr(cpm, "_electrode_e_step", None)
     monkeypatch.setattr(cpm, "_pass_e_step", recorded)
     device = fit()
@@ -3629,7 +3629,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
 
     # The reference takes the host M-step also where the spikes are on an
     # accelerator.
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: False)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = _fit_local_support_probe(mixed, **options)
     assert not em_runs[-1]._device_statistics
     assert [m.all_full_support for m in host["mark_mixtures"]] == full_support
@@ -3645,7 +3645,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
         msg = "a host mark M-step ran"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     monkeypatch.setattr(cpm, "_electrode_e_step", None)
     monkeypatch.setattr(cpm, "_pass_e_step", recorded)
     monkeypatch.setattr(cpm, "_mark_m_step", refuse)
@@ -3706,9 +3706,9 @@ def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
         "n_em_iterations": 20,
         "em_tol": 1e-4,
     }
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: False)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = _fit_local_support_probe(**options)
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     device = _fit_local_support_probe(**options)
     assert em_runs[-1]._device_mark_m_step
 
@@ -3770,7 +3770,7 @@ def test_device_statistics_for_local_supports_need_what_the_sums_cover(
     components, and on the host from the sums for low-rank ones."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     model = _fit_local_support_probe(n_em_iterations=1, **options)
     assert not model["mark_mixtures"][0].all_full_support
     run = em_runs[-1]
@@ -4357,7 +4357,9 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     are compared directly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: device_statistics)
+    monkeypatch.setattr(
+        cpm, "_default_device_is_accelerator", lambda: device_statistics
+    )
     options = {
         "small_shank": (second_shank_channels, 4),
         "em_validation_blocks": em_validation_blocks,
@@ -4489,7 +4491,9 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
     compared directly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: device_statistics)
+    monkeypatch.setattr(
+        cpm, "_default_device_is_accelerator", lambda: device_statistics
+    )
     options = {
         "measured_noise": measured_noise,
         "covariance_rank": covariance_rank,
@@ -4553,7 +4557,9 @@ def test_mark_m_step_keeps_components_normalized_when_a_scatter_rounds_indefinit
     most negative eigenvalue (column norms 1, 1, 0; integral 0.7071)."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: device_statistics)
+    monkeypatch.setattr(
+        cpm, "_default_device_is_accelerator", lambda: device_statistics
+    )
     n_far, far_marks = 100, np.array([-3e7, -2e7, 2e7, 3e7])
     recordings = [
         _make_dense_probe_recording(n_channels=n, n_units=4, duration=30.0, seed=4)
@@ -4652,7 +4658,7 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     if not device_statistics:
         monkeypatch.setattr(
             cpm._EMRun, "_device_sums_apply", lambda self, mixture: False
@@ -4711,7 +4717,7 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
         assert {s.marks.shape[0] for s in spikes} == {16}
         assert {int(s.n_filled) for s in spikes} == {4, 5, 10}
         # Each electrode in its own block count, as on the CPU.
-        monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: False)
+        monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
         e_step.clear_cache()
         own = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
         assert e_step._cache_size() > 1
@@ -4727,7 +4733,8 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
     64 spikes: 4 to 16 in the runs), not padded to the runs' largest count:
     its outputs would otherwise be allocated at that count on every
     E-step. Under ``jax.default_device`` of the CPU, on any host, the runs
-    keep the host statistics and their spikes on the CPU. (The fit is the
+    keep the host statistics and their spikes on the CPU, and the
+    initialization takes its host paths. (The fit is the
     padded one exactly: the host M-step case of
     ``test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_call``,
     whose unpadded fit takes the same path as this one.)"""
@@ -4745,6 +4752,16 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
         return output
 
     monkeypatch.setattr(cpm, "_electrode_e_step", recording_e_step)
+    on_device = []
+    for name in (
+        "_position_free_responsibilities_device",
+        "_best_component_distance_device",
+    ):
+        monkeypatch.setattr(
+            cpm,
+            name,
+            lambda *args, name=name, **kwargs: on_device.append(name),
+        )
     with jax.default_device(jax.devices("cpu")[0]):
         _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
     assert em_runs
@@ -4755,6 +4772,7 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
         for spikes in em_run._spikes
         for device in spikes.marks.devices()
     } == {"cpu"}
+    assert not on_device
     assert {
         shape.training_blocks
         for em_run in em_runs
@@ -4784,7 +4802,9 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
     monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 4)
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: device_statistics)
+    monkeypatch.setattr(
+        cpm, "_default_device_is_accelerator", lambda: device_statistics
+    )
     shapes = []
     name = "_pass_e_step" if device_statistics else "_electrode_e_step"
     e_step = getattr(cpm, name)
@@ -5011,7 +5031,7 @@ class TestNestedLimitAndJointEM:
 
         monkeypatch.setattr(
             clusterless_probe_mixture,
-            "_spikes_on_accelerator",
+            "_default_device_is_accelerator",
             lambda: device_statistics,
         )
         env, time, position, spike_times, marks = _make_overlapping_marks_recording()
@@ -6070,7 +6090,9 @@ class TestReviewRegressions:
         training spikes are in passes (``_EStepPass``)."""
         from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-        monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: device_statistics)
+        monkeypatch.setattr(
+            cpm, "_default_device_is_accelerator", lambda: device_statistics
+        )
         env, time, position, spike_times, marks = _make_overlapping_marks_recording()
         fit_clusterless_probe_mixture_encoding_model(
             time,
