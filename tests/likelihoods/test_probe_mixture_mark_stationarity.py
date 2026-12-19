@@ -22,6 +22,7 @@ from non_local_detector.likelihoods._mark_stationarity import (
 )
 from non_local_detector.likelihoods.clusterless_probe_mixture import (
     ProbeMarkMixture,
+    _best_component_distance_device,
     fit_clusterless_probe_mixture_encoding_model,
     predict_clusterless_probe_mixture_log_likelihood,
 )
@@ -494,12 +495,17 @@ def test_training_seconds_by_block_leaves_untracked_gaps_out():
 
 
 @pytest.mark.parametrize(
+    "distance",
+    [_best_component_distance, _best_component_distance_device],
+    ids=["host", "device"],
+)
+@pytest.mark.parametrize(
     ("support_size", "rank", "with_whitener"),
     [(6, 6, False), (3, 3, False), (6, 2, False), (3, 2, True)],
     ids=["full support", "local supports", "low rank", "local, low rank, whitened"],
 )
 def test_distance_is_the_mahalanobis_distance_to_the_best_component(
-    support_size, rank, with_whitener
+    support_size, rank, with_whitener, distance
 ):
     rng = np.random.default_rng(7)
     n_channels = 6
@@ -577,9 +583,83 @@ def test_distance_is_the_mahalanobis_distance_to_the_best_component(
     precision = np.linalg.inv(np.asarray(dense_covariances))[best]
     expected = np.einsum("si,sij,sj->s", residual, precision, residual)
 
-    np.testing.assert_allclose(
-        _best_component_distance(mixture, marks), expected, rtol=1e-9, atol=1e-9
+    np.testing.assert_allclose(distance(mixture, marks), expected, rtol=1e-9, atol=1e-9)
+
+
+def test_device_distance_flags_the_blocks_the_host_distance_flags(
+    planted_recording, planted_fit
+):
+    """On an accelerator the fit passes the device distances
+    (``_best_component_distance_device``), computed there in float64 by the
+    fit's density kernel, on the same scored spikes: they agree with the
+    host's to float64 rounding, and every electrode's flagged blocks (the
+    planted minute's on electrode 0) are the host's, counts and tail
+    probabilities included. The device kernel runs on whatever JAX's default
+    device is."""
+    model, _ = planted_fit
+    flagged = {}
+    for on_accelerator, distance in (
+        (False, _best_component_distance),
+        (True, _best_component_distance_device),
+    ):
+        flagged[on_accelerator] = [
+            transient_mark_blocks(
+                times - planted_recording["position_time"][0],
+                marks,
+                mixture,
+                np.full(15, BLOCK_SECONDS),
+                distance,
+            )
+            for times, marks, mixture in zip(
+                planted_recording["spike_times"],
+                planted_recording["spike_waveform_features"],
+                model["mark_mixtures"],
+                strict=True,
+            )
+        ]
+    assert [len(blocks) for blocks in flagged[False]] == [1, 0]
+    assert flagged[True] == flagged[False]
+    for marks, mixture in zip(
+        planted_recording["spike_waveform_features"],
+        model["mark_mixtures"],
+        strict=True,
+    ):
+        np.testing.assert_allclose(
+            _best_component_distance_device(mixture, marks),
+            _best_component_distance(mixture, marks),
+            rtol=1e-12,
+            atol=1e-12,
+        )
+
+
+def test_the_fit_checks_with_the_device_distance_on_an_accelerator(
+    planted_recording, monkeypatch
+):
+    """Where JAX's default device is an accelerator (forced on the CPU), the
+    fit passes the check its device distances, and the planted minute is
+    still the one block flagged."""
+    scored = []
+    device_distance = clusterless_probe_mixture._best_component_distance_device
+
+    def recording_distance(mixture, marks):
+        scored.append(len(marks))
+        return device_distance(mixture, marks)
+
+    monkeypatch.setattr(
+        clusterless_probe_mixture, "_default_device_is_accelerator", lambda: True
     )
+    monkeypatch.setattr(
+        clusterless_probe_mixture,
+        "_best_component_distance_device",
+        recording_distance,
+    )
+    _, caught = _fit(planted_recording)
+
+    assert len(scored) == len(planted_recording["spike_times"])
+    messages = _stationarity_warnings(caught)
+    assert len(messages) == 1
+    assert "electrode 0:" in messages[0]
+    assert "electrode 1" not in messages[0]
 
 
 def test_an_error_inside_the_check_warns_and_keeps_the_fit(

@@ -78,6 +78,7 @@ from non_local_detector.exceptions import (
 )
 from non_local_detector.likelihoods import rate_map_prior
 from non_local_detector.likelihoods._mark_stationarity import (
+    _best_component_distance,
     warn_on_transient_mark_blocks,
 )
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
@@ -186,6 +187,12 @@ _E_STEP_BLOCK = 4096
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
 _POSITION_FREE_BLOCK = 8192
+# Most chunks of each E-step block's spikes whose float64 scatter products on
+# local supports are taken separately and summed (``_scatter_splits``): on an
+# A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster than one
+# product over the block (supports of 8-32 of 32-128 channels), and 4 or 16
+# no faster.
+_SCATTER_SPLITS = 8
 # Target float64 elements in the (block, n_channel_pairs) outer-product block
 # of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
 # slower on 32 channels).
@@ -2666,6 +2673,42 @@ def _share_weighted(
     return gamma
 
 
+def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
+    """Whether a full-support block's one-pass scatter needs no more memory than two passes.
+
+    ``_support_block_moments`` holds, per spike of an E-step block, in one
+    pass its deviations from the pivot and their channel-pair products, and
+    the two concatenated: about ``2 (C + C^2)`` floats for ``C`` channels;
+    in two passes its marks, deviations and weighted deviations on each of
+    the ``K`` components' supports: ``3 K C``. XLA's temporary memory for
+    4,096-spike blocks on a CPU follows both (one pass 68 MiB and two passes
+    192 MiB at 32 channels and 64 components, 9.1 and 2.3 GiB at 384 and 64,
+    16.0 and 0.4 GiB at 512 and 8), so one pass is taken when
+    ``2 (C + 1) <= 3 K``. The shapes are static: this adds no compile key.
+    """
+    return 2 * (n_channels + 1) <= 3 * n_components
+
+
+def _scatter_splits(block: int, c_loc: int) -> int:
+    """Chunks of an E-step block's spikes whose two-pass scatter products are summed after.
+
+    ``_support_block_moments`` holds each chunk's product, ``(splits, K,
+    c_loc, c_loc)`` floats for ``K`` components on supports of ``c_loc``
+    slots, beside the block's deviations from the components' means,
+    ``(block, K, c_loc)``. It takes the largest power of two up to
+    ``_SCATTER_SPLITS`` whose products fit in the deviations' size,
+    ``splits * c_loc <= block``, or 1: long blocks keep the 8 chunks that
+    keep an accelerator busy, and short blocks of wide supports, where the
+    products would be most of the memory (XLA's temporary memory for the
+    whole ``_electrode_e_step`` on a CPU at 64 components: 1,152 MiB with 8
+    chunks against 225 MiB with 1 for 128 spikes of 512 channels), take
+    fewer. ``block`` is a power of two, so every chunk has as many spikes.
+    The shapes are static: this adds no compile key.
+    """
+    splits = min(_SCATTER_SPLITS, max(block // c_loc, 1))
+    return 1 << (splits.bit_length() - 1)
+
+
 def _support_block_moments(
     marks: jax.Array,
     gamma_at: Any,
@@ -2673,14 +2716,35 @@ def _support_block_moments(
     support_mask: jax.Array,
     mass: jax.Array,
     n_filled: jax.Array,
+    *,
+    all_full_support: bool,
 ) -> tuple[jax.Array, jax.Array]:
-    """Float64 sums of one electrode for a mark M-step from sums, two-pass.
+    """Float64 sums of one electrode for a mark M-step from sums.
 
     What ``_mark_moments_from_sums`` (on the host) and
     ``_device_m_step_batch`` (on the device) need beside the masses: each
     component's weighted mark sums, and its weighted scatter on its own
     channels about the mean those sums give. Call inside
     ``_float64_context()``.
+
+    Components that span every channel take their scatter in one pass
+    about the spikes' weighted mean, as the host M-step does
+    (``_weighted_full_support_moments``), where that needs no more memory
+    than two passes (``_one_pass_scatter_fits``: channels at most about 1.5
+    times the components): one matrix product per block of the
+    responsibilities with every spike's channel-pair products, from which
+    each component's scatter about its own mean is its second moment less
+    its mass times the outer product of its mean's offset. The subtraction
+    rounds each entry by about float64 epsilon times the component's
+    weighted second moment about the spikes' weighted mean ``p``, that is
+    ``eps (1 + |mu_k - p|^2 / sigma_k^2)`` times its scatter about its own
+    mean ``mu_k`` (``sigma_k^2``: that scatter's trace over the component's
+    mass), so a component whose spread is small next to its distance from
+    ``p`` keeps fewer digits. Components on local supports would need every
+    channel pair of every spike, and wider full-support electrodes more
+    memory, so their scatter is taken in two passes, about each component's
+    own mean on its support (no cancellation), with each block's spikes
+    split into chunks whose products are summed after (``_scatter_splits``).
 
     Parameters
     ----------
@@ -2698,6 +2762,9 @@ def _support_block_moments(
     n_filled : jax.Array, shape ()
         int32 number of leading blocks holding spikes; the sums skip the
         others, which add nothing.
+    all_full_support : bool
+        Whether every component spans every channel (a padding slot past
+        the mixture's own channels included).
 
     Returns
     -------
@@ -2709,8 +2776,9 @@ def _support_block_moments(
     """
     dtype = jnp.float64
     highest = jax.lax.Precision.HIGHEST
-    n_blocks, _, n_channels = marks.shape
+    n_blocks, block, n_channels = marks.shape
     n_components, c_loc = support_indices.shape
+    tiny = jnp.asarray(1e-300, dtype)
 
     first = _sum_over_filled_blocks(
         lambda b, first: (
@@ -2720,21 +2788,67 @@ def _support_block_moments(
         n_filled,
         jnp.zeros((n_components, n_channels), dtype),
     )
+    mask = support_mask.astype(dtype)
+
+    if all_full_support and _one_pass_scatter_fits(n_channels, n_components):
+        pivot = jnp.sum(first, axis=0) / jnp.maximum(
+            jnp.sum(mass), jnp.asarray(_MIN_RESPONSIBILITY_MASS, dtype)
+        )
+
+        def about_pivot(b: jax.Array, sums: jax.Array) -> jax.Array:
+            # Each spike's deviation from the pivot and the products of its
+            # channel pairs, one matrix product for every component.
+            centered = marks[b] - pivot[None, :]
+            products = (centered[:, :, None] * centered[:, None, :]).reshape(
+                block, n_channels * n_channels
+            )
+            return sums + jnp.matmul(
+                gamma_at(b).T,
+                jnp.concatenate([centered, products], axis=1),
+                precision=highest,
+            )
+
+        sums = _sum_over_filled_blocks(
+            about_pivot,
+            n_blocks,
+            n_filled,
+            jnp.zeros((n_components, n_channels + n_channels * n_channels), dtype),
+        )
+        # The mean's offset from the pivot, from the deviations' sums, as the
+        # host: no cancellation of the marks' own scale.
+        offset = sums[:, :n_channels] / jnp.maximum(mass, tiny)[:, None]
+        about_means = sums[:, n_channels:].reshape(
+            n_components, n_channels, n_channels
+        ) - mass[:, None, None] * (offset[:, :, None] * offset[:, None, :])
+        scatter = jax.vmap(lambda values, channels: values[channels][:, channels])(
+            about_means, support_indices
+        )
+        return first, scatter * mask[:, :, None] * mask[:, None, :]
+
     # As the host: a component's mean on its support is its sum over its mass.
     means = (
         jnp.take_along_axis(first, support_indices, axis=1)
-        / jnp.maximum(mass, jnp.asarray(1e-300, dtype))[:, None]
+        / jnp.maximum(mass, tiny)[:, None]
     )
-    mask = support_mask.astype(dtype)
+    splits = _scatter_splits(block, c_loc)
 
     def second_pass(b: jax.Array, scatter: jax.Array) -> jax.Array:
         # Deviations from each component's own mean: no cancellation.
         dev = (marks[b][:, support_indices] - means[None]) * mask[None]
         weighted = gamma_at(b)[:, :, None] * dev  # (block, K, c_loc)
-        # One float64 matrix product per component. A GPU does not fuse a
-        # broadcast product reduced over the spikes here: it would hold
-        # every spike's outer products and take longer.
-        return scatter + jnp.einsum("bkc,bkd->kcd", weighted, dev, precision=highest)
+        shape = (splits, block // splits, n_components, c_loc)
+        # One float64 product per chunk and component, summed after: a
+        # GPU runs the chunks' products in parallel, where one product over
+        # the whole block per component kept it a quarter busy.
+        return scatter + jnp.sum(
+            jnp.einsum(
+                "sbkc,sbkd->skcd",
+                weighted.reshape(shape),
+                dev.reshape(shape),
+                precision=highest,
+            ),
+            axis=0,
+        )
 
     scatter = _sum_over_filled_blocks(
         second_pass, n_blocks, n_filled, jnp.zeros((n_components, c_loc, c_loc), dtype)
@@ -2812,13 +2926,15 @@ def _device_m_step_batch(
 
     means = jnp.take_along_axis(first, support, axis=-1) / safe_mass[..., None]
     cov = scatter / safe_mass[..., None, None]  # ``eigh`` symmetrizes it
-    # Minus one more than the trace on the padding slots' diagonal (their
-    # rows and columns are zero): below every eigenvalue of the covariance
-    # by more than ``eigh``'s rounding at any scale, so their eigenvectors
-    # are the padding slots' unit vectors and come last in descending order.
-    padding_shift = 1.0 + jnp.sum(
-        jnp.maximum(jnp.diagonal(cov, axis1=-2, axis2=-1), 0.0), axis=-1
-    )
+    # On the padding slots' diagonal (their rows and columns are zero), minus
+    # one more than twice the largest absolute row sum ``R``: every
+    # eigenvalue of the covariance (symmetric to rounding) is within ``R`` of
+    # zero (Gershgorin), also where rounding made it indefinite (a one-pass
+    # scatter far from its pivot), so they are below every one by more than
+    # half the matrix's norm, far beyond ``eigh``'s rounding at any scale;
+    # their eigenvectors are the padding slots' unit vectors and come last in
+    # descending order.
+    padding_shift = 1.0 + 2.0 * jnp.max(jnp.sum(jnp.abs(cov), axis=-1), axis=-1)
     identity = jnp.eye(width, dtype=cov.dtype)
     cov = cov - jnp.where(mask, 0.0, padding_shift[..., None])[..., None] * identity
     eigenvalues, eigenvectors = jnp.linalg.eigh(cov)  # ascending
@@ -3880,7 +3996,7 @@ def _electrode_e_step(
     With a count ``layout``, it returns the M-step's statistics in place of
     the responsibilities, which stay in the call: the float64 position-cell
     counts and masses, added block by block as the blocks are scored, and
-    the float64 two-pass sums of the mark M-step from sums
+    the float64 sums of the mark M-step from sums
     (``_support_block_moments``) of the layout's float64 marks.
 
     Returns
@@ -3919,6 +4035,7 @@ def _electrode_e_step(
         parameters.support_mask[0],
         mass,
         spikes.n_filled,
+        all_full_support=all_full_support,
     )
     return log_likelihood, n_unscorable, counts[: log_rates.shape[0]], mass, moments
 
@@ -5612,6 +5729,99 @@ def _position_free_responsibilities_device(
         ]
 
 
+@partial(jax.jit, static_argnames=("all_full_support",))
+def _best_component_distance_block(
+    marks: jax.Array,
+    parameters: _BatchParameters,
+    log_weights: jax.Array,
+    *,
+    all_full_support: bool,
+) -> jax.Array:
+    """Compute one block of ``_best_component_distance_device``.
+
+    In float64 when called inside ``_float64_context()`` with float64 inputs.
+    ``parameters`` is the electrode's Gaussian mixture, a one-electrode
+    batch; padding components are never the best.
+    """
+    p = jax.tree.map(lambda values: values[0], parameters)
+    dtype = marks.dtype
+    log_density = _woodbury_log_density(
+        marks,
+        p.means,
+        p.basis,
+        p.basis_variances,
+        p.support_indices,
+        p.support_mask,
+        p.noise_variance,
+        p.background_mean,
+        p.is_component,
+        all_full_support=all_full_support,
+        is_channel=p.is_channel,
+    )
+    best = jnp.argmax(log_density + p.log_det_whitener + log_weights[None, :], axis=1)
+    log_best = jnp.take_along_axis(log_density, best[:, None], axis=1)[:, 0]
+    log_norm = _channel_log_norm(marks.shape[1], p.is_channel, dtype) - jnp.asarray(
+        0.5, dtype=dtype
+    ) * jnp.sum(jnp.log(p.noise_variance))
+    log_det_basis = jnp.sum(jnp.log(p.basis_variances), axis=1)
+    return jnp.asarray(-2.0, dtype=dtype) * (log_best - log_norm) - log_det_basis[best]
+
+
+def _best_component_distance_device(
+    mixture: ProbeMarkMixture, marks: np.ndarray
+) -> np.ndarray:
+    """``_best_component_distance`` of the mark-stationarity check, on the device.
+
+    The squared Mahalanobis distance of each mark to its best component
+    (largest weighted density), from the float64 densities of the fit's
+    Woodbury kernel (``_woodbury_log_density``); equal to the host's to
+    float64 rounding.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        A Gaussian mixture (``tail_df`` None).
+    marks : np.ndarray, shape (n_spikes, n_channels)
+        Marks in original units.
+
+    Returns
+    -------
+    d2 : np.ndarray, shape (n_spikes,)
+
+    Notes
+    -----
+    Padded as ``_position_free_responsibilities_device`` pads (spikes in
+    blocks of ``_POSITION_FREE_BLOCK`` rows or one block of a power of two,
+    components to ``padded_tile_count``, channels to
+    ``_shared_channel_count``), so electrodes share compiled kernels.
+    """
+    n_spikes = len(marks)
+    block = padded_spike_count(
+        min(n_spikes, _POSITION_FREE_BLOCK), _POSITION_FREE_BLOCK
+    )
+    n_padded = -(-n_spikes // block) * block
+    n_components = padded_tile_count(mixture.n_components)
+    n_channels = _shared_channel_count(mixture)
+    padded = np.zeros((n_padded, n_channels))
+    padded[:n_spikes, : mixture.n_channels] = mixture.whiten_marks(marks)
+    with _accelerator_turn(), _float64_context():
+        parameters = _batch_parameters([mixture], n_components, n_channels)
+        log_weights = jnp.asarray(
+            pad_rows(np.log(np.maximum(mixture.weights, 1e-300)), n_components),
+            dtype=jnp.float64,
+        )
+        parts = [
+            _best_component_distance_block(
+                jnp.asarray(padded[start : start + block]),
+                parameters,
+                log_weights,
+                all_full_support=mixture.all_full_support,
+            )
+            for start in range(0, n_padded, block)
+        ]
+        return np.concatenate([np.asarray(part) for part in parts])[:n_spikes]
+
+
 class ClusterlessProbeMixtureEncodingModel(ClusterlessEncodingModel, RateCapsKey):
     """The encoding model ``fit_clusterless_probe_mixture_encoding_model`` returns.
 
@@ -6263,7 +6473,16 @@ def fit_clusterless_probe_mixture_encoding_model(
     # Position-free check of each electrode's training marks for transient
     # spans; it only warns.
     warn_on_transient_mark_blocks(
-        support, weights_arr, host_times, host_marks, final_mixtures
+        support,
+        weights_arr,
+        host_times,
+        host_marks,
+        final_mixtures,
+        distance=(
+            _best_component_distance_device
+            if _default_device_is_accelerator()
+            else _best_component_distance
+        ),
     )
 
     kept_rate_arrays = [
