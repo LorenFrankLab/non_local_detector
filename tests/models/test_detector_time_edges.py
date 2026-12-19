@@ -21,7 +21,12 @@ from non_local_detector import (
     time_edges_from_centers,
 )
 from non_local_detector.exceptions import DataError, ValidationError
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+    em_stops_at_max_iter,
+)
 from tests.models._helpers import (
     CLUSTERLESS_SIM_RATE,
     SORTED_SIM_RATE,
@@ -31,6 +36,10 @@ from tests.models._helpers import (
 )
 
 pytestmark = em_stops_at_max_iter
+
+# Derived from the magnitude: times shifted to a 1.7e9 s Unix-epoch origin
+# are rounded to float64's 2.4e-7 s ulp there before the shift is removed.
+EPOCH_SHIFTED_TIME_ATOL = 1e-6
 
 FAMILIES = ["sorted", "clusterless"]
 
@@ -113,9 +122,9 @@ def test_predict_returns_one_row_per_bin_at_the_bin_centers(family, fitted):
     results = detector.predict(**_decode_args(family, edges))
     centers = edges[:-1] + 0.5 * np.diff(edges)
     assert results.acausal_posterior.shape[0] == 200
-    np.testing.assert_allclose(results.time.values, centers, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(results.time.values, centers, **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
-        results.acausal_state_probabilities.sum("states"), 1.0, atol=1e-5
+        results.acausal_state_probabilities.sum("states"), 1.0, **FLOAT32_ROUNDING
     )
 
 
@@ -126,7 +135,7 @@ def test_most_likely_sequence_returns_one_row_per_bin(family, fitted):
     sequence = detector.most_likely_sequence(**_decode_args(family, edges))
     assert sequence.shape[0] == 200
     np.testing.assert_allclose(
-        sequence.index.values, edges[:-1] + 0.5 * np.diff(edges), atol=1e-12
+        sequence.index.values, edges[:-1] + 0.5 * np.diff(edges), **FLOAT64_ROUNDING
     )
 
 
@@ -140,7 +149,7 @@ def test_sample_centered_edges_keep_one_row_per_position_sample(
     results = detector.predict(
         **_decode_args(family, time_edges_from_centers(position_time))
     )
-    np.testing.assert_allclose(results.time.values, position_time, atol=1e-12)
+    np.testing.assert_allclose(results.time.values, position_time, **FLOAT64_ROUNDING)
 
 
 # ----------------------------------------------------------------- validation
@@ -383,7 +392,7 @@ def test_em_encoding_weights_are_interpolated_from_bin_centers(family, monkeypat
     )
     assert not inside[0]
     assert inside[1:].all()
-    np.testing.assert_allclose(weights[0], expected, rtol=1e-6)
+    np.testing.assert_allclose(weights[0], expected, **FLOAT32_ROUNDING)
 
 
 # ----------------------------------------------------------------- transitions
@@ -394,7 +403,7 @@ def test_learned_transitions_require_the_same_bin_width(family):
     edges = _coarse_edges(position_time, factor=2)
     detector.estimate_parameters(**fit_args, time_edges=edges, max_iter=1)
     width = float(np.mean(np.diff(edges)))
-    assert detector.transition_time_bin_width_ == pytest.approx(width, rel=1e-9)
+    assert detector.transition_time_bin_width_ == approx(width, FLOAT64_ROUNDING)
 
     detector.predict(**_decode_args(family, edges))
     wider = _coarse_edges(position_time, factor=4)
@@ -439,7 +448,7 @@ def test_unmarked_callback_requires_row_slices_for_chunking(
     monkeypatch.setattr(detector, "compute_log_likelihood", unmarked)
     full = detector.predict(**args, n_chunks=1, return_outputs="log_likelihood")
     np.testing.assert_allclose(
-        full.log_likelihood.values, reference.log_likelihood.values, rtol=1e-6
+        full.log_likelihood.values, reference.log_likelihood.values, **FLOAT32_ROUNDING
     )
     with pytest.raises(ValidationError, match="row_slice_aware"):
         detector.predict(**args, n_chunks=3, cache_likelihood=False)
@@ -457,8 +466,7 @@ def test_chunked_predict_matches_unchunked(family, fitted):
     np.testing.assert_allclose(
         chunked.log_likelihood.values,
         reference.log_likelihood.values,
-        rtol=1e-5,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -699,10 +707,12 @@ def test_unix_epoch_origin_matches_origin_zero(family):
     np.testing.assert_allclose(
         results[1].acausal_posterior.values,
         results[0].acausal_posterior.values,
-        atol=1e-5,
+        **FLOAT32_ROUNDING,
     )
     np.testing.assert_allclose(
-        results[1].time.values - shift, results[0].time.values, atol=1e-6
+        results[1].time.values - shift,
+        results[0].time.values,
+        atol=EPOCH_SHIFTED_TIME_ATOL,
     )
 
 
