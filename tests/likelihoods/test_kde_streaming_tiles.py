@@ -12,6 +12,11 @@ from tests.likelihoods._kde_reference import (
 )
 from tests.likelihoods.conftest import realistic_log_background
 
+# Float32 tiles against float64: measured at most 1.1e-5 absolute on terms of
+# order 5-40 (an eighth of this bound), past FLOAT32_ROUNDING's 0.5 margin;
+# dropping one encoding spike moves terms by 0.24 or more.
+TILE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-5}
+
 
 def weights_for(n_samples, kind):
     if kind == "none":
@@ -144,11 +149,8 @@ def test_streamed_tilings_match_finished_oracle(
     supported = np.asarray(values["occupancy"]) > 0
     background = np.asarray(values["log_background"])[:, None]
     assert np.all(oracle[:, supported] > background + 1.0)
-    # Measured at most 1.1e-5 absolute on terms of order 5-40 (an eighth of
-    # this bound); dropping one encoding spike moves terms by 0.24 or more.
-    tile_tolerance = {"rtol": 1e-5, "atol": 1e-5}
-    np.testing.assert_allclose(actual, oracle, **tile_tolerance)
-    np.testing.assert_allclose(actual, baseline_joint(values), **tile_tolerance)
+    np.testing.assert_allclose(actual, oracle, **TILE_TOLERANCE)
+    np.testing.assert_allclose(actual, baseline_joint(values), **TILE_TOLERANCE)
 
 
 @pytest.mark.parametrize("weight_kind", ["none", "zero"])

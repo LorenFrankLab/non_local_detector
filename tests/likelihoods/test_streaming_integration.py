@@ -10,6 +10,7 @@ an independent float64 log-space reference. The tiling sweep is in
 import jax.numpy as jnp
 import numpy as np
 
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -131,7 +132,7 @@ def test_streaming_zero_occupancy_bins_score_the_background():
     np.testing.assert_allclose(
         actual[:, zero_occupancy],
         np.broadcast_to(np.asarray(log_background)[:, None], (8, 3)),
-        rtol=1e-6,
+        **FLOAT32_ROUNDING,
     )
     expected = _float64_reference(inputs, log_background)
     np.testing.assert_allclose(
