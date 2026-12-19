@@ -10,6 +10,7 @@ from non_local_detector.likelihoods.common import (
     deterministic_row_accumulate,
     padded_block_count,
 )
+from tests.conftest import FLOAT32_ROUNDING
 
 
 @pytest.mark.parametrize("columns", [None, 3], ids=["rows", "row-tiles"])
@@ -32,7 +33,7 @@ def test_row_accumulate_adds_each_spike_to_its_row_and_drops_n_rows(
         indices_are_sorted=True,
     )
     assert actual.shape == shape
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 def test_padded_block_count_is_the_next_power_of_four():
