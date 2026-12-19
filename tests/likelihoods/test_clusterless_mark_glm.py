@@ -676,6 +676,40 @@ def test_accelerator_fits_of_different_feature_counts_share_one_compiled_fit(
     assert variational_fit._cache_size() == 1
 
 
+@pytest.mark.parametrize(
+    ("widths", "compiled_width"),
+    [((2, 3), 3), ((3, 3), 3)],
+    ids=["different widths", "one width"],
+)
+def test_accelerator_encoding_fits_are_padded_to_the_widest_electrode(
+    accelerator_backend, monkeypatch, track_1d, widths, compiled_width
+):
+    """On an accelerator the electrodes' initial fits are compiled for the
+    widest electrode's marks, so a narrower electrode shares its compiled
+    fit, and a session whose electrodes all have one width is not padded:
+    the fit's work grows with the square of its width."""
+    calls = _capture_variational_fits(monkeypatch)
+    n_samples = 30_000
+    end = track_1d["time"][n_samples - 1]
+    spike_times, features = [], []
+    for times, marks, width in zip(
+        track_1d["spike_times"], track_1d["features"], widths, strict=True
+    ):
+        in_window = times <= end
+        spike_times.append(times[in_window])
+        features.append(marks[in_window, :width])
+    fit_clusterless_mark_glm_encoding_model(
+        track_1d["time"][:n_samples],
+        track_1d["position"][:n_samples],
+        spike_times,
+        features,
+        track_1d["environment"],
+        disable_progress_bar=True,
+    )
+    assert sorted(int(args[8]) for args, _, _ in calls) == sorted(widths)
+    assert [args[0].shape[1] for args, _, _ in calls] == [compiled_width] * 2
+
+
 @pytest.mark.filterwarnings("ignore:The mark mixture fit did not converge")
 def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
     """Convergence uses the variational bound of the weighted spikes: with integer
