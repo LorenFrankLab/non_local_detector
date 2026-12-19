@@ -159,9 +159,9 @@ def assert_passes_score_as_one(
 
     ``predict()`` is called whole, then with its spikes beyond the pass size:
     in more than one pass, of one block count, compiling ``kernel`` once, and
-    adding every spike as the whole call does.
+    adding every spike as the whole call does, to the rounding of its dtype.
     """
-    whole = predict()
+    whole = np.asarray(predict())
     passes_built = bound_spike_passes(monkeypatch)
     kernel.clear_cache()
     passes = predict()
@@ -169,7 +169,11 @@ def assert_passes_score_as_one(
     assert len(passes_built) > 1
     assert set(passes_built) == {passes_built[0]}
     assert kernel._cache_size() == 1
-    np.testing.assert_array_equal(passes, whole)
+    # Not bitwise: the whole call is one pass of another block count, a
+    # different compiled program, whose float32 rounding depends on the CPU's
+    # code generation (one value one ulp apart on CI's CPU). A lost or
+    # double-counted spike moves a row by O(1).
+    np.testing.assert_allclose(passes, whole, **tolerance(whole.dtype == np.float64))
 
 
 @pytest.fixture(params=["sequential", _SEGMENTED_SCAN])
