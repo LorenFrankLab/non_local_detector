@@ -10,7 +10,7 @@ from non_local_detector.likelihoods import (
     _SORTED_SPIKES_ALGORITHMS,
 )
 from non_local_detector.likelihoods.common import SpikeTimeOrder
-from tests.conftest import tiny_fixture_warnings
+from tests.conftest import FLOAT32_ROUNDING, tiny_fixture_warnings
 from tests.models._helpers import (
     ALGORITHMS,
     _decoder,
@@ -186,7 +186,7 @@ def test_prepared_variable_duration_chunks_preserve_standalone_likelihoods(
             for rows in [slice(0, 1), slice(1, 20), slice(20, 40)]
         ]
     )
-    np.testing.assert_allclose(chunks, full, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(chunks, full, **FLOAT32_ROUNDING)
 
 
 def test_standalone_likelihood_revalidates_edges_on_every_call(backend):
