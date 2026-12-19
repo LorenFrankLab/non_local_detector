@@ -16,6 +16,7 @@ from non_local_detector.model_checking.sorted_spikes import (
     point_process_residuals,
     uniform_rescaled_ISIs,
 )
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
 
 
 @pytest.mark.parametrize("frequency", [30, 500])
@@ -23,7 +24,9 @@ def test_clusterless_hz_rescaling_is_independent_of_tracking_frequency(frequency
     time = np.arange(frequency + 1) / frequency
     spikes = np.array([0.2, 0.4, 0.6, 0.8])
     rate = np.full(len(time), 5.0)
-    np.testing.assert_allclose(_compute_rescaled_isi(rate, spikes, time), 1.0)
+    np.testing.assert_allclose(
+        _compute_rescaled_isi(rate, spikes, time), 1.0, **FLOAT64_ROUNDING
+    )
     uniform, _ = interval_rescaling_transform(
         time,
         spikes,
@@ -31,7 +34,7 @@ def test_clusterless_hz_rescaling_is_independent_of_tracking_frequency(frequency
         rate,
         lambda times, marks, order: np.full(marks.shape, 0.5),
     )
-    np.testing.assert_allclose(uniform, -np.expm1(-1.0))
+    np.testing.assert_allclose(uniform, -np.expm1(-1.0), **FLOAT64_ROUNDING)
 
 
 def test_clusterless_irregular_time_integrates_hz_over_seconds():
@@ -40,7 +43,9 @@ def test_clusterless_irregular_time_integrates_hz_over_seconds():
     # The linear rate integrates analytically to 2*t + 2*t**2.
     spikes = np.array([0.05, 0.25, 0.85])
     expected = np.diff(np.r_[0.0, 2 * spikes + 2 * spikes**2])
-    np.testing.assert_allclose(_compute_rescaled_isi(rate, spikes, time), expected)
+    np.testing.assert_allclose(
+        _compute_rescaled_isi(rate, spikes, time), expected, **FLOAT64_ROUNDING
+    )
 
 
 @pytest.mark.parametrize("duration", [1e-200, 1e200])
@@ -51,6 +56,7 @@ def test_linear_rate_integral_preserves_mass_when_time_units_are_scaled(duration
             rate, np.array([duration / 2]), np.array([0.0, duration])
         ),
         [0.75],
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -72,7 +78,9 @@ def test_hz_quadrature_promotes_rates_before_addition_or_subtraction(rate, check
     time = np.array([0.0, 1.0, 2.0])
     if checker == "clusterless":
         np.testing.assert_allclose(
-            _compute_rescaled_isi(rate, np.array([0.5, 1.5]), time), expected
+            _compute_rescaled_isi(rate, np.array([0.5, 1.5]), time),
+            expected,
+            **FLOAT64_ROUNDING,
         )
     else:
         np.testing.assert_allclose(
@@ -80,6 +88,7 @@ def test_hz_quadrature_promotes_rates_before_addition_or_subtraction(rate, check
                 rate, np.zeros(3, dtype=bool), rate_units="Hz", time=time
             ),
             [0.0, -cell_mass, -(cell_mass + last)],
+            **FLOAT64_ROUNDING,
         )
 
 
@@ -95,16 +104,20 @@ def test_sorted_sampled_hz_rescaling_uses_physical_time(frequency):
         "discrete_time_correction": False,
     }
     np.testing.assert_allclose(
-        uniform_rescaled_ISIs(rate, is_spike, **kwargs), -np.expm1(-1.0)
+        uniform_rescaled_ISIs(rate, is_spike, **kwargs),
+        -np.expm1(-1.0),
+        **FLOAT64_ROUNDING,
     )
     rescaling = TimeRescaling(rate, is_spike, **kwargs)
-    np.testing.assert_allclose(rescaling.uniform_rescaled_ISIs(), -np.expm1(-1.0))
+    np.testing.assert_allclose(
+        rescaling.uniform_rescaled_ISIs(), -np.expm1(-1.0), **FLOAT64_ROUNDING
+    )
     np.testing.assert_allclose(
         point_process_residuals(rate, is_spike, rate_units="Hz", time=time),
         np.cumsum(is_spike) - 5 * time,
         # Summing 500 floating-point trapezoids accumulates roundoff even
         # when the independent analytic residual is exactly zero.
-        atol=1e-12,
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -121,15 +134,19 @@ def test_sorted_irregular_bins_integrate_rate_times_each_duration():
         "discrete_time_correction": False,
     }
     np.testing.assert_allclose(
-        uniform_rescaled_ISIs(rate, is_spike, **kwargs), -np.expm1(-expected_isi)
+        uniform_rescaled_ISIs(rate, is_spike, **kwargs),
+        -np.expm1(-expected_isi),
+        **FLOAT64_ROUNDING,
     )
     np.testing.assert_allclose(
         TimeRescaling(rate, is_spike, **kwargs).uniform_rescaled_ISIs(),
         -np.expm1(-expected_isi),
+        **FLOAT64_ROUNDING,
     )
     np.testing.assert_allclose(
         point_process_residuals(rate, is_spike, rate_units="Hz", time_edges=edges),
         np.cumsum(is_spike) - cumulative,
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -147,7 +164,7 @@ def test_time_rescaling_trials_do_not_integrate_across_other_trials():
         time=time,
         discrete_time_correction=False,
     ).uniform_rescaled_ISIs()
-    np.testing.assert_allclose(result, -np.expm1(-0.5))
+    np.testing.assert_allclose(result, -np.expm1(-0.5), **FLOAT64_ROUNDING)
 
 
 def test_expected_counts_integrate_a_linear_count_exactly():
@@ -170,10 +187,12 @@ def test_expected_counts_integrate_a_linear_count_exactly():
             discrete_time_correction=False,
         ),
         -np.expm1(-expected_isi),
+        **FLOAT64_ROUNDING,
     )
     np.testing.assert_allclose(
         point_process_residuals(counts, spikes),
         np.cumsum(spikes) - (a * (bins + 1) + b * bins * (bins + 1) / 2),
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -258,7 +277,7 @@ def test_fitted_hz_rates_feed_physical_time_checkers(algorithm, frequency):
     np.testing.assert_allclose(
         _compute_rescaled_isi(np.full(len(check_time), rate), events, check_time),
         1.0,
-        rtol=1e-5,
+        **FLOAT32_ROUNDING,
     )
     edges = np.arange(6) / 5
     np.testing.assert_allclose(
@@ -271,5 +290,5 @@ def test_fitted_hz_rates_feed_physical_time_checkers(algorithm, frequency):
             discrete_time_correction=False,
         ),
         -np.expm1(-1.0),
-        rtol=1e-5,
+        **FLOAT32_ROUNDING,
     )
