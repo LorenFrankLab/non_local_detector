@@ -1715,8 +1715,6 @@ def predict_clusterless_gmm_log_likelihood(
             # scored by one compiled pass; a few block counts and block rows
             # let electrodes and chunks share it. Each spike is scored at
             # every bin, so a block holds at most spike_block_size spikes.
-            # Integer marks become floats on the host, as the fit converts
-            # them (``host_floating``), so int64 marks are not wrapped.
             joint, covariance_type = _stacked_gmms(joint_models)
             log_mean_rates = log_nonnegative(jnp.asarray(mean_rates))
             indices_are_sorted = all(
@@ -1726,7 +1724,7 @@ def predict_clusterless_gmm_log_likelihood(
                 [
                     (
                         spikes.electrode,
-                        host_floating(spikes.marks),
+                        spikes.marks,
                         spikes.log_background,
                         spike_row_ids(spikes.selection),
                     )
@@ -1915,8 +1913,8 @@ def compute_local_log_likelihood(
             [
                 (
                     spikes.electrode,
-                    host_floating(spikes.marks),
-                    spikes.log_background,
+                    spikes.marks,
+                    np.asarray(spikes.log_background, dtype=working_dtype),
                     spike_row_ids(spikes.selection),
                 )
                 for spikes in electrode_spikes
@@ -1935,14 +1933,17 @@ def compute_local_log_likelihood(
             pad_with_last=False,
             per_spike=(
                 [
-                    snap_off_track_positions(
-                        get_position_at_time(
-                            position_time,
-                            position,
-                            select_spike_rows(spikes.times, spikes.selection),
+                    np.asarray(
+                        snap_off_track_positions(
+                            get_position_at_time(
+                                position_time,
+                                position,
+                                select_spike_rows(spikes.times, spikes.selection),
+                                environment,
+                            ),
                             environment,
                         ),
-                        environment,
+                        dtype=working_dtype,
                     )
                     for spikes in electrode_spikes
                 ],
@@ -1950,10 +1951,8 @@ def compute_local_log_likelihood(
         ):
             log_likelihood = _add_gmm_spike_terms(
                 log_likelihood,
-                blocks._replace(
-                    log_background=blocks.log_background.astype(working_dtype)
-                ),
-                jax.device_put(block_positions.astype(working_dtype, copy=False)),
+                blocks,
+                block_positions,
                 joint,
                 occupancy,
                 jnp.asarray(threshold, dtype=working_dtype),
@@ -2112,7 +2111,7 @@ def electrode_spike_log_intensities(
         Hz.
     """
     joint, _, mean_rate, threshold = _electrode_models(encoding_model, electrode)
-    marks = host_floating(marks)
+    marks = np.asarray(marks)
     log_background = np.asarray(log_background, dtype=float)
     n_spikes = len(marks)
     stacked, covariance_type = _stacked_gmms([joint])
@@ -2125,7 +2124,7 @@ def electrode_spike_log_intensities(
         )
         dtype = as_floating(points[:0]).dtype
         blocks, (block_positions,) = spike_blocks(
-            spikes,
+            [(0, marks, log_background.astype(dtype), own_rows(n_spikes, n_spikes))],
             n_spikes,
             [marks.shape[1]],
             shared_block_rows(
@@ -2136,14 +2135,14 @@ def electrode_spike_log_intensities(
                 block_cost=mixture_block_cost(),
             ),
             pad_with_last=False,
-            per_spike=([points],),
+            per_spike=([points.astype(dtype, copy=False)],),
         )
         occupancy = encoding_model["occupancy_model"]
         return np.asarray(
             _add_gmm_spike_terms(
                 jnp.zeros((n_spikes,), dtype=dtype),
-                blocks._replace(log_background=blocks.log_background.astype(dtype)),
-                jax.device_put(block_positions.astype(dtype, copy=False)),
+                blocks,
+                block_positions,
                 stacked,
                 _gmm_parameters(occupancy),
                 jnp.asarray(threshold, dtype=dtype),

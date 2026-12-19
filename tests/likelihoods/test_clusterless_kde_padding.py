@@ -38,6 +38,7 @@ from tests.likelihoods._kde_reference import (
 )
 from tests.likelihoods.conftest import (
     count_compilations,
+    large_int64_mark_recording,
     log_duration_per_spike,
     tolerance,
     training_mark_references,
@@ -692,3 +693,45 @@ def test_decoding_spike_far_from_all_occupancy_is_repaired(local_occupancy):
     assert expected < -500.0
     np.testing.assert_allclose(values[far_row], expected, rtol=1e-6)
     assert np.all(np.isfinite(actual))
+
+
+@pytest.mark.parametrize("is_local", [False, True], ids=["non-local", "local"])
+def test_predict_converts_large_int64_marks_to_floats(is_local):
+    """With 64-bit mode off, predict gives int64 marks beyond int32 their
+    float values instead of wrapping them to int32 on upload (2**33 would
+    become 0): predicting with the int64 marks equals predicting with the same
+    values as floats."""
+    (
+        env,
+        position_time,
+        position,
+        encoding_times,
+        encoding_marks,
+        decode_times,
+        decode_marks,
+    ) = large_int64_mark_recording(23)
+    with precision_mode(False):
+        encoding = fit_clusterless_kde_encoding_model(
+            position_time,
+            position,
+            encoding_times,
+            [marks.astype(np.float64) for marks in encoding_marks],
+            env,
+            waveform_std=4096.0,
+            disable_progress_bar=True,
+        )
+        log_likelihoods = [
+            predict_clusterless_kde_log_likelihood(
+                position_time,
+                position,
+                decode_times,
+                marks,
+                time_edges=np.arange(0, 2.0 + 1e-9, 0.01),
+                **encoding,
+                mark_reference=[None, None],
+                is_local=is_local,
+            )
+            for marks in (decode_marks, [m.astype(np.float64) for m in decode_marks])
+        ]
+    assert np.all(np.isfinite(log_likelihoods[0]))
+    np.testing.assert_array_equal(*log_likelihoods)

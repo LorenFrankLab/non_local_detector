@@ -14,10 +14,11 @@ from typing import NamedTuple
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common.padding import padded_block_count
+from non_local_detector.likelihoods.common.validation import host_floating
 
 # Most spikes in one pass of ``spike_block_passes``. Each pass uploads its
 # spikes' blocks and per-spike arrays (marks, positions, component log rates)
@@ -141,8 +142,14 @@ def spike_blocks(
     pad_with_last: bool,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
     n_padded: int | None = None,
-) -> tuple[SpikeBlocks, tuple[np.ndarray, ...]]:
+) -> tuple[SpikeBlocks, tuple[jax.Array, ...]]:
     """Cut every electrode's spikes into blocks of ``block_rows``, on the host.
+
+    The blocks and the per-spike arrays are uploaded together. The marks are
+    held in their floating dtype, canonicalized, with integer marks
+    converted on the host as ``host_floating`` converts them: an upload
+    would wrap int64 marks beyond int32. A mark beyond float32's range
+    becomes ``inf``.
 
     Parameters
     ----------
@@ -171,7 +178,7 @@ def spike_blocks(
     Returns
     -------
     blocks : SpikeBlocks
-    per_spike : tuple of np.ndarray, each shape (n_blocks, block_rows, ...)
+    per_spike : tuple of jax.Array, each shape (n_blocks, block_rows, ...)
 
     Raises
     ------
@@ -205,13 +212,16 @@ def spike_blocks(
         *,
         with_last: bool = pad_with_last,
         shape: tuple[int, ...] | None = None,
+        dtype: DTypeLike | None = None,
     ) -> np.ndarray:
         # Written into one buffer: each electrode's rows from its first block,
         # padded with ``fill`` (or its last row) and zeros past its features.
         arrays = [np.asarray(a) for a in arrays]
         if shape is None:
             shape = tuple(np.max([a.shape[1:] for a in arrays], axis=0).astype(int))
-        size, dtype = (n_padded * block_rows, *shape), np.result_type(*arrays)
+        if dtype is None:
+            dtype = np.result_type(*arrays)
+        size = (n_padded * block_rows, *shape)
         # Zeros are allocated untouched, which most of the padding then stays.
         padded = np.zeros(size, dtype) if fill == 0 else np.full(size, fill, dtype)
         for a, start, stop in zip(arrays, starts[:-1], starts[1:], strict=True):
@@ -221,11 +231,15 @@ def spike_blocks(
                 padded[(slice(start + len(a), stop), *columns)] = a[-1]
         return padded.reshape(n_padded, block_rows, *shape)
 
-    marks = blocked(
-        [m for _, m, _, _ in spikes],
-        0,
-        shape=(max(n_features) if width is None else width,),
-    )
+    with np.errstate(over="ignore"):
+        marks = blocked(
+            [m for _, m, _, _ in spikes],
+            0,
+            shape=(max(n_features) if width is None else width,),
+            dtype=jax.dtypes.canonicalize_dtype(
+                np.result_type(*(host_floating(m[:0]) for _, m, _, _ in spikes))
+            ),
+        )
     # Rows pad with the dropped id n_rows, which keeps sorted rows sorted.
     rows = blocked([r for _, _, _, r in spikes], n_rows, with_last=False)
     electrodes = [e for e, _, _, _ in spikes]
@@ -235,20 +249,17 @@ def spike_blocks(
     first_block = np.searchsorted(
         np.repeat(electrodes, n_blocks), np.arange(n_electrodes + 1)
     )
-    return (
-        # One upload call: each call has a fixed host cost.
-        SpikeBlocks(
-            *jax.device_put(
-                (
-                    marks,
-                    blocked([b for _, _, b, _ in spikes], 0),
-                    rows,
-                    first_block.astype(np.int32),
-                )
-            )
-        ),
-        tuple(blocked(list(arrays), 0) for arrays in per_spike),
+    # One upload call: each call has a fixed host cost.
+    uploaded = jax.device_put(
+        (
+            marks,
+            blocked([b for _, _, b, _ in spikes], 0),
+            rows,
+            first_block.astype(np.int32),
+            *(blocked(arrays, 0) for arrays in per_spike),
+        )
     )
+    return SpikeBlocks(*uploaded[:4]), tuple(uploaded[4:])
 
 
 def spike_block_passes(
@@ -261,7 +272,7 @@ def spike_block_passes(
     pad_with_last: bool,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
     pass_spikes: int | None = None,
-) -> Iterator[tuple[SpikeBlocks, tuple[np.ndarray, ...]]]:
+) -> Iterator[tuple[SpikeBlocks, tuple[jax.Array, ...]]]:
     """Every electrode's spikes in blocks (``spike_blocks``), a pass at a time.
 
     Spikes whose blocks fit in at most ``pass_spikes`` rows give one pass,
@@ -284,7 +295,7 @@ def spike_block_passes(
     Yields
     ------
     blocks : SpikeBlocks
-    per_spike : tuple of np.ndarray, each shape (n_blocks, block_rows, ...)
+    per_spike : tuple of jax.Array, each shape (n_blocks, block_rows, ...)
     """
 
     def rows_of(index: int, start: int, stop: int) -> list[np.ndarray]:

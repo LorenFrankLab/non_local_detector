@@ -1877,19 +1877,6 @@ def _add_mark_local_terms(
     )
 
 
-def _float_marks(marks: np.ndarray) -> np.ndarray:
-    """Return marks cast on the host to JAX's default float dtype.
-
-    A mark beyond float32's range overflows to inf in the cast; the
-    likelihood treats it as background-only (see ``_add_mark_intensities``),
-    so the cast need not warn.
-    """
-    with np.errstate(over="ignore"):
-        return np.asarray(marks).astype(
-            jax.dtypes.canonicalize_dtype(np.float64), copy=False
-        )
-
-
 def _mark_block_passes(
     electrode_spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
     n_rows: int,
@@ -1897,7 +1884,7 @@ def _mark_block_passes(
     block_size: int,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
     width: int | None = None,
-) -> Iterator[tuple[SpikeBlocks, tuple[np.ndarray, ...]]]:
+) -> Iterator[tuple[SpikeBlocks, tuple[jax.Array, ...]]]:
     """Every electrode's spikes in blocks of at most ``block_size``, a pass at a time.
 
     See ``spike_block_passes``.
@@ -1922,13 +1909,10 @@ def _mark_block_passes(
     Yields
     ------
     blocks : SpikeBlocks
-    per_spike : tuple of np.ndarray, each shape (n_blocks, block_rows, ...)
+    per_spike : tuple of jax.Array, each shape (n_blocks, block_rows, ...)
     """
     return spike_block_passes(
-        [
-            (electrode, _float_marks(marks), log_background, rows)
-            for electrode, marks, log_background, rows in electrode_spikes
-        ],
+        electrode_spikes,
         n_rows,
         n_features,
         shared_block_rows(
@@ -2175,7 +2159,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                     log_likelihood,
                     blocks,
                     mixtures,
-                    jax.device_put(block_design),
+                    block_design,
                     rate_terms,
                     indices_are_sorted=indices_are_sorted,
                 )
@@ -2375,7 +2359,7 @@ def electrode_spike_log_intensities(
                 log_intensity,
                 blocks,
                 mixtures,
-                jax.device_put(block_design),
+                block_design,
                 rate_terms,
                 indices_are_sorted=True,
             )

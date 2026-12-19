@@ -2499,8 +2499,8 @@ def compute_local_log_likelihood(
             log_likelihood,
             _LocalSpikeBlocks(
                 *blocks,
-                positions=jnp.asarray(block_positions),
-                log_occupancy=jnp.asarray(block_log_occupancy),
+                positions=block_positions,
+                log_occupancy=block_log_occupancy,
             ),
             tiles,
             electrodes,
@@ -2678,8 +2678,8 @@ def electrode_spike_log_intensities(
             jnp.zeros((n_spikes,)),
             _LocalSpikeBlocks(
                 *blocks,
-                positions=jnp.asarray(block_positions),
-                log_occupancy=jnp.asarray(block_log_occupancy),
+                positions=block_positions,
+                log_occupancy=block_log_occupancy,
             ),
             tiles,
             electrodes,

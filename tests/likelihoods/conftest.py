@@ -17,6 +17,7 @@ import pytest
 import non_local_detector.likelihoods.common as common
 import non_local_detector.likelihoods.common.reductions as reductions
 from non_local_detector.encoding_time import prepare_encoding_support
+from non_local_detector.environment import Environment
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
@@ -300,6 +301,48 @@ def log_duration_per_spike(spike_times, edges, rows=None, time_scale=1.0):
     counts = sum(spike_counts_by_edge_comparison(times, edges) for times in spike_times)
     log_duration = counts * np.log(np.diff(edges) / time_scale)
     return log_duration if rows is None else log_duration[rows]
+
+
+def large_int64_mark_recording(seed: int) -> tuple:
+    """A circling run with int64 marks beyond int32, two electrodes (2, 3 features).
+
+    The marks are ``2**33`` plus multiples of 1024, float32's resolution
+    there, so they stay distinct as floats; uploaded as int32 they would wrap
+    (``2**33`` becomes 0).
+
+    Returns
+    -------
+    environment, position_time, position, encoding_times, encoding_marks,
+    decode_times, decode_marks
+    """
+    rng = np.random.default_rng(seed)
+    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
+    position_time = np.arange(0, 30.0, 1 / 30)
+    position = np.column_stack(
+        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
+    )
+    env = env.fit_place_grid(position, infer_track_interior=False)
+
+    def large_marks(n_spikes: int, n_features: int) -> np.ndarray:
+        return 2**33 + 1024 * rng.integers(0, 2**12, (n_spikes, n_features))
+
+    encoding_times = [np.sort(rng.uniform(0, 30, n)) for n in (200, 230)]
+    encoding_marks = [
+        large_marks(len(t), d) for t, d in zip(encoding_times, (2, 3), strict=True)
+    ]
+    decode_times = [np.sort(rng.uniform(0, 2, n)) for n in (40, 60)]
+    decode_marks = [
+        large_marks(len(t), d) for t, d in zip(decode_times, (2, 3), strict=True)
+    ]
+    return (
+        env,
+        position_time,
+        position,
+        encoding_times,
+        encoding_marks,
+        decode_times,
+        decode_marks,
+    )
 
 
 @pytest.fixture(scope="module")

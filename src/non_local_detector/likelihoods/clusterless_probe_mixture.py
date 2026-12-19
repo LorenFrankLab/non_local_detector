@@ -6718,9 +6718,7 @@ def _add_probe_spike_terms(
             pad_with_last=False,
             per_spike=per_spike,
         ):
-            peak_channels = (
-                None if mixtures.candidates is None else jax.device_put(blocked[0])
-            )
+            peak_channels = None if mixtures.candidates is None else blocked[0]
             if spike_design is None:
                 log_likelihood = _add_probe_intensities(
                     log_likelihood,
@@ -6738,7 +6736,7 @@ def _add_probe_spike_terms(
                     blocks,
                     peak_channels,
                     mixtures,
-                    jax.device_put(blocked[peak_channels is not None :]),
+                    blocked[peak_channels is not None :],
                     cast(SpikeRateTerms, rate_terms),
                     indices_are_sorted=indices_are_sorted,
                     all_full_support=all_full_support,

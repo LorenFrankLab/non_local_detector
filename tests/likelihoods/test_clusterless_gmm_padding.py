@@ -28,6 +28,7 @@ from non_local_detector.time_edges import decode_bin_centers
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import (
     bound_spike_passes,
+    large_int64_mark_recording,
     log_duration_per_spike,
     tolerance,
     training_mark_references,
@@ -400,26 +401,15 @@ def test_predict_converts_large_int64_marks_as_fit_does(is_local, bin_tile_size)
     values the fit converted them to, instead of wrapping them to int32 on
     upload (2**33 would become 0): predicting with the int64 marks equals
     predicting with the same values as floats."""
-    rng = np.random.default_rng(23)
-    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
-    position_time = np.arange(0, 30.0, 1 / 30)
-    position = np.column_stack(
-        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
-    )
-    env = env.fit_place_grid(position, infer_track_interior=False)
-
-    def large_marks(n_spikes, n_features):
-        # Spaced by float32's resolution at 2**33, so they stay distinct.
-        return 2**33 + 1024 * rng.integers(0, 2**12, (n_spikes, n_features))
-
-    encoding_times = [np.sort(rng.uniform(0, 30, n)) for n in (200, 230)]
-    encoding_marks = [
-        large_marks(len(t), d) for t, d in zip(encoding_times, (2, 3), strict=True)
-    ]
-    decode_times = [np.sort(rng.uniform(0, 2, n)) for n in (40, 60)]
-    decode_marks = [
-        large_marks(len(t), d) for t, d in zip(decode_times, (2, 3), strict=True)
-    ]
+    (
+        env,
+        position_time,
+        position,
+        encoding_times,
+        encoding_marks,
+        decode_times,
+        decode_marks,
+    ) = large_int64_mark_recording(23)
     with precision_mode(False):
         encoding = fit_clusterless_gmm_encoding_model(
             position_time=position_time,
