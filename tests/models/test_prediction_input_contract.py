@@ -251,7 +251,7 @@ def test_new_aligned_covariates_replace_the_stored_grid(fitted_covariates):
     )
     assert result.sizes["time"] == n_bins
     np.testing.assert_allclose(
-        result.acausal_posterior.sum("state_bins"), 1.0, rtol=1e-6, atol=1e-6
+        result.acausal_posterior.sum("state_bins"), 1.0, **FLOAT32_ROUNDING
     )
 
 
