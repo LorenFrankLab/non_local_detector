@@ -1462,6 +1462,24 @@ def test_electrodes_of_different_feature_and_spike_counts_share_one_compiled_pas
     assert [kernel._cache_size() for kernel in kernels] == [1, 1]
 
 
+@pytest.mark.parametrize("n_spikes", [0, 1, 16385])
+def test_spike_log_rates_hold_no_padding_rows(n_spikes):
+    """The rates are computed in padded chunks, but the returned array's
+    memory holds the spikes' rows alone: a slice of the padded rates would
+    keep every padding row alive."""
+    positions = np.arange(n_spikes, dtype=float)[:, None]
+    rates = clusterless_mark_glm.spike_log_rates_in_chunks(
+        lambda at, n_rows: jnp.pad(
+            jnp.asarray(np.repeat(at, 3, axis=1), dtype=jnp.float32),
+            ((0, n_rows - len(at)), (0, 0)),
+        ),
+        positions,
+    )
+    np.testing.assert_array_equal(rates, np.repeat(positions, 3, axis=1))
+    memory = rates if rates.base is None else rates.base
+    assert memory.nbytes == rates.nbytes == n_spikes * 3 * 4
+
+
 def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d):
     """Summed over an electrode's components, the soft counts at each sample are
     the weighted events ``EncodingSupport.event_counts`` assigns it."""

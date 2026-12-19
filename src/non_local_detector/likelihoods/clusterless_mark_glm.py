@@ -1512,8 +1512,12 @@ def spike_log_rates_in_chunks(
         for start in range(0, max(len(positions), 1), _LOCAL_RATE_CHUNK)
     ]
     # Read back once every chunk is dispatched, so the device computes while
-    # the host evaluates the next chunk's basis.
-    return np.concatenate([np.asarray(chunk) for chunk in chunks])[: len(positions)]
+    # the host evaluates the next chunk's basis. The last chunk loses its
+    # padding rows before the copy, so the result holds the spikes' rows alone.
+    n_last = len(positions) - _LOCAL_RATE_CHUNK * (len(chunks) - 1)
+    return np.concatenate(
+        [np.asarray(chunk) for chunk in chunks[:-1]] + [np.asarray(chunks[-1])[:n_last]]
+    )
 
 
 def _padded_log_rates(model: _PaddedElectrode, n_components: int) -> np.ndarray:
