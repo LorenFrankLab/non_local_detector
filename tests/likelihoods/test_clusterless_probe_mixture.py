@@ -665,7 +665,7 @@ class TestProbeMarkMixtureMath:
 )
 @pytest.mark.parametrize("whitened", [True, False])
 def test_device_full_support_mark_m_step_matches_the_host_m_step(whitened, stretch):
-    """From the same float64 sums (``_support_block_moments``), the device
+    """From the same float64 sums (``_support_block_scatter``), the device
     M-step of a full-support full-covariance mixture is the host's
     (``_mark_update`` of ``_mark_moments_from_sums``) to float64 rounding:
     the same weights, means and covariances with the same variance floor (1
@@ -953,7 +953,7 @@ def test_device_local_support_bases_stay_orthonormal_at_any_scale():
 
 @pytest.mark.parametrize("scale", [1.0, 1e6], ids=["unit scale", "marks times 1e6"])
 def test_device_local_support_mark_m_step_matches_the_host_m_step(scale):
-    """From the same float64 sums (``_support_block_moments``), the device
+    """From the same float64 sums (``_support_block_scatter``), the device
     M-step of whitened full-covariance mixtures on local supports is the
     host's (``_mark_update`` of ``_mark_moments_from_sums``) to float64
     rounding: a batch of two electrodes of 11 and 10 channels (the second's
@@ -2804,8 +2804,9 @@ def _support_sums_from_responsibilities(
     ``n_components`` columns, and the supports padded to ``n_components``
     components and ``n_channels`` channels (by default the mixture's own) by
     ``_batch_parameters``, the marks with zero channels up to ``n_channels``
-    (by default their own). Returns the float64
-    mass and ``_support_block_moments``'s sums, on the host.
+    (by default their own). Returns the float64 mass, the weighted mark
+    sums (as ``_pass_e_step`` adds them, a block at a time) and
+    ``_support_block_scatter``'s sums, on the host.
     """
     from functools import partial
 
@@ -2814,7 +2815,7 @@ def _support_sums_from_responsibilities(
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
         _float64_context,
-        _support_block_moments,
+        _support_block_scatter,
     )
 
     n_spikes = len(marks)
@@ -2843,25 +2844,35 @@ def _support_sums_from_responsibilities(
         )
         marks_channels = n_channels or marks.shape[1]
         width = parameters.support_mask.shape[2]
-        first, scatter = jax.device_get(
+        blocked_marks = blocked(marks, np.float64, n_channels)
+        blocked_gamma = blocked(gamma, np.float64, n_components)
+        first = jnp.zeros((1, n_components, marks_channels), jnp.float64)
+        for b in range(n_filled):
+            first = first + jnp.einsum(
+                "bk,bc->kc",
+                blocked_gamma[b],
+                blocked_marks[b],
+                precision=jax.lax.Precision.HIGHEST,
+            )
+        scatter = jax.device_get(
             jax.jit(
                 partial(
-                    _support_block_moments,
+                    _support_block_scatter,
                     all_full_support=mixture.all_full_support,
                 )
             )(
-                blocked(marks, np.float64, n_channels),
-                blocked(gamma, np.float64, n_components),
+                blocked_marks,
+                blocked_gamma,
                 jnp.zeros(n_blocks, jnp.int32),
                 parameters.support_indices,
                 parameters.support_mask,
                 jnp.asarray(mass[None], dtype=jnp.float64),
-                jnp.zeros((1, n_components, marks_channels), jnp.float64),
+                first,
                 jnp.zeros((1, *parameters.support_mask.shape[1:], width), jnp.float64),
                 jnp.asarray(n_filled, dtype=jnp.int32),
             )
         )
-    return mass, first[0], scatter[0]
+    return mass, np.asarray(first[0]), scatter[0]
 
 
 def _scatter_test_mixture(support_indices, support_mask):
@@ -2885,7 +2896,7 @@ def _scatter_test_mixture(support_indices, support_mask):
 
 
 def _two_pass_reference(marks, gamma, mixture, width):
-    """NumPy float64 sums of ``_support_block_moments``, scatter by two passes.
+    """NumPy float64 sums of ``_support_block_scatter``, scatter by two passes.
 
     Each component's weighted scatter on its support about its own weighted
     mean, ``sum_i gamma_ik (y_iS - mu_kS)(y_iS - mu_kS)^T``, with ``width``
@@ -3032,10 +3043,10 @@ def test_two_pass_scatter_keeps_its_workspace_in_the_budget(
     where that is more) and the loops' carried sums. A block's workspace
     is its marks on the supports, their deviations from the means and the
     weighted deviations, ``(block, K, c_loc)`` each, and the chunks'
-    products, ``(splits, K, c_loc, c_loc)``. The carried float64 sums, the
-    scatter ``(K, c_loc, c_loc)`` and first moments ``(K, n_channels)`` per
-    electrode, are held at most four times each: the loop's carry in and out,
-    a chunk's update and the scatter-add's result."""
+    products, ``(splits, K, c_loc, c_loc)``. The carried float64 scatter
+    sums, ``(K, c_loc, c_loc)`` per electrode, are held at most four times:
+    the loop's carry in and out, a chunk's update and the scatter-add's
+    result."""
     from functools import partial
 
     import jax
@@ -3044,14 +3055,14 @@ def test_two_pass_scatter_keeps_its_workspace_in_the_budget(
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _E_STEP_CHUNK_ELEMENTS,
         _scatter_splits,
-        _support_block_moments,
+        _support_block_scatter,
     )
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
     n_components = 64
     with _float64_context():
         compiled = (
-            jax.jit(partial(_support_block_moments, all_full_support=False))
+            jax.jit(partial(_support_block_scatter, all_full_support=False))
             .lower(
                 jax.ShapeDtypeStruct((n_blocks, block, n_channels), jnp.float64),
                 jax.ShapeDtypeStruct((n_blocks, block, n_components), jnp.float64),
@@ -3069,7 +3080,7 @@ def test_two_pass_scatter_keeps_its_workspace_in_the_budget(
         3 * block * n_components * c_loc
         + _scatter_splits(block, c_loc) * n_components * c_loc**2
     )
-    carried = 4 * (n_components * c_loc**2 + n_components * n_channels)
+    carried = 4 * n_components * c_loc**2
     bound = 8 * (max(_E_STEP_CHUNK_ELEMENTS, workspace) + carried)
     assert compiled.memory_analysis().temp_size_in_bytes <= bound
 
@@ -3102,18 +3113,17 @@ def test_chunk_loop_refuses_blocks_that_are_not_whole_chunks():
         pytest.param("local", 13, 4, None, id="local supports, blocks of 4 spikes"),
     ],
 )
-def test_support_block_moments_match_a_two_pass_reference(
+def test_support_block_scatter_matches_a_two_pass_reference(
     supports, n_spikes, block, n_channels
 ):
-    """``_support_block_moments``'s float64 sums are a NumPy two-pass
+    """``_support_block_scatter``'s float64 sums are a NumPy two-pass
     computation's of the same share-weighted float32 responsibilities:
     full-support components in one pass about the spikes' weighted mean
     (in their own support order, also padded to more channels), components
     on local supports (one with a padding slot) in two passes. The spikes
     fill blocks raggedly (the last filled one partly, then empty blocks up
     to a power of two), some have zero shares, and the padding components
-    get no mass. The first moments agree to float64 rounding; each
-    component's scatter entries to 1e-12 of its weighted second moment on
+    get no mass. Each component's scatter entries agree to 1e-12 of its weighted second moment on
     its support about the spikes' weighted mean (one pass) or its own mean
     (two passes), the scale of the rounding of each form."""
     rng = np.random.default_rng(5)
@@ -3133,7 +3143,7 @@ def test_support_block_moments_match_a_two_pass_reference(
         rng, n_spikes, centers, 3.0, n_comp
     )
 
-    _, first, scatter = _support_sums_from_responsibilities(
+    _, _, scatter = _support_sums_from_responsibilities(
         marks,
         left_share,
         right_share,
@@ -3146,13 +3156,10 @@ def test_support_block_moments_match_a_two_pass_reference(
     )
 
     width = scatter.shape[1]
-    first_ref, scatter_ref, about_pivot, about_mean = _two_pass_reference(
+    _, scatter_ref, about_pivot, about_mean = _two_pass_reference(
         marks, gamma, mixture, width
     )
     scale = about_pivot if supports == "full" else about_mean
-    np.testing.assert_allclose(first[:n_comp, :n_ch], first_ref, rtol=1e-13)
-    np.testing.assert_array_equal(first[n_comp:], 0.0)
-    np.testing.assert_array_equal(first[:, n_ch:], 0.0)
     for k in range(n_comp):
         np.testing.assert_allclose(
             scatter[k], scatter_ref[k], rtol=0, atol=1e-12 * scale[k], err_msg=str(k)
