@@ -23,6 +23,7 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
     fit_mark_references,
 )
+from tests.likelihoods.conftest import bound_spike_passes
 from tests.likelihoods.test_clusterless_probe_mixture import (
     _make_dense_probe_recording,
 )
@@ -241,3 +242,37 @@ def test_shanks_of_different_channel_counts_share_one_compiled_pass(two_shanks):
                 row_slice=rows,
             )
     assert [kernel._cache_size() for kernel in kernels] == [1, 1]
+
+
+@pytest.mark.parametrize("is_local", [False, True])
+@pytest.mark.parametrize("max_candidates", [None, 3])
+def test_passes_of_a_bounded_spike_count_score_as_one(
+    two_shanks, max_candidates, is_local, monkeypatch
+):
+    """A call whose spikes exceed the pass size is scored in passes of one
+    compiled shape, which add every spike as the one pass does."""
+    recording = two_shanks
+    encoding = _encoding(recording, "local", None)
+    spike_times, features, edges = _decoding_spikes(recording)
+    reference = fit_mark_references(
+        recording["spike_waveform_features"], kernel_scale=1.0
+    )
+    options = {
+        "is_local": is_local,
+        "max_candidate_components": max_candidates,
+        "spike_block_size": 16,
+    }
+    kernel = cpm._add_probe_local_terms if is_local else cpm._add_probe_intensities
+    whole = _predict(
+        recording, encoding, spike_times, features, edges, reference, **options
+    )
+    passes_built = bound_spike_passes(monkeypatch)
+    kernel.clear_cache()
+    passes = _predict(
+        recording, encoding, spike_times, features, edges, reference, **options
+    )
+    # Passes of one block count, each compiled once.
+    assert len(passes_built) > 1
+    assert set(passes_built) == {passes_built[0]}
+    assert kernel._cache_size() == 1
+    np.testing.assert_array_equal(passes, whole)

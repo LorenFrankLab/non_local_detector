@@ -5,6 +5,7 @@ Import the helpers explicitly, as the root ``conftest`` is imported elsewhere:
     from tests.likelihoods.conftest import parity_kwargs
 """
 
+import importlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -125,6 +126,28 @@ def patch_and_retrace(monkeypatch):
         _retrace_under(object())
 
     return patch
+
+
+def bound_spike_passes(monkeypatch, pass_spikes: int = 64) -> list[int]:
+    """Cut every later batched pass at ``pass_spikes`` spikes (``spike_block_passes``).
+
+    Returns a list that gains each pass's block count as the pass is built.
+    """
+    # The package exports the function under the module's name.
+    module = importlib.import_module(
+        "non_local_detector.likelihoods.common.spike_blocks"
+    )
+    build = module.spike_blocks
+    built: list[int] = []
+
+    def counted(*args, **kwargs):
+        blocks = build(*args, **kwargs)
+        built.append(blocks[0].marks.shape[0])
+        return blocks
+
+    monkeypatch.setattr(module, "PASS_SPIKES", pass_spikes)
+    monkeypatch.setattr(module, "spike_blocks", counted)
+    return built
 
 
 @pytest.fixture(params=["sequential", _SEGMENTED_SCAN])

@@ -4,9 +4,11 @@ A batched electrode pass reduces all electrodes' spikes in one compiled
 function: each electrode's spikes are padded to whole blocks of
 ``block_rows``, the blocks are stacked, and their number is padded to a power
 of four, so row chunks with different spike counts share few compiled passes.
+``spike_block_passes`` splits a call with many spikes into passes of one
+block count, which bounds the buffers on the device.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import NamedTuple
 
 import jax
@@ -16,6 +18,12 @@ from numpy.typing import ArrayLike
 
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common.padding import padded_block_count
+
+# Most spikes in one pass of ``spike_block_passes``. Each pass uploads its
+# spikes' blocks and per-spike arrays (marks, positions, component log rates)
+# at once, so this bounds their device memory; a whole-recording decode of a
+# few hundred thousand spikes still fits in one pass.
+PASS_SPIKES = 1 << 18
 
 
 def pad_with_last_row(array: ArrayLike, n_rows: int) -> np.ndarray:
@@ -104,6 +112,7 @@ def spike_blocks(
     *,
     pad_with_last: bool,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
+    n_padded: int | None = None,
 ) -> tuple[SpikeBlocks, tuple[np.ndarray, ...]]:
     """Cut every electrode's spikes into blocks of ``block_rows``, on the host.
 
@@ -126,11 +135,13 @@ def spike_blocks(
     per_spike : sequence of sequences of np.ndarray
         Further per-spike arrays, one sequence per array and one array per
         electrode in ``spikes``, padded like the marks.
+    n_padded : int, optional
+        Number of blocks to pad to, at least the spikes' blocks. Default: a
+        power of four (``padded_block_count``).
 
     Returns
     -------
     blocks : SpikeBlocks
-        The number of blocks is padded to a power of four.
     per_spike : tuple of np.ndarray, each shape (n_blocks, block_rows, ...)
 
     Raises
@@ -152,7 +163,11 @@ def spike_blocks(
     n_electrodes, width = len(n_features), max(n_features)
 
     n_blocks = [-(-marks.shape[0] // block_rows) for _, marks, _, _ in spikes]
-    n_padded = padded_block_count(sum(n_blocks))
+    if n_padded is None:
+        n_padded = padded_block_count(sum(n_blocks))
+    elif n_padded < sum(n_blocks):
+        msg = f"{sum(n_blocks)} blocks do not fit in {n_padded}"
+        raise ValueError(msg)
     starts = block_rows * np.cumsum([0, *n_blocks])
 
     def blocked(
@@ -193,6 +208,109 @@ def spike_blocks(
         ),
         tuple(blocked(list(arrays), 0) for arrays in per_spike),
     )
+
+
+def spike_block_passes(
+    spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+    n_rows: int,
+    n_features: Sequence[int],
+    block_rows: int,
+    *,
+    pad_with_last: bool,
+    per_spike: Sequence[
+        Sequence[np.ndarray] | Callable[[int, int, int], np.ndarray]
+    ] = (),
+    pass_spikes: int | None = None,
+) -> Iterator[tuple[SpikeBlocks, tuple[np.ndarray, ...]]]:
+    """Every electrode's spikes in blocks (``spike_blocks``), a pass at a time.
+
+    Spikes whose blocks fit in at most ``pass_spikes`` rows give one pass,
+    its block count padded to a power of four as ``spike_blocks`` pads it.
+    More spikes are cut, in order and at block boundaries, into passes of the
+    largest power of four of blocks within ``pass_spikes`` rows, each padded
+    to that count, so they share one compiled pass and the device holds one
+    pass's buffers however many spikes the call has. Each pass is built on the
+    host when the iterator reaches it.
+
+    Parameters
+    ----------
+    spikes, n_rows, n_features, block_rows, pad_with_last
+        As ``spike_blocks``.
+    per_spike : sequence of (sequence of np.ndarray or callable)
+        Further per-spike arrays (see ``spike_blocks``): one array per
+        electrode in ``spikes``, or a function ``f(electrode, start, stop)``
+        giving the rows ``start:stop`` of that electrode's array, evaluated
+        for the pass that holds them.
+    pass_spikes : int, optional
+        The most block rows in a pass, at least one block. Default
+        ``PASS_SPIKES``.
+
+    Yields
+    ------
+    blocks : SpikeBlocks
+    per_spike : tuple of np.ndarray, each shape (n_blocks, block_rows, ...)
+    """
+
+    def rows_of(index: int, start: int, stop: int) -> list[np.ndarray]:
+        return [
+            values(spikes[index][0], start, stop)
+            if callable(values)
+            else values[index][start:stop]
+            for values in per_spike
+        ]
+
+    n_spikes = [len(marks) for _, marks, _, _ in spikes]
+    n_blocks = [-(-n // block_rows) for n in n_spikes]
+    # The largest power of four of blocks within pass_spikes rows, at least one.
+    most_blocks = max(
+        (PASS_SPIKES if pass_spikes is None else pass_spikes) // block_rows, 1
+    )
+    pass_blocks = 1 << 2 * ((most_blocks.bit_length() - 1) // 2)
+    if sum(n_blocks) <= pass_blocks:
+        pieces = [[(index, 0, n) for index, n in enumerate(n_spikes)]]
+        n_padded = None
+    else:
+        pieces, room = [], 0
+        for index, count in enumerate(n_blocks):
+            start = 0
+            while start < count:
+                if room == 0:
+                    pieces.append([])
+                    room = pass_blocks
+                take = min(room, count - start)
+                pieces[-1].append(
+                    (
+                        index,
+                        start * block_rows,
+                        min((start + take) * block_rows, n_spikes[index]),
+                    )
+                )
+                start += take
+                room -= take
+        n_padded = pass_blocks
+
+    def spikes_of(
+        index: int, start: int, stop: int
+    ) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+        electrode, marks, log_background, rows = spikes[index]
+        return (
+            electrode,
+            marks[start:stop],
+            log_background[start:stop],
+            rows[start:stop],
+        )
+
+    for piece in pieces:
+        arrays = [rows_of(*part) for part in piece]
+        yield spike_blocks(
+            [spikes_of(*part) for part in piece],
+            n_rows,
+            n_features,
+            block_rows,
+            pad_with_last=pad_with_last,
+            per_spike=[[rows[k] for rows in arrays] for k in range(len(per_spike))],
+            n_padded=n_padded,
+        )
 
 
 def block_electrode(first_block: jax.Array, block: jax.Array) -> jax.Array:

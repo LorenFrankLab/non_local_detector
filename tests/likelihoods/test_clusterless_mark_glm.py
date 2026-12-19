@@ -46,7 +46,10 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
 )
 from tests.conftest import em_stops_at_max_iter
-from tests.likelihoods.conftest import training_mark_references
+from tests.likelihoods.conftest import (
+    bound_spike_passes,
+    training_mark_references,
+)
 
 DT = 0.002
 MARK_STD = 4.0
@@ -1504,6 +1507,33 @@ def test_local_rate_chunks_cover_small_calls_with_few_rows():
     assert (
         len({clusterless_mark_glm.local_rate_chunk_rows(n) for n in range(20000)}) == 6
     )
+
+
+@pytest.mark.parametrize("is_local", [False, True])
+def test_passes_of_a_bounded_spike_count_score_as_one(
+    mixed_features, is_local, monkeypatch
+):
+    """A call whose spikes exceed the pass size is scored in passes of one
+    compiled shape, which add every spike as the one pass does."""
+    spike_times, features, time_edges = _mixed_decoding_spikes(mixed_features)
+    data = {
+        **mixed_features,
+        "encoding": {**mixed_features["encoding"], "spike_block_size": 16},
+    }
+    kernel = (
+        clusterless_mark_glm._add_mark_local_terms
+        if is_local
+        else clusterless_mark_glm._add_mark_intensities
+    )
+    whole = _predict_mark_glm(data, spike_times, features, time_edges, is_local)
+    passes_built = bound_spike_passes(monkeypatch)
+    kernel.clear_cache()
+    passes = _predict_mark_glm(data, spike_times, features, time_edges, is_local)
+    # Passes of one block count, each compiled once.
+    assert len(passes_built) > 1
+    assert set(passes_built) == {passes_built[0]}
+    assert kernel._cache_size() == 1
+    np.testing.assert_array_equal(passes, whole)
 
 
 def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d):

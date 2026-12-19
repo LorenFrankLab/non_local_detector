@@ -66,6 +66,7 @@ from non_local_detector.likelihoods.common import (
     shared_block_rows,
     shared_sample_count,
     snap_off_track_positions,
+    spike_block_passes,
     spike_blocks,
     spike_row_ids,
     validate_encoding_contract,
@@ -1725,8 +1726,11 @@ def predict_clusterless_gmm_log_likelihood(
             # Integer marks become floats on the host, as the fit converts
             # them (``host_floating``), so int64 marks are not wrapped.
             joint, covariance_type = _stacked_gmms(joint_models)
-            fitted_dimensions = _fitted_mark_dimensions(joint_models, mark_dimensions)
-            blocks, _ = spike_blocks(
+            log_mean_rates = log_nonnegative(jnp.asarray(mean_rates))
+            indices_are_sorted = all(
+                spikes.selection.indices_are_sorted for spikes in electrode_spikes
+            )
+            for blocks, _ in spike_block_passes(
                 [
                     (
                         spikes.electrode,
@@ -1737,7 +1741,7 @@ def predict_clusterless_gmm_log_likelihood(
                     for spikes in electrode_spikes
                 ],
                 log_likelihood.shape[0],
-                fitted_dimensions,
+                _fitted_mark_dimensions(joint_models, mark_dimensions),
                 shared_block_rows(
                     [spikes.n_spikes for spikes in electrode_spikes],
                     [1] * len(electrode_spikes),
@@ -1745,23 +1749,18 @@ def predict_clusterless_gmm_log_likelihood(
                     spike_block_size,
                 ),
                 pad_with_last=False,
-            )
-            return cast(
-                jax.Array,
-                _add_gmm_intensities(
+            ):
+                log_likelihood = _add_gmm_intensities(
                     log_likelihood,
                     blocks,
                     interior_place_bin_centers,
                     joint,
-                    log_nonnegative(jnp.asarray(mean_rates)),
+                    log_mean_rates,
                     log_occupancy,
                     covariance_type=covariance_type,
-                    indices_are_sorted=all(
-                        spikes.selection.indices_are_sorted
-                        for spikes in electrode_spikes
-                    ),
-                ),
-            )
+                    indices_are_sorted=indices_are_sorted,
+                )
+            return log_likelihood
 
         log_likelihood = add_batched_electrode_spike_terms(
             log_likelihood,
@@ -1913,7 +1912,11 @@ def compute_local_log_likelihood(
         # Every fitted electrode's spikes, in blocks of one shape, are scored
         # by one compiled pass at the animal's position at each spike.
         joint, joint_type = _stacked_gmms(joint_models)
-        blocks, (block_positions,) = spike_blocks(
+        occupancy = _gmm_parameters(occupancy_model)
+        indices_are_sorted = all(
+            spikes.selection.indices_are_sorted for spikes in electrode_spikes
+        )
+        for blocks, (block_positions,) in spike_block_passes(
             [
                 (
                     spikes.electrode,
@@ -1949,26 +1952,22 @@ def compute_local_log_likelihood(
                     for spikes in electrode_spikes
                 ],
             ),
-        )
-        return cast(
-            jax.Array,
-            _add_gmm_spike_terms(
+        ):
+            log_likelihood = _add_gmm_spike_terms(
                 log_likelihood,
                 blocks._replace(
                     log_background=blocks.log_background.astype(working_dtype)
                 ),
                 jax.device_put(block_positions.astype(working_dtype, copy=False)),
                 joint,
-                _gmm_parameters(occupancy_model),
+                occupancy,
                 jnp.asarray(threshold, dtype=working_dtype),
                 jnp.asarray(mean_rates),
                 joint_type=joint_type,
                 occupancy_type=occupancy_model.covariance_type,
-                indices_are_sorted=all(
-                    spikes.selection.indices_are_sorted for spikes in electrode_spikes
-                ),
-            ),
-        )
+                indices_are_sorted=indices_are_sorted,
+            )
+        return log_likelihood
 
     # A zero-rate electrode (None model) has no effective encoding spikes: each
     # observed spike is explained by the background alone. It is not skipped --

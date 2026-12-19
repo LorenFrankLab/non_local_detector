@@ -117,7 +117,7 @@ from non_local_detector.likelihoods.common import (
     select_spike_rows,
     shared_block_rows,
     snap_off_track_positions,
-    spike_blocks,
+    spike_block_passes,
     spike_row_ids,
     validate_encoding_contract,
     validate_finite,
@@ -6567,12 +6567,45 @@ def _add_probe_local_terms(
     )
 
 
+def _spike_log_rates_of(
+    electrodes: Sequence[int],
+    positions: Sequence[np.ndarray],
+    log_rates: Sequence[Callable[[np.ndarray, int], jax.Array]],
+) -> Callable[[int, int, int], np.ndarray]:
+    """Component log rates of electrodes' spikes, for ``_add_probe_spike_terms``.
+
+    Parameters
+    ----------
+    electrodes : sequence of int
+        The electrodes.
+    positions : sequence of np.ndarray, each (n_spikes, n_position_dims)
+        Each electrode's spike positions.
+    log_rates : sequence of callable
+        Each electrode's ``log_rates(positions, n_rows)`` (``_local_log_rates``).
+
+    Returns
+    -------
+    spike_log_rates : callable
+        ``spike_log_rates(electrode, start, stop)``, the rates at the
+        electrode's spikes ``start:stop`` (``spike_log_rates_in_chunks``), in
+        chunks sized to all the electrodes' spikes (``local_rate_chunk_rows``).
+    """
+    chunk_rows = local_rate_chunk_rows(sum(len(p) for p in positions))
+    terms = dict(zip(electrodes, zip(log_rates, positions, strict=True), strict=True))
+
+    def spike_log_rates(electrode: int, start: int, stop: int) -> np.ndarray:
+        rates, at = terms[electrode]
+        return spike_log_rates_in_chunks(rates, at[start:stop], chunk_rows)
+
+    return spike_log_rates
+
+
 def _add_probe_spike_terms(
     log_likelihood: jax.Array,
     spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
     models: Sequence[_PaddedProbeElectrode | None],
     *,
-    spike_log_rates: Sequence[np.ndarray] | None,
+    spike_log_rates: Callable[[int, int, int], np.ndarray] | None,
     spike_block_size: int,
     max_candidate_components: int | None,
     indices_are_sorted: bool,
@@ -6592,11 +6625,12 @@ def _add_probe_spike_terms(
         rows ``(n_spikes,)``.
     models : sequence of _PaddedProbeElectrode or None
         Every electrode's padded terms; None for a zero-rate electrode.
-    spike_log_rates : sequence of np.ndarray, each (n_spikes, n_components), or None
-        For the local likelihood, each electrode's component log rates at its
-        spikes' positions (``spike_log_rates_in_chunks``), in the order of
-        ``spikes``;
-        None for the non-local one.
+    spike_log_rates : callable or None
+        For the local likelihood, ``spike_log_rates(electrode, start, stop)``,
+        the component log rates ``(stop - start, n_components)`` of the
+        electrode's spikes ``start:stop`` at their positions
+        (``spike_log_rates_in_chunks``), evaluated for the pass that holds
+        them; None for the non-local one.
     spike_block_size : int
         The most spikes per block.
     max_candidate_components : int or None
@@ -6668,12 +6702,20 @@ def _add_probe_spike_terms(
                         ).astype(np.int32)
                     )
                 whitened.append(marks.astype(np.float32))
-        per_spike: list[list[np.ndarray]] = []
+        per_spike: list[list[np.ndarray] | Callable[[int, int, int], np.ndarray]]
+        per_spike = []
         if mixtures.candidates is not None:
             per_spike.append(peaks)
         if spike_log_rates is not None:
-            per_spike.append([spike_log_rates[index] for index in group])
-        blocks, blocked = spike_blocks(
+            per_spike.append(spike_log_rates)
+        # Electrodes on full supports have no channel outside them, which
+        # adds exactly zero beside the others too.
+        all_full_support = all(
+            model.all_full_support
+            for model in fitted
+            if model.mixture.tail_df == tail_df
+        )
+        for blocks, blocked in spike_block_passes(
             [
                 (
                     spikes[index][0],
@@ -6693,39 +6735,32 @@ def _add_probe_spike_terms(
             ),
             pad_with_last=False,
             per_spike=per_spike,
-        )
-        peak_channels = (
-            None if mixtures.candidates is None else jax.device_put(blocked[0])
-        )
-        # Electrodes on full supports have no channel outside them, which
-        # adds exactly zero beside the others too.
-        all_full_support = all(
-            model.all_full_support
-            for model in fitted
-            if model.mixture.tail_df == tail_df
-        )
-        if spike_log_rates is None:
-            log_likelihood = _add_probe_intensities(
-                log_likelihood,
-                blocks,
-                peak_channels,
-                mixtures,
-                log_rates,
-                indices_are_sorted=indices_are_sorted,
-                all_full_support=all_full_support,
-                tail_df=tail_df,
+        ):
+            peak_channels = (
+                None if mixtures.candidates is None else jax.device_put(blocked[0])
             )
-        else:
-            log_likelihood = _add_probe_local_terms(
-                log_likelihood,
-                blocks,
-                peak_channels,
-                mixtures,
-                jax.device_put(blocked[-1]),
-                indices_are_sorted=indices_are_sorted,
-                all_full_support=all_full_support,
-                tail_df=tail_df,
-            )
+            if spike_log_rates is None:
+                log_likelihood = _add_probe_intensities(
+                    log_likelihood,
+                    blocks,
+                    peak_channels,
+                    mixtures,
+                    log_rates,
+                    indices_are_sorted=indices_are_sorted,
+                    all_full_support=all_full_support,
+                    tail_df=tail_df,
+                )
+            else:
+                log_likelihood = _add_probe_local_terms(
+                    log_likelihood,
+                    blocks,
+                    peak_channels,
+                    mixtures,
+                    jax.device_put(blocked[-1]),
+                    indices_are_sorted=indices_are_sorted,
+                    all_full_support=all_full_support,
+                    tail_df=tail_df,
+                )
     return log_likelihood
 
 
@@ -6937,21 +6972,19 @@ def predict_clusterless_probe_mixture_log_likelihood(
             ],
             electrode_models,
             spike_log_rates=(
-                [
-                    spike_log_rates_in_chunks(
-                        electrode_log_rates(s.electrode),
+                _spike_log_rates_of(
+                    [s.electrode for s in electrode_spikes],
+                    [
                         get_position_at_time(
                             local_position_time,
                             local_position,
                             select_spike_rows(s.times, s.selection),
                             environment,
-                        ),
-                        local_rate_chunk_rows(
-                            sum(s.n_spikes for s in electrode_spikes)
-                        ),
-                    )
-                    for s in electrode_spikes
-                ]
+                        )
+                        for s in electrode_spikes
+                    ],
+                    [electrode_log_rates(s.electrode) for s in electrode_spikes],
+                )
                 if is_local
                 else None
             ),
@@ -7139,19 +7172,19 @@ def electrode_spike_log_intensities(
             spike_log_rates=(
                 None
                 if positions is None
-                else [
-                    spike_log_rates_in_chunks(
+                else _spike_log_rates_of(
+                    [0],
+                    [np.asarray(positions)],
+                    [
                         lambda at, n_rows: _local_log_rates(
                             encoding_model["emission_design_info"],
                             encoding_model["environment"],
                             at,
                             model,
                             n_rows,
-                        ),
-                        np.asarray(positions),
-                        local_rate_chunk_rows(n_spikes),
-                    )
-                ]
+                        )
+                    ],
+                )
             ),
             spike_block_size=block_size,
             max_candidate_components=None,

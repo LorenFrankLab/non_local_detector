@@ -27,6 +27,7 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.time_edges import decode_bin_centers
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import (
+    bound_spike_passes,
     log_duration_per_spike,
     tolerance,
     training_mark_references,
@@ -304,6 +305,29 @@ def test_numpy_integer_spike_block_size_predicts_as_an_int(recording, is_local):
             predict(recording, is_local, None, spike_block_size=np.int64(64)),
             predict(recording, is_local, None, spike_block_size=64),
         )
+
+
+@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
+@pytest.mark.parametrize("is_local", [False, True])
+def test_passes_of_a_bounded_spike_count_score_as_one(recording, is_local, monkeypatch):
+    """A call whose spikes exceed the pass size is scored in passes of one
+    compiled shape, which add every spike as the one pass does."""
+    x64, recording = recording
+    kernel = (
+        clusterless_gmm._add_gmm_spike_terms
+        if is_local
+        else clusterless_gmm._add_gmm_intensities
+    )
+    with precision_mode(x64):
+        whole = predict(recording, is_local, None, spike_block_size=16)
+        passes_built = bound_spike_passes(monkeypatch)
+        kernel.clear_cache()
+        passes = predict(recording, is_local, None, spike_block_size=16)
+    # Passes of one block count, each compiled once.
+    assert len(passes_built) > 1
+    assert set(passes_built) == {passes_built[0]}
+    assert kernel._cache_size() == 1
+    np.testing.assert_array_equal(passes, whole)
 
 
 def test_fine_padded_spike_counts_add_at_most_a_quarter():
