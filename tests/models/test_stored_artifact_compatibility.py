@@ -45,6 +45,7 @@ from non_local_detector.models.base import (
 )
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.transition_operators import GaussianGridBlock
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
 from tests.models._helpers import SORTED_SIM_RATE, type_violations
 
 COMPAT_DATA = Path(__file__).parents[1] / "compat_data"
@@ -581,7 +582,7 @@ def test_saved_results_support_spyglass_result_operations(version, filename):
     # Each time bin's posterior is a distribution over the state bins
     # (positions outside the track are NaN).
     total = results.acausal_posterior.sum("state_bins", skipna=True)
-    np.testing.assert_allclose(total, 1.0, atol=1e-6)
+    np.testing.assert_allclose(total, 1.0, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize(("version", "artifact"), MODELS)
@@ -685,7 +686,7 @@ def test_stored_row_refits_and_decodes(version, artifact, inputs):
     )
 
     total = results.acausal_posterior.sum("state_bins", skipna=True)
-    np.testing.assert_allclose(total, 1.0, atol=1e-6)
+    np.testing.assert_allclose(total, 1.0, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -728,9 +729,9 @@ def test_detector_saved_by_recent_main_decodes_as_it_did(version, artifact, inpu
 
     reference_path = COMPAT_DATA / version / "predict_reference.pkl"
     reference = pickle.loads(reference_path.read_bytes())[artifact]
-    # The golden-regression tolerances (test_golden_regression): float32
-    # posteriors decoded on another platform or XLA build differ by a few ulp.
-    np.testing.assert_allclose(posterior, reference, rtol=1e-6, atol=2e-6)
+    # Float32 posteriors decoded on another platform or XLA build differ by a
+    # few ulp.
+    np.testing.assert_allclose(posterior, reference, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -816,7 +817,7 @@ def test_structured_detector_pickled_before_the_uniform_density_walk_keeps_its_w
     # The single-pass clusterless KDE rounds differently from the per-electrode
     # kernels that wrote the reference, moving a few values by up to 3.1e-6;
     # the wrong walk moves them by 0.092.
-    np.testing.assert_allclose(posterior, reference, rtol=1e-6, atol=1e-5)
+    np.testing.assert_allclose(posterior, reference, **FLOAT32_ROUNDING)
 
 
 def test_saved_model_file_from_before_the_uniform_density_walk_asks_for_a_refit(
@@ -839,6 +840,11 @@ def test_saved_model_file_from_before_the_uniform_density_walk_asks_for_a_refit(
     assert "refit the model" in str(error.value)
 
 
+# numpy's allclose default: the EM-estimated discrete initial conditions (0.87)
+# must differ from the constructor's (0.5) by more.
+INITIAL_CONDITIONS_SEPARATION = {"rtol": 1e-5, "atol": 1e-8}
+
+
 def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
     structured_pickle_and_decode,
 ):
@@ -857,13 +863,15 @@ def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
     )
     for model in (pickled, saved):
         assert not np.allclose(
-            model.discrete_initial_conditions_, model.discrete_initial_conditions
+            model.discrete_initial_conditions_,
+            model.discrete_initial_conditions,
+            **INITIAL_CONDITIONS_SEPARATION,
         )
         np.testing.assert_allclose(
             model.initial_conditions_,
             model.continuous_initial_conditions_
             * model.discrete_initial_conditions_[model.state_ind_],
-            rtol=1e-12,
+            **FLOAT64_ROUNDING,
         )
     np.testing.assert_array_equal(
         saved.initial_conditions_, pickled.initial_conditions_

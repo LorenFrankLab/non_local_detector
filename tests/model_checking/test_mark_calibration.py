@@ -6,6 +6,21 @@ from numpy.testing import assert_allclose
 from scipy.stats import kstest, norm
 
 from non_local_detector.model_checking.clusterless import interval_rescaling_transform
+from tests.conftest import FLOAT64_ROUNDING
+
+# Kolmogorov-Smirnov p-value above which a calibrated transform passes.
+SIGNIFICANCE_LEVEL = 0.001
+# p-value below which a misspecified mark model must be rejected: the shift is
+# 3 standard deviations over 4000 marks.
+REJECTION_P_VALUE = 1e-100
+# Correlation between sequential conditional CDFs over 5000 marks: sampling noise.
+CALIBRATION_CORRELATION_MAX = 0.04
+# Correlation left by a model that omits rho = 0.85: the effect it must show.
+MISSPECIFICATION_EFFECT_MIN = 0.7
+# numpy's allclose default: CDFs in another feature order must differ by more.
+FEATURE_ORDER_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
+# The reference integrates the mixture density numerically with quad.
+QUADRATURE_ATOL = 1e-7
 
 
 def test_observed_marks_use_fixed_cdf_and_wrong_model_is_rejected():
@@ -22,8 +37,8 @@ def test_observed_marks_use_fixed_cdf_and_wrong_model_is_rejected():
 
     _, correct = interval_rescaling_transform(time, spikes, marks, np.ones(2), good)
     _, wrong = interval_rescaling_transform(time, spikes, marks, np.ones(2), bad)
-    assert kstest(correct[:, 0], "uniform").pvalue > 0.001
-    assert kstest(wrong[:, 0], "uniform").pvalue < 1e-100
+    assert kstest(correct[:, 0], "uniform").pvalue > SIGNIFICANCE_LEVEL
+    assert kstest(wrong[:, 0], "uniform").pvalue < REJECTION_P_VALUE
 
 
 def test_correlated_gaussian_uses_sequential_conditionals():
@@ -43,15 +58,17 @@ def test_correlated_gaussian_uses_sequential_conditionals():
             norm.cdf((marks[:, 1] - rho * marks[:, 0]) / np.sqrt(1 - rho * rho)),
         )
     )
-    assert_allclose(result, expected, atol=1e-12)
-    assert abs(np.corrcoef(result.T)[0, 1]) < 0.04
-    assert all(kstest(result[:, i], "uniform").pvalue > 0.001 for i in range(2))
+    assert_allclose(result, expected, **FLOAT64_ROUNDING)
+    assert abs(np.corrcoef(result.T)[0, 1]) < CALIBRATION_CORRELATION_MAX
+    assert all(
+        kstest(result[:, i], "uniform").pvalue > SIGNIFICANCE_LEVEL for i in range(2)
+    )
     independent = GaussianMixtureConditionalCDF(
         [1.0], [[0.0, 0.0]], np.ones((1, 2)), covariance_type="diag"
     )
     misspecified = independent(np.arange(len(marks)), marks, np.arange(2))
     # Marginal uniformity alone cannot detect the omitted correlation.
-    assert np.corrcoef(misspecified.T)[0, 1] > 0.7
+    assert np.corrcoef(misspecified.T)[0, 1] > MISSPECIFICATION_EFFECT_MIN
 
 
 def test_position_conditioning_matches_known_gaussian():
@@ -72,7 +89,9 @@ def test_position_conditioning_matches_known_gaussian():
     )
     actual = fitted(np.arange(3), marks, np.array([0]))
     assert_allclose(
-        actual[:, 0], norm.cdf((marks[:, 0] - 1.5 * position[:, 0]) / 0.6), atol=1e-12
+        actual[:, 0],
+        norm.cdf((marks[:, 0] - 1.5 * position[:, 0]) / 0.6),
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -96,9 +115,9 @@ def test_mixture_responsibilities_condition_on_prior_features_and_order():
     expected_second = np.sum(
         responsibilities * norm.cdf(marks[:, 1, None] - means[:, 1]), axis=1
     )
-    assert_allclose(result[:, 1], expected_second, atol=1e-12)
+    assert_allclose(result[:, 1], expected_second, **FLOAT64_ROUNDING)
     reversed_result = fitted.transform(marks, feature_order=[1, 0])
-    assert not np.allclose(reversed_result, result[:, ::-1])
+    assert not np.allclose(reversed_result, result[:, ::-1], **FEATURE_ORDER_TOLERANCE)
     _, callback_result = interval_rescaling_transform(
         np.array([0.0, 1.0]),
         np.array([0.1, 0.5, 0.9]),
@@ -107,7 +126,7 @@ def test_mixture_responsibilities_condition_on_prior_features_and_order():
         fitted,
         feature_order=[1, 0],
     )
-    assert_allclose(callback_result, reversed_result, atol=1e-12)
+    assert_allclose(callback_result, reversed_result, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("covariance_type", ["full", "tied", "diag", "spherical"])
@@ -136,9 +155,9 @@ def test_gmm_wrapper_snapshots_fitted_parameters_and_batches(covariance_type):
     expected = GaussianMixtureConditionalCDF.from_gmm(model, batch_size=17).transform(
         marks
     )
-    assert_allclose(fitted.transform(marks), expected, atol=1e-12)
+    assert_allclose(fitted.transform(marks), expected, **FLOAT64_ROUNDING)
     model.means_[:] = 1e3
-    assert_allclose(fitted.transform(marks), expected, atol=1e-12)
+    assert_allclose(fitted.transform(marks), expected, **FLOAT64_ROUNDING)
     assert not fitted.means.flags.writeable
 
 
@@ -172,7 +191,7 @@ def test_kde_position_weights_and_excluded_components():
     assert_allclose(
         fitted.transform(query_marks, given_positions=query_position)[:, 0],
         expected,
-        atol=1e-12,
+        **FLOAT64_ROUNDING,
     )
     assert len(fitted.weights) == 2
 
@@ -206,7 +225,7 @@ def test_zero_weight_component_parameters_do_not_enter_fitted_cdf():
         [1.0, 0.0], [[0.0], [np.nan]], [[1.0], [np.nan]], "diag"
     )
     marks = np.array([[-2.0], [0.0], [2.0]])
-    assert_allclose(fitted.transform(marks), norm.cdf(marks), atol=1e-12)
+    assert_allclose(fitted.transform(marks), norm.cdf(marks), **FLOAT64_ROUNDING)
 
 
 def test_mixture_utility_matches_reusable_conditional_cdf():
@@ -224,7 +243,7 @@ def test_mixture_utility_matches_reusable_conditional_cdf():
     actual = gaussian_mixture_rosenblatt_transform(
         marks, [1.0], [[0.0, 0.0]], covariance, given_positions=positions, batch_size=2
     )
-    assert_allclose(actual, expected, atol=1e-12)
+    assert_allclose(actual, expected, **FLOAT64_ROUNDING)
 
 
 def test_permutation_conditioning_cache_remains_bounded():
@@ -240,7 +259,7 @@ def test_permutation_conditioning_cache_remains_bounded():
     marks = np.arange(8).reshape(2, 4) / 3
     for order in permutations(range(4)):
         transformed = fitted.transform(marks, feature_order=order)
-        assert_allclose(transformed, norm.cdf(marks[:, order]), atol=1e-12)
+        assert_allclose(transformed, norm.cdf(marks[:, order]), **FLOAT64_ROUNDING)
         assert len(fitted._recipes) == 1
 
 
@@ -282,7 +301,7 @@ def test_full_covariance_mixture_conditioned_on_position_matches_quadrature():
         second = quad(
             lambda m2, x=x, m=m: density([0, 1, 2, 3], [*x, m[0], m2]), -np.inf, m[1]
         )[0] / density([0, 1, 2], [*x, m[0]])
-        assert_allclose(actual[row], [first, second], atol=1e-7)
+        assert_allclose(actual[row], [first, second], atol=QUADRATURE_ATOL)
 
 
 def test_component_log_weights_condition_a_mark_mixture():
@@ -312,7 +331,7 @@ def test_component_log_weights_condition_a_mark_mixture():
     actual = mark_mixture.transform(
         queries, component_log_weights=lambda first, last: log_position[first:last]
     )
-    assert_allclose(actual, expected, atol=1e-12)
+    assert_allclose(actual, expected, **FLOAT64_ROUNDING)
 
 
 def test_covariances_symmetric_to_rounding_are_accepted():
@@ -322,7 +341,9 @@ def test_covariances_symmetric_to_rounding_are_accepted():
 
     covariance = np.array([[[2.0, 0.5], [0.5 + 1e-14, 1.0]]])
     fitted = GaussianMixtureConditionalCDF([1.0], [[0.0, 0.0]], covariance)
-    assert_allclose(fitted.covariances[0, 0, 1], fitted.covariances[0, 1, 0])
+    assert_allclose(
+        fitted.covariances[0, 0, 1], fitted.covariances[0, 1, 0], **FLOAT64_ROUNDING
+    )
     with pytest.raises(ValueError, match="symmetric"):
         GaussianMixtureConditionalCDF(
             [1.0], [[0.0, 0.0]], np.array([[[2.0, 0.5], [0.6, 1.0]]])
@@ -415,7 +436,7 @@ def test_sequential_cdfs_equal_a_direct_evaluation(covariance_type, batch_size):
     expected = _direct_sequential_cdfs(
         weights / weights.sum(), means, covariances, marks, positions, order
     )
-    assert_allclose(actual, expected, rtol=1e-12, atol=1e-13)
+    assert_allclose(actual, expected, **FLOAT64_ROUNDING)
 
 
 def test_array_component_log_weights_apply_to_every_row():
@@ -440,7 +461,7 @@ def test_array_component_log_weights_apply_to_every_row():
         ),
     )
     actual = fitted.transform(queries, component_log_weights=log_weights)
-    assert_allclose(actual, expected, rtol=1e-14, atol=1e-15)
+    assert_allclose(actual, expected, **FLOAT64_ROUNDING)
     kept = weights > 0
     direct = GaussianMixtureConditionalCDF(
         np.exp(log_weights[kept] - log_weights[kept].max()),
@@ -448,7 +469,7 @@ def test_array_component_log_weights_apply_to_every_row():
         np.full((kept.sum(), 2), 0.7**2),
         "diag",
     ).transform(queries)
-    assert_allclose(actual, direct, rtol=1e-12, atol=1e-13)
+    assert_allclose(actual, direct, **FLOAT64_ROUNDING)
     with pytest.raises(ValueError, match="one log weight per component"):
         fitted.transform(queries, component_log_weights=log_weights[:5])
 
@@ -509,13 +530,12 @@ def test_background_reference_mixes_into_the_sequential_cdfs():
             ) / (component.sum() + other)
             component = component * norm.pdf(mark[feature], means[:, feature], std)
             other = other * density
-    assert_allclose(actual, expected, rtol=1e-12, atol=1e-14)
+    assert_allclose(actual, expected, **FLOAT64_ROUNDING)
     alone = fitted.transform(marks, background=reference, background_log_ratio=np.inf)
     assert_allclose(
         alone,
         student_t.cdf((marks - reference.location) / reference.scale, 3.0),
-        rtol=1e-12,
-        atol=1e-14,
+        **FLOAT64_ROUNDING,
     )
     np.testing.assert_array_equal(
         fitted.transform(marks, background=reference, background_log_ratio=-np.inf),

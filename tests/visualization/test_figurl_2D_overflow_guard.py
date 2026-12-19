@@ -30,6 +30,7 @@ from non_local_detector.visualization.figurl_2D import (
     _UINT16_MAX,
     validate_grid_within_uint16,
 )
+from tests.conftest import FLOAT64_ROUNDING
 
 
 @pytest.mark.parametrize(
@@ -168,7 +169,7 @@ def test_default_posterior_has_no_false_peak_at_last_bin(monkeypatch):
         )
 
     posterior = captured["posterior"]
-    np.testing.assert_allclose(posterior.values, 0.02)
+    np.testing.assert_allclose(posterior.values, 0.02, **FLOAT64_ROUNDING)
 
 
 class _View:

@@ -5,9 +5,13 @@ The ``EncodingSupport`` cases are in ``tests/test_encoding_time.py``.
 """
 
 import numpy as np
-import pytest
 
-from tests.conftest import tiny_fixture_warnings
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+    tiny_fixture_warnings,
+)
 
 pytestmark = tiny_fixture_warnings
 
@@ -48,9 +52,13 @@ def test_all_backends_recover_declared_rate_with_nan_outside_segment():
         environment.place_bin_centers_[environment.is_track_interior_.ravel(), 0] == 0.0
     )[0]
     for name, predict, model, clusterless in fit_registered_backends(data, params):
-        assert model["encoding_exposure_seconds"] == pytest.approx(3.25), name
+        assert model["encoding_exposure_seconds"] == approx(3.25, FLOAT64_ROUNDING), (
+            name
+        )
         if "mean_rates" in model:
-            np.testing.assert_allclose(model["mean_rates"], [4 / 3.25], err_msg=name)
+            np.testing.assert_allclose(
+                model["mean_rates"], [4 / 3.25], **FLOAT32_ROUNDING, err_msg=name
+            )
         args = [time, np.zeros_like(position), [np.array([])]]
         if clusterless:
             args.append([np.empty((0, 1))])
@@ -58,7 +66,6 @@ def test_all_backends_recover_declared_rate_with_nan_outside_segment():
         np.testing.assert_allclose(
             -likelihood[:, center],
             (4 / 3.25) * np.diff(edges),
-            rtol=1e-5,
-            atol=0,
+            **FLOAT32_ROUNDING,
             err_msg=name,
         )

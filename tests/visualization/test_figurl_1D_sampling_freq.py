@@ -5,8 +5,17 @@ import pytest
 
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.visualization.figurl_1D import get_sampling_freq
+from tests.conftest import FLOAT64_ROUNDING
 
 UNIX_START = 1_634_567_890.123
+# Timestamps near the Unix epoch's 1.6e9 s are rounded to 2.4e-7 s before any
+# arithmetic, about 6e-9 of a 40 s span: a rate is recovered to that, not to
+# float64 rounding of its own magnitude.
+TIMESTAMP_RTOL = 2e-8
+# Rounding the stamps moves the first and last by up to one resolution step each.
+STAMP_ROUNDING_STEPS = 2
+# Jittered end stamps move the span by about 0.07 / 20,000 of itself.
+JITTER_RTOL = 2e-5
 
 
 @pytest.mark.parametrize(
@@ -17,14 +26,16 @@ def test_sampling_rate_is_recovered(sampling_frequency, start_time):
     """Rates whose sample interval is not a whole millisecond are exact too."""
     times = start_time + np.arange(20_000) / sampling_frequency
 
-    np.testing.assert_allclose(get_sampling_freq(times), sampling_frequency, rtol=2e-8)
+    np.testing.assert_allclose(
+        get_sampling_freq(times), sampling_frequency, rtol=TIMESTAMP_RTOL
+    )
 
 
 def test_a_gap_in_the_times_does_not_change_the_rate():
     times = UNIX_START + np.arange(20_000) / 600.0
     times = np.delete(times, np.arange(5_000, 6_000))
 
-    np.testing.assert_allclose(get_sampling_freq(times), 600.0, rtol=2e-8)
+    np.testing.assert_allclose(get_sampling_freq(times), 600.0, rtol=TIMESTAMP_RTOL)
 
 
 def test_a_long_pause_does_not_change_the_rate():
@@ -32,7 +43,7 @@ def test_a_long_pause_does_not_change_the_rate():
     segment = np.arange(5_000) / 500.0
     times = UNIX_START + np.concatenate([segment, segment + 110.0])
 
-    np.testing.assert_allclose(get_sampling_freq(times), 500.0, rtol=2e-8)
+    np.testing.assert_allclose(get_sampling_freq(times), 500.0, rtol=TIMESTAMP_RTOL)
 
 
 @pytest.mark.parametrize(
@@ -53,10 +64,11 @@ def test_timestamps_coarser_than_the_interval_give_the_rate(
     """
     times = rounding(np.arange(20_000) / sampling_frequency / resolution) * resolution
 
-    # Rounding moves the first and last stamps by up to one resolution step.
     span = times[-1] - times[0]
     np.testing.assert_allclose(
-        get_sampling_freq(times), sampling_frequency, rtol=2 * resolution / span
+        get_sampling_freq(times),
+        sampling_frequency,
+        rtol=STAMP_ROUNDING_STEPS * resolution / span,
     )
 
 
@@ -70,7 +82,7 @@ def test_dropped_frames_give_the_frame_rate():
     times = np.arange(20_000) / 500.0
     times = np.delete(times, np.arange(0, times.size, 3))
 
-    np.testing.assert_allclose(get_sampling_freq(times), 500.0, rtol=2e-8)
+    np.testing.assert_allclose(get_sampling_freq(times), 500.0, **FLOAT64_ROUNDING)
 
 
 def test_randomly_dropped_frames_give_the_frame_rate():
@@ -78,7 +90,7 @@ def test_randomly_dropped_frames_give_the_frame_rate():
     frames = np.arange(20_000) / 500.0
     times = np.sort(rng.choice(frames, 8_000, replace=False))
 
-    np.testing.assert_allclose(get_sampling_freq(times), 500.0, rtol=2e-8)
+    np.testing.assert_allclose(get_sampling_freq(times), 500.0, **FLOAT64_ROUNDING)
 
 
 def test_jittered_timestamps_give_the_rate():
@@ -87,8 +99,7 @@ def test_jittered_timestamps_give_the_rate():
     frames = np.arange(20_000) / 500.0
     times = UNIX_START + frames + rng.normal(0.0, 0.05 / 500.0, frames.size)
 
-    # The span's error is the end stamps' jitter: about 0.07 / 20,000.
-    np.testing.assert_allclose(get_sampling_freq(times), 500.0, rtol=2e-5)
+    np.testing.assert_allclose(get_sampling_freq(times), 500.0, rtol=JITTER_RTOL)
 
 
 @pytest.mark.parametrize(

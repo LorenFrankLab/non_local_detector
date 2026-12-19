@@ -19,6 +19,7 @@ from non_local_detector.likelihoods.clusterless_gmm import (
     mark_reference_scale,
     predict_clusterless_gmm_log_likelihood,
 )
+from tests.conftest import EXACT, FLOAT32_ROUNDING
 from tests.likelihoods.conftest import training_mark_references
 
 
@@ -155,8 +156,7 @@ def test_gmm_edge_cases(gmm_simulation_data):
         assert_allclose(
             result,
             result_baseline,
-            rtol=1e-5,
-            atol=1e-6,
+            **FLOAT32_ROUNDING,
             err_msg=f"spike_block_size=2, bin_tile_size={bin_tile_size}",
         )
 
@@ -210,7 +210,7 @@ def test_gmm_jax_array_inputs(gmm_simulation_data):
     assert_allclose(
         encoding_model["log_occupancy"],
         encoding_model_numpy["log_occupancy"],
-        rtol=1e-5,
+        **FLOAT32_ROUNDING,
         err_msg="JAX array inputs produced different results than numpy arrays",
     )
 
@@ -426,9 +426,9 @@ def test_gmm_solver_controls_reach_all_density_models(gmm_simulation_data):
         *encoding["joint_models"],
     ]
     for model in models:
-        assert model.reg_covar == pytest.approx(2e-4)
+        assert model.reg_covar == 2e-4
         assert model.max_iter == 7
-        assert model.tol == pytest.approx(2e-2)
+        assert model.tol == 2e-2
         # max_iter is not merely stored: EM actually stops at or below the cap.
         assert 1 <= model.n_iter_ <= 7
 
@@ -463,7 +463,7 @@ def test_default_regularization_fits_pauses_far_from_the_origin():
         disable_progress_bar=True,
     )
 
-    assert encoding["occupancy_model"].reg_covar == pytest.approx(1.0)
+    assert encoding["occupancy_model"].reg_covar == 1.0
     assert np.all(np.isfinite(np.asarray(encoding["summed_ground_process_intensity"])))
 
 
@@ -544,9 +544,9 @@ def test_zero_weight_samples_match_hard_subset_at_gmm_initialization():
     weighted = _fit_gmm_density(samples, weights, 2, 0)
     subset = _fit_gmm_density(kept, None, 2, 0)
 
-    assert_allclose(weighted.weights_, subset.weights_, rtol=1e-5, atol=1e-6)
-    assert_allclose(weighted.means_, subset.means_, rtol=1e-5, atol=1e-6)
-    assert_allclose(weighted.covariances_, subset.covariances_, rtol=1e-5, atol=1e-6)
+    assert_allclose(weighted.weights_, subset.weights_, **FLOAT32_ROUNDING)
+    assert_allclose(weighted.means_, subset.means_, **FLOAT32_ROUNDING)
+    assert_allclose(weighted.covariances_, subset.covariances_, **FLOAT32_ROUNDING)
 
 
 def test_all_positive_weights_do_not_copy_gmm_samples(monkeypatch):
@@ -568,7 +568,7 @@ def test_all_positive_weights_do_not_copy_gmm_samples(monkeypatch):
     _fit_gmm_density(samples, weights, n_components=1, random_state=0)
 
     assert captured["samples"] is samples
-    assert_allclose(captured["weights"], weights)
+    assert_allclose(captured["weights"], weights, **EXACT)
 
 
 def test_gmm_zero_weight_electrode_penalizes_decode_spikes():
@@ -712,11 +712,12 @@ def test_gmm_zero_weight_electrode_penalizes_decode_spikes():
         ll_penalized = _predict(
             penalized_times, penalized_feats, encoding_both, reference_both
         )
+        # The log likelihoods are larger than the penalty: compare at their
+        # magnitude, not their difference's.
         assert_allclose(
-            ll_penalized - ll_absent,
-            np.broadcast_to(expected_penalty, ll_absent.shape),
-            rtol=1e-4,
-            atol=1e-4,
+            ll_penalized,
+            np.asarray(ll_absent, dtype=np.float64) + expected_penalty,
+            **FLOAT32_ROUNDING,
             err_msg=f"{kind}: zero-rate electrode must penalize its decode spikes by LOG_EPS",
         )
 
@@ -725,7 +726,6 @@ def test_gmm_zero_weight_electrode_penalizes_decode_spikes():
         assert_allclose(
             ll_empty,
             ll_absent,
-            rtol=1e-5,
-            atol=1e-6,
+            **FLOAT32_ROUNDING,
             err_msg=f"{kind}: zero-rate electrode with no decode spikes must match absent",
         )

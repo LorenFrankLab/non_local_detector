@@ -20,7 +20,12 @@ import xarray as xr
 from non_local_detector.exceptions import NotFittedError, ValidationError
 from non_local_detector.models._input_validation import _decode_time_edges
 from non_local_detector.models.base import _DetectorBase
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+    em_stops_at_max_iter,
+)
 from tests.models._helpers import (
     ALGORITHMS,
     ENTRY_POINTS,
@@ -70,13 +75,12 @@ def test_known_rate_is_calibrated_through_public_fit_and_predict(
         np.testing.assert_allclose(
             result.log_likelihood.sel(position=0.0).to_numpy(),
             -5.0 * width,
-            rtol=1e-5,
-            atol=0,
+            **FLOAT32_ROUNDING,
         )
         assert np.all(np.isfinite(result.acausal_posterior))
     (encoding,) = detector.encoding_model_.values()
     assert encoding["rate_units"] == "Hz"
-    assert encoding["encoding_exposure_seconds"] == pytest.approx(1.0)
+    assert encoding["encoding_exposure_seconds"] == approx(1.0, FLOAT64_ROUNDING)
 
 
 # The default position_std is below the 5-unit bin spacing; the test checks
@@ -111,7 +115,7 @@ def test_serializable_backend_round_trip_preserves_units_and_predictions(
     assert restored.time_contract_ == detector.time_contract_
     for model in restored.encoding_model_.values():
         assert model["rate_units"] == "Hz"
-        assert model["encoding_exposure_seconds"] == pytest.approx(0.2)
+        assert model["encoding_exposure_seconds"] == approx(0.2, FLOAT64_ROUNDING)
 
 
 @pytest.fixture(scope="module", params=["sorted_spikes_kde", "clusterless_kde"])
@@ -239,4 +243,4 @@ def test_estimation_refits_legacy_contract_before_decoding(contract_recording):
     assert detector.transition_time_bin_width_ is None
     for encoding in detector.encoding_model_.values():
         assert encoding["rate_units"] == "Hz"
-        assert encoding["encoding_exposure_seconds"] == pytest.approx(0.2)
+        assert encoding["encoding_exposure_seconds"] == approx(0.2, FLOAT64_ROUNDING)

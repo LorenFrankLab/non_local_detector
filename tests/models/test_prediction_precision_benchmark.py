@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from non_local_detector.core import filter, smoother
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT64_ROUNDING, precision_mode
 
 pytestmark = pytest.mark.slow
 
@@ -106,14 +106,12 @@ def test_float64_reference_matches_dense_and_reports_actual_precision(
         np.testing.assert_allclose(
             reference.acausal_state_probabilities,
             expected,
-            rtol=1e-10,
-            atol=1e-10,
+            **FLOAT64_ROUNDING,
         )
         np.testing.assert_allclose(
             reference.acausal_state_probabilities.sum(axis=1),
             1.0,
-            rtol=1e-10,
-            atol=1e-10,
+            **FLOAT64_ROUNDING,
         )
         native = model.predict(
             **predict, inference_mode="checkpointed", output_mode="compact"

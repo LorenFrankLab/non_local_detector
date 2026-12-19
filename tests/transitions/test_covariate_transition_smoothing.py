@@ -30,8 +30,39 @@ from non_local_detector.discrete_state_transitions import (
     quantile_bs,  # noqa: F401  (used inside patsy formulas)
 )
 from tests._transition_statistics import dirichlet_gradient, dirichlet_hessian
+from tests.conftest import FLOAT64_ROUNDING, approx
 
 N_STATES = 3
+# Curvature change between neighbouring points of a numerically differentiated
+# cyclic spline, as a fraction of its largest curvature.
+CURVATURE_CONTINUITY_FRACTION = 0.05
+# A 30-knot cubic spline only approximates sin: its fit and its curvature
+# integral.
+SPLINE_APPROXIMATION_ATOL = 1e-4
+SPLINE_APPROXIMATION_RTOL = 1e-3
+# Log pseudo-determinant with term strengths 1e12 apart: round-off of a stiff
+# term's null directions (5e-5 nats), below what REML resolves.
+LOG_PDET_ATOL = 1e-3
+# The per-term REML optimum against the shared-strength fit's objective: the
+# optimizer's tolerance.
+OPTIMUM_OBJECTIVE_SLACK = 1e-6
+# Central finite differences with step 1e-5: truncation error.
+FINITE_DIFFERENCE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+# A warm-started refit against a cold fit: two optimizer runs from different
+# starts (measured 1.0e-5 apart; keeping the start would be 1.9e-4 away).
+WARM_START_ATOL = 5e-5
+# The REML optimum's score against the best of a grid search.
+REML_GRID_SLACK = 0.05
+# Delta-method interval bounds against sampled quantiles, as a fraction of the
+# widest interval: Monte Carlo error of the quantiles.
+MC_INTERVAL_FRACTION = 0.1
+# More data must narrow the intervals by at least this factor.
+INTERVAL_NARROWING_RATIO = 0.5
+# Coverage of 90% intervals over 40 simulated recordings: sampling noise.
+COVERAGE_MIN = 0.84
+COVERAGE_MAX = 0.97
+# RMS error of transitions recovered from sampled responses.
+RECOVERY_RMSE_MAX = 0.05
 
 
 def _speeds(rng: np.random.Generator, n_time: int) -> np.ndarray:
@@ -76,8 +107,8 @@ class TestQuantileBSplineBoundary:
             dmatrix(design.design_info, new, NA_action="raise"), dtype=float
         )
 
-        np.testing.assert_allclose(rows[1], rows[0])
-        np.testing.assert_allclose(rows[2], rows[0])
+        np.testing.assert_allclose(rows[1], rows[0], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(rows[2], rows[0], **FLOAT64_ROUNDING)
 
     def test_interior_knots_lie_inside_the_quantile_boundaries(self):
         rng = np.random.default_rng(1)
@@ -90,8 +121,8 @@ class TestQuantileBSplineBoundary:
         spline = _quantile_bs_transform(design)
         lower, upper = np.quantile(speed, [0.05, 0.95])
 
-        assert spline._lower == pytest.approx(lower)
-        assert spline._upper == pytest.approx(upper)
+        assert spline._lower == approx(lower, FLOAT64_ROUNDING)
+        assert spline._upper == approx(upper, FLOAT64_ROUNDING)
         interior = spline._interior_knots
         assert interior.size == 6
         assert np.all((interior > lower) & (interior < upper))
@@ -146,9 +177,11 @@ class TestCurvaturePenalty:
 
         for target, expected in ((u**2, 4.0), (3.0 * u - 1.0, 0.0), (u**3, 12.0)):
             coefficients, *_ = np.linalg.lstsq(grid_design, target, rcond=None)
-            np.testing.assert_allclose(grid_design @ coefficients, target, atol=1e-8)
-            assert coefficients @ penalty @ coefficients == pytest.approx(
-                expected, abs=1e-6
+            np.testing.assert_allclose(
+                grid_design @ coefficients, target, **FLOAT64_ROUNDING
+            )
+            assert coefficients @ penalty @ coefficients == approx(
+                expected, FLOAT64_ROUNDING
             )
 
     def test_penalty_sits_on_the_spline_columns_only(self):
@@ -161,7 +194,7 @@ class TestCurvaturePenalty:
         ]
 
         assert penalty.shape == (design.shape[1],) * 2
-        np.testing.assert_allclose(penalty, penalty.T)
+        np.testing.assert_allclose(penalty, penalty.T, **FLOAT64_ROUNDING)
         assert np.all(np.linalg.eigvalsh(penalty) > -1e-10)
         outside = np.ones(design.shape[1], dtype=bool)
         outside[spline_columns] = False
@@ -198,13 +231,15 @@ class TestCyclicBSpline:
             return np.asarray(dmatrix(design.design_info, {"phase": x})) @ coefficients
 
         x = np.linspace(0.0, PERIOD, 50, endpoint=False)
-        np.testing.assert_allclose(curve(x + PERIOD), curve(x), atol=1e-12)
-        np.testing.assert_allclose(curve(x - PERIOD), curve(x), atol=1e-12)
+        np.testing.assert_allclose(curve(x + PERIOD), curve(x), **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(curve(x - PERIOD), curve(x), **FLOAT64_ROUNDING)
 
         step = 1e-3
         across = np.arange(-300, 301) * step  # spans the wrap at 0
         second = np.gradient(np.gradient(curve(across), step), step)[2:-2]
-        assert np.max(np.abs(np.diff(second))) < 0.05 * np.max(np.abs(second))
+        assert np.max(np.abs(np.diff(second))) < CURVATURE_CONTINUITY_FRACTION * np.max(
+            np.abs(second)
+        )
 
     def test_penalty_is_the_integrated_squared_second_derivative(self):
         """sin(2 pi u) on u in [0, 1) has curvature integral (2 pi)^4 / 2;
@@ -220,12 +255,14 @@ class TestCyclicBSpline:
 
         coefficients, *_ = np.linalg.lstsq(grid_design, np.sin(grid) + 2.0, rcond=None)
         np.testing.assert_allclose(
-            grid_design @ coefficients, np.sin(grid) + 2.0, atol=1e-4
+            grid_design @ coefficients,
+            np.sin(grid) + 2.0,
+            atol=SPLINE_APPROXIMATION_ATOL,
         )
         assert coefficients @ penalty @ coefficients == pytest.approx(
-            (2 * np.pi) ** 4 / 2, rel=1e-3
+            (2 * np.pi) ** 4 / 2, rel=SPLINE_APPROXIMATION_RTOL
         )
-        assert penalty[0] == pytest.approx(np.zeros(design.shape[1]))
+        assert penalty[0] == approx(np.zeros(design.shape[1]), FLOAT64_ROUNDING)
 
     def test_columns_and_intercept_are_full_rank(self):
         design = _cyclic_design(np.random.default_rng(32).uniform(0, PERIOD, 1_000))
@@ -282,7 +319,7 @@ class TestPerTermSmoothness:
             - _precision_log_pdet(penalties, np.array([1.0]), 0.0)
         ) / np.log(10.0)
 
-        assert slope == pytest.approx(n_columns - 1)
+        assert slope == approx(n_columns - 1, FLOAT64_ROUNDING)
 
     @pytest.mark.parametrize("ridge", [0.0, 1e-3])
     @pytest.mark.parametrize("strengths", [(1e3, 1e-3), (1e6, 1e-12), (1e-12, 1e6)])
@@ -323,7 +360,7 @@ class TestPerTermSmoothness:
         # against a 60-digit determinant), far below the LAML differences
         # REML resolves; without one, the summed-eigenvalue error was 8 nats.
         assert ours(strengths) - ours((1.0, 1.0)) == pytest.approx(
-            reference(strengths) - reference((1.0, 1.0)), abs=1e-3
+            reference(strengths) - reference((1.0, 1.0)), abs=LOG_PDET_ATOL
         )
 
     def test_each_spline_term_gets_its_own_penalty(self):
@@ -385,7 +422,7 @@ class TestPerTermSmoothness:
                         penalties,
                         0.1,
                     )
-                    - 1e-6
+                    - OPTIMUM_OBJECTIVE_SLACK
                 )
 
     def test_fixed_smoothness_applies_to_every_term(self):
@@ -434,8 +471,7 @@ def test_block_hessian_matches_automatic_differentiation(n_states):
         np.testing.assert_allclose(
             _block_hessian(*args),
             jax.hessian(_block_loss)(*args),
-            rtol=1e-10,
-            atol=1e-10,
+            **FLOAT64_ROUNDING,
         )
 
 
@@ -466,7 +502,9 @@ class TestSmoothedRowObjective:
                 coefficients - shift, *args, **kwargs
             )
             assert gradient[index] == pytest.approx(
-                (loss_up - loss_down) / (2 * step), rel=1e-5, abs=1e-6
+                (loss_up - loss_down) / (2 * step),
+                rel=FINITE_DIFFERENCE_TOLERANCE["rtol"],
+                abs=FINITE_DIFFERENCE_TOLERANCE["atol"],
             )
             np.testing.assert_allclose(
                 hessian[index],
@@ -475,8 +513,7 @@ class TestSmoothedRowObjective:
                     - dirichlet_gradient(coefficients - shift, *args, **kwargs)
                 )
                 / (2 * step),
-                rtol=1e-5,
-                atol=1e-6,
+                **FINITE_DIFFERENCE_TOLERANCE,
             )
 
     def test_converged_start_is_kept_without_optimizing(self, monkeypatch):
@@ -529,9 +566,9 @@ class TestSmoothedRowObjective:
             before.coefficients, design_matrix, response, **kwargs
         )
 
-        # Measured: the refit moves row 2 by 1.9e-4 and lands 1.0e-5 from the
-        # cold fit; keeping the start would leave it 1.9e-4 away.
-        np.testing.assert_allclose(warm.transition, cold.transition, atol=5e-5)
+        np.testing.assert_allclose(
+            warm.transition, cold.transition, atol=WARM_START_ATOL
+        )
 
     def test_smoothness_adds_its_quadratic_form_per_logit(self):
         rng, _, design, _, response = _row_problem(n_time=300)
@@ -545,8 +582,10 @@ class TestSmoothedRowObjective:
             *args, l2_penalty=0.0, smoothness=2.5, smoothness_matrix=penalty
         )
 
-        assert smoothed - unsmoothed == pytest.approx(
-            2.5 * np.trace(coefficients.T @ penalty @ coefficients)
+        # Compare at the losses' magnitude, not their difference's.
+        assert smoothed == approx(
+            unsmoothed + 2.5 * np.trace(coefficients.T @ penalty @ coefficients),
+            FLOAT64_ROUNDING,
         )
 
 
@@ -632,7 +671,7 @@ def _assert_reml_matches_the_grid_best(design, response, ridge: float) -> None:
             for value, grid_fit in zip(grid, grid_fits, strict=True)
         ]
         reml_score = score(row, fit.smoothness[row], fit.coefficients)
-        assert reml_score >= max(grid_scores) - 0.05, (
+        assert reml_score >= max(grid_scores) - REML_GRID_SLACK, (
             f"row {row}: REML strength {fit.smoothness[row, 0]:.3g} scores "
             f"{reml_score:.3f}, grid best {max(grid_scores):.3f} at "
             f"{grid[int(np.argmax(grid_scores))]:.3g}"
@@ -768,8 +807,8 @@ class TestRemlSmoothness:
             smoothness_matrix=penalty,
         )
 
-        np.testing.assert_allclose(coefficients, fit.coefficients)
-        np.testing.assert_allclose(transition, fit.transition)
+        np.testing.assert_allclose(coefficients, fit.coefficients, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(transition, fit.transition, **FLOAT64_ROUNDING)
 
 
 class TestLaplaceIntervals:
@@ -796,7 +835,9 @@ class TestLaplaceIntervals:
                 smoothness_matrix=penalty,
             )
             np.testing.assert_allclose(
-                fit.covariance[row] @ hessian, np.eye(hessian.shape[0]), atol=1e-8
+                fit.covariance[row] @ hessian,
+                np.eye(hessian.shape[0]),
+                **FLOAT64_ROUNDING,
             )
 
     def test_delta_method_matches_sampled_coefficients(self):
@@ -835,10 +876,12 @@ class TestLaplaceIntervals:
         sampled_lower, sampled_upper = np.quantile(sampled, [0.05, 0.95], axis=0)
         width = sampled_upper - sampled_lower
 
-        # The sampled quantiles carry Monte Carlo error of a few percent
-        # of the widest interval.
-        np.testing.assert_allclose(lower, sampled_lower, atol=0.1 * width.max())
-        np.testing.assert_allclose(upper, sampled_upper, atol=0.1 * width.max())
+        np.testing.assert_allclose(
+            lower, sampled_lower, atol=MC_INTERVAL_FRACTION * width.max()
+        )
+        np.testing.assert_allclose(
+            upper, sampled_upper, atol=MC_INTERVAL_FRACTION * width.max()
+        )
 
     def test_intervals_bracket_the_estimate_and_narrow_with_data(self):
         widths = []
@@ -861,7 +904,7 @@ class TestLaplaceIntervals:
             assert np.all((lower <= estimate) & (estimate <= upper))
             widths.append(np.mean(upper - lower))
 
-        assert widths[1] < 0.5 * widths[0]
+        assert widths[1] < INTERVAL_NARROWING_RATIO * widths[0]
 
     @pytest.mark.slow
     def test_intervals_cover_the_true_curve(self):
@@ -887,7 +930,7 @@ class TestLaplaceIntervals:
             covered.append((lower <= truth) & (truth <= upper))
 
         # Measured 0.878 with REML and 0.897 without smoothing.
-        assert 0.84 <= np.mean(covered) <= 0.97
+        assert COVERAGE_MIN <= np.mean(covered) <= COVERAGE_MAX
 
 
 class TestTransitionLogPriorSmoothness:
@@ -927,7 +970,7 @@ class TestTransitionLogPriorSmoothness:
             for row in range(N_STATES)
         )
 
-        assert log_prior == pytest.approx(expected, rel=1e-10)
+        assert log_prior == approx(expected, FLOAT64_ROUNDING)
 
 
 class TestTransitionTypeSmoothness:
@@ -1010,7 +1053,7 @@ class TestSplineEdgeCases:
                 smoothness="reml",
                 smoothness_matrix=_smoothness_matrix(design.design_info),
             )
-        assert fit.smoothness[1] == pytest.approx([1e6])
+        assert fit.smoothness[1] == approx([1e6], FLOAT64_ROUNDING)
         assert np.all(fit.smoothness[[0, 2]] < 1e6)
         assert np.all(np.isfinite(fit.transition))
 
@@ -1087,8 +1130,8 @@ def test_max_transition_change_matches_the_full_transitions():
     old_transitions = _transitions_on_design(np.asarray(design), old)
     new_transitions = _transitions_on_design(np.asarray(design), new)
 
-    assert _max_transition_change(np.asarray(design), old, new) == pytest.approx(
-        np.max(np.abs(new_transitions - old_transitions)), rel=1e-12
+    assert _max_transition_change(np.asarray(design), old, new) == approx(
+        np.max(np.abs(new_transitions - old_transitions)), FLOAT64_ROUNDING
     )
 
 
@@ -1125,4 +1168,4 @@ def test_a_failing_newton_optimizer_falls_back_to_gradient_steps(monkeypatch):
     )
 
     assert methods == ["trust-exact", "L-BFGS-B"] * N_STATES
-    assert np.sqrt(np.mean((fit.transition - truth) ** 2)) < 0.05
+    assert np.sqrt(np.mean((fit.transition - truth) ** 2)) < RECOVERY_RMSE_MAX

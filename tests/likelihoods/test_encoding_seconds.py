@@ -3,9 +3,18 @@
 import numpy as np
 import pytest
 
-from tests.conftest import tiny_fixture_warnings
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+    tiny_fixture_warnings,
+)
 
 pytestmark = tiny_fixture_warnings
+
+# The penalized GLM's iterative fit against the closed-form rate: the optimizer's
+# stopping point, not rounding.
+GLM_FIT_RTOL = 1e-5
 
 
 @pytest.mark.parametrize("sample_kind", ["singleton", "stationary", "missing"])
@@ -39,7 +48,7 @@ def test_glm_fits_stationary_tracking_with_known_exposure(sample_kind, one_bin):
         np.testing.assert_allclose(
             np.asarray(model["place_fields"])[0, model["is_track_interior"]],
             1 / model["encoding_exposure_seconds"],
-            rtol=1e-5,
+            rtol=GLM_FIT_RTOL,
         )
 
 
@@ -49,7 +58,9 @@ def test_no_spike_likelihood_uses_each_direct_bin_duration():
     actual = predict_no_spike_log_likelihood(
         [np.array([])], time_edges=np.array([0.0, 0.002, 0.006]), no_spike_rate=5.0
     )
-    np.testing.assert_allclose(np.asarray(actual)[:, 0], [-0.01, -0.02], rtol=1e-6)
+    np.testing.assert_allclose(
+        np.asarray(actual)[:, 0], [-0.01, -0.02], **FLOAT32_ROUNDING
+    )
 
 
 # synthetic tracking jumps are incidental to this test.
@@ -96,8 +107,7 @@ def test_all_fitted_rates_are_hz_and_empty_bins_use_seconds(sampling_frequency):
         np.testing.assert_allclose(
             actual,
             -np.diff(edges)[:, None] * np.asarray(ground),
-            rtol=1e-6,
-            atol=1e-7,
+            **FLOAT32_ROUNDING,
             err_msg=name,
         )
         for local in (False, True):
@@ -118,8 +128,7 @@ def test_all_fitted_rates_are_hz_and_empty_bins_use_seconds(sampling_frequency):
             np.testing.assert_allclose(
                 evidence[1] - evidence[0],
                 np.log(2.0),
-                rtol=1e-6,
-                atol=1e-5,
+                **FLOAT32_ROUNDING,
                 err_msg=name,
             )
             row = np.asarray(
@@ -132,7 +141,7 @@ def test_all_fitted_rates_are_hz_and_empty_bins_use_seconds(sampling_frequency):
                 )
             )
             np.testing.assert_allclose(
-                row, event[1:2], rtol=1e-6, atol=1e-5, err_msg=name
+                row, event[1:2], **FLOAT32_ROUNDING, err_msg=name
             )
 
 
@@ -179,12 +188,12 @@ def test_all_backends_fit_the_same_declared_support(case):
     }
     params["clusterless_gmm"].update(gmm_components_occupancy=1, gmm_components_joint=1)
     for name, _, model, _ in fit_registered_backends(data, params):
-        assert model["encoding_exposure_seconds"] == pytest.approx(expected_exposure), (
-            name
-        )
+        assert model["encoding_exposure_seconds"] == approx(
+            expected_exposure, FLOAT64_ROUNDING
+        ), name
         if "mean_rates" in model:
             np.testing.assert_allclose(
-                model["mean_rates"], [expected_rate], rtol=1e-6, err_msg=name
+                model["mean_rates"], [expected_rate], **FLOAT32_ROUNDING, err_msg=name
             )
         assert np.isfinite(
             np.asarray(

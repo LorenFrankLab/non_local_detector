@@ -49,7 +49,13 @@ from non_local_detector.model_checking.clusterless import (
     multivariate_ks_test,
     pearson_chi_squared_test,
 )
-from tests.conftest import precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+    precision_mode,
+)
 
 ALGORITHMS = [
     "clusterless_kde",
@@ -59,6 +65,19 @@ ALGORITHMS = [
 POSITION_STD = 5.0
 WAVEFORM_STD = 1.0
 SAMPLING_FREQUENCY = 100.0
+# Uniformity p-value above which data simulated from the fitted model passes.
+MODEL_SIGNIFICANCE_LEVEL = 1e-3
+# Uniformity p-value that separates uniform from nonuniform samples.
+SIGNIFICANCE_LEVEL = 0.01
+# p-value below which a misspecified model or nonuniform sample must be rejected.
+REJECTION_P_VALUE = 1e-6
+# numpy's allclose default: transforms in another feature order must differ by more.
+FEATURE_ORDER_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
+# How far a mark reference must move a background-dominated score.
+BACKGROUND_EFFECT_MIN = 0.1
+# Coordinates near 1e8 are rounded to 1.5e-8 before any arithmetic, which moves
+# these log kernels by less than 1e-6.
+OFFSET_LOG_KERNEL_ATOL = 1e-6
 
 
 def _trajectory(duration, phase):
@@ -335,7 +354,7 @@ def test_transforms_are_uniform_for_data_from_the_fitted_model(
     assert u.shape == (len(spike_times),)
     assert v.shape == marks.shape
     result = ks_uniformity_test(np.column_stack((u, v)))
-    assert result.p_value.min() > 1e-3, result
+    assert result.p_value.min() > MODEL_SIGNIFICANCE_LEVEL, result
 
 
 @pytest.mark.slow
@@ -353,7 +372,7 @@ def test_transforms_reject_shifted_marks(simulate, fitted, algorithm, transform)
         spike_times,
         marks + np.array([1.5, 0.0]),
     )
-    assert ks_uniformity_test(v).p_value[0] < 1e-6
+    assert ks_uniformity_test(v).p_value[0] < REJECTION_P_VALUE
 
 
 @pytest.mark.slow
@@ -368,7 +387,7 @@ def test_ircm_rejects_a_doubled_rate(simulate, fitted, algorithm):
             model["summed_ground_process_intensity"]
         )
     u, _ = ircm_transform(doubled, 0, position_time, position, spike_times, marks)
-    assert ks_uniformity_test(u[:, None]).p_value[0] < 1e-6
+    assert ks_uniformity_test(u[:, None]).p_value[0] < REJECTION_P_VALUE
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
@@ -388,7 +407,7 @@ def test_feature_order_reorders_the_sequential_conditionals(
         marks,
         feature_order=[1, 0],
     )
-    assert not np.allclose(forward[:, 0], backward[:, 1])
+    assert not np.allclose(forward[:, 0], backward[:, 1], **FEATURE_ORDER_TOLERANCE)
     assert np.all((backward >= 0) & (backward <= 1))
 
 
@@ -441,23 +460,23 @@ def test_transforms_name_an_unsupported_clusterless_algorithm(monkeypatch, trans
 @pytest.mark.parametrize("n_dims", [1, 3])
 def test_uniformity_tests_accept_uniform_samples(n_dims):
     samples = np.random.default_rng(0).uniform(size=(800, n_dims))
-    assert ks_uniformity_test(samples).p_value.min() > 0.01
-    assert pearson_chi_squared_test(samples).p_value > 0.01
+    assert ks_uniformity_test(samples).p_value.min() > SIGNIFICANCE_LEVEL
+    assert pearson_chi_squared_test(samples).p_value > SIGNIFICANCE_LEVEL
     result = multivariate_ks_test(
         samples, n_simulations=99, rng=np.random.default_rng(1)
     )
-    assert result.p_value > 0.01
+    assert result.p_value > SIGNIFICANCE_LEVEL
 
 
 @pytest.mark.parametrize("n_dims", [1, 3])
 def test_uniformity_tests_reject_nonuniform_samples(n_dims):
     samples = np.random.default_rng(0).beta(2.0, 2.0, size=(800, n_dims))
-    assert ks_uniformity_test(samples).p_value.min() < 1e-6
-    assert pearson_chi_squared_test(samples).p_value < 1e-6
+    assert ks_uniformity_test(samples).p_value.min() < REJECTION_P_VALUE
+    assert pearson_chi_squared_test(samples).p_value < REJECTION_P_VALUE
     result = multivariate_ks_test(
         samples, n_simulations=99, rng=np.random.default_rng(1)
     )
-    assert result.p_value <= 0.01
+    assert result.p_value <= SIGNIFICANCE_LEVEL
 
 
 def test_multivariate_ks_detects_dependence_with_uniform_marginals():
@@ -465,19 +484,19 @@ def test_multivariate_ks_detects_dependence_with_uniform_marginals():
     rng = np.random.default_rng(2)
     u = rng.uniform(size=600)
     samples = np.column_stack((u, (u + 0.05 * rng.uniform(size=600)) % 1.0))
-    assert ks_uniformity_test(samples).p_value.min() > 0.01
+    assert ks_uniformity_test(samples).p_value.min() > SIGNIFICANCE_LEVEL
     result = multivariate_ks_test(samples, n_simulations=99, rng=rng)
-    assert result.p_value <= 0.01
+    assert result.p_value <= SIGNIFICANCE_LEVEL
 
 
 def test_pearson_chi_squared_counts_equal_volume_cells():
     """Cells are equal sub-cubes, and the expected count per cell is n / M."""
     samples = np.array([[0.1, 0.1], [0.1, 0.9], [0.9, 0.1], [0.9, 0.9]] * 10)
     result = pearson_chi_squared_test(samples, n_bins_per_dim=2)
-    assert result.statistic == pytest.approx(0.0)
+    assert result.statistic == approx(0.0, FLOAT64_ROUNDING)
     assert result.degrees_of_freedom == 3
     skewed = pearson_chi_squared_test(np.full((40, 2), 0.1), n_bins_per_dim=2)
-    assert skewed.statistic == pytest.approx(120.0)
+    assert skewed.statistic == approx(120.0, FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize(("n_dims", "n_bins_per_dim"), [(1, 7), (3, 4), (5, 2)])
@@ -490,8 +509,8 @@ def test_pearson_chi_squared_equals_the_sum_over_every_cell(n_dims, n_bins_per_d
     )
     expected = len(samples) / n_bins_per_dim**n_dims
     result = pearson_chi_squared_test(samples, n_bins_per_dim=n_bins_per_dim)
-    assert result.statistic == pytest.approx(
-        np.sum((counts - expected) ** 2) / expected, rel=1e-13
+    assert result.statistic == approx(
+        np.sum((counts - expected) ** 2) / expected, FLOAT64_ROUNDING
     )
 
 
@@ -503,8 +522,9 @@ def test_pearson_chi_squared_counts_occupied_cells_in_many_dimensions():
     n_cells = 2**40
     expected = 300 / n_cells
     # Every point falls in its own cell.
-    assert result.statistic == pytest.approx(
-        (300 * (1 - expected) ** 2 + (n_cells - 300) * expected**2) / expected
+    assert result.statistic == approx(
+        (300 * (1 - expected) ** 2 + (n_cells - 300) * expected**2) / expected,
+        FLOAT64_ROUNDING,
     )
     assert result.degrees_of_freedom == n_cells - 1
     # A NumPy integer bin count gives the same exact cell count.
@@ -519,7 +539,7 @@ def test_pearson_chi_squared_warns_below_one_expected_point_per_cell():
     assert len(np.unique(cells, axis=0)) == 50  # no two points share a cell
     with pytest.warns(DataQualityWarning, match="nearly fixed"):
         sparse = pearson_chi_squared_test(samples, n_bins_per_dim=3)
-    assert sparse.statistic == pytest.approx(3**12 - 50, rel=1e-9)
+    assert sparse.statistic == approx(3**12 - 50, FLOAT64_ROUNDING)
     with warnings.catch_warnings():
         warnings.simplefilter("error", DataQualityWarning)
         # 50 points in 32 sub-cubes: no warning.
@@ -546,10 +566,12 @@ def test_ks_uniformity_test_reports_each_coordinate():
     result = ks_uniformity_test(samples)
     assert result.statistic.shape == (2,)
     assert result.p_value.shape == (2,)
-    assert result.p_value[0] > 0.01
-    assert result.p_value[1] < 1e-6
+    assert result.p_value[0] > SIGNIFICANCE_LEVEL
+    assert result.p_value[1] < REJECTION_P_VALUE
     np.testing.assert_allclose(
-        result.statistic[1], stats.kstest(samples[:, 1], "uniform").statistic
+        result.statistic[1],
+        stats.kstest(samples[:, 1], "uniform").statistic,
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -619,6 +641,11 @@ def _expected_conditional_cdfs(algorithm, model, environment, positions, marks):
     return _mixture_cdfs(weights, centers, covariances, marks)
 
 
+# Float64 CDFs of mixtures whose weights and components come from float32 model
+# internals (KDE, diffusion): measured 5.4e-8 relative.
+CONDITIONAL_MARK_CDF_TOLERANCE = {"rtol": 1e-7, "atol": 1e-9}
+
+
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
 def test_ircm_mark_cdfs_equal_the_models_conditional_mixture(
     recording, fitted, algorithm
@@ -636,7 +663,7 @@ def test_ircm_mark_cdfs_equal_the_models_conditional_mixture(
     expected = _expected_conditional_cdfs(
         algorithm, model, environment, spike_positions, marks
     )
-    np.testing.assert_allclose(v, expected, rtol=1e-7, atol=1e-9)
+    np.testing.assert_allclose(v, expected, **CONDITIONAL_MARK_CDF_TOLERANCE)
 
 
 def _reference_rescaled_intervals(position_time, ground, spike_times):
@@ -653,17 +680,15 @@ def _reference_rescaled_intervals(position_time, ground, spike_times):
     return -np.expm1(-np.asarray(integrals))
 
 
-@pytest.mark.parametrize(
-    ("algorithm", "atol"),
-    [
-        # Observed: 6.8e-6 (float32 KDE against float64).
-        ("clusterless_kde", 7e-5),
-        # Observed: 1.4e-8.
-        ("clusterless_diffusion", 1.5e-7),
-    ],
-)
+# The float32 KDE ground intensity, from an occupancy summed over 40,000
+# samples, integrated over 120 intervals against float64: measured 6.8e-6,
+# over half the float32 rounding bound.
+KDE_RESCALED_INTERVAL_ATOL = 7e-5
+
+
+@pytest.mark.parametrize("algorithm", ["clusterless_kde", "clusterless_diffusion"])
 def test_ircm_rescaled_intervals_equal_the_integrated_ground_intensity(
-    recording, fitted, algorithm, atol
+    recording, fitted, algorithm
 ):
     """u is ``1 - exp(-integral)`` of the model's ground intensity, computed
     independently, over each interspike interval."""
@@ -678,7 +703,12 @@ def test_ircm_rescaled_intervals_equal_the_integrated_ground_intensity(
 
     ground = _ground_intensity(algorithm, model, environment, position)
     expected = _reference_rescaled_intervals(position_time, ground, spike_times)
-    np.testing.assert_allclose(u, expected, rtol=0, atol=atol)
+    tolerance = (
+        {"rtol": 0.0, "atol": KDE_RESCALED_INTERVAL_ATOL}
+        if algorithm == "clusterless_kde"
+        else FLOAT32_ROUNDING
+    )
+    np.testing.assert_allclose(u, expected, **tolerance)
 
 
 def _ground_and_components_at_bins(algorithm, model, environment, bin_centers):
@@ -693,6 +723,11 @@ def _ground_and_components_at_bins(algorithm, model, environment, bin_centers):
         ground = _kde_ground(model, bin_centers)
     covs = np.broadcast_to(np.eye(2) * WAVEFORM_STD**2, (centers.shape[0], 2, 2))
     return ground, weights, centers, covs
+
+
+# KDE occupancy is the decoder's float32 KDE over 40,000 samples, within 3e-5
+# relative of the float64 sum computed here: past the float32 rounding bound.
+KDE_OCCUPANCY_TOLERANCE = {"rtol": 5e-5, "atol": 1e-9}
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
@@ -737,10 +772,12 @@ def test_mdci_equals_a_direct_sum_over_bins(recording, fitted, algorithm):
             for i, s in enumerate(spike_times)
         ]
     )
-    # KDE occupancy is the decoder's float32 KDE over 40,000 samples, within
-    # 3e-5 relative of the float64 sum computed here; the others are float64.
-    rtol = 5e-5 if algorithm == "clusterless_kde" else 1e-6
-    np.testing.assert_allclose(u, expected_u, rtol=rtol, atol=1e-9)
+    # The others' ground intensities and mixture weights are float32 model
+    # internals; u and v are positive, so they are compared relatively.
+    tolerance = (
+        KDE_OCCUPANCY_TOLERANCE if algorithm == "clusterless_kde" else FLOAT32_RELATIVE
+    )
+    np.testing.assert_allclose(u, expected_u, **tolerance)
 
     time_weight = np.zeros(len(position_time))
     durations = np.diff(position_time)
@@ -753,7 +790,7 @@ def test_mdci_equals_a_direct_sum_over_bins(recording, fitted, algorithm):
         cov.reshape(-1, 2, 2),
         marks,
     )
-    np.testing.assert_allclose(v, expected_v, rtol=rtol, atol=1e-9)
+    np.testing.assert_allclose(v, expected_v, **tolerance)
 
 
 # ---------------------------------------------------------------------------
@@ -833,8 +870,8 @@ def test_mdci_in_one_bin_equals_the_conditional_at_that_bin(separated, algorithm
     _, expected_v = ircm_transform(
         model, 0, position_time, position, spike_times, marks
     )
-    np.testing.assert_allclose(u, spike_times, rtol=1e-12)
-    np.testing.assert_allclose(v, expected_v, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(u, spike_times, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(v, expected_v, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
@@ -891,8 +928,8 @@ def test_diffusion_mdci_keeps_marks_far_from_every_reachable_spike():
     _, expected_v = ircm_transform(
         model, 0, position_time, position, spike_times, marks
     )
-    np.testing.assert_allclose(u, spike_times, rtol=1e-12)
-    np.testing.assert_allclose(v, expected_v, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(u, spike_times, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(v, expected_v, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("transform", [ircm_transform, mdci_transform])
@@ -997,9 +1034,9 @@ def test_diffusion_transforms_with_the_background_score_unresolved_bins():
     u, v = mdci_transform(model, 0, *arguments, mark_reference=reference)
     _, ircm_v = ircm_transform(model, 0, *arguments, mark_reference=reference)
     background_cdf = stats.t.cdf((3.0 - 0.5) / 2.0, reference.degrees_of_freedom)
-    np.testing.assert_allclose(v, [[background_cdf]], rtol=1e-12)
-    np.testing.assert_allclose(ircm_v, [[background_cdf]], rtol=1e-12)
-    np.testing.assert_allclose(u, [4.0 / 8.0], rtol=1e-12)
+    np.testing.assert_allclose(v, [[background_cdf]], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(ircm_v, [[background_cdf]], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(u, [4.0 / 8.0], **FLOAT64_ROUNDING)
 
 
 def test_gaussian_log_kernel_subtracts_before_squaring():
@@ -1015,12 +1052,12 @@ def test_gaussian_log_kernel_subtracts_before_squaring():
         ((points[:, None] - centers[None]) / std) ** 2, axis=2
     ) - np.sum(np.log(np.sqrt(2 * np.pi) * std))
     np.testing.assert_allclose(
-        _gaussian_log_kernel(points, centers, std), direct, rtol=1e-13
+        _gaussian_log_kernel(points, centers, std), direct, **FLOAT64_ROUNDING
     )
-    # Coordinates near 1e8 are rounded to 1.5e-8, which moves these log
-    # kernels by less than 1e-6.
     np.testing.assert_allclose(
-        _gaussian_log_kernel(points + 1e8, centers + 1e8, std), direct, atol=1e-6
+        _gaussian_log_kernel(points + 1e8, centers + 1e8, std),
+        direct,
+        atol=OFFSET_LOG_KERNEL_ATOL,
     )
 
 
@@ -1059,8 +1096,8 @@ def test_kde_transforms_are_invariant_to_a_common_mark_offset(transform):
                 )
             )
     (u, v), (shifted_u, shifted_v) = results
-    np.testing.assert_allclose(shifted_u, u, atol=1e-12)
-    np.testing.assert_allclose(shifted_v, v, atol=1e-12)
+    np.testing.assert_allclose(shifted_u, u, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(shifted_v, v, **FLOAT64_ROUNDING)
 
 
 def test_kde_ircm_evaluates_off_track_positions_at_the_nearest_interior_bin():
@@ -1142,9 +1179,11 @@ def test_kde_ircm_scores_a_mark_no_encoding_spike_explains_by_the_background():
     ratio = RATE_EPS_HZ / ground
     z = (marks[0] - reference.location) / reference.scale
     np.testing.assert_allclose(
-        v[0, 0], ratio * student_t.cdf(z[0], 3.0) / (1 + ratio), rtol=1e-6
+        v[0, 0], ratio * student_t.cdf(z[0], 3.0) / (1 + ratio), **FLOAT32_RELATIVE
     )
-    np.testing.assert_allclose(v[0, 1], student_t.cdf(z[1], 3.0), rtol=1e-12)
-    assert abs(without[0, 1] - student_t.cdf(z[1], 3.0)) > 0.1
+    np.testing.assert_allclose(v[0, 1], student_t.cdf(z[1], 3.0), **FLOAT64_ROUNDING)
+    assert abs(without[0, 1] - student_t.cdf(z[1], 3.0)) > BACKGROUND_EFFECT_MIN
     # The ground intensity gains the background rate.
-    np.testing.assert_allclose(u, 1 - np.exp(-0.5 * (ground + RATE_EPS_HZ)), rtol=1e-6)
+    np.testing.assert_allclose(
+        u, 1 - np.exp(-0.5 * (ground + RATE_EPS_HZ)), **FLOAT32_ROUNDING
+    )

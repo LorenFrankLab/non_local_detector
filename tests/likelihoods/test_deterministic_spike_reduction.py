@@ -454,7 +454,7 @@ def test_concrete_off_cpu_calls_share_bucketed_executables(reduction_path):
             jnp.asarray(values), ids, 12, indices_are_sorted=True
         )
         np.testing.assert_allclose(
-            actual, ordered_reference(values, ids, 12), rtol=1e-6, atol=1e-6
+            actual, ordered_reference(values, ids, 12), **FLOAT32_ROUNDING
         )
     # Spike counts 1..64 pad to the seven powers of two 1, 2, 4, ..., 64.
     assert deterministic_segment_sum._cache_size() - before <= 7

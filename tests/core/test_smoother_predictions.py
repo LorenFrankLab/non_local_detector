@@ -24,6 +24,7 @@ from tests._transition_statistics import (
     filter_and_smooth,
     filter_and_smooth_covariate,
 )
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
 
 N_TIME = 23
 STATE_IND = np.array([0, 0, 0, 1, 1, 1])
@@ -232,13 +233,12 @@ def test_public_smoother_given_the_filter_predictions_matches_the_driver(covaria
 
     # Measured: within 6e-8 of the driver's rows.
     np.testing.assert_allclose(
-        np.asarray(smoothed), np.asarray(expected.acausal_posterior), rtol=0, atol=1e-6
+        np.asarray(smoothed), np.asarray(expected.acausal_posterior), **FLOAT32_ROUNDING
     )
     np.testing.assert_allclose(
         np.asarray(predicted),
         np.asarray(expected.predictive_posterior),
-        rtol=0,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -362,4 +362,5 @@ def test_gradient_of_a_one_row_recording_is_finite(covariate):
     total = np.float64(N_BINS - 1) + 1e-20
     expected = (np.eye(N_BINS)[0] * total - 1e-20) / total**2
     assert np.all(np.isfinite(gradient)), gradient
-    np.testing.assert_allclose(gradient, expected, rtol=1e-6)
+    # The other bins' derivatives are near -4e-22: compare them relatively.
+    np.testing.assert_allclose(gradient, expected, **FLOAT32_RELATIVE)
