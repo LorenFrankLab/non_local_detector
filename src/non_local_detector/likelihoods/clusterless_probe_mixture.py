@@ -78,6 +78,7 @@ from non_local_detector.exceptions import (
 )
 from non_local_detector.likelihoods import rate_map_prior
 from non_local_detector.likelihoods._mark_stationarity import (
+    _best_component_distance,
     warn_on_transient_mark_blocks,
 )
 from non_local_detector.likelihoods.clusterless_gmm import DEFAULT_GMM_REG_COVAR
@@ -6450,7 +6451,16 @@ def fit_clusterless_probe_mixture_encoding_model(
     # Position-free check of each electrode's training marks for transient
     # spans; it only warns.
     warn_on_transient_mark_blocks(
-        support, weights_arr, host_times, host_marks, final_mixtures
+        support,
+        weights_arr,
+        host_times,
+        host_marks,
+        final_mixtures,
+        distance=(
+            _best_component_distance_device
+            if _default_device_is_accelerator()
+            else _best_component_distance
+        ),
     )
 
     kept_rate_arrays = [
