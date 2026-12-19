@@ -20,10 +20,10 @@ from non_local_detector.likelihoods.clusterless_gmm import (
     _add_gmm_intensities,
     _gmm_score,
     _gmm_score_bins_by_marks,
-    _padded_gmm_score,
     _StackedGMMs,
 )
 from non_local_detector.likelihoods.common import spike_blocks
+from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import FLOAT32_ROUNDING, tolerance
 
@@ -294,9 +294,18 @@ def test_padded_features_and_components_change_no_density(covariance_type, x64):
             ),
             **tolerance(x64, FLOAT32_ROUNDING),
         )
+        means, precisions_chol, weights = padded
         np.testing.assert_allclose(
-            _padded_gmm_score(
-                jnp.asarray(padded_points), padded, covariance_type, n_dims
+            logsumexp(
+                estimate_log_gaussian_prob(
+                    jnp.asarray(padded_points),
+                    means,
+                    precisions_chol,
+                    covariance_type,
+                    n_dims,
+                )
+                + jnp.log(weights),
+                axis=1,
             ),
             _gmm_score(jnp.asarray(points), own, covariance_type),
             **tolerance(x64, FLOAT32_ROUNDING),

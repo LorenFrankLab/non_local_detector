@@ -73,7 +73,6 @@ from non_local_detector.exceptions import (
 )
 from non_local_detector.likelihoods.clusterless_gmm import (
     DEFAULT_GMM_REG_COVAR,
-    _padded_log_gaussian_prob,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
@@ -109,6 +108,7 @@ from non_local_detector.likelihoods.common import (
     weighted_mean_rate,
 )
 from non_local_detector.likelihoods.encoding_model import ClusterlessEncodingModel
+from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_rate,
@@ -1390,7 +1390,7 @@ def _masked_log_density(
     gives NaN in the precision product): its density is zero under every
     component, as for a finite mark whose squared distance overflows.
     """
-    log_density = _padded_log_gaussian_prob(
+    log_density: jax.Array = estimate_log_gaussian_prob(
         features, means, precisions_cholesky, "full", n_features
     )
     return jnp.where(

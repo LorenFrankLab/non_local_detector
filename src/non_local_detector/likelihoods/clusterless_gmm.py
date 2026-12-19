@@ -85,6 +85,7 @@ from non_local_detector.likelihoods.gmm import (
     as_floating,
     compute_precision_cholesky,
     effective_sample_count,
+    estimate_log_gaussian_prob,
     estimate_log_prob_resp,
 )
 from non_local_detector.likelihoods.mark_reference import (
@@ -257,7 +258,7 @@ def _gmm_score_bins_by_marks(
     dims = width if n_dims is None else n_dims
     n_position_dims = bin_centers.shape[1]
     log_det = jnp.broadcast_to(
-        _compute_log_det_cholesky(precisions_chol, covariance_type, cast(int, dims)),
+        _compute_log_det_cholesky(precisions_chol, covariance_type, dims),
         (n_components,),
     )
     log_weights = jnp.log(weights)
@@ -468,103 +469,6 @@ def _stacked_gmms(
     )
 
 
-def _padded_log_gaussian_prob(
-    points: jax.Array,
-    means: jax.Array,
-    precisions_chol: jax.Array,
-    covariance_type: CovType,
-    n_dims: jax.Array,
-) -> jax.Array:
-    """``estimate_log_gaussian_prob`` of points whose trailing dimensions are padding.
-
-    Its operations, in its order, with the normalizer and log-determinant of
-    the ``n_dims`` dimensions the components have. Padded dimensions have
-    zero points and means and unit, uncorrelated precisions (see
-    ``_StackedGMMs``), so they add exactly zero to every Mahalanobis distance.
-
-    Parameters
-    ----------
-    points : jax.Array, shape (n_points, n_padded_dims)
-        Zero on padded dimensions.
-    means : jax.Array, shape (n_components, n_padded_dims)
-        Component means, zero on padded dimensions.
-    precisions_chol : jax.Array
-        Padded Cholesky precisions, laid out as ``estimate_log_gaussian_prob``
-        takes them.
-    covariance_type : {"full", "tied", "diag", "spherical"}
-        Covariance structure of the components.
-    n_dims : jax.Array, scalar
-        The components' own dimension count.
-
-    Returns
-    -------
-    log_density : jax.Array, shape (n_points, n_components)
-    """
-    if covariance_type == "full":
-
-        def full_distance(args: tuple[jax.Array, jax.Array]) -> jax.Array:
-            mean, chol = args
-            whitened = jnp.matmul(
-                points - mean, chol, precision=jax.lax.Precision.HIGHEST
-            )
-            return jnp.sum(whitened * whitened, axis=1)
-
-        mahalanobis = jax.lax.map(full_distance, (means, precisions_chol)).T
-    elif covariance_type == "tied":
-
-        def tied_distance(mean: jax.Array) -> jax.Array:
-            whitened = jnp.matmul(
-                points - mean, precisions_chol, precision=jax.lax.Precision.HIGHEST
-            )
-            return jnp.sum(whitened * whitened, axis=1)
-
-        mahalanobis = jax.lax.map(tied_distance, means).T
-    else:
-        centered = points[:, None, :] - means[None, :, :]
-        if covariance_type == "diag":
-            centered = centered * precisions_chol[None, :, :]
-            mahalanobis = jnp.sum(centered * centered, axis=-1)
-        else:
-            mahalanobis = jnp.sum(centered * centered, axis=-1) * precisions_chol**2
-    log_det = _compute_log_det_cholesky(
-        precisions_chol, covariance_type, cast(int, n_dims)
-    )
-    return cast(
-        jax.Array, -0.5 * (n_dims * jnp.log(2.0 * jnp.pi) + mahalanobis) + log_det
-    )
-
-
-def _padded_gmm_score(
-    points: jax.Array,
-    parameters: tuple[jax.Array, ...],
-    covariance_type: CovType,
-    n_dims: jax.Array,
-) -> jax.Array:
-    """``_gmm_score`` of points whose trailing dimensions are padding.
-
-    Parameters
-    ----------
-    points : jax.Array, shape (n_points, n_padded_dims)
-        Zero on padded dimensions.
-    parameters : tuple of jax.Array
-        One electrode's padded means, Cholesky precisions and weights (see
-        ``_StackedGMMs``).
-    covariance_type : {"full", "tied", "diag", "spherical"}
-        Covariance structure of the GMM.
-    n_dims : jax.Array, scalar
-        The mixture's own dimension count.
-
-    Returns
-    -------
-    log_density : jax.Array, shape (n_points,)
-    """
-    means, precisions_chol, weights = parameters
-    log_density = _padded_log_gaussian_prob(
-        points, means, precisions_chol, covariance_type, n_dims
-    )
-    return jax.nn.logsumexp(log_density + jnp.log(weights), axis=1)
-
-
 @partial(
     jax.jit,
     static_argnames=("covariance_type", "indices_are_sorted"),
@@ -692,13 +596,18 @@ def _add_gmm_spike_terms(
 
     def add_block(block: jax.Array, log_likelihood: jax.Array) -> jax.Array:
         electrode = block_electrode(blocks.first_block, block)
-        parameters, n_dims = joint.electrode(electrode)
+        (means, precisions_chol, weights), n_dims = joint.electrode(electrode)
         positions = spike_positions[block]
-        joint_logp = _padded_gmm_score(
-            jnp.concatenate([positions, blocks.marks[block]], axis=1),
-            parameters,
-            joint_type,
-            n_dims,
+        joint_logp = jax.nn.logsumexp(
+            estimate_log_gaussian_prob(
+                jnp.concatenate([positions, blocks.marks[block]], axis=1),
+                means,
+                precisions_chol,
+                joint_type,
+                n_dims,
+            )
+            + jnp.log(weights),
+            axis=1,
         )
         occupancy_logp = _place_log_occupancy(
             _gmm_score(positions, occupancy, occupancy_type),
