@@ -58,6 +58,7 @@ from non_local_detector.likelihoods.common import (
     host_floating,
     log_bin_duration_evidence,
     log_nonnegative,
+    mixture_block_cost,
     own_rows,
     place_encoding_spikes,
     prepare_decode_rows,
@@ -1752,6 +1753,7 @@ def predict_clusterless_gmm_log_likelihood(
                     [1] * len(electrode_spikes),
                     spike_block_size,
                     spike_block_size,
+                    block_cost=mixture_block_cost(),
                 ),
                 pad_with_last=False,
             ):
@@ -1941,6 +1943,7 @@ def compute_local_log_likelihood(
                 [1] * len(electrode_spikes),
                 _LOCAL_SPIKE_BLOCK,
                 _LOCAL_SPIKE_BLOCK,
+                block_cost=mixture_block_cost(),
             ),
             pad_with_last=False,
             per_spike=(
@@ -2138,7 +2141,13 @@ def electrode_spike_log_intensities(
             spikes,
             n_spikes,
             [marks.shape[1]],
-            shared_block_rows([n_spikes], [1], _LOCAL_SPIKE_BLOCK, _LOCAL_SPIKE_BLOCK),
+            shared_block_rows(
+                [n_spikes],
+                [1],
+                _LOCAL_SPIKE_BLOCK,
+                _LOCAL_SPIKE_BLOCK,
+                block_cost=mixture_block_cost(),
+            ),
             pad_with_last=False,
             per_spike=([points],),
         )
@@ -2166,7 +2175,9 @@ def electrode_spike_log_intensities(
         spikes,
         n_spikes,
         [marks.shape[1]],
-        shared_block_rows([n_spikes], [1], block_size, block_size),
+        shared_block_rows(
+            [n_spikes], [1], block_size, block_size, block_cost=mixture_block_cost()
+        ),
         pad_with_last=False,
     )
     return np.asarray(

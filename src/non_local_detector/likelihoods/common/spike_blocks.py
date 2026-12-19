@@ -25,6 +25,25 @@ from non_local_detector.likelihoods.common.padding import padded_block_count
 # few hundred thousand spikes still fits in one pass.
 PASS_SPIKES = 1 << 18
 
+# Fixed work of one block of a batched mixture pass, in spikes
+# (``mixture_block_cost``).
+_CPU_BLOCK_COST = 256
+_ACCELERATOR_BLOCK_COST = 4096
+
+
+def mixture_block_cost() -> int:
+    """Return the fixed cost of one batched mixture pass block, in spikes, here.
+
+    The ``block_cost`` of ``shared_block_rows`` for the mixture likelihoods'
+    passes, which loop over their blocks one at a time. On an accelerator
+    each block's step costs about as much as thousands of spikes, so few
+    large blocks are fastest; on the CPU the spikes cost more and padding
+    them matters.
+    """
+    if jax.default_backend() == "cpu":
+        return _CPU_BLOCK_COST
+    return _ACCELERATOR_BLOCK_COST
+
 
 def pad_with_last_row(array: ArrayLike, n_rows: int) -> np.ndarray:
     """Repeat the last row on the host to reach ``n_rows`` (keeps block maxima)."""
@@ -60,15 +79,19 @@ def shared_block_rows(
     spike_costs: Sequence[int],
     block_size: int,
     row_limit: int,
+    *,
+    block_cost: int = 0,
 ) -> int:
     """Spikes per block of a batched pass, shared by every electrode.
 
-    Each electrode's spikes are padded to whole blocks, and each padded
-    spike costs its electrode's ``spike_costs``. The rows are the largest of
-    16, 64, 256, ... (powers of four) below ``min(block_size, row_limit)``,
-    or that cap itself, that adds at most a quarter to the cost of the pass;
-    the smallest of them when none does. The choice depends on the chunk
-    alone, not on the chunks decoded before it.
+    Each electrode's spikes are padded to whole blocks. Each padded spike
+    costs its electrode's ``spike_costs``, and each block costs that times
+    ``block_cost`` more: the block's fixed work, in spikes. The rows are the
+    largest of 16, 64, 256, ... (powers of four) below ``min(block_size,
+    row_limit)``, or that cap itself, whose pass costs at most a quarter more
+    than the least possible (no padding spikes, fewest blocks); the cheapest
+    of them when none does. The choice depends on the chunk alone, not on the
+    chunks decoded before it.
 
     Parameters
     ----------
@@ -81,6 +104,8 @@ def shared_block_rows(
         The requested spikes per block.
     row_limit : int
         The most rows whose buffers fit the pass's budget.
+    block_cost : int, optional
+        Fixed cost of a block, in padded spikes; by default 0.
 
     Returns
     -------
@@ -89,19 +114,21 @@ def shared_block_rows(
     # NumPy integers, which the settings' validation accepts, lack bit_length.
     cap = max(1, min(int(block_size), int(row_limit)))
     sizes = [
-        size for size in (16 << 2 * k for k in range(cap.bit_length())) if size < cap
+        *(
+            size
+            for size in (16 << 2 * k for k in range(cap.bit_length()))
+            if size < cap
+        ),
+        cap,
     ]
-    cost = sum(n * c for n, c in zip(n_spikes, spike_costs, strict=True))
-    meeting = [
-        size
-        for size in (*sizes, cap)
-        if 4
-        * sum(
-            -(-n // size) * size * c for n, c in zip(n_spikes, spike_costs, strict=True)
-        )
-        <= 5 * cost
-    ]
-    return max(meeting or [(sizes or [cap])[0]])
+    counts = list(zip(n_spikes, spike_costs, strict=True))
+
+    def cost(size: int) -> int:
+        return sum(-(-n // size) * (size + block_cost) * c for n, c in counts)
+
+    least = sum((n + -(-n // cap) * block_cost) * c for n, c in counts)
+    meeting = [size for size in sizes if 4 * cost(size) <= 5 * least]
+    return max(meeting) if meeting else min(sizes, key=cost)
 
 
 def spike_blocks(
@@ -230,7 +257,8 @@ def spike_block_passes(
     """Every electrode's spikes in blocks (``spike_blocks``), a pass at a time.
 
     Spikes whose blocks fit in at most ``pass_spikes`` rows give one pass,
-    its block count padded to a power of four as ``spike_blocks`` pads it.
+    its block count padded to a power of four as ``spike_blocks`` pads it,
+    and to at least four, so calls of a few large blocks share one shape.
     More spikes are cut, in order and at block boundaries, into passes of the
     largest power of four of blocks within ``pass_spikes`` rows, each padded
     to that count, so they share one compiled pass and the device holds one
@@ -273,7 +301,7 @@ def spike_block_passes(
     pass_blocks = 1 << 2 * ((most_blocks.bit_length() - 1) // 2)
     if sum(n_blocks) <= pass_blocks:
         pieces = [[(index, 0, n) for index, n in enumerate(n_spikes)]]
-        n_padded = None
+        n_padded = padded_block_count(max(sum(n_blocks), 4))
     else:
         pieces, room = [], 0
         for index, count in enumerate(n_blocks):

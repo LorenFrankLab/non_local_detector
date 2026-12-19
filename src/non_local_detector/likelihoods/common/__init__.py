@@ -114,6 +114,7 @@ from non_local_detector.likelihoods.common.reductions import (
 from non_local_detector.likelihoods.common.spike_blocks import (
     SpikeBlocks,
     block_electrode,
+    mixture_block_cost,
     pad_with_last_row,
     shared_block_rows,
     spike_block_passes,
@@ -244,6 +245,7 @@ __all__ = [
     "log_nonnegative",
     "masked_logaddexp",
     "masked_logsumexp",
+    "mixture_block_cost",
     "own_rows",
     "pad_rows",
     "pad_with_last_row",
