@@ -17,6 +17,9 @@ from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
 from sklearn.utils import parallel as sklearn_parallel  # type: ignore[import-untyped]
+from sklearn.utils._openmp_helpers import (  # type: ignore[import-untyped]
+    _openmp_effective_n_threads,
+)
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
@@ -175,6 +178,17 @@ def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
         lambda _: sklearn_parallel._threadpool_controller is not None, range(4)
     )
     assert built_when_worker_ran == [True] * 4
+
+
+def test_thread_pool_tasks_run_one_openmp_thread_each():
+    """Each task gets one OpenMP thread, and the calling thread keeps its own.
+
+    Otherwise each task's k-means starts one OpenMP thread per core, so the
+    tasks together start many times more threads than there are cores.
+    """
+    calling_threads = _openmp_effective_n_threads()
+    assert _map_in_threads(lambda _: _openmp_effective_n_threads(), range(4)) == [1] * 4
+    assert _openmp_effective_n_threads() == calling_threads
 
 
 def test_mark_mixture_selects_the_number_of_components():

@@ -663,7 +663,11 @@ def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
     concurrent fits would interleave, leaving the process limited.
 
     At most one thread per CPU the process may run on: more only queue, and
-    their working sets compete for the caches.
+    their working sets compete for the caches. For the same reason each task
+    runs one OpenMP thread (a limit of its worker thread only): scikit-learn's
+    k-means otherwise starts one per core in every task. The thread count
+    changes k-means' centres only by float rounding (the order in which the
+    threads' partial sums are added).
 
     scikit-learn's threadpoolctl controller, which it otherwise builds on
     first use (a thread's first k-means fit), is built before the threads
@@ -685,12 +689,17 @@ def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
         _get_threadpool_controller,
     )
 
-    _get_threadpool_controller()
+    controller = _get_threadpool_controller()
+
+    def task(args: tuple[Any, ...]) -> Any:
+        with controller.limit(limits=1, user_api="openmp"):
+            return function(*args)
+
     with (
         threadpool_limits(limits=1, user_api="blas"),
         ThreadPoolExecutor(max_workers=max(1, min(len(items), n_cpus))) as pool,
     ):
-        return list(pool.map(lambda args: function(*args), items))
+        return list(pool.map(task, items))
 
 
 _ACCELERATOR_LOCK = threading.Lock()
