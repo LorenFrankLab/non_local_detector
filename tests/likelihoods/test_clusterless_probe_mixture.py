@@ -45,6 +45,7 @@ from non_local_detector.likelihoods.probe_geometry import (
 )
 from tests.conftest import (
     EXACT,
+    FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
@@ -2837,6 +2838,11 @@ def _scatter_inputs(rng, n_spikes, centers, spread, n_comp):
     return marks, left_share, right_share, resp_left, resp_right, gamma
 
 
+# A float64 scatter's rounding scales with the second moment its form sums
+# (about the pivot in one pass, about the mean in two), not with its entries.
+SCATTER_ATOL_OF_SECOND_MOMENT = 1e-12
+
+
 @pytest.mark.parametrize(
     ("supports", "n_spikes", "block", "n_channels"),
     [
@@ -2894,12 +2900,16 @@ def test_support_block_moments_match_a_two_pass_reference(
         marks, gamma, mixture, width
     )
     scale = about_pivot if supports == "full" else about_mean
-    np.testing.assert_allclose(first[:n_comp, :n_ch], first_ref, rtol=1e-13)
+    np.testing.assert_allclose(first[:n_comp, :n_ch], first_ref, **FLOAT64_ROUNDING)
     np.testing.assert_array_equal(first[n_comp:], 0.0)
     np.testing.assert_array_equal(first[:, n_ch:], 0.0)
     for k in range(n_comp):
         np.testing.assert_allclose(
-            scatter[k], scatter_ref[k], rtol=0, atol=1e-12 * scale[k], err_msg=str(k)
+            scatter[k],
+            scatter_ref[k],
+            rtol=0,
+            atol=SCATTER_ATOL_OF_SECOND_MOMENT * scale[k],
+            err_msg=str(k),
         )
     np.testing.assert_array_equal(scatter[n_comp:], 0.0)
     # Padding slots, the local one and those past the mixture's channels.
@@ -3138,7 +3148,7 @@ def _assert_same_fit(actual, expected, *, float32_rounding=False):
     """
     traces, rate_maps, of_largest = EXACT, EXACT, 0.0
     if float32_rounding:
-        traces = {"rtol": FLOAT32_ROUNDING["rtol"]}
+        traces = FLOAT32_RELATIVE
         rate_maps = {"rtol": 0.0, "atol": FLOAT32_ROUNDING["atol"]}
         of_largest = 8 * float(np.finfo(np.float32).eps)
     for trace in ("train_log_likelihood", "validation_log_likelihood"):
@@ -3847,9 +3857,11 @@ def test_full_support_electrodes_of_different_channel_counts_share_compiled_e_st
         for resp, own in ((resp_l, own_l), (resp_r, own_r)):
             resp = resp.reshape(-1, n_padded)[:n_spikes]
             np.testing.assert_array_equal(resp[:, n_comp:], 0.0)
-            np.testing.assert_allclose(resp[:, :n_comp], own, rtol=1e-4, atol=1e-6)
-        np.testing.assert_allclose(np.sum(ll, dtype=np.float64), own_ll, rtol=1e-6)
-        np.testing.assert_allclose(batch_ll[e], own_ll, rtol=1e-6)
+            np.testing.assert_allclose(resp[:, :n_comp], own, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(
+            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_ROUNDING
+        )
+        np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("mark_scale", [1.0, 0.02], ids=["far marks", "near zero"])
