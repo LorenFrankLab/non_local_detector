@@ -28,7 +28,7 @@ from non_local_detector import (
     time_edges_from_centers,
 )
 from non_local_detector.discrete_state_transitions import DiscreteStationaryCustom
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
 from tests.models._detector_reference import (
     CLUSTERLESS_ENCODING_MARKS,
     CLUSTERLESS_ENCODING_TIMES,
@@ -57,6 +57,10 @@ pytestmark = em_stops_at_max_iter
 TIME_EDGES = time_edges_from_centers(POSITION_TIME)
 N_TIME = POSITION_TIME.size
 CHUNK_SIZE = 64
+# Derived from the row count: each row's float32 increment to the marginal
+# log likelihood is accurate to about 1e-7 of its size, so the evidence
+# bound grows with the rows (as in test_checkpointed_em).
+EVIDENCE_ATOL_PER_ROW = 1e-6
 
 
 def _non_local_kwargs() -> dict:
@@ -171,22 +175,20 @@ def test_every_detector_estimates_parameters_into_a_result_store(
     np.testing.assert_allclose(
         detector.discrete_state_transitions_,
         reference_detector.discrete_state_transitions_,
-        rtol=1e-5,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
     np.testing.assert_allclose(
         stored.attrs["marginal_log_likelihoods"],
         reference.attrs["marginal_log_likelihoods"],
         rtol=0,
-        atol=1e-6 * N_TIME,
+        atol=EVIDENCE_ATOL_PER_ROW * N_TIME,
     )
     assert set(stored.data_vars) == set(reference.data_vars)
     for variable in reference.data_vars:
         np.testing.assert_allclose(
             stored[variable].values,
             reference[variable].values,
-            rtol=1e-5,
-            atol=1e-6,
+            **FLOAT32_ROUNDING,
             err_msg=variable,
         )
 
