@@ -886,6 +886,68 @@ def _estimate_channel_baseline(y: np.ndarray, weights: np.ndarray) -> np.ndarray
     return baseline
 
 
+def _electrode_tiles(
+    n_channels: int,
+    contact_positions: np.ndarray | None,
+    *,
+    neighborhood_radius: float | None,
+    max_local_channels: int | None,
+) -> tuple[np.ndarray, np.ndarray, list[np.ndarray], list[np.ndarray]]:
+    """Return an electrode's local neighborhoods and its initial-fit tiles.
+
+    Returns
+    -------
+    nbr_indices, nbr_mask : np.ndarray, shape (n_channels, c_loc)
+        Each channel's neighbor channels and which are real
+        (``compute_local_neighborhoods``); every channel without
+        ``contact_positions``.
+    tiles, tile_supports : list of np.ndarray of int32
+        The tiles' channels and the channels each tile's initial mixture is
+        fitted on (``build_probe_tiles``); one tile of every channel without
+        ``contact_positions``.
+    """
+    if contact_positions is None:
+        channels = np.arange(n_channels, dtype=np.int32)
+        return (
+            np.broadcast_to(channels[None, :], (n_channels, n_channels)).copy(),
+            np.ones((n_channels, n_channels), dtype=bool),
+            [channels],
+            [channels],
+        )
+    nbr_indices, nbr_mask, radius = compute_local_neighborhoods(
+        contact_positions,
+        neighborhood_radius=neighborhood_radius,
+        max_local_channels=max_local_channels,
+    )
+    tiles, tile_supports = build_probe_tiles(
+        contact_positions, radius=radius, max_local_channels=max_local_channels
+    )
+    return nbr_indices, nbr_mask, tiles, tile_supports
+
+
+def _initial_fit_widths(
+    n_channels: int,
+    contact_positions: np.ndarray | None,
+    *,
+    neighborhood_radius: float | None,
+    max_local_channels: int | None,
+) -> list[int]:
+    """Return the mark dimensions of an electrode's initial mark-mixture fits.
+
+    Its channel count for one tile, otherwise each tile's support width
+    (``_initialize_probe_mixture`` fits the tiles that get spikes).
+    """
+    _, _, tiles, tile_supports = _electrode_tiles(
+        n_channels,
+        contact_positions,
+        neighborhood_radius=neighborhood_radius,
+        max_local_channels=max_local_channels,
+    )
+    if len(tiles) == 1:
+        return [n_channels]
+    return [len(support) for support in tile_supports]
+
+
 def _initialize_probe_mixture(
     marks: np.ndarray,
     weights: np.ndarray,
@@ -903,8 +965,14 @@ def _initialize_probe_mixture(
     mark_tol: float,
     mark_random_state: int,
     tail_df: float | None = None,
+    shared_n_features: int | None = None,
 ) -> ProbeMarkMixture:
-    """Initialize a ``ProbeMarkMixture`` for one electrode (tiled or single-group)."""
+    """Initialize a ``ProbeMarkMixture`` for one electrode (tiled or single-group).
+
+    ``shared_n_features`` is passed to every ``fit_mark_mixture`` call: on an
+    accelerator the fits are compiled for at least that many features, so
+    fits of narrower electrodes and tiles share one compiled fit.
+    """
     marks = np.asarray(marks, dtype=np.float64)
     weights = np.asarray(weights, dtype=np.float64)
     positive = weights > 0.0
@@ -922,24 +990,13 @@ def _initialize_probe_mixture(
         y = marks
         effective_reg_covar = mark_reg_covar
 
-    if contact_positions is not None:
-        nbr_indices, nbr_mask, radius = compute_local_neighborhoods(
-            contact_positions,
-            neighborhood_radius=neighborhood_radius,
-            max_local_channels=max_local_channels,
-        )
-        c_loc = int(nbr_indices.shape[1])
-        tiles, tile_supports = build_probe_tiles(
-            contact_positions, radius=radius, max_local_channels=max_local_channels
-        )
-    else:
-        nbr_indices = np.broadcast_to(
-            np.arange(n_channels, dtype=np.int32)[None, :], (n_channels, n_channels)
-        ).copy()
-        nbr_mask = np.ones((n_channels, n_channels), dtype=bool)
-        c_loc = n_channels
-        tiles = [np.arange(n_channels, dtype=np.int32)]
-        tile_supports = [np.arange(n_channels, dtype=np.int32)]
+    nbr_indices, nbr_mask, tiles, tile_supports = _electrode_tiles(
+        n_channels,
+        contact_positions,
+        neighborhood_radius=neighborhood_radius,
+        max_local_channels=max_local_channels,
+    )
+    c_loc = int(nbr_indices.shape[1])
 
     has_silent_channels = not (c_loc == n_channels and np.all(nbr_mask))
 
@@ -990,8 +1047,7 @@ def _initialize_probe_mixture(
             tol=mark_tol,
             random_state=mark_random_state,
             shared_n_components=n_mark_components,
-            # Electrodes with a few channels fewer share the compiled fit.
-            shared_n_features=padded_repair_count(n_channels),
+            shared_n_features=shared_n_features,
         )
         peaks = np.argmax(np.abs(base_mixture.means - init_bg[None, :]), axis=1).astype(
             np.int32
@@ -1073,8 +1129,7 @@ def _initialize_probe_mixture(
             random_state=mark_random_state + tile_idx,
             # The tiles' budgets differ, and change with the fitted spikes.
             shared_n_components=n_mark_components,
-            # So do their supports' widths, at the shank's edges.
-            shared_n_features=padded_repair_count(len(support_ch)),
+            shared_n_features=shared_n_features,
         )
         # Map tile-support index -> channel index, and look up permanent S_k.
         support_lookup = {int(ch): pos for pos, ch in enumerate(support_ch)}
@@ -4219,13 +4274,28 @@ class _EMRun:
             mixtures[electrode] = self.fitted[fit_idx]
         return mixtures
 
-    def fit_initial_mixture(
+    def initial_fit_widths(
         self, entry: tuple[int, tuple[np.ndarray, ...], Any, Any]
+    ) -> list[int]:
+        """Return the mark dimensions of a collected electrode's initial fits."""
+        _, raw, pos_c, _ = entry
+        return _initial_fit_widths(
+            raw[0].shape[1],
+            pos_c,
+            neighborhood_radius=self._init_kwargs["neighborhood_radius"],
+            max_local_channels=self._init_kwargs["max_local_channels"],
+        )
+
+    def fit_initial_mixture(
+        self,
+        entry: tuple[int, tuple[np.ndarray, ...], Any, Any],
+        shared_n_features: int | None = None,
     ) -> _InitialFit:
         """Fit one collected electrode's initial mark mixture.
 
         The statistics are those of the marks' position-free responsibilities
         under the mixture (iteration 0); the responsibilities are not kept.
+        ``shared_n_features`` is passed to ``_initialize_probe_mixture``.
         """
         electrode, raw, pos_c, noise_c = entry
         marks, left, right, left_share, right_share = raw
@@ -4237,6 +4307,7 @@ class _EMRun:
             noise_covariance=noise_c,
             covariance_rank=self.covariance_rank,
             mark_reg_covar=self.mark_reg_covar,
+            shared_n_features=shared_n_features,
             **self._init_kwargs,
         )
         marks_whitened = mixture.whiten_marks(marks)
@@ -5082,14 +5153,21 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
 
     The fits (and each electrode's iteration-0 statistics) are independent,
     and each run's would be bounded by its slowest electrode's, so pooling
-    every run's electrodes overlaps the runs. Each run then holds its
-    electrodes' fits (``initial``) in place of the spikes it collected, and
-    the runs' shared ``training_blocks``: the E-step blocks of the runs'
-    largest electrode, rounded up to a power of two.
+    every run's electrodes overlaps the runs. On an accelerator the fits
+    are compiled for the widest fit's marks, so narrower electrodes and
+    tiles share its compiled fit, and electrodes of one width are not
+    padded. Each run then holds its electrodes' fits (``initial``) in place
+    of the spikes it collected, and the runs' shared ``training_blocks``:
+    the E-step blocks of the runs' largest electrode, rounded up to a power
+    of two.
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
+    widest = max(
+        (width for run, entry in tasks for width in run.initial_fit_widths(entry)),
+        default=None,
+    )
     initial = _map_in_threads(
-        lambda run, entry: run.fit_initial_mixture(entry),
+        lambda run, entry: run.fit_initial_mixture(entry, shared_n_features=widest),
         [run for run, _ in tasks],
         [entry for _, entry in tasks],
     )
