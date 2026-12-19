@@ -13,7 +13,7 @@ from pathlib import Path
 import jax
 import numpy as np
 import pytest
-from record import cases, recordings, rules, run_case, scores
+from record import cases, recordings, rules, run_case, scores, stages
 
 import non_local_detector
 
@@ -490,21 +490,22 @@ def test_every_record_case_runs_on_simulated_data(case, tmp_path):
             # EM compiled the decode's programs: its one decode is the repeat.
             assert (row["predict_first_s"] is None) == em
             assert row["predict_repeat_s"] > 0
-            # The case runs on JAX's default backend, in this process. Device
-            # peaks are null on CPU and on an accelerator whose allocator keeps
-            # no statistics (e.g. XLA_PYTHON_CLIENT_ALLOCATOR=platform);
-            # otherwise they are the process's peak bytes so far, so the
-            # decode's is at least the fit's or EM's.
+            # The case runs on JAX's default backend, in this process, and the
+            # runner reads its peaks as below: null on CPU and on an
+            # accelerator whose allocator keeps no statistics (e.g.
+            # XLA_PYTHON_CLIENT_ALLOCATOR=platform); otherwise the process's
+            # peak bytes so far, so the decode's is at least the fit's or EM's.
             timed, untimed = ("em", "fit") if em else ("fit", "em")
             assert row[f"{untimed}_device_peak_bytes"] is None
             peaks = [
                 row[f"{timed}_device_peak_bytes"],
                 row["predict_device_peak_bytes"],
             ]
-            reports_peaks = "peak_bytes_in_use" in (
-                jax.local_devices()[0].memory_stats() or {}
+            reports_peaks = (
+                jax.default_backend() != "cpu"
+                and stages.DevicePeak(jax).stats()[1] is not None
             )
-            if jax.default_backend() == "cpu" or not reports_peaks:
+            if not reports_peaks:
                 assert peaks == [None, None]
             else:
                 assert all(isinstance(peak, int) and peak > 0 for peak in peaks), peaks
