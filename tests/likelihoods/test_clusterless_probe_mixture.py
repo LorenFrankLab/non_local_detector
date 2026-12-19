@@ -2482,7 +2482,7 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     rec = _make_dense_probe_recording(n_channels=32, n_units=4, duration=12.0, seed=2)
     marks = rec["spike_waveform_features"][0]
 
-    def initial_mixture(shared_n_features=None):
+    def initial_mixture(padded_widths=None):
         fits.clear()
         mixture = _initial_probe_mixture(
             marks,
@@ -2491,7 +2491,7 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
             max_local_channels=None,
             covariance_rank=3,
             n_mark_components=6,
-            shared_n_features=shared_n_features,
+            padded_widths=padded_widths,
         )
         return mixture, list(fits)
 
@@ -2506,7 +2506,9 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     variational_fit.clear_cache()
     assert len(tile_sizes) > 1
     widest = max(tile_sizes)
-    shared_count, shared_count_fits = initial_mixture(shared_n_features=widest)
+    shared_count, shared_count_fits = initial_mixture(
+        padded_widths=dict.fromkeys(tile_sizes, widest)
+    )
     assert shared_count_fits == [(widest, fitted, 6) for _, fitted, _ in own_count_fits]
     assert variational_fit._cache_size() == 1
 
@@ -2542,18 +2544,25 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
 
 
 @pytest.mark.parametrize(
-    ("channels", "geometry"),
-    [((7, 5), False), ((7, 7), False), ((32,), True)],
-    ids=["different widths", "one width", "tiles"],
+    ("channels", "geometry", "fits"),
+    [
+        ((7, 5), False, {(7, 7), (5, 7)}),
+        ((7, 4), False, {(7, 7), (4, 4)}),
+        ((7, 7), False, {(7, 7)}),
+        # Tiles of 8, 14, 14 and 12 contacts.
+        ((24,), True, {(8, 8), (14, 14), (12, 14)}),
+    ],
+    ids=["one power of two", "two powers of two", "one width", "tiles"],
 )
-def test_accelerator_initial_fits_are_padded_to_the_widest_fit(
-    accelerator_backend, monkeypatch, channels, geometry
+def test_accelerator_initial_fits_are_padded_to_the_widest_of_their_power_of_two(
+    accelerator_backend, monkeypatch, channels, geometry, fits
 ):
-    """On an accelerator the initial mark-mixture fits of a probe-mixture fit
-    (each shank's, or each tile's with ``contact_positions``) are compiled
-    for the widest of them, so narrower ones share its compiled fit, and
-    shanks of one width are not padded: the fit's work grows with the
-    square of its width."""
+    """On an accelerator each initial mark-mixture fit of a probe-mixture fit
+    (each shank's, or each tile's with ``contact_positions``) is compiled
+    for the widest of the fits whose widths round up to the same power of
+    two, so narrower ones share its compiled fit while a fit of another
+    power of two keeps its own width, and shanks of one width are not
+    padded: the fit's work grows with the square of its width."""
     from non_local_detector.likelihoods import clusterless_mark_glm
 
     variational_fit = clusterless_mark_glm._fit_variational_mixture
@@ -2591,14 +2600,47 @@ def test_accelerator_initial_fits_are_padded_to_the_widest_fit(
             em_validation_blocks=0,
             disable_progress_bar=True,
         )
-    own_widths = {own for own, _ in widths}
-    if geometry:
-        # The tiles' supports are narrower than the shank, and differ.
-        assert max(own_widths) < channels[0]
-        assert len(own_widths) > 1
-    else:
-        assert own_widths == set(channels)
-    assert {compiled for _, compiled in widths} == {max(own_widths)}
+    assert set(widths) == fits
+
+
+def test_initial_fit_widths_are_those_of_the_tiles_fitted():
+    """The widths that set the initial fits' padded widths are those of the
+    fits that compile one: the tiles with two or more spikes. A tile with no
+    spike is not fitted, and ``fit_mark_mixture`` fits one spike without a
+    compiled fit."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import _tile_marks
+
+    positions = _make_two_column_probe(24, pitch=20.0)
+    tiles, supports = build_probe_tiles(positions, radius=45.0, max_local_channels=None)
+    assert [len(support) for support in supports] == [8, 14, 14, 12]
+    rng = np.random.default_rng(0)
+    # 48 spikes peaking on the first tile's contacts in turn (a quarter of
+    # the spikes each, so the contacts' baselines stay at the noise), and
+    # one on the last tile's.
+    peaks = np.r_[np.tile(tiles[0], 12), tiles[3][0]]
+    marks = rng.normal(0.0, 1.0, (len(peaks), 24))
+    marks[np.arange(len(peaks)), peaks] += 100.0
+    tiled = _tile_marks(
+        marks,
+        np.ones(len(marks)),
+        contact_positions=positions,
+        noise_covariance=None,
+        neighborhood_radius=45.0,
+        max_local_channels=None,
+    )
+    np.testing.assert_array_equal(np.bincount(tiled.spike_tiles), [48, 0, 0, 1])
+    assert tiled.fit_widths() == [8]
+    # Without contact positions every channel is one fit, unless of one spike.
+    for n_spikes, widths in ((2, [24]), (1, [])):
+        tiled = _tile_marks(
+            marks[:n_spikes],
+            np.ones(n_spikes),
+            contact_positions=None,
+            noise_covariance=None,
+            neighborhood_radius=None,
+            max_local_channels=None,
+        )
+        assert tiled.fit_widths() == widths
 
 
 def _support_sums_from_responsibilities(

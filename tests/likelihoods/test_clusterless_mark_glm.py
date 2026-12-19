@@ -677,17 +677,19 @@ def test_accelerator_fits_of_different_feature_counts_share_one_compiled_fit(
 
 
 @pytest.mark.parametrize(
-    ("widths", "compiled_width"),
-    [((2, 3), 3), ((3, 3), 3)],
-    ids=["different widths", "one width"],
+    ("widths", "compiled_widths"),
+    [((3, 4), (4, 4)), ((2, 4), (2, 4)), ((4, 4), (4, 4))],
+    ids=["one power of two", "two powers of two", "one width"],
 )
-def test_accelerator_encoding_fits_are_padded_to_the_widest_electrode(
-    accelerator_backend, monkeypatch, track_1d, widths, compiled_width
+def test_accelerator_encoding_fits_are_padded_to_the_widest_of_their_power_of_two(
+    accelerator_backend, monkeypatch, track_1d, widths, compiled_widths
 ):
-    """On an accelerator the electrodes' initial fits are compiled for the
-    widest electrode's marks, so a narrower electrode shares its compiled
-    fit, and a session whose electrodes all have one width is not padded:
-    the fit's work grows with the square of its width."""
+    """On an accelerator an electrode's initial fit is compiled for the
+    widest marks among the electrodes whose widths round up to the same
+    power of two, so a tetrode with a dead channel shares a tetrode's
+    compiled fit, while a narrower electrode keeps its own width, and a
+    session whose electrodes all have one width is not padded: the fit's
+    work grows with the square of its width."""
     calls = _capture_variational_fits(monkeypatch)
     n_samples = 30_000
     end = track_1d["time"][n_samples - 1]
@@ -706,8 +708,9 @@ def test_accelerator_encoding_fits_are_padded_to_the_widest_electrode(
         track_1d["environment"],
         disable_progress_bar=True,
     )
-    assert sorted(int(args[8]) for args, _, _ in calls) == sorted(widths)
-    assert [args[0].shape[1] for args, _, _ in calls] == [compiled_width] * 2
+    assert sorted((int(args[8]), args[0].shape[1]) for args, _, _ in calls) == sorted(
+        zip(widths, compiled_widths, strict=True)
+    )
 
 
 @pytest.mark.filterwarnings("ignore:The mark mixture fit did not converge")

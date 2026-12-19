@@ -94,6 +94,7 @@ from non_local_detector.likelihoods.common import (
     prepare_decode_rows,
     require_position,
     select_spike_rows,
+    shared_widths,
     snap_off_track_positions,
     spike_row_ids,
     validate_encoding_contract,
@@ -1206,9 +1207,12 @@ def fit_clusterless_mark_glm_encoding_model(
         )
 
     # The electrodes' mark mixtures are independent fits: run them together.
-    # Compiled for the widest electrode's marks, narrower electrodes share
-    # its fit; electrodes of one width are not padded.
-    widest = max((spikes[1].shape[1] for spikes in fitted_spikes), default=0)
+    # Electrodes whose mark widths round up to one power of two share the
+    # compiled fit of the widest of them (``shared_widths``); a fit of one
+    # spike compiles none.
+    padded_widths = shared_widths(
+        spikes[1].shape[1] for spikes in fitted_spikes if len(spikes[1]) > 1
+    )
     fitted_mixtures = _map_in_threads(
         lambda marks, spike_weight: fit_mark_mixture(
             marks,
@@ -1220,7 +1224,7 @@ def fit_clusterless_mark_glm_encoding_model(
             max_iter=mark_max_iter,
             tol=mark_tol,
             random_state=mark_random_state,
-            shared_n_features=widest,
+            shared_n_features=padded_widths.get(marks.shape[1]),
         ),
         [spikes[1] for spikes in fitted_spikes],
         [spikes[2] for spikes in fitted_spikes],

@@ -10,6 +10,7 @@ from non_local_detector.likelihoods.common import (
     padded_sample_count,
     padded_spike_count,
     shared_sample_count,
+    shared_widths,
     spike_row_ids,
 )
 
@@ -54,6 +55,29 @@ def test_padded_sample_counts_add_at_most_a_quarter():
 def test_shared_sample_count(use_backend, backend, counts, expected):
     use_backend(backend)
     assert shared_sample_count(counts, max_rows=300) == expected
+
+
+@pytest.mark.parametrize(
+    ("widths", "expected"),
+    [
+        # Fits of one width are not padded.
+        ([33, 33], {33: 33}),
+        # Widths that round up to different powers of two keep their own.
+        ([4, 4, 32], {4: 4, 32: 32}),
+        ([16, 17], {16: 16, 17: 17}),
+        # Widths that round up to one power of two pad to the widest of them.
+        ([26, 28, 30, 32], {26: 32, 28: 32, 30: 32, 32: 32}),
+        ([3, 4, 5, 7], {3: 4, 4: 4, 5: 7, 7: 7}),
+        ([], {}),
+    ],
+)
+def test_shared_widths_pad_to_the_widest_in_each_power_of_two(widths, expected):
+    padded = shared_widths(iter(widths))
+    assert padded == expected
+    # Less than twice each fit's own width.
+    assert all(
+        width <= padded_width < 2 * width for width, padded_width in padded.items()
+    )
 
 
 def test_spike_row_ids_normalize_invalid_rows_and_pad_with_dropped_row():

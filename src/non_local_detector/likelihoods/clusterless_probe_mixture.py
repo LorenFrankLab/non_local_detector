@@ -51,7 +51,7 @@ from __future__ import annotations
 import dataclasses
 import time
 import warnings
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Literal, NamedTuple, cast
@@ -113,6 +113,7 @@ from non_local_detector.likelihoods.common import (
     prepare_decode_rows,
     require_position,
     select_spike_rows,
+    shared_widths,
     snap_off_track_positions,
     spike_row_ids,
     validate_encoding_contract,
@@ -895,6 +896,8 @@ class _TiledMarks(NamedTuple):
     are not kept: every electrode's would be held until the last fit ends.
     """
 
+    # Number of spikes of positive weight
+    n_spikes: int
     # (n_channels, n_channels) ZCA whitener and its log determinant; None and
     # 0 without a measured noise covariance
     whitener: np.ndarray | None
@@ -918,10 +921,21 @@ class _TiledMarks(NamedTuple):
     spike_tiles: np.ndarray | None
 
     def fit_widths(self) -> list[int]:
-        """Return the mark dimensions of the initial fits: every channel for one tile, else each tile's support."""
+        """Return the mark dimensions of the initial fits that compile a fit.
+
+        Every channel for one tile, else the supports of the tiles with two
+        or more spikes: ``fit_mark_mixture`` does not compile a fit of one.
+        """
+        if self.n_spikes < 2:
+            return []
         if self.spike_tiles is None:
             return [len(self.init_bg)]
-        return [len(support) for support in self.tile_supports]
+        n_spikes = np.bincount(self.spike_tiles, minlength=len(self.tile_supports))
+        return [
+            len(support)
+            for support, count in zip(self.tile_supports, n_spikes, strict=True)
+            if count > 1
+        ]
 
 
 def _positive_whitened_marks(
@@ -945,7 +959,7 @@ def _tile_marks(
     weights = np.asarray(weights, dtype=np.float64)
     positive = weights > 0.0
     weights = weights[positive]
-    n_channels = np.shape(marks)[1]
+    n_spikes, n_channels = int(positive.sum()), np.shape(marks)[1]
     if noise_covariance is not None:
         whitener, log_det_whitener = compute_zca_whitener(noise_covariance)
     else:
@@ -991,6 +1005,7 @@ def _tile_marks(
         spike_tiles = contact_to_tile[spike_peaks]
 
     return _TiledMarks(
+        n_spikes=n_spikes,
         whitener=whitener,
         log_det_whitener=log_det_whitener,
         contact_positions=contact_positions,
@@ -1017,16 +1032,18 @@ def _initialize_probe_mixture(
     mark_tol: float,
     mark_random_state: int,
     tail_df: float | None = None,
-    shared_n_features: int | None = None,
+    padded_widths: Mapping[int, int] | None = None,
 ) -> ProbeMarkMixture:
     """Initialize a ``ProbeMarkMixture`` for one electrode (tiled or single-group).
 
     ``tiled`` holds the electrode's tiles and its spikes' routing to them
     (``_tile_marks`` of ``marks`` and ``weights``).
-    ``shared_n_features`` is passed to every ``fit_mark_mixture`` call: on an
-    accelerator the fits are compiled for at least that many features, so
-    fits of narrower electrodes and tiles share one compiled fit.
+    ``padded_widths`` maps a fit's mark dimension to the one it is compiled
+    for on an accelerator (``fit_mark_mixture``'s ``shared_n_features``), so
+    fits of similar widths share one compiled fit; by default each fit is
+    compiled for its own.
     """
+    padded_widths = padded_widths or {}
     weights = np.asarray(weights, dtype=np.float64)
     positive = weights > 0.0
     weights, whitener = weights[positive], tiled.whitener
@@ -1082,7 +1099,7 @@ def _initialize_probe_mixture(
             tol=mark_tol,
             random_state=mark_random_state,
             shared_n_components=n_mark_components,
-            shared_n_features=shared_n_features,
+            shared_n_features=padded_widths.get(n_channels),
         )
         peaks = np.argmax(np.abs(base_mixture.means - init_bg[None, :]), axis=1).astype(
             np.int32
@@ -1158,7 +1175,7 @@ def _initialize_probe_mixture(
             random_state=mark_random_state + tile_idx,
             # The tiles' budgets differ, and change with the fitted spikes.
             shared_n_components=n_mark_components,
-            shared_n_features=shared_n_features,
+            shared_n_features=padded_widths.get(len(support_ch)),
         )
         # Map tile-support index -> channel index, and look up permanent S_k.
         support_lookup = {int(ch): pos for pos, ch in enumerate(support_ch)}
@@ -4322,14 +4339,14 @@ class _EMRun:
         self,
         entry: tuple[int, tuple[np.ndarray, ...], Any, Any],
         tiled: _TiledMarks,
-        shared_n_features: int | None = None,
+        padded_widths: Mapping[int, int],
     ) -> _InitialFit:
         """Fit one collected electrode's initial mark mixture.
 
         The statistics are those of the marks' position-free responsibilities
         under the mixture (iteration 0); the responsibilities are not kept.
-        ``tiled`` is the electrode's ``tile_marks``, and
-        ``shared_n_features`` is passed to ``_initialize_probe_mixture``.
+        ``tiled`` is the electrode's ``tile_marks``, and ``padded_widths``
+        is passed to ``_initialize_probe_mixture``.
         """
         electrode, raw, _, _ = entry
         marks, left, right, left_share, right_share = raw
@@ -4340,7 +4357,7 @@ class _EMRun:
             tiled,
             covariance_rank=self.covariance_rank,
             mark_reg_covar=self.mark_reg_covar,
-            shared_n_features=shared_n_features,
+            padded_widths=padded_widths,
             **self._init_kwargs,
         )
         marks_whitened = mixture.whiten_marks(marks)
@@ -5193,8 +5210,9 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     The fits (and each electrode's iteration-0 statistics) are independent,
     and each run's would be bounded by its slowest electrode's, so pooling
     every run's electrodes overlaps the runs. On an accelerator the fits
-    are compiled for the widest fit's marks, so narrower electrodes and
-    tiles share its compiled fit, and electrodes of one width are not
+    (each electrode's, or each tile's) are padded to the widest of the
+    fits whose widths round up to the same power of two (``shared_widths``),
+    so they compile once per power of two, and fits of one width are not
     padded. Each run then holds its electrodes' fits (``initial``) in place
     of the spikes it collected, and the runs' shared ``training_blocks``:
     the E-step blocks of the runs' largest electrode, rounded up to a power
@@ -5206,13 +5224,11 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     tiled = _map_in_threads(
         lambda run, entry: run.tile_marks(entry), task_runs, entries
     )
-    widest = max(
-        (width for marks in tiled for width in marks.fit_widths()), default=None
+    padded_widths = shared_widths(
+        width for marks in tiled for width in marks.fit_widths()
     )
     initial = _map_in_threads(
-        lambda run, entry, marks: run.fit_initial_mixture(
-            entry, marks, shared_n_features=widest
-        ),
+        lambda run, entry, marks: run.fit_initial_mixture(entry, marks, padded_widths),
         task_runs,
         entries,
         tiled,
