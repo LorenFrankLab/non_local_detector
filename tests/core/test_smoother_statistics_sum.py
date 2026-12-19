@@ -20,6 +20,7 @@ from non_local_detector.core import (
     filter_covariate_dependent,
 )
 from tests._transition_statistics import dense_block_operator, predicted_rows
+from tests.conftest import FLOAT32_ROUNDING
 
 _smoother = jax.jit(_smoother_scan, static_argnames=("pair_statistics",))
 
@@ -97,10 +98,10 @@ def test_statistics_sum_to_one_when_the_prediction_loses_subnormal_terms(name):
 
     smoothed, pairs = _statistics(operator, weights, filtered)
 
-    np.testing.assert_allclose(pairs[0].sum(), 1.0, atol=1e-6)
+    np.testing.assert_allclose(pairs[0].sum(), 1.0, **FLOAT32_ROUNDING)
     source_state_probability = [smoothed[0, :2].sum(), smoothed[0, 2:].sum()]
     np.testing.assert_allclose(
-        pairs[0].sum(axis=1), source_state_probability, atol=1e-6
+        pairs[0].sum(axis=1), source_state_probability, **FLOAT32_ROUNDING
     )
 
 
@@ -146,12 +147,12 @@ def test_statistics_sum_to_one_across_large_position_jumps(name):
 
     assert np.all(np.isfinite(pairs))
     # The last row has no successor and no statistics.
-    np.testing.assert_allclose(pairs[:-1].sum(axis=(1, 2)), 1.0, atol=1e-5)
+    np.testing.assert_allclose(pairs[:-1].sum(axis=(1, 2)), 1.0, **FLOAT32_ROUNDING)
     source_state_probability = np.stack(
         [smoothed[:, state_ind == state].sum(axis=1) for state in range(2)], axis=1
     )
     np.testing.assert_allclose(
-        pairs[:-1].sum(axis=2), source_state_probability[:-1], atol=1e-5
+        pairs[:-1].sum(axis=2), source_state_probability[:-1], **FLOAT32_ROUNDING
     )
 
 
@@ -183,4 +184,4 @@ def test_statistics_stay_finite_when_their_sum_overflows(name):
 
     assert np.all(np.isfinite(smoothed))
     assert np.all(np.isfinite(pairs))
-    np.testing.assert_allclose(pairs.sum(), 1.0, rtol=1e-6)
+    np.testing.assert_allclose(pairs.sum(), 1.0, **FLOAT32_ROUNDING)
