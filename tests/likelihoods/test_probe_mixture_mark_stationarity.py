@@ -630,8 +630,7 @@ def test_device_distance_flags_the_blocks_the_host_distance_flags(
         np.testing.assert_allclose(
             _best_component_distance_device(mixture, marks),
             _best_component_distance(mixture, marks),
-            rtol=1e-12,
-            atol=1e-12,
+            **FLOAT64_ROUNDING,
         )
 
 
