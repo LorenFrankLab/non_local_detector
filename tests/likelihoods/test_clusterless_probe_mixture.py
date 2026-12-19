@@ -1234,12 +1234,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 -(-n_spikes[e] // 4096) for e in positions
             )
             counts = _count_layout(
-                [
-                    (ev, values[0]) if e in positions else None
-                    for e, (ev, values) in enumerate(
-                        zip(events, electrodes, strict=True)
-                    )
-                ],
+                [(events[e], electrodes[e][0]) for e in positions],
                 sample_cells,
                 n_cells,
                 4096,
@@ -1459,8 +1454,7 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
 
     with _float64_context():
         layout = _count_layout(
-            [(events, np.zeros((len(events.left), 1))) for events, _ in electrodes]
-            + [None],
+            [(events, np.zeros((len(events.left), 1))) for events, _ in electrodes],
             sample_cells,
             n_cells,
             block,
@@ -1534,12 +1528,8 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
     run = types.SimpleNamespace(
         _templates=[types.SimpleNamespace(n_components=n) for n in n_components],
         fitted_indices=[0, 1, 2],
-        batches=[
-            types.SimpleNamespace(fit_indices=(0, 2)),
-            types.SimpleNamespace(fit_indices=(1,)),
-        ],
+        _batch_positions=[(0, 0), (1, 0), (0, 1)],
     )
-    run._batch_positions = types.MethodType(_EMRun._batch_positions, run)
 
     expected = np.concatenate(
         [c[:, :n].T for c, n in zip(host_counts, n_components, strict=True)]

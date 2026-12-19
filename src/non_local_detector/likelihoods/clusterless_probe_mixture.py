@@ -2033,7 +2033,6 @@ def _spike_batch(
     *,
     block: int | None = None,
     n_blocks: int | None = None,
-    min_blocks: int = 1,
 ) -> tuple[_SpikeBatch, _BatchLayout]:
     """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
@@ -2052,11 +2051,8 @@ def _spike_batch(
     block : int, optional
         Rows per block; by default ``_e_step_blocks``'s.
     n_blocks : int, optional
-        Blocks of the batch, at least the electrodes' own; by default their
-        count rounded up to a power of two, or ``min_blocks`` if more.
-    min_blocks : int, optional
-        Fewest blocks of the batch when ``n_blocks`` is not given; the
-        blocks past the electrodes' own are zero.
+        Blocks of the batch, at least the electrodes' own, those past them
+        zero; by default their count rounded up to a power of two.
 
     Returns
     -------
@@ -2069,9 +2065,7 @@ def _spike_batch(
     block, own_blocks = _e_step_blocks(n_spikes, block)
     first_block = tuple(int(f) for f in np.cumsum((0, *own_blocks[:-1])))
     total_blocks = (
-        max(padded_repair_count(sum(own_blocks)), min_blocks)
-        if n_blocks is None
-        else n_blocks
+        padded_repair_count(sum(own_blocks)) if n_blocks is None else n_blocks
     )
 
     def blocks(index: int, dtype: DTypeLike, tail: tuple[int, ...] = ()) -> jax.Array:
@@ -2429,11 +2423,10 @@ def _score_block(
 
 
 def _filled_block_loop(
-    step: Callable[[jax.Array, Any], tuple[Any, Any]],
+    step: Callable[[jax.Array], Any],
     n_blocks: int,
     n_filled: jax.Array,
-    accumulated: Any,
-) -> tuple[Any, Any]:
+) -> Any:
     """Run ``step`` over blocks ``0, ..., n_filled - 1`` of ``n_blocks``, in order.
 
     The loop has ``n_filled``'s length, so batches of one shape share a
@@ -2445,40 +2438,29 @@ def _filled_block_loop(
     Parameters
     ----------
     step : callable
-        ``step(index, accumulated) -> (outputs, accumulated)``: a pytree of
-        block ``index``'s outputs, and the sums updated with the block.
+        ``step(index) -> outputs``: a pytree of block ``index``'s outputs.
     n_blocks : int
         Number of blocks.
     n_filled : jax.Array, shape ()
         int32 number of leading blocks to run.
-    accumulated : pytree
-        Initial sums.
 
     Returns
     -------
     outputs : pytree
         ``step``'s outputs stacked over the blocks, zeros for those past
         ``n_filled``.
-    accumulated : pytree
-        The sums over the filled blocks.
     """
-    shapes, _ = jax.eval_shape(step, jnp.zeros((), jnp.int32), accumulated)
+    shapes = jax.eval_shape(step, jnp.zeros((), jnp.int32))
     outputs = jax.tree.map(
         lambda shape: jnp.zeros((n_blocks, *shape.shape), shape.dtype), shapes
     )
 
-    def body(index: jax.Array, carry: tuple[Any, Any]) -> tuple[Any, Any]:
-        stacked, sums = carry
-        values, sums = step(index, sums)
-        return (
-            jax.tree.map(lambda out, value: out.at[index].set(value), stacked, values),
-            sums,
+    def body(index: jax.Array, stacked: Any) -> Any:
+        return jax.tree.map(
+            lambda out, value: out.at[index].set(value), stacked, step(index)
         )
 
-    return cast(
-        tuple[Any, Any],
-        jax.lax.fori_loop(0, n_filled, body, (outputs, accumulated)),
-    )
+    return jax.lax.fori_loop(0, n_filled, body, outputs)
 
 
 def _batch_columns(
@@ -2575,7 +2557,7 @@ def _e_step_batch(
         full_rank=full_rank_eligible,
     )
 
-    def one_block(index: jax.Array, _: Any) -> tuple[tuple[jax.Array, jax.Array], Any]:
+    def one_block(index: jax.Array) -> tuple[jax.Array, jax.Array]:
         electrode = spikes.block_electrode[index]
 
         def score(*, use_projection: bool) -> tuple[jax.Array, jax.Array]:
@@ -2591,7 +2573,7 @@ def _e_step_batch(
             return log_likelihood, n_unscorable
 
         if not full_rank_eligible:
-            return score(use_projection=False), ()
+            return score(use_projection=False)
         return cast(
             tuple[jax.Array, jax.Array],
             jax.lax.cond(
@@ -2599,12 +2581,12 @@ def _e_step_batch(
                 lambda: score(use_projection=True),
                 lambda: score(use_projection=False),
             ),
-        ), ()
+        )
 
-    outputs, _ = _filled_block_loop(
-        one_block, spikes.marks.shape[0], spikes.n_filled, ()
+    return cast(
+        tuple[jax.Array, jax.Array],
+        _filled_block_loop(one_block, spikes.marks.shape[0], spikes.n_filled),
     )
-    return cast(tuple[jax.Array, jax.Array], outputs)
 
 
 @jax.jit
@@ -3931,7 +3913,7 @@ def _count_blocks(
 
 
 def _count_layout(
-    electrodes: Sequence[tuple[_ElectrodeEvents, np.ndarray] | None],
+    electrodes: Sequence[tuple[_ElectrodeEvents, np.ndarray]],
     sample_cells: np.ndarray,
     n_cells: int,
     block: int,
@@ -3945,10 +3927,10 @@ def _count_layout(
 
     Parameters
     ----------
-    electrodes : sequence of tuple or None
-        Per electrode, its EM spikes (``_ElectrodeEvents``) and their
-        whitened marks, (n_spikes, n_channels), padded to the batch's
-        channels; None for an electrode outside the pass.
+    electrodes : sequence of tuple
+        The pass's electrodes, in order: each one's EM spikes
+        (``_ElectrodeEvents``) and their whitened marks, (n_spikes,
+        n_channels), padded to the batch's channels.
     sample_cells : np.ndarray, shape (n_samples,)
         Position cell of each support sample.
     n_cells : int
@@ -3960,38 +3942,13 @@ def _count_layout(
     -------
     layout : _CountLayout
     """
-    present = [entry for entry in electrodes if entry is not None]
+    own_blocks = [-(-len(marks) // block) for _, marks in electrodes]
+    # The last electrode's blocks run on through the empty ones.
+    own_blocks[-1] += n_blocks - sum(own_blocks)
     parts = [
-        _count_blocks(
-            events,
-            marks,
-            sample_cells,
-            n_cells,
-            _e_step_blocks([len(marks)], block)[1][0],
-            block,
-        )
-        for events, marks in present
+        _count_blocks(events, marks, sample_cells, n_cells, count, block)
+        for (events, marks), count in zip(electrodes, own_blocks, strict=True)
     ]
-    n_empty = n_blocks - sum(len(part["order"]) for part in parts)
-    if n_empty:
-        none = np.zeros(0, dtype=np.int64)
-        empty = _ElectrodeEvents(
-            left=none,
-            right=none,
-            left_share=np.zeros(0),
-            right_share=np.zeros(0),
-            total_weight=np.zeros(0),
-        )
-        parts.append(
-            _count_blocks(
-                empty,
-                np.zeros((0, present[0][1].shape[1])),
-                sample_cells,
-                n_cells,
-                n_empty,
-                block,
-            )
-        )
     dtypes = {
         "order": jnp.int32,
         "weight": jnp.float64,
@@ -4204,7 +4161,7 @@ def _electrode_e_step(
         full_rank=full_rank,
     )
 
-    def step(index: jax.Array, _: Any) -> tuple[Any, Any]:
+    def step(index: jax.Array) -> tuple[jax.Array, ...]:
         return _score_block(
             spikes,
             terms,
@@ -4213,10 +4170,10 @@ def _electrode_e_step(
             all_full_support=all_full_support,
             full_rank=full_rank,
             tail_df=tail_df,
-        ), ()
+        )
 
-    (resp_left, resp_right, log_likelihood, n_unscorable), _ = _filled_block_loop(
-        step, spikes.marks.shape[0], spikes.n_filled, ()
+    resp_left, resp_right, log_likelihood, n_unscorable = _filled_block_loop(
+        step, spikes.marks.shape[0], spikes.n_filled
     )
     return log_likelihood, jnp.sum(n_unscorable), resp_left, resp_right
 
@@ -4501,7 +4458,7 @@ def _e_step_shapes(
         # In passes, the electrodes in the signature's blocks; with the
         # statistics on the host, each electrode in its own.
         block, _ = _e_step_blocks(counts)
-        host_blocks = [_e_step_blocks([n])[1][0] for n in counts]
+        host_blocks = [-(-n // _E_STEP_BLOCK) for n in counts]
         shapes[signature] = _EStepShape(
             block=block,
             training_blocks=padded_repair_count(
@@ -4825,6 +4782,8 @@ class _EMRun:
         # empty with the M-step's statistics on the device.
         self._marks_whitened: list[np.ndarray] = []
         self.batches: list[_ElectrodeBatch] = []
+        # Each fitted electrode's batch and its position in the batch.
+        self._batch_positions: list[tuple[int, int]] = []
 
         collected: list[tuple[int, tuple[np.ndarray, ...], Any, Any]] = []
         for electrode, (times, marks, pos_c, noise_c) in enumerate(
@@ -5145,11 +5104,15 @@ class _EMRun:
                 _spike_batch(
                     [values],
                     channels,
-                    min_blocks=(
-                        self.e_step_shapes[_batch_signature(mixture)].training_blocks
-                        if on_accelerator
-                        and _e_step_blocks([len(values[0])])[0] == _E_STEP_BLOCK
-                        else 1
+                    n_blocks=(
+                        max(
+                            padded_repair_count(-(-len(values[0]) // _E_STEP_BLOCK)),
+                            self.e_step_shapes[
+                                _batch_signature(mixture)
+                            ].training_blocks,
+                        )
+                        if on_accelerator and len(values[0]) > _E_STEP_BLOCK // 2
+                        else None
                     ),
                 )
                 for values, channels, mixture in zip(
@@ -5187,6 +5150,10 @@ class _EMRun:
                     ),
                 )
             )
+        self._batch_positions = [(0, 0)] * len(self.fitted_indices)
+        for b, fit_indices in enumerate(groups.values()):
+            for position, fit_idx in enumerate(fit_indices):
+                self._batch_positions[fit_idx] = (b, position)
 
     def _batch_passes(
         self,
@@ -5234,15 +5201,16 @@ class _EMRun:
             counts = _count_layout(
                 [
                     (
-                        fit.events,
+                        initial[position].events,
                         np.pad(
-                            fit.marks_whitened,
-                            ((0, 0), (0, n_channels - fit.mixture.n_channels)),
+                            initial[position].marks_whitened,
+                            (
+                                (0, 0),
+                                (0, n_channels - initial[position].mixture.n_channels),
+                            ),
                         ),
                     )
-                    if position in positions
-                    else None
-                    for position, fit in enumerate(initial)
+                    for position in positions
                 ],
                 self.prepared.sample_cells,
                 self.prepared.n_position_cells,
@@ -5310,14 +5278,6 @@ class _EMRun:
             responsibilities=responsibilities,
         )
 
-    def _batch_positions(self) -> list[tuple[int, int]]:
-        """Each fitted electrode's batch and its position in the batch."""
-        positions = [(0, 0)] * len(self.fitted_indices)
-        for b, batch in enumerate(self.batches):
-            for position, fit_idx in enumerate(batch.fit_indices):
-                positions[fit_idx] = (b, position)
-        return positions
-
     def _cell_count_matrix(
         self, statistics: list[_ElectrodeStatistics] | list[_BatchStatistics]
     ) -> np.ndarray | jax.Array:
@@ -5332,7 +5292,7 @@ class _EMRun:
             rows = tuple(
                 (b, position, n)
                 for (b, position), n in zip(
-                    self._batch_positions(), n_components, strict=True
+                    self._batch_positions, n_components, strict=True
                 )
             )
             with _float64_context():
@@ -5365,7 +5325,7 @@ class _EMRun:
         statistics = self._e_step_statistics
         mass: np.ndarray | jax.Array
         if isinstance(statistics[0], _BatchStatistics):
-            b, position = self._batch_positions()[fit_idx]
+            b, position = self._batch_positions[fit_idx]
             mass = cast(_BatchStatistics, statistics[b]).mass[position]
         else:
             mass = cast(_ElectrodeStatistics, statistics[fit_idx]).mass
@@ -5492,10 +5452,7 @@ class _EMRun:
                     strict=True,
                 ):
                     electrode_ll[fit_idx] = value
-            val_ll = 0.0
-            for value in electrode_ll:
-                val_ll += value
-            nats = val_ll - float(val_expected)
+            nats = sum(electrode_ll) - float(val_expected)
             self.validation_nats.append(nats)
             val_spikes = cast(dict[str, Any], self._val_data)["spikes"]
             self.validation_log_likelihood.append(nats / max(float(val_spikes), 1.0))
@@ -5680,20 +5637,16 @@ class _EMRun:
                 ([out for out, _, _ in calls], expected)
             )
             _refuse_unscorable(sum(int(out[1]) for out in host))
+            # Each electrode's blocks are in one call: the others add 0.
             electrode_ll = [0.0] * len(self.fitted_indices)
             for out, (_, layout, fit_indices) in zip(host, calls, strict=True):
-                for fit_idx, n_blocks, value in zip(
+                for fit_idx, value in zip(
                     fit_indices,
-                    layout.n_blocks,
                     _electrode_log_likelihoods(out[0], layout),
                     strict=True,
                 ):
-                    if n_blocks:
-                        electrode_ll[fit_idx] = value
-            spike_ll = 0.0
-            for value in electrode_ll:
-                spike_ll += value
-            self._e_step_result = spike_ll - float(expected_count) - penalty
+                    electrode_ll[fit_idx] += value
+            self._e_step_result = sum(electrode_ll) - float(expected_count) - penalty
         return cast(float, self._e_step_result)
 
     def parameters(self) -> np.ndarray:
@@ -5866,7 +5819,7 @@ class _EMRun:
             )
             sums = [
                 tuple(values[position] for values in batch_sums[b])
-                for b, position in self._batch_positions()
+                for b, position in self._batch_positions
             ]
             self.fitted = _map_in_threads(
                 lambda mixture, electrode_sums: _mark_update(
