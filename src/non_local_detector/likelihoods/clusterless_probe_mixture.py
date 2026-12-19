@@ -1977,8 +1977,9 @@ class _SpikeBatch(NamedTuple):
     """
 
     # (n_blocks, block, n_channels) float32, noise-whitened; 0 on the
-    # padding channels of an electrode with fewer than the batch
-    marks: jax.Array
+    # padding channels of an electrode with fewer than the batch. None in a
+    # pass, whose count layout holds them in float64 (``_CountLayout``).
+    marks: jax.Array | None
     cells_left: jax.Array  # (n_blocks, block) int32 position cell
     cells_right: jax.Array
     left_share: jax.Array  # (n_blocks, block) float32
@@ -2034,6 +2035,7 @@ def _spike_batch(
     *,
     block: int | None = None,
     n_blocks: int | None = None,
+    float32_marks: bool = True,
 ) -> tuple[_SpikeBatch, _BatchLayout]:
     """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
@@ -2054,6 +2056,9 @@ def _spike_batch(
     n_blocks : int, optional
         Blocks of the batch, at least the electrodes' own, those past them
         zero; by default their count rounded up to a power of two.
+    float32_marks : bool, optional
+        Whether to upload the float32 marks; a pass's E-step reads its count
+        layout's float64 marks instead.
 
     Returns
     -------
@@ -2090,7 +2095,7 @@ def _spike_batch(
         if values is not None and len(values[0]):
             row[: values[0].shape[1]] = np.median(values[0], axis=0)
     spikes = _SpikeBatch(
-        marks=blocks(0, np.float32, (n_channels,)),
+        marks=blocks(0, np.float32, (n_channels,)) if float32_marks else None,
         cells_left=blocks(1, np.int32),
         cells_right=blocks(2, np.int32),
         left_share=blocks(3, np.float32),
@@ -2387,10 +2392,13 @@ def _score_block(
     all_full_support: bool,
     full_rank: bool,
     tail_df: float | None,
+    marks: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """``_e_step_block`` on block ``index`` of a batch, scored by ``electrode``'s mixture.
 
     With ``full_rank``, by the full-rank densities (``terms.projections``).
+    ``marks`` are the block's float32 marks, ``spikes.marks[index]`` by
+    default.
     """
     p = jax.tree.map(lambda values: values[electrode], terms.parameters)
     log_rates = terms.log_rates[electrode]
@@ -2400,7 +2408,7 @@ def _score_block(
         else None
     )
     out: tuple[jax.Array, jax.Array, jax.Array, jax.Array] = _e_step_block(
-        spikes.marks[index],
+        spikes.marks[index] if marks is None else marks,
         p.means,
         p.basis,
         p.basis_variances,
@@ -4224,10 +4232,11 @@ def _pass_e_step(
     Parameters
     ----------
     spikes : _SpikeBatch
-        The pass's spikes; ``block_electrode`` indexes the batch's
-        electrodes.
+        The pass's spikes, without float32 marks; ``block_electrode``
+        indexes the batch's electrodes.
     layout : _CountLayout
-        The pass's count layout.
+        The pass's count layout, whose float64 marks the blocks are scored
+        by, rounded to float32.
     parameters : _BatchParameters
         float64 mixtures of the batch's electrodes.
     log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
@@ -4261,7 +4270,7 @@ def _pass_e_step(
         full_rank=full_rank,
     )
     n_electrodes, n_cells, n_components = log_rates.shape
-    n_blocks, block = spikes.marks.shape[:2]
+    n_blocks, block, n_channels = layout.marks.shape
 
     def compute(index: jax.Array) -> tuple[Any, Any]:
         resp_left, resp_right, log_likelihood, n_unscorable = _score_block(
@@ -4272,6 +4281,8 @@ def _pass_e_step(
             all_full_support=all_full_support,
             full_rank=full_rank,
             tail_df=tail_df,
+            # The float32 roundings of the float64 marks, as uploaded.
+            marks=layout.marks[index].astype(jnp.float32),
         )
         dtype = layout.share_left.dtype
         gamma = layout.share_left[index][:, None] * resp_left.astype(
@@ -4295,7 +4306,7 @@ def _pass_e_step(
         spikes.n_filled,
         initial,
         # The scoring's (block, n_components, n_channels) workspace.
-        _e_step_chunk(n_blocks, block * n_components * spikes.marks.shape[2]),
+        _e_step_chunk(n_blocks, block * n_components * n_channels),
     )
     first, scatter = _support_block_moments(
         layout.marks,
@@ -5214,8 +5225,10 @@ class _EMRun:
                 n_channels,
                 block=block,
                 n_blocks=n_blocks,
+                float32_marks=False,
             )
-            # The layout holds the float64 marks of the mark M-step's sums.
+            # The layout holds the float64 marks, of the mark M-step's sums
+            # and, rounded, of the scoring.
             counts = _count_layout(
                 [
                     (

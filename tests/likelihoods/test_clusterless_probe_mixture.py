@@ -4672,16 +4672,18 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
         # Both electrodes' blocks, at most 16, in one pass of 16; the first
         # electrode's alone in one of 8.
         passes = [p for em_run in em_runs for b in em_run._passes for p in b]
-        assert {(len(p.positions), *p.spikes.marks.shape[:2]) for p in passes} == {
+        assert {(len(p.positions), *p.counts.marks.shape[:2]) for p in passes} == {
             (1, 8, 64),
             (2, 16, 64),
         }
         # Each pass, spikes and count layout alike, has its filled blocks
-        # rounded up to a power of two.
+        # rounded up to a power of two; its marks are the layout's float64
+        # ones only.
         for p in passes:
             filled = int(p.spikes.n_filled)
-            assert p.spikes.marks.shape[0] == 1 << (filled - 1).bit_length()
-            assert p.counts.marks.shape[0] == p.spikes.marks.shape[0]
+            assert p.counts.marks.shape[0] == 1 << (filled - 1).bit_length()
+            assert p.spikes.cells_left.shape[0] == p.counts.marks.shape[0]
+            assert p.spikes.marks is None
         assert {
             p.positions
             for em_run in em_runs
@@ -4810,7 +4812,9 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
     e_step = getattr(cpm, name)
 
     def recorded(spikes, *args, **kwargs):
-        shapes.append((*spikes.marks.shape, int(spikes.n_filled)))
+        # A pass's marks are in its count layout.
+        marks = args[0].marks if device_statistics else spikes.marks
+        shapes.append((*marks.shape, int(spikes.n_filled)))
         return e_step(spikes, *args, **kwargs)
 
     monkeypatch.setattr(cpm, name, recorded)
