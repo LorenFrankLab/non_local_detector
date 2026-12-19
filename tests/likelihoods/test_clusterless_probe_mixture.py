@@ -3864,19 +3864,21 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
 def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_call(
     device_statistics, monkeypatch, em_runs
 ):
-    """Electrodes whose spikes fill different numbers of E-step blocks (here
-    blocks of 64 spikes: 4 to 16 on the device in the runs) are scored
-    in the runs' largest count, so every training E-step of the fit, the
-    inner-validation runs' included, is one compiled call; the spikes stay
-    on the device in their own blocks. The blocks past an electrode's own
-    are not scored, so the fit is the one with each electrode's own block
-    count, exactly."""
+    """On an accelerator (forced on the CPU), electrodes whose spikes fill
+    different numbers of E-step blocks (here blocks of 64 spikes: 4 to 16
+    on the device in the runs) are scored in the runs' largest count, so
+    every training E-step of the fit, the inner-validation runs' included,
+    is one compiled call; the spikes stay on the device in their own
+    blocks. The blocks past an electrode's own are not scored, so the fit
+    is the one with each electrode's own block count, exactly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
-    monkeypatch.setattr(
-        cpm, "_spikes_on_accelerator", lambda batches: device_statistics
-    )
+    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
+    if not device_statistics:
+        monkeypatch.setattr(
+            cpm._EMRun, "_device_sums_apply", lambda self, mixture: False
+        )
     options = {
         "measured_noise": True,
         "covariance_rank": None,
@@ -3912,6 +3914,65 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
         shared["log_rate_maps"], own["log_rate_maps"], strict=True
     ):
         np.testing.assert_allclose(padded, unpadded, rtol=1e-12)
+
+
+def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
+    monkeypatch, em_runs
+):
+    """On the CPU, where each E-step's responsibilities come back to the
+    host, an electrode is scored in its own E-step blocks (here blocks of
+    64 spikes: 4 to 16 in the runs), not padded to the runs' largest count:
+    its outputs would otherwise be allocated at that count on every
+    E-step. The fit is the one padded as on an accelerator (forced here,
+    with the host M-step), exactly: the padded blocks are not scored."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    e_step = cpm._electrode_e_step
+    blocks = []
+
+    def recording_e_step(spikes, *args, **kwargs):
+        output = e_step(spikes, *args, **kwargs)
+        blocks.append((spikes.marks.shape[0], *(side.shape[0] for side in output[2:4])))
+        return output
+
+    monkeypatch.setattr(cpm, "_electrode_e_step", recording_e_step)
+    options = {
+        "measured_noise": True,
+        "covariance_rank": None,
+        "spike_counts": (None, 250),
+        "em_validation_blocks": 2,
+    }
+    own = _fit_full_support_electrodes((8, 7), **options)
+    assert not any(em_run._device_statistics for em_run in em_runs)
+    assert {em_run.training_blocks for em_run in em_runs} == {16}
+    own_counts = {
+        spikes.marks.shape[0] for em_run in em_runs for spikes in em_run._spikes
+    }
+    assert own_counts == {4, 8, 16}
+    # Every call's spikes and both sides' responsibilities in its own blocks.
+    assert set(blocks) == {(n, n, n) for n in own_counts}
+
+    em_runs.clear()
+    blocks.clear()
+    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
+    monkeypatch.setattr(cpm._EMRun, "_device_sums_apply", lambda self, mixture: False)
+    padded = _fit_full_support_electrodes((8, 7), **options)
+    assert not any(em_run._device_statistics for em_run in em_runs)
+    assert set(blocks) == {(16, 16, 16)}
+
+    for trace in ("train_log_likelihood", "validation_log_likelihood"):
+        np.testing.assert_allclose(
+            padded["em_diagnostics"][trace], own["em_diagnostics"][trace], rtol=1e-12
+        )
+    for padded_mixture, own_mixture in zip(
+        padded["mark_mixtures"], own["mark_mixtures"], strict=True
+    ):
+        _assert_mixtures_match(padded_mixture, own_mixture)
+    for padded_map, own_map in zip(
+        padded["log_rate_maps"], own["log_rate_maps"], strict=True
+    ):
+        np.testing.assert_allclose(padded_map, own_map, rtol=1e-12)
 
 
 class TestNestedLimitAndJointEM:

@@ -4245,7 +4245,7 @@ class _EMRun:
         self.collected = collected
         self.initial: list[_InitialFit] = []
         # E-step blocks of each electrode whose spikes fill more than one,
-        # shared by the runs (``_fit_initial_mixtures``)
+        # shared by the runs on an accelerator (``_fit_initial_mixtures``)
         self.training_blocks: int
         self._init_kwargs = init_kwargs
         self._support = support
@@ -4877,16 +4877,22 @@ class _EMRun:
     def _training_blocks(self, fit_idx: int) -> tuple[_SpikeBatch, _CountLayout | None]:
         """Return an electrode's E-step spikes and count layout, in the runs' shared blocks.
 
-        An electrode whose spikes fill more than one block gets zero blocks
-        up to the runs' ``training_blocks`` for the call, which skips them
-        (``_filled_block_loop``), so the training E-steps of every such
-        electrode share one compiled call; its spikes stay on the device in
-        its own blocks.
+        On an accelerator, an electrode whose spikes fill more than one
+        block gets zero blocks up to the runs' ``training_blocks`` for the
+        call, which skips them (``_filled_block_loop``), so the training
+        E-steps of every such electrode share one compiled call; its spikes
+        stay on the device in its own blocks. On the CPU each electrode
+        keeps its own blocks: its outputs, which are read back, would be
+        allocated at the shared count on every E-step.
         """
         spikes = self._spikes[fit_idx]
         layout = self._count_layouts[fit_idx] if self._device_statistics else None
         n_blocks, block = spikes.marks.shape[:2]
-        if block < _E_STEP_BLOCK or n_blocks == self.training_blocks:
+        if (
+            block < _E_STEP_BLOCK
+            or n_blocks == self.training_blocks
+            or not _spikes_on_accelerator([spikes])
+        ):
             return spikes, layout
         return cast(
             tuple[_SpikeBatch, _CountLayout | None],
