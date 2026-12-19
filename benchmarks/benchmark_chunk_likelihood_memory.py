@@ -707,9 +707,12 @@ def xla_memory_analysis(n_decoding_spikes_list, n_encoding_spikes, n_position_bi
         _add_log_mark_intensities,
         _encoding_tiles,
         _nonlocal_sizes,
-        _spike_blocks,
     )
-    from non_local_detector.likelihoods.common import LOG_EPS, SpikeTimeOrder
+    from non_local_detector.likelihoods.common import (
+        LOG_EPS,
+        SpikeTimeOrder,
+        spike_blocks,
+    )
 
     rng = np.random.default_rng(5)
     encoding_features = rng.standard_normal((n_encoding_spikes, N_FEATURES)).astype(
@@ -736,7 +739,7 @@ def xla_memory_analysis(n_decoding_spikes_list, n_encoding_spikes, n_position_bi
             int(n_tiles[0]),
             None,
         )
-        blocks, _ = _spike_blocks(
+        blocks, _ = spike_blocks(
             [
                 (
                     0,

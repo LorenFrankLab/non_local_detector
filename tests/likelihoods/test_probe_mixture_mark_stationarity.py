@@ -587,28 +587,28 @@ def test_distance_is_the_mahalanobis_distance_to_the_best_component(
 
 
 def test_device_distance_flags_the_blocks_the_host_distance_flags(
-    planted_recording, planted_fit, monkeypatch
+    planted_recording, planted_fit
 ):
-    """On an accelerator the distances are computed there, in float64 by the
-    fit's density kernel (``_best_component_distance_device``), on the same
-    scored spikes: they agree with the host's to float64 rounding, and every
-    electrode's flagged blocks (the planted minute's on electrode 0) are the
-    host's, counts and tail probabilities included. The device path is
-    forced on whatever JAX's default device is."""
+    """On an accelerator the fit passes the device distances
+    (``_best_component_distance_device``), computed there in float64 by the
+    fit's density kernel, on the same scored spikes: they agree with the
+    host's to float64 rounding, and every electrode's flagged blocks (the
+    planted minute's on electrode 0) are the host's, counts and tail
+    probabilities included. The device kernel runs on whatever JAX's default
+    device is."""
     model, _ = planted_fit
     flagged = {}
-    for on_accelerator in (False, True):
-        monkeypatch.setattr(
-            clusterless_probe_mixture,
-            "_default_device_is_accelerator",
-            lambda on_accelerator=on_accelerator: on_accelerator,
-        )
+    for on_accelerator, distance in (
+        (False, _best_component_distance),
+        (True, _best_component_distance_device),
+    ):
         flagged[on_accelerator] = [
             transient_mark_blocks(
                 times - planted_recording["position_time"][0],
                 marks,
                 mixture,
                 np.full(15, BLOCK_SECONDS),
+                distance,
             )
             for times, marks, mixture in zip(
                 planted_recording["spike_times"],
@@ -630,6 +630,36 @@ def test_device_distance_flags_the_blocks_the_host_distance_flags(
             rtol=1e-12,
             atol=1e-12,
         )
+
+
+def test_the_fit_checks_with_the_device_distance_on_an_accelerator(
+    planted_recording, monkeypatch
+):
+    """Where JAX's default device is an accelerator (forced on the CPU), the
+    fit passes the check its device distances, and the planted minute is
+    still the one block flagged."""
+    scored = []
+    device_distance = clusterless_probe_mixture._best_component_distance_device
+
+    def recording_distance(mixture, marks):
+        scored.append(len(marks))
+        return device_distance(mixture, marks)
+
+    monkeypatch.setattr(
+        clusterless_probe_mixture, "_default_device_is_accelerator", lambda: True
+    )
+    monkeypatch.setattr(
+        clusterless_probe_mixture,
+        "_best_component_distance_device",
+        recording_distance,
+    )
+    _, caught = _fit(planted_recording)
+
+    assert len(scored) == len(planted_recording["spike_times"])
+    messages = _stationarity_warnings(caught)
+    assert len(messages) == 1
+    assert "electrode 0:" in messages[0]
+    assert "electrode 1" not in messages[0]
 
 
 def test_an_error_inside_the_check_warns_and_keeps_the_fit(
