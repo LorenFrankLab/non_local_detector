@@ -1999,13 +1999,32 @@ class _BatchLayout(NamedTuple):
     n_blocks: tuple[int, ...]
 
 
-def _e_step_rows(n_spikes: int) -> int:
-    """Rows per E-step block of a batch whose largest electrode has ``n_spikes``.
+def _e_step_blocks(
+    n_spikes: Sequence[int], block: int | None = None
+) -> tuple[int, tuple[int, ...]]:
+    """Rows per E-step block of a batch, and each electrode's own blocks.
 
-    The count rounded up to a power of two, at most ``_E_STEP_BLOCK``, so
-    batches of similar size share compiled calls.
+    ``_spike_batch`` lays a batch out by these, and ``_e_step_shapes`` and
+    ``_EMRun`` size its calls by them, before any upload.
+
+    Parameters
+    ----------
+    n_spikes : sequence of int
+        Each electrode's spike count.
+    block : int, optional
+        Rows per block; by default the largest count rounded up to a power
+        of two, at most ``_E_STEP_BLOCK``, so batches of similar size share
+        compiled calls.
+
+    Returns
+    -------
+    block : int
+    own_blocks : tuple of int
+        Blocks each electrode's spikes fill.
     """
-    return min(_E_STEP_BLOCK, padded_repair_count(max(n_spikes, 1)))
+    if block is None:
+        block = min(_E_STEP_BLOCK, padded_repair_count(max(*n_spikes, 1)))
+    return block, tuple(-(-n // block) for n in n_spikes)
 
 
 def _spike_batch(
@@ -2031,8 +2050,7 @@ def _spike_batch(
         Number of mark channels of the batch, at least each electrode's own:
         an electrode with fewer ends in zero (padding) channels.
     block : int, optional
-        Rows per block; by default ``_e_step_rows`` of the largest
-        electrode's spike count.
+        Rows per block; by default ``_e_step_blocks``'s.
     n_blocks : int, optional
         Blocks of the batch, at least the electrodes' own; by default their
         count rounded up to a power of two, or ``min_blocks`` if more.
@@ -2048,9 +2066,7 @@ def _spike_batch(
     n_spikes = tuple(0 if values is None else len(values[0]) for values in electrodes)
     # Rows per block and blocks per batch are powers of two, so batches of
     # similar size share compiled calls.
-    if block is None:
-        block = _e_step_rows(max(n_spikes))
-    own_blocks = tuple(-(-n // block) for n in n_spikes)
+    block, own_blocks = _e_step_blocks(n_spikes, block)
     first_block = tuple(int(f) for f in np.cumsum((0, *own_blocks[:-1])))
     total_blocks = (
         max(padded_repair_count(sum(own_blocks)), min_blocks)
@@ -3924,7 +3940,12 @@ def _count_layout(
     present = [entry for entry in electrodes if entry is not None]
     parts = [
         _count_blocks(
-            events, marks, sample_cells, n_cells, -(-len(marks) // block), block
+            events,
+            marks,
+            sample_cells,
+            n_cells,
+            _e_step_blocks([len(marks)], block)[1][0],
+            block,
         )
         for events, marks in present
     ]
@@ -4439,21 +4460,18 @@ def _e_step_shapes(
             )
     shapes = {}
     for signature, entries in spikes.items():
-        block = min(_E_STEP_BLOCK, padded_repair_count(max(n for _, n in entries)))
+        # In passes, the electrodes in the signature's blocks; with the
+        # statistics on the host, each electrode in its own.
+        block, pass_counts = _e_step_blocks([n for _, n in entries])
         run_blocks: dict[int, int] = {}
-        for run, n in entries:
-            n_blocks = -(-n // block)
+        for (run, _), n_blocks in zip(entries, pass_counts, strict=True):
             if n_blocks <= _E_STEP_PASS_BLOCKS:
                 run_blocks[run] = run_blocks.get(run, 0) + n_blocks
         largest = max(
-            (
-                -(-n // block)
-                for _, n in entries
-                if -(-n // block) <= _E_STEP_PASS_BLOCKS
-            ),
+            (n for n in pass_counts if n <= _E_STEP_PASS_BLOCKS),
             default=1,
         )
-        host_blocks = [-(-n // _E_STEP_BLOCK) for _, n in entries]
+        host_blocks = [_e_step_blocks([n])[1][0] for _, n in entries]
         shapes[signature] = _EStepShape(
             block=block,
             pass_blocks=padded_repair_count(
@@ -5106,7 +5124,7 @@ class _EMRun:
                     min_blocks=(
                         self.e_step_shapes[_batch_signature(mixture)].training_blocks
                         if on_accelerator
-                        and _e_step_rows(len(values[0])) == _E_STEP_BLOCK
+                        and _e_step_blocks([len(values[0])])[0] == _E_STEP_BLOCK
                         else 1
                     ),
                 )
@@ -5177,10 +5195,9 @@ class _EMRun:
         passes : tuple of _EStepPass
         """
         block = shape.block
+        _, own_blocks = _e_step_blocks([len(values[0]) for values in electrodes], block)
         passes = []
-        for positions, n_blocks in _pack_passes(
-            [-(-len(values[0]) // block) for values in electrodes], shape.pass_blocks
-        ):
+        for positions, n_blocks in _pack_passes(own_blocks, shape.pass_blocks):
             spikes, layout = _spike_batch(
                 [
                     values if position in positions else None
