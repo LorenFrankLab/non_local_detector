@@ -2667,7 +2667,8 @@ def _support_block_moments(
     Components that span every channel take their scatter in one pass
     about the spikes' weighted mean, as the host M-step does
     (``_weighted_full_support_moments``): one matrix product per block of
-    the responsibilities with every spike's channel-pair products, from
+    the responsibilities with every spike's channel-pair products (each
+    pair once), from
     which each component's scatter about its own mean is its second moment
     less its mass times the outer product of its mean's offset. The
     subtraction rounds each entry by about float64 epsilon times the
@@ -2735,14 +2736,17 @@ def _support_block_moments(
             )[:, None]
         )
 
+        # Each channel pair once: the second moments are symmetric.
+        row, column = np.triu_indices(n_channels)
+        pair = np.zeros((n_channels, n_channels), dtype=np.int32)
+        pair[row, column] = pair[column, row] = np.arange(len(row))
+
         def about_pivot(b: jax.Array) -> jax.Array:
             # Each spike's deviation from its electrode's pivot and the
             # products of its channel pairs, one matrix product for every
             # component.
             centered = marks[b] - pivot[block_electrode[b]][None, :]
-            products = (centered[:, :, None] * centered[:, None, :]).reshape(
-                block, n_channels * n_channels
-            )
+            products = centered[:, row] * centered[:, column]
             return jnp.matmul(
                 gamma[b].T,
                 jnp.concatenate([centered, products], axis=1),
@@ -2754,16 +2758,16 @@ def _support_block_moments(
             block_electrode,
             n_filled,
             jnp.zeros(
-                (n_electrodes, n_components, n_channels + n_channels * n_channels),
+                (n_electrodes, n_components, n_channels + len(row)),
                 dtype,
             ),
         )
         # The mean's offset from the pivot, from the deviations' sums, as the
         # host: no cancellation of the marks' own scale.
         offset = sums[..., :n_channels] / jnp.maximum(mass, tiny)[..., None]
-        about_means = sums[..., n_channels:].reshape(
-            n_electrodes, n_components, n_channels, n_channels
-        ) - mass[..., None, None] * (offset[..., :, None] * offset[..., None, :])
+        about_means = sums[..., n_channels:][..., pair] - mass[..., None, None] * (
+            offset[..., :, None] * offset[..., None, :]
+        )
         scatter = jax.vmap(
             jax.vmap(lambda values, channels: values[channels][:, channels])
         )(about_means, support_indices)
