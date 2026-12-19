@@ -48,6 +48,7 @@ from non_local_detector.models.non_local_model import NonLocalClusterlessDetecto
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from non_local_detector.time_edges import time_edges_from_centers
+from tests.conftest import FLOAT32_ROUNDING
 
 GOLDEN_DIR = Path(__file__).parent / "golden_data"
 REGENERATE_ENV_VAR = "NLD_REGENERATE_GOLDEN"
@@ -59,15 +60,10 @@ RANDOM_WALK_SEED = 33333
 SORTED_SPIKES_SEED = 54321
 NONLOCAL_SEED = 99999
 
-# Tolerances for comparison. Looser than CLAUDE.md's 1e-10 standard
-# because these tests must survive cross-Python-version CI
-# (3.10/3.11/3.12/3.13) where JAX's XLA compilation and double-where
-# patterns produce ~1e-8 differences for identical algorithms. On
-# GitHub's Apple-silicon runners (not on a local M-series Mac) one
-# clusterless posterior value differs by 1.24e-6, so ATOL is 2e-6. This
-# still catches meaningful regressions while allowing cross-platform noise.
-RTOL = 1e-6
-ATOL = 2e-6
+# Golden values are compared at FLOAT32_ROUNDING: the detectors compute in
+# float32, and cross-Python-version CI (3.10-3.13) and other platforms round
+# the same algorithms differently (on GitHub's Apple-silicon runners one
+# clusterless posterior value differs by 1.24e-6).
 
 
 @pytest.fixture
@@ -111,9 +107,8 @@ def compare_golden_arrays(
     np.testing.assert_allclose(
         actual,
         expected,
-        rtol=RTOL,
-        atol=ATOL,
         err_msg=f"{name} does not match golden data",
+        **FLOAT32_ROUNDING,
     )
 
 
