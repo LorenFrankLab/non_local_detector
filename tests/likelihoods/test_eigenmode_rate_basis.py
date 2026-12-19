@@ -11,11 +11,16 @@ import pickle
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from scipy.special import gamma
+from scipy.special import gamma, logsumexp
+from scipy.stats import multivariate_normal
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
-from non_local_detector.likelihoods import rate_map_prior, sorted_spikes_glm
+from non_local_detector.likelihoods import (
+    clusterless_mark_glm,
+    rate_map_prior,
+    sorted_spikes_glm,
+)
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     fit_clusterless_mark_glm_encoding_model,
     predict_clusterless_mark_glm_log_likelihood,
@@ -420,6 +425,50 @@ def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena
             )
         )
         assert np.all(np.isfinite(log_likelihood))
+
+
+def test_mark_glm_local_spike_terms_take_each_spike_rates_from_the_stencil(u_arena):
+    """The local pass forms each spike's component rates from its blocked
+    eigenmode stencil; they match the rates of the whole positions at once
+    (``electrode_component_log_rates``), mixed by the mark densities."""
+    environment = u_arena["environment"]
+    time, spike_times, marks = _clusterless_recording(u_arena)
+    encoding = fit_clusterless_mark_glm_encoding_model(
+        time,
+        u_arena["position"],
+        spike_times,
+        marks,
+        environment,
+        n_mark_components=2,
+        emission_knot_spacing=KNOT_SPACING,
+        disable_progress_bar=True,
+    )
+    assert isinstance(encoding["emission_design_info"], EigenmodeBasis)
+    rng = np.random.default_rng(3)
+    spikes = rng.choice(len(marks[0]), 300, replace=False)
+    spike_marks = marks[0][spikes]
+    positions = u_arena["position"][rng.choice(len(time), 300, replace=False)]
+    background = np.full(300, -3.0)
+    mixture = encoding["mark_mixtures"][0]
+    log_density = np.stack(
+        [
+            multivariate_normal(mean, np.linalg.inv(chol @ chol.T)).logpdf(spike_marks)
+            for mean, chol in zip(
+                mixture.means, mixture.precisions_cholesky, strict=True
+            )
+        ],
+        axis=1,
+    )
+    log_rates = clusterless_mark_glm.electrode_component_log_rates(
+        encoding, 0, positions
+    )
+    np.testing.assert_allclose(
+        clusterless_mark_glm.electrode_spike_log_intensities(
+            encoding, 0, spike_marks, background, positions
+        ),
+        np.logaddexp(logsumexp(log_density + log_rates, axis=1), background),
+        rtol=1e-5,
+    )
 
 
 def test_probe_mixture_defaults_to_eigenmodes_and_predicts(u_arena):

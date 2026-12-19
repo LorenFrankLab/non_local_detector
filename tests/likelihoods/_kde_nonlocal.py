@@ -12,7 +12,7 @@ import numpy as np
 from numpy.typing import ArrayLike
 
 from non_local_detector.likelihoods import clusterless_kde
-from non_local_detector.likelihoods.common import SpikeTimeOrder
+from non_local_detector.likelihoods.common import SpikeTimeOrder, spike_blocks
 
 # The tiling settings of the non-local pass, each against its default.
 TILINGS = {
@@ -90,7 +90,7 @@ def nonlocal_log_terms(
         widest_tiles,
         enc_tile_size,
     )
-    blocks, _ = clusterless_kde._spike_blocks(
+    blocks, _ = spike_blocks(
         [(0, decoding_features, np.asarray(log_background), np.arange(n_spikes))],
         n_spikes,
         [encoding_features.shape[1]],

@@ -41,6 +41,7 @@ from non_local_detector.likelihoods.common import (
     LOG_EPS,
     RATE_REFERENCE_SECONDS,
     KDEModel,
+    SpikeBlocks,
     SpikeTimeOrder,
     _log_kernel_matrix,
     as_array,
@@ -76,7 +77,9 @@ from non_local_detector.likelihoods.common import (
     select_decode_marks,
     select_spike_rows,
     select_spikes_in_rows,
+    shared_block_rows,
     snap_off_track_positions,
+    spike_blocks,
     spike_row_ids,
     validate_bandwidth,
     validate_encoding_contract,
@@ -678,11 +681,16 @@ def _encoding_supported(
 
 def _validate_execution_settings(
     block_size: Any, enc_tile_size: Any, pos_tile_size: Any, use_streaming: Any
-) -> None:
-    """Reject block and tile settings the fit and the prediction cannot use."""
-    validate_positive_int("block_size", block_size)
-    validate_positive_int("enc_tile_size", enc_tile_size, allow_none=True)
-    validate_positive_int("pos_tile_size", pos_tile_size, allow_none=True)
+) -> tuple[int, int | None, int | None]:
+    """Reject block and tile settings the fit and the prediction cannot use.
+
+    Returns the block and tile sizes as Python ints (or None).
+    """
+    sizes = (
+        validate_positive_int("block_size", block_size),
+        validate_positive_int("enc_tile_size", enc_tile_size, allow_none=True),
+        validate_positive_int("pos_tile_size", pos_tile_size, allow_none=True),
+    )
     if not isinstance(use_streaming, (bool, np.bool_)):
         msg = "use_streaming must be True or False"
         raise ValidationError(msg, got=repr(use_streaming))
@@ -694,12 +702,7 @@ def _validate_execution_settings(
             got="enc_tile_size=None",
             hint="Set enc_tile_size, for example 2048, or use_streaming=False.",
         )
-
-
-def _pad_with_last_row(array: ArrayLike, n_rows: int) -> np.ndarray:
-    """Repeat the last row on the host to reach ``n_rows`` (keeps block maxima)."""
-    array = np.asarray(array)
-    return np.concatenate([array, np.repeat(array[-1:], n_rows - len(array), axis=0)])
+    return sizes
 
 
 # Float buffers per spike that one GEMM of the batched non-local pass is
@@ -766,36 +769,13 @@ class _ElectrodeTerms(NamedTuple):
     gemm_window: jax.Array
 
 
-class _SpikeBlocks(NamedTuple):
-    """Every electrode's decoding spikes, cut into blocks of one electrode each.
-
-    Attributes
-    ----------
-    marks : jax.Array, shape (n_blocks, block_rows, n_features)
-        Zero on padded features.
-    log_background : jax.Array, shape (n_blocks, block_rows)
-    rows : jax.Array, shape (n_blocks, block_rows)
-        Local row of each spike; ``n_rows`` on padding rows, which the row
-        sums drop.
-    first_block : jax.Array of int32, shape (n_electrodes + 1,)
-        Electrode ``e``'s blocks are ``first_block[e]`` to
-        ``first_block[e + 1]``; the padding blocks after the last are never
-        reduced.
-    """
-
-    marks: jax.Array
-    log_background: jax.Array
-    rows: jax.Array
-    first_block: jax.Array
-
-
 class _LocalSpikeBlocks(NamedTuple):
-    """:class:`_SpikeBlocks` with the position and occupancy of each spike.
+    """:class:`SpikeBlocks` with the position and occupancy of each spike.
 
     Attributes
     ----------
     marks, log_background, rows, first_block : jax.Array
-        As :class:`_SpikeBlocks`.
+        As :class:`SpikeBlocks`.
     positions : jax.Array, shape (n_blocks, block_rows, n_position_dims)
         Position at each spike.
     log_occupancy : jax.Array, shape (n_blocks, block_rows)
@@ -1035,159 +1015,12 @@ def _group_sizes(
     and ``_GROUP_BLOCKS`` blocks, at most the padded block count; both group
     sizes are powers of two.
     """
-    block_rows = _block_rows(n_spikes, n_tiles, block_size, row_limit)
+    block_rows = shared_block_rows(n_spikes, n_tiles, block_size, row_limit)
     n_blocks = padded_block_count(sum(-(-n // block_rows) for n in n_spikes))
     group_blocks = power_of_two_below(
         min(_GROUP_BLOCKS, min(block_size, row_limit) // block_rows, n_blocks)
     )
     return block_rows, group_blocks, group_tiles
-
-
-def _block_rows(
-    n_spikes: Sequence[int],
-    n_tiles: Sequence[int],
-    block_size: int,
-    row_limit: int,
-) -> int:
-    """Spikes per block of a batched pass, shared by every electrode.
-
-    Each electrode's spikes are padded to whole blocks, and each padded
-    spike is reduced against all of its electrode's tiles. The rows are the
-    largest of 16, 64, 256, ... (powers of four) below
-    ``min(block_size, row_limit)``, or that cap itself, that adds at most a
-    quarter to the (spike, tile) pairs the pass reduces; the smallest of them
-    when none does. The choice depends on the chunk alone, not on the chunks
-    decoded before it.
-
-    Parameters
-    ----------
-    n_spikes : sequence of int
-        Each electrode's spike count, at least one each.
-    n_tiles : sequence of int
-        Each electrode's encoding tiles.
-    block_size : int
-        The requested spikes per block.
-    row_limit : int
-        The most rows whose buffers fit the pass's budget.
-
-    Returns
-    -------
-    rows : int
-    """
-    cap = max(1, min(block_size, row_limit))
-    sizes = [
-        size for size in (16 << 2 * k for k in range(cap.bit_length())) if size < cap
-    ]
-    pairs = sum(n * t for n, t in zip(n_spikes, n_tiles, strict=True))
-    meeting = [
-        size
-        for size in (*sizes, cap)
-        if 4
-        * sum(-(-n // size) * size * t for n, t in zip(n_spikes, n_tiles, strict=True))
-        <= 5 * pairs
-    ]
-    return max(meeting or [(sizes or [cap])[0]])
-
-
-def _spike_blocks(
-    spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
-    n_rows: int,
-    n_features: Sequence[int],
-    block_rows: int,
-    *,
-    pad_with_last: bool,
-    per_spike: Sequence[Sequence[np.ndarray]] = (),
-) -> tuple[_SpikeBlocks, tuple[np.ndarray, ...]]:
-    """Cut every electrode's spikes into blocks of ``block_rows``, on the host.
-
-    Parameters
-    ----------
-    spikes : sequence of (electrode, marks, log_background, rows)
-        Each electrode's index, marks ``(n_spikes, n_features)``, log
-        background ``(n_spikes,)`` and local rows ``(n_spikes,)``.
-    n_rows : int
-        Number of output rows; the id of padding rows.
-    n_features : sequence of int
-        Each electrode's encoding feature count, which its marks must have.
-        Marks are padded with zero features to the largest.
-    block_rows : int
-        Spikes per block.
-    pad_with_last : bool
-        Pad an electrode's last block with its last spike, rather than zeros.
-    per_spike : sequence of sequences of np.ndarray
-        Further per-spike arrays, one sequence per array and one array per
-        electrode in ``spikes``, padded like the marks.
-
-    Returns
-    -------
-    blocks : _SpikeBlocks
-        The number of blocks is padded to a power of four.
-    per_spike : tuple of np.ndarray, each shape (n_blocks, block_rows, ...)
-
-    Raises
-    ------
-    ValidationError
-        If an electrode's marks have another feature count than its encoding
-        marks.
-    """
-    for electrode, marks, _, _ in spikes:
-        if marks.shape[1] != n_features[electrode]:
-            msg = (
-                f"waveform features of electrode {electrode} do not match its encoding"
-            )
-            raise ValidationError(
-                msg,
-                expected=f"{n_features[electrode]} features per spike",
-                got=f"{marks.shape[1]} features per spike",
-            )
-    n_electrodes, width = len(n_features), max(n_features)
-
-    def pad(array: np.ndarray, n: int) -> np.ndarray:
-        return _pad_with_last_row(array, n) if pad_with_last else pad_rows(array, n)
-
-    n_blocks = [-(-marks.shape[0] // block_rows) for _, marks, _, _ in spikes]
-    n_padded = padded_block_count(sum(n_blocks))
-
-    def blocked(arrays: list[np.ndarray], fill: float) -> np.ndarray:
-        padded = np.concatenate(
-            [pad(a, n * block_rows) for a, n in zip(arrays, n_blocks, strict=True)]
-        )
-        tail = np.full(
-            ((n_padded - sum(n_blocks)) * block_rows, *padded.shape[1:]),
-            fill,
-            padded.dtype,
-        )
-        return np.concatenate([padded, tail]).reshape(
-            n_padded, block_rows, *padded.shape[1:]
-        )
-
-    marks = blocked(
-        [np.pad(m, ((0, 0), (0, width - m.shape[1]))) for _, m, _, _ in spikes], 0
-    )
-    # Rows pad with the dropped id n_rows, which keeps sorted rows sorted.
-    rows = blocked(
-        [
-            np.concatenate([r, np.full(n * block_rows - r.size, n_rows, r.dtype)])
-            for (_, _, _, r), n in zip(spikes, n_blocks, strict=True)
-        ],
-        n_rows,
-    )
-    electrodes = [e for e, _, _, _ in spikes]
-    if np.any(np.diff(electrodes) <= 0):
-        msg = "electrodes must be listed once each, in increasing order"
-        raise ValueError(msg)
-    first_block = np.searchsorted(
-        np.repeat(electrodes, n_blocks), np.arange(n_electrodes + 1)
-    )
-    return (
-        _SpikeBlocks(
-            jnp.asarray(marks),
-            jnp.asarray(blocked([b for _, _, b, _ in spikes], 0)),
-            jnp.asarray(rows),
-            jnp.asarray(first_block.astype(np.int32)),
-        ),
-        tuple(blocked(list(arrays), 0) for arrays in per_spike),
-    )
 
 
 def _fold_groups(
@@ -1255,7 +1088,7 @@ def _electrode_weight_totals(tiles: _EncodingTiles, n_electrodes: int) -> jax.Ar
 )
 def _add_log_mark_intensities(
     total: jax.Array,
-    blocks: _SpikeBlocks,
+    blocks: SpikeBlocks,
     tiles: _EncodingTiles,
     electrodes: _ElectrodeTerms,
     mean_rates: jax.Array,
@@ -1284,7 +1117,7 @@ def _add_log_mark_intensities(
     ----------
     total : jax.Array, shape (n_rows, n_bins)
         Running log likelihood; donated.
-    blocks : _SpikeBlocks
+    blocks : SpikeBlocks
         Decoding spikes, with ``first_block``; padding repeats each
         electrode's last spike, which is reduced like it and dropped.
     tiles : _EncodingTiles
@@ -1971,7 +1804,7 @@ def fit_clusterless_kde_encoding_model(
     integrate the interpolation basis over valid encoding support in seconds;
     event weights are dimensionless. Decode bins may differ from tracking samples.
     """
-    _validate_execution_settings(
+    block_size, enc_tile_size, pos_tile_size = _validate_execution_settings(
         block_size, enc_tile_size, pos_tile_size, use_streaming
     )
     position_time = as_array(position_time)
@@ -2268,7 +2101,7 @@ def predict_clusterless_kde_log_likelihood(
         ``n_rows`` is ``n_bins`` unless ``row_slice`` is given.
     """
     validate_encoding_contract(rate_units, environment, environment_grid)
-    _validate_execution_settings(
+    block_size, enc_tile_size, pos_tile_size = _validate_execution_settings(
         block_size, enc_tile_size, pos_tile_size, use_streaming
     )
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
@@ -2367,7 +2200,7 @@ def predict_clusterless_kde_log_likelihood(
                 widest_tiles,
                 enc_tile_size,
             )
-            blocks, _ = _spike_blocks(
+            blocks, _ = spike_blocks(
                 [
                     (
                         spikes.electrode,
@@ -2657,7 +2490,7 @@ def compute_local_log_likelihood(
             block_size,
             int(n_tiles.max()),
         )
-        blocks, (block_positions, block_log_occupancy) = _spike_blocks(
+        blocks, (block_positions, block_log_occupancy) = spike_blocks(
             spikes,
             n_rows,
             [np.shape(f)[1] for f in encoding_spike_waveform_features],
@@ -2672,8 +2505,8 @@ def compute_local_log_likelihood(
             log_likelihood,
             _LocalSpikeBlocks(
                 *blocks,
-                positions=jnp.asarray(block_positions),
-                log_occupancy=jnp.asarray(block_log_occupancy),
+                positions=block_positions,
+                log_occupancy=block_log_occupancy,
             ),
             tiles,
             electrodes,
@@ -2839,7 +2672,7 @@ def electrode_spike_log_intensities(
         block_rows, group_blocks, group_tiles = _local_sizes(
             [n_spikes], [int(n_tiles[0])], block_size, int(n_tiles.max())
         )
-        blocks, (block_positions, block_log_occupancy) = _spike_blocks(
+        blocks, (block_positions, block_log_occupancy) = spike_blocks(
             spikes,
             n_spikes,
             [encoding_marks.shape[1]],
@@ -2851,8 +2684,8 @@ def electrode_spike_log_intensities(
             jnp.zeros((n_spikes,)),
             _LocalSpikeBlocks(
                 *blocks,
-                positions=jnp.asarray(block_positions),
-                log_occupancy=jnp.asarray(block_log_occupancy),
+                positions=block_positions,
+                log_occupancy=block_log_occupancy,
             ),
             tiles,
             electrodes,
@@ -2885,7 +2718,7 @@ def electrode_spike_log_intensities(
         int(n_tiles.max()),
         encoding_model.get("enc_tile_size"),
     )
-    blocks, _ = _spike_blocks(
+    blocks, _ = spike_blocks(
         spikes, n_spikes, [encoding_marks.shape[1]], block_rows, pad_with_last=True
     )
     log_intensity = _add_log_mark_intensities(

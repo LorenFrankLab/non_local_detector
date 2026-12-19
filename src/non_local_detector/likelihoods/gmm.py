@@ -337,7 +337,7 @@ def compute_precision_cholesky(
 def _compute_log_det_cholesky(
     matrix_chol: Array,
     covariance_type: CovType,
-    n_features: int,
+    n_features: int | Array,
 ) -> Array:
     """
     Compute log-determinant of precision matrices from their Cholesky factors.
@@ -351,8 +351,8 @@ def _compute_log_det_cholesky(
         For 'spherical': shape (n_components,)
     covariance_type : {'full', 'tied', 'diag', 'spherical'}
         Covariance parameterization.
-    n_features : int
-        Number of features (D).
+    n_features : int or Array
+        Number of features (D), a scalar.
 
     Returns
     -------
@@ -436,6 +436,7 @@ def estimate_log_gaussian_prob(
     means: Array,
     precisions_chol: Array,
     covariance_type: CovType,
+    n_features: int | Array | None = None,
 ) -> Array:
     """
     Log Gaussian probabilities for all samples/components.
@@ -453,6 +454,13 @@ def estimate_log_gaussian_prob(
         For 'spherical': shape (n_components,)
     covariance_type : {'full', 'tied', 'diag', 'spherical'}
         Covariance parameterization of ``precisions_chol``.
+    n_features : int or Array, optional
+        The components' own feature count, a scalar, when the trailing
+        features of ``X`` and ``means`` are padding: zero, with unit,
+        uncorrelated precisions, so that they add exactly zero to every
+        Mahalanobis distance. The normalizer and the spherical
+        log-determinant count ``n_features`` features. By default every
+        feature.
 
     Returns
     -------
@@ -461,14 +469,14 @@ def estimate_log_gaussian_prob(
     if X.ndim != 2 or means.ndim != 2 or X.shape[1] != means.shape[1]:
         msg = "X and means must be 2-D with matching feature dimensions"
         raise ValueError(msg)
-    n_components, n_features = means.shape
+    n_components, width = means.shape
     # Validate every parameterization here: 'full'/'tied' would otherwise fail
     # deep inside solve_triangular with a shape message that names neither the
     # covariance type nor the expected layout.
     expected_precision_shape = {
-        "full": (n_components, n_features, n_features),
-        "tied": (n_features, n_features),
-        "diag": (n_components, n_features),
+        "full": (n_components, width, width),
+        "tied": (width, width),
+        "diag": (n_components, width),
         "spherical": (n_components,),
     }[covariance_type]
     if tuple(precisions_chol.shape) != expected_precision_shape:
@@ -521,6 +529,8 @@ def estimate_log_gaussian_prob(
             # reduction (1.2-1.5x faster than inside it).
             maha = jnp.sum(centered * centered, axis=-1) * precisions_chol**2
 
+    if n_features is None:
+        n_features = width
     log_det = _compute_log_det_cholesky(precisions_chol, covariance_type, n_features)
     return cast(Array, -0.5 * (n_features * jnp.log(2.0 * jnp.pi) + maha) + log_det)
 

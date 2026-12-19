@@ -5,8 +5,11 @@ Import the helpers explicitly, as the root ``conftest`` is imported elsewhere:
     from tests.likelihoods.conftest import parity_kwargs
 """
 
+import importlib
+import inspect
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -16,9 +19,11 @@ import pytest
 import non_local_detector.likelihoods.common as common
 import non_local_detector.likelihoods.common.reductions as reductions
 from non_local_detector.encoding_time import prepare_encoding_support
+from non_local_detector.environment import Environment
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
+    clusterless_mark_glm,
     fit_mark_references,
 )
 from non_local_detector.likelihoods.common import LOG_EPS
@@ -26,7 +31,7 @@ from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_log_intensity,
 )
-from tests.conftest import EXACT, FLOAT32_ROUNDING
+from tests.conftest import EXACT, FLOAT32_ROUNDING, tolerance
 from tests.likelihoods._sorted_spikes_helpers import make_2d_env
 
 ALGORITHMS = sorted(_SORTED_SPIKES_ALGORITHMS) + sorted(_CLUSTERLESS_ALGORITHMS)
@@ -103,6 +108,52 @@ def patch_and_retrace(monkeypatch):
     return patch
 
 
+def bound_spike_passes(monkeypatch, pass_spikes: int = 64) -> list[int]:
+    """Cut every later batched pass at ``pass_spikes`` spikes (``spike_block_passes``).
+
+    Returns a list that gains each pass's block count as the pass is built.
+    """
+    # The package exports the function under the module's name.
+    module = importlib.import_module(
+        "non_local_detector.likelihoods.common.spike_blocks"
+    )
+    build = module.spike_blocks
+    built: list[int] = []
+
+    def counted(*args, **kwargs):
+        blocks = build(*args, **kwargs)
+        built.append(blocks[0].marks.shape[0])
+        return blocks
+
+    monkeypatch.setattr(module, "PASS_SPIKES", pass_spikes)
+    monkeypatch.setattr(module, "spike_blocks", counted)
+    return built
+
+
+def assert_passes_score_as_one(
+    monkeypatch, kernel: Any, predict: Callable[[], object]
+) -> None:
+    """Assert that a call cut into passes (``bound_spike_passes``) scores as one.
+
+    ``predict()`` is called whole, then with its spikes beyond the pass size:
+    in more than one pass, of one block count, compiling ``kernel`` once, and
+    adding every spike as the whole call does, to the rounding of its dtype.
+    """
+    whole = np.asarray(predict())
+    passes_built = bound_spike_passes(monkeypatch)
+    kernel.clear_cache()
+    passes = predict()
+    # Passes of one block count, each compiled once.
+    assert len(passes_built) > 1
+    assert set(passes_built) == {passes_built[0]}
+    assert kernel._cache_size() == 1
+    # Not bitwise: the whole call is one pass of another block count, a
+    # different compiled program, whose float32 rounding depends on the CPU's
+    # code generation (one value one ulp apart on CI's CPU). A lost or
+    # double-counted spike moves a row by O(1).
+    np.testing.assert_allclose(passes, whole, **tolerance(whole.dtype == np.float64))
+
+
 @pytest.fixture(params=["sequential", _SEGMENTED_SCAN])
 def reduction_path(request, monkeypatch):
     """Run on CPU's sequential scatter and on the off-CPU segmented scan.
@@ -133,6 +184,73 @@ def use_backend(monkeypatch):
 def accelerator_backend(use_backend):
     """Report an accelerator as the default backend, wherever the test runs."""
     use_backend("gpu")
+
+
+@pytest.fixture
+def rate_maps_solved_to_optimum(monkeypatch):
+    """Solve GLM rate maps to the float32 precision limit, not to ``GLM_GRADIENT_TOL``.
+
+    A map whose gradient falls just under ``GLM_GRADIENT_TOL`` (1e-5) can
+    stop 1e-4 or more in log rate short of its optimum, and whether a step
+    lands just under or just over it is decided by float32 rounding, which
+    on a GPU depends on the matrix algorithms each process's autotuning
+    picks. Two fits of one rate-map problem that round differently are
+    therefore compared at their optima: the tolerance is set to 1e-9, below
+    what the float32 sums resolve, so the maps run to the precision limit.
+    Most stop where no float32 step lowers their objective; some keep taking
+    steps the size of float32 rounding until ``GLM_MAX_NEWTON_STEPS``.
+
+    A fit started where its gradient is 5e-6, which the default tolerance
+    accepts without a step, must reach the optimum, so the fixture fails if
+    the Newton loop no longer reads ``sorted_spikes_glm.GLM_GRADIENT_TOL``.
+    """
+    from non_local_detector.likelihoods import sorted_spikes_glm
+
+    monkeypatch.setattr(sorted_spikes_glm, "GLM_GRADIENT_TOL", 1e-9)
+    # One rate map, one spike per unit of exposure: its optimum log rate is
+    # 0, and its gradient at a log rate of 5e-6 is about 5e-6.
+    n_rows = 200
+    start = 5e-6
+    fitted = sorted_spikes_glm.fit_poisson_regressions(
+        np.ones((n_rows, 1)),
+        np.ones((1, n_rows)),
+        np.ones(n_rows),
+        initial_coefficients=np.full((1, 1), start, dtype=np.float32),
+    )
+    # Measured: 5e-6 (no step) at the default tolerance, -6.8e-9 at 1e-9.
+    assert abs(float(np.asarray(fitted)[0, 0])) < start / 10, (
+        "the GLM_GRADIENT_TOL override does not reach the Newton loop"
+    )
+
+
+def capture_variational_fits(monkeypatch):
+    """Record the arguments and result of every variational mark-mixture fit.
+
+    Returns the list each ``clusterless_mark_glm._fit_variational_mixture``
+    call appends its ``(args, kwargs, result)`` to; read a positional
+    argument by name with ``variational_fit_argument``.
+    """
+    calls = []
+    original = clusterless_mark_glm._fit_variational_mixture
+
+    def spy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append((args, kwargs, result))
+        return result
+
+    monkeypatch.setattr(clusterless_mark_glm, "_fit_variational_mixture", spy)
+    return calls
+
+
+# Read before any test patches the fit with ``capture_variational_fits``.
+_VARIATIONAL_FIT_PARAMETERS = list(
+    inspect.signature(clusterless_mark_glm._fit_variational_mixture).parameters
+)
+
+
+def variational_fit_argument(args, name: str):
+    """The positional argument ``name`` of a captured variational fit's ``args``."""
+    return args[_VARIATIONAL_FIT_PARAMETERS.index(name)]
 
 
 def assert_same_gmm_fit(actual, expected, *, rtol: float, atol: float) -> None:
@@ -246,6 +364,62 @@ def log_duration_per_spike(spike_times, edges, rows=None, time_scale=1.0):
     counts = sum(spike_counts_by_edge_comparison(times, edges) for times in spike_times)
     log_duration = counts * np.log(np.diff(edges) / time_scale)
     return log_duration if rows is None else log_duration[rows]
+
+
+def circling_run() -> tuple[Environment, np.ndarray, np.ndarray]:
+    """A 30 s run circling a 30 x 30 cm open field, sampled at 30 Hz.
+
+    Returns
+    -------
+    environment, position_time, position
+    """
+    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
+    position_time = np.arange(0, 30.0, 1 / 30)
+    position = np.column_stack(
+        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
+    )
+    return (
+        env.fit_place_grid(position, infer_track_interior=False),
+        position_time,
+        position,
+    )
+
+
+def large_int64_mark_recording(seed: int) -> tuple:
+    """``circling_run`` with int64 marks beyond int32, two electrodes (2, 3 features).
+
+    The marks are ``2**33`` plus multiples of 1024, float32's resolution
+    there, so they stay distinct as floats; uploaded as int32 they would wrap
+    (``2**33`` becomes 0).
+
+    Returns
+    -------
+    environment, position_time, position, encoding_times, encoding_marks,
+    decode_times, decode_marks
+    """
+    rng = np.random.default_rng(seed)
+    env, position_time, position = circling_run()
+
+    def large_marks(n_spikes: int, n_features: int) -> np.ndarray:
+        return 2**33 + 1024 * rng.integers(0, 2**12, (n_spikes, n_features))
+
+    encoding_times = [np.sort(rng.uniform(0, 30, n)) for n in (200, 230)]
+    encoding_marks = [
+        large_marks(len(t), d) for t, d in zip(encoding_times, (2, 3), strict=True)
+    ]
+    decode_times = [np.sort(rng.uniform(0, 2, n)) for n in (40, 60)]
+    decode_marks = [
+        large_marks(len(t), d) for t, d in zip(decode_times, (2, 3), strict=True)
+    ]
+    return (
+        env,
+        position_time,
+        position,
+        encoding_times,
+        encoding_marks,
+        decode_times,
+        decode_marks,
+    )
 
 
 @pytest.fixture(scope="module")

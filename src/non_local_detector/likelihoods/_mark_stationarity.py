@@ -11,7 +11,7 @@ position or any other covariate, so non-local activity cannot trigger it.
 from __future__ import annotations
 
 import warnings
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -55,6 +55,8 @@ _HARD_WEIGHT_TOLERANCE = 1e-6
 # Spikes per host log-density evaluation, bounding its (spikes, components)
 # float64 workspace.
 _SCORE_CHUNK = 20_000
+# Squared distance of each mark to its best component (`_best_component_distance`).
+_Distance = Callable[["ProbeMarkMixture", np.ndarray], NDArray[np.float64]]
 
 
 class TransientMarkBlock(NamedTuple):
@@ -136,6 +138,7 @@ def transient_mark_blocks(
     marks: np.ndarray,
     mixture: ProbeMarkMixture,
     block_training_seconds: np.ndarray,
+    distance: _Distance = _best_component_distance,
 ) -> list[TransientMarkBlock]:
     """Find the blocks of one electrode's training spikes whose marks do not fit the rest.
 
@@ -167,6 +170,10 @@ def transient_mark_blocks(
         The electrode's fitted mark mixture.
     block_training_seconds : np.ndarray, shape (n_blocks,)
         Training time in each block, in seconds; blocks past its end have none.
+    distance : callable, optional
+        ``_best_component_distance`` or an equivalent (the fit passes its
+        accelerator's, ``_best_component_distance_device``, where JAX's
+        default device is one).
 
     Returns
     -------
@@ -188,7 +195,7 @@ def transient_mark_blocks(
     span_scored = np.minimum(span_counts, _MAX_SCORED_PER_SCORING_SPAN)
     weight = span_counts[span[scored]] / span_scored[span[scored]]
 
-    d2 = _best_component_distance(mixture, marks[scored])
+    d2 = distance(mixture, marks[scored])
     beyond = d2 > _weighted_quantile(d2, weight, OUTLIER_QUANTILE)
 
     spans_per_block = round(BLOCK_SECONDS / _SCORING_SECONDS)
@@ -319,6 +326,7 @@ def _transient_block_lines(
     spike_times: Sequence[np.ndarray],
     spike_marks: Sequence[np.ndarray],
     mark_mixtures: Sequence[ProbeMarkMixture | None],
+    distance: _Distance = _best_component_distance,
 ) -> list[str]:
     """Describe every electrode's flagged blocks, one line each.
 
@@ -343,6 +351,8 @@ def _transient_block_lines(
         Every spike's marks per electrode.
     mark_mixtures : sequence of ProbeMarkMixture or None
         The fitted mixture per electrode, None for an electrode without one.
+    distance : callable, optional
+        As in `transient_mark_blocks`.
 
     Returns
     -------
@@ -377,6 +387,7 @@ def _transient_block_lines(
                 marks[training],
                 mixture,
                 training_seconds,
+                distance,
             )
         )
     return lines
@@ -388,6 +399,7 @@ def warn_on_transient_mark_blocks(
     spike_times: Sequence[np.ndarray],
     spike_marks: Sequence[np.ndarray],
     mark_mixtures: Sequence[ProbeMarkMixture | None],
+    distance: _Distance = _best_component_distance,
 ) -> None:
     """Warn once if any electrode's training marks have a transient span.
 
@@ -407,6 +419,8 @@ def warn_on_transient_mark_blocks(
         Every spike's marks per electrode.
     mark_mixtures : sequence of ProbeMarkMixture or None
         The fitted mixture per electrode, None for an electrode without one.
+    distance : callable, optional
+        As in `transient_mark_blocks`.
 
     Warns
     -----
@@ -416,7 +430,7 @@ def warn_on_transient_mark_blocks(
     """
     try:
         lines = _transient_block_lines(
-            support, weights, spike_times, spike_marks, mark_mixtures
+            support, weights, spike_times, spike_marks, mark_mixtures, distance
         )
     except Exception as error:
         warnings.warn(

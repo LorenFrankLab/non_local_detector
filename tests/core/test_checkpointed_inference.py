@@ -195,6 +195,8 @@ def test_replay_cache_skips_recomputation(
         result_path=tmp_path / "result",
         return_outputs=outputs,
         replay_cache_bytes=budget_chunks * chunk_size * ll.shape[1] * 4,
+        # Host memory only: by default a GPU keeps every chunk on the device.
+        device_cache_bytes=0,
         **kwargs,
     )
     # The first chunks that fit are cached; the rest are replayed.
@@ -362,10 +364,12 @@ def test_kept_likelihoods_are_reused_by_later_calls():
     # likelihood rows (one chunk) and its filtered and predicted rows (two),
     # and chunk 1 its likelihood rows (the last one); its filtered rows are
     # replayed from those, and chunks 2 and 3 are evaluated again.
+    # Host memory only: by default a GPU keeps every chunk on the device.
     calls.clear()
     first = run(
         return_outputs="acausal_posterior",
         replay_cache_bytes=4 * chunk,
+        device_cache_bytes=0,
         kept_likelihoods=kept,
     )
     assert calls == [0, 4, 8, 9, 9, 8]
@@ -377,6 +381,7 @@ def test_kept_likelihoods_are_reused_by_later_calls():
     second = run(
         return_outputs="acausal_posterior",
         replay_cache_bytes=4 * chunk,
+        device_cache_bytes=0,
         kept_likelihoods=kept,
     )
     assert calls == [8, 9, 9, 8]
@@ -418,8 +423,10 @@ def test_kept_likelihoods_do_not_skip_the_replay_check():
             callback,
             state_ind=state_ind,
             chunk_size=4,
-            # Only chunk 0's likelihood is kept.
+            # Only chunk 0's likelihood is kept, in host memory: by default
+            # a GPU keeps every chunk on the device, so none is evaluated again.
             replay_cache_bytes=4 * ll.shape[1] * 4,
+            device_cache_bytes=0,
             kept_likelihoods={},
             **kwargs,
         )
