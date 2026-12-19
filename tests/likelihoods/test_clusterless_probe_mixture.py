@@ -1305,6 +1305,34 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         )
 
 
+def test_spike_batch_pivots_are_each_electrodes_median_mark():
+    """Each electrode's pivot is its median mark, zero on its padding channels
+    and for an electrode without spikes; medians the caller computed with
+    ``_median_marks`` give the same batch."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _median_marks,
+        _spike_batch,
+    )
+
+    rng = np.random.default_rng(4)
+    electrodes = []
+    for n, n_ch in [(7, 3), (10, 4)]:
+        cells = rng.integers(5, size=(2, n))
+        shares = rng.uniform(size=(2, n))
+        electrodes.append(
+            (rng.normal(size=(n, n_ch)), *cells, *shares, rng.normal(size=n))
+        )
+    electrodes.insert(1, None)
+    spikes, _ = _spike_batch(electrodes, 4)
+    expected = np.zeros((3, 4))
+    expected[0, :3] = np.median(electrodes[0][0], axis=0)
+    expected[2] = np.median(electrodes[2][0], axis=0)
+    np.testing.assert_array_equal(np.asarray(spikes.pivot), expected.astype(np.float32))
+    medians = _median_marks([None if e is None else e[0] for e in electrodes])
+    given, _ = _spike_batch(electrodes, 4, medians)
+    np.testing.assert_array_equal(np.asarray(given.pivot), np.asarray(spikes.pivot))
+
+
 @pytest.mark.parametrize("n_spikes", [300, 9000])
 def test_device_cell_counts_match_the_host_counts(n_spikes):
     """The device E-step's float64 position-cell counts and component masses,

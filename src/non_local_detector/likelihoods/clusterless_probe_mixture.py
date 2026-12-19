@@ -1867,8 +1867,35 @@ class _BatchLayout(NamedTuple):
     n_blocks: tuple[int, ...]
 
 
+def _median_marks(marks: Sequence[np.ndarray | None]) -> list[np.ndarray | None]:
+    """Each electrode's median mark, the electrodes on a thread pool.
+
+    The centring point of the E-step's mark sums (``_SpikeBatch.pivot``):
+    the median, so a few artifact marks do not move it.
+
+    Parameters
+    ----------
+    marks : sequence of np.ndarray or None
+        Per electrode, its marks (n_spikes, n_channels), or None for an
+        electrode without spikes.
+
+    Returns
+    -------
+    medians : list of np.ndarray or None
+        Per electrode, shape (n_channels,); None where it has no spikes.
+    """
+    return _map_in_threads(
+        lambda values: (
+            None if values is None or not len(values) else np.median(values, axis=0)
+        ),
+        marks,
+    )
+
+
 def _spike_batch(
-    electrodes: Sequence[tuple[np.ndarray, ...] | None], n_channels: int
+    electrodes: Sequence[tuple[np.ndarray, ...] | None],
+    n_channels: int,
+    medians: Sequence[np.ndarray | None] | None = None,
 ) -> tuple[_SpikeBatch, _BatchLayout]:
     """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
@@ -1884,6 +1911,9 @@ def _spike_batch(
     n_channels : int
         Number of mark channels of the batch, at least each electrode's own:
         an electrode with fewer ends in zero (padding) channels.
+    medians : sequence of np.ndarray or None, optional
+        The electrodes' ``_median_marks``, for a caller that computes those
+        of several batches together; computed here by default.
 
     Returns
     -------
@@ -1911,11 +1941,14 @@ def _spike_batch(
 
     block_electrode = np.zeros(total_blocks, dtype=np.int32)
     block_electrode[: sum(n_blocks)] = np.repeat(np.arange(len(n_blocks)), n_blocks)
-    # The median, so a few artifact marks do not move the centring point.
+    if medians is None:
+        medians = _median_marks(
+            [None if values is None else values[0] for values in electrodes]
+        )
     pivot = np.zeros((len(electrodes), n_channels))
-    for row, values in zip(pivot, electrodes, strict=True):
-        if values is not None and len(values[0]):
-            row[: values[0].shape[1]] = np.median(values[0], axis=0)
+    for row, median in zip(pivot, medians, strict=True):
+        if median is not None:
+            row[: len(median)] = median
     spikes = _SpikeBatch(
         marks=blocks(0, np.float32, (n_channels,)),
         cells_left=blocks(1, np.int32),
@@ -4469,6 +4502,8 @@ class _EMRun:
             for signature, fit_indices in groups.items()
         }
         n_channels = [widest[_batch_signature(mixture)] for mixture in self.fitted]
+        # One pass over every electrode's marks, the electrodes in parallel.
+        medians = _median_marks([fit.marks_whitened for fit in initial])
         uploads = [
             _spike_batch(
                 [
@@ -4481,8 +4516,9 @@ class _EMRun:
                     )
                 ],
                 channels,
+                [median],
             )
-            for fit, channels in zip(initial, n_channels, strict=True)
+            for fit, channels, median in zip(initial, n_channels, medians, strict=True)
         ]
         self._spikes = [spikes for spikes, _ in uploads]
         self._layouts = [layout for _, layout in uploads]
