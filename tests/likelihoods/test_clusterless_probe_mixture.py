@@ -1243,6 +1243,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 n_cells,
                 _E_STEP_BLOCK,
                 8,
+                n_ch,
             )
             ll, n_unscorable, statistics = _pass_e_step(
                 pass_spikes,
@@ -1470,6 +1471,7 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
             n_cells,
             block,
             n_blocks,
+            1,
         )
         assert layout.order.shape == (n_blocks, 2 * block)
         # The scatter is told its rows are distinct: each block's must be.

@@ -3898,17 +3898,12 @@ class _CountLayout(NamedTuple):
 
 def _count_blocks(
     events: _ElectrodeEvents,
-    marks: np.ndarray,
     sample_cells: np.ndarray,
     n_cells: int,
     n_blocks: int,
     block: int,
 ) -> dict[str, np.ndarray]:
-    """One electrode's ``_CountLayout`` fields on the host, in ``n_blocks`` blocks.
-
-    ``marks`` are the spikes' whitened marks, (n_spikes, n_channels); with
-    no spikes the blocks are padding.
-    """
+    """One electrode's ``_CountLayout`` fields but the marks, on the host, in ``n_blocks`` blocks."""
     n_rows = n_blocks * block
 
     def side(sample: np.ndarray, share: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -3954,7 +3949,6 @@ def _count_blocks(
         ).astype(np.int32),
         "share_left": rows(events.left_share),
         "share_right": rows(events.right_share),
-        "marks": rows(marks),
     }
 
 
@@ -3964,6 +3958,7 @@ def _count_layout(
     n_cells: int,
     block: int,
     n_blocks: int,
+    n_channels: int,
 ) -> _CountLayout:
     """Lay out a pass's electrodes for their position-cell counts (call inside ``_float64_context()``).
 
@@ -3976,13 +3971,16 @@ def _count_layout(
     electrodes : sequence of tuple
         The pass's electrodes, in order: each one's EM spikes
         (``_ElectrodeEvents``) and their whitened marks, (n_spikes,
-        n_channels), padded to the batch's channels.
+        n_own_channels).
     sample_cells : np.ndarray, shape (n_samples,)
         Position cell of each support sample.
     n_cells : int
         Number of position cells.
     block, n_blocks : int
         Rows per block and blocks of the pass, at least the electrodes' own.
+    n_channels : int
+        Channels of the batch: an electrode with fewer ends in zero
+        channels.
 
     Returns
     -------
@@ -3992,9 +3990,15 @@ def _count_layout(
     # The last electrode's blocks run on through the empty ones.
     own_blocks[-1] += n_blocks - sum(own_blocks)
     parts = [
-        _count_blocks(events, marks, sample_cells, n_cells, count, block)
-        for (events, marks), count in zip(electrodes, own_blocks, strict=True)
+        _count_blocks(events, sample_cells, n_cells, count, block)
+        for (events, _), count in zip(electrodes, own_blocks, strict=True)
     ]
+    # The marks, the largest field, written once into the pass's array.
+    marks = np.zeros((n_blocks * block, n_channels))
+    start = 0
+    for (_, values), count in zip(electrodes, own_blocks, strict=True):
+        marks[start : start + len(values), : values.shape[1]] = values
+        start += count * block
     dtypes = {
         "order": jnp.int32,
         "weight": jnp.float64,
@@ -4002,7 +4006,6 @@ def _count_layout(
         "run_cell": jnp.int32,
         "share_left": jnp.float64,
         "share_right": jnp.float64,
-        "marks": jnp.float64,
     }
     return _CountLayout(
         **{
@@ -4010,7 +4013,8 @@ def _count_layout(
                 np.concatenate([part[name] for part in parts]), dtype=dtype
             )
             for name, dtype in dtypes.items()
-        }
+        },
+        marks=jnp.asarray(marks.reshape(n_blocks, block, n_channels)),
     )
 
 
@@ -5304,22 +5308,14 @@ class _EMRun:
             # and, rounded, of the scoring.
             counts = _count_layout(
                 [
-                    (
-                        initial[position].events,
-                        np.pad(
-                            initial[position].marks_whitened,
-                            (
-                                (0, 0),
-                                (0, n_channels - initial[position].mixture.n_channels),
-                            ),
-                        ),
-                    )
+                    (initial[position].events, initial[position].marks_whitened)
                     for position in positions
                 ],
                 self.prepared.sample_cells,
                 self.prepared.n_position_cells,
                 block,
                 n_blocks,
+                n_channels,
             )
             passes.append(_EStepPass(spikes, counts, layout, positions))
         return tuple(passes)
