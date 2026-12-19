@@ -1313,7 +1313,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             np.sum(block_ll[blocks], dtype=np.float64), float(ref_ll), rtol=1e-6
         )
 
-        np.testing.assert_allclose(pass_ll[e], float(ref_ll), rtol=1e-6)
+        np.testing.assert_allclose(pass_ll[e], float(ref_ll), **FLOAT32_ROUNDING)
 
         # The training E-step on the host: one call per electrode, on its own
         # spikes.
@@ -1362,7 +1362,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             ev, (got_l, got_r), sample_cells, n_cells
         )
         np.testing.assert_allclose(
-            cell_counts[:, :n_comp], expected_counts, rtol=1e-5, atol=1e-6
+            cell_counts[:, :n_comp], expected_counts, **FLOAT32_ROUNDING
         )
         gamma = left_share[:, None] * got_l + right_share[:, None] * got_r
         mass = gamma.sum(axis=0)
@@ -2870,7 +2870,7 @@ def test_chunk_loop_adds_the_filled_blocks_in_order(n_blocks, n_filled):
     expected = 0.0
     for b in range(n_run):
         expected = 2.0 * expected + float(values[b])
-    np.testing.assert_allclose(float(total), expected, rtol=1e-6)
+    np.testing.assert_allclose(float(total), expected, **FLOAT32_ROUNDING)
     np.testing.assert_array_equal(
         np.asarray(index), np.r_[np.arange(1, n_run + 1), np.zeros(n_blocks - n_run)]
     )
