@@ -30,7 +30,11 @@ from non_local_detector.analysis import (
 )
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import em_stops_at_max_iter, spread_over_sample_bins
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    em_stops_at_max_iter,
+    spread_over_sample_bins,
+)
 from tests.models._helpers import record_refit_weights
 
 pytestmark = [
@@ -48,6 +52,10 @@ FIELD_CENTERS = {"A": [20.0, 40.0, 60.0, 80.0], "B": [50.0, 10.0, 30.0, np.nan]}
 # exposure weight is interpolated between samples, so one beside the switch
 # would count fractionally in the masked fit but fully in the subset fit.
 SWITCH_MARGIN = 0.05
+# Decoding accuracy: mean probability of the environment the spikes came from.
+ENVIRONMENT_PROBABILITY_MIN = 0.8
+# EM refit weights fall below this somewhere, so weighting changes the fit.
+REFIT_WEIGHT_EFFECT_MAX = 0.5
 
 
 @pytest.fixture(scope="module")
@@ -193,9 +201,8 @@ def test_each_environment_matches_a_fit_on_its_samples_alone(
             np.testing.assert_allclose(
                 np.asarray(joint_model[key]),
                 np.asarray(alone_model[key]),
-                rtol=1e-5,
-                atol=0.0,
                 err_msg=f"{name}: {key}",
+                **FLOAT32_ROUNDING,
             )
 
 
@@ -289,7 +296,7 @@ def test_decoding_favors_the_environment_the_spikes_came_from(
         edges = start + np.arange(1001) / SAMPLING_FREQUENCY
         results = detector.predict(*spikes, time_edges=edges)
         probability = results.acausal_state_probabilities.sel(states=name)
-        assert float(probability.mean()) > 0.8, name
+        assert float(probability.mean()) > ENVIRONMENT_PROBABILITY_MIN, name
 
 
 @em_stops_at_max_iter
@@ -353,7 +360,7 @@ def test_em_encoding_refit_keeps_each_environment_on_its_own_samples(
     (weights,) = refit_weights
     # Weighting changes the fit (0.046 to 1 measured), so matching the
     # weighted fit below is not matching an unweighted one.
-    assert weights.min() < 0.5
+    assert weights.min() < REFIT_WEIGHT_EFFECT_MAX
 
     for name in NAMES:
         is_here = data["labels"] == name
@@ -372,7 +379,6 @@ def test_em_encoding_refit_keeps_each_environment_on_its_own_samples(
             np.testing.assert_allclose(
                 np.asarray(joint_model[key]),
                 np.asarray(alone_model[key]),
-                rtol=1e-5,
-                atol=0.0,
                 err_msg=f"{name}: {key}",
+                **FLOAT32_ROUNDING,
             )
