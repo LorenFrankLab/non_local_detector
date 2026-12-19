@@ -88,6 +88,7 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     _accelerator_turn,
     _map_in_threads,
     fit_mark_mixture,
+    local_rate_chunk_rows,
     spike_log_rates_in_chunks,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
@@ -6945,6 +6946,9 @@ def predict_clusterless_probe_mixture_log_likelihood(
                             select_spike_rows(s.times, s.selection),
                             environment,
                         ),
+                        local_rate_chunk_rows(
+                            sum(s.n_spikes for s in electrode_spikes)
+                        ),
                     )
                     for s in electrode_spikes
                 ]
@@ -7145,6 +7149,7 @@ def electrode_spike_log_intensities(
                             n_rows,
                         ),
                         np.asarray(positions),
+                        local_rate_chunk_rows(n_spikes),
                     )
                 ]
             ),

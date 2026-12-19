@@ -92,6 +92,7 @@ from non_local_detector.likelihoods.common import (
     log_bin_duration_evidence,
     own_rows,
     pad_rows,
+    padded_block_count,
     padded_sample_count,
     prepare_decode_rows,
     require_position,
@@ -1484,14 +1485,35 @@ def _local_log_rates(
     )
 
 
-# Spikes whose component log rates are computed at once for the local
-# likelihood: every chunk is padded to it, so one compiled shape serves every
-# electrode and decoded chunk of rows.
+# Most spikes whose component log rates are computed at once for the local
+# likelihood (``local_rate_chunk_rows``).
 _LOCAL_RATE_CHUNK = 16384
 
 
+def local_rate_chunk_rows(n_spikes: int) -> int:
+    """Rows of every rate chunk of a local predict call with ``n_spikes`` spikes.
+
+    ``_LOCAL_RATE_CHUNK`` once the call's spikes fill a chunk, so every
+    electrode and large chunk of decoded rows shares one compiled shape;
+    below it, the power of four (at least 16) covering the call's spikes, so
+    a call over a few rows computes few padding rows, in one of six shapes.
+
+    Parameters
+    ----------
+    n_spikes : int
+        Spikes of every electrode in the call.
+
+    Returns
+    -------
+    chunk_rows : int
+    """
+    return min(_LOCAL_RATE_CHUNK, padded_block_count(max(n_spikes, 16)))
+
+
 def spike_log_rates_in_chunks(
-    log_rates: Callable[[np.ndarray, int], jax.Array], positions: np.ndarray
+    log_rates: Callable[[np.ndarray, int], jax.Array],
+    positions: np.ndarray,
+    chunk_rows: int,
 ) -> np.ndarray:
     """Each spike's component log rates, computed in chunks of one shape.
 
@@ -1502,19 +1524,21 @@ def spike_log_rates_in_chunks(
         positions, padded to ``n_rows`` rows (``_local_log_rates``).
     positions : np.ndarray, shape (n_spikes, n_position_dims)
         Each spike's position.
+    chunk_rows : int
+        Rows of every chunk (``local_rate_chunk_rows``).
 
     Returns
     -------
     log_rates : np.ndarray, shape (n_spikes, n_components)
     """
     chunks = [
-        log_rates(positions[start : start + _LOCAL_RATE_CHUNK], _LOCAL_RATE_CHUNK)
-        for start in range(0, max(len(positions), 1), _LOCAL_RATE_CHUNK)
+        log_rates(positions[start : start + chunk_rows], chunk_rows)
+        for start in range(0, max(len(positions), 1), chunk_rows)
     ]
     # Read back once every chunk is dispatched, so the device computes while
     # the host evaluates the next chunk's basis. The last chunk loses its
     # padding rows before the copy, so the result holds the spikes' rows alone.
-    n_last = len(positions) - _LOCAL_RATE_CHUNK * (len(chunks) - 1)
+    n_last = len(positions) - chunk_rows * (len(chunks) - 1)
     return np.concatenate(
         [np.asarray(chunk) for chunk in chunks[:-1]] + [np.asarray(chunks[-1])[:n_last]]
     )
@@ -2037,6 +2061,9 @@ def predict_clusterless_mark_glm_log_likelihood(
         if is_local:
             # Each spike's component log rates at its position, from the
             # electrode's rate maps.
+            chunk_rows = local_rate_chunk_rows(
+                sum(s.n_spikes for s in electrode_spikes)
+            )
             spike_log_rates = [
                 spike_log_rates_in_chunks(
                     electrode_log_rates(s.electrode),
@@ -2046,6 +2073,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                         select_spike_rows(s.times, s.selection),
                         environment,
                     ),
+                    chunk_rows,
                 )
                 for s in electrode_spikes
             ]
@@ -2254,6 +2282,7 @@ def electrode_spike_log_intensities(
                             n_rows,
                         ),
                         np.asarray(positions),
+                        local_rate_chunk_rows(n_spikes),
                     )
                 ],
             ),
