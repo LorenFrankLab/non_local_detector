@@ -85,11 +85,14 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
     DEFAULT_MARK_FIT_MAX_SPIKES,
     MarkMixture,
+    ScaledRates,
     SpikeRateTerms,
     _accelerator_turn,
     _map_in_threads,
     block_log_rates,
     fit_mark_mixture,
+    mixed_log_intensity,
+    scaled_rates,
     spike_rate_design,
     stacked_rate_terms,
 )
@@ -6425,7 +6428,7 @@ def _add_probe_intensities(
     blocks: SpikeBlocks,
     peak_channels: jax.Array | None,
     mixtures: _StackedProbeMixtures,
-    log_rates: jax.Array,
+    rates: ScaledRates,
     *,
     indices_are_sorted: bool,
     all_full_support: bool,
@@ -6435,8 +6438,8 @@ def _add_probe_intensities(
 
     One compiled pass over every electrode's spike blocks, each with its
     electrode's mixture and bin rates. The intensity is the matrix product
-    of densities and rates, each scaled by its largest component (see
-    ``clusterless_mark_glm._add_mark_intensities``); with candidate tables,
+    of densities and rates, each scaled by its largest component
+    (``clusterless_mark_glm.mixed_log_intensity``); with candidate tables,
     over each spike's candidates.
 
     Parameters
@@ -6449,8 +6452,8 @@ def _add_probe_intensities(
         Each spike's peak contact; None without candidate tables.
     mixtures : _StackedProbeMixtures
         Every electrode's mixture.
-    log_rates : jax.Array, shape (n_electrodes, n_bins, n_components)
-        Bin log rates in Hz; ``-inf`` for padded components.
+    rates : ScaledRates
+        Every electrode's scaled bin rates.
     indices_are_sorted : bool
         Whether every block's rows are nondecreasing.
     all_full_support, tail_df
@@ -6460,8 +6463,6 @@ def _add_probe_intensities(
     -------
     log_likelihood : jax.Array, shape (n_rows, n_bins)
     """
-    log_rate_scale = jnp.max(log_rates, axis=2)
-    scaled_rates = jnp.swapaxes(jnp.exp(log_rates - log_rate_scale[..., None]), 1, 2)
 
     def block_terms(block: jax.Array, electrode: jax.Array) -> jax.Array:
         log_density, candidates = _block_log_density(
@@ -6472,23 +6473,12 @@ def _add_probe_intensities(
             all_full_support=all_full_support,
             tail_df=tail_df,
         )
-        log_scale = jnp.max(log_density, axis=1)
-        log_scale = jnp.where(jnp.isfinite(log_scale), log_scale, 0.0)
-        densities = jnp.exp(log_density - log_scale[:, None])
-        if candidates is None:
-            mixed = jnp.matmul(
-                densities,
-                scaled_rates[electrode],
-                precision=jax.lax.Precision.HIGHEST,
-            )
-        else:
-            mixed = jnp.einsum(
-                "bj,bjn->bn",
-                densities,
-                scaled_rates[electrode][candidates],
-                precision=jax.lax.Precision.HIGHEST,
-            )
-        return jnp.log(mixed) + log_scale[:, None] + log_rate_scale[electrode][None]
+        electrode_rates = rates.rates[electrode]
+        return mixed_log_intensity(
+            log_density,
+            electrode_rates if candidates is None else electrode_rates[candidates],
+            rates.log_scale[electrode],
+        )
 
     return fold_spike_blocks(
         log_likelihood, blocks, block_terms, indices_are_sorted=indices_are_sorted
@@ -6624,16 +6614,21 @@ def _add_probe_spike_terms(
         )
     if not is_local:
         # Padded components get -inf log rates, whose scaled rates are zero.
-        log_rates = jax.device_put(
-            np.stack(
-                [
-                    np.pad(
-                        np.asarray(model.log_rates, dtype=np.float32),
-                        ((0, 0), (0, len(model.is_component) - model.n_components)),
-                        constant_values=-np.inf,
-                    )
-                    for model in (model or fitted[0] for model in models)
-                ]
+        rates = scaled_rates(
+            jax.device_put(
+                np.stack(
+                    [
+                        np.pad(
+                            np.asarray(model.log_rates, dtype=np.float32),
+                            (
+                                (0, 0),
+                                (0, len(model.is_component) - model.n_components),
+                            ),
+                            constant_values=-np.inf,
+                        )
+                        for model in (model or fitted[0] for model in models)
+                    ]
+                )
             )
         )
     for tail_df in dict.fromkeys(model.mixture.tail_df for model in fitted):
@@ -6710,7 +6705,7 @@ def _add_probe_spike_terms(
                     blocks,
                     peak_channels,
                     mixtures,
-                    log_rates,
+                    rates,
                     indices_are_sorted=indices_are_sorted,
                     all_full_support=all_full_support,
                     tail_df=tail_df,

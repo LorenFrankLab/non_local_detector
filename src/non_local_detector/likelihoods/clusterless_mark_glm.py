@@ -1525,6 +1525,81 @@ def spike_rate_design(
     return (np.asarray(design),)
 
 
+class ScaledRates(NamedTuple):
+    """Every electrode's bin rates, each bin's scaled by its largest component.
+
+    Attributes
+    ----------
+    rates : jax.Array, shape (n_electrodes, n_components, n_bins)
+        ``exp(log lambda_k(x) - b(x))``, at most 1; zero for padded
+        components.
+    log_scale : jax.Array, shape (n_electrodes, n_bins)
+        ``b(x) = max_k log lambda_k(x)``.
+    """
+
+    rates: jax.Array
+    log_scale: jax.Array
+
+
+@jax.jit
+def scaled_rates(log_rates: jax.Array) -> ScaledRates:
+    """Scale every electrode's bin rates by each bin's largest (``ScaledRates``).
+
+    Parameters
+    ----------
+    log_rates : jax.Array, shape (n_electrodes, n_bins, n_components)
+        ``log lambda_k(x)`` in Hz; ``-inf`` for padded components.
+
+    Returns
+    -------
+    ScaledRates
+    """
+    log_scale = jnp.max(log_rates, axis=2)
+    return ScaledRates(
+        jnp.swapaxes(jnp.exp(log_rates - log_scale[..., None]), 1, 2), log_scale
+    )
+
+
+def mixed_log_intensity(
+    log_density: jax.Array, rates: jax.Array, log_rate_scale: jax.Array
+) -> jax.Array:
+    """``log sum_k N_k(m) lambda_k(x)`` of each spike at every bin, traced.
+
+    A matrix product: with ``a(m) = max_k log N_k(m)`` and ``b(x) = max_k log
+    lambda_k(x)``, the intensity is ``exp(a + b) * (exp(log N - a) @ exp(log
+    lambda - b))``. Each factor is at most 1; a component whose density
+    factor underflows contributes less than ``exp(-87)`` of the largest
+    density times the largest rate ratio, which is bounded by the rate floor.
+    A spike whose density is ``-inf`` under every component (a mark beyond
+    float32's range) gets a zero scale and a ``-inf`` intensity.
+
+    Parameters
+    ----------
+    log_density : jax.Array, shape (block_rows, n_components)
+        Each spike's log density under each component (or candidate).
+    rates : jax.Array
+        The electrode's scaled rates (``ScaledRates.rates``), shape
+        (n_components, n_bins), or each spike's candidates', shape
+        (block_rows, n_components, n_bins).
+    log_rate_scale : jax.Array, shape (n_bins,)
+        The electrode's ``ScaledRates.log_scale``.
+
+    Returns
+    -------
+    log_intensity : jax.Array, shape (block_rows, n_bins)
+    """
+    log_scale = jnp.max(log_density, axis=1)
+    log_scale = jnp.where(jnp.isfinite(log_scale), log_scale, 0.0)
+    densities = jnp.exp(log_density - log_scale[:, None])
+    if rates.ndim == 2:
+        mixed = jnp.matmul(densities, rates, precision=jax.lax.Precision.HIGHEST)
+    else:
+        mixed = jnp.einsum(
+            "bj,bjn->bn", densities, rates, precision=jax.lax.Precision.HIGHEST
+        )
+    return jnp.log(mixed) + log_scale[:, None] + log_rate_scale[None]
+
+
 class SpikeRateTerms(NamedTuple):
     """Every electrode's rate-map coefficients, stacked for the rates at its spikes.
 
@@ -1744,19 +1819,14 @@ def _add_mark_intensities(
     log_likelihood: jax.Array,
     blocks: SpikeBlocks,
     mixtures: _StackedMixtures,
-    log_rates: jax.Array,
+    rates: ScaledRates,
     *,
     indices_are_sorted: bool,
 ) -> jax.Array:
     """Add every electrode's non-local log intensities to their rows.
 
     One compiled pass over every electrode's spike blocks, each with its
-    electrode's mixture and rates. The intensity ``sum_k N_k(m) lambda_k(x)``
-    is a matrix product: with ``a(m) = max_k log N_k(m)`` and ``b(x) = max_k
-    log lambda_k(x)``, it is ``exp(a + b) * (exp(log N - a) @ exp(log lambda
-    - b))``. Each factor is at most 1; a component whose density factor
-    underflows contributes less than ``exp(-87)`` of the largest density
-    times the largest rate ratio, which is bounded by the rate floor.
+    electrode's mixture and rates (``mixed_log_intensity``).
 
     Parameters
     ----------
@@ -1767,8 +1837,8 @@ def _add_mark_intensities(
         features.
     mixtures : _StackedMixtures
         Every electrode's mark mixture.
-    log_rates : jax.Array, shape (n_electrodes, n_bins, n_components)
-        ``log lambda_k(x)`` in Hz; ``-inf`` for padded components.
+    rates : ScaledRates
+        Every electrode's scaled bin rates.
     indices_are_sorted : bool
         Whether every block's rows are nondecreasing.
 
@@ -1776,8 +1846,6 @@ def _add_mark_intensities(
     -------
     log_likelihood : jax.Array, shape (n_rows, n_bins)
     """
-    log_rate_scale = jnp.max(log_rates, axis=2)
-    scaled_rates = jnp.swapaxes(jnp.exp(log_rates - log_rate_scale[..., None]), 1, 2)
 
     def block_terms(block: jax.Array, electrode: jax.Array) -> jax.Array:
         log_density = _masked_log_density(
@@ -1787,16 +1855,11 @@ def _add_mark_intensities(
             mixtures.is_component[electrode],
             mixtures.n_features[electrode],
         )
-        # A mark beyond float32's range has -inf density under every component;
-        # a zero scale then gives a -inf intensity, which leaves the background.
-        log_scale = jnp.max(log_density, axis=1)
-        log_scale = jnp.where(jnp.isfinite(log_scale), log_scale, 0.0)
-        mixed = jnp.matmul(
-            jnp.exp(log_density - log_scale[:, None]),
-            scaled_rates[electrode],
-            precision=jax.lax.Precision.HIGHEST,
+        # A mark beyond float32's range has a -inf intensity, which leaves
+        # the background.
+        return mixed_log_intensity(
+            log_density, rates.rates[electrode], rates.log_scale[electrode]
         )
-        return jnp.log(mixed) + log_scale[:, None] + log_rate_scale[electrode][None]
 
     return fold_spike_blocks(
         log_likelihood, blocks, block_terms, indices_are_sorted=indices_are_sorted
@@ -2142,7 +2205,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                     indices_are_sorted=indices_are_sorted,
                 )
             return log_likelihood
-        log_rates = _stacked_log_rates(electrode_models)
+        rates = scaled_rates(_stacked_log_rates(electrode_models))
         for blocks, _ in _mark_block_passes(
             spikes,
             log_likelihood.shape[0],
@@ -2154,7 +2217,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                 log_likelihood,
                 blocks,
                 mixtures,
-                log_rates,
+                rates,
                 indices_are_sorted=indices_are_sorted,
             )
         return log_likelihood
@@ -2342,10 +2405,10 @@ def electrode_spike_log_intensities(
                 indices_are_sorted=True,
             )
         return np.asarray(log_intensity)
-    log_rates = _stacked_log_rates([model])
-    log_intensity = jnp.zeros((n_spikes, log_rates.shape[1]))
+    rates = scaled_rates(_stacked_log_rates([model]))
+    log_intensity = jnp.zeros((n_spikes, rates.log_scale.shape[1]))
     for blocks, _ in _mark_block_passes(spikes, n_spikes, [marks.shape[1]], block_size):
         log_intensity = _add_mark_intensities(
-            log_intensity, blocks, mixtures, log_rates, indices_are_sorted=True
+            log_intensity, blocks, mixtures, rates, indices_are_sorted=True
         )
     return np.asarray(log_intensity)
