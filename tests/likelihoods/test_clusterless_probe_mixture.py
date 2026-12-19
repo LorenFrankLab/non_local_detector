@@ -2892,14 +2892,19 @@ def test_wide_full_support_scatter_takes_two_passes(monkeypatch):
 
 def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     """The full-support one-pass scatter cancels digits for a component far
-    from the spikes' weighted mean relative to its own spread: about
-    ``eps * |mu_k - pivot|**2`` per spike's weight, as the host M-step's
-    one-pass moments (``_weighted_full_support_moments``), which it equals
-    to that scale. Here a tight component (SD 1e-3, 10 spikes) lies 1e3
-    from the other 1,990, so its scatter keeps only a few digits, yet within
-    1e-12 of its second moment about the pivot, and the component near the
-    pivot keeps its own scatter to 1e-12."""
+    from the spikes' weighted mean ``p`` relative to its own spread: each
+    entry rounds by about ``eps (1 + |mu_k - p|^2 / sigma_k^2)`` times the
+    component's scatter about its own mean (``sigma_k^2``: that scatter's
+    trace over its mass), as the host M-step's one-pass moments
+    (``_weighted_full_support_moments``), which it equals to that scale.
+    Here a tight component (SD 1e-3, 10 spikes) lies 1e3 from the other
+    1,990, so the bound is about 1e12 times its scatter's epsilon, yet still
+    a small fraction of the scatter itself: its entries must be within 64
+    times the bound, which a zero scatter is not. The component near the
+    pivot keeps its own scatter to 1e-12. Two padding components make the
+    batch narrow enough for the one pass."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _one_pass_scatter_fits,
         _weighted_full_support_moments,
     )
 
@@ -2920,30 +2925,36 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     right_share = np.zeros(n_spikes)
     gamma = left_share[:, None] * resp
 
+    assert _one_pass_scatter_fits(n_ch, 4)
     mass, _first, scatter = _support_sums_from_responsibilities(
-        marks, left_share, right_share, resp, resp, mixture, n_components=2, block=256
+        marks, left_share, right_share, resp, resp, mixture, n_components=4, block=256
     )
 
-    _, _, scatter_ref, about_pivot, about_mean = _two_pass_reference(
+    _, first_ref, scatter_ref, _, about_mean = _two_pass_reference(
         marks, gamma, mixture, n_ch
     )
-    # The far component's second moment about the pivot exceeds its scatter
-    # about its own mean by about 1e12.
-    assert about_pivot[1] > 1e11 * about_mean[1]
+    pivot = first_ref.sum(axis=0) / mass.sum()
+    offset = first_ref / mass[:n_comp, None] - pivot
+    spread = about_mean / mass[:n_comp]
+    bound = (
+        64
+        * np.finfo(np.float64).eps
+        * (1.0 + np.sum(offset**2, axis=1) / spread)
+        * about_mean
+    )
+    # The far component's bound is about 1e12 times its scatter's epsilon,
+    # but under a tenth of its largest entry: a zero scatter fails it.
+    assert bound[1] > 1e11 * np.finfo(np.float64).eps * about_mean[1]
+    assert bound[1] < 0.1 * np.abs(scatter_ref[1]).max()
     for k in range(n_comp):
-        np.testing.assert_allclose(
-            scatter[k], scatter_ref[k], rtol=0, atol=1e-12 * about_pivot[k]
-        )
+        np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
     np.testing.assert_allclose(
         scatter[0], scatter_ref[0], rtol=0, atol=1e-12 * about_mean[0]
     )
-    _, host_covariances = _weighted_full_support_moments(marks, gamma, mass)
+    _, host_covariances = _weighted_full_support_moments(marks, gamma, mass[:n_comp])
     for k in range(n_comp):
         np.testing.assert_allclose(
-            scatter[k],
-            mass[k] * host_covariances[k],
-            rtol=0,
-            atol=1e-12 * about_pivot[k],
+            scatter[k], mass[k] * host_covariances[k], rtol=0, atol=bound[k]
         )
 
 
