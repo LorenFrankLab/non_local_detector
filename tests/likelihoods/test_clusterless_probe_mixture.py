@@ -4642,8 +4642,8 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     electrode's own are not scored, so the fit is the one with each
     electrode's own block count, exactly. With the statistics on the
     device, the electrodes of a batch go in one pass of their filled blocks
-    rounded up to a power of two, at most the runs' shared size, so the
-    calls compile once per batch and pass size: here twice, as one
+    rounded up to a power of two, so the calls compile once per batch and
+    pass size: here twice, as one
     inner-validation run has no training spikes of the second electrode
     and fits the first only, in a pass of 8 blocks. The fit is the one with
     each electrode in a pass of its own, exactly."""
@@ -4669,11 +4669,6 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
         assert e_step._cache_size() == 2
         # Both electrodes' blocks, at most 16, in one pass of 16; the first
         # electrode's alone in one of 8.
-        assert {
-            shape.pass_blocks
-            for em_run in em_runs
-            for shape in em_run.e_step_shapes.values()
-        } == {16}
         passes = [p for em_run in em_runs for b in em_run._passes for p in b]
         assert {(len(p.positions), *p.spikes.marks.shape[:2]) for p in passes} == {
             (1, 8, 64),
