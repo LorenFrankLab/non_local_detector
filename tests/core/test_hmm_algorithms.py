@@ -42,7 +42,19 @@ from tests._transition_statistics import (
     filter_and_smooth_covariate,
     predicted_rows,
 )
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, approx, precision_mode
+
+# The filter's last row after 20 decisive steps (likelihood ratio e^1e6).
+CONVERGED_POSTERIOR_MIN = 0.99
+# Each smoothed row's largest probability when the evidence ratio is e^100.
+CONFIDENT_POSTERIOR_MIN = 0.95
+# Fraction of a sticky (0.99) Viterbi path left in its initial state under
+# weak evidence.
+STICKY_PATH_MIN_FRACTION = 0.7
+# Float32 and float64 Viterbi paths may differ in this fraction of bins (or
+# this many, for short paths): a near-tie can flip one short run.
+VITERBI_TIE_FRACTION = 1e-4
+VITERBI_TIE_BINS = 8
 
 
 class TestFilter:
@@ -64,7 +76,9 @@ class TestFilter:
 
         # Measured error 4e-8 (float32); a carry one row stale differs by ~1e-1.
         np.testing.assert_allclose(
-            predicted_next, np.asarray(filtered[-1]) @ np.asarray(trans), atol=1e-6
+            predicted_next,
+            np.asarray(filtered[-1]) @ np.asarray(trans),
+            **FLOAT32_ROUNDING,
         )
         assert np.ndim(log_marginal) == 0
 
@@ -81,7 +95,7 @@ class TestFilter:
 
         # Assert
         # After many steps, should be almost entirely in state 0
-        assert filtered[-1, 0] > 0.99, (
+        assert filtered[-1, 0] > CONVERGED_POSTERIOR_MIN, (
             f"Expected convergence to state 0, got {filtered[-1]}"
         )
 
@@ -97,12 +111,12 @@ class TestFilter:
 
         # Assert
         # At t=0: filtered[0] = condition_on(init, ll[0]) = condition_on([1,0], [0,0]) = [1, 0]
-        assert jnp.allclose(filtered[0], jnp.array([1.0, 0.0]), atol=1e-5)
+        assert jnp.allclose(filtered[0], jnp.array([1.0, 0.0]), **FLOAT32_ROUNDING)
         # After transition: predicted[1] = [1,0] @ trans = [0.5, 0.5]
         # At t=1: filtered[1] = condition_on([0.5, 0.5], [0,0]) = [0.5, 0.5]
-        assert jnp.allclose(filtered[1], jnp.array([0.5, 0.5]), atol=1e-5)
+        assert jnp.allclose(filtered[1], jnp.array([0.5, 0.5]), **FLOAT32_ROUNDING)
         # Should stay at [0.5, 0.5] after that
-        assert jnp.allclose(filtered[-1], jnp.array([0.5, 0.5]), atol=1e-5)
+        assert jnp.allclose(filtered[-1], jnp.array([0.5, 0.5]), **FLOAT32_ROUNDING)
 
     def test_filter_initial_conditions_matter(self):
         """Different initial conditions should produce different results."""
@@ -137,7 +151,7 @@ class TestFilter:
         # Assert
         assert filtered.shape == (5, n_states)
         assert jnp.all(jnp.isfinite(filtered))
-        np.testing.assert_allclose(filtered.sum(axis=-1), 1.0, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(filtered.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
     def test_filter_handles_sparse_transition_matrix(self):
         """Should handle transition matrices with many zeros."""
@@ -153,16 +167,16 @@ class TestFilter:
         # Assert
         # Should cycle through states
         # t=0: filtered[0] = condition_on(init=[1,0,0], ll) = [1, 0, 0]
-        assert jnp.allclose(filtered[0], jnp.array([1.0, 0.0, 0.0]), atol=1e-5)
+        assert jnp.allclose(filtered[0], jnp.array([1.0, 0.0, 0.0]), **FLOAT32_ROUNDING)
         # After trans: predicted[1] = [1,0,0] @ trans = [0, 1, 0]
         # t=1: filtered[1] = condition_on([0,1,0], ll) = [0, 1, 0]
-        assert jnp.allclose(filtered[1], jnp.array([0.0, 1.0, 0.0]), atol=1e-5)
+        assert jnp.allclose(filtered[1], jnp.array([0.0, 1.0, 0.0]), **FLOAT32_ROUNDING)
         # After trans: predicted[2] = [0,1,0] @ trans = [0, 0, 1]
         # t=2: filtered[2] = condition_on([0,0,1], ll) = [0, 0, 1]
-        assert jnp.allclose(filtered[2], jnp.array([0.0, 0.0, 1.0]), atol=1e-5)
+        assert jnp.allclose(filtered[2], jnp.array([0.0, 0.0, 1.0]), **FLOAT32_ROUNDING)
         # After trans: predicted[3] = [0,0,1] @ trans = [1, 0, 0]
         # t=3: filtered[3] = condition_on([1,0,0], ll) = [1, 0, 0] (cycle complete)
-        assert jnp.allclose(filtered[3], jnp.array([1.0, 0.0, 0.0]), atol=1e-5)
+        assert jnp.allclose(filtered[3], jnp.array([1.0, 0.0, 0.0]), **FLOAT32_ROUNDING)
 
     def test_filter_with_all_zero_likelihood_handles_gracefully(self):
         """Should handle case where all likelihoods are very small."""
@@ -177,7 +191,7 @@ class TestFilter:
 
         # Assert
         assert jnp.all(jnp.isfinite(filtered))
-        np.testing.assert_allclose(filtered.sum(axis=-1), 1.0, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(filtered.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
     def test_filter_single_timestep(self):
         """Should work with single timestep."""
@@ -191,7 +205,7 @@ class TestFilter:
 
         # Assert
         assert filtered.shape == (1, 2)
-        assert jnp.allclose(filtered[0].sum(), 1.0)
+        assert jnp.allclose(filtered[0].sum(), 1.0, **FLOAT32_ROUNDING)
 
 
 class TestSmoother:
@@ -219,7 +233,7 @@ class TestSmoother:
         # Measured error 0 (float32) and 1e-16 (float64); pulling the final
         # row back through the transition changes it by ~1e-1.
         assert smoothed.shape == filtered.shape
-        np.testing.assert_allclose(smoothed[-1], filtered[-1], rtol=0, atol=1e-6)
+        np.testing.assert_allclose(smoothed[-1], filtered[-1], **FLOAT32_ROUNDING)
 
     def test_smoother_with_deterministic_observations(self):
         """With very informative observations, should be very certain."""
@@ -236,7 +250,9 @@ class TestSmoother:
         # Should be very certain at each timestep
         for t in range(10):
             max_prob = smoothed[t].max()
-            assert max_prob > 0.95, f"Expected high certainty at t={t}, got {max_prob}"
+            assert max_prob > CONFIDENT_POSTERIOR_MIN, (
+                f"Expected high certainty at t={t}, got {max_prob}"
+            )
 
     @pytest.mark.parametrize("n_states", [2, 5, 10])
     def test_smoother_scales_to_many_states(self, n_states):
@@ -255,7 +271,7 @@ class TestSmoother:
         # Assert
         assert smoothed.shape == (5, n_states)
         assert jnp.all(jnp.isfinite(smoothed))
-        np.testing.assert_allclose(smoothed.sum(axis=-1), 1.0, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(smoothed.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
     def test_smoother_backward_pass_incorporates_future_info(self):
         """Smoothed estimates at t should be affected by observations at t+k."""
@@ -327,7 +343,7 @@ def test_smoother_slice_under_jit_matches_the_whole_pass(covariate):
         )
 
     np.testing.assert_allclose(
-        smooth_slice(predicted[n_slice]), whole[:n_slice], rtol=0, atol=1e-6
+        smooth_slice(predicted[n_slice]), whole[:n_slice], **FLOAT32_ROUNDING
     )
     wrong_row = np.abs(smooth_slice(predicted[n_slice - 1]) - whole[:n_slice])
     assert wrong_row.max() > 5e-3
@@ -416,7 +432,7 @@ class TestSmootherRatioRange:
         np.testing.assert_array_equal(scaled_smoothed, smoothed)
         # Scaling by a power of two is exact.
         np.testing.assert_array_equal(scaled_pairs, pairs)
-        np.testing.assert_allclose(np.sum(pairs, axis=(1, 2)), 1.0, atol=1e-6)
+        np.testing.assert_allclose(np.sum(pairs, axis=(1, 2)), 1.0, **FLOAT32_ROUNDING)
 
     # The rerun scans every row again, so it also has to be right past the
     # scan's unrolled trips: a whole number of them, and leftover rows.
@@ -468,19 +484,21 @@ class TestSmootherRatioRange:
 
         smoothed, pairs = with_pairs(self.initial)
         assert np.all(np.isfinite(scaled))
-        np.testing.assert_allclose(scaled, expected, rtol=1e-6, atol=0)
+        np.testing.assert_allclose(scaled, expected, **FLOAT32_RELATIVE)
         for run in (with_pairs, with_predictions):
             unscaled_smoothed, unscaled_pairs = run(self.initial)
             scaled_smoothed, scaled_pairs = run(self.initial * self.big)
 
             assert np.all(np.isfinite(scaled_pairs))
-            np.testing.assert_allclose(unscaled_smoothed, smoothed, rtol=1e-6, atol=0)
-            np.testing.assert_allclose(unscaled_pairs, pairs, rtol=1e-6, atol=0)
-            np.testing.assert_allclose(scaled_smoothed, smoothed, rtol=1e-6, atol=0)
+            np.testing.assert_allclose(unscaled_smoothed, smoothed, **FLOAT32_RELATIVE)
+            np.testing.assert_allclose(unscaled_pairs, pairs, **FLOAT32_RELATIVE)
+            np.testing.assert_allclose(scaled_smoothed, smoothed, **FLOAT32_RELATIVE)
             # The pairs share the smoothed row's normalizer, so the scale of
             # ``initial`` cancels in every row, the last included.
-            np.testing.assert_allclose(scaled_pairs, pairs, rtol=1e-6, atol=0)
-            np.testing.assert_allclose(scaled_pairs.sum(axis=(1, 2)), 1.0, atol=1e-6)
+            np.testing.assert_allclose(scaled_pairs, pairs, **FLOAT32_RELATIVE)
+            np.testing.assert_allclose(
+                scaled_pairs.sum(axis=(1, 2)), 1.0, **FLOAT32_ROUNDING
+            )
 
     @pytest.mark.parametrize("blocks", [False, True], ids=["dense", "structured"])
     @pytest.mark.parametrize("n_rows", [3, 8 * unroll + 5], ids=lambda n: f"{n}-rows")
@@ -558,7 +576,7 @@ class TestViterbi:
 
         # Assert
         expected = jnp.array([0, 0, 1, 1, 0])
-        assert jnp.allclose(states, expected)
+        np.testing.assert_array_equal(states, expected)
 
     def test_viterbi_prefers_smooth_sequences_with_sticky_transitions(self):
         """With sticky transitions, should prefer staying in same state."""
@@ -574,7 +592,7 @@ class TestViterbi:
 
         # Assert
         # Should mostly stay in state 0 due to sticky transitions
-        assert jnp.mean(states == 0) > 0.7
+        assert jnp.mean(states == 0) > STICKY_PATH_MIN_FRACTION
 
     def test_viterbi_with_single_timestep(self):
         """A single step picks the argmax of log initial + log likelihood."""
@@ -667,10 +685,10 @@ class TestConditionOnDegenerateLikelihoods:
 
         # Assert
         assert jnp.all(new_probs >= 0)
-        assert jnp.allclose(new_probs.sum(), 1.0, atol=1e-7)
+        assert jnp.allclose(new_probs.sum(), 1.0, **FLOAT32_ROUNDING)
         # The -inf state must receive zero posterior mass.
         assert float(new_probs[0]) == 0.0
-        assert float(new_probs[1]) == pytest.approx(1.0, abs=1e-7)
+        assert float(new_probs[1]) == approx(1.0, FLOAT32_ROUNDING)
         assert jnp.isfinite(log_norm)
 
 
@@ -711,14 +729,14 @@ class TestFilterDegenerateTimestepWarning:
         )
 
         # The posterior at the degenerate step equals the predicted distribution.
-        assert jnp.allclose(filtered[1], predicted[1], atol=1e-7)
-        assert jnp.allclose(filtered[1].sum(), 1.0, atol=1e-7)
+        assert jnp.allclose(filtered[1], predicted[1], **FLOAT32_ROUNDING)
+        assert jnp.allclose(filtered[1].sum(), 1.0, **FLOAT32_ROUNDING)
 
         # The first and third timesteps complete normally.
         assert jnp.all(jnp.isfinite(filtered[0]))
         assert jnp.all(jnp.isfinite(filtered[2]))
-        assert jnp.allclose(filtered[0].sum(), 1.0, atol=1e-6)
-        assert jnp.allclose(filtered[2].sum(), 1.0, atol=1e-6)
+        assert jnp.allclose(filtered[0].sum(), 1.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(filtered[2].sum(), 1.0, **FLOAT32_ROUNDING)
 
     def test_filter_well_behaved_input_emits_no_warning(self, caplog):
         """A finite-everywhere filter run should not emit the degenerate warning."""
@@ -901,8 +919,8 @@ class TestFilterJitComposable:
         (_, (filtered_ref, _)) = filter(init, trans, log_likes)
 
         # Assert: identical result to the un-jitted call.
-        assert jnp.allclose(filtered_jit, filtered_ref, atol=1e-6)
-        assert jnp.allclose(filtered_jit.sum(axis=-1), 1.0, atol=1e-6)
+        assert jnp.allclose(filtered_jit, filtered_ref, **FLOAT32_ROUNDING)
+        assert jnp.allclose(filtered_jit.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
     def test_filter_covariate_dependent_composes_under_jit(self):
         import jax
@@ -924,8 +942,8 @@ class TestFilterJitComposable:
             init, d_tm, c_tm, state_ind, ll
         )
 
-        assert jnp.allclose(filtered_jit, filtered_ref, atol=1e-6)
-        assert jnp.allclose(filtered_jit.sum(axis=-1), 1.0, atol=1e-6)
+        assert jnp.allclose(filtered_jit, filtered_ref, **FLOAT32_ROUNDING)
+        assert jnp.allclose(filtered_jit.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
 
 class TestDegenerateMarginalLikelihoodPropagation:
@@ -952,7 +970,7 @@ class TestDegenerateMarginalLikelihoodPropagation:
         assert jnp.isneginf(marginal)
         # The smoother output is finite and normalized everywhere.
         assert jnp.all(jnp.isfinite(smoothed))
-        assert jnp.allclose(smoothed.sum(axis=-1), 1.0, atol=1e-6)
+        assert jnp.allclose(smoothed.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
 
 class TestViterbiDegenerateTimestepWarning:
@@ -1407,7 +1425,10 @@ def _assert_matches_float64(path32, path64, decoding, max_deficit):
     )
     n_differ = np.count_nonzero(path32 != path64)
     assert deficit <= max_deficit, (deficit, n_differ)
-    assert n_differ <= max(1e-4 * len(path64), 8), (deficit, n_differ)
+    assert n_differ <= max(VITERBI_TIE_FRACTION * len(path64), VITERBI_TIE_BINS), (
+        deficit,
+        n_differ,
+    )
 
 
 class TestViterbiFloat32Precision:
@@ -1781,9 +1802,9 @@ class TestSingleStateHMM:
 
         (marginal, _), (filtered, _) = filter(initial, transition, log_likelihoods)
 
-        np.testing.assert_allclose(np.asarray(filtered), 1.0, atol=1e-6)
+        np.testing.assert_allclose(np.asarray(filtered), 1.0, **FLOAT32_ROUNDING)
         np.testing.assert_allclose(
-            float(marginal), float(log_likelihoods.sum()), atol=1e-5
+            float(marginal), float(log_likelihoods.sum()), **FLOAT32_ROUNDING
         )
 
 
@@ -1836,7 +1857,10 @@ def test_covariate_smoother_keeps_a_declared_state_without_bins():
             # extra state changes the shape of the products and, on some
             # CPUs, how their terms are rounded.
             np.testing.assert_allclose(
-                probabilities[:, :2], getattr(without, name), rtol=1e-6, err_msg=name
+                probabilities[:, :2],
+                getattr(without, name),
+                **FLOAT32_ROUNDING,
+                err_msg=name,
             )
         else:
             np.testing.assert_array_equal(
@@ -1846,5 +1870,5 @@ def test_covariate_smoother_keeps_a_declared_state_without_bins():
     np.testing.assert_allclose(
         declared.transition_responses[:, :2, :2],
         without.transition_responses,
-        rtol=1e-6,
+        **FLOAT32_ROUNDING,
     )

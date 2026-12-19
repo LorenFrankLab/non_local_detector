@@ -8,6 +8,7 @@ encoding weights.
 import numpy as np
 import pytest
 
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -45,7 +46,7 @@ def test_final_block_padding_is_inert():
     unpadded = nonlocal_log_terms(*inputs, block_size=10)
     padded = nonlocal_log_terms(*inputs, block_size=16)
     assert padded.shape == (10, inputs[3].shape[0])
-    np.testing.assert_allclose(unpadded, padded, rtol=1e-6, atol=1e-7)
+    np.testing.assert_allclose(unpadded, padded, **FLOAT32_ROUNDING)
 
 
 def test_multi_block_matches_single_block():
@@ -59,7 +60,7 @@ def test_multi_block_matches_single_block():
     multi = nonlocal_log_terms(*inputs, block_size=4)
     assert single.shape == (10, inputs[3].shape[0])
     assert multi.shape == (10, inputs[3].shape[0])
-    np.testing.assert_allclose(single, multi, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(single, multi, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("tiling", TILINGS.values(), ids=TILINGS.keys())
@@ -126,6 +127,4 @@ def test_encoding_weights_consistent_across_paths(n_features, tiling):
         )
     )
     assert np.all(np.isfinite(out))
-    assert np.allclose(out, ref, rtol=1e-4, atol=1e-4), (
-        f"max|diff|={np.abs(out - ref).max():.3e}"
-    )
+    np.testing.assert_allclose(out, ref, **FLOAT32_ROUNDING)

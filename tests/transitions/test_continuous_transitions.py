@@ -20,7 +20,18 @@ from non_local_detector.exceptions import (
     NotFittedError,
     ValidationError,
 )
-from tests.conftest import assert_stochastic_matrix, set_place_grid
+from tests.conftest import (
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    assert_stochastic_matrix,
+    set_place_grid,
+)
+
+# Sampling error of a variance estimated from 10,000 random-walk steps.
+VARIANCE_RECOVERY_RTOL = 0.1
+# Transition mass from the last bin of one edge to the first bin of the next,
+# 2 cm apart across the junction with movement_var=4.
+JUNCTION_CROSSING_MIN = 0.1
 
 
 def test_random_walk_row_stochastic_and_spread_var(simple_1d_environment):
@@ -34,8 +45,8 @@ def test_random_walk_row_stochastic_and_spread_var(simple_1d_environment):
     ).make_state_transition(envs)
 
     assert rw_tight.shape == (env.place_bin_centers_.shape[0],) * 2
-    assert_stochastic_matrix(rw_tight, atol=1e-7)
-    assert_stochastic_matrix(rw_wide, atol=1e-7)
+    assert_stochastic_matrix(rw_tight, **FLOAT64_ROUNDING)
+    assert_stochastic_matrix(rw_wide, **FLOAT64_ROUNDING)
 
     # Off-diagonal mass increases with larger variance
     offdiag_tight = (1.0 - np.diag(rw_tight)).mean()
@@ -298,7 +309,7 @@ def test_euclidean_random_walk_matches_scipy_row_by_row(
     if exact:
         np.testing.assert_array_equal(actual, expected)
     else:
-        np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=0.0)
+        np.testing.assert_allclose(actual, expected, **FLOAT64_ROUNDING)
 
 
 def test_euclidean_random_walk_accepts_flat_1d_centers():
@@ -330,7 +341,7 @@ def test_random_walk_on_one_bin_grid_is_identity():
     transition = RandomWalk().make_state_transition([env])
 
     assert transition.shape == (1, 1)
-    np.testing.assert_allclose(transition, [[1.0]], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(transition, [[1.0]], **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize(("movement_mean", "movement_var"), [(0.0, 6.0), (1.5, 0.5)])
@@ -404,9 +415,9 @@ def test_identity_transition_is_identity_masked(simple_1d_environment):
     envs = (env,)
     tm = Identity(environment_name=env.environment_name).make_state_transition(envs)
     assert tm.shape == (env.place_bin_centers_.shape[0],) * 2
-    assert_stochastic_matrix(tm, atol=1e-7)
-    assert np.allclose(np.diag(tm), 1.0)
-    assert np.allclose(tm - np.diag(np.diag(tm)), 0.0)
+    assert_stochastic_matrix(tm, **FLOAT64_ROUNDING)
+    assert np.allclose(np.diag(tm), 1.0, **FLOAT64_ROUNDING)
+    assert np.allclose(tm - np.diag(np.diag(tm)), 0.0, **FLOAT64_ROUNDING)
 
 
 def test_uniform_transition_within_env(simple_1d_environment):
@@ -415,9 +426,9 @@ def test_uniform_transition_within_env(simple_1d_environment):
     tm = Uniform(environment_name=env.environment_name).make_state_transition(envs)
     n = env.place_bin_centers_.shape[0]
     assert tm.shape == (n, n)
-    assert_stochastic_matrix(tm, atol=1e-7)
+    assert_stochastic_matrix(tm, **FLOAT64_ROUNDING)
     # Each row is uniform
-    assert np.allclose(tm, np.ones((n, n)) / n)
+    assert np.allclose(tm, np.ones((n, n)) / n, **FLOAT64_ROUNDING)
 
 
 def test_uniform_transition_between_envs(simple_1d_environment):
@@ -436,9 +447,13 @@ def test_uniform_transition_between_envs(simple_1d_environment):
         env2.place_bin_centers_.shape[0],
     )
     # Rectangular (env1 bins x env2 bins), so check row sums directly.
-    np.testing.assert_allclose(tm.sum(axis=1), 1.0, rtol=1e-5, atol=1e-7)
+    np.testing.assert_allclose(tm.sum(axis=1), 1.0, **FLOAT64_ROUNDING)
     # Rows uniform over destination bins
-    assert np.allclose(np.unique(tm, axis=1), np.ones((tm.shape[0], 1)) / tm.shape[1])
+    assert np.allclose(
+        np.unique(tm, axis=1),
+        np.ones((tm.shape[0], 1)) / tm.shape[1],
+        **FLOAT64_ROUNDING,
+    )
 
 
 def test_empirical_movement_row_stochastic_and_locality(simple_1d_environment):
@@ -451,7 +466,7 @@ def test_empirical_movement_row_stochastic_and_locality(simple_1d_environment):
         environment_name=env.environment_name, speedup=1, is_time_reversed=False
     ).make_state_transition(envs, TransitionContext(position=pos))
     assert tm.shape == (env.place_bin_centers_.shape[0],) * 2
-    assert_stochastic_matrix(tm, atol=1e-6)
+    assert_stochastic_matrix(tm, **FLOAT64_ROUNDING)
     # Empirical movement should favor near-diagonal transitions on average
     nearer = np.mean(np.diag(tm))
     farther = np.mean(tm[:, 0] + tm[:, -1])
@@ -667,7 +682,7 @@ def test_empirical_movement_bins_positions_as_the_environment_does(layout):
     expected = np.zeros((n_bins, n_bins))
     np.add.at(expected, (bins[:-1], bins[1:]), 1)
     expected /= np.maximum(expected.sum(axis=1, keepdims=True), 1)
-    np.testing.assert_allclose(transition, expected, rtol=1e-12)
+    np.testing.assert_allclose(transition, expected, **FLOAT64_ROUNDING)
     assert not transition[~interior].any()
     assert not transition[:, ~interior].any()
 
@@ -722,7 +737,7 @@ def test_context_construction_routes_give_identical_empirical_movement():
 def test_discrete_transition_is_ones():
     tm = Discrete().make_state_transition()
     assert tm.shape == (1, 1)
-    assert np.isclose(tm[0, 0], 1.0)
+    assert np.isclose(tm[0, 0], 1.0, **FLOAT64_ROUNDING)
 
 
 def test_random_walk_inward_no_trackgraphDD_raises(simple_1d_environment):
@@ -874,7 +889,7 @@ def test_normalize_row_probability_leaves_zero_rows_zero():
     result = _normalize_row_probability(x)
 
     np.testing.assert_array_equal(result[1], 0.0)
-    np.testing.assert_allclose(result[[0, 2]].sum(axis=1), 1.0)
+    np.testing.assert_allclose(result[[0, 2]].sum(axis=1), 1.0, **FLOAT64_ROUNDING)
 
 
 def test_estimate_movement_var_1d_position():
@@ -887,7 +902,9 @@ def test_estimate_movement_var_1d_position():
     var = estimate_movement_var(position)
 
     # Assert: the sample variance of the one-step displacements
-    np.testing.assert_allclose(var, np.var(np.diff(position), ddof=1))
+    np.testing.assert_allclose(
+        var, np.var(np.diff(position), ddof=1), **FLOAT64_ROUNDING
+    )
 
 
 def test_estimate_movement_var_2d_position():
@@ -904,7 +921,9 @@ def test_estimate_movement_var_2d_position():
 
     # Assert: the sample covariance of the one-step displacements
     assert var.shape == (2, 2)
-    np.testing.assert_allclose(var, np.cov(np.diff(position, axis=0).T))
+    np.testing.assert_allclose(
+        var, np.cov(np.diff(position, axis=0).T), **FLOAT64_ROUNDING
+    )
 
 
 def test_estimate_movement_var_with_nans():
@@ -919,7 +938,7 @@ def test_estimate_movement_var_with_nans():
     var = estimate_movement_var(position)
 
     # Assert
-    np.testing.assert_allclose(var, 0.0, atol=1e-12)
+    np.testing.assert_allclose(var, 0.0, **FLOAT64_ROUNDING)
 
 
 def test_estimate_movement_var_skips_steps_across_missing_samples():
@@ -939,7 +958,7 @@ def test_estimate_movement_var_skips_steps_across_missing_samples():
     var = estimate_movement_var(position)
 
     # Assert
-    np.testing.assert_allclose(var, 0.0, atol=1e-12)
+    np.testing.assert_allclose(var, 0.0, **FLOAT64_ROUNDING)
 
 
 def test_estimate_movement_var_constant_position():
@@ -951,7 +970,7 @@ def test_estimate_movement_var_constant_position():
     var = estimate_movement_var(position)
 
     # Assert
-    assert np.allclose(var, 0.0, atol=1e-10)
+    assert np.allclose(var, 0.0, **FLOAT64_ROUNDING)
 
 
 def test_estimate_movement_var_recovers_known_variance():
@@ -966,7 +985,7 @@ def test_estimate_movement_var_recovers_known_variance():
     estimated_var = estimate_movement_var(position)
 
     # Assert: should recover true variance within 10%
-    assert abs(estimated_var - true_var) / true_var < 0.1, (
+    assert abs(estimated_var - true_var) / true_var < VARIANCE_RECOVERY_RTOL, (
         f"Estimated variance {estimated_var:.4f} differs from true "
         f"variance {true_var:.4f} by more than 10%"
     )
@@ -1012,6 +1031,7 @@ def test_random_walk_crosses_junction_by_track_distance():
     np.testing.assert_allclose(
         env.place_bin_centers_.ravel(),
         [1.0, 3.0, 5.0, 7.0, 9.0, 15.0, 21.0, 23.0, 25.0, 27.0, 29.0],
+        **FLOAT64_ROUNDING,
     )
     is_interior = env.is_track_interior_.ravel()
     np.testing.assert_array_equal(np.flatnonzero(~is_interior), [5])
@@ -1036,11 +1056,11 @@ def test_random_walk_crosses_junction_by_track_distance():
     ).make_state_transition((straight,))
 
     assert trans.shape == (11, 11)
-    np.testing.assert_allclose(trans[is_interior].sum(axis=1), 1.0)
+    np.testing.assert_allclose(trans[is_interior].sum(axis=1), 1.0, **FLOAT64_ROUNDING)
     np.testing.assert_array_equal(trans[5], 0.0)
     np.testing.assert_array_equal(trans[:, 5], 0.0)
     np.testing.assert_allclose(
-        trans[np.ix_(is_interior, is_interior)], straight_trans, rtol=1e-6, atol=0
+        trans[np.ix_(is_interior, is_interior)], straight_trans, **FLOAT64_RELATIVE
     )
     # Last bin of edge 0 -> first bin of edge 1.
-    assert trans[4, 6] > 0.1
+    assert trans[4, 6] > JUNCTION_CROSSING_MIN

@@ -7,6 +7,7 @@ from non_local_detector.core import (
     chunked_filter_smoother,
     chunked_filter_smoother_covariate_dependent,
 )
+from tests.conftest import FLOAT32_ROUNDING
 
 BINS_PER_STATE = (1, 1, 64, 64)
 N_STATES, N_BINS, N_TIME = len(BINS_PER_STATE), sum(BINS_PER_STATE), 203
@@ -92,9 +93,7 @@ def test_predictive_state_probabilities_match_float64_product(
     assert actual.shape == (N_TIME, N_STATES)
     assert actual.dtype == np.float32
     # Float32 sums of n_state_bins products of probabilities.
-    np.testing.assert_allclose(
-        actual, expected, rtol=0, atol=8 * np.finfo(np.float32).eps * np.sqrt(N_BINS)
-    )
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("n_chunks", [1, 3])

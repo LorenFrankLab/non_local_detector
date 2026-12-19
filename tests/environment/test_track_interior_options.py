@@ -13,6 +13,7 @@ import numpy as np
 import pytest
 
 from non_local_detector.environment import Environment
+from tests.conftest import FLOAT64_ROUNDING, approx
 
 POSITION_RANGE = ((0.0, 5.0), (0.0, 5.0))
 
@@ -97,6 +98,6 @@ def test_2d_grid_covers_an_extent_that_is_not_a_multiple_of_the_bin_size():
     assert environment.place_bin_centers_.shape == (20, 2)
     x_edges, y_edges = environment.edges_
     assert x_edges.shape == (6,)
-    assert x_edges[0] == pytest.approx(1.0 - 10.0 / 3.0, rel=1e-14)
-    assert x_edges[-1] == pytest.approx(11.0 + 10.0 / 3.0, rel=1e-14)
+    assert x_edges[0] == approx(1.0 - 10.0 / 3.0, FLOAT64_ROUNDING)
+    assert x_edges[-1] == approx(11.0 + 10.0 / 3.0, FLOAT64_ROUNDING)
     np.testing.assert_array_equal(y_edges, [-3.0, 0.0, 3.0, 6.0, 9.0])

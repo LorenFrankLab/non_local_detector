@@ -35,7 +35,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     rate_map_design,
 )
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
 
 DT = 0.1
 BASELINE = 0.5
@@ -45,6 +45,15 @@ FIELD_CENTER = np.array([15.0, 30.0])
 MIRROR = np.array([25.0, 30.0])
 # Spline columns about twice this wide span the 8 cm wall.
 KNOT_SPACING = 10.0
+# Factor within which a fitted map keeps the true rate across the wall (the
+# smoothing basis approximates the field; measured 0.66 Hz against 0.62).
+WALL_LEAK_RATIO = 1.3
+# Range of the fitted field peak, a statistical recovery of the true 30.5 Hz.
+PEAK_RATE_RANGE_HZ = (20.0, 45.0)
+# Smallest coefficient change showing the smoothness prior reaches the fit:
+# sorted-spike GLM, then mark GLM.
+SORTED_PRIOR_EFFECT_MIN = 1e-3
+MARK_PRIOR_EFFECT_MIN = 1e-2
 
 
 def _field_rate(position):
@@ -129,10 +138,10 @@ def test_eigenmode_rate_map_does_not_leak_across_a_wall(u_arena):
     eigen_mirror = _rate_at(environment, eigen_rates, MIRROR)
     eigen_peak = _rate_at(environment, eigen_rates, FIELD_CENTER)
 
-    assert abs(np.log(eigen_mirror / true_mirror)) < np.log(1.3)
+    assert abs(np.log(eigen_mirror / true_mirror)) < np.log(WALL_LEAK_RATIO)
     assert spline_mirror > 2.0 * true_mirror
     # The field itself is still recovered (true peak 30.5 Hz).
-    assert 20.0 < eigen_peak < 45.0
+    assert PEAK_RATE_RANGE_HZ[0] < eigen_peak < PEAK_RATE_RANGE_HZ[1]
 
 
 def test_default_mode_count_matches_the_spline_columns(u_arena):
@@ -155,7 +164,7 @@ def test_design_is_intercept_plus_modes_at_bin_centers(u_arena):
     basis, _, _ = _fit(u_arena, "eigenmodes")
     centers = np.asarray(_interior_centers(u_arena["environment"]))
     design = np.asarray(make_spline_predict_matrix(basis, centers))
-    np.testing.assert_allclose(design, basis.modes, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(design, basis.modes, **FLOAT32_ROUNDING)
     np.testing.assert_array_equal(basis.modes[:, 0], 1.0)
     # The other columns are non-constant: none is a multiple of the intercept.
     assert np.all(np.ptp(basis.modes[:, 1:], axis=0) > 0)
@@ -187,9 +196,9 @@ def test_design_interpolates_only_between_connected_bins(u_arena):
         )
     )
     np.testing.assert_allclose(
-        design[0], 0.5 * (row_of(left) + row_of(right_neighbor)), atol=1e-6
+        design[0], 0.5 * (row_of(left) + row_of(right_neighbor)), **FLOAT32_ROUNDING
     )
-    np.testing.assert_allclose(design[1], row_of(wall_side), atol=1e-6)
+    np.testing.assert_allclose(design[1], row_of(wall_side), **FLOAT32_ROUNDING)
     assert np.all(np.isnan(design[2]))
 
 
@@ -237,7 +246,7 @@ def test_design_is_interpn_on_safe_stencils_and_the_nearest_row_elsewhere(u_aren
     assert 0 < safe.sum() < len(positions)
     expected = np.where(safe[:, np.newaxis], interpolated, nearest)
     np.testing.assert_allclose(
-        basis.design_matrix(positions), expected, rtol=1e-14, atol=1e-15
+        basis.design_matrix(positions), expected, **FLOAT64_ROUNDING
     )
     # Any linear function of the basis, such as rate maps, can be evaluated
     # at the grid bins and combined with the same stencil.
@@ -247,8 +256,7 @@ def test_design_is_interpn_on_safe_stencils_and_the_nearest_row_elsewhere(u_aren
             basis.grid_values() @ np.asarray(coefficients).T, indices, weights
         ),
         expected @ np.asarray(coefficients).T,
-        rtol=1e-12,
-        atol=1e-12,
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -393,7 +401,9 @@ def test_mark_glm_defaults_to_eigenmodes_and_keeps_the_field_on_its_side(u_arena
     rates = np.exp(np.asarray(encoding["log_rate_maps"][0])).sum(axis=1)
     centers = np.asarray(_interior_centers(environment))
     mirror = rates[np.argmin(np.linalg.norm(centers - MIRROR, axis=1))]
-    assert abs(np.log(mirror / float(_field_rate(MIRROR[np.newaxis])[0]))) < np.log(1.3)
+    assert abs(np.log(mirror / float(_field_rate(MIRROR[np.newaxis])[0]))) < np.log(
+        WALL_LEAK_RATIO
+    )
 
     edges = time_edges_from_centers(time[:2000])
     for is_local in (False, True):
@@ -532,9 +542,7 @@ def test_eigenmode_smoothness_penalty_is_the_dense_prior_on_the_modes(
 
     assert diagonal.shape == (basis.modes.shape[1],)
     assert diagonal[0] == 0.0
-    np.testing.assert_allclose(
-        dense, np.diag(diagonal[1:]), rtol=0, atol=1e-10 * float(np.max(diagonal))
-    )
+    np.testing.assert_allclose(dense, np.diag(diagonal[1:]), **FLOAT64_ROUNDING)
 
 
 def test_eigenmode_smoothness_penalty_leaves_the_intercept_free(u_arena):
@@ -576,7 +584,10 @@ def test_smoothness_prior_reaches_eigenmode_fit(u_arena):
         np.asarray(prepared.emission_predict_matrix)
     ) * np.eye(len(expected) - 1)
     np.testing.assert_array_equal(prepared.penalty_matrix, expected)
-    assert np.max(np.abs(np.asarray(coef) - np.asarray(coef_ridge))) > 1e-3
+    assert (
+        np.max(np.abs(np.asarray(coef) - np.asarray(coef_ridge)))
+        > SORTED_PRIOR_EFFECT_MIN
+    )
 
 
 def test_mark_glm_smoothness_prior_on_default_eigenmodes(u_arena):
@@ -602,4 +613,4 @@ def test_mark_glm_smoothness_prior_on_default_eigenmodes(u_arena):
     assert np.all(np.isfinite(smooth["log_rate_maps"][0]))
     ridge_coef = np.asarray(ridge["rate_coefficients"][0])
     smooth_coef = np.asarray(smooth["rate_coefficients"][0])
-    assert np.max(np.abs(smooth_coef - ridge_coef)) > 1e-2
+    assert np.max(np.abs(smooth_coef - ridge_coef)) > MARK_PRIOR_EFFECT_MIN

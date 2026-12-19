@@ -16,6 +16,7 @@ from tests._transition_statistics import (
     filter_and_smooth,
     filter_and_smooth_covariate,
 )
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, tolerance
 
 
 def problem(covariate=False, n_time=13):
@@ -90,10 +91,10 @@ def test_dense_reference_and_global_callbacks(tmp_path, covariate, chunk_size):
         reference[1:],
         strict=True,
     ):
-        np.testing.assert_allclose(dataset[name].values, values, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(dataset[name].values, values, **FLOAT32_ROUNDING)
     np.testing.assert_array_equal(dataset.log_likelihood, ll)
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, reference[0], rtol=1e-5, atol=1e-6
+        result.marginal_log_likelihood, reference[0], **FLOAT32_ROUNDING
     )
     np.testing.assert_array_equal(dataset.time_bin_start, edges[:-1])
     np.testing.assert_array_equal(dataset.time_bin_end, edges[1:])
@@ -138,13 +139,12 @@ def test_transition_statistics_match_dense_posterior_estimates(covariate, chunk_
         **kwargs,
     )
     np.testing.assert_allclose(
-        result.transition_statistics, expected, rtol=1e-5, atol=1e-6
+        result.transition_statistics, expected, **FLOAT32_ROUNDING
     )
     np.testing.assert_allclose(
         result.dataset.acausal_state_probabilities[:, 0],
         acausal[:, state_ind == 0].sum(1),
-        rtol=1e-5,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -203,17 +203,16 @@ def test_replay_cache_skips_recomputation(
     assert result.diagnostics["likelihood_evaluations"] == len(calls)
     assert len(replays) == (4 if keep_likelihood else 4 - cached)
     np.testing.assert_allclose(
-        result.dataset.acausal_posterior, reference[3], rtol=1e-5, atol=1e-6
+        result.dataset.acausal_posterior, reference[3], **FLOAT32_ROUNDING
     )
     # The predicted rows, cached or replayed, are the filter's.
     np.testing.assert_allclose(
-        result.dataset.predictive_posterior, reference[2], rtol=1e-5, atol=1e-6
+        result.dataset.predictive_posterior, reference[2], **FLOAT32_ROUNDING
     )
     np.testing.assert_allclose(
         result.dataset.predictive_state_probabilities[:, 0],
         reference[2][:, state_ind == 0].sum(1),
-        rtol=1e-5,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
     if keep_likelihood:
         np.testing.assert_array_equal(result.dataset.log_likelihood, ll)
@@ -449,7 +448,7 @@ def test_compact_selected_rows_keep_whole_recording_context(tmp_path, covariate)
             [np.asarray(values)[:, state_ind == i].sum(1) for i in range(2)]
         )
         np.testing.assert_allclose(
-            result.dataset[name], expected[selected], rtol=1e-5, atol=1e-6
+            result.dataset[name], expected[selected], **FLOAT32_ROUNDING
         )
     np.testing.assert_array_equal(result.dataset.source_row, selected)
     assert result.dataset.sizes["time"] == len(selected)
@@ -487,12 +486,14 @@ def test_original_degenerate_and_missing_semantics(tmp_path, kind, caplog):
         **kwargs,
     )
     np.testing.assert_allclose(
-        result.dataset.causal_posterior, causal, rtol=1e-5, atol=1e-6, equal_nan=True
+        result.dataset.causal_posterior, causal, **FLOAT32_ROUNDING, equal_nan=True
     )
     np.testing.assert_allclose(
-        result.dataset.acausal_posterior, acausal, rtol=1e-5, atol=1e-6, equal_nan=True
+        result.dataset.acausal_posterior, acausal, **FLOAT32_ROUNDING, equal_nan=True
     )
-    np.testing.assert_allclose(result.marginal_log_likelihood, evidence, equal_nan=True)
+    np.testing.assert_allclose(
+        result.marginal_log_likelihood, evidence, **FLOAT32_ROUNDING, equal_nan=True
+    )
     np.testing.assert_array_equal(result.dataset.is_missing, missing)
     if kind == "impossible":
         assert result.diagnostics["n_degenerate"] == 1
@@ -579,7 +580,7 @@ def test_transition_statistics_follow_degenerate_row_semantics(kind):
         **kwargs,
     )
     np.testing.assert_allclose(
-        result.transition_statistics, expected, rtol=1e-5, atol=1e-6, equal_nan=True
+        result.transition_statistics, expected, **FLOAT32_ROUNDING, equal_nan=True
     )
 
 
@@ -666,7 +667,7 @@ def test_operator_forward_backward_protocol(tmp_path):
         transition_statistics="counts",
     )
     np.testing.assert_allclose(
-        result.dataset.acausal_posterior, reference[3], rtol=1e-5, atol=1e-6
+        result.dataset.acausal_posterior, reference[3], **FLOAT32_ROUNDING
     )
     dense = checkpointed_forward_backward(
         edges,
@@ -678,7 +679,7 @@ def test_operator_forward_backward_protocol(tmp_path):
         **kwargs,
     )
     np.testing.assert_allclose(
-        result.transition_statistics, dense.transition_statistics, rtol=1e-5
+        result.transition_statistics, dense.transition_statistics, **FLOAT32_ROUNDING
     )
 
 
@@ -918,10 +919,10 @@ def test_float64_matches_the_original_dense_precision_path(tmp_path, x64):
     # Separately compiled programs round float64 differently on some x86 CI
     # runners (up to 1 ulp, 5.4e-16 relative), so compare at float64 rounding.
     np.testing.assert_allclose(
-        result.dataset.acausal_posterior, acausal, rtol=1e-14, atol=1e-15
+        result.dataset.acausal_posterior, acausal, **FLOAT64_ROUNDING
     )
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, evidence, rtol=1e-14, atol=1e-15
+        result.marginal_log_likelihood, evidence, **FLOAT64_ROUNDING
     )
 
 
@@ -986,10 +987,10 @@ def test_boundary_events_and_global_final_edge_keep_native_ownership(tmp_path):
         result.dataset.log_likelihood, values.astype(np.float32)
     )
     np.testing.assert_allclose(
-        result.dataset.acausal_posterior, acausal, rtol=1e-5, atol=1e-6
+        result.dataset.acausal_posterior, acausal, **FLOAT32_ROUNDING
     )
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, evidence, rtol=1e-5, atol=1e-6
+        result.marginal_log_likelihood, evidence, **FLOAT32_ROUNDING
     )
 
 
@@ -1146,11 +1147,11 @@ def test_production_grid_uniform_marginals_preserve_pairwise_normalization(tmp_p
     )
     actual = result.dataset.acausal_state_probabilities.values[0]
     np.testing.assert_allclose(
-        np.sum(spatial, dtype=np.float64), 1.0, rtol=1e-6, atol=1e-6
+        np.sum(spatial, dtype=np.float64), 1.0, **FLOAT32_ROUNDING
     )
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
     np.testing.assert_allclose(
-        np.sum(actual, dtype=np.float64), 1.0, rtol=1e-6, atol=1e-6
+        np.sum(actual, dtype=np.float64), 1.0, **FLOAT32_ROUNDING
     )
 
 
@@ -1217,6 +1218,7 @@ def test_stable_preserves_dense_probabilities(
             "acausal_posterior",
         ],
     )
+    bound = tolerance(dtype == np.float64)
     for name, dense in [
         ("causal_posterior", causal),
         ("predictive_posterior", predictive),
@@ -1226,10 +1228,10 @@ def test_stable_preserves_dense_probabilities(
             result.dataset[name].values, reference.dataset[name].values
         )
         np.testing.assert_allclose(
-            result.dataset[name].values, dense, rtol=1e-5, atol=1e-6, equal_nan=True
+            result.dataset[name].values, dense, **bound, equal_nan=True
         )
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, evidence, rtol=1e-5, atol=1e-6, equal_nan=True
+        result.marginal_log_likelihood, evidence, **bound, equal_nan=True
     )
     assert result.dataset.attrs["evidence_accumulation"] == "stable"
     assert result.dataset.attrs["evidence_dtype"] == "float64"
@@ -1252,7 +1254,9 @@ def test_ieee_nonfinite_sum(chunks):
 
     with np.errstate(invalid="ignore"):
         expected = np.sum(chunks, dtype=np.float64)
-    np.testing.assert_allclose(_sum_evidence(iter(chunks)), expected, equal_nan=True)
+    np.testing.assert_allclose(
+        _sum_evidence(iter(chunks)), expected, **FLOAT64_ROUNDING, equal_nan=True
+    )
 
 
 @pytest.mark.parametrize("chunk_size", [1, 256, 16384])
@@ -1310,7 +1314,9 @@ def test_stable_fsum_overflow_exhausts_input_and_preserves_ieee_total(tail):
             visited.append(value)
             yield value
 
-    np.testing.assert_allclose(_sum_evidence(chunks()), reference, equal_nan=True)
+    np.testing.assert_allclose(
+        _sum_evidence(chunks()), reference, **FLOAT64_ROUNDING, equal_nan=True
+    )
     assert len(visited) == len(values)
 
 
@@ -1400,7 +1406,7 @@ def test_checkpointed_operator_leaves_reach_jit_as_device_arrays(tmp_path, monke
     assert leaf_types
     assert all(issubclass(kind, jax.Array) for kind in leaf_types), set(leaf_types)
     np.testing.assert_allclose(
-        result.dataset.acausal_posterior, reference[3], rtol=1e-5, atol=1e-6
+        result.dataset.acausal_posterior, reference[3], **FLOAT32_ROUNDING
     )
 
 
@@ -1428,7 +1434,7 @@ def test_float64_evidence_overflow_keeps_full_replay_and_cleanup(tmp_path, tail,
         checkpoint_dir=tmp_path,
     )
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, reference, equal_nan=True
+        result.marginal_log_likelihood, reference, **FLOAT64_ROUNDING, equal_nan=True
     )
     np.testing.assert_array_equal(result.dataset.acausal_state_probabilities, expected)
     assert len(calls) == 2 * len(ll)
