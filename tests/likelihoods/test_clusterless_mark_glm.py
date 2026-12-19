@@ -45,7 +45,11 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
 )
 from tests.conftest import em_stops_at_max_iter
-from tests.likelihoods.conftest import training_mark_references
+from tests.likelihoods.conftest import (
+    capture_variational_fits,
+    training_mark_references,
+    variational_fit_argument,
+)
 
 DT = 0.002
 MARK_STD = 4.0
@@ -313,24 +317,10 @@ def test_integer_weights_equal_replicated_spikes():
     )
 
 
-def _capture_variational_fits(monkeypatch):
-    """Record the arguments and result of every variational fit."""
-    calls = []
-    original = clusterless_mark_glm._fit_variational_mixture
-
-    def spy(*args, **kwargs):
-        result = original(*args, **kwargs)
-        calls.append((args, kwargs, result))
-        return result
-
-    monkeypatch.setattr(clusterless_mark_glm, "_fit_variational_mixture", spy)
-    return calls
-
-
 def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
     """The variational bound is a sum over spikes, so the tolerance is scaled
     by the total weight: fits of any size stop at the same change per spike."""
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(11)
     for n in (200, 2000):
         marks = rng.standard_normal((n, 2))
@@ -368,7 +358,7 @@ def test_padded_spike_count_is_shared_only_on_an_accelerator(
     different sizes (the tiles of a probe shank, the folds of a session)
     share it only if they are padded to one size."""
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(5)
     marks = rng.standard_normal((n_spikes, 2))
     fit_mark_mixture(marks, np.ones(n_spikes), n_components=2, max_spikes=max_spikes)
@@ -436,7 +426,7 @@ def test_components_beyond_the_fitted_ones_change_a_fit_only_by_rounding(
     """A variational fit compiled for 16 components that fits fewer gives the
     others no responsibility and no weight, and stops at the same iteration
     with the same mixture as the fit compiled for the fitted count."""
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     marks, weights = _three_cluster_marks(seed=8)
     fit_mark_mixture(marks, weights, n_components=n_components)
     ((args, kwargs, own),) = calls
@@ -479,7 +469,7 @@ def test_components_beyond_the_fitted_ones_are_finite_with_a_singular_prior(
     indefinite. A fitted component adds its spikes and the regularization to
     the prior. A component beyond the fitted ones adds nothing, so it must
     not factor the prior: its NaN would fail the fit under ``jax_debug_nans``."""
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(12)
     centers = rng.uniform(-60.0, 60.0, size=(3, 4))
     marks = np.concatenate(
@@ -536,7 +526,7 @@ def test_component_count_is_shared_only_on_an_accelerator(
     counts (the tiles of a probe shank share one electrode's components by
     their spikes) share it only if they are compiled for one count."""
     monkeypatch.setattr(jax, "default_backend", lambda: backend)
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     marks, weights = _three_cluster_marks(seed=9)
     mixture = fit_mark_mixture(
         marks[:n_spikes],
@@ -594,18 +584,18 @@ def test_accelerator_fits_of_different_component_counts_share_one_compiled_fit(
     ],
 )
 def test_feature_count_is_shared_only_on_an_accelerator(
-    monkeypatch, backend, expected_width
+    use_backend, monkeypatch, backend, expected_width
 ):
     """The compiled fit depends on the mark width, so electrodes with a few
     features fewer share it only if their marks are padded to one width."""
-    monkeypatch.setattr(jax, "default_backend", lambda: backend)
-    calls = _capture_variational_fits(monkeypatch)
+    use_backend(backend)
+    calls = capture_variational_fits(monkeypatch)
     marks, weights = _three_cluster_marks(seed=9)
     mixture = fit_mark_mixture(marks, weights, n_components=3, shared_n_features=8)
     ((args, _, fit),) = calls
     assert args[0].shape[1] == expected_width
     assert args[3].shape == (expected_width, expected_width)
-    assert int(args[8]) == 4
+    assert int(variational_fit_argument(args, "n_features")) == 4
     assert fit.mixture.means.shape[1] == expected_width
     # The mixture is over the marks' own features.
     assert mixture.means.shape[1] == 4
@@ -620,7 +610,7 @@ def test_padding_features_changes_a_variational_fit_only_by_rounding(
     features count only the fitted ones. Counting the padding features
     instead changes the responsibilities through the degrees of freedom,
     which grow with each component's mass, so the fit would differ."""
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(12)
     n_features = 3
     marks = np.concatenate(
@@ -690,7 +680,7 @@ def test_accelerator_encoding_fits_are_padded_to_the_widest_of_their_power_of_tw
     compiled fit, while a narrower electrode keeps its own width, and a
     session whose electrodes all have one width is not padded: the fit's
     work grows with the square of its width."""
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     n_samples = 30_000
     end = track_1d["time"][n_samples - 1]
     spike_times, features = [], []
@@ -708,9 +698,10 @@ def test_accelerator_encoding_fits_are_padded_to_the_widest_of_their_power_of_tw
         track_1d["environment"],
         disable_progress_bar=True,
     )
-    assert sorted((int(args[8]), args[0].shape[1]) for args, _, _ in calls) == sorted(
-        zip(widths, compiled_widths, strict=True)
-    )
+    assert sorted(
+        (int(variational_fit_argument(args, "n_features")), args[0].shape[1])
+        for args, _, _ in calls
+    ) == sorted(zip(widths, compiled_widths, strict=True))
 
 
 @pytest.mark.filterwarnings("ignore:The mark mixture fit did not converge")
@@ -718,7 +709,7 @@ def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
     """Convergence uses the variational bound of the weighted spikes: with integer
     weights it equals the bound of the replicated spikes under the same fitted
     distribution, so the fit stops where a fit to the replicated spikes would."""
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(5)
     marks = np.concatenate(
         [center + MARK_STD * rng.standard_normal((200, 2)) for center in (0.0, 6.0)]
@@ -727,7 +718,7 @@ def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
     fit_mark_mixture(marks, copies, n_components=4, max_iter=20)
     ((args, _, fit),) = calls
     centred = np.asarray(args[0])[: len(marks)]
-    n_features = args[8]
+    n_features = variational_fit_argument(args, "n_features")
     all_fitted = jnp.ones(4, dtype=bool)
     with clusterless_mark_glm._float64_context():
 
@@ -806,7 +797,7 @@ def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
     """With unit weights the fit is scikit-learn's BayesianGaussianMixture: the
     same k-means start, iterations and lower bound, and the same mixture up to
     float rounding, including components left with almost no weight."""
-    calls = _capture_variational_fits(monkeypatch)
+    calls = capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(4)
     n_features = 5
     centers = 100.0 + rng.normal(0.0, 30.0, (4, n_features))

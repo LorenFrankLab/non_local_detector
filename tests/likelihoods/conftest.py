@@ -5,6 +5,7 @@ Import the helpers explicitly, as the root ``conftest`` is imported elsewhere:
     from tests.likelihoods.conftest import parity_kwargs
 """
 
+import inspect
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 
@@ -19,6 +20,7 @@ from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
+    clusterless_mark_glm,
     fit_mark_references,
 )
 from non_local_detector.likelihoods.common import LOG_EPS
@@ -194,6 +196,36 @@ def rate_maps_solved_to_optimum(monkeypatch):
     assert abs(float(np.asarray(fitted)[0, 0])) < start / 10, (
         "the GLM_GRADIENT_TOL override does not reach the Newton loop"
     )
+
+
+def capture_variational_fits(monkeypatch):
+    """Record the arguments and result of every variational mark-mixture fit.
+
+    Returns the list each ``clusterless_mark_glm._fit_variational_mixture``
+    call appends its ``(args, kwargs, result)`` to; read a positional
+    argument by name with ``variational_fit_argument``.
+    """
+    calls = []
+    original = clusterless_mark_glm._fit_variational_mixture
+
+    def spy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append((args, kwargs, result))
+        return result
+
+    monkeypatch.setattr(clusterless_mark_glm, "_fit_variational_mixture", spy)
+    return calls
+
+
+# Read before any test patches the fit with ``capture_variational_fits``.
+_VARIATIONAL_FIT_PARAMETERS = list(
+    inspect.signature(clusterless_mark_glm._fit_variational_mixture).parameters
+)
+
+
+def variational_fit_argument(args, name: str):
+    """The positional argument ``name`` of a captured variational fit's ``args``."""
+    return args[_VARIATIONAL_FIT_PARAMETERS.index(name)]
 
 
 def assert_same_gmm_fit(actual, expected, *, rtol: float, atol: float) -> None:
