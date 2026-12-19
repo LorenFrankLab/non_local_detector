@@ -15,6 +15,7 @@ from non_local_detector.likelihoods.clusterless_kde import (
 )
 from non_local_detector.likelihoods.common import EPS, LOG_EPS
 from non_local_detector.likelihoods.mark_reference import MarkReference
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -36,8 +37,7 @@ def test_log_kde_distance_matches_scipy():
     np.testing.assert_allclose(
         log_kde_distance(*(jnp.asarray(x) for x in (eval_points, samples, std))),
         reference_log_position_kernel(eval_points, samples, std),
-        rtol=0,
-        atol=1e-4,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -94,8 +94,7 @@ class TestScaledGemmJointIntensity:
             reference_log_position_kernel(eval_pos, enc_pos, pos_std),
             log_background=background,
         )
-        max_diff = float(np.max(np.abs(result - reference)))
-        assert max_diff < 1e-4, f"max abs diff {max_diff:.2e}"
+        np.testing.assert_allclose(result, reference, **FLOAT32_ROUNDING)
 
     # At 8 features many intensities sit far below LOG_EPS; they still count.
     # Feature count does not select an approximation: 9D is exact too.
@@ -156,7 +155,7 @@ class TestLogJointFromLogMarginal:
         occupancy = jnp.array([0.5])
         out = _log_joint_from_log_marginal(log_marginal, 2.5, occupancy)
         expected = jnp.log(2.5) + (-2.0) - jnp.log(0.5)
-        assert jnp.allclose(out[0, 0], expected)
+        assert jnp.allclose(out[0, 0], expected, **FLOAT32_ROUNDING)
 
     def test_neg_inf_marginal_at_occupied_bin_is_zero_intensity(self):
         log_marginal = jnp.array([[-2.0, -jnp.inf]])
@@ -198,8 +197,10 @@ class TestLogJointFromLogMarginal:
         out_eps = _log_joint_from_log_marginal(log_marginal, EPS, occupancy)
         assert jnp.all(out_tiny < out_eps)
         expected = jnp.log(1e-20) + log_marginal - jnp.log(occupancy)[None, :]
-        assert jnp.allclose(out_tiny, expected)
-        assert jnp.allclose(out_eps - out_tiny, jnp.log(EPS / 1e-20))
+        assert jnp.allclose(out_tiny, expected, **FLOAT32_ROUNDING)
+        assert jnp.allclose(
+            out_eps - out_tiny, jnp.log(EPS / 1e-20), **FLOAT32_ROUNDING
+        )
 
     def test_zero_mean_rate_is_zero_intensity(self):
         """A zero mean rate (fully de-weighted electrode) has zero intensity at
