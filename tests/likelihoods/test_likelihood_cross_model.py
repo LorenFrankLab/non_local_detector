@@ -12,12 +12,19 @@ from scipy.stats import norm
 
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods.conftest import (
     ALGORITHMS,
     fit_registered_backends,
 )
 
 POSITION_STD = np.sqrt(12.5)
+
+# Model-level thresholds (not rounding): KDE, GLM and GMM are different models
+# of the same simulated data, so they agree only approximately.
+PLACE_FIELD_CORRELATION_MIN = 0.5
+LOG_LIKELIHOOD_CORRELATION_MIN = 0.3
+GROUND_PROCESS_CORRELATION_MIN = 0.3
 # The KDE and GMM fits compared below; the others mostly use their defaults.
 FIT_PARAMS = {
     "sorted_spikes_kde": {"position_std": POSITION_STD, "block_size": 16},
@@ -144,7 +151,9 @@ def test_sorted_kde_vs_glm_place_field_correlation(cross_model_data):
 
     for i in range(pf_kde.shape[0]):
         corr = np.corrcoef(pf_kde[i], pf_glm[i])[0, 1]
-        assert corr > 0.5, f"Neuron {i}: KDE-GLM place field correlation = {corr:.3f}"
+        assert corr > PLACE_FIELD_CORRELATION_MIN, (
+            f"Neuron {i}: KDE-GLM place field correlation = {corr:.3f}"
+        )
 
 
 def test_sorted_kde_vs_glm_log_likelihood_correlation(cross_model_data):
@@ -160,7 +169,9 @@ def test_sorted_kde_vs_glm_log_likelihood_correlation(cross_model_data):
             correlations.append(corr)
 
     mean_corr = np.mean(correlations) if correlations else 0.0
-    assert mean_corr > 0.3, f"Mean KDE-GLM LL correlation = {mean_corr:.3f}"
+    assert mean_corr > LOG_LIKELIHOOD_CORRELATION_MIN, (
+        f"Mean KDE-GLM LL correlation = {mean_corr:.3f}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +194,9 @@ def test_clusterless_kde_vs_gmm_ground_process_correlation(cross_model_data):
 
     # Check rank correlation (more robust to nonlinear scaling)
     corr, _ = stats.spearmanr(gpi_kde, gpi_gmm)
-    assert corr > 0.3, f"KDE-GMM ground process Spearman correlation = {corr:.3f}"
+    assert corr > GROUND_PROCESS_CORRELATION_MIN, (
+        f"KDE-GMM ground process Spearman correlation = {corr:.3f}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -256,7 +269,7 @@ def test_no_spike_likelihood_matches_expected_counts(cross_model_data, name, bin
     expected = -np.diff(edges)[:, None] * rates[None, :]
     assert likelihood.shape == expected.shape
     assert np.all(np.isfinite(likelihood)), "No-spike likelihood must be finite"
-    np.testing.assert_allclose(likelihood, expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(likelihood, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("name", ALGORITHMS)
@@ -276,7 +289,7 @@ def test_spike_free_row_is_a_rate_times_its_duration(cross_model_data, name):
         assert np.all(likelihood <= 0.0)
         scaled.append(likelihood[0] / duration)
     assert np.any(scaled[0] < 0.0), "A zero row would pass trivially"
-    np.testing.assert_allclose(scaled[0], scaled[1], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(scaled[0], scaled[1], **FLOAT32_ROUNDING)
 
     local = _predict(cross_model_data, name, empty=True, is_local=True)
     assert np.all(np.isfinite(local))
