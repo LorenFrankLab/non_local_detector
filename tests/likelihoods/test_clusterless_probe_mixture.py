@@ -1109,6 +1109,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _E_STEP_BLOCK,
         _batch_columns,
         _batch_log_rates,
         _batch_parameters,
@@ -1116,6 +1117,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _count_layout,
         _e_step_batch,
         _e_step_block,
+        _e_step_blocks,
         _electrode_e_step,
         _electrode_inputs,
         _electrode_log_likelihoods,
@@ -1215,7 +1217,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             parameters, rates, columns
         )
 
-        # The device-statistics E-step, in two passes of 4096-spike blocks.
+        # The device-statistics E-step, in two passes of full blocks.
         statistics = _BatchStatistics(
             cell_counts=jnp.zeros((3, n_cells, n_padded), jnp.float64),
             mass=jnp.zeros((3, n_padded), jnp.float64),
@@ -1227,17 +1229,17 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             pass_spikes, pass_layout = _spike_batch(
                 [v if e in positions else None for e, v in enumerate(electrodes)],
                 n_ch,
-                block=4096,
+                block=_E_STEP_BLOCK,
                 n_blocks=8,
             )
             assert int(pass_spikes.n_filled) == sum(
-                -(-n_spikes[e] // 4096) for e in positions
+                _e_step_blocks([n_spikes[e] for e in positions], _E_STEP_BLOCK)[1]
             )
             counts = _count_layout(
                 [(events[e], electrodes[e][0]) for e in positions],
                 sample_cells,
                 n_cells,
-                4096,
+                _E_STEP_BLOCK,
                 8,
             )
             ll, n_unscorable, statistics = _pass_e_step(
@@ -1398,16 +1400,18 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _E_STEP_BLOCK,
         _add_counts,
         _block_counts,
         _count_layout,
+        _e_step_blocks,
         _ElectrodeEvents,
         _soft_counts_and_mass,
     )
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
     rng = np.random.default_rng(17)
-    n_samples, n_cells, n_comp, block = 2000, 37, 5, 4096
+    n_samples, n_cells, n_comp, block = 2000, 37, 5, _E_STEP_BLOCK
     spike_counts = (n_spikes, 5000)
 
     def electrode(n):
@@ -1432,7 +1436,7 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
 
     sample_cells = rng.integers(n_cells, size=n_samples)
     electrodes = [electrode(n) for n in spike_counts]
-    own_blocks = [-(-n // block) for n in spike_counts]
+    _, own_blocks = _e_step_blocks(spike_counts, block)
     n_blocks = sum(own_blocks) + 1
     # The empty block's electrode is the first's, as in a pass.
     block_electrode = np.repeat([0, 1, 0], [*own_blocks, 1])
@@ -4614,6 +4618,17 @@ def test_mark_m_step_keeps_components_normalized_when_a_scatter_rounds_indefinit
             np.testing.assert_allclose(log_integral, 0.0, **tolerance(True))
 
 
+# Two electrodes of 8 and 7 channels, all of the first's spikes and 250 of
+# the second's, with inner validation: in 64-spike blocks, 4 to 16 blocks in
+# the runs.
+_UNEQUAL_ELECTRODES = {
+    "measured_noise": True,
+    "covariance_rank": None,
+    "spike_counts": (None, 250),
+    "em_validation_blocks": 2,
+}
+
+
 @pytest.mark.parametrize(
     "device_statistics", [False, True], ids=["host M-step", "device M-step"]
 )
@@ -4642,15 +4657,9 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
         monkeypatch.setattr(
             cpm._EMRun, "_device_sums_apply", lambda self, mixture: False
         )
-    options = {
-        "measured_noise": True,
-        "covariance_rank": None,
-        "spike_counts": (None, 250),
-        "em_validation_blocks": 2,
-    }
     e_step = cpm._pass_e_step if device_statistics else cpm._electrode_e_step
     e_step.clear_cache()
-    shared = _fit_full_support_electrodes((8, 7), **options)
+    shared = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
     if device_statistics:
         assert {len(em_run.fitted_indices) for em_run in em_runs} == {1, 2}
         assert e_step._cache_size() == 2
@@ -4661,6 +4670,12 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
             (1, 8, 64),
             (2, 16, 64),
         }
+        # Each pass, spikes and count layout alike, has its filled blocks
+        # rounded up to a power of two.
+        for p in passes:
+            filled = int(p.spikes.n_filled)
+            assert p.spikes.marks.shape[0] == 1 << (filled - 1).bit_length()
+            assert p.counts.marks.shape[0] == p.spikes.marks.shape[0]
         assert {
             p.positions
             for em_run in em_runs
@@ -4680,7 +4695,7 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
                 for p in positions
             ],
         )
-        own = _fit_full_support_electrodes((8, 7), **options)
+        own = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
         assert {
             p.positions for em_run in em_runs[-1:] for b in em_run._passes for p in b
         } == {(0,), (1,)}
@@ -4698,7 +4713,7 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
         # Each electrode in its own block count, as on the CPU.
         monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: False)
         e_step.clear_cache()
-        own = _fit_full_support_electrodes((8, 7), **options)
+        own = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
         assert e_step._cache_size() > 1
 
     _assert_same_fit(shared, own)
@@ -4711,9 +4726,12 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
     host, an electrode is scored in its own E-step blocks (here blocks of
     64 spikes: 4 to 16 in the runs), not padded to the runs' largest count:
     its outputs would otherwise be allocated at that count on every
-    E-step. (The fit is the padded one exactly: the host M-step case of
+    E-step. Under ``jax.default_device`` of the CPU, on any host, the runs
+    keep the host statistics and their spikes on the CPU. (The fit is the
+    padded one exactly: the host M-step case of
     ``test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_call``,
     whose unpadded fit takes the same path as this one.)"""
+    import jax
 
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
@@ -4727,16 +4745,16 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
         return output
 
     monkeypatch.setattr(cpm, "_electrode_e_step", recording_e_step)
-    options = {
-        "measured_noise": True,
-        "covariance_rank": None,
-        "spike_counts": (None, 250),
-        "em_validation_blocks": 2,
-    }
-    # The CPU path wherever the test runs.
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: False)
-    _fit_full_support_electrodes((8, 7), **options)
+    with jax.default_device(jax.devices("cpu")[0]):
+        _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
+    assert em_runs
     assert not any(em_run._device_statistics for em_run in em_runs)
+    assert {
+        device.platform
+        for em_run in em_runs
+        for spikes in em_run._spikes
+        for device in spikes.marks.devices()
+    } == {"cpu"}
     assert {
         shape.training_blocks
         for em_run in em_runs
@@ -4768,22 +4786,14 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
     monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 4)
     monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: device_statistics)
     shapes = []
-    if device_statistics:
-        e_step = cpm._pass_e_step
+    name = "_pass_e_step" if device_statistics else "_electrode_e_step"
+    e_step = getattr(cpm, name)
 
-        def recorded(spikes, *args, **kwargs):
-            shapes.append((*spikes.marks.shape, int(spikes.n_filled)))
-            return e_step(spikes, *args, **kwargs)
+    def recorded(spikes, *args, **kwargs):
+        shapes.append((*spikes.marks.shape, int(spikes.n_filled)))
+        return e_step(spikes, *args, **kwargs)
 
-        monkeypatch.setattr(cpm, "_pass_e_step", recorded)
-    else:
-        e_step = cpm._electrode_e_step
-
-        def recorded(spikes, *args, **kwargs):
-            shapes.append((*spikes.marks.shape, int(spikes.n_filled)))
-            return e_step(spikes, *args, **kwargs)
-
-        monkeypatch.setattr(cpm, "_electrode_e_step", recorded)
+    monkeypatch.setattr(cpm, name, recorded)
     fitted = _fit_full_support_electrodes(
         (8, 7, 16),
         measured_noise=True,
@@ -4803,31 +4813,6 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
     assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
 
 
-def test_fit_under_a_cpu_default_device_keeps_the_host_statistics(em_runs):
-    """Under ``jax.default_device`` of the CPU, on any host, a fit's spikes
-    go to the CPU, so its runs keep the host M-step's statistics and their
-    E-step spikes stay there."""
-    import jax
-
-    with jax.default_device(jax.devices("cpu")[0]):
-        fitted = _fit_full_support_electrodes(
-            (8, 7),
-            measured_noise=True,
-            covariance_rank=None,
-            spike_counts=(None, 250),
-            em_validation_blocks=2,
-        )
-    assert em_runs
-    assert not any(em_run._device_statistics for em_run in em_runs)
-    assert {
-        device.platform
-        for em_run in em_runs
-        for spikes in em_run._spikes
-        for device in spikes.marks.devices()
-    } == {"cpu"}
-    assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
-
-
 def test_passes_pack_small_electrodes_together_in_their_own_blocks():
     """Electrodes of 1, 128 and 1 blocks with passes of at most 128: the
     large one fills a pass, and the two small ones share one of 2 blocks,
@@ -4844,32 +4829,6 @@ def test_passes_pack_small_electrodes_together_in_their_own_blocks():
         ((3,), 128),
     ]
     assert _pack_passes([16, 16], 128) == [((0, 1), 32)]
-
-
-def test_device_passes_hold_their_filled_blocks_rounded_up(monkeypatch, em_runs):
-    """With the statistics on the device and blocks of 64 spikes, every
-    training pass of the fit, the inner-validation runs' included, has its
-    filled blocks rounded up to a power of two (here 5 or 9 of at most 16
-    per pass), spikes and count layout alike, not the batch's 16."""
-    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
-
-    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
-    monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 16)
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: True)
-    fitted = _fit_full_support_electrodes(
-        (8, 7),
-        measured_noise=True,
-        covariance_rank=None,
-        spike_counts=(None, 250),
-        em_validation_blocks=2,
-    )
-    passes = [p for em_run in em_runs for b in em_run._passes for p in b]
-    assert {int(p.spikes.n_filled) for p in passes} >= {5, 9}
-    for p in passes:
-        filled = int(p.spikes.n_filled)
-        assert p.spikes.marks.shape[0] == 1 << (filled - 1).bit_length()
-        assert p.counts.marks.shape[0] == p.spikes.marks.shape[0]
-    assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
 
 
 class TestNestedLimitAndJointEM:
