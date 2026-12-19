@@ -349,6 +349,62 @@ def test_local_rows_do_not_depend_on_the_zero_rate_electrode_firing(recording):
     np.testing.assert_allclose(first, whole[:first_zero_rate_row], **tolerance(x64))
 
 
+def _direct_local(recording, **overrides):
+    """``compute_local_log_likelihood`` called directly, as a caller may."""
+    _env, position_time, position, encoding, mark_reference, times, marks, edges = (
+        recording
+    )
+    arguments = {
+        "time_edges": edges,
+        "position_time": position_time,
+        "position": position,
+        "spike_times": times,
+        "spike_waveform_features": marks,
+        "mark_reference": mark_reference,
+        "disable_progress_bar": True,
+        **{
+            key: encoding[key]
+            for key in (
+                "environment",
+                "occupancy_model",
+                "gpi_models",
+                "joint_models",
+                "mean_rates",
+            )
+        },
+    }
+    return clusterless_gmm.compute_local_log_likelihood(**{**arguments, **overrides})
+
+
+@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
+@pytest.mark.parametrize("reference", ["none", "fitted at the narrower width"], ids=str)
+def test_direct_local_call_rejects_marks_narrower_than_the_fit(recording, reference):
+    """A direct call whose decoding marks of a fitted electrode are narrower
+    than its encoding marks raises, rather than scoring them padded with
+    zero features, whether or not its mark reference could catch it."""
+    x64, recording = recording
+    marks = list(recording[6])
+    marks[1] = marks[1][:, :2]
+    mark_reference = list(recording[4])
+    mark_reference[1] = (
+        None
+        if reference == "none"
+        else fit_reference(recording[1], [recording[5][1]], [marks[1]])[0]
+    )
+    with precision_mode(x64), pytest.raises(ValueError, match="electrode 1"):
+        _direct_local(
+            recording, spike_waveform_features=marks, mark_reference=mark_reference
+        )
+
+
+@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
+def test_direct_local_call_rejects_extra_joint_models(recording):
+    """A ``joint_models`` list longer than the electrodes raises."""
+    x64, recording = recording
+    with precision_mode(x64), pytest.raises(ValueError, match="joint_models"):
+        _direct_local(recording, joint_models=[*recording[3]["joint_models"], None])
+
+
 def test_model_checking_local_terms_are_not_rounded_to_the_positions(recording):
     """Float16 spike positions give each spike's local term in the terms'
     dtype, as the same positions in float32 do, not rounded to float16."""

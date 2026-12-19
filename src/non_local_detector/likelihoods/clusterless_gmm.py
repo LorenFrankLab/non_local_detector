@@ -1800,6 +1800,15 @@ def compute_local_log_likelihood(
     position = np.asarray(position)
     position = position if position.ndim > 1 else position[:, None]
     working_dtype = as_floating(position[:0]).dtype
+    validate_population_lengths(
+        "electrode",
+        spike_times=spike_times,
+        spike_waveform_features=spike_waveform_features,
+        gpi_models=gpi_models,
+        joint_models=joint_models,
+        mean_rates=mean_rates,
+        mark_reference=mark_reference,
+    )
 
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
     n_rows = rows.stop - rows.start
@@ -1852,7 +1861,14 @@ def compute_local_log_likelihood(
                 for electrode, marks, log_background, rows in spikes
             ],
             n_rows,
-            [np.shape(features)[1] for features in spike_waveform_features],
+            # Each fitted electrode's encoding mark features, which its
+            # decoding marks must have.
+            [
+                0
+                if model is None
+                else _gmm_parameters(model)[0].shape[1] - interp_pos.shape[1]
+                for model in joint_models
+            ],
             LOCAL_SPIKE_BLOCK,
             # The stacked joint GMMs' mark features, past the position's.
             width=joint.means.shape[-1] - interp_pos.shape[1],
