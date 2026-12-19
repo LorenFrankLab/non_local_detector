@@ -5,6 +5,8 @@ mixture, which sets the number of components; each component's rate map is a
 Poisson GLM fit to the spikes' component responsibilities.
 """
 
+import threading
+import time
 from dataclasses import replace
 from itertools import pairwise
 
@@ -178,6 +180,22 @@ def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
         lambda _: sklearn_parallel._threadpool_controller is not None, range(4)
     )
     assert built_when_worker_ran == [True] * 4
+
+
+def test_thread_pool_runs_at_most_max_workers_tasks_at_once():
+    lock = threading.Lock()
+    running, most = [0], [0]
+
+    def task(_):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        time.sleep(0.01)
+        with lock:
+            running[0] -= 1
+
+    _map_in_threads(task, range(12), max_workers=3)
+    assert most[0] == 3
 
 
 def test_thread_pool_tasks_run_one_openmp_thread_each():

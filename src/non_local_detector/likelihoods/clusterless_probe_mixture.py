@@ -178,6 +178,12 @@ _E_STEP_BLOCK = 4096
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
 _POSITION_FREE_BLOCK = 8192
+# Initial fits at once on an accelerator. They take turns on it, so more
+# only wait, and they slow the k-means of the others (which hold the GIL in
+# turns) and the turn's own host work. On an A100, the RS58 probe's 55
+# initial fits took 9.3 s on 55 threads, 6.6 s on 8 and 7.1 s on 16; the
+# gio053 Neuropixels probe's 50 took 19.0, 15.8 and 16.0 s.
+_ACCELERATOR_INITIAL_FITS = 8
 # Chunks of each E-step block's spikes whose float64 scatter products on
 # local supports are taken separately and summed (``_support_block_moments``):
 # on an A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster than
@@ -5192,7 +5198,8 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
 
     The fits (and each electrode's iteration-0 statistics) are independent,
     and each run's would be bounded by its slowest electrode's, so pooling
-    every run's electrodes overlaps the runs. Each run then holds its
+    every run's electrodes overlaps the runs (on an accelerator, at most
+    ``_ACCELERATOR_INITIAL_FITS`` at once). Each run then holds its
     electrodes' fits (``initial``) in place of the spikes it collected, and
     the runs' shared ``training_blocks``: the E-step blocks of the runs'
     largest electrode, rounded up to a power of two.
@@ -5202,6 +5209,9 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         lambda run, entry: run.fit_initial_mixture(entry),
         [run for run, _ in tasks],
         [entry for _, entry in tasks],
+        max_workers=(
+            _ACCELERATOR_INITIAL_FITS if _default_device_is_accelerator() else None
+        ),
     )
     largest = max((len(fit.marks_whitened) for fit in initial), default=0)
     first = 0
