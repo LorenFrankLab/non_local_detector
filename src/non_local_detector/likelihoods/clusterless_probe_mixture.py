@@ -6590,20 +6590,22 @@ def _add_probe_spike_terms(
     mixtures = _stacked_probe_mixtures(models, max_candidate_components)
     fitted = [model for model in models if model is not None]
     is_local = spike_design is not None
-    if not is_local and mixtures.candidates is not None:
-        # The candidates' rates are gathered per spike: (block, candidates, bins).
-        spike_block_size = max(
-            1,
-            min(
-                spike_block_size,
-                _CANDIDATE_GATHER_ELEMENTS
-                // max(
-                    mixtures.candidates.shape[2] * max(log_likelihood.shape[1], 1), 1
-                ),
-            ),
-        )
     if not is_local:
         rates = stacked_scaled_rates(models, np.float32)
+        if mixtures.candidates is not None:
+            # The candidates' rates are gathered per spike: (block, candidates,
+            # bins).
+            spike_block_size = max(
+                1,
+                min(
+                    spike_block_size,
+                    _CANDIDATE_GATHER_ELEMENTS
+                    // max(
+                        mixtures.candidates.shape[2] * max(log_likelihood.shape[1], 1),
+                        1,
+                    ),
+                ),
+            )
     for tail_df in dict.fromkeys(model.mixture.tail_df for model in fitted):
         group = [
             index
@@ -6664,8 +6666,12 @@ def _add_probe_spike_terms(
             width=mixtures.is_channel.shape[-1],
             per_spike=per_spike,
         ):
-            peak_channels = None if mixtures.candidates is None else blocked[0]
-            if spike_design is None:
+            peak_channels, block_design = (
+                (None, blocked)
+                if mixtures.candidates is None
+                else (blocked[0], blocked[1:])
+            )
+            if not is_local:
                 log_likelihood = _add_probe_intensities(
                     log_likelihood,
                     blocks,
@@ -6682,7 +6688,7 @@ def _add_probe_spike_terms(
                     blocks,
                     peak_channels,
                     mixtures,
-                    blocked[peak_channels is not None :],
+                    block_design,
                     cast(SpikeRateTerms, rate_terms),
                     indices_are_sorted=indices_are_sorted,
                     all_full_support=all_full_support,
