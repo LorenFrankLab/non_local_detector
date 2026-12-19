@@ -2610,6 +2610,22 @@ def _share_weighted(
     return gamma
 
 
+def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
+    """Whether a full-support block's one-pass scatter needs no more memory than two passes.
+
+    ``_support_block_moments`` holds, per spike of an E-step block, in one
+    pass its deviations from the pivot and their channel-pair products, and
+    the two concatenated: about ``2 (C + C^2)`` floats for ``C`` channels;
+    in two passes its marks, deviations and weighted deviations on each of
+    the ``K`` components' supports: ``3 K C``. XLA's temporary memory for
+    4,096-spike blocks on a CPU follows both (one pass 68 MiB and two passes
+    192 MiB at 32 channels and 64 components, 9.1 and 2.3 GiB at 384 and 64,
+    16.0 and 0.4 GiB at 512 and 8), so one pass is taken when
+    ``2 (C + 1) <= 3 K``. The shapes are static: this adds no compile key.
+    """
+    return 2 * (n_channels + 1) <= 3 * n_components
+
+
 def _support_block_moments(
     marks: jax.Array,
     gamma_at: Any,
@@ -2630,18 +2646,22 @@ def _support_block_moments(
 
     Components that span every channel take their scatter in one pass
     about the spikes' weighted mean, as the host M-step does
-    (``_weighted_full_support_moments``): one matrix product per block of
-    the responsibilities with every spike's channel-pair products, from
-    which each component's scatter about its own mean is its second moment
-    less its mass times the outer product of its mean's offset. The
-    subtraction rounds each entry by about float64 epsilon times the
-    component's weighted second moment about the spikes' weighted mean, so
-    a component whose spread is small next to its distance from that mean
-    keeps fewer digits. Components on local supports would need every
-    channel pair of every spike, so their scatter is taken in two passes,
-    about each component's own mean on its support (no cancellation), with
-    each block's spikes split into ``_SCATTER_SPLITS`` chunks whose products
-    are summed after.
+    (``_weighted_full_support_moments``), where that needs no more memory
+    than two passes (``_one_pass_scatter_fits``: channels at most about 1.5
+    times the components): one matrix product per block of the
+    responsibilities with every spike's channel-pair products, from which
+    each component's scatter about its own mean is its second moment less
+    its mass times the outer product of its mean's offset. The subtraction
+    rounds each entry by about float64 epsilon times the component's
+    weighted second moment about the spikes' weighted mean ``p``, that is
+    ``eps (1 + |mu_k - p|^2 / sigma_k^2)`` times its scatter about its own
+    mean ``mu_k`` (``sigma_k^2``: that scatter's trace over the component's
+    mass), so a component whose spread is small next to its distance from
+    ``p`` keeps fewer digits. Components on local supports would need every
+    channel pair of every spike, and wider full-support electrodes more
+    memory, so their scatter is taken in two passes, about each component's
+    own mean on its support (no cancellation), with each block's spikes
+    split into ``_SCATTER_SPLITS`` chunks whose products are summed after.
 
     Parameters
     ----------
@@ -2687,7 +2707,7 @@ def _support_block_moments(
     )
     mask = support_mask.astype(dtype)
 
-    if all_full_support:
+    if all_full_support and _one_pass_scatter_fits(n_channels, n_components):
         pivot = jnp.sum(first, axis=0) / jnp.maximum(
             jnp.sum(mass), jnp.asarray(_MIN_RESPONSIBILITY_MASS, dtype)
         )

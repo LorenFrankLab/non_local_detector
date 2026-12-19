@@ -2825,6 +2825,71 @@ def test_support_block_moments_match_a_two_pass_reference(
     )
 
 
+def test_wide_full_support_scatter_takes_two_passes(monkeypatch):
+    """The one-pass scatter holds every spike's channel-pair products, so
+    full-support electrodes with many channels next to their components
+    take two passes, which hold every component's deviations instead: RS58's
+    shanks (32 channels, 64 components) one pass, 384 channels with 64
+    components or 512 with 8 two. A full-support electrode of 6 channels
+    and 2 components takes two passes, whose scatter is the two-pass
+    reference's to its own-mean rounding scale and the one-pass form's to
+    that form's."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    assert cpm._one_pass_scatter_fits(32, 64)
+    assert not cpm._one_pass_scatter_fits(384, 64)
+    assert not cpm._one_pass_scatter_fits(512, 8)
+
+    rng = np.random.default_rng(6)
+    n_ch, n_comp = 6, 2
+    support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
+    mixture = _scatter_test_mixture(
+        rng, support_indices, np.ones((n_comp, n_ch), dtype=bool)
+    )
+    assert mixture.all_full_support
+    centers = rng.normal(300.0, 20.0, (n_comp, n_ch))
+    inputs = _scatter_inputs(rng, 700, centers, 3.0, n_comp)
+    marks, left_share, right_share, resp_left, resp_right, gamma = inputs
+
+    def scatter_sums():
+        return _support_sums_from_responsibilities(
+            marks,
+            left_share,
+            right_share,
+            resp_left,
+            resp_right,
+            mixture,
+            n_components=n_comp,
+            block=128,
+        )
+
+    fits = cpm._one_pass_scatter_fits
+    one_pass_taken = []
+
+    def recording_fits(*shape):
+        one_pass_taken.append(fits(*shape))
+        return one_pass_taken[-1]
+
+    monkeypatch.setattr(cpm, "_one_pass_scatter_fits", recording_fits)
+    _, first, two_pass = scatter_sums()
+    assert one_pass_taken == [False]
+    monkeypatch.setattr(cpm, "_one_pass_scatter_fits", lambda *shape: True)
+    _, first_one_pass, one_pass = scatter_sums()
+
+    _, first_ref, scatter_ref, about_pivot, about_mean = _two_pass_reference(
+        marks, gamma, mixture, n_ch
+    )
+    np.testing.assert_allclose(first, first_ref, rtol=1e-13)
+    np.testing.assert_array_equal(first_one_pass, first)
+    for k in range(n_comp):
+        np.testing.assert_allclose(
+            two_pass[k], scatter_ref[k], rtol=0, atol=1e-12 * about_mean[k]
+        )
+        np.testing.assert_allclose(
+            two_pass[k], one_pass[k], rtol=0, atol=1e-12 * about_pivot[k]
+        )
+
+
 def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     """The full-support one-pass scatter cancels digits for a component far
     from the spikes' weighted mean relative to its own spread: about
