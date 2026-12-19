@@ -4477,8 +4477,11 @@ def _shared_block_count(n_blocks: int, sizes: Sequence[int], block_bytes: int) -
     The largest of ``sizes``, the block counts of its batch signature's
     calls (``_EStepShape``), whose blocks past ``n_blocks`` take at most
     ``_E_STEP_PADDING_BYTES``; ``n_blocks`` where none does. The calls skip
-    those blocks (``_filled_chunk_loop``), so they cost memory, not time,
-    and each call of the size shares that size's compiled call.
+    the chunks of blocks past the filled ones (``_filled_chunk_loop``), so
+    those cost memory and at most one chunk's scoring, and each call of the
+    size shares that size's compiled call. A padded call may score its
+    blocks in larger chunks (``_e_step_chunk``), which may round its sums
+    differently.
 
     Parameters
     ----------
