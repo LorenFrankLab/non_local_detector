@@ -79,11 +79,12 @@ A comparison of two computations that differ only in floating-point rounding (a 
 | `EXACT` | `rtol = atol = 0` | Only where the code promises bit-identical results, such as a CPU float64 path shown to be bitwise. Never for GPU float32, which differs between processes (GEMM autotuning, the A100's approximate float32 division). |
 | `FLOAT64_ROUNDING` | `rtol = atol = 1e-10` | Float64, on CPU and GPU. |
 | `FLOAT32_ROUNDING` | `rtol = 1e-6`, `atol = 1e-5` (about 8 float32 eps) | Float32, on CPU and GPU, including rounding that iterations amplify, such as an EM trace. |
+| `FLOAT64_RELATIVE`, `FLOAT32_RELATIVE` | the rounding bound's `rtol`, `atol = 0` | Quantities of small magnitude, where the rounding bound's `atol` would pass any value: rate floors near 1e-15, responsibilities, densities near 1e-4. Not for values that may be exactly zero. |
 
-`tolerance(x64)` returns `FLOAT64_ROUNDING` or `FLOAT32_ROUNDING` for a test parametrized over JAX's 64-bit mode.
+`tolerance(x64)` returns `FLOAT64_ROUNDING` or `FLOAT32_ROUNDING` for a test parametrized over JAX's 64-bit mode; `tolerance(x64, FLOAT32_RELATIVE)` gives another float32 bound. `approx(expected, bound)` is `pytest.approx` with a named bound.
 
 - GPU float32 uses the same bound as CPU float32; there is no looser GPU bound. A GPU float32 comparison that passes only near 1e-3 is almost always TF32: on Ampere and later GPUs, JAX runs float32 matmuls in TF32 by default. Fix it by passing `precision=jax.lax.Precision.HIGHEST` to the matmul (see [Dtypes](#dtypes)), not by loosening the bound.
-- Model-level tolerances, such as a comparison with a reference implementation or oracle, an approximation, or a position error in cm, are scientific choices, not rounding. Keep them in the test, as a named constant or argument with a comment giving the reason for the value.
+- Model-level tolerances, such as a comparison with a reference implementation or oracle, an approximation, an optimizer's stopping point, or a position error in cm, are scientific choices, not rounding. Name them as a module constant with a one-line comment giving the reason for the value. Rounding that iterations or ill-conditioning amplify past the float32 bound is model-level too. So is a bound derived from the inputs' magnitude, such as float64 timestamps near 1e9 s, whose own rounding exceeds `FLOAT64_ROUNDING`.
 - Changing a tolerance's value, like changing a convergence criterion or golden data, needs the maintainer's approval (see [Numerical changes](#numerical-changes)). Never assert a float32 difference measured on one machine as a bound: other CPUs and GPUs round differently.
 
 ## Code style
