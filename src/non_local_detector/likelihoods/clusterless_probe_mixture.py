@@ -2906,13 +2906,15 @@ def _device_m_step_batch(
 
     means = jnp.take_along_axis(first, support, axis=-1) / safe_mass[..., None]
     cov = scatter / safe_mass[..., None, None]  # ``eigh`` symmetrizes it
-    # Minus one more than the trace on the padding slots' diagonal (their
-    # rows and columns are zero): below every eigenvalue of the covariance
-    # by more than ``eigh``'s rounding at any scale, so their eigenvectors
-    # are the padding slots' unit vectors and come last in descending order.
-    padding_shift = 1.0 + jnp.sum(
-        jnp.maximum(jnp.diagonal(cov, axis1=-2, axis2=-1), 0.0), axis=-1
-    )
+    # On the padding slots' diagonal (their rows and columns are zero), minus
+    # one more than twice the largest absolute row sum ``R``: every
+    # eigenvalue of the covariance (symmetric to rounding) is within ``R`` of
+    # zero (Gershgorin), also where rounding made it indefinite (a one-pass
+    # scatter far from its pivot), so they are below every one by more than
+    # half the matrix's norm, far beyond ``eigh``'s rounding at any scale;
+    # their eigenvectors are the padding slots' unit vectors and come last in
+    # descending order.
+    padding_shift = 1.0 + 2.0 * jnp.max(jnp.sum(jnp.abs(cov), axis=-1), axis=-1)
     identity = jnp.eye(width, dtype=cov.dtype)
     cov = cov - jnp.where(mask, 0.0, padding_shift[..., None])[..., None] * identity
     eigenvalues, eigenvectors = jnp.linalg.eigh(cov)  # ascending

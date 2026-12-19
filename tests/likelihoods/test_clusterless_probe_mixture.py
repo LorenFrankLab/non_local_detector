@@ -4184,6 +4184,99 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
     _assert_same_fit(shared, separate, float32_rounding=True)
 
 
+# The initial fit of the far constant marks' component stops at max_iter.
+@pytest.mark.filterwarnings("ignore:The mark mixture fit did not converge")
+@pytest.mark.parametrize(
+    "device_statistics", [False, True], ids=["host M-step", "device M-step"]
+)
+def test_mark_m_step_keeps_components_normalized_when_a_scatter_rounds_indefinite(
+    device_statistics, monkeypatch, em_runs
+):
+    """Electrodes of 3 and 4 channels, in one batch of 4 channels, each with
+    four clusters of 100 spikes of one constant mark (-3e7, -2e7, 2e7 or
+    3e7 on every channel) beside five clusters near 0, fit without measured
+    noise (``mark_reg_covar`` 2). Taken in one pass about the spikes'
+    weighted mean, a constant component's scatter rounds to an indefinite
+    matrix (eigenvalues down to about -1 on the CPU) in place of zero;
+    four such components make it likely that one of the 3-channel
+    electrode's rounds below what the padding slot was shifted to (it did
+    with JAX 0.9.0 and 0.12.1 on one CPU). Whatever the rounding, every
+    component's basis must be orthonormal on its support, one column per
+    channel, so the Gaussian the E-step evaluates, with precision
+    ``I - Q Q^T + Q diag(1 / lam) Q^T`` in noise units and log normalizer
+    ``-sum(log lam) / 2`` there, integrates to 1: with the host mark M-step
+    and with the device one (forced on the CPU), which once kept the
+    3-channel electrode's padding slot in place of the direction of its
+    most negative eigenvalue (column norms 1, 1, 0; integral 0.7071)."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(
+        cpm, "_spikes_on_accelerator", lambda batches: device_statistics
+    )
+    n_far, far_marks = 100, np.array([-3e7, -2e7, 2e7, 3e7])
+    recordings = [
+        _make_dense_probe_recording(n_channels=n, n_units=4, duration=30.0, seed=4)
+        for n in (3, 4)
+    ]
+    times, marks = [], []
+    for seed, rec in enumerate(recordings):
+        spike_times = rec["spike_times"][0]
+        n_spikes, n_channels = rec["spike_waveform_features"][0].shape
+        rng = np.random.default_rng(seed)
+        centers = rng.uniform(-300.0, 300.0, (5, n_channels))
+        near = centers[np.arange(n_spikes) % 5] + 5.0 * rng.normal(
+            size=(n_spikes, n_channels)
+        )
+        all_times = np.concatenate(
+            [
+                spike_times,
+                np.linspace(spike_times[0], spike_times[-1], n_far * len(far_marks)),
+            ]
+        )
+        order = np.argsort(all_times, kind="stable")
+        times.append(all_times[order])
+        marks.append(
+            np.concatenate(
+                [near, np.repeat(far_marks, n_far)[:, None] * np.ones(n_channels)]
+            )[order]
+        )
+    model = fit_clusterless_probe_mixture_encoding_model(
+        recordings[0]["position_time"],
+        recordings[0]["position"],
+        times,
+        marks,
+        recordings[0]["environment"],
+        noise_covariances=None,
+        mark_reg_covar=2.0,
+        n_mark_components=8,
+        n_em_iterations=5,
+        em_validation_blocks=0,
+        disable_progress_bar=True,
+    )
+    run = em_runs[-1]
+    assert run._device_mark_m_step == device_statistics
+    assert [batch.n_channels for batch in run.batches] == [4]
+
+    for mixture in model["mark_mixtures"]:
+        assert mixture.all_full_support
+        assert mixture.basis.shape[-1] == mixture.n_channels
+        for k in range(mixture.n_components):
+            basis = mixture.basis[k][mixture.support_mask[k]]
+            np.testing.assert_allclose(
+                np.linalg.norm(basis, axis=0), 1.0, **tolerance(True)
+            )
+            precision = (
+                np.eye(len(basis))
+                - basis @ basis.T
+                + (basis / mixture.basis_variances[k]) @ basis.T
+            )
+            log_integral = -0.5 * (
+                np.linalg.slogdet(precision)[1]
+                + np.sum(np.log(mixture.basis_variances[k]))
+            )
+            np.testing.assert_allclose(log_integral, 0.0, **tolerance(True))
+
+
 @pytest.mark.parametrize(
     "device_statistics", [False, True], ids=["host M-step", "device M-step"]
 )
