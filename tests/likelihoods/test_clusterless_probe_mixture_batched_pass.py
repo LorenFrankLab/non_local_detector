@@ -23,7 +23,7 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
     fit_mark_references,
 )
-from tests.likelihoods.conftest import bound_spike_passes
+from tests.likelihoods.conftest import assert_passes_score_as_one
 from tests.likelihoods.test_clusterless_probe_mixture import (
     _make_dense_probe_recording,
 )
@@ -263,16 +263,10 @@ def test_passes_of_a_bounded_spike_count_score_as_one(
         "spike_block_size": 16,
     }
     kernel = cpm._add_probe_local_terms if is_local else cpm._add_probe_intensities
-    whole = _predict(
-        recording, encoding, spike_times, features, edges, reference, **options
+    assert_passes_score_as_one(
+        monkeypatch,
+        kernel,
+        lambda: _predict(
+            recording, encoding, spike_times, features, edges, reference, **options
+        ),
     )
-    passes_built = bound_spike_passes(monkeypatch)
-    kernel.clear_cache()
-    passes = _predict(
-        recording, encoding, spike_times, features, edges, reference, **options
-    )
-    # Passes of one block count, each compiled once.
-    assert len(passes_built) > 1
-    assert set(passes_built) == {passes_built[0]}
-    assert kernel._cache_size() == 1
-    np.testing.assert_array_equal(passes, whole)

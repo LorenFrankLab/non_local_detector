@@ -8,6 +8,7 @@ Import the helpers explicitly, as the root ``conftest`` is imported elsewhere:
 import importlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -149,6 +150,26 @@ def bound_spike_passes(monkeypatch, pass_spikes: int = 64) -> list[int]:
     monkeypatch.setattr(module, "PASS_SPIKES", pass_spikes)
     monkeypatch.setattr(module, "spike_blocks", counted)
     return built
+
+
+def assert_passes_score_as_one(
+    monkeypatch, kernel: Any, predict: Callable[[], object]
+) -> None:
+    """Assert that a call cut into passes (``bound_spike_passes``) scores as one.
+
+    ``predict()`` is called whole, then with its spikes beyond the pass size:
+    in more than one pass, of one block count, compiling ``kernel`` once, and
+    adding every spike as the whole call does.
+    """
+    whole = predict()
+    passes_built = bound_spike_passes(monkeypatch)
+    kernel.clear_cache()
+    passes = predict()
+    # Passes of one block count, each compiled once.
+    assert len(passes_built) > 1
+    assert set(passes_built) == {passes_built[0]}
+    assert kernel._cache_size() == 1
+    np.testing.assert_array_equal(passes, whole)
 
 
 @pytest.fixture(params=["sequential", _SEGMENTED_SCAN])
@@ -303,8 +324,27 @@ def log_duration_per_spike(spike_times, edges, rows=None, time_scale=1.0):
     return log_duration if rows is None else log_duration[rows]
 
 
+def circling_run() -> tuple[Environment, np.ndarray, np.ndarray]:
+    """A 30 s run circling a 30 x 30 cm open field, sampled at 30 Hz.
+
+    Returns
+    -------
+    environment, position_time, position
+    """
+    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
+    position_time = np.arange(0, 30.0, 1 / 30)
+    position = np.column_stack(
+        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
+    )
+    return (
+        env.fit_place_grid(position, infer_track_interior=False),
+        position_time,
+        position,
+    )
+
+
 def large_int64_mark_recording(seed: int) -> tuple:
-    """A circling run with int64 marks beyond int32, two electrodes (2, 3 features).
+    """``circling_run`` with int64 marks beyond int32, two electrodes (2, 3 features).
 
     The marks are ``2**33`` plus multiples of 1024, float32's resolution
     there, so they stay distinct as floats; uploaded as int32 they would wrap
@@ -316,12 +356,7 @@ def large_int64_mark_recording(seed: int) -> tuple:
     decode_times, decode_marks
     """
     rng = np.random.default_rng(seed)
-    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
-    position_time = np.arange(0, 30.0, 1 / 30)
-    position = np.column_stack(
-        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
-    )
-    env = env.fit_place_grid(position, infer_track_interior=False)
+    env, position_time, position = circling_run()
 
     def large_marks(n_spikes: int, n_features: int) -> np.ndarray:
         return 2**33 + 1024 * rng.integers(0, 2**12, (n_spikes, n_features))

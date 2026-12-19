@@ -26,7 +26,8 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.time_edges import decode_bin_centers
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import (
-    bound_spike_passes,
+    assert_passes_score_as_one,
+    circling_run,
     large_int64_mark_recording,
     log_duration_per_spike,
     tolerance,
@@ -319,15 +320,11 @@ def test_passes_of_a_bounded_spike_count_score_as_one(recording, is_local, monke
         else clusterless_gmm._add_gmm_intensities
     )
     with precision_mode(x64):
-        whole = predict(recording, is_local, None, spike_block_size=16)
-        passes_built = bound_spike_passes(monkeypatch)
-        kernel.clear_cache()
-        passes = predict(recording, is_local, None, spike_block_size=16)
-    # Passes of one block count, each compiled once.
-    assert len(passes_built) > 1
-    assert set(passes_built) == {passes_built[0]}
-    assert kernel._cache_size() == 1
-    np.testing.assert_array_equal(passes, whole)
+        assert_passes_score_as_one(
+            monkeypatch,
+            kernel,
+            lambda: predict(recording, is_local, None, spike_block_size=16),
+        )
 
 
 @pytest.mark.slow
@@ -336,12 +333,7 @@ def test_electrodes_share_one_compiled_pass():
     pass per path, where a kernel per electrode compiled once per padded
     spike count and feature count."""
     rng = np.random.default_rng(22)
-    env = Environment(place_bin_size=5.0, position_range=((0.0, 30.0), (0.0, 30.0)))
-    position_time = np.arange(0, 30.0, 1 / 30)
-    position = np.column_stack(
-        (15 + 10 * np.sin(position_time), 15 + 10 * np.cos(position_time))
-    )
-    env = env.fit_place_grid(position, infer_track_interior=False)
+    env, position_time, position = circling_run()
     dims = (4, 3, 4)
     encoding_times = [np.sort(rng.uniform(0, 30, n)) for n in (200, 210, 230)]
     encoding_marks = [

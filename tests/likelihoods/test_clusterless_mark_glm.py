@@ -47,7 +47,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 )
 from tests.conftest import em_stops_at_max_iter
 from tests.likelihoods.conftest import (
-    bound_spike_passes,
+    assert_passes_score_as_one,
     training_mark_references,
 )
 
@@ -1481,15 +1481,11 @@ def test_passes_of_a_bounded_spike_count_score_as_one(
         if is_local
         else clusterless_mark_glm._add_mark_intensities
     )
-    whole = _predict_mark_glm(data, spike_times, features, time_edges, is_local)
-    passes_built = bound_spike_passes(monkeypatch)
-    kernel.clear_cache()
-    passes = _predict_mark_glm(data, spike_times, features, time_edges, is_local)
-    # Passes of one block count, each compiled once.
-    assert len(passes_built) > 1
-    assert set(passes_built) == {passes_built[0]}
-    assert kernel._cache_size() == 1
-    np.testing.assert_array_equal(passes, whole)
+    assert_passes_score_as_one(
+        monkeypatch,
+        kernel,
+        lambda: _predict_mark_glm(data, spike_times, features, time_edges, is_local),
+    )
 
 
 def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d):
