@@ -735,3 +735,41 @@ def test_predict_converts_large_int64_marks_to_floats(is_local):
         ]
     assert np.all(np.isfinite(log_likelihoods[0]))
     np.testing.assert_array_equal(*log_likelihoods)
+
+
+@pytest.mark.parametrize("is_local", [False, True], ids=["non-local", "local"])
+def test_numpy_integer_block_size_predicts_as_an_int(is_local):
+    """A NumPy integer ``block_size``, which the validation accepts, is
+    stored and predicts as the same Python int; it raised ``AttributeError``
+    (no ``bit_length``) while sizing the spike blocks."""
+    env, position_time, position, encoding_times, _, decode_times, _ = (
+        large_int64_mark_recording(1)
+    )
+    rng = np.random.default_rng(2)
+    encoding_marks = [rng.normal(0, 30, (len(t), 2)) for t in encoding_times]
+    decode_marks = [rng.normal(0, 30, (len(t), 2)) for t in decode_times]
+    log_likelihoods = []
+    for block_size in (np.int64(64), 64):
+        encoding = fit_clusterless_kde_encoding_model(
+            position_time,
+            position,
+            encoding_times,
+            encoding_marks,
+            env,
+            block_size=block_size,
+            disable_progress_bar=True,
+        )
+        assert type(encoding["block_size"]) is int
+        log_likelihoods.append(
+            predict_clusterless_kde_log_likelihood(
+                position_time,
+                position,
+                decode_times,
+                decode_marks,
+                time_edges=np.arange(0, 2.0 + 1e-9, 0.01),
+                **encoding,
+                mark_reference=[None, None],
+                is_local=is_local,
+            )
+        )
+    np.testing.assert_array_equal(*log_likelihoods)

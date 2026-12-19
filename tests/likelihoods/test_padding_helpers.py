@@ -29,14 +29,6 @@ def test_padded_spike_counts_are_few_and_cover_each_count():
     assert len(sizes) <= 30
 
 
-@pytest.mark.parametrize("integer", [int, np.int32, np.int64])
-def test_shared_block_rows_accept_numpy_integers(integer):
-    """The settings' validation accepts NumPy integers as block sizes."""
-    rows = shared_block_rows([10, 3000], [1, 1], integer(1000), integer(1000))
-    assert rows == shared_block_rows([10, 3000], [1, 1], 1000, 1000) == 256
-    assert type(rows) is int
-
-
 def test_a_block_cost_favors_fewer_larger_blocks():
     """A fixed cost per block moves many electrodes of a few hundred spikes
     from several small blocks each to one block each."""

@@ -681,11 +681,16 @@ def _encoding_supported(
 
 def _validate_execution_settings(
     block_size: Any, enc_tile_size: Any, pos_tile_size: Any, use_streaming: Any
-) -> None:
-    """Reject block and tile settings the fit and the prediction cannot use."""
-    validate_positive_int("block_size", block_size)
-    validate_positive_int("enc_tile_size", enc_tile_size, allow_none=True)
-    validate_positive_int("pos_tile_size", pos_tile_size, allow_none=True)
+) -> tuple[int, int | None, int | None]:
+    """Reject block and tile settings the fit and the prediction cannot use.
+
+    Returns the block and tile sizes as Python ints (or None).
+    """
+    sizes = (
+        validate_positive_int("block_size", block_size),
+        validate_positive_int("enc_tile_size", enc_tile_size, allow_none=True),
+        validate_positive_int("pos_tile_size", pos_tile_size, allow_none=True),
+    )
     if not isinstance(use_streaming, (bool, np.bool_)):
         msg = "use_streaming must be True or False"
         raise ValidationError(msg, got=repr(use_streaming))
@@ -697,6 +702,7 @@ def _validate_execution_settings(
             got="enc_tile_size=None",
             hint="Set enc_tile_size, for example 2048, or use_streaming=False.",
         )
+    return sizes
 
 
 # Float buffers per spike that one GEMM of the batched non-local pass is
@@ -1798,7 +1804,7 @@ def fit_clusterless_kde_encoding_model(
     integrate the interpolation basis over valid encoding support in seconds;
     event weights are dimensionless. Decode bins may differ from tracking samples.
     """
-    _validate_execution_settings(
+    block_size, enc_tile_size, pos_tile_size = _validate_execution_settings(
         block_size, enc_tile_size, pos_tile_size, use_streaming
     )
     position_time = as_array(position_time)
@@ -2095,7 +2101,7 @@ def predict_clusterless_kde_log_likelihood(
         ``n_rows`` is ``n_bins`` unless ``row_slice`` is given.
     """
     validate_encoding_contract(rate_units, environment, environment_grid)
-    _validate_execution_settings(
+    block_size, enc_tile_size, pos_tile_size = _validate_execution_settings(
         block_size, enc_tile_size, pos_tile_size, use_streaming
     )
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)

@@ -285,11 +285,16 @@ def _validate_nonnegative_int(name: str, value: Any) -> int:
 
 def _validate_predict_options(
     spike_block_size: Any, max_candidate_components: Any
-) -> None:
-    """Validate the options predict reads, at both fit and predict."""
-    validate_positive_int("spike_block_size", spike_block_size)
-    validate_positive_int(
-        "max_candidate_components", max_candidate_components, allow_none=True
+) -> tuple[int, int | None]:
+    """Validate the options predict reads, at both fit and predict.
+
+    Returns them as Python ints (or None).
+    """
+    return (
+        validate_positive_int("spike_block_size", spike_block_size),
+        validate_positive_int(
+            "max_candidate_components", max_candidate_components, allow_none=True
+        ),
     )
 
 
@@ -5643,7 +5648,9 @@ def fit_clusterless_probe_mixture_encoding_model(
         not change the fit; if it fails, the warning says so and the fit is
         returned.
     """
-    _validate_predict_options(spike_block_size, max_candidate_components)
+    spike_block_size, max_candidate_components = _validate_predict_options(
+        spike_block_size, max_candidate_components
+    )
     validate_positive_int("n_mark_components", n_mark_components)
     validate_positive_int("mark_fit_max_spikes", mark_fit_max_spikes)
     validate_positive_int("mark_max_iter", mark_max_iter)
@@ -6848,7 +6855,9 @@ def predict_clusterless_probe_mixture_log_likelihood(
         Float32 log likelihood per requested time bin.
     """
     validate_encoding_contract(rate_units, environment, environment_grid)
-    _validate_predict_options(spike_block_size, max_candidate_components)
+    spike_block_size, max_candidate_components = _validate_predict_options(
+        spike_block_size, max_candidate_components
+    )
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)

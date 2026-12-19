@@ -987,10 +987,17 @@ def _gmm_sample_weight(
     return weights
 
 
-def _validate_execution_settings(spike_block_size: Any, bin_tile_size: Any) -> None:
-    """Reject block and tile settings the fit and the prediction cannot use."""
-    validate_positive_int("spike_block_size", spike_block_size)
-    validate_positive_int("bin_tile_size", bin_tile_size, allow_none=True)
+def _validate_execution_settings(
+    spike_block_size: Any, bin_tile_size: Any
+) -> tuple[int, int | None]:
+    """Reject block and tile settings the fit and the prediction cannot use.
+
+    Returns them as Python ints (or None).
+    """
+    return (
+        validate_positive_int("spike_block_size", spike_block_size),
+        validate_positive_int("bin_tile_size", bin_tile_size, allow_none=True),
+    )
 
 
 def mark_reference_scale(
@@ -1160,7 +1167,9 @@ def fit_clusterless_gmm_encoding_model(
         - rate_units ("Hz")
         - encoding_exposure_seconds (weighted encoding occupancy time, seconds)
     """
-    _validate_execution_settings(spike_block_size, bin_tile_size)
+    spike_block_size, bin_tile_size = _validate_execution_settings(
+        spike_block_size, bin_tile_size
+    )
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
     weights_was_none = weights is None
@@ -1553,7 +1562,9 @@ def predict_clusterless_gmm_log_likelihood(
         ``n_rows`` is ``n_bins`` unless ``row_slice`` is given.
     """
     validate_encoding_contract(rate_units, environment, environment_grid)
-    _validate_execution_settings(spike_block_size, bin_tile_size)
+    spike_block_size, bin_tile_size = _validate_execution_settings(
+        spike_block_size, bin_tile_size
+    )
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)

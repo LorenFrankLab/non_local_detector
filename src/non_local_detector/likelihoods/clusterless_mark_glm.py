@@ -1048,7 +1048,7 @@ def fit_clusterless_mark_glm_encoding_model(
         encoding_exposure_seconds : float
             Weighted encoding occupancy time in seconds.
     """
-    validate_positive_int("spike_block_size", spike_block_size)
+    spike_block_size = validate_positive_int("spike_block_size", spike_block_size)
     position_time = as_array(position_time)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
@@ -2030,7 +2030,7 @@ def predict_clusterless_mark_glm_log_likelihood(
         ``n_bins`` unless ``row_slice`` is given.
     """
     validate_encoding_contract(rate_units, environment, environment_grid)
-    validate_positive_int("spike_block_size", spike_block_size)
+    spike_block_size = validate_positive_int("spike_block_size", spike_block_size)
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
