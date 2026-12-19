@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import numpy as np
-import pytest
 from scipy.special import gammaln
 
 from non_local_detector._squarem import SquaremSteplength, squarem_cycle
+from tests.conftest import FLOAT64_ROUNDING, approx
 
 # Hasselblad (1969) death-notice counts, the Poisson-mixture example of
 # Varadhan & Roland (2008) and of the R SQUAREM package's documentation.
@@ -71,9 +71,11 @@ def test_squarem_matches_r_package_on_poisson_mixture():
     assert n_maps == 54
     assert n_cycles == 19
     np.testing.assert_allclose(
-        p, [0.35988593925508133, 1.25609602659528363, 2.66340502856553973], rtol=1e-10
+        p,
+        [0.35988593925508133, 1.25609602659528363, 2.66340502856553973],
+        **FLOAT64_ROUNDING,
     )
-    assert objective == pytest.approx(-1989.94585988297, rel=1e-13)
+    assert objective == approx(-1989.94585988297, FLOAT64_ROUNDING)
 
 
 def test_rejected_extrapolation_falls_back_to_two_em_steps():

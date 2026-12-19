@@ -16,6 +16,7 @@ import pytest
 from non_local_detector.discrete_state_transitions import (
     DiscreteNonStationaryDiagonal,
 )
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
 
 mpl.use("Agg")
 import matplotlib.pyplot as plt
@@ -78,7 +79,7 @@ def test_formula_fits_and_decodes(fitted):
     assert n_columns > 1
     probabilities = results.acausal_state_probabilities.to_numpy()
     assert np.all(np.isfinite(probabilities))
-    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, rtol=1e-6)
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
 
 
 def test_formula_gives_intervals_and_plots(fitted):
@@ -100,9 +101,9 @@ def test_formula_gives_intervals_and_plots(fitted):
         plt.close("all")
 
     assert transitions.shape == (5, n_states, n_states)
-    np.testing.assert_allclose(transitions.sum(axis=-1), 1.0, rtol=1e-10)
-    np.testing.assert_allclose(lower, transitions, rtol=1e-10)
-    np.testing.assert_allclose(upper, transitions, rtol=1e-10)
+    np.testing.assert_allclose(transitions.sum(axis=-1), 1.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(lower, transitions, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(upper, transitions, **FLOAT64_ROUNDING)
 
 
 def test_unpickled_detector_with_any_formula_rebuilds_its_design_and_decodes(

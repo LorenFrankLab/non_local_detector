@@ -19,8 +19,17 @@ from non_local_detector.time_edges import (
     uniform_time_bin_width,
     validate_time_edges,
 )
+from tests.conftest import FLOAT32_RELATIVE, FLOAT64_ROUNDING, approx
 
 ORIGINS = [0.0, 1234.5678, 1.7e9, 1.75e9 + 3600.0]
+# Uniform grids at any origin give their width to the guard's own allowance,
+# 0.1% of a bin.
+UNIFORM_WIDTH_RTOL = 1e-3
+# Derived from the magnitude: at a 1.7e9 s origin float64's ulp (2.4e-7 s)
+# over a grid's span of seconds is ~1e-7 of the width.
+EPOCH_ORIGIN_WIDTH_RTOL = 1e-6
+# A bin center from two edges rounded at the origin's ulp is within a few ulps.
+EPOCH_CENTER_ULPS = 4
 WIDTHS = [0.001, 0.002, 1 / 1500]
 
 
@@ -99,13 +108,15 @@ def test_edges_that_cannot_resolve_their_bins_fail_with_a_precision_error(t0, dt
 def test_uniform_grids_are_accepted_at_any_origin(t0, dt, n):
     for name, edges in _grids(t0, dt, n).items():
         width = uniform_time_bin_width(edges)
-        assert width == pytest.approx(dt, rel=1e-3), name
+        assert width == pytest.approx(dt, rel=UNIFORM_WIDTH_RTOL), name
 
 
 def test_long_epoch_grid_is_accepted():
     """1.8 million 2 ms bins at a Unix-epoch origin."""
     edges = 1.7e9 + np.arange(1_800_001) * 0.002
-    assert uniform_time_bin_width(edges) == pytest.approx(0.002, rel=1e-6)
+    assert uniform_time_bin_width(edges) == pytest.approx(
+        0.002, rel=EPOCH_ORIGIN_WIDTH_RTOL
+    )
 
 
 def test_irregular_grids_are_rejected_with_the_transition_reason():
@@ -142,7 +153,7 @@ def test_inherited_rounding_below_a_thousandth_of_a_bin_is_accepted(make_edges):
     irregularity; the guard allows 0.1% of a bin on top of the ulp bound."""
     edges = make_edges()
     width = (edges[-1] - edges[0]) / (edges.size - 1)
-    assert uniform_time_bin_width(edges) == pytest.approx(width)
+    assert uniform_time_bin_width(edges) == approx(width, FLOAT64_ROUNDING)
 
 
 def test_irregularity_above_a_thousandth_of_a_bin_is_rejected():
@@ -159,9 +170,14 @@ def test_edges_from_centers_are_centered_on_the_samples(t0):
     edges = time_edges_from_centers(centers)
     assert edges.shape == (1001,)
     np.testing.assert_allclose(
-        edges[:-1] + 0.5 * np.diff(edges), centers, rtol=0, atol=4 * np.spacing(t0 + 2)
+        edges[:-1] + 0.5 * np.diff(edges),
+        centers,
+        rtol=0,
+        atol=EPOCH_CENTER_ULPS * np.spacing(t0 + 2),
     )
-    assert uniform_time_bin_width(edges) == pytest.approx(0.002, rel=1e-6)
+    assert uniform_time_bin_width(edges) == pytest.approx(
+        0.002, rel=EPOCH_ORIGIN_WIDTH_RTOL
+    )
 
 
 def test_edges_from_centers_rejects_ambiguous_input():
@@ -179,7 +195,9 @@ def test_calculate_time_edges_is_origin_independent(t0):
     edges = detector.calculate_time_edges(np.array([t0, t0 + 0.7]))
     assert edges.shape == (351,)
     assert edges[0] == t0
-    assert uniform_time_bin_width(edges) == pytest.approx(0.002, rel=1e-6)
+    assert uniform_time_bin_width(edges) == pytest.approx(
+        0.002, rel=EPOCH_ORIGIN_WIDTH_RTOL
+    )
 
 
 def test_calculate_time_edges_rejects_partial_bins_unless_trimmed():
@@ -201,10 +219,10 @@ def test_uniform_float32_grids_keep_their_dtype_and_tolerance():
     """
     edges = np.linspace(1, 9, 20, dtype=np.float32)
     assert validate_time_edges(edges).dtype == np.float32
-    assert uniform_time_bin_width(edges) == pytest.approx(8 / 19, rel=1e-6)
+    assert uniform_time_bin_width(edges) == approx(8 / 19, FLOAT32_RELATIVE)
     centers = (np.arange(100, dtype=np.float32) + 0.5) * np.float32(0.02)
-    assert uniform_time_bin_width(time_edges_from_centers(centers)) == pytest.approx(
-        0.02, rel=1e-5
+    assert uniform_time_bin_width(time_edges_from_centers(centers)) == approx(
+        0.02, FLOAT32_RELATIVE
     )
 
 

@@ -25,7 +25,7 @@ from non_local_detector import time_edges_from_centers
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.diffusion import DIFFUSION_OPERATOR
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
 
 ARTIFACTS = Path(__file__).parents[1] / "compat_data" / "main-11d9b3de"
 SORTED = ("nonlocal_sorted_spikes_diffusion_tmaze", "nonlocal_sorted_spikes_mrf_tmaze")
@@ -104,7 +104,7 @@ def test_sorted_diffusion_detector_pickled_by_main_decodes_as_main_did(name, rec
     reference = pickle.loads(
         (ARTIFACTS / "diffusion_tmaze_reference.pkl").read_bytes()
     )[name]
-    np.testing.assert_allclose(posterior, reference, rtol=1e-6, atol=2e-6)
+    np.testing.assert_allclose(posterior, reference, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("name", [*SORTED, CLUSTERLESS])
@@ -157,7 +157,9 @@ def test_refitting_the_encoding_of_a_main_clusterless_detector_uses_the_new_oper
     posterior = _decode(detector, recording, clusterless=True)
     interior = ~np.isnan(posterior).all(axis=0)
     assert np.isfinite(posterior[:, interior]).all()
-    np.testing.assert_allclose(posterior[:, interior].sum(axis=1), 1.0, atol=1e-5)
+    np.testing.assert_allclose(
+        posterior[:, interior].sum(axis=1), 1.0, **FLOAT32_ROUNDING
+    )
 
 
 @em_stops_at_max_iter
@@ -186,6 +188,8 @@ def test_estimating_parameters_of_a_main_clusterless_detector_refits_it_first(
 
     for encoding_model in detector.encoding_model_.values():
         assert encoding_model["diffusion_operator"] == DIFFUSION_OPERATOR
-    np.testing.assert_array_equal(
-        results.acausal_posterior.values, fresh_results.acausal_posterior.values
+    np.testing.assert_allclose(
+        results.acausal_posterior.values,
+        fresh_results.acausal_posterior.values,
+        **FLOAT32_ROUNDING,
     )

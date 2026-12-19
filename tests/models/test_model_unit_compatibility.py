@@ -27,6 +27,7 @@ from non_local_detector.models.cont_frag_model import (
     ContFragSortedSpikesClassifier,
 )
 from non_local_detector.observation_models import ObservationModel
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, approx
 from tests.models._helpers import (
     ENTRY_POINTS,
     _assert_unchanged,
@@ -188,7 +189,7 @@ def test_no_spike_state_uses_constructor_hz_rate_without_encoding_entry(
             0.1, df=REFERENCE_DEGREES_OF_FREEDOM, loc=0.1, scale=24.0
         )
     np.testing.assert_allclose(
-        result.log_likelihood.to_numpy()[:, 0], expected, rtol=1e-5
+        result.log_likelihood.to_numpy()[:, 0], expected, **FLOAT32_ROUNDING
     )
 
 
@@ -267,9 +268,11 @@ def test_encoding_refit_restamps_each_entry_with_weighted_seconds(
     assert detector.time_contract_ == fitted.time_contract_
     for key, model in detector.encoding_model_.items():
         assert model["rate_units"] == "Hz"
-        assert model["encoding_exposure_seconds"] == pytest.approx(0.025)
+        assert model["encoding_exposure_seconds"] == approx(0.025, FLOAT64_ROUNDING)
         np.testing.assert_allclose(
-            model["mean_rates"], fitted.encoding_model_[key]["mean_rates"], rtol=1e-5
+            model["mean_rates"],
+            fitted.encoding_model_[key]["mean_rates"],
+            **FLOAT32_ROUNDING,
         )
 
 

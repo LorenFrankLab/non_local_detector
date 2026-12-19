@@ -17,7 +17,7 @@ from non_local_detector.likelihoods.common import (
     _KDE_SAMPLE_TILE,
     compute_log_mark_kernel_gemm,
 )
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -31,6 +31,14 @@ LOG_FLOAT32_EPS = np.log(np.finfo(np.float32).eps)
 UNIT_PEAK_STD = 1 / np.sqrt(2 * np.pi)
 PLACE_FIELD_STD = np.array([6.0])
 STREAMED = {"enc_tile_size": 256, "use_streaming": True}
+# Closed-form tail intensities: float32 kernel exponents, normalizers and
+# log rates of 30-150 nats cancel to a log intensity of 10-20, so their
+# rounding is about ten times that of the result.
+TAIL_CLOSED_FORM_TOL = {"rtol": 1e-5, "atol": 3e-5}
+JOINT_CLOSED_FORM_TOL = {"rtol": 1e-5, "atol": 1e-4}
+# Float32 terms with some spikes on the exact repair against a float64
+# reference: 2.2e-4 at most over log terms of 12 to 1e4, 0.51 of FLOAT32_ROUNDING.
+EXACT_REPAIR_TOL = {"rtol": 1e-5, "atol": 1e-3}
 
 
 def _place_field_tile(seed=3, n_enc=400, n_dec=60, waveform_std=8.0):
@@ -134,8 +142,8 @@ def test_tail_intensity_is_independent_of_other_decoding_spikes(tiling):
     )
     log_intensity = -90.0 - 8 * np.log(std * np.sqrt(2 * np.pi)) - np.log(1e-14)
     expected = np.logaddexp(log_intensity, float(log_background[1]))
-    np.testing.assert_allclose(alone[0, 0], expected, atol=3e-5, rtol=1e-5)
-    np.testing.assert_allclose(together[1], alone[0], atol=3e-5, rtol=1e-5)
+    np.testing.assert_allclose(alone[0, 0], expected, **TAIL_CLOSED_FORM_TOL)
+    np.testing.assert_allclose(together[1], alone[0], **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("tiling", [{}, {"enc_tile_size": 1}, STREAMED])
@@ -172,7 +180,7 @@ def test_opposing_mark_and_position_support_preserves_joint_density(
     log_intensity = -gap - n_features * np.log(std * np.sqrt(2 * np.pi)) - np.log(1e-14)
     assert log_intensity > float(log_background[0]) - LOG_FLOAT32_EPS
     expected = np.logaddexp(log_intensity, float(log_background[0]))
-    np.testing.assert_allclose(out[0, 0], expected, atol=1e-4, rtol=1e-5)
+    np.testing.assert_allclose(out[0, 0], expected, **JOINT_CLOSED_FORM_TOL)
 
 
 @pytest.mark.parametrize(
@@ -198,7 +206,7 @@ def test_estimates_are_exact_wherever_they_change_the_background_term(tiling):
     assert (reference > background).any()
     assert np.all(out >= log_background[:, None])
     np.testing.assert_allclose(
-        out, np.logaddexp(reference, background), atol=1e-4, rtol=0
+        out, np.logaddexp(reference, background), **FLOAT32_ROUNDING
     )
 
 
@@ -265,7 +273,7 @@ def test_gemm_matches_float64_reference_where_linear_kernels_underflow(use_strea
     )
     assert result.shape == (n_dec_spikes, n_pos_bins)
     assert np.all(result - log_background[:, None] > 25.0)
-    np.testing.assert_allclose(result, expected, rtol=1e-6, atol=1e-4)
+    np.testing.assert_allclose(result, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -329,7 +337,7 @@ def test_every_spike_flagged_for_exact_repair_matches_reference(
         assert n_checked == n_dec
     else:
         assert n_checked > 64
-    np.testing.assert_allclose(out[above], expected[above], atol=1e-4, rtol=0)
+    np.testing.assert_allclose(out[above], expected[above], **FLOAT32_ROUNDING)
 
 
 def _exact_rows(rows, scale=1.0):
@@ -398,7 +406,7 @@ def test_grouped_repair_gradient_through_every_group():
         np.asarray(d_values), np.repeat(~needs_exact[:, None], 3, axis=1)
     )
     expected = 3 * np.sum(1000.0 + np.flatnonzero(needs_exact))
-    np.testing.assert_allclose(float(d_scale), expected, rtol=1e-6)
+    np.testing.assert_allclose(float(d_scale), expected, **FLOAT32_ROUNDING)
 
 
 def test_mark_kernel_preserves_distances_after_large_translation():
@@ -407,7 +415,7 @@ def test_mark_kernel_preserves_distances_after_large_translation():
     std = jnp.asarray([1.0])
     ordinary = compute_log_mark_kernel_gemm(decoded, encoded, std)
     translated = compute_log_mark_kernel_gemm(decoded + 10000, encoded + 10000, std)
-    np.testing.assert_allclose(translated, ordinary, atol=1e-6, rtol=1e-6)
+    np.testing.assert_allclose(translated, ordinary, **FLOAT32_ROUNDING)
 
 
 def test_broadcast_bandwidth_normalizes_every_mark_dimension():
@@ -415,7 +423,7 @@ def test_broadcast_bandwidth_normalizes_every_mark_dimension():
         jnp.zeros((1, 2)), jnp.zeros((1, 2)), jnp.asarray([2.0])
     )
     expected = -2 * np.log(2 * np.sqrt(2 * np.pi))
-    np.testing.assert_allclose(kernel, expected, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(kernel, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("use_streaming", [False, True])
@@ -456,7 +464,7 @@ def test_reduction_dtypes_stay_consistent_with_x64_enabled(dtype, use_streaming)
     out = np.asarray(out, np.float64)
     assert np.isfinite(out).all()
     expected = np.logaddexp(reference, log_background.astype(np.float64)[:, None])
-    np.testing.assert_allclose(out, expected, atol=1e-4, rtol=0)
+    np.testing.assert_allclose(out, expected, **tolerance(dtype == np.float64))
 
 
 @pytest.mark.parametrize("tiling", [{}, {"enc_tile_size": 1}, STREAMED])
@@ -481,7 +489,7 @@ def test_mixed_precision_exact_path_does_not_overflow(tiling):
             log_background.astype(np.float64),
             **tiling,
         )
-    np.testing.assert_allclose(np.asarray(out)[0, 0], expected, atol=1e-4, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(out)[0, 0], expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("n_flagged", [3, 40])
@@ -509,4 +517,4 @@ def test_only_flagged_spikes_take_the_exact_repair(n_flagged, tiling):
     expected = np.logaddexp(reference, log_background[:, None])
     # The flagged rows are intensity-dominated, so a missed repair shows.
     assert (reference[flagged] > -1e4).mean() > 0.5
-    np.testing.assert_allclose(out, expected, atol=1e-3, rtol=1e-5)
+    np.testing.assert_allclose(out, expected, **EXACT_REPAIR_TOL)

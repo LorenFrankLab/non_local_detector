@@ -29,7 +29,8 @@ from non_local_detector.likelihoods.common import (
 from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
 
 # float32 rounding of the whitened residuals, as in the per-electrode bound of
-# the padded-kernel tests.
+# the padded-kernel tests; the ill-conditioned cases differ by 1.5e-6 relative
+# (1.4e-4 at log densities of -50 to -93), beyond FLOAT32_ROUNDING.
 FLOAT32_DENSITY = {"rtol": 1e-5, "atol": 1e-4}
 
 COVARIANCE_TYPES = ["full", "tied", "diag", "spherical"]
@@ -192,7 +193,7 @@ def test_non_finite_marks_score_as_on_formed_pairs(covariance_type):
     assert np.all(np.isneginf(actual[1]))
     assert np.all(np.isneginf(formed[1]))
     assert np.all(np.isfinite(actual[2:]))
-    np.testing.assert_allclose(actual[2:], formed[2:], **FLOAT32_DENSITY)
+    np.testing.assert_allclose(actual[2:], formed[2:], **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("covariance_type", ["full", "diag"])

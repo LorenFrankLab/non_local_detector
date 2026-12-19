@@ -27,7 +27,7 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     predict_sorted_spikes_kde_log_likelihood,
 )
 from non_local_detector.time_edges import decode_bin_centers
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, precision_mode
 from tests.likelihoods.conftest import count_compilations
 
 DT = 0.01
@@ -233,7 +233,7 @@ def test_units_never_mix_in_the_batched_local_pass(monkeypatch):
         expected = expected + predict_local(
             single, time, position, spike_times[unit : unit + 1]
         )
-    np.testing.assert_allclose(full, expected, rtol=1e-6, atol=1e-5)
+    np.testing.assert_allclose(full, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.slow

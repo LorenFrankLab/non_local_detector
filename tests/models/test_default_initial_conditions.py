@@ -22,7 +22,7 @@ from non_local_detector import (
     SortedSpikesDecoder,
     time_edges_from_centers,
 )
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, em_stops_at_max_iter
 from tests.models._helpers import SORTED_SIM_RATE
 
 ALL_MODEL_CLASSES = [
@@ -43,7 +43,7 @@ ALL_MODEL_CLASSES = [
 def test_default_initial_conditions_are_positive_distributions(model_cls):
     initial_conditions = model_cls().discrete_initial_conditions
     assert np.all(initial_conditions > 0)
-    np.testing.assert_allclose(initial_conditions.sum(), 1.0, rtol=1e-12)
+    np.testing.assert_allclose(initial_conditions.sum(), 1.0, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -80,7 +80,7 @@ def test_default_conditional_non_local_posterior_is_finite(sorted_sim):
     )
     posterior = detector.get_conditional_non_local_posterior(results).values
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=1), 1.0, rtol=1e-5)
+    np.testing.assert_allclose(posterior.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
 
 
 @em_stops_at_max_iter
