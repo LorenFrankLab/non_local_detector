@@ -256,6 +256,12 @@ _WEIGHT_RESCALINGS = [
 ]
 
 
+# float32 weights scaled to 1e-40 are subnormal and keep their ratios only to
+# 1.4e-5, so the two EM fits' scores differ past float32 rounding (2.1e-5 near
+# -10 on an A100).
+RESCALED_WEIGHT_FIT_TOLERANCE = {"rtol": 1e-4, "atol": 1e-6}
+
+
 @pytest.mark.parametrize(("covariance_type", "scale", "dtype"), _WEIGHT_RESCALINGS)
 def test_weight_rescaling_preserves_the_whole_estimator(covariance_type, scale, dtype):
     """Only the ratios between weights may matter, over the representable range."""
@@ -272,7 +278,9 @@ def test_weight_rescaling_preserves_the_whole_estimator(covariance_type, scale, 
             err_msg=name,
         )
     np.testing.assert_allclose(
-        scaled.score_samples(X), baseline.score_samples(X), **FLOAT32_ROUNDING
+        scaled.score_samples(X),
+        baseline.score_samples(X),
+        **RESCALED_WEIGHT_FIT_TOLERANCE,
     )
     np.testing.assert_allclose(np.sum(scaled.weights_), 1.0, **FLOAT32_ROUNDING)
     # Normalization happens on a copy: the caller's array is never rescaled.
