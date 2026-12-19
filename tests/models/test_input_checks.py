@@ -23,11 +23,15 @@ from non_local_detector import (
 from non_local_detector.exceptions import DataError, ValidationError
 from non_local_detector.likelihoods import _SORTED_SPIKES_ALGORITHMS
 from non_local_detector.models._input_validation import _missing_bins, _sample_labels
-from tests.conftest import spread_over_sample_bins
+from tests.conftest import FLOAT32_ROUNDING, spread_over_sample_bins
 from tests.models._helpers import ALGORITHMS, _decoder, record_refit_weights
 
 RATE = 50.0
 DURATION = 60.0
+# Mean non-local probability in the gap: the false replay the warning describes.
+NON_LOCAL_MAJORITY = 0.5
+# Posterior variation over time showing that decoding responds to the spikes.
+MIN_POSTERIOR_VARIATION = 0.01
 
 
 def _recording(start=0.0, seed=0):
@@ -534,7 +538,7 @@ class TestValidPositionIntervals:
         non_local = results.acausal_state_probabilities.sel(
             states="Non-Local Continuous"
         ).values
-        assert non_local[in_gap].mean() > 0.5
+        assert non_local[in_gap].mean() > NON_LOCAL_MAJORITY
 
     @pytest.mark.parametrize("family", FAMILIES)
     def test_passing_them_marks_the_gap_missing(self, family, detectors, gap, in_gap):
@@ -637,7 +641,7 @@ class TestValidPositionIntervals:
         np.testing.assert_allclose(
             checkpointed.acausal_state_probabilities,
             dense.acausal_state_probabilities,
-            atol=1e-4,
+            **FLOAT32_ROUNDING,
         )
 
         chunked = _no_quality_warnings(
@@ -1230,7 +1234,7 @@ class TestDecodingFromSpikesAlone:
         assert not results.is_missing.values.any()
         posterior = results.acausal_posterior
         assert np.isfinite(posterior.values).all()
-        assert posterior.std("time").max() > 0.01
+        assert posterior.std("time").max() > MIN_POSTERIOR_VARIATION
 
     def test_a_local_state_needs_position(self, recording, fitted):
         time, _, spikes, _ = recording
