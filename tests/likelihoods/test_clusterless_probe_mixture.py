@@ -43,6 +43,7 @@ from non_local_detector.likelihoods.probe_geometry import (
     compute_local_neighborhoods,
     find_copied_contacts,
 )
+from tests.likelihoods.conftest import EXACT, tolerance
 
 # The simulated shanks here (8-32 channels) are mostly fit without measured
 # noise. The warning that asks for it is tested in TestMeasuredNoiseWarning and
@@ -2513,18 +2514,17 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     # Measured max|diff| on a CPU: 6e-17 (weights), 7e-15 (means up to 105),
     # 1e-13 (variances up to 10); on an A100 0, 0 and 5e-14. The noise
     # variances and background means are equal.
-    for name, atol in (
-        ("weights", 1e-12),
-        ("means", 1e-9),
-        ("basis_variances", 1e-9),
-        ("noise_variance", 1e-9),
-        ("background_mean", 1e-9),
+    for name in (
+        "weights",
+        "means",
+        "basis_variances",
+        "noise_variance",
+        "background_mean",
     ):
         np.testing.assert_allclose(
             getattr(shared_count, name),
             getattr(own_count, name),
-            rtol=0,
-            atol=atol,
+            **tolerance(True),
             err_msg=name,
         )
     # A factor's direction is arbitrary where the component's variances equal
@@ -2534,8 +2534,7 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     np.testing.assert_allclose(
         shared_count.log_component_density(marks),
         own_count.log_component_density(marks),
-        rtol=1e-9,
-        atol=0,
+        **tolerance(True),
     )
 
 
@@ -3904,7 +3903,7 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
 
     for trace in ("train_log_likelihood", "validation_log_likelihood"):
         np.testing.assert_allclose(
-            shared["em_diagnostics"][trace], own["em_diagnostics"][trace], rtol=1e-12
+            shared["em_diagnostics"][trace], own["em_diagnostics"][trace], **EXACT
         )
     for padded, unpadded in zip(
         shared["mark_mixtures"], own["mark_mixtures"], strict=True
@@ -3913,7 +3912,7 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     for padded, unpadded in zip(
         shared["log_rate_maps"], own["log_rate_maps"], strict=True
     ):
-        np.testing.assert_allclose(padded, unpadded, rtol=1e-12)
+        np.testing.assert_allclose(padded, unpadded, **EXACT)
 
 
 def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
@@ -3963,7 +3962,7 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
 
     for trace in ("train_log_likelihood", "validation_log_likelihood"):
         np.testing.assert_allclose(
-            padded["em_diagnostics"][trace], own["em_diagnostics"][trace], rtol=1e-12
+            padded["em_diagnostics"][trace], own["em_diagnostics"][trace], **EXACT
         )
     for padded_mixture, own_mixture in zip(
         padded["mark_mixtures"], own["mark_mixtures"], strict=True
@@ -3972,7 +3971,7 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
     for padded_map, own_map in zip(
         padded["log_rate_maps"], own["log_rate_maps"], strict=True
     ):
-        np.testing.assert_allclose(padded_map, own_map, rtol=1e-12)
+        np.testing.assert_allclose(padded_map, own_map, **EXACT)
 
 
 class TestNestedLimitAndJointEM:
