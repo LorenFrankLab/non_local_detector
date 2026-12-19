@@ -78,7 +78,8 @@ def shared_block_rows(
     -------
     rows : int
     """
-    cap = max(1, min(block_size, row_limit))
+    # NumPy integers, which the settings' validation accepts, lack bit_length.
+    cap = max(1, min(int(block_size), int(row_limit)))
     sizes = [
         size for size in (16 << 2 * k for k in range(cap.bit_length())) if size < cap
     ]

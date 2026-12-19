@@ -293,6 +293,19 @@ def test_a_wider_zero_rate_electrode_leaves_the_fitted_terms(
     np.testing.assert_allclose(actual, references[is_local], **PER_ELECTRODE_FLOAT32)
 
 
+@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
+@pytest.mark.parametrize("is_local", [False, True])
+def test_numpy_integer_spike_block_size_predicts_as_an_int(recording, is_local):
+    """A NumPy integer ``spike_block_size``, which the fit's validation
+    accepts, predicts as the same Python int."""
+    x64, recording = recording
+    with precision_mode(x64):
+        np.testing.assert_array_equal(
+            predict(recording, is_local, None, spike_block_size=np.int64(64)),
+            predict(recording, is_local, None, spike_block_size=64),
+        )
+
+
 def test_fine_padded_spike_counts_add_at_most_a_quarter():
     for n in range(17, 1001):
         assert n <= padded_spike_count(n, 1000, fine=True) <= 1.25 * n

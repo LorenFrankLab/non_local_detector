@@ -9,6 +9,7 @@ from non_local_detector.likelihoods.common import (
     SpikeTimeOrder,
     padded_sample_count,
     padded_spike_count,
+    shared_block_rows,
     shared_sample_count,
     spike_row_ids,
 )
@@ -26,6 +27,14 @@ def test_padded_spike_counts_are_few_and_cover_each_count():
     # Few compilations: 22 sizes now; padding to the next whole block would
     # give 53.
     assert len(sizes) <= 30
+
+
+@pytest.mark.parametrize("integer", [int, np.int32, np.int64])
+def test_shared_block_rows_accept_numpy_integers(integer):
+    """The settings' validation accepts NumPy integers as block sizes."""
+    rows = shared_block_rows([10, 3000], [1, 1], integer(1000), integer(1000))
+    assert rows == shared_block_rows([10, 3000], [1, 1], 1000, 1000) == 256
+    assert type(rows) is int
 
 
 def test_padded_sample_counts_add_at_most_a_quarter():
