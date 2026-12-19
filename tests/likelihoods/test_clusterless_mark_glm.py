@@ -9,7 +9,6 @@ import os
 import subprocess
 import sys
 import threading
-import time
 from dataclasses import replace
 from itertools import pairwise
 
@@ -191,7 +190,18 @@ def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
     assert built_when_worker_ran == [True] * 4
 
 
-def test_thread_pool_runs_at_most_max_workers_tasks_at_once():
+def test_thread_pool_runs_at_most_max_workers_tasks_at_once(monkeypatch):
+    """With more CPUs than ``max_workers``, the pool runs ``max_workers`` tasks
+    at once, and no more.
+
+    The process is given 8 CPUs, so the cap, not the host, sets the count.
+    Each task waits at a barrier for 3 parties, so the tasks pass in groups
+    of 3: fewer workers would break the barrier at its timeout, and a
+    fourth worker would be counted while its group waits.
+    """
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(8)), raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    barrier = threading.Barrier(3, timeout=10.0)
     lock = threading.Lock()
     running, most = [0], [0]
 
@@ -199,7 +209,7 @@ def test_thread_pool_runs_at_most_max_workers_tasks_at_once():
         with lock:
             running[0] += 1
             most[0] = max(most[0], running[0])
-        time.sleep(0.01)
+        barrier.wait()
         with lock:
             running[0] -= 1
 
