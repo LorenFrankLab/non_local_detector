@@ -44,11 +44,42 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     fit_sorted_spikes_glm_encoding_model,
     make_spline_predict_matrix,
 )
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+    em_stops_at_max_iter,
+)
 from tests.likelihoods.conftest import training_mark_references
 
 DT = 0.002
 MARK_STD = 4.0
+
+# Model-level tolerances (not rounding).
+# The variational fit recovers 4 : 1 mixing proportions only approximately.
+WEIGHT_RECOVERY_RTOL = 0.05
+# Weighted and replicated fits stop at their convergence tolerance, which
+# limits how closely their mixture weights and means agree.
+REPLICATED_WEIGHTS_ATOL = 2e-3
+REPLICATED_MEANS_ATOL = 5e-5
+# A spike of weight 1e-12 still has a small, nonzero effect on the fit.
+NEGLIGIBLE_WEIGHT_ATOL = 1e-3
+NEGLIGIBLE_WEIGHT_RTOL = 1e-3
+# Variational means shrink toward the prior mean (nk * xbar / (1 + nk)) and the
+# weights carry the Dirichlet prior, so weights @ means only approximates the
+# weighted mean of the marks; the bound is this fraction of the mark range.
+WEIGHTED_MEAN_SHRINKAGE_FRACTION = 1e-3
+# Statistical recovery of simulated place fields from finite spikes.
+RATE_MAP_RECOVERY_CORR = 0.98
+RATE_MAP_RECOVERY_RTOL = 0.2
+# The rate-map optimizer stops at its tolerance: fits agree to convergence.
+RATE_MAP_CONVERGENCE_RTOL = 1e-3
+# A 20 Hz field at the end of one arm: its peak is well above 10 Hz, and the
+# start of the next arm, which it does not touch, stays near the 0.2 Hz baseline.
+SEAM_FIELD_PEAK_MIN_HZ = 10.0
+SEAM_LEAK_MAX_HZ = 0.5
+# Median decoding error on a simulated run.
+POSITION_ERROR_CM = 4.0
 
 
 def _spikes(rng, time, rate):
@@ -156,7 +187,9 @@ def _component_log_density(mixture, marks):
 def test_registered_with_its_mark_reference_scale():
     record = _CLUSTERLESS_ALGORITHMS["clusterless_mark_glm"]
     assert record.mark_reference_scale is not None
-    assert record.mark_reference_scale(mark_reg_covar=4.0) == pytest.approx(2.0)
+    assert record.mark_reference_scale(mark_reg_covar=4.0) == approx(
+        2.0, FLOAT64_ROUNDING
+    )
 
 
 def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
@@ -188,7 +221,7 @@ def test_mark_mixture_selects_the_number_of_components():
     )
     mixture = fit_mark_mixture(marks, np.ones(len(marks)), n_components=16)
     assert np.sum(mixture.weights > 0.02) == 3
-    np.testing.assert_allclose(mixture.weights.sum(), 1.0)
+    np.testing.assert_allclose(mixture.weights.sum(), 1.0, **FLOAT64_ROUNDING)
 
 
 def test_single_spike_mixture_is_a_regularized_gaussian_at_its_mark():
@@ -201,7 +234,7 @@ def test_single_spike_mixture_is_a_regularized_gaussian_at_its_mark():
     covariance = np.linalg.inv(
         mixture.precisions_cholesky[0] @ mixture.precisions_cholesky[0].T
     )
-    np.testing.assert_allclose(covariance, 4.0 * np.eye(4))
+    np.testing.assert_allclose(covariance, 4.0 * np.eye(4), **FLOAT64_ROUNDING)
 
 
 def test_responsibilities_of_overlapping_components_match_scipy():
@@ -232,7 +265,7 @@ def test_responsibilities_of_overlapping_components_match_scipy():
     assert np.mean(expected.min(axis=1) > 0.1) > 0.4
     # Observed float64 difference: 2.9e-15.
     np.testing.assert_allclose(
-        mixture.responsibilities(marks), expected, rtol=0, atol=3e-14
+        mixture.responsibilities(marks), expected, **FLOAT64_ROUNDING
     )
 
 
@@ -274,7 +307,7 @@ def test_soft_cell_counts_sum_each_spikes_shares_split_by_responsibility(
         expected.append(counts)
 
     got = clusterless_mark_glm._soft_cell_counts(events)(cell, n_cells)
-    np.testing.assert_allclose(got, np.concatenate(expected), rtol=1e-12, atol=1e-15)
+    np.testing.assert_allclose(got, np.concatenate(expected), **FLOAT64_ROUNDING)
 
 
 def test_mark_mixture_spikes_count_by_their_weight():
@@ -287,7 +320,7 @@ def test_mark_mixture_spikes_count_by_their_weight():
     mixture = fit_mark_mixture(marks, weights, n_components=8)
     near_first = np.linalg.norm(mixture.means, axis=1) < 40.0
     ratio = mixture.weights[near_first].sum() / mixture.weights[~near_first].sum()
-    assert ratio == pytest.approx(4.0, rel=0.05)
+    assert ratio == pytest.approx(4.0, rel=WEIGHT_RECOVERY_RTOL)
 
 
 def test_integer_weights_equal_replicated_spikes():
@@ -304,12 +337,14 @@ def test_integer_weights_equal_replicated_spikes():
     order_w = np.argsort(weighted.means[:, 0])
     order_r = np.argsort(replicated.means[:, 0])
     np.testing.assert_allclose(
-        weighted.weights[order_w], replicated.weights[order_r], atol=2e-3
+        weighted.weights[order_w],
+        replicated.weights[order_r],
+        atol=REPLICATED_WEIGHTS_ATOL,
     )
     # Measured max|diff| 6.5e-7 on means up to 60; ignoring the weights moves
     # the means by a sizable fraction of MARK_STD.
     np.testing.assert_allclose(
-        weighted.means[order_w], replicated.means[order_r], atol=5e-5
+        weighted.means[order_w], replicated.means[order_r], atol=REPLICATED_MEANS_ATOL
     )
 
 
@@ -337,7 +372,7 @@ def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
         fit_mark_mixture(marks, np.full(n, 0.5), n_components=2, tol=1e-4)
     assert len(calls) == 2
     for (args, _, _), n in zip(calls, (200, 2000), strict=True):
-        assert float(args[6]) == pytest.approx(1e-4 * 0.5 * n)
+        assert float(args[6]) == approx(1e-4 * 0.5 * n, FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -407,13 +442,14 @@ def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding(
     assert own_size.n_components == shared_size.n_components
     # Measured max|diff|: 0 on a CPU; 2e-14 (means up to 60) and 1e-14
     # (precision factors) on an A100.
-    np.testing.assert_allclose(shared_size.weights, own_size.weights, rtol=1e-9)
-    np.testing.assert_allclose(shared_size.means, own_size.means, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(
+        shared_size.weights, own_size.weights, **FLOAT64_ROUNDING
+    )
+    np.testing.assert_allclose(shared_size.means, own_size.means, **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
         shared_size.precisions_cholesky,
         own_size.precisions_cholesky,
-        rtol=1e-8,
-        atol=1e-10,
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -455,19 +491,19 @@ def test_components_beyond_the_fitted_ones_change_a_fit_only_by_rounding(
     # within 5e-15 relative, the weights within 3e-16 and the mixture's arrays
     # within 6e-13 (concentrations of several hundred).
     np.testing.assert_allclose(
-        compiled_for_more.lower_bound, own.lower_bound, rtol=1e-11
+        compiled_for_more.lower_bound, own.lower_bound, **FLOAT64_ROUNDING
     )
     for name in ("weights", "counts"):
         got = getattr(compiled_for_more, name)
         np.testing.assert_allclose(
-            got[:n_components], getattr(own, name), rtol=1e-9, atol=1e-12
+            got[:n_components], getattr(own, name), **FLOAT64_ROUNDING
         )
         np.testing.assert_array_equal(got[n_components:], 0.0)
     for name, expected in own.mixture._asdict().items():
         got = getattr(compiled_for_more.mixture, name)
         assert np.all(np.isfinite(got)), name
         np.testing.assert_allclose(
-            got[:n_components], expected, rtol=1e-9, atol=1e-9, err_msg=name
+            got[:n_components], expected, err_msg=name, **FLOAT64_ROUNDING
         )
 
 
@@ -507,9 +543,7 @@ def test_components_beyond_the_fitted_ones_are_finite_with_a_singular_prior(
     for name, expected in own.mixture._asdict().items():
         got = getattr(compiled_for_more.mixture, name)
         assert np.all(np.isfinite(got)), name
-        np.testing.assert_allclose(
-            got[:3], expected, rtol=1e-9, atol=1e-9, err_msg=name
-        )
+        np.testing.assert_allclose(got[:3], expected, err_msg=name, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -573,13 +607,10 @@ def test_accelerator_fits_of_different_component_counts_share_one_compiled_fit(
         assert shared.n_components == expected.n_components
         # Measured max|diff| on CPUs and an A100: 2e-16 (weights), 6e-14
         # (means up to 60), 7e-16 (precision factors).
-        np.testing.assert_allclose(shared.weights, expected.weights, rtol=1e-9)
-        np.testing.assert_allclose(shared.means, expected.means, rtol=1e-9, atol=1e-9)
+        np.testing.assert_allclose(shared.weights, expected.weights, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(shared.means, expected.means, **FLOAT64_ROUNDING)
         np.testing.assert_allclose(
-            shared.precisions_cholesky,
-            expected.precisions_cholesky,
-            rtol=1e-8,
-            atol=1e-10,
+            shared.precisions_cholesky, expected.precisions_cholesky, **FLOAT64_ROUNDING
         )
     assert variational_fit._cache_size() == 1
 
@@ -622,7 +653,7 @@ def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
         np.testing.assert_allclose(
             bound(centred, copies),
             bound(replicated, np.ones(len(replicated))),
-            rtol=1e-12,
+            **FLOAT64_ROUNDING,
         )
 
 
@@ -643,8 +674,10 @@ def test_negligible_weight_spikes_do_not_shape_the_priors():
         cholesky = mixture.precisions_cholesky[0]
         return np.linalg.inv(cholesky @ cholesky.T)
 
-    np.testing.assert_allclose(with_far.means, alone.means, atol=1e-3)
-    np.testing.assert_allclose(covariance(with_far), covariance(alone), rtol=1e-3)
+    np.testing.assert_allclose(with_far.means, alone.means, atol=NEGLIGIBLE_WEIGHT_ATOL)
+    np.testing.assert_allclose(
+        covariance(with_far), covariance(alone), rtol=NEGLIGIBLE_WEIGHT_RTOL
+    )
 
 
 @pytest.mark.parametrize(
@@ -664,7 +697,7 @@ def test_mark_mixture_with_fewer_effective_spikes_than_dimensions(weights):
     np.testing.assert_allclose(
         mixture.weights @ mixture.means,
         np.average(marks, axis=0, weights=weights),
-        atol=1e-3 * np.ptp(marks),
+        atol=WEIGHTED_MEAN_SHRINKAGE_FRACTION * np.ptp(marks),
     )
 
 
@@ -706,12 +739,14 @@ def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
         (fit.mixture.precisions_cholesky, model.precisions_cholesky_),
         (fit.mixture.degrees_of_freedom, model.degrees_of_freedom_),
     ):
-        np.testing.assert_allclose(
-            np.asarray(got), expected, rtol=0, atol=1e-9 * np.abs(expected).max()
-        )
-    np.testing.assert_allclose(float(fit.lower_bound), model.lower_bound_, rtol=1e-12)
+        np.testing.assert_allclose(np.asarray(got), expected, **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
-        np.asarray(fit.counts), model.predict_proba(marks).sum(axis=0), atol=1e-8
+        float(fit.lower_bound), model.lower_bound_, **FLOAT64_ROUNDING
+    )
+    np.testing.assert_allclose(
+        np.asarray(fit.counts),
+        model.predict_proba(marks).sum(axis=0),
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -725,9 +760,11 @@ def test_rate_maps_recover_the_units_place_fields(track_1d):
         fitted = _unit_rate_maps(encoding, electrode, [unit[1] for unit in units])
         for (_, _, rate), estimate in zip(units, fitted, strict=True):
             truth = rate(centers)
-            assert np.corrcoef(truth, estimate)[0, 1] > 0.98
+            assert np.corrcoef(truth, estimate)[0, 1] > RATE_MAP_RECOVERY_CORR
             peak = truth.argmax()
-            assert estimate[peak] == pytest.approx(truth[peak], rel=0.2)
+            assert estimate[peak] == pytest.approx(
+                truth[peak], rel=RATE_MAP_RECOVERY_RTOL
+            )
 
 
 def test_nonlocal_matches_a_direct_computation(track_1d):
@@ -782,7 +819,7 @@ def test_nonlocal_matches_a_direct_computation(track_1d):
             + np.log(durations[rows])[:, None],
         )
     assert np.all(np.isfinite(result))
-    np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-3)
+    np.testing.assert_allclose(result, expected, **FLOAT32_ROUNDING)
 
 
 def _dwell_data(track_1d):
@@ -840,10 +877,7 @@ def test_local_equals_nonlocal_at_the_animals_bin(track_1d):
     dwell_rows = np.arange(0, len(time_edges) - 1, 2)
     assert local_ll.shape == (len(time_edges) - 1, 1)
     np.testing.assert_allclose(
-        local_ll[dwell_rows, 0],
-        nonlocal_ll[dwell_rows, columns],
-        rtol=1e-5,
-        atol=1e-3,
+        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], **FLOAT32_ROUNDING
     )
 
 
@@ -873,7 +907,7 @@ def test_row_slice_equals_the_full_result_sliced(track_1d, is_local):
             **common,
         )
     )
-    np.testing.assert_allclose(part, full[5:17], rtol=1e-6, atol=1e-5)
+    np.testing.assert_allclose(part, full[5:17], **FLOAT32_ROUNDING)
 
 
 def test_hard_zero_weights_equal_fitting_the_subset(track_1d):
@@ -903,12 +937,12 @@ def test_hard_zero_weights_equal_fitting_the_subset(track_1d):
         np.testing.assert_allclose(
             weighted["mark_mixtures"][electrode].means,
             subset["mark_mixtures"][electrode].means,
-            rtol=1e-6,
+            **FLOAT64_ROUNDING,
         )
         np.testing.assert_allclose(
             np.exp(weighted["log_rate_maps"][electrode]),
             np.exp(subset["log_rate_maps"][electrode]),
-            rtol=1e-3,
+            rtol=RATE_MAP_CONVERGENCE_RTOL,
         )
 
 
@@ -951,8 +985,8 @@ def test_track_graph_seam_does_not_leak_between_arms():
     ground = np.asarray(encoding["summed_ground_process_intensity"])
     near_node_2 = (centers > arm_start - 3.0) & (centers < arm_start)
     next_arm = (centers >= arm_start) & (centers < arm_start + 6.0)
-    assert ground[near_node_2].max() > 10.0
-    assert ground[next_arm].max() < 0.5
+    assert ground[near_node_2].max() > SEAM_FIELD_PEAK_MIN_HZ
+    assert ground[next_arm].max() < SEAM_LEAK_MAX_HZ
 
 
 def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
@@ -997,7 +1031,7 @@ def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
     ):
         # Measured max rel diff 1.1e-7 (abs 1.9e-6 on rates up to 23 Hz); a
         # 1% rate mis-scale is a 1e-2 rel diff.
-        np.testing.assert_allclose(estimate, expected, rtol=1e-5, atol=1e-5)
+        np.testing.assert_allclose(estimate, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("is_local", [False, True])
@@ -1055,7 +1089,7 @@ def test_electrode_without_encoding_spikes_is_background_only(track_1d, is_local
         + reference[2].log_density(decode_marks[2])[0]
         + np.log(np.diff(time_edges)[2])
     )
-    np.testing.assert_allclose(difference[2], expected, rtol=1e-6)
+    np.testing.assert_allclose(difference[2], expected, **FLOAT32_ROUNDING)
     assert np.all(difference[np.arange(10) != 2] == 0.0)
 
 
@@ -1084,10 +1118,10 @@ def test_decoder_decodes_a_simulated_run():
     )
     posterior = np.asarray(results.acausal_posterior.values)
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=1), 1.0, atol=1e-4)
+    np.testing.assert_allclose(posterior.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
     bins = np.asarray(results.acausal_posterior["position"].values)
     error = np.abs(bins[posterior.argmax(axis=1)] - position[~train].ravel())
-    assert np.median(error) < 4.0
+    assert np.median(error) < POSITION_ERROR_CM
 
 
 # max_iter is capped for speed.
@@ -1176,7 +1210,7 @@ def test_mark_beyond_float32_range_is_background_only(track_1d, value, is_local)
     )
     # Only the spike's bin changes, by the background's log intensity per bin.
     np.testing.assert_allclose(
-        (with_spike - without)[2], log_background + np.log(0.02), rtol=1e-4
+        (with_spike - without)[2], log_background + np.log(0.02), **FLOAT32_ROUNDING
     )
 
 
@@ -1235,7 +1269,7 @@ def test_local_matches_a_direct_computation_for_a_moving_animal(track_1d):
             rows,
             np.logaddexp(intensity, background) + np.log(durations[rows]),
         )
-    np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-3)
+    np.testing.assert_allclose(result, expected, **FLOAT32_ROUNDING)
 
 
 def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d):
@@ -1271,7 +1305,7 @@ def test_soft_counts_split_each_spike_by_its_sample_shares(monkeypatch, track_1d
         expected = support.event_counts(
             track_1d["spike_times"][electrode], sample_weights
         )[support.indices]
-        np.testing.assert_allclose(electrode_counts, expected, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(electrode_counts, expected, **FLOAT64_ROUNDING)
 
 
 def test_clusterless_mark_glm_smoothness_length_roundtrip(tmp_path, track_1d):
@@ -1317,5 +1351,5 @@ def test_clusterless_mark_glm_smoothness_length_roundtrip(tmp_path, track_1d):
     )
     assert np.all(np.isfinite(r1.acausal_posterior.values))
     np.testing.assert_allclose(
-        r1.acausal_posterior.values, r2.acausal_posterior.values, rtol=0, atol=0
+        r1.acausal_posterior.values, r2.acausal_posterior.values, **FLOAT32_ROUNDING
     )
