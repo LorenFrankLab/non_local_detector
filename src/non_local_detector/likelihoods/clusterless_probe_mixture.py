@@ -3712,6 +3712,50 @@ class _CountLayout(NamedTuple):
     marks: jax.Array
 
 
+def _side_cells(
+    sample: np.ndarray,
+    share: np.ndarray,
+    sample_cells: np.ndarray,
+    n_cells: int,
+    n_rows: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Each spike side's position cell and share, where it counts in a cell.
+
+    As ``_soft_counts_and_mass``: a side counts in a cell where its sample is
+    in the support and it has a share.
+
+    Parameters
+    ----------
+    sample : np.ndarray of int, shape (n_spikes,)
+        The side's support sample of each spike; negative where it has none.
+    share : np.ndarray, shape (n_spikes,)
+        The spikes' shares at that side.
+    sample_cells : np.ndarray, shape (n_samples,)
+        Position cell of each support sample.
+    n_cells : int
+        Number of position cells.
+    n_rows : int
+        Rows to pad to, at least ``n_spikes``.
+
+    Returns
+    -------
+    cells : np.ndarray of int, shape (n_rows,)
+        Each side's cell; ``n_cells`` where it counts in none and on padding.
+    shares : np.ndarray, shape (n_rows,)
+        Each side's share where it counts in a cell, else 0.
+    """
+    inside = (sample >= 0) & (share > 0.0) & (sample_cells.size > 0)
+    cells = np.where(
+        inside,
+        sample_cells[np.maximum(sample, 0)] if sample_cells.size else 0,
+        n_cells,
+    )
+    return (
+        np.concatenate([cells, np.full(n_rows - len(cells), n_cells)]),
+        pad_rows(np.where(inside, share, 0.0), n_rows),
+    )
+
+
 def _count_layout(
     events: _ElectrodeEvents,
     sample_cells: np.ndarray,
@@ -3740,24 +3784,18 @@ def _count_layout(
     layout : _CountLayout
     """
     n_rows = n_blocks * block
-
-    def side(sample: np.ndarray, share: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        # As _soft_counts_and_mass: only spikes whose sample is in the support.
-        inside = (sample >= 0) & (share > 0.0) & (sample_cells.size > 0)
-        cells = np.where(
-            inside,
-            sample_cells[np.maximum(sample, 0)] if sample_cells.size else 0,
-            n_cells,
+    cells_l, weight_l = (
+        values.reshape(n_blocks, block)
+        for values in _side_cells(
+            events.left, events.left_share, sample_cells, n_cells, n_rows
         )
-        return (
-            np.concatenate([cells, np.full(n_rows - len(cells), n_cells)]).reshape(
-                n_blocks, block
-            ),
-            pad_rows(np.where(inside, share, 0.0), n_rows).reshape(n_blocks, block),
+    )
+    cells_r, weight_r = (
+        values.reshape(n_blocks, block)
+        for values in _side_cells(
+            events.right, events.right_share, sample_cells, n_cells, n_rows
         )
-
-    cells_l, weight_l = side(events.left, events.left_share)
-    cells_r, weight_r = side(events.right, events.right_share)
+    )
     cells = np.concatenate([cells_l, cells_r], axis=1)
     order = np.argsort(cells, axis=1, kind="stable")
     sorted_cells = np.take_along_axis(cells, order, axis=1)
@@ -5932,18 +5970,15 @@ def _position_free_statistics_device(
     )
     n_padded = len(marks)
     background = pad_rows(np.asarray(log_background, dtype=np.float64), n_padded)
-    # As _soft_counts_and_mass: a side counts in a cell where its sample is
-    # in the support and it has a share.
-    cells = np.full((2, n_padded), n_cells, dtype=np.int32)
-    cell_shares = np.zeros((2, n_padded))
+    cells = np.empty((2, n_padded), dtype=np.int32)
+    cell_shares = np.empty((2, n_padded))
     shares = np.zeros((2, n_padded))
     for side, (sample, share) in enumerate(
         ((events.left, events.left_share), (events.right, events.right_share))
     ):
-        inside = (sample >= 0) & (share > 0.0)
-        if sample_cells.size:
-            cells[side, :n_spikes][inside] = sample_cells[sample[inside]]
-            cell_shares[side, :n_spikes][inside] = share[inside]
+        cells[side], cell_shares[side] = _side_cells(
+            sample, share, sample_cells, n_cells, n_padded
+        )
         shares[side, :n_spikes] = share
     with _accelerator_turn(), _float64_context():
         parameters, log_weights = _device_mixture(mixture, n_components, n_channels)
