@@ -2,13 +2,16 @@
 
 import importlib
 
+import jax
 import numpy as np
 import pytest
 
 from non_local_detector.likelihoods.common import (
+    common_mark_dtype,
     spike_block_passes,
     spike_blocks,
 )
+from tests.likelihoods.conftest import count_compilations
 
 # Electrodes 0, 2 and 3 with 5, 40 and 9 spikes; electrode 1 is not fitted.
 N_FEATURES = (2, 0, 3, 3)
@@ -44,6 +47,20 @@ def _real(blocks, per_spike):
     is_spike = np.asarray(blocks.rows)[: first_block[-1]] < N_ROWS
     arrays = (blocks.marks, blocks.log_background, blocks.rows, *per_spike)
     return electrodes, [np.asarray(a)[: first_block[-1]][is_spike] for a in arrays]
+
+
+def _assert_passes_hold(passes, whole):
+    """The passes hold the one pass's spikes, in its order, each with its own
+    electrode and per-spike arrays."""
+    whole_electrodes, whole_arrays = _real(*whole)
+    parts = [_real(*passed) for passed in passes]
+    np.testing.assert_array_equal(
+        np.concatenate([electrodes for electrodes, _ in parts]), whole_electrodes
+    )
+    for k, expected in enumerate(whole_arrays):
+        np.testing.assert_array_equal(
+            np.concatenate([arrays[k] for _, arrays in parts]), expected
+        )
 
 
 def test_a_call_that_fits_is_one_pass_as_spike_blocks(monkeypatch):
@@ -92,23 +109,17 @@ def test_passes_hold_every_spike_once_in_order(pass_spikes, monkeypatch):
     pass_blocks = {4: 1, 12: 1, 16: 4, 39: 4}[pass_spikes]
     assert len(passes) == -(-15 // pass_blocks)
     assert all(blocks.marks.shape == (pass_blocks, 4, 3) for blocks, _ in passes)
-    whole = spike_blocks(
-        spikes,
-        N_ROWS,
-        N_FEATURES,
-        4,
-        pad_with_last=False,
-        per_spike=(positions, spike_ids),
+    _assert_passes_hold(
+        passes,
+        spike_blocks(
+            spikes,
+            N_ROWS,
+            N_FEATURES,
+            4,
+            pad_with_last=False,
+            per_spike=(positions, spike_ids),
+        ),
     )
-    whole_electrodes, whole_arrays = _real(*whole)
-    parts = [_real(*passed) for passed in passes]
-    np.testing.assert_array_equal(
-        np.concatenate([electrodes for electrodes, _ in parts]), whole_electrodes
-    )
-    for k, expected in enumerate(whole_arrays):
-        np.testing.assert_array_equal(
-            np.concatenate([arrays[k] for _, arrays in parts]), expected
-        )
 
 
 @pytest.mark.parametrize("n_electrodes", [1, 3], ids=["one pass", "passes"])
@@ -126,11 +137,24 @@ def test_a_pass_holds_at_most_pass_spikes_rows(block_rows, n_electrodes, monkeyp
     assert all(
         blocks.marks.shape[0] * blocks.marks.shape[1] <= 64 for blocks, _ in passes
     )
-    _, whole_arrays = _real(
-        *spike_blocks(spikes, N_ROWS, N_FEATURES, block_rows, pad_with_last=False)
+    _assert_passes_hold(
+        passes,
+        spike_blocks(spikes, N_ROWS, N_FEATURES, block_rows, pad_with_last=False),
     )
-    parts = [_real(*passed)[1] for passed in passes]
-    for k, expected in enumerate(whole_arrays):
-        np.testing.assert_array_equal(
-            np.concatenate([arrays[k] for arrays in parts]), expected
+
+
+def test_device_marks_dtype_compiles_nothing():
+    """The marks' common dtype is read from each array's dtype: ``jax.Array``
+    marks of several shapes, integer ones as floats, compile nothing."""
+    marks = [
+        jax.device_put(np.zeros(shape, dtype))
+        for shape, dtype in (
+            ((3, 2), np.float32),
+            ((5, 4), np.float32),
+            ((0, 3), np.int32),
         )
+    ]
+    with count_compilations() as compiled:
+        dtype = common_mark_dtype(marks)
+    assert compiled == []
+    assert dtype == np.float64

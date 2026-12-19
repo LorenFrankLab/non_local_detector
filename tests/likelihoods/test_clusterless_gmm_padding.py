@@ -309,11 +309,26 @@ def test_numpy_integer_spike_block_size_predicts_as_an_int(recording, is_local):
 
 
 @pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
+@pytest.mark.parametrize("marks", ["uniform", "mixed"])
 @pytest.mark.parametrize("is_local", [False, True])
-def test_passes_of_a_bounded_spike_count_score_as_one(recording, is_local, monkeypatch):
+def test_passes_of_a_bounded_spike_count_score_as_one(
+    recording, is_local, marks, monkeypatch
+):
     """A call whose spikes exceed the pass size is scored in passes of one
-    compiled shape, which add every spike as the one pass does."""
+    compiled shape, which add every spike as the one pass does. With
+    float32 marks on electrodes 0 and 1 and float64 marks on the others
+    ("mixed"), the first pass holds only the float32 electrodes, and every
+    pass still holds the marks in one dtype."""
     x64, recording = recording
+    if marks == "mixed":
+        recording = (
+            *recording[:6],
+            [
+                m.astype(np.float32) if electrode < 2 else m
+                for electrode, m in enumerate(recording[6])
+            ],
+            recording[7],
+        )
     kernel = (
         clusterless_gmm._add_gmm_spike_terms
         if is_local
@@ -405,6 +420,7 @@ def test_direct_local_call_rejects_extra_joint_models(recording):
         _direct_local(recording, joint_models=[*recording[3]["joint_models"], None])
 
 
+@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
 def test_model_checking_local_terms_are_not_rounded_to_the_positions(recording):
     """Float16 spike positions give each spike's local term in the terms'
     dtype, as the same positions in float32 do, not rounded to float16."""
@@ -425,32 +441,6 @@ def test_model_checking_local_terms_are_not_rounded_to_the_positions(recording):
             for dtype in (np.float16, np.float32)
         )
     np.testing.assert_allclose(actual, expected, **tolerance(x64))
-
-
-@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
-@pytest.mark.parametrize("is_local", [False, True])
-def test_mixed_mark_dtypes_score_in_passes_as_one(recording, is_local, monkeypatch):
-    """Float32 marks on electrodes 0 and 1 and float64 marks on the others,
-    cut into passes of which the first holds only the float32 electrodes,
-    are held in one dtype in every pass: one compile, and every spike added
-    as the one pass adds it."""
-    x64, recording = recording
-    marks = [
-        m.astype(np.float32) if electrode < 2 else m
-        for electrode, m in enumerate(recording[6])
-    ]
-    recording = (*recording[:6], marks, recording[7])
-    kernel = (
-        clusterless_gmm._add_gmm_spike_terms
-        if is_local
-        else clusterless_gmm._add_gmm_intensities
-    )
-    with precision_mode(x64):
-        assert_passes_score_as_one(
-            monkeypatch,
-            kernel,
-            lambda: predict(recording, is_local, None, spike_block_size=16),
-        )
 
 
 @pytest.mark.slow
