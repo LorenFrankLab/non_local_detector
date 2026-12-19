@@ -2429,7 +2429,7 @@ def _score_block(
         else None
     )
     out: tuple[jax.Array, jax.Array, jax.Array, jax.Array] = _e_step_block(
-        spikes.marks[index] if marks is None else marks,
+        cast(jax.Array, spikes.marks)[index] if marks is None else marks,
         p.means,
         p.basis,
         p.basis_variances,
@@ -2615,7 +2615,7 @@ def _e_step_batch(
 
     return cast(
         tuple[jax.Array, jax.Array],
-        _filled_block_loop(one_block, spikes.marks.shape[0], spikes.n_filled),
+        _filled_block_loop(one_block, spikes.cells_left.shape[0], spikes.n_filled),
     )
 
 
@@ -3008,7 +3008,7 @@ def _support_block_scatter(
             offset[..., :, None] * offset[..., None, :]
         )
         # Zero for the electrodes without blocks, whose sums are zero.
-        added = jax.vmap(
+        added: jax.Array = jax.vmap(
             jax.vmap(lambda values, channels: values[channels][:, channels])
         )(about_means, support_indices)
         return scatter + added * mask[..., :, None] * mask[..., None, :]
@@ -4226,7 +4226,7 @@ def _electrode_e_step(
         )
 
     resp_left, resp_right, log_likelihood, n_unscorable = _filled_block_loop(
-        step, spikes.marks.shape[0], spikes.n_filled
+        step, spikes.cells_left.shape[0], spikes.n_filled
     )
     return log_likelihood, jnp.sum(n_unscorable), resp_left, resp_right
 
@@ -4444,7 +4444,7 @@ def _pack_passes(
         block count: the electrodes past ``capacity`` first, in order, then
         the shared passes.
     """
-    passes = [
+    passes: list[tuple[tuple[int, ...], int]] = [
         ((position,), padded_repair_count(count))
         for position, count in enumerate(n_blocks)
         if count > capacity
@@ -4787,7 +4787,7 @@ def _map_in_threads_on_default_device(
     take the process's default device, so a fit under the CPU's context on
     a GPU host would initialize on the GPU.
     """
-    device = jax.config.jax_default_device
+    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
     if device is None:
         return _map_in_threads(function, *iterables)
 
