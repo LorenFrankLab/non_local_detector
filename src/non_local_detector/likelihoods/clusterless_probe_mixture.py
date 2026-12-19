@@ -886,69 +886,53 @@ def _estimate_channel_baseline(y: np.ndarray, weights: np.ndarray) -> np.ndarray
     return baseline
 
 
-def _electrode_tiles(
-    n_channels: int,
-    contact_positions: np.ndarray | None,
-    *,
-    neighborhood_radius: float | None,
-    max_local_channels: int | None,
-) -> tuple[np.ndarray, np.ndarray, list[np.ndarray], list[np.ndarray]]:
-    """Return an electrode's local neighborhoods and its initial-fit tiles.
+class _TiledMarks(NamedTuple):
+    """The tiles of an electrode's initial mixture, and its spikes routed to them.
 
-    Returns
-    -------
-    nbr_indices, nbr_mask : np.ndarray, shape (n_channels, c_loc)
-        Each channel's neighbor channels and which are real
-        (``compute_local_neighborhoods``); every channel without
-        ``contact_positions``.
-    tiles, tile_supports : list of np.ndarray of int32
-        The tiles' channels and the channels each tile's initial mixture is
-        fitted on (``build_probe_tiles``); one tile of every channel without
-        ``contact_positions``.
+    ``_tile_marks`` computes them before the initial fit, so that the mark
+    dimensions of every electrode's fits (``fit_widths``) are known when
+    the fits are started (``_fit_initial_mixtures``). The whitened marks
+    are not kept: every electrode's would be held until the last fit ends.
     """
-    if contact_positions is None:
-        channels = np.arange(n_channels, dtype=np.int32)
-        return (
-            np.broadcast_to(channels[None, :], (n_channels, n_channels)).copy(),
-            np.ones((n_channels, n_channels), dtype=bool),
-            [channels],
-            [channels],
-        )
-    nbr_indices, nbr_mask, radius = compute_local_neighborhoods(
-        contact_positions,
-        neighborhood_radius=neighborhood_radius,
-        max_local_channels=max_local_channels,
-    )
-    tiles, tile_supports = build_probe_tiles(
-        contact_positions, radius=radius, max_local_channels=max_local_channels
-    )
-    return nbr_indices, nbr_mask, tiles, tile_supports
+
+    # (n_channels, n_channels) ZCA whitener and its log determinant; None and
+    # 0 without a measured noise covariance
+    whitener: np.ndarray | None
+    log_det_whitener: float
+    contact_positions: np.ndarray | None
+    # (n_channels, c_loc) each channel's neighbor channels and which are real
+    # (``compute_local_neighborhoods``); every channel without
+    # ``contact_positions``
+    nbr_indices: np.ndarray
+    nbr_mask: np.ndarray
+    # The channels each tile's initial mixture is fitted on
+    # (``build_probe_tiles``); one tile of every channel without
+    # ``contact_positions``
+    tile_supports: list[np.ndarray]
+    # (n_channels,) silent baseline of each channel, zero where every
+    # channel is in every neighborhood
+    init_bg: np.ndarray
+    # (n_spikes,) each spike's baseline-relative peak channel and its tile;
+    # None for one tile
+    spike_peaks: np.ndarray | None
+    spike_tiles: np.ndarray | None
+
+    def fit_widths(self) -> list[int]:
+        """Return the mark dimensions of the initial fits: every channel for one tile, else each tile's support."""
+        if self.spike_tiles is None:
+            return [len(self.init_bg)]
+        return [len(support) for support in self.tile_supports]
 
 
-def _initial_fit_widths(
-    n_channels: int,
-    contact_positions: np.ndarray | None,
-    *,
-    neighborhood_radius: float | None,
-    max_local_channels: int | None,
-) -> list[int]:
-    """Return the mark dimensions of an electrode's initial mark-mixture fits.
-
-    Its channel count for one tile, otherwise each tile's support width
-    (``_initialize_probe_mixture`` fits the tiles that get spikes).
-    """
-    _, _, tiles, tile_supports = _electrode_tiles(
-        n_channels,
-        contact_positions,
-        neighborhood_radius=neighborhood_radius,
-        max_local_channels=max_local_channels,
-    )
-    if len(tiles) == 1:
-        return [n_channels]
-    return [len(support) for support in tile_supports]
+def _positive_whitened_marks(
+    marks: np.ndarray, positive: np.ndarray, whitener: np.ndarray | None
+) -> np.ndarray:
+    """Return the float64 marks of the spikes where ``positive``, whitened by ``whitener`` if given."""
+    marks = np.asarray(marks, dtype=np.float64)[positive]
+    return marks if whitener is None else marks @ whitener
 
 
-def _initialize_probe_mixture(
+def _tile_marks(
     marks: np.ndarray,
     weights: np.ndarray,
     *,
@@ -956,6 +940,74 @@ def _initialize_probe_mixture(
     noise_covariance: np.ndarray | None,
     neighborhood_radius: float | None,
     max_local_channels: int | None,
+) -> _TiledMarks:
+    """Tile an electrode and route its whitened marks to its initial mixture's tiles."""
+    weights = np.asarray(weights, dtype=np.float64)
+    positive = weights > 0.0
+    weights = weights[positive]
+    n_channels = np.shape(marks)[1]
+    if noise_covariance is not None:
+        whitener, log_det_whitener = compute_zca_whitener(noise_covariance)
+    else:
+        whitener, log_det_whitener = None, 0.0
+
+    if contact_positions is not None:
+        nbr_indices, nbr_mask, radius = compute_local_neighborhoods(
+            contact_positions,
+            neighborhood_radius=neighborhood_radius,
+            max_local_channels=max_local_channels,
+        )
+        tiles, tile_supports = build_probe_tiles(
+            contact_positions, radius=radius, max_local_channels=max_local_channels
+        )
+    else:
+        nbr_indices = np.broadcast_to(
+            np.arange(n_channels, dtype=np.int32)[None, :], (n_channels, n_channels)
+        ).copy()
+        nbr_mask = np.ones((n_channels, n_channels), dtype=bool)
+        tiles = [np.arange(n_channels, dtype=np.int32)]
+        tile_supports = [np.arange(n_channels, dtype=np.int32)]
+
+    has_silent_channels = not (nbr_indices.shape[1] == n_channels and np.all(nbr_mask))
+    if not has_silent_channels and len(tiles) == 1:
+        # Nothing to route, and no channel is silent for any spike.
+        init_bg = np.zeros(n_channels, dtype=np.float64)
+        y = None
+    else:
+        y = _positive_whitened_marks(marks, positive, whitener)
+        init_bg = (
+            _estimate_channel_baseline(y, weights)
+            if has_silent_channels
+            else np.zeros(n_channels, dtype=np.float64)
+        )
+
+    spike_peaks = spike_tiles = None
+    if y is not None and len(tiles) > 1:
+        # Route spikes by baseline-relative peak contact to disjoint tiles.
+        contact_to_tile = np.empty(n_channels, dtype=np.int32)
+        for tile_idx, members in enumerate(tiles):
+            contact_to_tile[members] = tile_idx
+        spike_peaks = np.argmax(np.abs(y - init_bg[None, :]), axis=1)
+        spike_tiles = contact_to_tile[spike_peaks]
+
+    return _TiledMarks(
+        whitener=whitener,
+        log_det_whitener=log_det_whitener,
+        contact_positions=contact_positions,
+        nbr_indices=nbr_indices,
+        nbr_mask=nbr_mask,
+        tile_supports=tile_supports,
+        init_bg=init_bg,
+        spike_peaks=spike_peaks,
+        spike_tiles=spike_tiles,
+    )
+
+
+def _initialize_probe_mixture(
+    marks: np.ndarray,
+    weights: np.ndarray,
+    tiled: _TiledMarks,
+    *,
     covariance_rank: int | None,
     n_mark_components: int,
     mark_weight_concentration: float | None,
@@ -969,36 +1021,25 @@ def _initialize_probe_mixture(
 ) -> ProbeMarkMixture:
     """Initialize a ``ProbeMarkMixture`` for one electrode (tiled or single-group).
 
+    ``tiled`` holds the electrode's tiles and its spikes' routing to them
+    (``_tile_marks`` of ``marks`` and ``weights``).
     ``shared_n_features`` is passed to every ``fit_mark_mixture`` call: on an
     accelerator the fits are compiled for at least that many features, so
     fits of narrower electrodes and tiles share one compiled fit.
     """
-    marks = np.asarray(marks, dtype=np.float64)
     weights = np.asarray(weights, dtype=np.float64)
     positive = weights > 0.0
-    marks, weights = marks[positive], weights[positive]
-    n_spikes, n_channels = marks.shape
-
-    if noise_covariance is not None:
-        whitener, log_det_whitener = compute_zca_whitener(noise_covariance)
-        y = marks @ whitener
-        # In ZCA-whitened coordinates, background noise covariance is I_C (variance 1.0).
-        effective_reg_covar = 1.0
-    else:
-        whitener = None
-        log_det_whitener = 0.0
-        y = marks
-        effective_reg_covar = mark_reg_covar
-
-    nbr_indices, nbr_mask, tiles, tile_supports = _electrode_tiles(
-        n_channels,
-        contact_positions,
-        neighborhood_radius=neighborhood_radius,
-        max_local_channels=max_local_channels,
+    weights, whitener = weights[positive], tiled.whitener
+    y = _positive_whitened_marks(marks, positive, whitener)
+    log_det_whitener, contact_positions = (
+        tiled.log_det_whitener,
+        tiled.contact_positions,
     )
+    nbr_indices, nbr_mask, init_bg = tiled.nbr_indices, tiled.nbr_mask, tiled.init_bg
+    n_spikes, n_channels = y.shape
+    # In ZCA-whitened coordinates, background noise covariance is I_C (variance 1.0).
+    effective_reg_covar = 1.0 if whitener is not None else mark_reg_covar
     c_loc = int(nbr_indices.shape[1])
-
-    has_silent_channels = not (c_loc == n_channels and np.all(nbr_mask))
 
     # Single-spike electrode: one component centered on its mark with covariance
     # effective_reg_covar * I (matching clusterless_mark_glm when unwhitened).
@@ -1028,14 +1069,8 @@ def _initialize_probe_mixture(
             tail_df=tail_df,
         )
 
-    init_bg = (
-        _estimate_channel_baseline(y, weights)
-        if has_silent_channels
-        else np.zeros(n_channels, dtype=np.float64)
-    )
-
     # Single-tile path (no geometry, or electrode fits in one local neighborhood).
-    if len(tiles) == 1:
+    if tiled.spike_tiles is None:
         base_mixture = fit_mark_mixture(
             y,
             weights,
@@ -1077,21 +1112,15 @@ def _initialize_probe_mixture(
             tail_df=tail_df,
         )
 
-    # Multi-tile dense shank: route spikes by baseline-relative peak contact to
-    # disjoint tiles, budget n_mark_components across active tiles proportionally
-    # to spike weight, fit local DP-VB mixtures on each tile's contact support,
-    # and merge into one unified whole-shank ProbeMarkMixture.
-    contact_to_tile = np.empty(n_channels, dtype=np.int32)
-    for tile_idx, members in enumerate(tiles):
-        contact_to_tile[members] = tile_idx
-
-    spike_peaks = np.argmax(np.abs(y - init_bg[None, :]), axis=1)
-    spike_tiles = contact_to_tile[spike_peaks]
-
+    # Multi-tile dense shank: with the spikes routed by baseline-relative peak
+    # contact to disjoint tiles (``_tile_marks``), budget n_mark_components
+    # across active tiles proportionally to spike weight, fit local DP-VB
+    # mixtures on each tile's contact support, and merge into one unified
+    # whole-shank ProbeMarkMixture.
     total_weight = float(np.sum(weights))
     active_tiles: list[tuple[int, np.ndarray, np.ndarray, np.ndarray, float]] = []
-    for tile_idx, support_ch in enumerate(tile_supports):
-        in_tile = spike_tiles == tile_idx
+    for tile_idx, support_ch in enumerate(tiled.tile_supports):
+        in_tile = tiled.spike_tiles == tile_idx
         if not np.any(in_tile):
             continue
         tile_w = weights[in_tile]
@@ -1192,7 +1221,7 @@ def _initialize_probe_mixture(
     silent_mask = np.ones((n_channels, n_channels), dtype=bool)
     for c in range(n_channels):
         silent_mask[c, nbr_indices[c, nbr_mask[c]]] = False
-    is_silent = silent_mask[spike_peaks]  # (N, C)
+    is_silent = silent_mask[tiled.spike_peaks]  # (N, C)
     silent_w = weights[:, None] * is_silent
     silent_sum = np.sum(silent_w, axis=0)
     has_silent = silent_sum > _MIN_RESPONSIBILITY_MASS
@@ -4124,6 +4153,7 @@ class _EMRun:
         noise_covariances: list[np.ndarray | None],
         weights: np.ndarray,
         exposure_weights: np.ndarray,
+        tile_kwargs: dict[str, Any],
         init_kwargs: dict[str, Any],
         emission_knot_spacing: float,
         log_rate_prior_std: float,
@@ -4247,6 +4277,7 @@ class _EMRun:
         # E-step blocks of each electrode whose spikes fill more than one,
         # shared by the runs on an accelerator (``_fit_initial_mixtures``)
         self.training_blocks: int
+        self._tile_kwargs = tile_kwargs
         self._init_kwargs = init_kwargs
         self._support = support
         self._support_position = support_position
@@ -4274,37 +4305,39 @@ class _EMRun:
             mixtures[electrode] = self.fitted[fit_idx]
         return mixtures
 
-    def initial_fit_widths(
+    def tile_marks(
         self, entry: tuple[int, tuple[np.ndarray, ...], Any, Any]
-    ) -> list[int]:
-        """Return the mark dimensions of a collected electrode's initial fits."""
-        _, raw, pos_c, _ = entry
-        return _initial_fit_widths(
-            raw[0].shape[1],
-            pos_c,
-            neighborhood_radius=self._init_kwargs["neighborhood_radius"],
-            max_local_channels=self._init_kwargs["max_local_channels"],
+    ) -> _TiledMarks:
+        """Whiten a collected electrode's marks and route them to its tiles."""
+        _, raw, pos_c, noise_c = entry
+        return _tile_marks(
+            raw[0],
+            raw[3] + raw[4],
+            contact_positions=pos_c,
+            noise_covariance=noise_c,
+            **self._tile_kwargs,
         )
 
     def fit_initial_mixture(
         self,
         entry: tuple[int, tuple[np.ndarray, ...], Any, Any],
+        tiled: _TiledMarks,
         shared_n_features: int | None = None,
     ) -> _InitialFit:
         """Fit one collected electrode's initial mark mixture.
 
         The statistics are those of the marks' position-free responsibilities
         under the mixture (iteration 0); the responsibilities are not kept.
+        ``tiled`` is the electrode's ``tile_marks``, and
         ``shared_n_features`` is passed to ``_initialize_probe_mixture``.
         """
-        electrode, raw, pos_c, noise_c = entry
+        electrode, raw, _, _ = entry
         marks, left, right, left_share, right_share = raw
         total_weight = left_share + right_share
         mixture = _initialize_probe_mixture(
             marks,
             total_weight,
-            contact_positions=pos_c,
-            noise_covariance=noise_c,
+            tiled,
             covariance_rank=self.covariance_rank,
             mark_reg_covar=self.mark_reg_covar,
             shared_n_features=shared_n_features,
@@ -5168,14 +5201,21 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     of two.
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
+    task_runs = [run for run, _ in tasks]
+    entries = [entry for _, entry in tasks]
+    tiled = _map_in_threads(
+        lambda run, entry: run.tile_marks(entry), task_runs, entries
+    )
     widest = max(
-        (width for run, entry in tasks for width in run.initial_fit_widths(entry)),
-        default=None,
+        (width for marks in tiled for width in marks.fit_widths()), default=None
     )
     initial = _map_in_threads(
-        lambda run, entry: run.fit_initial_mixture(entry, shared_n_features=widest),
-        [run for run, _ in tasks],
-        [entry for _, entry in tasks],
+        lambda run, entry, marks: run.fit_initial_mixture(
+            entry, marks, shared_n_features=widest
+        ),
+        task_runs,
+        entries,
+        tiled,
     )
     largest = max((len(fit.marks_whitened) for fit in initial), default=0)
     first = 0
@@ -5980,9 +6020,11 @@ def fit_clusterless_probe_mixture_encoding_model(
     support_position = np.full(len(position_arr), -1, dtype=np.int64)
     support_position[support.indices] = np.arange(len(support.indices), dtype=np.int64)
 
-    init_kwargs: dict[str, Any] = {
+    tile_kwargs: dict[str, Any] = {
         "neighborhood_radius": neighborhood_radius,
         "max_local_channels": max_local_channels,
+    }
+    init_kwargs: dict[str, Any] = {
         "n_mark_components": n_mark_components,
         "mark_weight_concentration": mark_weight_concentration,
         "mark_fit_max_spikes": mark_fit_max_spikes,
@@ -6002,6 +6044,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         "spike_marks": host_marks,
         "contact_positions": resolved_positions,
         "noise_covariances": resolved_covariances,
+        "tile_kwargs": tile_kwargs,
         "init_kwargs": init_kwargs,
         "emission_knot_spacing": emission_knot_spacing,
         "log_rate_prior_std": log_rate_prior_std,

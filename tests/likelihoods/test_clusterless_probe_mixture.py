@@ -1429,6 +1429,44 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
     np.testing.assert_array_equal(np.asarray(device), expected)
 
 
+def _initial_probe_mixture(
+    marks, *, contact_positions, neighborhood_radius, max_local_channels, **settings
+):
+    """The initial mixture of unit-weight marks without measured noise.
+
+    ``settings`` are ``_initialize_probe_mixture``'s, its mark-fit settings
+    at their defaults unless given.
+    """
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _initialize_probe_mixture,
+        _tile_marks,
+    )
+
+    weights = np.ones(len(marks))
+    tiled = _tile_marks(
+        marks,
+        weights,
+        contact_positions=contact_positions,
+        noise_covariance=None,
+        neighborhood_radius=neighborhood_radius,
+        max_local_channels=max_local_channels,
+    )
+    return _initialize_probe_mixture(
+        marks,
+        weights,
+        tiled,
+        **{
+            "mark_weight_concentration": None,
+            "mark_reg_covar": 1.0,
+            "mark_fit_max_spikes": 20_000,
+            "mark_max_iter": 100,
+            "mark_tol": 1e-4,
+            "mark_random_state": 0,
+            **settings,
+        },
+    )
+
+
 def _small_probe_mixture(
     *,
     use_geometry=True,
@@ -1443,29 +1481,17 @@ def _small_probe_mixture(
     ``mark_scale`` multiplies the marks, whose whitened norms are about 125
     to 315 without it.
     """
-    from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _initialize_probe_mixture,
-    )
-
     rec = _make_dense_probe_recording(
         n_channels=n_channels, n_units=4, duration=12.0, seed=2
     )
     marks = rec["spike_waveform_features"][0] * mark_scale
-    mixture = _initialize_probe_mixture(
+    mixture = _initial_probe_mixture(
         marks,
-        np.ones(len(marks)),
         contact_positions=rec["contact_positions"][0] if use_geometry else None,
-        noise_covariance=None,
         neighborhood_radius=None,
         max_local_channels=8,
         covariance_rank=covariance_rank,
         n_mark_components=n_mark_components,
-        mark_weight_concentration=None,
-        mark_reg_covar=1.0,
-        mark_fit_max_spikes=20_000,
-        mark_max_iter=100,
-        mark_tol=1e-4,
-        mark_random_state=0,
         tail_df=tail_df,
     )
     assert mixture.n_components == n_mark_components
@@ -2405,10 +2431,6 @@ def test_merged_tiles_initial_mixture_factors_padded_supports():
     than the widest support, the merged initial mixture has padded supports:
     its factors are zero on the padding slots and orthonormal on each
     component's own channels, with variances at least the noise's."""
-    from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _initialize_probe_mixture,
-    )
-
     rec = _make_dense_probe_recording(n_channels=32, n_units=4, duration=12.0, seed=2)
     marks = rec["spike_waveform_features"][0]
     positions = rec["contact_positions"][0]
@@ -2417,21 +2439,13 @@ def test_merged_tiles_initial_mixture_factors_padded_supports():
         len(build_probe_tiles(positions, radius=radius, max_local_channels=None)[0]) > 1
     )
 
-    mixture = _initialize_probe_mixture(
+    mixture = _initial_probe_mixture(
         marks,
-        np.ones(len(marks)),
         contact_positions=positions,
-        noise_covariance=None,
         neighborhood_radius=radius,
         max_local_channels=None,
         covariance_rank=3,
         n_mark_components=6,
-        mark_weight_concentration=None,
-        mark_reg_covar=1.0,
-        mark_fit_max_spikes=20_000,
-        mark_max_iter=100,
-        mark_tol=1e-4,
-        mark_random_state=0,
     )
 
     n_valid = mixture.support_mask.sum(axis=1)
@@ -2456,9 +2470,6 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     import jax
 
     from non_local_detector.likelihoods import clusterless_mark_glm
-    from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _initialize_probe_mixture,
-    )
 
     variational_fit = clusterless_mark_glm._fit_variational_mixture
     fits = []
@@ -2473,21 +2484,13 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
 
     def initial_mixture(shared_n_features=None):
         fits.clear()
-        mixture = _initialize_probe_mixture(
+        mixture = _initial_probe_mixture(
             marks,
-            np.ones(len(marks)),
             contact_positions=rec["contact_positions"][0],
-            noise_covariance=None,
             neighborhood_radius=45.0,
             max_local_channels=None,
             covariance_rank=3,
             n_mark_components=6,
-            mark_weight_concentration=None,
-            mark_reg_covar=1.0,
-            mark_fit_max_spikes=20_000,
-            mark_max_iter=100,
-            mark_tol=1e-4,
-            mark_random_state=0,
             shared_n_features=shared_n_features,
         )
         return mixture, list(fits)
