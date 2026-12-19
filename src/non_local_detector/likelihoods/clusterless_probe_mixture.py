@@ -87,7 +87,6 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     MarkMixture,
     _accelerator_turn,
     _map_in_threads,
-    _shared_mark_fit_spike_count,
     fit_mark_mixture,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
@@ -904,13 +903,8 @@ def _initialize_probe_mixture(
     mark_tol: float,
     mark_random_state: int,
     tail_df: float | None = None,
-    shared_n_spikes: int | None = None,
 ) -> ProbeMarkMixture:
-    """Initialize a ``ProbeMarkMixture`` for one electrode (tiled or single-group).
-
-    ``shared_n_spikes`` is passed to every ``fit_mark_mixture`` call: the
-    electrode's fit, or each of its tiles' fits.
-    """
+    """Initialize a ``ProbeMarkMixture`` for one electrode (tiled or single-group)."""
     marks = np.asarray(marks, dtype=np.float64)
     weights = np.asarray(weights, dtype=np.float64)
     positive = weights > 0.0
@@ -998,7 +992,6 @@ def _initialize_probe_mixture(
             shared_n_components=n_mark_components,
             # Electrodes with a few channels fewer share the compiled fit.
             shared_n_features=padded_repair_count(n_channels),
-            shared_n_spikes=shared_n_spikes,
         )
         peaks = np.argmax(np.abs(base_mixture.means - init_bg[None, :]), axis=1).astype(
             np.int32
@@ -1082,7 +1075,6 @@ def _initialize_probe_mixture(
             shared_n_components=n_mark_components,
             # So do their supports' widths, at the shank's edges.
             shared_n_features=padded_repair_count(len(support_ch)),
-            shared_n_spikes=shared_n_spikes,
         )
         # Map tile-support index -> channel index, and look up permanent S_k.
         support_lookup = {int(ch): pos for pos, ch in enumerate(support_ch)}
@@ -4228,15 +4220,12 @@ class _EMRun:
         return mixtures
 
     def fit_initial_mixture(
-        self,
-        entry: tuple[int, tuple[np.ndarray, ...], Any, Any],
-        shared_n_spikes: int,
+        self, entry: tuple[int, tuple[np.ndarray, ...], Any, Any]
     ) -> _InitialFit:
         """Fit one collected electrode's initial mark mixture.
 
         The statistics are those of the marks' position-free responsibilities
         under the mixture (iteration 0); the responsibilities are not kept.
-        The mark-mixture fits pad to ``shared_n_spikes`` (``fit_mark_mixture``).
         """
         electrode, raw, pos_c, noise_c = entry
         marks, left, right, left_share, right_share = raw
@@ -4248,7 +4237,6 @@ class _EMRun:
             noise_covariance=noise_c,
             covariance_rank=self.covariance_rank,
             mark_reg_covar=self.mark_reg_covar,
-            shared_n_spikes=shared_n_spikes,
             **self._init_kwargs,
         )
         marks_whitened = mixture.whiten_marks(marks)
@@ -5089,7 +5077,7 @@ class _EMRun:
         self._e_step_result = None
 
 
-def _fit_initial_mixtures(runs: list[_EMRun], *, mark_fit_max_spikes: int) -> None:
+def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     """Fit the runs' initial mark mixtures on one thread pool.
 
     The fits (and each electrode's iteration-0 statistics) are independent,
@@ -5098,20 +5086,10 @@ def _fit_initial_mixtures(runs: list[_EMRun], *, mark_fit_max_spikes: int) -> No
     electrodes' fits (``initial``) in place of the spikes it collected, and
     the runs' shared ``training_blocks``: the E-step blocks of the runs'
     largest electrode, rounded up to a power of two.
-
-    On an accelerator every run's mark-mixture fits pad to one spike count,
-    set by the electrodes' spikes (``_shared_mark_fit_spike_count``). A tile
-    has at most its electrode's spikes, so the tiles of every electrode at or
-    under that count's cap pad to it too.
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
-    # An entry's raw spikes end with their left and right shares.
-    shared_n_spikes = _shared_mark_fit_spike_count(
-        (entry[1][3] + entry[1][4] for _, entry in tasks),
-        max_spikes=mark_fit_max_spikes,
-    )
     initial = _map_in_threads(
-        lambda run, entry: run.fit_initial_mixture(entry, shared_n_spikes),
+        lambda run, entry: run.fit_initial_mixture(entry),
         [run for run, _ in tasks],
         [entry for _, entry in tasks],
     )
@@ -5985,9 +5963,7 @@ def fit_clusterless_probe_mixture_encoding_model(
         warn_empty=True,
         validation=None,
     )
-    _fit_initial_mixtures(
-        [*val_runs, full_run], mark_fit_max_spikes=mark_fit_max_spikes
-    )
+    _fit_initial_mixtures([*val_runs, full_run])
     validated = bool(val_runs)
     validation_seconds: list[float] = []
     validation_run_diagnostics: list[dict[str, Any]] = []

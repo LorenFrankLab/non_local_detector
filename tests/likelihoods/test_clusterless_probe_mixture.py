@@ -2448,12 +2448,11 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     monkeypatch,
 ):
     """The tiles of a shank split the electrode's mark components by their
-    spikes, so their initial fits have different component and spike counts.
-    On an accelerator every tile's fit is compiled for the electrode's
-    component count, for its contact count rounded up to a power of two and,
-    padded, for the electrode's spike count, so tiles whose contact counts
-    round up alike share one compiled fit, and the merged initial mixture
-    changes only by rounding."""
+    spikes, so their initial fits have different component counts. On an
+    accelerator every tile's fit is compiled for the electrode's count, and
+    for its contact count rounded up to a power of two, so tiles whose
+    contact counts round up alike share one compiled fit, and the merged
+    initial mixture changes only by rounding."""
     import jax
 
     from non_local_detector.likelihoods import clusterless_mark_glm
@@ -2475,13 +2474,9 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
 
     def initial_mixture():
         fits.clear()
-        weights = np.ones(len(marks))
         mixture = _initialize_probe_mixture(
             marks,
-            weights,
-            shared_n_spikes=clusterless_mark_glm._shared_mark_fit_spike_count(
-                [weights], max_spikes=20_000
-            ),
+            np.ones(len(marks)),
             contact_positions=rec["contact_positions"][0],
             noise_covariance=None,
             neighborhood_radius=45.0,
@@ -2545,62 +2540,6 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
         rtol=1e-9,
         atol=0,
     )
-
-
-@pytest.fixture
-def mark_fit_rows(monkeypatch):
-    """(padded, fitted) spikes of every variational mark-mixture fit."""
-    from non_local_detector.likelihoods import clusterless_mark_glm
-
-    rows = []
-    variational_fit = clusterless_mark_glm._fit_variational_mixture
-
-    def spy(*args, **kwargs):
-        rows.append((args[0].shape[0], int(np.count_nonzero(np.asarray(args[1])))))
-        return variational_fit(*args, **kwargs)
-
-    monkeypatch.setattr(clusterless_mark_glm, "_fit_variational_mixture", spy)
-    return rows
-
-
-@pytest.mark.parametrize("backend", ["gpu", "cpu"])
-def test_initial_mark_fits_of_every_run_share_the_largest_size_under_the_cap(
-    use_backend, monkeypatch, mark_fit_rows, backend
-):
-    """On an accelerator the initial mark-mixture fits of the inner-validation
-    and full runs pad to one spike count, the largest of every run's
-    electrodes at or under the cap; an electrode above the cap neither sets it
-    nor is padded to it. On the CPU every fit keeps its own size."""
-    from non_local_detector.likelihoods import clusterless_mark_glm
-    from non_local_detector.likelihoods.common import padded_sample_count
-
-    use_backend(backend)
-    cap = 400
-    monkeypatch.setattr(clusterless_mark_glm, "DEFAULT_MARK_FIT_MAX_SPIKES", cap)
-    _fit_full_support_electrodes(
-        (8, 7),
-        measured_noise=True,
-        covariance_rank=None,
-        spike_counts=(None, 250),
-        em_validation_blocks=2,
-        n_em_iterations=1,
-    )
-    # Two electrodes in each of two inner-validation runs and the full run,
-    # but the second electrode's spikes (its first 250) lie in one validation
-    # block, so one run has none of them.
-    assert len(mark_fit_rows) == 5
-    fitted = [n_fitted for _, n_fitted in mark_fit_rows]
-    under_cap = [n for n in fitted if n <= cap]
-    assert 2 <= len(under_cap) < len(fitted)
-    assert len({padded_sample_count(n) for n in under_cap}) > 1
-    shared_size = padded_sample_count(max(under_cap))
-    for n_padded, n_fitted in mark_fit_rows:
-        expected = (
-            shared_size
-            if backend == "gpu" and n_fitted <= cap
-            else padded_sample_count(n_fitted)
-        )
-        assert n_padded == expected, mark_fit_rows
 
 
 def _support_sums_from_responsibilities(

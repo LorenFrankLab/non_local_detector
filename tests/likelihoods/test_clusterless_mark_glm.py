@@ -35,7 +35,6 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
 from non_local_detector.likelihoods.common import (
     LOG_RATE_EPS_HZ,
     RATE_EPS_HZ,
-    padded_sample_count,
 )
 from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
@@ -342,17 +341,20 @@ def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("backend", "n_spikes", "shared_n_spikes", "expected_rows"),
+    ("backend", "n_spikes", "max_spikes", "expected_rows"),
     [
-        # On an accelerator, a fit of up to the shared count has the rows of
-        # a fit at it.
+        # On an accelerator, every fit of up to the shared count has the rows
+        # of a fit at it.
         ("gpu", 150, 20_000, 20_480),
         ("gpu", 3_000, 20_000, 20_480),
-        # The count may be a NumPy integer.
+        # A lower cap is the shared count: no fit can have more spikes.
+        ("gpu", 150, 1_000, 1_024),
+        # The cap may be a NumPy integer, as from a sweep over an array.
         ("gpu", 150, np.int64(1_000), 1_024),
-        # Without a shared count, or above it, a fit keeps its own padded size.
-        ("gpu", 150, None, 160),
-        ("gpu", 25_000, 20_000, 28_672),
+        # A higher cap does not pad small fits beyond the shared count, and
+        # larger fits keep their own padded size.
+        ("gpu", 150, 1_000_000, 20_480),
+        ("gpu", 25_000, 1_000_000, 28_672),
         # On the CPU a compiled fit's time and memory grow with its padded
         # rows, and the electrodes' fits run at once, so small fits stay small.
         ("cpu", 150, 20_000, 160),
@@ -360,62 +362,20 @@ def test_convergence_tolerance_is_per_weighted_spike(monkeypatch):
     ],
 )
 def test_padded_spike_count_is_shared_only_on_an_accelerator(
-    use_backend, monkeypatch, backend, n_spikes, shared_n_spikes, expected_rows
+    monkeypatch, backend, n_spikes, max_spikes, expected_rows
 ):
     """The compiled fit depends on the padded spike count, so fits of
     different sizes (the tiles of a probe shank, the folds of a session)
     share it only if they are padded to one size."""
-    use_backend(backend)
+    monkeypatch.setattr(jax, "default_backend", lambda: backend)
     calls = _capture_variational_fits(monkeypatch)
     rng = np.random.default_rng(5)
     marks = rng.standard_normal((n_spikes, 2))
-    fit_mark_mixture(
-        marks,
-        np.ones(n_spikes),
-        n_components=2,
-        max_spikes=1_000_000,
-        shared_n_spikes=shared_n_spikes,
-    )
+    fit_mark_mixture(marks, np.ones(n_spikes), n_components=2, max_spikes=max_spikes)
     ((args, _, _),) = calls
     assert args[0].shape == (expected_rows, 2)
     # Padding rows carry no weight.
     np.testing.assert_array_equal(np.asarray(args[1])[n_spikes:], 0.0)
-
-
-def _weights_with_positive(n_positive, n_zero=0):
-    return np.concatenate([np.ones(n_positive), np.zeros(n_zero)])
-
-
-@pytest.mark.parametrize(
-    ("backend", "max_spikes", "positive_counts", "expected"),
-    [
-        # The fits at or under the cap (1,000) pad to the largest of them;
-        # the 5,000-spike fit neither sets it nor is padded to it.
-        ("gpu", 20_000, (150, 500, 5_000), 500),
-        # A fit uses at most max_spikes spikes, so with a lower max_spikes
-        # every fit is under the cap.
-        ("gpu", 800, (150, 500, 5_000), 800),
-        ("gpu", 20_000, (5_000, 6_000), 0),
-        ("gpu", 20_000, (), 0),
-        # On the CPU every fit keeps its own size.
-        ("cpu", 20_000, (150, 500, 5_000), 0),
-    ],
-)
-def test_shared_mark_fit_spike_count(
-    use_backend, monkeypatch, backend, max_spikes, positive_counts, expected
-):
-    """The shared count is ``shared_sample_count`` of the spikes each fit
-    uses: its positive-weight spikes, at most ``max_spikes``."""
-    use_backend(backend)
-    monkeypatch.setattr(clusterless_mark_glm, "DEFAULT_MARK_FIT_MAX_SPIKES", 1_000)
-    # Zero-weight spikes are not fitted, so they do not count.
-    spike_weights = [_weights_with_positive(n, n_zero=700) for n in positive_counts]
-    assert (
-        clusterless_mark_glm._shared_mark_fit_spike_count(
-            spike_weights, max_spikes=max_spikes
-        )
-        == expected
-    )
 
 
 def test_accelerator_fits_of_different_spike_counts_share_one_compiled_fit(
@@ -426,36 +386,24 @@ def test_accelerator_fits_of_different_spike_counts_share_one_compiled_fit(
     variational_fit = clusterless_mark_glm._fit_variational_mixture
     variational_fit.clear_cache()
     rng = np.random.default_rng(5)
-    spike_counts = (150, 3_000)
-    shared_n_spikes = clusterless_mark_glm._shared_mark_fit_spike_count(
-        [np.ones(n_spikes) for n_spikes in spike_counts], max_spikes=20_000
-    )
-    for n_spikes in spike_counts:
+    for n_spikes in (150, 3_000):
         marks = rng.standard_normal((n_spikes, 2))
-        fit_mark_mixture(
-            marks, np.ones(n_spikes), n_components=2, shared_n_spikes=shared_n_spikes
-        )
+        fit_mark_mixture(marks, np.ones(n_spikes), n_components=2)
     assert variational_fit._cache_size() == 1
 
 
 def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding(
     accelerator_backend,
 ):
-    """Without a shared count the fit is padded to its own size; with the
-    default cap as the shared count it is padded to that. The spikes and
-    labels are the same."""
+    """A cap equal to the spike count pads the fit to its own size; the default
+    cap pads it to the shared size. The spikes and labels are the same."""
     rng = np.random.default_rng(6)
     marks = np.concatenate(
         [center + MARK_STD * rng.standard_normal((400, 4)) for center in (0.0, 60.0)]
     )
     weights = rng.uniform(0.5, 1.5, len(marks))
-    own_size = fit_mark_mixture(marks, weights, n_components=8)
-    shared_size = fit_mark_mixture(
-        marks,
-        weights,
-        n_components=8,
-        shared_n_spikes=clusterless_mark_glm.DEFAULT_MARK_FIT_MAX_SPIKES,
-    )
+    own_size = fit_mark_mixture(marks, weights, n_components=8, max_spikes=len(marks))
+    shared_size = fit_mark_mixture(marks, weights, n_components=8)
     assert own_size.n_components == shared_size.n_components
     # Measured max|diff|: 0 on a CPU; 2e-14 (means up to 60) and 1e-14
     # (precision factors) on an A100.
@@ -467,64 +415,6 @@ def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding(
         rtol=1e-8,
         atol=1e-10,
     )
-
-
-def _electrodes_of_spread_spike_counts(track_1d):
-    """The track's two electrodes thinned and in full: four spike counts."""
-    (times_0, times_1), (marks_0, marks_1) = (
-        track_1d["spike_times"],
-        track_1d["features"],
-    )
-    return (
-        [times_0[::8], times_1[::4], times_0, times_1],
-        [marks_0[::8], marks_1[::4], marks_0, marks_1],
-    )
-
-
-def _mark_fit_rows(track_1d, monkeypatch):
-    """(padded, fitted) spikes of each electrode's mark-mixture fit."""
-    calls = _capture_variational_fits(monkeypatch)
-    spike_times, features = _electrodes_of_spread_spike_counts(track_1d)
-    fit_clusterless_mark_glm_encoding_model(
-        track_1d["time"],
-        track_1d["position"],
-        spike_times,
-        features,
-        track_1d["environment"],
-        disable_progress_bar=True,
-    )
-    rows = [
-        (args[0].shape[0], int(np.count_nonzero(np.asarray(args[1]))))
-        for args, _, _ in calls
-    ]
-    assert len(rows) == len(spike_times)
-    return rows
-
-
-def test_accelerator_electrodes_above_the_cap_keep_their_own_size(
-    accelerator_backend, monkeypatch, track_1d
-):
-    """An electrode with more spikes than the cap neither sets the others'
-    shared size nor is padded to it: the electrodes at or under the cap pad
-    to the largest of their sizes, and those above keep their own."""
-    cap = 500
-    monkeypatch.setattr(clusterless_mark_glm, "DEFAULT_MARK_FIT_MAX_SPIKES", cap)
-    rows = _mark_fit_rows(track_1d, monkeypatch)
-    fitted = [n_fitted for _, n_fitted in rows]
-    under_cap = [n for n in fitted if n <= cap]
-    assert 2 <= len(under_cap) < len(fitted)
-    shared_size = padded_sample_count(max(under_cap))
-    assert shared_size < padded_sample_count(cap)
-    for n_padded, n_fitted in rows:
-        expected = shared_size if n_fitted <= cap else padded_sample_count(n_fitted)
-        assert n_padded == expected, rows
-
-
-def test_cpu_electrodes_keep_their_own_sizes(use_backend, monkeypatch, track_1d):
-    use_backend("cpu")
-    rows = _mark_fit_rows(track_1d, monkeypatch)
-    for n_padded, n_fitted in rows:
-        assert n_padded == padded_sample_count(n_fitted)
 
 
 def _three_cluster_marks(seed):
