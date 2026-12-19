@@ -178,6 +178,16 @@ _E_STEP_BLOCK = 4096
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
 _POSITION_FREE_BLOCK = 8192
+# Bounds the float64 (2, block, n_cells) one-hot share spread of a
+# _position_free_statistics_block call: blocks hold fewer rows where there
+# are many position cells.
+_POSITION_FREE_SPREAD_BYTES = 128 * 2**20
+# Initial fits at once on an accelerator. They take turns on it, so more
+# only wait, and they slow the k-means of the others (which hold the GIL in
+# turns) and the turn's own host work. On an A100, the RS58 probe's 55
+# initial fits took 9.3 s on 55 threads, 6.6 s on 8 and 7.1 s on 16; the
+# gio053 Neuropixels probe's 50 took 19.0, 15.8 and 16.0 s.
+_ACCELERATOR_INITIAL_FITS = 8
 # Chunks of each E-step block's spikes whose float64 scatter products on
 # local supports are taken separately and summed (``_support_block_moments``):
 # on an A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster than
@@ -1867,8 +1877,35 @@ class _BatchLayout(NamedTuple):
     n_blocks: tuple[int, ...]
 
 
+def _median_marks(marks: Sequence[np.ndarray | None]) -> list[np.ndarray | None]:
+    """Each electrode's median mark, the electrodes on a thread pool.
+
+    The centring point of the E-step's mark sums (``_SpikeBatch.pivot``):
+    the median, so a few artifact marks do not move it.
+
+    Parameters
+    ----------
+    marks : sequence of np.ndarray or None
+        Per electrode, its marks (n_spikes, n_channels), or None for an
+        electrode without spikes.
+
+    Returns
+    -------
+    medians : list of np.ndarray or None
+        Per electrode, shape (n_channels,); None where it has no spikes.
+    """
+    return _map_in_threads(
+        lambda values: (
+            None if values is None or not len(values) else np.median(values, axis=0)
+        ),
+        marks,
+    )
+
+
 def _spike_batch(
-    electrodes: Sequence[tuple[np.ndarray, ...] | None], n_channels: int
+    electrodes: Sequence[tuple[np.ndarray, ...] | None],
+    n_channels: int,
+    medians: Sequence[np.ndarray | None] | None = None,
 ) -> tuple[_SpikeBatch, _BatchLayout]:
     """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
@@ -1884,6 +1921,9 @@ def _spike_batch(
     n_channels : int
         Number of mark channels of the batch, at least each electrode's own:
         an electrode with fewer ends in zero (padding) channels.
+    medians : sequence of np.ndarray or None, optional
+        The electrodes' ``_median_marks``, for a caller that computes those
+        of several batches together; computed here by default.
 
     Returns
     -------
@@ -1911,11 +1951,14 @@ def _spike_batch(
 
     block_electrode = np.zeros(total_blocks, dtype=np.int32)
     block_electrode[: sum(n_blocks)] = np.repeat(np.arange(len(n_blocks)), n_blocks)
-    # The median, so a few artifact marks do not move the centring point.
+    if medians is None:
+        medians = _median_marks(
+            [None if values is None else values[0] for values in electrodes]
+        )
     pivot = np.zeros((len(electrodes), n_channels))
-    for row, values in zip(pivot, electrodes, strict=True):
-        if values is not None and len(values[0]):
-            row[: values[0].shape[1]] = np.median(values[0], axis=0)
+    for row, median in zip(pivot, medians, strict=True):
+        if median is not None:
+            row[: len(median)] = median
     spikes = _SpikeBatch(
         marks=blocks(0, np.float32, (n_channels,)),
         cells_left=blocks(1, np.int32),
@@ -4331,22 +4374,26 @@ class _EMRun:
             [total_weight],
         )[0]
         log_background = background_log_intensity(reference, marks, LOG_RATE_EPS_HZ)
-        # Identical on both bracketing endpoints.
-        responsibilities = _position_free_responsibilities(
+        cell_counts, mass = _position_free_statistics(
             mixture,
             marks_whitened,
             np.log(max(self.mean_rates[electrode], RATE_EPS_HZ)),
             log_background,
-        )
-        statistics = self._electrode_statistics(
-            events, (responsibilities, responsibilities)
+            events,
+            self.prepared.sample_cells,
+            self.prepared.n_position_cells,
         )
         return _InitialFit(
             electrode=electrode,
             mixture=mixture,
             marks_whitened=marks_whitened,
             events=events,
-            statistics=statistics._replace(responsibilities=None),
+            statistics=_ElectrodeStatistics(
+                cell_counts=cell_counts,
+                mass=mass,
+                moments=None,
+                responsibilities=None,
+            ),
             mark_reference=reference,
             log_background=log_background,
         )
@@ -4469,6 +4516,8 @@ class _EMRun:
             for signature, fit_indices in groups.items()
         }
         n_channels = [widest[_batch_signature(mixture)] for mixture in self.fitted]
+        # One pass over every electrode's marks, the electrodes in parallel.
+        medians = _median_marks([fit.marks_whitened for fit in initial])
         uploads = [
             _spike_batch(
                 [
@@ -4481,8 +4530,9 @@ class _EMRun:
                     )
                 ],
                 channels,
+                [median],
             )
-            for fit, channels in zip(initial, n_channels, strict=True)
+            for fit, channels, median in zip(initial, n_channels, medians, strict=True)
         ]
         self._spikes = [spikes for spikes, _ in uploads]
         self._layouts = [layout for _, layout in uploads]
@@ -5156,7 +5206,8 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
 
     The fits (and each electrode's iteration-0 statistics) are independent,
     and each run's would be bounded by its slowest electrode's, so pooling
-    every run's electrodes overlaps the runs. Each run then holds its
+    every run's electrodes overlaps the runs (on an accelerator, at most
+    ``_ACCELERATOR_INITIAL_FITS`` at once). Each run then holds its
     electrodes' fits (``initial``) in place of the spikes it collected, and
     the runs' shared ``training_blocks``: the E-step blocks of the runs'
     largest electrode, rounded up to a power of two.
@@ -5166,6 +5217,9 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         lambda run, entry: run.fit_initial_mixture(entry),
         [run for run, _ in tasks],
         [entry for _, entry in tasks],
+        max_workers=(
+            _ACCELERATOR_INITIAL_FITS if _default_device_is_accelerator() else None
+        ),
     )
     largest = max((len(fit.marks_whitened) for fit in initial), default=0)
     first = 0
@@ -5397,17 +5451,7 @@ def _position_free_responsibilities(
     -------
     responsibilities : np.ndarray, shape (n_spikes, n_components)
         Rows sum to each spike's signal share.
-
-    Notes
-    -----
-    On an accelerator the densities are computed there, in float64 as on the
-    host (``_position_free_responsibilities_device``); the two agree to
-    float64 rounding.
     """
-    if _default_device_is_accelerator():
-        return _position_free_responsibilities_device(
-            mixture, marks_whitened, log_mean_rate, log_background
-        )
     log_joint = (
         _log_component_density_whitened(mixture, marks_whitened)
         + np.log(np.maximum(mixture.weights, 1e-300))[None, :]
@@ -5417,9 +5461,141 @@ def _position_free_responsibilities(
     return cast(np.ndarray, np.exp(log_joint - log_total[:, None]))
 
 
+def _position_free_statistics(
+    mixture: ProbeMarkMixture,
+    marks_whitened: np.ndarray,
+    log_mean_rate: float,
+    log_background: np.ndarray,
+    events: _ElectrodeEvents,
+    sample_cells: np.ndarray,
+    n_cells: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute iteration 0's position-cell counts and component masses.
+
+    ``_soft_counts_and_mass`` of ``_position_free_responsibilities``, which
+    are the same at both of a spike's bracketing samples.
+
+    Parameters
+    ----------
+    mixture : ProbeMarkMixture
+        The electrode's mark mixture.
+    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
+        Marks as ``mixture.whiten_marks`` returns them.
+    log_mean_rate : float
+        Log mean rate of the electrode, in Hz.
+    log_background : np.ndarray, shape (n_spikes,)
+        Each spike's background log intensity ``log beta + log q(m)``.
+    events : _ElectrodeEvents
+        The spikes' bracketing samples and shares.
+    sample_cells : np.ndarray, shape (n_support_samples,)
+        Position cell of each sample.
+    n_cells : int
+        Number of position cells.
+
+    Returns
+    -------
+    cell_counts : np.ndarray, shape (n_cells, n_components)
+    mass : np.ndarray, shape (n_components,)
+        float64, as ``_soft_counts_and_mass`` returns them.
+
+    Notes
+    -----
+    On an accelerator the responsibilities and their sums are computed
+    there, in float64 (``_position_free_statistics_device``), and only the
+    sums come back; they agree with the host's to float64 rounding.
+    """
+    if _default_device_is_accelerator():
+        return _position_free_statistics_device(
+            mixture,
+            marks_whitened,
+            log_mean_rate,
+            log_background,
+            events,
+            sample_cells,
+            n_cells,
+        )
+    responsibilities = _position_free_responsibilities(
+        mixture, marks_whitened, log_mean_rate, log_background
+    )
+    return _soft_counts_and_mass(
+        events, (responsibilities, responsibilities), sample_cells, n_cells
+    )
+
+
 def _default_device_is_accelerator() -> bool:
     """Whether JAX's default device is an accelerator."""
     return bool(jax.devices()[0].platform != "cpu")
+
+
+@partial(jax.jit, static_argnames=("all_full_support", "tail_df", "n_cells"))
+def _position_free_statistics_block(
+    marks: jax.Array,
+    parameters: _BatchParameters,
+    log_weights: jax.Array,
+    log_mean_rate: jax.Array,
+    log_background: jax.Array,
+    cells: jax.Array,
+    cell_shares: jax.Array,
+    shares: jax.Array,
+    *,
+    all_full_support: bool,
+    tail_df: float | None,
+    n_cells: int,
+) -> tuple[jax.Array, jax.Array]:
+    """One block of ``_position_free_statistics``: its spikes' cell counts and masses.
+
+    In float64 when called inside ``_float64_context()`` with float64 inputs.
+    ``parameters`` is the electrode's mixture, a one-electrode batch;
+    padding components get no responsibility.
+
+    Parameters
+    ----------
+    marks : jax.Array, shape (block, n_channels)
+        Whitened marks, padded to the mixture's channels.
+    parameters : _BatchParameters
+        The electrode's mixture.
+    log_weights : jax.Array, shape (n_components,)
+        Log component weights.
+    log_mean_rate : jax.Array, shape ()
+        Log mean rate of the electrode, in Hz.
+    log_background : jax.Array, shape (block,)
+        Each spike's background log intensity.
+    cells : jax.Array of int, shape (2, block)
+        Position cell of each spike's left and right sample; ``n_cells``
+        where it counts in no cell.
+    cell_shares : jax.Array, shape (2, block)
+        The spikes' left and right shares where they count in a cell, else 0.
+    shares : jax.Array, shape (2, block)
+        The spikes' left and right shares; 0 on padding rows.
+    all_full_support, tail_df
+        As ``_woodbury_log_density``'s.
+    n_cells : int
+        Number of position cells.
+
+    Returns
+    -------
+    cell_counts : jax.Array, shape (n_cells, n_components)
+    mass : jax.Array, shape (n_components,)
+    """
+    responsibilities = _position_free_responsibilities_block(
+        marks,
+        parameters,
+        log_weights,
+        log_mean_rate,
+        log_background,
+        all_full_support=all_full_support,
+        tail_df=tail_df,
+    )
+    highest = jax.lax.Precision.HIGHEST
+    # A one-hot product, not a scatter-add, so the sums do not vary from run
+    # to run: cell n_cells is no column.
+    spread = (
+        jax.nn.one_hot(cells, n_cells, dtype=responsibilities.dtype)
+        * (cell_shares[..., None])
+    )
+    cell_counts = jnp.einsum("sbc,bk->ck", spread, responsibilities, precision=highest)
+    mass = jnp.matmul(shares.sum(axis=0), responsibilities, precision=highest)
+    return cell_counts, mass
 
 
 @partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
@@ -5461,46 +5637,56 @@ def _position_free_responsibilities_block(
     return jnp.exp(log_joint - log_total[:, None])
 
 
-def _position_free_responsibilities_device(
+def _position_free_statistics_device(
     mixture: ProbeMarkMixture,
     marks_whitened: np.ndarray,
     log_mean_rate: float,
     log_background: np.ndarray,
-) -> np.ndarray:
-    """``_position_free_responsibilities`` computed in float64 on the device.
+    events: _ElectrodeEvents,
+    sample_cells: np.ndarray,
+    n_cells: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``_position_free_statistics`` computed in float64 on the device.
 
-    Parameters
-    ----------
-    mixture : ProbeMarkMixture
-        The electrode's mark mixture.
-    marks_whitened : np.ndarray, shape (n_spikes, n_channels)
-        Marks as ``mixture.whiten_marks`` returns them.
-    log_mean_rate : float
-        Log mean rate of the electrode, in Hz.
-    log_background : np.ndarray, shape (n_spikes,)
-        Each spike's background log intensity ``log beta + log q(m)``.
-
-    Returns
-    -------
-    responsibilities : np.ndarray, shape (n_spikes, n_components)
+    The parameters and results are ``_position_free_statistics``'s.
 
     Notes
     -----
-    The spikes go through in blocks of ``_POSITION_FREE_BLOCK`` rows, or one
-    block padded to a power of two (``padded_spike_count``) when there are
-    fewer, so electrodes with different spike counts share compiled kernels.
-    Each row is computed independently and the padding rows are dropped.
-    The mixture's components are padded to one of a few sizes
-    (``padded_tile_count``) and its channels to ``_shared_channel_count``,
-    so mixtures of similar size share them too.
+    The spikes go through in blocks of ``_POSITION_FREE_BLOCK`` rows (fewer
+    with many position cells: ``_POSITION_FREE_SPREAD_BYTES``), or one block
+    padded to a power of two (``padded_spike_count``) when there are fewer,
+    so electrodes with different spike counts share compiled kernels;
+    padding rows have no share. The blocks' sums are added in order, so they
+    do not vary from run to run. The mixture's components are padded to one
+    of a few sizes (``padded_tile_count``) and its channels to
+    ``_shared_channel_count``, so mixtures of similar size share them too.
+    Only the sums come back from the device.
     """
     n_spikes = len(marks_whitened)
-    block = padded_spike_count(
-        min(n_spikes, _POSITION_FREE_BLOCK), _POSITION_FREE_BLOCK
+    most_rows = min(
+        _POSITION_FREE_BLOCK,
+        1 << int(np.log2(max(_POSITION_FREE_SPREAD_BYTES // (16 * n_cells), 1))),
     )
+    block = padded_spike_count(min(n_spikes, most_rows), most_rows)
     n_padded = -(-n_spikes // block) * block
     n_components = padded_tile_count(mixture.n_components)
     n_channels = _shared_channel_count(mixture)
+    marks = np.zeros((n_padded, n_channels))
+    marks[:n_spikes, : mixture.n_channels] = marks_whitened
+    background = pad_rows(np.asarray(log_background, dtype=np.float64), n_padded)
+    # As _soft_counts_and_mass: a side counts in a cell where its sample is
+    # in the support and it has a share.
+    cells = np.full((2, n_padded), n_cells, dtype=np.int32)
+    cell_shares = np.zeros((2, n_padded))
+    shares = np.zeros((2, n_padded))
+    for side, (sample, share) in enumerate(
+        ((events.left, events.left_share), (events.right, events.right_share))
+    ):
+        inside = (sample >= 0) & (share > 0.0)
+        if sample_cells.size:
+            cells[side, :n_spikes][inside] = sample_cells[sample[inside]]
+            cell_shares[side, :n_spikes][inside] = share[inside]
+        shares[side, :n_spikes] = share
     with _accelerator_turn(), _float64_context():
         parameters = _batch_parameters([mixture], n_components, n_channels)
         log_weights, rate = (
@@ -5510,24 +5696,30 @@ def _position_free_responsibilities_device(
                 log_mean_rate,
             )
         )
-        marks = np.zeros((n_padded, n_channels))
-        marks[:n_spikes, : mixture.n_channels] = marks_whitened
-        background = pad_rows(np.asarray(log_background, dtype=np.float64), n_padded)
-        parts = [
-            _position_free_responsibilities_block(
-                jnp.asarray(marks[start : start + block]),
+        cell_counts = jnp.zeros((n_cells, n_components), dtype=jnp.float64)
+        mass = jnp.zeros(n_components, dtype=jnp.float64)
+        for start in range(0, n_padded, block):
+            rows = slice(start, start + block)
+            block_counts, block_mass = _position_free_statistics_block(
+                jnp.asarray(marks[rows]),
                 parameters,
                 log_weights,
                 rate,
-                jnp.asarray(background[start : start + block]),
+                jnp.asarray(background[rows]),
+                jnp.asarray(cells[:, rows]),
+                jnp.asarray(cell_shares[:, rows]),
+                jnp.asarray(shares[:, rows]),
                 all_full_support=mixture.all_full_support,
                 tail_df=mixture.tail_df,
+                n_cells=n_cells,
             )
-            for start in range(0, n_padded, block)
-        ]
-        return np.concatenate([np.asarray(part) for part in parts])[
-            :n_spikes, : mixture.n_components
-        ]
+            cell_counts = cell_counts + block_counts
+            mass = mass + block_mass
+        cell_counts, mass = jax.device_get((cell_counts, mass))
+    return (
+        np.asarray(cell_counts)[:, : mixture.n_components],
+        np.asarray(mass)[: mixture.n_components],
+    )
 
 
 @partial(jax.jit, static_argnames=("all_full_support",))
@@ -5591,7 +5783,7 @@ def _best_component_distance_device(
 
     Notes
     -----
-    Padded as ``_position_free_responsibilities_device`` pads (spikes in
+    Padded as ``_position_free_statistics_device`` pads (spikes in
     blocks of ``_POSITION_FREE_BLOCK`` rows or one block of a power of two,
     components to ``padded_tile_count``, channels to
     ``_shared_channel_count``), so electrodes share compiled kernels.

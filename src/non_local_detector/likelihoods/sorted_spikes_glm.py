@@ -1440,6 +1440,12 @@ _GLM_BLOCK_BYTES = 256 * 2**20
 # Bounds the float64 (n_cells, n_coefficients, n_coefficients) Hessians of one
 # chunk of the device Newton solve.
 _GLM_SOLVE_CHUNK_BYTES = 256 * 2**20
+# The device Newton solve's chunk holds at least this many bytes of float64
+# Hessians (up to the cells' count rounded up to a power of two). A smaller
+# solve takes about as long (on an A100, 0.7 ms a call for 2 to 512 Hessians
+# of 47 coefficients), and the chunk then stays one size as cells converge,
+# so the solve is not compiled again for each smaller power of two.
+_GLM_SOLVE_MIN_CHUNK_BYTES = 16 * 2**20
 
 
 def _float64_context() -> AbstractContextManager[Any]:
@@ -2204,11 +2210,14 @@ def _fit_poisson_regressions(
         """
         if not on_accelerator:
             return host_directions(data_hessian, gradient, cells)
-        chunk = 1 << max(
-            int(np.log2(max(_GLM_SOLVE_CHUNK_BYTES // (8 * n_coefficients**2), 1))),
-            0,
+        largest, smallest = (
+            1 << int(np.log2(max(limit // (8 * n_coefficients**2), 1)))
+            for limit in (_GLM_SOLVE_CHUNK_BYTES, _GLM_SOLVE_MIN_CHUNK_BYTES)
         )
-        chunk = min(chunk, 1 << int(np.ceil(np.log2(max(len(cells), 1)))))
+        chunk = min(
+            largest,
+            1 << int(np.ceil(np.log2(max(len(cells), min(smallest, n_cells), 1)))),
+        )
         n_padded_cells = -(-len(cells) // chunk) * chunk
         padded_cells = np.pad(cells, (0, n_padded_cells - len(cells)), mode="edge")
         with _float64_context():
