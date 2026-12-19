@@ -35,6 +35,10 @@ CAP_WITHIN_CELL_ATOL = 0.1
 CAP_BINDING_MARGIN_MIN = 1.0
 # A weight of 1e-6 inside the square changes the fit, and its caps, slightly.
 WEIGHT_PERTURBATION_RTOL = 0.02
+# Local and Non-Local take the uncapped rates from separate float32 evaluations
+# of the spline at the same positions; exp() and a 20-sample dwell carry their
+# rounding to ~10 ulp of |ll| ~ 5700 on the GPU, past half of FLOAT32_ROUNDING.
+UNCAPPED_LOCAL_NONLOCAL_FLOAT32 = {"rtol": 1e-5, "atol": 1e-3}
 
 
 def _fit(time, position, spike_times, environment):
@@ -274,7 +278,7 @@ def test_model_without_caps_is_not_clamped(hole_fit):
         old, position_time, position, time_edges, spike_times
     )
     np.testing.assert_allclose(
-        local_ll[0, 0], nonlocal_ll[0, column], **FLOAT32_ROUNDING
+        local_ll[0, 0], nonlocal_ll[0, column], **UNCAPPED_LOCAL_NONLOCAL_FLOAT32
     )
     capped_nonlocal, _ = _predict(
         hole_fit["encoding"], position_time, position, time_edges, spike_times
