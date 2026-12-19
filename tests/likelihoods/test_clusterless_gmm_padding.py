@@ -28,9 +28,6 @@ from non_local_detector.time_edges import decode_bin_centers
 from tests.conftest import precision_mode, tolerance
 from tests.likelihoods.conftest import log_duration_per_spike, training_mark_references
 
-# float32 bound for the padded kernels against the per-electrode formulation.
-PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
-
 GMM_COMPONENTS = {
     "gmm_components_occupancy": 4,
     "gmm_components_joint": 8,
@@ -253,9 +250,7 @@ def test_padded_kernels_match_the_per_electrode_formulation(
         assert actual.shape == expected.shape
         assert actual.dtype == (jnp.float64 if x64 else jnp.float32)
         assert np.all(np.isfinite(actual))
-        np.testing.assert_allclose(
-            actual, expected, **tolerance(x64, PER_ELECTRODE_FLOAT32)
-        )
+        np.testing.assert_allclose(actual, expected, **tolerance(x64))
 
 
 def test_fine_padded_spike_counts_add_at_most_a_quarter():
