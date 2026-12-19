@@ -18,6 +18,17 @@ from non_local_detector.likelihoods.gmm import (
     _estimate_gaussian_parameters,
     estimate_log_gaussian_prob,
 )
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
+
+# Smallest fitted component weight: a guard-level phantom component sits far below.
+MIN_COMPONENT_WEIGHT = 1e-3
+# A light component's mean against its own sample: the soft EM responsibilities
+# of the heavier samples pull it.
+COMPONENT_MEAN_RTOL = 2e-2
+# The weights are float32 divisions by a float32 count sum that cannot hold
+# every guard exactly (a few ulps); dividing by n_samples instead would bias the
+# total by n_components * guard / n_samples = 10 ulps, which this rejects.
+WEIGHT_SUM_ATOL = 4 * np.finfo(np.float32).eps
 
 
 def _data() -> tuple[jax.Array, np.ndarray]:
@@ -66,7 +77,7 @@ def test_gaussian_feature_accumulation_matches_reference(covariance_type, n_feat
     precision = rng.uniform(0.5, 1.5, size=shape).astype(np.float32)
     expected = _reference_log_gaussian_prob(X, means, precision, covariance_type)
     actual = estimate_log_gaussian_prob(X, means, precision, covariance_type)
-    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("covariance_type", ["diag", "spherical"])
@@ -128,7 +139,7 @@ def test_covariance_updates_are_exact_for_tight_distant_components(covariance_ty
     actual = function(
         jnp.asarray(resp), jnp.asarray(X), jnp.asarray(nk), jnp.asarray(means), 0.0
     )
-    np.testing.assert_allclose(actual, expected, rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("covariance_type", ["full", "diag", "spherical", "tied"])
@@ -153,7 +164,7 @@ def test_covariance_updates_match_centered_reference(covariance_type, offset):
         "tied": [[1.01, -2], [-2, 4.01]],
     }
     actual = functions[covariance_type](resp, X, nk, means, 0.01)
-    np.testing.assert_allclose(actual, expected[covariance_type], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(actual, expected[covariance_type], **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("offset", [0.0, 1e3])
@@ -192,9 +203,8 @@ def test_weighted_full_covariance_m_step_matches_float64_reference(offset):
         expected[k] += reg_covar * np.eye(n_features)
     # Observed float32 difference relative to the largest entry: 3.8e-7 at
     # offset 0, 6.6e-7 at offset 1e3.
-    np.testing.assert_allclose(
-        covariances, expected, rtol=0, atol=5e-6 * np.abs(expected).max()
-    )
+    peak = np.abs(expected).max()
+    np.testing.assert_allclose(covariances / peak, expected / peak, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("covariance_type", ["diag", "spherical"])
@@ -220,9 +230,8 @@ def test_gaussian_scores_match_centered_float64_reference(covariance_type, offse
         jnp.asarray([np.diag(p) for p in diagonal]),
         "full",
     )
-    tolerance = 1e-5 if offset == 0 else 1e-4
-    np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=1e-6)
-    np.testing.assert_allclose(actual, full, rtol=tolerance, atol=1e-6)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, full, **FLOAT32_ROUNDING)
     recovered_distance = -2 * (
         np.asarray(actual) - np.log(diagonal).sum(axis=1)
     ) - 2 * np.log(2 * np.pi)
@@ -259,14 +268,13 @@ def test_weight_rescaling_preserves_the_whole_estimator(covariance_type, scale, 
         np.testing.assert_allclose(
             getattr(scaled, name),
             getattr(baseline, name),
-            rtol=1e-4,
-            atol=1e-6,
+            **FLOAT32_ROUNDING,
             err_msg=name,
         )
     np.testing.assert_allclose(
-        scaled.score_samples(X), baseline.score_samples(X), rtol=1e-4, atol=1e-6
+        scaled.score_samples(X), baseline.score_samples(X), **FLOAT32_ROUNDING
     )
-    np.testing.assert_allclose(np.sum(scaled.weights_), 1.0, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(np.sum(scaled.weights_), 1.0, **FLOAT32_ROUNDING)
     # Normalization happens on a copy: the caller's array is never rescaled.
     np.testing.assert_array_equal(scaled_weights, original)
 
@@ -282,7 +290,7 @@ def test_zero_weight_observations_cannot_influence_fit(init_params):
     actual = _fit(with_zeros, padded_weights, init_params=init_params)
     for name in ("means_", "covariances_", "weights_", "lower_bound_"):
         np.testing.assert_allclose(
-            getattr(actual, name), getattr(reference, name), rtol=1e-5, atol=1e-6
+            getattr(actual, name), getattr(reference, name), **FLOAT32_ROUNDING
         )
 
 
@@ -300,7 +308,7 @@ def test_nonfinite_values_in_zero_weight_rows_are_accepted():
     actual = _fit(jnp.asarray(contaminated), weights)
     for name in ("means_", "covariances_", "weights_", "lower_bound_"):
         np.testing.assert_allclose(
-            getattr(actual, name), getattr(reference, name), rtol=1e-6, atol=1e-7
+            getattr(actual, name), getattr(reference, name), **FLOAT32_ROUNDING
         )
 
 
@@ -331,9 +339,9 @@ def test_weights_below_the_count_guard_are_treated_as_zero(vanishing_weight):
     dropped = fit(3, np.array([1.0, 1.0, 1.0, 0.0]))
     for name in ("means_", "covariances_", "weights_", "lower_bound_"):
         np.testing.assert_allclose(
-            getattr(actual, name), getattr(dropped, name), rtol=1e-6, atol=1e-7
+            getattr(actual, name), getattr(dropped, name), **FLOAT32_ROUNDING
         )
-    assert np.min(np.asarray(actual.weights_)) > 1e-3  # no guard-level component
+    assert np.min(np.asarray(actual.weights_)) > MIN_COMPONENT_WEIGHT
     # The count guard sees the same rows as EM: a component reserved for the
     # flushed row is rejected rather than silently left empty.
     with pytest.raises(ValidationError, match="usable positive"):
@@ -345,7 +353,9 @@ def test_small_weight_above_the_count_guard_keeps_its_component():
     is still data and seeds a component at its own sample, not at the origin."""
     model = _fit_guard_test(4, np.array([1.0, 1.0, 1.0, 1e-4]))
     lightest = int(np.argmin(np.asarray(model.weights_)))
-    np.testing.assert_allclose(model.means_[lightest], [9.0, 9.0], rtol=2e-2)
+    np.testing.assert_allclose(
+        model.means_[lightest], [9.0, 9.0], rtol=COMPONENT_MEAN_RTOL
+    )
 
 
 def test_full_warm_start_allows_fewer_samples_than_components():
@@ -363,7 +373,7 @@ def test_full_warm_start_allows_fewer_samples_than_components():
         ),
     ).fit(X, jax.random.PRNGKey(0))
     assert np.isfinite(model.lower_bound_)
-    np.testing.assert_allclose(np.sum(model.weights_), 1.0, atol=1e-6)
+    np.testing.assert_allclose(np.sum(model.weights_), 1.0, **FLOAT32_ROUNDING)
 
 
 def test_kmeans_initialization_honors_relative_sample_weights():
@@ -385,7 +395,7 @@ def test_kmeans_initialization_honors_relative_sample_weights():
         [np.average(X[labels == k, 0], weights=weights[labels == k]) for k in range(2)]
     )
     np.testing.assert_allclose(
-        np.sort(np.asarray(means).ravel()), np.sort(expected), rtol=1e-5
+        np.sort(np.asarray(means).ravel()), np.sort(expected), **FLOAT32_ROUNDING
     )
 
 
@@ -419,11 +429,11 @@ def test_weighted_objective_and_restart_selection_use_pre_m_step_parameters(
     assert winner != np.argmax(logp.mean(axis=1))
     with pytest.warns(UserWarning, match="did not converge"):
         model.fit(X, jax.random.PRNGKey(4), sample_weight=weights)
-    np.testing.assert_allclose(model.lower_bound_, expected.max(), rtol=1e-5)
+    np.testing.assert_allclose(model.lower_bound_, expected.max(), **FLOAT32_ROUNDING)
     responsibilities = np.exp(log_components[winner] - logp[winner, :, None])
     weighted = responsibilities * np.asarray(weights, float)[:, None]
     expected_means = (weighted.T @ np.asarray(X, float)) / weighted.sum(axis=0)[:, None]
-    np.testing.assert_allclose(model.means_, expected_means, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(model.means_, expected_means, **FLOAT32_ROUNDING)
     assert model.n_iter_ == 1
 
 
@@ -481,14 +491,11 @@ def test_unweighted_mixture_weights_sum_to_one_with_empty_components():
     # An empty component's count is exactly the guard; the counts sum to
     # n_samples plus one guard per component.
     expected_empty = guard / (X.shape[0] + n_components * guard)
-    np.testing.assert_allclose(np.sort(weights)[:n_empty], expected_empty, rtol=1e-3)
-    # A few float32 ulps: the weights are rounded float32 divisions by a float32
-    # count sum that cannot represent every guard exactly (measured 1.5 ulps
-    # here). Dividing the counts by n_samples instead biases the total by
-    # n_components * guard / n_samples = 10 ulps, which this tolerance rejects.
+    # The empty weights are near 1e-7: compare them relatively.
     np.testing.assert_allclose(
-        np.sum(weights), 1.0, rtol=0, atol=4 * np.finfo(np.float32).eps
+        np.sort(weights)[:n_empty], expected_empty, **FLOAT32_RELATIVE
     )
+    np.testing.assert_allclose(np.sum(weights), 1.0, rtol=0, atol=WEIGHT_SUM_ATOL)
 
 
 @pytest.mark.parametrize(
