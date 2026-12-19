@@ -4868,7 +4868,9 @@ def test_a_batchs_small_pass_shares_its_large_passs_compiled_call(monkeypatch, e
     own take little memory, so in the runs that fit both electrodes it is
     padded to the large pass's size and shares its compiled call. Without
     that padding (``_E_STEP_PADDING_BYTES`` of 0) the passes keep their own
-    sizes and compile more; the fit is the same, exactly."""
+    sizes and compile more; the fit is the same, to float32 rounding (the
+    padded pass scores its blocks in larger chunks, which XLA may round
+    differently)."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
@@ -4897,7 +4899,7 @@ def test_a_batchs_small_pass_shares_its_large_passs_compiled_call(monkeypatch, e
     assert (4, True) in own_sizes
     assert {size for size, _ in own_sizes} > {size for size, _ in shared_sizes}
     assert shared_compiles < own_compiles
-    _assert_same_fit(shared, own)
+    _assert_same_fit(shared, own, float32_rounding=True)
 
 
 def test_passes_pack_small_electrodes_together_in_their_own_blocks():
@@ -6198,24 +6200,39 @@ class TestReviewRegressions:
         )
         run = next(run for run in em_runs if run._val_data is not None)
 
-        def with_unscorable_spike(spikes):
+        def with_unscorable_spike(spikes, marks):
+            """The first positive-share spike's marks huge, its background -inf."""
             share = np.asarray(spikes.left_share + spikes.right_share)
             index = np.unravel_index(np.argmax(share > 0), share.shape)
-            return spikes._replace(
-                marks=spikes.marks.at[index].set(1e20),
-                log_background=spikes.log_background.at[index].set(-np.inf),
+            return (
+                spikes._replace(
+                    log_background=spikes.log_background.at[index].set(-np.inf)
+                ),
+                marks.at[index].set(1e20),
             )
 
         assert run._device_statistics == device_statistics
         if device_statistics:
+            from non_local_detector.likelihoods.sorted_spikes_glm import (
+                _float64_context,
+            )
+
+            # A pass's marks are in its count layout, in float64.
             passes = run._passes[0]
+            with _float64_context():
+                spikes, marks = with_unscorable_spike(
+                    passes[0].spikes, passes[0].counts.marks
+                )
             run._passes[0] = (
-                passes[0]._replace(spikes=with_unscorable_spike(passes[0].spikes)),
+                passes[0]._replace(
+                    spikes=spikes, counts=passes[0].counts._replace(marks=marks)
+                ),
                 *passes[1:],
             )
         else:
             train_spikes = run._spikes[0]
-            run._spikes[0] = with_unscorable_spike(train_spikes)
+            spikes, marks = with_unscorable_spike(train_spikes, train_spikes.marks)
+            run._spikes[0] = spikes._replace(marks=marks)
         run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
             run.evaluate()
@@ -6226,8 +6243,11 @@ class TestReviewRegressions:
             run._spikes[0] = train_spikes
         batch = run.batches[0]
         validation_spikes, validation_layout = batch.validation
+        spikes, marks = with_unscorable_spike(
+            validation_spikes, validation_spikes.marks
+        )
         run.batches[0] = batch._replace(
-            validation=(with_unscorable_spike(validation_spikes), validation_layout)
+            validation=(spikes._replace(marks=marks), validation_layout)
         )
         run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
