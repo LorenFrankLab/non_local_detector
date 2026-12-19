@@ -210,9 +210,10 @@ FLOAT64_ROUNDING: dict[str, float] = {"rtol": 1e-10, "atol": 1e-10}
 # Float32 rounding (about 8 float32 eps), on CPU and GPU, including rounding
 # that iterations amplify, such as an EM trace.
 FLOAT32_ROUNDING: dict[str, float] = {"rtol": 1e-6, "atol": 1e-5}
-# The same bounds without atol, for quantities of small magnitude (rate
-# floors near 1e-15, responsibilities, densities near 1e-4), where the atol
-# above would pass any value. Values that may be exactly zero need the atol.
+# The same bounds without atol, for quantities of small magnitude, where the
+# atol above dominates: FLOAT32_ROUNDING checks nothing at or below about 1e-5
+# (and allows 10% at 1e-4), FLOAT64_ROUNDING nothing at or below about 1e-10.
+# Values that may be exactly zero need the atol.
 FLOAT64_RELATIVE: dict[str, float] = {"rtol": 1e-10, "atol": 0.0}
 FLOAT32_RELATIVE: dict[str, float] = {"rtol": 1e-6, "atol": 0.0}
 
