@@ -10,6 +10,7 @@ import types
 import weakref
 from pathlib import Path
 
+import jax
 import numpy as np
 import pytest
 from record import cases, recordings, rules, run_case, scores
@@ -489,8 +490,20 @@ def test_every_record_case_runs_on_simulated_data(case, tmp_path):
             # EM compiled the decode's programs: its one decode is the repeat.
             assert (row["predict_first_s"] is None) == em
             assert row["predict_repeat_s"] > 0
-            assert row["fit_device_peak_bytes"] is None  # CPU
-            assert row["em_device_peak_bytes"] is None
+            # The case runs on JAX's default backend, in this process. Device
+            # peaks are null on CPU; on an accelerator they are the process's
+            # peak bytes so far, so the decode's is at least the fit's or EM's.
+            timed, untimed = ("em", "fit") if em else ("fit", "em")
+            assert row[f"{untimed}_device_peak_bytes"] is None
+            peaks = [
+                row[f"{timed}_device_peak_bytes"],
+                row["predict_device_peak_bytes"],
+            ]
+            if jax.default_backend() == "cpu":
+                assert peaks == [None, None]
+            else:
+                assert all(isinstance(peak, int) and peak > 0 for peak in peaks), peaks
+                assert peaks[1] >= peaks[0]
         elif case.em_iterations is not None:
             names = {step["name"] for step in row["steps"]}
             assert "estimate_parameters/fit" in names
