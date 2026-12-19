@@ -210,6 +210,11 @@ FLOAT64_ROUNDING: dict[str, float] = {"rtol": 1e-10, "atol": 1e-10}
 # Float32 rounding (about 8 float32 eps), on CPU and GPU, including rounding
 # that iterations amplify, such as an EM trace.
 FLOAT32_ROUNDING: dict[str, float] = {"rtol": 1e-6, "atol": 1e-5}
+# The same bounds without atol, for quantities of small magnitude (rate
+# floors near 1e-15, responsibilities, densities near 1e-4), where the atol
+# above would pass any value. Values that may be exactly zero need the atol.
+FLOAT64_RELATIVE: dict[str, float] = {"rtol": 1e-10, "atol": 0.0}
+FLOAT32_RELATIVE: dict[str, float] = {"rtol": 1e-6, "atol": 0.0}
 
 
 def tolerance(
@@ -230,6 +235,27 @@ def tolerance(
         ``rtol`` and ``atol`` keyword arguments for ``np.testing.assert_allclose``.
     """
     return FLOAT64_ROUNDING if x64 else float32
+
+
+def approx(expected, bound: dict[str, float]):
+    """``pytest.approx`` with a named bound's ``rtol`` and ``atol``.
+
+    ``pytest.approx`` allows the larger of the two, where
+    ``np.testing.assert_allclose`` allows their sum.
+
+    Parameters
+    ----------
+    expected : float, array_like, or mapping of floats
+        The expected value, as for ``pytest.approx``.
+    bound : dict of str to float
+        A named bound, such as FLOAT64_ROUNDING.
+
+    Returns
+    -------
+    ApproxBase
+        Compares equal to values within the bound of ``expected``.
+    """
+    return pytest.approx(expected, rel=bound["rtol"], abs=bound["atol"])
 
 
 # ==============================================================================
