@@ -1499,6 +1499,38 @@ def _small_probe_mixture(
     return marks, mixture
 
 
+def _position_free_events(n_spikes, seed=0):
+    """Random bracketing samples and shares for ``n_spikes`` spikes: some
+    outside the support, some sides without a share."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _ElectrodeEvents,
+    )
+
+    rng = np.random.default_rng(seed)
+    n_samples, n_cells = 40, 9
+    sample_cells = rng.integers(n_cells, size=n_samples)
+    left = rng.integers(-1, n_samples - 1, size=n_spikes)
+    right = np.where(left >= 0, left + 1, -1)
+    left_share = rng.uniform(0.0, 1.0, n_spikes)
+    left_share[::7] = 0.0
+    right_share = 1.0 - left_share
+    events = _ElectrodeEvents(
+        left=left,
+        right=right,
+        left_share=left_share,
+        right_share=right_share,
+        total_weight=left_share + right_share,
+    )
+    return events, sample_cells, n_cells
+
+
+def _assert_statistics_match(device, host):
+    for d, h in zip(device, host, strict=True):
+        assert d.dtype == np.float64
+        assert d.shape == h.shape
+        np.testing.assert_allclose(d, h, rtol=1e-9, atol=1e-300)
+
+
 @pytest.mark.parametrize(
     ("n_mark_components", "mark_scale", "n_padding_components"),
     [(6, 1.0, 0), (9, 0.02, 1)],
@@ -1508,7 +1540,7 @@ def _small_probe_mixture(
     ("use_geometry", "covariance_rank", "tail_df"),
     [(False, None, None), (True, 3, None), (True, 3, 8.0)],
 )
-def test_device_position_free_responsibilities_match_the_host(
+def test_device_position_free_statistics_match_the_host(
     use_geometry,
     covariance_rank,
     tail_df,
@@ -1517,13 +1549,13 @@ def test_device_position_free_responsibilities_match_the_host(
     n_padding_components,
     monkeypatch,
 ):
-    """The accelerator's float64 position-free responsibilities (iteration 0)
-    are the host's up to float64 rounding: full support, local supports with
-    a factor-analysis rank, and heavy tails, each with a component count the
-    kernel takes as it is and with one it pads. The padded case scales the
-    marks to whitened norms of about 2 to 6, near enough to 0 that a padding
-    component (mean 0, identity covariance) would take responsibility if it
-    were not masked."""
+    """The accelerator's float64 position-free cell counts and masses
+    (iteration 0) are the host's up to float64 rounding: full support, local
+    supports with a factor-analysis rank, and heavy tails, each with a
+    component count the kernel takes as it is and with one it pads. The
+    padded case scales the marks to whitened norms of about 2 to 6, near
+    enough to 0 that a padding component (mean 0, identity covariance) would
+    take responsibility if it were not masked."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
     from non_local_detector.likelihoods.common.padding import padded_tile_count
 
@@ -1540,17 +1572,17 @@ def test_device_position_free_responsibilities_match_the_host(
     )
     whitened = mixture.whiten_marks(marks)
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
+    spikes = _position_free_events(len(marks))
     # The reference is the host's NumPy path, also where an accelerator is
     # the default device.
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
-    host = cpm._position_free_responsibilities(
-        mixture, whitened, np.log(12.0), log_background
+    host = cpm._position_free_statistics(
+        mixture, whitened, np.log(12.0), log_background, *spikes
     )
-    device = cpm._position_free_responsibilities_device(
-        mixture, whitened, np.log(12.0), log_background
+    device = cpm._position_free_statistics_device(
+        mixture, whitened, np.log(12.0), log_background, *spikes
     )
-    assert device.dtype == np.float64
-    np.testing.assert_allclose(device, host, rtol=1e-9, atol=1e-300)
+    _assert_statistics_match(device, host)
 
 
 @pytest.mark.parametrize(
@@ -1560,14 +1592,14 @@ def test_device_position_free_responsibilities_match_the_host(
         pytest.param(64, (130, 250), id="several-blocks"),
     ],
 )
-def test_device_position_free_responsibilities_share_kernels_across_spike_counts(
+def test_device_position_free_statistics_share_kernels_across_spike_counts(
     block, spike_counts, monkeypatch
 ):
     """Electrodes with different spike counts share one compiled device kernel
     (the dispatch is forced each way, so this holds on a CPU and on an
     accelerator): spike counts in one padded size below a block, and spike
     counts of several blocks, which go through block by block. The padding
-    rows leave every spike's responsibilities equal to the host's."""
+    rows leave the counts and masses equal to the host's."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     if block is not None:
@@ -1578,29 +1610,59 @@ def test_device_position_free_responsibilities_share_kernels_across_spike_counts
     log_rate = np.log(12.0)
     assert len(marks) >= max(spike_counts)
     whitened = [mixture.whiten_marks(marks[:n]) for n in spike_counts]
+    spikes = [_position_free_events(n) for n in spike_counts]
+
+    def statistics():
+        return [
+            cpm._position_free_statistics(
+                mixture, w, log_rate, log_background[: len(w)], *events
+            )
+            for w, events in zip(whitened, spikes, strict=True)
+        ]
+
     # The reference is the host's NumPy path, also where an accelerator is
     # the default device.
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
-    host = [
-        cpm._position_free_responsibilities(
-            mixture, w, log_rate, log_background[: len(w)]
-        )
-        for w in whitened
-    ]
-
+    host = statistics()
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
-    kernel = cpm._position_free_responsibilities_block
+    kernel = cpm._position_free_statistics_block
     kernel.clear_cache()
-    device = [
-        cpm._position_free_responsibilities(
-            mixture, w, log_rate, log_background[: len(w)]
-        )
-        for w in whitened
-    ]
+    device = statistics()
     assert kernel._cache_size() == 1
-    for n, d, h in zip(spike_counts, device, host, strict=True):
-        assert d.shape == (n, mixture.n_components)
-        np.testing.assert_allclose(d, h, rtol=1e-9, atol=1e-300)
+    for d, h in zip(device, host, strict=True):
+        _assert_statistics_match(d, h)
+
+
+def test_device_position_free_statistics_take_fewer_rows_with_many_cells(
+    monkeypatch,
+):
+    """Blocks hold fewer rows where the one-hot spread of many position cells
+    would exceed ``_POSITION_FREE_SPREAD_BYTES``; the sums are the host's."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    marks, mixture = _small_probe_mixture()
+    whitened = mixture.whiten_marks(marks)[:300]
+    log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
+    spikes = _position_free_events(len(whitened))
+    n_cells = spikes[2]
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+    host = cpm._position_free_statistics(
+        mixture, whitened, np.log(12.0), log_background, *spikes
+    )
+    monkeypatch.setattr(cpm, "_POSITION_FREE_SPREAD_BYTES", 16 * n_cells * 64)
+    rows = []
+    kernel = cpm._position_free_statistics_block
+
+    def spy(marks, *args, **kwargs):
+        rows.append(len(marks))
+        return kernel(marks, *args, **kwargs)
+
+    monkeypatch.setattr(cpm, "_position_free_statistics_block", spy)
+    device = cpm._position_free_statistics_device(
+        mixture, whitened, np.log(12.0), log_background, *spikes
+    )
+    assert rows == [64] * 5
+    _assert_statistics_match(device, host)
 
 
 @pytest.mark.parametrize(
@@ -3715,14 +3777,14 @@ def test_local_support_e_step_by_projection_matches_the_woodbury_e_step(mark_sca
     [(True, ((12, 9), (10, 10))), (False, ((8, 5), (7, 5)))],
     ids=["local supports", "full supports"],
 )
-def test_device_position_free_responsibilities_share_a_kernel_across_mixture_shapes(
+def test_device_position_free_statistics_share_a_kernel_across_mixture_shapes(
     monkeypatch, use_geometry, shapes
 ):
     """Mixtures whose channel counts round up to the same power of two and
     whose component counts pad to the same size share one compiled device
-    kernel (the dispatch is forced each way), and each one's
-    responsibilities equal the host's: on local supports, or with components
-    that span every channel, the narrower one's spanning the kernel's padding
+    kernel (the dispatch is forced each way), and each one's counts and
+    masses equal the host's: on local supports, or with components that
+    span every channel, the narrower one's spanning the kernel's padding
     channel in a padding slot."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
@@ -3740,21 +3802,21 @@ def test_device_position_free_responsibilities_share_a_kernel_across_mixture_sha
         for _, mixture in cases
     ] == [(*shape, not use_geometry) for shape in shapes]
     log_rate = np.log(12.0)
-    kernel = cpm._position_free_responsibilities_block
+    kernel = cpm._position_free_statistics_block
     kernel.clear_cache()
     for marks, mixture in cases:
         whitened = mixture.whiten_marks(marks)[:500]
         log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
+        spikes = _position_free_events(len(whitened))
         monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
-        host = cpm._position_free_responsibilities(
-            mixture, whitened, log_rate, log_background
+        host = cpm._position_free_statistics(
+            mixture, whitened, log_rate, log_background, *spikes
         )
         monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
-        device = cpm._position_free_responsibilities(
-            mixture, whitened, log_rate, log_background
+        device = cpm._position_free_statistics(
+            mixture, whitened, log_rate, log_background, *spikes
         )
-        assert device.shape == host.shape
-        np.testing.assert_allclose(device, host, rtol=1e-9, atol=1e-300)
+        _assert_statistics_match(device, host)
     assert kernel._cache_size() == 1
 
 
