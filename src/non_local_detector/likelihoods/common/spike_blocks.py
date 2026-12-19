@@ -168,7 +168,7 @@ def spike_blocks(
         for a, start, stop in zip(arrays, starts[:-1], starts[1:], strict=True):
             columns = tuple(slice(0, size) for size in a.shape[1:])
             padded[(slice(start, start + len(a)), *columns)] = a
-            if with_last:
+            if with_last and len(a):
                 padded[(slice(start + len(a), stop), *columns)] = a[-1]
         return padded.reshape(n_padded, block_rows, *shape)
 

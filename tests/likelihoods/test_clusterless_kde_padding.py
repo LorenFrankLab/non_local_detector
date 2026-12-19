@@ -440,6 +440,22 @@ def test_batched_electrodes_never_mix(
 
 
 @pytest.mark.parametrize("is_local", [False, True])
+def test_no_spikes_have_no_spike_log_intensities(is_local):
+    """An electrode's spike log intensities of no spikes are empty, one
+    column per interior bin when non-local."""
+    env, _, _, encoding, _, _, _ = make_recording(False)
+    n_bins = int(np.sum(env.is_track_interior_))
+    log_intensity = clusterless_kde.electrode_spike_log_intensities(
+        encoding,
+        0,
+        np.zeros((0, 2)),
+        np.zeros(0),
+        np.zeros((0, 2)) if is_local else None,
+    )
+    assert log_intensity.shape == ((0,) if is_local else (0, n_bins))
+
+
+@pytest.mark.parametrize("is_local", [False, True])
 def test_marks_with_another_feature_count_than_the_encoding_are_rejected(is_local):
     """Marks are padded to the most features of any electrode, so a decoding
     mark with fewer features than its encoding marks must be refused rather
