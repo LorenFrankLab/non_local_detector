@@ -1896,6 +1896,7 @@ def _mark_block_passes(
     n_features: Sequence[int],
     block_size: int,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
+    width: int | None = None,
 ) -> Iterator[tuple[SpikeBlocks, tuple[np.ndarray, ...]]]:
     """Every electrode's spikes in blocks of at most ``block_size``, a pass at a time.
 
@@ -1909,11 +1910,14 @@ def _mark_block_passes(
     n_rows : int
         Number of output rows.
     n_features : sequence of int
-        Each electrode's feature count, 0 for a zero-rate electrode.
+        Each electrode's feature count.
     block_size : int
         The most spikes per block.
     per_spike : sequence of sequences of np.ndarray
         Further per-spike arrays (see ``spike_block_passes``).
+    width : int, optional
+        Features of the blocked marks, the stacked mixtures' (see
+        ``spike_blocks``).
 
     Yields
     ------
@@ -1934,6 +1938,7 @@ def _mark_block_passes(
             block_size,
             block_cost=mixture_block_cost(),
         ),
+        width=width,
         pad_with_last=False,
         per_spike=per_spike,
     )
@@ -2138,12 +2143,6 @@ def predict_clusterless_mark_glm_log_likelihood(
             for s in electrode_spikes
         ]
         mixtures = _stacked_mixtures(electrode_models)
-        # Marks are padded to the stacked mixtures' width, which only the
-        # fitted electrodes set.
-        n_features = [
-            0 if model is None else n
-            for model, n in zip(electrode_models, mark_dimensions, strict=True)
-        ]
         indices_are_sorted = all(
             s.selection.indices_are_sorted for s in electrode_spikes
         )
@@ -2167,9 +2166,10 @@ def predict_clusterless_mark_glm_log_likelihood(
             for blocks, block_design in _mark_block_passes(
                 spikes,
                 n_rows,
-                n_features,
+                mark_dimensions,
                 _LOCAL_SPIKE_BLOCK,
                 per_spike=list(zip(*spike_design, strict=True)),
+                width=mixtures.means.shape[-1],
             ):
                 log_likelihood = _add_mark_local_terms(
                     log_likelihood,
@@ -2182,7 +2182,11 @@ def predict_clusterless_mark_glm_log_likelihood(
             return log_likelihood
         log_rates = _stacked_log_rates(electrode_models)
         for blocks, _ in _mark_block_passes(
-            spikes, log_likelihood.shape[0], n_features, spike_block_size
+            spikes,
+            log_likelihood.shape[0],
+            mark_dimensions,
+            spike_block_size,
+            width=mixtures.means.shape[-1],
         ):
             log_likelihood = _add_mark_intensities(
                 log_likelihood,

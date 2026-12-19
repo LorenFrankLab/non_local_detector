@@ -137,6 +137,7 @@ def spike_blocks(
     n_features: Sequence[int],
     block_rows: int,
     *,
+    width: int | None = None,
     pad_with_last: bool,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
     n_padded: int | None = None,
@@ -151,12 +152,13 @@ def spike_blocks(
     n_rows : int
         Number of output rows; the id of padding rows.
     n_features : sequence of int
-        Each electrode's encoding feature count, which its marks must have;
-        0 for an electrode whose parameters are not stacked (no fitted
-        model), whose spikes are not passed. Marks are padded with zero
-        features to the largest, the stacked parameters' width.
+        Each electrode's encoding feature count, which its marks must have.
     block_rows : int
         Spikes per block.
+    width : int, optional
+        Features of the blocked marks, at least those of every electrode in
+        ``spikes``: the stacked parameters' width. Marks are padded with zero
+        features to it. Default ``max(n_features)``.
     pad_with_last : bool
         Pad an electrode's last block with its last spike, rather than zeros.
     per_spike : sequence of sequences of np.ndarray
@@ -187,7 +189,7 @@ def spike_blocks(
                 expected=f"{n_features[electrode]} features per spike",
                 got=f"{marks.shape[1]} features per spike",
             )
-    n_electrodes, width = len(n_features), max(n_features)
+    n_electrodes = len(n_features)
 
     n_blocks = [-(-marks.shape[0] // block_rows) for _, marks, _, _ in spikes]
     if n_padded is None:
@@ -198,12 +200,17 @@ def spike_blocks(
     starts = block_rows * np.cumsum([0, *n_blocks])
 
     def blocked(
-        arrays: Sequence[np.ndarray], fill: float, *, with_last: bool = pad_with_last
+        arrays: Sequence[np.ndarray],
+        fill: float,
+        *,
+        with_last: bool = pad_with_last,
+        shape: tuple[int, ...] | None = None,
     ) -> np.ndarray:
         # Written into one buffer: each electrode's rows from its first block,
         # padded with ``fill`` (or its last row) and zeros past its features.
         arrays = [np.asarray(a) for a in arrays]
-        shape = np.max([a.shape[1:] for a in arrays], axis=0).astype(int)
+        if shape is None:
+            shape = tuple(np.max([a.shape[1:] for a in arrays], axis=0).astype(int))
         size, dtype = (n_padded * block_rows, *shape), np.result_type(*arrays)
         # Zeros are allocated untouched, which most of the padding then stays.
         padded = np.zeros(size, dtype) if fill == 0 else np.full(size, fill, dtype)
@@ -215,7 +222,9 @@ def spike_blocks(
         return padded.reshape(n_padded, block_rows, *shape)
 
     marks = blocked(
-        [np.pad(m, ((0, 0), (0, width - m.shape[1]))) for _, m, _, _ in spikes], 0
+        [m for _, m, _, _ in spikes],
+        0,
+        shape=(max(n_features) if width is None else width,),
     )
     # Rows pad with the dropped id n_rows, which keeps sorted rows sorted.
     rows = blocked([r for _, _, _, r in spikes], n_rows, with_last=False)
@@ -248,6 +257,7 @@ def spike_block_passes(
     n_features: Sequence[int],
     block_rows: int,
     *,
+    width: int | None = None,
     pad_with_last: bool,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
     pass_spikes: int | None = None,
@@ -265,7 +275,7 @@ def spike_block_passes(
 
     Parameters
     ----------
-    spikes, n_rows, n_features, block_rows, pad_with_last, per_spike
+    spikes, n_rows, n_features, block_rows, width, pad_with_last, per_spike
         As ``spike_blocks``.
     pass_spikes : int, optional
         The most block rows in a pass, at least one block. Default
@@ -328,6 +338,7 @@ def spike_block_passes(
             n_rows,
             n_features,
             block_rows,
+            width=width,
             pad_with_last=pad_with_last,
             per_spike=[[rows[k] for rows in arrays] for k in range(len(per_spike))],
             n_padded=n_padded,

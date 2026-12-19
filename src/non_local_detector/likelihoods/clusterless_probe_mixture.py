@@ -6580,6 +6580,7 @@ def _add_probe_spike_terms(
     log_likelihood: jax.Array,
     spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
     models: Sequence[_PaddedProbeElectrode | None],
+    n_channels: Sequence[int],
     *,
     spike_design: Sequence[tuple[np.ndarray, ...]] | None,
     rate_terms: SpikeRateTerms | None,
@@ -6602,6 +6603,8 @@ def _add_probe_spike_terms(
         rows ``(n_spikes,)``.
     models : sequence of _PaddedProbeElectrode or None
         Every electrode's padded terms; None for a zero-rate electrode.
+    n_channels : sequence of int
+        Every electrode's channel count, which its marks must have.
     spike_design : sequence of tuple of np.ndarray, or None
         For the local likelihood, the rate-map basis at each spike's position
         (``spike_rate_design``, float32), per electrode in ``spikes``; None
@@ -6621,7 +6624,6 @@ def _add_probe_spike_terms(
     """
     mixtures = _stacked_probe_mixtures(models, max_candidate_components)
     fitted = [model for model in models if model is not None]
-    n_channels = [0 if model is None else len(model.noise_variance) for model in models]
     is_local = spike_design is not None
     if not is_local and mixtures.candidates is not None:
         # The candidates' rates are gathered per spike: (block, candidates, bins).
@@ -6712,6 +6714,7 @@ def _add_probe_spike_terms(
                 spike_block_size,
                 block_cost=mixture_block_cost(),
             ),
+            width=mixtures.is_channel.shape[-1],
             pad_with_last=False,
             per_spike=per_spike,
         ):
@@ -6945,6 +6948,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
                 for s in electrode_spikes
             ],
             electrode_models,
+            mark_dimensions,
             spike_design=(
                 [
                     spike_rate_design(
@@ -7150,6 +7154,7 @@ def electrode_spike_log_intensities(
                 )
             ],
             [model],
+            [len(model.noise_variance)],
             spike_design=(
                 None
                 if positions is None

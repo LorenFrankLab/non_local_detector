@@ -468,20 +468,6 @@ def _stacked_gmms(
     )
 
 
-def _fitted_mark_dimensions(
-    models: Sequence[GaussianMixtureModel | None], mark_dimensions: Sequence[int]
-) -> list[int]:
-    """Each electrode's mark dimension, 0 for a zero-rate electrode (``spike_blocks``).
-
-    Spike marks are then padded to the stacked joint GMMs' width
-    (``_stacked_gmms``), which only the fitted electrodes set.
-    """
-    return [
-        0 if model is None else n_dims
-        for model, n_dims in zip(models, mark_dimensions, strict=True)
-    ]
-
-
 def _padded_log_gaussian_prob(
     points: jax.Array,
     means: jax.Array,
@@ -1747,7 +1733,7 @@ def predict_clusterless_gmm_log_likelihood(
                     for spikes in electrode_spikes
                 ],
                 log_likelihood.shape[0],
-                _fitted_mark_dimensions(joint_models, mark_dimensions),
+                mark_dimensions,
                 shared_block_rows(
                     [spikes.n_spikes for spikes in electrode_spikes],
                     [1] * len(electrode_spikes),
@@ -1755,6 +1741,8 @@ def predict_clusterless_gmm_log_likelihood(
                     spike_block_size,
                     block_cost=mixture_block_cost(),
                 ),
+                # The stacked joint GMMs' mark features, past the position's.
+                width=joint.means.shape[-1] - interior_place_bin_centers.shape[1],
                 pad_with_last=False,
             ):
                 log_likelihood = _add_gmm_intensities(
@@ -1934,10 +1922,7 @@ def compute_local_log_likelihood(
                 for spikes in electrode_spikes
             ],
             n_rows,
-            _fitted_mark_dimensions(
-                joint_models,
-                [np.shape(features)[1] for features in spike_waveform_features],
-            ),
+            [np.shape(features)[1] for features in spike_waveform_features],
             shared_block_rows(
                 [spikes.n_spikes for spikes in electrode_spikes],
                 [1] * len(electrode_spikes),
@@ -1945,6 +1930,8 @@ def compute_local_log_likelihood(
                 _LOCAL_SPIKE_BLOCK,
                 block_cost=mixture_block_cost(),
             ),
+            # The stacked joint GMMs' mark features, past the position's.
+            width=joint.means.shape[-1] - interp_pos.shape[1],
             pad_with_last=False,
             per_spike=(
                 [
