@@ -4426,11 +4426,10 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
 ):
     """On an accelerator (forced on the CPU), electrodes whose spikes fill
     different numbers of E-step blocks (here blocks of 64 spikes: 4 to 16
-    on the device in the runs) share compiled
-    training E-step calls across the fit, the inner-validation runs'
-    included. With the M-step's statistics on the host, each electrode is
-    scored in the runs' largest count, its spikes staying on the device in
-    their own blocks, so every call is one compiled call; the blocks past an
+    in the runs) share compiled training E-step calls across the fit, the
+    inner-validation runs' included. With the M-step's statistics on the
+    host, each electrode's spikes are uploaded once in the runs' largest
+    count, so every call is one compiled call; the blocks past an
     electrode's own are not scored, so the fit is the one with each
     electrode's own block count, exactly. With the statistics on the
     device, the electrodes of a batch go in one pass of the runs' shared
@@ -4490,12 +4489,12 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
             for em_run in em_runs
             for shape in em_run.e_step_shapes.values()
         } == {16}
-        own_counts = {
-            spikes.marks.shape[0] for em_run in em_runs for spikes in em_run._spikes
-        }
-        assert own_counts == {4, 8, 16}
-        # Each electrode in its own block count, as before they were shared.
-        monkeypatch.setattr(cpm, "_blocks_padded_to", lambda spikes, n_blocks: spikes)
+        # Uploaded once in the shared count, each filling its own blocks.
+        spikes = [spikes for em_run in em_runs for spikes in em_run._spikes]
+        assert {s.marks.shape[0] for s in spikes} == {16}
+        assert {int(s.n_filled) for s in spikes} == {4, 5, 10}
+        # Each electrode in its own block count, as on the CPU.
+        monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: False)
         e_step.clear_cache()
         own = _fit_full_support_electrodes((8, 7), **options)
         assert e_step._cache_size() > 1

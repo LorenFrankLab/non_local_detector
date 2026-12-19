@@ -1999,12 +1999,22 @@ class _BatchLayout(NamedTuple):
     n_blocks: tuple[int, ...]
 
 
+def _e_step_rows(n_spikes: int) -> int:
+    """Rows per E-step block of a batch whose largest electrode has ``n_spikes``.
+
+    The count rounded up to a power of two, at most ``_E_STEP_BLOCK``, so
+    batches of similar size share compiled calls.
+    """
+    return min(_E_STEP_BLOCK, padded_repair_count(max(n_spikes, 1)))
+
+
 def _spike_batch(
     electrodes: Sequence[tuple[np.ndarray, ...] | None],
     n_channels: int,
     *,
     block: int | None = None,
     n_blocks: int | None = None,
+    min_blocks: int = 1,
 ) -> tuple[_SpikeBatch, _BatchLayout]:
     """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
@@ -2021,11 +2031,14 @@ def _spike_batch(
         Number of mark channels of the batch, at least each electrode's own:
         an electrode with fewer ends in zero (padding) channels.
     block : int, optional
-        Rows per block; by default the largest electrode's spike count
-        rounded up to a power of two, at most ``_E_STEP_BLOCK``.
+        Rows per block; by default ``_e_step_rows`` of the largest
+        electrode's spike count.
     n_blocks : int, optional
         Blocks of the batch, at least the electrodes' own; by default their
-        count rounded up to a power of two.
+        count rounded up to a power of two, or ``min_blocks`` if more.
+    min_blocks : int, optional
+        Fewest blocks of the batch when ``n_blocks`` is not given; the
+        blocks past the electrodes' own are zero.
 
     Returns
     -------
@@ -2036,11 +2049,13 @@ def _spike_batch(
     # Rows per block and blocks per batch are powers of two, so batches of
     # similar size share compiled calls.
     if block is None:
-        block = min(_E_STEP_BLOCK, padded_repair_count(max(*n_spikes, 1)))
+        block = _e_step_rows(max(n_spikes))
     own_blocks = tuple(-(-n // block) for n in n_spikes)
     first_block = tuple(int(f) for f in np.cumsum((0, *own_blocks[:-1])))
     total_blocks = (
-        padded_repair_count(sum(own_blocks)) if n_blocks is None else n_blocks
+        max(padded_repair_count(sum(own_blocks)), min_blocks)
+        if n_blocks is None
+        else n_blocks
     )
 
     def blocks(index: int, dtype: DTypeLike, tail: tuple[int, ...] = ()) -> jax.Array:
@@ -3952,29 +3967,6 @@ def _count_layout(
     )
 
 
-@partial(jax.jit, static_argnames=("n_blocks",))
-def _blocks_padded_to(spikes: _SpikeBatch, n_blocks: int) -> _SpikeBatch:
-    """Return a one-electrode batch with zero blocks up to ``n_blocks``.
-
-    The E-step skips the blocks past ``spikes.n_filled``
-    (``_filled_block_loop``), so their values are never read.
-    """
-
-    def padded(values: jax.Array) -> jax.Array:
-        extra = n_blocks - values.shape[0]
-        return jnp.pad(values, ((0, extra), *[(0, 0)] * (values.ndim - 1)))
-
-    return spikes._replace(
-        marks=padded(spikes.marks),
-        cells_left=padded(spikes.cells_left),
-        cells_right=padded(spikes.cells_right),
-        left_share=padded(spikes.left_share),
-        right_share=padded(spikes.right_share),
-        log_background=padded(spikes.log_background),
-        block_electrode=padded(spikes.block_electrode),
-    )
-
-
 def _block_counts(
     resp_left: jax.Array, resp_right: jax.Array, layout: _CountLayout, index: jax.Array
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -4425,7 +4417,7 @@ def _e_step_shapes(
     electrode's rounded up to a power of two. Electrodes with more than
     ``_E_STEP_PASS_BLOCKS`` blocks count for none of these: each takes its
     own block count rounded up to a power of two (``_pack_passes``,
-    ``_EMRun._training_blocks``), so the calls of one size share one
+    ``_EMRun._start_batches``), so the calls of one size share one
     compiled call and no electrode is padded past twice its own blocks or
     the cap.
 
@@ -5074,9 +5066,6 @@ class _EMRun:
             and on_accelerator
             and all(self._device_sums_apply(mixture) for mixture in self.fitted)
         )
-        # With the statistics on the host, the electrodes' E-step calls share
-        # their signature's blocks on an accelerator only (``_training_blocks``).
-        self._shared_training_blocks = on_accelerator
         self._device_mark_m_step = self._device_statistics and all(
             self._device_m_step_applies(mixture) for mixture in self.fitted
         )
@@ -5102,9 +5091,28 @@ class _EMRun:
                         for fit_indices in groups.values()
                     ]
         else:
+            # On an accelerator, an electrode whose spikes fill whole blocks
+            # is uploaded once in its signature's shared ``training_blocks``,
+            # zero blocks past its own that its E-steps skip
+            # (``_filled_block_loop``), so the training E-steps of every such
+            # electrode of the signature share one compiled call; a larger
+            # electrode keeps its own count (``_e_step_shapes``). On the CPU
+            # each electrode keeps its own blocks: its outputs, which are read
+            # back, would be allocated at the shared count on every E-step.
             uploads = [
-                _spike_batch([values], channels)
-                for values, channels in zip(electrodes, n_channels, strict=True)
+                _spike_batch(
+                    [values],
+                    channels,
+                    min_blocks=(
+                        self.e_step_shapes[_batch_signature(mixture)].training_blocks
+                        if on_accelerator
+                        and _e_step_rows(len(values[0])) == _E_STEP_BLOCK
+                        else 1
+                    ),
+                )
+                for values, channels, mixture in zip(
+                    electrodes, n_channels, self.fitted, strict=True
+                )
             ]
             self._spikes = [spikes for spikes, _ in uploads]
             self._layouts = [layout for _, layout in uploads]
@@ -5574,7 +5582,7 @@ class _EMRun:
                         output = self._host_responsibilities(
                             fit_idx,
                             _electrode_e_step(
-                                self._training_blocks(fit_idx),
+                                self._spikes[fit_idx],
                                 *inputs,
                                 all_full_support=batch.all_full_support,
                                 full_rank=electrode_full_rank,
@@ -5597,32 +5605,6 @@ class _EMRun:
             expected,
             self.prepared.coefficient_penalty(self.coefficients),
         )
-
-    def _training_blocks(self, fit_idx: int) -> _SpikeBatch:
-        """Return an electrode's E-step spikes, in its signature's shared blocks.
-
-        An electrode whose spikes fill more than one block, and at most
-        ``_E_STEP_PASS_BLOCKS``, gets zero blocks up to its batch
-        signature's ``training_blocks`` for the call, which skips them
-        (``_filled_block_loop``), so the training E-steps of every such
-        electrode of the signature share one compiled call; its spikes stay
-        on the device in its own blocks. A larger electrode keeps its own
-        block count (``_e_step_shapes``). On the CPU each electrode keeps
-        its own blocks: its outputs, which are read back, would be
-        allocated at the shared count on every E-step.
-        """
-        spikes = self._spikes[fit_idx]
-        n_blocks, block = spikes.marks.shape[:2]
-        shared = self.e_step_shapes[
-            _batch_signature(self.fitted[fit_idx])
-        ].training_blocks
-        if (
-            block < _E_STEP_BLOCK
-            or n_blocks >= shared
-            or not self._shared_training_blocks
-        ):
-            return spikes
-        return cast(_SpikeBatch, _blocks_padded_to(spikes, shared))
 
     def _host_responsibilities(
         self, fit_idx: int, output: tuple[jax.Array, ...]
