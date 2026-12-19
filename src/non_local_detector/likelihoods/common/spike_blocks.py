@@ -305,13 +305,17 @@ def spike_block_passes(
     and the device holds one pass's buffers however many spikes the call
     has. Spikes that fit in one pass are padded to a power of four as
     ``spike_blocks`` pads them, and to at least four, so calls of a few large
-    blocks share one shape. Each pass is built on the host when the iterator
-    reaches it.
+    blocks share one shape, but no further than the pass's block count. A
+    block holds at most ``PASS_SPIKES`` rows, so no pass holds more. Each
+    pass is built on the host when the iterator reaches it.
 
     Parameters
     ----------
-    spikes, n_rows, n_features, block_rows, width, pad_with_last, per_spike
+    spikes, n_rows, n_features, width, pad_with_last, per_spike
         As ``spike_blocks``.
+    block_rows : int
+        Spikes per block, at most ``PASS_SPIKES``: fewer blocks of more
+        spikes are cut to it.
     mark_dtype : dtype, optional
         As ``spike_blocks``; by default the marks' of every pass's spikes
         together, so every pass holds them in one dtype.
@@ -327,6 +331,7 @@ def spike_block_passes(
 
     if mark_dtype is None:
         mark_dtype = blocked_mark_dtype(marks for _, marks, _, _ in spikes)
+    block_rows = min(block_rows, PASS_SPIKES)
     n_spikes = [len(marks) for _, marks, _, _ in spikes]
     n_blocks = [-(-n // block_rows) for n in n_spikes]
     # The largest power of four of blocks within PASS_SPIKES rows, at least one.
@@ -351,7 +356,9 @@ def spike_block_passes(
             start += take
             room -= take
     n_padded = (
-        pass_blocks if len(pieces) > 1 else padded_block_count(max(sum(n_blocks), 4))
+        pass_blocks
+        if len(pieces) > 1
+        else min(padded_block_count(max(sum(n_blocks), 4)), pass_blocks)
     )
 
     def spikes_of(

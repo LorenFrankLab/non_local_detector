@@ -109,3 +109,28 @@ def test_passes_hold_every_spike_once_in_order(pass_spikes, monkeypatch):
         np.testing.assert_array_equal(
             np.concatenate([arrays[k] for _, arrays in parts]), expected
         )
+
+
+@pytest.mark.parametrize("n_electrodes", [1, 3], ids=["one pass", "passes"])
+@pytest.mark.parametrize("block_rows", [20, 40, 100])
+def test_a_pass_holds_at_most_pass_spikes_rows(block_rows, n_electrodes, monkeypatch):
+    """Blocks of more than a quarter of the pass size, or of more than all
+    of it, are padded and capped within it: no pass holds more than
+    ``PASS_SPIKES`` rows, and the passes still hold every spike once, in
+    order."""
+    monkeypatch.setattr(SPIKE_BLOCKS_MODULE, "PASS_SPIKES", 64)
+    spikes = _spikes()[-n_electrodes:]
+    passes = list(
+        spike_block_passes(spikes, N_ROWS, N_FEATURES, block_rows, pad_with_last=False)
+    )
+    assert all(
+        blocks.marks.shape[0] * blocks.marks.shape[1] <= 64 for blocks, _ in passes
+    )
+    _, whole_arrays = _real(
+        *spike_blocks(spikes, N_ROWS, N_FEATURES, block_rows, pad_with_last=False)
+    )
+    parts = [_real(*passed)[1] for passed in passes]
+    for k, expected in enumerate(whole_arrays):
+        np.testing.assert_array_equal(
+            np.concatenate([arrays[k] for arrays in parts]), expected
+        )
