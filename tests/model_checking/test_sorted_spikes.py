@@ -28,6 +28,18 @@ from non_local_detector.model_checking.sorted_spikes import (
     point_process_residuals,
     uniform_rescaled_ISIs,
 )
+from tests.conftest import FLOAT64_ROUNDING, approx
+
+# Mean of about 200 uniform rescaled ISIs against 0.5: sampling error.
+UNIFORM_MEAN_ATOL = 0.05
+# A correct model's KS distance, in multiples of the 95% KS band.
+KS_BAND_MULTIPLE = 3.0
+# Monte Carlo false-rejection rate of the 5% test over the simulated trials.
+REJECTION_RATE_MAX = 0.12
+# The KS statistic in units of the 95% band: below passes, above rejects.
+KS_BAND_RATIO = 1.0
+# Standard errors of the mean allowed for the uniform transform's mean.
+STANDARD_ERRORS = 3
 
 # ---------------------------------------------------------------------------
 # TimeRescaling: construction and n_spikes
@@ -87,7 +99,7 @@ class TestTimeRescalingCorrectness:
         assert u.min() >= 0.0
         assert u.max() <= 1.0
         # Uniform(0, 1) has mean 0.5; with ~200 spikes this is tight.
-        assert u.mean() == pytest.approx(0.5, abs=0.05)
+        assert u.mean() == pytest.approx(0.5, abs=UNIFORM_MEAN_ATOL)
 
     def test_ks_statistic_small_for_correct_model(
         self, homogeneous_poisson_spike_train
@@ -105,7 +117,7 @@ class TestTimeRescalingCorrectness:
         )
         ks = tr.ks_statistic()
         band = 1.36 / np.sqrt(tr.n_spikes)
-        assert 0.0 <= ks < 3.0 * band
+        assert 0.0 <= ks < KS_BAND_MULTIPLE * band
 
     def test_misspecified_model_has_larger_ks(self, homogeneous_poisson_spike_train):
         """A grossly wrong intensity yields a larger KS distance than truth."""
@@ -143,7 +155,7 @@ class TestTimeRescalingCorrectness:
         expected = 1.0 - np.exp(-c * k)
         # The first ISI is measured from t=0 to the first spike (also k bins),
         # so every entry equals ``expected``.
-        np.testing.assert_allclose(u, expected, rtol=1e-6)
+        np.testing.assert_allclose(u, expected, **FLOAT64_ROUNDING)
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +270,7 @@ class TestDiscreteTimeCorrection:
                 )
                 n_intervals = check.uniform_rescaled_ISIs().size
                 rejected.append(check.ks_statistic() > _ks_band(n_intervals))
-        assert np.mean(rejected) <= 0.12
+        assert np.mean(rejected) <= REJECTION_RATE_MAX
 
     def test_spike_at_first_sample_of_a_run_is_left_out(self):
         """With sample times, a run's first sample closes no interval."""
@@ -295,7 +307,7 @@ class TestDiscreteTimeCorrection:
         is_spike = _spikes_from_model(expected_counts, seed=0)
         u = TimeRescaling(expected_counts, is_spike, rng=1).uniform_rescaled_ISIs()
         standard_error = np.sqrt(1 / 12 / u.size)
-        assert abs(u.mean() - 0.5) < 3 * standard_error
+        assert abs(u.mean() - 0.5) < STANDARD_ERRORS * standard_error
 
     def test_short_trial_adjustment_still_lands_in_band(self):
         """2000 trials of 100 ms at 10 Hz: only the adjusted test passes."""
@@ -314,8 +326,8 @@ class TestDiscreteTimeCorrection:
             )
             return check.ks_statistic() / _ks_band(check.n_spikes)
 
-        assert ks_ratio(adjust=True) < 1.0
-        assert ks_ratio(adjust=False) > 1.0
+        assert ks_ratio(adjust=True) < KS_BAND_RATIO
+        assert ks_ratio(adjust=False) > KS_BAND_RATIO
 
     def test_poisson_counts_above_one_count_as_one_spike(self):
         """A bin with several spikes is a bin with a spike.
@@ -473,7 +485,7 @@ class TestShortTrialCorrection:
             ci, is_spike, adjust_for_short_trials=True, rng=0
         ).uniform_rescaled_ISIs()
 
-        np.testing.assert_allclose(from_func, from_class, rtol=1e-12)
+        np.testing.assert_allclose(from_func, from_class, **FLOAT64_ROUNDING)
 
 
 # ---------------------------------------------------------------------------
@@ -504,7 +516,9 @@ class TestTrialGrouping:
             discrete_time_correction=False,
         )
         u = tr.uniform_rescaled_ISIs()
-        np.testing.assert_allclose(u, -np.expm1(-np.array([1.5, 2.0, 1.5, 2.0])))
+        np.testing.assert_allclose(
+            u, -np.expm1(-np.array([1.5, 2.0, 1.5, 2.0])), **FLOAT64_ROUNDING
+        )
 
     def test_unsorted_split_trials_keep_label_and_time_order(self):
         """Trials come in sorted-label order, each with its bins in time order.
@@ -525,7 +539,9 @@ class TestTrialGrouping:
             adjust_for_short_trials=False,
             discrete_time_correction=False,
         ).uniform_rescaled_ISIs()
-        np.testing.assert_allclose(u, -np.expm1(-np.array([1.5, 0.5, 3.0])))
+        np.testing.assert_allclose(
+            u, -np.expm1(-np.array([1.5, 0.5, 3.0])), **FLOAT64_ROUNDING
+        )
 
     def test_uncorrected_spike_at_a_runs_first_sample_is_left_out(self):
         """Without the correction, too, a run's first sample closes no interval.
@@ -551,7 +567,9 @@ class TestTrialGrouping:
         )
         with pytest.warns(DataQualityWarning, match="2 spikes"):
             u = check.uniform_rescaled_ISIs()
-        np.testing.assert_allclose(u, [np.expm1(-0.5) / np.expm1(-1.0), 1.0])
+        np.testing.assert_allclose(
+            u, [np.expm1(-0.5) / np.expm1(-1.0), 1.0], **FLOAT64_ROUNDING
+        )
 
     @pytest.mark.parametrize("mode", ["expected_counts", "time_edges", "time"])
     def test_each_interval_lies_within_its_own_trial(self, mode):
@@ -610,7 +628,7 @@ class TestRescaledISIAutocorrelation:
         )
         ac = tr.rescaled_ISI_autocorrelation()
         assert ac.shape == (2 * tr.n_spikes - 1,)
-        assert ac.max() == pytest.approx(1.0)
+        assert ac.max() == approx(1.0, FLOAT64_ROUNDING)
 
 
 # ---------------------------------------------------------------------------
@@ -621,12 +639,12 @@ class TestRescaledISIAutocorrelation:
 class TestKSStatistic:
     def test_identical_cdfs_zero(self):
         cdf = np.linspace(0, 1, 50)
-        assert ks_statistic(cdf, cdf) == pytest.approx(0.0)
+        assert ks_statistic(cdf, cdf) == approx(0.0, FLOAT64_ROUNDING)
 
     def test_known_max_distance(self):
         empirical = np.array([0.0, 0.5, 1.0])
         model = np.array([0.0, 0.2, 1.0])
-        assert ks_statistic(empirical, model) == pytest.approx(0.3)
+        assert ks_statistic(empirical, model) == approx(0.3, FLOAT64_ROUNDING)
 
     def test_mismatched_sizes_returns_nan(self):
         """Differently sized arrays cannot be compared -> NaN (not a crash)."""
@@ -639,21 +657,23 @@ class TestPointProcessResiduals:
         """When intensity equals the spike indicator, residuals are all zero."""
         ci = np.full(10, 0.3)
         is_spike = np.full(10, 0.3)
-        np.testing.assert_allclose(point_process_residuals(ci, is_spike), 0.0)
+        np.testing.assert_allclose(
+            point_process_residuals(ci, is_spike), 0.0, **FLOAT64_ROUNDING
+        )
 
     def test_final_residual_is_spikes_minus_integral(self):
         """Final residual = total spikes - integrated intensity (cumsum)."""
         is_spike = np.array([0, 1, 0, 1, 0], dtype=float)
         ci = np.full(5, 0.2)
         residuals = point_process_residuals(ci, is_spike)
-        assert residuals[-1] == pytest.approx(is_spike.sum() - ci.sum())
+        assert residuals[-1] == approx(is_spike.sum() - ci.sum(), FLOAT64_ROUNDING)
         assert residuals.shape == (5,)
 
     def test_zero_spikes_residuals_decreasing(self):
         """No spikes -> residuals strictly decrease by the intensity each step."""
         ci = np.full(5, 0.1)
         residuals = point_process_residuals(ci, np.zeros(5))
-        np.testing.assert_allclose(residuals, -np.cumsum(ci))
+        np.testing.assert_allclose(residuals, -np.cumsum(ci), **FLOAT64_ROUNDING)
 
 
 # ---------------------------------------------------------------------------
@@ -701,8 +721,8 @@ class TestPlotting:
         _, ax = plt.subplots()
         plot_rescaled_ISI_autocorrelation(autocorrelation, ax=ax, lag_max=lag_max)
         points = ax.collections[0].get_offsets()
-        np.testing.assert_allclose(points[:, 0], expected_lags)
-        np.testing.assert_allclose(points[:, 1], expected_lags)
+        np.testing.assert_allclose(points[:, 0], expected_lags, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(points[:, 1], expected_lags, **FLOAT64_ROUNDING)
         plt.close("all")
 
     def test_autocorrelation_lag_counts_intervals(self):
