@@ -110,6 +110,7 @@ from non_local_detector.likelihoods.common import (
     padded_repair_count,
     padded_spike_count,
     padded_tile_count,
+    power_of_two_below,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
@@ -175,9 +176,12 @@ __all__ = [
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
-# E-step blocks a pass's loops run at once (``_filled_chunk_loop``): more
-# take more device memory and compile time.
+# Most E-step blocks a pass's loops run at once (``_filled_chunk_loop``):
+# more take more device memory and compile time.
 _E_STEP_CHUNK = 16
+# Most elements of a chunk's per-block workspace (``_e_step_chunk``), 1 GiB in
+# float64: 16 blocks of 4,096 spikes, 64 components and 32 channels.
+_E_STEP_CHUNK_ELEMENTS = 1 << 27
 # Most E-step blocks of a pass of electrodes (``_EStepPass``), and of the
 # electrodes that share their batch's block count: bounds the float64
 # (n_blocks, block, n_components) responsibilities a training E-step call
@@ -2545,14 +2549,39 @@ def _weighted_full_support_moments(
     return means, covariances
 
 
+def _e_step_chunk(n_blocks: int, block_elements: int) -> int:
+    """Blocks per iteration of a pass's loops (``_filled_chunk_loop``).
+
+    At most ``_E_STEP_CHUNK`` and the pass's blocks, and few enough that
+    the chunk's per-block workspace of ``block_elements`` elements stays
+    within ``_E_STEP_CHUNK_ELEMENTS`` (at least one block): a power of two,
+    so it divides the pass's power-of-two block count.
+
+    Parameters
+    ----------
+    n_blocks : int
+        The pass's blocks, a power of two.
+    block_elements : int
+        Elements of one block's largest workspace, e.g. block x
+        n_components x n_channels.
+
+    Returns
+    -------
+    chunk : int
+    """
+    budget = max(_E_STEP_CHUNK_ELEMENTS // max(block_elements, 1), 1)
+    return power_of_two_below(min(_E_STEP_CHUNK, n_blocks, budget))
+
+
 def _filled_chunk_loop(
     compute: Callable[[jax.Array], tuple[Any, Any]],
     add: Callable[[Any, Any, jax.Array], Any],
     n_blocks: int,
     n_filled: jax.Array,
     accumulated: Any,
+    chunk: int,
 ) -> tuple[Any, Any]:
-    """Run blocks ``0, ..., n_filled - 1`` of ``n_blocks``, ``_E_STEP_CHUNK`` at a time.
+    """Run blocks ``0, ..., n_filled - 1`` of ``n_blocks``, ``chunk`` at a time.
 
     Each iteration computes a chunk of consecutive blocks at once (``compute``
     vectorized over them) and then adds them to the sums one by one, in
@@ -2574,12 +2603,13 @@ def _filled_chunk_loop(
         ``add(accumulated, values, index) -> accumulated``: the sums with
         block ``index``'s values added.
     n_blocks : int
-        Number of blocks, a multiple of the chunk (``_E_STEP_CHUNK``, or
-        ``n_blocks`` when smaller).
+        Number of blocks, a multiple of ``chunk``.
     n_filled : jax.Array, shape ()
         int32 number of leading blocks to run.
     accumulated : pytree
         Initial sums.
+    chunk : int
+        Blocks per iteration (``_e_step_chunk``).
 
     Returns
     -------
@@ -2589,7 +2619,6 @@ def _filled_chunk_loop(
     accumulated : pytree
         The sums over the blocks run.
     """
-    chunk = min(_E_STEP_CHUNK, n_blocks)
     if n_blocks % chunk:
         # A chunk past the last block would clamp to it and add it again.
         msg = f"{n_blocks} blocks are not a whole number of chunks of {chunk}"
@@ -2635,18 +2664,22 @@ def _sum_over_filled_chunks(
     block_electrode: jax.Array,
     n_filled: jax.Array,
     initial: jax.Array,
+    block_elements: int,
 ) -> jax.Array:
     """Add ``compute(b)`` to its block's electrode's sums for each block holding spikes.
 
     ``initial`` has a leading electrode axis; the blocks are added in order
-    (``_filled_chunk_loop``).
+    (``_filled_chunk_loop``), in chunks of ``_e_step_chunk`` blocks of
+    ``block_elements`` workspace elements.
     """
+    n_blocks = block_electrode.shape[0]
     _, sums = _filled_chunk_loop(
         lambda b: ((), compute(b)),
         lambda sums, value, b: sums.at[block_electrode[b]].add(value),
-        block_electrode.shape[0],
+        n_blocks,
         n_filled,
         initial,
+        _e_step_chunk(n_blocks, block_elements),
     )
     return cast(jax.Array, sums)
 
@@ -2731,6 +2764,7 @@ def _support_block_moments(
         block_electrode,
         n_filled,
         jnp.zeros((n_electrodes, n_components, n_channels), dtype),
+        block * n_components * n_channels,
     )
     mask = support_mask.astype(dtype)
 
@@ -2767,6 +2801,7 @@ def _support_block_moments(
                 (n_electrodes, n_components, n_channels + len(row)),
                 dtype,
             ),
+            block * (n_channels + len(row)),
         )
         # The mean's offset from the pivot, from the deviations' sums, as the
         # host: no cancellation of the marks' own scale.
@@ -2812,6 +2847,7 @@ def _support_block_moments(
         block_electrode,
         n_filled,
         jnp.zeros((n_electrodes, n_components, c_loc, c_loc), dtype),
+        2 * block * n_components * c_loc,
     )
     return first, scatter
 
@@ -4108,6 +4144,8 @@ def _pass_e_step(
         n_blocks,
         spikes.n_filled,
         initial,
+        # The scoring's (block, n_components, n_channels) workspace.
+        _e_step_chunk(n_blocks, block * n_components * spikes.marks.shape[2]),
     )
     first, scatter = _support_block_moments(
         layout.marks,

@@ -2861,6 +2861,7 @@ def test_chunk_loop_adds_the_filled_blocks_in_order(n_blocks, n_filled):
             n_blocks,
             n_filled,
             jnp.asarray(0.0, values.dtype),
+            chunk,
         )
 
     (index, outputs), total = run(jnp.asarray(n_filled, jnp.int32))
@@ -2878,6 +2879,32 @@ def test_chunk_loop_adds_the_filled_blocks_in_order(n_blocks, n_filled):
     )
 
 
+@pytest.mark.parametrize(
+    ("n_blocks", "n_channels", "expected"),
+    [
+        pytest.param(128, 32, 16, id="32 channels: the most blocks"),
+        pytest.param(4, 32, 4, id="fewer blocks than a chunk"),
+        pytest.param(128, 96, 4, id="96 channels: a power of two in the budget"),
+        pytest.param(128, 384, 1, id="384 channels: one block"),
+    ],
+)
+def test_chunk_keeps_its_workspace_in_the_budget(n_blocks, n_channels, expected):
+    """A pass's loops run as many blocks at once as keep the chunk's
+    workspace (here 4,096 spikes x 64 components x the channels per block)
+    within the budget, at most 16 and at least one, a power of two that
+    divides the pass's blocks."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _E_STEP_CHUNK_ELEMENTS,
+        _e_step_chunk,
+    )
+
+    block_elements = 4096 * 64 * n_channels
+    chunk = _e_step_chunk(n_blocks, block_elements)
+    assert chunk == expected
+    assert n_blocks % chunk == 0
+    assert chunk == 1 or chunk * block_elements <= _E_STEP_CHUNK_ELEMENTS
+
+
 def test_chunk_loop_refuses_blocks_that_are_not_whole_chunks():
     """A block count that is not a whole number of chunks would clamp the
     last chunk to the last block and add it again."""
@@ -2893,6 +2920,7 @@ def test_chunk_loop_refuses_blocks_that_are_not_whole_chunks():
             _E_STEP_CHUNK + 1,
             jnp.asarray(1, jnp.int32),
             jnp.asarray(0, jnp.int32),
+            _E_STEP_CHUNK,
         )
 
 
