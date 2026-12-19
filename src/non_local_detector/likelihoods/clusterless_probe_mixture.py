@@ -4395,39 +4395,54 @@ class _EStepPass(NamedTuple):
 def _pack_passes(
     n_blocks: Sequence[int], capacity: int
 ) -> list[tuple[tuple[int, ...], int]]:
-    """Group consecutive electrodes into passes of ``capacity`` blocks.
+    """Group electrodes into passes of at most ``capacity`` blocks.
 
-    An electrode with more blocks than ``capacity`` has a pass of its own,
-    of its block count rounded up to a power of two, so no electrode is
-    padded to another's size.
+    Largest first, each electrode goes into the first pass with room for it
+    (first-fit decreasing), so small electrodes share a pass rather than
+    each taking one beside a large electrode. Each pass has its filled
+    blocks rounded up to a power of two, at most ``capacity``, so a nearly
+    empty pass holds no more than twice its spikes' blocks. An electrode
+    with more blocks than ``capacity`` has a pass of its own, of its block
+    count rounded up to a power of two.
 
     Parameters
     ----------
     n_blocks : sequence of int
         E-step blocks of each electrode.
     capacity : int
-        Blocks per pass.
+        Most blocks of a pass shared by electrodes.
 
     Returns
     -------
     passes : list of tuple
         The electrodes' positions in each pass, in order, and the pass's
-        block count.
+        block count: the electrodes past ``capacity`` first, in order, then
+        the shared passes.
     """
-    passes: list[tuple[tuple[int, ...], int]] = []
-    current: list[int] = []
-    filled = 0
-    for position, count in enumerate(n_blocks):
-        if count > capacity:
-            passes.append(((position,), padded_repair_count(count)))
-            continue
-        if current and filled + count > capacity:
-            passes.append((tuple(current), capacity))
-            current, filled = [], 0
-        current.append(position)
-        filled += count
-    if current:
-        passes.append((tuple(current), capacity))
+    passes = [
+        ((position,), padded_repair_count(count))
+        for position, count in enumerate(n_blocks)
+        if count > capacity
+    ]
+    shared: list[list[int]] = []
+    filled: list[int] = []
+    for position in sorted(
+        (p for p, count in enumerate(n_blocks) if count <= capacity),
+        key=lambda p: -n_blocks[p],
+    ):
+        count = n_blocks[position]
+        for index, used in enumerate(filled):
+            if used + count <= capacity:
+                shared[index].append(position)
+                filled[index] += count
+                break
+        else:
+            shared.append([position])
+            filled.append(count)
+    passes.extend(
+        (tuple(sorted(positions)), padded_repair_count(used))
+        for positions, used in zip(shared, filled, strict=True)
+    )
     return passes
 
 
@@ -4440,7 +4455,9 @@ class _EStepShape(NamedTuple):
 
     # Spikes per block of the passes (``_EStepPass``)
     block: int
-    # Blocks per pass of the electrodes of at most _E_STEP_PASS_BLOCKS blocks
+    # Most blocks of a pass shared by electrodes of at most
+    # _E_STEP_PASS_BLOCKS blocks; each pass has its own filled blocks
+    # rounded up to a power of two (``_pack_passes``)
     pass_blocks: int
     # Host statistics: _E_STEP_BLOCK blocks of each call of an electrode of
     # more than one and at most _E_STEP_PASS_BLOCKS of them
@@ -4453,9 +4470,11 @@ def _e_step_shapes(
     """Shapes of the runs' training E-step calls, per batch signature.
 
     Per signature (``_batch_signature``), over every run's electrodes: blocks
-    of the largest electrode's spikes up to ``_E_STEP_BLOCK``; passes of the
-    largest electrode's blocks or more, up to ``_E_STEP_PASS_BLOCKS`` where a
-    run's electrodes fill more, rounded up to a power of two; and, with the
+    of the largest electrode's spikes up to ``_E_STEP_BLOCK``; passes of at
+    most the largest electrode's blocks or more, up to
+    ``_E_STEP_PASS_BLOCKS`` where a run's electrodes fill more, rounded up
+    to a power of two, each pass of its own filled blocks rounded up to a
+    power of two (``_pack_passes``); and, with the
     statistics on the host, ``_E_STEP_BLOCK`` blocks per call, the largest
     electrode's rounded up to a power of two. Electrodes with more than
     ``_E_STEP_PASS_BLOCKS`` blocks count for none of these: each takes its

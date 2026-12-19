@@ -4580,11 +4580,12 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     count, so every call is one compiled call; the blocks past an
     electrode's own are not scored, so the fit is the one with each
     electrode's own block count, exactly. With the statistics on the
-    device, the electrodes of a batch go in one pass of the runs' shared
-    size, so the calls compile once per batch size: here twice, as one
+    device, the electrodes of a batch go in one pass of their filled blocks
+    rounded up to a power of two, at most the runs' shared size, so the
+    calls compile once per batch and pass size: here twice, as one
     inner-validation run has no training spikes of the second electrode
-    and fits the first only. The fit is the one with each electrode in a
-    pass of its own, exactly."""
+    and fits the first only, in a pass of 8 blocks. The fit is the one with
+    each electrode in a pass of its own, exactly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
@@ -4605,14 +4606,18 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     if device_statistics:
         assert {len(em_run.fitted_indices) for em_run in em_runs} == {1, 2}
         assert e_step._cache_size() == 2
-        # Both electrodes' blocks, at most 16, in one pass of 16.
+        # Both electrodes' blocks, at most 16, in one pass of 16; the first
+        # electrode's alone in one of 8.
         assert {
             shape.pass_blocks
             for em_run in em_runs
             for shape in em_run.e_step_shapes.values()
         } == {16}
         passes = [p for em_run in em_runs for b in em_run._passes for p in b]
-        assert {p.spikes.marks.shape[:2] for p in passes} == {(16, 64)}
+        assert {(len(p.positions), *p.spikes.marks.shape[:2]) for p in passes} == {
+            (1, 8, 64),
+            (2, 16, 64),
+        }
         assert {
             p.positions
             for em_run in em_runs
@@ -4746,6 +4751,52 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
             assert n_blocks == 4
     # Both 250-spike electrodes, of either batch, in calls of 4 blocks.
     assert {(4, 8), (4, 16)} <= {(n, channels) for n, _, channels, _ in shapes}
+    assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
+
+
+def test_passes_pack_small_electrodes_together_in_their_own_blocks():
+    """Electrodes of 1, 128 and 1 blocks with passes of at most 128: the
+    large one fills a pass, and the two small ones share one of 2 blocks,
+    their own. Packed in order, each of the three had a pass of 128 blocks,
+    so at 384 channels the two small ones held gigabytes of padding marks
+    on the device. An electrode past the cap keeps a pass of its own blocks
+    rounded up to a power of two."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _pack_passes,
+    )
+
+    assert _pack_passes([1, 128, 1], 128) == [((1,), 128), ((0, 2), 2)]
+    assert _pack_passes([3, 200, 70, 70, 5], 128) == [
+        ((1,), 256),
+        ((0, 2, 4), 128),
+        ((3,), 128),
+    ]
+    assert _pack_passes([16, 16], 128) == [((0, 1), 32)]
+
+
+def test_device_passes_hold_their_filled_blocks_rounded_up(monkeypatch, em_runs):
+    """With the statistics on the device and blocks of 64 spikes, every
+    training pass of the fit, the inner-validation runs' included, has its
+    filled blocks rounded up to a power of two (here 5 or 9 of at most 16
+    per pass), spikes and count layout alike, not the batch's 16."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 16)
+    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: True)
+    fitted = _fit_full_support_electrodes(
+        (8, 7),
+        measured_noise=True,
+        covariance_rank=None,
+        spike_counts=(None, 250),
+        em_validation_blocks=2,
+    )
+    passes = [p for em_run in em_runs for b in em_run._passes for p in b]
+    assert {int(p.spikes.n_filled) for p in passes} >= {5, 9}
+    for p in passes:
+        filled = int(p.spikes.n_filled)
+        assert p.spikes.marks.shape[0] == 1 << (filled - 1).bit_length()
+        assert p.counts.marks.shape[0] == p.spikes.marks.shape[0]
     assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
 
 
