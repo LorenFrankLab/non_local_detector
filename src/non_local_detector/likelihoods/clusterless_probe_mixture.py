@@ -6963,24 +6963,20 @@ def predict_clusterless_probe_mixture_log_likelihood(
 
 def _electrode_model(
     encoding_model: dict[str, Any], electrode: int
-) -> tuple[_PaddedProbeElectrode, int]:
+) -> _PaddedProbeElectrode:
     """One electrode's padded terms, padded as predict pads every electrode."""
     mixtures = encoding_model["mark_mixtures"]
     mixture = mixtures[electrode]
     if mixture is None:
         msg = f"electrode {electrode} has no fitted encoding spikes"
         raise ValueError(msg)
-    paddings = _probe_paddings(mixtures)
     rate_caps = encoding_model.get("rate_caps")
-    return (
-        _padded_probe_electrode(
-            mixture,
-            np.asarray(encoding_model["rate_coefficients"][electrode]),
-            None if rate_caps is None else rate_caps[electrode],
-            encoding_model["log_rate_maps"][electrode],
-            paddings,
-        ),
-        paddings[0],
+    return _padded_probe_electrode(
+        mixture,
+        np.asarray(encoding_model["rate_coefficients"][electrode]),
+        None if rate_caps is None else rate_caps[electrode],
+        encoding_model["log_rate_maps"][electrode],
+        _probe_paddings(mixtures),
     )
 
 
@@ -7007,7 +7003,7 @@ def electrode_ground_intensity(
     ground_intensity : np.ndarray, shape (n_positions,)
         Hz.
     """
-    model, _ = _electrode_model(encoding_model, electrode)
+    model = _electrode_model(encoding_model, electrode)
     design = rate_map_design(
         encoding_model["emission_design_info"],
         snap_off_track_positions(np.asarray(positions), encoding_model["environment"]),
@@ -7037,7 +7033,7 @@ def electrode_component_log_rates(
         components.
     """
     positions = np.asarray(positions)
-    model, _ = _electrode_model(encoding_model, electrode)
+    model = _electrode_model(encoding_model, electrode)
     log_rates = _local_log_rates(
         encoding_model["emission_design_info"],
         encoding_model["environment"],
@@ -7084,7 +7080,7 @@ def electrode_spike_log_intensities(
     log_intensity : np.ndarray, shape (n_spikes,) or (n_spikes, n_interior_bins)
         Hz.
     """
-    model, _ = _electrode_model(encoding_model, electrode)
+    model = _electrode_model(encoding_model, electrode)
     marks = np.asarray(marks)
     n_spikes = len(marks)
     block_size = int(encoding_model.get("spike_block_size", 1000))

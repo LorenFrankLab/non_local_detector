@@ -14,7 +14,7 @@ from typing import Any, NamedTuple, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.typing import ArrayLike, DTypeLike
+from numpy.typing import DTypeLike
 
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common.padding import padded_block_count
@@ -52,12 +52,6 @@ def _mixture_block_cost() -> int:
     if jax.default_backend() == "cpu":
         return _CPU_BLOCK_COST
     return _ACCELERATOR_BLOCK_COST
-
-
-def pad_with_last_row(array: ArrayLike, n_rows: int) -> np.ndarray:
-    """Repeat the last row on the host to reach ``n_rows`` (keeps block maxima)."""
-    array = np.asarray(array)
-    return np.concatenate([array, np.repeat(array[-1:], n_rows - len(array), axis=0)])
 
 
 class SpikeBlocks(NamedTuple):

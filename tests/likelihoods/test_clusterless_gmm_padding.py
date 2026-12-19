@@ -16,7 +16,6 @@ from non_local_detector.likelihoods.common import (
     LOG_RATE_EPS_HZ,
     RATE_EPS_HZ,
     get_position_at_time,
-    padded_spike_count,
     select_spike_rows,
     select_spikes_in_rows,
     sum_spikes_into_rows,
@@ -329,13 +328,6 @@ def test_passes_of_a_bounded_spike_count_score_as_one(recording, is_local, monke
     assert set(passes_built) == {passes_built[0]}
     assert kernel._cache_size() == 1
     np.testing.assert_array_equal(passes, whole)
-
-
-def test_fine_padded_spike_counts_add_at_most_a_quarter():
-    for n in range(17, 1001):
-        assert n <= padded_spike_count(n, 1000, fine=True) <= 1.25 * n
-    assert padded_spike_count(0, 1000, fine=True) == 16
-    assert padded_spike_count(16, 1000, fine=True) == 16
 
 
 @pytest.mark.slow
