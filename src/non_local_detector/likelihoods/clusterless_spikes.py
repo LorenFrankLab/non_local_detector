@@ -69,7 +69,9 @@ def add_background_only(
     """Add the spikes of an electrode explained by the background alone.
 
     A zero-rate electrode has no encoding spikes, so each observed spike adds
-    its background intensity, the same at every position bin.
+    its background intensity, the same at every position bin. The terms are
+    added in the running log likelihood's dtype, as a fitted electrode's
+    are, so they never promote it.
 
     Parameters
     ----------
@@ -80,9 +82,11 @@ def add_background_only(
 
     Returns
     -------
-    log_likelihood : jax.Array, same shape
+    log_likelihood : jax.Array, same shape and dtype
     """
-    contribution = sum_spikes_into_rows(spikes.log_background, spikes.selection)
+    contribution = sum_spikes_into_rows(spikes.log_background, spikes.selection).astype(
+        log_likelihood.dtype
+    )
     return log_likelihood + (
         contribution if log_likelihood.ndim == 1 else contribution[:, None]
     )
@@ -266,9 +270,7 @@ def add_batched_electrode_spike_terms(
     Each electrode with spikes in ``rows`` (see ``electrode_spikes_in_rows``)
     and no fitted model adds its background alone (``add_background_only``);
     the fitted ones are passed to ``add_fitted`` together, in electrode
-    order. The running log likelihood keeps its dtype, the caller's choice:
-    a background-only electrode firing in these rows does not promote it
-    before the fitted electrodes' terms are cast to it.
+    order. The running log likelihood keeps its dtype, the caller's choice.
 
     Parameters
     ----------
@@ -311,9 +313,7 @@ def add_batched_electrode_spike_terms(
         if is_fitted[spikes.electrode]:
             fitted.append(spikes)
         else:
-            log_likelihood = add_background_only(log_likelihood, spikes).astype(
-                log_likelihood.dtype
-            )
+            log_likelihood = add_background_only(log_likelihood, spikes)
     if not fitted:
         return log_likelihood
     return add_fitted(
