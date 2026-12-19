@@ -20,10 +20,21 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
     predict_sorted_spikes_glm_log_likelihood,
 )
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods.test_mixture_rate_cap import _in_hole, _walk_around_a_hole
 
 DT = 0.004
 PEAKS = (60.0, 4.0, 0.0)  # rise toward the unvisited square; the last is silent
+
+# Model-level tolerances (not rounding).
+# A cap is a fit cell's largest rate: the trajectory's log rates may exceed
+# it by one fit cell's variation.
+CAP_WITHIN_CELL_ATOL = 0.1
+# The uncapped log rate past the visited end exceeds the cap by this much,
+# so the cap binds (fixture premise).
+CAP_BINDING_MARGIN_MIN = 1.0
+# A weight of 1e-6 inside the square changes the fit, and its caps, slightly.
+WEIGHT_PERTURBATION_RTOL = 0.02
 
 
 def _fit(time, position, spike_times, environment):
@@ -157,7 +168,7 @@ def test_cap_binds_in_the_unvisited_region_only(hole_fit):
     stored = np.log(np.asarray(encoding["place_fields"])[:, hole_fit["is_interior"]].T)
     binds = uncapped > caps
     np.testing.assert_allclose(
-        stored[binds], np.broadcast_to(caps, stored.shape)[binds], rtol=0, atol=1e-5
+        stored[binds], np.broadcast_to(caps, stored.shape)[binds], **FLOAT32_ROUNDING
     )
     np.testing.assert_array_equal(stored[~binds], uncapped[~binds])
     np.testing.assert_array_equal(
@@ -178,7 +189,7 @@ def test_cap_binds_in_the_unvisited_region_only(hole_fit):
             )
         )
     )
-    assert np.max(trajectory - caps) < 0.1
+    assert np.max(trajectory - caps) < CAP_WITHIN_CELL_ATOL
 
 
 def test_each_neuron_gets_its_own_cap(hole_fit):
@@ -196,7 +207,9 @@ def test_each_neuron_gets_its_own_cap(hole_fit):
             )
         )
     )
-    np.testing.assert_allclose(caps, trajectory.max(axis=0), rtol=0, atol=0.1)
+    np.testing.assert_allclose(
+        caps, trajectory.max(axis=0), rtol=0, atol=CAP_WITHIN_CELL_ATOL
+    )
     # The dense neuron's cap is the highest; the silent one's the lowest.
     assert caps[0] > caps[1] > caps[2]
     assert np.all(
@@ -224,7 +237,7 @@ def test_local_state_uses_the_capped_rates(hole_fit):
     )
     dwell_rows = np.arange(0, len(time_edges) - 1, 2)
     np.testing.assert_allclose(
-        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
+        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], **FLOAT32_ROUNDING
     )
 
 
@@ -261,7 +274,7 @@ def test_model_without_caps_is_not_clamped(hole_fit):
         old, position_time, position, time_edges, spike_times
     )
     np.testing.assert_allclose(
-        local_ll[0, 0], nonlocal_ll[0, column], rtol=1e-5, atol=1e-3
+        local_ll[0, 0], nonlocal_ll[0, column], **FLOAT32_ROUNDING
     )
     capped_nonlocal, _ = _predict(
         hole_fit["encoding"], position_time, position, time_edges, spike_times
@@ -304,10 +317,10 @@ def test_cap_binds_past_the_visited_end_of_a_track():
     )[:, 0]
     cap = float(np.log(encoding["rate_caps"][0]))
     binds = uncapped > cap
-    assert np.max(uncapped - cap) > 1.0
+    assert np.max(uncapped - cap) > CAP_BINDING_MARGIN_MIN
     assert np.all(linear_centers[binds, 0] > 60.0)
     stored = np.log(np.asarray(encoding["place_fields"])[0, is_interior])
-    np.testing.assert_allclose(stored[binds], cap, rtol=0, atol=1e-5)
+    np.testing.assert_allclose(stored[binds], cap, **FLOAT32_ROUNDING)
     np.testing.assert_array_equal(stored[~binds], uncapped[~binds])
 
     # The track runs along y from the origin, so linear position is y.
@@ -321,7 +334,7 @@ def test_cap_binds_past_the_visited_end_of_a_track():
     )
     dwell_rows = np.arange(0, len(time_edges) - 1, 2)
     np.testing.assert_allclose(
-        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
+        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], **FLOAT32_ROUNDING
     )
 
 
@@ -352,7 +365,7 @@ def test_near_zero_weight_does_not_make_a_training_position(hole_fit):
         for weight_inside in (0.0, 1e-6)
     ]
     # The fits differ by the little exposure inside the square.
-    np.testing.assert_allclose(caps[1], caps[0], rtol=0.02)
+    np.testing.assert_allclose(caps[1], caps[0], rtol=WEIGHT_PERTURBATION_RTOL)
 
 
 @pytest.mark.parametrize(
