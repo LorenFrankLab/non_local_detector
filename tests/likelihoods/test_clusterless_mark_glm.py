@@ -662,16 +662,17 @@ def test_padding_features_changes_a_variational_fit_only_by_rounding(
     # Measured max|diff| on a CPU: 1e-15 (weights), 3e-14 (means up to 45),
     # 7e-15 (precision factors), 2e-11 (bound, a sum over 1,200 spikes); on
     # an A100 0, 7e-15, 1e-14 and 4e-12.
-    np.testing.assert_allclose(padded.weights, own_width.weights, rtol=1e-9)
-    np.testing.assert_allclose(padded.means, own_width.means, rtol=1e-9, atol=1e-9)
+    np.testing.assert_allclose(padded.weights, own_width.weights, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(padded.means, own_width.means, **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
         padded.precisions_cholesky,
         own_width.precisions_cholesky,
-        rtol=1e-8,
-        atol=1e-10,
+        **FLOAT64_ROUNDING,
     )
     np.testing.assert_allclose(
-        float(padded_fit.lower_bound), float(own_fit.lower_bound), rtol=1e-12
+        float(padded_fit.lower_bound),
+        float(own_fit.lower_bound),
+        **FLOAT64_ROUNDING,
     )
 
     # The same padded marks with every feature counted fit another mixture.
@@ -1435,6 +1436,12 @@ def _mixed_decoding_spikes(data):
     return spike_times, features, np.linspace(20.0, 22.0, 51)
 
 
+# The compiled float32 pass against the formula in float64 with SciPy: the
+# float32 exp of each rate design and the log of the mark mixture's sums put
+# a bin up to 1.2e-3 (1.1e-5 relative) off at -110, past FLOAT32_ROUNDING.
+DIRECT_FORMULA_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
+
+
 def _direct_log_likelihood(data, spike_times, features, time_edges, is_local):
     """The likelihood's intensity formula evaluated with SciPy, per electrode.
 
@@ -1533,8 +1540,7 @@ def test_electrodes_of_different_feature_and_spike_counts_match_a_direct_computa
         _direct_log_likelihood(
             mixed_features, spike_times, features, time_edges, is_local
         ),
-        rtol=1e-5,
-        atol=1e-3,
+        **DIRECT_FORMULA_TOLERANCE,
     )
 
 
@@ -1590,8 +1596,7 @@ def test_a_wider_zero_rate_electrode_leaves_the_fitted_terms(wider_zero_rate, is
     np.testing.assert_allclose(
         result,
         _direct_log_likelihood(data, spike_times, features, time_edges, is_local),
-        rtol=1e-5,
-        atol=1e-3,
+        **DIRECT_FORMULA_TOLERANCE,
     )
 
 
