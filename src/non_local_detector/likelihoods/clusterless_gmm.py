@@ -50,10 +50,9 @@ from non_local_detector.likelihoods.common import (
     SpikeBlocks,
     SpikeTimeOrder,
     as_arrays,
-    block_electrode,
-    deterministic_row_accumulate,
     deterministic_row_add,
     environment_grid_fingerprint,
+    fold_spike_blocks,
     get_position_at_time,
     host_floating,
     log_bin_duration_evidence,
@@ -518,26 +517,16 @@ def _add_gmm_intensities(
     log_likelihood : jax.Array, shape (n_rows, n_bins)
     """
 
-    def add_block(block: jax.Array, log_likelihood: jax.Array) -> jax.Array:
-        electrode = block_electrode(blocks.first_block, block)
+    def block_terms(block: jax.Array, electrode: jax.Array) -> jax.Array:
         parameters, n_dims = joint.electrode(electrode)
         log_density = _gmm_score_bins_by_marks(
             bin_centers, blocks.marks[block], parameters, covariance_type, n_dims
         )
         # Density difference first (see _accumulate_log_likelihood_block).
-        return deterministic_row_accumulate(
-            log_likelihood,
-            jnp.logaddexp(
-                log_rates[electrode] + (log_density - log_occupancy),
-                blocks.log_background[block][:, None],
-            ),
-            blocks.rows[block],
-            indices_are_sorted=indices_are_sorted,
-        )
+        return log_rates[electrode] + (log_density - log_occupancy)
 
-    return cast(
-        jax.Array,
-        jax.lax.fori_loop(0, blocks.first_block[-1], add_block, log_likelihood),
+    return fold_spike_blocks(
+        log_likelihood, blocks, block_terms, indices_are_sorted=indices_are_sorted
     )
 
 
@@ -594,8 +583,7 @@ def _add_gmm_spike_terms(
     log_likelihood : jax.Array, shape (n_rows,)
     """
 
-    def add_block(block: jax.Array, log_likelihood: jax.Array) -> jax.Array:
-        electrode = block_electrode(blocks.first_block, block)
+    def block_terms(block: jax.Array, electrode: jax.Array) -> jax.Array:
         (means, precisions_chol, weights), n_dims = joint.electrode(electrode)
         positions = spike_positions[block]
         joint_logp = jax.nn.logsumexp(
@@ -614,20 +602,10 @@ def _add_gmm_spike_terms(
             log_occupancy_threshold,
         )
         # Density difference first (see _accumulate_log_likelihood_block).
-        terms = jnp.logaddexp(
-            log_nonnegative(mean_rates[electrode]) + (joint_logp - occupancy_logp),
-            blocks.log_background[block],
-        )
-        return deterministic_row_accumulate(
-            log_likelihood,
-            terms,
-            blocks.rows[block],
-            indices_are_sorted=indices_are_sorted,
-        )
+        return log_nonnegative(mean_rates[electrode]) + (joint_logp - occupancy_logp)
 
-    return cast(
-        jax.Array,
-        jax.lax.fori_loop(0, blocks.first_block[-1], add_block, log_likelihood),
+    return fold_spike_blocks(
+        log_likelihood, blocks, block_terms, indices_are_sorted=indices_are_sorted
     )
 
 

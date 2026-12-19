@@ -104,9 +104,8 @@ from non_local_detector.likelihoods.common import (
     SpikeTimeOrder,
     as_array,
     as_arrays,
-    block_electrode,
-    deterministic_row_accumulate,
     environment_grid_fingerprint,
+    fold_spike_blocks,
     get_position_at_time,
     log_bin_duration_evidence,
     mixture_block_cost,
@@ -6464,8 +6463,7 @@ def _add_probe_intensities(
     log_rate_scale = jnp.max(log_rates, axis=2)
     scaled_rates = jnp.swapaxes(jnp.exp(log_rates - log_rate_scale[..., None]), 1, 2)
 
-    def add_block(block: jax.Array, log_likelihood: jax.Array) -> jax.Array:
-        electrode = block_electrode(blocks.first_block, block)
+    def block_terms(block: jax.Array, electrode: jax.Array) -> jax.Array:
         log_density, candidates = _block_log_density(
             blocks.marks[block],
             None if peak_channels is None else peak_channels[block],
@@ -6490,19 +6488,10 @@ def _add_probe_intensities(
                 scaled_rates[electrode][candidates],
                 precision=jax.lax.Precision.HIGHEST,
             )
-        log_intensity = (
-            jnp.log(mixed) + log_scale[:, None] + log_rate_scale[electrode][None]
-        )
-        return deterministic_row_accumulate(
-            log_likelihood,
-            jnp.logaddexp(log_intensity, blocks.log_background[block][:, None]),
-            blocks.rows[block],
-            indices_are_sorted=indices_are_sorted,
-        )
+        return jnp.log(mixed) + log_scale[:, None] + log_rate_scale[electrode][None]
 
-    return cast(
-        jax.Array,
-        jax.lax.fori_loop(0, blocks.first_block[-1], add_block, log_likelihood),
+    return fold_spike_blocks(
+        log_likelihood, blocks, block_terms, indices_are_sorted=indices_are_sorted
     )
 
 
@@ -6553,8 +6542,7 @@ def _add_probe_local_terms(
     log_likelihood : jax.Array, shape (n_rows,)
     """
 
-    def add_block(block: jax.Array, log_likelihood: jax.Array) -> jax.Array:
-        electrode = block_electrode(blocks.first_block, block)
+    def block_terms(block: jax.Array, electrode: jax.Array) -> jax.Array:
         log_density, candidates = _block_log_density(
             blocks.marks[block],
             None if peak_channels is None else peak_channels[block],
@@ -6566,20 +6554,10 @@ def _add_probe_local_terms(
         log_rates = block_log_rates(spike_design, rate_terms, block, electrode)
         if candidates is not None:
             log_rates = jnp.take_along_axis(log_rates, candidates, axis=1)
-        terms = jnp.logaddexp(
-            jax.scipy.special.logsumexp(log_density + log_rates, axis=1),
-            blocks.log_background[block],
-        )
-        return deterministic_row_accumulate(
-            log_likelihood,
-            terms,
-            blocks.rows[block],
-            indices_are_sorted=indices_are_sorted,
-        )
+        return jax.scipy.special.logsumexp(log_density + log_rates, axis=1)
 
-    return cast(
-        jax.Array,
-        jax.lax.fori_loop(0, blocks.first_block[-1], add_block, log_likelihood),
+    return fold_spike_blocks(
+        log_likelihood, blocks, block_terms, indices_are_sorted=indices_are_sorted
     )
 
 

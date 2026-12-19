@@ -113,7 +113,7 @@ from non_local_detector.likelihoods.common.reductions import (
 )
 from non_local_detector.likelihoods.common.spike_blocks import (
     SpikeBlocks,
-    block_electrode,
+    fold_spike_blocks,
     mixture_block_cost,
     pad_with_last_row,
     shared_block_rows,
@@ -213,7 +213,6 @@ __all__ = [
     "as_array",
     "as_arrays",
     "as_std_array",
-    "block_electrode",
     "block_kde",
     "block_log_kde",
     "blocked_nonlocal_poisson_log_likelihood",
@@ -226,6 +225,7 @@ __all__ = [
     "deterministic_segment_sum",
     "drop_zero_weight_samples",
     "environment_grid_fingerprint",
+    "fold_spike_blocks",
     "full_to_local_index",
     "gaussian_pdf",
     "get_position_at_time",

@@ -8,8 +8,8 @@ of four, so row chunks with different spike counts share few compiled passes.
 block count, which bounds the buffers on the device.
 """
 
-from collections.abc import Iterator, Sequence
-from typing import NamedTuple
+from collections.abc import Callable, Iterator, Sequence
+from typing import NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +18,9 @@ from numpy.typing import ArrayLike, DTypeLike
 
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common.padding import padded_block_count
+from non_local_detector.likelihoods.common.reductions import (
+    deterministic_row_accumulate,
+)
 from non_local_detector.likelihoods.common.validation import host_floating
 
 # Most spikes in one pass of ``spike_block_passes``. Each pass uploads its
@@ -355,7 +358,7 @@ def spike_block_passes(
         )
 
 
-def block_electrode(first_block: jax.Array, block: jax.Array) -> jax.Array:
+def _block_electrode(first_block: jax.Array, block: jax.Array) -> jax.Array:
     """Return the electrode whose spikes ``block`` holds, traced.
 
     Parameters
@@ -371,3 +374,54 @@ def block_electrode(first_block: jax.Array, block: jax.Array) -> jax.Array:
         The ``e`` with ``first_block[e] <= block < first_block[e + 1]``.
     """
     return jnp.sum(first_block[1:] <= block, dtype=jnp.int32)
+
+
+def fold_spike_blocks(
+    log_likelihood: jax.Array,
+    blocks: SpikeBlocks,
+    block_terms: Callable[[jax.Array, jax.Array], jax.Array],
+    *,
+    indices_are_sorted: bool,
+) -> jax.Array:
+    """Add every spike's term to its row, block after block, traced.
+
+    A loop to the block count held on the device (``first_block[-1]``), so
+    the padding blocks are not computed. Each spike's term is the log sum of
+    its intensity and its background, accumulated in a fixed order
+    (``deterministic_row_accumulate``).
+
+    Parameters
+    ----------
+    log_likelihood : jax.Array, shape (n_rows,) or (n_rows, n_bins)
+        Running log likelihood.
+    blocks : SpikeBlocks
+        Every electrode's spikes in blocks.
+    block_terms : callable
+        ``block_terms(block, electrode)``: the log intensity of each spike of
+        ``block``, whose spikes are ``electrode``'s, shape (block_rows,) or
+        (block_rows, n_bins) as a row of ``log_likelihood``.
+    indices_are_sorted : bool
+        Whether every block's rows are nondecreasing.
+
+    Returns
+    -------
+    log_likelihood : jax.Array, same shape
+    """
+
+    def add_block(block: jax.Array, log_likelihood: jax.Array) -> jax.Array:
+        log_intensity = block_terms(block, _block_electrode(blocks.first_block, block))
+        log_background = blocks.log_background[block]
+        return deterministic_row_accumulate(
+            log_likelihood,
+            jnp.logaddexp(
+                log_intensity,
+                log_background.reshape(-1, *(1,) * (log_intensity.ndim - 1)),
+            ),
+            blocks.rows[block],
+            indices_are_sorted=indices_are_sorted,
+        )
+
+    return cast(
+        jax.Array,
+        jax.lax.fori_loop(0, blocks.first_block[-1], add_block, log_likelihood),
+    )
