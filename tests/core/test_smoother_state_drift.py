@@ -28,16 +28,12 @@ from non_local_detector.transition_operators import (
     _register_operator,
 )
 from tests._transition_statistics import dense_block_operator
+from tests.conftest import FLOAT32_ROUNDING
 
 BINS_PER_STATE = 1_000
 N_TIME = 8_192
 N_BINS = 2 * BINS_PER_STATE
 STATE_IND = np.repeat([0, 1], BINS_PER_STATE)
-# Dividing by the filter's predictions keeps a state's float32 smoothed
-# probability close to the filtered one. How far a smoother that recomputed
-# each prediction drifted depends on the platform's rounding: see
-# ``test_dense_random_walk_states_keep_their_filtered_probability``.
-ATOL = 1e-5
 
 
 def _random_walk(n_bins: int, sd: float) -> np.ndarray:
@@ -75,7 +71,7 @@ def _assert_state_keeps_filtered_probability(smoothed, filtered, n_time=N_TIME):
     assert smoothed.shape == filtered.shape
     assert smoothed.shape[0] == n_time
     assert np.all(np.isfinite(smoothed))
-    np.testing.assert_allclose(smoothed[:, 0], filtered[:, 0], rtol=0, atol=ATOL)
+    np.testing.assert_allclose(smoothed[:, 0], filtered[:, 0], **FLOAT32_ROUNDING)
 
 
 def _zero_likelihood(n_time: int, n_bins: int):
@@ -167,9 +163,9 @@ def test_checkpointed_structured_operator(tmp_path, kind, fused, kwargs):
     if "transition_statistics" in kwargs:
         counts = result.transition_statistics
         assert counts[0, 1] == counts[1, 0] == 0
-        np.testing.assert_allclose(counts.sum(), N_TIME - 1, rtol=1e-6)
+        np.testing.assert_allclose(counts.sum(), N_TIME - 1, **FLOAT32_ROUNDING)
         np.testing.assert_allclose(
-            counts[0, 0] / (N_TIME - 1), 0.503, rtol=0, atol=ATOL
+            counts[0, 0] / (N_TIME - 1), 0.503, **FLOAT32_ROUNDING
         )
 
 
@@ -238,7 +234,7 @@ def test_checkpointed_absorbing_state_keeps_the_most_probable_state(tmp_path, fu
     )
     assert smoothed.shape == (ABSORBING_TIME, 3)
     np.testing.assert_allclose(
-        smoothed, np.broadcast_to(state_mass, smoothed.shape), rtol=0, atol=1e-4
+        smoothed, np.broadcast_to(state_mass, smoothed.shape), **FLOAT32_ROUNDING
     )
     assert np.all(smoothed.argmax(axis=1) == 1)
 
@@ -251,10 +247,10 @@ def test_dense_random_walk_states_keep_their_filtered_probability(kind):
     """Dense random-walk blocks, whose recomputed predictions can drift.
 
     Dividing by the filter's own predictions keeps a never-switching state's
-    smoothed probability within ``ATOL`` of its filtered one. Measured on one
-    CPU, it stayed within 1.2e-7 (wide) and 6.7e-7 (narrow), where a
-    smoother that recomputed each prediction drifted 5.5e-5 and 2.7e-5; on
-    another CPU that smoother stayed under 1e-6. How far it drifts depends
+    smoothed probability within ``FLOAT32_ROUNDING`` of its filtered one.
+    Measured on one CPU, it stayed within 1.2e-7 (wide) and 6.7e-7 (narrow),
+    where a smoother that recomputed each prediction drifted 5.5e-5 and
+    2.7e-5; on another CPU that smoother stayed under 1e-6. How far it drifts depends
     on how the platform rounds, so only the bound is asserted here.
     ``test_smoother_given_predictions_recomputes_none`` checks that no
     prediction is recomputed.
