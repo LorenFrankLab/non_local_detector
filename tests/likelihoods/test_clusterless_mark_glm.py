@@ -217,14 +217,27 @@ def test_thread_pool_runs_at_most_max_workers_tasks_at_once(monkeypatch):
     assert most[0] == 3
 
 
-def test_thread_pool_tasks_run_one_openmp_thread_each():
-    """Each task gets one OpenMP thread, and the calling thread keeps its own.
+def test_mark_mixture_k_means_runs_one_openmp_thread(monkeypatch):
+    """``fit_mark_mixture``'s k-means runs one OpenMP thread, on a thread
+    pool too, and the calling thread keeps its own.
 
-    Otherwise each task's k-means starts one OpenMP thread per core, so the
-    tasks together start many times more threads than there are cores.
+    Otherwise each of the pool's concurrent fits starts one OpenMP thread per
+    core, so together they start many times more threads than there are cores.
     """
+    threads = []
+
+    class RecordingKMeans(clusterless_mark_glm.KMeans):
+        def fit(self, *args, **kwargs):
+            threads.append(_openmp_effective_n_threads())
+            return super().fit(*args, **kwargs)
+
+    monkeypatch.setattr(clusterless_mark_glm, "KMeans", RecordingKMeans)
     calling_threads = _openmp_effective_n_threads()
-    assert _map_in_threads(lambda _: _openmp_effective_n_threads(), range(4)) == [1] * 4
+    marks = np.random.default_rng(0).normal(size=(40, 2))
+    _map_in_threads(
+        lambda m: fit_mark_mixture(m, np.ones(len(m)), n_components=2), [marks] * 3
+    )
+    assert threads == [1] * 3
     assert _openmp_effective_n_threads() == calling_threads
 
 
