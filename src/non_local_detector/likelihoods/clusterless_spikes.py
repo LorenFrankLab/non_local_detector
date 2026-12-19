@@ -261,12 +261,15 @@ def add_batched_electrode_spike_terms(
     Each electrode with spikes in ``rows`` (see ``electrode_spikes_in_rows``)
     and no fitted model adds its background alone (``add_background_only``);
     the fitted ones are passed to ``add_fitted`` together, in electrode
-    order.
+    order. The running log likelihood keeps its dtype, the caller's choice:
+    a background-only electrode firing in these rows does not promote it
+    before the fitted electrodes' terms are cast to it.
 
     Parameters
     ----------
     log_likelihood : jax.Array, shape (n_rows,) or (n_rows, n_bins)
-        The starting log likelihood, usually the expected-count term.
+        The starting log likelihood, usually the expected-count term, in the
+        dtype to accumulate in.
     spike_times : sequence of array, each shape (n_spikes,)
         Decoding spike times per electrode, in seconds.
     spike_waveform_features : sequence of array, each shape (n_spikes, n_features)
@@ -303,7 +306,9 @@ def add_batched_electrode_spike_terms(
         if is_fitted[spikes.electrode]:
             fitted.append(spikes)
         else:
-            log_likelihood = add_background_only(log_likelihood, spikes)
+            log_likelihood = add_background_only(log_likelihood, spikes).astype(
+                log_likelihood.dtype
+            )
     if not fitted:
         return log_likelihood
     return add_fitted(

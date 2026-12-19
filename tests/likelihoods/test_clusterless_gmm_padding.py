@@ -328,6 +328,50 @@ def test_passes_of_a_bounded_spike_count_score_as_one(recording, is_local, monke
 
 
 @pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
+def test_local_rows_do_not_depend_on_the_zero_rate_electrode_firing(recording):
+    """Positions in a narrower dtype than the spike terms (float16 without
+    x64, float32 with it): the rows before the zero-rate electrode's first
+    spike score the same alone as in the whole prediction, where that spike
+    is added before the fitted electrodes' spikes. The running sum's dtype
+    is chosen before any electrode is added, not promoted by the first
+    background-only spike."""
+    x64, recording = recording
+    position = recording[2].astype(np.float32 if x64 else np.float16)
+    recording = (*recording[:2], position, *recording[3:])
+    times, edges = recording[5], recording[7]
+    first_zero_rate_row = int(np.searchsorted(edges, times[-1][0], side="right")) - 1
+    fitted_rows = np.searchsorted(edges, np.concatenate(times[:-1]), side="right") - 1
+    # The rows before it hold fitted electrodes' spikes.
+    assert np.any(fitted_rows < first_zero_rate_row)
+    with precision_mode(x64):
+        whole = predict(recording, True, None)
+        first = predict(recording, True, slice(0, first_zero_rate_row))
+    np.testing.assert_allclose(first, whole[:first_zero_rate_row], **tolerance(x64))
+
+
+def test_model_checking_local_terms_are_not_rounded_to_the_positions(recording):
+    """Float16 spike positions give each spike's local term in the terms'
+    dtype, as the same positions in float32 do, not rounded to float16."""
+    x64, recording = recording
+    _, position_time, position, encoding, _, times, marks, _ = recording
+    positions = np.column_stack(
+        [np.interp(times[1], position_time, column) for column in position.T]
+    ).astype(np.float16)
+    with precision_mode(x64):
+        actual, expected = (
+            clusterless_gmm.electrode_spike_log_intensities(
+                encoding,
+                1,
+                marks[1],
+                np.full(len(marks[1]), -np.inf),
+                positions.astype(dtype),
+            )
+            for dtype in (np.float16, np.float32)
+        )
+    np.testing.assert_allclose(actual, expected, **tolerance(x64))
+
+
+@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
 @pytest.mark.parametrize("is_local", [False, True])
 def test_mixed_mark_dtypes_score_in_passes_as_one(recording, is_local, monkeypatch):
     """Float32 marks on electrodes 0 and 1 and float64 marks on the others,

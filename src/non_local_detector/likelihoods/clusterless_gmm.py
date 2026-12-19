@@ -24,7 +24,7 @@ from typing import Any, NamedTuple, TypedDict, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 from tqdm.autonotebook import tqdm
 
 from non_local_detector._warnings import user_stacklevel
@@ -530,6 +530,53 @@ def _add_gmm_intensities(
 
     return fold_spike_blocks(
         log_likelihood, blocks, block_terms, indices_are_sorted=indices_are_sorted
+    )
+
+
+def _local_terms_dtype(
+    position_dtype: DTypeLike,
+    mark_dtype: DTypeLike,
+    occupancy_model: GaussianMixtureModel,
+    joint_models: Sequence[GaussianMixtureModel | None],
+    mean_rates: ArrayLike,
+) -> np.dtype:
+    """Return the dtype ``_add_gmm_spike_terms`` forms the local spike terms in.
+
+    The terms of positions, marks, fitted GMMs and mean rates of these
+    dtypes. A running sum started in it is never promoted by a spike
+    (``deterministic_row_accumulate`` casts each term to the sum's dtype), so
+    the terms keep their precision whichever electrodes fire in the rows.
+
+    Parameters
+    ----------
+    position_dtype : dtype
+        The spike positions' dtype.
+    mark_dtype : dtype
+        The blocked marks' dtype (``blocked_mark_dtype``).
+    occupancy_model : GaussianMixtureModel
+        The occupancy GMM.
+    joint_models : sequence of GaussianMixtureModel or None
+        Each electrode's joint GMM; None for a zero-rate electrode.
+    mean_rates : array_like, shape (n_electrodes,)
+        Each electrode's mean rate.
+
+    Returns
+    -------
+    dtype : np.dtype
+    """
+    return jax.dtypes.canonicalize_dtype(
+        np.result_type(
+            position_dtype,
+            mark_dtype,
+            np.asarray(mean_rates).dtype,
+            *(parameter.dtype for parameter in _gmm_parameters(occupancy_model)),
+            *(
+                parameter.dtype
+                for model in joint_models
+                if model is not None
+                for parameter in _gmm_parameters(model)
+            ),
+        )
     )
 
 
@@ -1775,6 +1822,7 @@ def compute_local_log_likelihood(
         _gmm_logp(occupancy_model, interp_pos), threshold
     )  # (n_rows,)
 
+    mark_dtype = blocked_mark_dtype(spike_waveform_features)
     summed_expected_counts = jnp.zeros((n_rows,), dtype=working_dtype)
     for gpi_gmm, mean_rate in zip(gpi_models, mean_rates, strict=True):
         if gpi_gmm is not None:
@@ -1808,7 +1856,7 @@ def compute_local_log_likelihood(
             LOCAL_SPIKE_BLOCK,
             # The stacked joint GMMs' mark features, past the position's.
             width=joint.means.shape[-1] - interp_pos.shape[1],
-            mark_dtype=blocked_mark_dtype(spike_waveform_features),
+            mark_dtype=mark_dtype,
             per_spike=(
                 [
                     np.asarray(
@@ -1845,7 +1893,12 @@ def compute_local_log_likelihood(
     # observed spike is explained by the background alone. It is not skipped --
     # an observed spike is negative evidence, not "no data".
     log_likelihood = add_batched_electrode_spike_terms(
-        jnp.zeros((n_rows,), dtype=working_dtype),
+        jnp.zeros(
+            (n_rows,),
+            dtype=_local_terms_dtype(
+                working_dtype, mark_dtype, occupancy_model, joint_models, mean_rates
+            ),
+        ),
         spike_times,
         spike_waveform_features,
         mark_reference,
@@ -2001,7 +2054,12 @@ def electrode_spike_log_intensities(
         )
         dtype = as_floating(points[:0]).dtype
         occupancy = encoding_model["occupancy_model"]
-        log_intensity = jnp.zeros((n_spikes,), dtype=dtype)
+        log_intensity = jnp.zeros(
+            (n_spikes,),
+            dtype=_local_terms_dtype(
+                dtype, blocked_mark_dtype([marks]), occupancy, [joint], [mean_rate]
+            ),
+        )
         for blocks, (block_positions,) in mixture_block_passes(
             [(0, marks, log_background.astype(dtype), own_rows(n_spikes, n_spikes))],
             n_spikes,
