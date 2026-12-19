@@ -159,6 +159,43 @@ def accelerator_backend(use_backend):
     use_backend("gpu")
 
 
+@pytest.fixture
+def rate_maps_solved_to_optimum(monkeypatch):
+    """Solve GLM rate maps to the float32 precision limit, not to ``GLM_GRADIENT_TOL``.
+
+    A map whose gradient falls just under ``GLM_GRADIENT_TOL`` (1e-5) can
+    stop 1e-4 or more in log rate short of its optimum, and whether a step
+    lands just under or just over it is decided by float32 rounding, which
+    on a GPU depends on the matrix algorithms each process's autotuning
+    picks. Two fits of one rate-map problem that round differently are
+    therefore compared at their optima: the tolerance is set to 1e-9, below
+    what the float32 sums resolve, so the maps run to the precision limit.
+    Most stop where no float32 step lowers their objective; some keep taking
+    steps the size of float32 rounding until ``GLM_MAX_NEWTON_STEPS``.
+
+    A fit started where its gradient is 5e-6, which the default tolerance
+    accepts without a step, must reach the optimum, so the fixture fails if
+    the Newton loop no longer reads ``sorted_spikes_glm.GLM_GRADIENT_TOL``.
+    """
+    from non_local_detector.likelihoods import sorted_spikes_glm
+
+    monkeypatch.setattr(sorted_spikes_glm, "GLM_GRADIENT_TOL", 1e-9)
+    # One rate map, one spike per unit of exposure: its optimum log rate is
+    # 0, and its gradient at a log rate of 5e-6 is about 5e-6.
+    n_rows = 200
+    start = 5e-6
+    fitted = sorted_spikes_glm.fit_poisson_regressions(
+        np.ones((n_rows, 1)),
+        np.ones((1, n_rows)),
+        np.ones(n_rows),
+        initial_coefficients=np.full((1, 1), start, dtype=np.float32),
+    )
+    # Measured: 5e-6 (no step) at the default tolerance, -6.8e-9 at 1e-9.
+    assert abs(float(np.asarray(fitted)[0, 0])) < start / 10, (
+        "the GLM_GRADIENT_TOL override does not reach the Newton loop"
+    )
+
+
 def assert_same_gmm_fit(actual, expected, *, rtol: float, atol: float) -> None:
     """Assert two fitted Gaussian mixture models match.
 

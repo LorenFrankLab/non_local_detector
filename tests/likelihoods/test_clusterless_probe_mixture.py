@@ -3584,6 +3584,42 @@ def test_device_position_free_responsibilities_share_a_kernel_across_mixture_sha
     assert kernel._cache_size() == 1
 
 
+@pytest.fixture
+def rate_map_counts(monkeypatch):
+    """The event counts every probe-mixture rate-map fit is given, in call order."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    counts = []
+    fit = cpm.fit_prepared_rate_maps
+
+    def recording_fit(prepared, cell_event_counts, **kwargs):
+        counts.append(np.asarray(cell_event_counts, dtype=np.float64))
+        return fit(prepared, cell_event_counts, **kwargs)
+
+    monkeypatch.setattr(cpm, "fit_prepared_rate_maps", recording_fit)
+    return counts
+
+
+def _assert_same_rate_map_inputs(padded, own):
+    """Two fits hand their rate-map fits the same counts, call by call, to
+    float32 rounding: within 16 float32 roundings of each call's largest
+    count. The counts are float32 sums of the spikes' responsibilities,
+    which padding computes over more channels and sums in another order,
+    whatever the rate-map solver does. Measured: at most 1.2e-7 of the
+    call's largest count (1 rounding) on a CPU, 3.8e-7 (3.2) on A100s, where
+    it depends on each process's matrix algorithms."""
+    assert len(padded) == len(own)
+    for call, (padded_counts, own_counts) in enumerate(zip(padded, own, strict=True)):
+        assert padded_counts.shape == own_counts.shape
+        np.testing.assert_allclose(
+            padded_counts,
+            own_counts,
+            rtol=0,
+            atol=16 * float(np.finfo(np.float32).eps) * np.abs(own_counts).max(),
+            err_msg=f"rate-map fit {call}",
+        )
+
+
 @pytest.mark.parametrize(
     ("second_shank_channels", "em_validation_blocks"),
     [(10, 0), (10, 2), (14, 2)],
@@ -3598,6 +3634,8 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     em_validation_blocks,
     monkeypatch,
     em_runs,
+    rate_maps_solved_to_optimum,
+    rate_map_counts,
 ):
     """A 12-contact shank and one of 10 or 14 contacts, each component on 8
     contacts, form one batch with the narrower shank's channels padded.
@@ -3610,7 +3648,9 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     validation, a validation run scores both shanks' held-out spikes in one
     batch of the wider shank's channels, whichever shank comes first, and
     the validation log likelihoods match too, like the training ones to
-    float32 rounding."""
+    float32 rounding. The rate maps are compared at their optima
+    (``rate_maps_solved_to_optimum``), and the counts they are fitted to
+    are compared directly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(
@@ -3621,6 +3661,7 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
         "em_validation_blocks": em_validation_blocks,
     }
     shared = _fit_local_support_probe(mixed=True, **options)
+    n_shared_fits = len(rate_map_counts)
     run = em_runs[-1]
     assert run._device_statistics == device_statistics
     assert run._device_mark_m_step == device_statistics
@@ -3649,6 +3690,9 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     )
     separate = _fit_local_support_probe(mixed=True, **options)
     assert len(em_runs[-1].batches) == 2
+    _assert_same_rate_map_inputs(
+        rate_map_counts[:n_shared_fits], rate_map_counts[n_shared_fits:]
+    )
 
     validation_trace = shared["em_diagnostics"]["validation_log_likelihood"]
     assert bool(validation_trace) == bool(em_validation_blocks)
@@ -3738,6 +3782,8 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
     em_validation_blocks,
     monkeypatch,
     em_runs,
+    rate_maps_solved_to_optimum,
+    rate_map_counts,
 ):
     """Electrodes of 8 and 7 channels whose components span every channel
     form one batch of 8 channels, the narrower one's components spanning the
@@ -3753,19 +3799,17 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
     validation, both electrodes' held-out spikes are scored in one batch,
     and the validation log likelihoods match too.
 
-    The rate maps are solved to the precision limit, with no gradient
-    tolerance. A map whose gradient falls just under ``GLM_GRADIENT_TOL``
-    can stop 1e-4 or more in log rate short of its optimum (here up to
-    2.8e-4 on an A100), so whether a step lands just under or just over
-    it, which float32 rounding decides, would move the map by more than
-    the padding does."""
+    The rate maps are compared at their optima
+    (``rate_maps_solved_to_optimum``): with the default gradient tolerance
+    a map can stop up to 2.8e-4 in log rate short of its optimum on an
+    A100, whichever side of the tolerance float32 rounding puts it, which
+    is more than the padding moves it. The counts they are fitted to are
+    compared directly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
-    from non_local_detector.likelihoods import sorted_spikes_glm
 
     monkeypatch.setattr(
         cpm, "_spikes_on_accelerator", lambda batches: device_statistics
     )
-    monkeypatch.setattr(sorted_spikes_glm, "GLM_GRADIENT_TOL", 0.0)
     options = {
         "measured_noise": measured_noise,
         "covariance_rank": covariance_rank,
@@ -3773,6 +3817,7 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
     }
     full_rank = covariance_rank is None
     shared = _fit_full_support_electrodes((8, 7), **options)
+    n_shared_fits = len(rate_map_counts)
     run = em_runs[-1]
     assert run._device_statistics == device_statistics
     assert run._device_mark_m_step == (device_statistics and full_rank)
@@ -3793,6 +3838,9 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
     )
     separate = _fit_full_support_electrodes((8, 7), **options)
     assert [batch.n_channels for batch in em_runs[-1].batches] == [8, 7]
+    _assert_same_rate_map_inputs(
+        rate_map_counts[:n_shared_fits], rate_map_counts[n_shared_fits:]
+    )
 
     validation_trace = shared["em_diagnostics"]["validation_log_likelihood"]
     assert bool(validation_trace) == bool(em_validation_blocks)
