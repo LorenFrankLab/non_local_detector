@@ -5068,11 +5068,15 @@ class _EMRun:
         # and the mark M-step runs there too where the device M-step applies
         # to every electrode (either holds for every iteration: the
         # mixtures' supports, ranks and tails do not change).
+        on_accelerator = _spikes_on_accelerator()
         self._device_statistics = (
             bool(self.fitted)
-            and _spikes_on_accelerator()
+            and on_accelerator
             and all(self._device_sums_apply(mixture) for mixture in self.fitted)
         )
+        # With the statistics on the host, the electrodes' E-step calls share
+        # their signature's blocks on an accelerator only (``_training_blocks``).
+        self._shared_training_blocks = on_accelerator
         self._device_mark_m_step = self._device_statistics and all(
             self._device_m_step_applies(mixture) for mixture in self.fitted
         )
@@ -5612,7 +5616,11 @@ class _EMRun:
         shared = self.e_step_shapes[
             _batch_signature(self.fitted[fit_idx])
         ].training_blocks
-        if block < _E_STEP_BLOCK or n_blocks >= shared or not _spikes_on_accelerator():
+        if (
+            block < _E_STEP_BLOCK
+            or n_blocks >= shared
+            or not self._shared_training_blocks
+        ):
             return spikes
         return cast(_SpikeBatch, _blocks_padded_to(spikes, shared))
 
