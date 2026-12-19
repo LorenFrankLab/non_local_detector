@@ -25,6 +25,7 @@ from non_local_detector.likelihoods.common import (
 from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
 )
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
 
@@ -201,7 +202,7 @@ def test_local_likelihood_log_space_prevents_underflow(
         np.add.at(expected, rows, np.logaddexp(log_intensity, log_background))
 
     assert np.all(np.isfinite(with_spikes))
-    np.testing.assert_allclose(with_spikes - baseline, expected, rtol=1e-5)
+    np.testing.assert_allclose(with_spikes - baseline, expected, **FLOAT32_ROUNDING)
 
 
 def test_block_log_kde_matches_float64_reference_far_from_samples():
@@ -225,7 +226,7 @@ def test_block_log_kde_matches_float64_reference_far_from_samples():
     ) - np.log(n_samples)
     assert np.all(expected < -1000.0)
     assert np.all(np.isfinite(log_density))
-    np.testing.assert_allclose(log_density, expected, rtol=1e-5)
+    np.testing.assert_allclose(log_density, expected, **FLOAT32_ROUNDING)
 
 
 def test_scaled_gemm_marginal_propagates_nan():
