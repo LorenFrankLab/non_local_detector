@@ -9,7 +9,9 @@ from non_local_detector.likelihoods.common import (
     SpikeTimeOrder,
     padded_sample_count,
     padded_spike_count,
+    shared_block_rows,
     shared_sample_count,
+    shared_widths,
     spike_row_ids,
 )
 
@@ -26,6 +28,20 @@ def test_padded_spike_counts_are_few_and_cover_each_count():
     # Few compilations: 22 sizes now; padding to the next whole block would
     # give 53.
     assert len(sizes) <= 30
+
+
+def test_a_block_cost_favors_fewer_larger_blocks():
+    """A fixed cost per block moves many electrodes of a few hundred spikes
+    from several small blocks each to one block each."""
+    n_spikes, costs = [440] * 64, [1] * 64
+    assert shared_block_rows(n_spikes, costs, 1000, 1000) == 256
+    assert shared_block_rows(n_spikes, costs, 1000, 1000, block_cost=1024) == 1000
+
+
+def test_block_rows_are_the_largest_within_a_quarter_of_the_least_cost():
+    """Five spikes per electrode cost 64 * (5 + 256) at best: 16 and 64 rows
+    are within a quarter of it, 256 rows are not."""
+    assert shared_block_rows([5] * 64, [1] * 64, 1000, 1000, block_cost=256) == 64
 
 
 def test_padded_sample_counts_add_at_most_a_quarter():
@@ -54,6 +70,29 @@ def test_padded_sample_counts_add_at_most_a_quarter():
 def test_shared_sample_count(use_backend, backend, counts, expected):
     use_backend(backend)
     assert shared_sample_count(counts, max_rows=300) == expected
+
+
+@pytest.mark.parametrize(
+    ("widths", "expected"),
+    [
+        # Fits of one width are not padded.
+        ([33, 33], {33: 33}),
+        # Widths that round up to different powers of two keep their own.
+        ([4, 4, 32], {4: 4, 32: 32}),
+        ([16, 17], {16: 16, 17: 17}),
+        # Widths that round up to one power of two pad to the widest of them.
+        ([26, 28, 30, 32], {26: 32, 28: 32, 30: 32, 32: 32}),
+        ([3, 4, 5, 7], {3: 4, 4: 4, 5: 7, 7: 7}),
+        ([], {}),
+    ],
+)
+def test_shared_widths_pad_to_the_widest_in_each_power_of_two(widths, expected):
+    padded = shared_widths(iter(widths))
+    assert padded == expected
+    # Less than twice each fit's own width.
+    assert all(
+        width <= padded_width < 2 * width for width, padded_width in padded.items()
+    )
 
 
 def test_spike_row_ids_normalize_invalid_rows_and_pad_with_dropped_row():
