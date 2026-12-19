@@ -44,7 +44,7 @@ from __future__ import annotations
 import os
 import threading
 import warnings
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
@@ -80,6 +80,7 @@ from non_local_detector.likelihoods.clusterless_spikes import (
     add_batched_electrode_spike_terms,
 )
 from non_local_detector.likelihoods.common import (
+    LOCAL_SPIKE_BLOCK,
     LOG_RATE_EPS_HZ,
     SpikeBlocks,
     SpikeTimeOrder,
@@ -89,17 +90,14 @@ from non_local_detector.likelihoods.common import (
     fold_spike_blocks,
     get_position_at_time,
     log_bin_duration_evidence,
-    mixture_block_cost,
+    mixture_block_passes,
     own_rows,
     pad_rows,
     padded_sample_count,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
-    shared_block_rows,
     snap_off_track_positions,
-    spike_block_passes,
-    spike_row_ids,
     stacked_electrode_terms,
     validate_encoding_contract,
     validate_finite,
@@ -159,10 +157,6 @@ DEFAULT_MARK_FIT_MAX_SPIKES = 20_000
 # Spikes whose mark responsibilities are held at once while soft counts are
 # summed into position cells.
 _SOFT_COUNT_BLOCK = 32768
-# The most spikes per block of the local likelihood's pass. Its per-spike
-# working set is a few numbers per component, far less than the non-local
-# pass's per bin.
-_LOCAL_SPIKE_BLOCK = 16384
 
 
 @dataclass(frozen=True, eq=False)
@@ -1904,57 +1898,6 @@ def _add_mark_local_terms(
     )
 
 
-def _mark_block_passes(
-    electrode_spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
-    n_rows: int,
-    n_features: Sequence[int],
-    block_size: int,
-    per_spike: Sequence[Sequence[np.ndarray]] = (),
-    width: int | None = None,
-) -> Iterator[tuple[SpikeBlocks, tuple[jax.Array, ...]]]:
-    """Every electrode's spikes in blocks of at most ``block_size``, a pass at a time.
-
-    See ``spike_block_passes``.
-
-    Parameters
-    ----------
-    electrode_spikes : sequence of (electrode, marks, log_background, rows)
-        Each electrode's index, marks ``(n_spikes, n_features)``, log
-        background ``(n_spikes,)`` and output rows ``(n_spikes,)``.
-    n_rows : int
-        Number of output rows.
-    n_features : sequence of int
-        Each electrode's feature count.
-    block_size : int
-        The most spikes per block.
-    per_spike : sequence of sequences of np.ndarray
-        Further per-spike arrays (see ``spike_block_passes``).
-    width : int, optional
-        Features of the blocked marks, the stacked mixtures' (see
-        ``spike_blocks``).
-
-    Yields
-    ------
-    blocks : SpikeBlocks
-    per_spike : tuple of jax.Array, each shape (n_blocks, block_rows, ...)
-    """
-    return spike_block_passes(
-        electrode_spikes,
-        n_rows,
-        n_features,
-        shared_block_rows(
-            [len(marks) for _, marks, _, _ in electrode_spikes],
-            [1] * len(electrode_spikes),
-            block_size,
-            block_size,
-            block_cost=mixture_block_cost(),
-        ),
-        width=width,
-        pad_with_last=False,
-        per_spike=per_spike,
-    )
-
-
 @requires_time_edges
 def predict_clusterless_mark_glm_log_likelihood(
     position_time: ArrayLike | None,
@@ -2144,19 +2087,16 @@ def predict_clusterless_mark_glm_log_likelihood(
                 expected_rate = expected_rate + _expected_rate(row_design, model)
 
     def add_fitted(
-        log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
+        log_likelihood: jax.Array,
+        spikes: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+        electrode_spikes: list[ElectrodeSpikes],
+        *,
+        indices_are_sorted: bool,
     ) -> jax.Array:
         # Every fitted electrode's spikes, in blocks of one shape, are scored
         # by one compiled pass; a few block counts and block rows let
         # electrodes and chunks share it.
-        spikes = [
-            (s.electrode, s.marks, s.log_background, spike_row_ids(s.selection))
-            for s in electrode_spikes
-        ]
         mixtures = _stacked_mixtures(electrode_models)
-        indices_are_sorted = all(
-            s.selection.indices_are_sorted for s in electrode_spikes
-        )
         if is_local:
             # The rate basis at each spike's position, blocked with the
             # spikes; each block's rates are formed in the pass.
@@ -2174,11 +2114,11 @@ def predict_clusterless_mark_glm_log_likelihood(
                 )
                 for s in electrode_spikes
             ]
-            for blocks, block_design in _mark_block_passes(
+            for blocks, block_design in mixture_block_passes(
                 spikes,
                 n_rows,
                 mark_dimensions,
-                _LOCAL_SPIKE_BLOCK,
+                LOCAL_SPIKE_BLOCK,
                 per_spike=list(zip(*spike_design, strict=True)),
                 width=mixtures.means.shape[-1],
             ):
@@ -2192,7 +2132,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                 )
             return log_likelihood
         rates = stacked_scaled_rates(electrode_models)
-        for blocks, _ in _mark_block_passes(
+        for blocks, _ in mixture_block_passes(
             spikes,
             log_likelihood.shape[0],
             mark_dimensions,
@@ -2368,11 +2308,11 @@ def electrode_spike_log_intensities(
     if positions is not None:
         rate_terms = stacked_rate_terms([model], encoding_model["emission_design_info"])
         log_intensity = jnp.zeros((n_spikes,))
-        for blocks, block_design in _mark_block_passes(
+        for blocks, block_design in mixture_block_passes(
             spikes,
             n_spikes,
             [marks.shape[1]],
-            _LOCAL_SPIKE_BLOCK,
+            LOCAL_SPIKE_BLOCK,
             per_spike=[
                 [design]
                 for design in spike_rate_design(
@@ -2393,7 +2333,9 @@ def electrode_spike_log_intensities(
         return np.asarray(log_intensity)
     rates = stacked_scaled_rates([model])
     log_intensity = jnp.zeros((n_spikes, rates.log_scale.shape[1]))
-    for blocks, _ in _mark_block_passes(spikes, n_spikes, [marks.shape[1]], block_size):
+    for blocks, _ in mixture_block_passes(
+        spikes, n_spikes, [marks.shape[1]], block_size
+    ):
         log_intensity = _add_mark_intensities(
             log_intensity, blocks, mixtures, rates, indices_are_sorted=True
         )

@@ -111,7 +111,7 @@ from non_local_detector.likelihoods.common import (
     fold_spike_blocks,
     get_position_at_time,
     log_bin_duration_evidence,
-    mixture_block_cost,
+    mixture_block_passes,
     own_rows,
     pad_rows,
     padded_repair_count,
@@ -120,10 +120,7 @@ from non_local_detector.likelihoods.common import (
     prepare_decode_rows,
     require_position,
     select_spike_rows,
-    shared_block_rows,
     snap_off_track_positions,
-    spike_block_passes,
-    spike_row_ids,
     stacked_electrode_terms,
     validate_encoding_contract,
     validate_finite,
@@ -6651,7 +6648,7 @@ def _add_probe_spike_terms(
             for model in fitted
             if model.mixture.tail_df == tail_df
         )
-        for blocks, blocked in spike_block_passes(
+        for blocks, blocked in mixture_block_passes(
             [
                 (
                     spikes[index][0],
@@ -6663,15 +6660,8 @@ def _add_probe_spike_terms(
             ],
             log_likelihood.shape[0],
             n_channels,
-            shared_block_rows(
-                [len(whitened_marks) for whitened_marks in whitened],
-                [1] * len(group),
-                spike_block_size,
-                spike_block_size,
-                block_cost=mixture_block_cost(),
-            ),
+            spike_block_size,
             width=mixtures.is_channel.shape[-1],
-            pad_with_last=False,
             per_spike=per_spike,
         ):
             peak_channels = None if mixtures.candidates is None else blocked[0]
@@ -6892,17 +6882,18 @@ def predict_clusterless_probe_mixture_log_likelihood(
                 expected_rate = expected_rate + _expected_rate(row_design, model)
 
     def add_fitted(
-        log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
+        log_likelihood: jax.Array,
+        spikes: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+        electrode_spikes: list[ElectrodeSpikes],
+        *,
+        indices_are_sorted: bool,
     ) -> jax.Array:
         # Every fitted electrode's spikes, in blocks of one shape, are scored
         # by one compiled pass; a few block counts and block rows let
         # electrodes and chunks share it.
         return _add_probe_spike_terms(
             log_likelihood,
-            [
-                (s.electrode, s.marks, s.log_background, spike_row_ids(s.selection))
-                for s in electrode_spikes
-            ],
+            spikes,
             electrode_models,
             mark_dimensions,
             spike_design=(
@@ -6931,9 +6922,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
             ),
             spike_block_size=spike_block_size,
             max_candidate_components=max_candidate_components,
-            indices_are_sorted=all(
-                s.selection.indices_are_sorted for s in electrode_spikes
-            ),
+            indices_are_sorted=indices_are_sorted,
         )
 
     # A zero-rate electrode (no fitted mixture): each observed spike is

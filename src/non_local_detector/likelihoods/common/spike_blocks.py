@@ -29,13 +29,18 @@ from non_local_detector.likelihoods.common.validation import host_floating
 # few hundred thousand spikes still fits in one pass.
 PASS_SPIKES = 1 << 18
 
+# The most spikes per block of the mixtures' local passes. Their per-spike
+# working set is a few numbers per component, far less than the non-local
+# passes' per bin.
+LOCAL_SPIKE_BLOCK = 16384
+
 # Fixed work of one block of a batched mixture pass, in spikes
-# (``mixture_block_cost``).
+# (``_mixture_block_cost``).
 _CPU_BLOCK_COST = 256
 _ACCELERATOR_BLOCK_COST = 4096
 
 
-def mixture_block_cost() -> int:
+def _mixture_block_cost() -> int:
     """Return the fixed cost of one batched mixture pass block, in spikes, here.
 
     The ``block_cost`` of ``shared_block_rows`` for the mixture likelihoods'
@@ -356,6 +361,60 @@ def spike_block_passes(
             per_spike=[[rows[k] for rows in arrays] for k in range(len(per_spike))],
             n_padded=n_padded,
         )
+
+
+def mixture_block_passes(
+    spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+    n_rows: int,
+    n_features: Sequence[int],
+    block_size: int,
+    *,
+    width: int | None = None,
+    per_spike: Sequence[Sequence[np.ndarray]] = (),
+) -> Iterator[tuple[SpikeBlocks, tuple[jax.Array, ...]]]:
+    """Cut a mixture likelihood's spikes into blocks of at most ``block_size``, a pass at a time.
+
+    The block rows are shared by the electrodes (``shared_block_rows``), with
+    the fixed cost of a block of the mixtures' passes here; padding rows are
+    zero (see ``spike_block_passes``).
+
+    Parameters
+    ----------
+    spikes : sequence of (electrode, marks, log_background, rows)
+        Each electrode's index, marks ``(n_spikes, n_features)``, log
+        background ``(n_spikes,)`` and output rows ``(n_spikes,)``.
+    n_rows : int
+        Number of output rows.
+    n_features : sequence of int
+        Each electrode's feature count.
+    block_size : int
+        The most spikes per block.
+    width : int, optional
+        Features of the blocked marks, the stacked parameters' (see
+        ``spike_blocks``).
+    per_spike : sequence of sequences of np.ndarray
+        Further per-spike arrays (see ``spike_blocks``).
+
+    Yields
+    ------
+    blocks : SpikeBlocks
+    per_spike : tuple of jax.Array, each shape (n_blocks, block_rows, ...)
+    """
+    return spike_block_passes(
+        spikes,
+        n_rows,
+        n_features,
+        shared_block_rows(
+            [len(marks) for _, marks, _, _ in spikes],
+            [1] * len(spikes),
+            block_size,
+            block_size,
+            block_cost=_mixture_block_cost(),
+        ),
+        width=width,
+        pad_with_last=False,
+        per_spike=per_spike,
+    )
 
 
 def stacked_electrode_terms(

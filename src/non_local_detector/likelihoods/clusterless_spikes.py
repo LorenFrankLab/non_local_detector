@@ -8,7 +8,7 @@ loop; the algorithms supply the per-electrode term.
 
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import TypeVar
+from typing import Protocol, TypeVar
 
 import jax
 import numpy as np
@@ -19,6 +19,7 @@ from non_local_detector.likelihoods.common import (
     SpikeSelection,
     select_decode_marks,
     select_spikes_in_rows,
+    spike_row_ids,
     sum_spikes_into_rows,
 )
 from non_local_detector.likelihoods.mark_reference import (
@@ -214,13 +215,41 @@ def add_electrode_spike_terms(
     return log_likelihood
 
 
+class AddFittedSpikes(Protocol):
+    """Adds the spike terms of fitted electrodes (``add_batched_electrode_spike_terms``)."""
+
+    def __call__(
+        self,
+        log_likelihood: jax.Array,
+        spikes: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+        electrode_spikes: list[ElectrodeSpikes],
+        /,
+        *,
+        indices_are_sorted: bool,
+    ) -> jax.Array:
+        """Return ``log_likelihood`` plus the spike terms of at least one electrode.
+
+        Parameters
+        ----------
+        log_likelihood : jax.Array, shape (n_rows,) or (n_rows, n_bins)
+            The running log likelihood.
+        spikes : list of (electrode, marks, log_background, rows)
+            Each electrode's spikes, as ``spike_blocks`` takes them.
+        electrode_spikes : list of ElectrodeSpikes
+            The same spikes, with their times and selection.
+        indices_are_sorted : bool
+            Whether every electrode's rows are nondecreasing.
+        """
+        ...
+
+
 def add_batched_electrode_spike_terms(
     log_likelihood: jax.Array,
     spike_times: Sequence[np.ndarray | jax.Array],
     spike_waveform_features: Sequence[np.ndarray | jax.Array],
     mark_reference: Sequence[MarkReference | None],
     is_fitted: Sequence[bool],
-    add_fitted: Callable[[jax.Array, list[ElectrodeSpikes]], jax.Array],
+    add_fitted: AddFittedSpikes,
     *,
     rows: DecodeRows,
     log_background_floor: float,
@@ -246,9 +275,8 @@ def add_batched_electrode_spike_terms(
         Reference mark density per electrode (None: the bare background rate).
     is_fitted : sequence of bool
         Whether each electrode has a fitted model.
-    add_fitted : callable
-        ``add_fitted(log_likelihood, spikes)`` returns ``log_likelihood``
-        plus the spike terms of ``spikes``, at least one electrode's.
+    add_fitted : AddFittedSpikes
+        Adds the fitted electrodes' spike terms.
     rows : DecodeRows
         The prediction's decode grid, requested rows and spike preparation.
     log_background_floor : float
@@ -276,4 +304,21 @@ def add_batched_electrode_spike_terms(
             fitted.append(spikes)
         else:
             log_likelihood = add_background_only(log_likelihood, spikes)
-    return add_fitted(log_likelihood, fitted) if fitted else log_likelihood
+    if not fitted:
+        return log_likelihood
+    return add_fitted(
+        log_likelihood,
+        [
+            (
+                spikes.electrode,
+                spikes.marks,
+                spikes.log_background,
+                spike_row_ids(spikes.selection),
+            )
+            for spikes in fitted
+        ],
+        fitted,
+        indices_are_sorted=all(
+            spikes.selection.indices_are_sorted for spikes in fitted
+        ),
+    )

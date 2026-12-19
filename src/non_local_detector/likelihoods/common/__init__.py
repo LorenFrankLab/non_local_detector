@@ -112,9 +112,10 @@ from non_local_detector.likelihoods.common.reductions import (
     deterministic_segment_sum,
 )
 from non_local_detector.likelihoods.common.spike_blocks import (
+    LOCAL_SPIKE_BLOCK,
     SpikeBlocks,
     fold_spike_blocks,
-    mixture_block_cost,
+    mixture_block_passes,
     pad_with_last_row,
     shared_block_rows,
     spike_block_passes,
@@ -173,6 +174,7 @@ __all__ = [
     "DEFAULT_WAVEFORM_STD",
     "EPS",
     "EXACT_REPAIR_SLOTS",
+    "LOCAL_SPIKE_BLOCK",
     "LOG_EPS",
     "LOG_RATE_EPS_HZ",
     "RATE_EPS_HZ",
@@ -246,7 +248,7 @@ __all__ = [
     "log_nonnegative",
     "masked_logaddexp",
     "masked_logsumexp",
-    "mixture_block_cost",
+    "mixture_block_passes",
     "own_rows",
     "pad_rows",
     "pad_with_last_row",

@@ -46,6 +46,7 @@ from non_local_detector.likelihoods.clusterless_spikes import (
     add_electrode_spike_terms,
 )
 from non_local_detector.likelihoods.common import (
+    LOCAL_SPIKE_BLOCK,
     LOG_RATE_EPS_HZ,
     SpikeBlocks,
     SpikeTimeOrder,
@@ -57,18 +58,14 @@ from non_local_detector.likelihoods.common import (
     host_floating,
     log_bin_duration_evidence,
     log_nonnegative,
-    mixture_block_cost,
+    mixture_block_passes,
     own_rows,
     place_encoding_spikes,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
-    shared_block_rows,
     shared_sample_count,
     snap_off_track_positions,
-    spike_block_passes,
-    spike_blocks,
-    spike_row_ids,
     stacked_electrode_terms,
     validate_encoding_contract,
     validate_population_lengths,
@@ -179,11 +176,6 @@ def _accumulate_log_likelihood_block(
     return deterministic_row_add(
         log_likelihood, log_contribution, segment_ids, bin_ids[0]
     )
-
-
-# The most spikes per block of the local pass. Its per-spike working set is
-# a few numbers per component, far less than the non-local pass's per bin.
-_LOCAL_SPIKE_BLOCK = 16384
 
 
 def _gmm_parameters(gmm: GaussianMixtureModel) -> tuple[jax.Array, ...]:
@@ -1617,7 +1609,11 @@ def predict_clusterless_gmm_log_likelihood(
     else:
 
         def add_fitted(
-            log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
+            log_likelihood: jax.Array,
+            spikes: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+            _electrode_spikes: list[ElectrodeSpikes],
+            *,
+            indices_are_sorted: bool,
         ) -> jax.Array:
             # Every fitted electrode's spikes, in blocks of one shape, are
             # scored by one compiled pass; a few block counts and block rows
@@ -1625,31 +1621,13 @@ def predict_clusterless_gmm_log_likelihood(
             # every bin, so a block holds at most spike_block_size spikes.
             joint, covariance_type = _stacked_gmms(joint_models)
             log_mean_rates = log_nonnegative(jnp.asarray(mean_rates))
-            indices_are_sorted = all(
-                spikes.selection.indices_are_sorted for spikes in electrode_spikes
-            )
-            for blocks, _ in spike_block_passes(
-                [
-                    (
-                        spikes.electrode,
-                        spikes.marks,
-                        spikes.log_background,
-                        spike_row_ids(spikes.selection),
-                    )
-                    for spikes in electrode_spikes
-                ],
+            for blocks, _ in mixture_block_passes(
+                spikes,
                 log_likelihood.shape[0],
                 mark_dimensions,
-                shared_block_rows(
-                    [spikes.n_spikes for spikes in electrode_spikes],
-                    [1] * len(electrode_spikes),
-                    spike_block_size,
-                    spike_block_size,
-                    block_cost=mixture_block_cost(),
-                ),
+                spike_block_size,
                 # The stacked joint GMMs' mark features, past the position's.
                 width=joint.means.shape[-1] - interior_place_bin_centers.shape[1],
-                pad_with_last=False,
             ):
                 log_likelihood = _add_gmm_intensities(
                     log_likelihood,
@@ -1808,37 +1786,26 @@ def compute_local_log_likelihood(
             )
 
     def add_fitted(
-        log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
+        log_likelihood: jax.Array,
+        spikes: list[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
+        electrode_spikes: list[ElectrodeSpikes],
+        *,
+        indices_are_sorted: bool,
     ) -> jax.Array:
         # Every fitted electrode's spikes, in blocks of one shape, are scored
         # by one compiled pass at the animal's position at each spike.
         joint, joint_type = _stacked_gmms(joint_models)
         occupancy = _gmm_parameters(occupancy_model)
-        indices_are_sorted = all(
-            spikes.selection.indices_are_sorted for spikes in electrode_spikes
-        )
-        for blocks, (block_positions,) in spike_block_passes(
+        for blocks, (block_positions,) in mixture_block_passes(
             [
-                (
-                    spikes.electrode,
-                    spikes.marks,
-                    np.asarray(spikes.log_background, dtype=working_dtype),
-                    spike_row_ids(spikes.selection),
-                )
-                for spikes in electrode_spikes
+                (electrode, marks, np.asarray(log_background, working_dtype), rows)
+                for electrode, marks, log_background, rows in spikes
             ],
             n_rows,
             [np.shape(features)[1] for features in spike_waveform_features],
-            shared_block_rows(
-                [spikes.n_spikes for spikes in electrode_spikes],
-                [1] * len(electrode_spikes),
-                _LOCAL_SPIKE_BLOCK,
-                _LOCAL_SPIKE_BLOCK,
-                block_cost=mixture_block_cost(),
-            ),
+            LOCAL_SPIKE_BLOCK,
             # The stacked joint GMMs' mark features, past the position's.
             width=joint.means.shape[-1] - interp_pos.shape[1],
-            pad_with_last=False,
             per_spike=(
                 [
                     np.asarray(
@@ -2023,7 +1990,6 @@ def electrode_spike_log_intensities(
     log_background = np.asarray(log_background, dtype=float)
     n_spikes = len(marks)
     stacked, covariance_type = _stacked_gmms([joint])
-    spikes = [(0, marks, log_background, own_rows(n_spikes, n_spikes))]
     if positions is not None:
         points = np.asarray(
             snap_off_track_positions(
@@ -2031,24 +1997,17 @@ def electrode_spike_log_intensities(
             )
         )
         dtype = as_floating(points[:0]).dtype
-        blocks, (block_positions,) = spike_blocks(
+        occupancy = encoding_model["occupancy_model"]
+        log_intensity = jnp.zeros((n_spikes,), dtype=dtype)
+        for blocks, (block_positions,) in mixture_block_passes(
             [(0, marks, log_background.astype(dtype), own_rows(n_spikes, n_spikes))],
             n_spikes,
             [marks.shape[1]],
-            shared_block_rows(
-                [n_spikes],
-                [1],
-                _LOCAL_SPIKE_BLOCK,
-                _LOCAL_SPIKE_BLOCK,
-                block_cost=mixture_block_cost(),
-            ),
-            pad_with_last=False,
+            LOCAL_SPIKE_BLOCK,
             per_spike=([points.astype(dtype, copy=False)],),
-        )
-        occupancy = encoding_model["occupancy_model"]
-        return np.asarray(
-            _add_gmm_spike_terms(
-                jnp.zeros((n_spikes,), dtype=dtype),
+        ):
+            log_intensity = _add_gmm_spike_terms(
+                log_intensity,
                 blocks,
                 block_positions,
                 stacked,
@@ -2059,24 +2018,21 @@ def electrode_spike_log_intensities(
                 occupancy_type=occupancy.covariance_type,
                 indices_are_sorted=True,
             )
-        )
+        return np.asarray(log_intensity)
     block_size = int(encoding_model.get("spike_block_size", 1000))
     log_occupancy = jnp.asarray(encoding_model["log_occupancy"])
     if encoding_model.get("log_occupancy_threshold") is not None:
         log_occupancy = _place_log_occupancy(log_occupancy, threshold)
     bin_centers = jnp.asarray(encoding_model["interior_place_bin_centers"])
-    blocks, _ = spike_blocks(
-        spikes,
+    log_intensity = jnp.zeros((n_spikes, bin_centers.shape[0]))
+    for blocks, _ in mixture_block_passes(
+        [(0, marks, log_background, own_rows(n_spikes, n_spikes))],
         n_spikes,
         [marks.shape[1]],
-        shared_block_rows(
-            [n_spikes], [1], block_size, block_size, block_cost=mixture_block_cost()
-        ),
-        pad_with_last=False,
-    )
-    return np.asarray(
-        _add_gmm_intensities(
-            jnp.zeros((n_spikes, bin_centers.shape[0])),
+        block_size,
+    ):
+        log_intensity = _add_gmm_intensities(
+            log_intensity,
             blocks,
             bin_centers,
             stacked,
@@ -2085,4 +2041,4 @@ def electrode_spike_log_intensities(
             covariance_type=covariance_type,
             indices_are_sorted=True,
         )
-    )
+    return np.asarray(log_intensity)
