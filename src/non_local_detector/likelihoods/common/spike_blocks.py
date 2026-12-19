@@ -8,7 +8,7 @@ of four, so row chunks with different spike counts share few compiled passes.
 block count, which bounds the buffers on the device.
 """
 
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from typing import NamedTuple
 
 import jax
@@ -249,9 +249,7 @@ def spike_block_passes(
     block_rows: int,
     *,
     pad_with_last: bool,
-    per_spike: Sequence[
-        Sequence[np.ndarray] | Callable[[int, int, int], np.ndarray]
-    ] = (),
+    per_spike: Sequence[Sequence[np.ndarray]] = (),
     pass_spikes: int | None = None,
 ) -> Iterator[tuple[SpikeBlocks, tuple[np.ndarray, ...]]]:
     """Every electrode's spikes in blocks (``spike_blocks``), a pass at a time.
@@ -267,13 +265,8 @@ def spike_block_passes(
 
     Parameters
     ----------
-    spikes, n_rows, n_features, block_rows, pad_with_last
+    spikes, n_rows, n_features, block_rows, pad_with_last, per_spike
         As ``spike_blocks``.
-    per_spike : sequence of (sequence of np.ndarray or callable)
-        Further per-spike arrays (see ``spike_blocks``): one array per
-        electrode in ``spikes``, or a function ``f(electrode, start, stop)``
-        giving the rows ``start:stop`` of that electrode's array, evaluated
-        for the pass that holds them.
     pass_spikes : int, optional
         The most block rows in a pass, at least one block. Default
         ``PASS_SPIKES``.
@@ -285,12 +278,7 @@ def spike_block_passes(
     """
 
     def rows_of(index: int, start: int, stop: int) -> list[np.ndarray]:
-        return [
-            values(spikes[index][0], start, stop)
-            if callable(values)
-            else values[index][start:stop]
-            for values in per_spike
-        ]
+        return [values[index][start:stop] for values in per_spike]
 
     n_spikes = [len(marks) for _, marks, _, _ in spikes]
     n_blocks = [-(-n // block_rows) for n in n_spikes]

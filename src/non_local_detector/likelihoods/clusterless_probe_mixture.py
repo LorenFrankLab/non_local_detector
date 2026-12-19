@@ -85,11 +85,13 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     _MIN_COMPONENT_SPIKES,
     DEFAULT_MARK_FIT_MAX_SPIKES,
     MarkMixture,
+    SpikeRateTerms,
     _accelerator_turn,
     _map_in_threads,
+    block_log_rates,
     fit_mark_mixture,
-    local_rate_chunk_rows,
-    spike_log_rates_in_chunks,
+    spike_rate_design,
+    stacked_rate_terms,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
@@ -6507,7 +6509,8 @@ def _add_probe_local_terms(
     blocks: SpikeBlocks,
     peak_channels: jax.Array | None,
     mixtures: _StackedProbeMixtures,
-    spike_log_rates: jax.Array,
+    spike_design: tuple[jax.Array, ...],
+    rate_terms: SpikeRateTerms,
     *,
     indices_are_sorted: bool,
     all_full_support: bool,
@@ -6528,9 +6531,11 @@ def _add_probe_local_terms(
         Each spike's peak contact; None without candidate tables.
     mixtures : _StackedProbeMixtures
         Every electrode's mixture.
-    spike_log_rates : jax.Array, shape (n_blocks, block_rows, n_components)
-        Log rate of each of its electrode's components at each spike's
-        position, in Hz.
+    spike_design : tuple of jax.Array, each shape (n_blocks, block_rows, ...)
+        The rate-map basis at each spike's position (``spike_rate_design``),
+        float32.
+    rate_terms : SpikeRateTerms
+        Every electrode's rate coefficients, float32.
     indices_are_sorted : bool
         Whether every block's rows are nondecreasing.
     all_full_support, tail_df
@@ -6551,7 +6556,7 @@ def _add_probe_local_terms(
             all_full_support=all_full_support,
             tail_df=tail_df,
         )
-        log_rates = spike_log_rates[block]
+        log_rates = block_log_rates(spike_design, rate_terms, block, electrode)
         if candidates is not None:
             log_rates = jnp.take_along_axis(log_rates, candidates, axis=1)
         terms = jnp.logaddexp(
@@ -6571,45 +6576,13 @@ def _add_probe_local_terms(
     )
 
 
-def _spike_log_rates_of(
-    electrodes: Sequence[int],
-    positions: Sequence[np.ndarray],
-    log_rates: Sequence[Callable[[np.ndarray, int], jax.Array]],
-) -> Callable[[int, int, int], np.ndarray]:
-    """Component log rates of electrodes' spikes, for ``_add_probe_spike_terms``.
-
-    Parameters
-    ----------
-    electrodes : sequence of int
-        The electrodes.
-    positions : sequence of np.ndarray, each (n_spikes, n_position_dims)
-        Each electrode's spike positions.
-    log_rates : sequence of callable
-        Each electrode's ``log_rates(positions, n_rows)`` (``_local_log_rates``).
-
-    Returns
-    -------
-    spike_log_rates : callable
-        ``spike_log_rates(electrode, start, stop)``, the rates at the
-        electrode's spikes ``start:stop`` (``spike_log_rates_in_chunks``), in
-        chunks sized to all the electrodes' spikes (``local_rate_chunk_rows``).
-    """
-    chunk_rows = local_rate_chunk_rows(sum(len(p) for p in positions))
-    terms = dict(zip(electrodes, zip(log_rates, positions, strict=True), strict=True))
-
-    def spike_log_rates(electrode: int, start: int, stop: int) -> np.ndarray:
-        rates, at = terms[electrode]
-        return spike_log_rates_in_chunks(rates, at[start:stop], chunk_rows)
-
-    return spike_log_rates
-
-
 def _add_probe_spike_terms(
     log_likelihood: jax.Array,
     spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
     models: Sequence[_PaddedProbeElectrode | None],
     *,
-    spike_log_rates: Callable[[int, int, int], np.ndarray] | None,
+    spike_design: Sequence[tuple[np.ndarray, ...]] | None,
+    rate_terms: SpikeRateTerms | None,
     spike_block_size: int,
     max_candidate_components: int | None,
     indices_are_sorted: bool,
@@ -6617,7 +6590,7 @@ def _add_probe_spike_terms(
     """Add the spike terms of every electrode in ``spikes``, one compiled pass per tail.
 
     The electrodes whose mixtures share a heavy-tail setting (``tail_df``)
-    are scored by one pass, non-local or, with ``spike_log_rates``, local.
+    are scored by one pass, non-local or, with ``spike_design``, local.
 
     Parameters
     ----------
@@ -6629,12 +6602,12 @@ def _add_probe_spike_terms(
         rows ``(n_spikes,)``.
     models : sequence of _PaddedProbeElectrode or None
         Every electrode's padded terms; None for a zero-rate electrode.
-    spike_log_rates : callable or None
-        For the local likelihood, ``spike_log_rates(electrode, start, stop)``,
-        the component log rates ``(stop - start, n_components)`` of the
-        electrode's spikes ``start:stop`` at their positions
-        (``spike_log_rates_in_chunks``), evaluated for the pass that holds
-        them; None for the non-local one.
+    spike_design : sequence of tuple of np.ndarray, or None
+        For the local likelihood, the rate-map basis at each spike's position
+        (``spike_rate_design``, float32), per electrode in ``spikes``; None
+        for the non-local one.
+    rate_terms : SpikeRateTerms or None
+        For the local likelihood, every electrode's rate coefficients.
     spike_block_size : int
         The most spikes per block.
     max_candidate_components : int or None
@@ -6649,7 +6622,7 @@ def _add_probe_spike_terms(
     mixtures = _stacked_probe_mixtures(models, max_candidate_components)
     fitted = [model for model in models if model is not None]
     n_channels = [0 if model is None else len(model.noise_variance) for model in models]
-    is_local = spike_log_rates is not None
+    is_local = spike_design is not None
     if not is_local and mixtures.candidates is not None:
         # The candidates' rates are gathered per spike: (block, candidates, bins).
         spike_block_size = max(
@@ -6706,12 +6679,13 @@ def _add_probe_spike_terms(
                         ).astype(np.int32)
                     )
                 whitened.append(marks.astype(np.float32))
-        per_spike: list[list[np.ndarray] | Callable[[int, int, int], np.ndarray]]
-        per_spike = []
+        per_spike: list[Sequence[np.ndarray]] = []
         if mixtures.candidates is not None:
             per_spike.append(peaks)
-        if spike_log_rates is not None:
-            per_spike.append(spike_log_rates)
+        if spike_design is not None:
+            per_spike.extend(
+                zip(*(spike_design[index] for index in group), strict=True)
+            )
         # Electrodes on full supports have no channel outside them, which
         # adds exactly zero beside the others too.
         all_full_support = all(
@@ -6744,7 +6718,7 @@ def _add_probe_spike_terms(
             peak_channels = (
                 None if mixtures.candidates is None else jax.device_put(blocked[0])
             )
-            if spike_log_rates is None:
+            if spike_design is None:
                 log_likelihood = _add_probe_intensities(
                     log_likelihood,
                     blocks,
@@ -6761,7 +6735,8 @@ def _add_probe_spike_terms(
                     blocks,
                     peak_channels,
                     mixtures,
-                    jax.device_put(blocked[-1]),
+                    jax.device_put(blocked[peak_channels is not None :]),
+                    cast(SpikeRateTerms, rate_terms),
                     indices_are_sorted=indices_are_sorted,
                     all_full_support=all_full_support,
                     tail_df=tail_df,
@@ -6957,12 +6932,6 @@ def predict_clusterless_probe_mixture_log_likelihood(
             if model is not None:
                 expected_rate = expected_rate + _expected_rate(row_design, model)
 
-    def electrode_log_rates(electrode: int) -> Callable[[np.ndarray, int], jax.Array]:
-        model = cast(_PaddedProbeElectrode, electrode_models[electrode])
-        return lambda at, n_rows: _local_log_rates(
-            emission_design_info, environment, at, model, n_rows
-        )
-
     def add_fitted(
         log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
     ) -> jax.Array:
@@ -6976,20 +6945,27 @@ def predict_clusterless_probe_mixture_log_likelihood(
                 for s in electrode_spikes
             ],
             electrode_models,
-            spike_log_rates=(
-                _spike_log_rates_of(
-                    [s.electrode for s in electrode_spikes],
-                    [
+            spike_design=(
+                [
+                    spike_rate_design(
+                        emission_design_info,
+                        environment,
                         get_position_at_time(
                             local_position_time,
                             local_position,
                             select_spike_rows(s.times, s.selection),
                             environment,
-                        )
-                        for s in electrode_spikes
-                    ],
-                    [electrode_log_rates(s.electrode) for s in electrode_spikes],
-                )
+                        ),
+                        jnp.float32,
+                    )
+                    for s in electrode_spikes
+                ]
+                if is_local
+                else None
+            ),
+            # Stacked here, where an electrode is fitted.
+            rate_terms=(
+                stacked_rate_terms(electrode_models, emission_design_info, jnp.float32)
                 if is_local
                 else None
             ),
@@ -7174,21 +7150,23 @@ def electrode_spike_log_intensities(
                 )
             ],
             [model],
-            spike_log_rates=(
+            spike_design=(
                 None
                 if positions is None
-                else _spike_log_rates_of(
-                    [0],
-                    [np.asarray(positions)],
-                    [
-                        lambda at, n_rows: _local_log_rates(
-                            encoding_model["emission_design_info"],
-                            encoding_model["environment"],
-                            at,
-                            model,
-                            n_rows,
-                        )
-                    ],
+                else [
+                    spike_rate_design(
+                        encoding_model["emission_design_info"],
+                        encoding_model["environment"],
+                        np.asarray(positions),
+                        jnp.float32,
+                    )
+                ]
+            ),
+            rate_terms=(
+                None
+                if positions is None
+                else stacked_rate_terms(
+                    [model], encoding_model["emission_design_info"], jnp.float32
                 )
             ),
             spike_block_size=block_size,

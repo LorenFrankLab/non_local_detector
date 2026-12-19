@@ -54,7 +54,7 @@ from typing import Any, Literal, NamedTuple, TypeAlias, cast
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 from scipy.special import logsumexp
 from sklearn.cluster import KMeans  # type: ignore[import-untyped]
 from threadpoolctl import threadpool_limits
@@ -93,7 +93,6 @@ from non_local_detector.likelihoods.common import (
     mixture_block_cost,
     own_rows,
     pad_rows,
-    padded_block_count,
     padded_sample_count,
     prepare_decode_rows,
     require_position,
@@ -1486,62 +1485,148 @@ def _local_log_rates(
     )
 
 
-# Most spikes whose component log rates are computed at once for the local
-# likelihood (``local_rate_chunk_rows``).
-_LOCAL_RATE_CHUNK = 16384
-
-
-def local_rate_chunk_rows(n_spikes: int) -> int:
-    """Rows of every rate chunk of a local predict call with ``n_spikes`` spikes.
-
-    ``_LOCAL_RATE_CHUNK`` once the call's spikes fill a chunk, so every
-    electrode and large chunk of decoded rows shares one compiled shape;
-    below it, the power of four (at least 16) covering the call's spikes, so
-    a call over a few rows computes few padding rows, in one of six shapes.
-
-    Parameters
-    ----------
-    n_spikes : int
-        Spikes of every electrode in the call.
-
-    Returns
-    -------
-    chunk_rows : int
-    """
-    return min(_LOCAL_RATE_CHUNK, padded_block_count(max(n_spikes, 16)))
-
-
-def spike_log_rates_in_chunks(
-    log_rates: Callable[[np.ndarray, int], jax.Array],
+def spike_rate_design(
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
+    environment: Environment,
     positions: np.ndarray,
-    chunk_rows: int,
-) -> np.ndarray:
-    """Each spike's component log rates, computed in chunks of one shape.
+    dtype: DTypeLike | None = None,
+) -> tuple[np.ndarray, ...]:
+    """Return the rate-map basis at each spike's position, as host arrays.
+
+    Positions off the track are moved to the nearest interior bin center, as
+    the local likelihood evaluates them. The arrays are blocked with the
+    spikes (``spike_block_passes``) and their rates are formed in the pass
+    (``block_log_rates``).
 
     Parameters
     ----------
-    log_rates : callable
-        ``log_rates(positions, n_rows)``, the log rates at up to ``n_rows``
-        positions, padded to ``n_rows`` rows (``_local_log_rates``).
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        The rate maps' basis.
+    environment : Environment
+        The fitted environment.
     positions : np.ndarray, shape (n_spikes, n_position_dims)
         Each spike's position.
-    chunk_rows : int
-        Rows of every chunk (``local_rate_chunk_rows``).
+    dtype : dtype, optional
+        Float type of the values; JAX's default float type by default.
 
     Returns
     -------
-    log_rates : np.ndarray, shape (n_spikes, n_components)
+    design : tuple of np.ndarray
+        The design matrix ``(n_spikes, n_basis)``, or for an eigenmode basis
+        the stencil indices and weights, each ``(n_spikes, n_corners)``
+        (see ``StencilDesign``).
     """
-    chunks = [
-        log_rates(positions[start : start + chunk_rows], chunk_rows)
-        for start in range(0, max(len(positions), 1), chunk_rows)
-    ]
-    # Read back once every chunk is dispatched, so the device computes while
-    # the host evaluates the next chunk's basis. The last chunk loses its
-    # padding rows before the copy, so the result holds the spikes' rows alone.
-    n_last = len(positions) - chunk_rows * (len(chunks) - 1)
-    return np.concatenate(
-        [np.asarray(chunk) for chunk in chunks[:-1]] + [np.asarray(chunks[-1])[:n_last]]
+    design = rate_map_design(
+        emission_design_info,
+        snap_off_track_positions(positions, environment),
+        dtype=dtype,
+    )
+    if isinstance(design, StencilDesign):
+        return np.asarray(design.indices), np.asarray(design.weights)
+    return (np.asarray(design),)
+
+
+class SpikeRateTerms(NamedTuple):
+    """Every electrode's rate-map coefficients, stacked for the rates at its spikes.
+
+    Attributes
+    ----------
+    coefficients : jax.Array, shape (n_electrodes, n_components, n_basis)
+    rate_caps : jax.Array, shape (n_electrodes, n_components), or None
+        ``inf`` for padded components; None for models fit without caps.
+    grid_values : jax.Array, shape (n_grid_bins, n_basis), or None
+        An eigenmode basis's grid values (``StencilDesign``); None for a
+        design matrix.
+    """
+
+    coefficients: jax.Array
+    rate_caps: jax.Array | None
+    grid_values: jax.Array | None
+
+
+def block_log_rates(
+    spike_design: tuple[jax.Array, ...],
+    terms: SpikeRateTerms,
+    block: jax.Array,
+    electrode: jax.Array,
+) -> jax.Array:
+    """Log floored, capped rate of every component at a block's spikes, traced.
+
+    Parameters
+    ----------
+    spike_design : tuple of jax.Array, each shape (n_blocks, block_rows, ...)
+        The blocked ``spike_rate_design``; zero on padding rows.
+    terms : SpikeRateTerms
+        Every electrode's coefficients.
+    block : jax.Array, scalar int
+        The block.
+    electrode : jax.Array, scalar int
+        Its electrode.
+
+    Returns
+    -------
+    log_rates : jax.Array, shape (block_rows, n_components)
+        In Hz.
+    """
+    if terms.grid_values is None:
+        design: jax.Array | StencilDesign = spike_design[0][block]
+    else:
+        indices, weights = spike_design
+        design = StencilDesign(terms.grid_values, indices[block], weights[block])
+    return jnp.log(
+        capped_rates(
+            glm_rates(design, terms.coefficients[electrode]),
+            None if terms.rate_caps is None else terms.rate_caps[electrode],
+        )
+    )
+
+
+def stacked_rate_terms(
+    models: Sequence[Any],
+    emission_design_info: TrackGraphBasis | TensorSplineBasis | EigenmodeBasis,
+    dtype: DTypeLike | None = None,
+) -> SpikeRateTerms:
+    """Stack every electrode's padded rate coefficients and caps (``SpikeRateTerms``).
+
+    Parameters
+    ----------
+    models : sequence
+        Each electrode's padded terms, with ``coefficients`` and
+        ``rate_caps``; None for a zero-rate electrode, which takes the first
+        fitted electrode's terms, which no spike reads. At least one is not
+        None.
+    emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
+        The rate maps' basis.
+    dtype : dtype, optional
+        Float type of an eigenmode basis's grid values; JAX's default float
+        type by default.
+
+    Returns
+    -------
+    terms : SpikeRateTerms
+    """
+    fitted = [model for model in models if model is not None]
+    stacked = [fitted[0] if model is None else model for model in models]
+    caps = None
+    if any(model.rate_caps is not None for model in fitted):
+        # A cap of inf leaves its rate unchanged.
+        caps = np.stack(
+            [
+                np.full(len(model.coefficients), np.inf)
+                if model.rate_caps is None
+                else model.rate_caps
+                for model in stacked
+            ]
+        )
+    coefficients, caps = jax.device_put(
+        (np.stack([model.coefficients for model in stacked]), caps)
+    )
+    return SpikeRateTerms(
+        coefficients,
+        caps,
+        emission_design_info.device_grid_values(dtype)
+        if isinstance(emission_design_info, EigenmodeBasis)
+        else None,
     )
 
 
@@ -1734,7 +1819,8 @@ def _add_mark_local_terms(
     log_likelihood: jax.Array,
     blocks: SpikeBlocks,
     mixtures: _StackedMixtures,
-    spike_log_rates: jax.Array,
+    spike_design: tuple[jax.Array, ...],
+    rate_terms: SpikeRateTerms,
     *,
     indices_are_sorted: bool,
 ) -> jax.Array:
@@ -1752,9 +1838,10 @@ def _add_mark_local_terms(
         features.
     mixtures : _StackedMixtures
         Every electrode's mark mixture.
-    spike_log_rates : jax.Array, shape (n_blocks, block_rows, n_components)
-        Log rate of each of its electrode's components at each spike's
-        position, in Hz.
+    spike_design : tuple of jax.Array, each shape (n_blocks, block_rows, ...)
+        The rate-map basis at each spike's position (``spike_rate_design``).
+    rate_terms : SpikeRateTerms
+        Every electrode's rate coefficients.
     indices_are_sorted : bool
         Whether every block's rows are nondecreasing.
 
@@ -1772,8 +1859,9 @@ def _add_mark_local_terms(
             mixtures.is_component[electrode],
             mixtures.n_features[electrode],
         )
+        log_rates = block_log_rates(spike_design, rate_terms, block, electrode)
         terms = jnp.logaddexp(
-            jax.scipy.special.logsumexp(log_density + spike_log_rates[block], axis=1),
+            jax.scipy.special.logsumexp(log_density + log_rates, axis=1),
             blocks.log_background[block],
         )
         return deterministic_row_accumulate(
@@ -1807,9 +1895,7 @@ def _mark_block_passes(
     n_rows: int,
     n_features: Sequence[int],
     block_size: int,
-    per_spike: Sequence[
-        Sequence[np.ndarray] | Callable[[int, int, int], np.ndarray]
-    ] = (),
+    per_spike: Sequence[Sequence[np.ndarray]] = (),
 ) -> Iterator[tuple[SpikeBlocks, tuple[np.ndarray, ...]]]:
     """Every electrode's spikes in blocks of at most ``block_size``, a pass at a time.
 
@@ -1826,7 +1912,7 @@ def _mark_block_passes(
         Each electrode's feature count, 0 for a zero-rate electrode.
     block_size : int
         The most spikes per block.
-    per_spike : sequence of (sequence of np.ndarray or callable)
+    per_spike : sequence of sequences of np.ndarray
         Further per-spike arrays (see ``spike_block_passes``).
 
     Yields
@@ -2041,12 +2127,6 @@ def predict_clusterless_mark_glm_log_likelihood(
             if model is not None:
                 expected_rate = expected_rate + _expected_rate(row_design, model)
 
-    def electrode_log_rates(electrode: int) -> Callable[[np.ndarray, int], jax.Array]:
-        model = cast(_PaddedElectrode, electrode_models[electrode])
-        return lambda at, n_rows: _local_log_rates(
-            emission_design_info, environment, at, model, n_rows
-        )
-
     def add_fitted(
         log_likelihood: jax.Array, electrode_spikes: list[ElectrodeSpikes]
     ) -> jax.Array:
@@ -2068,40 +2148,35 @@ def predict_clusterless_mark_glm_log_likelihood(
             s.selection.indices_are_sorted for s in electrode_spikes
         )
         if is_local:
-            # Each spike's component log rates at its position, from the
-            # electrode's rate maps, computed for the pass that holds it.
-            chunk_rows = local_rate_chunk_rows(
-                sum(s.n_spikes for s in electrode_spikes)
-            )
-            spike_positions = {
-                s.electrode: get_position_at_time(
-                    local_position_time,
-                    local_position,
-                    select_spike_rows(s.times, s.selection),
+            # The rate basis at each spike's position, blocked with the
+            # spikes; each block's rates are formed in the pass.
+            rate_terms = stacked_rate_terms(electrode_models, emission_design_info)
+            spike_design = [
+                spike_rate_design(
+                    emission_design_info,
                     environment,
+                    get_position_at_time(
+                        local_position_time,
+                        local_position,
+                        select_spike_rows(s.times, s.selection),
+                        environment,
+                    ),
                 )
                 for s in electrode_spikes
-            }
-
-            def spike_log_rates(electrode: int, start: int, stop: int) -> np.ndarray:
-                return spike_log_rates_in_chunks(
-                    electrode_log_rates(electrode),
-                    spike_positions[electrode][start:stop],
-                    chunk_rows,
-                )
-
-            for blocks, (block_log_rates,) in _mark_block_passes(
+            ]
+            for blocks, block_design in _mark_block_passes(
                 spikes,
                 n_rows,
                 n_features,
                 _LOCAL_SPIKE_BLOCK,
-                per_spike=(spike_log_rates,),
+                per_spike=list(zip(*spike_design, strict=True)),
             ):
                 log_likelihood = _add_mark_local_terms(
                     log_likelihood,
                     blocks,
                     mixtures,
-                    jax.device_put(block_log_rates),
+                    jax.device_put(block_design),
+                    rate_terms,
                     indices_are_sorted=indices_are_sorted,
                 )
             return log_likelihood
@@ -2276,35 +2351,28 @@ def electrode_spike_log_intensities(
     spikes = [(0, marks, log_background, own_rows(n_spikes, n_spikes))]
     mixtures = _stacked_mixtures([model])
     if positions is not None:
-        positions = np.asarray(positions)
-        chunk_rows = local_rate_chunk_rows(n_spikes)
-
-        def spike_log_rates(_: int, start: int, stop: int) -> np.ndarray:
-            return spike_log_rates_in_chunks(
-                lambda at, n_rows: _local_log_rates(
-                    encoding_model["emission_design_info"],
-                    encoding_model["environment"],
-                    at,
-                    model,
-                    n_rows,
-                ),
-                positions[start:stop],
-                chunk_rows,
-            )
-
+        rate_terms = stacked_rate_terms([model], encoding_model["emission_design_info"])
         log_intensity = jnp.zeros((n_spikes,))
-        for blocks, (block_log_rates,) in _mark_block_passes(
+        for blocks, block_design in _mark_block_passes(
             spikes,
             n_spikes,
             [marks.shape[1]],
             _LOCAL_SPIKE_BLOCK,
-            per_spike=(spike_log_rates,),
+            per_spike=[
+                [design]
+                for design in spike_rate_design(
+                    encoding_model["emission_design_info"],
+                    encoding_model["environment"],
+                    np.asarray(positions),
+                )
+            ],
         ):
             log_intensity = _add_mark_local_terms(
                 log_intensity,
                 blocks,
                 mixtures,
-                jax.device_put(block_log_rates),
+                jax.device_put(block_design),
+                rate_terms,
                 indices_are_sorted=True,
             )
         return np.asarray(log_intensity)

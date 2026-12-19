@@ -1465,50 +1465,6 @@ def test_electrodes_of_different_feature_and_spike_counts_share_one_compiled_pas
     assert [kernel._cache_size() for kernel in kernels] == [1, 1]
 
 
-@pytest.mark.parametrize("n_spikes", [0, 1, 70])
-def test_spike_log_rates_hold_no_padding_rows(n_spikes):
-    """The rates are computed in padded chunks, but the returned array's
-    memory holds the spikes' rows alone: a slice of the padded rates would
-    keep every padding row alive."""
-    positions = np.arange(n_spikes, dtype=float)[:, None]
-    rates = clusterless_mark_glm.spike_log_rates_in_chunks(
-        lambda at, n_rows: jnp.pad(
-            jnp.asarray(np.repeat(at, 3, axis=1), dtype=jnp.float32),
-            ((0, n_rows - len(at)), (0, 0)),
-        ),
-        positions,
-        64,
-    )
-    np.testing.assert_array_equal(rates, np.repeat(positions, 3, axis=1))
-    memory = rates if rates.base is None else rates.base
-    assert memory.nbytes == rates.nbytes == n_spikes * 3 * 4
-
-
-def test_local_rate_chunks_cover_small_calls_with_few_rows():
-    """A local call over a few spikes computes their rates in a chunk of a
-    few rows, one of six sizes, not a full 16384-row chunk per electrode;
-    larger calls share the full chunk."""
-    sizes = {
-        n: clusterless_mark_glm.local_rate_chunk_rows(n)
-        for n in (0, 1, 16, 17, 64, 65, 4097, 16384, 16385, 10**6)
-    }
-    assert sizes == {
-        0: 16,
-        1: 16,
-        16: 16,
-        17: 64,
-        64: 64,
-        65: 256,
-        4097: 16384,
-        16384: 16384,
-        16385: 16384,
-        10**6: 16384,
-    }
-    assert (
-        len({clusterless_mark_glm.local_rate_chunk_rows(n) for n in range(20000)}) == 6
-    )
-
-
 @pytest.mark.parametrize("is_local", [False, True])
 def test_passes_of_a_bounded_spike_count_score_as_one(
     mixed_features, is_local, monkeypatch

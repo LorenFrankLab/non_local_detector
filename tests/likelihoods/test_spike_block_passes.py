@@ -66,15 +66,10 @@ def test_passes_hold_every_spike_once_in_order(pass_spikes):
     """More blocks than a pass holds are cut, at block boundaries, into passes
     of one padded block count, the largest power of four within the pass
     size; together they hold the one pass's spikes, in its order, each with
-    its own electrode, per-spike arrays and per-spike functions."""
+    its own electrode and per-spike arrays."""
     spikes = _spikes()
     positions = [np.arange(len(s[1]), dtype=float)[:, None] for s in spikes]
-    requested = []
-
-    def spike_ids(electrode, start, stop):
-        requested.append((electrode, start, stop))
-        return 100.0 * electrode + np.arange(start, stop)
-
+    spike_ids = [100.0 * e + np.arange(len(m)) for e, m, _, _ in spikes]
     passes = list(
         spike_block_passes(
             spikes,
@@ -95,10 +90,7 @@ def test_passes_hold_every_spike_once_in_order(pass_spikes):
         N_FEATURES,
         4,
         pad_with_last=False,
-        per_spike=(
-            positions,
-            [100.0 * e + np.arange(len(m)) for e, m, _, _ in spikes],
-        ),
+        per_spike=(positions, spike_ids),
     )
     whole_electrodes, whole_arrays = _real(*whole)
     parts = [_real(*passed) for passed in passes]
@@ -109,7 +101,3 @@ def test_passes_hold_every_spike_once_in_order(pass_spikes):
         np.testing.assert_array_equal(
             np.concatenate([arrays[k] for _, arrays in parts]), expected
         )
-    # Each spike's function rows are requested once, by the pass holding them.
-    assert sorted(
-        (e, i) for e, start, stop in requested for i in range(start, stop)
-    ) == sorted((e, i) for e, n in N_SPIKES.items() for i in range(n))
