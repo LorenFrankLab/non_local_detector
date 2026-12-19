@@ -21,7 +21,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, approx, precision_mode
 
 
 def test_gmm_rejects_a_singular_final_m_step():
@@ -108,7 +108,7 @@ def test_zero_no_spike_rate_has_the_empty_bin_exposure_gradient():
             [np.asarray([])], rate, time_edges=np.asarray([0.0, 1.0])
         ).sum()
 
-    assert float(jax.grad(score)(0.0)) == pytest.approx(-1.0)
+    assert float(jax.grad(score)(0.0)) == approx(-1.0, FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize(
