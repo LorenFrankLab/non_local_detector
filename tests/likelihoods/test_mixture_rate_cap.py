@@ -32,10 +32,20 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
     training_rate_caps,
 )
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
 from tests.likelihoods.conftest import training_mark_references
 
 DT = 0.004
 HOLE = (18.0, 42.0)  # the unvisited square, in cm, on both axes
+
+# The caps are means or maxima over the fit's position cells, which average
+# the log rate's variation within a cell (1/16 of the knot spacing).
+FIT_CELL_LOG_RATE_VARIATION = 0.1
+# Fits with and without a 1e-6 weight inside the square differ by its exposure.
+SMALL_WEIGHT_CAP_RTOL = 0.02
+# The inner validation fit and the public-API first-block fit are separate
+# fits, not one computation rounded twice.
+SEPARATE_FIT_RTOL = 1e-3
 
 ALGORITHMS = {
     "clusterless_mark_glm": (
@@ -254,7 +264,7 @@ def test_cap_binds_in_the_unvisited_region_only(hole_fit):
     np.testing.assert_allclose(
         encoding["summed_ground_process_intensity"],
         np.exp(stored.astype(float)).sum(axis=1),
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
 
     # On the training trajectory the cap binds only by the rate's variation
@@ -262,7 +272,7 @@ def test_cap_binds_in_the_unvisited_region_only(hole_fit):
     # means average over: measured 0.067 nats on these steep, weakly
     # regularized maps, against more than log(10) inside the square.
     trajectory = np.log(_uncapped_rates(encoding, hole_fit["position"]))
-    assert np.max(trajectory - caps) < 0.1
+    assert np.max(trajectory - caps) < FIT_CELL_LOG_RATE_VARIATION
 
 
 def test_local_state_uses_the_capped_rates(hole_fit):
@@ -289,7 +299,7 @@ def test_local_state_uses_the_capped_rates(hole_fit):
     )
     dwell_rows = np.arange(0, len(time_edges) - 1, 2)
     np.testing.assert_allclose(
-        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
+        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], **FLOAT32_ROUNDING
     )
 
 
@@ -332,7 +342,7 @@ def test_model_without_caps_is_not_clamped(hole_fit):
         hole_fit, old, position_time, position, time_edges, spikes, marks
     )
     np.testing.assert_allclose(
-        local_ll[0, 0], nonlocal_ll[0, column], rtol=1e-5, atol=1e-3
+        local_ll[0, 0], nonlocal_ll[0, column], **FLOAT32_ROUNDING
     )
     capped_nonlocal, _ = _predict(
         hole_fit,
@@ -392,7 +402,7 @@ def test_each_electrode_gets_its_own_caps(hole_fit):
     )
     dwell_rows = np.arange(0, len(time_edges) - 1, 2)
     np.testing.assert_allclose(
-        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], rtol=1e-5, atol=1e-3
+        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], **FLOAT32_ROUNDING
     )
 
 
@@ -452,7 +462,7 @@ def test_near_zero_weight_does_not_make_a_training_position(algorithm, hole_reco
         for weight_inside in (0.0, 1e-6)
     ]
     # The fits differ by the little exposure inside the square (under 1% here).
-    np.testing.assert_allclose(caps[1], caps[0], rtol=0.02)
+    np.testing.assert_allclose(caps[1], caps[0], rtol=SMALL_WEIGHT_CAP_RTOL)
 
 
 def test_training_positions_do_not_depend_on_the_weights_scale(hole_fit):
@@ -472,7 +482,9 @@ def test_training_positions_do_not_depend_on_the_weights_scale(hole_fit):
     trajectory_peak = _uncapped_rates(encoding, hole_fit["position"]).max(axis=0)
     # The caps are maxima over the fit's position cells, which average the
     # rate's variation within a cell, as on the unweighted trajectory above.
-    np.testing.assert_allclose(np.log(caps), np.log(trajectory_peak), atol=0.1)
+    np.testing.assert_allclose(
+        np.log(caps), np.log(trajectory_peak), atol=FIT_CELL_LOG_RATE_VARIATION
+    )
 
 
 def test_inner_validation_scores_the_capped_rates(hole_recording):
@@ -515,7 +527,7 @@ def test_inner_validation_scores_the_capped_rates(hole_recording):
     # Inside the square the maps extrapolate several times above their caps.
     assert DT * rates.sum() > 3.0 * capped_count
     # No held-out spike, so the score per spike is the score.
-    np.testing.assert_allclose(validation_score, -capped_count, rtol=1e-3)
+    np.testing.assert_allclose(validation_score, -capped_count, rtol=SEPARATE_FIT_RTOL)
 
 
 def test_model_checking_rates_are_capped(hole_fit):
@@ -528,11 +540,10 @@ def test_model_checking_rates_are_capped(hole_fit):
     np.testing.assert_allclose(
         module.electrode_component_log_rates(encoding, 0, centers),
         stored,
-        rtol=1e-5,
-        atol=1e-5,
+        **FLOAT32_ROUNDING,
     )
     np.testing.assert_allclose(
         module.electrode_ground_intensity(encoding, 0, centers),
         encoding["summed_ground_process_intensity"],
-        rtol=1e-5,
+        **FLOAT32_RELATIVE,
     )
