@@ -4686,11 +4686,17 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
             for b in em_run._passes
             for p in b
         } == {(0, 1)}
-        # Each electrode in a pass of its own.
+        # Each electrode in a pass of its own, of the size of the pass it
+        # shared, so the loops run as many blocks at once.
+        pack = cpm._pack_passes
         monkeypatch.setattr(
             cpm,
             "_pack_passes",
-            lambda n_blocks, capacity: [((p,), capacity) for p in range(len(n_blocks))],
+            lambda n_blocks, capacity: [
+                ((p,), size)
+                for positions, size in pack(n_blocks, capacity)
+                for p in positions
+            ],
         )
         own = _fit_full_support_electrodes((8, 7), **options)
         assert {
