@@ -1294,13 +1294,35 @@ def make_spline_predict_matrix(
     predict_matrix : jax.Array, shape (n_position_bins, n_spline_basis)
         Basis evaluated at ``position``; rows with a NaN position are NaN.
     """
+    return jnp.asarray(host_spline_predict_matrix(design_info, position))
+
+
+def host_spline_predict_matrix(
+    design_info: "DesignInfo | TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
+    position: jax.Array | np.ndarray,
+) -> np.ndarray:
+    """Evaluate ``make_spline_predict_matrix``'s basis on the host.
+
+    No JAX operation runs, so positions of a new count compile nothing.
+    A patsy basis is evaluated at the positions in JAX's default float type.
+
+    Parameters
+    ----------
+    design_info, position
+        As ``make_spline_predict_matrix``.
+
+    Returns
+    -------
+    predict_matrix : np.ndarray, shape (n_position_bins, n_spline_basis)
+        Basis evaluated at ``position``; rows with a NaN position are NaN.
+    """
     if isinstance(design_info, EigenmodeBasis):
-        return jnp.asarray(design_info.design_matrix(position))
+        return np.asarray(design_info.design_matrix(position))
     if isinstance(design_info, TensorSplineBasis):
-        full = make_spline_predict_matrix(design_info.design_info, position)
+        full = host_spline_predict_matrix(design_info.design_info, position)
         if design_info.columns is None:
             return full
-        return full[:, jnp.asarray(design_info.columns)]
+        return full[:, np.asarray(design_info.columns)]
     if isinstance(design_info, TrackGraphBasis):
         # Choose each position's edge before any float32 conversion: with no
         # gap, an edge's end and the next edge's start share a linear position,
@@ -1309,10 +1331,11 @@ def make_spline_predict_matrix(
         is_nan = np.isnan(linear)
         design_matrix = design_info.design_matrix(np.where(is_nan, 0.0, linear))
         design_matrix[is_nan] = np.nan
-        return jnp.asarray(design_matrix)
-    position = jnp.asarray(position)
-    is_nan = jnp.any(jnp.isnan(position), axis=1)
-    position = jnp.where(is_nan[:, jnp.newaxis], 0.0, position)
+        return design_matrix
+    position = np.asarray(position)
+    position = position.astype(jax.dtypes.canonicalize_dtype(position.dtype))
+    is_nan = np.any(np.isnan(position), axis=1)
+    position = np.where(is_nan[:, np.newaxis], 0.0, position)
 
     predict_data = {}
     for ind in range(position.shape[1]):
@@ -1322,7 +1345,7 @@ def make_spline_predict_matrix(
     design_matrix = build_design_matrices([design_info], data)[0]
     design_matrix[is_nan] = np.nan
 
-    return jnp.asarray(design_matrix)
+    return np.asarray(design_matrix)
 
 
 # Prior standard deviation, in nats, of a place field's log-rate deviation

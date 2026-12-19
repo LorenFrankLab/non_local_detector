@@ -23,7 +23,7 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
     fit_mark_references,
 )
-from tests.likelihoods.conftest import assert_passes_score_as_one
+from tests.likelihoods.conftest import assert_passes_score_as_one, count_compilations
 from tests.likelihoods.test_clusterless_probe_mixture import (
     _make_dense_probe_recording,
 )
@@ -57,12 +57,14 @@ def two_shanks():
     }
 
 
-_FITS: dict[tuple[str, float | None], dict] = {}
+_FITS: dict[tuple[str, float | None, str | None], dict] = {}
 
 
-def _encoding(recording, support: str, tail_df: float | None) -> dict:
+def _encoding(
+    recording, support: str, tail_df: float | None, rate_map_basis: str | None = None
+) -> dict:
     """A fit with local (8-channel) or full supports, cached across tests."""
-    key = (support, tail_df)
+    key = (support, tail_df, rate_map_basis)
     if key not in _FITS:
         _FITS[key] = fit_clusterless_probe_mixture_encoding_model(
             recording["position_time"],
@@ -79,6 +81,7 @@ def _encoding(recording, support: str, tail_df: float | None) -> dict:
             n_em_iterations=2,
             em_validation_blocks=0,
             spike_block_size=64,
+            rate_map_basis=rate_map_basis,
             disable_progress_bar=True,
         )
         mixtures = _FITS[key]["mark_mixtures"]
@@ -242,6 +245,40 @@ def test_shanks_of_different_channel_counts_share_one_compiled_pass(two_shanks):
                 row_slice=rows,
             )
     assert [kernel._cache_size() for kernel in kernels] == [1, 1]
+
+
+@pytest.mark.parametrize("rate_map_basis", ["spline", "eigenmodes"])
+def test_local_predictions_of_new_spike_counts_compile_nothing(
+    two_shanks, rate_map_basis
+):
+    """The rate-map basis at each decoding spike is evaluated on the host, so
+    local predictions whose shanks have new spike counts, in blocks of the
+    same shape, compile nothing, eager operations included."""
+    recording = two_shanks
+    encoding = _encoding(recording, "local", None, rate_map_basis)
+    spike_times, features, edges = _decoding_spikes(recording)
+    reference = fit_mark_references(
+        recording["spike_waveform_features"], kernel_scale=1.0
+    )
+
+    def predict(n_dropped: int) -> np.ndarray:
+        # The second shank's last spikes dropped.
+        stop = len(spike_times[1]) - n_dropped
+        return _predict(
+            recording,
+            encoding,
+            [spike_times[0], spike_times[1][:stop]],
+            [features[0], features[1][:stop]],
+            edges,
+            reference,
+            is_local=True,
+        )
+
+    predict(0)
+    with count_compilations() as compiled:
+        for n_dropped in (1, 2, 3):
+            assert np.all(np.isfinite(predict(n_dropped)))
+    assert compiled == []
 
 
 @pytest.mark.parametrize("is_local", [False, True])
