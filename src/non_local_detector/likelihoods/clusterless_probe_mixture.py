@@ -187,11 +187,11 @@ _E_STEP_BLOCK = 4096
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
 _POSITION_FREE_BLOCK = 8192
-# Chunks of each E-step block's spikes whose float64 scatter products on
-# local supports are taken separately and summed (``_support_block_moments``):
-# on an A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster than
-# one product over the block (supports of 8-32 of 32-128 channels), and 4 or
-# 16 no faster.
+# Most chunks of each E-step block's spikes whose float64 scatter products on
+# local supports are taken separately and summed (``_scatter_splits``): on an
+# A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster than one
+# product over the block (supports of 8-32 of 32-128 channels), and 4 or 16
+# no faster.
 _SCATTER_SPLITS = 8
 # Target float64 elements in the (block, n_channel_pairs) outer-product block
 # of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
@@ -2689,6 +2689,26 @@ def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
     return 2 * (n_channels + 1) <= 3 * n_components
 
 
+def _scatter_splits(block: int, c_loc: int) -> int:
+    """Chunks of an E-step block's spikes whose two-pass scatter products are summed after.
+
+    ``_support_block_moments`` holds each chunk's product, ``(splits, K,
+    c_loc, c_loc)`` floats for ``K`` components on supports of ``c_loc``
+    slots, beside the block's deviations from the components' means,
+    ``(block, K, c_loc)``. It takes the largest power of two up to
+    ``_SCATTER_SPLITS`` whose products fit in the deviations' size,
+    ``splits * c_loc <= block``, or 1: long blocks keep the 8 chunks that
+    keep an accelerator busy, and short blocks of wide supports, where the
+    products would be most of the memory (XLA's temporary memory for the
+    whole ``_electrode_e_step`` on a CPU at 64 components: 1,152 MiB with 8
+    chunks against 225 MiB with 1 for 128 spikes of 512 channels), take
+    fewer. ``block`` is a power of two, so every chunk has as many spikes.
+    The shapes are static: this adds no compile key.
+    """
+    splits = min(_SCATTER_SPLITS, max(block // c_loc, 1))
+    return 1 << (splits.bit_length() - 1)
+
+
 def _support_block_moments(
     marks: jax.Array,
     gamma_at: Any,
@@ -2724,7 +2744,7 @@ def _support_block_moments(
     channel pair of every spike, and wider full-support electrodes more
     memory, so their scatter is taken in two passes, about each component's
     own mean on its support (no cancellation), with each block's spikes
-    split into ``_SCATTER_SPLITS`` chunks whose products are summed after.
+    split into chunks whose products are summed after (``_scatter_splits``).
 
     Parameters
     ----------
@@ -2810,7 +2830,7 @@ def _support_block_moments(
         jnp.take_along_axis(first, support_indices, axis=1)
         / jnp.maximum(mass, tiny)[:, None]
     )
-    splits = min(_SCATTER_SPLITS, block)
+    splits = _scatter_splits(block, c_loc)
 
     def second_pass(b: jax.Array, scatter: jax.Array) -> jax.Array:
         # Deviations from each component's own mean: no cancellation.

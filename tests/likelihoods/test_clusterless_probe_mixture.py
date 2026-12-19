@@ -2928,6 +2928,63 @@ def test_wide_full_support_scatter_takes_two_passes(monkeypatch):
     np.testing.assert_allclose(two_pass, one_pass, **tolerance(True))
 
 
+def test_two_pass_scatter_splits_short_blocks_of_wide_supports_less(monkeypatch):
+    """Two-pass scatter products are split over at most 8 chunks of a
+    block's spikes, but only as far as the chunks' products, ``(splits, K,
+    c_loc, c_loc)``, fit in the block's deviations, ``(block, K, c_loc)``:
+    blocks of 4,096 spikes keep 8 chunks on supports of 32 to 384 slots,
+    and blocks of 128 spikes of 512 slots, 512 of 384 or 1,024 of 384 take
+    1, 1 and 2. Blocks of 8 to 64 spikes of a 6-channel full-support
+    electrode with 2 components (1, 2, 4 and 8 chunks) give the two-pass
+    reference's scatter to float64 rounding."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    assert [
+        cpm._scatter_splits(block, c_loc)
+        for block, c_loc in [
+            (4096, 32),
+            (4096, 384),
+            (128, 512),
+            (512, 384),
+            (1024, 384),
+        ]
+    ] == [8, 8, 1, 1, 2]
+
+    rng = np.random.default_rng(6)
+    n_ch, n_comp = 6, 2
+    support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
+    mixture = _scatter_test_mixture(
+        support_indices, np.ones((n_comp, n_ch), dtype=bool)
+    )
+    centers = rng.normal(300.0, 20.0, (n_comp, n_ch))
+    marks, left_share, right_share, resp_left, resp_right, gamma = _scatter_inputs(
+        rng, 100, centers, 3.0, n_comp
+    )
+    first_ref, scatter_ref, _, _ = _two_pass_reference(marks, gamma, mixture, n_ch)
+    splits = cpm._scatter_splits
+    taken = []
+
+    def recording_splits(block, c_loc):
+        taken.append(splits(block, c_loc))
+        return taken[-1]
+
+    monkeypatch.setattr(cpm, "_scatter_splits", recording_splits)
+    for block in (8, 16, 32, 64):
+        _, first, scatter = _support_sums_from_responsibilities(
+            marks,
+            left_share,
+            right_share,
+            resp_left,
+            resp_right,
+            mixture,
+            n_components=n_comp,
+            block=block,
+        )
+        np.testing.assert_allclose(first, first_ref, **tolerance(True))
+        np.testing.assert_allclose(scatter, scatter_ref, **tolerance(True))
+    assert taken == [1, 2, 4, 8]
+
+
 def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     """The full-support one-pass scatter cancels digits for a component far
     from the spikes' weighted mean ``p`` relative to its own spread: each
