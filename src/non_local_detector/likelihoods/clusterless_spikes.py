@@ -17,6 +17,7 @@ from tqdm.autonotebook import tqdm
 from non_local_detector.likelihoods.common import (
     DecodeRows,
     SpikeSelection,
+    common_mark_dtype,
     select_decode_marks,
     select_spikes_in_rows,
     spike_row_ids,
@@ -44,7 +45,8 @@ class ElectrodeSpikes:
     selection : SpikeSelection
         The spikes' rows, from ``select_spikes_in_rows``.
     marks : np.ndarray, shape (n_spikes, n_features)
-        Their waveform features, checked finite, on the host.
+        Their waveform features, checked finite, on the host, in every
+        electrode's common dtype (``common_mark_dtype``).
     log_background : np.ndarray, shape (n_spikes,)
         Their log background intensity, ``log_background_floor + log q(mark)``.
     """
@@ -100,7 +102,9 @@ def electrode_spikes_in_rows(
 
     For each electrode in order: select its spikes in ``rows``, select and
     check their marks, skip the electrode if it has no spikes there and form
-    the background intensity.
+    the background intensity. The marks are given in every electrode's
+    common dtype, so blocks of any electrodes' spikes hold them in one dtype
+    and a spike scores the same whichever electrodes fire with it.
 
     Parameters
     ----------
@@ -124,6 +128,7 @@ def electrode_spikes_in_rows(
     spikes : ElectrodeSpikes
         One electrode's spikes, for each electrode with spikes in the rows.
     """
+    dtype = common_mark_dtype(spike_waveform_features)
     for electrode, (times, features, reference) in enumerate(
         tqdm(
             zip(spike_times, spike_waveform_features, mark_reference, strict=True),
@@ -149,7 +154,7 @@ def electrode_spikes_in_rows(
             electrode,
             times,
             selection,
-            marks,
+            marks.astype(dtype, copy=False),
             background_log_intensity(reference, marks, log_background_floor),
         )
 

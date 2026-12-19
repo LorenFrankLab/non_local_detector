@@ -51,7 +51,7 @@ from non_local_detector.likelihoods.common import (
     SpikeBlocks,
     SpikeTimeOrder,
     as_arrays,
-    blocked_mark_dtype,
+    common_mark_dtype,
     deterministic_row_add,
     environment_grid_fingerprint,
     fold_spike_blocks,
@@ -552,7 +552,7 @@ def _local_terms_dtype(
     position_dtype : dtype
         The spike positions' dtype.
     mark_dtype : dtype
-        The blocked marks' dtype (``blocked_mark_dtype``).
+        The marks' dtype (``common_mark_dtype``).
     occupancy_model : GaussianMixtureModel
         The occupancy GMM.
     joint_models : sequence of GaussianMixtureModel or None
@@ -1676,7 +1676,6 @@ def predict_clusterless_gmm_log_likelihood(
                 spike_block_size,
                 # The stacked joint GMMs' mark features, past the position's.
                 width=joint.means.shape[-1] - interior_place_bin_centers.shape[1],
-                mark_dtype=blocked_mark_dtype(spike_waveform_features),
             ):
                 log_likelihood = _add_gmm_intensities(
                     log_likelihood,
@@ -1831,7 +1830,7 @@ def compute_local_log_likelihood(
         _gmm_logp(occupancy_model, interp_pos), threshold
     )  # (n_rows,)
 
-    mark_dtype = blocked_mark_dtype(spike_waveform_features)
+    mark_dtype = common_mark_dtype(spike_waveform_features)
     summed_expected_counts = jnp.zeros((n_rows,), dtype=working_dtype)
     for gpi_gmm, mean_rate in zip(gpi_models, mean_rates, strict=True):
         if gpi_gmm is not None:
@@ -1872,7 +1871,6 @@ def compute_local_log_likelihood(
             LOCAL_SPIKE_BLOCK,
             # The stacked joint GMMs' mark features, past the position's.
             width=joint.means.shape[-1] - interp_pos.shape[1],
-            mark_dtype=mark_dtype,
             per_spike=(
                 [
                     np.asarray(
@@ -2073,7 +2071,7 @@ def electrode_spike_log_intensities(
         log_intensity = jnp.zeros(
             (n_spikes,),
             dtype=_local_terms_dtype(
-                dtype, blocked_mark_dtype([marks]), occupancy, [joint], [mean_rate]
+                dtype, common_mark_dtype([marks]), occupancy, [joint], [mean_rate]
             ),
         )
         for blocks, (block_positions,) in mixture_block_passes(

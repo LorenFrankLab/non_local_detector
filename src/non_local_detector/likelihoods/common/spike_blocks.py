@@ -21,7 +21,7 @@ from non_local_detector.likelihoods.common.padding import padded_block_count
 from non_local_detector.likelihoods.common.reductions import (
     deterministic_row_accumulate,
 )
-from non_local_detector.likelihoods.common.validation import host_floating
+from non_local_detector.likelihoods.common.validation import floating_dtype
 
 # Most spikes in one pass of ``spike_block_passes``. Each pass uploads its
 # spikes' blocks and per-spike arrays (marks, positions, component log rates)
@@ -77,13 +77,14 @@ class SpikeBlocks(NamedTuple):
     first_block: jax.Array
 
 
-def blocked_mark_dtype(marks: Iterable[np.ndarray | jax.Array]) -> np.dtype:
-    """Return the floating dtype ``spike_blocks`` holds every electrode's marks in.
+def common_mark_dtype(marks: Iterable[np.ndarray | jax.Array]) -> np.dtype:
+    """Return the floating dtype that holds every electrode's marks, on the host.
 
-    Marks of different dtypes are held in their common one, integer marks
-    as floats (``host_floating``), canonicalized. A caller that passes the
-    dtype of every electrode's marks, not only those of the spikes it
-    blocks, scores each spike the same whichever electrodes fire with it.
+    Their common dtype, with integer marks as floats (``floating_dtype``).
+    Only each array's dtype is read, so ``jax.Array`` marks compile nothing.
+    It is not canonicalized: float64 marks keep their digits for host
+    computations (a probe mixture whitens them), and ``spike_blocks`` holds
+    the marks in its canonical form. Without electrodes it is float64.
 
     Parameters
     ----------
@@ -94,7 +95,8 @@ def blocked_mark_dtype(marks: Iterable[np.ndarray | jax.Array]) -> np.dtype:
     -------
     dtype : np.dtype
     """
-    return np.result_type(*(host_floating(m[:0]) for m in marks))
+    dtypes = [floating_dtype(m.dtype) for m in marks]
+    return np.result_type(*dtypes) if dtypes else np.dtype(np.float64)
 
 
 def shared_block_rows(
@@ -163,15 +165,14 @@ def spike_blocks(
     pad_with_last: bool,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
     n_padded: int | None = None,
-    mark_dtype: DTypeLike | None = None,
 ) -> tuple[SpikeBlocks, tuple[jax.Array, ...]]:
     """Cut every electrode's spikes into blocks of ``block_rows``, on the host.
 
     The blocks and the per-spike arrays are uploaded together. The marks are
-    held in their floating dtype, canonicalized, with integer marks
-    converted on the host as ``host_floating`` converts them: an upload
-    would wrap int64 marks beyond int32. A mark beyond float32's range
-    becomes ``inf``.
+    held in their common floating dtype (``common_mark_dtype``),
+    canonicalized, with integer marks converted on the host as
+    ``host_floating`` converts them: an upload would wrap int64 marks beyond
+    int32. A mark beyond float32's range becomes ``inf``.
 
     Parameters
     ----------
@@ -196,9 +197,6 @@ def spike_blocks(
     n_padded : int, optional
         Number of blocks to pad to, at least the spikes' blocks. Default: a
         power of four (``padded_block_count``).
-    mark_dtype : dtype, optional
-        Floating dtype of the blocked marks. Default: the spikes' marks'
-        (``blocked_mark_dtype``).
 
     Returns
     -------
@@ -258,10 +256,8 @@ def spike_blocks(
             [m for _, m, _, _ in spikes],
             0,
             shape=(max(n_features) if width is None else width,),
-            dtype=(
-                blocked_mark_dtype(m for _, m, _, _ in spikes)
-                if mark_dtype is None
-                else jax.dtypes.canonicalize_dtype(mark_dtype)
+            dtype=jax.dtypes.canonicalize_dtype(
+                common_mark_dtype(m for _, m, _, _ in spikes)
             ),
         )
     # Rows pad with the dropped id n_rows, which keeps sorted rows sorted.
@@ -295,7 +291,6 @@ def spike_block_passes(
     width: int | None = None,
     pad_with_last: bool,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
-    mark_dtype: DTypeLike | None = None,
 ) -> Iterator[tuple[SpikeBlocks, tuple[jax.Array, ...]]]:
     """Every electrode's spikes in blocks (``spike_blocks``), a pass at a time.
 
@@ -307,7 +302,9 @@ def spike_block_passes(
     ``spike_blocks`` pads them, and to at least four, so calls of a few large
     blocks share one shape, but no further than the pass's block count. A
     block holds at most ``PASS_SPIKES`` rows, so no pass holds more. Each
-    pass is built on the host when the iterator reaches it.
+    pass is built on the host when the iterator reaches it. Every pass holds
+    the marks in one dtype when every electrode's marks have it, as
+    ``electrode_spikes_in_rows`` gives them.
 
     Parameters
     ----------
@@ -316,9 +313,6 @@ def spike_block_passes(
     block_rows : int
         Spikes per block, at most ``PASS_SPIKES``: fewer blocks of more
         spikes are cut to it.
-    mark_dtype : dtype, optional
-        As ``spike_blocks``; by default the marks' of every pass's spikes
-        together, so every pass holds them in one dtype.
 
     Yields
     ------
@@ -329,8 +323,6 @@ def spike_block_passes(
     def rows_of(index: int, start: int, stop: int) -> list[np.ndarray]:
         return [values[index][start:stop] for values in per_spike]
 
-    if mark_dtype is None:
-        mark_dtype = blocked_mark_dtype(marks for _, marks, _, _ in spikes)
     block_rows = min(block_rows, PASS_SPIKES)
     n_spikes = [len(marks) for _, marks, _, _ in spikes]
     n_blocks = [-(-n // block_rows) for n in n_spikes]
@@ -355,11 +347,7 @@ def spike_block_passes(
             )
             start += take
             room -= take
-    n_padded = (
-        pass_blocks
-        if len(pieces) > 1
-        else min(padded_block_count(max(sum(n_blocks), 4)), pass_blocks)
-    )
+    n_padded = min(padded_block_count(max(sum(n_blocks), 4)), pass_blocks)
 
     def spikes_of(
         index: int, start: int, stop: int
@@ -383,7 +371,6 @@ def spike_block_passes(
             pad_with_last=pad_with_last,
             per_spike=[[rows[k] for rows in arrays] for k in range(len(per_spike))],
             n_padded=n_padded,
-            mark_dtype=mark_dtype,
         )
 
 
@@ -395,7 +382,6 @@ def mixture_block_passes(
     *,
     width: int | None = None,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
-    mark_dtype: DTypeLike | None = None,
 ) -> Iterator[tuple[SpikeBlocks, tuple[jax.Array, ...]]]:
     """Cut a mixture likelihood's spikes into blocks of at most ``block_size``, a pass at a time.
 
@@ -419,8 +405,6 @@ def mixture_block_passes(
         ``spike_blocks``).
     per_spike : sequence of sequences of np.ndarray
         Further per-spike arrays (see ``spike_blocks``).
-    mark_dtype : dtype, optional
-        Floating dtype of the blocked marks (see ``spike_block_passes``).
 
     Yields
     ------
@@ -441,7 +425,6 @@ def mixture_block_passes(
         width=width,
         pad_with_last=False,
         per_spike=per_spike,
-        mark_dtype=mark_dtype,
     )
 
 

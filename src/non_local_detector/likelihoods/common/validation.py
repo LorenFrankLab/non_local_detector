@@ -7,7 +7,7 @@ from typing import Any, Literal, overload
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
@@ -274,9 +274,27 @@ def host_floating(x: ArrayLike) -> np.ndarray:
         If ``x`` is a NumPy masked array (see ``as_array``).
     """
     x = np.asarray(as_array(x))
-    is_integer = np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_
-    dtype = np.float64 if is_integer else x.dtype
-    return x.astype(jax.dtypes.canonicalize_dtype(dtype), copy=False)
+    return x.astype(jax.dtypes.canonicalize_dtype(floating_dtype(x.dtype)), copy=False)
+
+
+def floating_dtype(dtype: DTypeLike) -> np.dtype:
+    """Return ``dtype`` as ``host_floating`` converts it, before canonicalizing.
+
+    Integers and booleans become float64; floating dtypes are kept.
+
+    Parameters
+    ----------
+    dtype : dtype
+        An array's dtype.
+
+    Returns
+    -------
+    dtype : np.dtype
+    """
+    dtype = np.dtype(dtype)
+    if np.issubdtype(dtype, np.integer) or dtype == np.bool_:
+        return np.dtype(np.float64)
+    return dtype
 
 
 def as_arrays(arrays: Sequence[ArrayLike]) -> list[np.ndarray | jax.Array]:
