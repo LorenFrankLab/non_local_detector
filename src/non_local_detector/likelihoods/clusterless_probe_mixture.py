@@ -178,10 +178,12 @@ _E_STEP_BLOCK = 4096
 # E-step blocks a pass's loops run at once (``_filled_chunk_loop``): more
 # take more device memory and compile time.
 _E_STEP_CHUNK = 16
-# Most E-step blocks of a pass of whole electrodes (``_EStepPass``) beyond
-# its largest electrode's: bounds the float64 (n_blocks, block, n_components)
-# responsibilities a training E-step call keeps, 256 MiB with 64 components,
-# as one electrode of 128 blocks did when each electrode was its own call.
+# Most E-step blocks of a pass of electrodes (``_EStepPass``), and of the
+# electrodes that share their batch's block count: bounds the float64
+# (n_blocks, block, n_components) responsibilities a training E-step call
+# keeps, 256 MiB with 64 components. An electrode with more blocks has a
+# pass, or a call, of its own, padded to a power of two
+# (``_e_step_shapes``).
 _E_STEP_PASS_BLOCKS = 128
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
@@ -4180,33 +4182,127 @@ class _EStepPass(NamedTuple):
     positions: tuple[int, ...]  # the pass's electrodes' positions in the batch
 
 
-def _pack_passes(n_blocks: Sequence[int], capacity: int) -> list[tuple[int, ...]]:
-    """Group consecutive electrodes into passes of at most ``capacity`` blocks.
+def _pack_passes(
+    n_blocks: Sequence[int], capacity: int
+) -> list[tuple[tuple[int, ...], int]]:
+    """Group consecutive electrodes into passes of ``capacity`` blocks.
+
+    An electrode with more blocks than ``capacity`` has a pass of its own,
+    of its block count rounded up to a power of two, so no electrode is
+    padded to another's size.
 
     Parameters
     ----------
     n_blocks : sequence of int
-        E-step blocks of each electrode, each at most ``capacity``.
+        E-step blocks of each electrode.
     capacity : int
         Blocks per pass.
 
     Returns
     -------
-    passes : list of tuple of int
-        The electrodes' positions in each pass, in order.
+    passes : list of tuple
+        The electrodes' positions in each pass, in order, and the pass's
+        block count.
     """
-    passes: list[tuple[int, ...]] = []
+    passes: list[tuple[tuple[int, ...], int]] = []
     current: list[int] = []
     filled = 0
     for position, count in enumerate(n_blocks):
+        if count > capacity:
+            passes.append(((position,), padded_repair_count(count)))
+            continue
         if current and filled + count > capacity:
-            passes.append(tuple(current))
+            passes.append((tuple(current), capacity))
             current, filled = [], 0
         current.append(position)
         filled += count
     if current:
-        passes.append(tuple(current))
+        passes.append((tuple(current), capacity))
     return passes
+
+
+class _EStepShape(NamedTuple):
+    """The training E-step's shapes for one batch signature, shared by the runs.
+
+    Electrodes of other signatures compile apart anyway, so each signature
+    has its own (``_e_step_shapes``).
+    """
+
+    # Spikes per block of the passes (``_EStepPass``)
+    block: int
+    # Blocks per pass of the electrodes of at most _E_STEP_PASS_BLOCKS blocks
+    pass_blocks: int
+    # Host statistics: _E_STEP_BLOCK blocks of each call of an electrode of
+    # more than one and at most _E_STEP_PASS_BLOCKS of them
+    training_blocks: int
+
+
+def _e_step_shapes(
+    runs_initial: Sequence[Sequence[_InitialFit]],
+) -> dict[tuple[Any, ...], _EStepShape]:
+    """Shapes of the runs' training E-step calls, per batch signature.
+
+    Per signature (``_batch_signature``), over every run's electrodes: blocks
+    of the largest electrode's spikes up to ``_E_STEP_BLOCK``; passes of the
+    largest electrode's blocks or more, up to ``_E_STEP_PASS_BLOCKS`` where a
+    run's electrodes fill more, rounded up to a power of two; and, with the
+    statistics on the host, ``_E_STEP_BLOCK`` blocks per call, the largest
+    electrode's rounded up to a power of two. Electrodes with more than
+    ``_E_STEP_PASS_BLOCKS`` blocks count for none of these: each takes its
+    own block count rounded up to a power of two (``_pack_passes``,
+    ``_EMRun._training_blocks``), so the calls of one size share one
+    compiled call and no electrode is padded past twice its own blocks or
+    the cap.
+
+    Parameters
+    ----------
+    runs_initial : sequence of sequence of _InitialFit
+        Each run's electrodes' initial fits.
+
+    Returns
+    -------
+    shapes : dict
+        The shapes of each batch signature present.
+    """
+    spikes: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
+    for run, fits in enumerate(runs_initial):
+        for fit in fits:
+            spikes.setdefault(_batch_signature(fit.mixture), []).append(
+                (run, len(fit.marks_whitened))
+            )
+    shapes = {}
+    for signature, entries in spikes.items():
+        block = min(_E_STEP_BLOCK, padded_repair_count(max(n for _, n in entries)))
+        run_blocks: dict[int, int] = {}
+        for run, n in entries:
+            n_blocks = -(-n // block)
+            if n_blocks <= _E_STEP_PASS_BLOCKS:
+                run_blocks[run] = run_blocks.get(run, 0) + n_blocks
+        largest = max(
+            (
+                -(-n // block)
+                for _, n in entries
+                if -(-n // block) <= _E_STEP_PASS_BLOCKS
+            ),
+            default=1,
+        )
+        host_blocks = [-(-n // _E_STEP_BLOCK) for _, n in entries]
+        shapes[signature] = _EStepShape(
+            block=block,
+            pass_blocks=padded_repair_count(
+                max(
+                    largest,
+                    min(_E_STEP_PASS_BLOCKS, max(run_blocks.values(), default=1)),
+                )
+            ),
+            training_blocks=padded_repair_count(
+                max(
+                    (n for n in host_blocks if n <= _E_STEP_PASS_BLOCKS),
+                    default=1,
+                )
+            ),
+        )
+    return shapes
 
 
 class _ElectrodeStatistics(NamedTuple):
@@ -4294,8 +4390,9 @@ class _ElectrodeBatch(NamedTuple):
     """A run's electrodes whose mixtures share one padded shape (``_batch_signature``).
 
     On an accelerator the training E-step runs one call per pass of whole
-    electrodes (``_EStepPass``), each pass at most the runs'
-    ``pass_blocks`` blocks, so each call's scratch is bounded; otherwise one
+    electrodes (``_EStepPass``), each pass of the signature's
+    ``pass_blocks`` blocks or of one larger electrode
+    (``_e_step_shapes``), so each call's scratch is bounded; otherwise one
     call per electrode on its own spikes (``_electrode_e_step``). The
     validation E-step runs one call over all of them.
     """
@@ -4555,12 +4652,9 @@ class _EMRun:
         # them with their initial fits, which ``start`` consumes.
         self.collected = collected
         self.initial: list[_InitialFit] = []
-        # Shared by the runs (``_fit_initial_mixtures``): the E-step blocks of
-        # each electrode whose spikes fill more than one, and the rows per
-        # block and blocks per pass of the passes (``_EStepPass``).
-        self.training_blocks: int
-        self.training_block: int
-        self.pass_blocks: int
+        # Shared by the runs (``_fit_initial_mixtures``): the training
+        # E-step's shapes per batch signature.
+        self.e_step_shapes: dict[tuple[Any, ...], _EStepShape]
         self._init_kwargs = init_kwargs
         self._support = support
         self._support_position = support_position
@@ -4796,6 +4890,7 @@ class _EMRun:
                         [electrodes[i] for i in fit_indices],
                         [initial[i] for i in fit_indices],
                         widest[signature],
+                        self.e_step_shapes[signature],
                     )
                     for signature, fit_indices in groups.items()
                 ]
@@ -4849,12 +4944,15 @@ class _EMRun:
         electrodes: list[tuple[np.ndarray, ...]],
         initial: list[_InitialFit],
         n_channels: int,
+        shape: _EStepShape,
     ) -> tuple[_EStepPass, ...]:
         """Upload one batch's training spikes in passes of whole electrodes.
 
-        Call inside ``_float64_context()``. Every pass has the runs'
-        ``training_block`` rows per block and ``pass_blocks`` blocks, so the
-        training E-steps of every pass of the runs share one compiled call.
+        Call inside ``_float64_context()``. Every pass has the signature's
+        ``block`` rows per block and ``pass_blocks`` blocks, or holds one
+        larger electrode in its own block count rounded up to a power of
+        two (``_pack_passes``), so the training E-steps of the runs' passes
+        of one size share one compiled call.
 
         Parameters
         ----------
@@ -4864,15 +4962,17 @@ class _EMRun:
             The batch's electrodes' initial fits.
         n_channels : int
             Channels of the batch.
+        shape : _EStepShape
+            The batch signature's shapes.
 
         Returns
         -------
         passes : tuple of _EStepPass
         """
-        block = self.training_block
+        block = shape.block
         passes = []
-        for positions in _pack_passes(
-            [-(-len(values[0]) // block) for values in electrodes], self.pass_blocks
+        for positions, n_blocks in _pack_passes(
+            [-(-len(values[0]) // block) for values in electrodes], shape.pass_blocks
         ):
             spikes, layout = _spike_batch(
                 [
@@ -4881,7 +4981,7 @@ class _EMRun:
                 ],
                 n_channels,
                 block=block,
-                n_blocks=self.pass_blocks,
+                n_blocks=n_blocks,
             )
             # The layout holds the float64 marks of the mark M-step's sums.
             counts = _count_layout(
@@ -4900,7 +5000,7 @@ class _EMRun:
                 self.prepared.sample_cells,
                 self.prepared.n_position_cells,
                 block,
-                self.pass_blocks,
+                n_blocks,
             )
             passes.append(_EStepPass(spikes, counts, layout, positions))
         return tuple(passes)
@@ -5300,19 +5400,24 @@ class _EMRun:
         )
 
     def _training_blocks(self, fit_idx: int) -> _SpikeBatch:
-        """Return an electrode's E-step spikes, in the runs' shared blocks.
+        """Return an electrode's E-step spikes, in its signature's shared blocks.
 
-        An electrode whose spikes fill more than one block gets zero blocks
-        up to the runs' ``training_blocks`` for the call, which skips them
+        An electrode whose spikes fill more than one block, and at most
+        ``_E_STEP_PASS_BLOCKS``, gets zero blocks up to its batch
+        signature's ``training_blocks`` for the call, which skips them
         (``_filled_block_loop``), so the training E-steps of every such
-        electrode share one compiled call; its spikes stay on the device in
-        its own blocks.
+        electrode of the signature share one compiled call; its spikes stay
+        on the device in its own blocks. A larger electrode keeps its own
+        block count (``_e_step_shapes``).
         """
         spikes = self._spikes[fit_idx]
         n_blocks, block = spikes.marks.shape[:2]
-        if block < _E_STEP_BLOCK or n_blocks == self.training_blocks:
+        shared = self.e_step_shapes[
+            _batch_signature(self.fitted[fit_idx])
+        ].training_blocks
+        if block < _E_STEP_BLOCK or n_blocks >= shared:
             return spikes
-        return cast(_SpikeBatch, _blocks_padded_to(spikes, self.training_blocks))
+        return cast(_SpikeBatch, _blocks_padded_to(spikes, shared))
 
     def _host_responsibilities(
         self, fit_idx: int, output: tuple[jax.Array, ...]
@@ -5587,9 +5692,7 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     and each run's would be bounded by its slowest electrode's, so pooling
     every run's electrodes overlaps the runs. Each run then holds its
     electrodes' fits (``initial``) in place of the spikes it collected, and
-    the runs' shared ``training_blocks``: the E-step blocks of the runs'
-    largest electrode, rounded up to a power of two; and their passes'
-    shared ``training_block`` and ``pass_blocks`` (``_EMRun._batch_passes``).
+    the runs' shared training E-step shapes (``_e_step_shapes``).
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
     initial = _map_in_threads(
@@ -5597,28 +5700,16 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         [run for run, _ in tasks],
         [entry for _, entry in tasks],
     )
-    largest = max((len(fit.marks_whitened) for fit in initial), default=0)
-    # The passes' rows per block and blocks: the largest electrode's blocks,
-    # or more, up to _E_STEP_PASS_BLOCKS, where a run's electrodes fill
-    # more, rounded up to a power of two.
-    block = min(_E_STEP_BLOCK, padded_repair_count(largest))
-    n_blocks = [-(-len(fit.marks_whitened) // block) for fit in initial]
-    first = 0
-    run_blocks = []
-    for run in runs:
-        run_blocks.append(sum(n_blocks[first : first + len(run.collected)]))
-        first += len(run.collected)
-    pass_blocks = padded_repair_count(
-        max(max(n_blocks, default=1), min(_E_STEP_PASS_BLOCKS, max(run_blocks)))
-    )
+    runs_initial = []
     first = 0
     for run in runs:
-        run.initial = initial[first : first + len(run.collected)]
+        runs_initial.append(initial[first : first + len(run.collected)])
         first += len(run.collected)
+    shapes = _e_step_shapes(runs_initial)
+    for run, fits in zip(runs, runs_initial, strict=True):
+        run.initial = fits
         run.collected = []
-        run.training_blocks = padded_repair_count(-(-largest // _E_STEP_BLOCK))
-        run.training_block = block
-        run.pass_blocks = pass_blocks
+        run.e_step_shapes = shapes
 
 
 def _choose_em_iterations(
