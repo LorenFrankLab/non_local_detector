@@ -43,6 +43,7 @@ from non_local_detector.likelihoods.probe_geometry import (
     compute_local_neighborhoods,
     find_copied_contacts,
 )
+from tests.likelihoods.conftest import FLOAT32_ROUNDING
 
 # The simulated shanks here (8-32 channels) are mostly fit without measured
 # noise. The warning that asks for it is tested in TestMeasuredNoiseWarning and
@@ -3293,7 +3294,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     not read back, the host keeps no whitened marks, and after five EM
     iterations the fit is the host fit to within one float32 rounding step of
     each array's largest value and 1e-9 relative in the
-    training log likelihood. The two routes score the spikes in different
+    training log likelihood (float32 rounding on a GPU). The two routes score the spikes in different
     compiled programs, whose float32 responsibilities can differ in the last
     bit; from the same responsibilities the sums give the host M-step to
     float64 rounding (the tests above). Full-covariance components on local
@@ -3303,6 +3304,8 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     full-support batch resets it and floors at ``mark_reg_covar``) take the
     device mark M-step from the float64 sums; low-rank components, which span all channels, with or without
     measured noise, take the host M-step from them."""
+    import jax
+
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     # The reference takes the host M-step also where the spikes are on an
@@ -3340,10 +3343,14 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     # M-step's sums.
     assert len(run.batches) == 1 + mixed
     assert calls == [True] * (6 * (1 + mixed))
+    # On a GPU the batched scoring's float32 responsibilities round
+    # differently from the host's per-electrode scoring, and EM amplifies
+    # it: the bound is float32 rounding (about 8 float32 eps), like the
+    # checks below. The CPU keeps 1e-9.
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
-        rtol=1e-9,
+        **({"rtol": 1e-9} if jax.default_backend() == "cpu" else FLOAT32_ROUNDING),
     )
     for from_device, from_host in zip(
         device["mark_mixtures"], host["mark_mixtures"], strict=True
