@@ -17,15 +17,13 @@ import pytest
 from scipy.special import logsumexp
 
 from non_local_detector.likelihoods.clusterless_gmm import (
-    _add_electrode_gmm_intensities,
+    _add_gmm_intensities,
     _gmm_score,
     _gmm_score_bins_by_marks,
+    _StackedGMMs,
 )
-from non_local_detector.likelihoods.common import (
-    own_rows,
-    pad_rows,
-    padded_spike_count,
-)
+from non_local_detector.likelihoods.common import spike_blocks
+from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
 from tests.conftest import precision_mode
 from tests.likelihoods.conftest import FLOAT32_ROUNDING, tolerance
 
@@ -208,20 +206,26 @@ def test_spike_terms_do_not_depend_on_the_spike_block(covariance_type):
     log_background = rng.normal(-1000, 5, n_spikes).astype(np.float32)
     log_occupancy = jnp.asarray(rng.normal(-5, 1, len(bins)).astype(np.float32))
 
-    def spike_terms(block_size):
-        n_padded = padded_spike_count(n_spikes, block_size, fine=True)
+    def spike_terms(block_rows):
+        blocks, _ = spike_blocks(
+            [(0, marks, log_background, np.arange(n_spikes))],
+            n_spikes,
+            [marks.shape[1]],
+            block_rows,
+            pad_with_last=False,
+        )
         return np.asarray(
-            _add_electrode_gmm_intensities(
+            _add_gmm_intensities(
                 jnp.zeros((n_spikes, len(bins)), jnp.float32),
-                jnp.asarray(pad_rows(marks, n_padded)),
-                jnp.asarray(own_rows(n_spikes, n_padded)),
+                blocks,
                 jnp.asarray(bins),
-                tuple(jnp.asarray(a) for a in model),
-                jnp.log(jnp.float32(5.0)),
+                _StackedGMMs(
+                    *(jnp.asarray(a)[None] for a in model),
+                    jnp.asarray([model[0].shape[1]], jnp.float32),
+                ),
+                jnp.log(jnp.asarray([5.0], jnp.float32)),
                 log_occupancy,
-                jnp.asarray(pad_rows(log_background, n_padded)),
                 covariance_type=covariance_type,
-                block_size=min(block_size, n_padded),
                 indices_are_sorted=True,
             )
         )
@@ -231,10 +235,78 @@ def test_spike_terms_do_not_depend_on_the_spike_block(covariance_type):
     assert np.all(one_block > log_background[:, None] + 100)
     # Each block size and count is its own compiled program, so the last bits
     # can differ; a spike that read another spike's row would be off by nats.
-    for block_size in (16, 7, 1):
+    for block_rows in (16, 7, 1):
         np.testing.assert_allclose(
-            spike_terms(block_size),
+            spike_terms(block_rows),
             one_block,
             **FLOAT32_ROUNDING,
-            err_msg=f"block_size={block_size}",
+            err_msg=f"block_rows={block_rows}",
+        )
+
+
+def _padded(model, covariance_type, n_features, n_components):
+    """``model`` with ``n_features`` zero-mean, unit-precision features and
+    ``n_components`` zero-weight copies of its first component appended."""
+    means, factors, weights = (np.asarray(a) for a in model)
+    width = means.shape[1] + n_features
+    if covariance_type in ("full", "tied"):
+        padded = np.broadcast_to(
+            np.eye(width, dtype=factors.dtype), (*factors.shape[:-2], width, width)
+        ).copy()
+        padded[..., : width - n_features, : width - n_features] = factors
+        factors = padded
+    elif covariance_type == "diag":
+        factors = np.pad(factors, ((0, 0), (0, n_features)), constant_values=1)
+    if covariance_type != "tied":
+        factors = np.concatenate([factors, np.repeat(factors[:1], n_components, 0)])
+    means = np.pad(means, ((0, 0), (0, n_features)))
+    means = np.concatenate([means, np.repeat(means[:1], n_components, 0)])
+    return means, factors, np.pad(weights, (0, n_components))
+
+
+@pytest.mark.parametrize("x64", [False, True], ids=["float32", "float64"])
+@pytest.mark.parametrize("covariance_type", COVARIANCE_TYPES)
+def test_padded_features_and_components_change_no_density(covariance_type, x64):
+    """Zero-padded marks under padded features and zero-weight components score
+    as the unpadded mixture: the normalizer and log-determinant count only the
+    mixture's own dimensions."""
+    dtype = np.float64 if x64 else np.float32
+    bins, marks, model = _inputs("1d_4_marks_64_components", covariance_type, dtype)
+    n_dims = model[0].shape[1]
+    padded = _padded(model, covariance_type, 3, 5)
+    padded_marks = np.pad(marks, ((0, 0), (0, 3)))
+    points = np.concatenate([np.repeat(bins[:1], len(marks), 0), marks], axis=1)
+    padded_points = np.pad(points, ((0, 0), (0, 3)))
+    with precision_mode(x64):
+        own = tuple(jnp.asarray(a) for a in model)
+        padded = tuple(jnp.asarray(a) for a in padded)
+        n_dims = jnp.asarray(n_dims, dtype)
+        np.testing.assert_allclose(
+            _gmm_score_bins_by_marks(
+                jnp.asarray(bins),
+                jnp.asarray(padded_marks),
+                padded,
+                covariance_type,
+                n_dims,
+            ),
+            _gmm_score_bins_by_marks(
+                jnp.asarray(bins), jnp.asarray(marks), own, covariance_type
+            ),
+            **tolerance(x64, FLOAT32_ROUNDING),
+        )
+        means, precisions_chol, weights = padded
+        np.testing.assert_allclose(
+            logsumexp(
+                estimate_log_gaussian_prob(
+                    jnp.asarray(padded_points),
+                    means,
+                    precisions_chol,
+                    covariance_type,
+                    n_dims,
+                )
+                + jnp.log(weights),
+                axis=1,
+            ),
+            _gmm_score(jnp.asarray(points), own, covariance_type),
+            **tolerance(x64, FLOAT32_ROUNDING),
         )
