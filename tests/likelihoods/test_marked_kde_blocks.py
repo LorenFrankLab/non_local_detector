@@ -3,15 +3,13 @@
 import numpy as np
 import pytest
 
+from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
 )
-from tests.likelihoods.conftest import (
-    FLOAT32_ROUNDING,
-    realistic_log_background,
-)
+from tests.likelihoods.conftest import realistic_log_background
 
 OCCUPANCY = np.array([0.2, 0.0, 0.7, 0.5])
 

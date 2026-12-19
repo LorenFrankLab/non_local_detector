@@ -25,12 +25,8 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
 )
 from non_local_detector.time_edges import decode_bin_centers
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import (
-    log_duration_per_spike,
-    tolerance,
-    training_mark_references,
-)
+from tests.conftest import precision_mode, tolerance
+from tests.likelihoods.conftest import log_duration_per_spike, training_mark_references
 
 # float32 bound for the padded kernels against the per-electrode formulation.
 PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}

@@ -26,8 +26,7 @@ from non_local_detector.likelihoods.common import (
     pad_rows,
     padded_spike_count,
 )
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import FLOAT32_ROUNDING, tolerance
+from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
 
 # float32 rounding of the whitened residuals, as in the per-electrode bound of
 # the padded-kernel tests.

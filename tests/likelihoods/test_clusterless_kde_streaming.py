@@ -7,12 +7,8 @@ import pytest
 
 from non_local_detector import NonLocalClusterlessDetector
 from non_local_detector.likelihoods import clusterless_kde
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import (
-    FLOAT32_ROUNDING,
-    tolerance,
-    training_mark_references,
-)
+from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
+from tests.likelihoods.conftest import training_mark_references
 
 WAVEFORM_STD = 0.7
 TILING_DEFAULTS = {"enc_tile_size": None, "pos_tile_size": None, "use_streaming": False}

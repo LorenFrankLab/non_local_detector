@@ -25,11 +25,8 @@ from non_local_detector.likelihoods.clusterless_kde import (
     mark_reference_scale,
     predict_clusterless_kde_log_likelihood,
 )
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import (
-    FLOAT32_ROUNDING,
-    training_mark_references,
-)
+from tests.conftest import FLOAT32_ROUNDING, precision_mode
+from tests.likelihoods.conftest import training_mark_references
 
 
 def _mark_reference(encoding, t_pos, spike_times, feats, weights=None):
