@@ -3,6 +3,7 @@ import numpy as np
 
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common import get_position_at_time
+from tests.conftest import FLOAT64_ROUNDING
 
 
 def make_multi_edge_line_graph():
@@ -45,4 +46,4 @@ def test_linear_position_adds_edge_spacing_after_the_first_edge():
     lin = get_position_at_time(t, pos, spikes, env)
 
     expected = spikes + edge_spacing * (spikes > 5.0)
-    np.testing.assert_allclose(lin.squeeze(), expected, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(lin.squeeze(), expected, **FLOAT64_ROUNDING)
