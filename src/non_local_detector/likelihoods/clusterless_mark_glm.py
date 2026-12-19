@@ -323,7 +323,9 @@ def _variational_m_step(
     covariance, which may be singular.
 
     ``n_features``, shape (), is the number of leading mark features; the
-    others are padding (see ``_fit_variational_mixture``).
+    others are padding (see ``_fit_variational_mixture``). Their block of
+    every Wishart scale is set to the identity, so their precision factors'
+    diagonal is 1 and adds nothing to the log determinants.
     """
     n_padded = marks.shape[1]
     rows, cols = np.triu_indices(n_padded)
@@ -352,7 +354,14 @@ def _variational_m_step(
         + (nk / mean_precision)[:, None, None] * outer_means
     ) / degrees_of_freedom[:, None, None]
     identity = jnp.broadcast_to(jnp.eye(n_padded, dtype=marks.dtype), wishart.shape)
-    cholesky = jnp.linalg.cholesky(jnp.where(fitted[:, None, None], wishart, identity))
+    is_feature = jnp.arange(n_padded) < n_features
+    cholesky = jnp.linalg.cholesky(
+        jnp.where(
+            fitted[:, None, None] & is_feature[:, None] & is_feature,
+            wishart,
+            identity,
+        )
+    )
     precisions_cholesky = jnp.swapaxes(
         jax.scipy.linalg.solve_triangular(cholesky, identity, lower=True), 1, 2
     )
@@ -368,6 +377,20 @@ def _variational_m_step(
         degrees_of_freedom=degrees_of_freedom,
         precisions_cholesky=precisions_cholesky,
     )
+
+
+def _sum_over_features(per_feature: jax.Array, n_features: jax.Array) -> jax.Array:
+    """Sum ``per_feature``, shape (n_padded, n_components), over its first ``n_features`` rows.
+
+    ``n_features``, shape (), is traced; the other rows are the padding
+    features' (see ``_fit_variational_mixture``).
+
+    Returns
+    -------
+    sums : jax.Array, shape (n_components,)
+    """
+    is_feature = jnp.arange(per_feature.shape[0]) < n_features
+    return jnp.sum(jnp.where(is_feature[:, None], per_feature, 0.0), axis=0)
 
 
 def _variational_log_resp(
@@ -393,7 +416,6 @@ def _variational_log_resp(
     """
     n_padded = marks.shape[1]
     rows, cols = np.triu_indices(n_padded)
-    is_feature = jnp.arange(n_padded) < n_features
     dimension = n_features.astype(marks.dtype)
     cholesky = mixture.precisions_cholesky
     precisions = cholesky @ jnp.swapaxes(cholesky, 1, 2)
@@ -406,23 +428,16 @@ def _variational_log_resp(
         - 2.0 * (marks @ precision_means.T)
         + jnp.einsum("ki,ki->k", mixture.means, precision_means)
     )
-    log_det = jnp.sum(
-        jnp.where(is_feature, jnp.log(jnp.diagonal(cholesky, axis1=1, axis2=2)), 0.0),
-        axis=1,
-    )
+    log_det = jnp.sum(jnp.log(jnp.diagonal(cholesky, axis1=1, axis2=2)), axis=1)
     dof = mixture.degrees_of_freedom
     log_gauss = (
         -0.5 * (dimension * np.log(2 * np.pi) + mahalanobis)
         + log_det
         - 0.5 * dimension * jnp.log(dof)
     )
-    log_lambda = dimension * np.log(2.0) + jnp.sum(
-        jnp.where(
-            is_feature[:, None],
-            jax.scipy.special.digamma(0.5 * (dof - np.arange(n_padded)[:, None])),
-            0.0,
-        ),
-        axis=0,
+    log_lambda = dimension * np.log(2.0) + _sum_over_features(
+        jax.scipy.special.digamma(0.5 * (dof - np.arange(n_padded)[:, None])),
+        n_features,
     )
     a, b = mixture.concentration_a, mixture.concentration_b
     digamma_sum = jax.scipy.special.digamma(a + b)
@@ -465,17 +480,10 @@ def _variational_lower_bound(
     features over the leading ``n_features``, shape (); the others are
     padding (see ``_fit_variational_mixture``).
     """
-    n_padded = mixture.means.shape[1]
-    is_feature = jnp.arange(n_padded) < n_features
     dimension = n_features.astype(mixture.means.dtype)
     dof = mixture.degrees_of_freedom
     log_det_precisions_chol = jnp.sum(
-        jnp.where(
-            is_feature,
-            jnp.log(jnp.diagonal(mixture.precisions_cholesky, axis1=1, axis2=2)),
-            0.0,
-        ),
-        axis=1,
+        jnp.log(jnp.diagonal(mixture.precisions_cholesky, axis1=1, axis2=2)), axis=1
     ) - 0.5 * dimension * jnp.log(dof)
 
     def sum_fitted(per_component: jax.Array) -> jax.Array:
@@ -484,13 +492,11 @@ def _variational_lower_bound(
     log_wishart = -sum_fitted(
         dof * log_det_precisions_chol
         + dof * dimension * 0.5 * np.log(2.0)
-        + jnp.sum(
-            jnp.where(
-                is_feature[:, None],
-                jax.scipy.special.gammaln(0.5 * (dof - np.arange(n_padded)[:, None])),
-                0.0,
+        + _sum_over_features(
+            jax.scipy.special.gammaln(
+                0.5 * (dof - np.arange(mixture.means.shape[1])[:, None])
             ),
-            axis=0,
+            n_features,
         )
     )
     log_norm_weight = -sum_fitted(
@@ -546,12 +552,13 @@ def _fit_variational_mixture(
     features must be zero, with an identity ``covariance_prior`` on them
     and no prior covariance with the others. Every covariance and precision
     is then block diagonal, and its padding block adds nothing to the
-    Mahalanobis distances; the terms that count the features (the
-    degrees-of-freedom prior, the expected log determinant of the
-    precisions, the Gaussian and Wishart normalizers) count the first
-    ``n_features`` only. The fitted features' parameters then change only
-    by float rounding; the padding features get zero means and a diagonal
-    precision block of their own.
+    Mahalanobis distances. The M-step sets that block of the precisions to
+    the identity, which adds nothing to their log determinants, and the
+    other terms that count the features (the degrees-of-freedom prior, the
+    digamma and log-gamma sums, the Gaussian and Wishart normalizers) count
+    the first ``n_features`` only. The fitted features' parameters then
+    change only by float rounding; the padding features get zero means and
+    identity precisions.
 
     Parameters
     ----------
