@@ -85,17 +85,6 @@ WAVEFORM_STD = 6.0
 POSITION_STD = 1.5
 
 
-@pytest.fixture(autouse=True)
-def _cpu_device():
-    """Run this module's float64-referenced checks on the CPU, as written.
-
-    Scoped to the module's tests, so other tests (and GPU validation runs)
-    keep their backend.
-    """
-    with jax.default_device(jax.devices("cpu")[0]):
-        yield
-
-
 def _decode_bin(spike_times, time_edges):
     """Decode bin owning each spike: bin i is [edges[i], edges[i + 1]) and the
     final bin also owns edges[-1]. Every spike must lie within the edges."""
