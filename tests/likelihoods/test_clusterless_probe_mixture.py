@@ -4427,7 +4427,7 @@ class TestEdgeCasesAndInvariants:
             mark_reference=ref,
             **enc,
         )
-        before = cpm._add_electrode_intensities._cache_size()
+        before = cpm._add_probe_intensities._cache_size()
         # Different windows with different spike counts (still <= 64 padded block).
         for start in (100, 200, 300, 400):
             edges = time_edges_from_centers(time[start : start + 100])
@@ -4443,7 +4443,7 @@ class TestEdgeCasesAndInvariants:
             assert np.all(np.isfinite(np.asarray(ll)))
         # At most one extra bucket size if spike count crosses a power-of-2 bucket;
         # identical padded sizes must reuse the cached executable.
-        after = cpm._add_electrode_intensities._cache_size()
+        after = cpm._add_probe_intensities._cache_size()
         assert after - before <= 2
 
     def test_local_support_unit_change_shifts_by_exact_jacobian(self):
@@ -5071,13 +5071,15 @@ class TestReviewRegressions:
         edges = time_edges_from_centers(time[:400])
 
         seen_batch_sizes: list[int] = []
-        orig_local = cpm._add_electrode_local_terms
+        seen_blocks: list[int] = []
+        orig_local = cpm._add_probe_local_terms
 
-        def _spy_local(ll, features, *args, **kwargs):
-            seen_batch_sizes.append(int(features.shape[0]))
-            return orig_local(ll, features, *args, **kwargs)
+        def _spy_local(ll, blocks, *args, **kwargs):
+            seen_batch_sizes.append(int(blocks.marks.shape[1]))
+            seen_blocks.append(int(blocks.first_block[-1]))
+            return orig_local(ll, blocks, *args, **kwargs)
 
-        monkeypatch.setattr(cpm, "_add_electrode_local_terms", _spy_local)
+        monkeypatch.setattr(cpm, "_add_probe_local_terms", _spy_local)
         for max_cand in (None, 4):
             ll_small = np.asarray(
                 predict_clusterless_probe_mixture_log_likelihood(
@@ -5096,7 +5098,7 @@ class TestReviewRegressions:
                 )
             )
             if max_cand is None:
-                assert len(seen_batch_sizes) >= 2
+                assert sum(seen_blocks) >= 2
                 assert max(seen_batch_sizes) <= 32
             ll_large = np.asarray(
                 predict_clusterless_probe_mixture_log_likelihood(

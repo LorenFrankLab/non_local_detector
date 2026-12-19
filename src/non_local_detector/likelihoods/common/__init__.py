@@ -8,6 +8,8 @@ Submodules by responsibility, each depending only on those listed before it:
 - ``padding``: padded sizes shared by electrodes and chunks.
 - ``position``: position at spike times, off-track snapping, interior bins.
 - ``reductions``: deterministic segment and row sums.
+- ``spike_blocks``: every electrode's spikes in blocks of one shape;
+  ``spike_block_passes`` a bounded number of them at a time.
 - ``spike_rows``: spikes of a decode-row range, per-row sums and counts.
 - ``marks``: mark kernels and masked log-space sums.
 - ``poisson``: Poisson emission terms of sorted spike counts.
@@ -109,6 +111,17 @@ from non_local_detector.likelihoods.common.reductions import (
     deterministic_row_sum,
     deterministic_segment_sum,
 )
+from non_local_detector.likelihoods.common.spike_blocks import (
+    LOCAL_SPIKE_BLOCK,
+    SpikeBlocks,
+    common_mark_dtype,
+    fold_spike_blocks,
+    mixture_block_passes,
+    shared_block_rows,
+    spike_block_passes,
+    spike_blocks,
+    stacked_electrode_terms,
+)
 from non_local_detector.likelihoods.common.spike_rows import (
     _JAX_SHARDING_ERRORS,
     _KDE_PREPARATION_BYTES,
@@ -133,6 +146,7 @@ from non_local_detector.likelihoods.common.validation import (
     as_arrays,
     as_std_array,
     environment_grid_fingerprint,
+    floating_dtype,
     host_floating,
     require_position,
     validate_bandwidth,
@@ -161,6 +175,7 @@ __all__ = [
     "DEFAULT_WAVEFORM_STD",
     "EPS",
     "EXACT_REPAIR_SLOTS",
+    "LOCAL_SPIKE_BLOCK",
     "LOG_EPS",
     "LOG_RATE_EPS_HZ",
     "RATE_EPS_HZ",
@@ -175,6 +190,7 @@ __all__ = [
     "DecodeRows",
     "Environment",
     "KDEModel",
+    "SpikeBlocks",
     "SpikeSelection",
     "SpikeTimeOrder",
     "ValidationError",
@@ -204,6 +220,7 @@ __all__ = [
     "block_kde",
     "block_log_kde",
     "blocked_nonlocal_poisson_log_likelihood",
+    "common_mark_dtype",
     "compute_log_mark_kernel_gemm",
     "concatenate_row_blocks",
     "decode_bin_centers",
@@ -213,6 +230,8 @@ __all__ = [
     "deterministic_segment_sum",
     "drop_zero_weight_samples",
     "environment_grid_fingerprint",
+    "floating_dtype",
+    "fold_spike_blocks",
     "full_to_local_index",
     "gaussian_pdf",
     "get_position_at_time",
@@ -232,6 +251,7 @@ __all__ = [
     "log_nonnegative",
     "masked_logaddexp",
     "masked_logsumexp",
+    "mixture_block_passes",
     "own_rows",
     "pad_rows",
     "padded_block_count",
@@ -253,10 +273,14 @@ __all__ = [
     "select_decode_marks",
     "select_spike_rows",
     "select_spikes_in_rows",
+    "shared_block_rows",
     "shared_sample_count",
     "snap_off_track_positions",
+    "spike_block_passes",
+    "spike_blocks",
     "spike_counts_matrix",
     "spike_row_ids",
+    "stacked_electrode_terms",
     "sum_spikes_into_rows",
     "tiled_kde_block",
     "traced_block_kde",

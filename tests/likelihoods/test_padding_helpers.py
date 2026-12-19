@@ -9,6 +9,7 @@ from non_local_detector.likelihoods.common import (
     SpikeTimeOrder,
     padded_sample_count,
     padded_spike_count,
+    shared_block_rows,
     shared_sample_count,
     spike_row_ids,
 )
@@ -26,6 +27,20 @@ def test_padded_spike_counts_are_few_and_cover_each_count():
     # Few compilations: 22 sizes now; padding to the next whole block would
     # give 53.
     assert len(sizes) <= 30
+
+
+def test_a_block_cost_favors_fewer_larger_blocks():
+    """A fixed cost per block moves many electrodes of a few hundred spikes
+    from several small blocks each to one block each."""
+    n_spikes, costs = [440] * 64, [1] * 64
+    assert shared_block_rows(n_spikes, costs, 1000, 1000) == 256
+    assert shared_block_rows(n_spikes, costs, 1000, 1000, block_cost=1024) == 1000
+
+
+def test_block_rows_are_the_largest_within_a_quarter_of_the_least_cost():
+    """Five spikes per electrode cost 64 * (5 + 256) at best: 16 and 64 rows
+    are within a quarter of it, 256 rows are not."""
+    assert shared_block_rows([5] * 64, [1] * 64, 1000, 1000, block_cost=256) == 64
 
 
 def test_padded_sample_counts_add_at_most_a_quarter():
