@@ -5,6 +5,7 @@ mixture, which sets the number of components; each component's rate map is a
 Poisson GLM fit to the spikes' component responsibilities.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -24,6 +25,7 @@ from sklearn.utils import parallel as sklearn_parallel  # type: ignore[import-un
 from sklearn.utils._openmp_helpers import (  # type: ignore[import-untyped]
     _openmp_effective_n_threads,
 )
+from threadpoolctl import threadpool_limits
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
@@ -56,6 +58,7 @@ from tests.conftest import em_stops_at_max_iter
 from tests.likelihoods.conftest import (
     assert_passes_score_as_one,
     capture_variational_fits,
+    tolerance,
     training_mark_references,
     variational_fit_argument,
 )
@@ -241,52 +244,57 @@ def test_mark_mixture_k_means_runs_one_openmp_thread(monkeypatch):
     assert _openmp_effective_n_threads() == calling_threads
 
 
-_TIED_MARKS_FIT = """
+_POOLED_FITS = """
+import json
+import sys
+
 import numpy as np
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _map_in_threads,
     fit_mark_mixture,
 )
 
-marks = [
-    np.random.default_rng(seed).permutation(np.repeat(np.arange(5), n))[:, None]
-    * 10.1
-    for seed, n in ((4, 255), (0, 511))
-]
-for mixture in _map_in_threads(
+marks = [np.asarray(m) for m in json.load(sys.stdin)]
+fits = _map_in_threads(
     lambda m: fit_mark_mixture(m, np.ones(len(m)), n_components=3), marks
-):
-    print(mixture.weights.tolist(), mixture.means.tolist())
+)
+print(json.dumps([[f.weights.tolist(), f.means.tolist()] for f in fits]))
 """
 
 
 def test_thread_pool_fits_do_not_depend_on_the_openmp_thread_count():
-    """A pooled mark-mixture fit is the same whatever OpenMP thread count the
-    process starts with, because each task's k-means runs one thread.
+    """A pooled mark-mixture fit in a process started with 4 OpenMP threads
+    is the single-threaded fit, because each fit's k-means runs one thread.
 
     Five tied mark values in three clusters: which values k-means puts
     together is decided by ties, and with several threads by the order in
     which its per-thread sums are added. On a 96-core host, multi-threaded
     k-means joined the second set's values differently (weights 0.19, 0.20,
     0.61 against 0.20, 0.40, 0.40); a review found the same for the first set
-    on another machine. Each fit runs in a fresh process, since a process
-    reads ``OMP_NUM_THREADS`` once.
+    on another machine. The pooled fits run in a fresh process, since a
+    process reads ``OMP_NUM_THREADS`` once; the single-threaded reference is
+    fit here, on this process's device, hence float64 rounding.
     """
-    outputs = [
+    marks = [
+        np.random.default_rng(seed).permutation(np.repeat(np.arange(5), n))[:, None]
+        * 10.1
+        for seed, n in ((4, 255), (0, 511))
+    ]
+    with threadpool_limits(limits=1, user_api="openmp"):
+        expected = [fit_mark_mixture(m, np.ones(len(m)), n_components=3) for m in marks]
+    pooled = json.loads(
         subprocess.run(
-            [sys.executable, "-c", _TIED_MARKS_FIT],
-            env={
-                **os.environ,
-                "OMP_NUM_THREADS": str(n_threads),
-                "JAX_PLATFORMS": "cpu",
-            },
+            [sys.executable, "-c", _POOLED_FITS],
+            input=json.dumps([m.tolist() for m in marks]),
+            env={**os.environ, "OMP_NUM_THREADS": "4", "JAX_PLATFORMS": "cpu"},
             capture_output=True,
             text=True,
             check=True,
         ).stdout
-        for n_threads in (1, 4)
-    ]
-    assert outputs[0] == outputs[1]
+    )
+    for (weights, means), mixture in zip(pooled, expected, strict=True):
+        np.testing.assert_allclose(weights, mixture.weights, **tolerance(x64=True))
+        np.testing.assert_allclose(means, mixture.means, **tolerance(x64=True))
 
 
 def test_mark_mixture_selects_the_number_of_components():
