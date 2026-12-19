@@ -2884,6 +2884,8 @@ def _support_block_moments(
     support_indices: jax.Array,
     support_mask: jax.Array,
     mass: jax.Array,
+    first: jax.Array,
+    scatter: jax.Array,
     n_filled: jax.Array,
     *,
     all_full_support: bool,
@@ -2931,6 +2933,10 @@ def _support_block_moments(
     mass : jax.Array, shape (n_electrodes, n_components)
         float64 sums of the weighted responsibilities over each electrode's
         spikes.
+    first, scatter : jax.Array
+        The sums so far, shaped as returned, to which the pass's
+        electrodes' are added: those of the batch's earlier passes, zero
+        for the pass's electrodes.
     n_filled : jax.Array, shape ()
         int32 number of leading blocks holding spikes; the sums skip the
         others past the last chunk holding spikes (``_filled_chunk_loop``),
@@ -2942,12 +2948,12 @@ def _support_block_moments(
     Returns
     -------
     first : jax.Array, shape (n_electrodes, n_components, n_channels)
-        Weighted sums of the marks, over all channels; zero for electrodes
-        without blocks.
+        Weighted sums of the marks, over all channels; unchanged for
+        electrodes without blocks.
     scatter : jax.Array, shape (n_electrodes, n_components, c_loc, c_loc)
         Weighted sums of the outer products of each component's deviations
-        on its support from ``first / mass`` there; 0 on padding slots and
-        for electrodes without blocks.
+        on its support from ``first / mass`` there; 0 on padding slots, and
+        unchanged for electrodes without blocks.
     """
     dtype = jnp.float64
     highest = jax.lax.Precision.HIGHEST
@@ -2959,7 +2965,7 @@ def _support_block_moments(
         lambda b: jnp.einsum("bk,bc->kc", gamma[b], marks[b], precision=highest),
         block_electrode,
         n_filled,
-        jnp.zeros((n_electrodes, n_components, n_channels), dtype),
+        first,
         block * n_components * n_channels,
     )
     mask = support_mask.astype(dtype)
@@ -3005,10 +3011,11 @@ def _support_block_moments(
         about_means = sums[..., n_channels:][..., pair] - mass[..., None, None] * (
             offset[..., :, None] * offset[..., None, :]
         )
-        scatter = jax.vmap(
+        # Zero for the electrodes without blocks, whose sums are zero.
+        added = jax.vmap(
             jax.vmap(lambda values, channels: values[channels][:, channels])
         )(about_means, support_indices)
-        return first, scatter * mask[..., :, None] * mask[..., None, :]
+        return first, scatter + added * mask[..., :, None] * mask[..., None, :]
 
     # As the host: a component's mean on its support is its sum over its mass.
     means = (
@@ -3042,7 +3049,7 @@ def _support_block_moments(
         second_pass,
         block_electrode,
         n_filled,
-        jnp.zeros((n_electrodes, n_components, c_loc, c_loc), dtype),
+        scatter,
         # A block's marks on the supports, their deviations and the weighted
         # deviations, and the chunks' products.
         3 * block * n_components * c_loc + splits * n_components * c_loc**2,
@@ -4224,7 +4231,11 @@ def _electrode_e_step(
     return log_likelihood, jnp.sum(n_unscorable), resp_left, resp_right
 
 
-@partial(jax.jit, static_argnames=("all_full_support", "full_rank", "tail_df"))
+@partial(
+    jax.jit,
+    static_argnames=("all_full_support", "full_rank", "tail_df"),
+    donate_argnames=("statistics",),
+)
 def _pass_e_step(
     spikes: _SpikeBatch,
     layout: _CountLayout,
@@ -4259,7 +4270,8 @@ def _pass_e_step(
         ``full_rank``.
     statistics : _BatchStatistics
         The statistics of the batch's earlier passes, to which this pass's
-        electrodes' are added (zero before the first pass).
+        electrodes' are added (zero before the first pass); donated, the
+        sums start from them.
     all_full_support : bool
         Whether every component spans every channel.
     full_rank : bool
@@ -4302,9 +4314,16 @@ def _pass_e_step(
             _block_counts(resp_left, resp_right, layout, index),
         )
 
+    # The sums start from the earlier passes': this pass's electrodes' are
+    # zero there, and the spare rows of the counts follow the electrodes'.
     initial = (
-        jnp.zeros((n_electrodes * n_cells + 2 * block, n_components), jnp.float64),
-        jnp.zeros((n_electrodes, n_components), jnp.float64),
+        jnp.concatenate(
+            [
+                statistics.cell_counts.reshape(n_electrodes * n_cells, n_components),
+                jnp.zeros((2 * block, n_components), jnp.float64),
+            ]
+        ),
+        statistics.mass,
     )
     (gamma, log_likelihood, n_unscorable), (counts, mass) = _filled_chunk_loop(
         compute,
@@ -4324,21 +4343,22 @@ def _pass_e_step(
         terms.parameters.support_indices,
         terms.parameters.support_mask,
         mass,
+        statistics.first,
+        statistics.scatter,
         spikes.n_filled,
         all_full_support=all_full_support,
-    )
-    added = _BatchStatistics(
-        cell_counts=counts[: n_electrodes * n_cells].reshape(
-            n_electrodes, n_cells, n_components
-        ),
-        mass=mass,
-        first=first,
-        scatter=scatter,
     )
     return (
         log_likelihood,
         jnp.sum(n_unscorable),
-        jax.tree.map(jnp.add, statistics, added),
+        _BatchStatistics(
+            cell_counts=counts[: n_electrodes * n_cells].reshape(
+                n_electrodes, n_cells, n_components
+            ),
+            mass=mass,
+            first=first,
+            scatter=scatter,
+        ),
     )
 
 

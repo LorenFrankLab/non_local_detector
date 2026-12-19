@@ -2841,6 +2841,8 @@ def _support_sums_from_responsibilities(
         parameters = _batch_parameters(
             [mixture], n_components, n_channels or mixture.n_channels
         )
+        marks_channels = n_channels or marks.shape[1]
+        width = parameters.support_mask.shape[2]
         first, scatter = jax.device_get(
             jax.jit(
                 partial(
@@ -2854,6 +2856,8 @@ def _support_sums_from_responsibilities(
                 parameters.support_indices,
                 parameters.support_mask,
                 jnp.asarray(mass[None], dtype=jnp.float64),
+                jnp.zeros((1, n_components, marks_channels), jnp.float64),
+                jnp.zeros((1, *parameters.support_mask.shape[1:], width), jnp.float64),
                 jnp.asarray(n_filled, dtype=jnp.int32),
             )
         )
@@ -3055,6 +3059,8 @@ def test_two_pass_scatter_keeps_its_workspace_in_the_budget(
                 jax.ShapeDtypeStruct((1, n_components, c_loc), jnp.int32),
                 jax.ShapeDtypeStruct((1, n_components, c_loc), jnp.bool_),
                 jax.ShapeDtypeStruct((1, n_components), jnp.float64),
+                jax.ShapeDtypeStruct((1, n_components, n_channels), jnp.float64),
+                jax.ShapeDtypeStruct((1, n_components, c_loc, c_loc), jnp.float64),
                 jax.ShapeDtypeStruct((), jnp.int32),
             )
             .compile()
