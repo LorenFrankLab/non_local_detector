@@ -27,7 +27,7 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.model_checking._clusterless_models import DiffusionElectrode
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import tiny_fixture_warnings
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, tiny_fixture_warnings
 from tests.likelihoods.conftest import training_mark_references
 
 pytestmark = tiny_fixture_warnings
@@ -271,7 +271,7 @@ def test_unit_change_shifts_every_spike_term_by_the_jacobian(
     assert counts.sum() > 20
     jacobian = np.log(np.prod(np.abs(SCALE)))
     np.testing.assert_allclose(
-        transformed + counts[:, None] * jacobian, original, rtol=1e-5, atol=1e-3
+        transformed + counts[:, None] * jacobian, original, **FLOAT32_ROUNDING
     )
 
 
@@ -299,7 +299,9 @@ def test_outlier_mark_scores_the_background_at_every_position(run_data, algorith
             + reference.log_density(outlier[None, :])[0]
             + np.log(np.diff(edges)[row])
         )
-        np.testing.assert_allclose(with_spike[row] - without[row], expected, rtol=1e-5)
+        np.testing.assert_allclose(
+            with_spike[row] - without[row], expected, **FLOAT32_ROUNDING
+        )
 
 
 @pytest.mark.parametrize("is_local", [False, True])
@@ -327,7 +329,7 @@ def test_diffusion_far_marks_keep_unit_invariance(run_data, is_local):
     )[0]
     jacobian = 4 * np.log(1e-3)
     np.testing.assert_allclose(
-        transformed + counts[:, None] * jacobian, original, rtol=1e-5, atol=1e-3
+        transformed + counts[:, None] * jacobian, original, **FLOAT32_ROUNDING
     )
 
 
@@ -367,7 +369,9 @@ def test_zero_rate_electrode_scores_background(run_data, algorithm, has_referenc
         expected = LOG_RATE_EPS_HZ + np.log(np.diff(edges)[row])
         if has_reference:
             expected += reference.log_density(mark)[0]
-        np.testing.assert_allclose(with_spike[row] - without[row], expected, rtol=1e-6)
+        np.testing.assert_allclose(
+            with_spike[row] - without[row], expected, **FLOAT32_ROUNDING
+        )
 
 
 def test_diffusion_unvisited_bins_score_only_the_background():
@@ -414,7 +418,7 @@ def test_diffusion_unvisited_bins_score_only_the_background():
         + model["mark_reference"][0].log_density(decode_marks[0])
         + np.log(np.diff(edges)[row])
     ).sum()
-    np.testing.assert_allclose(evidence[unvisited], background, rtol=1e-5)
+    np.testing.assert_allclose(evidence[unvisited], background, **FLOAT32_ROUNDING)
     assert evidence[unvisited].max() < evidence[~unvisited].max()
 
 
@@ -521,5 +525,5 @@ def test_predict_adds_the_background_rate_that_fits_leave_out(
         np.broadcast_to(
             -durations[:, None] * n_electrodes * RATE_EPS_HZ, log_likelihood.shape
         ),
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
