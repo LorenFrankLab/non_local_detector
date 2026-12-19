@@ -27,6 +27,11 @@ from non_local_detector.analysis.posterior import get_spatial_posterior
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.models.base import ClusterlessDetector
+from tests.conftest import FLOAT64_ROUNDING, approx
+
+# A Gaussian-smoothed finite-difference velocity approximates the true
+# velocity of a linear trajectory away from its ends.
+VELOCITY_SMOOTHING_ATOL = 0.1
 
 
 @pytest.mark.parametrize("boundary_interior", [False, True])
@@ -147,8 +152,8 @@ class TestGetVelocity:
         # Interior points should be close to true velocity
         # (boundary effects excluded by slicing)
         mid = slice(20, 180)
-        np.testing.assert_allclose(velocity[mid, 0], 10.0, atol=0.1)
-        np.testing.assert_allclose(velocity[mid, 1], 5.0, atol=0.1)
+        np.testing.assert_allclose(velocity[mid, 0], 10.0, atol=VELOCITY_SMOOTHING_ATOL)
+        np.testing.assert_allclose(velocity[mid, 1], 5.0, atol=VELOCITY_SMOOTHING_ATOL)
 
     def test_constant_velocity_is_exact_at_the_ends(self):
         """Smoothing does not pull the first and last samples toward zero."""
@@ -160,8 +165,8 @@ class TestGetVelocity:
             position, time=time, sampling_frequency=sampling_frequency
         )
 
-        np.testing.assert_allclose(velocity[:, 0], 100.0, rtol=0, atol=1e-9)
-        np.testing.assert_allclose(velocity[:, 1], -40.0, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(velocity[:, 0], 100.0, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(velocity[:, 1], -40.0, **FLOAT64_ROUNDING)
 
     def test_output_shape(self):
         """Output shape should match input."""
@@ -183,7 +188,7 @@ class TestGetSpeed:
 
         speed = get_speed(velocity)
 
-        np.testing.assert_allclose(speed, 5.0)
+        np.testing.assert_allclose(speed, 5.0, **FLOAT64_ROUNDING)
 
     def test_non_negative(self):
         """Speed should always be non-negative."""
@@ -200,7 +205,7 @@ class TestGetSpeed:
 
         speed = get_speed(velocity)
 
-        np.testing.assert_allclose(speed, [3.0, 5.0, 0.0])
+        np.testing.assert_allclose(speed, [3.0, 5.0, 0.0], **FLOAT64_ROUNDING)
 
 
 class TestGet2DDistance:
@@ -213,7 +218,7 @@ class TestGet2DDistance:
 
         dist = get_2D_distance(pos1, pos2, track_graph=None)
 
-        np.testing.assert_allclose(dist, 5.0)
+        np.testing.assert_allclose(dist, 5.0, **FLOAT64_ROUNDING)
 
     def test_same_point_zero_distance(self):
         """Distance from a point to itself should be 0."""
@@ -221,7 +226,7 @@ class TestGet2DDistance:
 
         dist = get_2D_distance(pos, pos, track_graph=None)
 
-        np.testing.assert_allclose(dist, 0.0, atol=1e-10)
+        np.testing.assert_allclose(dist, 0.0, **FLOAT64_ROUNDING)
 
     def test_multiple_points(self):
         """Should compute element-wise distances."""
@@ -230,7 +235,7 @@ class TestGet2DDistance:
 
         dist = get_2D_distance(pos1, pos2, track_graph=None)
 
-        np.testing.assert_allclose(dist, [1.0, 1.0])
+        np.testing.assert_allclose(dist, [1.0, 1.0], **FLOAT64_ROUNDING)
 
 
 class TestHeadDirectionSimilarity:
@@ -249,7 +254,7 @@ class TestHeadDirectionSimilarity:
 
         sim = head_direction_similarity(head_pos, head_dir, map_est)
 
-        assert sim[0] == pytest.approx(1.0, abs=0.01)
+        assert sim[0] == approx(1.0, FLOAT64_ROUNDING)
 
     def test_opposite_direction(self):
         """Head direction pointing away from MAP should give similarity ~-1."""
@@ -259,7 +264,7 @@ class TestHeadDirectionSimilarity:
 
         sim = head_direction_similarity(head_pos, head_dir, map_est)
 
-        assert sim[0] == pytest.approx(-1.0, abs=0.01)
+        assert sim[0] == approx(-1.0, FLOAT64_ROUNDING)
 
     def test_perpendicular(self):
         """Perpendicular head direction should give similarity ~0."""
@@ -269,7 +274,7 @@ class TestHeadDirectionSimilarity:
 
         sim = head_direction_similarity(head_pos, head_dir, map_est)
 
-        assert sim[0] == pytest.approx(0.0, abs=0.01)
+        assert sim[0] == approx(0.0, FLOAT64_ROUNDING)
 
 
 class TestGetAheadBehindDistance2D:
@@ -284,7 +289,7 @@ class TestGetAheadBehindDistance2D:
         dist = get_ahead_behind_distance2D(head_pos, head_dir, map_pos)
 
         assert dist[0] > 0
-        assert dist[0] == pytest.approx(5.0, abs=0.01)
+        assert dist[0] == approx(5.0, FLOAT64_ROUNDING)
 
     def test_behind_is_negative(self):
         """MAP behind head direction should give negative distance."""
@@ -295,7 +300,7 @@ class TestGetAheadBehindDistance2D:
         dist = get_ahead_behind_distance2D(head_pos, head_dir, map_pos)
 
         assert dist[0] < 0
-        assert dist[0] == pytest.approx(-5.0, abs=0.01)
+        assert dist[0] == approx(-5.0, FLOAT64_ROUNDING)
 
     def test_same_position_zero(self):
         """Same position should give zero distance."""
@@ -304,7 +309,7 @@ class TestGetAheadBehindDistance2D:
 
         dist = get_ahead_behind_distance2D(pos, head_dir, pos)
 
-        assert dist[0] == pytest.approx(0.0, abs=1e-10)
+        assert dist[0] == approx(0.0, FLOAT64_ROUNDING)
 
 
 @pytest.fixture
@@ -462,7 +467,7 @@ class TestGetMapSpeedBoundaryHandling:
             )
             / dt
         )
-        np.testing.assert_allclose(speed[0], expected_first, atol=1e-10)
+        np.testing.assert_allclose(speed[0], expected_first, **FLOAT64_ROUNDING)
 
         # Last sample: backward difference (node[-2] -> node[-1]) — the heavy
         # edge, so this equals last_edge_length / dt.
@@ -475,8 +480,8 @@ class TestGetMapSpeedBoundaryHandling:
             )
             / dt
         )
-        np.testing.assert_allclose(speed[-1], expected_last, atol=1e-10)
-        np.testing.assert_allclose(speed[-1], last_edge_length / dt, atol=1e-10)
+        np.testing.assert_allclose(speed[-1], expected_last, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(speed[-1], last_edge_length / dt, **FLOAT64_ROUNDING)
 
         # np.insert(speed, -1, ...) would put the *interior* central
         # difference at node[-2] into the final slot instead. Assert the
@@ -487,7 +492,7 @@ class TestGetMapSpeedBoundaryHandling:
             target=node_ids[-1],
             weight="distance",
         ) / (2.0 * dt)
-        assert not np.isclose(speed[-1], buggy_last, atol=1e-10), (
+        assert not np.isclose(speed[-1], buggy_last, **FLOAT64_ROUNDING), (
             "Trailing speed matches the np.insert(-1) swapped value; "
             "the trailing sample must be appended, not inserted before the last."
         )
@@ -500,7 +505,7 @@ class TestGetMapSpeedBoundaryHandling:
                 target=node_ids[t + 1],
                 weight="distance",
             ) / (2.0 * dt)
-            np.testing.assert_allclose(speed[t], expected_interior, atol=1e-10)
+            np.testing.assert_allclose(speed[t], expected_interior, **FLOAT64_ROUNDING)
 
     def test_smoothed_constant_speed_is_exact_at_the_ends(self):
         """A MAP moving 0.2 cm per sample at 500 Hz is 100 cm/s at every sample,
@@ -514,7 +519,7 @@ class TestGetMapSpeedBoundaryHandling:
             posterior, track_graph, nodes, sampling_frequency=sampling_frequency
         )
 
-        np.testing.assert_allclose(speed, 100.0, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(speed, 100.0, **FLOAT64_ROUNDING)
 
     @pytest.mark.usefixtures("_identity_gaussian_smooth")
     def test_get_map_speed_monotone_on_constant_velocity(self):
@@ -545,13 +550,13 @@ class TestGetMapSpeedBoundaryHandling:
         # spacing of 1; all equal 1 / dt.
         interior = speed[1:-1]
         np.testing.assert_allclose(
-            interior, interior[0] * np.ones_like(interior), atol=1e-10
+            interior, interior[0] * np.ones_like(interior), **FLOAT64_ROUNDING
         )
 
         # For a constant-velocity uniform-spacing trajectory the boundary
         # forward/backward differences equal the interior central differences.
-        np.testing.assert_allclose(speed[0], interior[0], atol=1e-10)
-        np.testing.assert_allclose(speed[-1], interior[0], atol=1e-10)
+        np.testing.assert_allclose(speed[0], interior[0], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(speed[-1], interior[0], **FLOAT64_ROUNDING)
 
 
 # networkx functions that search a graph for shortest paths.
@@ -800,11 +805,11 @@ class TestAheadBehindDistance2DTrackGraph:
         similarity = head_direction_similarity(head, heading, map_position, **kw)
         ahead_behind = get_ahead_behind_distance2D(head, heading, map_position, **kw)
 
-        np.testing.assert_allclose(distance, expected_distance, rtol=1e-12, atol=0)
+        np.testing.assert_allclose(distance, expected_distance, **FLOAT64_ROUNDING)
         for t, steps in enumerate(first_step_directions):
             if steps:
                 assert np.isclose(
-                    direction[t], sorted(steps), rtol=0, atol=1e-12
+                    direction[t], sorted(steps), **FLOAT64_ROUNDING
                 ).any(), (
                     t,
                     direction[t],
@@ -816,7 +821,7 @@ class TestAheadBehindDistance2DTrackGraph:
         sign = np.sign(np.cos(heading - direction))
         sign[sign == 0] = 1.0
         np.testing.assert_allclose(
-            ahead_behind, sign * expected_distance, rtol=1e-12, atol=0
+            ahead_behind, sign * expected_distance, **FLOAT64_ROUNDING
         )
 
     @pytest.mark.parametrize(
@@ -854,13 +859,15 @@ class TestAheadBehindDistance2DTrackGraph:
             head, map_position, **kw
         )
         # Toward bin 11 both times: +x from bin 6, and down-left from bin 17.
-        np.testing.assert_allclose(direction, [0.0, -3 * np.pi / 4], rtol=0, atol=1e-15)
+        np.testing.assert_allclose(direction, [0.0, -3 * np.pi / 4], **FLOAT64_ROUNDING)
         # Both headings are ahead of the step toward bin 11 and behind the
         # step toward bin 12.
         ahead_behind = get_ahead_behind_distance2D(
             head, np.array([-3 * np.pi / 8, -np.pi / 3]), map_position, **kw
         )
-        np.testing.assert_allclose(ahead_behind, [1 + np.sqrt(2)] * 2, rtol=1e-15)
+        np.testing.assert_allclose(
+            ahead_behind, [1 + np.sqrt(2)] * 2, **FLOAT64_ROUNDING
+        )
 
     def test_deferred_table_budget_does_not_limit_the_lookup(
         self, u_environments, monkeypatch
@@ -915,8 +922,7 @@ class TestAheadBehindDistance2DTrackGraph:
         np.testing.assert_allclose(
             calls["distance"](environment=small_budget),
             expected_distance,
-            rtol=1e-12,
-            atol=0,
+            **FLOAT64_ROUNDING,
         )
         # Many blocks per call, none above the workspace.
         assert len(block_rows) > 5 * len(calls)
@@ -1196,8 +1202,7 @@ def test_spyglass_2d_ahead_behind_call_with_a_stored_model(version, artifact):
     np.testing.assert_allclose(
         np.abs(distance[valid]),
         np.where(np.isinf(expected), np.nan, expected),
-        rtol=1e-12,
-        atol=0,
+        **FLOAT64_ROUNDING,
     )
     assert np.isnan(distance[~valid]).all()
     # The MAP comes from the states that have a position, so it is a bin on
