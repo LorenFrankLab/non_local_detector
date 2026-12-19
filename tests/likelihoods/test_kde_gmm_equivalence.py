@@ -26,6 +26,11 @@ from non_local_detector.likelihoods.gmm import (
     compute_precision_cholesky,
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
+from tests.conftest import FLOAT32_ROUNDING
+
+# The KDE and GMM paths compute the same likelihood in different float32
+# orders; their measured gap (2.3e-5 at |ll| ~ 10) exceeds FLOAT32_ROUNDING.
+KDE_GMM_LIKELIHOOD = {"rtol": 1e-5, "atol": 5e-4}
 
 
 def _make_kde_matched_gmm(
@@ -144,9 +149,8 @@ def test_kde_gmm_occupancy_equivalence(equivalence_data):
     np.testing.assert_allclose(
         np.asarray(occ_gmm_linear),
         np.asarray(occ_kde),
-        rtol=1e-4,
-        atol=1e-6,
         err_msg="GMM occupancy density does not match KDE occupancy",
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -280,7 +284,6 @@ def test_kde_gmm_full_likelihood_equivalence(equivalence_data, is_local):
     np.testing.assert_allclose(
         np.asarray(ll_gmm),
         np.asarray(ll_kde),
-        rtol=1e-5,
-        atol=5e-4,
         err_msg="End-to-end KDE and bandwidth-matched GMM likelihoods diverge",
+        **KDE_GMM_LIKELIHOOD,
     )
