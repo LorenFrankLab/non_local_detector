@@ -3974,7 +3974,7 @@ def _electrode_e_step(
     With a count ``layout``, it returns the M-step's statistics in place of
     the responsibilities, which stay in the call: the float64 position-cell
     counts and masses, added block by block as the blocks are scored, and
-    the float64 two-pass sums of the mark M-step from sums
+    the float64 sums of the mark M-step from sums
     (``_support_block_moments``) of the layout's float64 marks.
 
     Returns
