@@ -46,10 +46,11 @@ def fit_reference(position_time, times, marks):
     return training_mark_references(position_time, times, marks, mark_reference_scale())
 
 
-def make_recording(x64):
+def make_recording(x64, dims=(2, 4, 4, 4)):
     """Electrodes with different spike rates and mark dimensions, one unfitted.
 
     The last electrode has no encoding spikes, so its joint model is ``None``.
+    ``dims`` are the electrodes' feature counts.
     """
     rng = np.random.default_rng(21)
     env = Environment(place_bin_size=4.0, position_range=((0.0, 40.0), (0.0, 40.0)))
@@ -58,7 +59,7 @@ def make_recording(x64):
         (20 + 15 * np.sin(position_time / 3), 20 + 15 * np.cos(position_time / 5))
     )
     env = env.fit_place_grid(position, infer_track_interior=False)
-    rates, dims = (3.0, 12.0, 25.0, 0.0), (2, 4, 4, 4)
+    rates = (3.0, 12.0, 25.0, 0.0)
     encoding_times = [np.sort(rng.uniform(0, 60, int(60 * r))) for r in rates]
     encoding_marks = [
         rng.normal(0, 30, (len(t), d))
@@ -260,6 +261,36 @@ def test_padded_kernels_match_the_per_electrode_formulation(
         np.testing.assert_allclose(
             actual, expected, **tolerance(x64, PER_ELECTRODE_FLOAT32)
         )
+
+
+@pytest.fixture(scope="module", params=[1, 3], ids=["1 feature", "3 features"])
+def wider_zero_rate_recording(request):
+    """``make_recording`` in float32 with the fitted electrodes narrower than
+    the zero-rate one (4 features), and ``reference`` over every row, per path."""
+    recording = make_recording(False, dims=(*[request.param] * 3, 4))
+    n_rows = len(recording[-1]) - 1
+    return recording, {
+        is_local: reference(recording, is_local, slice(0, n_rows))
+        for is_local in (False, True)
+    }
+
+
+@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
+@pytest.mark.parametrize(
+    ("is_local", "bin_tile_size"),
+    [(False, None), (False, 7), (True, None)],
+    ids=["non-local", "non-local tiled", "local"],
+)
+def test_a_wider_zero_rate_electrode_leaves_the_fitted_terms(
+    wider_zero_rate_recording, is_local, bin_tile_size
+):
+    """A zero-rate electrode with more features than every fitted electrode
+    does not widen the fitted electrodes' marks past their parameters, which
+    broadcast against them (1 feature) or failed to (3 features)."""
+    recording, references = wider_zero_rate_recording
+    actual = predict(recording, is_local, None, bin_tile_size=bin_tile_size)
+    assert np.all(np.isfinite(actual))
+    np.testing.assert_allclose(actual, references[is_local], **PER_ELECTRODE_FLOAT32)
 
 
 def test_fine_padded_spike_counts_add_at_most_a_quarter():

@@ -20,6 +20,7 @@ from sklearn.utils import parallel as sklearn_parallel  # type: ignore[import-un
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
+from non_local_detector.exceptions import DataQualityWarning
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     clusterless_mark_glm,
@@ -1274,29 +1275,18 @@ def _mixed_decoding_spikes(data):
     return spike_times, features, np.linspace(20.0, 22.0, 51)
 
 
-@pytest.mark.parametrize("is_local", [False, True])
-def test_electrodes_of_different_feature_and_spike_counts_match_a_direct_computation(
-    mixed_features, is_local
-):
-    """One compiled pass over tetrodes with 4 and 3 features and 7 and 300
-    spikes scores each spike as the intensity formula evaluated with SciPy."""
-    data = mixed_features
+def _direct_log_likelihood(data, spike_times, features, time_edges, is_local):
+    """The likelihood's intensity formula evaluated with SciPy, per electrode.
+
+    An electrode without a mark mixture scores its spikes by the background
+    alone.
+    """
     encoding = data["encoding"]
     time, position = data["time"], data["position"]
-    spike_times, features, time_edges = _mixed_decoding_spikes(data)
-    result = np.asarray(
-        predict_clusterless_mark_glm_log_likelihood(
-            time,
-            position,
-            spike_times,
-            features,
-            time_edges=time_edges,
-            mark_reference=data["mark_reference"],
-            is_local=is_local,
-            **encoding,
-        )
-    )
     basis = encoding["emission_design_info"]
+    fitted = [
+        e for e, mixture in enumerate(encoding["mark_mixtures"]) if mixture is not None
+    ]
 
     def log_rates(electrode, at):
         x = np.interp(at, time, position[:, 0])[:, None]
@@ -1305,47 +1295,144 @@ def test_electrodes_of_different_feature_and_spike_counts_match_a_direct_computa
         return np.log(np.maximum(rate, RATE_EPS_HZ))
 
     durations = np.diff(time_edges)
+    n_electrodes = len(spike_times)
     if is_local:
         centers = 0.5 * (time_edges[:-1] + time_edges[1:])
         expected = -durations * (
-            sum(np.exp(log_rates(e, centers)).sum(axis=1) for e in (0, 1))
-            + background_rate(2)
+            sum(np.exp(log_rates(e, centers)).sum(axis=1) for e in fitted)
+            + background_rate(n_electrodes)
         )
     else:
         expected = -durations[:, None] * (
             np.asarray(encoding["summed_ground_process_intensity"])[None]
-            + background_rate(2)
+            + background_rate(n_electrodes)
         )
-    for electrode in (0, 1):
-        log_density = _component_log_density(
-            encoding["mark_mixtures"][electrode], features[electrode]
-        )
-        if is_local:
-            intensity = logsumexp(
-                log_density + log_rates(electrode, spike_times[electrode]), axis=1
-            )
-        else:
-            bin_log_rates = np.asarray(encoding["log_rate_maps"][electrode], float)
-            intensity = logsumexp(log_density[:, None, :] + bin_log_rates[None], axis=2)
+    for electrode in range(n_electrodes):
         background = np.asarray(
             background_log_intensity(
                 data["mark_reference"][electrode], features[electrode], LOG_RATE_EPS_HZ
             )
         )
-        if not is_local:
-            background = background[:, None]
+        if electrode in fitted:
+            log_density = _component_log_density(
+                encoding["mark_mixtures"][electrode], features[electrode]
+            )
+            if is_local:
+                intensity = logsumexp(
+                    log_density + log_rates(electrode, spike_times[electrode]), axis=1
+                )
+            else:
+                bin_log_rates = np.asarray(encoding["log_rate_maps"][electrode], float)
+                intensity = logsumexp(
+                    log_density[:, None, :] + bin_log_rates[None], axis=2
+                )
+            terms = np.logaddexp(
+                intensity, background if is_local else background[:, None]
+            )
+        else:
+            terms = background if is_local else background[:, None]
         rows = np.searchsorted(time_edges, spike_times[electrode], side="right") - 1
         log_durations = np.log(durations[rows])
         np.add.at(
             expected,
             rows,
-            np.logaddexp(intensity, background)
-            + (log_durations if is_local else log_durations[:, None]),
+            terms + (log_durations if is_local else log_durations[:, None]),
         )
-    if is_local:
-        result = result[:, 0]
+    return expected
+
+
+def _predict_mark_glm(data, spike_times, features, time_edges, is_local):
+    result = np.asarray(
+        predict_clusterless_mark_glm_log_likelihood(
+            data["time"],
+            data["position"],
+            spike_times,
+            features,
+            time_edges=time_edges,
+            mark_reference=data["mark_reference"],
+            is_local=is_local,
+            **data["encoding"],
+        )
+    )
+    return result[:, 0] if is_local else result
+
+
+@pytest.mark.parametrize("is_local", [False, True])
+def test_electrodes_of_different_feature_and_spike_counts_match_a_direct_computation(
+    mixed_features, is_local
+):
+    """One compiled pass over tetrodes with 4 and 3 features and 7 and 300
+    spikes scores each spike as the intensity formula evaluated with SciPy."""
+    spike_times, features, time_edges = _mixed_decoding_spikes(mixed_features)
+    result = _predict_mark_glm(
+        mixed_features, spike_times, features, time_edges, is_local
+    )
     assert np.all(np.isfinite(result))
-    np.testing.assert_allclose(result, expected, rtol=1e-5, atol=1e-3)
+    np.testing.assert_allclose(
+        result,
+        _direct_log_likelihood(
+            mixed_features, spike_times, features, time_edges, is_local
+        ),
+        rtol=1e-5,
+        atol=1e-3,
+    )
+
+
+@pytest.fixture(scope="module", params=[1, 3], ids=["1 feature", "3 features"])
+def wider_zero_rate(request, track_1d):
+    """``track_1d`` with both tetrodes cut to 1 or 3 features, and a third
+    electrode with 4 features and no encoding spikes."""
+    time, position = track_1d["time"], track_1d["position"]
+    spike_times = [*track_1d["spike_times"], np.zeros(0)]
+    features = [
+        *(np.asarray(f)[:, : request.param] for f in track_1d["features"]),
+        np.zeros((0, 4)),
+    ]
+    with pytest.warns(DataQualityWarning, match="electrode 2 .* zero-rate"):
+        encoding = fit_clusterless_mark_glm_encoding_model(
+            time,
+            position,
+            spike_times,
+            features,
+            track_1d["environment"],
+            disable_progress_bar=True,
+        )
+    return {
+        **track_1d,
+        "features": features,
+        "encoding": encoding,
+        "mark_reference": training_mark_references(
+            time, spike_times, features, mark_reference_scale()
+        ),
+    }
+
+
+@pytest.mark.filterwarnings("ignore:Clusterless mark GLM.*zero-rate")
+@pytest.mark.parametrize("is_local", [False, True])
+def test_a_wider_zero_rate_electrode_leaves_the_fitted_terms(wider_zero_rate, is_local):
+    """A zero-rate electrode with more features than both fitted tetrodes
+    does not widen their marks past their mixtures, which failed to broadcast
+    against them."""
+    data = wider_zero_rate
+    rng = np.random.default_rng(6)
+    spike_times = [np.sort(rng.uniform(20.0, 22.0, n)) for n in (7, 300, 40)]
+    features = [
+        *(
+            np.asarray(f)[rng.integers(0, len(f), len(t))]
+            for f, t in zip(data["features"][:2], spike_times, strict=False)
+        ),
+        rng.normal(100.0, 30.0, (40, 4)),
+    ]
+    time_edges = np.linspace(20.0, 22.0, 51)
+    assert data["encoding"]["mark_mixtures"][2] is None
+    result = _predict_mark_glm(data, spike_times, features, time_edges, is_local)
+    assert np.all(np.isfinite(result))
+    np.testing.assert_allclose(
+        result,
+        _direct_log_likelihood(data, spike_times, features, time_edges, is_local),
+        rtol=1e-5,
+        atol=1e-3,
+    )
 
 
 def test_electrodes_of_different_feature_and_spike_counts_share_one_compiled_pass(

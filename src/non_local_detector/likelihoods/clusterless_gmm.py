@@ -461,6 +461,20 @@ def _stacked_gmms(
     )
 
 
+def _fitted_mark_dimensions(
+    models: Sequence[GaussianMixtureModel | None], mark_dimensions: Sequence[int]
+) -> list[int]:
+    """Each electrode's mark dimension, 0 for a zero-rate electrode (``spike_blocks``).
+
+    Spike marks are then padded to the stacked joint GMMs' width
+    (``_stacked_gmms``), which only the fitted electrodes set.
+    """
+    return [
+        0 if model is None else n_dims
+        for model, n_dims in zip(models, mark_dimensions, strict=True)
+    ]
+
+
 def _padded_log_gaussian_prob(
     points: jax.Array,
     means: jax.Array,
@@ -1711,6 +1725,7 @@ def predict_clusterless_gmm_log_likelihood(
             # Integer marks become floats on the host, as the fit converts
             # them (``host_floating``), so int64 marks are not wrapped.
             joint, covariance_type = _stacked_gmms(joint_models)
+            fitted_dimensions = _fitted_mark_dimensions(joint_models, mark_dimensions)
             blocks, _ = spike_blocks(
                 [
                     (
@@ -1722,7 +1737,7 @@ def predict_clusterless_gmm_log_likelihood(
                     for spikes in electrode_spikes
                 ],
                 log_likelihood.shape[0],
-                mark_dimensions,
+                fitted_dimensions,
                 shared_block_rows(
                     [spikes.n_spikes for spikes in electrode_spikes],
                     [1] * len(electrode_spikes),
@@ -1909,7 +1924,10 @@ def compute_local_log_likelihood(
                 for spikes in electrode_spikes
             ],
             n_rows,
-            [np.shape(features)[1] for features in spike_waveform_features],
+            _fitted_mark_dimensions(
+                joint_models,
+                [np.shape(features)[1] for features in spike_waveform_features],
+            ),
             shared_block_rows(
                 [spikes.n_spikes for spikes in electrode_spikes],
                 [1] * len(electrode_spikes),

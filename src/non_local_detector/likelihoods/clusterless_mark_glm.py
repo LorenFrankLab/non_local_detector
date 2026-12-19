@@ -1787,7 +1787,7 @@ def _mark_blocks(
     n_rows : int
         Number of output rows.
     n_features : sequence of int
-        Each electrode's feature count.
+        Each electrode's feature count, 0 for a zero-rate electrode.
     block_size : int
         The most spikes per block.
     per_spike : sequence of sequences of np.ndarray
@@ -2021,6 +2021,12 @@ def predict_clusterless_mark_glm_log_likelihood(
             for s in electrode_spikes
         ]
         mixtures = _stacked_mixtures(electrode_models)
+        # Marks are padded to the stacked mixtures' width, which only the
+        # fitted electrodes set.
+        n_features = [
+            0 if model is None else n
+            for model, n in zip(electrode_models, mark_dimensions, strict=True)
+        ]
         indices_are_sorted = all(
             s.selection.indices_are_sorted for s in electrode_spikes
         )
@@ -2042,7 +2048,7 @@ def predict_clusterless_mark_glm_log_likelihood(
             blocks, (block_log_rates,) = _mark_blocks(
                 spikes,
                 n_rows,
-                mark_dimensions,
+                n_features,
                 _LOCAL_SPIKE_BLOCK,
                 per_spike=(spike_log_rates,),
             )
@@ -2057,7 +2063,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                 ),
             )
         blocks, _ = _mark_blocks(
-            spikes, log_likelihood.shape[0], mark_dimensions, spike_block_size
+            spikes, log_likelihood.shape[0], n_features, spike_block_size
         )
         return cast(
             jax.Array,

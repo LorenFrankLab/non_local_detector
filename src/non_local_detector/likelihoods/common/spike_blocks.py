@@ -114,8 +114,10 @@ def spike_blocks(
     n_rows : int
         Number of output rows; the id of padding rows.
     n_features : sequence of int
-        Each electrode's encoding feature count, which its marks must have.
-        Marks are padded with zero features to the largest.
+        Each electrode's encoding feature count, which its marks must have;
+        0 for an electrode whose parameters are not stacked (no fitted
+        model), whose spikes are not passed. Marks are padded with zero
+        features to the largest, the stacked parameters' width.
     block_rows : int
         Spikes per block.
     pad_with_last : bool
