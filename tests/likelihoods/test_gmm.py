@@ -26,8 +26,12 @@ from non_local_detector.likelihoods.gmm import (
     as_floating,
     compute_precision_cholesky,
 )
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
 from tests.likelihoods.conftest import assert_same_gmm_fit, count_compilations
+
+# Distance within which some fitted mean recovers each true cluster center
+# (the true centers are at least 6 apart).
+MEAN_RECOVERY_DISTANCE = 1.0
 
 
 @pytest.fixture
@@ -128,7 +132,7 @@ def test_partial_user_init_only_weights_does_not_collapse(key):
     )
     # Each true cluster center should be recovered by some fitted mean.
     for c in true_centers:
-        assert np.min(np.linalg.norm(means - c, axis=1)) < 1.0, (
+        assert np.min(np.linalg.norm(means - c, axis=1)) < MEAN_RECOVERY_DISTANCE, (
             f"No fitted mean near true center {c}; means=\n{means}"
         )
 
@@ -144,9 +148,11 @@ def test_partial_user_init_only_means_are_respected(key):
     params = model._initialize_parameters(X, key, em_inputs=_em_inputs(X, None))
     init_weights, init_means, init_cov = params
     # Provided means used as-is at initialization.
-    assert np.allclose(np.asarray(init_means), np.asarray(means_init))
+    assert np.allclose(
+        np.asarray(init_means), np.asarray(means_init), **FLOAT32_ROUNDING
+    )
     # Missing weights default to the resp-based estimate (a valid simplex).
-    assert np.isclose(float(np.asarray(init_weights).sum()), 1.0, atol=1e-6)
+    assert np.isclose(float(np.asarray(init_weights).sum()), 1.0, **FLOAT32_ROUNDING)
     # Missing covariances come from the resp-based init (real cluster spread,
     # scale ~0.4**2), not the old tiled-identity default.
     assert init_cov.shape == (3, 2, 2)
@@ -389,7 +395,7 @@ def test_tied_covariance_fractional_weights_divide_by_sum_w():
     w = respn.sum(axis=1)
     scatter = Xn.T @ (Xn * w[:, None]) - (nkn * meansn.T) @ meansn
     expected = scatter / w.sum()  # divide by sum_w == 0.5
-    assert np.allclose(np.asarray(cov), expected, rtol=1e-5, atol=1e-6)
+    assert np.allclose(np.asarray(cov), expected, **FLOAT32_ROUNDING)
     # Dividing by `max(sum_w, 1.0)` instead would halve it.
     assert not np.allclose(np.asarray(cov), scatter / 1.0, rtol=1e-2)
 
@@ -430,7 +436,7 @@ def test_tied_score_samples_matches_analytic_gaussian():
         axis=1,
     )
     expected = logsumexp(comp, axis=1)
-    assert np.allclose(actual, expected, rtol=1e-4, atol=1e-4)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 def test_gmm_diag_variance_floor_warns(key):
@@ -543,7 +549,7 @@ def test_padded_weighted_fit_matches_em_on_the_kept_rows(key, init_params):
         (model.covariances_, covariances_),
         (model.lower_bound_, lower_bound),
     ):
-        np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("covariance_type", ["full", "tied", "diag", "spherical"])
@@ -565,7 +571,7 @@ def test_fit_padded_to_a_larger_shared_size_matches_its_own_size(
         ).fit(X, key, sample_weight=weights, min_padded_samples=min_padded_samples)
         for min_padded_samples in (0, shared_size)
     )
-    assert_same_gmm_fit(shared, own, rtol=1e-10, atol=1e-10)
+    assert_same_gmm_fit(shared, own, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("n_samples", [10, 150, 300])
