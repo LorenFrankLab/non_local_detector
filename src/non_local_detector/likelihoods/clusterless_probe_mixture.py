@@ -4675,6 +4675,18 @@ def _electrode_log_likelihoods(
     ]
 
 
+def _sum_in_order(values: Sequence[float]) -> float:
+    """Add ``values`` one after another, in order.
+
+    Python's ``sum`` of floats compensates its rounding (from Python 3.12),
+    so its result depends on the Python version.
+    """
+    total = 0.0
+    for value in values:
+        total += value
+    return total
+
+
 class _EMRun:
     """Lockstep generalized-EM state for one full or inner-validation fit.
 
@@ -5470,7 +5482,7 @@ class _EMRun:
                     strict=True,
                 ):
                     electrode_ll[fit_idx] = value
-            nats = sum(electrode_ll) - float(val_expected)
+            nats = _sum_in_order(electrode_ll) - float(val_expected)
             self.validation_nats.append(nats)
             val_spikes = cast(dict[str, Any], self._val_data)["spikes"]
             self.validation_log_likelihood.append(nats / max(float(val_spikes), 1.0))
@@ -5670,7 +5682,9 @@ class _EMRun:
                     strict=True,
                 ):
                     electrode_ll[fit_idx] += value
-            self._e_step_result = sum(electrode_ll) - float(expected_count) - penalty
+            self._e_step_result = (
+                _sum_in_order(electrode_ll) - float(expected_count) - penalty
+            )
         return cast(float, self._e_step_result)
 
     def parameters(self) -> np.ndarray:
