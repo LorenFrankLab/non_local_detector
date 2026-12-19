@@ -55,6 +55,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike
+from scipy.linalg import block_diag
 from scipy.special import logsumexp
 from sklearn.cluster import KMeans  # type: ignore[import-untyped]
 from threadpoolctl import threadpool_limits
@@ -709,6 +710,16 @@ def _accelerator_turn() -> AbstractContextManager[Any]:
     return _ACCELERATOR_LOCK
 
 
+def _compiled_size(own: int, shared: int | None) -> int:
+    """Return the size a fit is compiled for: its own, or on an accelerator at least ``shared``.
+
+    The sizes may be NumPy integers, and a compiled fit is cached per type.
+    """
+    if shared is None or jax.default_backend() == "cpu":
+        return int(own)
+    return int(max(own, shared))
+
+
 def fit_mark_mixture(
     marks: np.ndarray,
     weights: np.ndarray,
@@ -823,18 +834,8 @@ def fit_mark_mixture(
             precisions_cholesky=np.eye(n_features)[None] / np.sqrt(reg_covar),
         )
     n_components = min(n_components, n_spikes)
-    # The counts may be NumPy integers, and a compiled fit is cached per type.
-    on_cpu = jax.default_backend() == "cpu"
-    n_compiled = int(
-        n_components
-        if shared_n_components is None or on_cpu
-        else max(n_components, shared_n_components)
-    )
-    n_padded_features = int(
-        n_features
-        if shared_n_features is None or on_cpu
-        else max(n_features, shared_n_features)
-    )
+    n_compiled = _compiled_size(n_components, shared_n_components)
+    n_padded_features = _compiled_size(n_features, shared_n_features)
     labels = (
         KMeans(n_clusters=n_components, n_init=1, random_state=random_state)
         .fit(marks)
@@ -859,22 +860,24 @@ def fit_mark_mixture(
     # fits take turns. On the CPU the rows cost more than the compiles saved.
     n_rows = (
         n_spikes
-        if on_cpu
+        if jax.default_backend() == "cpu"
         else max(n_spikes, min(max_spikes, DEFAULT_MARK_FIT_MAX_SPIKES))
     )
     # The cap may be a NumPy integer.
     n_padded = padded_sample_count(int(n_rows))
     # Zero padding features, uncorrelated with the others a priori.
-    padded_marks = np.zeros((n_padded, n_padded_features))
-    padded_marks[:n_spikes, :n_features] = marks - mean_prior
-    padded_prior = np.eye(n_padded_features)
-    padded_prior[:n_features, :n_features] = covariance_prior
+    n_padding_features = n_padded_features - n_features
     with _accelerator_turn(), _float64_context():
         fit = _fit_variational_mixture(
-            jnp.asarray(padded_marks),
+            jnp.asarray(
+                np.pad(
+                    marks - mean_prior,
+                    ((0, n_padded - n_spikes), (0, n_padding_features)),
+                )
+            ),
             jnp.asarray(pad_rows(weights, n_padded)),
             jnp.asarray(pad_rows(labels.astype(np.int32), n_padded)),
-            jnp.asarray(padded_prior),
+            jnp.asarray(block_diag(covariance_prior, np.eye(n_padding_features))),
             jnp.asarray(
                 1.0 / n_components
                 if weight_concentration_prior is None
