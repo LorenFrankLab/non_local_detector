@@ -25,8 +25,23 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     predict_sorted_spikes_glm_log_likelihood,
 )
 from non_local_detector.time_edges import time_edges_from_centers
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
 
 KNOT_SPACING = np.sqrt(12.5) * 2
+
+# Model-level tolerances (not rounding).
+# Finite differences with step 1e-4 have truncation error well above rounding.
+FD_DERIVATIVE_ATOL = 1e-3
+# A fitted field stays below this rate where it should not leak, in Hz.
+LEAK_RATE_MAX_HZ = 0.5
+# Statistical recovery of a 20 Hz field at a leaf end: its peak location and
+# the fraction of its peak rate recovered.
+PEAK_LOCATION_CM = 2.0
+LEAF_PEAK_RECOVERY_FRACTION = 0.8
+# A field at a junction: spike-count noise between arms (min/max rate ratio
+# 0.77-0.93 over seeds 1-10) and the fraction of the true rate recovered.
+JUNCTION_RATE_RATIO_MIN = 0.6
+JUNCTION_PEAK_RECOVERY_FRACTION = 0.5
 
 
 def _track_env(nodes, edges, edge_order, edge_spacing, name="track", bin_size=1.0):
@@ -92,6 +107,7 @@ def test_edge_spans_match_environment_linearization(y_track):
         np.testing.assert_allclose(
             y_track._linear_position(inside),
             [start + 0.01 * length, start + 0.99 * length],
+            **FLOAT64_ROUNDING,
         )
 
 
@@ -101,7 +117,7 @@ def test_basis_is_cardinal_and_reproduces_constants_and_cubics(y_track):
     basis = make_track_graph_basis(y_track, KNOT_SPACING)
     x = np.linspace(0.0, basis.edge_starts[-1] + basis.edge_lengths[-1], 500)
     np.testing.assert_allclose(
-        basis.design_matrix(x)[:, 1:].sum(axis=1), 1.0, atol=1e-12
+        basis.design_matrix(x)[:, 1:].sum(axis=1), 1.0, **FLOAT64_ROUNDING
     )
     # Arm 1-2 is one branch; put points on it at its knots and in between.
     edge = 1
@@ -112,7 +128,7 @@ def test_basis_is_cardinal_and_reproduces_constants_and_cubics(y_track):
     )
     design = basis.design_matrix(to_linear)
     np.testing.assert_allclose(
-        design[:, basis.branch_columns[branch]], np.eye(knots.size), atol=1e-12
+        design[:, basis.branch_columns[branch]], np.eye(knots.size), **FLOAT64_ROUNDING
     )
     along = np.linspace(0.0, knots[-1], 200)
     points = basis.edge_starts[edge] + (
@@ -125,7 +141,7 @@ def test_basis_is_cardinal_and_reproduces_constants_and_cubics(y_track):
     coefficients = np.zeros(basis.n_columns)
     coefficients[basis.branch_columns[branch]] = cubic(knots)
     np.testing.assert_allclose(
-        basis.design_matrix(points) @ coefficients, cubic(along), atol=1e-8
+        basis.design_matrix(points) @ coefficients, cubic(along), **FLOAT64_ROUNDING
     )
 
 
@@ -138,7 +154,9 @@ def test_loop_is_smooth_through_every_node():
     basis = make_track_graph_basis(env, KNOT_SPACING)
     assert basis.branch_periodic == (True,)
     np.testing.assert_allclose(
-        basis.design_matrix(np.linspace(0.0, 175.0, 400))[:, 1:].sum(axis=1), 1.0
+        basis.design_matrix(np.linspace(0.0, 175.0, 400))[:, 1:].sum(axis=1),
+        1.0,
+        **FLOAT64_ROUNDING,
     )
     eps = 1e-4
     for start in basis.edge_starts:
@@ -148,9 +166,11 @@ def test_loop_is_smooth_through_every_node():
         rows = basis.design_matrix(
             np.array([end_previous - eps, end_previous, start, start + eps])
         )
-        np.testing.assert_allclose(rows[1], rows[2], atol=1e-10)
+        np.testing.assert_allclose(rows[1], rows[2], **FLOAT64_ROUNDING)
         np.testing.assert_allclose(
-            (rows[1] - rows[0]) / eps, (rows[3] - rows[2]) / eps, atol=1e-3
+            (rows[1] - rows[0]) / eps,
+            (rows[3] - rows[2]) / eps,
+            atol=FD_DERIVATIVE_ATOL,
         )
 
 
@@ -161,8 +181,8 @@ def test_segments_meeting_at_a_node_share_its_value(y_track):
     starts, lengths = basis.edge_starts, basis.edge_lengths
     at_junction = np.array([starts[0] + lengths[0], starts[1], starts[2]])
     rows = basis.design_matrix(at_junction)
-    np.testing.assert_allclose(rows[1], rows[0], atol=1e-12)
-    np.testing.assert_allclose(rows[2], rows[0], atol=1e-12)
+    np.testing.assert_allclose(rows[1], rows[0], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(rows[2], rows[0], **FLOAT64_ROUNDING)
 
 
 def test_splitting_a_branch_into_edges_does_not_change_the_basis():
@@ -178,7 +198,7 @@ def test_splitting_a_branch_into_edges_does_not_change_the_basis():
     design_three = make_track_graph_basis(three, KNOT_SPACING).design_matrix(
         three._linear_position(points)
     )
-    np.testing.assert_allclose(design_three, design_one, atol=1e-10)
+    np.testing.assert_allclose(design_three, design_one, **FLOAT64_ROUNDING)
 
 
 def _node2_field_fit(env, seed=0):
@@ -205,7 +225,7 @@ def test_field_at_segment_end_does_not_leak_into_next_segment_in_linear_order(
     arm3_junction_end = (
         interior & (centers >= arm3_start) & (centers < arm3_start + 6.0)
     )
-    assert field[arm3_junction_end].max() < 0.5
+    assert field[arm3_junction_end].max() < LEAK_RATE_MAX_HZ
 
 
 def test_field_at_a_leaf_end_keeps_its_peak_there(y_track):
@@ -217,8 +237,8 @@ def test_field_at_a_leaf_end_keeps_its_peak_there(y_track):
     end = basis.edge_starts[1] + basis.edge_lengths[1]
     x = np.linspace(end - 20.0, end, 201)
     rate = np.exp(basis.design_matrix(x) @ coefficients)
-    assert end - x[np.argmax(rate)] < 2.0
-    assert rate.max() > 0.8 * 20.0
+    assert end - x[np.argmax(rate)] < PEAK_LOCATION_CM
+    assert rate.max() > LEAF_PEAK_RECOVERY_FRACTION * 20.0
 
 
 def test_fields_do_not_depend_on_edge_spacing():
@@ -241,7 +261,7 @@ def test_fields_do_not_depend_on_edge_spacing():
             ]
         )
         rates.append(np.exp(basis.design_matrix(linear) @ coefficients))
-    np.testing.assert_allclose(rates[0], rates[1], rtol=1e-4)
+    np.testing.assert_allclose(rates[0], rates[1], **FLOAT32_ROUNDING)
 
 
 def test_field_at_a_junction_spreads_onto_every_arm_that_meets_there(y_track):
@@ -266,8 +286,8 @@ def test_field_at_a_junction_spreads_onto_every_arm_that_meets_there(y_track):
     # equally often, so the three rates agree up to spike-count noise: their
     # min/max ratio is 0.77-0.93 over seeds 1-10 (0.84 here), and 0.0 when one
     # arm gets no rate. The smallest is 0.82 of the true rate over those seeds.
-    assert rates.min() / rates.max() > 0.6
-    assert rates.min() > 0.5 * true
+    assert rates.min() / rates.max() > JUNCTION_RATE_RATIO_MIN
+    assert rates.min() > JUNCTION_PEAK_RECOVERY_FRACTION * true
 
 
 def test_glm_predict_and_pickle_with_track_graph_basis(y_track):
@@ -314,14 +334,16 @@ def test_glm_predict_and_pickle_with_track_graph_basis(y_track):
             time_edges=edges,
             disable_progress_bar=True,
         )
-        np.testing.assert_allclose(np.asarray(ll), np.asarray(ll_restored))
+        np.testing.assert_allclose(
+            np.asarray(ll), np.asarray(ll_restored), **FLOAT32_ROUNDING
+        )
     design = np.asarray(
         make_spline_predict_matrix(enc["emission_design_info"], linear[:, None])
     )
     # The predict matrix is float32, like the patsy path's; edges are chosen
     # at full precision.
     np.testing.assert_allclose(
-        design, enc["emission_design_info"].design_matrix(linear), rtol=1e-4, atol=1e-5
+        design, enc["emission_design_info"].design_matrix(linear), **FLOAT32_ROUNDING
     )
 
 
@@ -358,7 +380,7 @@ def test_branch_returning_to_its_own_junction(nodes, edges):
     basis = make_track_graph_basis(env, KNOT_SPACING)
     x = np.linspace(0.0, basis.edge_starts[-1] + basis.edge_lengths[-1], 2000)
     np.testing.assert_allclose(
-        basis.design_matrix(x)[:, 1:].sum(axis=1), 1.0, atol=1e-10
+        basis.design_matrix(x)[:, 1:].sum(axis=1), 1.0, **FLOAT64_ROUNDING
     )
     # Every edge end at node 0 gives the same row.
     at_node = [
@@ -369,7 +391,9 @@ def test_branch_returning_to_its_own_junction(nodes, edges):
         if 0 in (u, v)
     ]
     rows = basis.design_matrix(np.asarray(at_node))
-    np.testing.assert_allclose(rows, np.broadcast_to(rows[0], rows.shape), atol=1e-10)
+    np.testing.assert_allclose(
+        rows, np.broadcast_to(rows[0], rows.shape), **FLOAT64_ROUNDING
+    )
 
 
 def test_local_rate_at_an_arm_end_that_float32_rounds_onto_the_next_arm():
@@ -412,7 +436,7 @@ def test_local_rate_at_an_arm_end_that_float32_rounds_onto_the_next_arm():
     )
     # No spikes: each bin's local log likelihood is -rate * dt.
     np.testing.assert_allclose(
-        -np.asarray(log_likelihood).ravel() / dt, expected, rtol=1e-3
+        -np.asarray(log_likelihood).ravel() / dt, expected, **FLOAT32_ROUNDING
     )
 
 
@@ -451,4 +475,7 @@ def test_fit_cells_at_an_arm_end_stay_on_their_edge(monkeypatch):
 
     coefficients = np.asarray(enc["coefficients"])[0]
     arm3_junction_end = basis.edge_starts[2] + np.linspace(0.25, 3.0, 12)
-    assert np.exp(basis.design_matrix(arm3_junction_end) @ coefficients).max() < 0.5
+    assert (
+        np.exp(basis.design_matrix(arm3_junction_end) @ coefficients).max()
+        < LEAK_RATE_MAX_HZ
+    )

@@ -419,7 +419,7 @@ def spread_over_sample_bins(rng, time, counts, sampling_frequency):
 # ==============================================================================
 
 
-def assert_stochastic_matrix(matrix, rtol=1e-5, atol=1e-6):
+def assert_stochastic_matrix(matrix, rtol=None, atol=None):
     """Assert matrix is row-stochastic (each row sums to 1).
 
     Parameters
@@ -427,9 +427,10 @@ def assert_stochastic_matrix(matrix, rtol=1e-5, atol=1e-6):
     matrix : array-like
         2D array to validate.
     rtol : float, optional
-        Relative tolerance for row sum check.
+        Relative tolerance for row sum check. Defaults to the rounding bound
+        of the matrix's dtype (``tolerance(x64)``).
     atol : float, optional
-        Absolute tolerance for row sum check.
+        Absolute tolerance for row sum check. Defaults like ``rtol``.
 
     Raises
     ------
@@ -440,6 +441,9 @@ def assert_stochastic_matrix(matrix, rtol=1e-5, atol=1e-6):
     assert matrix.shape[0] == matrix.shape[1], "Must be square matrix"
     assert np.all(matrix >= 0), "Elements must be non-negative"
 
+    bound = tolerance(matrix.dtype == np.float64)
+    rtol = bound["rtol"] if rtol is None else rtol
+    atol = bound["atol"] if atol is None else atol
     row_sums = matrix.sum(axis=1)
     assert np.allclose(row_sums, 1.0, rtol=rtol, atol=atol), (
         f"Rows must sum to 1, got row sums: {row_sums}"

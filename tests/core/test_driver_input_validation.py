@@ -27,7 +27,7 @@ from non_local_detector.core import (
 )
 from non_local_detector.exceptions import ValidationError
 from tests._transition_statistics import filter_and_smooth, filter_and_smooth_covariate
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, precision_mode
 
 N_TIME, N_STATES = 6, 2
 STATE_IND = np.array([0, 0, 1])
@@ -676,7 +676,9 @@ def test_public_filter_chains_through_a_lossy_prediction(covariate):
     (first, prediction), _ = run(inputs["initial_distribution"], slice(split))
     assert float(np.sum(prediction)) < 1 - 1e-3
     (second, _), _ = run(prediction, slice(split, None))
-    np.testing.assert_allclose(float(first) + float(second), float(whole), rtol=1e-5)
+    np.testing.assert_allclose(
+        float(first) + float(second), float(whole), **FLOAT32_ROUNDING
+    )
 
 
 @pytest.mark.parametrize(
@@ -964,7 +966,7 @@ def test_public_smoothers_accept_initial_of_any_positive_scale(name):
     np.testing.assert_allclose(
         _smooth(name, initial=np.full(N_BINS, 2.0), **keywords),
         _smooth(name, initial=np.full(N_BINS, 1 / N_BINS), **keywords),
-        rtol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -1095,7 +1097,7 @@ def test_public_smoothers_check_concrete_rows_a_jitted_function_closes_over(
             predicted_probs=run.predicted, predicted_probs_next=run.predicted_next
         )
     )()
-    np.testing.assert_allclose(smoothed, run.smoothed, rtol=1e-6)
+    np.testing.assert_allclose(smoothed, run.smoothed, **FLOAT32_ROUNDING)
     nan_rows = jnp.full_like(run.predicted, jnp.nan)
     with pytest.raises(ValidationError, match="non-finite entries"):
         jax.jit(

@@ -10,6 +10,10 @@ import pytest
 
 from non_local_detector.simulate import simulate_poisson_spikes
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
+from tests.conftest import FLOAT64_ROUNDING
+
+# Monte Carlo checks allow this many standard errors.
+MONTE_CARLO_SIGMAS = 3
 
 
 def test_shapes_and_lengths_per_electrode() -> None:
@@ -358,7 +362,9 @@ def test_get_firing_rate_without_weights_matches_unit_weights() -> None:
     )
 
     np.testing.assert_allclose(
-        get_firing_rate(*args), get_firing_rate(*args, weights=np.ones(n_time))
+        get_firing_rate(*args),
+        get_firing_rate(*args, weights=np.ones(n_time)),
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -378,8 +384,8 @@ def test_place_field_rate_does_not_depend_on_the_trajectory() -> None:
     short = simulate_place_field_firing_rate([70.0], np.linspace(0, 60, 601)[:, None])
 
     expected = _gaussian_field(60.0, 70.0, max_rate=15.0, variance=12.5)
-    np.testing.assert_allclose(full[600], expected, rtol=1e-12)
-    np.testing.assert_allclose(short[-1], expected, rtol=1e-12)
+    np.testing.assert_allclose(full[600], expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(short[-1], expected, **FLOAT64_ROUNDING)
 
 
 def test_place_field_beyond_the_track_follows_its_gaussian() -> None:
@@ -394,12 +400,12 @@ def test_place_field_beyond_the_track_follows_its_gaussian() -> None:
     sorted_rate = create_place_field(120.0, position)
 
     np.testing.assert_allclose(
-        rate[-1], _gaussian_field(100.0, 120.0, 15.0, 12.5), rtol=1e-12
+        rate[-1], _gaussian_field(100.0, 120.0, 15.0, 12.5), **FLOAT64_ROUNDING
     )
     np.testing.assert_allclose(
         sorted_rate[-1],
         0.001 + _gaussian_field(100.0, 120.0, 20.0, 12.5),
-        rtol=1e-12,
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -450,9 +456,9 @@ def test_multiunit_spike_probability_and_neuron_choice_are_unbiased() -> None:
 
     from_second = marks[has_spike].mean(axis=1) > 2.5
     fraction_standard_error = np.sqrt(0.25 / has_spike.sum())
-    assert abs(from_second.mean() - 0.5) < 3 * fraction_standard_error, (
-        from_second.mean()
-    )
+    assert (
+        abs(from_second.mean() - 0.5) < MONTE_CARLO_SIGMAS * fraction_standard_error
+    ), from_second.mean()
 
 
 def test_multiunit_has_no_spike_at_a_nan_position() -> None:
@@ -582,7 +588,7 @@ def test_run_data_spikes_lie_strictly_inside_their_sample_bins() -> None:
     quarter_sample = 0.25 * np.median(np.diff(position_time))
 
     assert edges.size == position_time.size + 1
-    np.testing.assert_allclose(sim.bin_widths, np.diff(edges))
+    np.testing.assert_allclose(sim.bin_widths, np.diff(edges), **FLOAT64_ROUNDING)
     for times in sim.spike_times:
         sample = np.searchsorted(position_time, times)
         np.testing.assert_array_equal(position_time[sample], times)

@@ -11,6 +11,10 @@ from tests.models._helpers import ALGORITHMS, _decoder
 mpl.use("Agg")
 import matplotlib.pyplot as plt
 
+# A single-state transition plot is at least this large to stay readable.
+MIN_FIGURE_WIDTH_IN = 4.0
+MIN_FIGURE_HEIGHT_IN = 3.5
+
 
 @pytest.fixture(scope="module")
 def fitted_decoder_and_data():
@@ -62,8 +66,8 @@ def test_single_state_transition_plot_is_readable(fitted_decoder_and_data):
     try:
         (ax,) = fig.axes
         width, height = fig.get_size_inches()
-        assert width >= 4.0
-        assert height >= 3.5
+        assert width >= MIN_FIGURE_WIDTH_IN
+        assert height >= MIN_FIGURE_HEIGHT_IN
         assert ax.get_xlabel() == "To position bin"
         assert ax.get_ylabel() == "From position bin"
         n_bins = decoder.continuous_state_transitions_.shape[0]

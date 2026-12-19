@@ -15,8 +15,12 @@ from non_local_detector.likelihoods.gmm import (
     compute_precision_cholesky,
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
+from tests.conftest import FLOAT32_ROUNDING
 
 GMM_REG_COVAR = 0.1
+# Trapezoid quadrature over a truncated mark grid approximates the integral.
+MARK_QUADRATURE_RTOL = 1e-4
+MARK_QUADRATURE_ATOL = 1e-5
 
 
 @pytest.fixture(scope="module", params=["full", "tied", "diag", "spherical"])
@@ -93,18 +97,13 @@ def test_fitted_ground_uses_joint_position_marginal(encoding):
     joint = encoding["joint_models"][0]
     expected_log = _position_log_density(joint, bins)
     np.testing.assert_allclose(
-        encoding["gpi_models"][0].score_samples(bins),
-        expected_log,
-        rtol=2e-5,
-        atol=2e-5,
+        encoding["gpi_models"][0].score_samples(bins), expected_log, **FLOAT32_ROUNDING
     )
     expected_rate = float(encoding["mean_rates"][0]) * np.exp(
         expected_log - np.asarray(encoding["log_occupancy"])
     )
     np.testing.assert_allclose(
-        encoding["summed_ground_process_intensity"],
-        expected_rate,
-        rtol=3e-5,
+        encoding["summed_ground_process_intensity"], expected_rate, **FLOAT32_ROUNDING
     )
     assert encoding["gmm_effective_components"]["gpi"] == [joint.n_components]
 
@@ -139,7 +138,9 @@ def test_public_event_intensity_integrates_to_compensator(
     intensity = np.exp(np.asarray(events) - np.asarray(empty)) / np.diff(edges)[:, None]
     integrated = trapezoid(intensity, marks, axis=0)
     ground = -np.asarray(empty)[0] / np.diff(edges)[0]
-    np.testing.assert_allclose(integrated, ground, rtol=1e-4, atol=1e-5)
+    np.testing.assert_allclose(
+        integrated, ground, rtol=MARK_QUADRATURE_RTOL, atol=MARK_QUADRATURE_ATOL
+    )
 
 
 def test_marginal_survives_pickle(encoding):
@@ -171,8 +172,7 @@ def test_two_position_dimensions_use_covariance_marginal(kind):
     np.testing.assert_allclose(
         marginal.score_samples(points),
         _position_log_density(joint, points),
-        rtol=2e-5,
-        atol=2e-5,
+        **FLOAT32_ROUNDING,
     )
 
 

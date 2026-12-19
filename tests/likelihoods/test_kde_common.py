@@ -19,7 +19,17 @@ from non_local_detector.likelihoods.common import (
     log_kde,
     validate_population_lengths,
 )
-from tests.conftest import precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    precision_mode,
+)
+
+# The KDE at std 100 is a float32 mean of 100 nearly flat kernels, each from
+# a scale, square, exp and normalization: 4-6 float32 ulp from the float64
+# reference, too close to FLOAT32_RELATIVE's 8 to hold on every CPU.
+WIDE_KERNEL_FLOAT32 = {"rtol": 1e-5, "atol": 0.0}
 
 
 @pytest.mark.parametrize("sigma_kind", ["float32", "float64", "weak"])
@@ -39,7 +49,7 @@ def test_gaussian_mixed_dtype_preserves_true_division(sigma_kind):
         )
         actual = log_gaussian_pdf(x, mean, sigma)
         assert actual.dtype == reference.dtype == jnp.float64
-        np.testing.assert_allclose(actual, reference, rtol=1e-14, atol=1e-14)
+        np.testing.assert_allclose(actual, reference, **FLOAT64_ROUNDING)
 
 
 def test_gaussian_large_bandwidth_does_not_flush_standardized_coordinates():
@@ -52,8 +62,7 @@ def test_gaussian_large_bandwidth_does_not_flush_standardized_coordinates():
         np.testing.assert_allclose(
             log_gaussian_pdf(jnp.asarray(x), jnp.float32(0), jnp.float32(sigma)),
             reference,
-            rtol=1e-6,
-            atol=1e-5,
+            **FLOAT32_ROUNDING,
         )
 
 
@@ -109,7 +118,7 @@ def test_as_std_array_passes_arrays_through():
     std = jnp.array([1.0, 2.0, 3.0])
     out = as_std_array(std, 3)
     assert out.shape == (3,)
-    assert jnp.allclose(out, std)
+    assert jnp.allclose(out, std, **FLOAT32_ROUNDING)
 
 
 def test_as_std_array_np_float32_matches_array_in_kde_model():
@@ -121,7 +130,7 @@ def test_as_std_array_np_float32_matches_array_in_kde_model():
     array = KDEModel(std=jnp.array([1.5, 1.5])).fit(samples).predict(eval_points)
     assert scalar.shape == (7,)
     assert jnp.all(jnp.isfinite(scalar))
-    assert jnp.allclose(scalar, array, rtol=1e-5, atol=1e-6)
+    assert jnp.allclose(scalar, array, **FLOAT32_ROUNDING)
 
 
 def test_kde_and_block_kde_match_1d():
@@ -140,7 +149,7 @@ def test_kde_and_block_kde_match_1d():
             block_size=bs,
             weights=w,
         )
-        assert jnp.allclose(base, blk, rtol=1e-5, atol=1e-7)
+        assert jnp.allclose(base, blk, **FLOAT32_ROUNDING)
 
 
 def test_kde_and_block_kde_match_2d_weighted():
@@ -158,7 +167,7 @@ def test_kde_and_block_kde_match_2d_weighted():
         block_size=7,
         weights=weights,
     )
-    assert jnp.allclose(base, blk, rtol=1e-5, atol=1e-7)
+    assert jnp.allclose(base, blk, **FLOAT32_ROUNDING)
 
 
 def test_kde_and_log_kde_raise_on_dimension_mismatch():
@@ -262,7 +271,7 @@ def test_log_kde_consistent_with_kde_log():
     lin_vals = kde(jnp.asarray(eval_points), jnp.asarray(samples), std, weights)
     # Use moderate tolerance; avoid -inf by clipping
     lin_vals = jnp.clip(lin_vals, min=1e-12)
-    assert jnp.allclose(log_vals, jnp.log(lin_vals), rtol=1e-5, atol=1e-6)
+    assert jnp.allclose(log_vals, jnp.log(lin_vals), **FLOAT32_ROUNDING)
 
 
 def test_log_kde_zero_weight_sample_is_dropped():
@@ -284,7 +293,7 @@ def test_log_kde_zero_weight_sample_is_dropped():
     with_zero = log_kde(eval_points, samples, std, weights)
     without = log_kde(eval_points, samples[1:], std, weights[1:])
 
-    assert jnp.allclose(with_zero, without, rtol=1e-5, atol=1e-6), (
+    assert jnp.allclose(with_zero, without, **FLOAT32_ROUNDING), (
         f"zero-weight sample leaked; max|diff|={jnp.abs(with_zero - without).max():.3e}"
     )
 
@@ -305,7 +314,7 @@ def test_block_log_kde_matches_log_kde():
             block_size=bs,
             weights=weights,
         )
-        assert jnp.allclose(base, blk, rtol=1e-5, atol=1e-7)
+        assert jnp.allclose(base, blk, **FLOAT32_ROUNDING)
 
 
 def _gaussian_kde_reference(eval_points, samples, std, weights=None):
@@ -327,8 +336,8 @@ def test_kde_model_predict_and_predict_log_match_the_gaussian_kde():
     dens = model.predict(jnp.asarray(eval_points))
     log_dens = model.predict_log(jnp.asarray(eval_points))
     assert dens.shape == log_dens.shape == (eval_points.shape[0],)
-    np.testing.assert_allclose(dens, expected, rtol=1e-5)
-    np.testing.assert_allclose(log_dens, np.log(expected), rtol=1e-5)
+    np.testing.assert_allclose(dens, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(log_dens, np.log(expected), **FLOAT32_ROUNDING)
 
 
 def test_get_spikecount_per_time_bin_edges_and_outliers():
@@ -355,7 +364,7 @@ def test_weights_scaling_invariance_and_reweighting_effect():
     # Scale invariance: multiply weights by constant doesn't change
     dens1 = kde(jnp.asarray(eval_points), jnp.asarray(samples), std, w_uniform)
     dens2 = kde(jnp.asarray(eval_points), jnp.asarray(samples), std, 3.0 * w_uniform)
-    assert jnp.allclose(dens1, dens2, rtol=1e-6, atol=1e-9)
+    assert jnp.allclose(dens1, dens2, **FLOAT32_ROUNDING)
 
     # Reweight: emphasize near 0, de-emphasize near 5 -> density at 0 increases
     w = np.ones(samples.shape[0])
@@ -387,7 +396,7 @@ def test_std_extremes_match_the_gaussian_kde(std):
         jnp.ones((samples.shape[0],)),
     )
     expected = _gaussian_kde_reference(eval_points, samples, [std, std])
-    np.testing.assert_allclose(d, expected, rtol=1e-5, atol=0)
+    np.testing.assert_allclose(d, expected, **WIDE_KERNEL_FLOAT32)
 
 
 def test_empty_eval_points_returns_empty():
@@ -463,9 +472,7 @@ def test_dtype_parity_float32_float64():
             jnp.ones((samples64.shape[0],), dtype=jnp.float32),
         )
         assert out32.dtype == jnp.float32
-    np.testing.assert_allclose(
-        np.asarray(out32, np.float64), out64, rtol=1e-5, atol=1e-6
-    )
+    np.testing.assert_allclose(np.asarray(out32, np.float64), out64, **FLOAT32_ROUNDING)
 
 
 def test_get_position_at_time_linear_interpolation():
@@ -476,7 +483,7 @@ def test_get_position_at_time_linear_interpolation():
     out = get_position_at_time(time, position, spike_times, env=None)
     # Expected equals spike_times in a column
     assert out.shape == (spike_times.shape[0], 1)
-    assert jnp.allclose(out.squeeze(), spike_times, rtol=1e-6, atol=1e-9)
+    assert jnp.allclose(out.squeeze(), spike_times, **FLOAT32_ROUNDING)
 
 
 def test_validate_population_lengths_returns_common_length():
@@ -524,7 +531,7 @@ def test_drop_zero_weight_samples_preserves_density_and_shrinks_model():
 
     assert kept.samples_.shape[0] == np.count_nonzero(weights)
     np.testing.assert_allclose(
-        kept.predict(eval_points), full.predict(eval_points), rtol=1e-5
+        kept.predict(eval_points), full.predict(eval_points), **FLOAT32_RELATIVE
     )
     # No positive weight: inputs are returned as-is (zero-exposure behavior).
     zeros = np.zeros(500)

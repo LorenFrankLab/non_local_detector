@@ -23,6 +23,7 @@ from non_local_detector import (
 )
 from non_local_detector.environment import Environment
 from non_local_detector.models._input_validation import _missing_bins
+from tests.conftest import FLOAT32_ROUNDING
 
 MESSAGE = "outside the tracked period"
 SAMPLING_FREQUENCY = 100.0
@@ -167,7 +168,7 @@ def test_predict_beyond_tracking_warns_once_and_marks_bins_missing(
     assert not np.any(np.all(log_likelihood[~outside] == 0.0, axis=1))
     posterior = results.acausal_posterior.values
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5)
+    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
 
 def test_predict_over_the_tracking_does_not_warn(tracking):

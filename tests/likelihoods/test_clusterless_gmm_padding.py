@@ -24,7 +24,7 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
 )
 from non_local_detector.time_edges import decode_bin_centers
-from tests.conftest import precision_mode, tolerance
+from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
 from tests.likelihoods.conftest import (
     assert_passes_score_as_one,
     circling_run,
@@ -32,9 +32,6 @@ from tests.likelihoods.conftest import (
     log_duration_per_spike,
     training_mark_references,
 )
-
-# float32 bound for the padded kernels against the per-electrode formulation.
-PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
 
 GMM_COMPONENTS = {
     "gmm_components_occupancy": 4,
@@ -259,9 +256,7 @@ def test_padded_kernels_match_the_per_electrode_formulation(
         assert actual.shape == expected.shape
         assert actual.dtype == (jnp.float64 if x64 else jnp.float32)
         assert np.all(np.isfinite(actual))
-        np.testing.assert_allclose(
-            actual, expected, **tolerance(x64, PER_ELECTRODE_FLOAT32)
-        )
+        np.testing.assert_allclose(actual, expected, **tolerance(x64))
 
 
 @pytest.fixture(scope="module", params=[1, 3], ids=["1 feature", "3 features"])
@@ -291,7 +286,7 @@ def test_a_wider_zero_rate_electrode_leaves_the_fitted_terms(
     recording, references = wider_zero_rate_recording
     actual = predict(recording, is_local, None, bin_tile_size=bin_tile_size)
     assert np.all(np.isfinite(actual))
-    np.testing.assert_allclose(actual, references[is_local], **PER_ELECTRODE_FLOAT32)
+    np.testing.assert_allclose(actual, references[is_local], **FLOAT32_ROUNDING)
 
 
 @pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")

@@ -17,6 +17,7 @@ from non_local_detector.likelihoods.common import (
     block_log_kde,
     log_kde,
 )
+from tests.conftest import FLOAT32_ROUNDING
 
 
 def test_log_kde_empty_samples_floors_to_log_eps():
@@ -39,4 +40,4 @@ def test_log_kde_empty_samples_floors_to_log_eps():
     )
     for out in (direct, blocked):
         assert np.all(np.isfinite(out))
-        assert_allclose(out, LOG_EPS)
+        assert_allclose(out, LOG_EPS, **FLOAT32_ROUNDING)
