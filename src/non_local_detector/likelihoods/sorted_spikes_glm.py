@@ -108,7 +108,9 @@ from non_local_detector.likelihoods.common import (
     get_position_at_time,
     host_floating,
     pad_rows,
+    padded_repair_count,
     poisson_row_log_likelihood,
+    power_of_two_below,
     prepare_decode_rows,
     require_position,
     snap_off_track_positions,
@@ -2275,13 +2277,10 @@ def _fit_poisson_regressions(
         if not on_accelerator:
             return host_directions(data_hessian, gradient, cells)
         hessian_bytes = 8 * n_coefficients**2
-        largest = 1 << int(np.log2(max(_GLM_SOLVE_CHUNK_BYTES // hessian_bytes, 1)))
-        smallest = 1 << int(
-            np.ceil(np.log2(max(-(-_GLM_SOLVE_MIN_CHUNK_BYTES // hessian_bytes), 1)))
-        )
+        smallest = padded_repair_count(-(-_GLM_SOLVE_MIN_CHUNK_BYTES // hessian_bytes))
         chunk = min(
-            largest,
-            1 << int(np.ceil(np.log2(max(len(cells), min(smallest, n_cells), 1)))),
+            power_of_two_below(_GLM_SOLVE_CHUNK_BYTES // hessian_bytes),
+            padded_repair_count(max(len(cells), min(smallest, n_cells))),
         )
         n_padded_cells = -(-len(cells) // chunk) * chunk
         padded_cells = np.pad(cells, (0, n_padded_cells - len(cells)), mode="edge")

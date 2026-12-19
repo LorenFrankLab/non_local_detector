@@ -118,6 +118,7 @@ from non_local_detector.likelihoods.common import (
     padded_repair_count,
     padded_spike_count,
     padded_tile_count,
+    power_of_two_below,
     prepare_decode_rows,
     require_position,
     select_spike_rows,
@@ -5916,7 +5917,7 @@ def _position_free_statistics_device(
     n_spikes = len(marks_whitened)
     most_rows = min(
         _POSITION_FREE_BLOCK,
-        1 << int(np.log2(max(_POSITION_FREE_SPREAD_BYTES // (16 * n_cells), 1))),
+        power_of_two_below(_POSITION_FREE_SPREAD_BYTES // (16 * n_cells)),
     )
     marks, block, n_components, n_channels = _padded_device_marks(
         mixture, marks_whitened, most_rows
