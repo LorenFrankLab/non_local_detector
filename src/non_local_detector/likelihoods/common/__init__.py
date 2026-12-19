@@ -114,6 +114,7 @@ from non_local_detector.likelihoods.common.reductions import (
 from non_local_detector.likelihoods.common.spike_blocks import (
     LOCAL_SPIKE_BLOCK,
     SpikeBlocks,
+    blocked_mark_dtype,
     fold_spike_blocks,
     mixture_block_passes,
     shared_block_rows,
@@ -217,6 +218,7 @@ __all__ = [
     "as_std_array",
     "block_kde",
     "block_log_kde",
+    "blocked_mark_dtype",
     "blocked_nonlocal_poisson_log_likelihood",
     "compute_log_mark_kernel_gemm",
     "concatenate_row_blocks",

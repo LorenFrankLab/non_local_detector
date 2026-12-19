@@ -86,6 +86,7 @@ from non_local_detector.likelihoods.common import (
     SpikeTimeOrder,
     as_array,
     as_arrays,
+    blocked_mark_dtype,
     environment_grid_fingerprint,
     fold_spike_blocks,
     get_position_at_time,
@@ -2097,6 +2098,9 @@ def predict_clusterless_mark_glm_log_likelihood(
         # by one compiled pass; a few block counts and block rows let
         # electrodes and chunks share it.
         mixtures = _stacked_mixtures(electrode_models)
+        # Every electrode's marks', so a spike scores the same whichever
+        # electrodes fire with it.
+        mark_dtype = blocked_mark_dtype(spike_waveform_features)
         if is_local:
             # The rate basis at each spike's position, blocked with the
             # spikes; each block's rates are formed in the pass.
@@ -2121,6 +2125,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                 LOCAL_SPIKE_BLOCK,
                 per_spike=list(zip(*spike_design, strict=True)),
                 width=mixtures.means.shape[-1],
+                mark_dtype=mark_dtype,
             ):
                 log_likelihood = _add_mark_local_terms(
                     log_likelihood,
@@ -2138,6 +2143,7 @@ def predict_clusterless_mark_glm_log_likelihood(
             mark_dimensions,
             spike_block_size,
             width=mixtures.means.shape[-1],
+            mark_dtype=mark_dtype,
         ):
             log_likelihood = _add_mark_intensities(
                 log_likelihood,

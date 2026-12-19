@@ -327,6 +327,32 @@ def test_passes_of_a_bounded_spike_count_score_as_one(recording, is_local, monke
         )
 
 
+@pytest.mark.filterwarnings("ignore:Clusterless GMM:UserWarning")
+@pytest.mark.parametrize("is_local", [False, True])
+def test_mixed_mark_dtypes_score_in_passes_as_one(recording, is_local, monkeypatch):
+    """Float32 marks on electrodes 0 and 1 and float64 marks on the others,
+    cut into passes of which the first holds only the float32 electrodes,
+    are held in one dtype in every pass: one compile, and every spike added
+    as the one pass adds it."""
+    x64, recording = recording
+    marks = [
+        m.astype(np.float32) if electrode < 2 else m
+        for electrode, m in enumerate(recording[6])
+    ]
+    recording = (*recording[:6], marks, recording[7])
+    kernel = (
+        clusterless_gmm._add_gmm_spike_terms
+        if is_local
+        else clusterless_gmm._add_gmm_intensities
+    )
+    with precision_mode(x64):
+        assert_passes_score_as_one(
+            monkeypatch,
+            kernel,
+            lambda: predict(recording, is_local, None, spike_block_size=16),
+        )
+
+
 @pytest.mark.slow
 def test_electrodes_share_one_compiled_pass():
     """Electrodes with different spike and feature counts share one compiled
