@@ -26,7 +26,19 @@ from non_local_detector.discrete_state_transitions import (
     predict_discrete_state_transitions,
 )
 from non_local_detector.exceptions import DataError, ValidationError
-from tests.conftest import assert_stochastic_matrix
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    assert_stochastic_matrix,
+)
+
+# np.isclose's defaults: a tenfold Dirichlet concentration must move the
+# negative log likelihood by more than this.
+PRIOR_EFFECT_FLOOR = {"rtol": 1e-5, "atol": 1e-8}
+# Smallest change in a predicted transition between speeds 0 and 10.
+COVARIATE_EFFECT_MIN = 0.05
+# Largest condition number allowed for the default speed basis's design.
+DESIGN_CONDITION_MAX = 1e4
 
 
 class TestCenteredSoftmax:
@@ -41,7 +53,7 @@ class TestCenteredSoftmax:
         result = centered_softmax_forward(y)
 
         # Assert
-        assert np.allclose(result.sum(), 1.0)
+        assert np.allclose(result.sum(), 1.0, **FLOAT64_ROUNDING)
         assert len(result) == 4  # Should add one more element
 
     def test_centered_softmax_forward_example_case(self):
@@ -54,7 +66,7 @@ class TestCenteredSoftmax:
 
         # Assert
         expected = [0.2, 0.3, 0.4, 0.1]
-        assert np.allclose(result, expected)
+        assert np.allclose(result, expected, **FLOAT64_ROUNDING)
 
     def test_centered_softmax_forward_2d_array(self):
         """Should handle 2D arrays properly."""
@@ -66,8 +78,7 @@ class TestCenteredSoftmax:
 
         # Assert
         assert result.shape == (2, 3)  # Adds one column
-        # Same tolerances as np.allclose's defaults
-        np.testing.assert_allclose(result.sum(axis=-1), 1.0, rtol=1e-5, atol=1e-8)
+        np.testing.assert_allclose(result.sum(axis=-1), 1.0, **FLOAT64_ROUNDING)
 
     def test_centered_softmax_inverse_recovers_original(self):
         """Inverse should recover original values (up to constant)."""
@@ -80,7 +91,7 @@ class TestCenteredSoftmax:
         # Assert
         # Result should be log of [2, 3, 4] up to additive constant
         expected_ratio = np.exp(result)
-        assert np.allclose(expected_ratio, [2.0, 3.0, 4.0])
+        assert np.allclose(expected_ratio, [2.0, 3.0, 4.0], **FLOAT64_ROUNDING)
 
     @pytest.mark.parametrize(
         "y",
@@ -120,7 +131,7 @@ class TestCenteredSoftmax:
         # Assert - finite and matches the float computation
         assert np.all(np.isfinite(result))
         expected = centered_softmax_inverse(y.astype(float))
-        assert np.allclose(result, expected)
+        assert np.allclose(result, expected, **FLOAT64_ROUNDING)
 
     def test_centered_softmax_roundtrip(self):
         """Forward then inverse should be identity."""
@@ -133,7 +144,7 @@ class TestCenteredSoftmax:
 
         # Assert
         # Should recover original up to additive constant
-        assert np.allclose(inverse - inverse[0], y - y[0])
+        assert np.allclose(inverse - inverse[0], y - y[0], **FLOAT64_ROUNDING)
 
     def test_jax_centered_log_softmax_forward(self):
         """JAX version should match numpy version in log space."""
@@ -147,7 +158,7 @@ class TestCenteredSoftmax:
         # Result should be log of softmax
         expected_softmax = centered_softmax_forward(np.asarray(y))
         expected_log_softmax = np.log(expected_softmax)
-        assert jnp.allclose(result, expected_log_softmax)
+        assert jnp.allclose(result, expected_log_softmax, **FLOAT32_ROUNDING)
 
 
 class TestTransitionMatrixConstruction:
@@ -164,10 +175,10 @@ class TestTransitionMatrixConstruction:
         # Assert
         assert trans.shape == (2, 2)
         assert_stochastic_matrix(trans)
-        assert np.allclose(trans[0, 0], 0.9)
-        assert np.allclose(trans[0, 1], 0.1)
-        assert np.allclose(trans[1, 1], 0.8)
-        assert np.allclose(trans[1, 0], 0.2)
+        assert np.allclose(trans[0, 0], 0.9, **FLOAT64_ROUNDING)
+        assert np.allclose(trans[0, 1], 0.1, **FLOAT64_ROUNDING)
+        assert np.allclose(trans[1, 1], 0.8, **FLOAT64_ROUNDING)
+        assert np.allclose(trans[1, 0], 0.2, **FLOAT64_ROUNDING)
 
     def test_make_transition_from_diag_many_states(self):
         """Should work with many states."""
@@ -181,8 +192,8 @@ class TestTransitionMatrixConstruction:
         # Assert
         assert trans.shape == (n_states, n_states)
         assert_stochastic_matrix(trans)
-        # Check diagonal values (same tolerances as np.allclose's defaults)
-        np.testing.assert_allclose(np.diag(trans), diag, rtol=1e-5, atol=1e-8)
+        # Check diagonal values
+        np.testing.assert_allclose(np.diag(trans), diag, **FLOAT64_ROUNDING)
 
     def test_make_transition_from_diag_extreme_values(self):
         """Handle extreme diagonal values (0 and 1)."""
@@ -194,8 +205,8 @@ class TestTransitionMatrixConstruction:
 
         # Assert
         assert_stochastic_matrix(trans)
-        assert np.allclose(trans[0, 0], 0.0)
-        assert np.allclose(trans[1, 1], 1.0)
+        assert np.allclose(trans[0, 0], 0.0, **FLOAT64_ROUNDING)
+        assert np.allclose(trans[1, 1], 1.0, **FLOAT64_ROUNDING)
 
     @pytest.mark.parametrize("diag_value", [1.0, 0.9, 0.0])
     def test_make_transition_from_diag_single_state(self, diag_value):
@@ -208,7 +219,7 @@ class TestTransitionMatrixConstruction:
 
         assert trans.shape == (1, 1)
         assert_stochastic_matrix(trans)
-        assert np.allclose(trans, np.ones((1, 1)))
+        assert np.allclose(trans, np.ones((1, 1)), **FLOAT64_ROUNDING)
 
 
 # Tests for jax_centered_log_softmax_forward with 2D input
@@ -222,7 +233,7 @@ class TestJaxCenteredLogSoftmax2D:
         assert result.shape == (2, 3)
         # Each row should sum to 1 in probability space
         probs = jnp.exp(result)
-        assert jnp.allclose(probs.sum(axis=1), 1.0)
+        assert jnp.allclose(probs.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
 
 
 # Tests for get_transition_prior
@@ -237,9 +248,9 @@ class TestGetTransitionPrior:
 
         assert prior.shape == (n_states, n_states)
         # Diagonal should have stickiness added
-        assert np.allclose(np.diag(prior), np.ones(n_states) + 2.0)
+        assert np.allclose(np.diag(prior), np.ones(n_states) + 2.0, **FLOAT64_ROUNDING)
         # Off-diagonal should be concentration
-        assert np.allclose(prior[0, 1], 1.0)
+        assert np.allclose(prior[0, 1], 1.0, **FLOAT64_ROUNDING)
 
     def test_get_transition_prior_array_stickiness(self):
         """Test with per-state stickiness array."""
@@ -252,7 +263,7 @@ class TestGetTransitionPrior:
         assert prior.shape == (n_states, n_states)
         # Each diagonal element should have its own stickiness
         expected_diag = np.array([1.5, 2.5, 3.5])  # concentration + stickiness
-        assert np.allclose(np.diag(prior), expected_diag)
+        assert np.allclose(np.diag(prior), expected_diag, **FLOAT64_ROUNDING)
 
     @pytest.mark.parametrize(
         "stickiness",
@@ -272,8 +283,8 @@ class TestGetTransitionPrior:
         )
 
         assert prior.shape == (n_states, n_states)
-        assert np.allclose(np.diag(prior), np.ones(n_states) + 2.0)
-        assert np.allclose(prior[0, 1], 1.0)
+        assert np.allclose(np.diag(prior), np.ones(n_states) + 2.0, **FLOAT64_ROUNDING)
+        assert np.allclose(prior[0, 1], 1.0, **FLOAT64_ROUNDING)
 
 
 # Tests for dirichlet_neg_log_likelihood
@@ -315,7 +326,7 @@ class TestDirichletNegLogLikelihood:
         )
 
         # Different priors should give different likelihoods
-        assert not np.isclose(nll_weak, nll_strong)
+        assert not np.isclose(nll_weak, nll_strong, **PRIOR_EFFECT_FLOOR)
 
 
 # Tests for DiscreteStationaryDiagonal class
@@ -348,7 +359,7 @@ class TestDiscreteStationaryCustom:
 
         # Assert
         assert trans_mat.shape == (2, 2)
-        assert np.allclose(trans_mat, custom_matrix)
+        assert np.allclose(trans_mat, custom_matrix, **FLOAT64_ROUNDING)
         assert_stochastic_matrix(trans_mat)
         assert coeffs is None
         assert design is None
@@ -424,7 +435,7 @@ class TestPredictDiscreteStateTransitions:
         expected = softmax(logits, axis=-1)
         assert isinstance(result, np.ndarray)
         assert result.shape == (speed.size, 3, 3)
-        np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-15)
+        np.testing.assert_allclose(result, expected, **FLOAT64_ROUNDING)
 
     def test_predictions_vary_with_the_covariate(self, fitted_nonstationary_model):
         """Different speeds give different transition matrices."""
@@ -434,7 +445,7 @@ class TestPredictDiscreteStateTransitions:
             design_matrix, coefficients, {"speed": np.array([0.0, 10.0])}
         )
 
-        assert np.max(np.abs(result[1] - result[0])) > 0.05
+        assert np.max(np.abs(result[1] - result[0])) > COVARIATE_EFFECT_MIN
 
 
 class TestNonStationaryNaNCovariates:
@@ -515,7 +526,7 @@ class TestDefaultCovariateSpline:
 
         assert design_matrix.shape[1] == 9
         assert np.all(design_matrix.sum(axis=0) > 10.0)
-        assert singular_values[0] / singular_values[-1] < 1e4
+        assert singular_values[0] / singular_values[-1] < DESIGN_CONDITION_MAX
 
     def test_prediction_outside_fitted_range_uses_boundary(self):
         """New covariates beyond the fitted range evaluate at the nearest
@@ -527,8 +538,8 @@ class TestDefaultCovariateSpline:
                 {"speed": np.array([-5.0, 0.0, 50.0, 80.0])},
             )[0]
         )
-        np.testing.assert_allclose(new_rows[0], new_rows[1])
-        np.testing.assert_allclose(new_rows[3], new_rows[2])
+        np.testing.assert_allclose(new_rows[0], new_rows[1], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(new_rows[3], new_rows[2], **FLOAT64_ROUNDING)
 
     def test_explicit_knots_still_supported(self):
         _, _, design_matrix = DiscreteNonStationaryDiagonal(
@@ -600,14 +611,16 @@ class TestDiscreteTransitionValidation:
         initial = transition.make_state_transition({"speed": np.linspace(0, 10, 4)})
         expected = np.array([[0.9, 0.1], [0.2, 0.8]])
         np.testing.assert_allclose(
-            initial.transition_matrix, np.broadcast_to(expected, (4, 2, 2)), atol=1e-15
+            initial.transition_matrix,
+            np.broadcast_to(expected, (4, 2, 2)),
+            **FLOAT64_ROUNDING,
         )
         np.testing.assert_allclose(
             softmax(
                 np.append(initial.coefficients[0], np.zeros((2, 1)), axis=1), axis=1
             ),
             expected,
-            atol=1e-12,
+            **FLOAT64_ROUNDING,
         )
 
 
