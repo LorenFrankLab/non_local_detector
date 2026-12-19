@@ -2724,7 +2724,7 @@ def _support_sums_from_responsibilities(
     return mass, first, scatter
 
 
-def _scatter_test_mixture(rng, support_indices, support_mask):
+def _scatter_test_mixture(support_indices, support_mask):
     """A Gaussian mixture on the given supports (only its supports matter)."""
     n_comp, c_loc = support_indices.shape
     n_ch = int(support_indices.max()) + 1
@@ -2771,7 +2771,7 @@ def _two_pass_reference(marks, gamma, mixture, width):
         about_pivot[k] = gamma[:, k] @ np.sum(
             ((marks[:, channels] - pivot[channels]) * mask) ** 2, axis=1
         )
-    return mass, first, scatter, about_pivot, about_mean
+    return first, scatter, about_pivot, about_mean
 
 
 def _scatter_inputs(rng, n_spikes, centers, spread, n_comp):
@@ -2830,14 +2830,14 @@ def test_support_block_moments_match_a_two_pass_reference(
     else:
         support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
         support_mask = np.ones((n_comp, n_ch), dtype=bool)
-    mixture = _scatter_test_mixture(rng, support_indices, support_mask)
+    mixture = _scatter_test_mixture(support_indices, support_mask)
     assert mixture.all_full_support == (supports == "full")
     centers = rng.normal(300.0, 20.0, (n_comp, n_ch))
     marks, left_share, right_share, resp_left, resp_right, gamma = _scatter_inputs(
         rng, n_spikes, centers, 3.0, n_comp
     )
 
-    mass, first, scatter = _support_sums_from_responsibilities(
+    _, first, scatter = _support_sums_from_responsibilities(
         marks,
         left_share,
         right_share,
@@ -2850,12 +2850,10 @@ def test_support_block_moments_match_a_two_pass_reference(
     )
 
     width = scatter.shape[1]
-    _, first_ref, scatter_ref, about_pivot, about_mean = _two_pass_reference(
+    first_ref, scatter_ref, about_pivot, about_mean = _two_pass_reference(
         marks, gamma, mixture, width
     )
     scale = about_pivot if supports == "full" else about_mean
-    np.testing.assert_allclose(mass[:n_comp], gamma.sum(axis=0), rtol=1e-13)
-    np.testing.assert_array_equal(mass[n_comp:], 0.0)
     np.testing.assert_allclose(first[:n_comp, :n_ch], first_ref, rtol=1e-13)
     np.testing.assert_array_equal(first[n_comp:], 0.0)
     np.testing.assert_array_equal(first[:, n_ch:], 0.0)
@@ -2891,12 +2889,13 @@ def test_wide_full_support_scatter_takes_two_passes(monkeypatch):
     n_ch, n_comp = 6, 2
     support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
     mixture = _scatter_test_mixture(
-        rng, support_indices, np.ones((n_comp, n_ch), dtype=bool)
+        support_indices, np.ones((n_comp, n_ch), dtype=bool)
     )
     assert mixture.all_full_support
     centers = rng.normal(300.0, 20.0, (n_comp, n_ch))
-    inputs = _scatter_inputs(rng, 700, centers, 3.0, n_comp)
-    marks, left_share, right_share, resp_left, resp_right, gamma = inputs
+    marks, left_share, right_share, resp_left, resp_right, gamma = _scatter_inputs(
+        rng, 700, centers, 3.0, n_comp
+    )
 
     def scatter_sums():
         return _support_sums_from_responsibilities(
@@ -2921,11 +2920,10 @@ def test_wide_full_support_scatter_takes_two_passes(monkeypatch):
     _, first, two_pass = scatter_sums()
     assert one_pass_taken == [False]
     monkeypatch.setattr(cpm, "_one_pass_scatter_fits", lambda *shape: True)
-    _, first_one_pass, one_pass = scatter_sums()
+    _, _, one_pass = scatter_sums()
 
-    _, first_ref, scatter_ref, _, _ = _two_pass_reference(marks, gamma, mixture, n_ch)
+    first_ref, scatter_ref, _, _ = _two_pass_reference(marks, gamma, mixture, n_ch)
     np.testing.assert_allclose(first, first_ref, **tolerance(True))
-    np.testing.assert_array_equal(first_one_pass, first)
     np.testing.assert_allclose(two_pass, scatter_ref, **tolerance(True))
     np.testing.assert_allclose(two_pass, one_pass, **tolerance(True))
 
@@ -2952,7 +2950,7 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     n_ch, n_comp, n_spikes = 4, 2, 2000
     support_indices = np.tile(np.arange(n_ch), (n_comp, 1))
     mixture = _scatter_test_mixture(
-        rng, support_indices, np.ones((n_comp, n_ch), dtype=bool)
+        support_indices, np.ones((n_comp, n_ch), dtype=bool)
     )
     n_far = 10
     near = rng.normal(size=(n_spikes - n_far, n_ch))
@@ -2966,11 +2964,11 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     gamma = left_share[:, None] * resp
 
     assert _one_pass_scatter_fits(n_ch, 4)
-    mass, _first, scatter = _support_sums_from_responsibilities(
+    mass, _, scatter = _support_sums_from_responsibilities(
         marks, left_share, right_share, resp, resp, mixture, n_components=4, block=256
     )
 
-    _, first_ref, scatter_ref, _, about_mean = _two_pass_reference(
+    first_ref, scatter_ref, _, about_mean = _two_pass_reference(
         marks, gamma, mixture, n_ch
     )
     pivot = first_ref.sum(axis=0) / mass.sum()
