@@ -5578,11 +5578,20 @@ class TestReviewRegressions:
         )
         assert n_unscorable == 1
 
-    def test_em_refuses_unscorable_training_and_validation_spikes(self, em_runs):
+    @pytest.mark.parametrize(
+        "device_statistics", [False, True], ids=["host M-step", "device M-step"]
+    )
+    def test_em_refuses_unscorable_training_and_validation_spikes(
+        self, device_statistics, monkeypatch, em_runs
+    ):
         """EM raises on a training spike, and on a validation spike, that has
         no finite intensity (its mark's signal density underflows and its
         background intensity is zero) instead of leaving the spike out of the
-        log likelihood."""
+        log likelihood; with the M-step's statistics on the device too, whose
+        training spikes are in passes (``_EStepPass``)."""
+        from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+        monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda: device_statistics)
         env, time, position, spike_times, marks = _make_overlapping_marks_recording()
         fit_clusterless_probe_mixture_encoding_model(
             time,
@@ -5605,13 +5614,24 @@ class TestReviewRegressions:
                 log_background=spikes.log_background.at[index].set(-np.inf),
             )
 
-        train_spikes = run._spikes[0]
-        run._spikes[0] = with_unscorable_spike(train_spikes)
+        assert run._device_statistics == device_statistics
+        if device_statistics:
+            passes = run._passes[0]
+            run._passes[0] = (
+                passes[0]._replace(spikes=with_unscorable_spike(passes[0].spikes)),
+                *passes[1:],
+            )
+        else:
+            train_spikes = run._spikes[0]
+            run._spikes[0] = with_unscorable_spike(train_spikes)
         run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
             run.evaluate()
 
-        run._spikes[0] = train_spikes
+        if device_statistics:
+            run._passes[0] = passes
+        else:
+            run._spikes[0] = train_spikes
         batch = run.batches[0]
         validation_spikes, validation_layout = batch.validation
         run.batches[0] = batch._replace(
