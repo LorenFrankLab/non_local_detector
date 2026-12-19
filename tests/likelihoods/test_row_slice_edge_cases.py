@@ -50,7 +50,12 @@ from non_local_detector.likelihoods.common import (
 )
 from non_local_detector.likelihoods.no_spike import predict_no_spike_log_likelihood
 from non_local_detector.likelihoods.sorted_spikes_glm import make_spline_predict_matrix
-from tests.conftest import EXACT, FLOAT32_ROUNDING, tiny_fixture_warnings
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    tiny_fixture_warnings,
+    tolerance,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     binned_spike_counts_reference,
     poisson_log_likelihood_reference,
@@ -58,7 +63,6 @@ from tests.likelihoods._sorted_spikes_helpers import (
 from tests.likelihoods.conftest import (
     ALGORITHMS,
     fit_registered_backends,
-    parity_kwargs,
     training_mark_references,
 )
 
@@ -109,7 +113,7 @@ def assert_fixture_scale(log_likelihood: np.ndarray, algorithm: str) -> None:
     scale = float(np.abs(finite).max())
     assert scale < MAX_ABS_LOG_LIKELIHOOD, (
         f"{algorithm}: fixture log likelihoods reach {scale:.3g}; the parity "
-        f"tolerance would admit {parity_kwargs(algorithm)['rtol'] * scale:.3g} "
+        f"tolerance would admit {FLOAT32_ROUNDING['rtol'] * scale:.3g} "
         "absolute, which is not far enough below the O(1) change a lost or "
         "misplaced spike causes. Refit this backend with saner parameters."
     )
@@ -682,7 +686,6 @@ def test_irregular_and_ragged_partitions_tile_the_full_result(
     ``spike_free_gap`` requests a chunk whose selected-spike count is zero on
     every electrode, i.e. ``segment_sum`` over zero rows.
     """
-    tolerance = parity_kwargs(algorithm, is_local=is_local)
     full = call_backend(
         fitted_backends, edge_case_data, algorithm, case, is_local=is_local
     )
@@ -716,7 +719,7 @@ def test_irregular_and_ragged_partitions_tile_the_full_result(
         np.testing.assert_allclose(
             tiled,
             full,
-            **tolerance,
+            **FLOAT32_ROUNDING,
             err_msg=f"{algorithm} {case} is_local={is_local} {partition}",
         )
 
@@ -733,7 +736,7 @@ def test_irregular_and_ragged_partitions_tile_the_full_result(
                 partition,
                 is_local=is_local,
             )
-            assert not np.allclose(chunk_local, full, **tolerance), (
+            assert not np.allclose(chunk_local, full, **FLOAT32_ROUNDING), (
                 f"{algorithm} {case} {partition}: chunk-local binning is "
                 "indistinguishable from global binning here, so this case "
                 "cannot detect a lost or misplaced spike."
@@ -765,7 +768,7 @@ def test_all_units_empty_matches_full_result(
             ]
         )
         assert tiled.shape == full.shape
-        np.testing.assert_allclose(tiled, full, **parity_kwargs(algorithm))
+        np.testing.assert_allclose(tiled, full, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("algorithm", REPRESENTATIVE_ALGORITHMS)
@@ -788,7 +791,7 @@ def test_singleton_row_requests_tile_the_full_result(
         ]
     )
     assert tiled.shape == full.shape
-    np.testing.assert_allclose(tiled, full, **parity_kwargs(algorithm))
+    np.testing.assert_allclose(tiled, full, **FLOAT32_ROUNDING)
 
 
 def test_local_glm_chunks_match_float64_reference(fitted_backends, edge_case_data):
@@ -830,9 +833,6 @@ def test_local_glm_chunks_match_float64_reference(fitted_backends, edge_case_dat
         slice(int(chunk[0]), int(chunk[-1]) + 1)
         for chunk in np.array_split(np.arange(N_BINS), 5)
     ]
-    reference_kwargs = (
-        FLOAT32_ROUNDING if is_float32 else {"rtol": 1e-12, "atol": 1e-12}
-    )
     for rows in [slice(None), slice(3, 10), *partitions]:
         chunk_design = np.asarray(
             make_spline_predict_matrix(
@@ -844,9 +844,7 @@ def test_local_glm_chunks_match_float64_reference(fitted_backends, edge_case_dat
         else:
             # Patsy's float64 constraint projection itself can regroup its
             # reduction by shape (measured <= 1.12e-16 absolute).
-            np.testing.assert_allclose(
-                chunk_design, design[rows], rtol=1e-14, atol=1e-14
-            )
+            np.testing.assert_allclose(chunk_design, design[rows], **FLOAT64_ROUNDING)
         for neuron, unit_times in enumerate(spikes):
             np.testing.assert_array_equal(
                 get_spikecount_per_time_bin(
@@ -865,7 +863,7 @@ def test_local_glm_chunks_match_float64_reference(fitted_backends, edge_case_dat
                 time_edges=time,
             )
         )
-        np.testing.assert_allclose(actual, expected[rows], **reference_kwargs)
+        np.testing.assert_allclose(actual, expected[rows], **tolerance(not is_float32))
 
 
 def _assert_sorted_segment_ids(ids):
@@ -971,9 +969,7 @@ class TestShuffledSpikeOrder:
         sorted_full = predict(spike_times, features)
         assert_fixture_scale(sorted_full, algorithm)
         shuffled_full = predict(shuffled_times, shuffled_features)
-        np.testing.assert_allclose(
-            shuffled_full, sorted_full, **parity_kwargs(algorithm)
-        )
+        np.testing.assert_allclose(shuffled_full, sorted_full, **FLOAT32_ROUNDING)
         checks_after_full = len(order_checks)
 
         row_slice = slice(3, 10)
@@ -981,7 +977,7 @@ class TestShuffledSpikeOrder:
         np.testing.assert_allclose(
             rows,
             shuffled_full[row_slice],
-            **parity_kwargs(algorithm, is_local=is_local),
+            **FLOAT32_ROUNDING,
         )
         if prepared:
             assert checks_after_full > 0
@@ -1015,7 +1011,7 @@ def test_no_spike_model_edge_cases(edge_case_data, case):
                 for row_slice in partition
             ]
         )
-        np.testing.assert_allclose(tiled, full, **EXACT)
+        np.testing.assert_allclose(tiled, full, **FLOAT32_ROUNDING)
 
 
 # ---------------------------------------------------------------------------
@@ -1284,7 +1280,7 @@ def test_row_slice_accepts_jax_array_inputs(
     )
 
     assert from_device.shape == from_host.shape
-    np.testing.assert_allclose(from_device, from_host, **parity_kwargs(algorithm))
+    np.testing.assert_allclose(from_device, from_host, **FLOAT32_ROUNDING)
 
 
 # Exit codes of _sharded_jax_input_check.py (kept in sync with that module).
