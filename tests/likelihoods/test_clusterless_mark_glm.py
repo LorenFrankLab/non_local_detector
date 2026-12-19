@@ -25,7 +25,6 @@ from sklearn.utils import parallel as sklearn_parallel  # type: ignore[import-un
 from sklearn.utils._openmp_helpers import (  # type: ignore[import-untyped]
     _openmp_effective_n_threads,
 )
-from threadpoolctl import threadpool_limits
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
@@ -58,7 +57,6 @@ from tests.conftest import em_stops_at_max_iter
 from tests.likelihoods.conftest import (
     assert_passes_score_as_one,
     capture_variational_fits,
-    tolerance,
     training_mark_references,
     variational_fit_argument,
 )
@@ -244,26 +242,43 @@ def test_mark_mixture_k_means_runs_one_openmp_thread(monkeypatch):
     assert _openmp_effective_n_threads() == calling_threads
 
 
-_POOLED_FITS = """
+_POOLED_AND_SINGLE_THREADED_FITS = """
 import json
-import sys
 
 import numpy as np
+from threadpoolctl import threadpool_limits
+
 from non_local_detector.likelihoods.clusterless_mark_glm import (
     _map_in_threads,
     fit_mark_mixture,
 )
 
-marks = [np.asarray(m) for m in json.load(sys.stdin)]
-fits = _map_in_threads(
-    lambda m: fit_mark_mixture(m, np.ones(len(m)), n_components=3), marks
+
+def fit(marks):
+    return fit_mark_mixture(marks, np.ones(len(marks)), n_components=3)
+
+
+marks = [
+    np.random.default_rng(seed).permutation(np.repeat(np.arange(5), n))[:, None]
+    * 10.1
+    for seed, n in ((4, 255), (0, 511))
+]
+pooled = _map_in_threads(fit, marks)
+with threadpool_limits(limits=1, user_api="openmp"):
+    single_threaded = [fit(m) for m in marks]
+print(
+    json.dumps(
+        [
+            [[f.weights.tolist(), f.means.tolist()] for f in fits]
+            for fits in (pooled, single_threaded)
+        ]
+    )
 )
-print(json.dumps([[f.weights.tolist(), f.means.tolist()] for f in fits]))
 """
 
 
 def test_thread_pool_fits_do_not_depend_on_the_openmp_thread_count():
-    """A pooled mark-mixture fit in a process started with 4 OpenMP threads
+    """In a process started with 4 OpenMP threads, a pooled mark-mixture fit
     is the single-threaded fit, because each fit's k-means runs one thread.
 
     Five tied mark values in three clusters: which values k-means puts
@@ -271,30 +286,25 @@ def test_thread_pool_fits_do_not_depend_on_the_openmp_thread_count():
     which its per-thread sums are added. On a 96-core host, multi-threaded
     k-means joined the second set's values differently (weights 0.19, 0.20,
     0.61 against 0.20, 0.40, 0.40); a review found the same for the first set
-    on another machine. The pooled fits run in a fresh process, since a
-    process reads ``OMP_NUM_THREADS`` once; the single-threaded reference is
-    fit here, on this process's device, hence float64 rounding.
+    on another machine. Both fits run in one fresh CPU process, since a
+    process reads ``OMP_NUM_THREADS`` once and an accelerator would pad the
+    fits differently; the single-threaded one in its main thread, under a
+    one-thread OpenMP limit.
     """
-    marks = [
-        np.random.default_rng(seed).permutation(np.repeat(np.arange(5), n))[:, None]
-        * 10.1
-        for seed, n in ((4, 255), (0, 511))
-    ]
-    with threadpool_limits(limits=1, user_api="openmp"):
-        expected = [fit_mark_mixture(m, np.ones(len(m)), n_components=3) for m in marks]
-    pooled = json.loads(
+    pooled, single_threaded = json.loads(
         subprocess.run(
-            [sys.executable, "-c", _POOLED_FITS],
-            input=json.dumps([m.tolist() for m in marks]),
+            [sys.executable, "-c", _POOLED_AND_SINGLE_THREADED_FITS],
             env={**os.environ, "OMP_NUM_THREADS": "4", "JAX_PLATFORMS": "cpu"},
             capture_output=True,
             text=True,
             check=True,
         ).stdout
     )
-    for (weights, means), mixture in zip(pooled, expected, strict=True):
-        np.testing.assert_allclose(weights, mixture.weights, **tolerance(x64=True))
-        np.testing.assert_allclose(means, mixture.means, **tolerance(x64=True))
+    for (weights, means), (expected_weights, expected_means) in zip(
+        pooled, single_threaded, strict=True
+    ):
+        np.testing.assert_array_equal(weights, expected_weights)
+        np.testing.assert_array_equal(means, expected_means)
 
 
 def test_mark_mixture_selects_the_number_of_components():
