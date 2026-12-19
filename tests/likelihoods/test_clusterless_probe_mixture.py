@@ -1396,7 +1396,8 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _add_block_counts,
+        _add_counts,
+        _block_counts,
         _count_layout,
         _ElectrodeEvents,
         _soft_counts_and_mass,
@@ -1466,7 +1467,12 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
             jnp.zeros((3 * n_cells + 2 * block, n_comp), jnp.float64),
             jnp.zeros((3, n_comp), jnp.float64),
         )
-        add = jax.jit(_add_block_counts)
+
+        @jax.jit
+        def add(sums, resp_left, resp_right, layout, index, electrode):
+            block_counts = _block_counts(resp_left, resp_right, layout, index)
+            return _add_counts(sums, block_counts, layout, index, electrode)
+
         blocks_l, blocks_r = padded(0), padded(1)
         for index in range(n_blocks):
             sums = add(

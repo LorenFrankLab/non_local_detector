@@ -175,6 +175,9 @@ __all__ = [
 
 # Spikes processed per block during EM E-steps to bound device workspace.
 _E_STEP_BLOCK = 4096
+# E-step blocks a pass's loops run at once (``_filled_chunk_loop``): more
+# take more device memory and compile time.
+_E_STEP_CHUNK = 16
 # Most E-step blocks of a pass of whole electrodes (``_EStepPass``) beyond
 # its largest electrode's: bounds the float64 (n_blocks, block, n_components)
 # responsibilities a training E-step call keeps, 256 MiB with 64 components,
@@ -2540,14 +2543,106 @@ def _weighted_full_support_moments(
     return means, covariances
 
 
-def _sum_over_filled_blocks(
-    add_block: Any, n_blocks: int, n_filled: jax.Array, initial: Any
-) -> Any:
-    """Sum over the blocks holding spikes: ``add_block(b, sums)`` for each, from ``initial``."""
-    _, sums = _filled_block_loop(
-        lambda b, sums: ((), add_block(b, sums)), n_blocks, n_filled, initial
+def _filled_chunk_loop(
+    compute: Callable[[jax.Array], tuple[Any, Any]],
+    add: Callable[[Any, Any, jax.Array], Any],
+    n_blocks: int,
+    n_filled: jax.Array,
+    accumulated: Any,
+) -> tuple[Any, Any]:
+    """Run blocks ``0, ..., n_filled - 1`` of ``n_blocks``, ``_E_STEP_CHUNK`` at a time.
+
+    Each iteration computes a chunk of consecutive blocks at once (``compute``
+    vectorized over them) and then adds them to the sums one by one, in
+    block order, so the sums are those of a loop over the blocks. On a GPU
+    a block's kernels are too small to fill it, and every iteration of a
+    loop whose length is known only on the device waits for the host to
+    read its condition back: a chunk per iteration makes the kernels
+    larger and the waits rarer. The loop has ``n_filled``'s length in
+    chunks, so calls of one shape share it whatever number of their blocks
+    hold spikes; the last chunk's blocks past ``n_filled`` are empty
+    blocks, which must add nothing.
+
+    Parameters
+    ----------
+    compute : callable
+        ``compute(index) -> (outputs, values)``: pytrees of block
+        ``index``'s outputs and of what it adds to the sums.
+    add : callable
+        ``add(accumulated, values, index) -> accumulated``: the sums with
+        block ``index``'s values added.
+    n_blocks : int
+        Number of blocks, a multiple of the chunk (``_E_STEP_CHUNK``, or
+        ``n_blocks`` when smaller).
+    n_filled : jax.Array, shape ()
+        int32 number of leading blocks to run.
+    accumulated : pytree
+        Initial sums.
+
+    Returns
+    -------
+    outputs : pytree
+        ``compute``'s outputs stacked over the blocks: zeros past the last
+        chunk run, and those of the empty blocks before it.
+    accumulated : pytree
+        The sums over the blocks run.
+    """
+    chunk = min(_E_STEP_CHUNK, n_blocks)
+    batched = jax.vmap(compute)
+    shapes, _ = jax.eval_shape(batched, jnp.zeros(chunk, jnp.int32))
+    outputs = jax.tree.map(
+        lambda shape: jnp.zeros((n_blocks, *shape.shape[1:]), shape.dtype), shapes
     )
-    return sums
+
+    def body(position: jax.Array, carry: tuple[Any, Any]) -> tuple[Any, Any]:
+        stacked, sums = carry
+        first = position * chunk
+        indices = first + jnp.arange(chunk, dtype=jnp.int32)
+        chunk_outputs, values = batched(indices)
+        # A loop of known length: no condition read back, and one compiled
+        # addition whatever the chunk.
+        sums = jax.lax.fori_loop(
+            0,
+            chunk,
+            lambda j, sums: add(sums, jax.tree.map(lambda v: v[j], values), indices[j]),
+            sums,
+        )
+        stacked = jax.tree.map(
+            lambda out, value: jax.lax.dynamic_update_slice_in_dim(
+                out, value, first, 0
+            ),
+            stacked,
+            chunk_outputs,
+        )
+        return stacked, sums
+
+    return cast(
+        tuple[Any, Any],
+        jax.lax.fori_loop(
+            0, (n_filled + chunk - 1) // chunk, body, (outputs, accumulated)
+        ),
+    )
+
+
+def _sum_over_filled_chunks(
+    compute: Callable[[jax.Array], jax.Array],
+    block_electrode: jax.Array,
+    n_filled: jax.Array,
+    initial: jax.Array,
+) -> jax.Array:
+    """Add ``compute(b)`` to its block's electrode's sums for each block holding spikes.
+
+    ``initial`` has a leading electrode axis; the blocks are added in order
+    (``_filled_chunk_loop``).
+    """
+    _, sums = _filled_chunk_loop(
+        lambda b: ((), compute(b)),
+        lambda sums, value, b: sums.at[block_electrode[b]].add(value),
+        block_electrode.shape[0],
+        n_filled,
+        initial,
+    )
+    return cast(jax.Array, sums)
 
 
 def _support_block_moments(
@@ -2602,7 +2697,8 @@ def _support_block_moments(
         spikes.
     n_filled : jax.Array, shape ()
         int32 number of leading blocks holding spikes; the sums skip the
-        others, which add nothing.
+        others past the last chunk holding spikes (``_filled_chunk_loop``),
+        and those before it, being empty, add nothing.
     all_full_support : bool
         Whether every component spans every channel (a padding slot past
         the mixture's own channels included).
@@ -2619,15 +2715,13 @@ def _support_block_moments(
     """
     dtype = jnp.float64
     highest = jax.lax.Precision.HIGHEST
-    n_blocks, block, n_channels = marks.shape
+    _, block, n_channels = marks.shape
     n_electrodes, n_components, c_loc = support_indices.shape
     tiny = jnp.asarray(1e-300, dtype)
 
-    first = _sum_over_filled_blocks(
-        lambda b, first: first.at[block_electrode[b]].add(
-            jnp.einsum("bk,bc->kc", gamma[b], marks[b], precision=highest)
-        ),
-        n_blocks,
+    first = _sum_over_filled_chunks(
+        lambda b: jnp.einsum("bk,bc->kc", gamma[b], marks[b], precision=highest),
+        block_electrode,
         n_filled,
         jnp.zeros((n_electrodes, n_components, n_channels), dtype),
     )
@@ -2641,26 +2735,23 @@ def _support_block_moments(
             )[:, None]
         )
 
-        def about_pivot(b: jax.Array, sums: jax.Array) -> jax.Array:
+        def about_pivot(b: jax.Array) -> jax.Array:
             # Each spike's deviation from its electrode's pivot and the
             # products of its channel pairs, one matrix product for every
             # component.
-            electrode = block_electrode[b]
-            centered = marks[b] - pivot[electrode][None, :]
+            centered = marks[b] - pivot[block_electrode[b]][None, :]
             products = (centered[:, :, None] * centered[:, None, :]).reshape(
                 block, n_channels * n_channels
             )
-            return sums.at[electrode].add(
-                jnp.matmul(
-                    gamma[b].T,
-                    jnp.concatenate([centered, products], axis=1),
-                    precision=highest,
-                )
+            return jnp.matmul(
+                gamma[b].T,
+                jnp.concatenate([centered, products], axis=1),
+                precision=highest,
             )
 
-        sums = _sum_over_filled_blocks(
+        sums = _sum_over_filled_chunks(
             about_pivot,
-            n_blocks,
+            block_electrode,
             n_filled,
             jnp.zeros(
                 (n_electrodes, n_components, n_channels + n_channels * n_channels),
@@ -2685,7 +2776,7 @@ def _support_block_moments(
     )
     splits = min(_SCATTER_SPLITS, block)
 
-    def second_pass(b: jax.Array, scatter: jax.Array) -> jax.Array:
+    def second_pass(b: jax.Array) -> jax.Array:
         # Deviations from each component's own mean: no cancellation.
         electrode = block_electrode[b]
         dev = (marks[b][:, support_indices[electrode]] - means[electrode][None]) * (
@@ -2696,21 +2787,19 @@ def _support_block_moments(
         # One float64 product per chunk and component, summed after: a
         # GPU runs the chunks' products in parallel, where one product over
         # the whole block per component kept it a quarter busy.
-        return scatter.at[electrode].add(
-            jnp.sum(
-                jnp.einsum(
-                    "sbkc,sbkd->skcd",
-                    weighted.reshape(shape),
-                    dev.reshape(shape),
-                    precision=highest,
-                ),
-                axis=0,
-            )
+        return jnp.sum(
+            jnp.einsum(
+                "sbkc,sbkd->skcd",
+                weighted.reshape(shape),
+                dev.reshape(shape),
+                precision=highest,
+            ),
+            axis=0,
         )
 
-    scatter = _sum_over_filled_blocks(
+    scatter = _sum_over_filled_chunks(
         second_pass,
-        n_blocks,
+        block_electrode,
         n_filled,
         jnp.zeros((n_electrodes, n_components, c_loc, c_loc), dtype),
     )
@@ -3703,45 +3792,32 @@ def _blocks_padded_to(spikes: _SpikeBatch, n_blocks: int) -> _SpikeBatch:
     )
 
 
-def _add_block_counts(
-    sums: tuple[jax.Array, jax.Array],
-    resp_left: jax.Array,
-    resp_right: jax.Array,
-    layout: _CountLayout,
-    index: jax.Array,
-    electrode: jax.Array | int,
-) -> tuple[jax.Array, jax.Array]:
-    """Add one E-step block to its electrode's float64 position-cell counts and masses.
+def _block_counts(
+    resp_left: jax.Array, resp_right: jax.Array, layout: _CountLayout, index: jax.Array
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """One E-step block's float64 position-cell sums and masses, for ``_add_counts``.
 
-    The sums of ``_soft_counts_and_mass``, in float64 as on the host. Within the block each
-    cell's entries are summed by a segmented scan over the layout's runs,
-    and blocks are added in order, instead of atomically, so the result
-    does not vary from run to run.
+    The sums of ``_soft_counts_and_mass``, in float64 as on the host: within
+    the block each cell's entries are summed by a segmented scan over the
+    layout's runs.
 
     Parameters
     ----------
-    sums : tuple of jax.Array
-        ``(cell_counts, mass)`` so far: float64 counts, shape
-        (n_electrodes * n_cells + 2 block, n_components), each electrode's
-        n_cells rows in electrode order and the rows past them spares, and
-        masses, shape (n_electrodes, n_components).
     resp_left, resp_right : jax.Array, shape (block, n_components)
         float32 responsibilities of the block's rows, padded rows included.
     layout : _CountLayout
         The pass's count layout.
     index : jax.Array, shape ()
         The block.
-    electrode : jax.Array or int, shape ()
-        The block's electrode.
 
     Returns
     -------
-    sums : tuple of jax.Array
-        ``(cell_counts, mass)`` with the block added.
+    run_sums : jax.Array, shape (2 block, n_components)
+        Each sorted entry's sum over its cell's run up to it.
+    mass_left, mass_right : jax.Array, shape (n_components,)
+        The left and right sides' share-weighted responsibilities summed
+        over the block's rows.
     """
-    counts, mass = sums
-    n_electrodes = mass.shape[0]
-    n_cells = (counts.shape[0] - layout.run_cell.shape[1]) // n_electrodes
     highest = jax.lax.Precision.HIGHEST
     resp_left = resp_left.astype(jnp.float64)
     resp_right = resp_right.astype(jnp.float64)
@@ -3764,6 +3840,50 @@ def _add_block_counts(
     run_sums, _ = jax.lax.associative_scan(
         add_within_runs, (entries, layout.run_start[index])
     )
+    return (
+        run_sums,
+        jnp.matmul(layout.share_left[index], resp_left, precision=highest),
+        jnp.matmul(layout.share_right[index], resp_right, precision=highest),
+    )
+
+
+def _add_counts(
+    sums: tuple[jax.Array, jax.Array],
+    block_counts: tuple[jax.Array, jax.Array, jax.Array],
+    layout: _CountLayout,
+    index: jax.Array,
+    electrode: jax.Array | int,
+) -> tuple[jax.Array, jax.Array]:
+    """Add one block's ``_block_counts`` to its electrode's counts and masses.
+
+    Blocks are added in order, instead of atomically, so the result does
+    not vary from run to run.
+
+    Parameters
+    ----------
+    sums : tuple of jax.Array
+        ``(cell_counts, mass)`` so far: float64 counts, shape
+        (n_electrodes * n_cells + 2 block, n_components), each electrode's
+        n_cells rows in electrode order and the rows past them spares, and
+        masses, shape (n_electrodes, n_components).
+    block_counts : tuple of jax.Array
+        The block's ``_block_counts``.
+    layout : _CountLayout
+        The pass's count layout.
+    index : jax.Array, shape ()
+        The block.
+    electrode : jax.Array or int, shape ()
+        The block's electrode.
+
+    Returns
+    -------
+    sums : tuple of jax.Array
+        ``(cell_counts, mass)`` with the block added.
+    """
+    counts, mass = sums
+    run_sums, mass_left, mass_right = block_counts
+    n_electrodes = mass.shape[0]
+    n_cells = (counts.shape[0] - layout.run_cell.shape[1]) // n_electrodes
     # Each real cell ends one run; the other entries write to spare rows of
     # their own: on a GPU a scatter that repeats a row is far slower.
     cells = layout.run_cell[index]
@@ -3773,11 +3893,7 @@ def _add_block_counts(
         (n_electrodes - 1) * n_cells + cells,
     )
     counts = counts.at[rows].set(counts[rows] + run_sums, unique_indices=True)
-    mass = mass.at[electrode].set(
-        mass[electrode]
-        + jnp.matmul(layout.share_left[index], resp_left, precision=highest)
-        + jnp.matmul(layout.share_right[index], resp_right, precision=highest)
-    )
+    mass = mass.at[electrode].set(mass[electrode] + mass_left + mass_right)
     return counts, mass
 
 
@@ -3902,10 +4018,10 @@ def _pass_e_step(
 
     Call inside ``_float64_context()``. A pass holds whole electrodes of one
     batch (``_EStepPass``); each block is scored by its electrode's mixture
-    and rate maps (``_score_block``), the empty blocks skipped
-    (``_filled_block_loop``). The responsibilities stay in the call: each
+    and rate maps (``_score_block``), a chunk of blocks at a time, the empty
+    chunks skipped (``_filled_chunk_loop``). The responsibilities stay in the call: each
     block adds its float64 position-cell counts and masses to its
-    electrode's as it is scored (``_add_block_counts``), and the float64
+    electrode's as it is scored (``_block_counts``, ``_add_counts``), and the float64
     two-pass sums of the mark M-step follow from the blocks' share-weighted
     responsibilities (``_support_block_moments``).
 
@@ -3951,30 +4067,37 @@ def _pass_e_step(
     n_electrodes, n_cells, n_components = log_rates.shape
     n_blocks, block = spikes.marks.shape[:2]
 
-    def step(index: jax.Array, sums: Any) -> tuple[Any, Any]:
-        electrode = spikes.block_electrode[index]
+    def compute(index: jax.Array) -> tuple[Any, Any]:
         resp_left, resp_right, log_likelihood, n_unscorable = _score_block(
             spikes,
             terms,
             index,
-            electrode,
+            spikes.block_electrode[index],
             all_full_support=all_full_support,
             full_rank=full_rank,
             tail_df=tail_df,
         )
-        sums = _add_block_counts(sums, resp_left, resp_right, layout, index, electrode)
         dtype = layout.share_left.dtype
         gamma = layout.share_left[index][:, None] * resp_left.astype(
             dtype
         ) + layout.share_right[index][:, None] * resp_right.astype(dtype)
-        return (gamma, log_likelihood, n_unscorable), sums
+        return (
+            (gamma, log_likelihood, n_unscorable),
+            _block_counts(resp_left, resp_right, layout, index),
+        )
 
     initial = (
         jnp.zeros((n_electrodes * n_cells + 2 * block, n_components), jnp.float64),
         jnp.zeros((n_electrodes, n_components), jnp.float64),
     )
-    (gamma, log_likelihood, n_unscorable), (counts, mass) = _filled_block_loop(
-        step, n_blocks, spikes.n_filled, initial
+    (gamma, log_likelihood, n_unscorable), (counts, mass) = _filled_chunk_loop(
+        compute,
+        lambda sums, values, index: _add_counts(
+            sums, values, layout, index, spikes.block_electrode[index]
+        ),
+        n_blocks,
+        spikes.n_filled,
+        initial,
     )
     first, scatter = _support_block_moments(
         layout.marks,
