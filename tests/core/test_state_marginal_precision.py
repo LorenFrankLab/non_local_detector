@@ -13,7 +13,7 @@ from non_local_detector.core import (
     chunked_filter_smoother_covariate_dependent,
     row_slice_aware,
 )
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, precision_mode
 from tests.likelihoods._sorted_spikes_helpers import dot_general_precisions
 
 
@@ -59,7 +59,7 @@ def test_state_aggregation_matches_float64_sum_without_tf32(covariate, n_chunks)
                 for state in range(2)
             ]
         )
-        np.testing.assert_allclose(state_probabilities, expected, rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(state_probabilities, expected, **FLOAT32_ROUNDING)
 
 
 def _transition_passes():
