@@ -4352,8 +4352,7 @@ def _spikes_on_accelerator() -> bool:
     """Whether the E-step's spikes go to an accelerator.
 
     ``_spike_batch`` uploads them as JAX places a new array: on the default
-    device, a ``jax.default_device`` context's included, which
-    ``jax.devices()[0]`` ignores. Only on an accelerator does the E-step
+    device, a ``jax.default_device`` context's included. Only on an accelerator does the E-step
     compute the M-step's statistics on the device (and, for full-covariance
     mixtures, the mark M-step run there); on the CPU the float64 host
     M-step, threaded over the electrodes, runs on the responsibilities

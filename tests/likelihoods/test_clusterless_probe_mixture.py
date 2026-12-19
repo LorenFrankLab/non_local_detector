@@ -3020,10 +3020,7 @@ def test_two_pass_scatter_keeps_its_workspace_in_the_budget(
     products, ``(splits, K, c_loc, c_loc)``. The carried float64 sums, the
     scatter ``(K, c_loc, c_loc)`` and first moments ``(K, n_channels)`` per
     electrode, are held at most four times each: the loop's carry in and out,
-    a chunk's update and the scatter-add's result. Counting only two of the
-    block's ``(block, K, c_loc)`` arrays and not the products, 16 blocks of
-    256 spikes on 192 slots took 1.1 GiB and of 128 spikes on 512 slots
-    3.0 GiB."""
+    a chunk's update and the scatter-add's result."""
     from functools import partial
 
     import jax
@@ -4809,8 +4806,7 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
 def test_fit_under_a_cpu_default_device_keeps_the_host_statistics(em_runs):
     """Under ``jax.default_device`` of the CPU, on any host, a fit's spikes
     go to the CPU, so its runs keep the host M-step's statistics and their
-    E-step spikes stay there. On a GPU host the runs chose the device
-    statistics from JAX's first device, whatever the default device."""
+    E-step spikes stay there."""
     import jax
 
     with jax.default_device(jax.devices("cpu")[0]):
@@ -4835,10 +4831,8 @@ def test_fit_under_a_cpu_default_device_keeps_the_host_statistics(em_runs):
 def test_passes_pack_small_electrodes_together_in_their_own_blocks():
     """Electrodes of 1, 128 and 1 blocks with passes of at most 128: the
     large one fills a pass, and the two small ones share one of 2 blocks,
-    their own. Packed in order, each of the three had a pass of 128 blocks,
-    so at 384 channels the two small ones held gigabytes of padding marks
-    on the device. An electrode past the cap keeps a pass of its own blocks
-    rounded up to a power of two."""
+    their own, not each a pass of 128. An electrode past the cap keeps a
+    pass of its own blocks rounded up to a power of two."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _pack_passes,
     )
