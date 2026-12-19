@@ -4683,6 +4683,27 @@ def _electrode_log_likelihoods(
     ]
 
 
+def _map_in_threads_on_default_device(
+    function: Callable[..., Any], *iterables: Sequence[Any]
+) -> list[Any]:
+    """``_map_in_threads`` in the caller's ``jax.default_device`` context, if any.
+
+    The context is thread-local: without it, the threads' JAX work and
+    their accelerator checks (``_default_device_is_accelerator``) would
+    take the process's default device, so a fit under the CPU's context on
+    a GPU host would initialize on the GPU.
+    """
+    device = jax.config.jax_default_device
+    if device is None:
+        return _map_in_threads(function, *iterables)
+
+    def on_device(*args: Any) -> Any:
+        with jax.default_device(device):
+            return function(*args)
+
+    return _map_in_threads(on_device, *iterables)
+
+
 def _sum_in_order(values: Sequence[float]) -> float:
     """Add ``values`` one after another, in order.
 
@@ -5890,7 +5911,7 @@ class _EMRun:
                 tuple(values[position] for values in batch_sums[b])
                 for b, position in self._batch_positions
             ]
-            self.fitted = _map_in_threads(
+            self.fitted = _map_in_threads_on_default_device(
                 lambda mixture, electrode_sums: _mark_update(
                     mixture,
                     _mark_moments_from_sums(mixture, *electrode_sums),
@@ -5901,7 +5922,7 @@ class _EMRun:
                 sums,
             )
         else:
-            self.fitted = _map_in_threads(
+            self.fitted = _map_in_threads_on_default_device(
                 mark_step,
                 self._marks_whitened,
                 self.events,
@@ -5950,13 +5971,13 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     tasks = [(run, entry) for run in runs for entry in run.collected]
     task_runs = [run for run, _ in tasks]
     entries = [entry for _, entry in tasks]
-    tiled = _map_in_threads(
+    tiled = _map_in_threads_on_default_device(
         lambda run, entry: run.tile_marks(entry), task_runs, entries
     )
     padded_widths = shared_widths(
         width for marks in tiled for width in marks.fit_widths()
     )
-    initial = _map_in_threads(
+    initial = _map_in_threads_on_default_device(
         lambda run, entry, marks: run.fit_initial_mixture(entry, marks, padded_widths),
         task_runs,
         entries,
