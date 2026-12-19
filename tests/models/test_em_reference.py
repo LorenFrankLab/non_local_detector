@@ -37,7 +37,7 @@ from non_local_detector.discrete_state_transitions import (
     DiscreteNonStationaryCustom,
     DiscreteStationaryCustom,
 )
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
 from tests.models._detector_reference import (
     BIN_CENTERS,
     CLUSTERLESS_ENCODING_MARKS,
@@ -73,17 +73,10 @@ REGULARIZATION = 0.1
 # A covariate of order one: the animal's speed, in units of 10 cm/s.
 SPEED = 0.55 * np.pi * np.abs(np.cos(np.pi * time_centers(EM_TIME_EDGES)))
 
-# The expected counts come from float32 posteriors, about 1e-6 relative for
-# probabilities of order one, so the closed-form transitions agree to about
-# that (measured: 1.9e-8). The M-step moves them by up to 0.09 from the start.
-STATIONARY_ATOL = 1e-6
 # The covariate M-step optimizes on float32 responses: its optimum moves with
 # their 1e-6 relative rounding, scaled by the curvature (measured: 1.1e-6 in
 # probability).
 COVARIATE_ATOL = 1e-5
-# Place fields: float32 KDE rates (about 1e-6 relative) from weights that are
-# float32 posteriors (measured: 6.9e-7). The weighting moves them by 16%.
-PLACE_FIELD_RTOL = 1e-5
 
 # (transition_representation, whether a result store is written)
 EM_MODES = {
@@ -199,8 +192,7 @@ def test_stationary_m_step_is_the_closed_form_dirichlet_map(mode, tmp_path):
     np.testing.assert_allclose(
         detector.discrete_state_transitions_,
         reference_stationary_m_step(),
-        rtol=0,
-        atol=STATIONARY_ATOL,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -313,7 +305,7 @@ def test_encoding_refit_is_the_local_posterior_weighted_kde():
         BIN_CENTERS, SORTED_ENCODING_SPIKES, sample_weights=local_weights
     )
     place_fields = np.asarray(detector.encoding_model_[("", 0)]["place_fields"])
-    np.testing.assert_allclose(place_fields.T, expected, rtol=PLACE_FIELD_RTOL)
+    np.testing.assert_allclose(place_fields.T, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.filterwarnings("ignore:Final E-step penalized log-likelihood")
