@@ -11,7 +11,15 @@ import jax.numpy as jnp
 import numpy as np
 
 from non_local_detector import NonLocalSortedSpikesDetector
+from tests.conftest import FLOAT32_ROUNDING
 from tests.models._helpers import make_two_arm_track
+
+# A penalty on the linearized coordinate keeps more than this fraction of the
+# peak at the other arm's bin, so a zero there shows graph distance is used.
+LINEAR_PENALTY_MIN_FRACTION = 0.5
+# The snapped peak of a -10 penalty stays below this (a strong peak, not a
+# uniform fallback).
+STRONG_PEAK_MAX = -5.0
 
 
 class TestNonLocalPenaltyTopology:
@@ -43,7 +51,7 @@ class TestNonLocalPenaltyTopology:
         distance = centers[on_arm] - animal_bin_center
         expected = -amplitude * np.exp(-0.5 * distance**2 / sigma**2)
         # Observed float32 difference: 2.4e-7 (values from -10 to -0.08).
-        np.testing.assert_allclose(penalty[on_arm], expected, rtol=0, atol=3e-6)
+        np.testing.assert_allclose(penalty[on_arm], expected, **FLOAT32_ROUNDING)
         np.testing.assert_array_equal(penalty[~on_arm], 0.0)
 
     def test_penalty_shape(self):
@@ -106,13 +114,13 @@ class TestNonLocalPenaltyTopology:
         arm1_bin_idx = int(np.flatnonzero(interior_centers == arm1_bin_center)[0])
 
         peak = penalty_np[0, animal_bin_idx]
-        np.testing.assert_allclose(peak, -10.0, rtol=1e-6)
+        np.testing.assert_allclose(peak, -10.0, **FLOAT32_ROUNDING)
         # A penalty on the linearized coordinate would be large here, so a
         # zero penalty distinguishes graph distance from linear distance.
         linear_penalty = peak * np.exp(
             -0.5 * (arm1_bin_center - animal_bin_center) ** 2 / penalty_std**2
         )
-        assert abs(linear_penalty) > 0.5 * abs(peak)
+        assert abs(linear_penalty) > LINEAR_PENALTY_MIN_FRACTION * abs(peak)
         assert penalty_np[0, arm1_bin_idx] == 0.0
         # Every arm-1 bin is unreachable from arm 0.
         np.testing.assert_array_equal(penalty_np[0, interior_centers > 60.0], 0.0)
@@ -157,7 +165,7 @@ class TestNonLocalPenaltyTopology:
         # interior bins. Peak magnitude should approach the configured
         # non_local_position_penalty value.
         peak_idx = int(np.argmin(penalty_np[0]))
-        assert penalty_np[0, peak_idx] < -5.0, (
+        assert penalty_np[0, peak_idx] < STRONG_PEAK_MAX, (
             f"Expected a strong peak near the snapped interior bin, got "
             f"peak value {penalty_np[0, peak_idx]:.3f}"
         )
@@ -183,7 +191,7 @@ class TestNonLocalPenaltyTopology:
         )
         penalty_np = np.asarray(penalty)
 
-        np.testing.assert_allclose(penalty_np, 0.0, atol=1e-10)
+        np.testing.assert_allclose(penalty_np, 0.0, **FLOAT32_ROUNDING)
 
     def test_penalty_monotone_in_graph_distance(self):
         """Penalty magnitude monotonically decreases with graph distance.
