@@ -31,7 +31,7 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
 )
 from non_local_detector.time_edges import decode_bin_centers
-from tests.conftest import precision_mode
+from tests.conftest import precision_mode, tolerance
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
@@ -39,7 +39,6 @@ from tests.likelihoods._kde_reference import (
 from tests.likelihoods.conftest import (
     count_compilations,
     log_duration_per_spike,
-    tolerance,
     training_mark_references,
 )
 

@@ -11,8 +11,7 @@ from non_local_detector.likelihoods.common import (
     deterministic_segment_sum,
     sum_spikes_into_rows,
 )
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_ROUNDING, precision_mode
 
 
 def dtype_precision(dtype):

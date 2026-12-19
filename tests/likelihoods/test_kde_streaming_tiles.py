@@ -4,17 +4,13 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
 )
-from tests.likelihoods.conftest import (
-    FLOAT32_ROUNDING,
-    realistic_log_background,
-    tolerance,
-)
+from tests.likelihoods.conftest import realistic_log_background
 
 
 def weights_for(n_samples, kind):

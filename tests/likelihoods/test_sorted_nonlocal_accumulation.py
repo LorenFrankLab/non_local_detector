@@ -16,8 +16,8 @@ from non_local_detector.likelihoods import (
     sorted_spikes_kde,
     sorted_spikes_mrf,
 )
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import EXACT, spike_counts_by_edge_comparison
+from tests.conftest import EXACT, precision_mode
+from tests.likelihoods.conftest import spike_counts_by_edge_comparison
 
 
 @pytest.fixture

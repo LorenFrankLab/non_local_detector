@@ -192,6 +192,47 @@ def pytest_sessionfinish(session):
 
 
 # ==============================================================================
+# ROUNDING TOLERANCES
+# ==============================================================================
+# Bounds for comparing two computations of the same quantity that differ only
+# in floating-point rounding (reordered reductions, another code path, another
+# block size). The bound follows the dtype, not the platform: a GPU float32
+# comparison uses FLOAT32_ROUNDING like a CPU one. A GPU float32 matmul that
+# misses it is usually running in TF32; the fix is precision=HIGHEST at the
+# call site, not a looser bound. Model-level tolerances (approximations,
+# references, statistical recovery) are not rounding and are named, with their
+# reason, in the test that uses them. See CONTRIBUTING.md, "Test tolerances".
+
+# Bit-identical: only where the code promises it, never for GPU float32.
+EXACT: dict[str, float] = {"rtol": 0.0, "atol": 0.0}
+# Float64 rounding, on CPU and GPU.
+FLOAT64_ROUNDING: dict[str, float] = {"rtol": 1e-10, "atol": 1e-10}
+# Float32 rounding (about 8 float32 eps), on CPU and GPU, including rounding
+# that iterations amplify, such as an EM trace.
+FLOAT32_ROUNDING: dict[str, float] = {"rtol": 1e-6, "atol": 1e-5}
+
+
+def tolerance(
+    x64: bool, float32: dict[str, float] = FLOAT32_ROUNDING
+) -> dict[str, float]:
+    """The rounding bound for a test run in float64 (``x64``) or float32.
+
+    Parameters
+    ----------
+    x64 : bool
+        Whether the test runs with JAX's 64-bit mode on.
+    float32 : dict of str to float, optional
+        The float32 bound, FLOAT32_ROUNDING by default.
+
+    Returns
+    -------
+    dict of str to float
+        ``rtol`` and ``atol`` keyword arguments for ``np.testing.assert_allclose``.
+    """
+    return FLOAT64_ROUNDING if x64 else float32
+
+
+# ==============================================================================
 # SYNTHETIC RESULTS BUILDERS
 # ==============================================================================
 

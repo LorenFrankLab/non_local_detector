@@ -50,15 +50,13 @@ from non_local_detector.likelihoods.common import (
 )
 from non_local_detector.likelihoods.no_spike import predict_no_spike_log_likelihood
 from non_local_detector.likelihoods.sorted_spikes_glm import make_spline_predict_matrix
-from tests.conftest import tiny_fixture_warnings
+from tests.conftest import EXACT, FLOAT32_ROUNDING, tiny_fixture_warnings
 from tests.likelihoods._sorted_spikes_helpers import (
     binned_spike_counts_reference,
     poisson_log_likelihood_reference,
 )
 from tests.likelihoods.conftest import (
     ALGORITHMS,
-    EXACT,
-    FLOAT32_ROUNDING,
     fit_registered_backends,
     parity_kwargs,
     training_mark_references,

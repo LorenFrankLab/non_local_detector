@@ -26,34 +26,10 @@ from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_log_intensity,
 )
+from tests.conftest import EXACT, FLOAT32_ROUNDING
 from tests.likelihoods._sorted_spikes_helpers import make_2d_env
 
 ALGORITHMS = sorted(_SORTED_SPIKES_ALGORITHMS) + sorted(_CLUSTERLESS_ALGORITHMS)
-
-# Tolerances by prediction path.
-#
-# The sorted-spikes backends and the no-spike model accumulate integer spike
-# COUNTS per row. Most then use fixed fitted rate maps, so a row range is
-# bit-identical to the corresponding full-time rows. The local GLM instead
-# evaluates exp(spline_matrix @ coefficients) for each requested row range;
-# changing the matrix shape can change float32 rounding on some CPU backends.
-# Linux x86 CI measured 7.63e-6 absolute / 2.41e-7 relative likelihood differences,
-# including a final row with no spikes. Its counts must still match exactly.
-#
-# The clusterless backends scatter-add one float32 row per selected spike into
-# the output rows (``jax.ops.segment_sum`` / ``.at[].add``). A row range hands
-# XLA a different number of input rows and a different ``num_segments``, so it
-# may group that reduction differently; the same happens when the decoding
-# spikes arrive in a different order. ``clusterless_kde`` additionally
-# re-blocks its stabilized log-sum over the decoding spikes. Those regroupings
-# are float32 rounding, not a different answer: measured at one to two spikes
-# per row, ``clusterless_kde`` moves by 7.6e-6 abs, ``clusterless_gmm`` by 2.0
-# abs on values of order 2e7 and ``clusterless_diffusion`` by 3.8e-6 abs -- at
-# most 1.2e-7 RELATIVE in every case. The tolerance therefore follows the reduction kind rather than any one
-# fixture's spike density; a real regression (a lost or double-counted spike)
-# moves a log likelihood by O(1) and is caught either way.
-EXACT: dict[str, float] = {"rtol": 0.0, "atol": 0.0}
-FLOAT32_ROUNDING: dict[str, float] = {"rtol": 1e-6, "atol": 1e-5}
 
 
 class _PatchedKernels:
@@ -220,13 +196,6 @@ def count_compilations() -> Iterator[list[str]]:
         _lowered = None
 
 
-def tolerance(
-    x64: bool, float32: dict[str, float] = FLOAT32_ROUNDING
-) -> dict[str, float]:
-    """Float64 references at 1e-10; float32 at ``float32`` (the bound above)."""
-    return {"rtol": 1e-10, "atol": 1e-10} if x64 else float32
-
-
 def spike_counts_by_edge_comparison(spike_times, edges, rows=None):
     """Spikes per decode bin, compared with each bin's edges directly.
 
@@ -289,6 +258,28 @@ def env_2d():
     return make_2d_env()
 
 
+# Tolerances by prediction path.
+#
+# The sorted-spikes backends and the no-spike model accumulate integer spike
+# COUNTS per row. Most then use fixed fitted rate maps, so a row range is
+# bit-identical to the corresponding full-time rows. The local GLM instead
+# evaluates exp(spline_matrix @ coefficients) for each requested row range;
+# changing the matrix shape can change float32 rounding on some CPU backends.
+# Linux x86 CI measured 7.63e-6 absolute / 2.41e-7 relative likelihood differences,
+# including a final row with no spikes. Its counts must still match exactly.
+#
+# The clusterless backends scatter-add one float32 row per selected spike into
+# the output rows (``jax.ops.segment_sum`` / ``.at[].add``). A row range hands
+# XLA a different number of input rows and a different ``num_segments``, so it
+# may group that reduction differently; the same happens when the decoding
+# spikes arrive in a different order. ``clusterless_kde`` additionally
+# re-blocks its stabilized log-sum over the decoding spikes. Those regroupings
+# are float32 rounding, not a different answer: measured at one to two spikes
+# per row, ``clusterless_kde`` moves by 7.6e-6 abs, ``clusterless_gmm`` by 2.0
+# abs on values of order 2e7 and ``clusterless_diffusion`` by 3.8e-6 abs -- at
+# most 1.2e-7 RELATIVE in every case. The tolerance therefore follows the reduction kind rather than any one
+# fixture's spike density; a real regression (a lost or double-counted spike)
+# moves a log likelihood by O(1) and is caught either way.
 def parity_kwargs(algorithm: str, *, is_local: bool = False) -> dict[str, float]:
     """Likelihood parity: fixed-rate sorted paths are exact; others may round.
 

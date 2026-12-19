@@ -17,11 +17,8 @@ import pytest
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common import snap_off_track_positions
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.likelihoods.conftest import (
-    ALGORITHMS,
-    FLOAT32_ROUNDING,
-    fit_registered_backends,
-)
+from tests.conftest import FLOAT32_ROUNDING
+from tests.likelihoods.conftest import ALGORITHMS, fit_registered_backends
 
 DECODE_DT = 0.02
 N_DECODE_BINS = 10

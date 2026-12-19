@@ -13,12 +13,9 @@ from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common import (
     compute_log_mark_kernel_gemm,
 )
-from tests.conftest import precision_mode
+from tests.conftest import precision_mode, tolerance
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
-from tests.likelihoods.conftest import (
-    realistic_log_background,
-    tolerance,
-)
+from tests.likelihoods.conftest import realistic_log_background
 
 
 def _assert_allclose(actual, expected, x64=False):

@@ -19,7 +19,7 @@ from non_local_detector.models.cont_frag_model import (
     ContFragClusterlessClassifier,
     ContFragSortedSpikesClassifier,
 )
-from tests.likelihoods.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_ROUNDING
 from tests.models._helpers import (
     ALGORITHMS,
     _assert_unchanged,
