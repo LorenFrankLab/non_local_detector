@@ -55,6 +55,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from numpy.typing import ArrayLike, DTypeLike
+from scipy.linalg import block_diag
 from scipy.special import logsumexp
 from sklearn.cluster import KMeans  # type: ignore[import-untyped]
 from threadpoolctl import threadpool_limits
@@ -97,6 +98,7 @@ from non_local_detector.likelihoods.common import (
     prepare_decode_rows,
     require_position,
     select_spike_rows,
+    shared_widths,
     snap_off_track_positions,
     stacked_electrode_terms,
     validate_encoding_contract,
@@ -306,6 +308,7 @@ def _variational_m_step(
     weight_concentration_prior: jax.Array,
     reg_covar: jax.Array,
     fitted: jax.Array,
+    n_features: jax.Array,
 ) -> _VariationalMixture:
     """Variational update of the mixture from weighted responsibilities.
 
@@ -322,15 +325,20 @@ def _variational_m_step(
     of the stick-breaking sums, so they change no fitted component. They get
     identity precision factors, because nothing is added to their prior
     covariance, which may be singular.
+
+    ``n_features``, shape (), is the number of leading mark features; the
+    others are padding (see ``_fit_variational_mixture``). Their block of
+    every Wishart scale is set to the identity, so their precision factors'
+    diagonal is 1 and adds nothing to the log determinants.
     """
-    n_features = marks.shape[1]
-    rows, cols = np.triu_indices(n_features)
+    n_padded = marks.shape[1]
+    rows, cols = np.triu_indices(n_padded)
     total = weighted_resp.sum(axis=0)
     nk = total + 10 * np.finfo(marks.dtype).eps
     means = (weighted_resp.T @ marks) / nk[:, None]
     pair_sums = weighted_resp.T @ products
     second_moments = (
-        jnp.zeros((nk.shape[0], n_features, n_features), marks.dtype)
+        jnp.zeros((nk.shape[0], n_padded, n_padded), marks.dtype)
         .at[:, rows, cols]
         .set(pair_sums)
         .at[:, cols, rows]
@@ -340,17 +348,24 @@ def _variational_m_step(
     covariances = (
         second_moments / nk[:, None, None]
         - (2.0 - total / nk)[:, None, None] * outer_means
-        + reg_covar * jnp.eye(n_features, dtype=marks.dtype)
+        + reg_covar * jnp.eye(n_padded, dtype=marks.dtype)
     )
     mean_precision = 1.0 + nk
-    degrees_of_freedom = n_features + nk
+    degrees_of_freedom = n_features.astype(marks.dtype) + nk
     wishart = (
         covariance_prior
         + nk[:, None, None] * covariances
         + (nk / mean_precision)[:, None, None] * outer_means
     ) / degrees_of_freedom[:, None, None]
-    identity = jnp.broadcast_to(jnp.eye(n_features, dtype=marks.dtype), wishart.shape)
-    cholesky = jnp.linalg.cholesky(jnp.where(fitted[:, None, None], wishart, identity))
+    identity = jnp.broadcast_to(jnp.eye(n_padded, dtype=marks.dtype), wishart.shape)
+    is_feature = jnp.arange(n_padded) < n_features
+    cholesky = jnp.linalg.cholesky(
+        jnp.where(
+            fitted[:, None, None] & is_feature[:, None] & is_feature,
+            wishart,
+            identity,
+        )
+    )
     precisions_cholesky = jnp.swapaxes(
         jax.scipy.linalg.solve_triangular(cholesky, identity, lower=True), 1, 2
     )
@@ -368,17 +383,34 @@ def _variational_m_step(
     )
 
 
+def _sum_over_features(per_feature: jax.Array, n_features: jax.Array) -> jax.Array:
+    """Sum ``per_feature``, shape (n_padded, n_components), over its first ``n_features`` rows.
+
+    ``n_features``, shape (), is traced; the other rows are the padding
+    features' (see ``_fit_variational_mixture``).
+
+    Returns
+    -------
+    sums : jax.Array, shape (n_components,)
+    """
+    is_feature = jnp.arange(per_feature.shape[0]) < n_features
+    return jnp.sum(jnp.where(is_feature[:, None], per_feature, 0.0), axis=0)
+
+
 def _variational_log_resp(
     marks: jax.Array,
     products: jax.Array,
     mixture: _VariationalMixture,
     fitted: jax.Array,
+    n_features: jax.Array,
 ) -> jax.Array:
     """Log responsibilities of each spike for each component (E-step).
 
     scikit-learn's expected log density plus expected log weight, normalized
     over the fitted components; the Mahalanobis distances are one matrix
-    product with the spikes' distinct mark products.
+    product with the spikes' distinct mark products. Only the leading
+    ``n_features``, shape (), mark features count; the others are padding
+    (see ``_fit_variational_mixture``).
 
     Returns
     -------
@@ -386,8 +418,9 @@ def _variational_log_resp(
         ``-inf`` for the components that ``fitted``, shape (n_components,),
         leaves out.
     """
-    n_features = marks.shape[1]
-    rows, cols = np.triu_indices(n_features)
+    n_padded = marks.shape[1]
+    rows, cols = np.triu_indices(n_padded)
+    dimension = n_features.astype(marks.dtype)
     cholesky = mixture.precisions_cholesky
     precisions = cholesky @ jnp.swapaxes(cholesky, 1, 2)
     precision_means = jnp.einsum("kij,kj->ki", precisions, mixture.means)
@@ -402,12 +435,13 @@ def _variational_log_resp(
     log_det = jnp.sum(jnp.log(jnp.diagonal(cholesky, axis1=1, axis2=2)), axis=1)
     dof = mixture.degrees_of_freedom
     log_gauss = (
-        -0.5 * (n_features * np.log(2 * np.pi) + mahalanobis)
+        -0.5 * (dimension * np.log(2 * np.pi) + mahalanobis)
         + log_det
-        - 0.5 * n_features * jnp.log(dof)
+        - 0.5 * dimension * jnp.log(dof)
     )
-    log_lambda = n_features * np.log(2.0) + jnp.sum(
-        jax.scipy.special.digamma(0.5 * (dof - np.arange(n_features)[:, None])), axis=0
+    log_lambda = dimension * np.log(2.0) + _sum_over_features(
+        jax.scipy.special.digamma(0.5 * (dof - np.arange(n_padded)[:, None])),
+        n_features,
     )
     a, b = mixture.concentration_a, mixture.concentration_b
     digamma_sum = jax.scipy.special.digamma(a + b)
@@ -423,7 +457,7 @@ def _variational_log_resp(
     )
     weighted_log_prob = jnp.where(
         fitted,
-        (log_gauss + 0.5 * (log_lambda - n_features / mixture.mean_precision))
+        (log_gauss + 0.5 * (log_lambda - dimension / mixture.mean_precision))
         + log_weights,
         -jnp.inf,
     )
@@ -439,29 +473,34 @@ def _variational_lower_bound(
     spike_weights: jax.Array,
     mixture: _VariationalMixture,
     fitted: jax.Array,
+    n_features: jax.Array,
 ) -> jax.Array:
     """scikit-learn's variational lower bound, each spike's entropy weighted.
 
     Its bound has ``-sum_n sum_k r_nk log r_nk``; the weighted spikes' bound
     has ``-sum_n w_n sum_k r_nk log r_nk``. The other terms depend on the
     spikes only through the weighted update. Every sum over components is
-    over the ``fitted`` ones, shape (n_components,).
+    over the ``fitted`` ones, shape (n_components,), and every sum over
+    features over the leading ``n_features``, shape (); the others are
+    padding (see ``_fit_variational_mixture``).
     """
-    n_features = mixture.means.shape[1]
+    dimension = n_features.astype(mixture.means.dtype)
     dof = mixture.degrees_of_freedom
     log_det_precisions_chol = jnp.sum(
         jnp.log(jnp.diagonal(mixture.precisions_cholesky, axis1=1, axis2=2)), axis=1
-    ) - 0.5 * n_features * jnp.log(dof)
+    ) - 0.5 * dimension * jnp.log(dof)
 
     def sum_fitted(per_component: jax.Array) -> jax.Array:
         return jnp.sum(jnp.where(fitted, per_component, 0.0))
 
     log_wishart = -sum_fitted(
         dof * log_det_precisions_chol
-        + dof * n_features * 0.5 * np.log(2.0)
-        + jnp.sum(
-            jax.scipy.special.gammaln(0.5 * (dof - np.arange(n_features)[:, None])),
-            axis=0,
+        + dof * dimension * 0.5 * np.log(2.0)
+        + _sum_over_features(
+            jax.scipy.special.gammaln(
+                0.5 * (dof - np.arange(mixture.means.shape[1])[:, None])
+            ),
+            n_features,
         )
     )
     log_norm_weight = -sum_fitted(
@@ -476,7 +515,7 @@ def _variational_lower_bound(
         entropy
         - log_wishart
         - log_norm_weight
-        - 0.5 * n_features * sum_fitted(jnp.log(mixture.mean_precision))
+        - 0.5 * dimension * sum_fitted(jnp.log(mixture.mean_precision))
     )
 
 
@@ -490,6 +529,7 @@ def _fit_variational_mixture(
     reg_covar: jax.Array,
     tol: jax.Array,
     n_fitted: jax.Array,
+    n_features: jax.Array,
     *,
     n_components: int,
     max_iter: int,
@@ -510,15 +550,29 @@ def _fit_variational_mixture(
     responsibility and zero weight, and change the fitted ones only by float
     rounding.
 
+    Likewise only the first ``n_features`` of the marks' ``n_padded``
+    features are fitted, so fits of different mark dimensions share a
+    compiled fit when their marks are padded to one width. The padding
+    features must be zero, with an identity ``covariance_prior`` on them
+    and no prior covariance with the others. Every covariance and precision
+    is then block diagonal, and its padding block adds nothing to the
+    Mahalanobis distances. The M-step sets that block of the precisions to
+    the identity, which adds nothing to their log determinants, and the
+    other terms that count the features (the degrees-of-freedom prior, the
+    digamma and log-gamma sums, the Gaussian and Wishart normalizers) count
+    the first ``n_features`` only. The fitted features' parameters then
+    change only by float rounding; the padding features get zero means and
+    identity precisions.
+
     Parameters
     ----------
-    marks : jax.Array, shape (n_spikes, n_features)
+    marks : jax.Array, shape (n_spikes, n_padded)
         Marks centred on the mean prior.
     spike_weights : jax.Array, shape (n_spikes,)
         Nonnegative spike weights.
     labels : jax.Array of int, shape (n_spikes,)
         Initial component of each spike (k-means labels).
-    covariance_prior : jax.Array, shape (n_features, n_features)
+    covariance_prior : jax.Array, shape (n_padded, n_padded)
         Wishart scale prior.
     weight_concentration_prior : jax.Array, shape ()
         Dirichlet-process concentration.
@@ -529,6 +583,8 @@ def _fit_variational_mixture(
     n_fitted : jax.Array of int, shape ()
         Number of components fitted, at most ``n_components``; every label
         is below it.
+    n_features : jax.Array of int, shape ()
+        Number of mark features fitted, at most ``n_padded``.
     n_components : int
         Number of components the fit is compiled for.
     max_iter : int
@@ -551,15 +607,18 @@ def _fit_variational_mixture(
             weight_concentration_prior,
             reg_covar,
             fitted,
+            n_features,
         )
 
     def iterate(
         state: tuple[_VariationalMixture, jax.Array, jax.Array, jax.Array],
     ) -> tuple[_VariationalMixture, jax.Array, jax.Array, jax.Array]:
         mixture, lower_bound, n_iter, _ = state
-        log_resp = _variational_log_resp(marks, products, mixture, fitted)
+        log_resp = _variational_log_resp(marks, products, mixture, fitted, n_features)
         mixture = m_step(jnp.exp(log_resp) * spike_weights[:, None])
-        new_bound = _variational_lower_bound(log_resp, spike_weights, mixture, fitted)
+        new_bound = _variational_lower_bound(
+            log_resp, spike_weights, mixture, fitted, n_features
+        )
         return mixture, new_bound, n_iter + 1, jnp.abs(new_bound - lower_bound) < tol
 
     def keep_going(
@@ -590,7 +649,7 @@ def _fit_variational_mixture(
         0.0,
     )
     counts = spike_weights @ jnp.exp(
-        _variational_log_resp(marks, products, mixture, fitted)
+        _variational_log_resp(marks, products, mixture, fitted, n_features)
     )
     return _VariationalFit(
         mixture=mixture,
@@ -662,6 +721,16 @@ def _accelerator_turn() -> AbstractContextManager[Any]:
     return _ACCELERATOR_LOCK
 
 
+def _compiled_size(own: int, shared: int | None) -> int:
+    """Return the size a fit is compiled for: its own, or on an accelerator at least ``shared``.
+
+    The sizes may be NumPy integers, and a compiled fit is cached per type.
+    """
+    if shared is None or jax.default_backend() == "cpu":
+        return int(own)
+    return int(max(own, shared))
+
+
 def fit_mark_mixture(
     marks: np.ndarray,
     weights: np.ndarray,
@@ -674,6 +743,7 @@ def fit_mark_mixture(
     tol: float = 1e-4,
     random_state: int = 0,
     shared_n_components: int | None = None,
+    shared_n_features: int | None = None,
 ) -> MarkMixture:
     """Fit a Dirichlet-process variational Bayes mixture to weighted marks.
 
@@ -709,6 +779,11 @@ def fit_mark_mixture(
         compiled fit (see Notes). The mixture still has at most
         ``n_components`` components. By default None: the fit is compiled for
         ``n_components``.
+    shared_n_features : int, optional
+        On an accelerator, compile the fit for at least this many mark
+        features, so that fits of marks with fewer features share one
+        compiled fit (see Notes). By default None: the fit is compiled for
+        the marks' own feature count.
 
     Returns
     -------
@@ -744,6 +819,12 @@ def fit_mark_mixture(
     float rounding. The fit takes the time and memory of a fit with
     ``shared_n_components`` components. On the CPU, where the spike counts
     are not shared either, it is ignored.
+
+    With ``shared_n_features``, the marks get zero features up to it, with
+    an identity prior covariance, that the fit leaves out of every term that
+    counts the features (``_fit_variational_mixture``): they change the
+    mixture only by float rounding. The fit takes the time and memory of a
+    fit with ``shared_n_features`` features. It too is ignored on the CPU.
     """
     marks = np.asarray(marks, dtype=float)
     weights = np.asarray(weights, dtype=float)
@@ -764,12 +845,8 @@ def fit_mark_mixture(
             precisions_cholesky=np.eye(n_features)[None] / np.sqrt(reg_covar),
         )
     n_components = min(n_components, n_spikes)
-    # The counts may be NumPy integers, and a compiled fit is cached per type.
-    n_compiled = int(
-        n_components
-        if shared_n_components is None or jax.default_backend() == "cpu"
-        else max(n_components, shared_n_components)
-    )
+    n_compiled = _compiled_size(n_components, shared_n_components)
+    n_padded_features = _compiled_size(n_features, shared_n_features)
     labels = (
         KMeans(n_clusters=n_components, n_init=1, random_state=random_state)
         .fit(marks)
@@ -799,12 +876,19 @@ def fit_mark_mixture(
     )
     # The cap may be a NumPy integer.
     n_padded = padded_sample_count(int(n_rows))
+    # Zero padding features, uncorrelated with the others a priori.
+    n_padding_features = n_padded_features - n_features
     with _accelerator_turn(), _float64_context():
         fit = _fit_variational_mixture(
-            jnp.asarray(pad_rows(marks - mean_prior, n_padded)),
+            jnp.asarray(
+                np.pad(
+                    marks - mean_prior,
+                    ((0, n_padded - n_spikes), (0, n_padding_features)),
+                )
+            ),
             jnp.asarray(pad_rows(weights, n_padded)),
             jnp.asarray(pad_rows(labels.astype(np.int32), n_padded)),
-            jnp.asarray(covariance_prior),
+            jnp.asarray(block_diag(covariance_prior, np.eye(n_padding_features))),
             jnp.asarray(
                 1.0 / n_components
                 if weight_concentration_prior is None
@@ -814,11 +898,16 @@ def fit_mark_mixture(
             jnp.asarray(reg_covar, dtype=jnp.float64),
             jnp.asarray(tol * weights.sum(), dtype=jnp.float64),
             jnp.asarray(n_components, dtype=jnp.int32),
+            jnp.asarray(n_features, dtype=jnp.int32),
             n_components=n_compiled,
             max_iter=max_iter,
         )
         fit = jax.device_get(fit)
-    if not np.all(np.isfinite(fit.mixture.precisions_cholesky)):
+    means = np.asarray(fit.mixture.means)[:, :n_features]
+    precisions_cholesky = np.asarray(fit.mixture.precisions_cholesky)[
+        :, :n_features, :n_features
+    ]
+    if not np.all(np.isfinite(precisions_cholesky)):
         msg = (
             "Fitting the mark mixture failed because some components have "
             "ill-defined empirical covariance (for instance caused by "
@@ -840,8 +929,8 @@ def fit_mark_mixture(
     weights_kept = np.asarray(fit.weights)[kept]
     return MarkMixture(
         weights=weights_kept / weights_kept.sum(),
-        means=np.asarray(fit.mixture.means)[kept] + mean_prior,
-        precisions_cholesky=np.asarray(fit.mixture.precisions_cholesky)[kept],
+        means=means[kept] + mean_prior,
+        precisions_cholesky=precisions_cholesky[kept],
     )
 
 
@@ -1132,6 +1221,12 @@ def fit_clusterless_mark_glm_encoding_model(
         )
 
     # The electrodes' mark mixtures are independent fits: run them together.
+    # Electrodes whose mark widths round up to one power of two share the
+    # compiled fit of the widest of them (``shared_widths``); a fit of one
+    # spike compiles none.
+    padded_widths = shared_widths(
+        spikes[1].shape[1] for spikes in fitted_spikes if len(spikes[1]) > 1
+    )
     fitted_mixtures = _map_in_threads(
         lambda marks, spike_weight: fit_mark_mixture(
             marks,
@@ -1143,6 +1238,7 @@ def fit_clusterless_mark_glm_encoding_model(
             max_iter=mark_max_iter,
             tol=mark_tol,
             random_state=mark_random_state,
+            shared_n_features=padded_widths.get(marks.shape[1]),
         ),
         [spikes[1] for spikes in fitted_spikes],
         [spikes[2] for spikes in fitted_spikes],

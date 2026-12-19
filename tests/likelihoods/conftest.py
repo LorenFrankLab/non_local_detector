@@ -6,6 +6,7 @@ Import the helpers explicitly, as the root ``conftest`` is imported elsewhere:
 """
 
 import importlib
+import inspect
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from typing import Any
@@ -22,6 +23,7 @@ from non_local_detector.environment import Environment
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
+    clusterless_mark_glm,
     fit_mark_references,
 )
 from non_local_detector.likelihoods.common import LOG_EPS
@@ -206,6 +208,73 @@ def use_backend(monkeypatch):
 def accelerator_backend(use_backend):
     """Report an accelerator as the default backend, wherever the test runs."""
     use_backend("gpu")
+
+
+@pytest.fixture
+def rate_maps_solved_to_optimum(monkeypatch):
+    """Solve GLM rate maps to the float32 precision limit, not to ``GLM_GRADIENT_TOL``.
+
+    A map whose gradient falls just under ``GLM_GRADIENT_TOL`` (1e-5) can
+    stop 1e-4 or more in log rate short of its optimum, and whether a step
+    lands just under or just over it is decided by float32 rounding, which
+    on a GPU depends on the matrix algorithms each process's autotuning
+    picks. Two fits of one rate-map problem that round differently are
+    therefore compared at their optima: the tolerance is set to 1e-9, below
+    what the float32 sums resolve, so the maps run to the precision limit.
+    Most stop where no float32 step lowers their objective; some keep taking
+    steps the size of float32 rounding until ``GLM_MAX_NEWTON_STEPS``.
+
+    A fit started where its gradient is 5e-6, which the default tolerance
+    accepts without a step, must reach the optimum, so the fixture fails if
+    the Newton loop no longer reads ``sorted_spikes_glm.GLM_GRADIENT_TOL``.
+    """
+    from non_local_detector.likelihoods import sorted_spikes_glm
+
+    monkeypatch.setattr(sorted_spikes_glm, "GLM_GRADIENT_TOL", 1e-9)
+    # One rate map, one spike per unit of exposure: its optimum log rate is
+    # 0, and its gradient at a log rate of 5e-6 is about 5e-6.
+    n_rows = 200
+    start = 5e-6
+    fitted = sorted_spikes_glm.fit_poisson_regressions(
+        np.ones((n_rows, 1)),
+        np.ones((1, n_rows)),
+        np.ones(n_rows),
+        initial_coefficients=np.full((1, 1), start, dtype=np.float32),
+    )
+    # Measured: 5e-6 (no step) at the default tolerance, -6.8e-9 at 1e-9.
+    assert abs(float(np.asarray(fitted)[0, 0])) < start / 10, (
+        "the GLM_GRADIENT_TOL override does not reach the Newton loop"
+    )
+
+
+def capture_variational_fits(monkeypatch):
+    """Record the arguments and result of every variational mark-mixture fit.
+
+    Returns the list each ``clusterless_mark_glm._fit_variational_mixture``
+    call appends its ``(args, kwargs, result)`` to; read a positional
+    argument by name with ``variational_fit_argument``.
+    """
+    calls = []
+    original = clusterless_mark_glm._fit_variational_mixture
+
+    def spy(*args, **kwargs):
+        result = original(*args, **kwargs)
+        calls.append((args, kwargs, result))
+        return result
+
+    monkeypatch.setattr(clusterless_mark_glm, "_fit_variational_mixture", spy)
+    return calls
+
+
+# Read before any test patches the fit with ``capture_variational_fits``.
+_VARIATIONAL_FIT_PARAMETERS = list(
+    inspect.signature(clusterless_mark_glm._fit_variational_mixture).parameters
+)
+
+
+def variational_fit_argument(args, name: str):
+    """The positional argument ``name`` of a captured variational fit's ``args``."""
+    return args[_VARIATIONAL_FIT_PARAMETERS.index(name)]
 
 
 def assert_same_gmm_fit(actual, expected, *, rtol: float, atol: float) -> None:
