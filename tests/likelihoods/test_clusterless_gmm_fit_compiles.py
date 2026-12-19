@@ -11,6 +11,7 @@ from non_local_detector.likelihoods.clusterless_gmm import (
     fit_clusterless_gmm_encoding_model,
 )
 from non_local_detector.likelihoods.common import padded_sample_count
+from tests.conftest import FLOAT64_ROUNDING
 from tests.likelihoods.conftest import assert_same_gmm_fit, count_compilations
 
 pytestmark = pytest.mark.filterwarnings("ignore:Clusterless GMM")
@@ -124,12 +125,11 @@ def test_accelerator_shared_padding_matches_per_electrode_padding(x64, use_backe
     pairs = list(zip(own["joint_models"], shared["joint_models"], strict=True))
     assert all(joint is not None for joint, _ in pairs)
     for own_joint, shared_joint in pairs:
-        assert_same_gmm_fit(shared_joint, own_joint, rtol=1e-10, atol=1e-10)
+        assert_same_gmm_fit(shared_joint, own_joint, **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
         shared["summed_ground_process_intensity"],
         own["summed_ground_process_intensity"],
-        rtol=1e-10,
-        atol=1e-10,
+        **FLOAT64_ROUNDING,
     )
 
 
