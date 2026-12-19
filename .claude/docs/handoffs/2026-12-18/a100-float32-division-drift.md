@@ -61,7 +61,25 @@ The smoother divides the next smoothed row by the next predicted row. For a stat
 - The PR #357 drift test passes on the GPU in all three modes.
 - The CPU base case is unchanged.
 
-**The production fix is on PR #357** (branch `perf/stationary-fused-pairs`, head 44d20fd4, CI green, not merged), as Eric chose on 2026-12-18:
+**Final design (2026-12-19): PR #357 head 0805b1e3, not merged; Eric said "keep".**
+- **2ef78228 replaced the range guards described below.**
+  - Both operands are scaled into [1, 2) by powers of two on their bits; this is exact for subnormals too, and doesn't depend on a CPU flushing them.
+  - Their quotient is corrected by `_refine_float32_quotient`: one Newton step plus the exact midpoint test.
+  - The exponents are put back on the bits.
+- **Why:** with the old guards, denominators near 2^-101 to 2^-120 were still wrong for 29.8% of quotients on an A100.
+- **What now uses the plain quotient:** only zero, infinite or NaN operands, and quotients below the smallest normal float32. An overflowing quotient becomes an infinity.
+- **Results:**
+  - 0 wrong of about 50 million pairs across the float32 range on the A100.
+  - On the CPU the program is unchanged and the outputs bit-identical.
+  - New tests: subnormal and small operands; an A100 `_divide_rounded` test; a smoother case that drifted 3.0e-5 on main.
+- **Measured cost (d990ca8f; A100, alternated with main, 3 processes each):**
+  - The in-memory smoother compiles in 5.1–5.4 s against 2.7–2.9 s, about 2.4 s more.
+  - It runs at 7.39–7.40 against 7.05–7.07 µs per time bin, about 5% more.
+  - The checkpointed driver is within run-to-run spread, and its first call takes 12.6–13.4 s against 9.5–10.5 s.
+- **On the whole gio053 session** (`clusterless-mixture-speed.md`): filter+smoother compile is +2.5 to 3.6 s per process for every model; the run is +0.1 to 0.4 s.
+- **`_normalize` still divides plainly.** On a GPU each bin can be off by up to 2 ulp, but no drift from it was found.
+
+**The production fix as first written on PR #357** (head 44d20fd4, 2026-12-18; superseded by the design above):
 - `core._divide_correctly_rounded_float32`: the GPU quotient, one Newton step, then one ulp toward the true quotient if that crosses the midpoint, decided by the exact sign of the midpoint residual. Products are of 12-bit halves split on the bits, so all are exact and the result does not depend on FMA contraction (XLA contracts on CPU, not on the A100). The A100 PTX keeps every term: 28 `sub.rn`, 10 `add.rn`, 10 `mul.rn`, no FMA.
 - Guards: outside 2^-60 ≤ |a| < 2^126, 2^-100 ≤ |b| and 2^-100 ≤ |q| < 2^126 (so NaN, infinities, zeros, subnormals) it returns the plain quotient. A looser first range let subnormal terms through, which CPUs flush, and gave 24,510 wrong results.
 - `core._divide_rounded` uses it for float32 on non-CPU platforms (`lax.platform_dependent`); CPU and float64 divide plainly. Only the smoother's ratio uses it (`_divide_safe(..., rounded=True)`); `_normalize` stays plain. Custom JVP: the plain quotient's derivative.
