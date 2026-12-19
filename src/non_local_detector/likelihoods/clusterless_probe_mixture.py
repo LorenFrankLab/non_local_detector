@@ -4699,6 +4699,13 @@ class _EMRun:
         n_channels = [widest[_batch_signature(mixture)] for mixture in self.fitted]
         # One pass over every electrode's marks, the electrodes in parallel.
         medians = _median_marks([fit.marks_whitened for fit in initial])
+        validation_medians = (
+            []
+            if validation_spikes is None
+            else _median_marks(
+                [None if spikes is None else spikes[0] for spikes in validation_spikes]
+            )
+        )
         uploads = [
             _spike_batch(
                 [
@@ -4780,6 +4787,7 @@ class _EMRun:
                         _spike_batch(
                             [validation_spikes[i] for i in fit_indices],
                             widest[signature],
+                            [validation_medians[i] for i in fit_indices],
                         )
                         if validation_spikes is not None
                         and any(validation_spikes[i] is not None for i in fit_indices)
