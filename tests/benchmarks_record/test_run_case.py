@@ -15,11 +15,18 @@ import pytest
 from record import cases, recordings, rules, run_case, scores
 
 import non_local_detector
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, approx
 
 RUN_CASE = Path(run_case.__file__)
 SIMULATED = [case.name for case in cases.CASES if not case.in_record]
 # git log --format=%cI: an offset, or "Z" for UTC in newer git.
 COMMIT_DATE = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)"
+# Compile times are parsed from JAX's log, which prints them to 9 decimals.
+COMPILE_LOG_RESOLUTION_SECONDS = 1e-9
+# np.allclose's defaults: EM moves the transitions by about 5e-3, far past this.
+EM_EFFECT_FLOOR = {"rtol": 1e-5, "atol": 1e-8}
+# The branched track separates graph and straight-line distances by more than this.
+TRACK_GEOMETRY_GAP_CM = 10.0
 
 IDENTITY = {
     "kind": str,
@@ -223,7 +230,11 @@ def test_instrumented_row_has_steps_and_no_measurements(simulated_rows):
     steps = {step["name"]: step for step in instrumented["steps"]}
     for step in instrumented["steps"]:
         assert set(step) == {"name", "seconds", "compile_seconds", "compile_count"}
-        assert 0.0 <= step["compile_seconds"] <= step["seconds"] + 1e-9
+        assert (
+            0.0
+            <= step["compile_seconds"]
+            <= step["seconds"] + COMPILE_LOG_RESOLUTION_SECONDS
+        )
     assert {
         "fit",
         "fit/encoding_fit",
@@ -616,12 +627,14 @@ def test_em_learns_nothing_from_the_held_out_fold(name, tmp_path, monkeypatch):
         # Fewer spikes round float32 sums differently (about 3e-7 relative); EM
         # that saw the fold's spikes moves the transitions by about 5e-3.
         np.testing.assert_allclose(
-            model.discrete_state_transitions_, transitions, rtol=1e-5, atol=0
+            model.discrete_state_transitions_, transitions, **FLOAT32_ROUNDING
         )
         # EM did learn: the transitions are not the ones a plain fit leaves.
         plain = run_case.build_model(case, recording)
         plain.fit(**recordings.fit_inputs(recording, edges, rows))
-        assert not np.allclose(plain.discrete_state_transitions_, transitions)
+        assert not np.allclose(
+            plain.discrete_state_transitions_, transitions, **EM_EFFECT_FLOOR
+        )
 
 
 def _measure_recording_calls(monkeypatch, tmp_path, decode_rows=None):
@@ -797,8 +810,8 @@ def test_position_error_on_a_branched_track_is_along_the_track():
     peak = np.repeat(grid[far][None], len(linear), axis=0)
     along = np.median(environment.get_manifold_distances(peak, linear))
     linear_difference = np.median(np.abs(peak - linear))
-    assert fields["position_error_cm"] == pytest.approx(along)
-    assert abs(along - linear_difference) > 10.0
+    assert fields["position_error_cm"] == approx(along, FLOAT64_ROUNDING)
+    assert abs(along - linear_difference) > TRACK_GEOMETRY_GAP_CM
 
 
 def test_position_error_off_a_track_is_euclidean():
