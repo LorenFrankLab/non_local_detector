@@ -26,11 +26,14 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
     predict_clusterless_probe_mixture_log_likelihood,
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
+from tests.conftest import FLOAT64_ROUNDING, approx
 
 _DURATION = 900.0  # 15 blocks of 60 s
 _POSITION_RATE = 30.0  # Hz
 _BAD_START = 300.0  # the planted minute starts 5 minutes in
 _N_UNITS = 3
+# The planted minute's spike excess is highly significant (fixture premise).
+PLANTED_BLOCK_TAIL_PROBABILITY_MAX = 1e-8
 
 
 def _simulate_tetrodes(
@@ -334,11 +337,11 @@ def test_block_counts_and_tail_probabilities_match_the_binomial():
             stop=4 * BLOCK_SECONDS,
             n_scored=1020,
             n_beyond=12,
-            expected=pytest.approx(1020 * 0.001, rel=1e-12),
-            tail_probability=pytest.approx(binom.sf(11, 1020, 0.001), rel=1e-12),
+            expected=approx(1020 * 0.001, FLOAT64_ROUNDING),
+            tail_probability=approx(binom.sf(11, 1020, 0.001), FLOAT64_ROUNDING),
         )
     ]
-    assert blocks[0].tail_probability < 1e-8
+    assert blocks[0].tail_probability < PLANTED_BLOCK_TAIL_PROBABILITY_MAX
 
     # The same block with under half its time in training is not scored.
     training_seconds = np.full(12, BLOCK_SECONDS)
@@ -385,10 +388,10 @@ def test_busy_blocks_score_at_most_600_spikes_per_30_s():
     assert len(blocks) == 1
     block = blocks[0]
     assert (block.start, block.n_scored) == (5 * BLOCK_SECONDS, 1200)
-    assert block.expected == pytest.approx(1.2, rel=1e-12)
+    assert block.expected == approx(1.2, FLOAT64_ROUNDING)
     assert block.n_beyond > 0
-    assert block.tail_probability == pytest.approx(
-        binom.sf(block.n_beyond - 1, 1200, 0.001), rel=1e-12
+    assert block.tail_probability == approx(
+        binom.sf(block.n_beyond - 1, 1200, 0.001), FLOAT64_ROUNDING
     )
 
 
@@ -423,8 +426,8 @@ def test_unequal_rates_within_a_block_count_the_scored_spikes_beyond_the_cut():
             stop=start + BLOCK_SECONDS,
             n_scored=1200,
             n_beyond=12,
-            expected=pytest.approx(1.2, rel=1e-12),
-            tail_probability=pytest.approx(binom.sf(11, 1200, 0.001), rel=1e-12),
+            expected=approx(1.2, FLOAT64_ROUNDING),
+            tail_probability=approx(binom.sf(11, 1200, 0.001), FLOAT64_ROUNDING),
         )
     ]
 
@@ -442,15 +445,15 @@ def test_training_seconds_by_block_splits_a_held_position_across_blocks():
         support, np.ones(len(position_time), dtype=bool)
     )
 
-    np.testing.assert_allclose(seconds, [60.0, 60.0, 60.0, 20.0], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(seconds, [60.0, 60.0, 60.0, 20.0], **FLOAT64_ROUNDING)
 
     # Training from the sample at 150 s on: the samples either side of 150 s
     # share the 0.1 s between them, half of it training.
     is_training = position_time >= 150.0
     seconds = training_seconds_by_block(support, is_training)
-    np.testing.assert_allclose(seconds, [0.0, 0.0, 30.05, 20.0], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(seconds, [0.0, 0.0, 30.05, 20.0], **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
-        seconds.sum(), support.exposure[is_training].sum(), rtol=1e-12
+        seconds.sum(), support.exposure[is_training].sum(), **FLOAT64_ROUNDING
     )
 
 
@@ -468,9 +471,9 @@ def test_training_seconds_by_block_integrates_sparse_samples_across_blocks():
 
     # Block 0 (0-60 s): 50 + (10 - 10**2 / 160); block 1 (60-120 s):
     # 60 - (70**2 - 10**2) / 160; block 2 (120-130 s): 10 - (80**2 - 70**2) / 160.
-    np.testing.assert_allclose(seconds, [59.375, 30.0, 0.625], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(seconds, [59.375, 30.0, 0.625], **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
-        seconds.sum(), support.exposure[is_training].sum(), rtol=1e-12
+        seconds.sum(), support.exposure[is_training].sum(), **FLOAT64_ROUNDING
     )
 
 
@@ -490,7 +493,7 @@ def test_training_seconds_by_block_leaves_untracked_gaps_out():
         support, np.ones(len(position_time), dtype=bool)
     )
 
-    np.testing.assert_allclose(seconds, [20.0, 10.0, 60.0], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(seconds, [20.0, 10.0, 60.0], **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -578,7 +581,7 @@ def test_distance_is_the_mahalanobis_distance_to_the_best_component(
     expected = np.einsum("si,sij,sj->s", residual, precision, residual)
 
     np.testing.assert_allclose(
-        _best_component_distance(mixture, marks), expected, rtol=1e-9, atol=1e-9
+        _best_component_distance(mixture, marks), expected, **FLOAT64_ROUNDING
     )
 
 
