@@ -2588,6 +2588,10 @@ def _filled_chunk_loop(
         The sums over the blocks run.
     """
     chunk = min(_E_STEP_CHUNK, n_blocks)
+    if n_blocks % chunk:
+        # A chunk past the last block would clamp to it and add it again.
+        msg = f"{n_blocks} blocks are not a whole number of chunks of {chunk}"
+        raise ValueError(msg)
     batched = jax.vmap(compute)
     shapes, _ = jax.eval_shape(batched, jnp.zeros(chunk, jnp.int32))
     outputs = jax.tree.map(

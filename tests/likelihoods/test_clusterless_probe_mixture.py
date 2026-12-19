@@ -2829,6 +2829,74 @@ def _scatter_inputs(rng, n_spikes, centers, spread, n_comp):
 
 
 @pytest.mark.parametrize(
+    ("n_blocks", "n_filled"),
+    [
+        pytest.param(64, 19, id="partial last chunk"),
+        pytest.param(64, 32, id="whole chunks"),
+        pytest.param(64, 0, id="no filled block"),
+        pytest.param(4, 3, id="fewer blocks than a chunk"),
+    ],
+)
+def test_chunk_loop_adds_the_filled_blocks_in_order(n_blocks, n_filled):
+    """The chunked loop gives a loop over the blocks: each filled block's
+    values added in block order (an order-sensitive sum here), its outputs
+    at its index, the blocks of chunks past the last filled one never run
+    (zero outputs), and the last chunk's blocks past the filled ones run
+    (the E-step's are empty and add nothing)."""
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _E_STEP_CHUNK,
+        _filled_chunk_loop,
+    )
+
+    chunk = min(_E_STEP_CHUNK, n_blocks)
+    values = jnp.asarray(np.random.default_rng(0).normal(size=n_blocks))
+
+    @jax.jit
+    def run(n_filled):
+        return _filled_chunk_loop(
+            lambda b: ((b + 1, values[b]), values[b]),
+            lambda total, value, b: 2.0 * total + value,
+            n_blocks,
+            n_filled,
+            jnp.asarray(0.0, values.dtype),
+        )
+
+    (index, outputs), total = run(jnp.asarray(n_filled, jnp.int32))
+    n_run = -(-n_filled // chunk) * chunk
+    expected = 0.0
+    for b in range(n_run):
+        expected = 2.0 * expected + float(values[b])
+    np.testing.assert_allclose(float(total), expected, rtol=1e-6)
+    np.testing.assert_array_equal(
+        np.asarray(index), np.r_[np.arange(1, n_run + 1), np.zeros(n_blocks - n_run)]
+    )
+    np.testing.assert_array_equal(
+        np.asarray(outputs),
+        np.r_[np.asarray(values)[:n_run], np.zeros(n_blocks - n_run)],
+    )
+
+
+def test_chunk_loop_refuses_blocks_that_are_not_whole_chunks():
+    """A block count that is not a whole number of chunks would clamp the
+    last chunk to the last block and add it again."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _E_STEP_CHUNK,
+        _filled_chunk_loop,
+    )
+
+    with pytest.raises(ValueError, match="whole number of chunks"):
+        _filled_chunk_loop(
+            lambda b: ((), b),
+            lambda total, value, b: total + value,
+            _E_STEP_CHUNK + 1,
+            jnp.asarray(1, jnp.int32),
+            jnp.asarray(0, jnp.int32),
+        )
+
+
+@pytest.mark.parametrize(
     ("supports", "n_spikes", "block", "n_channels"),
     [
         pytest.param("full", 700, 128, None, id="full support, ragged blocks"),
