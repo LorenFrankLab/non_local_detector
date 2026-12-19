@@ -201,11 +201,11 @@ _E_STEP_PASS_BLOCKS = 128
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
 _POSITION_FREE_BLOCK = 8192
-# Chunks of each E-step block's spikes whose float64 scatter products on
-# local supports are taken separately and summed (``_support_block_moments``):
-# on an A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster than
-# one product over the block (supports of 8-32 of 32-128 channels), and 4 or
-# 16 no faster.
+# Most chunks of each E-step block's spikes whose float64 scatter products on
+# local supports are taken separately and summed (``_scatter_splits``): on an
+# A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster than one
+# product over the block (supports of 8-32 of 32-128 channels), and 4 or 16
+# no faster.
 _SCATTER_SPLITS = 8
 # Target float64 elements in the (block, n_channel_pairs) outer-product block
 # of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
@@ -2849,6 +2849,26 @@ def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
     return 2 * (n_channels + 1) <= 3 * n_components
 
 
+def _scatter_splits(block: int, c_loc: int) -> int:
+    """Chunks of an E-step block's spikes whose two-pass scatter products are summed after.
+
+    ``_support_block_moments`` holds each chunk's product, ``(splits, K,
+    c_loc, c_loc)`` floats for ``K`` components on supports of ``c_loc``
+    slots, beside the block's deviations from the components' means,
+    ``(block, K, c_loc)``. It takes the largest power of two up to
+    ``_SCATTER_SPLITS`` whose products fit in the deviations' size,
+    ``splits * c_loc <= block``, or 1: long blocks keep the 8 chunks that
+    keep an accelerator busy, and short blocks of wide supports, where the
+    products would be most of the memory (XLA's temporary memory for the
+    whole ``_electrode_e_step`` on a CPU at 64 components: 1,152 MiB with 8
+    chunks against 225 MiB with 1 for 128 spikes of 512 channels), take
+    fewer. ``block`` is a power of two, so every chunk has as many spikes.
+    The shapes are static: this adds no compile key.
+    """
+    splits = min(_SCATTER_SPLITS, max(block // c_loc, 1))
+    return 1 << (splits.bit_length() - 1)
+
+
 def _support_block_moments(
     marks: jax.Array,
     gamma: jax.Array,
@@ -2885,7 +2905,7 @@ def _support_block_moments(
     channel pair of every spike, and wider full-support electrodes more
     memory, so their scatter is taken in two passes, about each component's
     own mean on its support (no cancellation), with each block's spikes
-    split into ``_SCATTER_SPLITS`` chunks whose products are summed after.
+    split into chunks whose products are summed after (``_scatter_splits``).
 
     Parameters
     ----------
@@ -2987,7 +3007,7 @@ def _support_block_moments(
         jnp.take_along_axis(first, support_indices, axis=2)
         / jnp.maximum(mass, tiny)[..., None]
     )
-    splits = min(_SCATTER_SPLITS, block)
+    splits = _scatter_splits(block, c_loc)
 
     def second_pass(b: jax.Array) -> jax.Array:
         # Deviations from each component's own mean: no cancellation.
@@ -3105,13 +3125,15 @@ def _device_m_step_batch(
 
     means = jnp.take_along_axis(first, support, axis=-1) / safe_mass[..., None]
     cov = scatter / safe_mass[..., None, None]  # ``eigh`` symmetrizes it
-    # Minus one more than the trace on the padding slots' diagonal (their
-    # rows and columns are zero): below every eigenvalue of the covariance
-    # by more than ``eigh``'s rounding at any scale, so their eigenvectors
-    # are the padding slots' unit vectors and come last in descending order.
-    padding_shift = 1.0 + jnp.sum(
-        jnp.maximum(jnp.diagonal(cov, axis1=-2, axis2=-1), 0.0), axis=-1
-    )
+    # On the padding slots' diagonal (their rows and columns are zero), minus
+    # one more than twice the largest absolute row sum ``R``: every
+    # eigenvalue of the covariance (symmetric to rounding) is within ``R`` of
+    # zero (Gershgorin), also where rounding made it indefinite (a one-pass
+    # scatter far from its pivot), so they are below every one by more than
+    # half the matrix's norm, far beyond ``eigh``'s rounding at any scale;
+    # their eigenvectors are the padding slots' unit vectors and come last in
+    # descending order.
+    padding_shift = 1.0 + 2.0 * jnp.max(jnp.sum(jnp.abs(cov), axis=-1), axis=-1)
     identity = jnp.eye(width, dtype=cov.dtype)
     cov = cov - jnp.where(mask, 0.0, padding_shift[..., None])[..., None] * identity
     eigenvalues, eigenvectors = jnp.linalg.eigh(cov)  # ascending
