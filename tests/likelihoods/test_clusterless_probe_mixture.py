@@ -43,6 +43,13 @@ from non_local_detector.likelihoods.probe_geometry import (
     compute_local_neighborhoods,
     find_copied_contacts,
 )
+from tests.conftest import (
+    EXACT,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    approx,
+)
 
 # The simulated shanks here (8-32 channels) are mostly fit without measured
 # noise. The warning that asks for it is tested in TestMeasuredNoiseWarning and
@@ -50,6 +57,38 @@ from non_local_detector.likelihoods.probe_geometry import (
 pytestmark = pytest.mark.filterwarnings(
     "ignore:Clusterless probe mixture. electrodes .* no noise_covariances:UserWarning"
 )
+
+# Model-level tolerances (not rounding).
+# The float32 Woodbury density's own error against the exact float64 Gaussian
+# bounds the other float32 paths' error, with this margin.
+WOODBURY_ERROR_FACTOR = 1.5
+# Marks near 3000 lose ~1.2e-4 when cast to float32, before any arithmetic;
+# the log densities carry that input rounding, far above FLOAT32_ROUNDING.
+WOODBURY_FLOAT32_ERROR_MAX = 1e-2
+# BFGS stops at its gradient tolerance (~1e-5), so its maximizer is this close.
+OPTIMIZER_ATOL = 1e-4
+OPTIMIZER_RTOL = 1e-4
+# Joint EM runs its E-step in float32; that rounding, carried through two EM
+# iterations into the mark M-step, exceeds FLOAT32_ROUNDING's rtol.
+UNIT_RESCALING_AFTER_EM = {"rtol": 1e-5, "atol": 1e-10}
+# SQUAREM and plain EM stop at different points near the same fixed point.
+EM_OBJECTIVE_ATOL = 1e-4
+# Decoding accuracy (RMSE of the MAP position) on a simulated dense shank.
+POSITION_RMSE_CM = 15.0
+# A Riemann sum over a 1200-point mark grid approximates the mark integral.
+MARK_GRID_QUADRATURE_RTOL = 1e-4
+MARK_GRID_QUADRATURE_ATOL = 1e-5
+# A responsibility this small is negligible next to the background's.
+NEGLIGIBLE_RESPONSIBILITY = 1e-20
+# Adaptive quadrature (scipy quad) of a 1-D Student-t density over a finite range.
+ADAPTIVE_QUADRATURE_TOL = 1e-7
+# Riemann sums of a 2-D factored Student-t density on a 4001-point grid.
+TAIL_GRID_QUADRATURE_TOL = 1e-4
+# At tail_df 1e5 the Student-t density only approximates the Gaussian.
+LARGE_DF_RTOL = 1e-2
+LARGE_DF_ATOL = 5e-2
+# Estimated correlation of a planted copied contact: the detection threshold.
+COPY_CORRELATION_MIN = 0.9
 
 
 def _make_two_column_probe(n_contacts: int, pitch: float = 20.0) -> np.ndarray:
@@ -259,8 +298,8 @@ class TestProbeGeometry:
         assert len(pos_list) == 2
         assert pos_list[0].shape == (6, 2)
         assert pos_list[1].shape == (4, 2)
-        np.testing.assert_allclose(cov_list[0], noise[:6, :6])
-        np.testing.assert_allclose(cov_list[1], noise[6:, 6:])
+        np.testing.assert_allclose(cov_list[0], noise[:6, :6], **EXACT)
+        np.testing.assert_allclose(cov_list[1], noise[6:, 6:], **EXACT)
 
     def test_conditioning_is_checked_on_each_shank_block_not_the_whole_probe(self):
         """A common average across two shanks makes the whole-probe covariance
@@ -289,7 +328,7 @@ class TestProbeGeometry:
         _, covariances = resolve_probe_geometry(geom, None, [2, 2])
         for block in covariances:
             eigvals = np.linalg.eigvalsh(block)
-            assert eigvals[-1] / eigvals[0] == pytest.approx(2.0)
+            assert eigvals[-1] / eigvals[0] == approx(2.0, FLOAT64_ROUNDING)
 
         # A shank whose own block is singular is still refused where it is used.
         within_shank_average = np.eye(4)
@@ -530,7 +569,7 @@ class TestProbeMarkMixtureMath:
                 marks, mean=mu_orig, cov=cov_orig
             )
 
-        np.testing.assert_allclose(got, expected, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(got, expected, **FLOAT64_ROUNDING)
 
     def test_high_condition_number_and_offset_stay_accurate_in_float32(self):
         """Orthonormal Woodbury avoids catastrophic cancellation at s=1e4."""
@@ -583,7 +622,7 @@ class TestProbeMarkMixtureMath:
             )
         )
         assert np.all(np.isfinite(f32))
-        np.testing.assert_allclose(f32, exact, rtol=1e-5, atol=1e-3)
+        np.testing.assert_allclose(f32, exact, **FLOAT32_ROUNDING)
 
     def test_full_support_moments_match_two_pass_per_component(self):
         """Blocked one-pass moments equal each component's two-pass weighted moments."""
@@ -607,10 +646,8 @@ class TestProbeMarkMixtureMath:
             expected_mean = gamma[:, k] @ marks / comp_mass[k]
             diff = marks - expected_mean
             expected_cov = (diff * gamma[:, k, None]).T @ diff / comp_mass[k]
-            np.testing.assert_allclose(means[k], expected_mean, rtol=1e-12)
-            np.testing.assert_allclose(
-                covariances[k], expected_cov, rtol=1e-9, atol=1e-9
-            )
+            np.testing.assert_allclose(means[k], expected_mean, **FLOAT64_ROUNDING)
+            np.testing.assert_allclose(covariances[k], expected_cov, **FLOAT64_ROUNDING)
         np.testing.assert_array_equal(covariances, np.swapaxes(covariances, 1, 2))
         np.testing.assert_array_equal(means[3], 0.0)
         np.testing.assert_array_equal(covariances[3], 0.0)
@@ -628,7 +665,7 @@ class TestProbeMarkMixtureMath:
         monkeypatch.setattr(cpm, "_M_STEP_BLOCK_ELEMENTS", 7 * 15)
         many_blocks = cpm._weighted_full_support_moments(marks, gamma, comp_mass)
         for single, blocked in zip(one_block, many_blocks, strict=True):
-            np.testing.assert_allclose(blocked, single, rtol=1e-12, atol=1e-12)
+            np.testing.assert_allclose(blocked, single, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -733,7 +770,9 @@ def test_device_full_support_mark_m_step_matches_the_host_m_step(whitened, stret
     np.testing.assert_array_equal(got.means[-1], previous.means[-1])
     np.testing.assert_array_equal(got.basis[-1], previous.basis[-1])
     gram = np.einsum("kcr,kcs->krs", got.basis, got.basis)
-    assert np.max(np.abs(gram - np.eye(n_ch))) <= 1e-12
+    np.testing.assert_allclose(
+        gram, np.broadcast_to(np.eye(n_ch), gram.shape), **FLOAT64_ROUNDING
+    )
     assert bool(orthonormal[0])
 
 
@@ -897,7 +936,9 @@ def test_device_local_support_bases_stay_orthonormal_at_any_scale():
     # Each basis is the identity on its support to float64 rounding.
     basis = np.where(np.asarray(updated.support_mask)[..., None], updated.basis, 0.0)
     gram = np.einsum("ekcr,ekcs->ekrs", basis, basis)[..., :6, :6]
-    np.testing.assert_allclose(gram, np.broadcast_to(np.eye(6), gram.shape), atol=1e-12)
+    np.testing.assert_allclose(
+        gram, np.broadcast_to(np.eye(6), gram.shape), **FLOAT64_ROUNDING
+    )
 
 
 @pytest.mark.parametrize("scale", [1.0, 1e6], ids=["unit scale", "marks times 1e6"])
@@ -1211,7 +1252,9 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             layout.first_block[e], layout.first_block[e] + layout.n_blocks[e]
         )
         np.testing.assert_allclose(
-            np.sum(block_ll[blocks], dtype=np.float64), float(ref_ll), rtol=1e-6
+            np.sum(block_ll[blocks], dtype=np.float64),
+            float(ref_ll),
+            **FLOAT32_ROUNDING,
         )
 
         # The training E-step: one call per electrode, on its own spikes.
@@ -1248,10 +1291,10 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         np.testing.assert_array_equal(resp_r[..., n_comp:], 0.0)
         got_l = resp_l.reshape(-1, n_padded)[: n_spikes[e], :n_comp]
         got_r = resp_r.reshape(-1, n_padded)[: n_spikes[e], :n_comp]
-        np.testing.assert_allclose(got_l, ref_l, rtol=1e-5, atol=1e-7)
-        np.testing.assert_allclose(got_r, ref_r, rtol=1e-5, atol=1e-7)
+        np.testing.assert_allclose(got_l, ref_l, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(got_r, ref_r, **FLOAT32_ROUNDING)
         np.testing.assert_allclose(
-            np.sum(own_ll, dtype=np.float64), float(ref_ll), rtol=1e-6
+            np.sum(own_ll, dtype=np.float64), float(ref_ll), **FLOAT32_ROUNDING
         )
 
         # The device statistics: nothing for padding components, and the mark
@@ -1265,9 +1308,9 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         gamma = left_share[:, None] * got_l + right_share[:, None] * got_r
         mass = gamma.sum(axis=0)
         means, covariances = _weighted_full_support_moments(marks, gamma, mass)
-        np.testing.assert_allclose(component_mass[:n_comp], mass, rtol=1e-5)
+        np.testing.assert_allclose(component_mass[:n_comp], mass, **FLOAT32_ROUNDING)
         np.testing.assert_allclose(
-            first[:n_comp] / component_mass[:n_comp, None], means, rtol=0, atol=1e-5
+            first[:n_comp] / component_mass[:n_comp, None], means, **FLOAT32_ROUNDING
         )
         support = mixture.support_indices
         np.testing.assert_allclose(
@@ -1277,8 +1320,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 support[..., None],
                 support[:, None, :],
             ],
-            rtol=0,
-            atol=1e-5,
+            **FLOAT32_ROUNDING,
         )
 
 
@@ -1347,11 +1389,11 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     expected, expected_mass = _soft_counts_and_mass(
         events, (resp_l, resp_r), sample_cells, n_cells
     )
-    np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
+    np.testing.assert_allclose(counts, expected, **FLOAT64_ROUNDING)
     np.testing.assert_array_equal(
         expected_mass, left_share @ resp_l + right_share @ resp_r
     )
-    np.testing.assert_allclose(mass, expected_mass, rtol=1e-12)
+    np.testing.assert_allclose(mass, expected_mass, **FLOAT64_ROUNDING)
 
 
 def test_cell_count_matrix_joins_device_counts_on_the_device():
@@ -1499,7 +1541,7 @@ def test_device_position_free_responsibilities_match_the_host(
         mixture, whitened, np.log(12.0), log_background
     )
     assert device.dtype == np.float64
-    np.testing.assert_allclose(device, host, rtol=1e-9, atol=1e-300)
+    np.testing.assert_allclose(device, host, **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize(
@@ -1549,7 +1591,7 @@ def test_device_position_free_responsibilities_share_kernels_across_spike_counts
     assert kernel._cache_size() == 1
     for n, d, h in zip(spike_counts, device, host, strict=True):
         assert d.shape == (n, mixture.n_components)
-        np.testing.assert_allclose(d, h, rtol=1e-9, atol=1e-300)
+        np.testing.assert_allclose(d, h, **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize(
@@ -1601,10 +1643,10 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
-        rtol=1e-6,
+        **FLOAT32_ROUNDING,
     )
     np.testing.assert_allclose(
-        device["log_rate_maps"][0], host["log_rate_maps"][0], rtol=0, atol=1e-3
+        device["log_rate_maps"][0], host["log_rate_maps"][0], **FLOAT32_ROUNDING
     )
 
 
@@ -1673,8 +1715,8 @@ def test_full_rank_e_step_densities_match_the_exact_gaussians():
         )
     )
     woodbury_error = np.max(np.abs(woodbury - exact))
-    assert woodbury_error < 1e-2
-    assert np.max(np.abs(full_rank - exact)) <= 1.5 * woodbury_error
+    assert woodbury_error < WOODBURY_FLOAT32_ERROR_MAX
+    assert np.max(np.abs(full_rank - exact)) <= WOODBURY_ERROR_FACTOR * woodbury_error
 
 
 def _local_support_components(rng, *, n_channels, local_width, n_valid):
@@ -1792,13 +1834,13 @@ def test_local_support_projection_densities_match_the_exact_gaussians():
     with _float64_context():
         projected, woodbury = densities(jnp.float64)
     assert projected.dtype == np.float64
-    np.testing.assert_allclose(woodbury, exact, rtol=0, atol=1e-9)
-    np.testing.assert_allclose(projected, exact, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(woodbury, exact, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(projected, exact, **FLOAT64_ROUNDING)
 
     projected, woodbury = densities(jnp.float32)
     woodbury_error = np.max(np.abs(woodbury - exact))
-    assert woodbury_error < 1e-2
-    assert np.max(np.abs(projected - exact)) <= 1.5 * woodbury_error
+    np.testing.assert_allclose(woodbury, exact, **FLOAT32_ROUNDING)
+    assert np.max(np.abs(projected - exact)) <= WOODBURY_ERROR_FACTOR * woodbury_error
 
 
 @pytest.mark.parametrize("noise_variance", [1.0, 1e36])
@@ -1839,7 +1881,7 @@ def test_local_support_projection_densities_survive_a_mark_whose_square_overflow
     )
     assert np.isfinite(projected[0, 0])
     assert np.isfinite(projected[0, 1]) == (noise_variance > 1.0)
-    np.testing.assert_allclose(projected, woodbury, rtol=1e-6)
+    np.testing.assert_allclose(projected, woodbury, **FLOAT32_ROUNDING)
 
 
 def test_orthonormal_bases_must_span_their_supports():
@@ -1942,10 +1984,10 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
     assert best.success, best.message
     # The numerical maximizer is accurate to ~1e-5 (gradient tolerance).
     np.testing.assert_allclose(
-        updated.background_mean, best.x[:n_ch], rtol=0, atol=1e-4
+        updated.background_mean, best.x[:n_ch], rtol=0, atol=OPTIMIZER_ATOL
     )
     np.testing.assert_allclose(
-        updated.noise_variance[4], np.exp(best.x[n_ch]), rtol=1e-4
+        updated.noise_variance[4], np.exp(best.x[n_ch]), rtol=OPTIMIZER_RTOL
     )
 
 
@@ -2023,11 +2065,11 @@ def test_factors_give_the_floored_or_truncated_covariance(
     assert q.shape == (n, m, max_rank)
     assert lam.shape == (n, max_rank)
     np.testing.assert_allclose(
-        _covariances_of_factors(q, lam, noise), expected, rtol=0, atol=1e-12
+        _covariances_of_factors(q, lam, noise), expected, **FLOAT64_ROUNDING
     )
     gram = np.einsum("ncr,ncs->nrs", q[:, :, :n_factors], q[:, :, :n_factors])
     np.testing.assert_allclose(
-        gram, np.broadcast_to(np.eye(n_factors), gram.shape), rtol=0, atol=1e-12
+        gram, np.broadcast_to(np.eye(n_factors), gram.shape), **FLOAT64_ROUNDING
     )
     assert np.all(np.diff(lam[:, :n_factors], axis=1) <= 0.0)
     np.testing.assert_array_equal(q[:, :, n_factors:], 0.0)
@@ -2280,9 +2322,8 @@ def test_mark_update_constrains_each_components_own_covariance(
                 covariance_rank,
                 floor,
             ),
-            rtol=0,
-            atol=1e-10,
             err_msg=f"component {k}",
+            **FLOAT64_ROUNDING,
         )
         smallest = min(smallest, np.linalg.eigvalsh(sample_cov)[0])
     if covariance_rank is None:
@@ -2369,9 +2410,8 @@ def test_one_group_initial_mixture_constrains_each_covariance_on_its_support(
                 covariance_rank,
                 floor,
             ),
-            rtol=0,
-            atol=1e-9,
             err_msg=f"component {k}",
+            **FLOAT64_ROUNDING,
         )
     np.testing.assert_array_equal(mixture.basis[~support_mask], 0.0)
 
@@ -2416,7 +2456,9 @@ def test_merged_tiles_initial_mixture_factors_padded_supports():
     np.testing.assert_array_equal(mixture.basis[~mixture.support_mask], 0.0)
     gram = np.einsum("kcr,kcs->krs", mixture.basis, mixture.basis)
     np.testing.assert_allclose(
-        gram, np.broadcast_to(np.eye(mixture.basis_rank), gram.shape), atol=1e-12
+        gram,
+        np.broadcast_to(np.eye(mixture.basis_rank), gram.shape),
+        **FLOAT64_ROUNDING,
     )
     assert np.all(mixture.basis_variances >= 1.0)
 
@@ -2489,19 +2531,18 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     # Measured max|diff| on a CPU: 6e-17 (weights), 7e-15 (means up to 105),
     # 2e-13 (variances up to 10); on an A100 6e-17, 1e-14 and 6e-14. The
     # noise variances and background means are equal.
-    for name, atol in (
-        ("weights", 1e-12),
-        ("means", 1e-9),
-        ("basis_variances", 1e-9),
-        ("noise_variance", 1e-9),
-        ("background_mean", 1e-9),
+    for name in (
+        "weights",
+        "means",
+        "basis_variances",
+        "noise_variance",
+        "background_mean",
     ):
         np.testing.assert_allclose(
             getattr(shared_count, name),
             getattr(own_count, name),
-            rtol=0,
-            atol=atol,
             err_msg=name,
+            **FLOAT64_ROUNDING,
         )
     # A factor's direction is arbitrary where the component's variances equal
     # the noise's (on an A100 one component's factors differ), so the factors
@@ -2510,8 +2551,7 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     np.testing.assert_allclose(
         shared_count.log_component_density(marks),
         own_count.log_component_density(marks),
-        rtol=1e-9,
-        atol=0,
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -2605,8 +2645,8 @@ def _assert_mixtures_match(actual, expected, *, of_largest=0.0):
         np.testing.assert_allclose(
             got,
             want,
-            rtol=1e-10,
-            atol=1e-12 + of_largest * np.max(np.abs(want)),
+            rtol=FLOAT64_ROUNDING["rtol"],
+            atol=FLOAT64_ROUNDING["atol"] + of_largest * np.max(np.abs(want)),
             err_msg=name,
         )
 
@@ -2865,7 +2905,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
-        rtol=1e-9,
+        **FLOAT64_ROUNDING,
     )
     for from_device, from_host in zip(
         device["mark_mixtures"], host["mark_mixtures"], strict=True
@@ -2878,7 +2918,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     for from_device, from_host in zip(
         device["log_rate_maps"], host["log_rate_maps"], strict=True
     ):
-        np.testing.assert_allclose(from_device, from_host, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(from_device, from_host, **FLOAT64_ROUNDING)
 
 
 def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
@@ -2916,11 +2956,13 @@ def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
     largest = np.max(expected.basis_variances, axis=1)
     assert np.all(largest > 1e6)
     assert np.all(np.sort(expected.basis_variances, axis=1)[:, -2] < 3.0)
-    np.testing.assert_allclose(got.basis_variances, expected.basis_variances, rtol=1e-6)
+    np.testing.assert_allclose(
+        got.basis_variances, expected.basis_variances, **FLOAT32_ROUNDING
+    )
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
-        rtol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -3024,7 +3066,7 @@ def test_padding_channels_leave_the_component_densities_unchanged(tail_df):
     assert own.dtype == np.float64
     assert np.all(np.isfinite(own))
     np.testing.assert_array_equal(log_density(), own)
-    np.testing.assert_allclose(log_density(3), own, rtol=1e-12)
+    np.testing.assert_allclose(log_density(3), own, **FLOAT64_ROUNDING)
 
 
 def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
@@ -3140,9 +3182,11 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
         for resp, own in ((resp_l, own_l), (resp_r, own_r)):
             resp = resp.reshape(-1, n_padded)[:n_spikes]
             np.testing.assert_array_equal(resp[:, n_comp:], 0.0)
-            np.testing.assert_allclose(resp[:, :n_comp], own, rtol=1e-4, atol=1e-6)
-        np.testing.assert_allclose(np.sum(ll, dtype=np.float64), own_ll, rtol=1e-6)
-        np.testing.assert_allclose(batch_ll[e], own_ll, rtol=1e-6)
+            np.testing.assert_allclose(resp[:, :n_comp], own, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(
+            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_ROUNDING
+        )
+        np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("mark_scale", [1.0, 0.02], ids=["far marks", "near zero"])
@@ -3281,10 +3325,12 @@ def test_local_support_e_step_by_projection_matches_the_woodbury_e_step(mark_sca
             resp = resp.reshape(-1, n_padded)[:n_spikes]
             np.testing.assert_array_equal(resp[:, n_comp:], 0.0)
             np.testing.assert_array_equal(resp[3], 0.0)
-            np.testing.assert_allclose(resp[:, :n_comp], own, rtol=1e-4, atol=1e-6)
-        np.testing.assert_allclose(np.sum(ll, dtype=np.float64), own_ll, rtol=1e-6)
+            np.testing.assert_allclose(resp[:, :n_comp], own, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(
+            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_ROUNDING
+        )
         for by_form in batch_ll:
-            np.testing.assert_allclose(by_form[e], own_ll, rtol=1e-6)
+            np.testing.assert_allclose(by_form[e], own_ll, **FLOAT32_ROUNDING)
 
 
 def test_device_position_free_responsibilities_share_a_kernel_across_mixture_shapes(
@@ -3319,7 +3365,7 @@ def test_device_position_free_responsibilities_share_a_kernel_across_mixture_sha
             mixture, whitened, log_rate, log_background
         )
         assert device.shape == host.shape
-        np.testing.assert_allclose(device, host, rtol=1e-9, atol=1e-300)
+        np.testing.assert_allclose(device, host, **FLOAT64_RELATIVE)
     assert kernel._cache_size() == 1
 
 
@@ -3397,7 +3443,7 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
         np.testing.assert_allclose(
             shared["em_diagnostics"][trace],
             separate["em_diagnostics"][trace],
-            rtol=1e-6,
+            **FLOAT32_ROUNDING,
         )
     # On a GPU the padded and unpadded products round differently, by a
     # few float32 roundings that five EM iterations carry into the mixtures
@@ -3411,7 +3457,7 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     for padded, own in zip(
         shared["log_rate_maps"], separate["log_rate_maps"], strict=True
     ):
-        np.testing.assert_allclose(padded, own, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(padded, own, **FLOAT32_ROUNDING)
 
 
 class TestNestedLimitAndJointEM:
@@ -3469,7 +3515,7 @@ class TestNestedLimitAndJointEM:
                     **probe_mix,
                 )
             )
-            np.testing.assert_allclose(ll_probe, ll_glm, rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(ll_probe, ll_glm, **FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize("use_geometry", [False, True])
     @pytest.mark.parametrize("use_noise_cov", [False, True])
@@ -3569,7 +3615,7 @@ class TestNestedLimitAndJointEM:
         run.evaluate()
         drop = objective - run.train_log_likelihood[-1]
         np.testing.assert_allclose(
-            drop, quadratic_form / max(run.total_spike_weight, 1.0), rtol=1e-6
+            drop, quadratic_form / max(run.total_spike_weight, 1.0), **FLOAT32_ROUNDING
         )
 
         smooth_coef = np.asarray(smooth["rate_coefficients"][0])
@@ -3724,7 +3770,9 @@ class TestNestedLimitAndJointEM:
             2.0,
             selection.log_rate_smoothness_std,
         )
-        np.testing.assert_allclose(prepared.penalty_matrix, expected, rtol=1e-12)
+        np.testing.assert_allclose(
+            prepared.penalty_matrix, expected, **FLOAT64_ROUNDING
+        )
 
     @pytest.mark.parametrize(
         ("use_noise_cov", "smoothness_length"),
@@ -3761,7 +3809,10 @@ class TestNestedLimitAndJointEM:
         )
         trace = accelerated["em_diagnostics"]["train_log_likelihood"]
         assert np.all(np.diff(trace) >= -1e-4), f"Non-monotone SQUAREM trace: {trace}"
-        assert trace[-1] >= plain["em_diagnostics"]["train_log_likelihood"][-1] - 1e-4
+        assert (
+            trace[-1]
+            >= plain["em_diagnostics"]["train_log_likelihood"][-1] - EM_OBJECTIVE_ATOL
+        )
         # Cycles stop at 20 map evaluations (a cycle uses at most 3), plus
         # the final full-convergence step.
         assert 20 <= accelerated["em_diagnostics"]["n_map_evaluations"] <= 23
@@ -3817,10 +3868,9 @@ class TestNestedLimitAndJointEM:
         np.testing.assert_allclose(
             rebuilt.log_component_density(marks),
             mixture.log_component_density(marks),
-            rtol=1e-10,
-            atol=1e-8,
+            **FLOAT64_ROUNDING,
         )
-        np.testing.assert_allclose(rebuilt.weights, mixture.weights, rtol=1e-12)
+        np.testing.assert_allclose(rebuilt.weights, mixture.weights, **FLOAT64_ROUNDING)
 
     def test_joint_em_improves_held_out_likelihood_for_overlapping_marks(self):
         env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)
@@ -3951,7 +4001,7 @@ class TestDenseProbeAndCandidatePruning:
         ][:, 0]
         map_pos = bin_centers[np.argmax(post, axis=1)]
         rmse = float(np.sqrt(np.mean((map_pos - pos[split:, 0]) ** 2)))
-        assert rmse < 15.0
+        assert rmse < POSITION_RMSE_CM
 
         # Candidate LUT with k_cand >= K must match all-K to float32 rounding.
         ll_all = np.asarray(
@@ -3978,7 +4028,7 @@ class TestDenseProbeAndCandidatePruning:
                 **{**enc, "max_candidate_components": mixture.n_components + 4},
             )
         )
-        np.testing.assert_allclose(ll_full_lut, ll_all, rtol=1e-5, atol=1e-4)
+        np.testing.assert_allclose(ll_full_lut, ll_all, **FLOAT32_ROUNDING)
 
         # Local path with k_cand >= K also matches all-K.
         ll_loc_all = np.asarray(
@@ -4005,7 +4055,7 @@ class TestDenseProbeAndCandidatePruning:
                 **{**enc, "max_candidate_components": mixture.n_components + 4},
             )
         )
-        np.testing.assert_allclose(ll_loc_lut, ll_loc_all, rtol=1e-5, atol=1e-4)
+        np.testing.assert_allclose(ll_loc_lut, ll_loc_all, **FLOAT32_ROUNDING)
 
         # Pruned LUT (k_cand < K) produces finite, accurate non-local and local scores.
         k_small = max(2, mixture.n_components // 2)
@@ -4081,7 +4131,9 @@ class TestDenseProbeAndCandidatePruning:
                 )
                 mix = fits[reg, n_em]["mark_mixtures"][0]
                 assert mix is not None
-                np.testing.assert_allclose(mix.noise_variance, np.ones(16), atol=1e-12)
+                np.testing.assert_allclose(
+                    mix.noise_variance, np.ones(16), **FLOAT64_ROUNDING
+                )
 
         mix_small = fits[0.01, 2]["mark_mixtures"][0]
         no_em_small = fits[0.01, 0]["mark_mixtures"][0]
@@ -4093,8 +4145,7 @@ class TestDenseProbeAndCandidatePruning:
         np.testing.assert_allclose(
             no_em_small.log_component_density(probe_marks),
             no_em_large.log_component_density(probe_marks),
-            rtol=1e-10,
-            atol=1e-10,
+            **FLOAT64_ROUNDING,
         )
 
         # Simultaneous raw-unit rescaling m -> s*m, noise_cov -> s^2*noise_cov
@@ -4126,20 +4177,19 @@ class TestDenseProbeAndCandidatePruning:
             return mixture
 
         unscaled_no_em = fit_mixture(1.0, 0)
-        for mix_unscaled, n_em_iterations, rtol in (
-            (unscaled_no_em, 0, 1e-10),
-            (mix_small, 2, 1e-5),
+        for mix_unscaled, n_em_iterations, bound in (
+            (unscaled_no_em, 0, FLOAT64_ROUNDING),
+            (mix_small, 2, UNIT_RESCALING_AFTER_EM),
         ):
             mix_scaled = fit_mixture(scale, n_em_iterations)
             np.testing.assert_allclose(
-                mix_scaled.noise_variance, np.ones(16), atol=1e-12
+                mix_scaled.noise_variance, np.ones(16), **FLOAT64_ROUNDING
             )
             np.testing.assert_allclose(
                 mix_scaled.log_component_density(probe_marks * scale)
                 + 16.0 * np.log(scale),
                 mix_unscaled.log_component_density(probe_marks),
-                rtol=rtol,
-                atol=1e-10,
+                **bound,
             )
 
 
@@ -4212,7 +4262,10 @@ class TestEdgeCasesAndInvariants:
         # Integrate sum_k lambda_k(x) N(m; mu_k, sigma_k^2) over m
         integrated = (np.exp(log_dens).sum(axis=0) * dm) @ rates.T
         np.testing.assert_allclose(
-            integrated, enc["summed_ground_process_intensity"], rtol=1e-4, atol=1e-5
+            integrated,
+            enc["summed_ground_process_intensity"],
+            rtol=MARK_GRID_QUADRATURE_RTOL,
+            atol=MARK_GRID_QUADRATURE_ATOL,
         )
 
     def test_row_slice_matches_full_decode_for_all_k_and_candidates(self):
@@ -4265,7 +4318,7 @@ class TestEdgeCasesAndInvariants:
                         **kwargs,
                     )
                 )
-                np.testing.assert_allclose(sliced, full[sl], rtol=1e-5, atol=1e-4)
+                np.testing.assert_allclose(sliced, full[sl], **FLOAT32_ROUNDING)
 
     def test_binary_weights_match_hard_subset_fit(self):
         rec = _make_dense_probe_recording(
@@ -4299,13 +4352,12 @@ class TestEdgeCasesAndInvariants:
             sub_t, sub_p, spikes, marks, rec["environment"], **common
         )
         np.testing.assert_allclose(
-            fit_w["mean_rates"], fit_sub["mean_rates"], rtol=1e-4
+            fit_w["mean_rates"], fit_sub["mean_rates"], **FLOAT32_ROUNDING
         )
         np.testing.assert_allclose(
             fit_w["summed_ground_process_intensity"],
             fit_sub["summed_ground_process_intensity"],
-            rtol=1e-3,
-            atol=1e-3,
+            **FLOAT32_ROUNDING,
         )
 
     def test_nld_save_load_round_trip_with_probe_geometry_and_noise(self, tmp_path):
@@ -4528,7 +4580,7 @@ class TestEdgeCasesAndInvariants:
                 )
             )
             np.testing.assert_allclose(
-                ll_t + counts[:, None] * log_jac, ll_orig, rtol=1e-4, atol=1e-3
+                ll_t + counts[:, None] * log_jac, ll_orig, **FLOAT32_ROUNDING
             )
 
 
@@ -4578,7 +4630,7 @@ class TestReviewRegressions:
         probe = np.array([[0.0, 50.0], [50.0, 0.0]])
         ld_no = mix_no.log_component_density(probe)
         ld_g = mix_g.log_component_density(probe)
-        np.testing.assert_allclose(ld_g, ld_no, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(ld_g, ld_no, **FLOAT64_ROUNDING)
         assert ld_g[0, 0] > ld_g[1, 0] + 1000.0
 
     def test_e_step_includes_the_background_like_prediction(self):
@@ -4624,9 +4676,9 @@ class TestReviewRegressions:
         expected = (
             np.logaddexp(log_signal, log_background[:2]).sum() + log_background[2]
         )
-        np.testing.assert_allclose(ll, expected, rtol=1e-5)
-        assert resp[0] == pytest.approx(1.0, abs=1e-6)
-        assert resp[1] < 1e-20
+        np.testing.assert_allclose(ll, expected, **FLOAT32_ROUNDING)
+        assert resp[0] == approx(1.0, FLOAT32_ROUNDING)
+        assert resp[1] < NEGLIGIBLE_RESPONSIBILITY
         assert resp[2] == 0.0
 
         zero = np.zeros(1, dtype=np.int64)
@@ -4719,7 +4771,7 @@ class TestReviewRegressions:
         # Left endpoint favors comp 0, right endpoint favors comp 1 symmetrically.
         assert resp_l[0, 0] > 0.99
         assert resp_r[0, 1] > 0.99
-        np.testing.assert_allclose(resp_l[0, 0], resp_r[0, 1], atol=1e-5)
+        np.testing.assert_allclose(resp_l[0, 0], resp_r[0, 1], **FLOAT32_ROUNDING)
         ev = _ElectrodeEvents(
             left=np.array([0], dtype=np.int64),
             right=np.array([1], dtype=np.int64),
@@ -4733,7 +4785,7 @@ class TestReviewRegressions:
         # Comp 0 gets ~0.5 at cell 0, Comp 1 gets ~0.5 at cell 1.
         assert counts[0, 0] > 0.49
         assert counts[1, 1] > 0.49
-        np.testing.assert_allclose(counts[0, 0], counts[1, 1], atol=1e-5)
+        np.testing.assert_allclose(counts[0, 0], counts[1, 1], **FLOAT32_ROUNDING)
 
     def test_single_effective_spike_full_covariance_runs_em_without_error(self):
         """Comment 3 (P2): single-spike 2-ch full-cov electrode succeeds through EM."""
@@ -4895,7 +4947,9 @@ class TestReviewRegressions:
                 all_full_support=False,
             )
         )
-        np.testing.assert_allclose(ld_exact[0, 0] - ld_exact[1, 0], 2.0, atol=1e-4)
+        np.testing.assert_allclose(
+            ld_exact[0, 0] - ld_exact[1, 0], 2.0, **FLOAT32_ROUNDING
+        )
 
         ld_cand = np.asarray(
             _woodbury_candidate_log_density(
@@ -4913,7 +4967,9 @@ class TestReviewRegressions:
                 all_full_support=False,
             )
         )
-        np.testing.assert_allclose(ld_cand[0, 0] - ld_cand[1, 0], 2.0, atol=1e-4)
+        np.testing.assert_allclose(
+            ld_cand[0, 0] - ld_cand[1, 0], 2.0, **FLOAT32_ROUNDING
+        )
 
         _, _, ll_0, _ = _e_step_block(
             feats[:1],
@@ -4951,7 +5007,7 @@ class TestReviewRegressions:
             jnp.full(1, -jnp.inf, dtype=jnp.float32),
             all_full_support=False,
         )
-        np.testing.assert_allclose(float(ll_0) - float(ll_1), 2.0, atol=1e-4)
+        np.testing.assert_allclose(float(ll_0) - float(ll_1), 2.0, **FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize(
         ("n_samples", "n_blocks"), [(8, 4), (9, 4), (4, 4), (2, 2), (1000, 3)]
@@ -5043,7 +5099,7 @@ class TestReviewRegressions:
         assert (tr_raw is None) ^ (va_raw is None)
         owned = tr_raw if tr_raw is not None else va_raw
         assert owned is not None
-        np.testing.assert_allclose(owned[3] + owned[4], 1.0, atol=1e-12)
+        np.testing.assert_allclose(owned[3] + owned[4], 1.0, **FLOAT64_ROUNDING)
 
     def test_local_predict_blocks_spikes_by_spike_block_size(self, monkeypatch):
         """Comment 9 (P2): local predict processes spikes in spike_block_size chunks."""
@@ -5114,7 +5170,7 @@ class TestReviewRegressions:
                     },
                 )
             )
-            np.testing.assert_allclose(ll_small, ll_large, rtol=1e-5, atol=1e-4)
+            np.testing.assert_allclose(ll_small, ll_large, **FLOAT32_ROUNDING)
 
 
 class TestHeavyTailedProbeMixture:
@@ -5171,7 +5227,9 @@ class TestHeavyTailedProbeMixture:
             200.0,
             limit=200,
         )
-        np.testing.assert_allclose(integral_1d, 1.0, rtol=1e-7, atol=1e-7)
+        np.testing.assert_allclose(
+            integral_1d, 1.0, rtol=ADAPTIVE_QUADRATURE_TOL, atol=ADAPTIVE_QUADRATURE_TOL
+        )
 
         # 2. Exact 2-D factored normalization (1 local channel + 1 off-support 1D-t).
         mix_2d = ProbeMarkMixture(
@@ -5197,7 +5255,12 @@ class TestHeavyTailedProbeMixture:
         p00 = float(np.exp(mix_2d.log_component_density(np.array([[-1.5, 0.7]]))[0, 0]))
         int_x0 = float(np.sum(np.exp(mix_2d.log_component_density(pts_x0)[:, 0])) * dx)
         int_x1 = float(np.sum(np.exp(mix_2d.log_component_density(pts_x1)[:, 0])) * dx)
-        np.testing.assert_allclose(int_x0 * int_x1 / p00, 1.0, rtol=1e-4, atol=1e-4)
+        np.testing.assert_allclose(
+            int_x0 * int_x1 / p00,
+            1.0,
+            rtol=TAIL_GRID_QUADRATURE_TOL,
+            atol=TAIL_GRID_QUADRATURE_TOL,
+        )
 
         # 3. Host float64 vs JAX all-K and candidate kernels (both all_full and local).
         rec = _make_dense_probe_recording(
@@ -5242,7 +5305,7 @@ class TestHeavyTailedProbeMixture:
                     tail_df=mix.tail_df,
                 )
             )
-            np.testing.assert_allclose(jax_ld, host_ld, rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(jax_ld, host_ld, **FLOAT32_ROUNDING)
 
             cand_idx = jnp.broadcast_to(
                 jnp.arange(k, dtype=jnp.int32)[None, :], (len(probe), k)
@@ -5266,7 +5329,7 @@ class TestHeavyTailedProbeMixture:
                     tail_df=mix.tail_df,
                 )
             )
-            np.testing.assert_allclose(cand_ld, host_ld, rtol=1e-4, atol=1e-3)
+            np.testing.assert_allclose(cand_ld, host_ld, **FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize(
         ("use_geom", "use_noise", "rank"),
@@ -5397,8 +5460,8 @@ class TestHeavyTailedProbeMixture:
         np.testing.assert_allclose(
             mix_big_df.log_component_density(probe),
             mix_g.log_component_density(probe),
-            rtol=1e-2,
-            atol=5e-2,
+            rtol=LARGE_DF_RTOL,
+            atol=LARGE_DF_ATOL,
         )
 
     def test_tail_df_nld_roundtrip_and_candidate_parity(self, tmp_path):
@@ -5485,7 +5548,7 @@ class TestHeavyTailedProbeMixture:
                     **{**enc, "max_candidate_components": mix.n_components},
                 )
             )
-            np.testing.assert_allclose(ll_cand, ll_all, rtol=1e-5, atol=1e-4)
+            np.testing.assert_allclose(ll_cand, ll_all, **FLOAT32_ROUNDING)
 
 
 class TestCandidateComponents:
@@ -5678,8 +5741,10 @@ class TestFindCopiedContacts:
 
         np.testing.assert_array_equal(pairs, [[3, 28]])
         assert correlations.shape == (1,)
-        assert correlations[0] > 0.9
-        np.testing.assert_allclose(pair_distances, [distances[3, 28]])
+        assert correlations[0] > COPY_CORRELATION_MIN
+        np.testing.assert_allclose(
+            pair_distances, [distances[3, 28]], **FLOAT64_ROUNDING
+        )
 
     def test_shared_reference_alone_flags_nothing_and_does_not_hide_a_copy(self):
         clean = _spatial_noise_covariance(self.positions)
@@ -5756,7 +5821,7 @@ class TestFindCopiedContacts:
         pairs, correlations, _ = find_copied_contacts(covariance, self.positions)
 
         np.testing.assert_array_equal(pairs, [[3, 28]])
-        assert correlations[0] > 0.9
+        assert correlations[0] > COPY_CORRELATION_MIN
 
 
 class TestCopiedContactWarning:
