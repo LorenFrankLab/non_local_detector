@@ -2029,6 +2029,22 @@ def _e_step_blocks(
     return block, tuple(-(-n // block) for n in n_spikes)
 
 
+def _median_pivots(
+    electrodes: Sequence[tuple[np.ndarray, ...] | None], n_channels: int
+) -> np.ndarray:
+    """Each electrode's median mark, its E-step's centring point.
+
+    The median, so a few artifact marks do not move it. ``electrodes`` are
+    as ``_spike_batch`` takes them; returns (n_electrodes, n_channels),
+    zero for an electrode without spikes and past its own channels.
+    """
+    pivot = np.zeros((len(electrodes), n_channels))
+    for row, values in zip(pivot, electrodes, strict=True):
+        if values is not None and len(values[0]):
+            row[: values[0].shape[1]] = np.median(values[0], axis=0)
+    return pivot
+
+
 def _spike_batch(
     electrodes: Sequence[tuple[np.ndarray, ...] | None],
     n_channels: int,
@@ -2089,11 +2105,6 @@ def _spike_batch(
     block_electrode[: sum(own_blocks)] = np.repeat(
         np.arange(len(own_blocks)), own_blocks
     )
-    # The median, so a few artifact marks do not move the centring point.
-    pivot = np.zeros((len(electrodes), n_channels))
-    for row, values in zip(pivot, electrodes, strict=True):
-        if values is not None and len(values[0]):
-            row[: values[0].shape[1]] = np.median(values[0], axis=0)
     spikes = _SpikeBatch(
         marks=blocks(0, np.float32, (n_channels,)) if float32_marks else None,
         cells_left=blocks(1, np.int32),
@@ -2102,7 +2113,7 @@ def _spike_batch(
         right_share=blocks(4, np.float32),
         log_background=blocks(5, np.float32),
         block_electrode=jnp.asarray(block_electrode),
-        pivot=jnp.asarray(pivot, dtype=jnp.float32),
+        pivot=jnp.asarray(_median_pivots(electrodes, n_channels), dtype=jnp.float32),
         n_filled=jnp.asarray(sum(own_blocks), dtype=jnp.int32),
     )
     return spikes, _BatchLayout(n_spikes, first_block, own_blocks)
@@ -2322,7 +2333,7 @@ class _ScoringTerms(NamedTuple):
 
 
 def _scoring_terms(
-    spikes: _SpikeBatch,
+    pivot: jax.Array,
     parameters: _BatchParameters,
     log_rates: jax.Array,
     *,
@@ -2333,8 +2344,9 @@ def _scoring_terms(
 
     Parameters
     ----------
-    spikes : _SpikeBatch
-        The batch's spikes (their centring points).
+    pivot : jax.Array, shape (n_electrodes, n_channels)
+        float32 centring point of each electrode's spikes
+        (``_SpikeBatch.pivot``).
     parameters : _BatchParameters
         float64 mixtures.
     log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
@@ -2373,7 +2385,7 @@ def _scoring_terms(
                 single.support_mask,
                 single.noise_variance,
                 single.background_mean,
-                spikes.pivot,
+                pivot,
                 single.is_channel,
             ),
         )
@@ -2381,6 +2393,12 @@ def _scoring_terms(
         else None
     )
     return _ScoringTerms(single, log_rates, projections)
+
+
+# A batch's scoring terms once per E-step, shared by its passes.
+_batch_scoring_terms = jax.jit(
+    _scoring_terms, static_argnames=("all_full_support", "full_rank")
+)
 
 
 def _score_block(
@@ -2559,7 +2577,7 @@ def _e_step_batch(
     n_unscorable : jax.Array, shape (n_blocks,)
     """
     terms = _scoring_terms(
-        spikes,
+        spikes.pivot,
         parameters,
         log_rates,
         all_full_support=all_full_support,
@@ -4182,7 +4200,7 @@ def _electrode_e_step(
         float32 responsibilities.
     """
     terms = _scoring_terms(
-        spikes,
+        spikes.pivot,
         parameters,
         log_rates[None],
         all_full_support=all_full_support,
@@ -4210,8 +4228,7 @@ def _electrode_e_step(
 def _pass_e_step(
     spikes: _SpikeBatch,
     layout: _CountLayout,
-    parameters: _BatchParameters,
-    log_rates: jax.Array,
+    terms: _ScoringTerms,
     statistics: _BatchStatistics,
     *,
     all_full_support: bool,
@@ -4237,10 +4254,9 @@ def _pass_e_step(
     layout : _CountLayout
         The pass's count layout, whose float64 marks the blocks are scored
         by, rounded to float32.
-    parameters : _BatchParameters
-        float64 mixtures of the batch's electrodes.
-    log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
-        From ``_batch_log_rates``.
+    terms : _ScoringTerms
+        The batch's (``_batch_scoring_terms``), the projections None unless
+        ``full_rank``.
     statistics : _BatchStatistics
         The statistics of the batch's earlier passes, to which this pass's
         electrodes' are added (zero before the first pass).
@@ -4262,14 +4278,7 @@ def _pass_e_step(
     statistics : _BatchStatistics
         ``statistics`` with this pass's electrodes' added.
     """
-    terms = _scoring_terms(
-        spikes,
-        parameters,
-        log_rates,
-        all_full_support=all_full_support,
-        full_rank=full_rank,
-    )
-    n_electrodes, n_cells, n_components = log_rates.shape
+    n_electrodes, n_cells, n_components = terms.log_rates.shape
     n_blocks, block, n_channels = layout.marks.shape
 
     def compute(index: jax.Array) -> tuple[Any, Any]:
@@ -4312,8 +4321,8 @@ def _pass_e_step(
         layout.marks,
         gamma,
         spikes.block_electrode,
-        parameters.support_indices,
-        parameters.support_mask,
+        terms.parameters.support_indices,
+        terms.parameters.support_mask,
         mass,
         spikes.n_filled,
         all_full_support=all_full_support,
@@ -4806,6 +4815,9 @@ class _EMRun:
         # With the M-step's statistics on the device (``_device_statistics``),
         # per batch: its electrodes' E-step passes; otherwise empty.
         self._passes: list[tuple[_EStepPass, ...]] = []
+        # With _device_statistics, per batch: (n_electrodes, n_channels)
+        # float32 centring points of its electrodes' spikes.
+        self._pivots: list[jax.Array] = []
         # Per fitted electrode, its whitened marks, float64 (n_spikes,
         # n_channels), for the host mark M-step on the responsibilities;
         # empty with the M-step's statistics on the device.
@@ -5109,6 +5121,15 @@ class _EMRun:
                         [initial[i] for i in fit_indices],
                         widest[signature],
                         self.e_step_shapes[signature],
+                    )
+                    for signature, fit_indices in groups.items()
+                ]
+                self._pivots = [
+                    jnp.asarray(
+                        _median_pivots(
+                            [electrodes[i] for i in fit_indices], widest[signature]
+                        ),
+                        dtype=jnp.float32,
                     )
                     for signature, fit_indices in groups.items()
                 ]
@@ -5557,29 +5578,38 @@ class _EMRun:
         """
         log_likelihoods: list[tuple[Any, _BatchLayout, tuple[int, ...]]] = []
         statistics: list[Any] = []
-        for batch, batch_parameters, full_rank, passes in zip(
+        for batch, batch_parameters, full_rank, passes, pivot in zip(
             self.batches,
             mixtures.parameters,
             mixtures.full_rank_scoring,
             self._passes,
+            self._pivots,
             strict=True,
         ):
             log_rates = _batch_log_rates(self.cell_rates, batch.columns)
+            # A pass whose electrodes do not all take the full-rank densities
+            # takes the Woodbury ones, which are the same densities in
+            # another rounding.
+            pass_full_rank = [
+                all(full_rank[position] for position in e_step_pass.positions)
+                for e_step_pass in passes
+            ]
+            terms = _batch_scoring_terms(
+                pivot,
+                batch_parameters,
+                log_rates,
+                all_full_support=batch.all_full_support,
+                full_rank=any(pass_full_rank),
+            )
             sums = _zero_batch_statistics(log_rates, batch_parameters)
-            for e_step_pass in passes:
-                # A pass whose electrodes do not all take the full-rank
-                # densities takes the Woodbury ones, which are the same
-                # densities in another rounding.
+            for e_step_pass, pass_rank in zip(passes, pass_full_rank, strict=True):
                 log_likelihood, n_unscorable, sums = _pass_e_step(
                     e_step_pass.spikes,
                     e_step_pass.counts,
-                    batch_parameters,
-                    log_rates,
+                    terms if pass_rank else terms._replace(projections=None),
                     sums,
                     all_full_support=batch.all_full_support,
-                    full_rank=all(
-                        full_rank[position] for position in e_step_pass.positions
-                    ),
+                    full_rank=pass_rank,
                     tail_df=batch.tail_df,
                 )
                 log_likelihoods.append(

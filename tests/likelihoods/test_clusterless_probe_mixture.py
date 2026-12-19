@@ -1113,6 +1113,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _batch_columns,
         _batch_log_rates,
         _batch_parameters,
+        _batch_scoring_terms,
         _BatchStatistics,
         _count_layout,
         _e_step_batch,
@@ -1231,6 +1232,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 n_ch,
                 block=_E_STEP_BLOCK,
                 n_blocks=8,
+                float32_marks=False,
             )
             assert int(pass_spikes.n_filled) == sum(
                 _e_step_blocks([n_spikes[e] for e in positions], _E_STEP_BLOCK)[1]
@@ -1245,8 +1247,13 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             ll, n_unscorable, statistics = _pass_e_step(
                 pass_spikes,
                 counts,
-                parameters,
-                _batch_log_rates(rates, columns),
+                _batch_scoring_terms(
+                    pass_spikes.pivot,
+                    parameters,
+                    _batch_log_rates(rates, columns),
+                    all_full_support=True,
+                    full_rank=full_rank,
+                ),
                 statistics,
                 all_full_support=True,
                 full_rank=full_rank,
