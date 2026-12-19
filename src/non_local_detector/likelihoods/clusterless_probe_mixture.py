@@ -3035,7 +3035,9 @@ def _support_block_moments(
         block_electrode,
         n_filled,
         jnp.zeros((n_electrodes, n_components, c_loc, c_loc), dtype),
-        2 * block * n_components * c_loc,
+        # A block's marks on the supports, their deviations and the weighted
+        # deviations, and the chunks' products.
+        3 * block * n_components * c_loc + splits * n_components * c_loc**2,
     )
     return first, scatter
 

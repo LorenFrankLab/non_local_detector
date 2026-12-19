@@ -3009,6 +3009,67 @@ def test_chunk_keeps_its_workspace_in_the_budget(n_blocks, n_channels, expected)
     assert chunk == 1 or chunk * block_elements <= _E_STEP_CHUNK_ELEMENTS
 
 
+@pytest.mark.parametrize(
+    ("n_blocks", "block", "n_channels", "c_loc"),
+    [
+        pytest.param(16, 256, 384, 192, id="256 spikes, 192 of 384 channels"),
+        pytest.param(16, 128, 512, 512, id="128 spikes, 512 channels"),
+        pytest.param(16, 4096, 64, 16, id="4096 spikes, 16 of 64 channels"),
+        pytest.param(128, 4096, 384, 384, id="4096 spikes, 384 channels"),
+    ],
+)
+def test_two_pass_scatter_keeps_its_workspace_in_the_budget(
+    n_blocks, block, n_channels, c_loc
+):
+    """XLA's temporary memory for a pass's two-pass scatter sums (64
+    components on supports of ``c_loc`` slots) stays within the chunk budget
+    (``_E_STEP_CHUNK_ELEMENTS`` float64 elements, or one block's workspace
+    where that is more) and the loops' carried sums. A block's workspace
+    is its marks on the supports, their deviations from the means and the
+    weighted deviations, ``(block, K, c_loc)`` each, and the chunks'
+    products, ``(splits, K, c_loc, c_loc)``. The carried float64 sums, the
+    scatter ``(K, c_loc, c_loc)`` and first moments ``(K, n_channels)`` per
+    electrode, are held at most four times each: the loop's carry in and out,
+    a chunk's update and the scatter-add's result. Counting only two of the
+    block's ``(block, K, c_loc)`` arrays and not the products, 16 blocks of
+    256 spikes on 192 slots took 1.1 GiB and of 128 spikes on 512 slots
+    3.0 GiB."""
+    from functools import partial
+
+    import jax
+    import jax.numpy as jnp
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _E_STEP_CHUNK_ELEMENTS,
+        _scatter_splits,
+        _support_block_moments,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    n_components = 64
+    with _float64_context():
+        compiled = (
+            jax.jit(partial(_support_block_moments, all_full_support=False))
+            .lower(
+                jax.ShapeDtypeStruct((n_blocks, block, n_channels), jnp.float64),
+                jax.ShapeDtypeStruct((n_blocks, block, n_components), jnp.float64),
+                jax.ShapeDtypeStruct((n_blocks,), jnp.int32),
+                jax.ShapeDtypeStruct((1, n_components, c_loc), jnp.int32),
+                jax.ShapeDtypeStruct((1, n_components, c_loc), jnp.bool_),
+                jax.ShapeDtypeStruct((1, n_components), jnp.float64),
+                jax.ShapeDtypeStruct((), jnp.int32),
+            )
+            .compile()
+        )
+    workspace = (
+        3 * block * n_components * c_loc
+        + _scatter_splits(block, c_loc) * n_components * c_loc**2
+    )
+    carried = 4 * (n_components * c_loc**2 + n_components * n_channels)
+    bound = 8 * (max(_E_STEP_CHUNK_ELEMENTS, workspace) + carried)
+    assert compiled.memory_analysis().temp_size_in_bytes <= bound
+
+
 def test_chunk_loop_refuses_blocks_that_are_not_whole_chunks():
     """A block count that is not a whole number of chunks would clamp the
     last chunk to the last block and add it again."""
