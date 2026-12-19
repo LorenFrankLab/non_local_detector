@@ -6180,7 +6180,11 @@ def fit_clusterless_probe_mixture_encoding_model(
         Variational bound tolerance per weighted spike during initialization,
         by default 1e-4.
     mark_random_state : int, optional
-        Seed for initialization subsampling and k-means, by default 0.
+        Seed for initialization subsampling and k-means, by default 0. The
+        initial clusters come from a single-threaded k-means, so they do not
+        depend on the machine's core count; where ties decide its assignments
+        they can differ from those of earlier versions, which ran it with one
+        thread per core.
     n_em_iterations : int, optional
         Maximum joint generalized-EM iterations after iteration 0, by default
         100. Set 0 for pure two-stage fitting.

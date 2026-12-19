@@ -680,9 +680,11 @@ def _map_in_threads(
     ``max_workers``): more only queue, and their working sets compete for
     the caches. For the same reason each task
     runs one OpenMP thread (a limit of its worker thread only): scikit-learn's
-    k-means otherwise starts one per core in every task. The thread count
-    changes k-means' centres only by float rounding (the order in which the
-    threads' partial sums are added).
+    k-means otherwise starts one per core in every task. That also makes the
+    fits independent of the machine's core count: k-means adds its threads'
+    partial sums in an order that depends on their number, which changes its
+    centres by float rounding and, where ties decide the assignments, its
+    clusters and so the fitted mixture.
 
     scikit-learn's threadpoolctl controller, which it otherwise builds on
     first use (a thread's first k-means fit), is built before the threads
@@ -1048,6 +1050,10 @@ def fit_clusterless_mark_glm_encoding_model(
         weighted spike, in nats, by default 1e-4.
     mark_random_state : int, optional
         Seed of the mark subsample and k-means initialization, by default 0.
+        The initial clusters come from a single-threaded k-means, so they do
+        not depend on the machine's core count; where ties decide its
+        assignments they can differ from those of earlier versions, which ran
+        it with one thread per core.
     emission_knot_spacing : float, optional
         Requested spacing of the rate-map spline knots in position units, by
         default ``sqrt(12.5) * 2`` (about 7.07), as in the sorted-spikes GLM.

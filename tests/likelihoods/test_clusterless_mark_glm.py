@@ -5,6 +5,9 @@ mixture, which sets the number of components; each component's rate map is a
 Poisson GLM fit to the spikes' component responsibilities.
 """
 
+import os
+import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -213,6 +216,54 @@ def test_thread_pool_tasks_run_one_openmp_thread_each():
     calling_threads = _openmp_effective_n_threads()
     assert _map_in_threads(lambda _: _openmp_effective_n_threads(), range(4)) == [1] * 4
     assert _openmp_effective_n_threads() == calling_threads
+
+
+_TIED_MARKS_FIT = """
+import numpy as np
+from non_local_detector.likelihoods.clusterless_mark_glm import (
+    _map_in_threads,
+    fit_mark_mixture,
+)
+
+marks = [
+    np.random.default_rng(seed).permutation(np.repeat(np.arange(5), n))[:, None]
+    * 10.1
+    for seed, n in ((4, 255), (0, 511))
+]
+for mixture in _map_in_threads(
+    lambda m: fit_mark_mixture(m, np.ones(len(m)), n_components=3), marks
+):
+    print(mixture.weights.tolist(), mixture.means.tolist())
+"""
+
+
+def test_thread_pool_fits_do_not_depend_on_the_openmp_thread_count():
+    """A pooled mark-mixture fit is the same whatever OpenMP thread count the
+    process starts with, because each task's k-means runs one thread.
+
+    Five tied mark values in three clusters: which values k-means puts
+    together is decided by ties, and with several threads by the order in
+    which its per-thread sums are added. On a 96-core host, multi-threaded
+    k-means joined the second set's values differently (weights 0.19, 0.20,
+    0.61 against 0.20, 0.40, 0.40); a review found the same for the first set
+    on another machine. Each fit runs in a fresh process, since a process
+    reads ``OMP_NUM_THREADS`` once.
+    """
+    outputs = [
+        subprocess.run(
+            [sys.executable, "-c", _TIED_MARKS_FIT],
+            env={
+                **os.environ,
+                "OMP_NUM_THREADS": str(n_threads),
+                "JAX_PLATFORMS": "cpu",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+        for n_threads in (1, 4)
+    ]
+    assert outputs[0] == outputs[1]
 
 
 def test_mark_mixture_selects_the_number_of_components():
