@@ -3965,6 +3965,8 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
     E-step. (The fit is the padded one exactly: the host M-step case of
     ``test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_call``,
     whose unpadded fit takes the same path as this one.)"""
+    import jax
+
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
@@ -3983,7 +3985,10 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
         "spike_counts": (None, 250),
         "em_validation_blocks": 2,
     }
-    _fit_full_support_electrodes((8, 7), **options)
+    # The E-step reads the CPU path from where the spikes live, so keep them
+    # on the CPU wherever the test runs.
+    with jax.default_device(jax.devices("cpu")[0]):
+        _fit_full_support_electrodes((8, 7), **options)
     assert not any(em_run._device_statistics for em_run in em_runs)
     assert {em_run.training_blocks for em_run in em_runs} == {16}
     own_counts = {
