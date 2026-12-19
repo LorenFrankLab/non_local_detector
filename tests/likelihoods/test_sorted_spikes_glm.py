@@ -804,6 +804,32 @@ class TestBatchedPoissonRegression:
         assert len(set(chunks)) == 1
         assert len(chunks) > 1  # several Newton steps
 
+    def test_device_newton_solve_chunks_hold_at_least_the_minimum_bytes(
+        self, problem, monkeypatch
+    ):
+        """Every chunk of the device solve holds at least
+        ``_GLM_SOLVE_MIN_CHUNK_BYTES`` of Hessians when there are that many
+        cells, also where that is not a power of two of Hessians: here 3 of
+        the 6 cells' 8-coefficient Hessians, so chunks of 4 or more.
+        """
+        design_matrix, spikes, weights = problem
+        hessian_bytes = 8 * design_matrix.shape[1] ** 2
+        monkeypatch.setattr(
+            sorted_spikes_glm, "_GLM_SOLVE_MIN_CHUNK_BYTES", 3 * hessian_bytes
+        )
+        solve = sorted_spikes_glm._newton_directions_float64
+        chunks = []
+
+        def spy(data_hessian, cells, *args):
+            chunks.append(len(cells))
+            return solve(data_hessian, cells, *args)
+
+        monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
+        monkeypatch.setattr(sorted_spikes_glm, "_newton_directions_float64", spy)
+        fit_poisson_regressions(design_matrix, spikes, weights, 1e-3 * weights.sum())
+        assert chunks
+        assert min(chunks) >= 3
+
     def test_device_newton_directions_solve_positive_definite_systems_only(self):
         """The device solve of positive definite systems is the float64 solve
         of the same penalized Hessians; an indefinite or a singular system

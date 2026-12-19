@@ -1503,10 +1503,12 @@ _GLM_BLOCK_BYTES = 256 * 2**20
 # chunk of the device Newton solve.
 _GLM_SOLVE_CHUNK_BYTES = 256 * 2**20
 # The device Newton solve's chunk holds at least this many bytes of float64
-# Hessians (up to the cells' count rounded up to a power of two). A smaller
-# solve takes about as long (on an A100, 0.7 ms a call for 2 to 512 Hessians
-# of 47 coefficients), and the chunk then stays one size as cells converge,
-# so the solve is not compiled again for each smaller power of two.
+# Hessians (rounded up to a power of two of Hessians; fewer only when there
+# are fewer cells: their count rounded up to a power of two). A smaller solve
+# takes about as long (on an A100, 0.7 ms a call for 2 to 512 Hessians of 47
+# coefficients; at least 16 MiB is 1,024 of them), and the chunk then stays
+# one size as cells converge, so the solve is not compiled again for each
+# smaller power of two.
 _GLM_SOLVE_MIN_CHUNK_BYTES = 16 * 2**20
 
 
@@ -2272,9 +2274,10 @@ def _fit_poisson_regressions(
         """
         if not on_accelerator:
             return host_directions(data_hessian, gradient, cells)
-        largest, smallest = (
-            1 << int(np.log2(max(limit // (8 * n_coefficients**2), 1)))
-            for limit in (_GLM_SOLVE_CHUNK_BYTES, _GLM_SOLVE_MIN_CHUNK_BYTES)
+        hessian_bytes = 8 * n_coefficients**2
+        largest = 1 << int(np.log2(max(_GLM_SOLVE_CHUNK_BYTES // hessian_bytes, 1)))
+        smallest = 1 << int(
+            np.ceil(np.log2(max(-(-_GLM_SOLVE_MIN_CHUNK_BYTES // hessian_bytes), 1)))
         )
         chunk = min(
             largest,
