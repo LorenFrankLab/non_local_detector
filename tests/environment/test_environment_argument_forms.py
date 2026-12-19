@@ -16,6 +16,7 @@ from track_linearization import make_track_graph
 
 from non_local_detector.environment import _LEGACY_FITTED_ATTRIBUTES, Environment
 from non_local_detector.exceptions import ValidationError
+from tests.conftest import FLOAT64_ROUNDING
 
 # Two 10 cm edges at a right angle, 2 cm bins.
 NODE_POSITIONS = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)]
@@ -113,7 +114,7 @@ def test_every_track_argument_form_fits_the_same_grid(
     np.testing.assert_array_equal(environment.edges_[0], SPACED_EDGES)
     _assert_same_grid(environment, reference_track)
     np.testing.assert_allclose(
-        environment.decoding_position(POINTS), LINEAR_POINTS, atol=1e-12
+        environment.decoding_position(POINTS), LINEAR_POINTS, **FLOAT64_ROUNDING
     )
 
 
@@ -187,7 +188,7 @@ def test_unpickled_environment_with_stored_tuples_decodes_without_a_refit(
     assert environment.edge_spacing == (15.0,)
     _assert_same_grid(environment, reference_track)
     np.testing.assert_allclose(
-        environment.decoding_position(POINTS), LINEAR_POINTS, atol=1e-12
+        environment.decoding_position(POINTS), LINEAR_POINTS, **FLOAT64_ROUNDING
     )
 
 
