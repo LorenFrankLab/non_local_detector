@@ -10,6 +10,8 @@ import numpy as np
 import pytest
 from record import movement, rules
 
+from tests.conftest import FLOAT64_ROUNDING, approx
+
 from .helpers import make_reps
 
 OLD, NEW = "a" * 40, "c" * 40
@@ -108,11 +110,11 @@ def test_change_is_against_the_baseline_and_the_floor_is_the_larger_spread(
     assert [r["against_role"] for r in found] == ["previous"]
     row = found[0]
     assert row["against_commit"] == OLD
-    assert row["state_probability_max_abs"] == pytest.approx(0.11)
-    assert row["posterior_max_abs"] == pytest.approx(0.22)
+    assert row["state_probability_max_abs"] == approx(0.11, FLOAT64_ROUNDING)
+    assert row["posterior_max_abs"] == approx(0.22, FLOAT64_ROUNDING)
     # The new point's spread (0.01) is larger than the old one's (0.002).
-    assert row["floor_state_probability_max_abs"] == pytest.approx(0.01)
-    assert row["floor_posterior_max_abs"] == pytest.approx(0.02)
+    assert row["floor_state_probability_max_abs"] == approx(0.01, FLOAT64_ROUNDING)
+    assert row["floor_posterior_max_abs"] == approx(0.02, FLOAT64_ROUNDING)
     assert row["commit"] == NEW
     assert row["case"] == CASE
     assert row["kind"] == "movement"
@@ -189,7 +191,7 @@ def test_a_point_recorded_again_keeps_its_movement_in_the_old_environment(
         row["run_started"] = f"2026-03-01T00:0{row['repetition']}:00"
     (row,) = movement.movement_rows(old + new + again, None, [], NEW)
     assert row["jax"] == "0.8.0"
-    assert row["state_probability_max_abs"] == pytest.approx(0.1)
+    assert row["state_probability_max_abs"] == approx(0.1, FLOAT64_ROUNDING)
 
 
 def test_command_line_writes_json_lines(tmp_path: Path) -> None:
