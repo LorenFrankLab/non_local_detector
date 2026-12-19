@@ -9,6 +9,7 @@ from non_local_detector import (
 )
 from non_local_detector.core import row_slice_aware
 from non_local_detector.exceptions import ValidationError
+from tests.conftest import FLOAT32_ROUNDING
 
 
 @pytest.mark.parametrize("family", ["sorted", "clusterless"])
@@ -34,14 +35,13 @@ def test_compact_prediction_matches_full_conditioning(
         "causal_state_probabilities",
         "predictive_state_probabilities",
     ]:
-        np.testing.assert_allclose(compact[name], reference[name], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(compact[name], reference[name], **FLOAT32_ROUNDING)
     for name in ["time", "time_bin_start", "time_bin_end", "is_missing"]:
         np.testing.assert_array_equal(compact[name], reference[name])
     np.testing.assert_allclose(
         compact.attrs["marginal_log_likelihoods"],
         reference.attrs["marginal_log_likelihoods"],
-        rtol=1e-6,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -70,14 +70,14 @@ def test_incremental_selected_rows_keep_entire_recording_context(
         "log_likelihood",
     ]:
         np.testing.assert_allclose(
-            result[name].values, selected[name].values, rtol=1e-6, atol=1e-6
+            result[name].values, selected[name].values, **FLOAT32_ROUNDING
         )
     assert (tmp_path / "result" / "manifest.json").exists()
     assert result.attrs["conditioning"] == "whole_recording"
     loaded = model.load_results(tmp_path / "result")
     for name in result.data_vars:
         np.testing.assert_allclose(
-            loaded[name].values, result[name].values, rtol=1e-6, atol=1e-6
+            loaded[name].values, result[name].values, **FLOAT32_ROUNDING
         )
     assert loaded.indexes["state_bins"].equals(result.indexes["state_bins"])
     for name in [
@@ -219,7 +219,7 @@ def test_result_path_alone_selects_checkpointed_spatial_prediction(
     for name in in_memory.data_vars:
         np.testing.assert_array_equal(stored[name].values, explicit[name].values)
         np.testing.assert_allclose(
-            stored[name].values, in_memory[name].values, rtol=1e-6, atol=1e-6
+            stored[name].values, in_memory[name].values, **FLOAT32_ROUNDING
         )
 
 
@@ -313,8 +313,7 @@ def test_compact_predictive_shorthand_returns_state_probabilities(checkpoint_rec
     np.testing.assert_allclose(
         actual.predictive_state_probabilities,
         expected.predictive_state_probabilities,
-        rtol=1e-6,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -370,7 +369,7 @@ def test_checkpointed_covariate_transitions_keep_global_rows(
         return_outputs="all",
     )
     for name in reference.data_vars:
-        np.testing.assert_allclose(result[name], reference[name], rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(result[name], reference[name], **FLOAT32_ROUNDING)
     np.testing.assert_array_equal(model.discrete_state_transitions_, fitted_transitions)
 
 
@@ -395,7 +394,7 @@ def test_structured_local_kernel_and_holes_match_dense(
         result_path=tmp_path / "holes",
     )
     np.testing.assert_allclose(
-        result.acausal_posterior, reference.acausal_posterior, rtol=1e-6, atol=1e-6
+        result.acausal_posterior, reference.acausal_posterior, **FLOAT32_ROUNDING
     )
     assert np.isnan(
         result.acausal_posterior[:, ~model.is_track_interior_state_bins_]
@@ -446,8 +445,7 @@ def test_nonseparable_transition_is_explicit_and_auto_fallback_is_budgeted(
     np.testing.assert_allclose(
         result.acausal_state_probabilities,
         reference.acausal_state_probabilities,
-        rtol=1e-6,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
