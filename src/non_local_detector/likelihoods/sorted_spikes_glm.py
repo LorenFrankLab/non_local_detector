@@ -106,6 +106,7 @@ from non_local_detector.likelihoods.common import (
     concatenate_row_blocks,
     environment_grid_fingerprint,
     get_position_at_time,
+    host_floating,
     pad_rows,
     poisson_row_log_likelihood,
     prepare_decode_rows,
@@ -189,17 +190,55 @@ def rate_map_design(
     design : jax.Array, shape (n_rows, n_basis), or StencilDesign
     """
     n_rows = len(position) if n_rows is None else n_rows
+    design = [
+        jnp.asarray(pad_rows(array, n_rows))
+        for array in host_rate_map_design(design_info, position, dtype)
+    ]
+    if isinstance(design_info, EigenmodeBasis):
+        return StencilDesign(design_info.device_grid_values(dtype), *design)
+    return design[0]
+
+
+def host_rate_map_design(
+    design_info: "TrackGraphBasis | TensorSplineBasis | EigenmodeBasis",
+    position: np.ndarray,
+    dtype: Any = None,
+) -> tuple[np.ndarray, ...]:
+    """Evaluate ``rate_map_design``'s basis at positions on the host.
+
+    No JAX operation runs, so positions of a new count compile nothing.
+
+    Parameters
+    ----------
+    design_info, position
+        As ``rate_map_design``.
+    dtype : dtype, optional
+        Float type of the values; by default the basis's, canonicalized
+        (JAX's default float type).
+
+    Returns
+    -------
+    design : tuple of np.ndarray
+        The design matrix ``(n_positions, n_basis)``
+        (``host_spline_predict_matrix``), or for an eigenmode basis the
+        positions' interpolation stencil indices and weights, each
+        ``(n_positions, n_corners)`` (see ``StencilDesign``), the indices in
+        their canonical integer type.
+    """
+
+    def values(array: np.ndarray) -> np.ndarray:
+        return array.astype(
+            jax.dtypes.canonicalize_dtype(array.dtype if dtype is None else dtype),
+            copy=False,
+        )
+
     if isinstance(design_info, EigenmodeBasis):
         indices, weights = design_info.interpolation_stencil(position)
-        return StencilDesign(
-            design_info.device_grid_values(dtype),
-            jnp.asarray(pad_rows(indices, n_rows)),
-            jnp.asarray(pad_rows(weights, n_rows), dtype=dtype),
+        return (
+            indices.astype(jax.dtypes.canonicalize_dtype(indices.dtype), copy=False),
+            values(weights),
         )
-    return jnp.asarray(
-        pad_rows(make_spline_predict_matrix(design_info, position), n_rows),
-        dtype=dtype,
-    )
+    return (values(host_spline_predict_matrix(design_info, position)),)
 
 
 @jax.jit
@@ -1160,7 +1199,7 @@ def _rate_map_basis_of(
         return spline_basis
     if n_rate_map_modes is None:
         n_rate_map_modes = int(
-            make_spline_predict_matrix(
+            host_spline_predict_matrix(
                 spline_basis, np.asarray(interior_place_bin_centers)[:1]
             ).shape[1]
         )
@@ -1198,7 +1237,8 @@ def _select_supported_columns(
         ``basis`` itself if every column has support, otherwise ``basis``
         restricted to the supported columns.
     """
-    full = np.asarray(make_spline_predict_matrix(basis, positions))
+    # In JAX's default float type, as the threshold has always read it.
+    full = host_floating(host_spline_predict_matrix(basis, positions))
     support = (
         np.max(np.abs(full[:, 1:]), axis=0) if len(full) else np.ones(full.shape[1] - 1)
     )
@@ -1332,8 +1372,7 @@ def host_spline_predict_matrix(
         design_matrix = design_info.design_matrix(np.where(is_nan, 0.0, linear))
         design_matrix[is_nan] = np.nan
         return design_matrix
-    position = np.asarray(position)
-    position = position.astype(jax.dtypes.canonicalize_dtype(position.dtype))
+    position = host_floating(position)
     is_nan = np.any(np.isnan(position), axis=1)
     position = np.where(is_nan[:, np.newaxis], 0.0, position)
 

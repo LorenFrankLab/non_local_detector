@@ -126,7 +126,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     default_rate_map_basis,
     fit_prepared_rate_maps,
     glm_rates,
-    host_spline_predict_matrix,
+    host_rate_map_design,
     pad_rate_caps,
     prepare_rate_map_basis,
     rate_map_design,
@@ -1512,22 +1512,11 @@ def spike_rate_design(
         the stencil indices and weights, each ``(n_spikes, n_corners)``
         (see ``StencilDesign``).
     """
-    # Evaluated on the host, as rate_map_design's values: no JAX operation
-    # runs, so electrodes and calls of new spike counts compile nothing.
-    positions = snap_off_track_positions(positions, environment)
-
-    def as_values(values: np.ndarray) -> np.ndarray:
-        return values.astype(
-            jax.dtypes.canonicalize_dtype(values.dtype if dtype is None else dtype)
-        )
-
-    if isinstance(emission_design_info, EigenmodeBasis):
-        indices, weights = emission_design_info.interpolation_stencil(positions)
-        return (
-            indices.astype(jax.dtypes.canonicalize_dtype(indices.dtype)),
-            as_values(weights),
-        )
-    return (as_values(host_spline_predict_matrix(emission_design_info, positions)),)
+    return host_rate_map_design(
+        emission_design_info,
+        snap_off_track_positions(positions, environment),
+        dtype,
+    )
 
 
 class ScaledRates(NamedTuple):
