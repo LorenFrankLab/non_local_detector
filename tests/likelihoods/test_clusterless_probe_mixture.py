@@ -4815,6 +4815,32 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
     assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
 
 
+def test_fit_under_a_cpu_default_device_keeps_the_host_statistics(em_runs):
+    """Under ``jax.default_device`` of the CPU, on any host, a fit's spikes
+    go to the CPU, so its runs keep the host M-step's statistics and their
+    E-step spikes stay there. On a GPU host the runs chose the device
+    statistics from JAX's first device, whatever the default device."""
+    import jax
+
+    with jax.default_device(jax.devices("cpu")[0]):
+        fitted = _fit_full_support_electrodes(
+            (8, 7),
+            measured_noise=True,
+            covariance_rank=None,
+            spike_counts=(None, 250),
+            em_validation_blocks=2,
+        )
+    assert em_runs
+    assert not any(em_run._device_statistics for em_run in em_runs)
+    assert {
+        device.platform
+        for em_run in em_runs
+        for spikes in em_run._spikes
+        for device in spikes.marks.devices()
+    } == {"cpu"}
+    assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
+
+
 def test_passes_pack_small_electrodes_together_in_their_own_blocks():
     """Electrodes of 1, 128 and 1 blocks with passes of at most 128: the
     large one fills a pass, and the two small ones share one of 2 blocks,

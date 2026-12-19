@@ -4374,14 +4374,17 @@ def _device_count_matrix(
 
 
 def _spikes_on_accelerator() -> bool:
-    """Whether the E-step's spikes go to an accelerator (JAX's default device).
+    """Whether the E-step's spikes go to an accelerator.
 
-    Only there does the E-step compute the M-step's statistics on the
-    device (and, for full-covariance mixtures, the mark M-step run there);
-    on the CPU the float64 host M-step, threaded over the electrodes, runs
-    on the responsibilities instead because it is faster there.
+    ``_spike_batch`` uploads them as JAX places a new array: on the default
+    device, a ``jax.default_device`` context's included, which
+    ``jax.devices()[0]`` ignores. Only on an accelerator does the E-step
+    compute the M-step's statistics on the device (and, for full-covariance
+    mixtures, the mark M-step run there); on the CPU the float64 host
+    M-step, threaded over the electrodes, runs on the responsibilities
+    instead because it is faster there.
     """
-    return _default_device_is_accelerator()
+    return all(device.platform != "cpu" for device in jnp.zeros(()).devices())
 
 
 class _EStepPass(NamedTuple):
