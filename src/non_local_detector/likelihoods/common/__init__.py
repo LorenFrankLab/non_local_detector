@@ -119,6 +119,7 @@ from non_local_detector.likelihoods.common.spike_blocks import (
     shared_block_rows,
     spike_block_passes,
     spike_blocks,
+    stacked_electrode_terms,
 )
 from non_local_detector.likelihoods.common.spike_rows import (
     _JAX_SHARDING_ERRORS,
@@ -275,6 +276,7 @@ __all__ = [
     "spike_blocks",
     "spike_counts_matrix",
     "spike_row_ids",
+    "stacked_electrode_terms",
     "sum_spikes_into_rows",
     "tiled_kde_block",
     "traced_block_kde",

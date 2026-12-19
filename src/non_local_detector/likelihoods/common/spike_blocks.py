@@ -9,7 +9,7 @@ block count, which bounds the buffers on the device.
 """
 
 from collections.abc import Callable, Iterator, Sequence
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 import jax
 import jax.numpy as jnp
@@ -356,6 +356,40 @@ def spike_block_passes(
             per_spike=[[rows[k] for rows in arrays] for k in range(len(per_spike))],
             n_padded=n_padded,
         )
+
+
+def stacked_electrode_terms(
+    models: Sequence[object | None], fitted_terms: Sequence[tuple[Any, ...]]
+) -> tuple[Any, ...]:
+    """Every electrode's terms for one pass, stacked and uploaded in one call.
+
+    Parameters
+    ----------
+    models : sequence
+        Each electrode's model; None for a zero-rate electrode, which takes
+        the first fitted electrode's terms, which no spike reads.
+    fitted_terms : sequence of tuple of np.ndarray or None
+        Each fitted electrode's terms, in order, padded to shared shapes. A
+        term that is None for every electrode stays None.
+
+    Returns
+    -------
+    stacked : tuple of jax.Array or None
+        Each term stacked, shape (n_electrodes, ...).
+    """
+    terms = iter(fitted_terms)
+    stacked = [
+        next(terms) if model is not None else fitted_terms[0] for model in models
+    ]
+    # One upload call: each call has a fixed host cost.
+    return tuple(
+        jax.device_put(
+            tuple(
+                None if arrays[0] is None else np.stack(arrays)
+                for arrays in zip(*stacked, strict=True)
+            )
+        )
+    )
 
 
 def _block_electrode(first_block: jax.Array, block: jax.Array) -> jax.Array:

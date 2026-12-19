@@ -69,6 +69,7 @@ from non_local_detector.likelihoods.common import (
     spike_block_passes,
     spike_blocks,
     spike_row_ids,
+    stacked_electrode_terms,
     validate_encoding_contract,
     validate_population_lengths,
     validate_positive_int,
@@ -428,44 +429,53 @@ def _stacked_gmms(
 
     def padded(
         means: np.ndarray, chol: np.ndarray, weights: np.ndarray
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, ...]:
         n_pad, n_dims = n_components - means.shape[0], means.shape[1]
         if covariance_type in ("full", "tied"):
-            identity = np.broadcast_to(
-                np.eye(width, dtype=chol.dtype), (*chol.shape[:-2], width, width)
-            ).copy()
-            identity[..., :n_dims, :n_dims] = chol
-            chol = identity
+            chol = identity_padded(chol, width)
         elif covariance_type == "diag":
             chol = np.pad(chol, ((0, 0), (0, width - n_dims)), constant_values=1)
         if covariance_type != "tied":
             chol = np.concatenate([chol, np.repeat(chol[:1], n_pad, axis=0)])
-        means = np.pad(means, ((0, 0), (0, width - n_dims)))
+        padded_means = np.pad(means, ((0, 0), (0, width - n_dims)))
         return (
-            np.concatenate([means, np.repeat(means[:1], n_pad, axis=0)]),
+            np.concatenate([padded_means, np.repeat(padded_means[:1], n_pad, axis=0)]),
             chol,
             np.pad(weights, (0, n_pad)),
+            np.asarray(n_dims, dtype=means.dtype),
         )
 
-    own = [(*padded(*p), p[0].shape[1]) for p in parameters]
-    fitted_terms = iter(own)
-    # A zero-rate electrode takes the first fitted electrode's terms.
-    stacked = [next(fitted_terms) if model is not None else own[0] for model in models]
-    means, chols, weights, n_dims = zip(*stacked, strict=True)
     return (
-        # One upload call: each call has a fixed host cost.
         _StackedGMMs(
-            *jax.device_put(
-                (
-                    np.stack(means),
-                    np.stack(chols),
-                    np.stack(weights),
-                    np.asarray(n_dims, dtype=means[0].dtype),
-                )
-            )
+            *stacked_electrode_terms(models, [padded(*p) for p in parameters])
         ),
         covariance_type,
     )
+
+
+def identity_padded(factors: np.ndarray, width: int) -> np.ndarray:
+    """Cholesky precision factors padded with identity to ``width`` features.
+
+    With zero-padded points and means, the padded features add exactly zero
+    to every Mahalanobis distance and nothing to the log-determinant.
+
+    Parameters
+    ----------
+    factors : np.ndarray, shape (..., n_features, n_features)
+        Cholesky precision factors.
+    width : int
+        At least ``n_features``.
+
+    Returns
+    -------
+    padded : np.ndarray, shape (..., width, width)
+    """
+    n_features = factors.shape[-1]
+    padded = np.broadcast_to(
+        np.eye(width, dtype=factors.dtype), (*factors.shape[:-2], width, width)
+    ).copy()
+    padded[..., :n_features, :n_features] = factors
+    return padded
 
 
 @partial(

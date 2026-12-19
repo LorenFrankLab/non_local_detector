@@ -73,6 +73,7 @@ from non_local_detector.exceptions import (
 )
 from non_local_detector.likelihoods.clusterless_gmm import (
     DEFAULT_GMM_REG_COVAR,
+    identity_padded,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
@@ -99,6 +100,7 @@ from non_local_detector.likelihoods.common import (
     snap_off_track_positions,
     spike_block_passes,
     spike_row_ids,
+    stacked_electrode_terms,
     validate_encoding_contract,
     validate_finite,
     validate_population_lengths,
@@ -1680,20 +1682,21 @@ def stacked_rate_terms(
     terms : SpikeRateTerms
     """
     fitted = [model for model in models if model is not None]
-    stacked = [fitted[0] if model is None else model for model in models]
-    caps = None
-    if any(model.rate_caps is not None for model in fitted):
-        # A cap of inf leaves its rate unchanged.
-        caps = np.stack(
-            [
-                np.full(len(model.coefficients), np.inf)
+    has_caps = any(model.rate_caps is not None for model in fitted)
+    coefficients, caps = stacked_electrode_terms(
+        models,
+        [
+            (
+                model.coefficients,
+                # A cap of inf leaves its rate unchanged.
+                None
+                if not has_caps
+                else np.full(len(model.coefficients), np.inf)
                 if model.rate_caps is None
-                else model.rate_caps
-                for model in stacked
-            ]
-        )
-    coefficients, caps = jax.device_put(
-        (np.stack([model.coefficients for model in stacked]), caps)
+                else model.rate_caps,
+            )
+            for model in fitted
+        ],
     )
     return SpikeRateTerms(
         coefficients,
@@ -1701,22 +1704,6 @@ def stacked_rate_terms(
         emission_design_info.device_grid_values(dtype)
         if isinstance(emission_design_info, EigenmodeBasis)
         else None,
-    )
-
-
-def _padded_log_rates(model: _PaddedElectrode, n_components: int) -> np.ndarray:
-    """Bin log rates of the components, ``-inf`` for padded components.
-
-    Returns
-    -------
-    log_rates : np.ndarray, shape (n_bins, n_components)
-        ``log lambda_k(x)`` in Hz.
-    """
-    log_rates = np.asarray(model.log_rates)
-    return np.pad(
-        log_rates,
-        ((0, 0), (0, n_components - model.n_components)),
-        constant_values=-np.inf,
     )
 
 
@@ -1764,54 +1751,53 @@ def _stacked_mixtures(
 
     def padded(model: _PaddedElectrode) -> tuple[np.ndarray, ...]:
         n_features = model.means.shape[1]
-        factors = np.broadcast_to(
-            np.eye(width, dtype=model.precisions_cholesky.dtype),
-            (model.means.shape[0], width, width),
-        ).copy()
-        factors[:, :n_features, :n_features] = model.precisions_cholesky
         return (
             np.pad(model.means, ((0, 0), (0, width - n_features))),
-            factors,
+            identity_padded(model.precisions_cholesky, width),
             model.is_component,
             np.asarray(n_features, dtype=model.means.dtype),
         )
 
-    own = [padded(model) for model in fitted]
-    fitted_terms = iter(own)
-    # A zero-rate electrode takes the first fitted electrode's terms.
-    stacked = [next(fitted_terms) if model is not None else own[0] for model in models]
     return _StackedMixtures(
-        # One upload call: each call has a fixed host cost.
-        *jax.device_put(
-            tuple(np.stack(arrays) for arrays in zip(*stacked, strict=True))
-        )
+        *stacked_electrode_terms(models, [padded(model) for model in fitted])
     )
 
 
-def _stacked_log_rates(models: Sequence[_PaddedElectrode | None]) -> jax.Array:
-    """Every electrode's bin log rates (``_padded_log_rates``), stacked.
+def stacked_scaled_rates(
+    models: Sequence[Any], dtype: DTypeLike | None = None
+) -> ScaledRates:
+    """Every electrode's bin rates, stacked and scaled (``scaled_rates``).
+
+    Parameters
+    ----------
+    models : sequence
+        Each electrode's padded terms, with ``log_rates`` (n_bins,
+        n_components), ``n_components`` and ``is_component``; None for a
+        zero-rate electrode, which takes the first fitted electrode's rates,
+        which no spike reads. At least one is not None.
+    dtype : dtype, optional
+        Float type of the rates; the log rates' by default.
 
     Returns
     -------
-    log_rates : jax.Array, shape (n_electrodes, n_bins, n_components)
-        A zero-rate electrode takes the first fitted electrode's, which no
-        spike reads.
+    ScaledRates
     """
-    fitted = [model for model in models if model is not None]
-    n_components = len(fitted[0].is_component)
-    own = [_padded_log_rates(model, n_components) for model in fitted]
-    fitted_rates = iter(own)
-    return cast(
-        jax.Array,
-        jax.device_put(
-            np.stack(
-                [
-                    next(fitted_rates) if model is not None else own[0]
-                    for model in models
-                ]
+    (log_rates,) = stacked_electrode_terms(
+        models,
+        [
+            # Padded components get -inf log rates, whose scaled rates are zero.
+            (
+                np.pad(
+                    np.asarray(model.log_rates, dtype=dtype),
+                    ((0, 0), (0, len(model.is_component) - model.n_components)),
+                    constant_values=-np.inf,
+                ),
             )
-        ),
+            for model in models
+            if model is not None
+        ],
     )
+    return cast(ScaledRates, scaled_rates(log_rates))
 
 
 @partial(jax.jit, static_argnames=("indices_are_sorted",), donate_argnums=0)
@@ -2205,7 +2191,7 @@ def predict_clusterless_mark_glm_log_likelihood(
                     indices_are_sorted=indices_are_sorted,
                 )
             return log_likelihood
-        rates = scaled_rates(_stacked_log_rates(electrode_models))
+        rates = stacked_scaled_rates(electrode_models)
         for blocks, _ in _mark_block_passes(
             spikes,
             log_likelihood.shape[0],
@@ -2405,7 +2391,7 @@ def electrode_spike_log_intensities(
                 indices_are_sorted=True,
             )
         return np.asarray(log_intensity)
-    rates = scaled_rates(_stacked_log_rates([model]))
+    rates = stacked_scaled_rates([model])
     log_intensity = jnp.zeros((n_spikes, rates.log_scale.shape[1]))
     for blocks, _ in _mark_block_passes(spikes, n_spikes, [marks.shape[1]], block_size):
         log_intensity = _add_mark_intensities(

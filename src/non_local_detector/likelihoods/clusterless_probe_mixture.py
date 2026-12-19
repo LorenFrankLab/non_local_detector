@@ -92,9 +92,9 @@ from non_local_detector.likelihoods.clusterless_mark_glm import (
     block_log_rates,
     fit_mark_mixture,
     mixed_log_intensity,
-    scaled_rates,
     spike_rate_design,
     stacked_rate_terms,
+    stacked_scaled_rates,
 )
 from non_local_detector.likelihoods.clusterless_spikes import (
     ElectrodeSpikes,
@@ -124,6 +124,7 @@ from non_local_detector.likelihoods.common import (
     snap_off_track_positions,
     spike_block_passes,
     spike_row_ids,
+    stacked_electrode_terms,
     validate_encoding_contract,
     validate_finite,
     validate_population_lengths,
@@ -6325,17 +6326,9 @@ def _stacked_probe_mixtures(
         pad = ((0, channels[1]), (0, n_candidates - table.shape[1]))
         return (*terms, np.pad(table, pad), np.pad(mask, pad))
 
-    own = [padded(model, index) for index, model in enumerate(fitted)]
-    fitted_terms = iter(own)
-    # A zero-rate electrode takes the first fitted electrode's terms.
-    stacked = [next(fitted_terms) if model is not None else own[0] for model in models]
-    # One upload call: each call has a fixed host cost. None stays None.
     return _StackedProbeMixtures(
-        *jax.device_put(
-            tuple(
-                None if arrays[0] is None else np.stack(arrays)
-                for arrays in zip(*stacked, strict=True)
-            )
+        *stacked_electrode_terms(
+            models, [padded(model, index) for index, model in enumerate(fitted)]
         )
     )
 
@@ -6613,24 +6606,7 @@ def _add_probe_spike_terms(
             ),
         )
     if not is_local:
-        # Padded components get -inf log rates, whose scaled rates are zero.
-        rates = scaled_rates(
-            jax.device_put(
-                np.stack(
-                    [
-                        np.pad(
-                            np.asarray(model.log_rates, dtype=np.float32),
-                            (
-                                (0, 0),
-                                (0, len(model.is_component) - model.n_components),
-                            ),
-                            constant_values=-np.inf,
-                        )
-                        for model in (model or fitted[0] for model in models)
-                    ]
-                )
-            )
-        )
+        rates = stacked_scaled_rates(models, np.float32)
     for tail_df in dict.fromkeys(model.mixture.tail_df for model in fitted):
         group = [
             index
