@@ -452,11 +452,16 @@ def _stacked_gmms(
     stacked = [next(fitted_terms) if model is not None else own[0] for model in models]
     means, chols, weights, n_dims = zip(*stacked, strict=True)
     return (
+        # One upload call: each call has a fixed host cost.
         _StackedGMMs(
-            jax.device_put(np.stack(means)),
-            jax.device_put(np.stack(chols)),
-            jax.device_put(np.stack(weights)),
-            jax.device_put(np.asarray(n_dims, dtype=means[0].dtype)),
+            *jax.device_put(
+                (
+                    np.stack(means),
+                    np.stack(chols),
+                    np.stack(weights),
+                    np.asarray(n_dims, dtype=means[0].dtype),
+                )
+            )
         ),
         covariance_type,
     )

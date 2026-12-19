@@ -6317,11 +6317,14 @@ def _stacked_probe_mixtures(
     fitted_terms = iter(own)
     # A zero-rate electrode takes the first fitted electrode's terms.
     stacked = [next(fitted_terms) if model is not None else own[0] for model in models]
+    # One upload call: each call has a fixed host cost. None stays None.
     return _StackedProbeMixtures(
-        *[
-            cast(Any, None if arrays[0] is None else jax.device_put(np.stack(arrays)))
-            for arrays in zip(*stacked, strict=True)
-        ]
+        *jax.device_put(
+            tuple(
+                None if arrays[0] is None else np.stack(arrays)
+                for arrays in zip(*stacked, strict=True)
+            )
+        )
     )
 
 

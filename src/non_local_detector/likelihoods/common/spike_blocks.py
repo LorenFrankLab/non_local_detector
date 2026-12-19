@@ -200,11 +200,16 @@ def spike_blocks(
         np.repeat(electrodes, n_blocks), np.arange(n_electrodes + 1)
     )
     return (
+        # One upload call: each call has a fixed host cost.
         SpikeBlocks(
-            jax.device_put(marks),
-            jax.device_put(blocked([b for _, _, b, _ in spikes], 0)),
-            jax.device_put(rows),
-            jax.device_put(first_block.astype(np.int32)),
+            *jax.device_put(
+                (
+                    marks,
+                    blocked([b for _, _, b, _ in spikes], 0),
+                    rows,
+                    first_block.astype(np.int32),
+                )
+            )
         ),
         tuple(blocked(list(arrays), 0) for arrays in per_spike),
     )
