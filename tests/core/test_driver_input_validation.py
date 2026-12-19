@@ -27,7 +27,7 @@ from non_local_detector.core import (
 )
 from non_local_detector.exceptions import ValidationError
 from tests._transition_statistics import filter_and_smooth, filter_and_smooth_covariate
-from tests.conftest import FLOAT32_ROUNDING, precision_mode
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, precision_mode
 
 N_TIME, N_STATES = 6, 2
 STATE_IND = np.array([0, 0, 1])
@@ -832,16 +832,19 @@ def _random_filter_and_smooth(covariate):
 def test_public_smoothers_need_no_next_rows_for_the_whole_recording(covariate, n_time):
     """The rows after the recording's last row are unread: the prediction
     omitted (and ``initial``, as always here), the posterior is the one
-    given the filter's prediction, bit for bit."""
+    given the filter's prediction, to float32 rounding (bit for bit on a
+    CPU; on a GPU two runs of the same float32 smoother can differ by an
+    ulp)."""
     run, smooth = _random_filter_and_smooth(covariate)
     assert not np.array_equal(run.predicted_next, run.predicted[-1])
-    np.testing.assert_array_equal(
+    np.testing.assert_allclose(
         smooth(predicted_probs=run.predicted, n_time=n_time),
         smooth(
             predicted_probs=run.predicted,
             predicted_probs_next=run.predicted_next,
             n_time=n_time,
         ),
+        **FLOAT32_RELATIVE,
     )
 
 
