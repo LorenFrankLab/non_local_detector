@@ -2865,8 +2865,7 @@ def _scatter_splits(block: int, c_loc: int) -> int:
     fewer. ``block`` is a power of two, so every chunk has as many spikes.
     The shapes are static: this adds no compile key.
     """
-    splits = min(_SCATTER_SPLITS, max(block // c_loc, 1))
-    return 1 << (splits.bit_length() - 1)
+    return power_of_two_below(min(_SCATTER_SPLITS, block // c_loc))
 
 
 def _support_block_moments(
