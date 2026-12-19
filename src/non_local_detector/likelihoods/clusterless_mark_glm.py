@@ -1053,11 +1053,9 @@ def fit_clusterless_mark_glm_encoding_model(
         Convergence tolerance of the mark mixture's variational bound per
         weighted spike, in nats, by default 1e-4.
     mark_random_state : int, optional
-        Seed of the mark subsample and k-means initialization, by default 0.
-        The initial clusters come from a single-threaded k-means, so they do
-        not depend on the machine's core count; where ties decide its
-        assignments they can differ from those of earlier versions, which ran
-        it with one thread per core.
+        Seed of the mark subsample and k-means initialization, by default 0;
+        the initial k-means runs single-threaded, so it does not depend on the
+        machine's core count.
     emission_knot_spacing : float, optional
         Requested spacing of the rate-map spline knots in position units, by
         default ``sqrt(12.5) * 2`` (about 7.07), as in the sorted-spikes GLM.
