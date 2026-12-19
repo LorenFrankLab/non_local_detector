@@ -208,9 +208,6 @@ def spike_blocks(
     n_blocks = [-(-marks.shape[0] // block_rows) for _, marks, _, _ in spikes]
     if n_padded is None:
         n_padded = padded_block_count(sum(n_blocks))
-    elif n_padded < sum(n_blocks):
-        msg = f"{sum(n_blocks)} blocks do not fit in {n_padded}"
-        raise ValueError(msg)
     starts = block_rows * np.cumsum([0, *n_blocks])
 
     def blocked(
@@ -278,26 +275,22 @@ def spike_block_passes(
     width: int | None = None,
     pad_with_last: bool,
     per_spike: Sequence[Sequence[np.ndarray]] = (),
-    pass_spikes: int | None = None,
 ) -> Iterator[tuple[SpikeBlocks, tuple[jax.Array, ...]]]:
     """Every electrode's spikes in blocks (``spike_blocks``), a pass at a time.
 
-    Spikes whose blocks fit in at most ``pass_spikes`` rows give one pass,
-    its block count padded to a power of four as ``spike_blocks`` pads it,
-    and to at least four, so calls of a few large blocks share one shape.
-    More spikes are cut, in order and at block boundaries, into passes of the
-    largest power of four of blocks within ``pass_spikes`` rows, each padded
-    to that count, so they share one compiled pass and the device holds one
-    pass's buffers however many spikes the call has. Each pass is built on the
-    host when the iterator reaches it.
+    The spikes are cut, in order and at block boundaries, into passes of the
+    largest power of four of blocks within ``PASS_SPIKES`` rows (at least
+    one block), each padded to that count, so they share one compiled pass
+    and the device holds one pass's buffers however many spikes the call
+    has. Spikes that fit in one pass are padded to a power of four as
+    ``spike_blocks`` pads them, and to at least four, so calls of a few large
+    blocks share one shape. Each pass is built on the host when the iterator
+    reaches it.
 
     Parameters
     ----------
     spikes, n_rows, n_features, block_rows, width, pad_with_last, per_spike
         As ``spike_blocks``.
-    pass_spikes : int, optional
-        The most block rows in a pass, at least one block. Default
-        ``PASS_SPIKES``.
 
     Yields
     ------
@@ -310,33 +303,30 @@ def spike_block_passes(
 
     n_spikes = [len(marks) for _, marks, _, _ in spikes]
     n_blocks = [-(-n // block_rows) for n in n_spikes]
-    # The largest power of four of blocks within pass_spikes rows, at least one.
-    most_blocks = max(
-        (PASS_SPIKES if pass_spikes is None else pass_spikes) // block_rows, 1
-    )
+    # The largest power of four of blocks within PASS_SPIKES rows, at least one.
+    most_blocks = max(PASS_SPIKES // block_rows, 1)
     pass_blocks = 1 << 2 * ((most_blocks.bit_length() - 1) // 2)
-    if sum(n_blocks) <= pass_blocks:
-        pieces = [[(index, 0, n) for index, n in enumerate(n_spikes)]]
-        n_padded = padded_block_count(max(sum(n_blocks), 4))
-    else:
-        pieces, room = [], 0
-        for index, count in enumerate(n_blocks):
-            start = 0
-            while start < count:
-                if room == 0:
-                    pieces.append([])
-                    room = pass_blocks
-                take = min(room, count - start)
-                pieces[-1].append(
-                    (
-                        index,
-                        start * block_rows,
-                        min((start + take) * block_rows, n_spikes[index]),
-                    )
+    pieces: list[list[tuple[int, int, int]]] = []
+    room = 0
+    for index, count in enumerate(n_blocks):
+        start = 0
+        while start < count:
+            if room == 0:
+                pieces.append([])
+                room = pass_blocks
+            take = min(room, count - start)
+            pieces[-1].append(
+                (
+                    index,
+                    start * block_rows,
+                    min((start + take) * block_rows, n_spikes[index]),
                 )
-                start += take
-                room -= take
-        n_padded = pass_blocks
+            )
+            start += take
+            room -= take
+    n_padded = (
+        pass_blocks if len(pieces) > 1 else padded_block_count(max(sum(n_blocks), 4))
+    )
 
     def spikes_of(
         index: int, start: int, stop: int
