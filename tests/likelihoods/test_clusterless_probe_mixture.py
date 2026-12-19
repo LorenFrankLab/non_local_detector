@@ -4672,11 +4672,11 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     electrode's own are not scored, so the fit is the one with each
     electrode's own block count, exactly. With the statistics on the
     device, the electrodes of a batch go in one pass of their filled blocks
-    rounded up to a power of two, so the calls compile once per batch and
-    pass size: here twice, as one
-    inner-validation run has no training spikes of the second electrode
-    and fits the first only, in a pass of 8 blocks. The fit is the one with
-    each electrode in a pass of its own, exactly."""
+    rounded up to a power of two, so the calls compile once per batch shape
+    and pass size: here twice, as one inner-validation run has no training
+    spikes of the second electrode and fits the first only, in a batch of
+    one electrode and a pass of 8 blocks. The fit is the one with each
+    electrode in a pass of its own, exactly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
@@ -4826,6 +4826,8 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
     monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 4)
+    # No padding to share a larger pass's compiled call.
+    monkeypatch.setattr(cpm, "_E_STEP_PADDING_BYTES", 0)
     monkeypatch.setattr(
         cpm, "_default_device_is_accelerator", lambda: device_statistics
     )
@@ -4859,6 +4861,45 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
     assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
 
 
+def test_a_batchs_small_pass_shares_its_large_passs_compiled_call(monkeypatch, em_runs):
+    """With blocks of 64 spikes and at most 4 blocks shared, the first
+    electrode's training spikes (more than 4 blocks) take a pass of their
+    own beside the 250-spike electrode's. The small pass's blocks past its
+    own take little memory, so in the runs that fit both electrodes it is
+    padded to the large pass's size and shares its compiled call. Without
+    that padding (``_E_STEP_PADDING_BYTES`` of 0) the passes keep their own
+    sizes and compile more; the fit is the same, exactly."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 4)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+
+    def fit():
+        em_runs.clear()
+        cpm._pass_e_step.clear_cache()
+        fitted = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
+        sizes = {
+            (p.counts.marks.shape[0], int(p.spikes.n_filled) <= 4)
+            for em_run in em_runs
+            if len(em_run.fitted_indices) == 2
+            for b in em_run._passes
+            for p in b
+        }
+        return fitted, sizes, cpm._pass_e_step._cache_size()
+
+    shared, shared_sizes, shared_compiles = fit()
+    monkeypatch.setattr(cpm, "_E_STEP_PADDING_BYTES", 0)
+    own, own_sizes, own_compiles = fit()
+    # Both electrodes' passes, the small one's (at most 4 blocks) included,
+    # of one size: the large one's.
+    assert len({size for size, _ in shared_sizes}) == 1
+    assert (4, True) in own_sizes
+    assert {size for size, _ in own_sizes} > {size for size, _ in shared_sizes}
+    assert shared_compiles < own_compiles
+    _assert_same_fit(shared, own)
+
+
 def test_passes_pack_small_electrodes_together_in_their_own_blocks():
     """Electrodes of 1, 128 and 1 blocks with passes of at most 128: the
     large one fills a pass, and the two small ones share one of 2 blocks,
@@ -4875,6 +4916,30 @@ def test_passes_pack_small_electrodes_together_in_their_own_blocks():
         ((3,), 128),
     ]
     assert _pack_passes([16, 16], 128) == [((0, 1), 32)]
+
+
+def test_passes_share_a_larger_passs_size_only_for_little_padding():
+    """A pass takes the largest of its signature's pass sizes whose blocks
+    past its own fit in ``_E_STEP_PADDING_BYTES``. At 384 channels and 64
+    components (a 4,096-spike block's float64 marks and responsibilities,
+    14.7 MB), passes of 2 or 64 blocks keep their own size beside one of
+    128; at 32 channels, 16 blocks of 4,096 spikes take a pass of 32 and 64
+    a pass of 128, not of 256."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _E_STEP_PADDING_BYTES,
+        _shared_block_count,
+    )
+
+    wide = 4096 * 8 * (384 + 64)
+    assert _shared_block_count(2, (2, 128), wide) == 2
+    assert _shared_block_count(64, (64, 128), wide) == 64
+    assert _shared_block_count(128, (64, 128), wide) == 128
+    narrow = 4096 * 8 * (32 + 64)
+    assert _shared_block_count(16, (16, 32, 128, 256), narrow) == 32
+    assert _shared_block_count(64, (16, 32, 64, 128, 256), narrow) == 128
+    # The cap itself is allowed; one byte past it is not.
+    assert _shared_block_count(1, (1, 2), _E_STEP_PADDING_BYTES) == 2
+    assert _shared_block_count(1, (1, 2), _E_STEP_PADDING_BYTES + 1) == 1
 
 
 class TestNestedLimitAndJointEM:
