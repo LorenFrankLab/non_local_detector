@@ -1352,6 +1352,76 @@ def fit_clusterless_gmm_encoding_model(
 # ---------------------------------------------------------------------
 
 
+def _validate_decoding_electrodes(
+    spike_times: Sequence[np.ndarray | jax.Array],
+    spike_waveform_features: Sequence[np.ndarray | jax.Array],
+    *,
+    occupancy_model: GaussianMixtureModel,
+    gpi_models: Sequence[GaussianMixtureModel | None],
+    joint_models: Sequence[GaussianMixtureModel | None],
+    mean_rates: np.ndarray,
+    mark_reference: Sequence[MarkReference | None],
+    mark_dimensions: Sequence[int] | None,
+) -> None:
+    """Check every electrode's decoding spikes against the fit, before any row.
+
+    The per-electrode collections must have one entry per electrode, and
+    each electrode's marks must pair with its spike times and have its
+    encoding mark features, whether or not it spikes in the requested rows.
+
+    Parameters
+    ----------
+    spike_times, spike_waveform_features, mean_rates, mark_reference
+        As ``predict_clusterless_gmm_log_likelihood``.
+    occupancy_model, gpi_models, joint_models
+        As ``predict_clusterless_gmm_log_likelihood``.
+    mark_dimensions : sequence of int or None
+        Each electrode's encoding mark features. None, for a direct local
+        call: each fitted joint GMM's features past the occupancy GMM's
+        position features; a zero-rate electrode's marks are then not
+        checked.
+
+    Raises
+    ------
+    ValidationError
+        If the collections' lengths differ, or an electrode's marks do not
+        pair with its spike times or have other features than its encoding
+        marks.
+    """
+    validate_population_lengths(
+        "electrode",
+        spike_times=spike_times,
+        spike_waveform_features=spike_waveform_features,
+        gpi_models=gpi_models,
+        joint_models=joint_models,
+        mean_rates=mean_rates,
+        mark_dimensions=mark_dimensions,
+        mark_reference=mark_reference,
+    )
+    if mark_dimensions is None:
+        n_position_dims = _gmm_parameters(occupancy_model)[0].shape[1]
+        widths: Sequence[int | None] = [
+            None
+            if model is None
+            else _gmm_parameters(model)[0].shape[1] - n_position_dims
+            for model in joint_models
+        ]
+    else:
+        widths = mark_dimensions
+    for electrode, (times, features, width) in enumerate(
+        zip(spike_times, spike_waveform_features, widths, strict=True)
+    ):
+        validate_spike_feature_pair(times, features, electrode)
+        if width is not None and np.shape(features)[1] != width:
+            msg = f"waveform feature dimension changed for electrode {electrode}"
+            raise ValidationError(
+                msg,
+                expected=f"{width} features per spike",
+                got=f"{np.shape(features)[1]} features",
+                hint="Use the same waveform feature representation at fit and predict.",
+            )
+
+
 @requires_time_edges
 def predict_clusterless_gmm_log_likelihood(
     position_time: ArrayLike | None,
@@ -1505,34 +1575,12 @@ def predict_clusterless_gmm_log_likelihood(
     rows = prepare_decode_rows(time_edges, row_slice, _time_grid, _spike_time_order)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
-    validate_population_lengths(
-        "electrode",
-        spike_times=spike_times,
-        spike_waveform_features=spike_waveform_features,
-        gpi_models=gpi_models,
-        joint_models=joint_models,
-        mean_rates=mean_rates,
-        mark_dimensions=mark_dimensions,
-        mark_reference=mark_reference,
-    )
-
-    for electrode, (elect_times, elect_feats, expected_mark_dims) in enumerate(
-        zip(spike_times, spike_waveform_features, mark_dimensions, strict=True)
-    ):
-        validate_spike_feature_pair(elect_times, elect_feats, electrode)
-        if np.shape(elect_feats)[1] != expected_mark_dims:
-            msg = f"waveform feature dimension changed for electrode {electrode}"
-            raise ValidationError(
-                msg,
-                expected=f"{expected_mark_dims} features per spike",
-                got=f"{np.shape(elect_feats)[1]} features",
-                hint="Use the same waveform feature representation at fit and predict.",
-            )
 
     # The position arrays are read only by compute_local_log_likelihood, which
     # keeps them on the host. Converting them to device arrays here would copy
     # the FULL-recording position on every call -- once per chunk under chunked
-    # prediction -- for a non-local likelihood that never reads it.
+    # prediction -- for a non-local likelihood that never reads it. It checks
+    # the electrodes itself.
     if is_local:
         position_time, position = require_position(
             position_time, position, "local clusterless GMM likelihood"
@@ -1550,6 +1598,7 @@ def predict_clusterless_gmm_log_likelihood(
             mean_rates=mean_rates,
             log_occupancy_threshold=log_occupancy_threshold,
             mark_reference=mark_reference,
+            mark_dimensions=mark_dimensions,
             disable_progress_bar=disable_progress_bar,
             row_slice=row_slice,
             _spike_time_order=rows.spike_time_order,
@@ -1567,6 +1616,16 @@ def predict_clusterless_gmm_log_likelihood(
             )[:, None]
         )
 
+    _validate_decoding_electrodes(
+        spike_times,
+        spike_waveform_features,
+        occupancy_model=occupancy_model,
+        gpi_models=gpi_models,
+        joint_models=joint_models,
+        mean_rates=mean_rates,
+        mark_reference=mark_reference,
+        mark_dimensions=mark_dimensions,
+    )
     n_bins = interior_place_bin_centers.shape[0]
     if log_occupancy_threshold is not None:
         log_occupancy = _place_log_occupancy(
@@ -1730,6 +1789,7 @@ def compute_local_log_likelihood(
     disable_progress_bar: bool = False,
     row_slice: slice | None = None,
     mark_reference: list[MarkReference | None],
+    mark_dimensions: Sequence[int] | None = None,
     _spike_time_order: SpikeTimeOrder | None = None,
     _time_grid: _DecodeTimeGrid | None = None,
 ) -> jax.Array:
@@ -1775,6 +1835,10 @@ def compute_local_log_likelihood(
     mark_reference : list of MarkReference or None
         Reference mark density per electrode for the background intensity (see
         ``predict_clusterless_gmm_log_likelihood``).
+    mark_dimensions : sequence of int, optional
+        Each electrode's encoding mark features, the encoding model's
+        ``mark_dimensions``. By default each fitted joint GMM's mark
+        features; a zero-rate electrode's marks are then not checked.
     _spike_time_order : SpikeTimeOrder | None, optional
         Internal ordering preparation that a detector prediction shares across
         observation states and chunks. Direct callers omit it; the spike-time
@@ -1796,14 +1860,15 @@ def compute_local_log_likelihood(
     position_time = np.asarray(position_time)
     position = np.asarray(position)
     position = position if position.ndim > 1 else position[:, None]
-    validate_population_lengths(
-        "electrode",
-        spike_times=spike_times,
-        spike_waveform_features=spike_waveform_features,
+    _validate_decoding_electrodes(
+        spike_times,
+        spike_waveform_features,
+        occupancy_model=occupancy_model,
         gpi_models=gpi_models,
         joint_models=joint_models,
         mean_rates=mean_rates,
         mark_reference=mark_reference,
+        mark_dimensions=mark_dimensions,
     )
     # Stacked once; without a fitted electrode no spike reaches add_fitted.
     fitted_joint = (
@@ -1870,14 +1935,8 @@ def compute_local_log_likelihood(
                 for electrode, marks, log_background, rows in spikes
             ],
             n_rows,
-            # Each fitted electrode's encoding mark features, which its
-            # decoding marks must have.
-            [
-                0
-                if model is None
-                else _gmm_parameters(model)[0].shape[1] - interp_pos.shape[1]
-                for model in joint_models
-            ],
+            # Checked against the fit above.
+            [np.shape(features)[1] for features in spike_waveform_features],
             LOCAL_SPIKE_BLOCK,
             # The stacked joint GMMs' mark features, past the position's.
             width=joint.means.shape[-1] - interp_pos.shape[1],
