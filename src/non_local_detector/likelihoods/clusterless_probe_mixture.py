@@ -3040,6 +3040,25 @@ class _BatchStatistics(NamedTuple):
     scatter: jax.Array
 
 
+def _zero_batch_statistics(
+    log_rates: jax.Array, parameters: _BatchParameters
+) -> _BatchStatistics:
+    """Return a batch's zero statistics, before its first pass (call inside ``_float64_context()``).
+
+    ``log_rates`` are ``_batch_log_rates``'s, ``parameters`` the batch's
+    mixtures.
+    """
+    n_electrodes, n_cells, n_components = log_rates.shape
+    n_channels = parameters.noise_variance.shape[1]
+    width = parameters.support_indices.shape[2]
+    return _BatchStatistics(
+        cell_counts=jnp.zeros((n_electrodes, n_cells, n_components), jnp.float64),
+        mass=jnp.zeros((n_electrodes, n_components), jnp.float64),
+        first=jnp.zeros((n_electrodes, n_components, n_channels), jnp.float64),
+        scatter=jnp.zeros((n_electrodes, n_components, width, width), jnp.float64),
+    )
+
+
 @partial(jax.jit, static_argnames=("all_full_support",))
 def _device_m_step_batch(
     statistics: _BatchStatistics,
@@ -5495,106 +5514,17 @@ class _EMRun:
     def _e_step(self) -> None:
         """Start the exact split-position E-step: M-step statistics and penalized LL.
 
-        With the M-step's statistics on the device, one queued device call
-        per pass (``_pass_e_step``), which returns the statistics instead of
-        the responsibilities. Otherwise one call per electrode, whose
-        responsibilities are read back, and its statistics computed, before
-        the next electrode's call, so the device holds one electrode's at a
-        time. ``_penalized_log_likelihood`` reads back the log likelihoods.
+        With the M-step's statistics on the device ``_device_e_step``,
+        otherwise ``_host_e_step``. ``_penalized_log_likelihood`` reads back
+        the log likelihoods.
         """
         mixtures = self._on_device()
-        # Per call, its per-block log likelihoods and unscorable count, its
-        # layout and its electrodes.
-        log_likelihoods: list[tuple[Any, _BatchLayout, tuple[int, ...]]] = []
-        statistics: list[Any] = []
         with _float64_context():
-            if self._device_statistics:
-                for batch, batch_parameters, full_rank, passes in zip(
-                    self.batches,
-                    mixtures.parameters,
-                    mixtures.full_rank_scoring,
-                    self._passes,
-                    strict=True,
-                ):
-                    log_rates = _batch_log_rates(self.cell_rates, batch.columns)
-                    n_electrodes, n_cells, n_components = log_rates.shape
-                    channels = batch_parameters.noise_variance.shape[1]
-                    width = batch_parameters.support_indices.shape[2]
-                    sums = _BatchStatistics(
-                        cell_counts=jnp.zeros(
-                            (n_electrodes, n_cells, n_components), jnp.float64
-                        ),
-                        mass=jnp.zeros((n_electrodes, n_components), jnp.float64),
-                        first=jnp.zeros(
-                            (n_electrodes, n_components, channels), jnp.float64
-                        ),
-                        scatter=jnp.zeros(
-                            (n_electrodes, n_components, width, width), jnp.float64
-                        ),
-                    )
-                    for e_step_pass in passes:
-                        # A pass whose electrodes do not all take the
-                        # full-rank densities takes the Woodbury ones, which
-                        # are the same densities in another rounding.
-                        log_likelihood, n_unscorable, sums = _pass_e_step(
-                            e_step_pass.spikes,
-                            e_step_pass.counts,
-                            batch_parameters,
-                            log_rates,
-                            sums,
-                            all_full_support=batch.all_full_support,
-                            full_rank=all(
-                                full_rank[position]
-                                for position in e_step_pass.positions
-                            ),
-                            tail_df=batch.tail_df,
-                        )
-                        log_likelihoods.append(
-                            (
-                                (log_likelihood, n_unscorable),
-                                e_step_pass.layout,
-                                batch.fit_indices,
-                            )
-                        )
-                    # The responsibilities never leave the device.
-                    statistics.append(sums)
-            else:
-                statistics = [None] * len(self.fitted_indices)
-                for batch, batch_parameters, full_rank in zip(
-                    self.batches,
-                    mixtures.parameters,
-                    mixtures.full_rank_scoring,
-                    strict=True,
-                ):
-                    electrode_parameters, electrode_log_rates = _electrode_inputs(
-                        batch_parameters, self.cell_rates, batch.columns
-                    )
-                    for fit_idx, *inputs, electrode_full_rank in zip(
-                        batch.fit_indices,
-                        electrode_parameters,
-                        electrode_log_rates,
-                        full_rank,
-                        strict=True,
-                    ):
-                        output = self._host_responsibilities(
-                            fit_idx,
-                            _electrode_e_step(
-                                self._spikes[fit_idx],
-                                *inputs,
-                                all_full_support=batch.all_full_support,
-                                full_rank=electrode_full_rank,
-                                tail_df=batch.tail_df,
-                            ),
-                        )
-                        # Kept as float32 on the host: every use promotes
-                        # them exactly to float64, and converting first
-                        # would double the transfer.
-                        statistics[fit_idx] = self._electrode_statistics(
-                            self.events[fit_idx], (output[2], output[3])
-                        )
-                        log_likelihoods.append(
-                            (output[:2], self._layouts[fit_idx], (fit_idx,))
-                        )
+            log_likelihoods, statistics = (
+                self._device_e_step(mixtures)
+                if self._device_statistics
+                else self._host_e_step(mixtures)
+            )
             expected = _expected_count(self.cell_rates, self._cell_exposure)
         self._e_step_statistics = statistics
         self._e_step_result = (
@@ -5602,6 +5532,101 @@ class _EMRun:
             expected,
             self.prepared.coefficient_penalty(self.coefficients),
         )
+
+    def _device_e_step(
+        self, mixtures: _DeviceMixtures
+    ) -> tuple[list[tuple[Any, _BatchLayout, tuple[int, ...]]], list[Any]]:
+        """One queued device call per pass (``_pass_e_step``), which returns the statistics.
+
+        Call inside ``_float64_context()``. Returns, per call, its per-block
+        log likelihoods and unscorable count, its layout and its
+        electrodes; and each batch's ``_BatchStatistics``. The
+        responsibilities never leave the device.
+        """
+        log_likelihoods: list[tuple[Any, _BatchLayout, tuple[int, ...]]] = []
+        statistics: list[Any] = []
+        for batch, batch_parameters, full_rank, passes in zip(
+            self.batches,
+            mixtures.parameters,
+            mixtures.full_rank_scoring,
+            self._passes,
+            strict=True,
+        ):
+            log_rates = _batch_log_rates(self.cell_rates, batch.columns)
+            sums = _zero_batch_statistics(log_rates, batch_parameters)
+            for e_step_pass in passes:
+                # A pass whose electrodes do not all take the full-rank
+                # densities takes the Woodbury ones, which are the same
+                # densities in another rounding.
+                log_likelihood, n_unscorable, sums = _pass_e_step(
+                    e_step_pass.spikes,
+                    e_step_pass.counts,
+                    batch_parameters,
+                    log_rates,
+                    sums,
+                    all_full_support=batch.all_full_support,
+                    full_rank=all(
+                        full_rank[position] for position in e_step_pass.positions
+                    ),
+                    tail_df=batch.tail_df,
+                )
+                log_likelihoods.append(
+                    (
+                        (log_likelihood, n_unscorable),
+                        e_step_pass.layout,
+                        batch.fit_indices,
+                    )
+                )
+            statistics.append(sums)
+        return log_likelihoods, statistics
+
+    def _host_e_step(
+        self, mixtures: _DeviceMixtures
+    ) -> tuple[list[tuple[Any, _BatchLayout, tuple[int, ...]]], list[Any]]:
+        """One call per electrode (``_electrode_e_step``), its statistics taken on the host.
+
+        Call inside ``_float64_context()``. Each electrode's
+        responsibilities are read back, and its statistics computed, before
+        the next electrode's call, so the device holds one electrode's at a
+        time. Returns as ``_device_e_step``, with each electrode's
+        ``_ElectrodeStatistics``.
+        """
+        log_likelihoods: list[tuple[Any, _BatchLayout, tuple[int, ...]]] = []
+        statistics: list[Any] = [None] * len(self.fitted_indices)
+        for batch, batch_parameters, full_rank in zip(
+            self.batches,
+            mixtures.parameters,
+            mixtures.full_rank_scoring,
+            strict=True,
+        ):
+            electrode_parameters, electrode_log_rates = _electrode_inputs(
+                batch_parameters, self.cell_rates, batch.columns
+            )
+            for fit_idx, *inputs, electrode_full_rank in zip(
+                batch.fit_indices,
+                electrode_parameters,
+                electrode_log_rates,
+                full_rank,
+                strict=True,
+            ):
+                output = self._host_responsibilities(
+                    fit_idx,
+                    _electrode_e_step(
+                        self._spikes[fit_idx],
+                        *inputs,
+                        all_full_support=batch.all_full_support,
+                        full_rank=electrode_full_rank,
+                        tail_df=batch.tail_df,
+                    ),
+                )
+                # Kept as float32 on the host: every use promotes them
+                # exactly to float64, and converting first would double the
+                # transfer.
+                statistics[fit_idx] = self._electrode_statistics(
+                    self.events[fit_idx], (output[2], output[3])
+                )
+                log_likelihoods.append((output[:2], self._layouts[fit_idx], (fit_idx,)))
+        return log_likelihoods, statistics
 
     def _host_responsibilities(
         self, fit_idx: int, output: tuple[jax.Array, ...]
