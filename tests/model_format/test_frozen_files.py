@@ -19,6 +19,7 @@ import non_local_detector as nld
 from non_local_detector.model_format import read_model_summary
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
 from tests.compat_data.generate_saved_model_files import decode, recording
+from tests.conftest import FLOAT32_ROUNDING
 from tests.models.test_stored_artifact_compatibility import COMPAT_DATA
 
 FILES = {
@@ -51,8 +52,7 @@ def test_a_frozen_file_loads_and_decodes_as_when_saved(version, name, inputs):
     position, spikes = recording(inputs, clusterless)
     with np.load(COMPAT_DATA / version / "predict_reference.npz") as reference:
         expected = reference[name]
-    # The golden-regression tolerances (test_golden_regression): float32
-    # posteriors decoded on another platform differ in the last bits.
+    # Float32 posteriors decoded on another platform differ in the last bits.
     np.testing.assert_allclose(
-        decode(model, inputs, position, spikes), expected, rtol=1e-6, atol=2e-6
+        decode(model, inputs, position, spikes), expected, **FLOAT32_ROUNDING
     )
