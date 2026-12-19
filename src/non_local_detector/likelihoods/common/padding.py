@@ -106,14 +106,13 @@ def power_of_two_below(n: int) -> int:
     return 1 << (max(n, 1).bit_length() - 1)
 
 
-def padded_spike_count(n_spikes: int, block_size: int, *, fine: bool = False) -> int:
+def padded_spike_count(n_spikes: int, block_size: int) -> int:
     """Return the padded decoding spike count per electrode kernel call.
 
-    Up to one block: powers of two (at least 16), or with ``fine`` four sizes
-    per octave (at most 25% padding) for kernels whose per-spike cost is
-    high. Above one block: whole blocks, their count padded to four sizes
-    per octave, so a large request grows by at most a quarter plus one
-    block. Chunks with varying spike counts then reuse few compiled kernels.
+    Up to one block: powers of two (at least 16). Above one block: whole
+    blocks, their count padded to four sizes per octave, so a large request
+    grows by at most a quarter plus one block. Chunks with varying spike
+    counts then reuse few compiled kernels.
 
     Parameters
     ----------
@@ -121,20 +120,13 @@ def padded_spike_count(n_spikes: int, block_size: int, *, fine: bool = False) ->
         Number of decoding spikes.
     block_size : int
         Largest spikes per block.
-    fine : bool, optional
-        Pad to four sizes per octave below one block, by default False.
 
     Returns
     -------
     n_padded : int
     """
     if n_spikes <= block_size:
-        size = (
-            padded_sample_count(n_spikes)
-            if fine
-            else 1 << max(n_spikes - 1, 15).bit_length()
-        )
-        return min(block_size, size)
+        return min(block_size, 1 << max(n_spikes - 1, 15).bit_length())
     return block_size * _quarter_octave(-(-n_spikes // block_size))
 
 

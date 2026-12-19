@@ -2,12 +2,12 @@
 
 import hashlib
 from collections.abc import Sequence, Sized
-from typing import Any
+from typing import Any, Literal, overload
 
 import jax
 import jax.numpy as jnp
 import numpy as np
-from numpy.typing import ArrayLike
+from numpy.typing import ArrayLike, DTypeLike
 
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
@@ -98,7 +98,21 @@ def validate_bandwidth(std: Any, n_dims: int, name: str) -> jax.Array:
     return jnp.asarray(values)
 
 
-def validate_positive_int(name: str, value: Any, *, allow_none: bool = False) -> None:
+@overload
+def validate_positive_int(
+    name: str, value: Any, *, allow_none: Literal[False] = False
+) -> int: ...
+
+
+@overload
+def validate_positive_int(
+    name: str, value: Any, *, allow_none: Literal[True]
+) -> int | None: ...
+
+
+def validate_positive_int(
+    name: str, value: Any, *, allow_none: bool = False
+) -> int | None:
     """Reject a setting that is not a positive integer (or None, if allowed).
 
     Parameters
@@ -110,13 +124,19 @@ def validate_positive_int(name: str, value: Any, *, allow_none: bool = False) ->
     allow_none : bool, optional
         Whether None is accepted, by default False.
 
+    Returns
+    -------
+    value : int or None
+        ``value`` as a Python ``int`` (NumPy integers lack some of its
+        methods), or None.
+
     Raises
     ------
     ValidationError
         If ``value`` is a bool, not an integer, or below 1.
     """
     if allow_none and value is None:
-        return
+        return None
     if (
         isinstance(value, (bool, np.bool_))
         or not isinstance(value, (int, np.integer))
@@ -125,6 +145,7 @@ def validate_positive_int(name: str, value: Any, *, allow_none: bool = False) ->
         expected = "None or a positive integer" if allow_none else "a positive integer"
         msg = f"{name} must be {expected}"
         raise ValidationError(msg, expected=expected, got=repr(value))
+    return int(value)
 
 
 def validate_nonnegative_int(name: str, value: Any) -> int:
@@ -253,9 +274,27 @@ def host_floating(x: ArrayLike) -> np.ndarray:
         If ``x`` is a NumPy masked array (see ``as_array``).
     """
     x = np.asarray(as_array(x))
-    is_integer = np.issubdtype(x.dtype, np.integer) or x.dtype == np.bool_
-    dtype = np.float64 if is_integer else x.dtype
-    return x.astype(jax.dtypes.canonicalize_dtype(dtype), copy=False)
+    return x.astype(jax.dtypes.canonicalize_dtype(floating_dtype(x.dtype)), copy=False)
+
+
+def floating_dtype(dtype: DTypeLike) -> np.dtype:
+    """Return ``dtype`` as ``host_floating`` converts it, before canonicalizing.
+
+    Integers and booleans become float64; floating dtypes are kept.
+
+    Parameters
+    ----------
+    dtype : dtype
+        An array's dtype.
+
+    Returns
+    -------
+    dtype : np.dtype
+    """
+    dtype = np.dtype(dtype)
+    if np.issubdtype(dtype, np.integer) or dtype == np.bool_:
+        return np.dtype(np.float64)
+    return dtype
 
 
 def as_arrays(arrays: Sequence[ArrayLike]) -> list[np.ndarray | jax.Array]:

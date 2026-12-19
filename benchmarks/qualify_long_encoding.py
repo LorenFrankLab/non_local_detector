@@ -25,7 +25,6 @@ from non_local_detector.likelihoods.clusterless_kde import (
     _encoding_tiles,
     _local_sizes,
     _nonlocal_sizes,
-    _spike_blocks,
 )
 from non_local_detector.likelihoods.common import (
     LOG_EPS,
@@ -33,6 +32,7 @@ from non_local_detector.likelihoods.common import (
     SpikeTimeOrder,
     kde_log_density,
     log_kde,
+    spike_blocks,
 )
 from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
@@ -164,7 +164,7 @@ def local_log_intensity(
     block_rows, group_blocks, group_tiles = _local_sizes(
         [n_spikes], [int(n_tiles[0])], DENSITY_ROWS, int(n_tiles[0])
     )
-    blocks, (block_positions, block_log_occupancy) = _spike_blocks(
+    blocks, (block_positions, block_log_occupancy) = spike_blocks(
         [(0, marks, np.asarray(log_background), np.arange(n_spikes))],
         n_spikes,
         [marks.shape[1]],
@@ -228,7 +228,7 @@ def nonlocal_log_intensity(
         int(n_tiles[0]),
         ENCODING_TILE if tiled else None,
     )
-    blocks, _ = _spike_blocks(
+    blocks, _ = spike_blocks(
         [(0, marks, np.asarray(log_background), np.arange(n_spikes))],
         n_spikes,
         [marks.shape[1]],
