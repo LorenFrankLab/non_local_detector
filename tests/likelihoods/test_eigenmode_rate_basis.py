@@ -467,7 +467,7 @@ def test_mark_glm_local_spike_terms_take_each_spike_rates_from_the_stencil(u_are
             encoding, 0, spike_marks, background, positions
         ),
         np.logaddexp(logsumexp(log_density + log_rates, axis=1), background),
-        rtol=1e-5,
+        **FLOAT32_ROUNDING,
     )
 
 
