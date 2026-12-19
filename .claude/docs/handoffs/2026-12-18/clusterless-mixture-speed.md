@@ -71,7 +71,89 @@ All are measured with `jax_log_compiles`; the "Compiling jit(f) with global shap
 | 2. Predict: one batched pass over all electrodes (GMM, mark GLM, probe) | `perf/mixture-batched-electrode-pass` | 3 | **PR #360, CI green, not merged.** First likelihood: GMM 22.7 → 11.0 s, mark GLM 21.2 → 9.9 s, probe 31.3 → 18.1 s (KDE 23.7 s). Warm: probe 8.1 → 5.1 s; GMM 0.7 → 0.95 s and mark GLM 1.6 → 1.8 s slower, because the pass loops to a device-side block count (a host-synced while loop; the KDE has the same; a static bound would compute up to 4× padding). float64 bitwise for GMM/mark GLM; float32 ≤ 2.6e-7 relative. Found: GPU likelihoods vary run to run on main (GEMM autotuning on a shared GPU; 96.8% bitwise); `--xla_gpu_autotune_level=0` makes them reproducible. Outputs: `/cumulus/edeno/nld-review-2026-12-18/mixbatched/` |
 | 3. GMM fit: shared EM kernels | `perf/gmm-fit-shared-kernels` | 6 | **PR #359, CI green, not merged.** Encoding fit 26.6–26.9 → 14.4–14.7 s; compile 18.5 → 7.3 s (102 → 32 programs). CPU bit-identical to main; GPU same EM iterations, covariances within 1.0e-4 of scale; held-out LL and position error unchanged. Remaining ~7 s not compile: KMeans 2.2 s, linearization 2–3 s, EM 1.5 s. Follow-ups not done: feature-dimension padding (~1.7 s), initial estimate inside the EM program (~1.2 s), KMeans overlapped with EM (~1.5 s). Found: main's float32 GPU GMM fit is not deterministic between identical runs (one EM iteration on one electrode, 2.5 nats) |
 
-PR numbers, final timings and numerical comparisons get added here when each agent finishes.
+### Status at 2026-12-19 05:30
+- **#359 merged** (merge b0303e3b, head aede57e8). It also added `common/padding.shared_sample_count`, `common/validation.host_floating` and `validate_nonnegative_int`, and masked-array rejection in `as_array`.
+- **#360**, head 76343580, CI green, **not merged.**
+  - **Review fixes** (496c5000 → e837113d):
+    - A wider electrode with no encoding spikes corrupted GMM likelihoods. Reproduced: 9.37 nats untiled vs tiled, or a ValueError. Now fixed.
+    - NumPy-integer block sizes and an empty KDE batch no longer fail.
+    - Rate chunks are trimmed.
+    - Passes are bounded: `spike_block_passes` caps each pass at `PASS_SPIKES = 2**18` spikes and pads every pass to one power-of-four block count. At 1.08M spikes the device peak is back to main's, except probe non-local at 0.163 GB vs 0.146.
+  - **/simplify** (→ 76343580):
+    - `shared_block_rows(..., block_cost=)` adds a fixed cost per block: 4096 on an accelerator, 256 on the CPU, 0 for the KDE. This fixed a 64-tetrode warm regression.
+    - The probe mixture's local rates are now formed inside the pass.
+    - The fix for a KDE int64 mark wrap is also on main.
+  - **64 tetrodes, about 440 spikes each, warm non-local median ms (main → 76343580):**
+
+    | model | A100 | CPU |
+    |---|---|---|
+    | GMM | 84–226 → 47–60 | 765–908 → 588–1535 |
+    | mark GLM | 78–129 → 47–55 | 34–44 → 71–79 |
+    | probe | 103–164 → 36–41 | 40–49 → 58–75 |
+
+  - **Open, Eric to decide:**
+    - On the CPU with many small electrodes, mark GLM and the probe mixture are about 1.7× main (concurrency across electrodes is lost).
+    - Small row chunks on the CPU re-stack parameters on every call.
+    - The KDE has no bounded passes yet.
+- **#361**, head 4e3c05ca, **not merged.**
+  - **Padding policy: the cap is kept.** 8b34c530 gave the mark GLM #359's policy (pad to the largest fit) and was reverted after measurement (3eaeecbd, 4e3c05ca). With the cap, every fit pads to 20,480 rows and one compile is shared across folds and processes; the new policy compiled more.
+    - Mark GLM first fit, cap vs the new policy: 28.2 vs 33.7 s (tetrodes, 5 folds), 23.1 vs 34.8 s (4 sessions in one process).
+    - The GMM keeps #359's rule. A shared GMM cap of about 40,960 rows was not tried.
+  - **Test fixture** `rate_maps_solved_to_optimum` (`tests/likelihoods/conftest.py`) replaces the earlier tolerance of 0. It sets `GLM_GRADIENT_TOL` to 1e-9, checks that the patch takes effect, and adds a solver-independent check of the counts handed to each rate-map fit, bounded at 16 float32 roundings. Measured: 1.2e-7 on CPU, up to 3.8e-7 on the A100.
+- **#362** (`perf/probe-mixture-estep-scatter`), head 719dec8a, stacked on #361, **not merged.**
+  - E-step scatter: full support in one pass about the weighted mean; local supports split-K over 8 chunks.
+  - The stationarity check runs on the device.
+  - RS58 warm fit 101.9/103.2 → 66.8/66.6 s; first fit 124.9/125.3 → 88.9/91.0 s.
+  - gio053, 20% subset, local supports, K = 640: warm fit 231 → 206 s; peak +71 MB.
+- **#357** (division fix; see `a100-float32-division-drift.md`), head 0805b1e3, **not merged.** Eric said "keep" for this head.
+
+## Whole gio053 session: main vs main + #357 + #360 + #362 (2026-12-19)
+Agent run; everything is in `/cumulus/edeno/nld-review-2026-12-18/epoch053/` (`REPORT.md`).
+- **Trees.**
+  - main: b0303e3b.
+  - combined: 93b30a88, local branch `scratch/combined-epoch053`, never pushed (#362 contains #361). Only CHANGELOG.md conflicted. All 34 CPU test files pass on combined.
+- **Data.** gio053 Neuropixels, 10 streams, 4.0M marks.
+  - Position and marks exist only for 0–727 s of the 7,794 s epoch, so "whole session" is 363,540 bins of 2 ms.
+  - One `predict` per run over all bins, scored on fold k's held-out running bins.
+  - 5 folds × 4 models × 2 trees, fit and predict in separate fresh processes, no compile cache.
+  - All 40 timed runs on zephyr A100s 4, 5, 8 and 9, with no other processes on their GPU.
+  - Breeze runs were discarded: its /cumulus was very slow and inflated compiles to 42–117 s.
+
+**Time, median over folds (s):**
+
+| model | tree | fit | likelihood | filter+smoother | predict | fit+predict | fit+predict vs KDE |
+|---|---|---|---|---|---|---|---|
+| KDE | main | 6.3 | 76.0 | 15.0 | 91.3 | 97.6 | 1 |
+| KDE | comb | 6.0 | 79.2 | 18.8 | 99.3 | 105.3 | 1 |
+| probe mixture | main | 262.2 | 8.4 | 16.4 | 26.1 | 288.4 | 2.92 |
+| probe mixture | comb | 138.5 | 5.8 | 18.7 | 24.8 | 163.2 | 1.59 |
+| GMM | main | 56.7 | 19.2 | 16.1 | 35.6 | 92.4 | 0.90 |
+| GMM | comb | 55.8 | 8.7 | 19.3 | 28.2 | 83.7 | 0.80 |
+| mark GLM | main | 17.2 | 10.9 | 15.7 | 26.7 | 44.5 | 0.44 |
+| mark GLM | comb | 12.7 | 7.5 | 19.2 | 27.5 | 40.6 | 0.39 |
+
+- **Mixture predict is 3.5–4× faster than the KDE on both trees.** About 70% of its device time is the filter and smoother; the likelihoods take 0.4–3.7 s of device time, against 44 s for the KDE.
+- **Combined's filter+smoother is about 3.5 s slower for every model**, KDE included. Nearly all of it is compile (+2.5 to 3.6 s, #357's division); the run is 0.1–0.4 s slower. So the KDE is 0.98× end to end.
+- **The probe fit's extra cost over the KDE** (about 132 s) is paid back after about two sessions of this length decoded per fit.
+- **Compile share of first-call fit+predict on combined:** probe 21%, KDE 27%, GMM 36%, mark GLM 52%.
+- **Memory:**
+  - Predict device peak: KDE 2.26 GB, each mixture 1.25 GB.
+  - Probe fit device peak: 4.57 GB on main, 5.08 GB on combined.
+  - KDE predict host peak: 9.6 GB on main, 4.7 GB on combined.
+- **Accuracy, median error over folds, identical on both trees to 0.1 cm:**
+  - probe mixture 22.1 cm;
+  - mark GLM 31.3 cm;
+  - KDE 36.3 cm;
+  - GMM 114.8 cm, near chance (118–168 cm) with package defaults on whitened 32-channel marks; untuned.
+- **Main vs combined MAP differences** are within same-tree process-to-process drift (GPU GEMM autotuning):
+  - probe mixture: up to 1.8e-4 of bins;
+  - mark GLM: up to 3e-5;
+  - GMM: up to 7e-4. The GMM fit is the least reproducible: up to 7.7e-3 of bins between two processes of one tree.
+- **Where the remaining fit time goes:**
+  - **Combined probe fit:** 138 s wall, about 20 s compile, 19 s device (E-step 14.5 s, down from 77 s). The top device op is now a concatenate fusion in the E-step loop (7.5 s).
+  - **py-spy** (ranking only):
+    - probe: 34% at the `_electrode_e_step` call site (dispatch or argument transfer), 15% rate-map regressions, 10% compile, 8% a per-electrode `np.median` in `_spike_batch`;
+    - GMM: 47% scikit-learn KMeans initialization on the CPU, 26% compile.
 
 ## Probe fit after compile work: where the ~100 s goes (PR #361 head 84a6c9ed, warm cache, A100)
 Warm fit 99.8 s: initial mark mixtures 14.2 s; validation EM (4 folds × 97 iterations, lockstep) 60.7 s, of which training E-step 46.0 s; full-data EM (97 iterations) 16.7 s; `warn_on_transient_mark_blocks` 6.2 s; the rest about 2 s. No run stopped early (held-out LL rose every iteration; all stopped on `em_tol`).
@@ -95,6 +177,10 @@ Not measured: batching the initial variational fits into one device call per sha
 Outputs and scripts: `/cumulus/edeno/nld-review-2026-12-18/pmprof/`.
 
 ## Not started (candidates)
+- (from the gio053 session) the probe fit's host side: the per-electrode `_electrode_e_step` dispatch, the per-electrode `np.median` in `_spike_batch`, and the E-step loop's concatenate fusion;
+- (from the gio053 session) the GMM fit's KMeans initialization on the CPU, and the GMM's near-chance defaults on whitened Neuropixels marks;
+- (from the gio053 session) the extra smoother compile from #357's division, which every model pays (about 2.5–3.6 s per process);
+- a shared GMM sample cap of about 40,960 rows;
 - a minimum Newton chunk size;
 - a smaller-program segmented scan in `_add_block_counts`;
 - moving `warn_on_transient_mark_blocks` off the critical path;
