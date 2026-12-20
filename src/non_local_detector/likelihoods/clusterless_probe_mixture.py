@@ -2843,18 +2843,30 @@ def _e_step_chunk(n_blocks: int, block_elements: int) -> int:
 
 
 def _scoring_block_elements(
-    block: int, n_components: int, n_channels: int, local_width: int, rank: int
+    block: int,
+    n_components: int,
+    n_channels: int,
+    local_width: int,
+    rank: int,
+    *,
+    on_accelerator: bool,
 ) -> int:
     """Float64 elements of one block's scoring workspace (``_e_step_block``).
 
-    The chunk size of a pass's scoring loop (``_e_step_chunk``). The
-    Woodbury densities' temporaries hold ``2 (local_width + rank)`` float32
-    values per spike and component, and the outside-support distances
-    ``2 n_channels`` per spike: XLA's CPU temporary memory for a chunk of
-    4,096-spike blocks of 64 components on 64 channels was that at rank 32
-    and 64 (a GPU's half). The full-rank densities (rank equal to the
-    support's width) hold half as many; a pass may score by either, so the
-    Woodbury count bounds both.
+    The chunk size of a pass's scoring loop (``_e_step_chunk``). On an
+    accelerator the Woodbury densities' temporaries hold about
+    ``local_width + rank`` float32 values per spike and component (an
+    A100's XLA temporary memory for chunks of 4,096-spike blocks of 64
+    components: 96 MiB a block on 64 channels at rank 32, 128 at rank 64,
+    32 on supports of 16 of 384 channels), so about ``n_channels`` float64
+    values at most, as ``rank <= local_width <= n_channels``: a pass of 64
+    channels at rank 64 took 1,048 MiB besides its responsibilities in
+    chunks of 8 blocks. XLA's CPU holds twice as many,
+    ``2 (local_width + rank)`` float32 values, and the outside-support
+    distances, ``2 n_channels`` per spike (192 and 258 MiB a block on 64
+    channels at ranks 32 and 64). The full-rank densities (rank equal to
+    the support's width) hold half as many; a pass may score by either, so
+    the Woodbury count bounds both.
 
     Parameters
     ----------
@@ -2867,11 +2879,16 @@ def _scoring_block_elements(
     local_width, rank : int
         Support slots and basis columns of the batch's mixtures
         (``_batch_widths``).
+    on_accelerator : bool
+        Whether the pass runs on an accelerator
+        (``_default_device_is_accelerator``); on the CPU otherwise.
 
     Returns
     -------
     block_elements : int
     """
+    if on_accelerator:
+        return block * n_components * n_channels
     return block * (n_components * (local_width + rank) + n_channels)
 
 
@@ -4484,6 +4501,8 @@ def _pass_e_step(
     """
     n_electrodes, n_cells, n_components = terms.log_rates.shape
     n_blocks, block, n_channels = layout.marks.shape
+    with jax.ensure_compile_time_eval():
+        on_accelerator = _default_device_is_accelerator()
 
     def compute(index: jax.Array) -> tuple[Any, Any]:
         resp_left, resp_right, log_likelihood, n_unscorable = _score_block(
@@ -4549,7 +4568,11 @@ def _pass_e_step(
             _e_step_chunk(
                 n_blocks,
                 _scoring_block_elements(
-                    block, n_components, n_channels, *terms.parameters.basis.shape[2:]
+                    block,
+                    n_components,
+                    n_channels,
+                    *terms.parameters.basis.shape[2:],
+                    on_accelerator=on_accelerator,
                 ),
             ),
         )

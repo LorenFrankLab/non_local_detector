@@ -3297,13 +3297,14 @@ def test_one_pass_scatter_keeps_its_workspace_in_the_budget(n_blocks, n_channels
     ],
 )
 def test_pass_scoring_keeps_its_workspace_in_the_budget(rank, full_rank):
-    """XLA's temporary memory for a pass of eight 4,096-spike blocks (64
-    components on 64 channels) stays within the chunk budget
+    """On the CPU, XLA's temporary memory for a pass of eight 4,096-spike
+    blocks (64 components on 64 channels) stays within the chunk budget
     (``_E_STEP_CHUNK_ELEMENTS`` float64 elements) and the responsibilities
     the pass keeps for its scatter sums, ``(n_blocks, block, K)`` float64:
-    its scoring loop runs as many blocks at once as the scoring's
+    its scoring loop runs as many blocks at once as the CPU's scoring
     temporaries (``_scoring_block_elements``) allow, whether it scores by
-    the Woodbury or the full-rank densities."""
+    the Woodbury or the full-rank densities. (On an accelerator the count
+    is that of an A100's, which CI cannot compile for.)"""
     import jax.numpy as jnp
 
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
