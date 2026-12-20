@@ -25,6 +25,7 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+from numpy.typing import DTypeLike
 
 from non_local_detector.environment import Environment, PlaceGrid
 
@@ -192,29 +193,39 @@ def pytest_sessionfinish(session):
 
 
 # ==============================================================================
-# ROUNDING TOLERANCES
+# TOLERANCES
 # ==============================================================================
-# Bounds for comparing two computations of the same quantity that differ only
-# in floating-point rounding (reordered reductions, another code path, another
-# block size). The bound follows the dtype, not the platform: a GPU float32
-# comparison uses FLOAT32_ROUNDING like a CPU one. A GPU float32 matmul that
-# misses it is usually running in TF32; the fix is precision=HIGHEST at the
-# call site, not a looser bound. Model-level tolerances (approximations,
-# references, statistical recovery) are not rounding and are named, with their
-# reason, in the test that uses them. See CONTRIBUTING.md, "Test tolerances".
+# Every closeness check is one of four kinds (CONTRIBUTING.md, "Test
+# tolerances"):
+#
+# (a) An exact invariant: EXACT, or ``==``.
+# (b) Ordinary rounding: two computations of the same quantity that differ in
+#     reduction order, code path or block size. The named bounds below, which
+#     follow the dtype, not the platform.
+# (c) Accumulated rounding that the bounds below cannot cover: a long sum or
+#     recursion, cancellation, or an ill-conditioned solve. A bound derived
+#     from the operation with ``scaled`` or ``conditioned``, passing the real
+#     term count, magnitude or condition number. Never a literal.
+# (d) Scientific or statistical accuracy: an approximation, an external
+#     reference, a recovery from simulated data. Also rounding the test cannot
+#     derive, because its term counts and magnitudes are inside the code. A
+#     named constant with its reason (for rounding, the measured error), in
+#     the test that uses it.
+#
+# A GPU float32 matmul that misses a (b) bound is usually running in TF32; the
+# fix is precision=HIGHEST at the call site, not a looser bound.
 
 # Bit-identical: only where the code promises it, never for GPU float32.
 EXACT: dict[str, float] = {"rtol": 0.0, "atol": 0.0}
-# Float64 rounding, on CPU and GPU.
-FLOAT64_ROUNDING: dict[str, float] = {"rtol": 1e-10, "atol": 1e-10}
-# Float32 rounding (about 8 float32 eps), on CPU and GPU, including rounding
-# that iterations amplify, such as an EM trace.
-FLOAT32_ROUNDING: dict[str, float] = {"rtol": 1e-6, "atol": 1e-5}
-# The same bounds without atol, for quantities of small magnitude, where the
-# atol above dominates: FLOAT32_ROUNDING checks nothing at or below about 1e-5
-# (and allows 10% at 1e-4), FLOAT64_ROUNDING nothing at or below about 1e-10.
-# Values that may be exactly zero need the atol.
-FLOAT64_RELATIVE: dict[str, float] = {"rtol": 1e-10, "atol": 0.0}
+# Float64 rounding: about 4500 float64 eps relative, and 45 at magnitude 1.
+FLOAT64_ROUNDING: dict[str, float] = {"rtol": 1e-12, "atol": 1e-14}
+# Float32 rounding: about 8 float32 eps, relative and at magnitude 1.
+FLOAT32_ROUNDING: dict[str, float] = {"rtol": 1e-6, "atol": 1e-6}
+# The same bounds without atol: the default for positive probabilities and
+# densities. The atols above check nothing at or below about 1e-14 (float64)
+# and 1e-6 (float32), and allow 10% at ten times that. Values that may be
+# exactly zero need an atol.
+FLOAT64_RELATIVE: dict[str, float] = {"rtol": 1e-12, "atol": 0.0}
 FLOAT32_RELATIVE: dict[str, float] = {"rtol": 1e-6, "atol": 0.0}
 
 
@@ -258,6 +269,80 @@ def approx(expected, bound: dict[str, float]):
         Compares equal to values within the bound of ``expected``.
     """
     return pytest.approx(expected, rel=bound["rtol"], abs=bound["atol"])
+
+
+def scaled(n_terms: int, dtype: DTypeLike, scale: float) -> dict[str, float]:
+    """The rounding bound of ``n_terms`` operations on values up to ``scale``.
+
+    Each rounded floating-point operation has an error of at most the unit
+    roundoff u = eps / 2 of its result. A value computed by at most
+    ``n_terms`` additions or products (a length-``n_terms`` sum or dot
+    product, or a recursion of ``n_terms`` steps) whose operands and partial
+    results are at most ``scale`` in magnitude is off by at most
+    ``n_terms * u * scale`` to first order (Higham, *Accuracy and Stability
+    of Numerical Algorithms*, 2nd ed., section 3.1). The bound is
+    ``n_terms * eps * scale``, a factor of 2 for second-order terms.
+
+    It is an absolute bound on every element, so it does not shrink with the
+    element: use it where small or zero results come from cancellation
+    between larger terms, such as the off-diagonal entries of a projected
+    matrix or a sum that should be zero, where an elementwise rtol fails
+    correct code.
+
+    Parameters
+    ----------
+    n_terms : int
+        Operations, or terms of the longest sum, behind each compared value.
+    dtype : dtype
+        The dtype the values were computed in.
+    scale : float
+        The largest magnitude of the operands and partial results, such as
+        ``np.abs(terms).max()`` or a matrix norm.
+
+    Returns
+    -------
+    dict of str to float
+        ``rtol`` 0 and ``atol`` ``n_terms * eps * scale``, for
+        ``np.testing.assert_allclose`` or ``approx``.
+    """
+    return {"rtol": 0.0, "atol": n_terms * float(np.finfo(dtype).eps) * scale}
+
+
+def conditioned(
+    condition_number: float, dtype: DTypeLike, scale: float | None = None
+) -> dict[str, float]:
+    """The rounding bound of an ill-conditioned operation.
+
+    An operation whose relative condition number is kappa, computed by a
+    backward-stable method, has a relative error of at most about kappa * u,
+    with u = eps / 2 the unit roundoff (first order; Higham, *Accuracy and
+    Stability of Numerical Algorithms*, 2nd ed., sections 1.6 and 7.1). For a
+    linear solve or inverse, kappa is the matrix's condition number; for
+    ``exp(x)``, it is ``|x|``. The bound is ``condition_number * eps``, a
+    factor of 2 for second-order terms.
+
+    Parameters
+    ----------
+    condition_number : float
+        The relative condition number, such as ``np.linalg.cond(matrix)``.
+    dtype : dtype
+        The dtype the operation ran in.
+    scale : float, optional
+        For an absolute bound, the magnitude the error is relative to, such as
+        1 for a product with an inverse compared with the identity, whose
+        zero entries a relative bound cannot compare. By default the bound is
+        relative.
+
+    Returns
+    -------
+    dict of str to float
+        ``rtol`` ``condition_number * eps`` and ``atol`` 0, or with ``scale``,
+        ``rtol`` 0 and ``atol`` ``condition_number * eps * scale``.
+    """
+    error = condition_number * float(np.finfo(dtype).eps)
+    if scale is None:
+        return {"rtol": error, "atol": 0.0}
+    return {"rtol": 0.0, "atol": error * scale}
 
 
 # ==============================================================================
