@@ -52,6 +52,7 @@ from non_local_detector.likelihoods.common import (
     full_to_local_index,
     get_position_at_time,
     interior_bin_indices,
+    poisson_row_log_likelihood,
     prepare_decode_rows,
     require_position,
     spike_counts_matrix,
@@ -766,11 +767,15 @@ def predict_sorted_spikes_diffusion_log_likelihood(
             node_order,
             local_interpolation,
         )
-        # local_rates is (n_time, n_neurons). The per-neuron loop summed
-        # xlogy(count_n, rate_n) - rate_n over neurons; vectorize as one elementwise
-        # reduction. Local rates are floored at RATE_EPS_HZ, so xlogy equals
-        # count * log(rate) here.
+        # local_rates is (n_time, n_neurons). Each row sums
+        # xlogy(count_n, rate_n) - rate_n over neurons. Local rates are floored
+        # at RATE_EPS_HZ, so xlogy equals count * log(rate) here.
         local_rates = local_rates * durations[:, None]
+        # A row must not depend on the block that holds it. XLA:CPU's row
+        # reduction does not; a GPU's autotuner picks, per block shape, kernels
+        # that add in different orders, so off the CPU the neurons are added in
+        # order by a scan.
+        on_cpu = all(device.platform == "cpu" for device in local_rates.devices())
 
         def evaluate_local(start: int, stop: int) -> jax.Array:
             """Return the log likelihood of rows ``start`` to ``stop``, shape (stop - start,)."""
@@ -786,9 +791,13 @@ def predict_sorted_spikes_diffusion_log_likelihood(
                 ),
                 dtype=block_rates.dtype,
             )
-            return (
-                jax.scipy.special.xlogy(spike_counts, block_rates) - block_rates
-            ).sum(axis=1)
+            if on_cpu:
+                return (
+                    jax.scipy.special.xlogy(spike_counts, block_rates) - block_rates
+                ).sum(axis=1)
+            return cast(
+                jax.Array, poisson_row_log_likelihood(spike_counts, block_rates)
+            )
 
         if rows.start == rows.stop:
             return evaluate_local(rows.start, rows.stop)[:, None]

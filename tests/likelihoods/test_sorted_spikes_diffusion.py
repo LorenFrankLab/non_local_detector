@@ -1138,6 +1138,39 @@ def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch)
         assert len(block_rows) > 1
 
 
+@pytest.mark.parametrize("rows", [None, slice(37, 901)])
+def test_local_rows_do_not_depend_on_count_block_size(
+    three_neuron_fit, rows, monkeypatch
+):
+    """A local row's log likelihood is bitwise the same whatever count block
+    holds it.
+
+    Summing each row's neuron terms with a plain array reduction let XLA's GPU
+    autotuner choose, per block shape, between kernels that add in different
+    orders, so some block sizes differed from the unblocked rows. The choice
+    varies between processes: on an A100 most, but not all, fresh processes
+    showed it. XLA:CPU's reduction is independent of the block, so the CPU
+    passes either way; the sweep still checks the contract there.
+    """
+    import non_local_detector.likelihoods.common.poisson as poisson
+
+    predict, encoding, time, position, spike_times = three_neuron_fit
+    arguments = {
+        **encoding,
+        "is_local": True,
+        "time_edges": time[:1001],
+        "row_slice": rows,
+    }
+    unblocked = predict(time, position, spike_times, **arguments)
+    for block_rows in range(64, 513, 64):
+        # Three neurons of int64 counts per row.
+        monkeypatch.setattr(poisson, "COUNT_BLOCK_BYTES", block_rows * 3 * 8)
+        blocked = predict(time, position, spike_times, **arguments)
+        np.testing.assert_array_equal(
+            blocked, unblocked, err_msg=f"{block_rows}-row blocks"
+        )
+
+
 @pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
 def test_local_likelihood_is_nan_where_position_is_missing(
     three_neuron_fit, local_interpolation
