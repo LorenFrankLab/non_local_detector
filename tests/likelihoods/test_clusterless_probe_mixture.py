@@ -5585,11 +5585,12 @@ def test_a_split_electrodes_statistics_match_its_whole_pass(
 ):
     """An electrode scored in three consecutive pieces, one pass each with
     the statistics carried (as ``_run_passes`` splits one), sums to the
-    same float64 statistics as in one pass, to float64 rounding: the
-    scatter of each piece about its own means, merged about all of them.
+    same float64 statistics as in one pass, to float64 rounding (the
+    scatter of each piece about its own means, merged about all of them),
+    and to the same float32 log likelihood, to float32 rounding.
     In one case the spikes' means shift by 6 standard deviations between
     the halves; in the other a component's spikes are all in the first
-    piece and its tiny responsibilities in the later ones (about 1e-30 of
+    piece and its tiny responsibilities in the later ones (below 1e-20 of
     its mass) must still be the pieces' own, not lost to the rounding of
     the running sums, or its means and scatter there are those of mark sums
     without mass. Both scatter paths (``_one_pass_scatter_fits``)."""
@@ -5642,7 +5643,9 @@ def test_a_split_electrodes_statistics_match_its_whole_pass(
         np.testing.assert_allclose(
             getattr(split, name), getattr(whole, name), **tolerance(True), err_msg=name
         )
-    np.testing.assert_allclose(split_ll, whole_ll, **tolerance(True))
+    # Each block's log likelihood is a float32 sum over its spikes, which
+    # JAX 0.12.1 rounds differently in chunks of another size.
+    np.testing.assert_allclose(split_ll, whole_ll, **FLOAT32_ROUNDING)
 
 
 def test_a_split_electrode_keeps_a_unit_that_stops_firing(monkeypatch):
