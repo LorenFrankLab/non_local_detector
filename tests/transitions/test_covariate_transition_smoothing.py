@@ -30,12 +30,7 @@ from non_local_detector.discrete_state_transitions import (
     quantile_bs,  # noqa: F401  (used inside patsy formulas)
 )
 from tests._transition_statistics import dirichlet_gradient, dirichlet_hessian
-from tests.conftest import (
-    FLOAT64_ROUNDING,
-    approx,
-    conditioned,
-    scaled,
-)
+from tests.conftest import FLOAT64_ROUNDING, approx, conditioned, scaled
 
 N_STATES = 3
 # Curvature change between neighbouring points of a numerically differentiated

@@ -34,12 +34,7 @@ from non_local_detector.likelihoods.common.kernel_density import (
     _repair_sizes,
     _tiled_scaled_kde_log_densities,
 )
-from tests.conftest import (
-    FLOAT32_ROUNDING,
-    precision_mode,
-    scaled,
-    tolerance,
-)
+from tests.conftest import FLOAT32_ROUNDING, precision_mode, scaled, tolerance
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
     count_compilations,

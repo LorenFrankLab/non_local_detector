@@ -16,11 +16,7 @@ from non_local_detector.model_checking.sorted_spikes import (
     point_process_residuals,
     uniform_rescaled_ISIs,
 )
-from tests.conftest import (
-    FLOAT32_ROUNDING,
-    FLOAT64_ROUNDING,
-    scaled,
-)
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, scaled
 
 
 @pytest.mark.parametrize("frequency", [30, 500])

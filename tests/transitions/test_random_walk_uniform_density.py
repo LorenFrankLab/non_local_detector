@@ -27,12 +27,7 @@ from non_local_detector.transition_operators import (
     LazyDenseTransition,
     build_transition_operator,
 )
-from tests.conftest import (
-    FLOAT32_RELATIVE,
-    FLOAT64_ROUNDING,
-    scaled,
-    set_place_grid,
-)
+from tests.conftest import FLOAT32_RELATIVE, FLOAT64_ROUNDING, scaled, set_place_grid
 from tests.models._detector_reference import (
     balanced_kernel,
     joint_transition,
