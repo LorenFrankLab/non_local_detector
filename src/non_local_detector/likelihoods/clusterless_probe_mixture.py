@@ -4699,12 +4699,17 @@ def _run_passes(
 
     The passes ``_pack_passes`` gives with ``_E_STEP_PASS_BLOCKS``, where
     none is larger than ``capacity``. Otherwise each electrode with more
-    blocks than ``capacity`` is split into pieces of consecutive blocks:
-    as many of ``capacity`` blocks as it fills, each a pass of its own, and
-    the rest, which is packed with the other electrodes into passes of at
-    most ``capacity`` (``_pack_passes``), so the split adds no pass the
-    rest could share. The statistics of a split electrode add up across its
-    passes (``_pass_e_step``), in its blocks' order.
+    blocks than ``capacity`` is split into pieces of consecutive blocks: as
+    many of ``capacity`` blocks as it fills, each a pass of its own, and
+    the rest. Each rest takes a pass of ``capacity`` blocks too, which its
+    electrode's other passes compile, with the electrodes within the
+    capacity that fit beside it (first fit, largest first), and the others
+    are packed into passes of at most ``capacity`` (``_pack_passes``),
+    where the passes then hold no more blocks than the unsplit ones;
+    otherwise the rests are packed with the other electrodes, where that
+    holds no more; otherwise the electrodes keep the unsplit passes. The
+    statistics of a split electrode add up across its passes
+    (``_pass_e_step``), in its blocks' order.
 
     Parameters
     ----------
@@ -4718,15 +4723,16 @@ def _run_passes(
     passes : list of tuple
         Each pass's pieces, ``(position, first_block, n_blocks)`` of an
         electrode's blocks, in order, and the pass's block count: the
-        split electrodes' whole pieces first, in order, then the shared
-        passes.
+        split electrodes' whole pieces first, in order, then the rests' and
+        the shared passes.
     """
     passes = _pack_passes(n_blocks, _E_STEP_PASS_BLOCKS)
+    unsplit = [
+        (tuple((p, 0, n_blocks[p]) for p in positions), size)
+        for positions, size in passes
+    ]
     if max((size for _, size in passes), default=0) <= capacity:
-        return [
-            (tuple((p, 0, n_blocks[p]) for p in positions), size)
-            for positions, size in passes
-        ]
+        return unsplit
     whole: list[tuple[tuple[tuple[int, int, int], ...], int]] = []
     # The pieces the shared passes take: the electrodes within the capacity
     # and the rest of each split one.
@@ -4740,10 +4746,42 @@ def _run_passes(
         if count > n_whole * capacity:
             first = n_whole * capacity
             shared.append((position, first, count - first))
-    return whole + [
-        (tuple(shared[i] for i in sorted(items, key=lambda i: shared[i])), size)
-        for items, size in _pack_passes([piece[2] for piece in shared], capacity)
+
+    def packed(
+        pieces: list[tuple[int, int, int]],
+    ) -> list[tuple[tuple[tuple[int, int, int], ...], int]]:
+        return [
+            (tuple(pieces[i] for i in sorted(items, key=lambda i: pieces[i])), size)
+            for items, size in _pack_passes([piece[2] for piece in pieces], capacity)
+        ]
+
+    # Each rest in a pass of the capacity, which its electrode's other
+    # passes compile, with the electrodes within the capacity that fit
+    # beside it (largest first), where that holds no more blocks than the
+    # unsplit passes.
+    rest_passes = [[piece] for piece in shared if piece[1] > 0]
+    room = [capacity - piece[2] for piece in shared if piece[1] > 0]
+    left: list[tuple[int, int, int]] = []
+    for piece in sorted(
+        (piece for piece in shared if piece[1] == 0), key=lambda piece: -piece[2]
+    ):
+        index = next((i for i, r in enumerate(room) if piece[2] <= r), None)
+        if index is None:
+            left.append(piece)
+        else:
+            rest_passes[index].append(piece)
+            room[index] -= piece[2]
+    own = [
+        *whole,
+        *((tuple(sorted(pieces)), capacity) for pieces in rest_passes),
+        *packed(left),
     ]
+    limit = sum(size for _, size in passes)
+    return next(
+        layout
+        for layout in (own, whole + packed(shared), unsplit)
+        if sum(size for _, size in layout) <= limit
+    )
 
 
 def _block_bytes(block: int, n_channels: int, *, n_components: int | None) -> int:
