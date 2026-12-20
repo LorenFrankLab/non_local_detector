@@ -3226,6 +3226,69 @@ def test_two_pass_scatter_keeps_its_workspace_in_the_budget(
     assert compiled.memory_analysis().temp_size_in_bytes <= bound
 
 
+@pytest.mark.parametrize(
+    ("n_blocks", "n_channels"),
+    [
+        pytest.param(16, 62, id="62 channels, 16 blocks"),
+        pytest.param(64, 62, id="62 channels, 64 blocks"),
+        pytest.param(16, 32, id="32 channels, 16 blocks"),
+    ],
+)
+def test_one_pass_scatter_keeps_its_workspace_in_the_budget(n_blocks, n_channels):
+    """XLA's temporary memory for a pass's one-pass scatter sums (64
+    components spanning every channel of 4,096-spike blocks) stays within
+    the chunk budget (``_E_STEP_CHUNK_ELEMENTS`` float64 elements, or one
+    block's workspace where that is more), a chunk's sums and the loops'
+    carried sums. A block's workspace is its marks and responsibilities,
+    the deviations and their channel-pair products; the channel-pair
+    products are held once. A chunk's sums, ``(K, channels + pairs)`` per
+    block of at most 16, and the carried sums, ``(K, channels + pairs)``
+    per electrode, are held at most four times each; the scatter about the
+    means, ``(K, channels, channels)``, twice."""
+    from functools import partial
+
+    import jax
+    import jax.numpy as jnp
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _E_STEP_CHUNK_ELEMENTS,
+        _one_pass_scatter_fits,
+        _support_block_scatter,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    block, n_components = 4096, 64
+    assert _one_pass_scatter_fits(n_channels, n_components)
+    with _float64_context():
+        compiled = (
+            jax.jit(partial(_support_block_scatter, all_full_support=True))
+            .lower(
+                jax.ShapeDtypeStruct((n_blocks, block, n_channels), jnp.float64),
+                jax.ShapeDtypeStruct((n_blocks, block, n_components), jnp.float64),
+                jax.ShapeDtypeStruct((n_blocks,), jnp.int32),
+                jax.ShapeDtypeStruct((1, n_components, n_channels), jnp.int32),
+                jax.ShapeDtypeStruct((1, n_components, n_channels), jnp.bool_),
+                jax.ShapeDtypeStruct((1, n_components), jnp.float64),
+                jax.ShapeDtypeStruct((1, n_components, n_channels), jnp.float64),
+                jax.ShapeDtypeStruct(
+                    (1, n_components, n_channels, n_channels), jnp.float64
+                ),
+                jax.ShapeDtypeStruct((), jnp.int32),
+            )
+            .compile()
+        )
+    n_pairs = n_channels * (n_channels + 1) // 2
+    workspace = block * (2 * n_channels + n_components + n_pairs)
+    sums = n_components * (n_channels + n_pairs)
+    bound = 8 * (
+        max(_E_STEP_CHUNK_ELEMENTS, workspace)
+        + 4 * 16 * sums
+        + 4 * sums
+        + 2 * n_components * n_channels**2
+    )
+    assert compiled.memory_analysis().temp_size_in_bytes <= bound
+
+
 def test_chunk_loop_refuses_blocks_that_are_not_whole_chunks():
     """A block count that is not a whole number of chunks would clamp the
     last chunk to the last block and add it again."""

@@ -3029,14 +3029,17 @@ def _support_block_scatter(
 
         def about_pivot(b: jax.Array) -> jax.Array:
             # Each spike's deviation from its electrode's pivot and the
-            # products of its channel pairs, one matrix product for every
-            # component.
+            # products of its channel pairs, a matrix product each for every
+            # component. Two products, not one of the two concatenated, so
+            # the block's channel-pair products are held once.
             centered = marks[b] - pivot[block_electrode[b]][None, :]
             products = centered[:, row] * centered[:, column]
-            return jnp.matmul(
-                gamma[b].T,
-                jnp.concatenate([centered, products], axis=1),
-                precision=highest,
+            return jnp.concatenate(
+                [
+                    jnp.matmul(gamma[b].T, centered, precision=highest),
+                    jnp.matmul(gamma[b].T, products, precision=highest),
+                ],
+                axis=1,
             )
 
         sums = _sum_over_filled_chunks(
@@ -3047,7 +3050,10 @@ def _support_block_scatter(
                 (n_electrodes, n_components, n_channels + len(row)),
                 dtype,
             ),
-            block * (n_channels + len(row)),
+            # A block's workspace: its marks and responsibilities taken
+            # from the pass's, the deviations and their channel-pair
+            # products.
+            block * (2 * n_channels + n_components + len(row)),
         )
         # The mean's offset from the pivot, from the deviations' sums, as the
         # host: no cancellation of the marks' own scale.
