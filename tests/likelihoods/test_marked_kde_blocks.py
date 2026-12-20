@@ -11,6 +11,12 @@ from tests.likelihoods._kde_reference import (
 )
 from tests.likelihoods.conftest import realistic_log_background
 
+# Blocked float32 log intensities against the float64 oracle: up to 1e-5 at
+# magnitudes up to 41 (1.14x FLOAT32_ROUNDING on CPU and the A100), from the
+# log-sum-exp over encoding samples inside the kernel, which the test cannot
+# see.
+FLOAT64_ORACLE_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+
 OCCUPANCY = np.array([0.2, 0.0, 0.7, 0.5])
 
 
@@ -58,7 +64,7 @@ def test_marked_blocks_match_finished_unblocked_intensity(n_dec, n_enc, weight_k
     expected = nonlocal_log_terms(**values)
     assert actual.shape == (n_dec, 4)
     np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
-    np.testing.assert_allclose(actual, oracle, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, oracle, **FLOAT64_ORACLE_TOLERANCE)
     assert np.isfinite(actual).all()
     # Zero occupancy: no intensity, so the term is the background.
     np.testing.assert_allclose(

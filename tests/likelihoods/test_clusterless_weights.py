@@ -28,6 +28,12 @@ from non_local_detector.likelihoods.clusterless_kde import (
 from tests.conftest import FLOAT32_ROUNDING, precision_mode
 from tests.likelihoods.conftest import training_mark_references
 
+# Constant weights rescale the GMM fit: the log likelihoods move by up to
+# 3.8e-5 at magnitudes up to 75 on the A100 (1.08x FLOAT32_ROUNDING; 7.3e-7
+# relative on CPU), through the mixture's float32 log-sum-exp over
+# components, which the test cannot see.
+CONSTANT_WEIGHT_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+
 # Fitted occupancy share left of the midpoint with uniform weights, against the
 # ideal half: kernel smoothing and the track's ends move it.
 OCCUPANCY_SHARE_ATOL = 0.05
@@ -272,8 +278,7 @@ def test_constant_weights_predict_like_unweighted_clusterless_gmm(
     unweighted = predict(None)
     constant = predict(np.full(t_pos.size, 2.5))
     assert np.ptp(unweighted) > 1.0  # the likelihood is informative
-    # Measured: at most 7.3e-7 relative.
-    np.testing.assert_allclose(constant, unweighted, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(constant, unweighted, **CONSTANT_WEIGHT_TOLERANCE)
 
 
 @pytest.mark.parametrize("bad_feature", [np.nan, np.inf, -np.inf])

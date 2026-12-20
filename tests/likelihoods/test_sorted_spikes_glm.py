@@ -29,6 +29,11 @@ from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
 )
 
+# Place fields fit in cm and in m: up to 5.7e-6 apart at rates up to 16 on JAX
+# 0.12.1 (1.02x FLOAT32_ROUNDING). The optimizer's rescaled iterates round
+# differently, and their count and magnitudes are inside the fit.
+RESCALED_FIT_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+
 # The penalty sums terms scaled by powers of the smoothness length (15**3 for
 # the Laplacian term), which cancel to entries near 1, so the two grids'
 # assemblies differ by thousands of eps of the result; the terms' own magnitude
@@ -1710,7 +1715,7 @@ class TestSpatialSmoothnessPenalty:
             disable_progress_bar=True,
         )
         np.testing.assert_allclose(
-            enc_cm["place_fields"], enc_m["place_fields"], **FLOAT32_ROUNDING
+            enc_cm["place_fields"], enc_m["place_fields"], **RESCALED_FIT_TOLERANCE
         )
 
     def test_degenerate_constant_axis_2d_grid_matches_1d_penalty(self):

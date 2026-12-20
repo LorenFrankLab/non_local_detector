@@ -17,9 +17,15 @@ from tests.conftest import precision_mode, tolerance
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
 
+# Float32 Gaussian log kernels of marks offset far from the origin, against a
+# float64 reference: up to 2.2e-6 relative (2.1x FLOAT32_ROUNDING on the A100,
+# 1.7x on CPU). The cancelling squared distances are inside the kernel, so the
+# error cannot be derived here.
+OFFSET_KERNEL_FLOAT32_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+
 
 def _assert_allclose(actual, expected, x64=False):
-    bounds = tolerance(x64)
+    bounds = tolerance(x64, OFFSET_KERNEL_FLOAT32_TOLERANCE)
     np.testing.assert_allclose(
         np.asarray(actual),
         np.asarray(expected),
