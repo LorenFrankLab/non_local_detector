@@ -309,7 +309,7 @@ def test_euclidean_random_walk_matches_scipy_row_by_row(
     if exact:
         np.testing.assert_array_equal(actual, expected)
     else:
-        np.testing.assert_allclose(actual, expected, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(actual, expected, **FLOAT64_RELATIVE)
 
 
 def test_euclidean_random_walk_accepts_flat_1d_centers():
