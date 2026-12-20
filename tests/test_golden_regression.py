@@ -48,7 +48,6 @@ from non_local_detector.models.non_local_model import NonLocalClusterlessDetecto
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING
 
 GOLDEN_DIR = Path(__file__).parent / "golden_data"
 REGENERATE_ENV_VAR = "NLD_REGENERATE_GOLDEN"
@@ -60,10 +59,12 @@ RANDOM_WALK_SEED = 33333
 SORTED_SPIKES_SEED = 54321
 NONLOCAL_SEED = 99999
 
-# Golden values are compared at FLOAT32_ROUNDING: the detectors compute in
-# float32, and cross-Python-version CI (3.10-3.13) and other platforms round
-# the same algorithms differently (on GitHub's Apple-silicon runners one
-# clusterless posterior value differs by 1.24e-6).
+# The detectors compute in float32, and cross-Python-version CI (3.10-3.13)
+# and other platforms round the same algorithms differently from the machine
+# that wrote the golden data: up to 1.5e-6 at posteriors near 1 (12.6 float32
+# eps; 1.24e-6 on GitHub's Apple-silicon runners and on the A100), above
+# FLOAT32_ROUNDING's atol. The golden data are not regenerated to tighten it.
+GOLDEN_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
 
 
 @pytest.fixture
@@ -108,7 +109,7 @@ def compare_golden_arrays(
         actual,
         expected,
         err_msg=f"{name} does not match golden data",
-        **FLOAT32_ROUNDING,
+        **GOLDEN_TOLERANCE,
     )
 
 
