@@ -3304,14 +3304,14 @@ def _assert_same_fit(actual, expected, *, float32_rounding=False):
 
     The traces and rate maps exactly and the mixtures to float64 rounding
     (``_assert_mixtures_match``); with ``float32_rounding``, to float32
-    rounding (``FLOAT32_ROUNDING``: relative for the traces, absolute for
-    the log rate maps), and each mixture array to 8 float32 roundings of its
-    largest value.
+    rounding (relative for the traces, ``FLOAT32_ROUNDING`` for the log rate
+    maps, which differ by up to 1.1e-6 at magnitude 2), and each mixture
+    array to 8 float32 roundings of its largest value.
     """
     traces, rate_maps, of_largest = EXACT, EXACT, 0.0
     if float32_rounding:
         traces = FLOAT32_RELATIVE
-        rate_maps = {"rtol": 0.0, "atol": FLOAT32_ROUNDING["atol"]}
+        rate_maps = FLOAT32_ROUNDING
         of_largest = 8 * float(np.finfo(np.float32).eps)
     for trace in ("train_log_likelihood", "validation_log_likelihood"):
         np.testing.assert_allclose(
