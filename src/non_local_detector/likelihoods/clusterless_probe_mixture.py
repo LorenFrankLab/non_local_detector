@@ -202,8 +202,9 @@ _E_STEP_PASS_BLOCKS = 128
 # A batch shape's passes are at most the smallest of its runs' passes
 # (``_pack_passes``, each padded as ``_shared_block_count`` would) that is
 # at least 1 / _E_STEP_PASS_SPLIT of the largest (``_e_step_shapes``): a run
-# with larger passes splits them (``_run_passes``), so its passes share the
-# others' compiled call, in at most this many calls per pass.
+# with larger passes splits their electrodes into passes of that size, which
+# share the others' compiled call, and a rest packed with its smaller
+# electrodes (``_run_passes``).
 _E_STEP_PASS_SPLIT = 4
 # Most device memory a training pass's blocks past its own may take for it
 # to share a larger pass's compiled call (``_shared_block_count``): 256 MiB.
@@ -4402,8 +4403,8 @@ def _pass_e_step(
 ) -> tuple[jax.Array, jax.Array, _BatchStatistics]:
     """Exact split-position E-step of a pass's electrodes and their M-step statistics.
 
-    Call inside ``_float64_context()``. A pass holds whole electrodes of one
-    batch, or consecutive blocks of one split across passes
+    Call inside ``_float64_context()``. A pass holds electrodes of one
+    batch, each whole or consecutive blocks of one split across passes
     (``_EStepPass``, ``_run_passes``); each block is scored by its electrode's mixture
     and rate maps (``_score_block``), a chunk of blocks at a time, the empty
     chunks skipped (``_filled_chunk_loop``). The responsibilities stay in the call: each
@@ -4426,9 +4427,9 @@ def _pass_e_step(
         ``full_rank``.
     statistics : _BatchStatistics
         The statistics of the batch's earlier passes, to which this pass's
-        electrodes' are added (zero before the first pass); donated, the
-        sums start from them. A split electrode's scatter is about the
-        means of all its passes' spikes so far.
+        electrodes' are added (zero before the first pass); donated. A
+        split electrode's scatter is about the means of all its passes'
+        spikes so far.
     all_full_support : bool
         Whether every component spans every channel.
     full_rank : bool
@@ -4658,19 +4659,18 @@ def _pack_passes(
 
 
 def _run_passes(
-    n_blocks: Sequence[int], capacity: int, chunk: int
+    n_blocks: Sequence[int], capacity: int
 ) -> list[tuple[tuple[tuple[int, int, int], ...], int]]:
     """Group a run's electrodes of a batch into passes of at most ``capacity`` blocks.
 
     The passes ``_pack_passes`` gives with ``_E_STEP_PASS_BLOCKS``, where
     none is larger than ``capacity``. Otherwise each electrode with more
-    blocks than ``capacity`` is split into the fewest pieces of
-    consecutive blocks, each a pass of ``capacity`` blocks, as even as
-    whole chunks of ``chunk`` blocks allow (the last piece ends with the
-    electrode's partial chunk), so its pieces take no more chunks than it
-    would whole; the other electrodes are packed into passes of at most
-    ``capacity`` (``_pack_passes``). The statistics of a split electrode
-    add up across its passes (``_pass_e_step``), in its blocks' order.
+    blocks than ``capacity`` is split into pieces of consecutive blocks:
+    as many of ``capacity`` blocks as it fills, each a pass of its own, and
+    the rest, which is packed with the other electrodes into passes of at
+    most ``capacity`` (``_pack_passes``), so the split adds no pass the
+    rest could share. The statistics of a split electrode add up across its
+    passes (``_pass_e_step``), in its blocks' order.
 
     Parameters
     ----------
@@ -4678,16 +4678,14 @@ def _run_passes(
         E-step blocks of each electrode of the batch.
     capacity : int
         Most blocks of a pass, a power of two (``_EStepShape.pass_capacity``).
-    chunk : int
-        Blocks per iteration of a pass of ``capacity`` blocks
-        (``_e_step_chunk``), a power of two at most ``capacity``.
 
     Returns
     -------
     passes : list of tuple
         Each pass's pieces, ``(position, first_block, n_blocks)`` of an
         electrode's blocks, in order, and the pass's block count: the
-        split electrodes' pieces first, in order, then the shared passes.
+        split electrodes' whole pieces first, in order, then the shared
+        passes.
     """
     passes = _pack_passes(n_blocks, _E_STEP_PASS_BLOCKS)
     if max((size for _, size in passes), default=0) <= capacity:
@@ -4695,23 +4693,22 @@ def _run_passes(
             (tuple((p, 0, n_blocks[p]) for p in positions), size)
             for positions, size in passes
         ]
-    pieces: list[tuple[tuple[tuple[int, int, int], ...], int]] = []
+    whole: list[tuple[tuple[tuple[int, int, int], ...], int]] = []
+    # The pieces the shared passes take: the electrodes within the capacity
+    # and the rest of each split one.
+    shared: list[tuple[int, int, int]] = []
     for position, count in enumerate(n_blocks):
-        if count > capacity:
-            n_pieces = -(-count // capacity)
-            n_chunks = -(-count // chunk)
-            first = 0
-            for index in range(n_pieces):
-                size = min(
-                    (n_chunks // n_pieces + (index < n_chunks % n_pieces)) * chunk,
-                    count - first,
-                )
-                pieces.append((((position, first, size),), capacity))
-                first += size
-    small = [p for p, count in enumerate(n_blocks) if count <= capacity]
-    return pieces + [
-        (tuple((small[i], 0, n_blocks[small[i]]) for i in positions), size)
-        for positions, size in _pack_passes([n_blocks[p] for p in small], capacity)
+        n_whole = count // capacity
+        whole.extend(
+            (((position, index * capacity, capacity),), capacity)
+            for index in range(n_whole)
+        )
+        if count > n_whole * capacity:
+            first = n_whole * capacity
+            shared.append((position, first, count - first))
+    return whole + [
+        (tuple(shared[i] for i in sorted(items, key=lambda i: shared[i])), size)
+        for items, size in _pack_passes([piece[2] for piece in shared], capacity)
     ]
 
 
@@ -4911,15 +4908,10 @@ def _e_step_shapes(
     # Each signature's batches, run by run: their electrodes' spike counts
     # and channels.
     batches: dict[tuple[Any, ...], list[list[tuple[int, int]]]] = {}
-    # A mixture of each signature, whose widths in a batch are its
-    # signature's (``_batch_widths``).
-    mixtures: dict[tuple[Any, ...], ProbeMarkMixture] = {}
     for fits in runs_initial:
         run: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
         for fit in fits:
-            signature = _batch_signature(fit.mixture)
-            mixtures.setdefault(signature, fit.mixture)
-            run.setdefault(signature, []).append(
+            run.setdefault(_batch_signature(fit.mixture), []).append(
                 (len(fit.marks_whitened), fit.mixture.n_channels)
             )
         for signature, electrodes in run.items():
@@ -4953,19 +4945,10 @@ def _e_step_shapes(
             pass_capacity[key] = min(
                 n for n in sizes if n * _E_STEP_PASS_SPLIT >= max(sizes)
             )
-            chunk = _e_step_chunk(
-                pass_capacity[key],
-                _scoring_block_elements(
-                    block,
-                    signature[0],
-                    key[1],
-                    *_batch_widths(mixtures[signature], key[1]),
-                ),
-            )
             pass_blocks[key] = {
                 n_blocks
                 for o in own
-                for _, n_blocks in _run_passes(o, pass_capacity[key], chunk)
+                for _, n_blocks in _run_passes(o, pass_capacity[key])
             }
         host_blocks = [-(-n // _E_STEP_BLOCK) for n in counts]
         shapes[signature] = _EStepShape(
@@ -5794,16 +5777,7 @@ class _EMRun:
         key = (len(electrodes), n_channels)
         passes = []
         capacity = shape.pass_capacity[key]
-        chunk = _e_step_chunk(
-            capacity,
-            _scoring_block_elements(
-                block,
-                n_components,
-                n_channels,
-                *_batch_widths(initial[0].mixture, n_channels),
-            ),
-        )
-        for pieces, filled in _run_passes(own_blocks, capacity, chunk):
+        for pieces, filled in _run_passes(own_blocks, capacity):
             n_blocks = _shared_block_count(filled, shape.pass_blocks[key], block_bytes)
             # Each piece's spikes: a split electrode's blocks in this pass.
             rows = {
