@@ -16,7 +16,7 @@ from non_local_detector.likelihoods import (
     sorted_spikes_kde,
     sorted_spikes_mrf,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
+from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
 from tests.likelihoods.conftest import spike_counts_by_edge_comparison
 
 # Downstream outputs may be at most this many times further from the oracle
@@ -155,11 +155,9 @@ def test_sorted_accumulation_matches_per_neuron_xlogy(
     np.testing.assert_array_equal(np.asarray(actual)[~finite], expected[~finite])
     if zero:
         # Zero rates take the per-neuron xlogy fallback.
-        np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(actual, expected, **EXACT)
     if rows is not None:
-        np.testing.assert_allclose(
-            actual, function(**arguments)[rows], **FLOAT32_ROUNDING
-        )
+        np.testing.assert_allclose(actual, function(**arguments)[rows], **EXACT)
 
 
 @pytest.mark.parametrize("backend", [sorted_spikes_kde, sorted_spikes_glm])
@@ -184,7 +182,7 @@ def test_finite_nonlocal_fields_do_not_dispatch_xlogy_for_each_neuron(
     )
     actual = function(**arguments)
     actual.block_until_ready()
-    np.testing.assert_allclose(actual, reference(arguments, None), **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, reference(arguments, None), **EXACT)
     assert len(calls) <= 1, "non-local prediction still dispatches per-neuron xlogy"
 
 
@@ -224,7 +222,7 @@ def test_many_neurons_preserve_singleton_and_ragged_chunk_values(backend):
         slice(512, 513),
     ]:
         np.testing.assert_allclose(
-            function(**arguments, row_slice=rows), full[rows], **FLOAT32_ROUNDING
+            function(**arguments, row_slice=rows), full[rows], **EXACT
         )
 
 
@@ -324,7 +322,7 @@ def test_irregular_grid_rows_do_not_depend_on_partition(
             function(**arguments, row_slice=slice(start, stop))
             for start, stop in pairwise(bounds)
         ]
-        np.testing.assert_allclose(np.concatenate(parts), full, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(np.concatenate(parts), full, **EXACT)
 
 
 def test_float32_parameters_preserve_enabled_x64_accumulator_dtype():
