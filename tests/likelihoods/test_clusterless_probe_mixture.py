@@ -3297,22 +3297,27 @@ def test_one_pass_scatter_keeps_its_workspace_in_the_budget(n_blocks, n_channels
     ],
 )
 def test_pass_scoring_keeps_its_workspace_in_the_budget(rank, full_rank):
-    """On the CPU, XLA's temporary memory for a pass of eight 4,096-spike
-    blocks (64 components on 64 channels) stays within the chunk budget
-    (``_E_STEP_CHUNK_ELEMENTS`` float64 elements) and the responsibilities
-    the pass keeps for its scatter sums, ``(n_blocks, block, K)`` float64:
-    its scoring loop runs as many blocks at once as the CPU's scoring
-    temporaries (``_scoring_block_elements``) allow, whether it scores by
-    the Woodbury or the full-rank densities. Compiled for the CPU device,
-    on a GPU host too (an accelerator's count is that of an A100's
-    temporaries, which this does not check)."""
+    """On an accelerator, XLA's temporary memory for a pass of sixteen
+    4,096-spike blocks (64 components on 64 channels) stays within the
+    chunk budget (``_E_STEP_CHUNK_ELEMENTS`` float64 elements) and the
+    responsibilities the pass keeps for its scatter sums,
+    ``(n_blocks, block, K)`` float64: its scoring loop runs as many blocks
+    at once as the scoring's temporaries (``_scoring_block_elements``)
+    allow, whether it scores by the Woodbury or the full-rank densities.
+    Twice the chunk would exceed it (on an A100: chunks of 8, 8 and 4
+    blocks take 836, 568 and 576 MiB, twice those 1,604, 1,096 and
+    1,080 MiB, against 1,056). Passes run on an accelerator only, so the
+    count is an accelerator's, which the CPU's compiled memory does not
+    follow: skipped on the CPU."""
     import jax
     import jax.numpy as jnp
 
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
-    n_channels, n_components, block, n_blocks, n_spikes = 64, 64, 4096, 8, 100
+    if jax.default_backend() == "cpu":
+        pytest.skip("the scoring workspace count is an accelerator's")
+    n_channels, n_components, block, n_blocks, n_spikes = 64, 64, 4096, 16, 100
     rng = np.random.default_rng(0)
     mixture = ProbeMarkMixture(
         weights=np.full(n_components, 1 / n_components),
@@ -3339,7 +3344,7 @@ def test_pass_scoring_keeps_its_workspace_in_the_budget(rank, full_rank):
     cells = rng.integers(17, size=n_spikes)
     share = np.full(n_spikes, 0.5)
     medians = cpm._median_marks([marks])
-    with _float64_context(), jax.default_device(jax.devices("cpu")[0]):
+    with _float64_context():
         terms, statistics = cpm._batch_e_step_inputs(
             jnp.ones((17, n_components), jnp.float32),
             cpm._batch_columns(np.array([0]), [n_components], n_components),

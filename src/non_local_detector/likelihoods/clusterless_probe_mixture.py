@@ -2856,21 +2856,18 @@ def _scoring_block_elements(
     rank: int,
     *,
     full_rank: bool,
-    on_accelerator: bool,
 ) -> int:
     """Float64 elements of one block's scoring workspace (``_e_step_block``).
 
-    The chunk size of a pass's scoring loop (``_e_step_chunk``). On an
-    accelerator the densities' temporaries hold, per spike, about
-    ``rank`` float32 values per component for the full-rank densities and
-    ``local_width + rank`` for the Woodbury densities, and up to
-    ``2 n_channels`` more (XLA's temporary memory on an A100 for chunks of
-    4,096-spike blocks of 64 components; see the measurements in the pull
-    request adding this): half as many float64 elements. XLA's CPU holds
-    twice as many, ``2 (local_width + rank)`` float32 values per spike and
-    component, and the outside-support distances, ``2 n_channels`` per
-    spike (192 and 258 MiB a block on 64 channels at ranks 32 and 64), for
-    either density, so that count bounds both there.
+    The chunk size of a pass's scoring loop (``_e_step_chunk``). Passes
+    run only where a run takes the accelerator's E-step
+    (``_EMRun._start_batches``), so this counts an accelerator's
+    temporaries: the densities' hold, per spike, about ``rank`` float32 values per
+    component for the full-rank densities and ``local_width + rank`` for
+    the Woodbury densities, and up to ``2 n_channels`` more (XLA's
+    temporary memory on an A100 for chunks of 4,096-spike blocks of 64
+    components; see the measurements in the pull request adding this):
+    half as many float64 elements.
 
     Parameters
     ----------
@@ -2886,18 +2883,13 @@ def _scoring_block_elements(
     full_rank : bool
         Whether the pass scores by the full-rank densities
         (``_full_rank_log_density``); by the Woodbury densities otherwise.
-    on_accelerator : bool
-        Whether the pass runs on an accelerator
-        (``_default_device_is_accelerator``); on the CPU otherwise.
 
     Returns
     -------
     block_elements : int
     """
-    if on_accelerator:
-        width = rank if full_rank else local_width + rank
-        return -(-block * (n_components * width + 2 * n_channels) // 2)
-    return block * (n_components * (local_width + rank) + n_channels)
+    width = rank if full_rank else local_width + rank
+    return -(-block * (n_components * width + 2 * n_channels) // 2)
 
 
 def _filled_chunk_loop(
@@ -4509,8 +4501,6 @@ def _pass_e_step(
     """
     n_electrodes, n_cells, n_components = terms.log_rates.shape
     n_blocks, block, n_channels = layout.marks.shape
-    with jax.ensure_compile_time_eval():
-        on_accelerator = _default_device_is_accelerator()
 
     def compute(index: jax.Array) -> tuple[Any, Any]:
         resp_left, resp_right, log_likelihood, n_unscorable = _score_block(
@@ -4581,7 +4571,6 @@ def _pass_e_step(
                     n_channels,
                     *terms.parameters.basis.shape[2:],
                     full_rank=full_rank,
-                    on_accelerator=on_accelerator,
                 ),
             ),
         )
