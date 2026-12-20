@@ -2055,6 +2055,7 @@ def _spike_batch(
     block: int | None = None,
     n_blocks: int | None = None,
     float32_marks: bool = True,
+    pivot: jax.Array | None = None,
 ) -> tuple[_SpikeBatch, _BatchLayout]:
     """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
@@ -2078,6 +2079,9 @@ def _spike_batch(
     float32_marks : bool, optional
         Whether to upload the float32 marks; a pass's E-step reads its count
         layout's float64 marks instead.
+    pivot : jax.Array, optional
+        The float32 ``_median_pivots`` of the electrodes, if already taken:
+        the median of many spikes' marks takes seconds.
 
     Returns
     -------
@@ -2116,7 +2120,11 @@ def _spike_batch(
         right_share=blocks(4, np.float32),
         log_background=blocks(5, np.float32),
         block_electrode=jnp.asarray(block_electrode),
-        pivot=jnp.asarray(_median_pivots(electrodes, n_channels), dtype=jnp.float32),
+        pivot=(
+            jnp.asarray(_median_pivots(electrodes, n_channels), dtype=jnp.float32)
+            if pivot is None
+            else pivot
+        ),
         n_filled=jnp.asarray(sum(own_blocks), dtype=jnp.int32),
     )
     return spikes, _BatchLayout(n_spikes, first_block, own_blocks)
@@ -5233,15 +5241,6 @@ class _EMRun:
         variance_floors: list[jax.Array | None] = [None] * len(groups)
         if self._device_statistics:
             with _float64_context():
-                self._passes = [
-                    self._batch_passes(
-                        [electrodes[i] for i in fit_indices],
-                        [initial[i] for i in fit_indices],
-                        widest[signature],
-                        self.e_step_shapes[signature],
-                    )
-                    for signature, fit_indices in groups.items()
-                ]
                 self._pivots = [
                     jnp.asarray(
                         _median_pivots(
@@ -5250,6 +5249,18 @@ class _EMRun:
                         dtype=jnp.float32,
                     )
                     for signature, fit_indices in groups.items()
+                ]
+                self._passes = [
+                    self._batch_passes(
+                        [electrodes[i] for i in fit_indices],
+                        [initial[i] for i in fit_indices],
+                        widest[signature],
+                        self.e_step_shapes[signature],
+                        pivot,
+                    )
+                    for (signature, fit_indices), pivot in zip(
+                        groups.items(), self._pivots, strict=True
+                    )
                 ]
                 if self._device_mark_m_step:
                     variance_floors = [
@@ -5329,6 +5340,7 @@ class _EMRun:
         initial: list[_InitialFit],
         n_channels: int,
         shape: _EStepShape,
+        pivot: jax.Array,
     ) -> tuple[_EStepPass, ...]:
         """Upload one batch's training spikes in passes of whole electrodes.
 
@@ -5349,6 +5361,9 @@ class _EMRun:
             Channels of the batch.
         shape : _EStepShape
             The batch signature's shapes.
+        pivot : jax.Array, shape (n_electrodes, n_channels)
+            The batch's float32 ``_median_pivots``, taken once for its
+            passes.
 
         Returns
         -------
@@ -5376,6 +5391,7 @@ class _EMRun:
                 block=block,
                 n_blocks=n_blocks,
                 float32_marks=False,
+                pivot=pivot,
             )
             # The layout holds the float64 marks, of the mark M-step's sums
             # and, rounded, of the scoring.
