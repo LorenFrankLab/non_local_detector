@@ -43,6 +43,7 @@ from non_local_detector._formula_grammar import (
 from non_local_detector._jax_typing import finfo, optimization_barrier
 from non_local_detector.core import _log2_max_ratio
 from non_local_detector.exceptions import ValidationError
+from non_local_detector.likelihoods.common.reductions import deterministic_row_sum
 
 __all__ = [
     "DiscreteNonStationaryCustom",
@@ -213,16 +214,11 @@ def _aggregate_xi_by_state_jax(
 ) -> jax.Array:
     """Aggregate expanded-bin pair probabilities to discrete-state pairs."""
     # Equivalent to A.T @ xi @ A without materializing the bin-to-state matrix A.
-    target_sum = jax.ops.segment_sum(
-        xi.T,
-        state_ind,
-        num_segments=n_states,
-    ).T
-    return jax.ops.segment_sum(
-        target_sum,
-        state_ind,
-        num_segments=n_states,
-    )
+    # A GPU scatter-add adds in a different order on every call, so the same
+    # fit would differ from run to run; deterministic_row_sum keeps the CPU's
+    # in-order scatter and sums in a fixed order elsewhere.
+    target_sum = deterministic_row_sum(xi.T, state_ind, n_states).T
+    return deterministic_row_sum(target_sum, state_ind, n_states)
 
 
 def _safe_ratio_jax(numerator: jax.Array, denominator: jax.Array) -> jax.Array:

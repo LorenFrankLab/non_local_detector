@@ -605,6 +605,36 @@ class TestExpandedDiscreteTransitionCounts:
         n_partial = -(-(n_time - 1) // transitions._CONTRACTION_SUB_ROWS)
         assert all(eqn.params["length"] <= n_partial for eqn in found)
 
+    def test_stationary_counts_are_reproducible(self):
+        """Repeated calls on the same rows give bit-identical counts.
+
+        Summing bin pairs into discrete-state pairs by scatter-add let a GPU
+        add the float32 terms in a different order on every call: 50 of 50
+        calls of one compiled function differed, by up to 2.6e-7 relative, on
+        an A100, so the same EM fit differed from run to run. XLA:CPU applies
+        a scatter's updates in order, so on a CPU this passes either way; it
+        can only catch the scatter on a backend with floating-point atomics.
+        """
+        rng = np.random.default_rng(34)
+        n_time, n_states = 2_000, 4
+        # Two singleton states and two of 160 bins, as in a non-local detector.
+        state_ind = np.repeat(np.arange(n_states), [1, 1, 160, 160])
+        causal, predictive, acausal, _, _, full = (
+            jnp.asarray(array, jnp.float32)
+            for array in self._stationary_posteriors(
+                rng, n_time, len(state_ind), state_ind, n_states
+            )
+        )
+        arguments = (causal[:-1], predictive[1:], acausal[1:], full)
+        first = np.asarray(
+            _stationary_counts_block(*arguments, jnp.asarray(state_ind), n_states)
+        )
+        for _ in range(20):
+            np.testing.assert_array_equal(
+                _stationary_counts_block(*arguments, jnp.asarray(state_ind), n_states),
+                first,
+            )
+
     @pytest.mark.parametrize("factorized", [True, False])
     def test_stationary_counts_stream_bounded_row_blocks(self, factorized, monkeypatch):
         """Rows reach the device in byte-bounded blocks; counts are unchanged.
