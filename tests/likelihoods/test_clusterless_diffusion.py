@@ -884,8 +884,8 @@ def test_zero_rate_fit_and_predict_finite_and_warn():
     )
     assert np.all(np.isfinite(ll))
     gpi = np.asarray(enc["summed_ground_process_intensity"])
-    # all electrodes zero-rate -> gpi floored to EPS everywhere
-    assert np.allclose(gpi, EPS, **FLOAT32_ROUNDING)
+    # All electrodes have zero rate, so the ground intensity is exactly 0.
+    assert np.all(gpi == 0)
     seg = _decode_bin(dec_times[0], time_edges)
     assert seg.tolist() == [0, 1]
     for t_bin in seg:

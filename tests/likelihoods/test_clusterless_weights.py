@@ -365,7 +365,7 @@ def test_all_zero_weights_are_finite_clusterless_gmm(simple_1d_environment):
 
     assert np.all(np.isfinite(np.asarray(enc["log_occupancy"])))
     assert np.all(np.isfinite(np.asarray(enc["mean_rates"])))
-    assert np.allclose(np.asarray(enc["mean_rates"]), 0.0, **FLOAT32_ROUNDING)
+    assert np.all(np.asarray(enc["mean_rates"]) == 0)
     assert np.all(np.isfinite(np.asarray(enc["summed_ground_process_intensity"])))
 
 
@@ -554,7 +554,7 @@ def test_all_zero_weights_are_finite_clusterless_kde(simple_1d_environment):
 
     assert np.all(np.isfinite(np.asarray(enc["occupancy"])))
     assert np.all(np.isfinite(np.asarray(enc["mean_rates"])))
-    assert np.allclose(np.asarray(enc["mean_rates"]), 0.0, **FLOAT32_ROUNDING)
+    assert np.all(np.asarray(enc["mean_rates"]) == 0)
     assert np.all(np.isfinite(np.asarray(enc["summed_ground_process_intensity"])))
 
 
