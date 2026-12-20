@@ -4981,8 +4981,7 @@ def _map_in_threads_on_default_device(
 ) -> list[Any]:
     """``_map_in_threads`` in the caller's ``jax.default_device`` context, if any.
 
-    The context is thread-local: without it, the threads' JAX work and
-    their accelerator checks (``_default_device_is_accelerator``) would
+    The context is thread-local: without it, the threads' JAX work would
     take the process's default device, so a fit under the CPU's context on
     a GPU host would initialize on the GPU.
     """
@@ -5225,13 +5224,16 @@ class _EMRun:
         entry: tuple[int, tuple[np.ndarray, ...], Any, Any],
         tiled: _TiledMarks,
         padded_widths: Mapping[int, int],
+        *,
+        on_accelerator: bool,
     ) -> _InitialFit:
         """Fit one collected electrode's initial mark mixture.
 
         The statistics are those of the marks' position-free responsibilities
         under the mixture (iteration 0); the responsibilities are not kept.
-        ``tiled`` is the electrode's ``tile_marks``, and ``padded_widths``
-        is passed to ``_initialize_probe_mixture``.
+        ``tiled`` is the electrode's ``tile_marks``, ``padded_widths`` is
+        passed to ``_initialize_probe_mixture`` and ``on_accelerator`` to
+        ``_position_free_statistics``.
         """
         electrode, raw, _, _ = entry
         marks, left, right, left_share, right_share = raw
@@ -5271,6 +5273,7 @@ class _EMRun:
             events,
             self.prepared.sample_cells,
             self.prepared.n_position_cells,
+            on_accelerator=on_accelerator,
         )
         return _InitialFit(
             electrode=electrode,
@@ -6298,6 +6301,9 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     place of the spikes it collected, and the runs' shared training
     E-step shapes (``_e_step_shapes``).
     """
+    # Decided here, not in the threads: the check creates an array, outside
+    # their accelerator turns.
+    on_accelerator = _default_device_is_accelerator()
     tasks = [(run, entry) for run in runs for entry in run.collected]
     task_runs = [run for run, _ in tasks]
     entries = [entry for _, entry in tasks]
@@ -6308,13 +6314,13 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         width for marks in tiled for width in marks.fit_widths()
     )
     initial = _map_in_threads_on_default_device(
-        lambda run, entry, marks: run.fit_initial_mixture(entry, marks, padded_widths),
+        lambda run, entry, marks: run.fit_initial_mixture(
+            entry, marks, padded_widths, on_accelerator=on_accelerator
+        ),
         task_runs,
         entries,
         tiled,
-        max_workers=(
-            _ACCELERATOR_INITIAL_FITS if _default_device_is_accelerator() else None
-        ),
+        max_workers=_ACCELERATOR_INITIAL_FITS if on_accelerator else None,
     )
     runs_initial = []
     first = 0
@@ -6567,6 +6573,8 @@ def _position_free_statistics(
     events: _ElectrodeEvents,
     sample_cells: np.ndarray,
     n_cells: int,
+    *,
+    on_accelerator: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Compute iteration 0's position-cell counts and component masses.
 
@@ -6589,6 +6597,11 @@ def _position_free_statistics(
         Position cell of each sample.
     n_cells : int
         Number of position cells.
+    on_accelerator : bool
+        Whether JAX's default device is an accelerator
+        (``_default_device_is_accelerator``), decided by the caller: that
+        check creates an array, which an initialization thread must not
+        outside its accelerator turn.
 
     Returns
     -------
@@ -6602,7 +6615,7 @@ def _position_free_statistics(
     there, in float64 (``_position_free_statistics_device``), and only the
     sums come back; they agree with the host's to float64 rounding.
     """
-    if _default_device_is_accelerator():
+    if on_accelerator:
         return _position_free_statistics_device(
             mixture,
             marks_whitened,

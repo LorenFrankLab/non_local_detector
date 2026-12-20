@@ -1754,11 +1754,9 @@ def test_device_position_free_statistics_match_the_host(
     whitened = mixture.whiten_marks(marks)
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(marks))
     spikes = _position_free_events(len(marks))
-    # The reference is the host's NumPy path, also where an accelerator is
-    # the default device.
-    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+    # The reference is the host's NumPy path.
     host = cpm._position_free_statistics(
-        mixture, whitened, np.log(12.0), log_background, *spikes
+        mixture, whitened, np.log(12.0), log_background, *spikes, on_accelerator=False
     )
     device = cpm._position_free_statistics_device(
         mixture, whitened, np.log(12.0), log_background, *spikes
@@ -1793,22 +1791,24 @@ def test_device_position_free_statistics_share_kernels_across_spike_counts(
     whitened = [mixture.whiten_marks(marks[:n]) for n in spike_counts]
     spikes = [_position_free_events(n) for n in spike_counts]
 
-    def statistics():
+    def statistics(on_accelerator):
         return [
             cpm._position_free_statistics(
-                mixture, w, log_rate, log_background[: len(w)], *events
+                mixture,
+                w,
+                log_rate,
+                log_background[: len(w)],
+                *events,
+                on_accelerator=on_accelerator,
             )
             for w, events in zip(whitened, spikes, strict=True)
         ]
 
-    # The reference is the host's NumPy path, also where an accelerator is
-    # the default device.
-    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
-    host = statistics()
-    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    # The reference is the host's NumPy path.
+    host = statistics(False)
     kernel = cpm._position_free_statistics_block
     kernel.clear_cache()
-    device = statistics()
+    device = statistics(True)
     assert kernel._cache_size() == 1
     for d, h in zip(device, host, strict=True):
         _assert_statistics_match(d, h)
@@ -1832,9 +1832,8 @@ def test_device_position_free_statistics_sum_by_cell_runs_above_the_threshold(
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
     spikes = _position_free_events(len(whitened))
     n_cells = spikes[2]
-    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = cpm._position_free_statistics(
-        mixture, whitened, np.log(12.0), log_background, *spikes
+        mixture, whitened, np.log(12.0), log_background, *spikes, on_accelerator=False
     )
     monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", 64)
     monkeypatch.setattr(
@@ -1867,9 +1866,8 @@ def test_device_position_free_statistics_take_fewer_rows_with_many_cells(
     log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
     spikes = _position_free_events(len(whitened))
     n_cells = spikes[2]
-    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = cpm._position_free_statistics(
-        mixture, whitened, np.log(12.0), log_background, *spikes
+        mixture, whitened, np.log(12.0), log_background, *spikes, on_accelerator=False
     )
     monkeypatch.setattr(cpm, "_POSITION_FREE_SPREAD_BYTES", 16 * n_cells * 64)
     rows = []
@@ -4500,13 +4498,11 @@ def test_device_position_free_statistics_share_a_kernel_across_mixture_shapes(
         whitened = mixture.whiten_marks(marks)[:500]
         log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
         spikes = _position_free_events(len(whitened))
-        monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
         host = cpm._position_free_statistics(
-            mixture, whitened, log_rate, log_background, *spikes
+            mixture, whitened, log_rate, log_background, *spikes, on_accelerator=False
         )
-        monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
         device = cpm._position_free_statistics(
-            mixture, whitened, log_rate, log_background, *spikes
+            mixture, whitened, log_rate, log_background, *spikes, on_accelerator=True
         )
         _assert_statistics_match(device, host)
     assert kernel._cache_size() == 1
@@ -4949,6 +4945,49 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
         assert e_step._cache_size() > 1
 
     _assert_same_fit(shared, own)
+
+
+@pytest.mark.parametrize(
+    "forced", [False, True], ids=["default device", "accelerator paths forced"]
+)
+def test_initial_fits_move_data_to_a_device_only_in_their_accelerator_turns(
+    forced, monkeypatch
+):
+    """The initialization's threads take turns on an accelerator
+    (``_accelerator_turn``), so that their device work does not run
+    concurrently. Outside their turns they move nothing to a device: the
+    fit runs with each thread's initial fit under
+    ``jax.transfer_guard("disallow")``, transfers allowed in its turns. The
+    device decision is the caller's (checking it creates an array). With
+    the accelerator paths forced on any host, the threads' device
+    statistics run in their turns."""
+    import contextlib
+
+    import jax
+
+    from non_local_detector.likelihoods import clusterless_mark_glm as cmg
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    turn = cmg._accelerator_turn
+
+    @contextlib.contextmanager
+    def allowed_turn():
+        with turn(), jax.transfer_guard("allow"):
+            yield
+
+    monkeypatch.setattr(cmg, "_accelerator_turn", allowed_turn)
+    monkeypatch.setattr(cpm, "_accelerator_turn", allowed_turn)
+    fit_initial_mixture = cpm._EMRun.fit_initial_mixture
+
+    def guarded(*args, **kwargs):
+        with jax.transfer_guard("disallow"):
+            return fit_initial_mixture(*args, **kwargs)
+
+    monkeypatch.setattr(cpm._EMRun, "fit_initial_mixture", guarded)
+    if forced:
+        monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    fitted = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
+    assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
 
 
 @pytest.mark.parametrize("padding_bytes", [0, 10_000, 1 << 20])
