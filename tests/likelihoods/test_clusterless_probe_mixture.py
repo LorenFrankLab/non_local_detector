@@ -95,6 +95,10 @@ LARGE_DF_RTOL = 1e-2
 LARGE_DF_ATOL = 5e-2
 # Estimated correlation of a planted copied contact: the detection threshold.
 COPY_CORRELATION_MIN = 0.9
+# Float32 responsibilities (median ~2e-4) from the device E-step against the
+# per-block reference: the rounding of their exponentials reaches ~1.5e-5
+# relative, above FLOAT32_RELATIVE, and FLOAT32_ROUNDING's atol hides most of them.
+BATCHED_RESPONSIBILITY_TOLERANCE = {"rtol": 1e-5, "atol": 1e-7}
 
 
 def _make_two_column_probe(n_contacts: int, pitch: float = 20.0) -> np.ndarray:
@@ -1320,8 +1324,8 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         np.testing.assert_array_equal(resp_r[..., n_comp:], 0.0)
         got_l = resp_l.reshape(-1, n_padded)[: n_spikes[e], :n_comp]
         got_r = resp_r.reshape(-1, n_padded)[: n_spikes[e], :n_comp]
-        np.testing.assert_allclose(got_l, ref_l, **FLOAT32_ROUNDING)
-        np.testing.assert_allclose(got_r, ref_r, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(got_l, ref_l, **BATCHED_RESPONSIBILITY_TOLERANCE)
+        np.testing.assert_allclose(got_r, ref_r, **BATCHED_RESPONSIBILITY_TOLERANCE)
         np.testing.assert_allclose(
             np.sum(own_ll, dtype=np.float64), float(ref_ll), **FLOAT32_ROUNDING
         )
