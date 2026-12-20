@@ -20,6 +20,10 @@ from non_local_detector.likelihoods.gmm import (
 )
 from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
 
+# Float32 weighted means against float64: 1.2e-6 at magnitudes up to 3 (0.51 of
+# FLOAT32_ROUNDING here). Main's bound.
+WEIGHTED_MEANS_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+
 # Smallest fitted component weight: a guard-level phantom component sits far below.
 MIN_COMPONENT_WEIGHT = 1e-3
 # A light component's mean against its own sample: the soft EM responsibilities
@@ -441,7 +445,7 @@ def test_weighted_objective_and_restart_selection_use_pre_m_step_parameters(
     responsibilities = np.exp(log_components[winner] - logp[winner, :, None])
     weighted = responsibilities * np.asarray(weights, float)[:, None]
     expected_means = (weighted.T @ np.asarray(X, float)) / weighted.sum(axis=0)[:, None]
-    np.testing.assert_allclose(model.means_, expected_means, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(model.means_, expected_means, **WEIGHTED_MEANS_TOLERANCE)
     assert model.n_iter_ == 1
 
 

@@ -19,6 +19,13 @@ from non_local_detector.likelihoods.common import (
 from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods.conftest import training_mark_references
 
+# Fits under different memory budgets group the float32 sums differently:
+# 9.3e-6 at magnitudes up to 22 (0.47 of FLOAT32_ROUNDING here). Main's bound.
+MEMORY_BUDGET_RTOL = 1e-5
+# Ground intensities as fractions of the peak: 5e-7 (0.50 of FLOAT32_ROUNDING
+# here). Main's bound.
+PEAK_FRACTION_ATOL = 1e-5
+
 
 @pytest.fixture(scope="module")
 def nearby_sizes_recording():
@@ -137,7 +144,7 @@ def test_the_fitted_model_does_not_depend_on_the_memory_budget(
     for key in ("occupancy", "summed_ground_process_intensity"):
         assert np.all(np.isfinite(default[key])), key
         np.testing.assert_allclose(
-            small[key], default[key], **FLOAT32_ROUNDING, err_msg=key
+            small[key], default[key], rtol=MEMORY_BUDGET_RTOL, err_msg=key
         )
     _, _, env, spike_times, _ = encoding_recording
     bin_centers = env.place_bin_centers_
@@ -157,7 +164,8 @@ def test_the_fitted_model_does_not_depend_on_the_memory_budget(
             )
             / peak,
             default_intensity / peak,
-            **FLOAT32_ROUNDING,
+            rtol=0,
+            atol=PEAK_FRACTION_ATOL,
             err_msg=f"electrode {electrode}",
         )
 

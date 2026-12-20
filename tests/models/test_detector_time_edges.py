@@ -36,6 +36,10 @@ from tests.models._helpers import (
     record_refit_weights,
 )
 
+# Chunked and unchunked predict compile different row counts: 7.6e-6 at
+# magnitudes up to 152 (0.40 of FLOAT32_ROUNDING here). Main's bound.
+CHUNKED_PREDICT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+
 pytestmark = em_stops_at_max_iter
 
 # Derived from the magnitude: times shifted to a 1.7e9 s Unix-epoch origin
@@ -467,7 +471,7 @@ def test_chunked_predict_matches_unchunked(family, fitted):
     np.testing.assert_allclose(
         chunked.log_likelihood.values,
         reference.log_likelihood.values,
-        **FLOAT32_ROUNDING,
+        **CHUNKED_PREDICT_TOLERANCE,
     )
 
 

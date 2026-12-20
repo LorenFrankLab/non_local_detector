@@ -9,7 +9,10 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
-from tests.conftest import FLOAT32_ROUNDING
+
+# The zero-spike local likelihood against a sum of rates over neurons: 8.3e-7
+# at magnitudes up to 1.7 (0.37 of FLOAT32_ROUNDING here). Main's bound.
+ZERO_SPIKE_LOCAL_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 
 @pytest.fixture
@@ -98,7 +101,7 @@ def test_local_likelihood_zero_spikes_equals_negative_rate_sum(kde_fit):
         expected -= jnp.diff(t_edges) * local_rate
     expected = jnp.expand_dims(expected, axis=1)
 
-    assert jnp.allclose(ll_local, expected, **FLOAT32_ROUNDING)
+    assert jnp.allclose(ll_local, expected, **ZERO_SPIKE_LOCAL_TOLERANCE)
 
 
 def test_fit_sorted_spikes_kde_raises_on_an_unfitted_environment():

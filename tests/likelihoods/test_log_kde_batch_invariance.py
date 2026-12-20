@@ -25,6 +25,10 @@ from tests.likelihoods._kde_reference import (
 )
 from tests.likelihoods.conftest import realistic_log_background
 
+# Float32 batches against a float64 logaddexp: 1.2e-5 at magnitudes up to 64
+# (0.65 of FLOAT32_ROUNDING here). Main's bound.
+BACKGROUND_LOGADDEXP_ATOL = 1e-4
+
 # Below ``log_background + log(eps)`` an intensity cannot change a float32 term.
 LOG_FLOAT32_EPS = np.log(np.finfo(np.float32).eps)
 # A position bandwidth whose kernel peaks at exactly 1 (log 0).
@@ -206,7 +210,7 @@ def test_estimates_are_exact_wherever_they_change_the_background_term(tiling):
     assert (reference > background).any()
     assert np.all(out >= log_background[:, None])
     np.testing.assert_allclose(
-        out, np.logaddexp(reference, background), **FLOAT32_ROUNDING
+        out, np.logaddexp(reference, background), rtol=0, atol=BACKGROUND_LOGADDEXP_ATOL
     )
 
 

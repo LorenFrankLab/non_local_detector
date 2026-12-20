@@ -50,6 +50,10 @@ from tests.conftest import (
     tolerance,
 )
 
+# Float32 prior Hessian at a zero prior against its closed form: 1.1e-5 at
+# magnitudes up to 30 (0.35 of FLOAT32_ROUNDING here). Main's bound.
+HESSIAN_FLOAT32_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+
 # (prior, log-likelihood) pairs reproducing the two historical defects.
 CASE_SMALL_NORMALIZER = ([1e-20, 1.0], [0.0, -100.0])
 CASE_UNREACHABLE_MAXIMUM = ([0.5, 0.5, 0.0], [-1000.0, -1001.0, 0.0])
@@ -667,7 +671,9 @@ class TestConditionOnGradients:
         )
 
         np.testing.assert_allclose(
-            np.asarray(prior_hessian), -np.outer(ratio, ratio), **FLOAT32_ROUNDING
+            np.asarray(prior_hessian),
+            -np.outer(ratio, ratio),
+            **HESSIAN_FLOAT32_TOLERANCE,
         )
         np.testing.assert_allclose(
             np.asarray(mixed_hessian),

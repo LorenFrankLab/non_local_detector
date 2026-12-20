@@ -55,6 +55,13 @@ from non_local_detector.model_checking.clusterless import (
 )
 from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
 
+# The float32 predict path against the model's own log intensities: up to
+# 8.4e-6 at magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here). Main's bound.
+PREDICT_LOG_INTENSITY_ATOL = 5e-5
+# Float32 ground intensities: 7.6e-6 at magnitudes up to 21 (0.54 of
+# FLOAT32_ROUNDING here). Main's bound.
+GROUND_INTENSITY_RTOL = 2e-6
+
 # KS acceptance: transforms of data simulated from the fitted model are
 # uniform at this p-value; rejection: a misspecified model's are not.
 UNIFORMITY_P_VALUE_MIN = 1e-3
@@ -294,7 +301,8 @@ def _check_local_spike_terms(model, centers, marks, spike_terms):
     np.testing.assert_allclose(
         spike_terms[:, 0],
         np.logaddexp(log_intensity, LOG_RATE_EPS_HZ),
-        **FLOAT32_ROUNDING,
+        rtol=0,
+        atol=PREDICT_LOG_INTENSITY_ATOL,
     )
 
 
@@ -393,7 +401,9 @@ def test_intensity_at_bins_is_the_nonlocal_predict_intensity(simulate, fitted, n
     expected = np.logaddexp(log_intensity, LOG_RATE_EPS_HZ)
     # Predict scores in float32. Log intensities here are -28 to -12, where a
     # float32 ulp is 1.9e-6. Observed: up to 8.4e-6.
-    np.testing.assert_allclose(spike_terms, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(
+        spike_terms, expected, rtol=0, atol=PREDICT_LOG_INTENSITY_ATOL
+    )
 
 
 @pytest.mark.parametrize("name", CONFIGURATIONS)
@@ -419,7 +429,9 @@ def test_rates_at_positions_are_the_local_predict_rates(
     )
     ground = electrode.ground_intensity(centers)
     # Float32. Observed: up to 3.2e-7 relative.
-    np.testing.assert_allclose(-silent[:, 0] - RATE_EPS_HZ, ground, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(
+        -silent[:, 0] - RATE_EPS_HZ, ground, rtol=GROUND_INTENSITY_RTOL
+    )
     _check_local_spike_terms(model, centers, marks, spike_terms)
 
 
@@ -707,7 +719,9 @@ def test_2d_eigenmode_rate_maps_are_the_predict_intensity(algorithm):
         electrode.log_intensity_at_bins(held_out_marks).T, LOG_RATE_EPS_HZ
     )
     # Float32 predict, as in the 1-D tests.
-    np.testing.assert_allclose(spike_terms, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(
+        spike_terms, expected, rtol=0, atol=PREDICT_LOG_INTENSITY_ATOL
+    )
 
     spike_terms, silent = _spike_terms(
         model, time, position, held_out_times, held_out_marks, is_local=True

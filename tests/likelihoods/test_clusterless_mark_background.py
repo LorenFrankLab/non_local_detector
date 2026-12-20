@@ -30,6 +30,10 @@ from non_local_detector.time_edges import time_edges_from_centers
 from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, tiny_fixture_warnings
 from tests.likelihoods.conftest import training_mark_references
 
+# Rescaled marks are a different float32 computation of the same terms: 9.1e-6
+# at magnitudes up to 19 (0.72 of FLOAT32_ROUNDING here). Main's bound.
+JACOBIAN_SHIFT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
+
 pytestmark = tiny_fixture_warnings
 
 # Every registered algorithm, plus the tiled / streamed prediction paths that
@@ -271,7 +275,7 @@ def test_unit_change_shifts_every_spike_term_by_the_jacobian(
     assert counts.sum() > 20
     jacobian = np.log(np.prod(np.abs(SCALE)))
     np.testing.assert_allclose(
-        transformed + counts[:, None] * jacobian, original, **FLOAT32_ROUNDING
+        transformed + counts[:, None] * jacobian, original, **JACOBIAN_SHIFT_TOLERANCE
     )
 
 

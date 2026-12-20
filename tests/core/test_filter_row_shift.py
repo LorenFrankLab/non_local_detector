@@ -28,6 +28,10 @@ from tests.conftest import (
     tolerance,
 )
 
+# Float32 evidence summed over time against float64: 0.95 at 3e6 (0.32 of
+# FLOAT32_ROUNDING here). Main's bound.
+EVIDENCE_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-4}
+
 N_BINS = 12
 BLOCK = core._FILTER_BLOCK_ROWS
 ROW_COUNTS = [7, 8, 9, 100, BLOCK, 2 * BLOCK + 77]
@@ -195,7 +199,9 @@ def test_matches_float64_reference(n_rows, offset):
     np.testing.assert_allclose(predicted, expected_predicted, **FLOAT32_ROUNDING)
     np.testing.assert_allclose(increments, expected_increments, **FLOAT32_ROUNDING)
     np.testing.assert_allclose(filtered.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
-    np.testing.assert_allclose(evidence, expected_increments.sum(), **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(
+        evidence, expected_increments.sum(), **EVIDENCE_SUM_TOLERANCE
+    )
 
 
 def _with_nan(transition, initial, log_likelihoods):

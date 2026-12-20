@@ -23,6 +23,10 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods.test_mixture_rate_cap import _in_hole, _walk_around_a_hole
 
+# Local and non-local capped rates are different float32 paths: 1.9e-6 at
+# magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here). Main's bound.
+CAPPED_RATE_PATH_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
+
 DT = 0.004
 PEAKS = (60.0, 4.0, 0.0)  # rise toward the unvisited square; the last is silent
 
@@ -241,7 +245,9 @@ def test_local_state_uses_the_capped_rates(hole_fit):
     )
     dwell_rows = np.arange(0, len(time_edges) - 1, 2)
     np.testing.assert_allclose(
-        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], **FLOAT32_ROUNDING
+        local_ll[dwell_rows, 0],
+        nonlocal_ll[dwell_rows, columns],
+        **CAPPED_RATE_PATH_TOLERANCE,
     )
 
 

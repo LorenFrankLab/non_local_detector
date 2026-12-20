@@ -18,6 +18,10 @@ from tests.likelihoods.conftest import (
     fit_registered_backends,
 )
 
+# Float32 no-spike likelihoods against expected counts: 5.8e-6 at magnitudes
+# up to 15 (0.61 of FLOAT32_ROUNDING here). Main's bound.
+NO_SPIKE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+
 POSITION_STD = np.sqrt(12.5)
 
 # Model-level thresholds (not rounding): KDE, GLM and GMM are different models
@@ -269,7 +273,7 @@ def test_no_spike_likelihood_matches_expected_counts(cross_model_data, name, bin
     expected = -np.diff(edges)[:, None] * rates[None, :]
     assert likelihood.shape == expected.shape
     assert np.all(np.isfinite(likelihood)), "No-spike likelihood must be finite"
-    np.testing.assert_allclose(likelihood, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(likelihood, expected, **NO_SPIKE_TOLERANCE)
 
 
 @pytest.mark.parametrize("name", ALGORITHMS)

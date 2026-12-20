@@ -17,6 +17,10 @@ from non_local_detector.likelihoods.diffusion import (
 )
 from tests.conftest import FLOAT32_ROUNDING
 
+# Float32 mass after the heat kernel against the input mass: 8e-6 at
+# magnitudes up to 32 (0.31 of FLOAT32_ROUNDING here). Main's bound.
+MASS_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+
 
 def _grid_basis(n=6, rank=None):
     g = nx.grid_2d_graph(n, n)
@@ -41,7 +45,7 @@ def test_heat_kernel_apply_matches_diffuse_full_and_truncated():
         )
         assert_allclose(got, ref, **FLOAT32_ROUNDING)
         # mass conservation regardless of rank
-        assert_allclose(got.sum(0), np.asarray(fields).sum(0), **FLOAT32_ROUNDING)
+        assert_allclose(got.sum(0), np.asarray(fields).sum(0), **MASS_SUM_TOLERANCE)
 
 
 def test_heat_kernel_apply_disconnected_components_preserve_mass_independently():

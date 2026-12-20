@@ -3,7 +3,6 @@
 import numpy as np
 import pytest
 
-from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -14,8 +13,9 @@ from tests.likelihoods.conftest import realistic_log_background
 POSITION_STD = np.array([3.0])
 # The GEMM path takes the log of float32 sums of exp-scaled kernel products
 # over 100 encoding spikes; its rounding reaches ~16 ulp of the log terms
-# (|values| 9-19), past half of FLOAT32_ROUNDING, whether tiles regroup the
-# sums or a float64 reference is the comparison.
+# (|values| 9-19) whether tiles regroup the sums or a float64 reference is the
+# comparison: tiled and untiled differ by 1.5e-5 on CI's x86 CPU (JAX 0.12.1),
+# past FLOAT32_ROUNDING, and by 7.6e-6 on the lab's CPUs. Main's bound.
 GEMM_LOG_TERMS_FLOAT32 = {"rtol": 1e-5, "atol": 1e-6}
 
 
@@ -58,7 +58,7 @@ def test_log_space_no_tiling_vs_tiling(tiling_test_data, use_streaming):
     )
 
     assert result_no_tile.shape == result_tiled.shape
-    assert np.allclose(result_no_tile, result_tiled, **FLOAT32_ROUNDING), (
+    assert np.allclose(result_no_tile, result_tiled, **GEMM_LOG_TERMS_FLOAT32), (
         f"Tiled and non-tiled results differ: "
         f"max diff = {np.abs(result_no_tile - result_tiled).max()}"
     )
@@ -85,8 +85,8 @@ def test_tiling_edge_cases():
     result_tile_1 = nonlocal_log_terms(**data, pos_tile_size=1)
     result_tile_3 = nonlocal_log_terms(**data, pos_tile_size=3)
 
-    assert np.allclose(reference, result_tile_1, **FLOAT32_ROUNDING)
-    assert np.allclose(reference, result_tile_3, **FLOAT32_ROUNDING)
+    assert np.allclose(reference, result_tile_1, **GEMM_LOG_TERMS_FLOAT32)
+    assert np.allclose(reference, result_tile_3, **GEMM_LOG_TERMS_FLOAT32)
 
 
 def test_tiled_gemm_matches_float64_reference(tiling_test_data):
@@ -117,6 +117,6 @@ def test_tiling_very_large_grid():
 
     assert result.shape == (n_dec, n_pos)
     assert np.all(np.isfinite(result))
-    assert np.allclose(result, reference, **FLOAT32_ROUNDING), (
+    assert np.allclose(result, reference, **GEMM_LOG_TERMS_FLOAT32), (
         f"max diff = {np.abs(result - reference).max()}"
     )

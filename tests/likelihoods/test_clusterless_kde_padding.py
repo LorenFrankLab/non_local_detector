@@ -43,6 +43,10 @@ from tests.likelihoods.conftest import (
     training_mark_references,
 )
 
+# Padded kernels regroup the per-electrode float32 sums: 1.5e-5 at magnitudes
+# up to 69 (0.59 of FLOAT32_ROUNDING here). Main's bound.
+PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
+
 # One pass over every electrode sums each row's per-spike float32 terms in
 # another order (sequential scatter or segmented scan, GEMM groups) than the
 # per-electrode formulation; the rows differ by up to ~16 ulp, past half of
@@ -277,7 +281,9 @@ def test_padded_kernels_match_the_per_electrode_formulation(
         assert actual.shape == expected.shape
         assert actual.dtype == (jnp.float64 if x64 else jnp.float32)
         assert np.all(np.isfinite(actual))
-        np.testing.assert_allclose(actual, expected, **tolerance(x64))
+        np.testing.assert_allclose(
+            actual, expected, **tolerance(x64, PER_ELECTRODE_FLOAT32)
+        )
 
 
 @pytest.mark.parametrize("is_local", [False, True])
@@ -505,7 +511,7 @@ def test_grouped_blocks_match_the_per_electrode_formulation(is_local, monkeypatc
     actual = predict(recording, is_local, slice(0, 2000))
     assert max(group_blocks for _, group_blocks, _ in sizes) > 1
     expected = reference(recording, is_local, slice(0, 2000))
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, expected, **PER_ELECTRODE_FLOAT32)
 
 
 def test_high_dimensional_marks_use_the_logsumexp_path():
@@ -557,7 +563,7 @@ def test_ragged_final_encoding_tile_counts_each_sample_once():
     actual = predict(recording, False, slice(0, 1000))
     expected = reference(recording, False, slice(0, 1000))
     assert np.all(np.isfinite(actual))
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, expected, **PER_ELECTRODE_FLOAT32)
 
 
 def make_translated_recording(offset, far_spike_time=None):

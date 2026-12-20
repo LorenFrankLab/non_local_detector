@@ -67,6 +67,10 @@ from tests.likelihoods.conftest import (
     training_mark_references,
 )
 
+# Ragged and irregular partitions compile different row counts: 9.5e-7 at
+# magnitudes up to 5.5 (0.33 of FLOAT32_ROUNDING here). Main's bound.
+ROW_PARTITION_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+
 pytestmark = tiny_fixture_warnings
 
 # A relative tolerance is only a meaningful guard if the values it is applied to
@@ -720,7 +724,7 @@ def test_irregular_and_ragged_partitions_tile_the_full_result(
         np.testing.assert_allclose(
             tiled,
             full,
-            **FLOAT32_ROUNDING,
+            **ROW_PARTITION_TOLERANCE,
             err_msg=f"{algorithm} {case} is_local={is_local} {partition}",
         )
 
@@ -737,7 +741,7 @@ def test_irregular_and_ragged_partitions_tile_the_full_result(
                 partition,
                 is_local=is_local,
             )
-            assert not np.allclose(chunk_local, full, **FLOAT32_ROUNDING), (
+            assert not np.allclose(chunk_local, full, **ROW_PARTITION_TOLERANCE), (
                 f"{algorithm} {case} {partition}: chunk-local binning is "
                 "indistinguishable from global binning here, so this case "
                 "cannot detect a lost or misplaced spike."

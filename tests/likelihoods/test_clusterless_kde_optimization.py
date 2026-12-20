@@ -22,6 +22,10 @@ from tests.likelihoods._kde_reference import (
     reference_log_position_kernel,
 )
 
+# Float32 tiled GEMM log terms against a float64 logsumexp: 1.2e-5 at
+# magnitudes up to 39 (0.53 of FLOAT32_ROUNDING here). Main's bound.
+FLOAT64_REFERENCE_ATOL = 1e-4
+
 
 def test_log_kde_distance_matches_scipy():
     """The log kernel product against scipy's float64 normal density.
@@ -94,7 +98,9 @@ class TestScaledGemmJointIntensity:
             reference_log_position_kernel(eval_pos, enc_pos, pos_std),
             log_background=background,
         )
-        np.testing.assert_allclose(result, reference, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(
+            result, reference, rtol=0, atol=FLOAT64_REFERENCE_ATOL
+        )
 
     # At 8 features many intensities sit far below LOG_EPS; they still count.
     # Feature count does not select an approximation: 9D is exact too.

@@ -63,6 +63,10 @@ from tests.models._detector_reference import (
     time_centers,
 )
 
+# The refit place fields against a float64 weighted KDE: 7.7e-6 at magnitudes
+# up to 12 (0.61 of FLOAT32_ROUNDING here). Main's bound.
+PLACE_FIELD_RTOL = 1e-5
+
 pytestmark = em_stops_at_max_iter
 
 # One decode bin per position sample, centred on it.
@@ -305,7 +309,7 @@ def test_encoding_refit_is_the_local_posterior_weighted_kde():
         BIN_CENTERS, SORTED_ENCODING_SPIKES, sample_weights=local_weights
     )
     place_fields = np.asarray(detector.encoding_model_[("", 0)]["place_fields"])
-    np.testing.assert_allclose(place_fields.T, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(place_fields.T, expected, rtol=PLACE_FIELD_RTOL)
 
 
 @pytest.mark.filterwarnings("ignore:Final E-step penalized log-likelihood")

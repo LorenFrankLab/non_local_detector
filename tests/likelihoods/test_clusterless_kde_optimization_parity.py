@@ -16,6 +16,10 @@ from tests.likelihoods._kde_reference import (
 )
 from tests.likelihoods.conftest import realistic_log_background
 
+# Weighted and unweighted KDE paths group the float32 sums differently: 7.7e-6
+# at magnitudes up to 9.8 (0.85 of FLOAT32_ROUNDING here). Main's bound.
+WEIGHTED_PATH_TOLERANCE = {"rtol": 1e-4, "atol": 1e-4}
+
 
 def _synthetic_block_inputs(n_dec, seed=7):
     rng = np.random.default_rng(seed)
@@ -127,4 +131,4 @@ def test_encoding_weights_consistent_across_paths(n_features, tiling):
         )
     )
     assert np.all(np.isfinite(out))
-    np.testing.assert_allclose(out, ref, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(out, ref, **WEIGHTED_PATH_TOLERANCE)

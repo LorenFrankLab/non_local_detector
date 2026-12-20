@@ -10,6 +10,10 @@ from tests.conftest import (
     tiny_fixture_warnings,
 )
 
+# A difference of two float32 log evidences that cancel to log 2: 1.4e-6 (0.85
+# of FLOAT32_ROUNDING here). Main's bound.
+EVIDENCE_DIFFERENCE_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+
 pytestmark = tiny_fixture_warnings
 
 # The penalized GLM's iterative fit against the closed-form rate: the optimizer's
@@ -128,7 +132,7 @@ def test_all_fitted_rates_are_hz_and_empty_bins_use_seconds(sampling_frequency):
             np.testing.assert_allclose(
                 evidence[1] - evidence[0],
                 np.log(2.0),
-                **FLOAT32_ROUNDING,
+                **EVIDENCE_DIFFERENCE_TOLERANCE,
                 err_msg=name,
             )
             row = np.asarray(

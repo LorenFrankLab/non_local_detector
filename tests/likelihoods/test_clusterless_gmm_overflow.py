@@ -20,7 +20,10 @@ from non_local_detector.likelihoods.clusterless_gmm import (
     predict_clusterless_gmm_log_likelihood,
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
-from tests.conftest import FLOAT32_ROUNDING
+
+# Float32 summed intensities near 6e5 against float64: 0.11 (0.43 of
+# FLOAT32_ROUNDING here). Main's bound.
+RESOLVED_INTENSITY_RTOL = 1e-4
 
 # The stress fit is integration-scale; marking it excludes it from fast
 # feedback loops (``pytest -m "not integration"``).
@@ -167,7 +170,7 @@ def test_overparameterized_gmm_overflow_bins_are_unresolved(comparison_data):
     summed = summed.astype(np.float64)
     assert np.all(summed[~resolved] == 0.0)
     np.testing.assert_allclose(
-        summed[resolved], expected_intensity[resolved], **FLOAT32_ROUNDING
+        summed[resolved], expected_intensity[resolved], rtol=RESOLVED_INTENSITY_RTOL
     )
 
     data = comparison_data

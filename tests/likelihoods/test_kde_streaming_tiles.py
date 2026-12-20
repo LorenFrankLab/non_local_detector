@@ -12,6 +12,11 @@ from tests.likelihoods._kde_reference import (
 )
 from tests.likelihoods.conftest import realistic_log_background
 
+# Streamed tiles regroup the float32 log-sum-exps of the finished oracle and
+# the baseline: up to 7.8e-6 (0.94 of FLOAT32_ROUNDING here; other CPUs
+# round tiles differently). Main's bound.
+STREAMED_TILES_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
+
 # Float32 tiles against float64: measured at most 1.1e-5 absolute on terms of
 # order 5-40 (an eighth of this bound), past FLOAT32_ROUNDING's 0.5 margin;
 # dropping one encoding spike moves terms by 0.24 or more.
@@ -119,8 +124,12 @@ def test_joint_tiles_match_finished_oracle(x64, shape, weight_kind):
         actual = streamed_joint(values)
         oracle = joint_oracle(values)
         assert actual.shape == (shape[0], shape[2])
-        np.testing.assert_allclose(actual, oracle, **tolerance(x64))
-        np.testing.assert_allclose(actual, baseline_joint(values), **tolerance(x64))
+        np.testing.assert_allclose(
+            actual, oracle, **tolerance(x64, STREAMED_TILES_FLOAT32)
+        )
+        np.testing.assert_allclose(
+            actual, baseline_joint(values), **tolerance(x64, STREAMED_TILES_FLOAT32)
+        )
 
 
 @pytest.mark.parametrize("n_position_dims", [1, 2])
