@@ -3238,8 +3238,8 @@ def test_one_pass_scatter_keeps_its_workspace_in_the_budget(n_blocks, n_channels
     the chunk budget (``_E_STEP_CHUNK_ELEMENTS`` float64 elements, or one
     block's workspace where that is more), a chunk's sums and the loops'
     carried sums. A block's workspace is its marks and responsibilities,
-    the deviations and their channel-pair products; the channel-pair
-    products are held once. A chunk's sums, ``(K, channels + pairs)`` per
+    and the deviations and their channel-pair products, held twice: on
+    their own and concatenated for the one matrix product. A chunk's sums, ``(K, channels + pairs)`` per
     block of at most 16, and the carried sums, ``(K, channels + pairs)``
     per electrode, are held at most four times each; the scatter about the
     means, ``(K, channels, channels)``, twice."""
@@ -3276,7 +3276,7 @@ def test_one_pass_scatter_keeps_its_workspace_in_the_budget(n_blocks, n_channels
             .compile()
         )
     n_pairs = n_channels * (n_channels + 1) // 2
-    workspace = block * (2 * n_channels + n_components + n_pairs)
+    workspace = block * (n_channels + n_components + 2 * (n_channels + n_pairs))
     sums = n_components * (n_channels + n_pairs)
     bound = 8 * (
         max(_E_STEP_CHUNK_ELEMENTS, workspace)
