@@ -4563,6 +4563,66 @@ def _pack_passes(
     return passes
 
 
+def _block_bytes(block: int, n_channels: int, *, count_layout: bool) -> int:
+    """Device bytes of one E-step block of a batch's inputs.
+
+    Those of the fields with a block axis of the batch ``_spike_batch``
+    uploads and, with ``count_layout``, of a pass's ``_count_layout``, whose
+    float64 marks the pass scores instead of the batch's float32 ones;
+    taken from their shapes (``jax.eval_shape``), nothing uploaded.
+
+    Parameters
+    ----------
+    block : int
+        Rows per block.
+    n_channels : int
+        Channels of the batch.
+    count_layout : bool
+        Whether the blocks are a pass's, with a count layout.
+
+    Returns
+    -------
+    block_bytes : int
+    """
+    n_blocks = 2  # not the one electrode's count, to tell the fields apart
+    empty = np.zeros(0)
+
+    def inputs() -> Any:
+        spikes, _ = _spike_batch(
+            [None],
+            n_channels,
+            [None],
+            block=block,
+            n_blocks=n_blocks,
+            float32_marks=not count_layout,
+        )
+        if not count_layout:
+            return spikes
+        events = _ElectrodeEvents(
+            empty.astype(np.int64), empty.astype(np.int64), empty, empty, empty
+        )
+        layout = _count_layout(
+            [(events, np.zeros((0, n_channels)))],
+            empty.astype(np.int64),
+            1,
+            block,
+            n_blocks,
+            n_channels,
+        )
+        return spikes, layout
+
+    with _float64_context():
+        leaves = jax.tree.leaves(jax.eval_shape(inputs))
+    return (
+        sum(
+            leaf.size * leaf.dtype.itemsize
+            for leaf in leaves
+            if leaf.shape[:1] == (n_blocks,)
+        )
+        // n_blocks
+    )
+
+
 def _shared_block_count(n_blocks: int, sizes: Sequence[int], block_bytes: int) -> int:
     """Blocks of a training call of ``n_blocks``, to share a compiled call.
 
@@ -4582,7 +4642,7 @@ def _shared_block_count(n_blocks: int, sizes: Sequence[int], block_bytes: int) -
     sizes : sequence of int
         Block counts the signature's calls take on their own.
     block_bytes : int
-        Device memory of one block of the call.
+        Device memory of one block of the call's inputs (``_block_bytes``).
 
     Returns
     -------
@@ -5469,12 +5529,7 @@ class _EMRun:
         """
         block = shape.block
         _, own_blocks = _e_step_blocks([len(values[0]) for values in electrodes], block)
-        # A block's float64 marks and responsibilities, most of its memory.
-        block_bytes = (
-            block
-            * 8
-            * (n_channels + padded_tile_count(initial[0].mixture.n_components))
-        )
+        block_bytes = _block_bytes(block, n_channels, count_layout=True)
         passes = []
         for positions, filled in _pack_passes(own_blocks, _E_STEP_PASS_BLOCKS):
             n_blocks = _shared_block_count(

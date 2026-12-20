@@ -5063,6 +5063,44 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
     assert all(np.all(np.isfinite(log_rates)) for log_rates in fitted["log_rate_maps"])
 
 
+@pytest.mark.parametrize("padding_bytes", [65_536, 81_920, 102_400, 1 << 20])
+def test_a_pass_is_padded_by_at_most_the_padding_bytes(
+    padding_bytes, monkeypatch, em_runs
+):
+    """Every pass's blocks past its own (its filled blocks rounded up to a
+    power of two) hold at most ``_E_STEP_PADDING_BYTES`` of its uploaded
+    inputs, its spikes and count layout, measured from the arrays: here 4
+    components, whose responsibilities are a small part of a block, with
+    blocks of 64 spikes and at most 4 blocks shared, so the 250-spike
+    electrode's pass is padded to a larger one's only where that fits."""
+    import jax
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 4)
+    monkeypatch.setattr(cpm, "_E_STEP_PADDING_BYTES", padding_bytes)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES, n_mark_components=4)
+    padded = []
+    for em_run in em_runs:
+        for p in (p for b in em_run._passes for p in b):
+            n_blocks = p.counts.marks.shape[0]
+            own = 1 << (int(p.spikes.n_filled) - 1).bit_length()
+            block_bytes = (
+                sum(
+                    leaf.nbytes
+                    for leaf in jax.tree.leaves((p.spikes, p.counts))
+                    if leaf.shape[:1] == (n_blocks,)
+                )
+                // n_blocks
+            )
+            assert (n_blocks - own) * block_bytes <= padding_bytes
+            padded.append(n_blocks > own)
+    # Not vacuous: a large enough limit pads the small passes.
+    assert any(padded) or padding_bytes < 1 << 20
+
+
 def test_a_batchs_small_pass_shares_its_large_passs_compiled_call(monkeypatch, em_runs):
     """With blocks of 64 spikes and at most 4 blocks shared, the first
     electrode's training spikes (more than 4 blocks) take a pass of their
