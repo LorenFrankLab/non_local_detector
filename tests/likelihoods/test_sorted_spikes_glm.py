@@ -839,6 +839,50 @@ class TestBatchedPoissonRegression:
             np.abs(host_warm[2] - warm[2]).max() > RESET_INTERCEPT_SHIFT_MIN
         )  # the cell was reset
 
+    @pytest.fixture
+    def device_newton_chunks(self, monkeypatch):
+        """Force the device Newton solve; the cells of each of its chunks."""
+        solve = sorted_spikes_glm._newton_directions_float64
+        chunks = []
+
+        def spy(data_hessian, cells, *args):
+            chunks.append(len(cells))
+            return solve(data_hessian, cells, *args)
+
+        monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
+        monkeypatch.setattr(sorted_spikes_glm, "_newton_directions_float64", spy)
+        return chunks
+
+    def test_device_newton_solve_keeps_one_chunk_as_cells_converge(
+        self, problem, device_newton_chunks
+    ):
+        """The device solve's chunk does not shrink as cells converge, so the
+        solve compiles one shape for these few cells (the solves are the host
+        solves: ``test_device_newton_solve_takes_the_host_steps``).
+        """
+        design_matrix, spikes, weights = problem
+        l2_penalty = 1e-3 * weights.sum()
+        fit_poisson_regressions(design_matrix, spikes, weights, l2_penalty)
+        assert len(set(device_newton_chunks)) == 1
+        assert len(device_newton_chunks) > 1  # several Newton steps
+
+    def test_device_newton_solve_chunks_hold_at_least_the_minimum_bytes(
+        self, problem, device_newton_chunks, monkeypatch
+    ):
+        """Every chunk of the device solve holds at least
+        ``_GLM_SOLVE_MIN_CHUNK_BYTES`` of Hessians when there are that many
+        cells, also where that is not a power of two of Hessians: here 3 of
+        the 6 cells' 8-coefficient Hessians, so chunks of 4 or more.
+        """
+        design_matrix, spikes, weights = problem
+        hessian_bytes = 8 * design_matrix.shape[1] ** 2
+        monkeypatch.setattr(
+            sorted_spikes_glm, "_GLM_SOLVE_MIN_CHUNK_BYTES", 3 * hessian_bytes
+        )
+        fit_poisson_regressions(design_matrix, spikes, weights, 1e-3 * weights.sum())
+        assert device_newton_chunks
+        assert min(device_newton_chunks) >= 3
+
     def test_device_newton_directions_solve_positive_definite_systems_only(self):
         """The device solve of positive definite systems is the float64 solve
         of the same penalized Hessians; an indefinite or a singular system

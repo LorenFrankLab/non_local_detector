@@ -5,6 +5,11 @@ mixture, which sets the number of components; each component's rate map is a
 Poisson GLM fit to the spikes' component responsibilities.
 """
 
+import json
+import os
+import subprocess
+import sys
+import threading
 from dataclasses import replace
 from itertools import pairwise
 
@@ -17,6 +22,9 @@ from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
 from sklearn.utils import parallel as sklearn_parallel  # type: ignore[import-untyped]
+from sklearn.utils._openmp_helpers import (  # type: ignore[import-untyped]
+    _openmp_effective_n_threads,
+)
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
@@ -214,6 +222,122 @@ def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
         lambda _: sklearn_parallel._threadpool_controller is not None, range(4)
     )
     assert built_when_worker_ran == [True] * 4
+
+
+def test_thread_pool_runs_at_most_max_workers_tasks_at_once(monkeypatch):
+    """With more CPUs than ``max_workers``, the pool runs ``max_workers`` tasks
+    at once, and no more.
+
+    The process is given 8 CPUs, so the cap, not the host, sets the count.
+    Each task waits at a barrier for 3 parties, so the tasks pass in groups
+    of 3: fewer workers would break the barrier at its timeout, and a
+    fourth worker would be counted while its group waits.
+    """
+    monkeypatch.setattr(os, "sched_getaffinity", lambda _: set(range(8)), raising=False)
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    barrier = threading.Barrier(3, timeout=10.0)
+    lock = threading.Lock()
+    running, most = [0], [0]
+
+    def task(_):
+        with lock:
+            running[0] += 1
+            most[0] = max(most[0], running[0])
+        barrier.wait()
+        with lock:
+            running[0] -= 1
+
+    _map_in_threads(task, range(12), max_workers=3)
+    assert most[0] == 3
+
+
+def test_mark_mixture_k_means_runs_one_openmp_thread(monkeypatch):
+    """``fit_mark_mixture``'s k-means runs one OpenMP thread, on a thread
+    pool too, and the calling thread keeps its own.
+
+    Otherwise each of the pool's concurrent fits starts one OpenMP thread per
+    core, so together they start many times more threads than there are cores.
+    """
+    threads = []
+
+    class RecordingKMeans(clusterless_mark_glm.KMeans):
+        def fit(self, *args, **kwargs):
+            threads.append(_openmp_effective_n_threads())
+            return super().fit(*args, **kwargs)
+
+    monkeypatch.setattr(clusterless_mark_glm, "KMeans", RecordingKMeans)
+    calling_threads = _openmp_effective_n_threads()
+    marks = np.random.default_rng(0).normal(size=(40, 2))
+    _map_in_threads(
+        lambda m: fit_mark_mixture(m, np.ones(len(m)), n_components=2), [marks] * 3
+    )
+    assert threads == [1] * 3
+    assert _openmp_effective_n_threads() == calling_threads
+
+
+_POOLED_AND_SINGLE_THREADED_FITS = """
+import json
+
+import numpy as np
+from threadpoolctl import threadpool_limits
+
+from non_local_detector.likelihoods.clusterless_mark_glm import (
+    _map_in_threads,
+    fit_mark_mixture,
+)
+
+
+def fit(marks):
+    return fit_mark_mixture(marks, np.ones(len(marks)), n_components=3)
+
+
+marks = [
+    np.random.default_rng(seed).permutation(np.repeat(np.arange(5), n))[:, None]
+    * 10.1
+    for seed, n in ((4, 255), (0, 511))
+]
+pooled = _map_in_threads(fit, marks)
+with threadpool_limits(limits=1, user_api="openmp"):
+    single_threaded = [fit(m) for m in marks]
+print(
+    json.dumps(
+        [
+            [[f.weights.tolist(), f.means.tolist()] for f in fits]
+            for fits in (pooled, single_threaded)
+        ]
+    )
+)
+"""
+
+
+def test_thread_pool_fits_do_not_depend_on_the_openmp_thread_count():
+    """In a process started with 4 OpenMP threads, a pooled mark-mixture fit
+    is the single-threaded fit, because each fit's k-means runs one thread.
+
+    Five tied mark values in three clusters: which values k-means puts
+    together is decided by ties, and with several threads by the order in
+    which its per-thread sums are added. On a 96-core host, multi-threaded
+    k-means joined the second set's values differently (weights 0.19, 0.20,
+    0.61 against 0.20, 0.40, 0.40); a review found the same for the first set
+    on another machine. Both fits run in one fresh CPU process, since a
+    process reads ``OMP_NUM_THREADS`` once and an accelerator would pad the
+    fits differently; the single-threaded one in its main thread, under a
+    one-thread OpenMP limit.
+    """
+    pooled, single_threaded = json.loads(
+        subprocess.run(
+            [sys.executable, "-c", _POOLED_AND_SINGLE_THREADED_FITS],
+            env={**os.environ, "OMP_NUM_THREADS": "4", "JAX_PLATFORMS": "cpu"},
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    for (weights, means), (expected_weights, expected_means) in zip(
+        pooled, single_threaded, strict=True
+    ):
+        np.testing.assert_array_equal(weights, expected_weights)
+        np.testing.assert_array_equal(means, expected_means)
 
 
 def test_mark_mixture_selects_the_number_of_components():
