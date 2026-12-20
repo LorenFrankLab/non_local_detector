@@ -4613,14 +4613,12 @@ def _block_bytes(block: int, n_channels: int, *, count_layout: bool) -> int:
 
     with _float64_context():
         leaves = jax.tree.leaves(jax.eval_shape(inputs))
-    return (
-        sum(
-            leaf.size * leaf.dtype.itemsize
-            for leaf in leaves
-            if leaf.shape[:1] == (n_blocks,)
-        )
-        // n_blocks
+    total: int = sum(
+        int(np.prod(leaf.shape)) * np.dtype(leaf.dtype).itemsize
+        for leaf in leaves
+        if leaf.shape[:1] == (n_blocks,)
     )
+    return total // n_blocks
 
 
 def _host_statistics_blocks(
