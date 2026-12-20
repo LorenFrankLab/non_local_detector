@@ -61,6 +61,10 @@ CHUNK_SIZE = 64
 # log likelihood is accurate to about 1e-7 of its size, so the evidence
 # bound grows with the rows (as in test_checkpointed_em).
 EVIDENCE_ATOL_PER_ROW = 1e-6
+# Float32 posteriors from two computation paths: entries differ by up to ~2e-6
+# relative (above FLOAT32_RELATIVE), and the median entry is near or below
+# FLOAT32_ROUNDING's atol, so the original absolute bound is kept.
+POSTERIOR_PATH_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 
 def _non_local_kwargs() -> dict:
@@ -188,7 +192,7 @@ def test_every_detector_estimates_parameters_into_a_result_store(
         np.testing.assert_allclose(
             stored[variable].values,
             reference[variable].values,
-            **FLOAT32_ROUNDING,
+            **POSTERIOR_PATH_TOLERANCE,
             err_msg=variable,
         )
 

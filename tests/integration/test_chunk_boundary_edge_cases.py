@@ -47,6 +47,10 @@ from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
 # np.allclose's defaults: the boundary spikes must move the log likelihood by
 # more than this for the parity checks not to be vacuous.
 SPIKE_EFFECT_FLOOR = {"rtol": 1e-5, "atol": 1e-8}
+# Chunked and whole-recording float32 posteriors: entries below ~1e-5 differ by
+# up to 1.5e-5 relative (above FLOAT32_RELATIVE), and the median entry is near
+# FLOAT32_ROUNDING's atol, so the original absolute bound is kept.
+CHUNKED_POSTERIOR_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 # 202 bins (203 edges) is not divisible by 7, so the chunk split below has a
 # ragged final chunk as well as uneven boundaries. Other non-divisible counts
@@ -153,7 +157,7 @@ def assert_results_match(reference, chunked, check_log_likelihood: bool = True):
         np.testing.assert_allclose(
             chunked[name].to_numpy(),
             reference[name].to_numpy(),
-            **FLOAT32_ROUNDING,
+            **CHUNKED_POSTERIOR_TOLERANCE,
             equal_nan=False,
             err_msg=name,
         )
