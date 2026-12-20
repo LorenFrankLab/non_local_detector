@@ -5673,6 +5673,41 @@ def test_a_batchs_runs_split_only_where_that_pads_no_more_blocks(monkeypatch):
             assert sum(sizes) * block <= rows
 
 
+def test_runs_keep_electrodes_whole_where_splitting_would_hold_more_blocks(
+    monkeypatch,
+):
+    """Runs of six 128-channel electrodes of 16, 32, 38, 29, 31 and 37
+    blocks of 4,096 spikes and twice of 12, 24, 29, 22, 23 and 28 (64
+    components): their unsplit passes of 128, 64 and 32 blocks would make
+    passes of at most 32 the batch's capacity, but split there the runs'
+    passes would hold 544 blocks against 512 unsplit, so no electrode is
+    split (``_held_blocks``)."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    own = [[16, 32, 38, 29, 31, 37], [12, 24, 29, 22, 23, 28], [12, 24, 29, 22, 23, 28]]
+    runs = [[n * cpm._E_STEP_BLOCK for n in blocks] for blocks in own]
+    split, unsplit, capacity, block, own_rows = _batch_layouts(
+        monkeypatch, runs, 128, 64
+    )
+    assert block == cpm._E_STEP_BLOCK
+    assert unsplit == [[128, 64], [64, 64, 32], [64, 64, 32]]
+    assert capacity == 128
+    assert split == unsplit
+
+    def held(capacity):
+        return cpm._held_blocks(
+            own,
+            capacity,
+            block,
+            cpm._block_bytes(block, 128, n_components=64),
+            own_rows,
+            cpm._E_STEP_PADDING_BYTES,
+        )[0]
+
+    assert held(32) == 544
+    assert held(128) == 512
+
+
 def test_validation_runs_pad_no_pass_past_the_electrodes_own(monkeypatch):
     """Four 32-channel electrodes of 61,536, 61,534, 59,668 and 77,039
     spikes (64 components, blocks of 4,096) and four inner-validation runs
