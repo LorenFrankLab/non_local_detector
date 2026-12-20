@@ -22,7 +22,7 @@ from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT64_ROUNDING
 from tests.likelihoods.conftest import training_mark_references
 
 FS = 500.0
@@ -174,14 +174,12 @@ def test_two_dimensional_fit_on_graph_equals_linear_fit(
         corner_track["linear_environment"],
         corner_track["linear"],
     )
-    # The KDE fits differ only by rounding. The GMM fits differ more: the two
-    # inputs gave log likelihoods and ground-process intensities up to 7.2e-6
-    # apart (relative) and log occupancies 1.5e-6 apart (measured; refitting
-    # the same input is bit-identical, as the GMM seed is fixed). A
-    # linearization error moves these quantities by O(1).
-    tolerance = (
-        GMM_EM_PATH_TOLERANCE if algorithm == "clusterless_gmm" else FLOAT32_ROUNDING
-    )
+    # The KDE fits are bit-identical. The GMM fits are not: the two inputs gave
+    # log likelihoods and ground-process intensities up to 7.2e-6 apart
+    # (relative) and log occupancies 1.5e-6 apart (measured; refitting the same
+    # input is bit-identical, as the GMM seed is fixed). A linearization error
+    # moves these quantities by O(1).
+    tolerance = GMM_EM_PATH_TOLERANCE if algorithm == "clusterless_gmm" else EXACT
     np.testing.assert_allclose(
         np.asarray(from_xy[occupancy_key]),
         np.asarray(from_linear[occupancy_key]),

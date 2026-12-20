@@ -19,7 +19,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_track_graph_basis,
     prepare_rate_map_basis,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING
 
 # Model-level tolerances (not rounding).
 # Binning the positions approximates the per-sample fit: the binned fit may be
@@ -242,10 +242,11 @@ def test_2d_basis_drops_columns_without_support_on_the_environment(monkeypatch):
     )
     assert np.asarray(enc["coefficients"]).shape[1] < 0.7 * full_predict.shape[1]
     assert np.asarray(every_column["coefficients"]).shape[1] == full_predict.shape[1]
+    # The pruned basis selects columns of the same host evaluation: bit-identical.
     np.testing.assert_allclose(
         np.asarray(make_spline_predict_matrix(design, bin_centers)),
         full_predict[:, design.columns],
-        **FLOAT32_ROUNDING,
+        **EXACT,
     )
     fitted = np.asarray(enc["place_fields"]).T[interior]
     full = np.asarray(every_column["place_fields"]).T[interior]

@@ -51,6 +51,7 @@ from non_local_detector.likelihoods.common import (
 from non_local_detector.likelihoods.no_spike import predict_no_spike_log_likelihood
 from non_local_detector.likelihoods.sorted_spikes_glm import make_spline_predict_matrix
 from tests.conftest import (
+    EXACT,
     FLOAT32_ROUNDING,
     FLOAT64_ROUNDING,
     tiny_fixture_warnings,
@@ -1011,7 +1012,7 @@ def test_no_spike_model_edge_cases(edge_case_data, case):
                 for row_slice in partition
             ]
         )
-        np.testing.assert_allclose(tiled, full, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(tiled, full, **EXACT)
 
 
 # ---------------------------------------------------------------------------
