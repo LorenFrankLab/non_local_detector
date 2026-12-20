@@ -4456,8 +4456,11 @@ def _pass_e_step(
         )
         return counts, mass, first.at[electrode].add(block_first)
 
-    # The sums start from the earlier passes': this pass's electrodes' are
-    # zero there, and the spare rows of the counts follow the electrodes'.
+    # The counts start from the earlier passes' (the spare rows follow the
+    # electrodes'); the masses and mark sums from zero, so they are the
+    # pass's own, which the scatter and its merge take. Differences of the
+    # running sums would cancel: a component with a large mass before and
+    # a tiny one in this pass would have no mass here but mark sums.
     initial = (
         jnp.concatenate(
             [
@@ -4465,22 +4468,22 @@ def _pass_e_step(
                 jnp.zeros((2 * block, n_components), jnp.float64),
             ]
         ),
-        statistics.mass,
-        statistics.first,
+        jnp.zeros_like(statistics.mass),
+        jnp.zeros_like(statistics.first),
     )
-    (gamma, log_likelihood, n_unscorable), (counts, mass, first) = _filled_chunk_loop(
-        compute,
-        add,
-        n_blocks,
-        spikes.n_filled,
-        initial,
-        # The scoring's (block, n_components, n_channels) workspace.
-        _e_step_chunk(n_blocks, block * n_components * n_channels),
+    (gamma, log_likelihood, n_unscorable), (counts, pass_mass, pass_first) = (
+        _filled_chunk_loop(
+            compute,
+            add,
+            n_blocks,
+            spikes.n_filled,
+            initial,
+            # The scoring's (block, n_components, n_channels) workspace.
+            _e_step_chunk(n_blocks, block * n_components * n_channels),
+        )
     )
-    # The pass's own sums: those of an electrode split across passes
-    # (``_run_passes``) less its earlier passes', of the others the sums.
-    pass_mass = mass - statistics.mass
-    pass_first = first - statistics.first
+    mass = statistics.mass + pass_mass
+    first = statistics.first + pass_first
     scatter = _support_block_scatter(
         layout.marks,
         gamma,

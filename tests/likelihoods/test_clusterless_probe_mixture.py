@@ -5360,6 +5360,215 @@ def test_run_passes_split_electrodes_past_the_capacity():
     ]
 
 
+def _split_pass_statistics(marks, mixture, pieces, *, n_blocks, seed=0):
+    """One electrode's ``_pass_e_step`` statistics over its blocks' pieces.
+
+    ``marks`` (n_spikes, n_channels) are scored by ``mixture`` with 17
+    position cells of random rates; each piece ``(first_block, n_blocks)``
+    of 64-spike blocks is one pass of ``n_blocks`` blocks, its statistics
+    added to the earlier pieces' as a split electrode's are
+    (``_run_passes``). Returns the float64 statistics and the summed log
+    likelihood.
+    """
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_columns,
+        _batch_e_step_inputs,
+        _batch_parameters,
+        _count_layout,
+        _ElectrodeEvents,
+        _median_marks,
+        _median_pivots,
+        _pass_e_step,
+        _spike_batch,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(seed)
+    n_spikes, n_channels = marks.shape
+    n_components, n_cells, block = mixture.n_components, 17, 64
+    sample_cells = rng.integers(n_cells, size=400)
+    left = rng.integers(-1, 399, size=n_spikes)
+    right = np.where(left >= 0, left + 1, -1)
+    left_share = rng.uniform(0.0, 1.0, n_spikes)
+    electrode = (
+        marks,
+        sample_cells[np.maximum(left, 0)],
+        sample_cells[np.maximum(right, 0)],
+        left_share,
+        1.0 - left_share,
+        rng.normal(-12.0, 2.0, n_spikes),
+    )
+    events = _ElectrodeEvents(
+        left, right, left_share, 1.0 - left_share, np.ones(n_spikes)
+    )
+    medians = _median_marks([marks])
+    with _float64_context():
+        terms, statistics = _batch_e_step_inputs(
+            jnp.asarray(rng.uniform(0.5, 30.0, (n_cells, n_components)), jnp.float32),
+            _batch_columns(np.array([0]), [n_components], n_components),
+            jnp.asarray(_median_pivots(medians, n_channels), jnp.float32),
+            _batch_parameters([mixture], n_components, n_channels),
+            all_full_support=True,
+            full_rank=False,
+        )
+        log_likelihood = 0.0
+        for first, count in pieces:
+            rows = slice(first * block, (first + count) * block)
+            spikes, _ = _spike_batch(
+                [tuple(values[rows] for values in electrode)],
+                n_channels,
+                medians,
+                block=block,
+                n_blocks=n_blocks,
+                float32_marks=False,
+            )
+            counts = _count_layout(
+                [(_ElectrodeEvents(*(v[rows] for v in events)), marks[rows])],
+                sample_cells,
+                n_cells,
+                block,
+                n_blocks,
+                n_channels,
+            )
+            values, _, statistics = _pass_e_step(
+                spikes,
+                counts,
+                terms._replace(projections=None),
+                statistics,
+                all_full_support=True,
+                full_rank=False,
+                tail_df=None,
+            )
+            log_likelihood += float(np.sum(np.asarray(values, np.float64)))
+        return jax.device_get(statistics), log_likelihood
+
+
+@pytest.mark.parametrize("one_pass", [True, False], ids=["one-pass", "two-pass"])
+@pytest.mark.parametrize(
+    "case", ["means shift between pieces", "a component stops firing"]
+)
+def test_a_split_electrodes_statistics_match_its_whole_pass(
+    case, one_pass, monkeypatch
+):
+    """An electrode scored in three consecutive pieces, one pass each with
+    the statistics carried (as ``_run_passes`` splits one), sums to the
+    same float64 statistics as in one pass, to float64 rounding: the
+    scatter of each piece about its own means, merged about all of them.
+    In one case the spikes' means shift by 6 standard deviations between
+    the halves; in the other a component's spikes are all in the first
+    piece and its tiny responsibilities in the later ones (about 1e-30 of
+    its mass) must still be the pieces' own, not lost to the rounding of
+    the running sums, or its means and scatter there are those of mark sums
+    without mass. Both scatter paths (``_one_pass_scatter_fits``)."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_one_pass_scatter_fits", lambda c, k: one_pass)
+    cpm._pass_e_step.clear_cache()
+    rng = np.random.default_rng(1)
+    n_spikes, n_channels = 10 * 64 - 7, 2
+    means = np.array([[0.0, 0.0], [0.0, 16.0]])
+    if case == "means shift between pieces":
+        labels = rng.integers(2, size=n_spikes)
+        marks = means[labels] + rng.normal(0.0, 1.0, (n_spikes, n_channels))
+        marks[: n_spikes // 2] += 6.0
+    else:
+        # The first component's spikes, in the first 3 blocks only, are 0 on
+        # the first channel, so the first channel's mark sum before the
+        # later pieces is 0 and theirs (marks of 3) remain in any sum.
+        labels = np.where(
+            np.arange(n_spikes) < 3 * 64, rng.integers(2, size=n_spikes), 1
+        )
+        marks = means[labels] + rng.normal(0.0, 1.0, (n_spikes, n_channels))
+        marks[labels == 0, 0] = 0.0
+        marks[labels == 1, 0] = 3.0
+    mixture = ProbeMarkMixture(
+        weights=np.full(2, 0.5),
+        means=means,
+        basis=np.stack([np.eye(n_channels)] * 2),
+        basis_variances=np.ones((2, n_channels)),
+        support_indices=np.tile(np.arange(n_channels, dtype=np.int32), (2, 1)),
+        support_mask=np.ones((2, n_channels), dtype=bool),
+        noise_variance=np.ones(n_channels),
+        background_mean=np.zeros(n_channels),
+        noise_whitener=np.eye(n_channels),
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=np.zeros(2, dtype=np.int32),
+    )
+    whole, whole_ll = _split_pass_statistics(marks, mixture, [(0, 10)], n_blocks=16)
+    split, split_ll = _split_pass_statistics(
+        marks, mixture, [(0, 3), (3, 4), (7, 3)], n_blocks=4
+    )
+    if case == "a component stops firing":
+        # The later pieces alone: the first component's mass there is
+        # positive and below the rounding of its mass in the first piece.
+        later, _ = _split_pass_statistics(marks, mixture, [(3, 4), (7, 3)], n_blocks=4)
+        assert 0.0 < later.mass[0, 0] < 1e-20 * whole.mass[0, 0]
+    cpm._pass_e_step.clear_cache()
+    for name in ("cell_counts", "mass", "first", "scatter"):
+        np.testing.assert_allclose(
+            getattr(split, name), getattr(whole, name), **tolerance(True), err_msg=name
+        )
+    np.testing.assert_allclose(split_ll, whole_ll, **tolerance(True))
+
+
+def test_a_split_electrode_keeps_a_unit_that_stops_firing(monkeypatch):
+    """Ten well-separated units on 4 channels, one of them firing only in
+    the first 30% of the recording, near 0 on the first channel. With
+    blocks of 64 spikes, at most 4 blocks shared and no padding, the full
+    run splits the 3,000-spike electrode across passes, where that unit's
+    component has a large mass in the first and tiny ones in the later. The
+    fit keeps all its components and matches the unsplit fit
+    (``_E_STEP_PASS_SPLIT`` of 1) to float32 rounding."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 4)
+    monkeypatch.setattr(cpm, "_E_STEP_PADDING_BYTES", 0)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    recording = _make_dense_probe_recording(
+        n_channels=4, n_units=4, duration=30.0, seed=4
+    )
+    rng = np.random.default_rng(0)
+    start, stop = recording["position_time"][0], recording["position_time"][-1]
+    means = rng.uniform(-40.0, 40.0, (10, 4))
+    means[0, 0] = 0.05
+    electrodes = []
+    for n_spikes, early in ((3000, True), (300, False)):
+        times = np.sort(rng.uniform(start, stop, n_spikes))
+        labels = rng.integers(10, size=n_spikes)
+        if early:
+            late = (times > start + 0.3 * (stop - start)) & (labels == 0)
+            labels[late] = rng.integers(1, 10, size=int(np.sum(late)))
+        electrodes.append((times, means[labels] + rng.normal(0.0, 2.0, (n_spikes, 4))))
+
+    def fit():
+        cpm._pass_e_step.clear_cache()
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", ParameterWarning)
+            return fit_clusterless_probe_mixture_encoding_model(
+                recording["position_time"],
+                recording["position"],
+                [times for times, _ in electrodes],
+                [marks for _, marks in electrodes],
+                recording["environment"],
+                noise_covariances=[np.eye(4) * 4.0] * 2,
+                covariance_rank=None,
+                n_em_iterations=2,
+                em_validation_blocks=2,
+                em_tol=-np.inf,
+                disable_progress_bar=True,
+            )
+
+    split = fit()
+    monkeypatch.setattr(cpm, "_E_STEP_PASS_SPLIT", 1)
+    whole = fit()
+    assert [m.n_components for m in split["mark_mixtures"]] == [10, 10]
+    _assert_same_fit(split, whole, float32_rounding=True)
+
+
 def test_a_run_splits_an_electrode_to_share_the_other_runs_passes(monkeypatch, em_runs):
     """With blocks of 64 spikes, at most 4 blocks shared and no padding to
     share a larger pass's call, the first electrode's training spikes take
