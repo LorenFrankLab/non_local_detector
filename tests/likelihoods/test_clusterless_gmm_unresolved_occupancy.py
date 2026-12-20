@@ -33,7 +33,13 @@ from non_local_detector.model_checking.clusterless import (
     mdci_transform,
 )
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    precision_mode,
+)
 
 DT = 0.002
 # 20,000 position samples per recording.
@@ -256,12 +262,12 @@ def test_unresolved_bins_score_only_the_background(coverage, bin_tile_size):
     )
 
     np.testing.assert_allclose(
-        log_likelihood[:, unresolved], background[:, unresolved], **FLOAT32_ROUNDING
+        log_likelihood[:, unresolved], background[:, unresolved], **FLOAT32_RELATIVE
     )
     np.testing.assert_allclose(
         log_likelihood[:, unresolved],
         np.broadcast_to(independent[:, None], log_likelihood[:, unresolved].shape),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -275,7 +281,7 @@ def test_fitted_intensity_is_zero_only_where_occupancy_is_unresolved(coverage):
     np.testing.assert_allclose(
         intensity[~unresolved],
         _unthresholded_intensity(encoding)[~unresolved],
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -300,11 +306,11 @@ def test_local_likelihood_outside_coverage_is_the_background(coverage, with_spik
         marks=marks,
     )
 
-    np.testing.assert_allclose(log_likelihood, background, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(log_likelihood, background, **FLOAT32_RELATIVE)
     np.testing.assert_allclose(
         log_likelihood,
         _independent_background(data, spikes, marks),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -389,7 +395,7 @@ def test_encoding_model_without_threshold_decodes_as_fitted(coverage):
         for gpi, rate in zip(old["gpi_models"], old["mean_rates"], strict=True)
     )
     expected = -DT * (unthresholded_rate + background_rate(len(old["gpi_models"])))
-    np.testing.assert_allclose(local, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(local, expected, **FLOAT32_RELATIVE)
     if data["layout"] == "track_one_electrode":
         assert np.isposinf(stored).any()
         assert np.all(np.isneginf(non_local[:, np.isposinf(stored)]))
@@ -441,7 +447,7 @@ def test_model_checking_intensity_applies_the_decoder_threshold(coverage):
                     )
                 )
         new_ground = electrode.ground_intensity(bins)
-        np.testing.assert_allclose(old_ground, unthresholded, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(old_ground, unthresholded, **FLOAT64_RELATIVE)
         np.testing.assert_array_equal(old_ground[~unresolved], new_ground[~unresolved])
 
 

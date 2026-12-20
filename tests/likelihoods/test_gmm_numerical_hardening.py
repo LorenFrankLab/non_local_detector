@@ -347,7 +347,7 @@ def test_weights_below_the_count_guard_are_treated_as_zero(vanishing_weight):
     dropped = fit(3, np.array([1.0, 1.0, 1.0, 0.0]))
     for name in ("means_", "covariances_", "weights_", "lower_bound_"):
         np.testing.assert_allclose(
-            getattr(actual, name), getattr(dropped, name), **FLOAT32_ROUNDING
+            getattr(actual, name), getattr(dropped, name), **FLOAT32_RELATIVE
         )
     assert np.min(np.asarray(actual.weights_)) > MIN_COMPONENT_WEIGHT
     # The count guard sees the same rows as EM: a component reserved for the

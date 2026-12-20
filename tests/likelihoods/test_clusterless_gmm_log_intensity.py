@@ -45,7 +45,7 @@ from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_rate,
 )
-from tests.conftest import FLOAT32_ROUNDING, approx
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, approx
 
 # The GPI and occupancy GMMs are separate fits to the same positions, so their
 # ratio recovers the mean rate only approximately.
@@ -564,5 +564,5 @@ class TestGroundProcessRange:
 
         # 1 s bins: the no-spike term is minus the intensity plus the background.
         np.testing.assert_allclose(
-            -np.asarray(local).ravel(), summed + background_rate(1), **FLOAT32_ROUNDING
+            -np.asarray(local).ravel(), summed + background_rate(1), **FLOAT32_RELATIVE
         )
