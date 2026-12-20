@@ -19,7 +19,7 @@ from non_local_detector import (
 )
 from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
-from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, em_stops_at_max_iter
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 
@@ -64,7 +64,7 @@ class TestEstimateParametersPredictConsistency:
         np.testing.assert_allclose(
             est_results.acausal_posterior.values,
             pred_results.acausal_posterior.values,
-            **FLOAT32_ROUNDING,
+            **FLOAT32_RELATIVE,
             err_msg=(
                 "Posterior from estimate_parameters does not match predict() "
                 "with the same fitted parameters. estimate_parameters may be "

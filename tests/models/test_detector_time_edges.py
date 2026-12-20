@@ -22,6 +22,7 @@ from non_local_detector import (
 )
 from non_local_detector.exceptions import DataError, ValidationError
 from tests.conftest import (
+    FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     FLOAT64_ROUNDING,
     approx,
@@ -448,7 +449,7 @@ def test_unmarked_callback_requires_row_slices_for_chunking(
     monkeypatch.setattr(detector, "compute_log_likelihood", unmarked)
     full = detector.predict(**args, n_chunks=1, return_outputs="log_likelihood")
     np.testing.assert_allclose(
-        full.log_likelihood.values, reference.log_likelihood.values, **FLOAT32_ROUNDING
+        full.log_likelihood.values, reference.log_likelihood.values, **FLOAT32_RELATIVE
     )
     with pytest.raises(ValidationError, match="row_slice_aware"):
         detector.predict(**args, n_chunks=3, cache_likelihood=False)
