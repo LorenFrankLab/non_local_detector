@@ -2067,8 +2067,19 @@ def _e_step_blocks(
 def _median_pivots(medians: Sequence[np.ndarray | None], n_channels: int) -> np.ndarray:
     """Lay out the electrodes' ``_median_marks`` as the E-step's centring points.
 
-    Returns (n_electrodes, n_channels): zero for an electrode without
-    spikes and past its own channels.
+    Parameters
+    ----------
+    medians : sequence of np.ndarray or None
+        Per electrode, its median mark, shape (n_electrode_channels,), or
+        None for an electrode without spikes.
+    n_channels : int
+        Channels of the batch, at least each electrode's.
+
+    Returns
+    -------
+    pivots : np.ndarray, shape (n_electrodes, n_channels)
+        Each electrode's median mark on its channels: zero for an electrode
+        without spikes and past its own channels.
     """
     pivot = np.zeros((len(medians), n_channels))
     for row, median in zip(pivot, medians, strict=True):
@@ -2989,9 +3000,28 @@ def _sum_over_filled_chunks(
 ) -> jax.Array:
     """Add ``compute(b)`` to its block's electrode's sums for each block holding spikes.
 
-    ``initial`` has a leading electrode axis; the blocks are added in order
-    (``_filled_chunk_loop``), in chunks of ``_e_step_chunk`` blocks of
-    ``block_elements`` workspace elements.
+    The blocks are added in order (``_filled_chunk_loop``), in chunks of
+    ``_e_step_chunk`` blocks of ``block_elements`` workspace elements.
+
+    Parameters
+    ----------
+    compute : callable
+        ``compute(b) -> value``: block ``b``'s sums, of ``initial``'s shape
+        without its electrode axis, ``(...)``.
+    block_electrode : jax.Array, shape (n_blocks,)
+        int32 position of each block's electrode in ``initial``.
+    n_filled : jax.Array, shape ()
+        int32 number of leading blocks holding spikes.
+    initial : jax.Array, shape (n_electrodes, ...)
+        The electrodes' sums before these blocks.
+    block_elements : int
+        Elements of one block's workspace (``_e_step_chunk``).
+
+    Returns
+    -------
+    sums : jax.Array, shape (n_electrodes, ...)
+        ``initial`` with each filled block's ``compute`` added to its
+        electrode's.
     """
     n_blocks = block_electrode.shape[0]
     _, sums = _filled_chunk_loop(
