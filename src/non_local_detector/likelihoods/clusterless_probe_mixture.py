@@ -3128,13 +3128,15 @@ class _BatchStatistics(NamedTuple):
     scatter: jax.Array
 
 
+@jax.jit
 def _zero_batch_statistics(
     log_rates: jax.Array, parameters: _BatchParameters
 ) -> _BatchStatistics:
     """Return a batch's zero statistics, before its first pass (call inside ``_float64_context()``).
 
     ``log_rates`` are ``_batch_log_rates``'s, ``parameters`` the batch's
-    mixtures.
+    mixtures. One compiled call per batch shape, where ``jnp.zeros``
+    outside a jit compiles a broadcast for each array.
     """
     n_electrodes, n_cells, n_components = log_rates.shape
     n_channels = parameters.noise_variance.shape[1]
