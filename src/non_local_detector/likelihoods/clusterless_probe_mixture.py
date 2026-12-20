@@ -2468,6 +2468,36 @@ def _batch_e_step_inputs(
     Call inside ``_float64_context()``. The terms (``_scoring_terms``, of
     the log rates ``_batch_log_rates`` gives) are shared by the batch's
     passes, and the statistics (``_zero_batch_statistics``) start its first.
+
+    Parameters
+    ----------
+    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+        float32 rate of every rate map in each position cell.
+    columns : jax.Array, shape (n_electrodes, n_components)
+        int32 rate map of each electrode's components (``_batch_columns``).
+    pivot : jax.Array, shape (n_electrodes, n_channels)
+        float32 centring point of each electrode's spikes
+        (``_SpikeBatch.pivot``).
+    parameters : _BatchParameters
+        float64 mixtures, ``(n_electrodes, n_components, ...)``
+        (``_batch_parameters``).
+    all_full_support : bool
+        Whether every component spans every channel.
+    full_rank : bool
+        Whether to compute the terms of ``_full_rank_log_density``
+        (``_scoring_terms``).
+
+    Returns
+    -------
+    terms : _ScoringTerms
+        The parameters' float32 roundings, the log rates, shape
+        ``(n_electrodes, n_cells, n_components)`` float32, and the full-rank
+        projections (None unless ``full_rank``).
+    statistics : _BatchStatistics
+        float64 zeros: cell counts ``(n_electrodes, n_cells, n_components)``,
+        masses ``(n_electrodes, n_components)``, mark sums
+        ``(n_electrodes, n_components, n_channels)`` and scatter sums
+        ``(n_electrodes, n_components, local_width, local_width)``.
     """
     log_rates = _batch_log_rates(cell_rates, columns)
     return (
@@ -3047,13 +3077,17 @@ def _support_block_scatter(
         Whether each support slot is a channel (False on padding).
     mass : jax.Array, shape (n_electrodes, n_components)
         float64 sums of the weighted responsibilities over each electrode's
-        spikes.
+        spikes in this pass (zero for the electrodes not in it).
     first : jax.Array, shape (n_electrodes, n_components, n_channels)
-        float64 weighted sums of the marks, over all channels.
+        float64 weighted sums of the marks over this pass's spikes, over
+        all channels.
     scatter : jax.Array, shape (n_electrodes, n_components, c_loc, c_loc)
-        The scatter sums so far, to which the pass's electrodes' are added:
-        those of the batch's earlier passes, zero for the pass's
-        electrodes.
+        The scatter sums the pass's are added to: zero for the electrodes
+        whose spikes are all in this pass. For one split across passes
+        (``_run_passes``) its earlier passes' scatter about their own
+        means, which ``_pass_e_step`` merges with this pass's afterwards
+        (``scatter`` returned here is then the sum of the two, each about
+        its own means).
     n_filled : jax.Array, shape ()
         int32 number of leading blocks holding spikes; the sums skip the
         others past the last chunk holding spikes (``_filled_chunk_loop``),
