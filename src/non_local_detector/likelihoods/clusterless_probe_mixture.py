@@ -4623,6 +4623,48 @@ def _block_bytes(block: int, n_channels: int, *, count_layout: bool) -> int:
     )
 
 
+def _host_statistics_blocks(
+    own_blocks: Sequence[int],
+    shared_blocks: Sequence[int],
+    block_bytes: Sequence[int],
+) -> list[int]:
+    """Blocks of each electrode's upload for the host-statistics E-step.
+
+    On an accelerator each electrode's spikes stay uploaded for the run, so
+    one padded to its signature's shared block count, to share that count's
+    compiled call, holds the padding the whole run. Electrodes are padded
+    while the run's padding takes at most ``_E_STEP_PADDING_BYTES`` in all,
+    those needing the least first; the others keep their own count.
+
+    Parameters
+    ----------
+    own_blocks : sequence of int
+        Each electrode's blocks, rounded up to a power of two.
+    shared_blocks : sequence of int
+        Its signature's shared block count (``_EStepShape.training_blocks``).
+    block_bytes : sequence of int
+        Device memory of one block of its upload (``_block_bytes``).
+
+    Returns
+    -------
+    n_blocks : list of int
+    """
+    n_blocks = list(own_blocks)
+    padding = sorted(
+        (max(shared - own, 0) * size, index)
+        for index, (own, shared, size) in enumerate(
+            zip(own_blocks, shared_blocks, block_bytes, strict=True)
+        )
+    )
+    budget = _E_STEP_PADDING_BYTES
+    for cost, index in padding:
+        if cost > budget:
+            break
+        budget -= cost
+        n_blocks[index] = max(own_blocks[index], shared_blocks[index])
+    return n_blocks
+
+
 def _shared_block_count(n_blocks: int, sizes: Sequence[int], block_bytes: int) -> int:
     """Blocks of a training call of ``n_blocks``, to share a compiled call.
 
@@ -5428,31 +5470,49 @@ class _EMRun:
                     ]
         else:
             # On an accelerator, an electrode whose spikes fill whole blocks
-            # is uploaded once in its signature's shared ``training_blocks``,
-            # zero blocks past its own that its E-steps skip
-            # (``_filled_block_loop``), so the training E-steps of every such
-            # electrode of the signature share one compiled call; a larger
-            # electrode keeps its own count (``_e_step_shapes``). On the CPU
-            # each electrode keeps its own blocks: its outputs, which are read
-            # back, would be allocated at the shared count on every E-step.
+            # may be uploaded once in its signature's shared
+            # ``training_blocks``, zero blocks past its own that its E-steps
+            # skip (``_filled_block_loop``), so the training E-steps of every
+            # such electrode of the signature share one compiled call
+            # (``_host_statistics_blocks``); a larger electrode keeps its own
+            # count (``_e_step_shapes``). On the CPU each electrode keeps its
+            # own blocks: its outputs, which are read back, would be
+            # allocated at the shared count on every E-step.
+            whole = [
+                on_accelerator and len(values[0]) > _E_STEP_BLOCK // 2
+                for values in electrodes
+            ]
+            block_bytes = {
+                channels: _block_bytes(_E_STEP_BLOCK, channels, count_layout=False)
+                for channels in set(n_channels)
+            }
+            blocks = _host_statistics_blocks(
+                [
+                    padded_repair_count(-(-len(values[0]) // _E_STEP_BLOCK))
+                    for values, fills in zip(electrodes, whole, strict=True)
+                    if fills
+                ],
+                [
+                    self.e_step_shapes[_batch_signature(mixture)].training_blocks
+                    for mixture, fills in zip(self.fitted, whole, strict=True)
+                    if fills
+                ],
+                [
+                    block_bytes[channels]
+                    for channels, fills in zip(n_channels, whole, strict=True)
+                    if fills
+                ],
+            )
+            shared = iter(blocks)
             uploads = [
                 _spike_batch(
                     [values],
                     channels,
                     [median],
-                    n_blocks=(
-                        max(
-                            padded_repair_count(-(-len(values[0]) // _E_STEP_BLOCK)),
-                            self.e_step_shapes[
-                                _batch_signature(mixture)
-                            ].training_blocks,
-                        )
-                        if on_accelerator and len(values[0]) > _E_STEP_BLOCK // 2
-                        else None
-                    ),
+                    n_blocks=next(shared) if fills else None,
                 )
-                for values, channels, mixture, median in zip(
-                    electrodes, n_channels, self.fitted, medians, strict=True
+                for values, channels, median, fills in zip(
+                    electrodes, n_channels, medians, whole, strict=True
                 )
             ]
             self._spikes = [spikes for spikes, _ in uploads]

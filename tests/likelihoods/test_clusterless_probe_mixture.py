@@ -4951,6 +4951,54 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     _assert_same_fit(shared, own)
 
 
+@pytest.mark.parametrize("padding_bytes", [0, 10_000, 1 << 20])
+def test_host_statistics_padding_takes_at_most_the_padding_bytes(
+    padding_bytes, monkeypatch, em_runs
+):
+    """On an accelerator with host statistics (heavy tails), each run's
+    electrodes stay uploaded for the run, so their blocks past their own
+    (rounded up to a power of two), padding to the signature's shared count,
+    hold at most ``_E_STEP_PADDING_BYTES`` in all, measured from the
+    arrays: here one large electrode and three of one block each (blocks of
+    64 spikes), which would each be padded to the large one's count. A large
+    enough limit still pads them."""
+    import jax
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    monkeypatch.setattr(cpm, "_E_STEP_PADDING_BYTES", padding_bytes)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    _fit_full_support_electrodes(
+        (8, 8, 8, 8),
+        measured_noise=True,
+        covariance_rank=None,
+        spike_counts=(None, 40, 40, 40),
+        em_validation_blocks=2,
+        tail_df=5.0,
+    )
+    assert em_runs
+    padded = []
+    for em_run in em_runs:
+        assert not em_run._device_statistics
+        padding = 0
+        for spikes in em_run._spikes:
+            n_blocks = spikes.marks.shape[0]
+            own = 1 << (int(spikes.n_filled) - 1).bit_length()
+            block_bytes = (
+                sum(
+                    leaf.nbytes
+                    for leaf in jax.tree.leaves(spikes)
+                    if leaf.shape[:1] == (n_blocks,)
+                )
+                // n_blocks
+            )
+            padding += (n_blocks - own) * block_bytes
+            padded.append(n_blocks > own)
+        assert padding <= padding_bytes
+    assert any(padded) or padding_bytes < 1 << 20
+
+
 def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
     monkeypatch, em_runs
 ):
