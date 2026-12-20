@@ -4917,7 +4917,7 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
     monkeypatch.setattr(cpm, "_electrode_e_step", recording_e_step)
     on_device = []
     for name in (
-        "_position_free_responsibilities_device",
+        "_position_free_statistics_device",
         "_best_component_distance_device",
     ):
         monkeypatch.setattr(
