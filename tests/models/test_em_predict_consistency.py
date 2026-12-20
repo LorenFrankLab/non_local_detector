@@ -22,6 +22,11 @@ from non_local_detector.simulate.clusterless_simulation import make_simulated_ru
 from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, em_stops_at_max_iter
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
+# estimate_parameters' final posterior and predict's run the same float32
+# computation. Identical on CPU (JAX 0.9.0 and 0.12.1) and the A100 here, but
+# separately compiled programs can differ by an ulp. Main's bound.
+SAME_COMPUTATION_TOLERANCE = {"rtol": 1e-7, "atol": 1e-10}
+
 
 class TestEstimateParametersPredictConsistency:
     """estimate_parameters must return the posterior of the final params."""
@@ -74,7 +79,7 @@ class TestEstimateParametersPredictConsistency:
         np.testing.assert_allclose(
             est_results.acausal_state_probabilities.values,
             pred_results.acausal_state_probabilities.values,
-            **FLOAT32_ROUNDING,
+            **SAME_COMPUTATION_TOLERANCE,
         )
 
         # The final marginal log-likelihood stored in estimate_parameters

@@ -23,7 +23,10 @@ from non_local_detector.likelihoods.common import place_encoding_spikes
 from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT64_ROUNDING
+
+# Edge sample positions: measured 4.5e-8 relative. Main's bound.
+EDGE_POSITION_RTOL = 1e-7
 
 SIGMA = float(np.sqrt(12.5))
 # The fitted intensity is a ratio of two float32 kernel sums (about 2,400
@@ -117,12 +120,12 @@ def test_transition_spikes_sit_at_the_share_weighted_mean_of_their_samples(
     left_share, right_share = (1 - 0.25) * 1.0, 0.25 * 0.5
     mean_position = (left_share * 2.0 + right_share * 4.0) / (left_share + right_share)
     np.testing.assert_allclose(
-        positions, [1.0, mean_position, 4.0, 7.0, 10.0], **FLOAT32_ROUNDING
+        positions, [1.0, mean_position, 4.0, 7.0, 10.0], rtol=EDGE_POSITION_RTOL
     )
     np.testing.assert_allclose(
         entry_weights,
         [1.0, left_share + right_share, (1 - 0.5) * 0.5, 0.0, 0.75 * 1.0],
-        **FLOAT32_ROUNDING,
+        **EXACT,
     )
     if features is not None:
         np.testing.assert_array_equal(features, [0, 1, 2, 3, 4])

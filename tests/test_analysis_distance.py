@@ -29,6 +29,11 @@ from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.models.base import ClusterlessDetector
 from tests.conftest import FLOAT64_ROUNDING, approx
 
+# Headings from arctan2 and distances through sqrt: identical on CPU here, but
+# libm and SIMD paths differ between CPUs. Main's bounds.
+HEADING_ATOL = 1e-15
+DISTANCE_RTOL = 1e-15
+
 # A Gaussian-smoothed finite-difference velocity approximates the true
 # velocity of a linear trajectory away from its ends.
 VELOCITY_SMOOTHING_ATOL = 0.1
@@ -859,14 +864,16 @@ class TestAheadBehindDistance2DTrackGraph:
             head, map_position, **kw
         )
         # Toward bin 11 both times: +x from bin 6, and down-left from bin 17.
-        np.testing.assert_allclose(direction, [0.0, -3 * np.pi / 4], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(
+            direction, [0.0, -3 * np.pi / 4], rtol=0, atol=HEADING_ATOL
+        )
         # Both headings are ahead of the step toward bin 11 and behind the
         # step toward bin 12.
         ahead_behind = get_ahead_behind_distance2D(
             head, np.array([-3 * np.pi / 8, -np.pi / 3]), map_position, **kw
         )
         np.testing.assert_allclose(
-            ahead_behind, [1 + np.sqrt(2)] * 2, **FLOAT64_ROUNDING
+            ahead_behind, [1 + np.sqrt(2)] * 2, rtol=DISTANCE_RTOL
         )
 
     def test_deferred_table_budget_does_not_limit_the_lookup(

@@ -18,6 +18,13 @@ from tests._transition_statistics import (
 )
 from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, tolerance
 
+# The marginal log likelihood is accumulated in float64 on the host: identical
+# on CPU (JAX 0.9.0 and 0.12.1) and the A100 here. Main's bound.
+HOST_EVIDENCE_RTOL = 1e-7
+# Float64 paths compiled separately: up to 1.1e-16 apart here, 1 ulp on some
+# x86 CI runners. Main's bound.
+FLOAT64_PATH_TOLERANCE = {"rtol": 1e-14, "atol": 1e-15}
+
 
 def problem(covariate=False, n_time=13):
     rng = np.random.default_rng(812)
@@ -499,7 +506,10 @@ def test_original_degenerate_and_missing_semantics(tmp_path, kind, caplog):
         result.dataset.acausal_posterior, acausal, **FLOAT32_ROUNDING, equal_nan=True
     )
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, evidence, **FLOAT32_ROUNDING, equal_nan=True
+        result.marginal_log_likelihood,
+        evidence,
+        rtol=HOST_EVIDENCE_RTOL,
+        equal_nan=True,
     )
     np.testing.assert_array_equal(result.dataset.is_missing, missing)
     if kind == "impossible":
@@ -924,12 +934,12 @@ def test_float64_matches_the_original_dense_precision_path(tmp_path, x64):
     )
     assert result.dataset.acausal_posterior.dtype == np.float64
     # Separately compiled programs round float64 differently on some x86 CI
-    # runners (up to 1 ulp, 5.4e-16 relative), so compare at float64 rounding.
+    # runners (up to 1 ulp, 5.4e-16 relative).
     np.testing.assert_allclose(
-        result.dataset.acausal_posterior, acausal, **FLOAT64_ROUNDING
+        result.dataset.acausal_posterior, acausal, **FLOAT64_PATH_TOLERANCE
     )
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, evidence, **FLOAT64_ROUNDING
+        result.marginal_log_likelihood, evidence, **FLOAT64_PATH_TOLERANCE
     )
 
 

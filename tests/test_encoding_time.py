@@ -5,7 +5,7 @@ import pytest
 
 from non_local_detector.encoding_time import EncodingSupport
 from non_local_detector.exceptions import DataError, ValidationError
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT64_ROUNDING
 
 
 @pytest.mark.parametrize(
@@ -20,7 +20,7 @@ def test_exposure_integrates_the_original_interpolation_basis(bounds, expected):
     support = EncodingSupport(
         np.array([0.0, 1.0]), np.zeros((2, 1)), encoding_time_range=bounds
     )
-    np.testing.assert_allclose(support.exposure, expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(support.exposure, expected, **EXACT)
 
 
 @pytest.mark.parametrize(

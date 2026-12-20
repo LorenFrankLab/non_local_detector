@@ -82,6 +82,11 @@ from tests.likelihoods._sorted_spikes_helpers import (
 from tests.likelihoods.conftest import training_mark_references
 from tests.models._helpers import make_two_arm_track
 
+# Split spike weights sum back to the spike count: identical on CPU (JAX 0.9.0
+# and 0.12.1) and the A100 here, but a float64 sum of fractions need not be
+# exact. Main's bound.
+SPLIT_WEIGHT_RTOL = 1e-7
+
 WAVEFORM_STD = 6.0
 POSITION_STD = 1.5
 
@@ -2296,7 +2301,9 @@ def test_uniform_rate_is_recovered_under_sparse_tracking():
     assert np.max(np.abs(ground / 40.0 - 1.0)) < RATE_RECOVERY_RTOL
     # Splitting conserves each spike's weight.
     np.testing.assert_allclose(
-        np.sum(encoding["encoding_weights"][0]), len(spike_times[0]), **FLOAT32_ROUNDING
+        np.sum(encoding["encoding_weights"][0]),
+        len(spike_times[0]),
+        rtol=SPLIT_WEIGHT_RTOL,
     )
 
 

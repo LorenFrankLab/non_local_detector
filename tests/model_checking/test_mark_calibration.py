@@ -8,6 +8,10 @@ from scipy.stats import kstest, norm
 from non_local_detector.model_checking.clusterless import interval_rescaling_transform
 from tests.conftest import FLOAT64_ROUNDING
 
+# The transform against its direct formula through exp and log: identical on
+# CPU here, but libm differs between CPUs. Main's bound.
+DIRECT_FORMULA_TOLERANCE = {"rtol": 1e-14, "atol": 1e-15}
+
 # Kolmogorov-Smirnov p-value above which a calibrated transform passes.
 SIGNIFICANCE_LEVEL = 0.001
 # p-value below which a misspecified mark model must be rejected: the shift is
@@ -461,7 +465,7 @@ def test_array_component_log_weights_apply_to_every_row():
         ),
     )
     actual = fitted.transform(queries, component_log_weights=log_weights)
-    assert_allclose(actual, expected, **FLOAT64_ROUNDING)
+    assert_allclose(actual, expected, **DIRECT_FORMULA_TOLERANCE)
     kept = weights > 0
     direct = GaussianMixtureConditionalCDF(
         np.exp(log_weights[kept] - log_weights[kept].max()),

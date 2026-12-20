@@ -8,6 +8,9 @@ import pytest
 from non_local_detector.likelihoods.common import LOG_EPS, log_kde
 from tests.conftest import FLOAT32_ROUNDING
 
+# The floor LOG_EPS is reproduced to 8.1e-11 relative. Main's bound.
+LOG_EPS_RTOL = 1e-7
+
 
 @pytest.mark.parametrize("count", [3, 7, 257])
 @pytest.mark.parametrize("point", [200.0, 1040.7, 1457.0])
@@ -31,7 +34,7 @@ def test_log_kde_zero_weights_have_zero_safe_query_and_sample_gradients(count):
     value, (query_grad, sample_grad) = jax.value_and_grad(score, argnums=(0, 1))(
         query, samples
     )
-    np.testing.assert_allclose(value, LOG_EPS, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(value, LOG_EPS, rtol=LOG_EPS_RTOL)
     np.testing.assert_array_equal(query_grad, 0.0)
     np.testing.assert_array_equal(sample_grad, 0.0)
 

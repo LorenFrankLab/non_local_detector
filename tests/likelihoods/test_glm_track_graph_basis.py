@@ -25,7 +25,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     predict_sorted_spikes_glm_log_likelihood,
 )
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING
 
 KNOT_SPACING = np.sqrt(12.5) * 2
 
@@ -334,9 +334,7 @@ def test_glm_predict_and_pickle_with_track_graph_basis(y_track):
             time_edges=edges,
             disable_progress_bar=True,
         )
-        np.testing.assert_allclose(
-            np.asarray(ll), np.asarray(ll_restored), **FLOAT32_ROUNDING
-        )
+        np.testing.assert_allclose(np.asarray(ll), np.asarray(ll_restored), **EXACT)
     design = np.asarray(
         make_spline_predict_matrix(enc["emission_design_info"], linear[:, None])
     )

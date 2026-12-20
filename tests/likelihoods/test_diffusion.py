@@ -31,11 +31,7 @@ from non_local_detector.likelihoods.diffusion import (
     heat_kernel_rank,
     to_density,
 )
-from tests.conftest import (
-    EXACT,
-    FLOAT64_ROUNDING,
-    scaled,
-)
+from tests.conftest import EXACT, FLOAT64_ROUNDING, scaled
 from tests.likelihoods._sorted_spikes_helpers import (
     make_2d_env,
     make_linear_track_env,
@@ -727,8 +723,8 @@ def test_to_density_divides_mass_fractions_by_bin_volume():
 
     # Column 0: masses [2, 4, 6] / 12 = [1/6, 1/3, 1/2], divided by the volumes.
     # Column 2: masses [1, 3, 1] / 5 = [0.2, 0.6, 0.2], divided by the volumes.
-    np.testing.assert_allclose(density[:, 0], [1 / 3, 1 / 6, 1 / 2], **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(density[:, 2], [0.4, 0.3, 0.2], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(density[:, 0], [1 / 3, 1 / 6, 1 / 2], **EXACT)
+    np.testing.assert_allclose(density[:, 2], [0.4, 0.3, 0.2], **EXACT)
     # Zero-mass columns map to zeros; the others integrate to one.
     np.testing.assert_array_equal(density[:, 1], 0.0)
     np.testing.assert_allclose(bin_sizes @ density, [1.0, 0.0, 1.0], **FLOAT64_ROUNDING)

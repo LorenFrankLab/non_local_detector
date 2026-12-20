@@ -42,7 +42,17 @@ from tests._transition_statistics import (
     filter_and_smooth_covariate,
     predicted_rows,
 )
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, approx, precision_mode
+from tests.conftest import (
+    EXACT,
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    approx,
+    precision_mode,
+)
+
+# A float32 sum of normalized probabilities is 1 to about an ulp (measured 6e-8
+# on the A100). Main's bound.
+NORMALIZED_SUM_TOLERANCE = {"rtol": 1e-7, "atol": 1e-7}
 
 # The filter's last row after 20 decisive steps (likelihood ratio e^1e6).
 CONVERGED_POSTERIOR_MIN = 0.99
@@ -685,7 +695,7 @@ class TestConditionOnDegenerateLikelihoods:
 
         # Assert
         assert jnp.all(new_probs >= 0)
-        assert jnp.allclose(new_probs.sum(), 1.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(new_probs.sum(), 1.0, **NORMALIZED_SUM_TOLERANCE)
         # The -inf state must receive zero posterior mass.
         assert float(new_probs[0]) == 0.0
         assert float(new_probs[1]) == approx(1.0, FLOAT32_ROUNDING)
@@ -729,8 +739,8 @@ class TestFilterDegenerateTimestepWarning:
         )
 
         # The posterior at the degenerate step equals the predicted distribution.
-        assert jnp.allclose(filtered[1], predicted[1], **FLOAT32_ROUNDING)
-        assert jnp.allclose(filtered[1].sum(), 1.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(filtered[1], predicted[1], **EXACT)
+        assert jnp.allclose(filtered[1].sum(), 1.0, **NORMALIZED_SUM_TOLERANCE)
 
         # The first and third timesteps complete normally.
         assert jnp.all(jnp.isfinite(filtered[0]))

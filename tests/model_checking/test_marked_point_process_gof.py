@@ -57,6 +57,10 @@ from tests.conftest import (
     precision_mode,
 )
 
+# The Gaussian log kernel against its direct formula: measured 2.2e-16
+# relative. Main's bound.
+DIRECT_KERNEL_RTOL = 1e-13
+
 ALGORITHMS = [
     "clusterless_kde",
     "clusterless_gmm",
@@ -1052,7 +1056,7 @@ def test_gaussian_log_kernel_subtracts_before_squaring():
         ((points[:, None] - centers[None]) / std) ** 2, axis=2
     ) - np.sum(np.log(np.sqrt(2 * np.pi) * std))
     np.testing.assert_allclose(
-        _gaussian_log_kernel(points, centers, std), direct, **FLOAT64_ROUNDING
+        _gaussian_log_kernel(points, centers, std), direct, rtol=DIRECT_KERNEL_RTOL
     )
     np.testing.assert_allclose(
         _gaussian_log_kernel(points + 1e8, centers + 1e8, std),

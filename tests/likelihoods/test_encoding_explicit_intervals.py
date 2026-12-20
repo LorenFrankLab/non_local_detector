@@ -13,6 +13,10 @@ from tests.conftest import (
     tiny_fixture_warnings,
 )
 
+# The fitted mean rate, 4 / 3.25 in float32: measured 3.7e-8 relative. Main's
+# bound.
+MEAN_RATE_RTOL = 1e-7
+
 pytestmark = tiny_fixture_warnings
 
 
@@ -57,7 +61,7 @@ def test_all_backends_recover_declared_rate_with_nan_outside_segment():
         )
         if "mean_rates" in model:
             np.testing.assert_allclose(
-                model["mean_rates"], [4 / 3.25], **FLOAT32_ROUNDING, err_msg=name
+                model["mean_rates"], [4 / 3.25], rtol=MEAN_RATE_RTOL, err_msg=name
             )
         args = [time, np.zeros_like(position), [np.array([])]]
         if clusterless:

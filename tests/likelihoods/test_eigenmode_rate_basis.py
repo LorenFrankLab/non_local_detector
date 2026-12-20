@@ -42,6 +42,10 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 from non_local_detector.time_edges import time_edges_from_centers
 from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
 
+# The stencil design against interpn and the nearest row: measured 8.9e-16 at
+# magnitudes up to 3.6. Main's bound.
+STENCIL_DESIGN_TOLERANCE = {"rtol": 1e-14, "atol": 1e-15}
+
 # The dense penalty projected on the modes cancels to its diagonal: measured
 # 1.0e-12, 1.08x the first-order n_bins * eps * max diagonal, on CPU and the
 # A100. Main's bound, as a fraction of the largest diagonal entry.
@@ -256,7 +260,7 @@ def test_design_is_interpn_on_safe_stencils_and_the_nearest_row_elsewhere(u_aren
     assert 0 < safe.sum() < len(positions)
     expected = np.where(safe[:, np.newaxis], interpolated, nearest)
     np.testing.assert_allclose(
-        basis.design_matrix(positions), expected, **FLOAT64_ROUNDING
+        basis.design_matrix(positions), expected, **STENCIL_DESIGN_TOLERANCE
     )
     # Any linear function of the basis, such as rate maps, can be evaluated
     # at the grid bins and combined with the same stencil.

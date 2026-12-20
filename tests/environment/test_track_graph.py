@@ -20,7 +20,7 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING
 from tests.models._helpers import make_two_arm_track
 
 
@@ -92,11 +92,9 @@ def test_sorted_kde_encoding_uses_linearized_positions_when_graph_and_2d():
     )
     # Linear position is the distance travelled along the track, t.
     np.testing.assert_allclose(
-        enc["marginal_models"][0].samples_, [[2.0], [5.0]], **FLOAT32_ROUNDING
+        enc["marginal_models"][0].samples_, [[2.0], [5.0]], **EXACT
     )
-    np.testing.assert_allclose(
-        enc["marginal_models"][1].samples_, [[8.0]], **FLOAT32_ROUNDING
-    )
+    np.testing.assert_allclose(enc["marginal_models"][1].samples_, [[8.0]], **EXACT)
     np.testing.assert_allclose(
         enc["occupancy_model"].samples_, t[:, None], **FLOAT32_ROUNDING
     )
@@ -135,7 +133,7 @@ def test_clusterless_kde_encoding_uses_linearized_positions_when_graph_and_2d():
     )
     # Linear position is the distance travelled along the track, t.
     np.testing.assert_allclose(
-        encoding["encoding_positions"][0], [[2.0], [5.0]], **FLOAT32_ROUNDING
+        encoding["encoding_positions"][0], [[2.0], [5.0]], **EXACT
     )
     np.testing.assert_allclose(
         encoding["occupancy_model"].samples_, t[:, None], **FLOAT32_ROUNDING

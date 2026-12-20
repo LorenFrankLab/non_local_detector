@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from non_local_detector import NonLocalSortedSpikesDetector
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import EXACT, FLOAT32_ROUNDING
 from tests.models._helpers import make_two_arm_track
 
 # A penalty on the linearized coordinate keeps more than this fraction of the
@@ -191,7 +191,7 @@ class TestNonLocalPenaltyTopology:
         )
         penalty_np = np.asarray(penalty)
 
-        np.testing.assert_allclose(penalty_np, 0.0, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(penalty_np, 0.0, **EXACT)
 
     def test_penalty_monotone_in_graph_distance(self):
         """Penalty magnitude monotonically decreases with graph distance.
