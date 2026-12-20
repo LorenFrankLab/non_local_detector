@@ -66,6 +66,10 @@ METRIC_GRAPH_SHARE_ATOL = 0.02
 UNIFORM_DENSITY_ATOL = 0.01
 # Smallest nonzero eigenvalue (Fiedler value) of a connected track's operator.
 SPECTRAL_GAP_MIN = 1e-6
+# Two float64 expm heat kernels on the scale of their peak: most entries are
+# below FLOAT64_ROUNDING's atol there, and tail entries carry the large ones'
+# rounding, so the original absolute bound on the peak's scale is kept.
+PEAK_SCALED_KERNEL_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
 
 
 def grid_graph_2d(n_x: int, n_y: int, spacing: float = 1.0) -> nx.Graph:
@@ -1315,7 +1319,7 @@ def test_uniform_grids_keep_the_finite_difference_operator(make_env):
     # the platform's BLAS, so the kernels are compared on the scale of the peak.
     peak = expected_kernel.max()
     np.testing.assert_allclose(
-        kernel / peak, expected_kernel / peak, **FLOAT64_ROUNDING
+        kernel / peak, expected_kernel / peak, **PEAK_SCALED_KERNEL_TOLERANCE
     )
 
 
