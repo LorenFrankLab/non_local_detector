@@ -5435,13 +5435,13 @@ def test_run_passes_split_electrodes_past_the_capacity():
     capacity. Otherwise each electrode past it is split into as many
     pieces of the capacity as it fills, each a pass of its own, and the
     rest (16 of 80 blocks at 64; 6 of 70 at 32), which takes a pass of the
-    capacity with the electrodes that fit beside it where the passes then
-    hold no more blocks than unsplit (80 blocks: 128 unsplit; 3, 70, 20 and
-    5: 4 blocks for the 3 that do not fit, 100 against 128). Otherwise
-    the rests are packed with the other electrodes where that holds no
-    more (17 and 9 at 8: 26 blocks against 40 in rests' passes of 8 and 32
-    unsplit), and otherwise the electrodes keep the unsplit
-    passes (31, 23 and 10 at 16: 64 unsplit against 80 and 72)."""
+    capacity with the electrodes that fit beside it (80 blocks: 128 blocks;
+    3, 70, 20 and 5: 4 blocks for the 3 that do not fit, 100 against 128
+    unsplit), unless those passes hold more blocks than unsplit and the
+    rests packed with the other electrodes hold fewer (17 and 9 at 8: 26
+    blocks against 40 in rests' passes of 8 and 32 unsplit; 31, 23 and 10
+    at 16: 72 against 80, and 64 unsplit, which ``_e_step_shapes`` keeps
+    where the batch's passes would hold more split)."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _run_passes,
     )
@@ -5463,17 +5463,20 @@ def test_run_passes_split_electrodes_past_the_capacity():
         (((1, 0, 8),), 8),
         (((0, 16, 1), (1, 8, 1)), 2),
     ]
-    assert _run_passes([31, 23, 10], 16) == [(((0, 0, 31), (1, 0, 23), (2, 0, 10)), 64)]
+    assert _run_passes([31, 23, 10], 16) == [
+        (((0, 0, 16),), 16),
+        (((1, 0, 16),), 16),
+        (((0, 16, 15),), 16),
+        (((2, 0, 10),), 16),
+        (((1, 16, 7),), 8),
+    ]
 
 
-def test_run_passes_hold_no_more_blocks_than_unsplit():
+def test_run_passes_cover_each_electrodes_blocks_in_order():
     """Over random runs and capacities, every electrode's blocks are in its
-    pieces once, in order, no pass is past the capacity unless the
-    electrodes keep the unsplit passes, and the passes hold no more blocks
-    than the unsplit ones (``_pack_passes`` with ``_E_STEP_PASS_BLOCKS``)."""
+    pieces once, in order, and no pass holds more blocks than its count,
+    nor, where an electrode is split, more than the capacity."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _E_STEP_PASS_BLOCKS,
-        _pack_passes,
         _run_passes,
     )
 
@@ -5483,22 +5486,129 @@ def test_run_passes_hold_no_more_blocks_than_unsplit():
             int(n) for n in np.exp(rng.uniform(0.0, np.log(600.0), rng.integers(1, 10)))
         ]
         capacity = int(2 ** rng.integers(0, 8))
-        unsplit = _pack_passes(n_blocks, _E_STEP_PASS_BLOCKS)
         passes = _run_passes(n_blocks, capacity)
-        assert sum(size for _, size in passes) <= sum(size for _, size in unsplit)
         pieces: dict[int, list[tuple[int, int]]] = {}
         for pass_pieces, size in passes:
             assert sum(count for _, _, count in pass_pieces) <= size
             for position, first, count in pass_pieces:
                 pieces.setdefault(position, []).append((first, count))
-        if max(size for _, size in passes) > capacity:
-            assert [size for _, size in passes] == [size for _, size in unsplit]
+        if any(len(p) > 1 for p in pieces.values()):
+            assert max(size for _, size in passes) <= capacity
         for position, count in enumerate(n_blocks):
             first = 0
             for start, n in pieces[position]:
                 assert start == first
                 first += n
             assert first == count
+
+
+def _batch_layouts(monkeypatch, runs_counts, n_channels, n_components):
+    """Each run's pass sizes, padded as ``_EMRun._batch_passes`` pads them,
+    split as ``_e_step_shapes`` decides and unsplit (``_pack_passes`` with
+    ``_E_STEP_PASS_BLOCKS``, each padded to the runs' unsplit sizes), and
+    the batch's pass capacity, for runs of one batch of electrodes with
+    ``runs_counts`` spikes."""
+    from types import SimpleNamespace
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(
+        cpm, "_batch_signature", lambda mixture: (mixture.n_components,)
+    )
+    shape = cpm._e_step_shapes(
+        [
+            [
+                SimpleNamespace(
+                    marks_whitened=np.empty((int(n), 0)),
+                    mixture=SimpleNamespace(
+                        n_channels=n_channels, n_components=n_components
+                    ),
+                )
+                for n in counts
+            ]
+            for counts in runs_counts
+        ]
+    )[(n_components,)]
+    own = [
+        list(cpm._e_step_blocks([int(n) for n in counts], shape.block)[1])
+        for counts in runs_counts
+    ]
+    key = (len(own[0]), n_channels)
+    block_bytes = cpm._block_bytes(shape.block, n_channels, n_components=n_components)
+    split = [
+        [
+            cpm._shared_block_count(filled, shape.pass_blocks[key], block_bytes)
+            for _, filled in cpm._run_passes(o, shape.pass_capacity[key])
+        ]
+        for o in own
+    ]
+    unsplit_sizes = [
+        [size for _, size in cpm._pack_passes(o, cpm._E_STEP_PASS_BLOCKS)] for o in own
+    ]
+    sizes = tuple(sorted({n for run in unsplit_sizes for n in run}))
+    unsplit = [
+        [cpm._shared_block_count(n, sizes, block_bytes) for n in run]
+        for run in unsplit_sizes
+    ]
+    return split, unsplit, shape.pass_capacity[key]
+
+
+def test_validation_runs_split_alike_and_pad_no_more_blocks(monkeypatch):
+    """gio053's runs (fold 2: four inner-validation runs and the full run of
+    ten 32-channel electrodes, 64 components, in blocks of 4,096 spikes)
+    split their electrodes into passes of 64 blocks, all of them: their
+    passes, padded to share their compiled calls, hold 1,728 blocks
+    against 1,792 unsplit. Splitting only the runs whose passes would
+    otherwise hold more blocks than unsplit kept passes of 128 blocks in
+    three runs, to which the other two runs' passes of 64 were padded:
+    2,304 blocks. The validation runs' passes are on the device together."""
+    runs = [
+        [73946, 111820, 154318, 152211, 147193, 168030, 258261, 49226, 22861, 7064],
+        [75283, 108567, 149068, 147655, 143879, 169887, 252649, 49965, 22646, 6859],
+        [75636, 106740, 146110, 147155, 142243, 169972, 249746, 48989, 21747, 6916],
+        [75684, 107693, 146790, 147690, 142592, 171116, 249942, 49019, 21666, 6950],
+        [100183, 144940, 198762, 198237, 191969, 226335, 336866, 65733, 29640, 9263],
+    ]
+    split, unsplit, capacity = _batch_layouts(monkeypatch, runs, 32, 64)
+    assert capacity == 64
+    assert {n for run in split for n in run} == {64}
+    assert sum(map(sum, split)) == 1728
+    assert sum(map(sum, unsplit)) == 1792
+
+
+def test_a_batchs_runs_split_only_where_that_pads_no_more_blocks(monkeypatch):
+    """Over random batches (validation runs of about three quarters of the
+    spikes, jittered per electrode, and the full run; runs of very
+    different sizes; a huge electrode beside small ones), the runs' passes,
+    padded to share their compiled calls, hold no more blocks in all than
+    unsplit."""
+    rng = np.random.default_rng(1)
+    for scenario in range(200):
+        n_electrodes = int(rng.integers(1, 12))
+        base = np.exp(rng.uniform(np.log(50), np.log(3e6), n_electrodes)).astype(int)
+        if scenario % 3 == 0:
+            runs = [
+                np.maximum(
+                    (base * 0.75 * rng.uniform(0.95, 1.05, n_electrodes)).astype(int),
+                    1,
+                )
+                for _ in range(4)
+            ] + [base]
+        elif scenario % 3 == 1:
+            runs = [
+                np.maximum((base * f).astype(int), 1) for f in rng.uniform(0.01, 1, 4)
+            ]
+        else:
+            base[0] = int(rng.integers(500_000, 5_000_000))
+            base[1:] = rng.integers(10, 20_000, n_electrodes - 1)
+            runs = [base, np.maximum((base * 0.75).astype(int), 1)]
+        split, unsplit, _ = _batch_layouts(
+            monkeypatch,
+            runs,
+            int(rng.choice([4, 32, 128, 384])),
+            int(rng.choice([8, 64])),
+        )
+        assert sum(map(sum, split)) <= sum(map(sum, unsplit))
 
 
 def test_splitting_electrodes_adds_no_padded_blocks(monkeypatch):

@@ -4731,9 +4731,9 @@ def _run_passes(
     electrode's other passes compile, with the electrodes within the
     capacity that fit beside it (first fit, largest first), and the others
     are packed into passes of at most ``capacity`` (``_pack_passes``),
-    where the passes then hold no more blocks than the unsplit ones;
-    otherwise the rests are packed with the other electrodes, where that
-    holds no more; otherwise the electrodes keep the unsplit passes. The
+    unless those passes hold more blocks than the unsplit ones and packing
+    the rests with the other electrodes holds fewer. (Whether a batch's
+    runs split at all, ``_e_step_shapes`` decides.) The
     statistics of a split electrode add up across its passes
     (``_pass_e_step``), in its blocks' order.
 
@@ -4783,8 +4783,7 @@ def _run_passes(
 
     # Each rest in a pass of the capacity, which its electrode's other
     # passes compile, with the electrodes within the capacity that fit
-    # beside it (largest first), where that holds no more blocks than the
-    # unsplit passes.
+    # beside it (largest first).
     rest_passes = [[piece] for piece in shared if piece[1] > 0]
     room = [capacity - piece[2] for piece in shared if piece[1] > 0]
     left: list[tuple[int, int, int]] = []
@@ -4802,12 +4801,13 @@ def _run_passes(
         *((tuple(sorted(pieces)), capacity) for pieces in rest_passes),
         *packed(left),
     ]
-    limit = sum(size for _, size in passes)
-    return next(
-        layout
-        for layout in (own, whole + packed(shared), unsplit)
-        if sum(size for _, size in layout) <= limit
-    )
+    rests_packed = whole + packed(shared)
+    held = sum(size for _, size in own)
+    if held <= sum(size for _, size in passes) or held <= sum(
+        size for _, size in rests_packed
+    ):
+        return own
+    return rests_packed
 
 
 def _block_bytes(block: int, n_channels: int, *, n_components: int | None) -> int:
@@ -4952,6 +4952,32 @@ def _shared_block_count(n_blocks: int, sizes: Sequence[int], block_bytes: int) -
     )
 
 
+def _held_blocks(
+    runs_blocks: Sequence[Sequence[int]], capacity: int, block_bytes: int
+) -> int:
+    """Blocks the runs' passes of a batch hold, each padded to share a call.
+
+    Each run's passes of at most ``capacity`` blocks (``_run_passes``), each
+    padded as ``_shared_block_count`` pads it to a larger one of the runs'.
+
+    Parameters
+    ----------
+    runs_blocks : sequence of sequence of int
+        Each run's E-step blocks of each electrode of the batch.
+    capacity : int
+        Most blocks of a pass (``_run_passes``).
+    block_bytes : int
+        Device memory of one block of a pass (``_block_bytes``).
+
+    Returns
+    -------
+    n_blocks : int
+    """
+    counts = [n for own in runs_blocks for _, n in _run_passes(own, capacity)]
+    sizes = tuple(sorted(set(counts)))
+    return sum(_shared_block_count(n, sizes, block_bytes) for n in counts)
+
+
 class _EStepShape(NamedTuple):
     """The training E-step's shapes for one batch signature, shared by the runs.
 
@@ -4981,7 +5007,9 @@ def _e_step_shapes(
     batch's electrodes and channels, the most blocks of a pass (the
     smallest of the runs' ``_pack_passes`` passes, each padded as
     ``_shared_block_count`` would, that is at least
-    1 / ``_E_STEP_PASS_SPLIT`` of the largest) and the block counts of the
+    1 / ``_E_STEP_PASS_SPLIT`` of the largest, where the runs' passes then
+    hold no more blocks, padded, than unsplit (``_held_blocks``); else the
+    largest, so that no electrode is split) and the block counts of the
     runs' passes of at most that many (``_run_passes``), to which a pass of
     a batch of that shape may be padded to share a compiled call
     (``_shared_block_count``); and, with
@@ -5040,13 +5068,18 @@ def _e_step_shapes(
             sizes = {
                 _shared_block_count(n, tuple(sorted(whole)), block_bytes) for n in whole
             }
-            pass_capacity[key] = min(
-                n for n in sizes if n * _E_STEP_PASS_SPLIT >= max(sizes)
-            )
+
+            # The runs split electrodes into passes of the capacity only
+            # where the batch's passes then hold no more blocks, padded, than
+            # unsplit (a capacity of the largest unsplit pass).
+            capacity = min(n for n in sizes if n * _E_STEP_PASS_SPLIT >= max(sizes))
+            if _held_blocks(own, capacity, block_bytes) > _held_blocks(
+                own, max(whole), block_bytes
+            ):
+                capacity = max(whole)
+            pass_capacity[key] = capacity
             pass_blocks[key] = {
-                n_blocks
-                for o in own
-                for _, n_blocks in _run_passes(o, pass_capacity[key])
+                n_blocks for o in own for _, n_blocks in _run_passes(o, capacity)
             }
         host_blocks = [-(-n // _E_STEP_BLOCK) for n in counts]
         shapes[signature] = _EStepShape(
