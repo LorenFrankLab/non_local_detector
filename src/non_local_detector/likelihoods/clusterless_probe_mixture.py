@@ -6029,7 +6029,7 @@ def _position_free_statistics_device(
     )
 
 
-@partial(jax.jit, static_argnames=("all_full_support", "tail_df"))
+@partial(jax.jit, static_argnames=("all_full_support", "tail_df"), donate_argnums=0)
 def _position_free_run_block(
     sums: tuple[jax.Array, jax.Array],
     layout: _CountLayout,
@@ -6138,11 +6138,12 @@ def _position_free_statistics_by_runs(
                 all_full_support=mixture.all_full_support,
                 tail_df=mixture.tail_df,
             )
-        cell_counts, mass = jax.device_get(sums)
-    return (
-        np.asarray(cell_counts)[:n_cells, : mixture.n_components],
-        np.asarray(mass)[: mixture.n_components],
-    )
+        # Only the cells' and the mixture's own rows come back: the scratch
+        # rows past ``n_cells`` would otherwise stay held by the result.
+        cell_counts, mass = jax.device_get(
+            (sums[0][:n_cells, : mixture.n_components], sums[1][: mixture.n_components])
+        )
+    return np.asarray(cell_counts), np.asarray(mass)
 
 
 @partial(jax.jit, static_argnames=("all_full_support",))
