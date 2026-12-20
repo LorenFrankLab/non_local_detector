@@ -219,14 +219,15 @@ FLOAT32_RELATIVE: dict[str, float] = {"rtol": 1e-6, "atol": 0.0}
 
 
 def tolerance(
-    x64: bool, float32: dict[str, float] = FLOAT32_ROUNDING
+    is_float64: bool, float32: dict[str, float] = FLOAT32_ROUNDING
 ) -> dict[str, float]:
-    """The rounding bound for a test run in float64 (``x64``) or float32.
+    """The rounding bound for compared values of float64 or float32.
 
     Parameters
     ----------
-    x64 : bool
-        Whether the test runs with JAX's 64-bit mode on.
+    is_float64 : bool
+        Whether the compared values are float64, such as ``x64`` in a test
+        parametrized over JAX's 64-bit mode or ``dtype == np.float64``.
     float32 : dict of str to float, optional
         The float32 bound, FLOAT32_ROUNDING by default.
 
@@ -235,7 +236,7 @@ def tolerance(
     dict of str to float
         ``rtol`` and ``atol`` keyword arguments for ``np.testing.assert_allclose``.
     """
-    return FLOAT64_ROUNDING if x64 else float32
+    return FLOAT64_ROUNDING if is_float64 else float32
 
 
 def approx(expected, bound: dict[str, float]):
@@ -428,7 +429,7 @@ def assert_stochastic_matrix(matrix, rtol=None, atol=None):
         2D array to validate.
     rtol : float, optional
         Relative tolerance for row sum check. Defaults to the rounding bound
-        of the matrix's dtype (``tolerance(x64)``).
+        of the matrix's dtype (``tolerance(matrix.dtype == np.float64)``).
     atol : float, optional
         Absolute tolerance for row sum check. Defaults like ``rtol``.
 
