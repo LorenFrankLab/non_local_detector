@@ -50,6 +50,7 @@ from tests.conftest import (
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
+    scaled,
     tolerance,
 )
 from tests.likelihoods.conftest import (
@@ -3241,7 +3242,12 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     assert bound[1] < 0.1 * np.abs(scatter_ref[1]).max()
     for k in range(n_comp):
         np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
-    np.testing.assert_allclose(scatter[0], scatter_ref[0], **tolerance(True))
+    # The near component's scatter sums one product per mark.
+    np.testing.assert_allclose(
+        scatter[0],
+        scatter_ref[0],
+        **scaled(len(marks), np.float64, float(np.abs(scatter_ref[0]).max())),
+    )
     _, host_covariances = _weighted_full_support_moments(marks, gamma, mass[:n_comp])
     for k in range(n_comp):
         np.testing.assert_allclose(

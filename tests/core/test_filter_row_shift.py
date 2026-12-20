@@ -24,6 +24,7 @@ from tests.conftest import (
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
+    conditioned,
     tolerance,
 )
 
@@ -299,8 +300,19 @@ def test_a_bin_whose_joint_term_underflows_keeps_its_mass(precision, request):
     x64 = precision == "float64"
     relative = FLOAT64_RELATIVE if x64 else UNDERFLOW_ROW_FLOAT32
     np.testing.assert_allclose(filtered[0], expected_filtered[0], **relative)
-    np.testing.assert_allclose(filtered, expected_filtered, **tolerance(x64))
-    np.testing.assert_allclose(increments, expected_increments, **tolerance(x64))
+    # Each probability exponentiates a log likelihood plus a log prior: off by
+    # their magnitude times eps, relative, down to the smallest normal number.
+    magnitude = float(np.abs(log_likelihoods).max() - np.log(initial).min())
+    np.testing.assert_allclose(
+        filtered,
+        expected_filtered,
+        rtol=conditioned(magnitude, precision)["rtol"],
+        atol=float(np.finfo(precision).tiny),
+    )
+    # The log normalizers are off by the same magnitude times eps, absolutely.
+    np.testing.assert_allclose(
+        increments, expected_increments, **conditioned(magnitude, precision, scale=1.0)
+    )
     np.testing.assert_allclose(evidence, expected_increments.sum(), **tolerance(x64))
 
 

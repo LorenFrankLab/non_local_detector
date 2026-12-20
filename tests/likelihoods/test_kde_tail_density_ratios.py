@@ -34,7 +34,12 @@ from non_local_detector.likelihoods.common.kernel_density import (
     _repair_sizes,
     _tiled_scaled_kde_log_densities,
 )
-from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    precision_mode,
+    scaled,
+    tolerance,
+)
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
     count_compilations,
@@ -212,7 +217,11 @@ def test_tiled_tail_ratio_is_correct_with_zero_weight_prefix(use_streaming):
     )[0, 0]
     log_intensity = -0.02 - 0.5 * np.log(2 * np.pi)
     expected = np.logaddexp(log_intensity, float(log_background[0]))
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    # The log kernel and log occupancy, both near -201 in float32, cancel to
+    # the log intensity: two roundings of that magnitude.
+    np.testing.assert_allclose(
+        actual, expected, **scaled(2, np.float32, 200.0 + 0.5 * np.log(2 * np.pi))
+    )
 
 
 def test_sorted_public_local_path_preserves_nan_position_diagnostic():

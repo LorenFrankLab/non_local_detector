@@ -30,7 +30,12 @@ from non_local_detector.discrete_state_transitions import (
     quantile_bs,  # noqa: F401  (used inside patsy formulas)
 )
 from tests._transition_statistics import dirichlet_gradient, dirichlet_hessian
-from tests.conftest import FLOAT64_ROUNDING, approx
+from tests.conftest import (
+    FLOAT64_ROUNDING,
+    approx,
+    conditioned,
+    scaled,
+)
 
 N_STATES = 3
 # Curvature change between neighbouring points of a numerically differentiated
@@ -180,8 +185,10 @@ class TestCurvaturePenalty:
             np.testing.assert_allclose(
                 grid_design @ coefficients, target, **FLOAT64_ROUNDING
             )
+            # A quadratic form of m coefficients sums m**2 terms.
+            terms = np.abs(coefficients) @ np.abs(penalty) @ np.abs(coefficients)
             assert coefficients @ penalty @ coefficients == approx(
-                expected, FLOAT64_ROUNDING
+                expected, scaled(len(coefficients) ** 2, np.float64, terms)
             )
 
     def test_penalty_sits_on_the_spline_columns_only(self):
@@ -837,7 +844,7 @@ class TestLaplaceIntervals:
             np.testing.assert_allclose(
                 fit.covariance[row] @ hessian,
                 np.eye(hessian.shape[0]),
-                **FLOAT64_ROUNDING,
+                **conditioned(np.linalg.cond(hessian), np.float64, scale=1.0),
             )
 
     def test_delta_method_matches_sampled_coefficients(self):

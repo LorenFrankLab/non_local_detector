@@ -16,7 +16,11 @@ from non_local_detector.model_checking.sorted_spikes import (
     point_process_residuals,
     uniform_rescaled_ISIs,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    scaled,
+)
 
 
 @pytest.mark.parametrize("frequency", [30, 500])
@@ -115,9 +119,9 @@ def test_sorted_sampled_hz_rescaling_uses_physical_time(frequency):
     np.testing.assert_allclose(
         point_process_residuals(rate, is_spike, rate_units="Hz", time=time),
         np.cumsum(is_spike) - 5 * time,
-        # Summing 500 floating-point trapezoids accumulates roundoff even
-        # when the independent analytic residual is exactly zero.
-        **FLOAT64_ROUNDING,
+        # Summing the trapezoids accumulates roundoff even when the analytic
+        # residual is exactly zero: one rounding per bin of the integrated rate.
+        **scaled(len(time), np.float64, rate[0] * time[-1]),
     )
 
 

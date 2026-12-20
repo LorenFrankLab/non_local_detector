@@ -31,7 +31,11 @@ from non_local_detector.likelihoods.diffusion import (
     heat_kernel_rank,
     to_density,
 )
-from tests.conftest import EXACT, FLOAT64_ROUNDING
+from tests.conftest import (
+    EXACT,
+    FLOAT64_ROUNDING,
+    scaled,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     make_2d_env,
     make_linear_track_env,
@@ -194,7 +198,9 @@ def test_eigenbasis_dense_shapes_and_ascending():
     # Ascending, non-negative (clipped), smallest is the zero mode.
     assert np.all(np.diff(eigvals) >= -1e-12)
     assert eigvals.min() >= 0.0
-    np.testing.assert_allclose(eigvals[0], 0.0, **FLOAT64_ROUNDING)
+    # A backward-stable symmetric eigensolver finds each eigenvalue to about
+    # n eps of the largest (the norm).
+    np.testing.assert_allclose(eigvals[0], 0.0, **scaled(n, np.float64, eigvals.max()))
     # Orthonormal columns.
     np.testing.assert_allclose(eigvecs.T @ eigvecs, np.eye(n), **FLOAT64_ROUNDING)
 

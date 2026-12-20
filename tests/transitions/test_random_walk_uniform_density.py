@@ -30,6 +30,7 @@ from non_local_detector.transition_operators import (
 from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT64_ROUNDING,
+    scaled,
     set_place_grid,
 )
 from tests.models._detector_reference import (
@@ -127,11 +128,15 @@ def test_uniform_stays_uniform_in_a_field_with_a_hole():
     transition = RandomWalk().make_state_transition([env])
 
     probability = interior / interior.sum()
-    for _ in range(50):
+    n_steps = 50
+    for _ in range(n_steps):
         probability = probability @ transition
 
+    # Each step sums one term per bin.
     np.testing.assert_allclose(
-        probability[interior] * interior.sum(), 1.0, **FLOAT64_ROUNDING
+        probability[interior] * interior.sum(),
+        1.0,
+        **scaled(n_steps * len(transition), np.float64, 1.0),
     )
     assert_uniform_density_is_stationary(transition, interior.astype(float))
 

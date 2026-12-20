@@ -59,6 +59,7 @@ from tests.conftest import (
     FLOAT64_ROUNDING,
     approx,
     em_stops_at_max_iter,
+    scaled,
 )
 from tests.likelihoods.conftest import (
     assert_passes_score_as_one,
@@ -619,8 +620,14 @@ def test_components_beyond_the_fitted_ones_change_a_fit_only_by_rounding(
     for name, expected in own.mixture._asdict().items():
         got = getattr(compiled_for_more.mixture, name)
         assert np.all(np.isfinite(got)), name
+        # Each EM iteration rounds the arrays once at their own scale, and
+        # sums over the marks cancel at the marks' scale.
         np.testing.assert_allclose(
-            got[:n_components], expected, err_msg=name, **FLOAT64_ROUNDING
+            got[:n_components],
+            expected,
+            err_msg=name,
+            rtol=scaled(own.n_iter, np.float64, 1.0)["atol"],
+            atol=scaled(own.n_iter, np.float64, float(np.abs(marks).max()))["atol"],
         )
 
 
