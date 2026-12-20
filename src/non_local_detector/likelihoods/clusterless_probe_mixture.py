@@ -190,7 +190,7 @@ _E_STEP_BLOCK = 4096
 # more take more device memory and compile time.
 _E_STEP_CHUNK = 16
 # Most elements of a chunk's per-block workspace (``_e_step_chunk``), 1 GiB in
-# float64: 16 blocks of 4,096 spikes, 64 components and 32 channels.
+# float64.
 _E_STEP_CHUNK_ELEMENTS = 1 << 27
 # Most E-step blocks of a pass of electrodes (``_EStepPass``), and of the
 # electrodes that share their batch's block count: bounds the float64
@@ -2811,6 +2811,39 @@ def _e_step_chunk(n_blocks: int, block_elements: int) -> int:
     return power_of_two_below(min(_E_STEP_CHUNK, n_blocks, budget))
 
 
+def _scoring_block_elements(
+    block: int, n_components: int, n_channels: int, local_width: int, rank: int
+) -> int:
+    """Float64 elements of one block's scoring workspace (``_e_step_block``).
+
+    The chunk size of a pass's scoring loop (``_e_step_chunk``). The
+    Woodbury densities' temporaries hold ``2 (local_width + rank)`` float32
+    values per spike and component, and the outside-support distances
+    ``2 n_channels`` per spike: XLA's CPU temporary memory for a chunk of
+    4,096-spike blocks of 64 components on 64 channels was that at rank 32
+    and 64 (a GPU's half). The full-rank densities (rank equal to the
+    support's width) hold half as many; a pass may score by either, so the
+    Woodbury count bounds both.
+
+    Parameters
+    ----------
+    block : int
+        Spikes per block.
+    n_components : int
+        Components, padded as the device mixtures are.
+    n_channels : int
+        Channels of the batch.
+    local_width, rank : int
+        Support slots and basis columns of the batch's mixtures
+        (``_batch_widths``).
+
+    Returns
+    -------
+    block_elements : int
+    """
+    return block * (n_components * (local_width + rank) + n_channels)
+
+
 def _filled_chunk_loop(
     compute: Callable[[jax.Array], tuple[Any, Any]],
     add: Callable[[Any, Any, jax.Array], Any],
@@ -4478,8 +4511,12 @@ def _pass_e_step(
             n_blocks,
             spikes.n_filled,
             initial,
-            # The scoring's (block, n_components, n_channels) workspace.
-            _e_step_chunk(n_blocks, block * n_components * n_channels),
+            _e_step_chunk(
+                n_blocks,
+                _scoring_block_elements(
+                    block, n_components, n_channels, *terms.parameters.basis.shape[2:]
+                ),
+            ),
         )
     )
     mass = statistics.mass + pass_mass
@@ -4874,10 +4911,15 @@ def _e_step_shapes(
     # Each signature's batches, run by run: their electrodes' spike counts
     # and channels.
     batches: dict[tuple[Any, ...], list[list[tuple[int, int]]]] = {}
+    # A mixture of each signature, whose widths in a batch are its
+    # signature's (``_batch_widths``).
+    mixtures: dict[tuple[Any, ...], ProbeMarkMixture] = {}
     for fits in runs_initial:
         run: dict[tuple[Any, ...], list[tuple[int, int]]] = {}
         for fit in fits:
-            run.setdefault(_batch_signature(fit.mixture), []).append(
+            signature = _batch_signature(fit.mixture)
+            mixtures.setdefault(signature, fit.mixture)
+            run.setdefault(signature, []).append(
                 (len(fit.marks_whitened), fit.mixture.n_channels)
             )
         for signature, electrodes in run.items():
@@ -4911,7 +4953,15 @@ def _e_step_shapes(
             pass_capacity[key] = min(
                 n for n in sizes if n * _E_STEP_PASS_SPLIT >= max(sizes)
             )
-            chunk = _e_step_chunk(pass_capacity[key], block * signature[0] * key[1])
+            chunk = _e_step_chunk(
+                pass_capacity[key],
+                _scoring_block_elements(
+                    block,
+                    signature[0],
+                    key[1],
+                    *_batch_widths(mixtures[signature], key[1]),
+                ),
+            )
             pass_blocks[key] = {
                 n_blocks
                 for o in own
@@ -5744,7 +5794,15 @@ class _EMRun:
         key = (len(electrodes), n_channels)
         passes = []
         capacity = shape.pass_capacity[key]
-        chunk = _e_step_chunk(capacity, block * n_components * n_channels)
+        chunk = _e_step_chunk(
+            capacity,
+            _scoring_block_elements(
+                block,
+                n_components,
+                n_channels,
+                *_batch_widths(initial[0].mixture, n_channels),
+            ),
+        )
         for pieces, filled in _run_passes(own_blocks, capacity, chunk):
             n_blocks = _shared_block_count(filled, shape.pass_blocks[key], block_bytes)
             # Each piece's spikes: a split electrode's blocks in this pass.

@@ -3288,6 +3288,104 @@ def test_one_pass_scatter_keeps_its_workspace_in_the_budget(n_blocks, n_channels
     assert compiled.memory_analysis().temp_size_in_bytes <= bound
 
 
+@pytest.mark.parametrize(
+    ("rank", "full_rank"),
+    [
+        pytest.param(32, False, id="Woodbury, rank 32"),
+        pytest.param(64, False, id="Woodbury, full rank"),
+        pytest.param(64, True, id="full-rank densities"),
+    ],
+)
+def test_pass_scoring_keeps_its_workspace_in_the_budget(rank, full_rank):
+    """XLA's temporary memory for a pass of eight 4,096-spike blocks (64
+    components on 64 channels) stays within the chunk budget
+    (``_E_STEP_CHUNK_ELEMENTS`` float64 elements) and the responsibilities
+    the pass keeps for its scatter sums, ``(n_blocks, block, K)`` float64:
+    its scoring loop runs as many blocks at once as the scoring's
+    temporaries (``_scoring_block_elements``) allow, whether it scores by
+    the Woodbury or the full-rank densities."""
+    import jax.numpy as jnp
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    n_channels, n_components, block, n_blocks, n_spikes = 64, 64, 4096, 8, 100
+    rng = np.random.default_rng(0)
+    mixture = ProbeMarkMixture(
+        weights=np.full(n_components, 1 / n_components),
+        means=rng.normal(size=(n_components, n_channels)),
+        basis=np.stack(
+            [
+                np.linalg.qr(rng.normal(size=(n_channels, n_channels)))[0][:, :rank]
+                for _ in range(n_components)
+            ]
+        ),
+        basis_variances=np.ones((n_components, rank)),
+        support_indices=np.tile(
+            np.arange(n_channels, dtype=np.int32), (n_components, 1)
+        ),
+        support_mask=np.ones((n_components, n_channels), dtype=bool),
+        noise_variance=np.ones(n_channels),
+        background_mean=np.zeros(n_channels),
+        noise_whitener=np.eye(n_channels),
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=np.zeros(n_components, dtype=np.int32),
+    )
+    marks = rng.normal(size=(n_spikes, n_channels))
+    cells = rng.integers(17, size=n_spikes)
+    share = np.full(n_spikes, 0.5)
+    medians = cpm._median_marks([marks])
+    with _float64_context():
+        terms, statistics = cpm._batch_e_step_inputs(
+            jnp.ones((17, n_components), jnp.float32),
+            cpm._batch_columns(np.array([0]), [n_components], n_components),
+            jnp.asarray(cpm._median_pivots(medians, n_channels), jnp.float32),
+            cpm._batch_parameters([mixture], n_components, n_channels),
+            all_full_support=True,
+            full_rank=full_rank,
+        )
+        spikes, _ = cpm._spike_batch(
+            [(marks, cells, cells, share, share, np.full(n_spikes, -12.0))],
+            n_channels,
+            medians,
+            block=block,
+            n_blocks=n_blocks,
+            float32_marks=False,
+        )
+        counts = cpm._count_layout(
+            [
+                (
+                    cpm._ElectrodeEvents(
+                        np.arange(n_spikes),
+                        np.arange(n_spikes) + 1,
+                        share,
+                        share,
+                        np.ones(n_spikes),
+                    ),
+                    marks,
+                )
+            ],
+            np.arange(n_spikes + 1) % 17,
+            17,
+            block,
+            n_blocks,
+            n_channels,
+        )
+        compiled = cpm._pass_e_step.lower(
+            spikes,
+            counts,
+            terms if full_rank else terms._replace(projections=None),
+            statistics,
+            all_full_support=True,
+            full_rank=full_rank,
+            tail_df=None,
+        ).compile()
+    responsibilities = n_blocks * block * n_components
+    bound = 8 * (cpm._E_STEP_CHUNK_ELEMENTS + responsibilities)
+    assert compiled.memory_analysis().temp_size_in_bytes <= bound
+
+
 def test_chunk_loop_refuses_blocks_that_are_not_whole_chunks():
     """A block count that is not a whole number of chunks would clamp the
     last chunk to the last block and add it again."""
