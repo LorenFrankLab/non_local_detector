@@ -743,8 +743,10 @@ def test_to_density_equal_volumes_match_volume_weighted_normalization():
 
     volume_weighted = smoothed / (bin_sizes @ smoothed)
 
+    unit_roundoff = np.finfo(np.float64).eps / 2
+    normalization_bound = {"rtol": (3 * n_bins + 1) * unit_roundoff, "atol": 0.0}
     np.testing.assert_allclose(
-        to_density(smoothed, bin_sizes), volume_weighted, **FLOAT64_ROUNDING
+        to_density(smoothed, bin_sizes), volume_weighted, **normalization_bound
     )
 
 
