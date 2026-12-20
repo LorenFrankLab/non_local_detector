@@ -5188,6 +5188,80 @@ def test_a_pass_is_padded_by_at_most_the_padding_bytes(
     assert any(padded) or padding_bytes < 1 << 20
 
 
+def test_a_pass_block_bytes_hold_a_block_of_its_compiled_call(monkeypatch):
+    """``_block_bytes`` of a pass holds what each of its blocks adds to the
+    compiled ``_pass_e_step``, measured from XLA's memory analysis: the
+    inputs and the temporary memory of 32 blocks less those of 16 (both
+    scored 16 blocks at a time), per block. The call keeps the pass's
+    responsibilities for every block, so they are a part of its padding."""
+    import jax
+    import numpy as np
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    block = 64
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", block)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    pass_e_step = cpm._pass_e_step
+    calls = []
+
+    def recorded(spikes, layout, terms, statistics, **kwargs):
+        calls.append(
+            (
+                jax.tree.map(
+                    lambda x: jax.ShapeDtypeStruct(x.shape, x.dtype),
+                    (terms, statistics),
+                ),
+                kwargs,
+                layout.marks.shape[2],
+            )
+        )
+        return pass_e_step(spikes, layout, terms, statistics, **kwargs)
+
+    monkeypatch.setattr(cpm, "_pass_e_step", recorded)
+    _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
+    (terms, statistics), kwargs, n_channels = calls[0]
+    n_cells, n_components = terms.log_rates.shape[1:]
+    empty = np.zeros(0)
+
+    def inputs(n_blocks):
+        spikes, _ = cpm._spike_batch(
+            [None],
+            n_channels,
+            [None],
+            block=block,
+            n_blocks=n_blocks,
+            float32_marks=False,
+        )
+        events = cpm._ElectrodeEvents(
+            empty.astype(np.int64), empty.astype(np.int64), empty, empty, empty
+        )
+        layout = cpm._count_layout(
+            [(events, np.zeros((0, n_channels)))],
+            empty.astype(np.int64),
+            n_cells,
+            block,
+            n_blocks,
+            n_channels,
+        )
+        return spikes, layout
+
+    def call_bytes(n_blocks):
+        with _float64_context():
+            spikes, layout = jax.eval_shape(lambda: inputs(n_blocks))
+            memory = (
+                pass_e_step.lower(spikes, layout, terms, statistics, **kwargs)
+                .compile()
+                .memory_analysis()
+            )
+        return memory.argument_size_in_bytes + memory.temp_size_in_bytes
+
+    assert cpm._e_step_chunk(16, block * n_components * n_channels) == 16
+    per_block = (call_bytes(32) - call_bytes(16)) / 16
+    assert per_block <= cpm._block_bytes(block, n_channels, n_components=n_components)
+
+
 def test_a_batchs_small_pass_shares_its_large_passs_compiled_call(monkeypatch, em_runs):
     """With blocks of 64 spikes and at most 4 blocks shared, the first
     electrode's training spikes (more than 4 blocks) take a pass of their

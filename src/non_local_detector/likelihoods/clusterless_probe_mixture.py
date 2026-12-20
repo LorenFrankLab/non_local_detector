@@ -4563,13 +4563,16 @@ def _pack_passes(
     return passes
 
 
-def _block_bytes(block: int, n_channels: int, *, count_layout: bool) -> int:
-    """Device bytes of one E-step block of a batch's inputs.
+def _block_bytes(block: int, n_channels: int, *, n_components: int | None) -> int:
+    """Device bytes of one E-step block.
 
     Those of the fields with a block axis of the batch ``_spike_batch``
-    uploads and, with ``count_layout``, of a pass's ``_count_layout``, whose
-    float64 marks the pass scores instead of the batch's float32 ones;
-    taken from their shapes (``jax.eval_shape``), nothing uploaded.
+    uploads, taken from their shapes (``jax.eval_shape``), nothing
+    uploaded. A pass's block (``n_components`` given) also holds its
+    ``_count_layout``, whose float64 marks the pass scores instead of the
+    batch's float32 ones, and, while ``_pass_e_step`` runs, its float64
+    responsibilities, which the call keeps for every block of the pass for
+    the scatter sums (``_support_block_scatter``).
 
     Parameters
     ----------
@@ -4577,13 +4580,15 @@ def _block_bytes(block: int, n_channels: int, *, count_layout: bool) -> int:
         Rows per block.
     n_channels : int
         Channels of the batch.
-    count_layout : bool
-        Whether the blocks are a pass's, with a count layout.
+    n_components : int or None
+        Components of a pass's responsibilities, padded as the device
+        mixtures are; None for a batch's uploaded spikes alone.
 
     Returns
     -------
     block_bytes : int
     """
+    count_layout = n_components is not None
     n_blocks = 2  # not the one electrode's count, to tell the fields apart
     empty = np.zeros(0)
 
@@ -4618,7 +4623,8 @@ def _block_bytes(block: int, n_channels: int, *, count_layout: bool) -> int:
         for leaf in leaves
         if leaf.shape[:1] == (n_blocks,)
     )
-    return total // n_blocks
+    responsibilities = 0 if n_components is None else block * n_components * 8
+    return total // n_blocks + responsibilities
 
 
 def _host_statistics_blocks(
@@ -5484,7 +5490,7 @@ class _EMRun:
                 for values in electrodes
             ]
             block_bytes = {
-                channels: _block_bytes(_E_STEP_BLOCK, channels, count_layout=False)
+                channels: _block_bytes(_E_STEP_BLOCK, channels, n_components=None)
                 for channels in set(n_channels)
             }
             blocks = _host_statistics_blocks(
@@ -5590,7 +5596,11 @@ class _EMRun:
         """
         block = shape.block
         _, own_blocks = _e_step_blocks([len(values[0]) for values in electrodes], block)
-        block_bytes = _block_bytes(block, n_channels, count_layout=True)
+        block_bytes = _block_bytes(
+            block,
+            n_channels,
+            n_components=padded_tile_count(initial[0].mixture.n_components),
+        )
         passes = []
         for positions, filled in _pack_passes(own_blocks, _E_STEP_PASS_BLOCKS):
             n_blocks = _shared_block_count(
