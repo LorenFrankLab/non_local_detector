@@ -2452,10 +2452,33 @@ def _scoring_terms(
     return _ScoringTerms(single, log_rates, projections)
 
 
-# A batch's scoring terms once per E-step, shared by its passes.
-_batch_scoring_terms = jax.jit(
-    _scoring_terms, static_argnames=("all_full_support", "full_rank")
-)
+@partial(jax.jit, static_argnames=("all_full_support", "full_rank"))
+def _batch_e_step_inputs(
+    cell_rates: jax.Array,
+    columns: jax.Array,
+    pivot: jax.Array,
+    parameters: _BatchParameters,
+    *,
+    all_full_support: bool,
+    full_rank: bool,
+) -> tuple[_ScoringTerms, _BatchStatistics]:
+    """Compute a batch's scoring terms and zero statistics, once per E-step, in one call.
+
+    Call inside ``_float64_context()``. The terms (``_scoring_terms``, of
+    the log rates ``_batch_log_rates`` gives) are shared by the batch's
+    passes, and the statistics (``_zero_batch_statistics``) start its first.
+    """
+    log_rates = _batch_log_rates(cell_rates, columns)
+    return (
+        _scoring_terms(
+            pivot,
+            parameters,
+            log_rates,
+            all_full_support=all_full_support,
+            full_rank=full_rank,
+        ),
+        _zero_batch_statistics(log_rates, parameters),
+    )
 
 
 def _score_block(
@@ -4366,7 +4389,7 @@ def _pass_e_step(
         The pass's count layout, whose float64 marks the blocks are scored
         by, rounded to float32.
     terms : _ScoringTerms
-        The batch's (``_batch_scoring_terms``), the projections None unless
+        The batch's (``_batch_e_step_inputs``), the projections None unless
         ``full_rank``.
     statistics : _BatchStatistics
         The statistics of the batch's earlier passes, to which this pass's
@@ -6078,7 +6101,6 @@ class _EMRun:
             self._pivots,
             strict=True,
         ):
-            log_rates = _batch_log_rates(self.cell_rates, batch.columns)
             # A pass whose electrodes do not all take the full-rank densities
             # takes the Woodbury ones, which are the same densities in
             # another rounding.
@@ -6086,14 +6108,14 @@ class _EMRun:
                 all(full_rank[position] for position in e_step_pass.positions)
                 for e_step_pass in passes
             ]
-            terms = _batch_scoring_terms(
+            terms, sums = _batch_e_step_inputs(
+                self.cell_rates,
+                batch.columns,
                 pivot,
                 batch_parameters,
-                log_rates,
                 all_full_support=batch.all_full_support,
                 full_rank=any(pass_full_rank),
             )
-            sums = _zero_batch_statistics(log_rates, batch_parameters)
             for e_step_pass, pass_rank in zip(passes, pass_full_rank, strict=True):
                 log_likelihood, n_unscorable, sums = _pass_e_step(
                     e_step_pass.spikes,

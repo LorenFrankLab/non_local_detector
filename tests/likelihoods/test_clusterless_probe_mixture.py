@@ -1111,9 +1111,9 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _E_STEP_BLOCK,
         _batch_columns,
+        _batch_e_step_inputs,
         _batch_log_rates,
         _batch_parameters,
-        _batch_scoring_terms,
         _BatchStatistics,
         _count_layout,
         _e_step_batch,
@@ -1248,13 +1248,14 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             ll, n_unscorable, statistics = _pass_e_step(
                 pass_spikes,
                 counts,
-                _batch_scoring_terms(
+                _batch_e_step_inputs(
+                    rates,
+                    columns,
                     pass_spikes.pivot,
                     parameters,
-                    _batch_log_rates(rates, columns),
                     all_full_support=True,
                     full_rank=full_rank,
-                ),
+                )[0],
                 statistics,
                 all_full_support=True,
                 full_rank=full_rank,
