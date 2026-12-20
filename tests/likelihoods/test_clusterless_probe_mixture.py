@@ -1573,6 +1573,7 @@ def _assert_statistics_match(device, host):
     ("use_geometry", "covariance_rank", "tail_df"),
     [(False, None, None), (True, 3, None), (True, 3, 8.0)],
 )
+@pytest.mark.parametrize("one_hot_most_cells", [None, 0], ids=["one-hot", "cell runs"])
 def test_device_position_free_statistics_match_the_host(
     use_geometry,
     covariance_rank,
@@ -1580,17 +1581,24 @@ def test_device_position_free_statistics_match_the_host(
     n_mark_components,
     mark_scale,
     n_padding_components,
+    one_hot_most_cells,
     monkeypatch,
 ):
     """The accelerator's float64 position-free cell counts and masses
-    (iteration 0) are the host's up to float64 rounding: full support, local
-    supports with a factor-analysis rank, and heavy tails, each with a
-    component count the kernel takes as it is and with one it pads. The
-    padded case scales the marks to whitened norms of about 2 to 6, near
-    enough to 0 that a padding component (mean 0, identity covariance) would
-    take responsibility if it were not masked."""
+    (iteration 0) are the host's up to float64 rounding, by one-hot products
+    and by cell runs (the path for many position cells, forced here): full
+    support, local supports with a factor-analysis rank, and heavy tails,
+    each with a component count the kernel takes as it is and with one it
+    pads. The padded case scales the marks to whitened norms of about 2 to 6,
+    near enough to 0 that a padding component (mean 0, identity covariance)
+    would take responsibility if it were not masked."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
     from non_local_detector.likelihoods.common.padding import padded_tile_count
+
+    if one_hot_most_cells is not None:
+        monkeypatch.setattr(
+            cpm, "_POSITION_FREE_ONE_HOT_MOST_CELLS", one_hot_most_cells
+        )
 
     marks, mixture = _small_probe_mixture(
         use_geometry=use_geometry,
@@ -1664,6 +1672,47 @@ def test_device_position_free_statistics_share_kernels_across_spike_counts(
     assert kernel._cache_size() == 1
     for d, h in zip(device, host, strict=True):
         _assert_statistics_match(d, h)
+
+
+@pytest.mark.parametrize(
+    ("most_cells_offset", "kernel_used"),
+    [(0, "_position_free_statistics_block"), (-1, "_position_free_run_block")],
+    ids=["at the threshold", "above it"],
+)
+def test_device_position_free_statistics_sum_by_cell_runs_above_the_threshold(
+    most_cells_offset, kernel_used, monkeypatch
+):
+    """With at most ``_POSITION_FREE_ONE_HOT_MOST_CELLS`` position cells the
+    device sums are one-hot products, with more they are cell runs; in
+    several blocks either way, the sums are the host's."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    marks, mixture = _small_probe_mixture()
+    whitened = mixture.whiten_marks(marks)[:300]
+    log_background = np.random.default_rng(0).normal(-25.0, 5.0, len(whitened))
+    spikes = _position_free_events(len(whitened))
+    n_cells = spikes[2]
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+    host = cpm._position_free_statistics(
+        mixture, whitened, np.log(12.0), log_background, *spikes
+    )
+    monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", 64)
+    monkeypatch.setattr(
+        cpm, "_POSITION_FREE_ONE_HOT_MOST_CELLS", n_cells + most_cells_offset
+    )
+    calls = []
+    for name in ("_position_free_statistics_block", "_position_free_run_block"):
+
+        def spy(*args, kernel=getattr(cpm, name), name=name, **kwargs):
+            calls.append(name)
+            return kernel(*args, **kwargs)
+
+        monkeypatch.setattr(cpm, name, spy)
+    device = cpm._position_free_statistics_device(
+        mixture, whitened, np.log(12.0), log_background, *spikes
+    )
+    assert calls == [kernel_used] * 5
+    _assert_statistics_match(device, host)
 
 
 def test_device_position_free_statistics_take_fewer_rows_with_many_cells(
