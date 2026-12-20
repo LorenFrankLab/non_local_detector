@@ -661,7 +661,9 @@ def _fit_variational_mixture(
     )
 
 
-def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
+def _map_in_threads(
+    function: Any, *iterables: Sequence[Any], max_workers: int | None = None
+) -> list[Any]:
     """``list(map(function, *iterables))`` evaluated on a thread pool.
 
     For independent per-electrode NumPy work, which mostly runs outside the
@@ -674,8 +676,9 @@ def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
     thread while it runs and then restores the limit it found, which
     concurrent fits would interleave, leaving the process limited.
 
-    At most one thread per CPU the process may run on: more only queue, and
-    their working sets compete for the caches.
+    At most one thread per CPU the process may run on (and at most
+    ``max_workers``): more only queue, and their working sets compete for
+    the caches.
 
     scikit-learn's threadpoolctl controller, which it otherwise builds on
     first use (a thread's first k-means fit), is built before the threads
@@ -700,7 +703,9 @@ def _map_in_threads(function: Any, *iterables: Sequence[Any]) -> list[Any]:
     _get_threadpool_controller()
     with (
         threadpool_limits(limits=1, user_api="blas"),
-        ThreadPoolExecutor(max_workers=max(1, min(len(items), n_cpus))) as pool,
+        ThreadPoolExecutor(
+            max_workers=max(1, min(len(items), n_cpus, max_workers or n_cpus))
+        ) as pool,
     ):
         return list(pool.map(lambda args: function(*args), items))
 
@@ -847,11 +852,26 @@ def fit_mark_mixture(
     n_components = min(n_components, n_spikes)
     n_compiled = _compiled_size(n_components, shared_n_components)
     n_padded_features = _compiled_size(n_features, shared_n_features)
-    labels = (
-        KMeans(n_clusters=n_components, n_init=1, random_state=random_state)
-        .fit(marks)
-        .labels_
+    # Private, but scikit-learn has no public way to reach the threadpoolctl
+    # controller it caches (``_map_in_threads`` builds it before its threads
+    # start). Imported here so that its removal breaks only mark fits, not
+    # importing the package.
+    from sklearn.utils.parallel import (
+        _get_threadpool_controller,
     )
+
+    # One OpenMP thread, so the clusters do not depend on the machine's core
+    # count: k-means adds its threads' partial sums in an order that depends
+    # on their number, which changes its centres by float rounding and, where
+    # ties decide the assignments, its clusters. The limit is the calling
+    # thread's only, and it keeps fits on a thread pool from each starting one
+    # OpenMP thread per core.
+    with _get_threadpool_controller().limit(limits=1, user_api="openmp"):
+        labels = (
+            KMeans(n_clusters=n_components, n_init=1, random_state=random_state)
+            .fit(marks)
+            .labels_
+        )
     # scikit-learn's default mean and covariance priors, weighted.
     mean_prior = np.average(marks, axis=0, weights=weights)
     if weights.sum() ** 2 / np.sum(weights**2) < n_features + 1:
@@ -1033,7 +1053,9 @@ def fit_clusterless_mark_glm_encoding_model(
         Convergence tolerance of the mark mixture's variational bound per
         weighted spike, in nats, by default 1e-4.
     mark_random_state : int, optional
-        Seed of the mark subsample and k-means initialization, by default 0.
+        Seed of the mark subsample and k-means initialization, by default 0;
+        the initial k-means runs single-threaded, so it does not depend on the
+        machine's core count.
     emission_knot_spacing : float, optional
         Requested spacing of the rate-map spline knots in position units, by
         default ``sqrt(12.5) * 2`` (about 7.07), as in the sorted-spikes GLM.

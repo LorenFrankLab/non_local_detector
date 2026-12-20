@@ -108,7 +108,9 @@ from non_local_detector.likelihoods.common import (
     get_position_at_time,
     host_floating,
     pad_rows,
+    padded_repair_count,
     poisson_row_log_likelihood,
+    power_of_two_below,
     prepare_decode_rows,
     require_position,
     snap_off_track_positions,
@@ -1502,6 +1504,14 @@ _GLM_BLOCK_BYTES = 256 * 2**20
 # Bounds the float64 (n_cells, n_coefficients, n_coefficients) Hessians of one
 # chunk of the device Newton solve.
 _GLM_SOLVE_CHUNK_BYTES = 256 * 2**20
+# The device Newton solve's chunk holds at least this many bytes of float64
+# Hessians (rounded up to a power of two of Hessians; fewer only when there
+# are fewer cells: their count rounded up to a power of two). A smaller solve
+# takes about as long (on an A100, 0.7 ms a call for 2 to 512 Hessians of 47
+# coefficients; at least 16 MiB is 1,024 of them), and the chunk then stays
+# one size as cells converge, so the solve is not compiled again for each
+# smaller power of two.
+_GLM_SOLVE_MIN_CHUNK_BYTES = 16 * 2**20
 
 
 def _float64_context() -> AbstractContextManager[Any]:
@@ -2266,11 +2276,12 @@ def _fit_poisson_regressions(
         """
         if not on_accelerator:
             return host_directions(data_hessian, gradient, cells)
-        chunk = 1 << max(
-            int(np.log2(max(_GLM_SOLVE_CHUNK_BYTES // (8 * n_coefficients**2), 1))),
-            0,
+        hessian_bytes = 8 * n_coefficients**2
+        smallest = padded_repair_count(-(-_GLM_SOLVE_MIN_CHUNK_BYTES // hessian_bytes))
+        chunk = min(
+            power_of_two_below(_GLM_SOLVE_CHUNK_BYTES // hessian_bytes),
+            padded_repair_count(max(len(cells), min(smallest, n_cells))),
         )
-        chunk = min(chunk, 1 << int(np.ceil(np.log2(max(len(cells), 1)))))
         n_padded_cells = -(-len(cells) // chunk) * chunk
         padded_cells = np.pad(cells, (0, n_padded_cells - len(cells)), mode="edge")
         with _float64_context():
