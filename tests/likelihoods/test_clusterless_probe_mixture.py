@@ -3303,8 +3303,10 @@ def test_pass_scoring_keeps_its_workspace_in_the_budget(rank, full_rank):
     the pass keeps for its scatter sums, ``(n_blocks, block, K)`` float64:
     its scoring loop runs as many blocks at once as the CPU's scoring
     temporaries (``_scoring_block_elements``) allow, whether it scores by
-    the Woodbury or the full-rank densities. (On an accelerator the count
-    is that of an A100's, which CI cannot compile for.)"""
+    the Woodbury or the full-rank densities. Compiled for the CPU device,
+    on a GPU host too (an accelerator's count is that of an A100's
+    temporaries, which this does not check)."""
+    import jax
     import jax.numpy as jnp
 
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
@@ -3337,7 +3339,7 @@ def test_pass_scoring_keeps_its_workspace_in_the_budget(rank, full_rank):
     cells = rng.integers(17, size=n_spikes)
     share = np.full(n_spikes, 0.5)
     medians = cpm._median_marks([marks])
-    with _float64_context():
+    with _float64_context(), jax.default_device(jax.devices("cpu")[0]):
         terms, statistics = cpm._batch_e_step_inputs(
             jnp.ones((17, n_components), jnp.float32),
             cpm._batch_columns(np.array([0]), [n_components], n_components),
