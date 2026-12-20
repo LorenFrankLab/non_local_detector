@@ -49,8 +49,10 @@ sub-linear scoring on Neuropixels-scale component counts.
 from __future__ import annotations
 
 import dataclasses
+import itertools
 import time
 import warnings
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -200,14 +202,18 @@ _E_STEP_CHUNK_ELEMENTS = 1 << 27
 # (``_e_step_shapes``).
 _E_STEP_PASS_BLOCKS = 128
 # A batch shape's passes are at most the smallest of its runs' passes
-# (``_pack_passes``, each padded as ``_shared_block_count`` would) that is
-# at least 1 / _E_STEP_PASS_SPLIT of the largest (``_e_step_shapes``): a run
-# with larger passes splits their electrodes into passes of that size, which
-# share the others' compiled call, and a rest packed with its smaller
+# (``_pack_passes``, padded as ``_padded_pass_sizes`` pads them) that is at
+# least 1 / _E_STEP_PASS_SPLIT of the largest (``_batch_pass_shapes``): a
+# run with larger passes splits their electrodes into passes of that size,
+# which share the others' compiled call, and a rest packed with its smaller
 # electrodes (``_run_passes``).
 _E_STEP_PASS_SPLIT = 4
-# Most device memory a training pass's blocks past its own may take for it
-# to share a larger pass's compiled call (``_shared_block_count``): 256 MiB.
+# Most device memory the blocks past their own of all the training passes of
+# a batch signature, over every run, may take in all so that passes share a
+# larger pass's compiled call (``_padded_pass_sizes``): 256 MiB. Each run's
+# take at most the rows its passes save on its electrodes' own uploads too.
+# With the statistics on the host, most device memory the padding of a
+# run's electrodes may take (``_host_statistics_blocks``).
 _E_STEP_PADDING_BYTES = 1 << 28
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
@@ -4673,9 +4679,13 @@ def _pack_passes(
     (first-fit decreasing), so small electrodes share a pass rather than
     each taking one beside a large electrode. Each pass has its filled
     blocks rounded up to a power of two, at most ``capacity``, so a nearly
-    empty pass holds no more than twice its spikes' blocks. An electrode
-    with more blocks than ``capacity`` has a pass of its own, of its block
-    count rounded up to a power of two.
+    empty pass holds no more than twice its spikes' blocks. A pass has room
+    for an electrode only where that rounding then holds no more blocks
+    than its electrodes would each in a pass of their own, rounded up to a
+    power of two: 64 blocks and 2 take passes of 64 and 2, not one of 128.
+    So the passes never hold more blocks than the electrodes' own passes.
+    An electrode with more blocks than ``capacity`` has a pass of its own,
+    of its block count rounded up to a power of two.
 
     Parameters
     ----------
@@ -4698,19 +4708,27 @@ def _pack_passes(
     ]
     shared: list[list[int]] = []
     filled: list[int] = []
+    # The blocks of the pass's electrodes' own passes.
+    own: list[int] = []
     for position in sorted(
         (p for p, count in enumerate(n_blocks) if count <= capacity),
         key=lambda p: -n_blocks[p],
     ):
         count = n_blocks[position]
+        rounded = padded_repair_count(count)
         for index, used in enumerate(filled):
-            if used + count <= capacity:
+            if (
+                used + count <= capacity
+                and padded_repair_count(used + count) <= own[index] + rounded
+            ):
                 shared[index].append(position)
                 filled[index] += count
+                own[index] += rounded
                 break
         else:
             shared.append([position])
             filled.append(count)
+            own.append(rounded)
     passes.extend(
         (tuple(sorted(positions)), padded_repair_count(used))
         for positions, used in zip(shared, filled, strict=True)
@@ -4916,49 +4934,110 @@ def _host_statistics_blocks(
     return n_blocks
 
 
-def _shared_block_count(n_blocks: int, sizes: Sequence[int], block_bytes: int) -> int:
-    """Blocks of a training call of ``n_blocks``, to share a compiled call.
+def _padded_pass_sizes(
+    runs_counts: Sequence[Sequence[int]],
+    runs_budget: Sequence[int],
+    budget: int,
+    block_bytes: int,
+) -> tuple[dict[int, int], int]:
+    """Block counts the runs' passes of each size are padded to, to share compiled calls.
 
-    The largest of ``sizes``, the block counts of its batch signature's
-    calls (``_EStepShape``), whose blocks past ``n_blocks`` take at most
-    ``_E_STEP_PADDING_BYTES``; ``n_blocks`` where none does. The calls skip
-    the chunks of blocks past the filled ones (``_filled_chunk_loop``), so
-    those cost memory and at most one chunk's scoring, and each call of the
-    size shares that size's compiled call. A padded call may score its
-    blocks in larger chunks (``_e_step_chunk``), which may round its sums
-    differently.
+    Cheapest first, every pass of one size is padded to the next larger
+    size of the passes, whose compiled call then serves both, while each
+    run's padding takes at most its ``runs_budget`` and all of it at most
+    ``budget`` bytes. The calls skip the chunks of blocks past the filled
+    ones (``_filled_chunk_loop``), so the padding costs memory and at most
+    one chunk's scoring. A padded pass may score its blocks in larger
+    chunks (``_e_step_chunk``), which may round its sums differently.
 
     Parameters
     ----------
-    n_blocks : int
-        The call's own blocks, rounded up to a power of two.
-    sizes : sequence of int
-        Block counts the signature's calls take on their own.
+    runs_counts : sequence of sequence of int
+        Each run's passes' own blocks.
+    runs_budget : sequence of int
+        Most device bytes each run's padding may take.
+    budget : int
+        Most device bytes the padding may take in all.
     block_bytes : int
-        Device memory of one block of the call's inputs (``_block_bytes``).
+        Device memory of one block of a pass (``_block_bytes``).
 
     Returns
     -------
-    n_blocks : int
+    padded : dict of int to int
+        The block count each pass size is padded to.
+    budget : int
+        The bytes of ``budget`` left.
     """
-    return max(
-        (
-            size
-            for size in sizes
-            if size >= n_blocks
-            and (size - n_blocks) * block_bytes <= _E_STEP_PADDING_BYTES
-        ),
-        default=n_blocks,
-    )
+    numbers = [Counter(counts) for counts in runs_counts]
+    left = list(runs_budget)
+    sizes = sorted({n for counts in runs_counts for n in counts})
+    padded = {n: n for n in sizes}
+    while len(sizes) > 1:
+        options = sorted(
+            (sum(costs), size, larger, costs)
+            for size, larger in itertools.pairwise(sizes)
+            for costs in [
+                [number[size] * (larger - size) * block_bytes for number in numbers]
+            ]
+        )
+        choice = next(
+            (
+                option
+                for option in options
+                if option[0] <= budget
+                and all(c <= b for c, b in zip(option[3], left, strict=True))
+            ),
+            None,
+        )
+        if choice is None:
+            break
+        cost, size, larger, costs = choice
+        budget -= cost
+        left = [b - c for b, c in zip(left, costs, strict=True)]
+        for number in numbers:
+            number[larger] += number.pop(size, 0)
+        sizes.remove(size)
+        padded = {n: larger if to == size else to for n, to in padded.items()}
+    return padded, budget
+
+
+def _own_upload_rows(n_spikes: int) -> int:
+    """Rows of an electrode's spikes uploaded on their own, in its own blocks.
+
+    Blocks of its spike count rounded up to a power of two, at most
+    ``_E_STEP_BLOCK`` rows, and their count rounded up to a power of two, as
+    an electrode's own E-step call takes them (``_e_step_blocks``): the
+    rows a batch's passes of it must not exceed.
+
+    Parameters
+    ----------
+    n_spikes : int
+        The electrode's spikes.
+
+    Returns
+    -------
+    n_rows : int
+    """
+    if not n_spikes:
+        return 0
+    block = min(_E_STEP_BLOCK, padded_repair_count(n_spikes))
+    return block * padded_repair_count(-(-n_spikes // block))
 
 
 def _held_blocks(
-    runs_blocks: Sequence[Sequence[int]], capacity: int, block_bytes: int
-) -> int:
-    """Blocks the runs' passes of a batch hold, each padded to share a call.
+    runs_blocks: Sequence[Sequence[int]],
+    capacity: int,
+    block: int,
+    block_bytes: int,
+    runs_own_rows: Sequence[int],
+    budget: int,
+) -> tuple[int, dict[int, int], int] | None:
+    """Blocks the runs' passes of a batch hold, padded to share compiled calls.
 
-    Each run's passes of at most ``capacity`` blocks (``_run_passes``), each
-    padded as ``_shared_block_count`` pads it to a larger one of the runs'.
+    Each run's passes of at most ``capacity`` blocks (``_run_passes``),
+    padded as ``_padded_pass_sizes`` pads them, within ``budget`` and, for
+    each run, the rows its passes save on its electrodes' own uploads, so
+    that padded they hold no more.
 
     Parameters
     ----------
@@ -4966,16 +5045,103 @@ def _held_blocks(
         Each run's E-step blocks of each electrode of the batch.
     capacity : int
         Most blocks of a pass (``_run_passes``).
+    block : int
+        Rows per block.
     block_bytes : int
         Device memory of one block of a pass (``_block_bytes``).
+    runs_own_rows : sequence of int
+        Rows of each run's electrodes' own uploads (``_own_upload_rows``).
+    budget : int
+        Most device bytes the padding may take in all.
 
     Returns
     -------
-    n_blocks : int
+    held : tuple or None
+        The blocks held, the block count each pass size is padded to, and
+        the bytes of ``budget`` the padding leaves; None where a run's
+        passes hold more rows unpadded than its electrodes' own uploads.
     """
-    counts = [n for own in runs_blocks for _, n in _run_passes(own, capacity)]
-    sizes = tuple(sorted(set(counts)))
-    return sum(_shared_block_count(n, sizes, block_bytes) for n in counts)
+    runs_counts = [[n for _, n in _run_passes(own, capacity)] for own in runs_blocks]
+    savings = [
+        rows - sum(counts) * block
+        for rows, counts in zip(runs_own_rows, runs_counts, strict=True)
+    ]
+    if min(savings) < 0:
+        return None
+    padded, left = _padded_pass_sizes(
+        runs_counts,
+        [saving * (block_bytes // block) for saving in savings],
+        budget,
+        block_bytes,
+    )
+    return sum(padded[n] for counts in runs_counts for n in counts), padded, left
+
+
+def _batch_pass_shapes(
+    runs_blocks: Mapping[tuple[int, int], Sequence[Sequence[int]]],
+    runs_own_rows: Mapping[tuple[int, int], Sequence[int]],
+    block: int,
+    n_components: int,
+) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], dict[int, int]]] | None:
+    """Pass capacities and padding of a signature's batches, in blocks of ``block``.
+
+    By the batches' electrodes and channels: the most blocks of a pass (the
+    smallest of the runs' ``_pack_passes`` pass sizes, padded to share
+    compiled calls, that is at least 1 / ``_E_STEP_PASS_SPLIT`` of the
+    largest, where the runs' passes then hold no more blocks, padded, than
+    unsplit; else the largest, so that no electrode is split) and the
+    block count each size of the runs' passes is padded to
+    (``_padded_pass_sizes``). The padding of all the batches' passes, of
+    every run, takes at most ``_E_STEP_PADDING_BYTES`` in all, and each
+    run's at most the rows its passes save on its electrodes' own uploads
+    (``_own_upload_rows``), so it holds no more rows than they.
+
+    Parameters
+    ----------
+    runs_blocks : mapping
+        By the batches' electrodes and channels, each run's E-step blocks of
+        each electrode of the batch.
+    runs_own_rows : mapping
+        By the same keys, the rows of each run's electrodes' own uploads.
+    block : int
+        Rows per block.
+    n_components : int
+        Components of the signature's mixtures, padded.
+
+    Returns
+    -------
+    shapes : tuple of dict, or None
+        The pass capacities and paddings, or None where a run's passes hold
+        more rows unpadded than its electrodes' own uploads (electrodes with
+        fewer spikes than ``block`` each fill a block).
+    """
+    pass_capacity: dict[tuple[int, int], int] = {}
+    pass_padding: dict[tuple[int, int], dict[int, int]] = {}
+    budget = _E_STEP_PADDING_BYTES
+    for key, own in sorted(runs_blocks.items()):
+        block_bytes = _block_bytes(block, key[1], n_components=n_components)
+        unsplit = max(
+            n_blocks
+            for o in own
+            for _, n_blocks in _pack_passes(o, _E_STEP_PASS_BLOCKS)
+        )
+        whole = _held_blocks(
+            own, unsplit, block, block_bytes, runs_own_rows[key], budget
+        )
+        if whole is None:
+            return None
+        sizes = set(whole[1].values())
+        # The runs split electrodes into passes of the capacity only where
+        # the batch's passes then hold no more blocks, padded, than unsplit.
+        capacity = min(n for n in sizes if n * _E_STEP_PASS_SPLIT >= max(sizes))
+        split = _held_blocks(
+            own, capacity, block, block_bytes, runs_own_rows[key], budget
+        )
+        if split is None or split[0] > whole[0]:
+            capacity, split = unsplit, whole
+        pass_capacity[key] = capacity
+        _, pass_padding[key], budget = split
+    return pass_capacity, pass_padding
 
 
 class _EStepShape(NamedTuple):
@@ -4987,9 +5153,10 @@ class _EStepShape(NamedTuple):
 
     # Spikes per block of the passes (``_EStepPass``)
     block: int
-    # Blocks of the runs' passes (``_run_passes``), by the electrodes and
-    # channels of their batch, without which they share no compiled call
-    pass_blocks: dict[tuple[int, int], tuple[int, ...]]
+    # The block count each size of the runs' passes (``_run_passes``) is
+    # padded to (``_padded_pass_sizes``), by the electrodes and channels of
+    # their batch, without which they share no compiled call
+    pass_padding: dict[tuple[int, int], dict[int, int]]
     # Most blocks of a pass of a batch of those electrodes and channels
     pass_capacity: dict[tuple[int, int], int]
     # Host statistics: _E_STEP_BLOCK blocks of each call of an electrode of
@@ -5002,24 +5169,16 @@ def _e_step_shapes(
 ) -> dict[tuple[Any, ...], _EStepShape]:
     """Shapes of the runs' training E-step calls, per batch signature.
 
-    Per signature (``_batch_signature``), over every run's electrodes: blocks
-    of the largest electrode's spikes up to ``_E_STEP_BLOCK``; by their
-    batch's electrodes and channels, the most blocks of a pass (the
-    smallest of the runs' ``_pack_passes`` passes, each padded as
-    ``_shared_block_count`` would, that is at least
-    1 / ``_E_STEP_PASS_SPLIT`` of the largest, where the runs' passes then
-    hold no more blocks, padded, than unsplit (``_held_blocks``); else the
-    largest, so that no electrode is split) and the block counts of the
-    runs' passes of at most that many (``_run_passes``), to which a pass of
-    a batch of that shape may be padded to share a compiled call
-    (``_shared_block_count``); and, with
-    the statistics on the host, ``_E_STEP_BLOCK`` blocks per call, the
-    largest electrode's rounded up to a power of two. Electrodes with more
-    than ``_E_STEP_PASS_BLOCKS`` blocks count for none of these: each takes
-    its own block count rounded up to a power of two
-    (``_EMRun._start_batches``), so the calls of one size share one
-    compiled call and no electrode is padded past twice its own blocks or
-    the cap.
+    Per signature (``_batch_signature``), over every run's electrodes: the
+    rows per block, those of the largest electrode's spikes up to
+    ``_E_STEP_BLOCK``, halved while a run's passes would hold more rows
+    than its electrodes' own uploads (``_own_upload_rows``: an electrode
+    with fewer spikes than a block fills one); by their batch's electrodes
+    and channels, the most blocks of a pass and the block count each size
+    of the runs' passes is padded to (``_batch_pass_shapes``); and, with
+    the statistics on the host, ``_E_STEP_BLOCK`` blocks per call, those of
+    the largest electrode of at most ``_E_STEP_PASS_BLOCKS`` of them
+    rounded up to a power of two (a larger electrode's calls take its own).
 
     Parameters
     ----------
@@ -5045,48 +5204,36 @@ def _e_step_shapes(
     shapes = {}
     for signature, runs in batches.items():
         counts = [n for electrodes in runs for n, _ in electrodes]
-        # In passes, the electrodes in the signature's blocks; with the
-        # statistics on the host, each electrode in its own.
+        keys = [
+            (len(electrodes), max(channels for _, channels in electrodes))
+            for electrodes in runs
+        ]
+        own_rows: dict[tuple[int, int], list[int]] = {}
+        for key, electrodes in zip(keys, runs, strict=True):
+            own_rows.setdefault(key, []).append(
+                sum(_own_upload_rows(n) for n, _ in electrodes)
+            )
+        # In passes, the electrodes in the signature's blocks (with the
+        # statistics on the host, each electrode in its own): those of the
+        # largest electrode's spikes up to ``_E_STEP_BLOCK``, halved while
+        # the passes would hold more rows than the electrodes' own uploads,
+        # which they do not once no electrode has fewer spikes than a block.
         block, _ = _e_step_blocks(counts)
-        runs_blocks: dict[tuple[int, int], list[tuple[int, ...]]] = {}
-        for electrodes in runs:
-            _, own_blocks = _e_step_blocks([n for n, _ in electrodes], block)
-            runs_blocks.setdefault(
-                (len(electrodes), max(channels for _, channels in electrodes)), []
-            ).append(own_blocks)
-        pass_capacity: dict[tuple[int, int], int] = {}
-        pass_blocks: dict[tuple[int, int], set[int]] = {}
-        for key, own in runs_blocks.items():
-            # The runs' pass sizes, each padded as it would be to share a
-            # larger one's compiled call (``_shared_block_count``).
-            whole = {
-                n_blocks
-                for o in own
-                for _, n_blocks in _pack_passes(o, _E_STEP_PASS_BLOCKS)
-            }
-            block_bytes = _block_bytes(block, key[1], n_components=signature[0])
-            sizes = {
-                _shared_block_count(n, tuple(sorted(whole)), block_bytes) for n in whole
-            }
-
-            # The runs split electrodes into passes of the capacity only
-            # where the batch's passes then hold no more blocks, padded, than
-            # unsplit (a capacity of the largest unsplit pass).
-            capacity = min(n for n in sizes if n * _E_STEP_PASS_SPLIT >= max(sizes))
-            if _held_blocks(own, capacity, block_bytes) > _held_blocks(
-                own, max(whole), block_bytes
-            ):
-                capacity = max(whole)
-            pass_capacity[key] = capacity
-            pass_blocks[key] = {
-                n_blocks for o in own for _, n_blocks in _run_passes(o, capacity)
-            }
+        while True:
+            runs_blocks: dict[tuple[int, int], list[tuple[int, ...]]] = {}
+            for key, electrodes in zip(keys, runs, strict=True):
+                runs_blocks.setdefault(key, []).append(
+                    _e_step_blocks([n for n, _ in electrodes], block)[1]
+                )
+            passes = _batch_pass_shapes(runs_blocks, own_rows, block, signature[0])
+            if passes is not None:
+                break
+            block //= 2
+        pass_capacity, pass_padding = passes
         host_blocks = [-(-n // _E_STEP_BLOCK) for n in counts]
         shapes[signature] = _EStepShape(
             block=block,
-            pass_blocks={
-                key: tuple(sorted(sizes)) for key, sizes in pass_blocks.items()
-            },
+            pass_padding=pass_padding,
             pass_capacity=pass_capacity,
             training_blocks=padded_repair_count(
                 max(
@@ -5879,8 +6026,8 @@ class _EMRun:
         ``block`` rows per block and its filled blocks rounded up to a power
         of two, at most the shape's ``pass_capacity`` (``_run_passes``, which
         splits an electrode with more blocks across passes), padded to a
-        larger pass's of the runs where that takes little memory
-        (``_shared_block_count``), so the training E-steps of the runs'
+        larger pass's of the runs as the shape's ``pass_padding`` pads it
+        (``_padded_pass_sizes``), so the training E-steps of the runs'
         passes of one size share one compiled call.
 
         Parameters
@@ -5903,13 +6050,11 @@ class _EMRun:
         """
         block = shape.block
         _, own_blocks = _e_step_blocks([len(values[0]) for values in electrodes], block)
-        n_components = padded_tile_count(initial[0].mixture.n_components)
-        block_bytes = _block_bytes(block, n_channels, n_components=n_components)
         key = (len(electrodes), n_channels)
         passes = []
         capacity = shape.pass_capacity[key]
         for pieces, filled in _run_passes(own_blocks, capacity):
-            n_blocks = _shared_block_count(filled, shape.pass_blocks[key], block_bytes)
+            n_blocks = shape.pass_padding[key][filled]
             # Each piece's spikes: a split electrode's blocks in this pass.
             rows = {
                 position: slice(first * block, (first + count) * block)

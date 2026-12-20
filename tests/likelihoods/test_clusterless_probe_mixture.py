@@ -4972,14 +4972,19 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     electrode's own are not scored, so the fit is the one with each
     electrode's own block count, exactly. With the statistics on the
     device, the electrodes of a batch go in one pass of their filled blocks
-    rounded up to a power of two, so the calls compile once per batch shape
-    and pass size: here twice, as one inner-validation run has no training
-    spikes of the second electrode and fits the first only, in a batch of
-    one electrode and a pass of 8 blocks. The fit is the one with each
-    electrode in a pass of its own, exactly."""
+    rounded up to a power of two where that holds no more blocks than their
+    own passes (the full run's 10 and 4 blocks: one pass of 16; an
+    inner-validation run's 5 and 4: passes of 8 and 4), so the calls
+    compile once per batch shape and pass size: here four times, as the
+    other inner-validation run has no training spikes of the second
+    electrode and fits the first only, in a batch of one electrode and a
+    pass of 8 blocks. The fit is the one with each electrode in a pass of
+    its own, exactly. No electrode is split (``_E_STEP_PASS_SPLIT`` of 1),
+    which would otherwise give the passes of the smallest size."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    monkeypatch.setattr(cpm, "_E_STEP_PASS_SPLIT", 1)
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     if not device_statistics:
         monkeypatch.setattr(
@@ -4990,11 +4995,12 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     shared = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
     if device_statistics:
         assert {len(em_run.fitted_indices) for em_run in em_runs} == {1, 2}
-        assert e_step._cache_size() == 2
-        # Both electrodes' blocks, at most 16, in one pass of 16; the first
-        # electrode's alone in one of 8.
+        assert e_step._cache_size() == 4
+        # Both electrodes' blocks in one pass of 16 in the full run; in
+        # passes of their own of 8 and 4 where that would hold more.
         passes = [p for em_run in em_runs for b in em_run._passes for p in b]
         assert {(len(p.positions), *p.counts.marks.shape[:2]) for p in passes} == {
+            (1, 4, 64),
             (1, 8, 64),
             (2, 16, 64),
         }
@@ -5006,15 +5012,13 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
             assert p.counts.marks.shape[0] == 1 << (filled - 1).bit_length()
             assert p.spikes.cells_left.shape[0] == p.counts.marks.shape[0]
             assert p.spikes.marks is None
-        assert {
-            p.positions
-            for em_run in em_runs
-            if len(em_run.fitted_indices) == 2
-            for b in em_run._passes
-            for p in b
-        } == {(0, 1)}
+        assert {p.positions for b in em_runs[-1]._passes for p in b} == {(0, 1)}
         # Each electrode in a pass of its own, of the size of the pass it
-        # shared, so the loops run as many blocks at once.
+        # shared, so the loops run as many blocks at once: in the same
+        # blocks, though those passes hold more rows than the electrodes'
+        # own uploads, and with no pass padded to another's size.
+        monkeypatch.setattr(cpm, "_own_upload_rows", lambda n_spikes: 1 << 20)
+        monkeypatch.setattr(cpm, "_E_STEP_PADDING_BYTES", 0)
         pack = cpm._pack_passes
         monkeypatch.setattr(
             cpm,
@@ -5025,10 +5029,19 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
                 for p in positions
             ],
         )
+        n_runs = len(em_runs)
         own = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
         assert {
-            p.positions for em_run in em_runs[-1:] for b in em_run._passes for p in b
-        } == {(0,), (1,)}
+            (p.positions, *p.counts.marks.shape[:2])
+            for b in em_runs[-1]._passes
+            for p in b
+        } == {((0,), 16, 64), ((1,), 16, 64)}
+        assert {
+            p.counts.marks.shape[:2]
+            for em_run in em_runs[n_runs:]
+            for b in em_run._passes
+            for p in b
+        } == {p.counts.marks.shape[:2] for p in passes}
     else:
         assert e_step._cache_size() == 1
         assert {
@@ -5379,13 +5392,16 @@ def test_a_batchs_small_pass_shares_its_large_passs_compiled_call(monkeypatch, e
     sizes and compile more; the fit is the same, to float32 rounding (the
     padded pass scores its blocks in larger chunks, which XLA may round
     differently). No pass is split (``_E_STEP_PASS_SPLIT`` of 1), which
-    would otherwise make the passes of one size without the padding."""
+    would otherwise make the passes of one size without the padding. (The
+    electrodes' own uploads are taken as large, so each run may pad: these
+    electrodes' passes are their own, which leave no rows for padding.)"""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
     monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 4)
     monkeypatch.setattr(cpm, "_E_STEP_PASS_SPLIT", 1)
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_own_upload_rows", lambda n_spikes: 1 << 20)
 
     def fit():
         em_runs.clear()
@@ -5416,7 +5432,11 @@ def test_passes_pack_small_electrodes_together_in_their_own_blocks():
     """Electrodes of 1, 128 and 1 blocks with passes of at most 128: the
     large one fills a pass, and the two small ones share one of 2 blocks,
     their own, not each a pass of 128. An electrode past the cap keeps a
-    pass of its own blocks rounded up to a power of two."""
+    pass of its own blocks rounded up to a power of two. An electrode joins
+    a pass only where its rounding then holds no more blocks than the
+    electrodes' own passes would: 64 and 2 blocks take passes of 64 and 2,
+    not one of 128; of 19, 16, 16 and 15 blocks, the two of 16 share a pass
+    of 32 and the others keep their own, 80 blocks, not 128 in one pass."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _pack_passes,
     )
@@ -5428,6 +5448,29 @@ def test_passes_pack_small_electrodes_together_in_their_own_blocks():
         ((3,), 128),
     ]
     assert _pack_passes([16, 16], 128) == [((0, 1), 32)]
+    assert _pack_passes([64, 2], 128) == [((0,), 64), ((1,), 2)]
+    assert _pack_passes([16, 16, 15, 19], 128) == [((3,), 32), ((0, 1), 32), ((2,), 16)]
+
+
+def test_passes_hold_no_more_blocks_than_the_electrodes_own():
+    """Over random electrodes and capacities, each run's passes hold no
+    more blocks than its electrodes would each in a pass of their own blocks
+    rounded up to a power of two, split or not."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _pack_passes,
+        _run_passes,
+    )
+    from non_local_detector.likelihoods.common.padding import padded_repair_count
+
+    rng = np.random.default_rng(2)
+    for _ in range(2000):
+        n_blocks = [
+            int(n) for n in np.exp(rng.uniform(0.0, np.log(600.0), rng.integers(1, 12)))
+        ]
+        own = sum(padded_repair_count(n) for n in n_blocks)
+        assert sum(size for _, size in _pack_passes(n_blocks, 128)) <= own
+        capacity = int(2 ** rng.integers(0, 8))
+        assert sum(size for _, size in _run_passes(n_blocks, capacity)) <= own
 
 
 def test_run_passes_split_electrodes_past_the_capacity():
@@ -5505,8 +5548,9 @@ def test_run_passes_cover_each_electrodes_blocks_in_order():
 def _batch_layouts(monkeypatch, runs_counts, n_channels, n_components):
     """Each run's pass sizes, padded as ``_EMRun._batch_passes`` pads them,
     split as ``_e_step_shapes`` decides and unsplit (``_pack_passes`` with
-    ``_E_STEP_PASS_BLOCKS``, each padded to the runs' unsplit sizes), and
-    the batch's pass capacity, for runs of one batch of electrodes with
+    ``_E_STEP_PASS_BLOCKS``, padded as ``_held_blocks`` pads them), the
+    batch's pass capacity, rows per block, and each run's rows of its
+    electrodes' own uploads, for runs of one batch of electrodes with
     ``runs_counts`` spikes."""
     from types import SimpleNamespace
 
@@ -5537,31 +5581,37 @@ def _batch_layouts(monkeypatch, runs_counts, n_channels, n_components):
     block_bytes = cpm._block_bytes(shape.block, n_channels, n_components=n_components)
     split = [
         [
-            cpm._shared_block_count(filled, shape.pass_blocks[key], block_bytes)
+            shape.pass_padding[key][filled]
             for _, filled in cpm._run_passes(o, shape.pass_capacity[key])
         ]
         for o in own
     ]
+    own_rows = [
+        sum(cpm._own_upload_rows(int(n)) for n in counts) for counts in runs_counts
+    ]
     unsplit_sizes = [
         [size for _, size in cpm._pack_passes(o, cpm._E_STEP_PASS_BLOCKS)] for o in own
     ]
-    sizes = tuple(sorted({n for run in unsplit_sizes for n in run}))
-    unsplit = [
-        [cpm._shared_block_count(n, sizes, block_bytes) for n in run]
-        for run in unsplit_sizes
-    ]
-    return split, unsplit, shape.pass_capacity[key]
+    _, padded, _ = cpm._held_blocks(
+        own,
+        max(n for run in unsplit_sizes for n in run),
+        shape.block,
+        block_bytes,
+        own_rows,
+        cpm._E_STEP_PADDING_BYTES,
+    )
+    unsplit = [[padded[n] for n in run] for run in unsplit_sizes]
+    return split, unsplit, shape.pass_capacity[key], shape.block, own_rows
 
 
 def test_validation_runs_split_alike_and_pad_no_more_blocks(monkeypatch):
     """gio053's runs (fold 2: four inner-validation runs and the full run of
     ten 32-channel electrodes, 64 components, in blocks of 4,096 spikes)
-    split their electrodes into passes of 64 blocks, all of them: their
-    passes, padded to share their compiled calls, hold 1,728 blocks
-    against 1,792 unsplit. Splitting only the runs whose passes would
-    otherwise hold more blocks than unsplit kept passes of 128 blocks in
-    three runs, to which the other two runs' passes of 64 were padded:
-    2,304 blocks. The validation runs' passes are on the device together."""
+    split their electrodes into passes of 32 blocks, all of them, with the
+    rests in passes of 16 where padding them to 32 would take more than the
+    run saves: their passes, padded to share their compiled calls, hold
+    1,584 blocks against 1,600 unsplit, and 2,164 in the electrodes' own
+    uploads. The validation runs' passes are on the device together."""
     runs = [
         [73946, 111820, 154318, 152211, 147193, 168030, 258261, 49226, 22861, 7064],
         [75283, 108567, 149068, 147655, 143879, 169887, 252649, 49965, 22646, 6859],
@@ -5569,11 +5619,14 @@ def test_validation_runs_split_alike_and_pad_no_more_blocks(monkeypatch):
         [75684, 107693, 146790, 147690, 142592, 171116, 249942, 49019, 21666, 6950],
         [100183, 144940, 198762, 198237, 191969, 226335, 336866, 65733, 29640, 9263],
     ]
-    split, unsplit, capacity = _batch_layouts(monkeypatch, runs, 32, 64)
-    assert capacity == 64
-    assert {n for run in split for n in run} == {64}
-    assert sum(map(sum, split)) == 1728
-    assert sum(map(sum, unsplit)) == 1792
+    split, unsplit, capacity, block, own_rows = _batch_layouts(
+        monkeypatch, runs, 32, 64
+    )
+    assert capacity == 32
+    assert {n for run in split for n in run} == {16, 32}
+    assert sum(map(sum, split)) == 1584
+    assert sum(map(sum, unsplit)) == 1600
+    assert sum(own_rows) == 2164 * block
 
 
 def test_a_batchs_runs_split_only_where_that_pads_no_more_blocks(monkeypatch):
@@ -5581,7 +5634,9 @@ def test_a_batchs_runs_split_only_where_that_pads_no_more_blocks(monkeypatch):
     spikes, jittered per electrode, and the full run; runs of very
     different sizes; a huge electrode beside small ones), the runs' passes,
     padded to share their compiled calls, hold no more blocks in all than
-    unsplit."""
+    unsplit, and each run's no more rows than its electrodes would each
+    uploaded on its own (``_own_upload_rows``), as the electrode E-step
+    takes them."""
     rng = np.random.default_rng(1)
     for scenario in range(200):
         n_electrodes = int(rng.integers(1, 12))
@@ -5602,13 +5657,30 @@ def test_a_batchs_runs_split_only_where_that_pads_no_more_blocks(monkeypatch):
             base[0] = int(rng.integers(500_000, 5_000_000))
             base[1:] = rng.integers(10, 20_000, n_electrodes - 1)
             runs = [base, np.maximum((base * 0.75).astype(int), 1)]
-        split, unsplit, _ = _batch_layouts(
+        split, unsplit, _, block, own_rows = _batch_layouts(
             monkeypatch,
             runs,
             int(rng.choice([4, 32, 128, 384])),
             int(rng.choice([8, 64])),
         )
         assert sum(map(sum, split)) <= sum(map(sum, unsplit))
+        for sizes, rows in zip(split, own_rows, strict=True):
+            assert sum(sizes) * block <= rows
+
+
+def test_validation_runs_pad_no_pass_past_the_electrodes_own(monkeypatch):
+    """Four 32-channel electrodes of 61,536, 61,534, 59,668 and 77,039
+    spikes (64 components, blocks of 4,096) and four inner-validation runs
+    of three quarters of them: the full run's 66 blocks do not take one
+    pass of 128 (the electrodes' own passes hold 80), nor are the
+    validation runs' passes padded to it; every run's passes hold no more
+    rows than its electrodes' own uploads."""
+    full = [61536, 61534, 59668, 77039]
+    runs = [[n * 3 // 4 for n in full]] * 4 + [full]
+    split, _, _, block, own_rows = _batch_layouts(monkeypatch, runs, 32, 64)
+    assert sum(split[-1]) <= 80
+    for sizes, rows in zip(split, own_rows, strict=True):
+        assert sum(sizes) * block <= rows
 
 
 def test_splitting_electrodes_adds_no_padded_blocks(monkeypatch):
@@ -5617,7 +5689,7 @@ def test_splitting_electrodes_adds_no_padded_blocks(monkeypatch):
     caps its passes at 64 blocks: the full run splits the 127- and
     66-block electrodes, and the rests of 63 and 2 blocks take passes of 64
     with the small electrodes beside them, so its passes, padded as they
-    upload (``_shared_block_count``), hold no more blocks than unsplit, two
+    upload (``_EStepShape.pass_padding``), hold no more blocks than unsplit, two
     passes of 128 (with the small electrodes in a pass of their own, the
     split made five passes of 64)."""
     from types import SimpleNamespace
@@ -5644,9 +5716,8 @@ def test_splitting_electrodes_adds_no_padded_blocks(monkeypatch):
     key = (len(full), 128)
     assert shape.block == 4096
     assert shape.pass_capacity[key] == 64
-    block_bytes = cpm._block_bytes(shape.block, 128, n_components=8)
     padded = [
-        cpm._shared_block_count(filled, shape.pass_blocks[key], block_bytes)
+        shape.pass_padding[key][filled]
         for _, filled in cpm._run_passes(full, shape.pass_capacity[key])
     ]
     assert sum(padded) <= 2 * 128
@@ -5950,28 +6021,36 @@ def test_a_split_electrodes_fit_matches_unsplit_on_both_scatter_paths(
     _assert_same_fit(split, whole, float32_rounding=True)
 
 
-def test_passes_share_a_larger_passs_size_only_for_little_padding():
-    """A pass takes the largest of its signature's pass sizes whose blocks
-    past its own fit in ``_E_STEP_PADDING_BYTES``. At 384 channels and 64
-    components (a 4,096-spike block's float64 marks and responsibilities,
-    14.7 MB), passes of 2 or 64 blocks keep their own size beside one of
-    128; at 32 channels, 16 blocks of 4,096 spikes take a pass of 32 and 64
-    a pass of 128, not of 256."""
+def test_passes_share_a_larger_sizes_call_within_the_runs_and_total_budgets():
+    """Cheapest first, every pass of a size is padded to the next larger
+    size of the passes, while each run's padding stays within its budget
+    and all of it within the total: of passes of 2, 64 and 128 blocks of 1
+    MiB with 70 MiB, the 2 takes 64 (62 MiB), and the two of 64 do not then
+    take 128 (128 MiB more); a run with 100 MiB keeps its pass of 2 beside
+    one of 128 (126 MiB), so the other run's does too; four runs' passes of
+    64 take 128 only with 256 MiB in all."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _E_STEP_PADDING_BYTES,
-        _shared_block_count,
+        _padded_pass_sizes,
     )
 
-    wide = 4096 * 8 * (384 + 64)
-    assert _shared_block_count(2, (2, 128), wide) == 2
-    assert _shared_block_count(64, (64, 128), wide) == 64
-    assert _shared_block_count(128, (64, 128), wide) == 128
-    narrow = 4096 * 8 * (32 + 64)
-    assert _shared_block_count(16, (16, 32, 128, 256), narrow) == 32
-    assert _shared_block_count(64, (16, 32, 64, 128, 256), narrow) == 128
-    # The cap itself is allowed; one byte past it is not.
-    assert _shared_block_count(1, (1, 2), _E_STEP_PADDING_BYTES) == 2
-    assert _shared_block_count(1, (1, 2), _E_STEP_PADDING_BYTES + 1) == 1
+    mib = 1 << 20
+    unbounded = 1 << 50
+    assert _padded_pass_sizes([[2, 64, 128]], [unbounded], 70 * mib, mib) == (
+        {2: 64, 64: 64, 128: 128},
+        8 * mib,
+    )
+    assert _padded_pass_sizes(
+        [[2, 128], [2, 128]], [200 * mib, 100 * mib], unbounded, mib
+    ) == ({2: 2, 128: 128}, unbounded)
+    runs = [[64, 128]] * 4
+    assert _padded_pass_sizes(runs, [unbounded] * 4, 255 * mib, mib)[0] == {
+        64: 64,
+        128: 128,
+    }
+    assert _padded_pass_sizes(runs, [unbounded] * 4, 256 * mib, mib) == (
+        {64: 128, 128: 128},
+        0,
+    )
 
 
 class TestNestedLimitAndJointEM:
