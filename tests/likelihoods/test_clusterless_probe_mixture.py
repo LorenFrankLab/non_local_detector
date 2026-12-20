@@ -5749,6 +5749,43 @@ def test_a_run_splits_an_electrode_to_share_the_other_runs_passes(monkeypatch, e
     _assert_same_fit(split, whole, float32_rounding=True)
 
 
+@pytest.mark.parametrize("one_pass", [True, False], ids=["one-pass", "two-pass"])
+def test_a_split_electrodes_fit_matches_unsplit_on_both_scatter_paths(
+    one_pass, monkeypatch
+):
+    """A fit whose electrodes are split across passes (blocks of 64 spikes,
+    at most 4 blocks shared, no padding) matches the unsplit fit
+    (``_E_STEP_PASS_SPLIT`` of 1) to float32 rounding, with its scatter
+    sums taken about a pivot (``_one_pass_scatter_fits``: 2 channels) or
+    about the components' means (8 and 7 channels)."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
+    monkeypatch.setattr(cpm, "_E_STEP_PASS_BLOCKS", 4)
+    monkeypatch.setattr(cpm, "_E_STEP_PADDING_BYTES", 0)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    scatter_paths = set()
+    fits = cpm._one_pass_scatter_fits
+
+    def recorded(n_channels, n_components):
+        scatter_paths.add(fits(n_channels, n_components))
+        return fits(n_channels, n_components)
+
+    monkeypatch.setattr(cpm, "_one_pass_scatter_fits", recorded)
+
+    def fit():
+        cpm._pass_e_step.clear_cache()
+        return _fit_full_support_electrodes(
+            (2, 2) if one_pass else (8, 7), **_UNEQUAL_ELECTRODES
+        )
+
+    split = fit()
+    monkeypatch.setattr(cpm, "_E_STEP_PASS_SPLIT", 1)
+    whole = fit()
+    assert scatter_paths == {one_pass}
+    _assert_same_fit(split, whole, float32_rounding=True)
+
+
 def test_passes_share_a_larger_passs_size_only_for_little_padding():
     """A pass takes the largest of its signature's pass sizes whose blocks
     past its own fit in ``_E_STEP_PADDING_BYTES``. At 384 channels and 64
