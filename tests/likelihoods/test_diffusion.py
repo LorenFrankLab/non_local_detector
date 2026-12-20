@@ -44,6 +44,11 @@ from tests.likelihoods._sorted_spikes_helpers import (
     path_graph,
 )
 
+# eigh's eigenvectors are orthonormal to a low-degree polynomial in n times
+# eps, not n * eps: measured 1.8e-14 for n = 20 (4x n * eps) on CPU and the
+# A100. Main's bound.
+EIGENVECTOR_ORTHONORMALITY_ATOL = 1e-10
+
 # scipy's scaling-and-squaring Pade expm is an independent algorithm whose error
 # grows with the operator's norm and conditioning.
 EXPM_REFERENCE_ATOL = 1e-8
@@ -202,7 +207,9 @@ def test_eigenbasis_dense_shapes_and_ascending():
     # n eps of the largest (the norm).
     np.testing.assert_allclose(eigvals[0], 0.0, **scaled(n, np.float64, eigvals.max()))
     # Orthonormal columns.
-    np.testing.assert_allclose(eigvecs.T @ eigvecs, np.eye(n), **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(
+        eigvecs.T @ eigvecs, np.eye(n), rtol=0, atol=EIGENVECTOR_ORTHONORMALITY_ATOL
+    )
 
 
 def test_mode_reconstruction_matches_expm():

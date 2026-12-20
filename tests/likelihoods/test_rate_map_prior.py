@@ -26,6 +26,12 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 )
 from tests.conftest import FLOAT64_ROUNDING
 
+# The penalty of a linear function matches its closed form to 1.4e-11 relative
+# (6e4 eps), where the fit's conditioning (cond about 7) explains 3e-15: the
+# rounding is in log_rate_prior_smoothness_penalty, whose terms scale with
+# powers of the smoothness length and cancel. Main's bound.
+CLOSED_FORM_PENALTY_RTOL = 1e-8
+
 SIGMA = 2.0
 
 # Model-level tolerances (not rounding).
@@ -116,7 +122,7 @@ def test_linear_function_penalty_matches_closed_form(n_dims):
         length ** (-n_dims) * extent**n_dims / 12.0
         + 2.0 * length ** (2 - n_dims) * extent ** (n_dims - 2)
     )
-    np.testing.assert_allclose(measured, expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(measured, expected, rtol=CLOSED_FORM_PENALTY_RTOL)
 
 
 def test_penalty_matches_brute_force_quadrature_1d():

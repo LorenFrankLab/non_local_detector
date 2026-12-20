@@ -58,6 +58,12 @@ from tests.likelihoods.conftest import (
     variational_fit_argument,
 )
 
+# A component's normalized log integral is 0 up to the rounding of its log
+# determinant, from a scatter that rounds indefinite: measured 1.5e-11 on the
+# A100 and 3.1e-12 on CPU, 12.7x and 2.4x the first-order
+# d * (cond + max |log variance|) * eps. Main's bound.
+LOG_DETERMINANT_TOLERANCE = {"rtol": 1e-10, "atol": 1e-10}
+
 # The simulated shanks here (8-32 channels) are mostly fit without measured
 # noise. The warning that asks for it is tested in TestMeasuredNoiseWarning and
 # is incidental everywhere else.
@@ -4538,7 +4544,7 @@ def test_mark_m_step_keeps_components_normalized_when_a_scatter_rounds_indefinit
                 np.linalg.slogdet(precision)[1]
                 + np.sum(np.log(mixture.basis_variances[k]))
             )
-            np.testing.assert_allclose(log_integral, 0.0, **tolerance(True))
+            np.testing.assert_allclose(log_integral, 0.0, **LOG_DETERMINANT_TOLERANCE)
 
 
 @pytest.mark.parametrize(

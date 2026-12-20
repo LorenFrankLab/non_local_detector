@@ -8,6 +8,10 @@ from scipy.special import gammaln
 from non_local_detector._squarem import SquaremSteplength, squarem_cycle
 from tests.conftest import FLOAT64_ROUNDING, approx
 
+# The R package's parameters, from another implementation's 19 cycles of
+# extrapolated EM steps that stop at tol=1e-8: agreement with it is model-level.
+R_REFERENCE_TOLERANCE = {"rtol": 1e-10, "atol": 0.0}
+
 # Hasselblad (1969) death-notice counts, the Poisson-mixture example of
 # Varadhan & Roland (2008) and of the R SQUAREM package's documentation.
 _DEATHS = np.array([162, 267, 271, 185, 111, 61, 27, 8, 3, 1], dtype=float)
@@ -73,7 +77,7 @@ def test_squarem_matches_r_package_on_poisson_mixture():
     np.testing.assert_allclose(
         p,
         [0.35988593925508133, 1.25609602659528363, 2.66340502856553973],
-        **FLOAT64_ROUNDING,
+        **R_REFERENCE_TOLERANCE,
     )
     assert objective == approx(-1989.94585988297, FLOAT64_ROUNDING)
 

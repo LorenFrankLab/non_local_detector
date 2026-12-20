@@ -29,6 +29,12 @@ from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
 )
 
+# The penalty sums terms scaled by powers of the smoothness length (15**3 for
+# the Laplacian term), which cancel to entries near 1, so the two grids'
+# assemblies differ by thousands of eps of the result; the terms' own magnitude
+# is not exposed to derive a bound from, so main's value is kept.
+DEGENERATE_GRID_PENALTY_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
+
 # Newton fits against a closed-form optimum (the rate floor, a constant-rate
 # MLE): optimizer stopping and float32 coefficients, not rounding.
 CLOSED_FORM_OPTIMUM_RTOL = 1e-5
@@ -1735,7 +1741,7 @@ class TestSpatialSmoothnessPenalty:
         b2 = sorted_spikes_glm.TensorSplineBasis(c2, edges2, 10.0)
         p1 = rate_map_prior.log_rate_prior_smoothness_penalty(env1, b1, 15.0)
         p2 = rate_map_prior.log_rate_prior_smoothness_penalty(env2_deg, b2, 15.0)
-        np.testing.assert_allclose(p2, p1, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(p2, p1, **DEGENERATE_GRID_PENALTY_TOLERANCE)
 
     def test_smoothness_prior_reduces_curvature_roughness(self):
         """Every smoothness length fits a less curved log-rate map than the

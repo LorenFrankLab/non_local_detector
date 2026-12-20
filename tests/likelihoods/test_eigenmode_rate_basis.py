@@ -42,6 +42,11 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 from non_local_detector.time_edges import time_edges_from_centers
 from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
 
+# The dense penalty projected on the modes cancels to its diagonal: measured
+# 1.0e-12, 1.08x the first-order n_bins * eps * max diagonal, on CPU and the
+# A100. Main's bound, as a fraction of the largest diagonal entry.
+DENSE_PENALTY_ATOL_FRACTION = 1e-10
+
 DT = 0.1
 BASELINE = 0.5
 # A field against the west face of the wall (x in 16-24, y > 10), and the point
@@ -591,7 +596,12 @@ def test_eigenmode_smoothness_penalty_is_the_dense_prior_on_the_modes(
 
     assert diagonal.shape == (basis.modes.shape[1],)
     assert diagonal[0] == 0.0
-    np.testing.assert_allclose(dense, np.diag(diagonal[1:]), **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(
+        dense,
+        np.diag(diagonal[1:]),
+        rtol=0,
+        atol=DENSE_PENALTY_ATOL_FRACTION * float(np.max(diagonal)),
+    )
 
 
 def test_eigenmode_smoothness_penalty_leaves_the_intercept_free(u_arena):
