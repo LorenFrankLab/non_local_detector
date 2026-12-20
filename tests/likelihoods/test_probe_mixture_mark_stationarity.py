@@ -27,7 +27,7 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
     predict_clusterless_probe_mixture_log_likelihood,
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
-from tests.conftest import FLOAT64_ROUNDING, approx
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
 
 _DURATION = 900.0  # 15 blocks of 60 s
 _POSITION_RATE = 30.0  # Hz
@@ -339,7 +339,7 @@ def test_block_counts_and_tail_probabilities_match_the_binomial():
             n_scored=1020,
             n_beyond=12,
             expected=approx(1020 * 0.001, FLOAT64_ROUNDING),
-            tail_probability=approx(binom.sf(11, 1020, 0.001), FLOAT64_ROUNDING),
+            tail_probability=approx(binom.sf(11, 1020, 0.001), FLOAT64_RELATIVE),
         )
     ]
     assert blocks[0].tail_probability < PLANTED_BLOCK_TAIL_PROBABILITY_MAX
@@ -392,7 +392,7 @@ def test_busy_blocks_score_at_most_600_spikes_per_30_s():
     assert block.expected == approx(1.2, FLOAT64_ROUNDING)
     assert block.n_beyond > 0
     assert block.tail_probability == approx(
-        binom.sf(block.n_beyond - 1, 1200, 0.001), FLOAT64_ROUNDING
+        binom.sf(block.n_beyond - 1, 1200, 0.001), FLOAT64_RELATIVE
     )
 
 
@@ -428,7 +428,7 @@ def test_unequal_rates_within_a_block_count_the_scored_spikes_beyond_the_cut():
             n_scored=1200,
             n_beyond=12,
             expected=approx(1.2, FLOAT64_ROUNDING),
-            tail_probability=approx(binom.sf(11, 1200, 0.001), FLOAT64_ROUNDING),
+            tail_probability=approx(binom.sf(11, 1200, 0.001), FLOAT64_RELATIVE),
         )
     ]
 
