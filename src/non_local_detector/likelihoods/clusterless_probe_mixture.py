@@ -194,12 +194,14 @@ _E_STEP_CHUNK = 16
 # Most elements of a chunk's per-block workspace (``_e_step_chunk``), 1 GiB in
 # float64.
 _E_STEP_CHUNK_ELEMENTS = 1 << 27
-# Most E-step blocks of a pass of electrodes (``_EStepPass``), and of the
-# electrodes that share their batch's block count: bounds the float64
-# (n_blocks, block, n_components) responsibilities a training E-step call
-# keeps, 256 MiB with 64 components. An electrode with more blocks has a
-# pass, or a call, of its own, padded to a power of two
-# (``_e_step_shapes``).
+# Most E-step blocks of a pass that electrodes share (``_pack_passes``),
+# unless their batch splits electrodes into passes of more
+# (``_batch_pass_shapes``), and, with the statistics on the host, of the
+# electrodes that share their signature's block count. An electrode with
+# more blocks has a pass, or a call, of its own, of its blocks rounded up
+# to a power of two. The float64 (n_blocks, block, n_components)
+# responsibilities a training E-step call keeps grow with its blocks:
+# 256 MiB at 128 blocks of 4,096 spikes and 64 components.
 _E_STEP_PASS_BLOCKS = 128
 # A batch shape's passes are at most the smallest of its runs' passes
 # (``_pack_passes``, padded as ``_padded_pass_sizes`` pads them) that is at
@@ -4650,7 +4652,11 @@ def _device_count_matrix(
 
 
 class _EStepPass(NamedTuple):
-    """Whole electrodes of one batch, or a piece of one, whose training E-step is one call (``_pass_e_step``)."""
+    """Electrodes of one batch, whole or in pieces, whose training E-step is one call (``_pass_e_step``).
+
+    A split electrode's pieces are consecutive blocks of its spikes
+    (``_run_passes``); a pass may hold one beside whole electrodes.
+    """
 
     spikes: _SpikeBatch  # block_electrode indexes the batch's electrodes
     counts: _CountLayout
@@ -5318,11 +5324,11 @@ def _full_rank_on_supports(mixture: ProbeMarkMixture) -> bool:
 class _ElectrodeBatch(NamedTuple):
     """A run's electrodes whose mixtures share one padded shape (``_batch_signature``).
 
-    On an accelerator the training E-step runs one call per pass of whole
-    electrodes (``_EStepPass``), each of at most ``_E_STEP_PASS_BLOCKS``
-    blocks or of one larger electrode (``_pack_passes``), so each call's
-    scratch is bounded; otherwise one
-    call per electrode on its own spikes (``_electrode_e_step``). The
+    On an accelerator the training E-step runs one call per pass of the
+    electrodes, whole or in pieces (``_EStepPass``), each of at most the
+    batch's ``_EStepShape.pass_capacity`` blocks (``_run_passes``), so each
+    call's scratch is bounded; otherwise one call per electrode on its own
+    spikes (``_electrode_e_step``). The
     validation E-step runs one call over all of them.
     """
 
