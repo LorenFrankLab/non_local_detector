@@ -54,6 +54,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
 )
 from tests.conftest import (
+    EXACT,
     FLOAT32_ROUNDING,
     FLOAT64_ROUNDING,
     approx,
@@ -1853,5 +1854,5 @@ def test_clusterless_mark_glm_smoothness_length_roundtrip(tmp_path, track_1d):
     )
     assert np.all(np.isfinite(r1.acausal_posterior.values))
     np.testing.assert_allclose(
-        r1.acausal_posterior.values, r2.acausal_posterior.values, **FLOAT32_ROUNDING
+        r1.acausal_posterior.values, r2.acausal_posterior.values, **EXACT
     )

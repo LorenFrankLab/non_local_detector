@@ -24,7 +24,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
     predict_sorted_spikes_glm_log_likelihood,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING
 from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
 )
@@ -1871,7 +1871,7 @@ class TestSpatialSmoothnessPenalty:
         r1 = dec.predict(spike_times, time_edges=edges)
         r2 = reloaded.predict(spike_times, time_edges=edges)
         np.testing.assert_allclose(
-            r1.acausal_posterior.values, r2.acausal_posterior.values, **FLOAT32_ROUNDING
+            r1.acausal_posterior.values, r2.acausal_posterior.values, **EXACT
         )
 
 
