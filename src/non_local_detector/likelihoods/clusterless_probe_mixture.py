@@ -4365,6 +4365,45 @@ def _batch_e_step_statistics(
     )
 
 
+@partial(jax.jit, static_argnames=("n_electrodes",))
+def _padded_batch_inputs(
+    parameters: _BatchParameters,
+    cell_rates: jax.Array,
+    columns: jax.Array,
+    n_electrodes: int,
+) -> tuple[_BatchParameters, jax.Array]:
+    """Pad a batch's mixtures and log rates to ``n_electrodes`` with copies of the first.
+
+    No block belongs to a padding electrode, so its copy is never used.
+
+    Parameters
+    ----------
+    parameters : _BatchParameters
+        float64 mixtures of the batch's electrodes.
+    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
+        float32 rate of every rate map in each position cell.
+    columns : jax.Array, shape (n_batch_electrodes, n_components)
+        Rate map of each electrode's components.
+    n_electrodes : int
+        Electrodes of the padded batch, at least the batch's.
+
+    Returns
+    -------
+    parameters : _BatchParameters
+        The mixtures, ``n_electrodes`` of them.
+    log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
+        float32 log rates (``_batch_log_rates``).
+    """
+
+    def padded(values: jax.Array) -> jax.Array:
+        extra = jnp.repeat(values[:1], n_electrodes - values.shape[0], axis=0)
+        return jnp.concatenate([values, extra])
+
+    return jax.tree.map(padded, parameters), padded(
+        _batch_log_rates(cell_rates, columns)
+    )
+
+
 @jax.jit
 def _split_batch_statistics(
     counts: jax.Array, mass: jax.Array, first: jax.Array, scatter: jax.Array
@@ -4945,6 +4984,10 @@ class _EMRun:
         # E-step blocks of each electrode whose spikes fill more than one,
         # shared by the runs on an accelerator (``_fit_initial_mixtures``)
         self.training_blocks: int
+        # Electrodes and E-step blocks of each batch signature's training
+        # E-step call with the M-step's statistics on the device, the runs'
+        # most (``_fit_initial_mixtures``), so the runs share its compile
+        self.batch_shapes: dict[tuple[Any, ...], tuple[int, int]]
         self._tile_kwargs = tile_kwargs
         self._init_kwargs = init_kwargs
         self._support = support
@@ -5273,10 +5316,11 @@ class _EMRun:
 
         The electrodes' blocks follow one another in one batch per mixture
         shape (``groups``, the batches' fitted electrodes, and ``widest``,
-        their channels). A batch of more than 16 blocks ends in empty
-        blocks up to 16 times a quarter-octave count, so runs of similar
-        size share the compiled E-step, and every chunk of up to 16 blocks
-        (``_E_STEP_CHUNK``) divides it.
+        their channels). Each batch takes its signature's ``batch_shapes``,
+        so every run's call shares one compile: electrodes without spikes
+        up to its electrodes, and empty blocks past its blocks up to 16
+        times a quarter-octave count, which every chunk of up to 16 blocks
+        (``_E_STEP_CHUNK``) divides.
 
         Returns
         -------
@@ -5290,9 +5334,9 @@ class _EMRun:
             fits = [initial[i] for i in fit_indices]
             layout = _batch_layout([len(fit.marks_whitened) for fit in fits])
             block = layout.block
-            total = _E_STEP_CHUNK * padded_tile_count(
-                -(-sum(layout.n_blocks) // _E_STEP_CHUNK)
-            )
+            n_electrodes, n_blocks = self.batch_shapes[signature]
+            total = _E_STEP_CHUNK * padded_tile_count(-(-n_blocks // _E_STEP_CHUNK))
+            padding = [None] * (n_electrodes - len(fits))
             rows = partial(
                 _batch_rows,
                 first_block=layout.first_block,
@@ -5321,17 +5365,20 @@ class _EMRun:
             # float64 marks: the batch holds no float32 copy.
             spikes, _ = _spike_batch(
                 [
-                    (
-                        fit.marks_whitened,
-                        *self._spike_cells(fit.events.left, fit.events.right),
-                        fit.events.left_share,
-                        fit.events.right_share,
-                        fit.log_background,
-                    )
-                    for fit in fits
+                    *(
+                        (
+                            fit.marks_whitened,
+                            *self._spike_cells(fit.events.left, fit.events.right),
+                            fit.events.left_share,
+                            fit.events.right_share,
+                            fit.log_background,
+                        )
+                        for fit in fits
+                    ),
+                    *padding,
                 ],
                 widest[signature],
-                [medians[i] for i in fit_indices],
+                [*(medians[i] for i in fit_indices), *padding],
                 total_blocks=total,
                 marks=count_layout.marks,
             )
@@ -5642,8 +5689,12 @@ class _EMRun:
             ):
                 output = _batch_e_step_statistics(
                     spikes,
-                    parameters,
-                    _batch_log_rates(self.cell_rates, batch.columns),
+                    *_padded_batch_inputs(
+                        parameters,
+                        self.cell_rates,
+                        batch.columns,
+                        n_electrodes=spikes.pivot.shape[0],
+                    ),
                     layout,
                     all_full_support=batch.all_full_support,
                     # A batch mixing the density forms takes the Woodbury
@@ -5652,10 +5703,11 @@ class _EMRun:
                     tail_df=batch.tail_df,
                 )
                 log_likelihoods.append(output[:2])
+                # The statistics past the batch's electrodes are the padding's.
                 for fit_idx, (counts, mass, first, scatter) in zip(
                     batch.fit_indices,
                     _split_batch_statistics(*output[2:]),
-                    strict=True,
+                    strict=False,
                 ):
                     statistics[fit_idx] = _ElectrodeStatistics(
                         cell_counts=counts,
@@ -6015,9 +6067,10 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     fits whose widths round up to the same power of two (``shared_widths``),
     so they compile once per power of two, and fits of one width are not
     padded. Each run then holds its electrodes' fits (``initial``) in place
-    of the spikes it collected, and the runs' shared ``training_blocks``:
-    the E-step blocks of the runs' largest electrode, rounded up to a power
-    of two.
+    of the spikes it collected, the runs' shared ``training_blocks``: the
+    E-step blocks of the runs' largest electrode, rounded up to a power of
+    two, and their shared ``batch_shapes``: the most electrodes and E-step
+    blocks of any run's batch of each signature.
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
     task_runs = [run for run, _ in tasks]
@@ -6044,6 +6097,20 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         first += len(run.collected)
         run.collected = []
         run.training_blocks = padded_repair_count(-(-largest // _E_STEP_BLOCK))
+    batch_shapes: dict[tuple[Any, ...], tuple[int, int]] = {}
+    for run in runs:
+        spikes: dict[tuple[Any, ...], list[int]] = {}
+        for fit in run.initial:
+            signature = _batch_signature(fit.mixture)
+            spikes.setdefault(signature, []).append(len(fit.marks_whitened))
+        for signature, n_spikes in spikes.items():
+            n_electrodes, n_blocks = batch_shapes.get(signature, (0, 0))
+            batch_shapes[signature] = (
+                max(n_electrodes, len(n_spikes)),
+                max(n_blocks, sum(_batch_layout(n_spikes).n_blocks)),
+            )
+    for run in runs:
+        run.batch_shapes = batch_shapes
 
 
 def _choose_em_iterations(
