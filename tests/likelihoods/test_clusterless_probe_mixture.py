@@ -1249,8 +1249,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 pass_spikes,
                 counts,
                 _batch_e_step_inputs(
-                    rates,
-                    columns,
+                    _batch_log_rates(rates, columns),
                     pass_spikes.pivot,
                     parameters,
                     all_full_support=True,
@@ -3347,8 +3346,10 @@ def test_pass_scoring_keeps_its_workspace_in_the_budget(rank, full_rank):
     medians = cpm._median_marks([marks])
     with _float64_context():
         terms, statistics = cpm._batch_e_step_inputs(
-            jnp.ones((17, n_components), jnp.float32),
-            cpm._batch_columns(np.array([0]), [n_components], n_components),
+            cpm._batch_log_rates(
+                jnp.ones((17, n_components), jnp.float32),
+                cpm._batch_columns(np.array([0]), [n_components], n_components),
+            ),
             jnp.asarray(cpm._median_pivots(medians, n_channels), jnp.float32),
             cpm._batch_parameters([mixture], n_components, n_channels),
             all_full_support=True,
@@ -5783,6 +5784,7 @@ def _split_pass_statistics(marks, mixture, pieces, *, n_blocks, seed=0, n_electr
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_columns,
         _batch_e_step_inputs,
+        _batch_log_rates,
         _batch_parameters,
         _count_layout,
         _ElectrodeEvents,
@@ -5814,8 +5816,12 @@ def _split_pass_statistics(marks, mixture, pieces, *, n_blocks, seed=0, n_electr
     medians = _median_marks([marks])
     with _float64_context():
         terms, statistics = _batch_e_step_inputs(
-            jnp.asarray(rng.uniform(0.5, 30.0, (n_cells, n_components)), jnp.float32),
-            _batch_columns(np.array([0]), [n_components], n_components),
+            _batch_log_rates(
+                jnp.asarray(
+                    rng.uniform(0.5, 30.0, (n_cells, n_components)), jnp.float32
+                ),
+                _batch_columns(np.array([0]), [n_components], n_components),
+            ),
             jnp.asarray(_median_pivots(medians, n_channels), jnp.float32),
             _batch_parameters([mixture], n_components, n_channels),
             all_full_support=True,

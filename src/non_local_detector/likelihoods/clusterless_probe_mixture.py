@@ -2475,8 +2475,7 @@ def _scoring_terms(
 
 @partial(jax.jit, static_argnames=("all_full_support", "full_rank", "n_electrodes"))
 def _batch_e_step_inputs(
-    cell_rates: jax.Array,
-    columns: jax.Array,
+    log_rates: jax.Array,
     pivot: jax.Array,
     parameters: _BatchParameters,
     *,
@@ -2486,9 +2485,11 @@ def _batch_e_step_inputs(
 ) -> tuple[_ScoringTerms, _BatchStatistics]:
     """Compute a batch's scoring terms and zero statistics, once per E-step, in one call.
 
-    Call inside ``_float64_context()``. The terms (``_scoring_terms``, of
-    the log rates ``_batch_log_rates`` gives) are shared by the batch's
-    passes, and the statistics (``_zero_batch_statistics``) start its first.
+    Call inside ``_float64_context()``. The terms (``_scoring_terms``) are
+    shared by the batch's passes, and the statistics
+    (``_zero_batch_statistics``) start its first. The log rates come in
+    from ``_batch_log_rates``, whose compiled calls the validation shares,
+    so this call's do not depend on the run's rate maps.
     Both are of ``n_electrodes`` electrodes, the batch's followed by copies
     of its last, which no block is scored by, so that the passes of the
     runs' batches of one signature, whose electrodes differ in number,
@@ -2496,15 +2497,14 @@ def _batch_e_step_inputs(
 
     Parameters
     ----------
-    cell_rates : jax.Array, shape (n_cells, n_rate_maps)
-        float32 rate of every rate map in each position cell.
-    columns : jax.Array, shape (n_electrodes, n_components)
-        int32 rate map of each electrode's components (``_batch_columns``).
-    pivot : jax.Array, shape (n_electrodes, n_channels)
+    log_rates : jax.Array, shape (n_batch_electrodes, n_cells, n_components)
+        float32 log rate of each electrode's components in each position
+        cell (``_batch_log_rates``).
+    pivot : jax.Array, shape (n_batch_electrodes, n_channels)
         float32 centring point of each electrode's spikes
         (``_SpikeBatch.pivot``).
     parameters : _BatchParameters
-        float64 mixtures, ``(n_electrodes, n_components, ...)``
+        float64 mixtures, ``(n_batch_electrodes, n_components, ...)``
         (``_batch_parameters``).
     all_full_support : bool
         Whether every component spans every channel.
@@ -2534,9 +2534,8 @@ def _batch_e_step_inputs(
             mode="edge",
         )
 
-    columns, pivot = padded(columns), padded(pivot)
+    log_rates, pivot = padded(log_rates), padded(pivot)
     parameters = jax.tree.map(padded, parameters)
-    log_rates = _batch_log_rates(cell_rates, columns)
     return (
         _scoring_terms(
             pivot,
@@ -6482,8 +6481,7 @@ class _EMRun:
                 for e_step_pass in passes
             ]
             terms, sums = _batch_e_step_inputs(
-                self.cell_rates,
-                batch.columns,
+                _batch_log_rates(self.cell_rates, batch.columns),
                 pivot,
                 batch_parameters,
                 all_full_support=batch.all_full_support,
