@@ -1780,19 +1780,20 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
     host = fit()
     calls = []
 
-    e_step = cpm._electrode_e_step
+    e_step = cpm._batch_e_step_statistics
 
-    def recorded(spikes, parameters, log_rates, layout=None, **kwargs):
-        calls.append((layout is not None, kwargs["full_rank"]))
-        return e_step(spikes, parameters, log_rates, layout, **kwargs)
+    def recorded(*args, **kwargs):
+        calls.append(kwargs["full_rank"])
+        return e_step(*args, **kwargs)
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
-    monkeypatch.setattr(cpm, "_electrode_e_step", recorded)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_batch_e_step_statistics", recorded)
     device = fit()
-    # One call per electrode and E-step (iteration 0 and five more), each
-    # computing the M-step's statistics (a count layout) with the full-rank
+    # One call per batch (the electrode's) and E-step (iteration 0 and five
+    # more), each computing the M-step's statistics with the full-rank
     # densities.
-    assert calls == [(True, True)] * (6 * len(marks))
+    assert len(marks) == 1
+    assert calls == [True] * 6
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
@@ -3471,8 +3472,9 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     each array's largest value and 1e-9 relative in the
     training log likelihood. The two routes score the spikes in different
     compiled programs, whose float32 responsibilities can differ in the last
-    bit; from the same responsibilities the sums give the host M-step to
-    float64 rounding (the tests above). Full-covariance components on local
+    bit (the device route scores one block per loop iteration here, as the
+    host route does); from the same responsibilities the sums give the host
+    M-step to float64 rounding (the tests above). Full-covariance components on local
     supports with measured noise, on full supports with or without it, and
     runs that mix the two (also with measured noise on the local shank
     only, whose batch keeps its noise variance and a floor of 1 while the
@@ -3483,27 +3485,29 @@ def test_fit_with_device_statistics_matches_the_host_fit(
 
     # The reference takes the host M-step also where the spikes are on an
     # accelerator.
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: False)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = _fit_local_support_probe(mixed, **options)
     assert not em_runs[-1]._device_statistics
     assert [m.all_full_support for m in host["mark_mixtures"]] == full_support
 
     calls = []
-    e_step = cpm._electrode_e_step
+    e_step = cpm._batch_e_step_statistics
 
-    def recorded(spikes, parameters, log_rates, layout=None, **kwargs):
-        calls.append(
-            (layout is not None, layout is not None and layout.marks.dtype == "float64")
-        )
+    def recorded(spikes, parameters, log_rates, layout, **kwargs):
+        calls.append(layout.marks.dtype == "float64")
         return e_step(spikes, parameters, log_rates, layout, **kwargs)
 
     def refuse(*args, **kwargs):
         msg = "a host mark M-step ran"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
-    monkeypatch.setattr(cpm, "_electrode_e_step", recorded)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_batch_e_step_statistics", recorded)
     monkeypatch.setattr(cpm, "_mark_m_step", refuse)
+    # One block per iteration of the E-step's loop, as the host route scores
+    # them: XLA:CPU with JAX 0.12.1 rounds a chunk of blocks scored together
+    # differently in float32, which EM carried to 2e-7 of the log likelihood.
+    monkeypatch.setattr(cpm, "_E_STEP_CHUNK", 1)
     if device_m_step:
         monkeypatch.setattr(cpm, "_mark_update", refuse)
     device = _fit_local_support_probe(mixed, **options)
@@ -3512,9 +3516,10 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     assert run._device_statistics
     assert run._device_mark_m_step == device_m_step
     assert run._marks_whitened == []
-    # One call per electrode and E-step (iteration 0 and five more), each
-    # with a count layout and the float64 marks of the M-step's sums.
-    assert calls == [(True, True)] * (6 * (1 + mixed))
+    # One call per batch (one per shank) and E-step (iteration 0 and five
+    # more), each with the float64 marks of the M-step's sums.
+    assert len(run.batches) == 1 + mixed
+    assert calls == [True] * (6 * len(run.batches))
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
@@ -3555,9 +3560,9 @@ def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
         "n_em_iterations": 20,
         "em_tol": 1e-4,
     }
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: False)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
     host = _fit_local_support_probe(**options)
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     device = _fit_local_support_probe(**options)
     assert em_runs[-1]._device_mark_m_step
 
@@ -3619,7 +3624,7 @@ def test_device_statistics_for_local_supports_need_what_the_sums_cover(
     components, and on the host from the sums for low-rank ones."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     model = _fit_local_support_probe(n_em_iterations=1, **options)
     assert not model["mark_mixtures"][0].all_full_support
     run = em_runs[-1]
@@ -4207,7 +4212,7 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(
-        cpm, "_spikes_on_accelerator", lambda batches: device_statistics
+        cpm, "_default_device_is_accelerator", lambda: device_statistics
     )
     options = {
         "small_shank": (second_shank_channels, 4),
@@ -4341,7 +4346,7 @@ def test_fit_of_full_support_electrodes_of_different_channel_counts_matches_each
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(
-        cpm, "_spikes_on_accelerator", lambda batches: device_statistics
+        cpm, "_default_device_is_accelerator", lambda: device_statistics
     )
     options = {
         "measured_noise": measured_noise,
@@ -4407,7 +4412,7 @@ def test_mark_m_step_keeps_components_normalized_when_a_scatter_rounds_indefinit
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(
-        cpm, "_spikes_on_accelerator", lambda batches: device_statistics
+        cpm, "_default_device_is_accelerator", lambda: device_statistics
     )
     n_far, far_marks = 100, np.array([-3e7, -2e7, 2e7, 3e7])
     recordings = [
@@ -4473,27 +4478,22 @@ def test_mark_m_step_keeps_components_normalized_when_a_scatter_rounds_indefinit
             np.testing.assert_allclose(log_integral, 0.0, **tolerance(True))
 
 
-@pytest.mark.parametrize(
-    "device_statistics", [False, True], ids=["host M-step", "device M-step"]
-)
 def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_call(
-    device_statistics, monkeypatch, em_runs
+    monkeypatch, em_runs
 ):
-    """On an accelerator (forced on the CPU), electrodes whose spikes fill
-    different numbers of E-step blocks (here blocks of 64 spikes: 4 to 16
-    on the device in the runs) are scored in the runs' largest count, so
-    every training E-step of the fit, the inner-validation runs' included,
-    is one compiled call; the spikes stay on the device in their own
-    blocks. The blocks past an electrode's own are not scored, so the fit
-    is the one with each electrode's own block count, exactly."""
+    """On an accelerator (forced on the CPU) with the host mark M-step on the
+    responsibilities, electrodes whose spikes fill different numbers of
+    E-step blocks (here blocks of 64 spikes: 4 to 16 on the device in the
+    runs) are scored in the runs' largest count, so every training E-step
+    of the fit, the inner-validation runs' included, is one compiled call
+    per electrode; the spikes stay on the device in their own blocks. The
+    blocks past an electrode's own are not scored, so the fit is the one
+    with each electrode's own block count, exactly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
-    monkeypatch.setattr(cpm, "_spikes_on_accelerator", lambda batches: True)
-    if not device_statistics:
-        monkeypatch.setattr(
-            cpm._EMRun, "_device_sums_apply", lambda self, mixture: False
-        )
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(cpm._EMRun, "_device_sums_apply", lambda self, mixture: False)
     options = {
         "measured_noise": True,
         "covariance_rank": None,
@@ -4744,8 +4744,8 @@ class TestNestedLimitAndJointEM:
 
         monkeypatch.setattr(
             clusterless_probe_mixture,
-            "_spikes_on_accelerator",
-            lambda batches: device_statistics,
+            "_default_device_is_accelerator",
+            lambda: device_statistics,
         )
         env, time, position, spike_times, marks = _make_overlapping_marks_recording()
         model = fit_clusterless_probe_mixture_encoding_model(
@@ -5790,11 +5790,24 @@ class TestReviewRegressions:
         )
         assert n_unscorable == 1
 
-    def test_em_refuses_unscorable_training_and_validation_spikes(self, em_runs):
+    @pytest.mark.parametrize(
+        "device_statistics",
+        [False, True],
+        ids=["per-electrode training E-step", "device statistics"],
+    )
+    def test_em_refuses_unscorable_training_and_validation_spikes(
+        self, em_runs, monkeypatch, device_statistics
+    ):
         """EM raises on a training spike, and on a validation spike, that has
         no finite intensity (its mark's signal density underflows and its
         background intensity is zero) instead of leaving the spike out of the
-        log likelihood."""
+        log likelihood, whether the training E-step runs per electrode or
+        per batch with the M-step's statistics on the device."""
+        from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+        monkeypatch.setattr(
+            cpm, "_default_device_is_accelerator", lambda: device_statistics
+        )
         env, time, position, spike_times, marks = _make_overlapping_marks_recording()
         fit_clusterless_probe_mixture_encoding_model(
             time,
@@ -5808,6 +5821,7 @@ class TestReviewRegressions:
             disable_progress_bar=True,
         )
         run = next(run for run in em_runs if run._val_data is not None)
+        assert run._device_statistics == device_statistics
 
         def with_unscorable_spike(spikes):
             share = np.asarray(spikes.left_share + spikes.right_share)
@@ -5817,13 +5831,18 @@ class TestReviewRegressions:
                 log_background=spikes.log_background.at[index].set(-np.inf),
             )
 
-        train_spikes = run._spikes[0]
-        run._spikes[0] = with_unscorable_spike(train_spikes)
+        training = run._training_batches if device_statistics else run._spikes
+        train_spikes = training[0]
+        if device_statistics:
+            spikes, count_layout = train_spikes
+            training[0] = (with_unscorable_spike(spikes), count_layout)
+        else:
+            training[0] = with_unscorable_spike(train_spikes)
         run._e_step()
         with pytest.raises(ValidationError, match="not finite"):
             run.evaluate()
 
-        run._spikes[0] = train_spikes
+        training[0] = train_spikes
         batch = run.batches[0]
         validation_spikes, validation_layout = batch.validation
         run.batches[0] = batch._replace(
