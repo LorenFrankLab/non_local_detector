@@ -5834,8 +5834,10 @@ class TestReviewRegressions:
         training = run._training_batches if device_statistics else run._spikes
         train_spikes = training[0]
         if device_statistics:
+            # The batch's marks are the float64 marks of the M-step's sums.
             spikes, count_layout = train_spikes
-            training[0] = (with_unscorable_spike(spikes), count_layout)
+            with cpm._float64_context():
+                training[0] = (with_unscorable_spike(spikes), count_layout)
         else:
             training[0] = with_unscorable_spike(train_spikes)
         run._e_step()
