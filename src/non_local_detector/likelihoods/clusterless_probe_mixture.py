@@ -2022,8 +2022,9 @@ class _SpikeBatch(NamedTuple):
     log_background: jax.Array  # (n_blocks, block) float32 log beta q(m)
     block_electrode: jax.Array  # (n_blocks,) int32 electrode of each block
     # (n_electrodes, n_channels) float32 median mark of each electrode's
-    # spikes, the E-step's centring point
-    pivot: jax.Array
+    # spikes, the E-step's centring point. None in a pass, whose terms hold
+    # it (``_batch_e_step_inputs``).
+    pivot: jax.Array | None
     # () int32 number of blocks holding spikes
     n_filled: jax.Array
 
@@ -2472,7 +2473,7 @@ def _scoring_terms(
     return _ScoringTerms(single, log_rates, projections)
 
 
-@partial(jax.jit, static_argnames=("all_full_support", "full_rank"))
+@partial(jax.jit, static_argnames=("all_full_support", "full_rank", "n_electrodes"))
 def _batch_e_step_inputs(
     cell_rates: jax.Array,
     columns: jax.Array,
@@ -2481,12 +2482,17 @@ def _batch_e_step_inputs(
     *,
     all_full_support: bool,
     full_rank: bool,
+    n_electrodes: int,
 ) -> tuple[_ScoringTerms, _BatchStatistics]:
     """Compute a batch's scoring terms and zero statistics, once per E-step, in one call.
 
     Call inside ``_float64_context()``. The terms (``_scoring_terms``, of
     the log rates ``_batch_log_rates`` gives) are shared by the batch's
     passes, and the statistics (``_zero_batch_statistics``) start its first.
+    Both are of ``n_electrodes`` electrodes, the batch's followed by copies
+    of its last, which no block is scored by, so that the passes of the
+    runs' batches of one signature, whose electrodes differ in number,
+    share compiled calls (``_EStepShape.n_electrodes``).
 
     Parameters
     ----------
@@ -2505,6 +2511,8 @@ def _batch_e_step_inputs(
     full_rank : bool
         Whether to compute the terms of ``_full_rank_log_density``
         (``_scoring_terms``).
+    n_electrodes : int
+        Electrodes of the terms and statistics, at least the batch's.
 
     Returns
     -------
@@ -2518,6 +2526,16 @@ def _batch_e_step_inputs(
         ``(n_electrodes, n_components, n_channels)`` and scatter sums
         ``(n_electrodes, n_components, local_width, local_width)``.
     """
+
+    def padded(values: jax.Array) -> jax.Array:
+        return jnp.pad(
+            values,
+            [(0, n_electrodes - values.shape[0])] + [(0, 0)] * (values.ndim - 1),
+            mode="edge",
+        )
+
+    columns, pivot = padded(columns), padded(pivot)
+    parameters = jax.tree.map(padded, parameters)
     log_rates = _batch_log_rates(cell_rates, columns)
     return (
         _scoring_terms(
@@ -2707,7 +2725,7 @@ def _e_step_batch(
     n_unscorable : jax.Array, shape (n_blocks,)
     """
     terms = _scoring_terms(
-        spikes.pivot,
+        cast(jax.Array, spikes.pivot),
         parameters,
         log_rates,
         all_full_support=all_full_support,
@@ -3254,7 +3272,9 @@ class _BatchStatistics(NamedTuple):
     """M-step statistics of a batch's electrodes from the device E-step, stacked.
 
     The E-step on an accelerator computes them without keeping the
-    responsibilities (``_EMRun._device_statistics``), in float64.
+    responsibilities (``_EMRun._device_statistics``), in float64. Its
+    statistics end in zeros of electrodes past the batch's, to its
+    signature's ``_EStepShape.n_electrodes`` (``_batch_e_step_inputs``).
     """
 
     # (n_electrodes, n_cells, n_components) share-weighted responsibilities
@@ -3320,7 +3340,8 @@ def _device_m_step_batch(
     ----------
     statistics : _BatchStatistics
         The electrodes' float64 component masses and mark and scatter sums
-        (the counts are not used).
+        (the counts are not used), followed by any of electrodes past the
+        batch's (``_batch_e_step_inputs``), which are not used either.
     parameters : _BatchParameters
         The current float64 mixtures.
     variance_floor : jax.Array, shape (n_electrodes,)
@@ -3336,6 +3357,11 @@ def _device_m_step_batch(
     orthonormal : jax.Array, shape (n_electrodes,)
         ``_orthonormal_bases`` of the new bases.
     """
+    # The statistics of the batch's electrodes, without the copies past them
+    # (``_batch_e_step_inputs``).
+    statistics = jax.tree.map(
+        lambda values: values[: variance_floor.shape[0]], statistics
+    )
     mass, first, scatter = statistics.mass, statistics.first, statistics.scatter
     support = parameters.support_indices
     mask = parameters.support_mask
@@ -4445,7 +4471,7 @@ def _electrode_e_step(
         float32 responsibilities.
     """
     terms = _scoring_terms(
-        spikes.pivot,
+        cast(jax.Array, spikes.pivot),
         parameters,
         log_rates[None],
         all_full_support=all_full_support,
@@ -5103,14 +5129,14 @@ def _held_blocks(
 
 
 def _batch_pass_shapes(
-    runs_blocks: Mapping[tuple[int, int], Sequence[Sequence[int]]],
-    runs_own_rows: Mapping[tuple[int, int], Sequence[int]],
+    runs_blocks: Mapping[int, Sequence[Sequence[int]]],
+    runs_own_rows: Mapping[int, Sequence[int]],
     block: int,
     n_components: int,
-) -> tuple[dict[tuple[int, int], int], dict[tuple[int, int], dict[int, int]]] | None:
+) -> tuple[dict[int, int], dict[int, dict[int, int]]] | None:
     """Pass capacities and padding of a signature's batches, in blocks of ``block``.
 
-    By the batches' electrodes and channels: the most blocks of a pass (the
+    By the batches' channels: the most blocks of a pass (the
     smallest of the runs' ``_pack_passes`` pass sizes, padded to share
     compiled calls, that is at least 1 / ``_E_STEP_PASS_SPLIT`` of the
     largest, where the runs' passes then hold no more blocks, padded, than
@@ -5124,8 +5150,8 @@ def _batch_pass_shapes(
     Parameters
     ----------
     runs_blocks : mapping
-        By the batches' electrodes and channels, each run's E-step blocks of
-        each electrode of the batch.
+        By the batches' channels, each run's E-step blocks of each electrode
+        of the batch.
     runs_own_rows : mapping
         By the same keys, the rows of each run's electrodes' own uploads.
     block : int
@@ -5140,11 +5166,11 @@ def _batch_pass_shapes(
         more rows unpadded than its electrodes' own uploads (electrodes with
         fewer spikes than ``block`` each fill a block).
     """
-    pass_capacity: dict[tuple[int, int], int] = {}
-    pass_padding: dict[tuple[int, int], dict[int, int]] = {}
+    pass_capacity: dict[int, int] = {}
+    pass_padding: dict[int, dict[int, int]] = {}
     budget = _E_STEP_PADDING_BYTES
     for key, own in sorted(runs_blocks.items()):
-        block_bytes = _block_bytes(block, key[1], n_components=n_components)
+        block_bytes = _block_bytes(block, key, n_components=n_components)
         unsplit = max(
             n_blocks
             for o in own
@@ -5178,12 +5204,15 @@ class _EStepShape(NamedTuple):
 
     # Spikes per block of the passes (``_EStepPass``)
     block: int
+    # Electrodes of the passes' terms and statistics: the most of a run's
+    # batch (``_batch_e_step_inputs``)
+    n_electrodes: int
     # The block count each size of the runs' passes (``_run_passes``) is
-    # padded to (``_padded_pass_sizes``), by the electrodes and channels of
-    # their batch, without which they share no compiled call
-    pass_padding: dict[tuple[int, int], dict[int, int]]
-    # Most blocks of a pass of a batch of those electrodes and channels
-    pass_capacity: dict[tuple[int, int], int]
+    # padded to (``_padded_pass_sizes``), by the channels of their batch,
+    # without which they share no compiled call
+    pass_padding: dict[int, dict[int, int]]
+    # Most blocks of a pass of a batch of those channels
+    pass_capacity: dict[int, int]
     # Host statistics: _E_STEP_BLOCK blocks of each call of an electrode of
     # more than one and at most _E_STEP_PASS_BLOCKS of them
     training_blocks: int
@@ -5198,8 +5227,8 @@ def _e_step_shapes(
     rows per block, those of the largest electrode's spikes up to
     ``_E_STEP_BLOCK``, halved while a run's passes would hold more rows
     than its electrodes' own uploads (``_own_upload_rows``: an electrode
-    with fewer spikes than a block fills one); by their batch's electrodes
-    and channels, the most blocks of a pass and the block count each size
+    with fewer spikes than a block fills one); the most electrodes of a
+    run's batch; by their batch's channels, the most blocks of a pass and the block count each size
     of the runs' passes is padded to (``_batch_pass_shapes``); and, with
     the statistics on the host, ``_E_STEP_BLOCK`` blocks per call, those of
     the largest electrode of at most ``_E_STEP_PASS_BLOCKS`` of them
@@ -5229,11 +5258,8 @@ def _e_step_shapes(
     shapes = {}
     for signature, runs in batches.items():
         counts = [n for electrodes in runs for n, _ in electrodes]
-        keys = [
-            (len(electrodes), max(channels for _, channels in electrodes))
-            for electrodes in runs
-        ]
-        own_rows: dict[tuple[int, int], list[int]] = {}
+        keys = [max(channels for _, channels in electrodes) for electrodes in runs]
+        own_rows: dict[int, list[int]] = {}
         for key, electrodes in zip(keys, runs, strict=True):
             own_rows.setdefault(key, []).append(
                 sum(_own_upload_rows(n) for n, _ in electrodes)
@@ -5245,7 +5271,7 @@ def _e_step_shapes(
         # which they do not once no electrode has fewer spikes than a block.
         block, _ = _e_step_blocks(counts)
         while True:
-            runs_blocks: dict[tuple[int, int], list[tuple[int, ...]]] = {}
+            runs_blocks: dict[int, list[tuple[int, ...]]] = {}
             for key, electrodes in zip(keys, runs, strict=True):
                 runs_blocks.setdefault(key, []).append(
                     _e_step_blocks([n for n, _ in electrodes], block)[1]
@@ -5258,6 +5284,7 @@ def _e_step_shapes(
         host_blocks = [-(-n // _E_STEP_BLOCK) for n in counts]
         shapes[signature] = _EStepShape(
             block=block,
+            n_electrodes=max(len(electrodes) for electrodes in runs),
             pass_padding=pass_padding,
             pass_capacity=pass_capacity,
             training_blocks=padded_repair_count(
@@ -5613,6 +5640,9 @@ class _EMRun:
         # With _device_statistics, per batch: (n_electrodes, n_channels)
         # float32 centring points of its electrodes' spikes.
         self._pivots: list[jax.Array] = []
+        # With _device_statistics, per batch: electrodes of its passes' terms
+        # (its signature's ``_EStepShape.n_electrodes``).
+        self._pass_electrodes: list[int] = []
         # Per fitted electrode, its whitened marks, float64 (n_spikes,
         # n_channels), for the host mark M-step on the responsibilities;
         # empty with the M-step's statistics on the device.
@@ -5935,6 +5965,9 @@ class _EMRun:
                     )
                     for signature, fit_indices in groups.items()
                 ]
+                self._pass_electrodes = [
+                    self.e_step_shapes[signature].n_electrodes for signature in groups
+                ]
                 self._passes = [
                     self._batch_passes(
                         [electrodes[i] for i in fit_indices],
@@ -6075,11 +6108,10 @@ class _EMRun:
         """
         block = shape.block
         _, own_blocks = _e_step_blocks([len(values[0]) for values in electrodes], block)
-        key = (len(electrodes), n_channels)
         passes = []
-        capacity = shape.pass_capacity[key]
+        capacity = shape.pass_capacity[n_channels]
         for pieces, filled in _run_passes(own_blocks, capacity):
-            n_blocks = shape.pass_padding[key][filled]
+            n_blocks = shape.pass_padding[n_channels][filled]
             # Each piece's spikes: a split electrode's blocks in this pass.
             rows = {
                 position: slice(first * block, (first + count) * block)
@@ -6099,6 +6131,10 @@ class _EMRun:
                 n_blocks=n_blocks,
                 float32_marks=False,
             )
+            # The pass is centred by its terms (``_batch_e_step_inputs``),
+            # of its signature's electrodes, so that the passes of the
+            # runs' batches of other electrode counts share its compiled call.
+            spikes = spikes._replace(pivot=None)
             # The layout holds the float64 marks, of the mark M-step's sums
             # and, rounded, of the scoring.
             counts = _count_layout(
@@ -6429,12 +6465,13 @@ class _EMRun:
         """
         log_likelihoods: list[tuple[Any, _BatchLayout, tuple[int, ...]]] = []
         statistics: list[Any] = []
-        for batch, batch_parameters, full_rank, passes, pivot in zip(
+        for batch, batch_parameters, full_rank, passes, pivot, n_electrodes in zip(
             self.batches,
             mixtures.parameters,
             mixtures.full_rank_scoring,
             self._passes,
             self._pivots,
+            self._pass_electrodes,
             strict=True,
         ):
             # A pass whose electrodes do not all take the full-rank densities
@@ -6451,6 +6488,7 @@ class _EMRun:
                 batch_parameters,
                 all_full_support=batch.all_full_support,
                 full_rank=any(pass_full_rank),
+                n_electrodes=n_electrodes,
             )
             for e_step_pass, pass_rank in zip(passes, pass_full_rank, strict=True):
                 log_likelihood, n_unscorable, sums = _pass_e_step(

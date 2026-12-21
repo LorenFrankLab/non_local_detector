@@ -1255,6 +1255,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                     parameters,
                     all_full_support=True,
                     full_rank=full_rank,
+                    n_electrodes=len(columns),
                 )[0],
                 statistics,
                 all_full_support=True,
@@ -3352,6 +3353,7 @@ def test_pass_scoring_keeps_its_workspace_in_the_budget(rank, full_rank):
             cpm._batch_parameters([mixture], n_components, n_channels),
             all_full_support=True,
             full_rank=full_rank,
+            n_electrodes=1,
         )
         spikes, _ = cpm._spike_batch(
             [(marks, cells, cells, share, share, np.full(n_spikes, -12.0))],
@@ -4980,10 +4982,11 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     rounded up to a power of two where that holds no more blocks than their
     own passes (the full run's 10 and 4 blocks: one pass of 16; an
     inner-validation run's 5 and 4: passes of 8 and 4), so the calls
-    compile once per batch shape and pass size: here four times, as the
-    other inner-validation run has no training spikes of the second
+    compile once per pass size: here three times, as the other
+    inner-validation run, which has no training spikes of the second
     electrode and fits the first only, in a batch of one electrode and a
-    pass of 8 blocks. The fit is the one with each electrode in a pass of
+    pass of 8 blocks, has its terms of both electrodes' count. The fit is
+    the one with each electrode in a pass of
     its own, exactly. No electrode is split (``_E_STEP_PASS_SPLIT`` of 1),
     which would otherwise give the passes of the smallest size."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
@@ -5000,7 +5003,7 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     shared = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
     if device_statistics:
         assert {len(em_run.fitted_indices) for em_run in em_runs} == {1, 2}
-        assert e_step._cache_size() == 4
+        assert e_step._cache_size() == 3
         # Both electrodes' blocks in one pass of 16 in the full run; in
         # passes of their own of 8 and 4 where that would hold more.
         passes = [p for em_run in em_runs for b in em_run._passes for p in b]
@@ -5228,8 +5231,9 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
     """A small electrode does not pay for a large one: with blocks of 64
     spikes and at most 4 blocks shared, an electrode of more blocks (up to 16
     in the runs) has calls of its own block count rounded up to a power of
-    two, or passes of at most the pass capacity (4 blocks here: the full
-    run's 10 blocks in three passes of 4), while 250-spike electrodes, of
+    two, or passes of at most the pass capacity (4 blocks here: every run
+    splits it into passes of 4, the full run's 10 blocks into three, so
+    that the runs share their calls), while 250-spike electrodes, of
     its batch and of a wider one, are scored in 4 blocks, their own: every
     call has at most the cap's blocks or its filled ones rounded up to a
     power of two."""
@@ -5261,9 +5265,9 @@ def test_small_electrodes_are_not_padded_to_a_large_or_wider_one(
         em_validation_blocks=2,
     )
     assert {n_blocks for n_blocks, *_ in shapes} >= (
-        {4, 8} if device_statistics else {4, 16}
+        {4} if device_statistics else {4, 16}
     )
-    assert max(n_blocks for n_blocks, *_ in shapes) == (8 if device_statistics else 16)
+    assert max(n_blocks for n_blocks, *_ in shapes) == (4 if device_statistics else 16)
     for n_blocks, block, _, n_filled in shapes:
         assert block == 64
         if n_filled > 4:
@@ -5582,7 +5586,7 @@ def _batch_layouts(monkeypatch, runs_counts, n_channels, n_components):
         list(cpm._e_step_blocks([int(n) for n in counts], shape.block)[1])
         for counts in runs_counts
     ]
-    key = (len(own[0]), n_channels)
+    key = n_channels
     block_bytes = cpm._block_bytes(shape.block, n_channels, n_components=n_components)
     split = [
         [
@@ -5753,7 +5757,7 @@ def test_splitting_electrodes_adds_no_padded_blocks(monkeypatch):
             for counts in runs
         ]
     )[(8,)]
-    key = (len(full), 128)
+    key = 128
     assert shape.block == 4096
     assert shape.pass_capacity[key] == 64
     padded = [
@@ -5763,15 +5767,16 @@ def test_splitting_electrodes_adds_no_padded_blocks(monkeypatch):
     assert sum(padded) <= 2 * 128
 
 
-def _split_pass_statistics(marks, mixture, pieces, *, n_blocks, seed=0):
+def _split_pass_statistics(marks, mixture, pieces, *, n_blocks, seed=0, n_electrodes=1):
     """One electrode's ``_pass_e_step`` statistics over its blocks' pieces.
 
     ``marks`` (n_spikes, n_channels) are scored by ``mixture`` with 17
     position cells of random rates; each piece ``(first_block, n_blocks)``
     of 64-spike blocks is one pass of ``n_blocks`` blocks, its statistics
     added to the earlier pieces' as a split electrode's are
-    (``_run_passes``). Returns the float64 statistics and the summed log
-    likelihood.
+    (``_run_passes``), its terms and statistics of ``n_electrodes``
+    (``_batch_e_step_inputs``). Returns the float64 statistics and the
+    summed log likelihood.
     """
     import jax
 
@@ -5815,6 +5820,7 @@ def _split_pass_statistics(marks, mixture, pieces, *, n_blocks, seed=0):
             _batch_parameters([mixture], n_components, n_channels),
             all_full_support=True,
             full_rank=False,
+            n_electrodes=n_electrodes,
         )
         log_likelihood = 0.0
         for first, count in pieces:
@@ -5920,6 +5926,72 @@ def test_a_split_electrodes_statistics_match_its_whole_pass(
     np.testing.assert_allclose(split_ll, whole_ll, **FLOAT32_ROUNDING)
 
 
+def test_passes_padded_past_the_batchs_electrodes_score_them_alike():
+    """A batch's terms and statistics of more electrodes than its own, the
+    copies of its last that its runs' passes of one signature share
+    compiled calls with (``_batch_e_step_inputs``), give its electrode the
+    same statistics and log likelihood as its own, bitwise; the copies'
+    statistics stay zero, and the device M-step takes the electrode's
+    own."""
+    import jax
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _batch_parameters,
+        _device_m_step_batch,
+    )
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    rng = np.random.default_rng(2)
+    n_spikes, n_channels = 5 * 64 - 9, 2
+    means = np.array([[0.0, 0.0], [0.0, 16.0]])
+    marks = means[rng.integers(2, size=n_spikes)] + rng.normal(
+        0.0, 1.0, (n_spikes, n_channels)
+    )
+    mixture = ProbeMarkMixture(
+        weights=np.full(2, 0.5),
+        means=means,
+        basis=np.stack([np.eye(n_channels)] * 2),
+        basis_variances=np.ones((2, n_channels)),
+        support_indices=np.tile(np.arange(n_channels, dtype=np.int32), (2, 1)),
+        support_mask=np.ones((2, n_channels), dtype=bool),
+        noise_variance=np.ones(n_channels),
+        background_mean=np.zeros(n_channels),
+        noise_whitener=np.eye(n_channels),
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=np.zeros(2, dtype=np.int32),
+    )
+    pieces = [(0, 2), (2, 3)]
+    own, own_ll = _split_pass_statistics(marks, mixture, pieces, n_blocks=4)
+    padded, padded_ll = _split_pass_statistics(
+        marks, mixture, pieces, n_blocks=4, n_electrodes=3
+    )
+    assert padded_ll == own_ll
+    for name in ("cell_counts", "mass", "first", "scatter"):
+        values = getattr(padded, name)
+        assert values.shape[0] == 3
+        np.testing.assert_array_equal(values[:1], getattr(own, name), err_msg=name)
+        np.testing.assert_array_equal(values[1:], 0.0, err_msg=name)
+    with _float64_context():
+        parameters = _batch_parameters([mixture], 2, n_channels)
+        floor = jnp.asarray([1e-6], dtype=jnp.float64)
+        from_own, from_padded = jax.device_get(
+            [
+                _device_m_step_batch(
+                    jax.tree.map(jnp.asarray, statistics),
+                    parameters,
+                    floor,
+                    all_full_support=True,
+                )
+                for statistics in (own, padded)
+            ]
+        )
+    for got, expected in zip(
+        jax.tree.leaves(from_padded), jax.tree.leaves(from_own), strict=True
+    ):
+        np.testing.assert_array_equal(got, expected)
+
+
 def test_a_split_electrode_keeps_a_unit_that_stops_firing(monkeypatch):
     """Ten well-separated units on 4 channels, one of them firing only in
     the first 30% of the recording, near 0 on the first channel. With
@@ -5982,8 +6054,9 @@ def test_a_run_splits_an_electrode_to_share_the_other_runs_passes(monkeypatch, e
     beside the 250-spike electrode's of 4. Every run splits them into
     passes of 4 (5 blocks in pieces of 4 and 1, 10 in pieces of 4, 4 and
     2, each rest in a pass of 4, which holds no more blocks than the
-    unsplit pass of 8 or 16), so the passes of all the runs that fit both
-    share one compiled call; a split electrode's statistics add up across its passes (the scatter about the
+    unsplit pass of 8 or 16), so the passes of all the runs share one
+    compiled call, those of the runs that fit the first electrode alone
+    too; a split electrode's statistics add up across its passes (the scatter about the
     means of all its spikes). Without the split (``_E_STEP_PASS_SPLIT`` of
     1) the fit is the same, to float32 rounding (the electrode's log
     likelihood and sums are added in another order, and its blocks scored
@@ -5999,9 +6072,8 @@ def test_a_run_splits_an_electrode_to_share_the_other_runs_passes(monkeypatch, e
         em_runs.clear()
         cpm._pass_e_step.clear_cache()
         fitted = _fit_full_support_electrodes((8, 7), **_UNEQUAL_ELECTRODES)
-        # The passes holding the first electrode, in each run's batch.
-        # The passes of the runs that fit both electrodes (the others' have
-        # an electrode axis of 1, and compile apart).
+        # The passes holding the first electrode, in each run's batch, of
+        # the runs that fit both electrodes.
         both = [
             batch
             for em_run in em_runs
@@ -6019,8 +6091,7 @@ def test_a_run_splits_an_electrode_to_share_the_other_runs_passes(monkeypatch, e
     assert max(whole_passes) == 1
     assert split_sizes == {4}
     assert whole_sizes == {4, 8, 16}
-    # One more for the runs that fit the first electrode alone.
-    assert (split_compiles, whole_compiles) == (2, 4)
+    assert (split_compiles, whole_compiles) == (1, 3)
     _assert_same_fit(split, whole, float32_rounding=True)
 
 
