@@ -2037,17 +2037,24 @@ def _median_marks(marks: Sequence[np.ndarray | None]) -> list[np.ndarray | None]
     )
 
 
-def _batch_layout(n_spikes: Sequence[int]) -> _BatchLayout:
+def _batch_layout(n_spikes: Sequence[int], block: int | None = None) -> _BatchLayout:
     """Lay out electrodes of ``n_spikes`` spikes one after another in E-step blocks.
 
-    A block's rows are the largest electrode's spikes rounded up to a power
-    of two, at most ``_E_STEP_BLOCK``, so batches of similar size share
-    compiled calls.
+    By default a block's rows are the largest electrode's spikes rounded up
+    to a power of two, at most ``_E_STEP_BLOCK``, so batches of similar size
+    share compiled calls; ``block`` sets them, for batches that must share a
+    shape whatever their electrodes.
     """
-    block = min(_E_STEP_BLOCK, padded_repair_count(max([*n_spikes, 1])))
+    if block is None:
+        block = _batch_block(n_spikes)
     n_blocks = tuple(-(-n // block) for n in n_spikes)
     first_block = tuple(int(f) for f in np.cumsum((0, *n_blocks[:-1])))
     return _BatchLayout(tuple(n_spikes), first_block, n_blocks, block)
+
+
+def _batch_block(n_spikes: Sequence[int]) -> int:
+    """Rows of an E-step block for electrodes of ``n_spikes`` spikes (``_batch_layout``)."""
+    return min(_E_STEP_BLOCK, padded_repair_count(max([*n_spikes, 1])))
 
 
 def _batch_rows(
@@ -2102,6 +2109,7 @@ def _spike_batch(
     medians: Sequence[np.ndarray | None] | None = None,
     total_blocks: int | None = None,
     marks: jax.Array | None = None,
+    block: int | None = None,
 ) -> tuple[_SpikeBatch, _BatchLayout]:
     """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
@@ -2128,6 +2136,9 @@ def _spike_batch(
         The batch's marks already on the device in its blocks, such as a
         count layout's float64 marks, which the E-step scores the float32
         roundings of; by default the electrodes' marks, uploaded as float32.
+    block : int, optional
+        Rows of each block; by default ``_batch_layout``'s for the
+        electrodes.
 
     Returns
     -------
@@ -2135,7 +2146,7 @@ def _spike_batch(
     layout : _BatchLayout
     """
     layout = _batch_layout(
-        [0 if values is None else len(values[0]) for values in electrodes]
+        [0 if values is None else len(values[0]) for values in electrodes], block
     )
     block, n_blocks, first_block = layout.block, layout.n_blocks, layout.first_block
     if total_blocks is None:
@@ -3820,6 +3831,85 @@ def _count_layout(
     )
 
 
+def _device_statistics_batch(
+    electrodes: Sequence[tuple[np.ndarray, ...]],
+    events: Sequence[_ElectrodeEvents],
+    sample_cells: np.ndarray,
+    n_cells: int,
+    n_channels: int,
+    shape: tuple[int, int, int],
+    medians: Sequence[np.ndarray | None] | None = None,
+) -> tuple[_BatchLayout, _SpikeBatch, _CountLayout]:
+    """Upload one batch's spikes and count layout for ``_batch_e_step_statistics``.
+
+    The electrodes' blocks follow one another. The batch takes ``shape``,
+    so batches of one shape share a compiled call: electrodes without
+    spikes up to its electrodes, blocks of its rows, and empty blocks past
+    its blocks up to 16 times a quarter-octave count, which every chunk of
+    up to 16 blocks (``_E_STEP_CHUNK``) divides. The E-step scores the
+    float32 roundings of the count layout's float64 marks: the batch holds
+    no float32 copy.
+
+    Parameters
+    ----------
+    electrodes : sequence of tuple of np.ndarray
+        Per electrode, its spikes as ``_spike_batch`` takes them.
+    events : sequence of _ElectrodeEvents
+        Per electrode, its spikes' bracketing samples and shares.
+    sample_cells : np.ndarray, shape (n_samples,)
+        Position cell of each tracking sample.
+    n_cells : int
+        Number of position cells.
+    n_channels : int
+        Mark channels of the batch, at least each electrode's own.
+    shape : tuple of int
+        ``(n_electrodes, n_blocks, block)``: the batch's electrodes, at
+        least the given ones, its filled blocks, at least theirs, and the
+        rows of each block, at least ``_batch_layout``'s for them.
+    medians : sequence of np.ndarray or None, optional
+        The electrodes' ``_median_marks``; computed here by default.
+
+    Returns
+    -------
+    layout : _BatchLayout
+        Where the electrodes' spikes are.
+    spikes : _SpikeBatch
+    count_layout : _CountLayout
+        float64.
+    """
+    n_electrodes, n_blocks, block = shape
+    layout = _batch_layout([len(values[0]) for values in electrodes], block)
+    total = _E_STEP_CHUNK * padded_tile_count(-(-n_blocks // _E_STEP_CHUNK))
+    padding = [None] * (n_electrodes - len(electrodes))
+    rows = partial(
+        _batch_rows, first_block=layout.first_block, block=block, n_blocks=total
+    )
+    with _float64_context():
+        count_layout = _count_layout(
+            _ElectrodeEvents(
+                left=rows([e.left for e in events], fill=-1),
+                right=rows([e.right for e in events], fill=-1),
+                left_share=rows([e.left_share for e in events]),
+                right_share=rows([e.right_share for e in events]),
+                total_weight=np.zeros(0),
+            ),
+            sample_cells,
+            n_cells,
+            rows([values[0] for values in electrodes], tail=(n_channels,)),
+            total,
+            block,
+        )
+    spikes, _ = _spike_batch(
+        [*electrodes, *padding],
+        n_channels,
+        None if medians is None else [*medians, *padding],
+        total_blocks=total,
+        marks=count_layout.marks,
+        block=block,
+    )
+    return layout, spikes, count_layout
+
+
 @partial(jax.jit, static_argnames=("n_blocks",))
 def _blocks_padded_to(spikes: _SpikeBatch, n_blocks: int) -> _SpikeBatch:
     """Return a one-electrode batch with zero blocks up to ``n_blocks``.
@@ -4960,19 +5050,7 @@ class _EMRun:
         else:
             n_channels = [widest[_batch_signature(m)] for m in self.fitted]
             uploads = [
-                _spike_batch(
-                    [
-                        (
-                            fit.marks_whitened,
-                            *self._spike_cells(fit.events.left, fit.events.right),
-                            fit.events.left_share,
-                            fit.events.right_share,
-                            fit.log_background,
-                        )
-                    ],
-                    channels,
-                    [median],
-                )
+                _spike_batch([self._spike_inputs(fit)], channels, [median])
                 for fit, channels, median in zip(
                     initial, n_channels, medians, strict=True
                 )
@@ -5033,13 +5111,10 @@ class _EMRun:
     ) -> tuple[list[_BatchLayout], list[tuple[_SpikeBatch, _CountLayout]]]:
         """Upload each batch's spikes and count layout for ``_batch_e_step_statistics``.
 
-        The electrodes' blocks follow one another in one batch per mixture
-        shape (``groups``, the batches' fitted electrodes, and ``widest``,
-        their channels). Each batch takes its signature's ``batch_shapes``,
-        so every run's call shares one compile: electrodes without spikes
-        up to its electrodes, and empty blocks past its blocks up to 16
-        times a quarter-octave count, which every chunk of up to 16 blocks
-        (``_E_STEP_CHUNK``) divides.
+        One batch per mixture shape (``groups``, the batches' fitted
+        electrodes, and ``widest``, their channels), each of its signature's
+        ``batch_shapes``, so every run's call shares one compile
+        (``_device_statistics_batch``).
 
         Returns
         -------
@@ -5051,59 +5126,31 @@ class _EMRun:
         layouts, uploads = [], []
         for signature, fit_indices in groups.items():
             fits = [initial[i] for i in fit_indices]
-            layout = _batch_layout([len(fit.marks_whitened) for fit in fits])
-            block = layout.block
-            n_electrodes, n_blocks = self.batch_shapes[signature]
-            total = _E_STEP_CHUNK * padded_tile_count(-(-n_blocks // _E_STEP_CHUNK))
-            padding = [None] * (n_electrodes - len(fits))
-            rows = partial(
-                _batch_rows,
-                first_block=layout.first_block,
-                block=block,
-                n_blocks=total,
-            )
-            with _float64_context():
-                count_layout = _count_layout(
-                    _ElectrodeEvents(
-                        left=rows([fit.events.left for fit in fits], fill=-1),
-                        right=rows([fit.events.right for fit in fits], fill=-1),
-                        left_share=rows([fit.events.left_share for fit in fits]),
-                        right_share=rows([fit.events.right_share for fit in fits]),
-                        total_weight=np.zeros(0),
-                    ),
-                    self.prepared.sample_cells,
-                    self.prepared.n_position_cells,
-                    rows(
-                        [fit.marks_whitened for fit in fits],
-                        tail=(widest[signature],),
-                    ),
-                    total,
-                    block,
-                )
-            # The E-step scores the float32 roundings of the count layout's
-            # float64 marks: the batch holds no float32 copy.
-            spikes, _ = _spike_batch(
-                [
-                    *(
-                        (
-                            fit.marks_whitened,
-                            *self._spike_cells(fit.events.left, fit.events.right),
-                            fit.events.left_share,
-                            fit.events.right_share,
-                            fit.log_background,
-                        )
-                        for fit in fits
-                    ),
-                    *padding,
-                ],
+            layout, spikes, count_layout = _device_statistics_batch(
+                [self._spike_inputs(fit) for fit in fits],
+                [fit.events for fit in fits],
+                self.prepared.sample_cells,
+                self.prepared.n_position_cells,
                 widest[signature],
-                [*(medians[i] for i in fit_indices), *padding],
-                total_blocks=total,
-                marks=count_layout.marks,
+                (
+                    *self.batch_shapes[signature],
+                    _batch_block([len(fit.marks_whitened) for fit in fits]),
+                ),
+                [medians[i] for i in fit_indices],
             )
             layouts.append(layout)
             uploads.append((spikes, count_layout))
         return layouts, uploads
+
+    def _spike_inputs(self, fit: _InitialFit) -> tuple[np.ndarray, ...]:
+        """Return an electrode's spikes as ``_spike_batch`` takes them."""
+        return (
+            fit.marks_whitened,
+            *self._spike_cells(fit.events.left, fit.events.right),
+            fit.events.left_share,
+            fit.events.right_share,
+            fit.log_background,
+        )
 
     def _spike_cells(
         self, left: np.ndarray, right: np.ndarray

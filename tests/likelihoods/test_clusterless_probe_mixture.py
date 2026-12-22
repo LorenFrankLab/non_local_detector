@@ -1100,8 +1100,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _batch_e_step_statistics,
         _batch_log_rates,
         _batch_parameters,
-        _batch_rows,
-        _count_layout,
+        _device_statistics_batch,
         _e_step_batch,
         _e_step_block,
         _electrode_e_step,
@@ -1201,34 +1200,13 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         )
         # The device-statistics batch: the count layout's float64 marks, in
         # blocks up to a multiple of 16.
-        count_layout = _count_layout(
-            _ElectrodeEvents(
-                *(
-                    _batch_rows(
-                        [getattr(ev, field) for ev in events],
-                        layout.first_block,
-                        layout.block,
-                        16,
-                        fill=-1 if field in ("left", "right") else 0.0,
-                    )
-                    for field in ("left", "right", "left_share", "right_share")
-                ),
-                total_weight=np.zeros(0),
-            ),
+        _, statistics_spikes, count_layout = _device_statistics_batch(
+            electrodes,
+            events,
             sample_cells,
             n_cells,
-            _batch_rows(
-                [values[0] for values in electrodes],
-                layout.first_block,
-                layout.block,
-                16,
-                tail=(n_ch,),
-            ),
-            16,
-            layout.block,
-        )
-        statistics_spikes, _ = _spike_batch(
-            electrodes, n_ch, total_blocks=16, marks=count_layout.marks
+            n_ch,
+            (len(electrodes), sum(layout.n_blocks), layout.block),
         )
         statistics = jax.device_get(
             _batch_e_step_statistics(
@@ -2851,7 +2829,7 @@ def _statistics_batch(
     n_cells,
     n_channels=None,
     n_electrodes=None,
-    total_blocks=None,
+    n_blocks=None,
 ):
     """A batch of the device-statistics E-step, as ``_EMRun._batch_uploads`` builds it.
 
@@ -2860,56 +2838,38 @@ def _statistics_batch(
     position cell (of ``n_cells``). The mixtures are padded to
     ``n_components`` components and ``n_channels`` channels (by default the
     widest mixture's), the batch to ``n_electrodes`` electrodes (by default
-    its own) and ``total_blocks`` blocks (by default the fit's count). Returns
-    the spikes, count layout, padded mixtures and log rates, and the
-    electrodes' layout.
+    its own) and ``n_blocks`` filled blocks (by default its own). Returns the
+    spikes, count layout, padded mixtures and log rates, and the electrodes'
+    layout.
     """
-    from functools import partial
-
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
     n_channels = n_channels or max(mixture.n_channels for mixture in mixtures)
-    n_electrodes = n_electrodes or len(electrodes)
-    layout = cpm._batch_layout([len(values[0]) for values in electrodes])
-    total = total_blocks or cpm._E_STEP_CHUNK * cpm.padded_tile_count(
-        -(-sum(layout.n_blocks) // cpm._E_STEP_CHUNK)
-    )
-    rows = partial(
-        cpm._batch_rows,
-        first_block=layout.first_block,
-        block=layout.block,
-        n_blocks=total,
+    own_layout = cpm._batch_layout([len(values[0]) for values in electrodes])
+    layout, spikes, count_layout = cpm._device_statistics_batch(
+        electrodes,
+        [
+            cpm._ElectrodeEvents(*values[1:5], total_weight=np.zeros(0))
+            for values in electrodes
+        ],
+        np.arange(n_cells),
+        n_cells,
+        n_channels,
+        (
+            n_electrodes or len(electrodes),
+            n_blocks or sum(own_layout.n_blocks),
+            own_layout.block,
+        ),
     )
     own = [m.n_components for m in mixtures]
     rates = np.random.default_rng(0).uniform(0.5, 30.0, (n_cells, sum(own)))
     with _float64_context():
-        count_layout = cpm._count_layout(
-            cpm._ElectrodeEvents(
-                left=rows([values[1] for values in electrodes], fill=-1),
-                right=rows([values[2] for values in electrodes], fill=-1),
-                left_share=rows([values[3] for values in electrodes]),
-                right_share=rows([values[4] for values in electrodes]),
-                total_weight=np.zeros(0),
-            ),
-            np.arange(n_cells),
-            n_cells,
-            rows([values[0] for values in electrodes], tail=(n_channels,)),
-            total,
-            layout.block,
-        )
-        padding = [None] * (n_electrodes - len(electrodes))
-        spikes, _ = cpm._spike_batch(
-            [*electrodes, *padding],
-            n_channels,
-            total_blocks=total,
-            marks=count_layout.marks,
-        )
         parameters, log_rates = cpm._padded_batch_inputs(
             cpm._batch_parameters(mixtures, n_components, n_channels),
             jnp.asarray(rates, jnp.float32),
             cpm._batch_columns(np.cumsum([0, *own[:-1]]), own, n_components),
-            n_electrodes=n_electrodes,
+            n_electrodes=spikes.pivot.shape[0],
         )
     return spikes, count_layout, parameters, log_rates, layout
 
@@ -3284,7 +3244,7 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(supports):
         return spikes, layout, output
 
     spikes, layout, own = statistics()
-    padded_spikes, _, padded = statistics(n_electrodes=5, total_blocks=32)
+    padded_spikes, _, padded = statistics(n_electrodes=5, n_blocks=32)
     assert spikes.marks.shape[0] == 16
     assert padded_spikes.marks.shape[0] == 32
     assert int(spikes.n_filled) == int(padded_spikes.n_filled) == sum(layout.n_blocks)
