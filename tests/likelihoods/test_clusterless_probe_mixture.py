@@ -3332,33 +3332,6 @@ def test_batched_e_step_rows_of_no_share_add_nothing_whatever_their_rate(rate):
         np.testing.assert_array_equal(got, expected)
 
 
-def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(
-    patch_and_retrace, chunks
-):
-    """A chunk of the batched E-step scores at most as many blocks as fit in
-    ``_E_STEP_CHUNK_ELEMENTS`` of workspace: 16 blocks of 128 rows of these
-    small electrodes fit in the default budget, and with a budget smaller
-    than one block's workspace each chunk is one block. (Chunks of other
-    sizes compile to other float32 roundings, so their sums are not compared
-    here.)"""
-    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
-
-    n_cells = 7
-    electrodes, mixtures = _batch_electrodes(
-        np.random.default_rng(9), (300, 700, 1100), n_cells
-    )
-    patch_and_retrace(cpm, "_E_STEP_BLOCK", 128)
-
-    def statistics():
-        batch = _statistics_batch(electrodes, mixtures, n_components=4, n_cells=n_cells)
-        return _batch_statistics(*batch[:4], mixtures)
-
-    statistics()
-    patch_and_retrace(cpm, "_E_STEP_CHUNK_ELEMENTS", 1)
-    statistics()
-    assert chunks == [16, 1]
-
-
 @pytest.mark.parametrize(
     ("n_blocks", "n_channels", "n_components", "local_width", "full", "chunk"),
     [
@@ -3372,12 +3345,20 @@ def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(
     ],
 )
 def test_batched_e_step_compiled_workspace_is_within_its_budget(
-    n_blocks, n_channels, n_components, local_width, full, chunk, chunks
+    n_blocks,
+    n_channels,
+    n_components,
+    local_width,
+    full,
+    chunk,
+    chunks,
+    patch_and_retrace,
 ):
     """The batched E-step's chunk for a batch of 4,096-spike blocks of these
     shapes is the largest whose estimated workspace fits
     ``_E_STEP_CHUNK_ELEMENTS`` float64 elements (checked on every host, from
-    the lowered call). On an accelerator, where the E-step computes the
+    the lowered call), and with a budget under one block's workspace it is
+    one block. On an accelerator, where the E-step computes the
     M-step's sums, the compiled call's temporary memory is within the budget
     where a chunk is more than one block. One block's workspace is its own,
     which the budget does not bound: a chunk is at least one block. (XLA:CPU,
@@ -3422,20 +3403,26 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
         share_left=Shape(rows, f8),
         share_right=Shape(rows, f8),
     )
-    with _float64_context():
-        lowered = cpm._batch_e_step_statistics.lower(
-            spikes,
-            parameters,
-            Shape((1, n_cells, n_components), f4),
-            layout,
-            all_full_support=full,
-            full_rank=full,
-            tail_df=None,
-        )
-    assert chunks == [chunk]
+
+    def lowered():
+        with _float64_context():
+            return cpm._batch_e_step_statistics.lower(
+                spikes,
+                parameters,
+                Shape((1, n_cells, n_components), f4),
+                layout,
+                all_full_support=full,
+                full_rank=full,
+                tail_df=None,
+            )
+
+    call = lowered()
     if chunk > 1 and any(device.platform != "cpu" for device in jax.devices()):
-        workspace = lowered.compile().memory_analysis().temp_size_in_bytes
+        workspace = call.compile().memory_analysis().temp_size_in_bytes
         assert workspace <= 8 * cpm._E_STEP_CHUNK_ELEMENTS
+    patch_and_retrace(cpm, "_E_STEP_CHUNK_ELEMENTS", 1)
+    lowered()
+    assert chunks == [chunk, 1]
 
 
 @pytest.mark.parametrize("block", [8, 16, 32, 64, 128])
