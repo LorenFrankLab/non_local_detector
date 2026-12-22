@@ -65,6 +65,10 @@ FLOAT64_OPTIMUM_LOG_RATE_ATOL = 3e-4
 # scipy's float64 BFGS is an independent optimizer: coefficients agree to its
 # stopping point, and the fit's objective is no worse than BFGS's.
 BFGS_REFERENCE_TOL = {"rtol": 1e-3, "atol": 1e-3}
+# Newton solves on the device against solves on the host: float64 rounding in
+# the solves, a few float32 ulps of the coefficients; bit-identical on the
+# CPUs measured but separately compiled programs, so main's bound.
+SOLVE_PLACEMENT_TOLERANCE = {"rtol": 0.0, "atol": 1e-5}
 BFGS_OBJECTIVE_SLACK = 1e-6
 # Reordered float32 sums stop the Newton steps at different points of a flat
 # optimum: coefficients agree to about 1e-3.
@@ -781,7 +785,7 @@ class TestBatchedPoissonRegression:
         device, device_singular = fit()
         # The solves differ at most by float64 rounding, a few float32 ulps of
         # the coefficients after the Newton steps.
-        np.testing.assert_allclose(device, host, **EXACT)
+        np.testing.assert_allclose(device, host, **SOLVE_PLACEMENT_TOLERANCE)
         assert device_singular == host_singular
         assert bool(host_singular) == unsupported_column
 
@@ -966,7 +970,7 @@ class TestBatchedPoissonRegression:
         host = fit()
         monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
         device = fit()
-        np.testing.assert_allclose(device, host, **EXACT)
+        np.testing.assert_allclose(device, host, **SOLVE_PLACEMENT_TOLERANCE)
         # The penalty is in effect: the ridge-only fit differs.
         ridge = np.asarray(fit_poisson_regressions(design_matrix, spikes, weights))
         assert np.max(np.abs(ridge - host)) > PENALTY_MATRIX_EFFECT_MIN
