@@ -72,7 +72,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Sorted-spikes GLM: bounded memory for the local likelihood
 
-- **Changed:** the local likelihood of `sorted_spikes_glm` built the basis values of every requested bin at once, as float64 on the host, so its memory grew with the number of bins times the basis columns. It now builds them for one block of rows at a time. With 726 basis columns (a 170 x 170 cm open field), host memory for 40,000 bins peaks at 98 MiB against 668 MiB, and no longer grows with the bins. On a real 24 min recording (182 units, 75 basis columns, 709,321 bins of 2 ms) the peak memory of the whole process falls from 3.25 to 2.44 GB and the local likelihood takes 0.37 s against 0.47 s on a laptop CPU. On the CPU the likelihoods were bit-identical in these benchmark cases; in general they can differ by float32 rounding, because the rows are evaluated in different blocks.
+- **Changed:** the local likelihood of `sorted_spikes_glm` built the basis values of every requested bin at once, as float64 on the host, so its memory grew with the number of bins times the basis columns. It now builds them for one block of rows at a time. With 726 basis columns (a 170 x 170 cm open field), host memory for 40,000 bins peaks at 98 MiB against 668 MiB, and no longer grows with the bins. On a real 24 min recording (182 units, 75 basis columns, 709,321 bins of 2 ms) the peak memory of the whole process falls from 3.25 to 2.44 GB and the local likelihood takes 0.37 s against 0.47 s on a laptop CPU. CPU likelihoods were bit-identical in these benchmarks; in general they can differ by float32 rounding.
 
 ### Filtering: fewer device kernels per time bin
 
