@@ -818,20 +818,26 @@ def select_penalty_by_reml(
     return float(np.exp(result.x)), float(result.fun)
 
 
-def _floor_unoccupied_components(
+def _floor_silent_components(
     rate_interior: np.ndarray,
     coeffs: np.ndarray,
-    unoccupied_bins: np.ndarray,
+    counts: np.ndarray,
+    occupancy: np.ndarray,
+    component_labels: np.ndarray,
     basis: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Give connected components with zero exposure the zero-exposure rate.
+    """Give a neuron the floor rate in connected components where it is silent.
 
-    A component with no exposure contributes nothing to the Poisson likelihood, and
-    its null mode (a constant log-rate on it) is unpenalized, so the fit leaves
-    that mode at the global warm-start rate. Its rate is unidentified: set it to
-    ``RATE_EPS_HZ``, as an all-zero-exposure fit and ``sorted_spikes_diffusion``
-    do, and zero the coefficients of its basis modes (every mode is local to one
-    component). Other components are untouched.
+    A neuron is silent in a component where its spikes over the exposure make a
+    rate of at most ``RATE_EPS_HZ``: with no spikes, or with spikes of negligible
+    weight. The component's null mode (a constant log-rate on it) is unpenalized,
+    and the Newton iterations only approach a rate that low: each lowers the
+    log-rate by one, and they stop at a rate that depends on their number. Where
+    the component has no exposure the rate is unidentified, and the fit leaves it
+    at the warm start. Both are set to ``RATE_EPS_HZ``, as
+    ``sorted_spikes_diffusion`` does, with zero coefficients for the component's
+    basis modes (every mode is local to one component). Other neurons and
+    components are untouched.
 
     Parameters
     ----------
@@ -839,8 +845,12 @@ def _floor_unoccupied_components(
         Fitted rates in Hz, in ``node_order``.
     coeffs : np.ndarray, shape (rank, n_neurons)
         Fitted basis coefficients.
-    unoccupied_bins : np.ndarray, shape (n_interior,)
-        True for bins in a connected component with zero total exposure.
+    counts : np.ndarray, shape (n_interior, n_neurons)
+        Spike counts the fit used (zero in components without exposure).
+    occupancy : np.ndarray, shape (n_interior,)
+        Exposure of each bin, in seconds.
+    component_labels : np.ndarray, shape (n_interior,)
+        Connected-component id of each bin (``connected_component_labels``).
     basis : np.ndarray, shape (n_interior, rank)
         Component-local eigenmodes used by the fit.
 
@@ -849,12 +859,17 @@ def _floor_unoccupied_components(
     rate_interior : np.ndarray, shape (n_interior, n_neurons)
     coeffs : np.ndarray, shape (rank, n_neurons)
     """
-    # A mode with no entry outside the unoccupied components describes only them.
-    unoccupied_modes = ~np.any(np.asarray(basis)[~unoccupied_bins] != 0.0, axis=0)
     rate_interior = np.array(rate_interior)
-    rate_interior[unoccupied_bins] = RATE_EPS_HZ
     coeffs = np.array(coeffs)
-    coeffs[unoccupied_modes] = 0.0
+    in_mode = np.asarray(basis) != 0.0
+    for component in range(component_labels.max() + 1):
+        in_component = component_labels == component
+        floor_count = RATE_EPS_HZ * occupancy[in_component].sum()
+        silent = counts[in_component].sum(axis=0) <= floor_count
+        # A mode with no entry outside the component describes only it.
+        modes = ~np.any(in_mode[~in_component], axis=0)
+        rate_interior[np.ix_(in_component, silent)] = RATE_EPS_HZ
+        coeffs[np.ix_(modes, silent)] = 0.0
     return rate_interior, coeffs
 
 
@@ -984,7 +999,9 @@ def fit_sorted_spikes_mrf_encoding_model(
         - ``mrf_rank``: number of eigenmodes used as the basis
         - ``mrf_coefficients``: fitted coefficients, shape ``(rank, n_neurons)``, of
           the modes ``sqrt(max(bin_sizes) / bin_sizes) * q``, ``q`` the eigenvectors
-          of ``cached_eigenbasis``
+          of ``cached_eigenbasis``; zero for the modes of a connected component where
+          the neuron is silent (a rate of at most ``RATE_EPS_HZ``, its place field
+          there)
         - ``mrf_penalty_weights``: per-mode penalty weights (the operator's eigenvalues)
         - ``mrf_reml_objective``: the REML objective at the selected ``lambda``
         - ``mrf_n_iter``: Newton iterations in the final fit
@@ -1157,10 +1174,9 @@ def fit_sorted_spikes_mrf_encoding_model(
         rate_interior = np.exp(
             eta
         )  # (n_interior, n_neurons); eta is clipped in the fit
-        if unoccupied_components.any():
-            rate_interior, coeffs = _floor_unoccupied_components(
-                rate_interior, coeffs, unoccupied_bins, basis
-            )
+        rate_interior, coeffs = _floor_silent_components(
+            rate_interior, coeffs, counts, occupancy_field, component_labels, basis
+        )
     place_fields, no_spike_part_log_likelihood = assemble_place_fields(
         rate_interior, node_order, n_total_bins
     )

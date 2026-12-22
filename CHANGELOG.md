@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Sorted-spikes MRF: a silent neuron gets the floor rate
+
+- **Fixed:** `sorted_spikes_mrf` stored the rate its Newton iterations happened to stop at, `5e-4 * exp(-n_iterations)` Hz (8.4e-9 Hz over 60 s), for a neuron with no encoding spikes. That is above the detectors' default `no_spike_rate` (1e-10 Hz), so spikes such a neuron fires at decoding counted as evidence against the No-Spike state. In a simulated detector, a 20-spike, 1 s burst decoded as Local (0.84) rather than No-Spike (0.04); it now decodes as with the other sorted-spikes likelihoods (0.36 and 0.53). The rate is now their floor, `RATE_EPS_HZ` (5e-13 Hz), and so is the rate of any neuron in a connected component of the environment where it has no spikes (1.6e-5 Hz before, in a two-room simulation), or only spikes whose weights leave a rate below that floor. In a real recording (182 sorted units, encoding on running only) 16 units had no encoding spikes; the other 166 place fields are bit-identical. Refit stored models with silent neurons to get the change.
+
 ### Probe mixture: less host time around the EM on an accelerator
 
 - **Changed:** a `clusterless_probe_mixture` fit on an accelerator spent 12.5 s of RS58's 59 s warm fit making the initial mark mixtures, most of it not on the device. Four changes cut that and the EM's setup:
