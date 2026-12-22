@@ -1198,6 +1198,28 @@ def test_local_prediction_can_be_traced(three_neuron_fit, wrap, reduction_path):
         np.testing.assert_allclose(jax.jit(local)(), eager, **FLOAT32_ROUNDING)
 
 
+@pytest.mark.parametrize("disable_jit", [False, True])
+@pytest.mark.parametrize("algorithm", ["sorted_spikes_diffusion", "sorted_spikes_mrf"])
+def test_local_likelihood_of_no_neurons_is_zero(
+    env_2d, algorithm, disable_jit, reduction_path
+):
+    """An empty population has a Local log likelihood of zero in every bin, also
+    with JIT disabled, where a scan over no neurons raises."""
+    predict, encoding, time, position, spike_times = _fit_population(
+        env_2d, algorithm, n_neurons=0
+    )
+    with jax.disable_jit(disable_jit):
+        local = predict(
+            time,
+            position,
+            spike_times,
+            is_local=True,
+            time_edges=time[:101],
+            **encoding,
+        )
+    np.testing.assert_array_equal(local, np.zeros((100, 1)))
+
+
 @pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
 def test_local_likelihood_is_nan_where_position_is_missing(
     three_neuron_fit, local_interpolation
