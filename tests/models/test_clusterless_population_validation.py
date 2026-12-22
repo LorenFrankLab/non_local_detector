@@ -10,6 +10,7 @@ Every clusterless backend now raises the package ``ValidationError``.
 
 import jax.numpy as jnp
 import numpy as np
+import pandas as pd
 import pytest
 
 from non_local_detector import (
@@ -116,6 +117,50 @@ def test_predict_rejects_electrode_count_mismatch(fitted_decoder, sim):
                 is_local=False,
                 time_edges=jnp.asarray(time_edges),
             )
+
+
+@pytest.mark.parametrize("algorithm", ALGORITHMS)
+def test_features_may_be_any_array_like(sim, algorithm):
+    """DataFrames and nested lists of features give the arrays' results, for
+    the local, non-local and No-Spike likelihoods."""
+    n_fit = len(sim.position_time) // 4
+    position_time, position = sim.position_time[:n_fit], sim.position[:n_fit]
+    in_fit = [np.asarray(times) < position_time[-1] for times in sim.spike_times]
+    spike_times = [
+        np.asarray(times)[mask]
+        for times, mask in zip(sim.spike_times, in_fit, strict=True)
+    ]
+    marks = [
+        np.asarray(features)[mask]
+        for features, mask in zip(sim.spike_waveform_features, in_fit, strict=True)
+    ]
+    decode = {
+        "time_edges": time_edges_from_centers(position_time[:N_DECODE]),
+        "position_time": position_time,
+        "position": position,
+    }
+
+    def fit_and_decode(features):
+        detector = NonLocalClusterlessDetector(
+            clusterless_algorithm=algorithm, sampling_frequency=CLUSTERLESS_SIM_RATE
+        ).fit(position_time, position, spike_times, features)
+        return (
+            detector.most_likely_sequence(spike_times, features, **decode),
+            detector.predict(spike_times, features, **decode).acausal_posterior,
+            detector.compute_log_likelihood(
+                spike_times=spike_times, spike_waveform_features=features, **decode
+            ),
+        )
+
+    expected = fit_and_decode(marks)
+    for features in (
+        [pd.DataFrame(electrode) for electrode in marks],
+        [electrode.tolist() for electrode in marks],
+    ):
+        sequence, *arrays = fit_and_decode(features)
+        pd.testing.assert_frame_equal(sequence, expected[0], check_exact=True)
+        for actual, from_arrays in zip(arrays, expected[1:], strict=True):
+            np.testing.assert_array_equal(np.asarray(actual), np.asarray(from_arrays))
 
 
 def test_refit_with_mismatch_leaves_fitted_state_unchanged(sim):

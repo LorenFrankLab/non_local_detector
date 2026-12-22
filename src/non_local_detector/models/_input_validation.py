@@ -42,6 +42,7 @@ from non_local_detector.exceptions import (
     ValidationError,
 )
 from non_local_detector.likelihoods.common import (
+    as_arrays,
     resolve_row_slice,
     validate_spike_feature_population,
 )
@@ -766,7 +767,7 @@ class _ValidatedInputs:
     spike_data : tuple
         ``spike_times``, then ``spike_waveform_features`` when clusterless.
         ``spike_times`` are numeric arrays except when decoding, whose
-        binning reads them as they are.
+        binning reads them as they are. The features are arrays.
     position_time : np.ndarray, shape (n_time_position,), or None
     position : np.ndarray, shape (n_time_position, n_position_dims), or None
     is_training : np.ndarray of bool, shape (n_time_position,), or None
@@ -2127,12 +2128,14 @@ class _InputValidationMixin:
                 sampling_frequency=self.sampling_frequency,
                 row_slice=row_slice,
             )
-            self._check_spike_data(
+            _, *features = self._check_spike_data(
                 spike_data,
                 time_range=_time_span(checked_edges),
                 range_name="decode time_edges",
                 bin_width=1.0 / self.sampling_frequency,
             )
+            # The binning reads the spike times as the caller gave them.
+            spike_data = (spike_data[0], *features)
             self._validate_decode_position(position)
         if stage == "estimate":
             # The dtype check is the internal fit's, which reads the same times.
@@ -2312,7 +2315,9 @@ class _InputValidationMixin:
         spike_data : tuple
             With ``spike_times`` as numeric arrays. Fitting reads them with
             ``np.interp``, which rejects the object-dtype arrays that decoding
-            reads as float.
+            reads as float. ``spike_waveform_features`` are arrays too, as
+            fitting and decoding index them by spike (a DataFrame or a list
+            would be indexed by column or not at all).
         """
         spike_times = _validate_spike_data(
             *spike_data,
@@ -2322,7 +2327,7 @@ class _InputValidationMixin:
             check_extent=check_extent,
             bin_width=bin_width,
         )
-        return (spike_times, *spike_data[1:])
+        return (spike_times, *(as_arrays(features) for features in spike_data[1:]))
 
     def _validate_position_dimensionality(  # type: ignore[misc]
         self: "non_local_detector.models.base._DetectorBase",

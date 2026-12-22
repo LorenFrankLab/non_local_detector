@@ -28,7 +28,7 @@ from sklearn.utils._openmp_helpers import (  # type: ignore[import-untyped]
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import DataQualityWarning
+from non_local_detector.exceptions import DataQualityWarning, ValidationError
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     clusterless_mark_glm,
@@ -1249,6 +1249,19 @@ def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
         # Measured max rel diff 1.1e-7 (abs 1.9e-6 on rates up to 23 Hz); a
         # 1% rate mis-scale is a 1e-2 rel diff.
         np.testing.assert_allclose(estimate, expected, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("bad_reg_covar", [0.0, -1.0, np.nan, np.inf])
+def test_invalid_mark_reg_covar_raises(track_1d, bad_reg_covar):
+    with pytest.raises(ValidationError, match="mark_reg_covar"):
+        fit_clusterless_mark_glm_encoding_model(
+            track_1d["time"],
+            track_1d["position"],
+            track_1d["spike_times"],
+            track_1d["features"],
+            track_1d["environment"],
+            mark_reg_covar=bad_reg_covar,
+        )
 
 
 @pytest.mark.parametrize("is_local", [False, True])

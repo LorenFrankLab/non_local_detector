@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Clearer errors for likelihood options, and any array-like waveform features
+
+- **Fixed:** a float `n_rate_map_modes` (`clusterless_mark_glm`, `clusterless_probe_mixture`) or `rank` (`sorted_spikes_diffusion`), such as `4.0`, could crash Python inside the eigensolver. Both now raise a `ValidationError` unless they are a positive integer or None.
+- **Fixed:** `emission_knot_spacing=0` hung the fit, and a negative or NaN spacing failed with an unrelated error or was ignored. They now raise a `ValidationError`, as does a `mark_reg_covar` that is not finite and positive in `clusterless_mark_glm`.
+- **Fixed:** `heat_kernel_rank` (`clusterless_diffusion`) accepts NumPy integers.
+- **Fixed:** the clusterless detectors take waveform features as any array-like. DataFrames failed at `predict` and nested lists at `fit`.
+
 ### Probe mixture: less host time around the EM on an accelerator
 
 - **Changed:** a `clusterless_probe_mixture` fit on an accelerator spent 12.5 s of RS58's 59 s warm fit making the initial mark mixtures, most of it not on the device. Four changes cut that and the EM's setup:

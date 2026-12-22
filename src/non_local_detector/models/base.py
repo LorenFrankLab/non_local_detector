@@ -1724,7 +1724,7 @@ class _DetectorBase(
         )
         context = self._decode_context(
             cast("np.ndarray", inputs.time_edges),
-            (inputs.position_time, inputs.position, *spike_data),
+            (inputs.position_time, inputs.position, *inputs.spike_data),
             share_no_spike_bin_sizes=False,
         )
         return self._log_likelihood_rows(
@@ -2167,7 +2167,7 @@ class _DetectorBase(
         position_time, position = inputs.position_time, inputs.position
         time_edges = cast("np.ndarray", inputs.time_edges)
         time_centers = cast("np.ndarray", inputs.time_centers)
-        is_missing = inputs.is_missing
+        spike_data, is_missing = inputs.spike_data, inputs.is_missing
 
         # Normalize return_outputs to canonical set
         requested_outputs = _normalize_return_outputs(return_outputs)
@@ -2418,7 +2418,7 @@ class _DetectorBase(
         position_time, position = inputs.position_time, inputs.position
         time_edges = cast("np.ndarray", inputs.time_edges)
         time_centers = cast("np.ndarray", inputs.time_centers)
-        is_missing = inputs.is_missing
+        spike_data, is_missing = inputs.spike_data, inputs.is_missing
         return self._run_viterbi(
             time_edges=time_edges,
             log_likelihood_args=(

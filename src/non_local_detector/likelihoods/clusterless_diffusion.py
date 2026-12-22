@@ -210,22 +210,8 @@ def _validate_diffusion_params(
             got=f"waveform_std = {waveform_std}",
         )
 
-    if heat_kernel_rank is not None:
-        # Reject float/bool/zero/negative before it reaches SciPy / cache slicing.
-        if isinstance(heat_kernel_rank, bool) or not isinstance(heat_kernel_rank, int):
-            msg = "heat_kernel_rank must be None or a positive integer"
-            raise ValidationError(
-                msg,
-                expected="None or a positive int",
-                got=f"{heat_kernel_rank!r} (type {type(heat_kernel_rank).__name__})",
-            )
-        if heat_kernel_rank < 1:
-            msg = "heat_kernel_rank must be a positive integer"
-            raise ValidationError(
-                msg,
-                expected="heat_kernel_rank >= 1",
-                got=f"heat_kernel_rank = {heat_kernel_rank}",
-            )
+    # Reject float/bool/zero/negative before it reaches SciPy / cache slicing.
+    validate_positive_int("heat_kernel_rank", heat_kernel_rank, allow_none=True)
 
     _validate_execution_settings(memory_budget, block_size)
 

@@ -156,6 +156,18 @@ def test_explicit_mode_count(u_arena):
     assert coefficients.shape == (1, 12)
 
 
+def test_numpy_integer_mode_count(u_arena):
+    basis, _, _ = _fit(u_arena, "eigenmodes", n_rate_map_modes=np.int64(12))
+    assert basis.modes.shape[1] == 12
+
+
+@pytest.mark.parametrize("bad_count", [0, -1, 13.0, np.nan, True, "12"])
+def test_invalid_mode_count_raises(u_arena, bad_count):
+    """Refused before the eigensolver, where a float count can crash the process."""
+    with pytest.raises(ValidationError, match="n_rate_map_modes"):
+        _fit(u_arena, "eigenmodes", n_rate_map_modes=bad_count)
+
+
 def test_design_is_intercept_plus_modes_at_bin_centers(u_arena):
     basis, _, _ = _fit(u_arena, "eigenmodes")
     centers = np.asarray(_interior_centers(u_arena["environment"]))
@@ -322,6 +334,22 @@ def test_basis_survives_pickling(u_arena):
 def test_unknown_basis_name_raises(u_arena):
     with pytest.raises(ValidationError, match="rate_map_basis"):
         _fit(u_arena, "fourier")
+
+
+@pytest.mark.parametrize("bad_spacing", [0.0, -5.0, np.nan])
+@pytest.mark.parametrize("rate_map_basis", ["eigenmodes", "spline"])
+def test_invalid_knot_spacing_raises(u_arena, rate_map_basis, bad_spacing):
+    environment = u_arena["environment"]
+    with pytest.raises(ValidationError, match="emission_knot_spacing"):
+        sorted_spikes_glm.prepare_rate_map_basis(
+            environment,
+            environment.place_bin_edges_,
+            _interior_centers(environment),
+            u_arena["position"],
+            np.full(len(u_arena["position"]), DT),
+            emission_knot_spacing=bad_spacing,
+            rate_map_basis=rate_map_basis,
+        )
 
 
 def _track_graph_environment():

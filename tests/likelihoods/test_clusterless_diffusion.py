@@ -1092,6 +1092,8 @@ def test_validation_fit():
     for bad_rank in (3.0, True, 0, -1):
         with pytest.raises(ValidationError, match="heat_kernel_rank must be"):
             _fit(s, heat_kernel_rank=bad_rank)
+    # A NumPy integer (e.g. from an array's shape arithmetic) is an integer.
+    _fit(s, heat_kernel_rank=np.int64(3))
 
     # heat_kernel_rank < n_components: a disconnected (>= 2 component) environment,
     # rank below that count must raise (surfaced via cached_eigenbasis ->

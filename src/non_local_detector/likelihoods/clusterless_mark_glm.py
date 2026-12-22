@@ -1156,6 +1156,9 @@ def fit_clusterless_mark_glm_encoding_model(
             Weighted encoding occupancy time in seconds.
     """
     spike_block_size = validate_positive_int("spike_block_size", spike_block_size)
+    if not (np.isfinite(mark_reg_covar) and mark_reg_covar > 0.0):
+        msg = "mark_reg_covar must be finite and positive"
+        raise ValidationError(msg, expected="> 0", got=repr(mark_reg_covar))
     position_time = as_array(position_time)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
