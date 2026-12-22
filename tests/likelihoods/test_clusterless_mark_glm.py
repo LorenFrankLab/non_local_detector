@@ -526,6 +526,44 @@ def test_padded_spike_count_is_shared_only_on_an_accelerator(
     np.testing.assert_array_equal(np.asarray(args[1])[n_spikes:], 0.0)
 
 
+@pytest.mark.parametrize(("device", "accelerator"), [("gpu", True), ("cpu", False)])
+def test_mark_fits_take_turns_and_pad_where_jax_default_device_places_arrays(
+    device, accelerator
+):
+    """The mark fits take turns on the accelerator and pad to a shared size
+    where ``jax.default_device`` places new arrays, not where the default
+    backend would: a fit under the CPU device on a GPU host runs on the CPU,
+    concurrently and unpadded, and one under the GPU device of a host whose
+    default backend is the CPU takes turns. The device is named, so the
+    check runs on any host; it places no array."""
+    with jax.default_device(device):
+        assert clusterless_mark_glm._default_device_is_accelerator() == accelerator
+        turn = clusterless_mark_glm._accelerator_turn()
+        assert (turn is clusterless_mark_glm._ACCELERATOR_LOCK) == accelerator
+        assert clusterless_mark_glm._compiled_size(3, 8) == (8 if accelerator else 3)
+
+
+@pytest.mark.skipif(
+    not any(d.platform != "cpu" for d in jax.devices()), reason="needs an accelerator"
+)
+def test_mark_fit_under_the_cpu_device_of_an_accelerator_host_is_not_padded(
+    monkeypatch,
+):
+    """On an accelerator host, a mark fit under ``jax.default_device`` of the
+    CPU runs there unpadded, and one under the accelerator pads to the shared
+    spike count."""
+    calls = capture_variational_fits(monkeypatch)
+    marks = np.random.default_rng(5).standard_normal((150, 2))
+    for device in (jax.devices("cpu")[0], jax.devices()[0]):
+        with jax.default_device(device):
+            fit_mark_mixture(marks, np.ones(len(marks)), n_components=2)
+    assert [args[0].shape[0] for args, _, _ in calls] == [160, 20_480]
+    assert [next(iter(args[0].devices())) for args, _, _ in calls] == [
+        jax.devices("cpu")[0],
+        jax.devices()[0],
+    ]
+
+
 def test_accelerator_fits_of_different_spike_counts_share_one_compiled_fit(
     accelerator_backend,
 ):
