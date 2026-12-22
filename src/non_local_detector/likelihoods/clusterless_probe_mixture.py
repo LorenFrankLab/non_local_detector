@@ -2515,12 +2515,9 @@ def _score_block(
 
 
 def _filled_block_loop(
-    step: Callable[[jax.Array, Any], tuple[Any, Any]],
-    n_blocks: int,
-    n_filled: jax.Array,
-    accumulated: Any,
-) -> tuple[Any, Any]:
-    """Run ``step`` over blocks ``0, ..., n_filled - 1`` of ``n_blocks``, in order.
+    compute: Callable[[jax.Array], Any], n_blocks: int, n_filled: jax.Array
+) -> Any:
+    """Stack ``compute``'s outputs over blocks ``0, ..., n_filled - 1`` of ``n_blocks``.
 
     The loop has ``n_filled``'s length, so batches of one shape share a
     compiled loop whatever number of their blocks hold spikes. (Running
@@ -2530,41 +2527,30 @@ def _filled_block_loop(
 
     Parameters
     ----------
-    step : callable
-        ``step(index, accumulated) -> (outputs, accumulated)``: a pytree of
-        block ``index``'s outputs, and the sums updated with the block.
+    compute : callable
+        ``compute(index)``: a pytree of block ``index``'s outputs.
     n_blocks : int
         Number of blocks.
     n_filled : jax.Array, shape ()
         int32 number of leading blocks to run.
-    accumulated : pytree
-        Initial sums.
 
     Returns
     -------
     outputs : pytree
-        ``step``'s outputs stacked over the blocks, zeros for those past
+        ``compute``'s outputs stacked over the blocks, zeros for those past
         ``n_filled``.
-    accumulated : pytree
-        The sums over the filled blocks.
     """
-    shapes, _ = jax.eval_shape(step, jnp.zeros((), jnp.int32), accumulated)
+    shapes = jax.eval_shape(compute, jnp.zeros((), jnp.int32))
     outputs = jax.tree.map(
         lambda shape: jnp.zeros((n_blocks, *shape.shape), shape.dtype), shapes
     )
 
-    def body(index: jax.Array, carry: tuple[Any, Any]) -> tuple[Any, Any]:
-        stacked, sums = carry
-        values, sums = step(index, sums)
-        return (
-            jax.tree.map(lambda out, value: out.at[index].set(value), stacked, values),
-            sums,
+    def body(index: jax.Array, stacked: Any) -> Any:
+        return jax.tree.map(
+            lambda out, value: out.at[index].set(value), stacked, compute(index)
         )
 
-    return cast(
-        tuple[Any, Any],
-        jax.lax.fori_loop(0, n_filled, body, (outputs, accumulated)),
-    )
+    return jax.lax.fori_loop(0, n_filled, body, outputs)
 
 
 def _filled_chunk_loop(
@@ -2575,7 +2561,7 @@ def _filled_chunk_loop(
     accumulated: Any,
     chunk: int,
 ) -> tuple[Any, Any]:
-    """``_filled_block_loop`` computing ``chunk`` consecutive blocks per iteration.
+    """``_filled_block_loop`` with sums, computing ``chunk`` consecutive blocks per iteration.
 
     On a GPU one block's kernels are too small to fill it, and each
     iteration of a loop of device-side length waits on the host: a chunk
@@ -2746,7 +2732,7 @@ def _e_step_batch(
         full_rank=full_rank_eligible,
     )
 
-    def one_block(index: jax.Array, _: Any) -> tuple[tuple[jax.Array, jax.Array], Any]:
+    def one_block(index: jax.Array) -> tuple[jax.Array, jax.Array]:
         electrode = spikes.block_electrode[index]
 
         def score(*, use_projection: bool) -> tuple[jax.Array, jax.Array]:
@@ -2762,7 +2748,7 @@ def _e_step_batch(
             return log_likelihood, n_unscorable
 
         if not full_rank_eligible:
-            return score(use_projection=False), ()
+            return score(use_projection=False)
         return cast(
             tuple[jax.Array, jax.Array],
             jax.lax.cond(
@@ -2770,12 +2756,12 @@ def _e_step_batch(
                 lambda: score(use_projection=True),
                 lambda: score(use_projection=False),
             ),
-        ), ()
+        )
 
-    outputs, _ = _filled_block_loop(
-        one_block, spikes.marks.shape[0], spikes.n_filled, ()
+    return cast(
+        tuple[jax.Array, jax.Array],
+        _filled_block_loop(one_block, spikes.marks.shape[0], spikes.n_filled),
     )
-    return cast(tuple[jax.Array, jax.Array], outputs)
 
 
 @jax.jit
@@ -4446,8 +4432,8 @@ def _electrode_e_step(
         full_rank=full_rank,
     )
 
-    def step(index: jax.Array, sums: Any) -> tuple[Any, Any]:
-        out = _score_block(
+    def score(index: jax.Array) -> tuple[jax.Array, ...]:
+        return _score_block(
             spikes,
             terms,
             index,
@@ -4456,10 +4442,9 @@ def _electrode_e_step(
             full_rank=full_rank,
             tail_df=tail_df,
         )
-        return out, sums
 
-    (resp_left, resp_right, log_likelihood, n_unscorable), _ = _filled_block_loop(
-        step, spikes.marks.shape[0], spikes.n_filled, ()
+    resp_left, resp_right, log_likelihood, n_unscorable = _filled_block_loop(
+        score, spikes.marks.shape[0], spikes.n_filled
     )
     return log_likelihood, jnp.sum(n_unscorable), resp_left, resp_right
 
