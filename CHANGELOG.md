@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Sorted-spikes GLM: bounded memory for the local likelihood
+### Filtering: on the CPU, keeping the filtered rows does not change the results
 
-- **Changed:** the local likelihood of `sorted_spikes_glm` built the basis values of every requested bin at once, as float64 on the host, so its memory grew with the number of bins times the basis columns. It now builds them for one block of rows at a time. With 726 basis columns (a 170 x 170 cm open field), host memory for 40,000 bins peaks at 98 MiB against 668 MiB, and no longer grows with the bins. On a real 24 min recording (182 units, 75 basis columns, 709,321 bins of 2 ms) the peak memory of the whole process falls from 3.25 to 2.44 GB and the local likelihood takes 0.37 s against 0.47 s on a laptop CPU. The likelihoods are bit-identical on the CPU.
+- **Fixed:** with jaxlib 0.12.2 on the CPU, a filter pass that keeps its filtered rows and one that does not could round differently, by about 1e-7 relative in float32 log normalizers: the compiler can merge the conditioning product into the transition's sum as one rounding step, and does so differently in the two programs. The conditioned row is now computed on its own on the CPU. With JAX 0.9.0 the results are bit-identical to before and the CPU time per time bin is unchanged; on a GPU nothing changes.
 
 ### Probe mixture: less host time around the EM on an accelerator
 
@@ -69,6 +69,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** `fit_clusterless_diffusion_encoding_model` accepts a NumPy integer `memory_budget`. It passed validation and then raised `AttributeError` while sizing tiles; it now gives the same model as a Python `int` budget. The fit also stores a NumPy integer `block_size` as a Python `int`, as prediction already reads it (#269).
 - **Fixed:** `mdci_transform` refuses a spike where the fitted intensity of its mark is zero at its own place bin, as `ircm_transform` already did. It returned ordinary-looking coordinates for a spike the model gives no probability, so a goodness-of-fit check could pass it. For clusterless diffusion this happens in a bin whose occupancy the fit does not resolve, and in a resolved bin that no encoding spike of the electrode reaches through the heat kernel. In an unresolved bin both transforms raise the same `ValueError` as for the clusterless GMM, naming the number of such spikes and the occupancy rule of the model being checked; with the detector's `mark_reference` the background gives those spikes probability and they are transformed (#264).
 - **Fixed:** with the detector's `mark_reference`, `mdci_transform` scores a trajectory that never leaves bins of zero place intensity (unresolved clusterless GMM or diffusion occupancy). It raised `ValueError: means must be a finite nonempty component-by-coordinate matrix`; the marks now follow the background alone, as in `ircm_transform`.
+
+### Sorted-spikes GLM: bounded memory for the local likelihood
+
+- **Changed:** the local likelihood of `sorted_spikes_glm` built the basis values of every requested bin at once, as float64 on the host, so its memory grew with the number of bins times the basis columns. It now builds them for one block of rows at a time. With 726 basis columns (a 170 x 170 cm open field), host memory for 40,000 bins peaks at 98 MiB against 668 MiB, and no longer grows with the bins. On a real 24 min recording (182 units, 75 basis columns, 709,321 bins of 2 ms) the peak memory of the whole process falls from 3.25 to 2.44 GB and the local likelihood takes 0.37 s against 0.47 s on a laptop CPU. The likelihoods are bit-identical on the CPU.
 
 ### Filtering: fewer device kernels per time bin
 
