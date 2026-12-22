@@ -26,14 +26,11 @@ from non_local_detector.likelihoods.common import spike_blocks
 from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
 from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
 
-# Float32 whitened residuals of non-finite and formed marks: 1.1e-5 at
-# magnitudes up to 50 (0.33 of FLOAT32_ROUNDING here, too close to it for that
-# default).
-FLOAT32_DENSITY = {"rtol": 1e-5, "atol": 1e-4}
-
-# float32 rounding of the whitened residuals, as in the per-electrode bound of
-# the padded-kernel tests; the ill-conditioned cases differ by 1.5e-6 relative
-# (1.4e-4 at log densities of -50 to -93), beyond FLOAT32_ROUNDING.
+# Float32 rounding of the whitened residuals, as in the per-electrode bound of
+# the padded-kernel tests: against the float64 evaluation, the ill-conditioned
+# cases differ by 1.5e-6 relative (1.4e-4 at log densities of -50 to -93),
+# beyond FLOAT32_ROUNDING; non-finite marks against formed ones differ by
+# 1.1e-5 at magnitudes up to 50, 0.33 of FLOAT32_ROUNDING, too close to it.
 FLOAT32_DENSITY = {"rtol": 1e-5, "atol": 1e-4}
 
 COVARIANCE_TYPES = ["full", "tied", "diag", "spherical"]
