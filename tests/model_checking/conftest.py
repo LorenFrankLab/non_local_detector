@@ -11,6 +11,10 @@ intervals are exponential with mean 1 (uniform after the CDF transform).
 import numpy as np
 import pytest
 
+# numpy's allclose default: results computed with the mark features in another
+# order must differ by more.
+FEATURE_ORDER_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
+
 
 @pytest.fixture
 def homogeneous_poisson_spike_train():

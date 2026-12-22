@@ -17,9 +17,7 @@ from non_local_detector.likelihoods.common import (
     block_log_kde,
     log_kde,
 )
-
-# The floor LOG_EPS is reproduced to 8.1e-11 relative.
-LOG_EPS_RTOL = 1e-7
+from tests.likelihoods.conftest import LOG_EPS_RTOL
 
 
 def test_log_kde_empty_samples_floors_to_log_eps():

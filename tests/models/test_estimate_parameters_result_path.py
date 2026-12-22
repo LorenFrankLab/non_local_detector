@@ -41,6 +41,7 @@ from tests.models._detector_reference import (
     SORTED_ENCODING_SPIKES,
     environment,
 )
+from tests.models.test_checkpointed_em import EVIDENCE_ATOL_PER_ROW
 from tests.models.test_detector_end_to_end_oracle import (
     IN_FIRST_ENVIRONMENT,
     _clusterless_kde,
@@ -57,10 +58,6 @@ pytestmark = em_stops_at_max_iter
 TIME_EDGES = time_edges_from_centers(POSITION_TIME)
 N_TIME = POSITION_TIME.size
 CHUNK_SIZE = 64
-# Derived from the row count: each row's float32 increment to the marginal
-# log likelihood is accurate to about 1e-7 of its size, so the evidence
-# bound grows with the rows (as in test_checkpointed_em).
-EVIDENCE_ATOL_PER_ROW = 1e-6
 # Float32 posteriors from two computation paths: entries differ by up to ~2e-6
 # relative (above FLOAT32_RELATIVE), and the median entry is near or below
 # FLOAT32_ROUNDING's atol, so the original absolute bound is kept.

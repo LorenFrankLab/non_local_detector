@@ -57,6 +57,7 @@ from tests.conftest import (
     approx,
     precision_mode,
 )
+from tests.model_checking.conftest import FEATURE_ORDER_TOLERANCE
 
 # A float64 chi-squared statistic over a few hundred cells (150 to 630).
 CHI_SQUARED_FLOAT64 = {"rtol": 1e-13, "atol": 1e-12}
@@ -79,8 +80,6 @@ MODEL_SIGNIFICANCE_LEVEL = 1e-3
 SIGNIFICANCE_LEVEL = 0.01
 # p-value below which a misspecified model or nonuniform sample must be rejected.
 REJECTION_P_VALUE = 1e-6
-# numpy's allclose default: transforms in another feature order must differ by more.
-FEATURE_ORDER_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
 # How far a mark reference must move a background-dominated score.
 BACKGROUND_EFFECT_MIN = 0.1
 # Coordinates near 1e8 are rounded to 1.5e-8 before any arithmetic, which moves

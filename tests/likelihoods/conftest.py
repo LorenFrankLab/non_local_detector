@@ -36,6 +36,10 @@ from tests.likelihoods._sorted_spikes_helpers import make_2d_env
 
 ALGORITHMS = sorted(_SORTED_SPIKES_ALGORITHMS) + sorted(_CLUSTERLESS_ALGORITHMS)
 
+# A float32 floor against LOG_EPS: the floor is LOG_EPS rounded to float32,
+# 8.1e-11 relative.
+LOG_EPS_RTOL = 1e-7
+
 
 class _PatchedKernels:
     """The patch, if any, that the JAX caches may hold kernels traced under.

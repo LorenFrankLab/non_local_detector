@@ -7,6 +7,7 @@ from scipy.stats import kstest, norm
 
 from non_local_detector.model_checking.clusterless import interval_rescaling_transform
 from tests.conftest import FLOAT64_ROUNDING
+from tests.model_checking.conftest import FEATURE_ORDER_TOLERANCE
 
 # The transform against its direct formula through exp and log: identical on
 # CPU here, but libm differs between CPUs.
@@ -21,8 +22,6 @@ REJECTION_P_VALUE = 1e-100
 CALIBRATION_CORRELATION_MAX = 0.04
 # Correlation left by a model that omits rho = 0.85: the effect it must show.
 MISSPECIFICATION_EFFECT_MIN = 0.7
-# numpy's allclose default: CDFs in another feature order must differ by more.
-FEATURE_ORDER_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
 # The reference integrates the mixture density numerically with quad.
 QUADRATURE_ATOL = 1e-7
 
