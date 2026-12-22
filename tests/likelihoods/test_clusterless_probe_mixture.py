@@ -1404,76 +1404,6 @@ def test_spike_batch_pivots_are_each_electrodes_median_mark():
     np.testing.assert_array_equal(np.asarray(given.pivot), np.asarray(spikes.pivot))
 
 
-@pytest.mark.parametrize("n_spikes", [300, 9000])
-def test_device_cell_counts_match_the_host_counts(n_spikes):
-    """The device E-step's float64 position-cell counts and component masses,
-    added block by block, are the host's sums up to float64 rounding: spikes
-    outside the support and zero-share sides add nothing, and neither do the
-    padded E-step rows, whose responsibilities are not zero. 300 spikes make
-    one short block; 9000 make three 4096-spike blocks, padded to four."""
-    import jax
-
-    from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _add_block_counts,
-        _count_layout,
-        _ElectrodeEvents,
-        _soft_counts_and_mass,
-    )
-    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
-
-    rng = np.random.default_rng(17)
-    n_samples, n_cells, n_comp = 2000, 37, 5
-    sample_cells = rng.integers(n_cells, size=n_samples)
-    left = np.sort(rng.integers(-1, n_samples - 1, size=n_spikes))
-    right = np.where(left >= 0, left + 1, -1)
-    right[rng.uniform(size=n_spikes) < 0.05] = -1  # right sample outside the support
-    left_share = rng.uniform(0.0, 1.0, n_spikes)
-    left_share[rng.uniform(size=n_spikes) < 0.1] = 0.0
-    right_share = rng.uniform(0.0, 1.0, n_spikes)
-    resp_l = (rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.9).astype(np.float32)
-    resp_r = (rng.dirichlet(np.ones(n_comp), size=n_spikes) * 0.9).astype(np.float32)
-    events = _ElectrodeEvents(
-        left=left,
-        right=right,
-        left_share=left_share,
-        right_share=right_share,
-        total_weight=left_share + right_share,
-    )
-    block = min(4096, n_spikes)
-    n_blocks = 4 if n_spikes > 4096 else 1
-
-    def padded(resp):
-        return jnp.asarray(
-            np.pad(
-                resp, ((0, n_blocks * block - n_spikes), (0, 0)), constant_values=0.5
-            ).reshape(n_blocks, block, n_comp)
-        )
-
-    with _float64_context():
-        layout = _count_layout(events, sample_cells, n_cells, n_blocks, block)
-        # The scatter is told its rows are distinct: each block's must be.
-        for rows in np.asarray(layout.run_cell):
-            assert np.unique(rows).size == rows.size
-        sums = (
-            jnp.zeros((n_cells + 2 * block, n_comp), jnp.float64),
-            jnp.zeros(n_comp, jnp.float64),
-        )
-        add = jax.jit(_add_block_counts)
-        blocks_l, blocks_r = padded(resp_l), padded(resp_r)
-        for index in range(n_blocks):
-            sums = add(sums, blocks_l[index], blocks_r[index], layout, index)
-        counts, mass = np.asarray(sums[0][:n_cells]), np.asarray(sums[1])
-    assert counts.dtype == np.float64
-    expected, expected_mass = _soft_counts_and_mass(
-        events, (resp_l, resp_r), sample_cells, n_cells
-    )
-    np.testing.assert_allclose(counts, expected, rtol=1e-12, atol=1e-12)
-    np.testing.assert_array_equal(
-        expected_mass, left_share @ resp_l + right_share @ resp_r
-    )
-    np.testing.assert_allclose(mass, expected_mass, rtol=1e-12)
-
-
 def test_cell_count_matrix_joins_device_counts_on_the_device():
     """Every electrode's position-cell counts, without its padding components,
     joined one row per rate map: device counts give the host counts' float64
@@ -3329,7 +3259,8 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
     twice the blocks (empty, skipped), every electrode's are the unpadded
     batch's bitwise, scored by its own mixture. Blocks of 128 rows give the
     unpadded batch 18 blocks, so both batches score chunks of 16 blocks (a
-    GPU rounds a chunk of fewer differently)."""
+    GPU rounds a chunk of fewer differently). The count scatter is told its
+    rows are distinct, and each block's are, padding rows included."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     patch_and_retrace(cpm, "_E_STEP_BLOCK", 128)
@@ -3345,6 +3276,8 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
         output = _batch_statistics(
             spikes, count_layout, parameters, log_rates, mixtures
         )
+        for rows in np.asarray(count_layout.run_cell):
+            assert np.unique(rows).size == rows.size
         return spikes, layout, output
 
     spikes, layout, own = statistics()

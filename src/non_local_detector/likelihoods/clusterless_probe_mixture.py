@@ -207,7 +207,7 @@ _POSITION_FREE_BLOCK = 8192
 _CELL_ARRAY_BYTES = 128 * 2**20
 # Most position cells for which _position_free_statistics_device sums with
 # one-hot products, whose work grows with the cells; with more it sums each
-# block's sorted cell runs (_add_block_counts), whose work does not. On an
+# block's sorted cell runs (_block_counts), whose work does not. On an
 # A100, 65,536 spikes of a 32-channel, 32-component mixture took 17, 34, 52,
 # 103 and 363 ms by one-hot products at 256, 4,096, 6,144, 16,384 and 65,536
 # cells, and 34, 38, 35, 40 and 48 ms by cell runs.
@@ -3898,49 +3898,6 @@ def _blocks_padded_to(spikes: _SpikeBatch, n_blocks: int) -> _SpikeBatch:
     )
 
 
-def _add_block_counts(
-    sums: tuple[jax.Array, jax.Array],
-    resp_left: jax.Array,
-    resp_right: jax.Array,
-    layout: _CountLayout,
-    index: jax.Array,
-) -> tuple[jax.Array, jax.Array]:
-    """Add one block of the position-free statistics to the float64 counts and masses.
-
-    The sums of ``_soft_counts_and_mass``, in float64 as on the host. Within the block each
-    cell's entries are summed by a segmented scan over the layout's runs,
-    and blocks are added in order, instead of atomically, so the result
-    does not vary from run to run.
-
-    Parameters
-    ----------
-    sums : tuple of jax.Array
-        ``(cell_counts, mass)`` so far: float64 counts, shape
-        (n_cells + 2 block, n_components), the rows past ``n_cells`` spares,
-        and masses, shape (n_components,).
-    resp_left, resp_right : jax.Array, shape (block, n_components)
-        float64 responsibilities of the block's rows, padded rows included.
-    layout : _CountLayout
-        The electrode's count layout.
-    index : jax.Array, shape ()
-        The block.
-
-    Returns
-    -------
-    sums : tuple of jax.Array
-        ``(cell_counts, mass)`` with the block added.
-    """
-    counts, mass = sums
-    run_sums, mass_left, mass_right = _block_counts(
-        resp_left, resp_right, layout, index
-    )
-    # Each real cell ends one run; the other entries write to spare rows of
-    # their own: on a GPU a scatter that repeats a row is far slower.
-    cells = layout.run_cell[index]
-    counts = counts.at[cells].set(counts[cells] + run_sums, unique_indices=True)
-    return counts, mass + mass_left + mass_right
-
-
 def _block_counts(
     resp_left: jax.Array, resp_right: jax.Array, layout: _CountLayout, index: jax.Array
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -6484,7 +6441,9 @@ def _position_free_run_block(
     Parameters
     ----------
     sums : tuple of jax.Array
-        ``(cell_counts, mass)`` so far, as ``_add_block_counts`` takes them.
+        ``(cell_counts, mass)`` so far: float64 counts, shape
+        (n_cells + 2 block, n_components), the rows past ``n_cells`` spares,
+        and masses, shape (n_components,).
     layout : _CountLayout
         The block's count layout: one block.
     marks : jax.Array, shape (block, n_channels)
@@ -6515,9 +6474,18 @@ def _position_free_run_block(
         tail_df=tail_df,
     )
     # A spike's responsibilities are the same at both bracketing samples.
-    return _add_block_counts(
-        sums, responsibilities, responsibilities, layout, jnp.asarray(0)
+    run_sums, mass_left, mass_right = _block_counts(
+        responsibilities, responsibilities, layout, jnp.asarray(0)
     )
+    # Within the block each cell's entries are summed by a segmented scan
+    # over the layout's runs, and blocks are added in order, instead of
+    # atomically, so the result does not vary from run to run. Each real
+    # cell ends one run; the other entries write to spare rows of their own:
+    # on a GPU a scatter that repeats a row is far slower.
+    counts, mass = sums
+    cells = layout.run_cell[0]
+    counts = counts.at[cells].set(counts[cells] + run_sums, unique_indices=True)
+    return counts, mass + mass_left + mass_right
 
 
 def _position_free_statistics_by_runs(
