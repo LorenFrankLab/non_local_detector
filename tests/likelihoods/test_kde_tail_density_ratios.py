@@ -39,7 +39,6 @@ from tests.conftest import (
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
     precision_mode,
-    scaled,
 )
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
@@ -47,6 +46,11 @@ from tests.likelihoods.conftest import (
     realistic_log_background,
     training_mark_references,
 )
+
+# The log kernel and log occupancy, both near -201 in float32, cancel to the
+# log intensity: two roundings of that magnitude, each up to half an ulp
+# (7.6e-6). 3.4e-6 measured.
+CANCELLED_LOG_INTENSITY_FLOAT32 = {"rtol": 1e-5, "atol": 2e-5}
 
 
 def fit_clusterless_kde(
@@ -218,11 +222,7 @@ def test_tiled_tail_ratio_is_correct_with_zero_weight_prefix(use_streaming):
     )[0, 0]
     log_intensity = -0.02 - 0.5 * np.log(2 * np.pi)
     expected = np.logaddexp(log_intensity, float(log_background[0]))
-    # The log kernel and log occupancy, both near -201 in float32, cancel to
-    # the log intensity: two roundings of that magnitude.
-    np.testing.assert_allclose(
-        actual, expected, **scaled(2, np.float32, 200.0 + 0.5 * np.log(2 * np.pi))
-    )
+    np.testing.assert_allclose(actual, expected, **CANCELLED_LOG_INTENSITY_FLOAT32)
 
 
 def test_sorted_public_local_path_preserves_nan_position_diagnostic():
