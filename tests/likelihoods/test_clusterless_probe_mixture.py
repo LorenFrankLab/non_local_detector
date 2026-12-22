@@ -1200,7 +1200,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             parameters, rates, columns
         )
         # The device-statistics batch: the count layout's float64 marks, in
-        # blocks up to a multiple of 16.
+        # blocks up to a power of two.
         _, statistics_spikes, count_layout = _device_statistics_batch(
             electrodes,
             events,
@@ -1227,7 +1227,9 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         statistics = statistics_of(statistics_spikes)
         # Scoring the float32 roundings of the float64 marks is scoring a
         # float32 upload of them.
-        float32_spikes, _ = _spike_batch(electrodes, n_ch, total_blocks=16)
+        float32_spikes, _ = _spike_batch(
+            electrodes, n_ch, total_blocks=statistics_spikes.marks.shape[0]
+        )
         assert float32_spikes.marks.dtype == jnp.float32
         for got, expected in zip(
             statistics, statistics_of(float32_spikes), strict=True
@@ -3223,11 +3225,18 @@ def test_batched_e_step_sums_match_a_two_pass_reference_per_electrode(
 
 
 @pytest.mark.parametrize("supports", ["full", "local"])
-def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(supports):
+def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
+    supports, patch_and_retrace
+):
     """A batch's statistics and log likelihoods do not depend on its padding:
     padded to two more electrodes (without spikes, scored by nobody) and
     twice the blocks (empty, skipped), every electrode's are the unpadded
-    batch's bitwise, scored by its own mixture."""
+    batch's bitwise, scored by its own mixture. Blocks of 128 rows give the
+    unpadded batch 18 blocks, so both batches score chunks of 16 blocks (a
+    GPU rounds a chunk of fewer differently)."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    patch_and_retrace(cpm, "_E_STEP_BLOCK", 128)
     rng = np.random.default_rng(9)
     n_ch, n_comp, n_cells = 6, 3, 7
     electrodes, mixtures = [], []
@@ -3258,14 +3267,15 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(supports):
         return spikes, layout, output
 
     spikes, layout, own = statistics()
-    padded_spikes, _, padded = statistics(n_electrodes=5, n_blocks=32)
-    assert spikes.marks.shape[0] == 16
-    assert padded_spikes.marks.shape[0] == 32
+    padded_spikes, _, padded = statistics(n_electrodes=5, n_blocks=64)
+    assert layout.n_blocks == (3, 6, 9)
+    assert spikes.marks.shape[0] == 32
+    assert padded_spikes.marks.shape[0] == 64
     assert int(spikes.n_filled) == int(padded_spikes.n_filled) == sum(layout.n_blocks)
     assert padded_spikes.pivot.shape[0] == 5
     assert own[1] == padded[1] == 0
-    np.testing.assert_allclose(padded[0][:16], own[0], **EXACT)
-    np.testing.assert_array_equal(padded[0][16:], 0.0)
+    np.testing.assert_allclose(padded[0][:32], own[0], **EXACT)
+    np.testing.assert_array_equal(padded[0][32:], 0.0)
     for got, expected in zip(padded[2:], own[2:], strict=True):
         np.testing.assert_allclose(got[:3], expected, **EXACT)
     # Padding electrodes get nothing.
@@ -4955,6 +4965,44 @@ def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
     } == {((32, 32, 8), (2, 8))}
 
 
+@pytest.mark.parametrize(
+    ("n_blocks", "n_total"), [(1, 1), (3, 4), (9, 16), (16, 16), (17, 32)]
+)
+def test_device_statistics_batch_pads_few_blocks_to_a_power_of_two(n_blocks, n_total):
+    """A batch of fewer than 16 filled blocks (``_E_STEP_CHUNK``) holds the
+    next power of two of them, not 16: the E-step scores a chunk of up to
+    16 blocks at once, so one filled block in 16 would take 16 blocks'
+    workspace. Larger batches take 16 times a quarter-octave count. Every
+    chunk the E-step takes (a power of two up to 16) divides both."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    rng = np.random.default_rng(0)
+    block, n_channels, n_cells = 8, 3, 5
+    n_spikes = n_blocks * block
+    left = rng.integers(n_cells, size=n_spikes)
+    share = rng.uniform(0.2, 1.0, n_spikes)
+    _, spikes, count_layout = cpm._device_statistics_batch(
+        [
+            (
+                rng.normal(size=(n_spikes, n_channels)),
+                left,
+                left,
+                share,
+                1.0 - share,
+                np.zeros(n_spikes),
+            )
+        ],
+        [cpm._ElectrodeEvents(left, left, share, 1.0 - share, np.zeros(0))],
+        np.arange(n_cells),
+        n_cells,
+        n_channels,
+        (1, n_blocks, block),
+    )
+    assert spikes.marks.shape == (n_total, block, n_channels)
+    assert count_layout.marks.shape == (n_total, block, n_channels)
+    assert int(spikes.n_filled) == n_blocks
+
+
 def test_default_device_is_accelerator_follows_jax_default_device():
     """The probe mixture's route follows ``jax.default_device``: the CPU
     under the CPU device, wherever the test runs, and an accelerator under
@@ -5011,7 +5059,7 @@ def test_device_statistics_runs_share_the_block_rows_of_their_largest_electrode(
     assert {layout.block for layout in layouts} == {1024}
     assert {
         spikes.marks.shape for run in runs for spikes, _ in run._training_batches
-    } == {(16, 1024, 8)}
+    } == {(2, 1024, 8)}
     assert cpm._batch_e_step_statistics._cache_size() == 1
 
 

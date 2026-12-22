@@ -3851,10 +3851,12 @@ def _device_statistics_batch(
     The electrodes' blocks follow one another. The batch takes ``shape``,
     so batches of one shape share a compiled call: electrodes without
     spikes up to its electrodes, blocks of its rows, and empty blocks past
-    its blocks up to 16 times a quarter-octave count, which every chunk of
-    up to 16 blocks (``_E_STEP_CHUNK``) divides. The E-step scores the
-    float32 roundings of the count layout's float64 marks: the batch holds
-    no float32 copy.
+    its blocks up to the next power of two below 16 blocks
+    (``_E_STEP_CHUNK``) and to 16 times a quarter-octave count from there,
+    which every chunk of up to 16 blocks divides; the E-step scores a whole
+    chunk, so one block padded to 16 would take 16 blocks' workspace. The
+    E-step scores the float32 roundings of the count layout's float64
+    marks: the batch holds no float32 copy.
 
     Parameters
     ----------
@@ -3885,7 +3887,11 @@ def _device_statistics_batch(
     """
     n_electrodes, n_blocks, block = shape
     layout = _batch_layout([len(values[0]) for values in electrodes], block)
-    total = _E_STEP_CHUNK * padded_tile_count(-(-n_blocks // _E_STEP_CHUNK))
+    total = (
+        padded_repair_count(n_blocks)
+        if n_blocks < _E_STEP_CHUNK
+        else _E_STEP_CHUNK * padded_tile_count(-(-n_blocks // _E_STEP_CHUNK))
+    )
     padding = [None] * (n_electrodes - len(electrodes))
     rows = partial(
         _batch_rows, first_block=layout.first_block, block=block, n_blocks=total
