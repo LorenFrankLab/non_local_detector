@@ -27,7 +27,12 @@ from non_local_detector.transition_operators import (
     LazyDenseTransition,
     build_transition_operator,
 )
-from tests.conftest import FLOAT32_RELATIVE, FLOAT64_ROUNDING, scaled, set_place_grid
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_ROUNDING,
+    set_place_grid,
+    uniform_density_scaling,
+)
 from tests.models._detector_reference import (
     balanced_kernel,
     joint_transition,
@@ -89,17 +94,18 @@ def bin_widths(environment):
 
 
 def assert_uniform_density_is_stationary(transition, volumes):
-    """Rows sum to one and ``volumes @ transition == volumes`` to rounding."""
+    """Rows sum to one and ``volumes @ transition == volumes`` to the scaling's
+    stopping tolerance."""
     interior = volumes > 0
     np.testing.assert_allclose(
-        transition[interior].sum(axis=1), 1.0, **FLOAT64_ROUNDING
+        transition[interior].sum(axis=1), 1.0, **uniform_density_scaling()
     )
     np.testing.assert_array_equal(transition[~interior], 0.0)
     np.testing.assert_array_equal(transition[:, ~interior], 0.0)
     np.testing.assert_allclose(
         volumes @ transition / volumes.max(),
         volumes / volumes.max(),
-        **FLOAT64_ROUNDING,
+        **uniform_density_scaling(),
     )
 
 
@@ -109,10 +115,13 @@ def test_uniform_stays_uniform_on_a_line():
     n_bins = transition.shape[0]
 
     probability = np.full(n_bins, 1 / n_bins)
-    for _ in range(50):
+    n_steps = 50
+    for _ in range(n_steps):
         probability = probability @ transition
 
-    np.testing.assert_allclose(probability * n_bins, 1.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(
+        probability * n_bins, 1.0, **uniform_density_scaling(n_steps)
+    )
     assert_uniform_density_is_stationary(transition, np.ones(n_bins))
 
 
@@ -127,11 +136,10 @@ def test_uniform_stays_uniform_in_a_field_with_a_hole():
     for _ in range(n_steps):
         probability = probability @ transition
 
-    # Each step sums one term per bin.
     np.testing.assert_allclose(
         probability[interior] * interior.sum(),
         1.0,
-        **scaled(n_steps * len(transition), np.float64, 1.0),
+        **uniform_density_scaling(n_steps),
     )
     assert_uniform_density_is_stationary(transition, interior.astype(float))
 
@@ -145,11 +153,14 @@ def test_uniform_density_stays_uniform_on_a_track_graph_with_unequal_bins():
     transition = RandomWalk().make_state_transition([env])
 
     probability = widths / widths.sum()
-    for _ in range(50):
+    n_steps = 50
+    for _ in range(n_steps):
         probability = probability @ transition
 
     np.testing.assert_allclose(
-        probability / (widths / widths.sum()), 1.0, **FLOAT64_ROUNDING
+        probability / (widths / widths.sum()),
+        1.0,
+        **uniform_density_scaling(n_steps),
     )
     assert_uniform_density_is_stationary(transition, widths)
 
@@ -245,7 +256,7 @@ def test_disconnected_tracks_keep_their_mass():
 
     for region, other in ((edge == 0, edge == 1), (edge == 1, edge == 0)):
         np.testing.assert_allclose(
-            transition[region].sum(axis=1), 1.0, **FLOAT64_ROUNDING
+            transition[region].sum(axis=1), 1.0, **uniform_density_scaling()
         )
         np.testing.assert_array_equal(transition[np.ix_(region, other)], 0.0)
     assert_uniform_density_is_stationary(transition, bin_widths(env))

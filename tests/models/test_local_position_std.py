@@ -34,7 +34,11 @@ from non_local_detector.models._state_space import (
     state_layout,
 )
 from non_local_detector.transition_operators import DEFAULT_MAX_DENSE_BYTES
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    uniform_density_scaling,
+)
 from tests.models._helpers import make_two_arm_track
 
 DETECTOR_CLASSES = [NonLocalSortedSpikesDetector, NonLocalClusterlessDetector]
@@ -321,7 +325,7 @@ class TestMultiBinLocalContinuousTransitions:
                         row_sums,
                         1.0,
                         err_msg=f"Block ({from_state},{to_state}) not stochastic",
-                        **FLOAT64_ROUNDING,
+                        **uniform_density_scaling(),
                     )
 
 
@@ -451,7 +455,7 @@ class TestMultiBinLocalRequiresUniformEntry:
         block = detector.continuous_state_transitions_[
             np.ix_(detector.state_ind_ == 0, detector.state_ind_ == 2)
         ]
-        np.testing.assert_allclose(block.sum(axis=1), 1.0, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(block.sum(axis=1), 1.0, **uniform_density_scaling())
 
     def test_non_uniform_initial_conditions_of_multibin_local_raise(self):
         initial_conditions_types = list(

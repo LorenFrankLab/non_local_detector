@@ -24,7 +24,11 @@ from non_local_detector.continuous_state_transitions import RandomWalk
 from non_local_detector.environment import Environment
 from non_local_detector.models import SortedSpikesDecoder
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    uniform_density_scaling,
+)
 
 PLACE_BIN_SIZE = 2.0
 # Median decoding error on the simulated tracks: a scientific accuracy threshold.
@@ -225,7 +229,7 @@ def test_random_walk_is_independent_of_edge_id_labels(
 
     interior = environment.is_track_interior_
     np.testing.assert_allclose(
-        transition[interior].sum(axis=1), 1.0, **FLOAT64_ROUNDING
+        transition[interior].sum(axis=1), 1.0, **uniform_density_scaling()
     )
     np.testing.assert_allclose(transition, reference, **FLOAT64_ROUNDING)
 

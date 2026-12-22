@@ -27,6 +27,9 @@ import pytest
 import xarray as xr
 from numpy.typing import DTypeLike
 
+from non_local_detector.continuous_state_transitions import (
+    _UNIFORM_DENSITY_TOLERANCE,
+)
 from non_local_detector.environment import Environment, PlaceGrid
 
 # Persistent JAX compilation cache. Many tests clear JAX's caches or rebuild
@@ -343,6 +346,30 @@ def conditioned(
     if scale is None:
         return {"rtol": error, "atol": 0.0}
     return {"rtol": 0.0, "atol": error * scale}
+
+
+def uniform_density_scaling(n_steps: int = 1) -> dict[str, float]:
+    """The bound on a ``RandomWalk``'s row sums, set by its scaling's stopping rule.
+
+    The scaling that keeps a uniform density uniform stops once every row sums
+    to one within ``_UNIFORM_DENSITY_TOLERANCE`` (1e-12), so a row sum, or the
+    stationarity ``volumes @ transition == volumes`` it implies, is off by up to
+    that tolerance, not by float64 rounding. Re-summing a row in another order
+    adds ``n_bins * eps`` (under 2e-13 for the fixtures' few hundred bins), so
+    the bound is twice the tolerance. Each step of a density propagated
+    through the matrix adds one row-sum error.
+
+    Parameters
+    ----------
+    n_steps : int, optional
+        Times the density is multiplied by the matrix; 1 for a row sum.
+
+    Returns
+    -------
+    dict of str to float
+        ``rtol`` 0 and ``atol`` ``2 * n_steps * _UNIFORM_DENSITY_TOLERANCE``.
+    """
+    return {"rtol": 0.0, "atol": 2 * n_steps * _UNIFORM_DENSITY_TOLERANCE}
 
 
 # ==============================================================================

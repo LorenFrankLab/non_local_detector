@@ -25,6 +25,7 @@ from tests.conftest import (
     FLOAT64_ROUNDING,
     assert_stochastic_matrix,
     set_place_grid,
+    uniform_density_scaling,
 )
 
 # Sampling error of a variance estimated from 10,000 random-walk steps.
@@ -45,8 +46,8 @@ def test_random_walk_row_stochastic_and_spread_var(simple_1d_environment):
     ).make_state_transition(envs)
 
     assert rw_tight.shape == (env.place_bin_centers_.shape[0],) * 2
-    assert_stochastic_matrix(rw_tight, **FLOAT64_ROUNDING)
-    assert_stochastic_matrix(rw_wide, **FLOAT64_ROUNDING)
+    assert_stochastic_matrix(rw_tight, **uniform_density_scaling())
+    assert_stochastic_matrix(rw_wide, **uniform_density_scaling())
 
     # Off-diagonal mass increases with larger variance
     offdiag_tight = (1.0 - np.diag(rw_tight)).mean()
@@ -1056,7 +1057,9 @@ def test_random_walk_crosses_junction_by_track_distance():
     ).make_state_transition((straight,))
 
     assert trans.shape == (11, 11)
-    np.testing.assert_allclose(trans[is_interior].sum(axis=1), 1.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(
+        trans[is_interior].sum(axis=1), 1.0, **uniform_density_scaling()
+    )
     np.testing.assert_array_equal(trans[5], 0.0)
     np.testing.assert_array_equal(trans[:, 5], 0.0)
     np.testing.assert_allclose(
