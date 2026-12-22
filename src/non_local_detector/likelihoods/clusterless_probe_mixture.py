@@ -4172,20 +4172,22 @@ def _batch_e_step_statistics(
             on_support = mask[electrode][None]
             dev = (marks[:, support[electrode]] - centre[electrode][None]) * on_support
             shape = (splits, block // splits, n_components, c_loc)
+            weighted = gamma[:, :, None] * dev
             # One float64 product per chunk of spikes and component, summed
             # after: a GPU runs the chunks' products in parallel. And the
-            # weighted deviations, for the new means' offsets.
+            # weighted deviations' sums, for the new means' offsets, from
+            # the same weighted deviations.
             scatter = (
                 jnp.sum(
                     jnp.einsum(
                         "sbkc,sbkd->skcd",
-                        (gamma[:, :, None] * dev).reshape(shape),
+                        weighted.reshape(shape),
                         dev.reshape(shape),
                         precision=highest,
                     ),
                     axis=0,
                 ),
-                jnp.einsum("bk,bkc->kc", gamma, dev, precision=highest),
+                jnp.sum(weighted, axis=0),
             )
         return (log_likelihood, n_unscorable), (
             _block_counts(resp_left, resp_right, layout, index),

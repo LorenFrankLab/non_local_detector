@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import warnings
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -3332,8 +3333,9 @@ def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retra
     """A chunk of the batched E-step scores at most as many blocks as fit in
     ``_E_STEP_CHUNK_ELEMENTS`` of workspace: 16 blocks of 128 rows of these
     small electrodes fit in the default budget, and with a budget smaller
-    than one block's workspace each chunk is one block. Either way every
-    block is scored, so the sums agree to float64 rounding."""
+    than one block's workspace each chunk is one block. (Chunks of other
+    sizes compile to other float32 roundings, so their sums are not compared
+    here.)"""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     rng = np.random.default_rng(9)
@@ -3365,12 +3367,99 @@ def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retra
         batch = _statistics_batch(electrodes, mixtures, n_components=4, n_cells=n_cells)
         return _batch_statistics(*batch[:4], mixtures)
 
-    default = statistics()
+    statistics()
     patch_and_retrace(cpm, "_E_STEP_CHUNK_ELEMENTS", 1)
-    one_block = statistics()
+    statistics()
     assert chunks == [16, 1]
-    for got, expected in zip(one_block[2:], default[2:], strict=True):
-        np.testing.assert_allclose(got, expected, **tolerance(True))
+
+
+@pytest.mark.skipif(
+    not any(d.platform != "cpu" for d in jax.devices()), reason="needs an accelerator"
+)
+@pytest.mark.parametrize(
+    ("n_blocks", "n_channels", "n_components", "local_width", "full", "chunk"),
+    [
+        pytest.param(16, 32, 64, 16, False, 8, id="32 channels, 16-channel supports"),
+        pytest.param(16, 384, 64, 16, False, 8, id="384 channels, 16-channel supports"),
+        pytest.param(16, 384, 64, 8, False, 16, id="384 channels, 8-channel supports"),
+        pytest.param(16, 384, 16, 4, False, 16, id="384 channels, 16 components"),
+        pytest.param(16, 32, 64, 32, True, 16, id="32-channel shanks (RS58, gio053)"),
+        pytest.param(16, 8, 64, 8, True, 16, id="8 channels (hc3)"),
+        pytest.param(1, 384, 64, 384, True, 1, id="384 channels, full support"),
+    ],
+)
+def test_batched_e_step_compiled_workspace_is_within_its_budget(
+    n_blocks, n_channels, n_components, local_width, full, chunk, patch_and_retrace
+):
+    """On an accelerator, where the E-step computes the M-step's sums, the
+    compiled call's temporary memory for a batch of 4,096-spike blocks is
+    within ``_E_STEP_CHUNK_ELEMENTS`` float64 elements where a chunk is more
+    than one block. One block's workspace is its own, which the budget does
+    not bound: a chunk is at least one block. (XLA:CPU, which runs this call
+    only in tests, compiles some of these chunks to more than the budget.)"""
+    import jax
+    from jax import ShapeDtypeStruct as Shape
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    chunk_loop = cpm._filled_chunk_loop
+    chunks = []
+
+    def recorded(compute, add, n_blocks, n_filled, accumulated, chunk):
+        chunks.append(chunk)
+        return chunk_loop(compute, add, n_blocks, n_filled, accumulated, chunk)
+
+    patch_and_retrace(cpm, "_filled_chunk_loop", recorded)
+    block, n_cells = 4096, 20
+    f4, f8, i4 = jnp.float32, jnp.float64, jnp.int32
+    rows, components = (n_blocks, block), (1, n_components)
+    spikes = cpm._SpikeBatch(
+        marks=Shape((*rows, n_channels), f8),
+        cells_left=Shape(rows, i4),
+        cells_right=Shape(rows, i4),
+        left_share=Shape(rows, f4),
+        right_share=Shape(rows, f4),
+        log_background=Shape(rows, f4),
+        block_electrode=Shape((n_blocks,), i4),
+        pivot=Shape((1, n_channels), f4),
+        n_filled=Shape((), i4),
+    )
+    parameters = cpm._BatchParameters(
+        means=Shape((*components, local_width), f8),
+        basis=Shape((*components, local_width, local_width), f8),
+        basis_variances=Shape((*components, local_width), f8),
+        support_indices=Shape((*components, local_width), i4),
+        support_mask=Shape((*components, local_width), jnp.bool_),
+        noise_variance=Shape((1, n_channels), f8),
+        background_mean=Shape((1, n_channels), f8),
+        log_det_whitener=Shape((1,), f8),
+        is_component=Shape(components, jnp.bool_),
+        is_channel=Shape((1, n_channels), jnp.bool_),
+    )
+    layout = cpm._CountLayout(
+        order=Shape((n_blocks, 2 * block), i4),
+        weight=Shape((n_blocks, 2 * block), f8),
+        run_start=Shape((n_blocks, 2 * block), jnp.bool_),
+        run_cell=Shape((n_blocks, 2 * block), i4),
+        share_left=Shape(rows, f8),
+        share_right=Shape(rows, f8),
+        marks=Shape((*rows, n_channels), f8),
+    )
+    with _float64_context():
+        compiled = cpm._batch_e_step_statistics.lower(
+            spikes,
+            parameters,
+            Shape((1, n_cells, n_components), f4),
+            layout,
+            all_full_support=full,
+            full_rank=full,
+            tail_df=None,
+        ).compile()
+    assert chunks == [chunk]
+    if chunk > 1:
+        workspace = compiled.memory_analysis().temp_size_in_bytes
+        assert workspace <= 8 * cpm._E_STEP_CHUNK_ELEMENTS
 
 
 def test_wide_full_support_scatter_takes_two_passes(patch_and_retrace):
