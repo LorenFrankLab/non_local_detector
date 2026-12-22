@@ -45,7 +45,12 @@ from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_rate,
 )
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, approx
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+)
 
 # The GPI and occupancy GMMs are separate fits to the same positions, so their
 # ratio recovers the mean rate only approximately.
@@ -377,7 +382,7 @@ class TestGroundProcessRange:
         rate = EPS
         gpi_logp = _log_gaussian([5.0], [5.0], gpi_var)[0]
         occ_logp = _log_gaussian([5.0], [occ_mean], 1.0)[0]
-        assert occ_logp == pytest.approx(-85.0, abs=1e-6)
+        assert occ_logp == approx(-85.0, FLOAT64_ROUNDING)
         diff = gpi_logp - occ_logp
         with np.errstate(over="ignore"):  # the overflow is the point of this check
             assert np.isinf(np.exp(np.float32(diff))), "separate exp must overflow"

@@ -40,6 +40,9 @@ POSITION_TIME = np.arange(200) * DT
 POSITION = 6.0 + 5.5 * np.sin(np.pi * POSITION_TIME)
 TIME_EDGES = 1.0 + DT * np.arange(9)
 POSITION_STD = 2.0  # KDE bandwidth of position, cm
+# The balancing reference stops once its rows sum to the volumes to about
+# float64 rounding.
+BALANCED_ROW_SUM_STOP = {"rtol": 1e-14, "atol": 0.0}
 WAVEFORM_STD = 8.0  # KDE bandwidth of each waveform feature
 LOCAL_POSITION_STD = 2.0
 NO_SPIKE_RATE = 1.0  # Hz: high enough for No-Spike to hold mass in silent bins
@@ -600,7 +603,7 @@ def balanced_kernel(kernel: np.ndarray, volumes: np.ndarray) -> np.ndarray:
         column_scale = volumes / (kernel.T @ row_scale)
         # Columns now sum to ``volumes`` exactly; stop when the rows do too.
         row_sums = row_scale * (kernel @ column_scale)
-        if np.allclose(row_sums, volumes, rtol=1e-14, atol=0.0):
+        if np.allclose(row_sums, volumes, **BALANCED_ROW_SUM_STOP):
             break
     balanced = row_scale[:, None] * kernel * column_scale[None, :]
     return balanced / volumes[:, None]
