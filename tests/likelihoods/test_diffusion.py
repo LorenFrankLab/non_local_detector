@@ -31,7 +31,13 @@ from non_local_detector.likelihoods.diffusion import (
     heat_kernel_rank,
     to_density,
 )
-from tests.conftest import EXACT, FLOAT64_RELATIVE, FLOAT64_ROUNDING, scaled
+from tests.conftest import (
+    EXACT,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    assert_finite_allclose,
+    scaled,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     make_2d_env,
     make_linear_track_env,
@@ -1324,7 +1330,7 @@ def test_uniform_grids_keep_the_finite_difference_operator(make_env):
     Laplacian, and its heat kernel matches that Laplacian's to rounding."""
     env = make_env()
     graph, _, bin_sizes = environment_graph(env)
-    np.testing.assert_allclose(bin_sizes, bin_sizes.max(), **FLOAT64_ROUNDING)
+    assert_finite_allclose(bin_sizes, bin_sizes.max(), FLOAT64_ROUNDING)
     laplacian = build_laplacian(graph).toarray()
     expected = _laplacian_from_bin_centers(env)
 

@@ -30,6 +30,7 @@ from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     FLOAT64_ROUNDING,
+    assert_finite_allclose,
     precision_mode,
 )
 from tests.likelihoods.conftest import assert_same_gmm_fit, count_compilations
@@ -441,7 +442,7 @@ def test_tied_score_samples_matches_analytic_gaussian():
         axis=1,
     )
     expected = logsumexp(comp, axis=1)
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    assert_finite_allclose(actual, expected, FLOAT32_ROUNDING)
 
 
 def test_gmm_diag_variance_floor_warns(key):

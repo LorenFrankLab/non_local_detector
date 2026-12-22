@@ -8,7 +8,7 @@ encoding weights.
 import numpy as np
 import pytest
 
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, assert_finite_allclose
 from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -131,5 +131,4 @@ def test_encoding_weights_consistent_across_paths(n_features, tiling):
             **tiling,
         )
     )
-    assert np.all(np.isfinite(out))
-    np.testing.assert_allclose(out, ref, **WEIGHTED_PATH_TOLERANCE)
+    assert_finite_allclose(out, ref, WEIGHTED_PATH_TOLERANCE)

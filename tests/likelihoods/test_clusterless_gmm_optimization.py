@@ -19,7 +19,7 @@ from non_local_detector.likelihoods.clusterless_gmm import (
     mark_reference_scale,
     predict_clusterless_gmm_log_likelihood,
 )
-from tests.conftest import EXACT, FLOAT32_ROUNDING
+from tests.conftest import EXACT, FLOAT32_ROUNDING, assert_finite_allclose
 from tests.likelihoods.conftest import training_mark_references
 
 
@@ -714,10 +714,10 @@ def test_gmm_zero_weight_electrode_penalizes_decode_spikes():
         )
         # The log likelihoods are larger than the penalty: compare at their
         # magnitude, not their difference's.
-        assert_allclose(
+        assert_finite_allclose(
             ll_penalized,
             np.asarray(ll_absent, dtype=np.float64) + expected_penalty,
-            **FLOAT32_ROUNDING,
+            FLOAT32_ROUNDING,
             err_msg=f"{kind}: zero-rate electrode must penalize its decode spikes by LOG_EPS",
         )
 

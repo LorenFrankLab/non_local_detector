@@ -50,6 +50,7 @@ from tests.conftest import (
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
+    assert_finite_allclose,
     scaled,
     tolerance,
 )
@@ -2080,7 +2081,7 @@ def test_local_support_projection_densities_match_the_exact_gaussians():
         projected, woodbury = densities(jnp.float64)
     assert projected.dtype == np.float64
     np.testing.assert_allclose(woodbury, exact, **WOODBURY_DENSITY_FLOAT64)
-    np.testing.assert_allclose(projected, exact, **WOODBURY_DENSITY_FLOAT64)
+    assert_finite_allclose(projected, exact, WOODBURY_DENSITY_FLOAT64)
 
     projected, woodbury = densities(jnp.float32)
     woodbury_error = np.max(np.abs(woodbury - exact))

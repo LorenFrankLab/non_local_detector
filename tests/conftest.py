@@ -254,6 +254,32 @@ def tolerance(
     return FLOAT64_ROUNDING if is_float64 else float32
 
 
+def assert_finite_allclose(
+    actual, desired, bound: dict[str, float], err_msg: str = ""
+) -> None:
+    """``np.testing.assert_allclose`` that also fails on NaN or infinity.
+
+    ``assert_allclose`` passes NaN at the same places of both arguments
+    (``equal_nan=True``), and infinities of the same sign, so a corruption that
+    makes both computations NaN passes it. Use this where the compared values
+    must be finite, as ``np.allclose``, an inequality, or a comparison of a
+    difference would require.
+
+    Parameters
+    ----------
+    actual, desired : array_like
+        The compared values, as for ``np.testing.assert_allclose``.
+    bound : dict of str to float
+        A named bound, such as FLOAT32_ROUNDING.
+    err_msg : str, optional
+        Printed on failure.
+    """
+    for name, values in (("actual", actual), ("desired", desired)):
+        n_nonfinite = np.size(values) - np.count_nonzero(np.isfinite(values))
+        assert n_nonfinite == 0, f"{n_nonfinite} non-finite {name} entries. {err_msg}"
+    np.testing.assert_allclose(actual, desired, **bound, err_msg=err_msg)
+
+
 def approx(expected, bound: dict[str, float]):
     """``pytest.approx`` with a named bound's ``rtol`` and ``atol``.
 

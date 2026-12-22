@@ -30,6 +30,7 @@ from tests.conftest import (
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
+    assert_finite_allclose,
 )
 from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
@@ -613,7 +614,7 @@ class TestBatchedPoissonRegression:
             reference = minimize(
                 objective, x0, args=(y,), method="BFGS", options={"gtol": 1e-10}
             ).x
-            np.testing.assert_allclose(actual[cell], reference, **BFGS_REFERENCE_TOL)
+            assert_finite_allclose(actual[cell], reference, BFGS_REFERENCE_TOL)
             assert (
                 objective(actual[cell], y)
                 <= objective(reference, y) + BFGS_OBJECTIVE_SLACK
