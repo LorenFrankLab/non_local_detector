@@ -6190,9 +6190,15 @@ def _default_device_is_accelerator() -> bool:
     """Whether ``jnp.asarray`` places new arrays on an accelerator.
 
     It follows ``jax.default_device``, so on a GPU host a fit inside
-    ``jax.default_device(cpu)`` takes the CPU paths.
+    ``jax.default_device(cpu)`` takes the CPU paths. It reads the
+    configuration rather than placing an array: the initial fits ask from
+    worker threads before they take their turn on the accelerator
+    (``_accelerator_turn``).
     """
-    return bool(next(iter(jnp.zeros(()).devices())).platform != "cpu")
+    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
+    if device is None:
+        return jax.default_backend() != "cpu"
+    return (device if isinstance(device, str) else device.platform) != "cpu"
 
 
 @partial(jax.jit, static_argnames=("all_full_support", "tail_df", "n_cells"))

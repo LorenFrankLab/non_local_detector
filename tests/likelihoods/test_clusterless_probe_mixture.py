@@ -4917,6 +4917,21 @@ def test_default_device_is_accelerator_follows_jax_default_device():
             assert cpm._default_device_is_accelerator() == (device.platform != "cpu")
 
 
+def test_default_device_is_accelerator_does_no_device_work():
+    """The route is read from the configuration, not from a new array: the
+    initial fits ask it from worker threads before they take their turn on
+    the accelerator, where device work from another thread invalidates a
+    CUDA graph capture."""
+    import jax
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    with jax.transfer_guard("disallow"):
+        cpm._default_device_is_accelerator()
+        with jax.default_device(jax.devices("cpu")[0]):
+            assert not cpm._default_device_is_accelerator()
+
+
 def test_device_statistics_runs_share_the_block_rows_of_their_largest_electrode(
     monkeypatch, em_runs
 ):
