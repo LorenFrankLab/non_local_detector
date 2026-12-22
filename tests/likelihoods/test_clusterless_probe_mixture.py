@@ -4976,6 +4976,36 @@ def _fit_separated_clusters(n_clusters, **options):
     )
 
 
+def test_device_statistics_batch_pads_to_the_runs_largest_padded_component_count(
+    monkeypatch, em_runs
+):
+    """Every run's device-statistics batch takes the runs' largest component
+    count rounded up to a tile count (``padded_tile_count``), not its own
+    largest: here the inner-validation runs fit the first electrode 8 or 9
+    components, which pad to 8 and 10, and every run's batch takes 10, so
+    the runs share one compiled E-step, as do folds whose largest counts
+    round to one tile count."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    started = {}
+    start_batches = cpm._EMRun._start_batches
+
+    def recording_start_batches(self, *args, **kwargs):
+        started[id(self)] = max(mixture.n_components for mixture in self.fitted)
+        return start_batches(self, *args, **kwargs)
+
+    monkeypatch.setattr(cpm._EMRun, "_start_batches", recording_start_batches)
+    cpm._batch_e_step_statistics.clear_cache()
+    _fit_separated_clusters((9, 3, 2), n_mark_components=12, em_validation_blocks=2)
+    runs = list({id(run): run for run in em_runs}.values())
+    assert all(run._device_statistics for run in runs)
+    # The case: the runs' own largest counts pad to different tile counts.
+    assert sorted(started.values()) == [8, 9, 9]
+    assert {batch.columns.shape for run in runs for batch in run.batches} == {(3, 10)}
+    assert cpm._batch_e_step_statistics._cache_size() == 1
+
+
 @pytest.mark.parametrize("over_budget", [False, True], ids=["at", "over"])
 def test_device_statistics_batch_takes_every_component_count_within_the_cell_array_budget(
     over_budget, monkeypatch, em_runs
