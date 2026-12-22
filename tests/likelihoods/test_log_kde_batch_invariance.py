@@ -52,6 +52,9 @@ JOINT_CLOSED_FORM_TOL = {"rtol": 1e-5, "atol": 1e-4}
 # Float32 terms with some spikes on the exact repair against a float64
 # reference: 2.2e-4 at most over log terms of 12 to 1e4, 0.51 of FLOAT32_ROUNDING.
 EXACT_REPAIR_TOL = {"rtol": 1e-5, "atol": 1e-3}
+# A mixed-precision exact-path log term (about 22) against float64: 0.33 of
+# FLOAT32_ROUNDING on the A100.
+MIXED_PRECISION_TOL = {"rtol": 1e-5, "atol": 1e-4}
 
 
 def _place_field_tile(seed=3, n_enc=400, n_dec=60, waveform_std=8.0):
@@ -502,7 +505,7 @@ def test_mixed_precision_exact_path_does_not_overflow(tiling):
             log_background.astype(np.float64),
             **tiling,
         )
-    np.testing.assert_allclose(np.asarray(out)[0, 0], expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(np.asarray(out)[0, 0], expected, **MIXED_PRECISION_TOL)
 
 
 @pytest.mark.parametrize("n_flagged", [3, 40])

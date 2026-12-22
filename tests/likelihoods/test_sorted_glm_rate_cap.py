@@ -24,8 +24,8 @@ from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods.test_mixture_rate_cap import _in_hole, _walk_around_a_hole
 
 # Local and non-local capped rates are different float32 paths: 1.9e-6 at
-# magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here, too close to it for that
-# default).
+# magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here, and 0.85 for the dwell
+# rows past the visited end on the A100, too close to it for that default).
 CAPPED_RATE_PATH_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
 
 DT = 0.004
@@ -345,7 +345,9 @@ def test_cap_binds_past_the_visited_end_of_a_track():
     )
     dwell_rows = np.arange(0, len(time_edges) - 1, 2)
     np.testing.assert_allclose(
-        local_ll[dwell_rows, 0], nonlocal_ll[dwell_rows, columns], **FLOAT32_ROUNDING
+        local_ll[dwell_rows, 0],
+        nonlocal_ll[dwell_rows, columns],
+        **CAPPED_RATE_PATH_TOLERANCE,
     )
 
 

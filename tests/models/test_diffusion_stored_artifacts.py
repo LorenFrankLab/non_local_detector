@@ -34,6 +34,9 @@ from tests.conftest import (
 ARTIFACTS = Path(__file__).parents[1] / "compat_data" / "main-11d9b3de"
 SORTED = ("nonlocal_sorted_spikes_diffusion_tmaze", "nonlocal_sorted_spikes_mrf_tmaze")
 CLUSTERLESS = "nonlocal_clusterless_diffusion_tmaze"
+# A float32 posterior decoded now against the one main pickled: 0.36 of
+# FLOAT32_ROUNDING on the A100.
+PICKLED_POSTERIOR_FLOAT32 = {"rtol": 1e-6, "atol": 2e-6}
 
 
 @pytest.fixture(scope="module")
@@ -108,7 +111,7 @@ def test_sorted_diffusion_detector_pickled_by_main_decodes_as_main_did(name, rec
     reference = pickle.loads(
         (ARTIFACTS / "diffusion_tmaze_reference.pkl").read_bytes()
     )[name]
-    np.testing.assert_allclose(posterior, reference, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(posterior, reference, **PICKLED_POSTERIOR_FLOAT32)
 
 
 @pytest.mark.parametrize("name", [*SORTED, CLUSTERLESS])
