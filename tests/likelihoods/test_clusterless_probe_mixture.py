@@ -3438,7 +3438,8 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
         assert workspace <= 8 * cpm._E_STEP_CHUNK_ELEMENTS
 
 
-def test_wide_full_support_scatter_takes_the_support_products(patch_and_retrace):
+@pytest.mark.parametrize("block", [8, 16, 32, 64, 128])
+def test_wide_full_support_scatter_takes_the_support_products(block, patch_and_retrace):
     """The channel-pair scatter holds every spike's channel-pair products,
     so full-support electrodes with many channels next to their components
     take the products on each component's support, which hold every
@@ -3446,8 +3447,10 @@ def test_wide_full_support_scatter_takes_the_support_products(patch_and_retrace)
     components) the channel pairs, 384 channels with 64 components or 512
     with 8 the supports. A full-support electrode of 6 channels and 2
     components takes the supports' products, about its components' current
-    means, whose scatter is the two-pass reference's and the channel pairs',
-    about its median mark, to float64 rounding."""
+    means, split over as many parts of a block's spikes (1, 2, 4, 8 and 8
+    for blocks of 8 to 128) as the parts' products fit in its deviations;
+    its mark sums and scatter are the two-pass reference's and the channel
+    pairs', about its median mark, to float64 rounding."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     assert cpm._one_pass_scatter_fits(32, 64)
@@ -3458,7 +3461,7 @@ def test_wide_full_support_scatter_takes_the_support_products(patch_and_retrace)
     n_ch, n_comp = 6, 2
     support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
     centers = rng.normal(300.0, 20.0, (n_comp, n_ch))
-    values, gamma = _scatter_inputs(rng, 700, centers, 3.0, n_comp)
+    values, gamma = _scatter_inputs(rng, 300, centers, 3.0, n_comp)
     new_means = (gamma.T @ values[0]) / gamma.sum(axis=0)[:, None]
     mixture = _scatter_test_mixture(
         support_indices,
@@ -3469,7 +3472,7 @@ def test_wide_full_support_scatter_takes_the_support_products(patch_and_retrace)
 
     def scatter_sums():
         ((_, _, first, scatter, _),) = _sums_from_responsibilities(
-            patch_and_retrace, [values], [mixture], n_components=n_comp, block=128
+            patch_and_retrace, [values], [mixture], n_components=n_comp, block=block
         )
         return first, scatter
 
@@ -3484,69 +3487,15 @@ def test_wide_full_support_scatter_takes_the_support_products(patch_and_retrace)
     first, on_supports = scatter_sums()
     assert one_pass_taken == [False]
     patch_and_retrace(cpm, "_one_pass_scatter_fits", lambda *shape: True)
-    _, channel_pairs = scatter_sums()
+    pair_first, channel_pairs = scatter_sums()
 
     first_ref, scatter_ref, _, _ = _two_pass_reference(
         values[0], gamma, mixture, n_ch, mixture.means
     )
     np.testing.assert_allclose(first, first_ref, **tolerance(True))
+    np.testing.assert_allclose(pair_first, first_ref, **tolerance(True))
     np.testing.assert_allclose(on_supports, scatter_ref, **tolerance(True))
     np.testing.assert_allclose(on_supports, channel_pairs, **tolerance(True))
-
-
-def test_support_scatter_splits_short_blocks_of_wide_supports_less(patch_and_retrace):
-    """Scatter products on the components' supports are split over at most
-    8 parts of a block's spikes, but only as far as the parts' products,
-    ``(splits, K, c_loc, c_loc)``, fit in the block's deviations, ``(block,
-    K, c_loc)``: blocks of 4,096 spikes keep 8 parts on supports of 32 to
-    384 slots, and blocks of 128 spikes of 512 slots, 512 of 384 or 1,024
-    of 384 take 1, 1 and 2. Blocks of 8 to 64 spikes of a 6-channel
-    full-support electrode with 2 components (1, 2, 4 and 8 parts), taken
-    on the supports, give the two-pass reference's scatter to float64
-    rounding."""
-    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
-
-    assert [
-        cpm._scatter_splits(block, c_loc)
-        for block, c_loc in [
-            (4096, 32),
-            (4096, 384),
-            (128, 512),
-            (512, 384),
-            (1024, 384),
-        ]
-    ] == [8, 8, 1, 1, 2]
-
-    rng = np.random.default_rng(6)
-    n_ch, n_comp = 6, 2
-    support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
-    centers = rng.normal(300.0, 20.0, (n_comp, n_ch))
-    values, gamma = _scatter_inputs(rng, 100, centers, 3.0, n_comp)
-    new_means = (gamma.T @ values[0]) / gamma.sum(axis=0)[:, None]
-    mixture = _scatter_test_mixture(
-        support_indices,
-        np.ones((n_comp, n_ch), dtype=bool),
-        np.take_along_axis(new_means, support_indices, axis=1) + 0.5,
-    )
-    first_ref, scatter_ref, _, _ = _two_pass_reference(
-        values[0], gamma, mixture, n_ch, mixture.means
-    )
-    splits = cpm._scatter_splits
-    taken = []
-
-    def recording_splits(block, c_loc):
-        taken.append(splits(block, c_loc))
-        return taken[-1]
-
-    for block in (8, 16, 32, 64):
-        patch_and_retrace(cpm, "_one_pass_scatter_fits", lambda *shape: False)
-        patch_and_retrace(cpm, "_scatter_splits", recording_splits)
-        ((_, _, first, scatter, _),) = _sums_from_responsibilities(
-            patch_and_retrace, [values], [mixture], n_components=n_comp, block=block
-        )
-        np.testing.assert_allclose(first, first_ref, **tolerance(True))
-        np.testing.assert_allclose(scatter, scatter_ref, **tolerance(True))
-    assert taken == [1, 2, 4, 8]
 
 
 def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale(

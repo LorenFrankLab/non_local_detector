@@ -219,10 +219,10 @@ _POSITION_FREE_ONE_HOT_MOST_CELLS = 4096
 # gio053 Neuropixels probe's 50 took 19.0, 15.8 and 16.0 s.
 _ACCELERATOR_INITIAL_FITS = 8
 # Most chunks of each E-step block's spikes whose float64 scatter products on
-# local supports are taken separately and summed (``_scatter_splits``): on an
-# A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster than one
-# product over the block (supports of 8-32 of 32-128 channels), and 4 or 16
-# no faster.
+# local supports are taken separately and summed (_batch_e_step_statistics):
+# on an A100, 8 chunks of 4096-spike blocks ran them 2.4-3.4 times faster
+# than one product over the block (supports of 8-32 of 32-128 channels), and
+# 4 or 16 no faster.
 _SCATTER_SPLITS = 8
 # Target float64 elements in the (block, n_channel_pairs) outer-product block
 # of the full-support mark M-step (~8 MiB, cache-sized: larger blocks were
@@ -2832,24 +2832,6 @@ def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
     return 2 * (n_channels + 1) <= 3 * n_components
 
 
-def _scatter_splits(block: int, c_loc: int) -> int:
-    """Parts of an E-step block's spikes whose support scatter products are summed after.
-
-    ``_batch_e_step_statistics`` holds each part's product, ``(splits, K,
-    c_loc, c_loc)`` floats for ``K`` components on supports of ``c_loc``
-    slots, beside the block's deviations from the components' means,
-    ``(block, K, c_loc)``. It takes the largest power of two up to
-    ``_SCATTER_SPLITS`` whose products fit in the deviations' size,
-    ``splits * c_loc <= block``, or 1: long blocks keep the 8 parts that
-    keep an accelerator busy, and short blocks of wide supports, where the
-    products would be most of the memory, take fewer. ``block`` is a power
-    of two, so every part has as many spikes.
-    The shapes are static: this adds no compile key.
-    """
-    splits = min(_SCATTER_SPLITS, max(block // c_loc, 1))
-    return 1 << (splits.bit_length() - 1)
-
-
 @partial(jax.jit, static_argnames=("all_full_support",))
 def _device_m_step_batch(
     sums: Sequence[tuple[jax.Array, jax.Array, jax.Array]],
@@ -3989,7 +3971,7 @@ def _batch_e_step_statistics(
     products on each component's support); the others take the products on
     their supports about their current means, which the new means differ
     from by EM's last step, with each block's spikes split into parts
-    whose products are summed after (``_scatter_splits``).
+    whose products are summed after (``_SCATTER_SPLITS``).
 
     Parameters
     ----------
@@ -4047,7 +4029,13 @@ def _batch_e_step_statistics(
     c_loc = support.shape[2]
     one_pass = all_full_support and _one_pass_scatter_fits(n_channels, n_components)
     centre = spikes.pivot.astype(dtype) if one_pass else parameters.means * mask
-    splits = _scatter_splits(block, c_loc)
+    # The support products are split over at most _SCATTER_SPLITS parts of
+    # each block's spikes, as far as the parts' products, (splits, K, c_loc,
+    # c_loc), fit in the block's deviations, (block, K, c_loc): long blocks
+    # keep the parts that keep an accelerator busy, and short blocks of wide
+    # supports, where the products would be most of the memory, take fewer.
+    # The block is a power of two, so every part has as many spikes.
+    splits = power_of_two_below(min(_SCATTER_SPLITS, block // c_loc))
     # Each channel pair once: the second moments are symmetric.
     row, column = np.triu_indices(n_channels)
     pair = np.zeros((n_channels, n_channels), dtype=np.int32)
