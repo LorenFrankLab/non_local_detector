@@ -2187,7 +2187,9 @@ def _spike_batch(
         right_share=blocks(4, np.float32),
         log_background=blocks(5, np.float32),
         block_electrode=jnp.asarray(block_electrode),
-        pivot=jnp.asarray(pivot, dtype=jnp.float32),
+        # Rounded on the host: a float64-to-float32 conversion on the device
+        # compiles once per shape.
+        pivot=jnp.asarray(pivot.astype(np.float32)),
         n_filled=jnp.asarray(sum(n_blocks), dtype=jnp.int32),
     )
     return spikes, layout
