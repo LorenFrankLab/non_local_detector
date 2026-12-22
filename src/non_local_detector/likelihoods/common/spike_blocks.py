@@ -155,6 +155,65 @@ def shared_block_rows(
     return max(meeting) if meeting else min(sizes, key=cost)
 
 
+def rows_in_blocks(
+    arrays: Sequence[np.ndarray | None],
+    first_block: Sequence[int],
+    block_rows: int,
+    n_blocks: int,
+    fill: float = 0.0,
+    *,
+    shape: tuple[int, ...] | None = None,
+    dtype: DTypeLike | None = None,
+    with_last: bool = False,
+) -> np.ndarray:
+    """Write each electrode's per-spike rows from the first row of its first block.
+
+    Parameters
+    ----------
+    arrays : sequence of np.ndarray or None
+        Per electrode, its rows, shape (n_spikes, ...); None for an
+        electrode without spikes. An electrode with fewer trailing entries
+        than ``shape`` fills its first ones.
+    first_block : sequence of int
+        Each electrode's first block.
+    block_rows : int
+        Rows per block.
+    n_blocks : int
+        Blocks of the output.
+    fill : float, optional
+        Value of the rows and entries no electrode fills; 0 by default.
+    shape : tuple of int, optional
+        Trailing shape of each row; by default the arrays' largest.
+    dtype : dtype, optional
+        By default the arrays' common dtype.
+    with_last : bool, optional
+        Fill the rest of each electrode's last block with its last row,
+        rather than ``fill``.
+
+    Returns
+    -------
+    rows : np.ndarray, shape (n_blocks * block_rows, *shape)
+    """
+    present = [np.asarray(a) for a in arrays if a is not None]
+    if shape is None:
+        shape = tuple(np.max([a.shape[1:] for a in present], axis=0).astype(int))
+    if dtype is None:
+        dtype = np.result_type(*present)
+    size = (n_blocks * block_rows, *shape)
+    # Zeros are allocated untouched, which most of the padding then stays.
+    rows = np.zeros(size, dtype) if fill == 0 else np.full(size, fill, dtype)
+    for a, first in zip(arrays, first_block, strict=True):
+        if a is None:
+            continue
+        start = first * block_rows
+        stop = start + -(-len(a) // block_rows) * block_rows
+        columns = tuple(slice(0, n) for n in np.shape(a)[1:])
+        rows[(slice(start, start + len(a)), *columns)] = a
+        if with_last and len(a):
+            rows[(slice(start + len(a), stop), *columns)] = a[-1]
+    return rows
+
+
 def spike_blocks(
     spikes: Sequence[tuple[int, np.ndarray, np.ndarray, np.ndarray]],
     n_rows: int,
@@ -224,7 +283,7 @@ def spike_blocks(
     n_blocks = [-(-marks.shape[0] // block_rows) for _, marks, _, _ in spikes]
     if n_padded is None:
         n_padded = padded_block_count(sum(n_blocks))
-    starts = block_rows * np.cumsum([0, *n_blocks])
+    block_starts = np.cumsum([0, *n_blocks])[:-1].tolist()
 
     def blocked(
         arrays: Sequence[np.ndarray],
@@ -236,20 +295,17 @@ def spike_blocks(
     ) -> np.ndarray:
         # Written into one buffer: each electrode's rows from its first block,
         # padded with ``fill`` (or its last row) and zeros past its features.
-        arrays = [np.asarray(a) for a in arrays]
-        if shape is None:
-            shape = tuple(np.max([a.shape[1:] for a in arrays], axis=0).astype(int))
-        if dtype is None:
-            dtype = np.result_type(*arrays)
-        size = (n_padded * block_rows, *shape)
-        # Zeros are allocated untouched, which most of the padding then stays.
-        padded = np.zeros(size, dtype) if fill == 0 else np.full(size, fill, dtype)
-        for a, start, stop in zip(arrays, starts[:-1], starts[1:], strict=True):
-            columns = tuple(slice(0, size) for size in a.shape[1:])
-            padded[(slice(start, start + len(a)), *columns)] = a
-            if with_last and len(a):
-                padded[(slice(start + len(a), stop), *columns)] = a[-1]
-        return padded.reshape(n_padded, block_rows, *shape)
+        rows = rows_in_blocks(
+            arrays,
+            block_starts,
+            block_rows,
+            n_padded,
+            fill,
+            shape=shape,
+            dtype=dtype,
+            with_last=with_last,
+        )
+        return rows.reshape(n_padded, block_rows, *rows.shape[1:])
 
     with np.errstate(over="ignore"):
         marks = blocked(

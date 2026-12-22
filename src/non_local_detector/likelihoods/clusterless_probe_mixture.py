@@ -122,6 +122,7 @@ from non_local_detector.likelihoods.common import (
     power_of_two_below,
     prepare_decode_rows,
     require_position,
+    rows_in_blocks,
     select_spike_rows,
     shared_widths,
     snap_off_track_positions,
@@ -2067,52 +2068,6 @@ def _batch_block(n_spikes: Sequence[int]) -> int:
     return min(_E_STEP_BLOCK, padded_repair_count(max([*n_spikes, 1])))
 
 
-def _batch_rows(
-    values: Sequence[np.ndarray | None],
-    first_block: Sequence[int],
-    block: int,
-    n_blocks: int,
-    *,
-    fill: float = 0.0,
-    dtype: DTypeLike | None = None,
-    tail: tuple[int, ...] = (),
-) -> np.ndarray:
-    """Place each electrode's per-spike values at its blocks of a batch.
-
-    Parameters
-    ----------
-    values : sequence of np.ndarray or None
-        Per electrode, its values, shape (n_spikes, ...); None for an
-        electrode without spikes. An electrode with fewer trailing entries
-        than ``tail`` (fewer channels) fills its first ones.
-    first_block : sequence of int
-        Each electrode's first block.
-    block : int
-        Rows per block.
-    n_blocks : int
-        Blocks of the batch.
-    fill : float, optional
-        Value of the rows and entries no electrode fills.
-    dtype : dtype, optional
-        By default the first electrode's.
-    tail : tuple of int, optional
-        Trailing shape of each row: none by default.
-
-    Returns
-    -------
-    rows : np.ndarray, shape (n_blocks * block, *tail)
-    """
-    if dtype is None:
-        dtype = next(value.dtype for value in values if value is not None)
-    rows: np.ndarray = np.full((n_blocks * block, *tail), fill, dtype=dtype)
-    for value, first in zip(values, first_block, strict=True):
-        if value is not None:
-            start = first * block
-            own = (slice(start, start + len(value)), *map(slice, value.shape[1:]))
-            rows[own] = value
-    return rows
-
-
 def _spike_batch(
     electrodes: Sequence[tuple[np.ndarray, ...] | None],
     n_channels: int,
@@ -2163,13 +2118,13 @@ def _spike_batch(
         total_blocks = padded_repair_count(sum(n_blocks))
 
     def blocks(index: int, dtype: DTypeLike, tail: tuple[int, ...] = ()) -> jax.Array:
-        rows = _batch_rows(
+        rows = rows_in_blocks(
             [None if values is None else values[index] for values in electrodes],
             first_block,
             block,
             total_blocks,
+            shape=tail,
             dtype=dtype,
-            tail=tail,
         )
         return jnp.asarray(rows.reshape(total_blocks, block, *tail))
 
@@ -3893,7 +3848,7 @@ def _device_statistics_batch(
     )
     padding = [None] * (shape.n_electrodes - len(electrodes))
     rows = partial(
-        _batch_rows, first_block=layout.first_block, block=block, n_blocks=total
+        rows_in_blocks, first_block=layout.first_block, block_rows=block, n_blocks=total
     )
     with _float64_context():
         count_layout = _count_layout(

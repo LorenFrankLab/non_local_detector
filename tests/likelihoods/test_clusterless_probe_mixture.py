@@ -2996,7 +2996,7 @@ def _sums_from_responsibilities(
     total, block = spikes.marks.shape[:2]
     sides = [
         jnp.asarray(
-            cpm._batch_rows(
+            cpm.rows_in_blocks(
                 [
                     np.pad(values[side], ((0, 0), (0, n_components - m.n_components)))
                     for values, m in zip(electrodes, mixtures, strict=True)
@@ -3004,7 +3004,7 @@ def _sums_from_responsibilities(
                 layout.first_block,
                 block,
                 total,
-                tail=(n_components,),
+                shape=(n_components,),
             ).reshape(total, block, n_components),
             jnp.float32,
         )
