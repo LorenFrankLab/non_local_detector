@@ -1086,7 +1086,8 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     electrode's call with its responsibilities, and the device-statistics
     E-step's call over all three, each block scored by its electrode's
     mixture and rate maps, with each electrode's log likelihood, masses and
-    float64 mark sums. The batches end in empty blocks (six filled of
+    float64 mark sums, exactly those of scoring a float32 upload of the
+    marks. The batches end in empty blocks (six filled of
     eight, and three of four for the last electrode on its own; ten of
     sixteen for the statistics), which are skipped, and padding components
     get nothing. The second electrode's bases are not orthonormal, so it is
@@ -1208,17 +1209,30 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             n_ch,
             (len(electrodes), sum(layout.n_blocks), layout.block),
         )
-        statistics = jax.device_get(
-            _batch_e_step_statistics(
-                statistics_spikes,
-                parameters,
-                _batch_log_rates(rates, columns),
-                count_layout,
-                all_full_support=True,
-                full_rank=False,
-                tail_df=None,
+        assert statistics_spikes.marks.dtype == jnp.float64
+
+        def statistics_of(batch):
+            return jax.device_get(
+                _batch_e_step_statistics(
+                    batch,
+                    parameters,
+                    _batch_log_rates(rates, columns),
+                    count_layout,
+                    all_full_support=True,
+                    full_rank=False,
+                    tail_df=None,
+                )
             )
-        )
+
+        statistics = statistics_of(statistics_spikes)
+        # Scoring the float32 roundings of the float64 marks is scoring a
+        # float32 upload of them.
+        float32_spikes, _ = _spike_batch(electrodes, n_ch, total_blocks=16)
+        assert float32_spikes.marks.dtype == jnp.float32
+        for got, expected in zip(
+            statistics, statistics_of(float32_spikes), strict=True
+        ):
+            np.testing.assert_allclose(got, expected, **EXACT)
     assert block_unscorable.sum() == 0
     np.testing.assert_array_equal(block_ll[6:], 0.0)
     assert statistics[1] == 0
@@ -3383,7 +3397,9 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale(
     small fraction of the scatter itself: its entries must be within 64
     times the bound, which a zero scatter is not. The component near the
     pivot keeps its own scatter to float64 rounding. Two padding components
-    make the batch narrow enough for the one pass."""
+    make the batch narrow enough for the one pass. The host M-step's
+    one-pass covariances are also checked against the reference, within the
+    same scale about the spikes' weighted mean."""
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _one_pass_scatter_fits,
         _weighted_full_support_moments,
@@ -3451,6 +3467,73 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale(
         np.testing.assert_allclose(
             mass[k] * host_covariances[k], scatter_ref[k], rtol=0, atol=host_bound[k]
         )
+
+
+def test_local_scatter_far_from_the_current_means_stays_within_its_rounding_scale(
+    patch_and_retrace,
+):
+    """The local-support scatter, taken about each component's current mean
+    ``c`` and shifted to its new mean ``m``, cancels digits where ``m`` is far
+    from ``c`` relative to the component's spread: each entry rounds by
+    about ``eps (1 + |m - c|^2 / sigma^2)`` times the component's scatter
+    about ``m`` (``sigma^2``: that scatter's trace over its mass), and is
+    within that scale of a two-pass reference. Here a tight component (SD
+    1e-3, 10 spikes) has a current mean 1e3 from its spikes, so the bound
+    is about 1e12 times its scatter's epsilon, yet a small fraction of the
+    scatter itself: its entries must be within 64 times the bound, which a
+    zero scatter is not. The component whose current mean is its spikes'
+    keeps its scatter to float64 rounding."""
+    rng = np.random.default_rng(9)
+    n_ch, n_comp, n_spikes, n_far = 6, 2, 2000, 10
+    support_indices = np.array([[0, 1, 2], [3, 4, 5]])
+    support_mask = np.ones((n_comp, 3), dtype=bool)
+    marks = np.concatenate(
+        [
+            rng.normal(size=(n_spikes - n_far, n_ch)),
+            5.0 + 1e-3 * rng.normal(size=(n_far, n_ch)),
+        ]
+    )
+    resp = np.zeros((n_spikes, n_comp), dtype=np.float32)
+    resp[:-n_far, 0] = 1.0
+    resp[-n_far:, 1] = 1.0
+    left_share = rng.uniform(0.2, 1.0, n_spikes)
+    right_share = np.zeros(n_spikes)
+    cells = np.zeros(n_spikes, dtype=np.int64)
+    gamma = left_share[:, None] * resp
+    own_means = (gamma.T @ marks / gamma.sum(axis=0)[:, None])[
+        np.arange(n_comp)[:, None], support_indices
+    ]
+    centres = own_means + np.array([[0.0], [1e3]])
+    mixture = _scatter_test_mixture(support_indices, support_mask, centres)
+
+    ((_, mass, _, scatter, _),) = _sums_from_responsibilities(
+        patch_and_retrace,
+        [(marks, cells, cells, left_share, right_share, resp, resp)],
+        [mixture],
+        n_components=4,
+        block=256,
+    )
+
+    first_ref, scatter_ref, _, about_mean = _two_pass_reference(
+        marks, gamma, mixture, 3, centres
+    )
+    offset = (
+        first_ref[np.arange(n_comp)[:, None], support_indices] / mass[:n_comp, None]
+        - centres
+    )
+    # Not a named bound, as in the one-pass test above: the documented
+    # rounding scale, with a margin of 64.
+    bound = (
+        64
+        * np.finfo(np.float64).eps
+        * (1.0 + np.sum(offset**2, axis=1) / (about_mean / mass[:n_comp]))
+        * about_mean
+    )
+    assert bound[1] > 1e11 * np.finfo(np.float64).eps * about_mean[1]
+    assert bound[1] < 0.1 * np.abs(scatter_ref[1]).max()
+    for k in range(n_comp):
+        np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
+    np.testing.assert_allclose(scatter[0], scatter_ref[0], **tolerance(True))
 
 
 def _assert_mixtures_match(actual, expected, *, of_largest=0.0):
@@ -3725,6 +3808,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     full_support,
     device_m_step,
     monkeypatch,
+    patch_and_retrace,
     em_runs,
 ):
     """With Gaussian components whose mark M-step needs only sums over the
@@ -3770,7 +3854,8 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     # One block per iteration of the E-step's loop, as the host route scores
     # them: XLA:CPU with JAX 0.12.1 rounds a chunk of blocks scored together
     # differently in float32, which EM carried to 2e-7 of the log likelihood.
-    monkeypatch.setattr(cpm, "_E_STEP_CHUNK", 1)
+    # The chunk is read when the call is traced.
+    patch_and_retrace(cpm, "_E_STEP_CHUNK", 1)
     if device_m_step:
         monkeypatch.setattr(cpm, "_mark_update", refuse)
     device = _fit_local_support_probe(mixed, **options)
@@ -4818,6 +4903,20 @@ def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
     } == {((32, 32, 8), (2, 8))}
 
 
+def test_default_device_is_accelerator_follows_jax_default_device():
+    """The probe mixture's route follows ``jax.default_device``: the CPU
+    under the CPU device, wherever the test runs, and an accelerator under
+    each accelerator device the host has."""
+    import jax
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    devices = [jax.devices("cpu")[0], *jax.devices()]
+    for device in devices:
+        with jax.default_device(device):
+            assert cpm._default_device_is_accelerator() == (device.platform != "cpu")
+
+
 def test_device_statistics_runs_share_the_block_rows_of_their_largest_electrode(
     monkeypatch, em_runs
 ):
@@ -4847,6 +4946,45 @@ def test_device_statistics_runs_share_the_block_rows_of_their_largest_electrode(
         spikes.marks.shape for run in runs for spikes, _ in run._training_batches
     } == {(16, 1024, 8)}
     assert cpm._batch_e_step_statistics._cache_size() == 1
+
+
+def test_device_statistics_batch_of_mixed_density_forms_takes_the_woodbury_densities(
+    monkeypatch, em_runs
+):
+    """A batch whose electrodes would be scored by different density forms
+    (``_full_rank_scoring`` patched: the first by the full-rank densities,
+    the second by the Woodbury ones) takes the Woodbury densities for every
+    block of the device-statistics E-step, and its fit is the host-M-step
+    fit, which scores each electrode by its own form, to within float32
+    rounding: the two forms are the same densities, rounded differently."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(
+        cpm._EMRun,
+        "_full_rank_scoring",
+        lambda self, orthonormal: [(True, False) for _ in self.batches],
+    )
+    options = {"measured_noise": True, "covariance_rank": None}
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: False)
+    host = _fit_full_support_electrodes((8, 7), **options)
+    assert not em_runs[-1]._device_statistics
+
+    full_rank = []
+    e_step = cpm._batch_e_step_statistics
+
+    def recorded(*args, **kwargs):
+        full_rank.append(kwargs["full_rank"])
+        return e_step(*args, **kwargs)
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    monkeypatch.setattr(cpm, "_batch_e_step_statistics", recorded)
+    device = _fit_full_support_electrodes((8, 7), **options)
+    run = em_runs[-1]
+    assert run._device_statistics
+    assert [len(batch.fit_indices) for batch in run.batches] == [2]
+    assert full_rank
+    assert not any(full_rank)
+    _assert_same_fit(device, host, float32_rounding=True)
 
 
 def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
@@ -4879,8 +5017,8 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
         "spike_counts": (None, 250),
         "em_validation_blocks": 2,
     }
-    # The E-step reads the CPU path from where the spikes live, so keep them
-    # on the CPU wherever the test runs.
+    # The route follows the default device, so make it the CPU wherever the
+    # test runs.
     with jax.default_device(jax.devices("cpu")[0]):
         _fit_full_support_electrodes((8, 7), **options)
     assert not any(em_run._device_statistics for em_run in em_runs)
