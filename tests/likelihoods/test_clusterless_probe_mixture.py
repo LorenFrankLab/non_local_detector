@@ -4016,7 +4016,6 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     full_support,
     device_m_step,
     monkeypatch,
-    patch_and_retrace,
     em_runs,
 ):
     """With Gaussian components whose mark M-step needs only sums over the
@@ -4024,12 +4023,13 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     M-step's sums and the M-step runs from them: the responsibilities are
     not read back, the host keeps no whitened marks, and after five EM
     iterations the fit is the host fit to within one float32 rounding step of
-    each array's largest value and 1e-9 relative in the
-    training log likelihood. The two routes score the spikes in different
-    compiled programs, whose float32 responsibilities can differ in the last
-    bit (the device route scores one block per loop iteration here, as the
-    host route does); from the same responsibilities the sums give the host
-    M-step to float64 rounding (the tests above). Full-covariance components on local
+    each array's largest value, and the training log likelihood to float32
+    rounding (``FLOAT32_ROUNDING``). The two routes score the spikes in
+    different compiled programs (the device route a chunk of blocks per loop
+    iteration, as in production), whose float32 responsibilities and block
+    log likelihoods can differ in the last bit; from the same
+    responsibilities the sums give the host M-step to float64 rounding (the
+    tests above). Full-covariance components on local
     supports with measured noise, on full supports with or without it, and
     runs that mix the two (also with measured noise on the local shank
     only, whose batch keeps its noise variance and a floor of 1 while the
@@ -4059,11 +4059,6 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     monkeypatch.setattr(cpm, "_batch_e_step_statistics", recorded)
     monkeypatch.setattr(cpm, "_mark_m_step", refuse)
-    # One block per iteration of the E-step's loop, as the host route scores
-    # them: XLA:CPU with JAX 0.12.1 rounds a chunk of blocks scored together
-    # differently in float32, which EM carried to 2e-7 of the log likelihood.
-    # The chunk is read when the call is traced.
-    patch_and_retrace(cpm, "_E_STEP_CHUNK", 1)
     if device_m_step:
         monkeypatch.setattr(cpm, "_mark_update", refuse)
     device = _fit_local_support_probe(mixed, **options)
@@ -4079,7 +4074,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
-        rtol=1e-9,
+        **FLOAT32_ROUNDING,
     )
     for from_device, from_host in zip(
         device["mark_mixtures"], host["mark_mixtures"], strict=True
