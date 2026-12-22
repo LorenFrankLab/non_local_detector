@@ -4818,6 +4818,37 @@ def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
     } == {((32, 32, 8), (2, 8))}
 
 
+def test_device_statistics_runs_share_the_block_rows_of_their_largest_electrode(
+    monkeypatch, em_runs
+):
+    """Every run's batch of one signature takes the rows per E-step block of
+    the runs' largest electrode of it (``batch_shapes``), and its block count
+    in those rows, so the runs share one compiled call also where their own
+    largest electrodes round to different rows: here the inner-validation
+    runs' largest electrodes (330 and 332 spikes) would take blocks of 512
+    rows, and the full run's (662) blocks of 1,024."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    cpm._batch_e_step_statistics.clear_cache()
+    _fit_full_support_electrodes(
+        (8, 7), measured_noise=True, covariance_rank=None, em_validation_blocks=2
+    )
+    runs = list({id(run): run for run in em_runs}.values())
+    assert all(run._device_statistics for run in runs)
+    layouts = [layout for run in runs for layout in run._layouts]
+    assert sorted(cpm._batch_block(layout.n_spikes) for layout in layouts) == [
+        512,
+        512,
+        1024,
+    ]
+    assert {layout.block for layout in layouts} == {1024}
+    assert {
+        spikes.marks.shape for run in runs for spikes, _ in run._training_batches
+    } == {(16, 1024, 8)}
+    assert cpm._batch_e_step_statistics._cache_size() == 1
+
+
 def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
     monkeypatch, em_runs
 ):
