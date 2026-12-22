@@ -7,6 +7,9 @@ not depend on the place-bin size, and penalize every coefficient direction even
 when the knots are finer than the bins.
 """
 
+import dataclasses
+from functools import partial
+
 import jax.numpy as jnp
 import networkx as nx
 import numpy as np
@@ -688,6 +691,91 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, recorded_selections):
         np.testing.assert_array_equal(a, b)
 
 
+def test_reml_ignores_a_map_at_the_rate_floor():
+    """A map with no more events than the floor rate expects has no curvature
+    and says nothing about the prior: the selection is the one without it."""
+    time, position, spike_times, _ = _fine_knot_recording()
+    environment = _grid(100.0, 2.5)
+    dt = float(np.median(np.diff(time)))
+    counts = np.histogram(spike_times[0], np.append(time, time[-1] + dt))[0]
+    prepared, cell_counts = _prepared_cells(
+        environment, position, counts[np.newaxis].astype(float), dt, 5.0
+    )
+    fractions = np.array([[0.0], [0.1], [0.99]])
+    mass = fractions * RATE_EPS_HZ * np.sum(prepared.cell_exposure)
+    empty = mass * cell_counts / cell_counts.sum()
+    without = rate_map_prior.select_log_rate_prior(prepared, environment, cell_counts)
+    beside = rate_map_prior.select_log_rate_prior(
+        prepared, environment, np.concatenate([cell_counts, empty])
+    )
+    assert beside == without
+
+
+def _three_cells():
+    """Three position cells visited for 2 ms each."""
+    position = np.array([[10.0], [50.0], [90.0]])
+    environment = _grid(100.0, 20.0)
+    prepared, _ = _prepared_cells(environment, position, np.zeros((1, 3)), 0.002, 50.0)
+    assert prepared.n_position_cells == 3
+    return prepared, environment
+
+
+def test_reml_ignores_a_map_the_fit_rounds_to_the_rate_floor():
+    """The fit's precision decides whether a map is at the floor: its float32 rate
+    is the floor here, though the map's events can add up to more than the floor
+    rate expects."""
+    prepared, environment = _three_cells()
+    fractions = np.array([[1.0], [1.0 + 1e-9], [1.0 - 1e-9]])
+    at_floor = fractions * RATE_EPS_HZ * np.asarray(prepared.cell_exposure)
+    fitted = np.array([[0.0, 2.0, 1.0]])
+    select = partial(rate_map_prior.select_log_rate_prior, prepared, environment)
+    assert select(at_floor) is None
+    assert select(np.concatenate([fitted, at_floor])) == select(fitted)
+
+
+@pytest.mark.parametrize("invalid", [np.nan, np.inf])
+def test_reml_refuses_non_finite_input(invalid):
+    """A map with an invalid count is an error, not a map without events."""
+    prepared, environment = _three_cells()
+    counts = np.array([[0.0, 2.0, 1.0], [1.0, 0.0, 0.0]])
+    bad = np.array([0.0, 0.0, invalid])
+    bad_exposure = dataclasses.replace(
+        prepared, cell_exposure=prepared.cell_exposure + bad
+    )
+    with pytest.raises(ValidationError, match="cell_event_counts"):
+        rate_map_prior.select_log_rate_prior(prepared, environment, counts + bad)
+    with pytest.raises(ValidationError, match="cell_exposure"):
+        rate_map_prior.select_log_rate_prior(bad_exposure, environment, counts)
+
+
+def test_reml_fit_with_a_silent_neuron():
+    """A silent neuron does not stop a ``"reml"`` fit. With nothing but silent
+    neurons there is no prior to select, and the fit is the default prior's."""
+    time, position, spike_times, _ = _fine_knot_recording()
+    environment = _grid(100.0, 2.5)
+
+    def place_fields(trains, smoothness):
+        encoding = fit_sorted_spikes_glm_encoding_model(
+            time,
+            position,
+            trains,
+            environment,
+            emission_knot_spacing=5.0,
+            log_rate_smoothness_length=smoothness,
+            disable_progress_bar=True,
+        )
+        return np.asarray(encoding["place_fields"])
+
+    silent = np.zeros(0)
+    alone = place_fields(spike_times, "reml")
+    beside = place_fields([spike_times[0], silent], "reml")
+    np.testing.assert_allclose(beside[0], alone[0], rtol=1e-5)
+    np.testing.assert_array_equal(beside[1], np.float32(RATE_EPS_HZ))
+    np.testing.assert_array_equal(
+        place_fields([silent], "reml"), place_fields([silent], None)
+    )
+
+
 def test_reml_search_that_does_not_converge_warns(monkeypatch, recorded_selections):
     """A smoothness search stopped by its iteration cap warns once that it did
     not converge, naming the point it reached, and the fit is the fit at that
@@ -828,6 +916,11 @@ def test_penalty_is_the_ridge_plus_the_smoothness_prior(basis_kind):
     expected = smoothness.copy()
     expected[1:, 1:] += ridge * np.eye(len(expected) - 1)
     np.testing.assert_allclose(penalty, expected, rtol=1e-12, atol=0)
+    # REML scores candidates with the penalty the fits then use.
+    terms = rate_map_prior._prior_terms(basis, environment, predict, 2.0)
+    np.testing.assert_allclose(
+        terms.penalty(12.0, 0.7), penalty, rtol=1e-12, atol=1e-12 * penalty.max()
+    )
     np.testing.assert_array_equal(penalty[0], 0.0)
     np.testing.assert_array_equal(penalty[:, 0], 0.0)
     if basis_kind == "eigenmodes":

@@ -4866,6 +4866,8 @@ class _EMRun:
             np.asarray(self._cell_count_matrix(statistics)),
             cast(float, self._reml_prior_std),
         )
+        if selection is None:
+            return
         predict_matrix = np.asarray(self.prepared.emission_predict_matrix)
         penalty_matrix = _validate_penalty_matrix(
             rate_map_prior.rate_map_penalty_matrix(

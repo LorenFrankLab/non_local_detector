@@ -3017,7 +3017,8 @@ def _select_log_rate_prior(
     Builds the fit's basis and position cells with ``prepare_rate_map_basis``
     and selects the prior with
     :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`.
-    Without a rate map there is no prior to select, and none is set.
+    Without a rate map above the rate floor there is no prior to select, and
+    none is set.
 
     Parameters
     ----------
@@ -3052,10 +3053,11 @@ def _select_log_rate_prior(
     Returns
     -------
     log_rate_smoothness_length : float or None
-        Selected length scale, in position units; None when ``n_maps`` is 0.
+        Selected length scale, in position units; None when ``n_maps`` is 0 or
+        every map is at the rate floor.
     log_rate_smoothness_std : float or None
         Selected marginal SD of the Whittle-Matern term, in nats; None when
-        ``n_maps`` is 0.
+        ``n_maps`` is 0 or every map is at the rate floor.
     """
     # Imported here: rate_map_prior imports the basis classes from this module.
     from non_local_detector.likelihoods import rate_map_prior
@@ -3094,6 +3096,8 @@ def _select_log_rate_prior(
     selection = rate_map_prior.select_log_rate_prior(
         prepared, environment, cell_counts, log_rate_prior_std
     )
+    if selection is None:
+        return None, None
     return selection.log_rate_smoothness_length, selection.log_rate_smoothness_std
 
 
