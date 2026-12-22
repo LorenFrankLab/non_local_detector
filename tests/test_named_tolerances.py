@@ -15,6 +15,15 @@ import pytest
 
 TESTS = Path(__file__).parent
 TOLERANCE_KEYWORDS = {"rtol", "atol", "rel", "abs"}
+# Tolerances passed by position: the argument's index and the keyword it fills.
+POSITIONAL_TOLERANCES = {
+    "assert_allclose": {2: "rtol", 3: "atol"},
+    "allclose": {2: "rtol", 3: "atol"},
+    "isclose": {2: "rtol", 3: "atol"},
+    "approx": {1: "rel", 2: "abs"},
+}
+# Derived bounds whose ``limit`` keyword is a tolerance too.
+LIMITED_BOUNDS = {"scaled", "conditioned"}
 
 
 def _is_nonzero_number(node: ast.expr) -> bool:
@@ -28,9 +37,36 @@ def _is_nonzero_number(node: ast.expr) -> bool:
     )
 
 
+def _called_name(call: ast.Call) -> str | None:
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    return None
+
+
+def _tolerance_arguments(call: ast.Call) -> list[tuple[str, ast.expr]]:
+    name = _called_name(call)
+    by_position = [
+        (keyword, call.args[index])
+        for index, keyword in POSITIONAL_TOLERANCES.get(name, {}).items()
+        if index < len(call.args)
+    ]
+    by_keyword = [
+        (keyword.arg, keyword.value)
+        for keyword in call.keywords
+        if keyword.arg in TOLERANCE_KEYWORDS
+        or (keyword.arg == "limit" and name in LIMITED_BOUNDS)
+    ]
+    return by_position + by_keyword
+
+
 def literal_tolerances(source: str) -> list[str]:
-    """Each call keyword ``rtol``, ``atol``, ``rel`` or ``abs`` given a nonzero
-    number, outside a negated call, as ``"line: keyword=value"``."""
+    """Each tolerance given a nonzero number, outside a negated call, as
+    ``"line: keyword=value"``: the keywords ``rtol``, ``atol``, ``rel`` and
+    ``abs``, the same tolerances passed by position to ``assert_allclose``,
+    ``allclose``, ``isclose`` and ``approx``, and the ``limit`` of ``scaled``
+    and ``conditioned``."""
     tree = ast.parse(source)
     negated = {
         id(node.operand)
@@ -38,11 +74,11 @@ def literal_tolerances(source: str) -> list[str]:
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
     }
     return [
-        f"{node.lineno}: {keyword.arg}={ast.unparse(keyword.value)}"
+        f"{node.lineno}: {keyword}={ast.unparse(value)}"
         for node in ast.walk(tree)
         if isinstance(node, ast.Call) and id(node) not in negated
-        for keyword in node.keywords
-        if keyword.arg in TOLERANCE_KEYWORDS and _is_nonzero_number(keyword.value)
+        for keyword, value in _tolerance_arguments(node)
+        if _is_nonzero_number(value)
     ]
 
 
@@ -56,6 +92,16 @@ def literal_tolerances(source: str) -> list[str]:
         ("np.testing.assert_allclose(a, b, rtol=0, atol=BOUND)", 0),
         ("np.testing.assert_allclose(a, b, **FLOAT32_ROUNDING)", 0),
         ("assert not np.allclose(a, b, rtol=1e-3)", 0),
+        ("np.testing.assert_allclose(a, b, 0.1, 0.1)", 2),
+        ("np.testing.assert_allclose(a, b, 0, BOUND)", 0),
+        ("assert jnp.allclose(a, b, 1e-5)", 1),
+        ("assert np.isclose(a, b, 1e-5, 1e-8).all()", 2),
+        ("assert x == pytest.approx(1.0, 1e-6, 1e-12)", 2),
+        ("assert x == approx(1.0, FLOAT64_ROUNDING)", 0),
+        ("assert not np.allclose(a, b, 1e-3)", 0),
+        ("scaled(n, np.float64, scale, limit=1e-8)", 1),
+        ("conditioned(kappa, np.float64, limit=LIMIT)", 0),
+        ("quad(f, 0.0, 1.0, limit=200)", 0),
     ],
 )
 def test_literal_tolerances_finds_numbers_given_as_bounds(source, n_found):
