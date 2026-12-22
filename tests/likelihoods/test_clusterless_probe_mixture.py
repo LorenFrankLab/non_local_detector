@@ -1816,7 +1816,7 @@ def test_device_position_free_statistics_take_fewer_rows_with_many_cells(
     monkeypatch,
 ):
     """Blocks hold fewer rows where the one-hot spread of many position cells
-    would exceed ``_POSITION_FREE_SPREAD_BYTES``; the sums are the host's."""
+    would exceed ``_CELL_ARRAY_BYTES``; the sums are the host's."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     marks, mixture = _small_probe_mixture()
@@ -1828,7 +1828,7 @@ def test_device_position_free_statistics_take_fewer_rows_with_many_cells(
     host = cpm._position_free_statistics(
         mixture, whitened, np.log(12.0), log_background, *spikes
     )
-    monkeypatch.setattr(cpm, "_POSITION_FREE_SPREAD_BYTES", 16 * n_cells * 64)
+    monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", 16 * n_cells * 64)
     rows = []
     kernel = cpm._position_free_statistics_block
 
@@ -4946,6 +4946,64 @@ def test_refit_on_another_fold_shares_the_compiled_device_statistics_e_step(
     assert sorted(counts[0]) != sorted(counts[1])
     assert compiled > 0
     assert cpm._batch_e_step_statistics._cache_size() == compiled
+
+
+def _fit_separated_clusters(n_clusters, **options):
+    """Fit electrodes of ``n_clusters`` well-separated 4-channel clusters each.
+
+    The first electrode's last cluster fires only in the first 10 s of the
+    30 s, so an inner-validation run that holds that span out fits it one
+    component fewer than the others: here 8 against 9.
+    """
+    base = _make_dense_probe_recording(n_channels=4, n_units=8, duration=30.0, seed=4)
+    spike_times = base["spike_times"][0]
+    rng = np.random.default_rng(0)
+    marks = []
+    for electrode, n in enumerate(n_clusters):
+        centers = rng.uniform(40.0, 400.0, (n, 4))
+        cluster = rng.integers(n, size=len(spike_times))
+        if electrode == 0:
+            cluster[(cluster == n - 1) & (spike_times > 10.0)] = 0
+        marks.append(centers[cluster] + rng.normal(0.0, 5.0, (len(spike_times), 4)))
+    return fit_clusterless_probe_mixture_encoding_model(
+        base["position_time"],
+        base["position"],
+        [spike_times] * len(n_clusters),
+        marks,
+        base["environment"],
+        noise_covariances=[np.eye(4) * 25.0] * len(n_clusters),
+        **{**_FIVE_EM_ITERATIONS, "n_em_iterations": 2, **options},
+    )
+
+
+@pytest.mark.parametrize("over_budget", [False, True], ids=["at", "over"])
+def test_device_statistics_batch_takes_every_component_count_within_the_cell_array_budget(
+    over_budget, monkeypatch, em_runs
+):
+    """A device-statistics batch takes every component count only while its
+    float64 position-cell counts, (electrodes, cells, components) at the
+    requested component count, fit within ``_CELL_ARRAY_BYTES``: one
+    electrode of many components would pad every other electrode's counts
+    to them. Here three electrodes of 9, 3 and 2 components at 12 requested
+    share one batch at exactly the budget, and one byte over it split into
+    one batch per padded component count (10, 3 and 2), each of its own
+    padded count."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    n_cells = 204
+    shared_bytes = 3 * n_cells * 12 * np.dtype(np.float64).itemsize
+    monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", shared_bytes - over_budget)
+    _fit_separated_clusters((9, 3, 2), n_mark_components=12)
+    run = em_runs[-1]
+    assert run._device_statistics
+    assert run.prepared.n_position_cells == n_cells
+    assert [mixture.n_components for mixture in run.fitted] == [9, 3, 2]
+    batches = [(batch.fit_indices, batch.columns.shape) for batch in run.batches]
+    if over_budget:
+        assert sorted(batches) == [((0,), (1, 10)), ((1,), (1, 3)), ((2,), (1, 2))]
+    else:
+        assert batches == [((0, 1, 2), (3, 10))]
 
 
 def _fit_full_support_electrodes(

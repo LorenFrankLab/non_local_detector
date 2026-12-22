@@ -195,10 +195,12 @@ _E_STEP_CHUNK_ELEMENTS = 1 << 27
 # Spikes per block of the device position-free responsibilities (bounds the
 # float64 (block, n_components, n_channels) workspace).
 _POSITION_FREE_BLOCK = 8192
-# Bounds the float64 (2, block, n_cells) one-hot share spread of a
-# _position_free_statistics_block call: blocks hold fewer rows where there
-# are many position cells.
-_POSITION_FREE_SPREAD_BYTES = 128 * 2**20
+# Bounds a float64 array over the position cells: the (2, block, n_cells)
+# one-hot share spread of a _position_free_statistics_block call (blocks hold
+# fewer rows where there are many position cells), and the (n_electrodes,
+# n_cells, n_components) counts of a device-statistics batch that takes
+# every component count (_fit_initial_mixtures).
+_CELL_ARRAY_BYTES = 128 * 2**20
 # Most position cells for which _position_free_statistics_device sums with
 # one-hot products, whose work grows with the cells; with more it sums each
 # block's sorted cell runs (_add_block_counts), whose work does not. On an
@@ -4627,7 +4629,8 @@ def _batch_signature(
     (``_EMRun.batch_shapes``): the training E-step with the M-step's
     statistics on the device is one call per batch, and a refit on other
     spikes, whose electrodes fit other component counts, then has the same
-    batches and shares its compiled calls.
+    batches and shares its compiled calls (where the padded batch's
+    position-cell counts stay within a budget: ``_EMRun.device_batch_signature``).
     """
     n_channels = _shared_channel_count(mixture)
     return (
@@ -4829,11 +4832,14 @@ class _EMRun:
         # shared by the runs on an accelerator (``_fit_initial_mixtures``)
         self.training_blocks: int
         # Electrodes, E-step blocks, rows per block, channels and padded
-        # components of each batch signature's (without component counts)
+        # components of each batch signature's (``device_batch_signature``)
         # training E-step call with the M-step's statistics on the device,
         # the runs' most (``_fit_initial_mixtures``), so the runs share its
         # compile
         self.batch_shapes: dict[tuple[Any, ...], tuple[int, int, int, int, int]]
+        # Batch signatures (without component counts) whose device-statistics
+        # batch takes every component count (``_fit_initial_mixtures``)
+        self.shared_signatures: set[tuple[Any, ...]]
         self._tile_kwargs = tile_kwargs
         self._init_kwargs = init_kwargs
         self._support = support
@@ -5040,6 +5046,17 @@ class _EMRun:
         )
         return val_electrodes, val_spikes, val_exp_cells
 
+    def device_batch_signature(self, mixture: ProbeMarkMixture) -> tuple[Any, ...]:
+        """Return a mixture's batch signature on the device-statistics route.
+
+        Without its component count where its signature's batch takes every
+        component count (``shared_signatures``), with it otherwise.
+        """
+        signature = _batch_signature(mixture, by_components=False)
+        if signature in self.shared_signatures:
+            return signature
+        return _batch_signature(mixture)
+
     def _start_batches(
         self,
         initial: list[_InitialFit],
@@ -5065,8 +5082,10 @@ class _EMRun:
         )
         groups: dict[tuple[Any, ...], list[int]] = {}
         for fit_idx, mixture in enumerate(self.fitted):
-            signature = _batch_signature(
-                mixture, by_components=not self._device_statistics
+            signature = (
+                self.device_batch_signature(mixture)
+                if self._device_statistics
+                else _batch_signature(mixture)
             )
             groups.setdefault(signature, []).append(fit_idx)
         # Each batch's marks and parameters have its widest mixture's channels.
@@ -5874,7 +5893,8 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     of the spikes it collected, the runs' shared ``training_blocks``: the
     E-step blocks of the runs' largest electrode, rounded up to a power of
     two, and their shared ``batch_shapes``: per signature (without
-    component counts), the rows of an E-step block of the runs' largest
+    component counts where its batch takes every component count,
+    ``shared_signatures``), the rows of an E-step block of the runs' largest
     electrode of it, the most electrodes and blocks of those rows of any
     run's batch of it, and the channels and padded component count of the
     runs' widest electrode of it.
@@ -5904,13 +5924,46 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         first += len(run.collected)
         run.collected = []
         run.training_blocks = padded_repair_count(-(-largest // _E_STEP_BLOCK))
+    # A batch takes every component count of its signature only while its
+    # float64 position-cell counts, (electrodes, cells, components) at the
+    # requested component count (or the runs' largest, where tiles fit
+    # more), stay within _CELL_ARRAY_BYTES: one electrode of many components
+    # pads every electrode of its batch to them, and the E-step holds a few
+    # arrays of that size. Past it the signature's batches split by padded
+    # component count, as on the host route. The requested count, the
+    # position cells and the electrodes do not change between folds, so
+    # neither does the choice.
+    electrodes: dict[tuple[Any, ...], int] = {}
+    most_components: dict[tuple[Any, ...], int] = {}
+    for run in runs:
+        counts: dict[tuple[Any, ...], int] = {}
+        for fit in run.initial:
+            signature = _batch_signature(fit.mixture, by_components=False)
+            counts[signature] = counts.get(signature, 0) + 1
+            most_components[signature] = max(
+                most_components.get(signature, 0), fit.mixture.n_components
+            )
+        for signature, n_electrodes in counts.items():
+            electrodes[signature] = max(electrodes.get(signature, 0), n_electrodes)
+    n_cells = max(run.prepared.n_position_cells for run in runs)
+    requested = max(run._init_kwargs["n_mark_components"] for run in runs)
+    shared = {
+        signature
+        for signature, n_electrodes in electrodes.items()
+        if n_electrodes
+        * n_cells
+        * padded_tile_count(max(requested, most_components[signature]))
+        * np.dtype(np.float64).itemsize
+        <= _CELL_ARRAY_BYTES
+    }
     run_spikes: list[dict[tuple[Any, ...], list[int]]] = []
     channels: dict[tuple[Any, ...], int] = {}
     components: dict[tuple[Any, ...], int] = {}
     for run in runs:
+        run.shared_signatures = shared
         spikes: dict[tuple[Any, ...], list[int]] = {}
         for fit in run.initial:
-            signature = _batch_signature(fit.mixture, by_components=False)
+            signature = run.device_batch_signature(fit.mixture)
             spikes.setdefault(signature, []).append(len(fit.marks_whitened))
             channels[signature] = max(
                 channels.get(signature, 0), fit.mixture.n_channels
@@ -6417,7 +6470,7 @@ def _position_free_statistics_device(
     -----
     Padded by ``_padded_device_marks``, in blocks of at most
     ``_POSITION_FREE_BLOCK`` rows (fewer with many position cells:
-    ``_POSITION_FREE_SPREAD_BYTES``); padding rows have no share. Each block's
+    ``_CELL_ARRAY_BYTES``); padding rows have no share. Each block's
     sums are one-hot products, and the blocks' sums are added in order, so
     they do not vary from run to run. Only the sums come back from the
     device. With more than ``_POSITION_FREE_ONE_HOT_MOST_CELLS`` position
@@ -6437,7 +6490,7 @@ def _position_free_statistics_device(
     n_spikes = len(marks_whitened)
     most_rows = min(
         _POSITION_FREE_BLOCK,
-        power_of_two_below(_POSITION_FREE_SPREAD_BYTES // (16 * n_cells)),
+        power_of_two_below(_CELL_ARRAY_BYTES // (16 * n_cells)),
     )
     marks, block, n_components, n_channels = _padded_device_marks(
         mixture, marks_whitened, most_rows
