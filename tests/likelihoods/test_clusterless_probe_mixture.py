@@ -3397,7 +3397,6 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
     than one block. One block's workspace is its own, which the budget does
     not bound: a chunk is at least one block. (XLA:CPU, which runs this call
     only in tests, compiles some of these chunks to more than the budget.)"""
-    import jax
     from jax import ShapeDtypeStruct as Shape
 
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
@@ -4913,7 +4912,9 @@ def test_refit_on_another_fold_shares_the_compiled_device_statistics_e_step(
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     recordings = [
-        _make_dense_probe_recording(n_channels=4, n_units=n_units, duration=30.0, seed=seed)
+        _make_dense_probe_recording(
+            n_channels=4, n_units=n_units, duration=30.0, seed=seed
+        )
         for n_units, seed in ((3, 5), (5, 6), (2, 7))
     ]
     time = recordings[0]["position_time"]
