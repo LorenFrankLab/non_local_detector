@@ -4152,10 +4152,9 @@ def _batch_e_step_statistics(
             full_rank=full_rank,
             tail_df=tail_df,
         )
-        # A row of no share (padding) adds nothing to the sums, even where
-        # its responsibilities are not finite.
-        resp_left = jnp.where(layout.share_left[index][:, None] > 0, resp_left, 0.0)
-        resp_right = jnp.where(layout.share_right[index][:, None] > 0, resp_right, 0.0)
+        # A row of no share (padding) adds nothing to the sums: its
+        # responsibilities are finite (``_e_step_block`` zeroes a row whose
+        # total is not), and every sum weights them by the share.
         gamma = layout.share_left[index][:, None] * resp_left.astype(dtype) + (
             layout.share_right[index][:, None] * resp_right.astype(dtype)
         )
