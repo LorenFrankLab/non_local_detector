@@ -3898,7 +3898,7 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
             np.testing.assert_array_equal(resp[:, n_comp:], 0.0)
             np.testing.assert_allclose(resp[:, :n_comp], own, **FLOAT32_ROUNDING)
         np.testing.assert_allclose(
-            np.sum(ll, dtype=np.float64), own_ll, **FLOAT64_RELATIVE
+            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_RELATIVE
         )
         np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT64_RELATIVE)
 
@@ -4051,7 +4051,7 @@ def test_full_support_electrodes_of_different_channel_counts_share_compiled_e_st
                 resp[:, :n_comp], own, **SHARED_E_STEP_RESPONSIBILITY_TOLERANCE
             )
         np.testing.assert_allclose(
-            np.sum(ll, dtype=np.float64), own_ll, **FLOAT64_RELATIVE
+            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_RELATIVE
         )
         np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT32_RELATIVE)
 

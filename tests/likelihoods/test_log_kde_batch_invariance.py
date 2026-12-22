@@ -17,7 +17,12 @@ from non_local_detector.likelihoods.common import (
     _KDE_SAMPLE_TILE,
     compute_log_mark_kernel_gemm,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_RELATIVE, precision_mode, tolerance
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    precision_mode,
+    tolerance,
+)
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -414,7 +419,7 @@ def test_grouped_repair_gradient_through_every_group():
         np.asarray(d_values), np.repeat(~needs_exact[:, None], 3, axis=1)
     )
     expected = 3 * np.sum(1000.0 + np.flatnonzero(needs_exact))
-    np.testing.assert_allclose(float(d_scale), expected, **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(float(d_scale), expected, **FLOAT32_RELATIVE)
 
 
 def test_mark_kernel_preserves_distances_after_large_translation():

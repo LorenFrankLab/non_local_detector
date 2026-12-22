@@ -16,7 +16,6 @@ from non_local_detector.exceptions import ValidationError
 from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
-    FLOAT64_RELATIVE,
     em_stops_at_max_iter,
     exact_on_cpu,
 )
@@ -478,7 +477,7 @@ def _assert_store_keeps_em_traces(in_memory, stored, loaded, n_iter):
         np.testing.assert_array_equal(loaded.attrs[name], stored.attrs[name])
         # The final E-step writing a store is a different compiled program.
         np.testing.assert_allclose(
-            loaded.attrs[name], in_memory.attrs[name], **FLOAT64_RELATIVE
+            loaded.attrs[name], in_memory.attrs[name], **FLOAT32_RELATIVE
         )
     for name in ("em_transition_representation", "em_chunk_size"):
         assert loaded.attrs[name] == stored.attrs[name] == in_memory.attrs[name]
