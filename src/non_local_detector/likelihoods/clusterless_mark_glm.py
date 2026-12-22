@@ -706,8 +706,7 @@ def _map_in_threads(
     device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
 
     def call(args: tuple[Any, ...]) -> Any:
-        if device is None:
-            return function(*args)
+        # None, JAX's default, leaves the device to the default backend.
         with jax.default_device(device):
             return function(*args)
 
