@@ -975,7 +975,9 @@ def select_log_rate_prior(
     A map with no more events than the rate floor ``RATE_EPS_HZ`` expects over
     the exposure (a silent neuron, an empty mark component) is fit at the
     floor, where the likelihood has no curvature. It says nothing about the
-    prior and is left out of the sum.
+    prior and is left out of the sum. Such maps are found where the fit starts,
+    at each map's mean rate, by the curvature the fit itself computes there: a
+    map whose float32 rate is the floor stays there.
 
     Parameters
     ----------
@@ -998,7 +1000,8 @@ def select_log_rate_prior(
     Raises
     ------
     ValidationError
-        If no candidate gives finite, positive definite penalized Hessians.
+        If the event counts or the exposure are not finite, or no candidate
+        gives finite, positive definite penalized Hessians.
 
     Warns
     -----
@@ -1013,7 +1016,26 @@ def select_log_rate_prior(
     design = np.asarray(prepared.emission_design_matrix, dtype=np.float32)
     counts = np.asarray(cell_event_counts, dtype=np.float64)
     exposure = np.asarray(prepared.cell_exposure, dtype=np.float64)
-    counts = counts[counts.sum(axis=1) > RATE_EPS_HZ * exposure.sum()]
+    if not (np.all(np.isfinite(counts)) and np.all(np.isfinite(exposure))):
+        msg = "REML needs finite event counts and exposure in every position cell"
+        raise ValidationError(
+            msg, expected="all finite entries", got="non-finite values"
+        )
+    fit_start = _fit_poisson_regressions(
+        design,
+        counts,
+        exposure,
+        0.0,
+        penalty_matrix=None,
+        rate_floor=RATE_EPS_HZ,
+        initial_coefficients=None,
+        max_steps=0,
+        warn_on_nonconvergence=False,
+    )
+    _, curvature = poisson_log_likelihood_and_hessian(
+        design, counts, exposure, fit_start, RATE_EPS_HZ
+    )
+    counts = counts[curvature[:, 0, 0] > 0.0]
     n_maps = counts.shape[0]
     if not n_maps:
         return None

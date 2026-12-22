@@ -7,6 +7,9 @@ not depend on the place-bin size, and penalize every coefficient direction even
 when the knots are finer than the bins.
 """
 
+import dataclasses
+from functools import partial
+
 import jax.numpy as jnp
 import networkx as nx
 import numpy as np
@@ -708,6 +711,46 @@ def test_reml_ignores_a_map_at_the_rate_floor(floor_fraction):
         prepared, environment, np.concatenate([cell_counts, empty])
     )
     assert beside == without
+
+
+def _three_cells():
+    """Three position cells visited for 2 ms each."""
+    position = np.array([[10.0], [50.0], [90.0]])
+    environment = Environment(
+        place_bin_size=20.0, position_range=((0.0, 100.0),)
+    ).fit_place_grid(position, infer_track_interior=False)
+    prepared, _ = _prepared_cells(environment, position, np.zeros((1, 3)), 0.002, 50.0)
+    assert prepared.n_position_cells == 3
+    return prepared, environment
+
+
+@pytest.mark.parametrize("floor_fraction", [1.0, 1.0 + 1e-9, 1.0 - 1e-9])
+def test_reml_ignores_a_map_the_fit_rounds_to_the_rate_floor(floor_fraction):
+    """The fit's precision decides whether a map is at the floor: its float32 rate
+    is the floor here, though the map's events can add up to more than the floor
+    rate expects."""
+    prepared, environment = _three_cells()
+    at_floor = floor_fraction * RATE_EPS_HZ * np.asarray(prepared.cell_exposure)[None]
+    fitted = np.array([[0.0, 2.0, 1.0]])
+    select = partial(rate_map_prior.select_log_rate_prior, prepared, environment)
+    assert select(at_floor) is None
+    assert select(np.concatenate([fitted, at_floor])) == select(fitted)
+
+
+@pytest.mark.parametrize("invalid", [np.nan, np.inf])
+@pytest.mark.parametrize("where", ["counts", "exposure"])
+def test_reml_refuses_non_finite_input(where, invalid):
+    """A map with an invalid count is an error, not a map without events."""
+    prepared, environment = _three_cells()
+    counts = np.array([[0.0, 2.0, 1.0], [1.0, 0.0, 0.0]])
+    if where == "counts":
+        counts[1, 2] = invalid
+    else:
+        exposure = np.array(prepared.cell_exposure)
+        exposure[2] = invalid
+        prepared = dataclasses.replace(prepared, cell_exposure=exposure)
+    with pytest.raises(ValidationError, match="finite event counts and exposure"):
+        rate_map_prior.select_log_rate_prior(prepared, environment, counts)
 
 
 @pytest.mark.parametrize("silent", ["one neuron", "every neuron"])
