@@ -5448,6 +5448,9 @@ class _EMRun:
         ``_penalized_log_likelihood`` reads back the log likelihoods.
         """
         mixtures = self._on_device()
+        # Nothing reads the last E-step's statistics past this point; freed
+        # now, they are not held on the device beside the new ones.
+        self._e_step_statistics = []
         log_likelihoods: Sequence[tuple[Any, ...]]
         if self._device_statistics:
             log_likelihoods, statistics = self._batch_e_steps(mixtures)
