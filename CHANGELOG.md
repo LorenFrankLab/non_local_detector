@@ -7,12 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Track graphs: arms laid out without a gap keep their own samples
+### Filtering: on the CPU, keeping the filtered rows does not change the results
 
-- **Fixed:** with no gap between two consecutive edges (`edge_spacing=0`, the default), the end of the first and the start of the next share one 1-D position. Where they are different places on the track (a well and a junction, say), samples at the end of the first edge were counted in the first position bin of the next, so the diffusion and MRF place fields put the firing at one arm's end onto another arm, and a Local likelihood read the rate there. The spline rate maps made the reverse error, for samples at the start of an edge. The environment now keeps such samples just inside their own edge. Layouts with gaps, and consecutive edges that meet on the track, are unchanged.
-  - On a recording from a track with six wells (182 sorted units, 709,321 position samples) laid out without gaps, 40.6% of the samples (18.6% of those while running) were counted on the wrong arm. Decoding 60 s of running with `sorted_spikes_mrf`, the median position error was 8.02 cm and is now 5.72 cm, the same as with 15 cm gaps. With those gaps the place fields and posteriors are bit-identical to before.
-  - Refit models whose environment has such a layout: a stored model keeps the place fields it was fitted with.
-  - The KDE likelihoods and `clusterless_gmm` smooth along the 1-D line, so they still need a gap several times wider than their smoothing.
+- **Fixed:** with jaxlib 0.12.2 on the CPU, a filter pass that keeps its filtered rows and one that does not could round differently, by about 1e-7 relative in float32 log normalizers: the compiler can merge the conditioning product into the transition's sum as one rounding step, and does so differently in the two programs. The conditioned row is now computed on its own on the CPU. With JAX 0.9.0 the results are bit-identical to before and the CPU time per time bin is unchanged; on a GPU nothing changes.
 
 ### Probe mixture: less host time around the EM on an accelerator
 
@@ -62,6 +59,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Added:** `GaussianMixtureModel.fit(..., min_padded_samples=...)` pads a weighted fit's rows with zero-weight rows to the padded size of at least that many rows (one of four sizes per octave), so fits of different sizes given one value share one compiled EM. It must be a nonnegative integer. The default keeps each fit's own padded size; unweighted fits are not padded.
   - First fit of a tetrode recording (12 electrodes, 0.6 to 38.5 thousand encoding spikes, 3 or 4 marks), one A100, JAX 0.9.0: the encoding fit took 26.6 and 26.9 s, 18.5 and 18.8 s of it compiling 102 programs, and now takes 14.4 and 14.7 s, 7.3 and 7.5 s of it compiling 32 (two runs each; the detector's whole `fit` 28.1 and 28.5 s before, 16.2 and 16.4 s now). The fit's peak device memory went from 208 to 204 MiB and its host peak from 1,487 to 1,277 MiB. On the CPU (96 cores, shared) the detector's `fit` took 33.1 and 33.4 s before and 28.9 and 31.6 s now.
   - Results are bit-identical to the previous code on the CPU (that recording, and simulated electrodes in float32 and float64, weighted and unweighted, full and diagonal covariances, with fewer spikes than components, a dead feature, three marks or no spikes). On the GPU the EM iteration counts and convergence are unchanged on the recording, and fitted parameters differ by rounding: the padding changes the order of the weighted sums, which EM carries forward, so in float32 covariances differ by at most 1.0e-4 of their largest entry (the previous code's own GPU and CPU fits differ by 4.4e-5); in float64 the shared padding changes them by at most 1.3e-13. The held-out log-likelihood moved by 4e-5 nats/s (-4147.35326 to -4147.35330) and the position error is unchanged.
+
+### Track graphs: arms laid out without a gap keep their own samples
+
+- **Fixed:** with no gap between two consecutive edges (`edge_spacing=0`, the default), the end of the first and the start of the next share one 1-D position. Where they are different places on the track (a well and a junction, say), samples at the end of the first edge were counted in the first position bin of the next, so the diffusion and MRF place fields put the firing at one arm's end onto another arm, and a Local likelihood read the rate there. The spline rate maps made the reverse error, for samples at the start of an edge. The environment now keeps such samples just inside their own edge. Layouts with gaps, and consecutive edges that meet on the track, are unchanged.
+  - On a recording from a track with six wells (182 sorted units, 709,321 position samples) laid out without gaps, 40.6% of the samples (18.6% of those while running) were counted on the wrong arm. Decoding 60 s of running with `sorted_spikes_mrf`, the median position error was 8.02 cm and is now 5.72 cm, the same as with 15 cm gaps. With those gaps the place fields and posteriors are bit-identical to before.
+  - Refit models whose environment has such a layout: a stored model keeps the place fields it was fitted with.
+  - The KDE likelihoods and `clusterless_gmm` smooth along the 1-D line, so they still need a gap several times wider than their smoothing.
 
 ### Likelihoods: masked array inputs are rejected
 
