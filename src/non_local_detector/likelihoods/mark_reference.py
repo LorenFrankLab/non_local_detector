@@ -16,9 +16,11 @@ the model's mark kernel. Its polynomial tails exceed any Gaussian kernel or
 mixture far from the training marks, so a spike no state explains is scored by
 the background ``RATE_EPS_HZ * q(mark)`` and favours No-Spike. It is a fixed
 reference measure, not a fitted model of firing, and stays frozen during
-posterior-weighted encoding updates. The encoding fits do not fit it: a detector fits it once
-(``mark_reference_``) and passes it to every state, and direct callers fit it
-with ``fit_mark_references``.
+posterior-weighted encoding updates. The encoding models do not hold it: a
+detector fits it once (``mark_reference_``) and passes it to every state, and
+direct callers fit it with ``fit_mark_references``. The
+``clusterless_probe_mixture`` fit also fits one of its own, for the background
+term of its EM.
 """
 
 from dataclasses import dataclass

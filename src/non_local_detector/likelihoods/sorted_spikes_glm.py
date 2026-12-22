@@ -42,9 +42,9 @@ Key functionalities include:
     - `fit_sorted_spikes_glm_encoding_model`: Orchestrates the fitting process
       for *all neurons*: it builds every neuron's weighted spike counts, sums
       them and the exposure over position cells a sixteenth of the knot
-      spacing wide (`prepare_rate_map_basis`), calls
-      `fit_poisson_regressions` once on the cells (`fit_prepared_rate_maps`),
-      and computes the resulting place fields (expected firing rate across
+      spacing wide (`prepare_rate_map_basis`), fits all the neurons to the
+      cells in one call of the same solver (`fit_prepared_rate_maps`), and
+      computes the resulting place fields (expected firing rate across
       space).
 
 3.  **Likelihood Prediction:**

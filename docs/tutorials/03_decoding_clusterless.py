@@ -357,7 +357,7 @@ ax.legend()
 # key the algorithm does not accept raises an error); with
 # `clusterless_algorithm_params=None` it uses its defaults. The
 # [Core concepts](../../getting-started/core-concepts/#likelihood-models) page
-# lists all four clusterless algorithms.
+# lists all five clusterless algorithms.
 
 # %%
 gmm_decoder = ClusterlessDecoder(

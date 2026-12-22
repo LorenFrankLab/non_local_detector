@@ -13,9 +13,10 @@ each ``lambda_ek(x)`` is a Poisson GLM rate map. The fit has two stages:
     ``n_mark_components`` is an upper bound, not the number used.
 2.  **Space.** Each spike is split between the components by its mark
     responsibilities, and each component's rate map is fit to those soft counts
-    with occupancy as exposure. The maps use the sorted-spikes GLM's basis
-    (cubic splines along the branches of a track graph, or a tensor spline over
-    the environment), position-cell sums and log-rate prior (see
+    with occupancy as exposure. The maps use the sorted-spikes GLM's splines
+    (along the branches of a track graph, or over position in 1-D), or in 2-D
+    open fields, by default, the environment's smoothest eigenmodes
+    (``rate_map_basis``), and its position-cell sums and log-rate prior (see
     ``fit_sorted_spikes_glm_encoding_model``).
 
 Every rate the model reports is the fitted map clamped at the component's rate
@@ -1144,9 +1145,9 @@ def fit_clusterless_mark_glm_encoding_model(
             sample weight. Every rate the model reports is clamped at it, so a
             map does not extrapolate above the range its data reached where
             the animal never went.
-        summed_ground_process_intensity : jax.Array, shape (n_interior_bins,)
+        summed_ground_process_intensity : np.ndarray, shape (n_interior_bins,)
             Sum of every component's (clamped) rate, in Hz.
-        mean_rates : jax.Array, shape (n_electrodes,)
+        mean_rates : np.ndarray, shape (n_electrodes,)
             Weighted mean firing rate per electrode, in Hz.
         mark_dimensions : list of int
         spike_block_size, disable_progress_bar
