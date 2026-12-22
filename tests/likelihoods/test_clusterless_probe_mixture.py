@@ -1102,6 +1102,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _batch_e_step_statistics,
         _batch_log_rates,
         _batch_parameters,
+        _BatchShape,
         _device_statistics_batch,
         _e_step_batch,
         _e_step_block,
@@ -1207,8 +1208,9 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             events,
             sample_cells,
             n_cells,
-            n_ch,
-            (len(electrodes), sum(layout.n_blocks), layout.block),
+            _BatchShape(
+                len(electrodes), sum(layout.n_blocks), layout.block, n_ch, n_padded
+            ),
         )
         assert statistics_spikes.marks.dtype == jnp.float64
 
@@ -2917,11 +2919,12 @@ def _statistics_batch(
         ],
         np.arange(n_cells),
         n_cells,
-        n_channels,
-        (
+        cpm._BatchShape(
             n_electrodes or len(electrodes),
             n_blocks or sum(own_layout.n_blocks),
             own_layout.block,
+            n_channels,
+            n_components,
         ),
     )
     own = [m.n_components for m in mixtures]
@@ -5501,18 +5504,37 @@ def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
     # Each run's batch of its own electrodes and blocks.
     statistics_batch = cpm._device_statistics_batch
 
-    def own_shape(electrodes, events, sample_cells, n_cells, n_channels, shape, *rest):
+    def own_shape(electrodes, events, sample_cells, n_cells, shape, *rest):
         layout = cpm._batch_layout([len(values[0]) for values in electrodes])
-        own = (len(electrodes), sum(layout.n_blocks), layout.block)
-        return statistics_batch(
-            electrodes, events, sample_cells, n_cells, n_channels, own, *rest
+        own = shape._replace(
+            n_electrodes=len(electrodes),
+            n_blocks=sum(layout.n_blocks),
+            block=layout.block,
         )
+        return statistics_batch(electrodes, events, sample_cells, n_cells, own, *rest)
 
     monkeypatch.setattr(cpm, "_device_statistics_batch", own_shape)
     cpm._batch_e_step_statistics.clear_cache()
     own = _fit_full_support_electrodes(channels, **options)
     assert cpm._batch_e_step_statistics._cache_size() > 1
     _assert_same_fit(shared, own)
+
+
+def _one_electrode_spikes(rng, n_spikes, n_channels, n_cells):
+    """One electrode's spikes and events for ``_device_statistics_batch``."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    left = rng.integers(n_cells, size=n_spikes)
+    share = rng.uniform(0.2, 1.0, n_spikes)
+    values = (
+        rng.normal(size=(n_spikes, n_channels)),
+        left,
+        left,
+        share,
+        1.0 - share,
+        np.zeros(n_spikes),
+    )
+    return values, cpm._ElectrodeEvents(left, left, share, 1.0 - share, np.zeros(0))
 
 
 @pytest.mark.parametrize(
@@ -5528,31 +5550,41 @@ def test_device_statistics_batch_pads_few_blocks_to_a_power_of_two(n_blocks, n_t
     E-step takes (a power of two up to 16) divides both."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    rng = np.random.default_rng(0)
     block, n_channels, n_cells = 8, 3, 5
-    n_spikes = n_blocks * block
-    left = rng.integers(n_cells, size=n_spikes)
-    share = rng.uniform(0.2, 1.0, n_spikes)
+    values, events = _one_electrode_spikes(
+        np.random.default_rng(0), n_blocks * block, n_channels, n_cells
+    )
     _, spikes, count_layout = cpm._device_statistics_batch(
-        [
-            (
-                rng.normal(size=(n_spikes, n_channels)),
-                left,
-                left,
-                share,
-                1.0 - share,
-                np.zeros(n_spikes),
-            )
-        ],
-        [cpm._ElectrodeEvents(left, left, share, 1.0 - share, np.zeros(0))],
+        [values],
+        [events],
         np.arange(n_cells),
         n_cells,
-        n_channels,
-        (1, n_blocks, block),
+        cpm._BatchShape(1, n_blocks, block, n_channels, 1),
     )
     assert spikes.marks.shape == (n_total, block, n_channels)
     assert count_layout.marks.shape == (n_total, block, n_channels)
     assert int(spikes.n_filled) == n_blocks
+
+
+@pytest.mark.parametrize(
+    ("n_electrodes", "n_blocks"), [(1, 4), (2, 3)], ids=["electrodes", "blocks"]
+)
+def test_device_statistics_batch_rejects_more_than_its_shape(n_electrodes, n_blocks):
+    """A batch whose electrodes, or their blocks, are more than its shape's
+    is refused: here two electrodes of 16 spikes in blocks of 8 rows, four
+    blocks, against a shape of one electrode or of three blocks."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    rng = np.random.default_rng(0)
+    spikes = [_one_electrode_spikes(rng, 16, 3, 5) for _ in range(2)]
+    with pytest.raises(ValueError, match="do not fit a batch"):
+        cpm._device_statistics_batch(
+            [values for values, _ in spikes],
+            [events for _, events in spikes],
+            np.arange(5),
+            5,
+            cpm._BatchShape(n_electrodes, n_blocks, 8, 3, 1),
+        )
 
 
 def test_default_device_is_accelerator_follows_jax_default_device():
