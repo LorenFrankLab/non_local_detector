@@ -4590,7 +4590,7 @@ class _EMRun:
     supports only with a noise whitener), so does the training E-step,
     which computes the M-step statistics on the device
     (``_batch_e_step_statistics``); otherwise it runs one call per
-    electrode. With full-covariance mixtures (``_device_m_step_applies``)
+    electrode. With full-covariance mixtures (``_full_rank_on_supports``)
     the mark M-step (one call per batch) stays there too
     (``_device_mixtures``): only the log likelihoods and the position-cell
     counts are read back, and the host mixtures (``fitted``) only when asked
@@ -5030,8 +5030,10 @@ class _EMRun:
             ]
             self._spikes = [spikes for spikes, _ in uploads]
             self._layouts = [layout for _, layout in uploads]
+        # The device M-step (_device_m_step_batch) covers full-covariance
+        # components without heavy tails, given the device sums.
         self._device_mark_m_step = self._device_statistics and all(
-            self._device_m_step_applies(mixture) for mixture in self.fitted
+            _full_rank_on_supports(mixture) for mixture in self.fitted
         )
         offsets = np.cumsum([0, *(m.n_components for m in self.fitted)])
         variance_floors: list[jax.Array | None] = [None] * len(groups)
@@ -5625,18 +5627,6 @@ class _EMRun:
     def _variance_floor(self, mixture: ProbeMarkMixture) -> float:
         """Smallest covariance eigenvalue of the device mark M-step."""
         return 1.0 if mixture.noise_whitener is not None else self.mark_reg_covar
-
-    def _device_m_step_applies(self, mixture: ProbeMarkMixture) -> bool:
-        """Whether a device M-step can compute this mixture's M-step, given device sums.
-
-        ``_device_m_step_batch`` covers full-covariance components without
-        heavy tails, on full supports or on local ones (whose device sums
-        need measured noise, ``_device_sums_apply``). A fit's bases have a
-        column per support
-        channel exactly when its ``covariance_rank`` is None or at least the
-        support width.
-        """
-        return _full_rank_on_supports(mixture)
 
     def _device_sums_apply(self, mixture: ProbeMarkMixture) -> bool:
         """Whether the E-step's device sums are all this mixture's mark M-step needs.
