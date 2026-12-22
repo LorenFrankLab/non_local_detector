@@ -865,12 +865,12 @@ def test_auto_em_uses_dense_em_for_a_small_state_space(dense_fit):
         np.testing.assert_allclose(
             auto[0][name].values,
             dense[0][name].values,
-            **exact_on_cpu(FLOAT32_RELATIVE),
+            **exact_on_cpu(FLOAT32_ROUNDING),
         )
     np.testing.assert_allclose(
         auto[1]["discrete_state_transitions_"],
         dense[1]["discrete_state_transitions_"],
-        **exact_on_cpu(FLOAT32_RELATIVE),
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )
 
 

@@ -220,7 +220,7 @@ def test_estimate_initial_conditions_warns_and_changes_nothing(recording, value)
     np.testing.assert_allclose(
         detector.discrete_state_transitions_,
         reference.discrete_state_transitions_,
-        **exact_on_cpu(FLOAT32_RELATIVE),
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )
 
 
