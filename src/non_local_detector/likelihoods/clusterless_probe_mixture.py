@@ -1954,14 +1954,18 @@ def _e_step_block(
     def side(log_rates: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         joint = log_rates + log_dens
         log_signal = jax.scipy.special.logsumexp(joint, axis=1)
+        has_signal = jnp.isfinite(log_signal)
         log_signal = jnp.where(
-            jnp.isfinite(log_signal), log_signal, jnp.asarray(-jnp.inf, dtype=dtype)
+            has_signal, log_signal, jnp.asarray(-jnp.inf, dtype=dtype)
         )
         log_total = jnp.logaddexp(log_signal, log_bg)
         finite = jnp.isfinite(log_total)
         safe = jnp.where(finite, log_total, jnp.asarray(0.0, dtype=dtype))
+        # A row whose signal is not finite (an infinite or NaN rate, as at a
+        # padding row's cell) gets no responsibility: a zero share times a
+        # non-finite responsibility would make the sums NaN.
         resp = jnp.where(
-            finite[:, None],
+            (finite & has_signal)[:, None],
             jnp.exp(joint - safe[:, None]),
             jnp.asarray(0.0, dtype=dtype),
         )
@@ -4147,10 +4151,6 @@ def _batch_e_step_statistics(
             full_rank=full_rank,
             tail_df=tail_df,
         )
-        # A row of no share (padding) adds nothing to the sums, even where
-        # its responsibilities are not finite.
-        resp_left = jnp.where(layout.share_left[index][:, None] > 0, resp_left, 0.0)
-        resp_right = jnp.where(layout.share_right[index][:, None] > 0, resp_right, 0.0)
         gamma = layout.share_left[index][:, None] * resp_left.astype(dtype) + (
             layout.share_right[index][:, None] * resp_right.astype(dtype)
         )
