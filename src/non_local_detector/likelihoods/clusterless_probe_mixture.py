@@ -4060,7 +4060,8 @@ def _batch_e_step_statistics(
     a chunk of blocks per loop iteration (``_filled_chunk_loop``), and adds
     each block to its electrode's float64 sums as it is scored, so no
     block's responsibilities outlive it: the position-cell counts and
-    masses (``_block_counts``), the weighted mark sums, and the weighted
+    masses (``_block_counts``), the weighted mark sums (or, on full
+    supports, the deviations' sums they follow from), and the weighted
     scatter about a centre fixed before the E-step. Each component's scatter
     about its new mean ``m = first / mass`` is then the scatter about the
     centre ``c`` less ``mass (m - c)(m - c)^T``, with ``m - c`` from the
@@ -4156,6 +4157,8 @@ def _batch_e_step_statistics(
         )
         marks = spikes.marks[index]
         if one_pass:
+            # The weighted deviations from the pivot and their channel-pair
+            # products; the mark sums follow from the deviations' sums.
             centered = marks - centre[electrode][None, :]
             scatter: Any = jnp.matmul(
                 gamma.T,
@@ -4173,7 +4176,8 @@ def _batch_e_step_statistics(
             # component, summed after: a GPU runs the parts' products in
             # parallel. And the
             # weighted deviations' sums, for the new means' offsets, from
-            # the same weighted deviations.
+            # the same weighted deviations, and the weighted mark sums over
+            # every channel, which the supports do not cover.
             scatter = (
                 jnp.sum(
                     jnp.einsum(
@@ -4185,16 +4189,16 @@ def _batch_e_step_statistics(
                     axis=0,
                 ),
                 jnp.sum(weighted, axis=0),
+                jnp.einsum("bk,bc->kc", gamma, marks, precision=highest),
             )
         return (log_likelihood, n_unscorable), (
             _block_counts(resp_left, resp_right, layout, index),
-            jnp.einsum("bk,bc->kc", gamma, marks, precision=highest),
             scatter,
         )
 
     def add(sums: Any, values: Any, index: jax.Array) -> Any:
-        counts, mass, first, scatter = sums
-        (run_sums, mass_left, mass_right), block_first, block_scatter = values
+        counts, mass, scatter = sums
+        (run_sums, mass_left, mass_right), block_scatter = values
         electrode = spikes.block_electrode[index]
         # The electrodes' counts follow one another; each block's spare rows
         # follow the last electrode's.
@@ -4207,7 +4211,6 @@ def _batch_e_step_statistics(
         return (
             counts.at[rows].set(counts[rows] + run_sums, unique_indices=True),
             mass.at[electrode].set(mass[electrode] + mass_left + mass_right),
-            first.at[electrode].add(block_first),
             jax.tree.map(
                 lambda total, value: total.at[electrode].add(value),
                 scatter,
@@ -4237,7 +4240,7 @@ def _batch_e_step_statistics(
     chunk = power_of_two_below(
         min(_E_STEP_CHUNK, n_blocks, _E_STEP_CHUNK_ELEMENTS // workspace)
     )
-    (log_likelihood, n_unscorable), (counts, mass, first, scatter) = _filled_chunk_loop(
+    (log_likelihood, n_unscorable), (counts, mass, scatter) = _filled_chunk_loop(
         compute,
         add,
         n_blocks,
@@ -4248,12 +4251,12 @@ def _batch_e_step_statistics(
                 dtype,
             ),
             jnp.zeros((n_electrodes, n_components), dtype),
-            jnp.zeros((n_electrodes, n_components, n_channels), dtype),
             jnp.zeros((n_electrodes, n_components, n_channels + len(row)), dtype)
             if one_pass
             else (
                 jnp.zeros((n_electrodes, n_components, c_loc, c_loc), dtype),
                 jnp.zeros((n_electrodes, n_components, c_loc), dtype),
+                jnp.zeros((n_electrodes, n_components, n_channels), dtype),
             ),
         ),
         chunk,
@@ -4261,6 +4264,7 @@ def _batch_e_step_statistics(
     if one_pass:
         # The new means' offsets from the pivot, from the deviations' sums:
         # no cancellation of the marks' own scale.
+        first = scatter[..., :n_channels] + mass[..., None] * centre[:, None, :]
         offset = scatter[..., :n_channels] / jnp.maximum(mass, tiny)[..., None]
         about_means = scatter[..., n_channels:][..., pair] - mass[..., None, None] * (
             offset[..., :, None] * offset[..., None, :]
@@ -4271,7 +4275,7 @@ def _batch_e_step_statistics(
     else:
         # The new means' offsets from the current ones, on the supports, from
         # the deviations' sums: no cancellation of the marks' own scale.
-        scatter, deviations = scatter
+        scatter, deviations, first = scatter
         offset = deviations / jnp.maximum(mass, tiny)[..., None]
         scatter = scatter - mass[..., None, None] * (
             offset[..., :, None] * offset[..., None, :]
