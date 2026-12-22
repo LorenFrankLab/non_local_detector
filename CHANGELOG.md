@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Mark mixtures: marks with constant or linearly dependent channels
+
+- **Fixed:** `clusterless_mark_glm`, and the initial mixtures of `clusterless_probe_mixture`, could place most components wrongly, without a warning, when an electrode's marks do not vary in some direction: channels zeroed by preprocessing, or an exact copy or average of other channels. The marks' covariance is the components' covariance prior, so a component left with little weight shrank to zero variance there and took other components' spikes. With 4 zeroed channels, 5 of 8 simulated fits assigned only 28-34% of the spikes to their unit, and the mean decoding error of the worst of five simulated data sets was 21.0 cm against 2.1 cm without those channels (2.1 cm now). `reg_covar` is now added to that prior when its smallest variance in any direction is below a thousandth of `reg_covar`. Other fits are unchanged.
+
 ### Probe mixture: less host time around the EM on an accelerator
 
 - **Changed:** a `clusterless_probe_mixture` fit on an accelerator spent 12.5 s of RS58's 59 s warm fit making the initial mark mixtures, most of it not on the device. Four changes cut that and the EM's setup:

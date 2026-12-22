@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import networkx as nx
 import numpy as np
 import pytest
+from scipy.linalg import block_diag
 from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
@@ -602,11 +603,13 @@ def test_components_beyond_the_fitted_ones_are_finite_with_a_singular_prior(
         [center + MARK_STD * rng.standard_normal((300, 4)) for center in centers]
     )
     marks -= marks.mean(axis=1, keepdims=True)
-    fit_mark_mixture(marks, rng.uniform(0.5, 1.5, len(marks)), n_components=3)
+    weights = rng.uniform(0.5, 1.5, len(marks))
+    fit_mark_mixture(marks, weights, n_components=3)
     ((args, kwargs, _),) = calls
-    # The prior's zero eigenvalue (the common mode), pushed just below zero.
+    # The covariance's zero eigenvalue (the common mode), pushed just below
+    # zero (fit_mark_mixture regularizes such a prior).
     n_features = marks.shape[1]
-    indefinite_prior = np.asarray(args[3]) - 1e-6 / n_features
+    indefinite_prior = np.cov(marks.T, aweights=weights) - 1e-6 / n_features
     assert np.linalg.eigvalsh(indefinite_prior)[0] < 0.0
 
     with clusterless_mark_glm._float64_context(), jax.debug_nans(True):
@@ -963,6 +966,60 @@ def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
     np.testing.assert_allclose(float(fit.lower_bound), model.lower_bound_, rtol=1e-12)
     np.testing.assert_allclose(
         np.asarray(fit.counts), model.predict_proba(marks).sum(axis=0), atol=1e-8
+    )
+
+
+def _four_units(rng, n_spikes, n_channels=8):
+    """Spikes of four units with well separated mean amplitudes, 8 uV noise."""
+    centers = rng.uniform(20.0, 120.0, (4, n_channels))
+    units = rng.integers(4, size=n_spikes)
+    return units, centers[units] + 8.0 * rng.standard_normal((n_spikes, n_channels))
+
+
+@pytest.mark.parametrize(
+    "dependent",
+    [
+        pytest.param(lambda m: np.c_[m, np.zeros((len(m), 4))], id="zeroed channels"),
+        pytest.param(lambda m: np.c_[m, m[:, 0]], id="copied channel"),
+        pytest.param(
+            lambda m: m - m.mean(axis=1, keepdims=True), id="average reference"
+        ),
+    ],
+)
+@pytest.mark.parametrize("seed", [500, 501, 503])
+def test_mark_mixture_with_channels_that_add_no_information(dependent, seed):
+    """Constant or linearly dependent channels make the marks' covariance
+    singular. The mixture still separates the units: no component left without
+    spikes shrinks to a point along those channels and takes the others'."""
+    units, marks = _four_units(np.random.default_rng(seed), 1600)
+    marks = dependent(marks)
+    mixture = fit_mark_mixture(marks[:800], np.ones(800))
+    covariances = np.linalg.inv(
+        mixture.precisions_cholesky @ np.swapaxes(mixture.precisions_cholesky, 1, 2)
+    )
+    assert np.linalg.eigvalsh(covariances).min() > 1e-3
+    component = mixture.responsibilities(marks).argmax(axis=1)
+    unit_of = {
+        k: np.bincount(units[:800][component[:800] == k]).argmax()
+        for k in np.unique(component[:800])
+    }
+    predicted = np.array([unit_of.get(k, -1) for k in component[800:]])
+    assert np.mean(predicted == units[800:]) > 0.99
+
+
+def test_mark_mixture_prior_is_the_marks_covariance(monkeypatch):
+    """Marks that vary in every direction keep scikit-learn's covariance prior
+    exactly; only a singular one is regularized."""
+    calls = capture_variational_fits(monkeypatch)
+    _, marks = _four_units(np.random.default_rng(0), 800)
+    weights = np.ones(800)
+    fit_mark_mixture(marks, weights)
+    fit_mark_mixture(np.c_[marks, np.zeros(800)], weights)
+    ordinary, singular = (np.asarray(args[3]) for args, _, _ in calls)
+    covariance = np.cov(marks.T, aweights=weights)
+    np.testing.assert_array_equal(ordinary, covariance)
+    np.testing.assert_allclose(
+        singular, block_diag(covariance, 0.0) + np.eye(9), rtol=1e-12, atol=1e-12
     )
 
 
