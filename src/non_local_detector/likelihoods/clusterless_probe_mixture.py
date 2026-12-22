@@ -4262,24 +4262,22 @@ def _batch_e_step_statistics(
         chunk,
     )
     if one_pass:
-        # The new means' offsets from the pivot, from the deviations' sums:
-        # no cancellation of the marks' own scale.
-        first = scatter[..., :n_channels] + mass[..., None] * centre[:, None, :]
-        offset = scatter[..., :n_channels] / jnp.maximum(mass, tiny)[..., None]
-        about_means = scatter[..., n_channels:][..., pair] - mass[..., None, None] * (
-            offset[..., :, None] * offset[..., None, :]
-        )
+        deviations = scatter[..., :n_channels]
+        first = deviations + mass[..., None] * centre[:, None, :]
+        scatter = scatter[..., n_channels:][..., pair]
+    else:
+        scatter, deviations, first = scatter
+    # The new means' offsets from the centre (the pivot, or the current means
+    # on the supports), from the deviations' sums: no cancellation of the
+    # marks' own scale.
+    offset = deviations / jnp.maximum(mass, tiny)[..., None]
+    scatter = scatter - mass[..., None, None] * (
+        offset[..., :, None] * offset[..., None, :]
+    )
+    if one_pass:
         scatter = jax.vmap(
             jax.vmap(lambda values, channels: values[channels][:, channels])
-        )(about_means, support)
-    else:
-        # The new means' offsets from the current ones, on the supports, from
-        # the deviations' sums: no cancellation of the marks' own scale.
-        scatter, deviations, first = scatter
-        offset = deviations / jnp.maximum(mass, tiny)[..., None]
-        scatter = scatter - mass[..., None, None] * (
-            offset[..., :, None] * offset[..., None, :]
-        )
+        )(scatter, support)
     return (
         log_likelihood,
         jnp.sum(n_unscorable),
