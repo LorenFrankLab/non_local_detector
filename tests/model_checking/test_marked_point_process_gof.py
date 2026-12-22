@@ -62,7 +62,7 @@ from tests.conftest import (
 CHI_SQUARED_FLOAT64 = {"rtol": 1e-13, "atol": 1e-12}
 
 # The Gaussian log kernel against its direct formula: measured 2.2e-16
-# relative. Main's bound.
+# relative.
 DIRECT_KERNEL_RTOL = 1e-13
 
 ALGORITHMS = [

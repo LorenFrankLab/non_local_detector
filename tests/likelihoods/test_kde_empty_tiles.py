@@ -9,7 +9,7 @@ from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
 
 # Zero-mass rows tiled apart from the rest: 3.1e-6 at magnitudes up to 2.4
-# (0.90 of FLOAT32_ROUNDING here). Main's bound.
+# (0.90 of FLOAT32_ROUNDING here, too close to it for that default).
 EMPTY_TILE_RTOL = 1e-4
 
 # Tiled float32 terms against float64 direct products: 6.9e-6 at most over log

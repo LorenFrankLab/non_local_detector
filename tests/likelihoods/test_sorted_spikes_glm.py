@@ -43,7 +43,8 @@ RESCALED_FIT_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
 # The penalty sums terms scaled by powers of the smoothness length (15**3 for
 # the Laplacian term), which cancel to entries near 1, so the two grids'
 # assemblies differ by thousands of eps of the result; the terms' own magnitude
-# is not exposed to derive a bound from, so main's value is kept.
+# is not exposed to derive a bound from, so the bound is set from the measured
+# difference.
 DEGENERATE_GRID_PENALTY_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
 
 # Newton fits against a closed-form optimum (the rate floor, a constant-rate

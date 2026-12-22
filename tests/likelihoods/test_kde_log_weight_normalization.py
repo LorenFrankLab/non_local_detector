@@ -8,7 +8,7 @@ import pytest
 from non_local_detector.likelihoods.common import LOG_EPS, log_kde
 from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
 
-# The floor LOG_EPS is reproduced to 8.1e-11 relative. Main's bound.
+# The floor LOG_EPS is reproduced to 8.1e-11 relative.
 LOG_EPS_RTOL = 1e-7
 
 

@@ -18,7 +18,7 @@ from non_local_detector.likelihoods.common import (
     log_kde,
 )
 
-# The floor LOG_EPS is reproduced to 8.1e-11 relative. Main's bound.
+# The floor LOG_EPS is reproduced to 8.1e-11 relative.
 LOG_EPS_RTOL = 1e-7
 
 

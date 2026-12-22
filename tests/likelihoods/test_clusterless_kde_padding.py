@@ -44,7 +44,7 @@ from tests.likelihoods.conftest import (
 )
 
 # Padded kernels regroup the per-electrode float32 sums: 1.5e-5 at magnitudes
-# up to 69 (0.59 of FLOAT32_ROUNDING here). Main's bound.
+# up to 69 (0.59 of FLOAT32_ROUNDING here, too close to it for that default).
 PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
 
 # One pass over every electrode sums each row's per-spike float32 terms in

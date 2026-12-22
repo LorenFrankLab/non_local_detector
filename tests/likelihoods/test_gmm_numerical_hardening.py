@@ -21,7 +21,7 @@ from non_local_detector.likelihoods.gmm import (
 from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
 
 # Float32 weighted means against float64: 1.2e-6 at magnitudes up to 3 (0.51 of
-# FLOAT32_ROUNDING here). Main's bound.
+# FLOAT32_ROUNDING here, too close to it for that default).
 WEIGHTED_MEANS_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 # Smallest fitted component weight: a guard-level phantom component sits far below.

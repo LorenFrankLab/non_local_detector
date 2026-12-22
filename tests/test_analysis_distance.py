@@ -33,7 +33,7 @@ from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
 DIRECTION_FLOAT64 = {"rtol": 0.0, "atol": 1e-12}
 
 # Headings from arctan2 and distances through sqrt: identical on CPU here, but
-# libm and SIMD paths differ between CPUs. Main's bounds.
+# libm and SIMD paths differ between CPUs.
 HEADING_ATOL = 1e-15
 DISTANCE_RTOL = 1e-15
 

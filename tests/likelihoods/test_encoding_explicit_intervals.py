@@ -13,8 +13,7 @@ from tests.conftest import (
     tiny_fixture_warnings,
 )
 
-# The fitted mean rate, 4 / 3.25 in float32: measured 3.7e-8 relative. Main's
-# bound.
+# The fitted mean rate, 4 / 3.25 in float32: measured 3.7e-8 relative.
 MEAN_RATE_RTOL = 1e-7
 
 pytestmark = tiny_fixture_warnings

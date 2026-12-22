@@ -72,15 +72,15 @@ FACTOR_COVARIANCE_FLOAT64 = {"rtol": 0.0, "atol": 1e-12}
 TWO_PASS_MOMENT_FLOAT64 = {"rtol": 1e-13, "atol": 0.0}
 
 # Shared and separate fits of the same float32 log rate maps: 1.07e-6 at -1.96
-# on CPU JAX 0.9.0 (1.07x an atol of 1e-6). Main's bound.
+# on CPU JAX 0.9.0 (1.07x an atol of 1e-6).
 SHARED_FIT_LOG_RATE_MAP_ATOL = 1e-5
 # Binary weights and the hard subset reach the summed ground intensity through
 # different float32 sums: 1.3e-5 at magnitudes up to 30 (0.65 of
-# FLOAT32_ROUNDING here). Main's bound.
+# FLOAT32_ROUNDING here, too close to it for that default).
 WEIGHTED_SUBSET_INTENSITY_TOLERANCE = {"rtol": 1e-3, "atol": 1e-3}
 # Rescaled marks shift local-support log likelihoods by the Jacobian through a
 # different float32 computation: 4.5e-5 at magnitudes up to 142 (0.34 of
-# FLOAT32_ROUNDING here). Main's bound.
+# FLOAT32_ROUNDING here, too close to it for that default).
 UNIT_CHANGE_TOLERANCE = {"rtol": 1e-4, "atol": 1e-3}
 
 # Responsibilities from the shared compiled E-step and the per-electrode one:
@@ -91,8 +91,8 @@ SHARED_E_STEP_RESPONSIBILITY_TOLERANCE = {"rtol": 1e-4, "atol": 1e-6}
 
 # A component's normalized log integral is 0 up to the rounding of its log
 # determinant, from a scatter that rounds indefinite: measured 1.5e-11 on the
-# A100 and 3.1e-12 on CPU, 12.7x and 2.4x the first-order
-# d * (cond + max |log variance|) * eps. Main's bound.
+# A100 and 3.1e-12 on CPU, 12.7x and 2.4x the first-order d * (cond + max |log
+# variance|) * eps.
 LOG_DETERMINANT_TOLERANCE = {"rtol": 1e-10, "atol": 1e-10}
 
 # The simulated shanks here (8-32 channels) are mostly fit without measured

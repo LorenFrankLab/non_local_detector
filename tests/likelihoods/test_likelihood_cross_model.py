@@ -18,8 +18,8 @@ from tests.likelihoods.conftest import (
     fit_registered_backends,
 )
 
-# Float32 no-spike likelihoods against expected counts: 5.8e-6 at magnitudes
-# up to 15 (0.61 of FLOAT32_ROUNDING here). Main's bound.
+# Float32 no-spike likelihoods against expected counts: 5.8e-6 at magnitudes up
+# to 15 (0.61 of FLOAT32_ROUNDING here, too close to it for that default).
 NO_SPIKE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 POSITION_STD = np.sqrt(12.5)

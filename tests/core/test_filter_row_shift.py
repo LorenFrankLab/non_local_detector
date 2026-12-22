@@ -39,7 +39,7 @@ LOG_NORMALIZER_FLOAT32 = {"rtol": 1e-5, "atol": 1e-5}
 GRADIENT_PEAK_FRACTION = {"rtol": 0.0, "atol": 1e-6}
 
 # Float32 evidence summed over time against float64: 0.95 at 3e6 (0.32 of
-# FLOAT32_ROUNDING here). Main's bound.
+# FLOAT32_ROUNDING here, too close to it for that default).
 EVIDENCE_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-4}
 
 N_BINS = 12

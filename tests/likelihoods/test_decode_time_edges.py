@@ -22,8 +22,8 @@ from tests.conftest import tiny_fixture_warnings
 from tests.likelihoods.conftest import ALGORITHMS
 
 # Local rows against the non-local column at the same bin center, two float32
-# paths: 4.8e-6 at magnitudes up to 8.5 (0.50 of FLOAT32_ROUNDING here).
-# Main's bound.
+# paths: 4.8e-6 at magnitudes up to 8.5 (0.50 of FLOAT32_ROUNDING here, too
+# close to it for that default).
 LOCAL_AT_CENTER_RTOL = 1e-3
 
 pytestmark = tiny_fixture_warnings

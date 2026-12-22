@@ -9,7 +9,7 @@ from non_local_detector.model_checking.clusterless import interval_rescaling_tra
 from tests.conftest import FLOAT64_ROUNDING
 
 # The transform against its direct formula through exp and log: identical on
-# CPU here, but libm differs between CPUs. Main's bound.
+# CPU here, but libm differs between CPUs.
 DIRECT_FORMULA_TOLERANCE = {"rtol": 1e-14, "atol": 1e-15}
 
 # Kolmogorov-Smirnov p-value above which a calibrated transform passes.

@@ -12,7 +12,7 @@ from tests.conftest import (
 )
 
 # A difference of two float32 log evidences that cancel to log 2: 1.4e-6 (0.85
-# of FLOAT32_ROUNDING here). Main's bound.
+# of FLOAT32_ROUNDING here, too close to it for that default).
 EVIDENCE_DIFFERENCE_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
 
 pytestmark = tiny_fixture_warnings

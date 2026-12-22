@@ -42,7 +42,7 @@ from tests.likelihoods._sorted_spikes_helpers import (
 
 # eigh's eigenvectors are orthonormal to a low-degree polynomial in n times
 # eps, not n * eps: measured 1.8e-14 for n = 20 (4x n * eps) on CPU and the
-# A100. Main's bound.
+# A100.
 EIGENVECTOR_ORTHONORMALITY_ATOL = 1e-10
 
 # scipy's scaling-and-squaring Pade expm is an independent algorithm whose error

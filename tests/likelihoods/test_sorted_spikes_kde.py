@@ -11,7 +11,8 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
 )
 
 # The zero-spike local likelihood against a sum of rates over neurons: 8.3e-7
-# at magnitudes up to 1.7 (0.37 of FLOAT32_ROUNDING here). Main's bound.
+# at magnitudes up to 1.7 (0.37 of FLOAT32_ROUNDING here, too close to it for
+# that default).
 ZERO_SPIKE_LOCAL_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 

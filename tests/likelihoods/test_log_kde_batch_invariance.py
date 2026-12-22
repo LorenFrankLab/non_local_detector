@@ -30,7 +30,7 @@ from tests.likelihoods.conftest import realistic_log_background
 BATCHED_LOG_KDE_FLOAT32 = {"rtol": 0.0, "atol": 1e-4}
 
 # Float32 batches against a float64 logaddexp: 1.2e-5 at magnitudes up to 64
-# (0.65 of FLOAT32_ROUNDING here). Main's bound.
+# (0.65 of FLOAT32_ROUNDING here, too close to it for that default).
 BACKGROUND_LOGADDEXP_ATOL = 1e-4
 
 # Below ``log_background + log(eps)`` an intensity cannot change a float32 term.

@@ -14,10 +14,9 @@ from non_local_detector.likelihoods.common import padded_sample_count
 from tests.conftest import FLOAT64_ROUNDING
 from tests.likelihoods.conftest import assert_same_gmm_fit, count_compilations
 
-# Shared and per-electrode padding run the same EM in different program
-# shapes: the parameters differ by up to 2.1e-10 on the A100 and 5.7e-11 on
-# CPU (JAX 0.12.1), 8.2x and 2.3x n_iter * eps times the largest parameter.
-# Main's bound.
+# Shared and per-electrode padding run the same EM in different program shapes:
+# the parameters differ by up to 2.1e-10 on the A100 and 5.7e-11 on CPU (JAX
+# 0.12.1), 8.2x and 2.3x n_iter * eps times the largest parameter.
 SHARED_PADDING_FIT_TOLERANCE = {"rtol": 1e-10, "atol": 1e-10}
 
 pytestmark = pytest.mark.filterwarnings("ignore:Clusterless GMM")

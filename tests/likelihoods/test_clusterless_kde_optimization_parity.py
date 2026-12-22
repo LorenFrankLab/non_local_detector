@@ -17,7 +17,8 @@ from tests.likelihoods._kde_reference import (
 from tests.likelihoods.conftest import realistic_log_background
 
 # Weighted and unweighted KDE paths group the float32 sums differently: 7.7e-6
-# at magnitudes up to 9.8 (0.85 of FLOAT32_ROUNDING here). Main's bound.
+# at magnitudes up to 9.8 (0.85 of FLOAT32_ROUNDING here, too close to it for
+# that default).
 WEIGHTED_PATH_TOLERANCE = {"rtol": 1e-4, "atol": 1e-4}
 
 

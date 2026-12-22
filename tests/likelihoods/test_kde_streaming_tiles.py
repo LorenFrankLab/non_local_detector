@@ -13,8 +13,8 @@ from tests.likelihoods._kde_reference import (
 from tests.likelihoods.conftest import realistic_log_background
 
 # Streamed tiles regroup the float32 log-sum-exps of the finished oracle and
-# the baseline: up to 7.8e-6 (0.94 of FLOAT32_ROUNDING here; other CPUs
-# round tiles differently). Main's bound.
+# the baseline: up to 7.8e-6 (0.94 of FLOAT32_ROUNDING here; other CPUs round
+# tiles differently).
 STREAMED_TILES_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
 
 # Float32 tiles against float64: measured at most 1.1e-5 absolute on terms of

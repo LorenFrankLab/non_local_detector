@@ -68,7 +68,7 @@ from tests.models._detector_reference import (
 STATIONARY_M_STEP_FLOAT32 = {"rtol": 0.0, "atol": 1e-6}
 
 # The refit place fields against a float64 weighted KDE: 7.7e-6 at magnitudes
-# up to 12 (0.61 of FLOAT32_ROUNDING here). Main's bound.
+# up to 12 (0.61 of FLOAT32_ROUNDING here, too close to it for that default).
 PLACE_FIELD_RTOL = 1e-5
 
 pytestmark = em_stops_at_max_iter

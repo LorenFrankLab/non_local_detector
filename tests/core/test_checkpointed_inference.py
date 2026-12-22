@@ -23,10 +23,10 @@ from tests.conftest import (
 )
 
 # The marginal log likelihood is accumulated in float64 on the host: identical
-# on CPU (JAX 0.9.0 and 0.12.1) and the A100 here. Main's bound.
+# on CPU (JAX 0.9.0 and 0.12.1) and the A100 here.
 HOST_EVIDENCE_RTOL = 1e-7
 # Float64 paths compiled separately: up to 1.1e-16 apart here, 1 ulp on some
-# x86 CI runners. Main's bound.
+# x86 CI runners.
 FLOAT64_PATH_TOLERANCE = {"rtol": 1e-14, "atol": 1e-15}
 
 

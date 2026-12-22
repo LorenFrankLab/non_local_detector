@@ -31,7 +31,8 @@ from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, tiny_fixture_warn
 from tests.likelihoods.conftest import training_mark_references
 
 # Rescaled marks are a different float32 computation of the same terms: 9.1e-6
-# at magnitudes up to 19 (0.72 of FLOAT32_ROUNDING here). Main's bound.
+# at magnitudes up to 19 (0.72 of FLOAT32_ROUNDING here, too close to it for
+# that default).
 JACOBIAN_SHIFT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
 
 pytestmark = tiny_fixture_warnings

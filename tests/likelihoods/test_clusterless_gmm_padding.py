@@ -34,7 +34,7 @@ from tests.likelihoods.conftest import (
 )
 
 # Padded kernels regroup the per-electrode float32 sums: 7.6e-6 at magnitudes
-# up to 57 (0.53 of FLOAT32_ROUNDING here). Main's bound.
+# up to 57 (0.53 of FLOAT32_ROUNDING here, too close to it for that default).
 PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
 
 GMM_COMPONENTS = {

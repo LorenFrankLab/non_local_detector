@@ -29,7 +29,7 @@ from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 # The penalty of a linear function matches its closed form to 1.4e-11 relative
 # (6e4 eps), where the fit's conditioning (cond about 7) explains 3e-15: the
 # rounding is in log_rate_prior_smoothness_penalty, whose terms scale with
-# powers of the smoothness length and cancel. Main's bound.
+# powers of the smoothness length and cancel.
 CLOSED_FORM_PENALTY_RTOL = 1e-8
 
 SIGMA = 2.0

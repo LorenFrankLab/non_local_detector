@@ -23,7 +23,8 @@ from tests.likelihoods._kde_reference import (
 )
 
 # Float32 tiled GEMM log terms against a float64 logsumexp: 1.2e-5 at
-# magnitudes up to 39 (0.53 of FLOAT32_ROUNDING here). Main's bound.
+# magnitudes up to 39 (0.53 of FLOAT32_ROUNDING here, too close to it for that
+# default).
 FLOAT64_REFERENCE_ATOL = 1e-4
 
 

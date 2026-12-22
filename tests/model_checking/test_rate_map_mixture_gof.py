@@ -65,10 +65,11 @@ from tests.conftest import (
 BIN_INTENSITY_FLOAT32 = {"rtol": 1e-5, "atol": 1e-9}
 
 # The float32 predict path against the model's own log intensities: up to
-# 8.4e-6 at magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here). Main's bound.
+# 8.4e-6 at magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here, too close to it
+# for that default).
 PREDICT_LOG_INTENSITY_ATOL = 5e-5
 # Float32 ground intensities: 7.6e-6 at magnitudes up to 21 (0.54 of
-# FLOAT32_ROUNDING here). Main's bound.
+# FLOAT32_ROUNDING here, too close to it for that default).
 GROUND_INTENSITY_RTOL = 2e-6
 
 # KS acceptance: transforms of data simulated from the fitted model are

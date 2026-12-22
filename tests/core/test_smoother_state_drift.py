@@ -33,8 +33,8 @@ from tests.conftest import FLOAT32_RELATIVE
 # Dividing by the filter's predictions keeps a state's float32 smoothed
 # probability close to the filtered one. How far it drifts over N_TIME steps
 # depends on the platform's rounding (1.6e-5 relative, 137 eps, on one CPU):
-# the worst case, N_TIME eps, is 1e-3, so main's empirical drift bounds are
-# kept. See ``test_dense_random_walk_states_keep_their_filtered_probability``.
+# the worst case, N_TIME eps, is 1e-3, so the drift bounds are empirical. See
+# ``test_dense_random_walk_states_keep_their_filtered_probability``.
 DRIFT_ATOL = 1e-5
 ABSORBING_DRIFT_ATOL = 1e-4
 

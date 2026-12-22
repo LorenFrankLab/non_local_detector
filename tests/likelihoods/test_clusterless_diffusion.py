@@ -84,7 +84,7 @@ from tests.models._helpers import make_two_arm_track
 
 # Split spike weights sum back to the spike count: identical on CPU (JAX 0.9.0
 # and 0.12.1) and the A100 here, but a float64 sum of fractions need not be
-# exact. Main's bound.
+# exact.
 SPLIT_WEIGHT_RTOL = 1e-7
 
 WAVEFORM_STD = 6.0

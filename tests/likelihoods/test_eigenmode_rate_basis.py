@@ -52,12 +52,12 @@ from tests.conftest import (
 EIGENMODE_DESIGN_FLOAT32 = {"rtol": 0.0, "atol": 1e-6}
 
 # The stencil design against interpn and the nearest row: measured 8.9e-16 at
-# magnitudes up to 3.6. Main's bound.
+# magnitudes up to 3.6.
 STENCIL_DESIGN_TOLERANCE = {"rtol": 1e-14, "atol": 1e-15}
 
 # The dense penalty projected on the modes cancels to its diagonal: measured
 # 1.0e-12, 1.08x the first-order n_bins * eps * max diagonal, on CPU and the
-# A100. Main's bound, as a fraction of the largest diagonal entry.
+# A100. The bound is a fraction of the largest diagonal entry.
 DENSE_PENALTY_ATOL_FRACTION = 1e-10
 
 DT = 0.1

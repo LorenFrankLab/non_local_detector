@@ -15,7 +15,7 @@ POSITION_STD = np.array([3.0])
 # over 100 encoding spikes; its rounding reaches ~16 ulp of the log terms
 # (|values| 9-19) whether tiles regroup the sums or a float64 reference is the
 # comparison: tiled and untiled differ by 1.5e-5 on CI's x86 CPU (JAX 0.12.1),
-# past FLOAT32_ROUNDING, and by 7.6e-6 on the lab's CPUs. Main's bound.
+# past FLOAT32_ROUNDING, and by 7.6e-6 on the lab's CPUs.
 GEMM_LOG_TERMS_FLOAT32 = {"rtol": 1e-5, "atol": 1e-6}
 
 

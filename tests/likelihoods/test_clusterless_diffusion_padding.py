@@ -20,10 +20,11 @@ from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods.conftest import training_mark_references
 
 # Fits under different memory budgets group the float32 sums differently:
-# 9.3e-6 at magnitudes up to 22 (0.47 of FLOAT32_ROUNDING here). Main's bound.
+# 9.3e-6 at magnitudes up to 22 (0.47 of FLOAT32_ROUNDING here, too close to it
+# for that default).
 MEMORY_BUDGET_RTOL = 1e-5
 # Ground intensities as fractions of the peak: 5e-7 (0.50 of FLOAT32_ROUNDING
-# here). Main's bound.
+# here, too close to it for that default).
 PEAK_FRACTION_ATOL = 1e-5
 
 

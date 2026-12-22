@@ -22,7 +22,7 @@ from non_local_detector.likelihoods.clusterless_gmm import (
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
 
 # Float32 summed intensities near 6e5 against float64: 0.11 (0.43 of
-# FLOAT32_ROUNDING here). Main's bound.
+# FLOAT32_ROUNDING here, too close to it for that default).
 RESOLVED_INTENSITY_RTOL = 1e-4
 
 # The stress fit is integration-scale; marking it excludes it from fast

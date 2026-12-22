@@ -17,8 +17,8 @@ from non_local_detector.likelihoods.diffusion import (
 )
 from tests.conftest import FLOAT32_ROUNDING
 
-# Float32 mass after the heat kernel against the input mass: 8e-6 at
-# magnitudes up to 32 (0.31 of FLOAT32_ROUNDING here). Main's bound.
+# Float32 mass after the heat kernel against the input mass: 8e-6 at magnitudes
+# up to 32 (0.31 of FLOAT32_ROUNDING here, too close to it for that default).
 MASS_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 

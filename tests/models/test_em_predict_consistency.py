@@ -29,7 +29,7 @@ from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 # estimate_parameters' final posterior and predict's run the same float32
 # computation. Identical on CPU (JAX 0.9.0 and 0.12.1) and the A100 here, but
-# separately compiled programs can differ by an ulp. Main's bound.
+# separately compiled programs can differ by an ulp.
 SAME_COMPUTATION_TOLERANCE = {"rtol": 1e-7, "atol": 1e-10}
 
 

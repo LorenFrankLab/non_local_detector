@@ -24,7 +24,8 @@ from tests.conftest import FLOAT32_ROUNDING
 from tests.likelihoods.test_mixture_rate_cap import _in_hole, _walk_around_a_hole
 
 # Local and non-local capped rates are different float32 paths: 1.9e-6 at
-# magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here). Main's bound.
+# magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here, too close to it for that
+# default).
 CAPPED_RATE_PATH_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
 
 DT = 0.004

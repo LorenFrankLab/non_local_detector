@@ -25,7 +25,7 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
 )
 from tests.conftest import EXACT, FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
-# Edge sample positions: measured 4.5e-8 relative. Main's bound.
+# Edge sample positions: measured 4.5e-8 relative.
 EDGE_POSITION_RTOL = 1e-7
 
 SIGMA = float(np.sqrt(12.5))

@@ -58,7 +58,7 @@ POSTERIOR_SUM_FLOAT32 = {"rtol": 1e-7, "atol": 1e-6}
 COMPAT_DATA = Path(__file__).parents[1] / "compat_data"
 # The single-pass clusterless KDE rounds differently from the per-electrode
 # kernels that wrote the reference: measured 3.1e-6 (3.1x FLOAT32_ROUNDING's
-# atol). Main's bound.
+# atol).
 SINGLE_PASS_KDE_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
 # Fitted before rates were recorded in Hz: refused at decode.
 LEGACY_VERSIONS = ("v0.5.0", "v0.5.12", "v0.5.13", "v0.6.0", "v0.6.9", "main-84259d49")
@@ -827,7 +827,8 @@ def test_structured_detector_pickled_before_the_uniform_density_walk_keeps_its_w
     )[STRUCTURED_FINE_BINS]
     # The single-pass clusterless KDE rounds differently from the per-electrode
     # kernels that wrote the reference, moving a few values by up to 3.1e-6;
-    # the wrong walk moves them by 0.092. Main's bound is kept for it.
+    # the wrong walk moves them by 0.092. SINGLE_PASS_KDE_TOLERANCE separates
+    # the two.
     np.testing.assert_allclose(posterior, reference, **SINGLE_PASS_KDE_TOLERANCE)
 
 

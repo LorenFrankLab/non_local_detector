@@ -27,7 +27,8 @@ from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
 from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
 
 # Float32 whitened residuals of non-finite and formed marks: 1.1e-5 at
-# magnitudes up to 50 (0.33 of FLOAT32_ROUNDING here). Main's bound.
+# magnitudes up to 50 (0.33 of FLOAT32_ROUNDING here, too close to it for that
+# default).
 FLOAT32_DENSITY = {"rtol": 1e-5, "atol": 1e-4}
 
 # float32 rounding of the whitened residuals, as in the per-electrode bound of
