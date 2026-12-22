@@ -4808,7 +4808,7 @@ class _EMRun:
         # one-electrode batch) and their layout; with the M-step's
         # statistics on the device (``_device_statistics``), per batch
         # instead: no per-electrode spikes, each batch's layout, and its
-        # spikes with their count layout (``_batch_uploads``).
+        # spikes with their count layout (``_device_statistics_batch``).
         self._spikes: list[_SpikeBatch] = []
         self._layouts: list[_BatchLayout] = []
         self._training_batches: list[tuple[_SpikeBatch, _CountLayout]] = []
@@ -5128,9 +5128,19 @@ class _EMRun:
             )
         )
         if self._device_statistics:
-            self._layouts, self._training_batches = self._batch_uploads(
-                initial, groups, shapes, medians
-            )
+            # One batch per signature, of its shape, so every run's call
+            # shares one compile.
+            for signature, fit_indices in groups.items():
+                layout, spikes, count_layout = _device_statistics_batch(
+                    [self._spike_inputs(initial[i]) for i in fit_indices],
+                    [initial[i].events for i in fit_indices],
+                    self.prepared.sample_cells,
+                    self.prepared.n_position_cells,
+                    shapes[signature],
+                    [medians[i] for i in fit_indices],
+                )
+                self._layouts.append(layout)
+                self._training_batches.append((spikes, count_layout))
         else:
             n_channels = [shapes[_batch_signature(m)].n_channels for m in self.fitted]
             uploads = [
@@ -5185,42 +5195,6 @@ class _EMRun:
                     ),
                 )
             )
-
-    def _batch_uploads(
-        self,
-        initial: list[_InitialFit],
-        groups: dict[tuple[Any, ...], list[int]],
-        shapes: dict[tuple[Any, ...], _BatchShape],
-        medians: list[np.ndarray | None],
-    ) -> tuple[list[_BatchLayout], list[tuple[_SpikeBatch, _CountLayout]]]:
-        """Upload each batch's spikes and count layout for ``_batch_e_step_statistics``.
-
-        One batch per mixture shape (``groups``, the batches' fitted
-        electrodes), each of its signature's ``shapes`` (``batch_shapes``),
-        so every run's call shares one compile
-        (``_device_statistics_batch``).
-
-        Returns
-        -------
-        layouts : list of _BatchLayout
-            Where each batch's electrodes' spikes are.
-        uploads : list of tuple
-            Each batch's ``_SpikeBatch`` and float64 ``_CountLayout``.
-        """
-        layouts, uploads = [], []
-        for signature, fit_indices in groups.items():
-            fits = [initial[i] for i in fit_indices]
-            layout, spikes, count_layout = _device_statistics_batch(
-                [self._spike_inputs(fit) for fit in fits],
-                [fit.events for fit in fits],
-                self.prepared.sample_cells,
-                self.prepared.n_position_cells,
-                shapes[signature],
-                [medians[i] for i in fit_indices],
-            )
-            layouts.append(layout)
-            uploads.append((spikes, count_layout))
-        return layouts, uploads
 
     def _spike_inputs(self, fit: _InitialFit) -> tuple[np.ndarray, ...]:
         """Return an electrode's spikes as ``_spike_batch`` takes them."""

@@ -2895,7 +2895,7 @@ def _statistics_batch(
     n_electrodes=None,
     n_blocks=None,
 ):
-    """A batch of the device-statistics E-step, as ``_EMRun._batch_uploads`` builds it.
+    """A batch of the device-statistics E-step, as ``_EMRun._start_batches`` builds it.
 
     ``electrodes`` holds, per electrode, ``(marks, cells_left, cells_right,
     left_share, right_share, log_background)``, each tracking sample its own
