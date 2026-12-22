@@ -822,22 +822,20 @@ def _floor_silent_components(
     rate_interior: np.ndarray,
     coeffs: np.ndarray,
     counts: np.ndarray,
-    occupancy: np.ndarray,
     component_labels: np.ndarray,
     basis: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Give a neuron the floor rate in connected components where it is silent.
 
-    A neuron is silent in a component where its spikes over the exposure make a
-    rate of at most ``RATE_EPS_HZ``: with no spikes, or with spikes of negligible
-    weight. The component's null mode (a constant log-rate on it) is unpenalized,
-    and the Newton iterations only approach a rate that low: each lowers the
-    log-rate by one, and they stop at a rate that depends on their number. Where
-    the component has no exposure the rate is unidentified, and the fit leaves it
-    at the warm start. Both are set to ``RATE_EPS_HZ``, as
-    ``sorted_spikes_diffusion`` does, with zero coefficients for the component's
-    basis modes (every mode is local to one component). Other neurons and
-    components are untouched.
+    A neuron is silent in a component where its spike counts are all zero. Its
+    maximum likelihood rate there is zero, because the component's null mode (a
+    constant log-rate on it) is unpenalized, and the Newton iterations only
+    approach it: each lowers the log-rate by one, and they stop at a rate that
+    depends on their number. Where the component has no exposure the rate is
+    unidentified, and the fit leaves it at the warm start. Both are set to
+    ``RATE_EPS_HZ``, as ``sorted_spikes_diffusion`` does, with zero coefficients
+    for the component's basis modes (every mode is local to one component). Other
+    neurons and components are untouched.
 
     Parameters
     ----------
@@ -847,8 +845,6 @@ def _floor_silent_components(
         Fitted basis coefficients.
     counts : np.ndarray, shape (n_interior, n_neurons)
         Spike counts the fit used (zero in components without exposure).
-    occupancy : np.ndarray, shape (n_interior,)
-        Exposure of each bin, in seconds.
     component_labels : np.ndarray, shape (n_interior,)
         Connected-component id of each bin (``connected_component_labels``).
     basis : np.ndarray, shape (n_interior, rank)
@@ -864,8 +860,7 @@ def _floor_silent_components(
     in_mode = np.asarray(basis) != 0.0
     for component in range(component_labels.max() + 1):
         in_component = component_labels == component
-        floor_count = RATE_EPS_HZ * occupancy[in_component].sum()
-        silent = counts[in_component].sum(axis=0) <= floor_count
+        silent = ~counts[in_component].any(axis=0)
         # A mode with no entry outside the component describes only it.
         modes = ~np.any(in_mode[~in_component], axis=0)
         rate_interior[np.ix_(in_component, silent)] = RATE_EPS_HZ
@@ -1000,8 +995,7 @@ def fit_sorted_spikes_mrf_encoding_model(
         - ``mrf_coefficients``: fitted coefficients, shape ``(rank, n_neurons)``, of
           the modes ``sqrt(max(bin_sizes) / bin_sizes) * q``, ``q`` the eigenvectors
           of ``cached_eigenbasis``; zero for the modes of a connected component where
-          the neuron is silent (a rate of at most ``RATE_EPS_HZ``, its place field
-          there)
+          the neuron has no spikes (its place field there is ``RATE_EPS_HZ``)
         - ``mrf_penalty_weights``: per-mode penalty weights (the operator's eigenvalues)
         - ``mrf_reml_objective``: the REML objective at the selected ``lambda``
         - ``mrf_n_iter``: Newton iterations in the final fit
@@ -1175,7 +1169,7 @@ def fit_sorted_spikes_mrf_encoding_model(
             eta
         )  # (n_interior, n_neurons); eta is clipped in the fit
         rate_interior, coeffs = _floor_silent_components(
-            rate_interior, coeffs, counts, occupancy_field, component_labels, basis
+            rate_interior, coeffs, counts, component_labels, basis
         )
     place_fields, no_spike_part_log_likelihood = assemble_place_fields(
         rate_interior, node_order, n_total_bins

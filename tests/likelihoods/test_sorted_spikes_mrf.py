@@ -19,6 +19,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 
+from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods import sorted_spikes_mrf
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
@@ -1155,25 +1156,37 @@ def test_silent_neuron_gets_the_floor_rate(env_2d):
     )
 
 
-def test_neuron_with_a_weighted_rate_below_the_floor_gets_the_floor_rate(env_2d):
-    """Posterior weights can leave a neuron's spikes a negligible total weight.
-    The fit cannot resolve a rate that low either."""
-    time, position, spike_times = simulate_place_data(env_2d, n_neurons=2)
-    halfway = time[len(time) // 2]
-    first_half_only = spike_times[0][spike_times[0] < halfway - 1.0]
-    assert first_half_only.size > 0
+def test_rate_of_a_briefly_visited_bin_survives_long_exposure_elsewhere():
+    """A spike of negligible weight over the whole component's exposure can still
+    be a resolved rate in the bin where it fell. Without a penalty the bins are fit
+    separately, so that rate is the bin's own spikes over its own exposure."""
+    dt = 0.01
+    long_visit, spike_weight = 360_000, 1.5e-9
+    # An hour in the first bin, then one full-weight sample in the second, after
+    # samples there of the spike's weight.
+    position = np.repeat([[5.0], [15.0]], [long_visit, 51], axis=0)
+    weights = np.repeat([1.0, spike_weight, 1.0], [long_visit, 50, 1])
+    time = np.arange(position.shape[0]) * dt
+    environment = Environment(
+        place_bin_size=10.0, position_range=((0.0, 20.0),)
+    ).fit_place_grid(position)
+
     encoding = fit_sorted_spikes_mrf_encoding_model(
         position_time=time,
         position=position,
-        spike_times=[first_half_only, spike_times[1]],
-        environment=env_2d,
-        weights=np.where(time < halfway, 1e-16, 1.0),
-        penalty=1.0,
+        spike_times=[time[[long_visit + 25]]],
+        environment=environment,
+        weights=weights,
+        rank=2,
+        penalty=0.0,
     )
-    place_fields = np.asarray(encoding["place_fields"])
-    is_interior = env_2d.is_track_interior_.ravel()
-    np.testing.assert_array_equal(place_fields[0, is_interior], np.float32(RATE_EPS_HZ))
-    assert np.all(place_fields[1, is_interior] > 1e-6)
+
+    assert encoding["mrf_converged"]
+    exposure = weights[long_visit:].sum() * dt
+    assert spike_weight / (long_visit * dt + exposure) < RATE_EPS_HZ
+    np.testing.assert_allclose(
+        np.asarray(encoding["place_fields"])[0, 1], spike_weight / exposure, rtol=1e-3
+    )
 
 
 # default rank cap is incidental here.
