@@ -31,7 +31,7 @@ from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_log_intensity,
 )
-from tests.conftest import EXACT, FLOAT32_ROUNDING, tolerance
+from tests.conftest import EXACT, tolerance
 from tests.likelihoods._sorted_spikes_helpers import make_2d_env
 
 ALGORITHMS = sorted(_SORTED_SPIKES_ALGORITHMS) + sorted(_CLUSTERLESS_ALGORITHMS)
@@ -453,7 +453,11 @@ def env_2d():
 # abs on values of order 2e7 and ``clusterless_diffusion`` by 3.8e-6 abs -- at
 # most 1.2e-7 RELATIVE in every case. The tolerance therefore follows the reduction kind rather than any one
 # fixture's spike density; a real regression (a lost or double-counted spike)
-# moves a log likelihood by O(1) and is caught either way.
+# moves a log likelihood by O(1) and is caught either way. The rounding bound's
+# atol of 1e-5 covers the 7.6e-6 absolute regroupings above.
+ROW_RANGE_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
+
+
 def parity_kwargs(algorithm: str, *, is_local: bool = False) -> dict[str, float]:
     """Likelihood parity: fixed-rate sorted paths are exact; others may round.
 
@@ -465,7 +469,7 @@ def parity_kwargs(algorithm: str, *, is_local: bool = False) -> dict[str, float]
         algorithm in ("sorted_spikes_glm", "sorted_spikes_kde") and is_local
     ):
         return EXACT
-    return FLOAT32_ROUNDING
+    return ROW_RANGE_FLOAT32
 
 
 def training_mark_references(
