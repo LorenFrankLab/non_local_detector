@@ -188,8 +188,10 @@ __all__ = [
 _E_STEP_BLOCK = 4096
 # Most E-step blocks one iteration of the device-statistics E-step scores at
 # once (``_filled_chunk_loop``), and the most float64 elements (1 GiB) their
-# workspace may take: on a GPU one block's kernels are too small to fill it,
-# and the speed grows with the chunk up to 16 blocks.
+# workspace may take: on a GPU one block's kernels are too small to fill it.
+# The speed does not grow steadily with the chunk (2 or 4 blocks can be
+# slower than 1), but 16 blocks were faster than 1 on every real session
+# measured.
 _E_STEP_CHUNK = 16
 _E_STEP_CHUNK_ELEMENTS = 1 << 27
 # Spikes per block of the device position-free responsibilities (bounds the
@@ -199,7 +201,8 @@ _POSITION_FREE_BLOCK = 8192
 # one-hot share spread of a _position_free_statistics_block call (blocks hold
 # fewer rows where there are many position cells), and the (n_electrodes,
 # n_cells, n_components) counts of a device-statistics batch that takes
-# every component count (_fit_initial_mixtures).
+# every component count (_fit_initial_mixtures). It bounds those per-cell
+# arrays, not the batch's scatter sums.
 _CELL_ARRAY_BYTES = 128 * 2**20
 # Most position cells for which _position_free_statistics_device sums with
 # one-hot products, whose work grows with the cells; with more it sums each
@@ -2580,9 +2583,8 @@ def _filled_chunk_loop(
     still take the blocks one by one in block order, so they do not vary
     from run to run; but XLA compiles a chunk's vectorized ``compute``
     differently from one block's, so its float32 and float64 roundings,
-    and the sums with them, can change with ``chunk`` (in a test fit, the
-    log likelihood by 2e-7 relative and the scatter by 6e-11). Blocks of
-    the last chunk past ``n_filled`` add zeros and output zeros.
+    and the sums with them, can change with ``chunk``. Blocks of the last
+    chunk past ``n_filled`` add zeros and output zeros.
 
     Parameters
     ----------
@@ -2868,34 +2870,33 @@ def _weighted_full_support_moments(
 
 
 def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
-    """Whether a full-support block's one-pass scatter needs no more memory than two passes.
+    """Whether a full-support block's scatter takes each channel pair once.
 
-    ``_batch_e_step_statistics`` holds, per spike of an E-step block, in one
-    pass its deviations from the pivot and the products of its channel
-    pairs, each pair once, and the two concatenated: about ``C^2 + 3 C``
-    floats for ``C`` channels; in two passes its marks, deviations and
-    weighted deviations on each of the ``K`` components' supports:
-    ``3 K C``. One pass is taken when ``2 (C + 1) <= 3 K``: a stricter
-    threshold than ``C^2 + 3 C <= 3 K C`` (``C <= 3 K - 3``), kept on purpose:
-    it is the threshold whose XLA temporary memory was measured, and it
-    keeps electrodes of more than about 1.5 channels per component on two
-    passes. The shapes are static: this adds no compile key.
+    ``_batch_e_step_statistics`` holds, per spike of an E-step block, either
+    its deviations from the pivot and the products of its channel pairs,
+    each pair once, and the two concatenated: about ``C^2 + 3 C`` floats for
+    ``C`` channels; or its marks, deviations and weighted deviations on
+    each of the ``K`` components' supports: ``3 K C``. The channel pairs are
+    taken when ``2 (C + 1) <= 3 K``: a stricter threshold than
+    ``C^2 + 3 C <= 3 K C`` (``C <= 3 K - 3``), which keeps electrodes of more
+    than about 1.5 channels per component on the supports' products. The
+    shapes are static: this adds no compile key.
     """
     return 2 * (n_channels + 1) <= 3 * n_components
 
 
 def _scatter_splits(block: int, c_loc: int) -> int:
-    """Chunks of an E-step block's spikes whose two-pass scatter products are summed after.
+    """Parts of an E-step block's spikes whose support scatter products are summed after.
 
-    ``_batch_e_step_statistics`` holds each chunk's product, ``(splits, K,
+    ``_batch_e_step_statistics`` holds each part's product, ``(splits, K,
     c_loc, c_loc)`` floats for ``K`` components on supports of ``c_loc``
     slots, beside the block's deviations from the components' means,
     ``(block, K, c_loc)``. It takes the largest power of two up to
     ``_SCATTER_SPLITS`` whose products fit in the deviations' size,
-    ``splits * c_loc <= block``, or 1: long blocks keep the 8 chunks that
+    ``splits * c_loc <= block``, or 1: long blocks keep the 8 parts that
     keep an accelerator busy, and short blocks of wide supports, where the
     products would be most of the memory, take fewer. ``block`` is a power
-    of two, so every chunk has as many spikes.
+    of two, so every part has as many spikes.
     The shapes are static: this adds no compile key.
     """
     splits = min(_SCATTER_SPLITS, max(block // c_loc, 1))
@@ -3766,12 +3767,15 @@ def _count_layout(
     n_blocks: int,
     block: int,
 ) -> _CountLayout:
-    """One electrode's ``_CountLayout`` (call inside ``_float64_context()``).
+    """One electrode's ``_CountLayout``, or a batch's (call inside ``_float64_context()``).
+
+    A batch's events and marks are its electrodes', each in its own blocks
+    (``_device_statistics_batch``).
 
     Parameters
     ----------
     events : _ElectrodeEvents
-        The electrode's EM spikes.
+        The electrode's (or the batch's) EM spikes.
     sample_cells : np.ndarray, shape (n_samples,)
         Position cell of each support sample.
     n_cells : int
@@ -3779,7 +3783,7 @@ def _count_layout(
     marks : np.ndarray, shape (n_spikes, n_channels)
         The spikes' whitened marks, padded to the batch's channels.
     n_blocks, block : int
-        The electrode's E-step blocks and rows per block.
+        The electrode's (or the batch's) E-step blocks and rows per block.
 
     Returns
     -------
@@ -3955,7 +3959,7 @@ def _add_block_counts(
     layout: _CountLayout,
     index: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
-    """Add one E-step block to the float64 position-cell counts and masses.
+    """Add one block of the position-free statistics to the float64 counts and masses.
 
     The sums of ``_soft_counts_and_mass``, in float64 as on the host. Within the block each
     cell's entries are summed by a segmented scan over the layout's runs,
@@ -3969,7 +3973,7 @@ def _add_block_counts(
         (n_cells + 2 block, n_components), the rows past ``n_cells`` spares,
         and masses, shape (n_components,).
     resp_left, resp_right : jax.Array, shape (block, n_components)
-        float32 responsibilities of the block's rows, padded rows included.
+        float64 responsibilities of the block's rows, padded rows included.
     layout : _CountLayout
         The electrode's count layout.
     index : jax.Array, shape ()
@@ -4004,7 +4008,8 @@ def _block_counts(
     Parameters
     ----------
     resp_left, resp_right : jax.Array, shape (block, n_components)
-        float32 responsibilities of the block's rows, padded rows included.
+        Responsibilities of the block's rows, padded rows included: float32
+        from the batched E-step, float64 from the position-free statistics.
     layout : _CountLayout
         The count layout of the block's batch.
     index : jax.Array, shape ()
@@ -4075,11 +4080,11 @@ def _batch_e_step_statistics(
 
     Components that span every channel take each channel pair's product
     once, about the electrode's median mark (``_SpikeBatch.pivot``), where
-    ``_one_pass_scatter_fits``'s conservative threshold holds (it takes one
-    pass only well inside where that needs no more memory than the
+    ``_one_pass_scatter_fits``'s conservative threshold holds (it takes the
+    pairs only well inside where they need no more memory than the
     products on each component's support); the others take the products on
     their supports about their current means, which the new means differ
-    from by EM's last step, with each block's spikes split into chunks
+    from by EM's last step, with each block's spikes split into parts
     whose products are summed after (``_scatter_splits``).
 
     Parameters
@@ -4176,8 +4181,9 @@ def _batch_e_step_statistics(
             dev = (marks[:, support[electrode]] - centre[electrode][None]) * on_support
             shape = (splits, block // splits, n_components, c_loc)
             weighted = gamma[:, :, None] * dev
-            # One float64 product per chunk of spikes and component, summed
-            # after: a GPU runs the chunks' products in parallel. And the
+            # One float64 product per part of the block's spikes and
+            # component, summed after: a GPU runs the parts' products in
+            # parallel. And the
             # weighted deviations' sums, for the new means' offsets, from
             # the same weighted deviations.
             scatter = (
@@ -4387,10 +4393,11 @@ def _electrode_e_step(
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Exact split-position E-step of one electrode, in one compiled call.
 
-    Scores its filled blocks (``_score_block``), skipping the empty ones
-    (``_filled_block_loop``). The inputs are the electrode's own
-    (``_electrode_inputs``), so electrodes of one shape and density form
-    share the call whatever their batch.
+    Call inside ``_float64_context()``. Scores its filled blocks
+    (``_score_block``), skipping the empty ones (``_filled_block_loop``).
+    The inputs are the electrode's own (``_electrode_inputs``), so
+    electrodes of one shape and density form share the call whatever their
+    batch.
 
     Parameters
     ----------
@@ -4570,10 +4577,14 @@ class _ElectrodeBatch(NamedTuple):
     """
 
     fit_indices: tuple[int, ...]  # the electrodes' positions in the run's fitted list
-    # Channels of the batch's marks and parameters: its widest mixture's
+    # Channels of the batch's marks and parameters: its widest mixture's, or
+    # with the M-step's statistics on the device, the most of any run's batch
+    # of its signature (``_EMRun.batch_shapes``)
     n_channels: int
     # (n_electrodes, n_components) int32 rate map of each component, 0 for
-    # padding components; n_components is the batch's padded count
+    # padding components; n_components is the batch's padded count, with the
+    # M-step's statistics on the device the most of any run's batch of its
+    # signature
     columns: jax.Array
     all_full_support: bool
     # Whether the mixtures can be scored by the full-rank densities
@@ -4595,7 +4606,9 @@ class _DeviceMixtures(NamedTuple):
     # those of a ``full_rank_eligible`` batch whose bases span the supports
     # with orthonormal columns (the others by the Woodbury densities). The
     # E-step's density forms are chosen from these host flags when it is
-    # traced.
+    # traced; the batched training E-step (``_batch_e_step_statistics``)
+    # takes the full-rank densities only where every electrode of its batch
+    # does.
     full_rank_scoring: list[tuple[bool, ...]]
     # The component masses of the device M-step that produced the mixtures;
     # None for mixtures uploaded from the host.
@@ -4606,8 +4619,9 @@ def _shared_channel_count(mixture: ProbeMarkMixture) -> int:
     """Channel-count bucket of a mixture: its own count rounded up to a power of two.
 
     Mixtures in one bucket share a batch (``_batch_signature``), which is
-    padded only to its widest mixture to save device memory
-    (``_EMRun._start_batches``). The position-free responsibilities run
+    padded only to its widest mixture to save device memory, or with the
+    M-step's statistics on the device to the most channels of any run's
+    batch of it (``_EMRun._start_batches``). The position-free responsibilities run
     one electrode at a time and have no batch, so they pad to the bucket
     itself, at most half of it padding.
     """
@@ -4621,13 +4635,14 @@ def _batch_signature(
 
     Their channel counts may differ within a power of two
     (``_shared_channel_count``): the batch has the channels of its widest
-    mixture (``_ElectrodeBatch.n_channels``). Mixtures whose components span
-    every channel then span the batch's channels, with padding slots on the
-    channels past their own (``_batch_widths``). With ``by_components``,
+    mixture, or of any run's widest (``_ElectrodeBatch.n_channels``).
+    Mixtures whose components span every channel then span the batch's
+    channels, with padding slots on the channels past their own
+    (``_batch_widths``). With ``by_components``,
     their component counts pad to one size (``padded_tile_count``), as an
     E-step of one call per electrode takes them. Without, a batch takes
-    every component count, padded to the largest of its mixtures'
-    (``_EMRun.batch_shapes``): the training E-step with the M-step's
+    every component count, padded to the largest of any run's mixtures
+    of it (``_EMRun.batch_shapes``): the training E-step with the M-step's
     statistics on the device is one call per batch, and a refit on other
     spikes, whose electrodes fit other component counts, then has the same
     batches and shares its compiled calls (where the padded batch's
@@ -5089,7 +5104,8 @@ class _EMRun:
                 else _batch_signature(mixture)
             )
             groups.setdefault(signature, []).append(fit_idx)
-        # Each batch's marks and parameters have its widest mixture's channels.
+        # Each batch's marks and parameters have its widest mixture's channels
+        # (with the statistics on the device, the runs' widest, below).
         widest = {
             signature: max(self.fitted[i].n_channels for i in fit_indices)
             for signature, fit_indices in groups.items()
@@ -5897,8 +5913,9 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     component counts where its batch takes every component count,
     ``shared_signatures``), the rows of an E-step block of the runs' largest
     electrode of it, the most electrodes and blocks of those rows of any
-    run's batch of it, and the channels and padded component count of the
-    runs' widest electrode of it.
+    run's batch of it, and the most channels and the largest padded
+    component count of any of the runs' electrodes of it, each taken on its
+    own.
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
     task_runs = [run for run, _ in tasks]
@@ -5933,7 +5950,8 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     # arrays of that size. Past it the signature's batches split by padded
     # component count, as on the host route. The requested count, the
     # position cells and the electrodes do not change between folds, so
-    # neither does the choice.
+    # neither does the choice, unless tiles fit more than requested: then
+    # the largest fitted count, which can change, decides it.
     electrodes: dict[tuple[Any, ...], int] = {}
     most_components: dict[tuple[Any, ...], int] = {}
     for run in runs:
@@ -6609,10 +6627,11 @@ def _position_free_statistics_by_runs(
     Notes
     -----
     Padded by ``_padded_device_marks``, in blocks of ``_POSITION_FREE_BLOCK``
-    rows; padding rows have no share. Each block's sums are the E-step's
-    (``_count_layout``, ``_add_block_counts``): each cell's entries are summed
-    in sorted order, so the work does not grow with the position cells, and
-    the blocks are added in order, so the sums do not vary from run to run.
+    rows; padding rows have no share. Each block's sums are taken as the
+    batched E-step's (``_count_layout``, ``_block_counts``): each cell's
+    entries are summed in sorted order, so the work does not grow with the
+    position cells, and the blocks are added in order, so the sums do not
+    vary from run to run.
     Only the sums come back from the device.
     """
     marks, block, n_components, n_channels = _padded_device_marks(

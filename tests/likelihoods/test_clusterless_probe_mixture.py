@@ -3180,8 +3180,8 @@ def test_batched_e_step_sums_match_a_two_pass_reference_per_electrode(
     batch are a NumPy computation's of the same share-weighted float32
     responsibilities: the position-cell counts and masses, the first
     moments, and the scatter by two passes about each component's own mean.
-    The batch takes full-support components in one pass about its
-    electrode's median mark (in their own support order, also padded to
+    The batch takes full-support components' channel-pair products about
+    their electrode's median mark (in their own support order, also padded to
     more channels), and components on local supports (one with a padding
     slot) about their current means, here their new means moved by 0.5 on
     every channel, as EM's last step would; then each moves its scatter to
@@ -3497,15 +3497,16 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
         assert workspace <= 8 * cpm._E_STEP_CHUNK_ELEMENTS
 
 
-def test_wide_full_support_scatter_takes_two_passes(patch_and_retrace):
-    """The one-pass scatter holds every spike's channel-pair products, so
-    full-support electrodes with many channels next to their components
-    take two passes, which hold every component's deviations instead: RS58's
-    shanks (32 channels, 64 components) one pass, 384 channels with 64
-    components or 512 with 8 two. A full-support electrode of 6 channels
-    and 2 components takes two passes, about its components' current
-    means, whose scatter is the two-pass reference's and the one-pass
-    form's, about its median mark, to float64 rounding."""
+def test_wide_full_support_scatter_takes_the_support_products(patch_and_retrace):
+    """The channel-pair scatter holds every spike's channel-pair products,
+    so full-support electrodes with many channels next to their components
+    take the products on each component's support, which hold every
+    component's deviations instead: RS58's shanks (32 channels, 64
+    components) the channel pairs, 384 channels with 64 components or 512
+    with 8 the supports. A full-support electrode of 6 channels and 2
+    components takes the supports' products, about its components' current
+    means, whose scatter is the two-pass reference's and the channel pairs',
+    about its median mark, to float64 rounding."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     assert cpm._one_pass_scatter_fits(32, 64)
@@ -3539,28 +3540,29 @@ def test_wide_full_support_scatter_takes_two_passes(patch_and_retrace):
         return one_pass_taken[-1]
 
     patch_and_retrace(cpm, "_one_pass_scatter_fits", recording_fits)
-    first, two_pass = scatter_sums()
+    first, on_supports = scatter_sums()
     assert one_pass_taken == [False]
     patch_and_retrace(cpm, "_one_pass_scatter_fits", lambda *shape: True)
-    _, one_pass = scatter_sums()
+    _, channel_pairs = scatter_sums()
 
     first_ref, scatter_ref, _, _ = _two_pass_reference(
         values[0], gamma, mixture, n_ch, mixture.means
     )
     np.testing.assert_allclose(first, first_ref, **tolerance(True))
-    np.testing.assert_allclose(two_pass, scatter_ref, **tolerance(True))
-    np.testing.assert_allclose(two_pass, one_pass, **tolerance(True))
+    np.testing.assert_allclose(on_supports, scatter_ref, **tolerance(True))
+    np.testing.assert_allclose(on_supports, channel_pairs, **tolerance(True))
 
 
-def test_two_pass_scatter_splits_short_blocks_of_wide_supports_less(patch_and_retrace):
-    """Two-pass scatter products are split over at most 8 chunks of a
-    block's spikes, but only as far as the chunks' products, ``(splits, K,
-    c_loc, c_loc)``, fit in the block's deviations, ``(block, K, c_loc)``:
-    blocks of 4,096 spikes keep 8 chunks on supports of 32 to 384 slots,
-    and blocks of 128 spikes of 512 slots, 512 of 384 or 1,024 of 384 take
-    1, 1 and 2. Blocks of 8 to 64 spikes of a 6-channel full-support
-    electrode with 2 components (1, 2, 4 and 8 chunks), taken in two
-    passes, give the two-pass reference's scatter to float64 rounding."""
+def test_support_scatter_splits_short_blocks_of_wide_supports_less(patch_and_retrace):
+    """Scatter products on the components' supports are split over at most
+    8 parts of a block's spikes, but only as far as the parts' products,
+    ``(splits, K, c_loc, c_loc)``, fit in the block's deviations, ``(block,
+    K, c_loc)``: blocks of 4,096 spikes keep 8 parts on supports of 32 to
+    384 slots, and blocks of 128 spikes of 512 slots, 512 of 384 or 1,024
+    of 384 take 1, 1 and 2. Blocks of 8 to 64 spikes of a 6-channel
+    full-support electrode with 2 components (1, 2, 4 and 8 parts), taken
+    on the supports, give the two-pass reference's scatter to float64
+    rounding."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     assert [
@@ -3701,8 +3703,8 @@ def test_scatter_of_a_component_of_less_than_one_spike_of_mass(
     0.3 here) still has its new mean the weighted mean of its spikes: the
     shift from the centre divides the weighted deviations by the mass
     itself, not by at least one. Its scatter about that mean is the two-pass
-    reference's, on full supports (one pass, about the median mark) and on
-    local ones (two passes, about the current means)."""
+    reference's, on full supports (channel pairs, about the median mark)
+    and on local ones (the supports' products, about the current means)."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     rng = np.random.default_rng(12)
