@@ -54,6 +54,7 @@ from non_local_detector.likelihoods.common import (
     interior_bin_indices,
     poisson_row_log_likelihood,
     prepare_decode_rows,
+    reduce_by_platform,
     require_position,
     spike_counts_matrix,
     validate_encoding_contract,
@@ -771,12 +772,22 @@ def predict_sorted_spikes_diffusion_log_likelihood(
         # xlogy(count_n, rate_n) - rate_n over neurons. Local rates are floored
         # at RATE_EPS_HZ, so xlogy equals count * log(rate) here.
         local_rates = local_rates * durations[:, None]
+
         # A GPU's autotuner picks, per block shape, kernels that add in
         # different orders, so a row would depend on the block that holds it:
         # off the CPU the neurons are added in order by a scan. The CPU keeps
         # its faster row reduction, which on some JAX versions (0.12.1, not
         # 0.9.0) also rounds a row differently in blocks of different sizes.
-        on_cpu = all(device.platform == "cpu" for device in local_rates.devices())
+        def row_sum(rates: jax.Array, counts: jax.Array) -> jax.Array:
+            """Sum each row's neuron terms by one array reduction."""
+            return (jax.scipy.special.xlogy(counts, rates) - rates).sum(axis=1)
+
+        def ordered_row_sum(rates: jax.Array, counts: jax.Array) -> jax.Array:
+            """Add each row's neuron terms in neuron order."""
+            # The scan's total is of the default dtype, not the rates'.
+            return cast(jax.Array, poisson_row_log_likelihood(counts, rates)).astype(
+                rates.dtype
+            )
 
         def evaluate_local(start: int, stop: int) -> jax.Array:
             """Return the log likelihood of rows ``start`` to ``stop``, shape (stop - start,)."""
@@ -792,12 +803,8 @@ def predict_sorted_spikes_diffusion_log_likelihood(
                 ),
                 dtype=block_rates.dtype,
             )
-            if on_cpu:
-                return (
-                    jax.scipy.special.xlogy(spike_counts, block_rates) - block_rates
-                ).sum(axis=1)
-            return cast(
-                jax.Array, poisson_row_log_likelihood(spike_counts, block_rates)
+            return reduce_by_platform(
+                row_sum, ordered_row_sum, block_rates, spike_counts
             )
 
         if rows.start == rows.stop:

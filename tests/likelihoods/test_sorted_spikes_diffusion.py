@@ -9,6 +9,7 @@ wall-less field, weighted-fit parity and the Poisson likelihood values.
 
 import warnings
 
+import jax
 import networkx as nx
 import numpy as np
 import pytest
@@ -46,6 +47,7 @@ from tests.likelihoods._sorted_spikes_helpers import (
     simulate_place_data,
     simulate_sparse_uniform_tracking,
 )
+from tests.likelihoods.conftest import FLOAT32_ROUNDING
 
 
 @pytest.fixture(scope="module")
@@ -1170,6 +1172,30 @@ def test_local_rows_do_not_depend_on_count_block_size(
         np.testing.assert_array_equal(
             blocked, unblocked, err_msg=f"{block_rows}-row blocks"
         )
+
+
+@pytest.mark.parametrize("wrap", ["eval_shape", "jit"])
+def test_local_prediction_can_be_traced(three_neuron_fit, wrap, reduction_path):
+    """The Local likelihood can be shape-evaluated and compiled as part of a
+    caller's traced function, where its arrays have no device to ask for."""
+    predict, encoding, time, position, spike_times = three_neuron_fit
+
+    def local():
+        return predict(
+            time,
+            position,
+            spike_times,
+            is_local=True,
+            time_edges=time[:201],
+            **encoding,
+        )
+
+    eager = local()
+    if wrap == "eval_shape":
+        traced = jax.eval_shape(local)
+        assert (traced.shape, traced.dtype) == (eager.shape, eager.dtype)
+    else:
+        np.testing.assert_allclose(jax.jit(local)(), eager, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("local_interpolation", ["linear", "nearest"])
