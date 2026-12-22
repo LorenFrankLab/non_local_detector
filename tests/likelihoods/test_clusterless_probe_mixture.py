@@ -3409,9 +3409,6 @@ def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retra
     assert chunks == [16, 1]
 
 
-@pytest.mark.skipif(
-    not any(d.platform != "cpu" for d in jax.devices()), reason="needs an accelerator"
-)
 @pytest.mark.parametrize(
     ("n_blocks", "n_channels", "n_components", "local_width", "full", "chunk"),
     [
@@ -3427,12 +3424,15 @@ def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retra
 def test_batched_e_step_compiled_workspace_is_within_its_budget(
     n_blocks, n_channels, n_components, local_width, full, chunk, patch_and_retrace
 ):
-    """On an accelerator, where the E-step computes the M-step's sums, the
-    compiled call's temporary memory for a batch of 4,096-spike blocks is
-    within ``_E_STEP_CHUNK_ELEMENTS`` float64 elements where a chunk is more
-    than one block. One block's workspace is its own, which the budget does
-    not bound: a chunk is at least one block. (XLA:CPU, which runs this call
-    only in tests, compiles some of these chunks to more than the budget.)"""
+    """The batched E-step's chunk for a batch of 4,096-spike blocks of these
+    shapes is the largest whose estimated workspace fits
+    ``_E_STEP_CHUNK_ELEMENTS`` float64 elements (checked on every host, from
+    the lowered call). On an accelerator, where the E-step computes the
+    M-step's sums, the compiled call's temporary memory is within the budget
+    where a chunk is more than one block. One block's workspace is its own,
+    which the budget does not bound: a chunk is at least one block. (XLA:CPU,
+    which runs this call only in tests, compiles some of these chunks to
+    more than the budget, so the memory is not checked there.)"""
     from jax import ShapeDtypeStruct as Shape
 
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
@@ -3482,7 +3482,7 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
         marks=Shape((*rows, n_channels), f8),
     )
     with _float64_context():
-        compiled = cpm._batch_e_step_statistics.lower(
+        lowered = cpm._batch_e_step_statistics.lower(
             spikes,
             parameters,
             Shape((1, n_cells, n_components), f4),
@@ -3490,10 +3490,10 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
             all_full_support=full,
             full_rank=full,
             tail_df=None,
-        ).compile()
+        )
     assert chunks == [chunk]
-    if chunk > 1:
-        workspace = compiled.memory_analysis().temp_size_in_bytes
+    if chunk > 1 and any(device.platform != "cpu" for device in jax.devices()):
+        workspace = lowered.compile().memory_analysis().temp_size_in_bytes
         assert workspace <= 8 * cpm._E_STEP_CHUNK_ELEMENTS
 
 
@@ -4967,7 +4967,7 @@ def test_refit_on_another_fold_shares_the_compiled_device_statistics_e_step(
             recordings[0]["environment"],
             weights=weights,
             noise_covariances=[np.eye(4) * 25.0] * len(recordings),
-            **{**_FIVE_EM_ITERATIONS, "n_mark_components": 6, "n_em_iterations": 2},
+            **{**_FIVE_EM_ITERATIONS, "n_mark_components": 6, "n_em_iterations": 1},
         )
 
     first = fit(0)
@@ -5008,7 +5008,36 @@ def _fit_separated_clusters(n_clusters, **options):
         marks,
         base["environment"],
         noise_covariances=[np.eye(4) * 25.0] * len(n_clusters),
-        **{**_FIVE_EM_ITERATIONS, "n_em_iterations": 2, **options},
+        **{**_FIVE_EM_ITERATIONS, "n_em_iterations": 1, **options},
+    )
+
+
+def _fit_tiled_probes(**options):
+    """Fit a 32-contact and a 24-contact shank, tiled by 45 um neighborhoods.
+
+    With one component requested, each active tile still starts one, so the
+    shanks fit more than requested: 6 and 4 components here, in one batch
+    signature (local supports of 10 of up to 32 channels).
+    """
+    recordings = [
+        _make_dense_probe_recording(
+            n_channels=n_channels, n_units=n_units, duration=30.0, seed=seed
+        )
+        for n_channels, n_units, seed in ((32, 8, 2), (24, 6, 3))
+    ]
+    return fit_clusterless_probe_mixture_encoding_model(
+        recordings[0]["position_time"],
+        recordings[0]["position"],
+        [rec["spike_times"][0] for rec in recordings],
+        [rec["spike_waveform_features"][0] for rec in recordings],
+        recordings[0]["environment"],
+        contact_positions=[rec["contact_positions"][0] for rec in recordings],
+        noise_covariances=[np.eye(n) * 25.0 for n in (32, 24)],
+        covariance_rank=None,
+        neighborhood_radius=45.0,
+        max_local_channels=None,
+        **{**_FIVE_EM_ITERATIONS, "n_mark_components": 1, "n_em_iterations": 1},
+        **options,
     )
 
 
@@ -5043,33 +5072,122 @@ def test_device_statistics_batch_pads_to_the_runs_largest_padded_component_count
 
 
 @pytest.mark.parametrize("over_budget", [False, True], ids=["at", "over"])
+@pytest.mark.parametrize(
+    ("case", "fitted", "n_components", "shared", "split"),
+    [
+        pytest.param(
+            "clusters",
+            [9, 3, 2],
+            12,
+            [((0, 1, 2), (3, 10))],
+            [((0,), (1, 10)), ((1,), (1, 3)), ((2,), (1, 2))],
+            id="11 requested",
+        ),
+        pytest.param(
+            "tiles",
+            [6, 4],
+            6,
+            [((0, 1), (2, 6))],
+            [((0,), (1, 6)), ((1,), (1, 4))],
+            id="tiles fit more than requested",
+        ),
+    ],
+)
 def test_device_statistics_batch_takes_every_component_count_within_the_cell_array_budget(
-    over_budget, monkeypatch, em_runs
+    case, fitted, n_components, shared, split, over_budget, monkeypatch, em_runs
 ):
     """A device-statistics batch takes every component count only while its
-    float64 position-cell counts, (electrodes, cells, components) at the
-    requested component count, fit within ``_CELL_ARRAY_BYTES``: one
-    electrode of many components would pad every other electrode's counts
-    to them. Here three electrodes of 9, 3 and 2 components at 12 requested
-    share one batch at exactly the budget, and one byte over it split into
-    one batch per padded component count (10, 3 and 2), each of its own
-    padded count."""
+    float64 position-cell counts, (electrodes, cells, components), fit
+    within ``_CELL_ARRAY_BYTES``: one electrode of many components would pad
+    every other electrode's counts to them. The components are the
+    requested count rounded up to a tile count, or the largest fitted where
+    tiles fit more than requested. At exactly the budget the electrodes
+    share one batch, and one byte under it they split into one batch per
+    padded component count, each of its own padded count: three electrodes
+    of 9, 3 and 2 components at 11 requested (counted as 12), and two tiled
+    shanks of 6 and 4 components at one requested (counted as 6)."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     n_cells = 204
-    shared_bytes = 3 * n_cells * 12 * np.dtype(np.float64).itemsize
+    shared_bytes = len(fitted) * n_cells * n_components * np.dtype(np.float64).itemsize
     monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", shared_bytes - over_budget)
-    _fit_separated_clusters((9, 3, 2), n_mark_components=12)
+    if case == "clusters":
+        _fit_separated_clusters((9, 3, 2), n_mark_components=11)
+    else:
+        _fit_tiled_probes()
     run = em_runs[-1]
     assert run._device_statistics
     assert run.prepared.n_position_cells == n_cells
-    assert [mixture.n_components for mixture in run.fitted] == [9, 3, 2]
+    assert [mixture.n_components for mixture in run.fitted] == fitted
     batches = [(batch.fit_indices, batch.columns.shape) for batch in run.batches]
-    if over_budget:
-        assert sorted(batches) == [((0,), (1, 10)), ((1,), (1, 3)), ((2,), (1, 2))]
-    else:
-        assert batches == [((0, 1, 2), (3, 10))]
+    assert sorted(batches) == (split if over_budget else shared)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "electrodes of a batch apart",
+        "a signature missing from a validation run",
+        "component counts in one batch",
+        "component counts over the budget",
+    ],
+)
+def test_device_statistics_fit_matches_the_host_fit_across_batch_layouts(
+    case, monkeypatch, em_runs
+):
+    """The device-statistics fit (forced on the CPU) is the host-M-step fit
+    to within float32 rounding (the batched E-step scores every block with
+    the Woodbury densities) whatever its batches: a batch whose electrodes
+    are not neighbours in the fit (8, 4 and 7 channels: the first and last
+    share a batch), a batch signature that an inner-validation run does not
+    fit (the 4-channel electrode's 250 spikes all fall in one validation
+    fold), and electrodes of 9, 3 and 2 components sharing one batch with
+    inner validation, or split over the per-cell budget."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    if case == "component counts over the budget":
+        monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", 3 * 204 * 12 * 8 - 1)
+
+    def fit():
+        if case == "electrodes of a batch apart":
+            return _fit_full_support_electrodes(
+                (8, 4, 7), measured_noise=True, covariance_rank=None
+            )
+        if case == "a signature missing from a validation run":
+            return _fit_full_support_electrodes(
+                (8, 4),
+                measured_noise=True,
+                covariance_rank=None,
+                spike_counts=(None, 250),
+                em_validation_blocks=2,
+            )
+        return _fit_separated_clusters(
+            (9, 3, 2), n_mark_components=12, n_em_iterations=2, em_validation_blocks=2
+        )
+
+    fits = {}
+    for device in (False, True):
+        monkeypatch.setattr(
+            cpm, "_default_device_is_accelerator", lambda device=device: device
+        )
+        first_run = len(em_runs)
+        fits[device] = fit()
+        runs = list({id(run): run for run in em_runs[first_run:]}.values())
+        assert all(run._device_statistics == device for run in runs)
+    batches = [[batch.fit_indices for batch in run.batches] for run in runs]
+    expected = {
+        "electrodes of a batch apart": [[(0, 2), (1,)]],
+        "a signature missing from a validation run": [[(0,)], [(0,), (1,)]],
+        "component counts in one batch": [[(0, 1, 2)]],
+        "component counts over the budget": [[(0,), (1,), (2,)]],
+    }[case]
+    # Each run's batches; the runs of the cases with validation differ only
+    # where an electrode is missing from one.
+    assert {tuple(sorted(run_batches)) for run_batches in batches} == {
+        tuple(run_batches) for run_batches in expected
+    }
+    _assert_same_fit(fits[True], fits[False], float32_rounding=True)
 
 
 def _fit_full_support_electrodes(
@@ -5347,19 +5465,21 @@ def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
     first electrode alone, and the others both, the second in 8 blocks (the
     first's blocks: 10, 10 and 20 of 8 channels, 11, 11 and 21 of 7): on
     their own the runs would take 1 or 2 electrodes and 16 or 32 blocks,
-    and where the second electrode is the wider, 7 or 8 channels."""
+    and where the second electrode is the wider, 7 or 8 channels. The
+    padding electrodes and blocks are not scored, so the fit is the one in
+    which each run's batch has its own electrodes and blocks, exactly."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 32)
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    options = {
+        "measured_noise": True,
+        "covariance_rank": None,
+        "spike_counts": (None, 250),
+        "em_validation_blocks": 2,
+    }
     cpm._batch_e_step_statistics.clear_cache()
-    _fit_full_support_electrodes(
-        channels,
-        measured_noise=True,
-        covariance_rank=None,
-        spike_counts=(None, 250),
-        em_validation_blocks=2,
-    )
+    shared = _fit_full_support_electrodes(channels, **options)
     assert cpm._batch_e_step_statistics._cache_size() == 1
     runs = list({id(run): run for run in em_runs}.values())
     assert all(run._device_statistics for run in runs)
@@ -5376,16 +5496,34 @@ def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
         for spikes, _ in run._training_batches
     } == {((32, 32, 8), (2, 8))}
 
+    # Each run's batch of its own electrodes and blocks.
+    statistics_batch = cpm._device_statistics_batch
+
+    def own_shape(electrodes, events, sample_cells, n_cells, n_channels, shape, *rest):
+        layout = cpm._batch_layout([len(values[0]) for values in electrodes])
+        own = (len(electrodes), sum(layout.n_blocks), layout.block)
+        return statistics_batch(
+            electrodes, events, sample_cells, n_cells, n_channels, own, *rest
+        )
+
+    monkeypatch.setattr(cpm, "_device_statistics_batch", own_shape)
+    cpm._batch_e_step_statistics.clear_cache()
+    own = _fit_full_support_electrodes(channels, **options)
+    assert cpm._batch_e_step_statistics._cache_size() > 1
+    _assert_same_fit(shared, own)
+
 
 @pytest.mark.parametrize(
-    ("n_blocks", "n_total"), [(1, 1), (3, 4), (9, 16), (16, 16), (17, 32)]
+    ("n_blocks", "n_total"),
+    [(1, 1), (3, 4), (9, 16), (16, 16), (17, 32), (33, 48)],
 )
 def test_device_statistics_batch_pads_few_blocks_to_a_power_of_two(n_blocks, n_total):
     """A batch of fewer than 16 filled blocks (``_E_STEP_CHUNK``) holds the
     next power of two of them, not 16: the E-step scores a chunk of up to
     16 blocks at once, so one filled block in 16 would take 16 blocks'
-    workspace. Larger batches take 16 times a quarter-octave count. Every
-    chunk the E-step takes (a power of two up to 16) divides both."""
+    workspace. Larger batches take 16 times a quarter-octave count (33
+    blocks take 48, where a power of two would be 64). Every chunk the
+    E-step takes (a power of two up to 16) divides both."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     rng = np.random.default_rng(0)
@@ -5429,6 +5567,49 @@ def test_default_device_is_accelerator_follows_jax_default_device():
             assert cpm._default_device_is_accelerator() == (device.platform != "cpu")
 
 
+@pytest.mark.parametrize(
+    ("backend", "accelerator"),
+    [("cpu", True), ("gpu", False)],
+    ids=["accelerator device, CPU backend", "CPU device, GPU backend"],
+)
+def test_initial_fits_and_stationarity_check_follow_the_default_device(
+    backend, accelerator, monkeypatch, use_backend
+):
+    """The initial mark fits run at most ``_ACCELERATOR_INITIAL_FITS`` at
+    once, and the mark-stationarity check takes its distances on the device,
+    where the fit's arrays go to an accelerator
+    (``_default_device_is_accelerator``, replaced here so the check runs on
+    any host), whatever the default backend."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    use_backend(backend)
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: accelerator)
+    workers, distances = [], []
+    map_in_threads = cpm._map_in_threads
+
+    def recorded_map(function, *iterables, max_workers=None):
+        workers.append(max_workers)
+        return map_in_threads(function, *iterables, max_workers=max_workers)
+
+    check = cpm.warn_on_transient_mark_blocks
+
+    def recorded_check(*args, distance, **kwargs):
+        distances.append(distance)
+        return check(*args, distance=distance, **kwargs)
+
+    monkeypatch.setattr(cpm, "_map_in_threads", recorded_map)
+    monkeypatch.setattr(cpm, "warn_on_transient_mark_blocks", recorded_check)
+    _fit_full_support_electrodes(
+        (4,), measured_noise=True, covariance_rank=None, n_em_iterations=1
+    )
+    assert (cpm._ACCELERATOR_INITIAL_FITS in workers) == accelerator
+    assert distances == [
+        cpm._best_component_distance_device
+        if accelerator
+        else cpm._best_component_distance
+    ]
+
+
 def test_default_device_is_accelerator_does_no_device_work():
     """The route is read from the configuration, not from a new array: the
     initial fits ask it from worker threads before they take their turn on
@@ -5458,7 +5639,11 @@ def test_device_statistics_runs_share_the_block_rows_of_their_largest_electrode(
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     cpm._batch_e_step_statistics.clear_cache()
     _fit_full_support_electrodes(
-        (8, 7), measured_noise=True, covariance_rank=None, em_validation_blocks=2
+        (8, 7),
+        measured_noise=True,
+        covariance_rank=None,
+        em_validation_blocks=2,
+        n_em_iterations=1,
     )
     runs = list({id(run): run for run in em_runs}.values())
     assert all(run._device_statistics for run in runs)

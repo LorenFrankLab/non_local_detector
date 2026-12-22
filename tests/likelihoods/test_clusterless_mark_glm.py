@@ -543,6 +543,29 @@ def test_mark_fits_take_turns_and_pad_where_jax_default_device_places_arrays(
         assert clusterless_mark_glm._compiled_size(3, 8) == (8 if accelerator else 3)
 
 
+def test_an_error_in_a_turn_on_the_accelerator_propagates_and_ends_the_turn():
+    """An exception raised by a ``_map_in_threads`` task during its turn on
+    the accelerator reaches the caller, and the turn's lock is released, so
+    the next map's tasks take their turns. The device is named, so the
+    check runs on any host; the tasks place no array."""
+    lock = clusterless_mark_glm._ACCELERATOR_LOCK
+
+    def task(index):
+        with clusterless_mark_glm._accelerator_turn():
+            assert lock.locked()
+            if index == 1:
+                message = "task 1"
+                raise ValueError(message)
+            return index
+
+    with jax.default_device("gpu"):
+        with pytest.raises(ValueError, match="task 1"):
+            clusterless_mark_glm._map_in_threads(task, range(4))
+        assert not lock.locked()
+        assert clusterless_mark_glm._map_in_threads(task, [0, 2, 3]) == [0, 2, 3]
+    assert not lock.locked()
+
+
 @pytest.mark.parametrize(
     ("backend", "accelerator", "expected_rows"),
     [("cpu", True, 20_480), ("gpu", False, 160)],
