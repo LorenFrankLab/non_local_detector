@@ -1992,9 +1992,9 @@ class _SpikeBatch(NamedTuple):
     """
 
     # (n_blocks, block, n_channels) noise-whitened, 0 on the padding
-    # channels of an electrode with fewer than the batch: float32, or the
-    # float64 marks of the batch's count layout, which the E-step scores the
-    # float32 roundings of
+    # channels of an electrode with fewer than the batch: float32, or
+    # float64 where the E-step takes the M-step's sums of them (it scores
+    # their float32 roundings)
     marks: jax.Array
     cells_left: jax.Array  # (n_blocks, block) int32 position cell
     cells_right: jax.Array
@@ -2114,8 +2114,8 @@ def _spike_batch(
     n_channels: int,
     medians: Sequence[np.ndarray | None] | None = None,
     total_blocks: int | None = None,
-    marks: jax.Array | None = None,
     block: int | None = None,
+    marks_dtype: DTypeLike = np.float32,
 ) -> tuple[_SpikeBatch, _BatchLayout]:
     """Upload one or more electrodes' EM spikes once, in one batch of E-step blocks.
 
@@ -2138,13 +2138,13 @@ def _spike_batch(
         Blocks of the batch, at least the electrodes'; by default their
         count rounded up to a power of two, so batches of similar size share
         compiled calls.
-    marks : jax.Array, shape (total_blocks, block, n_channels), optional
-        The batch's marks already on the device in its blocks, such as a
-        count layout's float64 marks, which the E-step scores the float32
-        roundings of; by default the electrodes' marks, uploaded as float32.
     block : int, optional
         Rows of each block; by default ``_batch_layout``'s for the
         electrodes.
+    marks_dtype : dtype, optional
+        float32 (default), or float64, inside ``_float64_context()``, for a
+        batch the M-step's sums are taken of; the E-step scores its float32
+        roundings either way.
 
     Returns
     -------
@@ -2180,7 +2180,7 @@ def _spike_batch(
         if median is not None:
             row[: len(median)] = median
     spikes = _SpikeBatch(
-        marks=blocks(0, np.float32, (n_channels,)) if marks is None else marks,
+        marks=blocks(0, marks_dtype, (n_channels,)),
         cells_left=blocks(1, np.int32),
         cells_right=blocks(2, np.int32),
         left_share=blocks(3, np.float32),
@@ -2490,7 +2490,7 @@ def _score_block(
         else None
     )
     out: tuple[jax.Array, jax.Array, jax.Array, jax.Array] = _e_step_block(
-        # The float32 roundings of float64 marks (a count layout's).
+        # The float32 roundings of float64 marks (a device-statistics batch's).
         spikes.marks[index].astype(jnp.float32),
         p.means,
         p.basis,
@@ -3696,9 +3696,6 @@ class _CountLayout(NamedTuple):
     run_cell: jax.Array
     share_left: jax.Array  # (n_blocks, block) float64 left share
     share_right: jax.Array
-    # (n_blocks, block, n_channels) float64 whitened marks the mark M-step's
-    # float64 sums are taken of
-    marks: jax.Array
 
 
 def _side_cells(
@@ -3749,13 +3746,12 @@ def _count_layout(
     events: _ElectrodeEvents,
     sample_cells: np.ndarray,
     n_cells: int,
-    marks: np.ndarray,
     n_blocks: int,
     block: int,
 ) -> _CountLayout:
     """One electrode's ``_CountLayout``, or a batch's (call inside ``_float64_context()``).
 
-    A batch's events and marks are its electrodes', each in its own blocks
+    A batch's events are its electrodes', each in its own blocks
     (``_device_statistics_batch``).
 
     Parameters
@@ -3766,8 +3762,6 @@ def _count_layout(
         Position cell of each support sample.
     n_cells : int
         Number of position cells.
-    marks : np.ndarray, shape (n_spikes, n_channels)
-        The spikes' whitened marks, padded to the batch's channels.
     n_blocks, block : int
         The electrode's (or the batch's) E-step blocks and rows per block.
 
@@ -3823,10 +3817,6 @@ def _count_layout(
         ),
         share_left=shares(events.left_share),
         share_right=shares(events.right_share),
-        marks=jnp.asarray(
-            pad_rows(np.asarray(marks), n_rows).reshape(n_blocks, block, -1),
-            dtype=jnp.float64,
-        ),
     )
 
 
@@ -3847,8 +3837,8 @@ def _device_statistics_batch(
     (``_E_STEP_CHUNK``) and to 16 times a quarter-octave count from there,
     which every chunk of up to 16 blocks divides; the E-step scores a whole
     chunk, so one block padded to 16 would take 16 blocks' workspace. The
-    E-step scores the float32 roundings of the count layout's float64
-    marks: the batch holds no float32 copy.
+    batch holds the float64 marks of the M-step's sums, whose float32
+    roundings the E-step scores: it holds no float32 copy.
 
     Parameters
     ----------
@@ -3910,18 +3900,17 @@ def _device_statistics_batch(
             ),
             sample_cells,
             n_cells,
-            rows([values[0] for values in electrodes], tail=(shape.n_channels,)),
             total,
             block,
         )
-    spikes, _ = _spike_batch(
-        [*electrodes, *padding],
-        shape.n_channels,
-        None if medians is None else [*medians, *padding],
-        total_blocks=total,
-        marks=count_layout.marks,
-        block=block,
-    )
+        spikes, _ = _spike_batch(
+            [*electrodes, *padding],
+            shape.n_channels,
+            None if medians is None else [*medians, *padding],
+            total_blocks=total,
+            block=block,
+            marks_dtype=np.float64,
+        )
     return layout, spikes, count_layout
 
 
@@ -4086,14 +4075,15 @@ def _batch_e_step_statistics(
     Parameters
     ----------
     spikes : _SpikeBatch
-        The batch's spikes; ``block_electrode`` indexes its electrodes.
+        The batch's spikes, with float64 marks; ``block_electrode`` indexes
+        its electrodes.
     parameters : _BatchParameters
         float64 mixtures, one per electrode.
     log_rates : jax.Array, shape (n_electrodes, n_cells, n_components)
         float32 log rate of each electrode's components in each position
         cell (``_batch_log_rates``).
     layout : _CountLayout
-        The batch's count layout and float64 marks, in its blocks.
+        The batch's count layout, in its blocks.
     all_full_support : bool
         Whether every component spans every channel.
     full_rank : bool
@@ -4132,7 +4122,7 @@ def _batch_e_step_statistics(
         full_rank=full_rank,
     )
     n_electrodes, n_cells, n_components = log_rates.shape
-    n_blocks, block, n_channels = layout.marks.shape
+    n_blocks, block, n_channels = spikes.marks.shape
     support = parameters.support_indices
     mask = parameters.support_mask.astype(dtype)
     c_loc = support.shape[2]
@@ -4162,7 +4152,7 @@ def _batch_e_step_statistics(
         gamma = layout.share_left[index][:, None] * resp_left.astype(dtype) + (
             layout.share_right[index][:, None] * resp_right.astype(dtype)
         )
-        marks = layout.marks[index]
+        marks = spikes.marks[index]
         if one_pass:
             centered = marks - centre[electrode][None, :]
             scatter: Any = jnp.matmul(
@@ -6514,6 +6504,7 @@ def _position_free_statistics_device(
 def _position_free_run_block(
     sums: tuple[jax.Array, jax.Array],
     layout: _CountLayout,
+    marks: jax.Array,
     parameters: _BatchParameters,
     log_weights: jax.Array,
     log_mean_rate: jax.Array,
@@ -6533,8 +6524,9 @@ def _position_free_run_block(
     sums : tuple of jax.Array
         ``(cell_counts, mass)`` so far, as ``_add_block_counts`` takes them.
     layout : _CountLayout
-        The block's count layout: one block, its marks padded to the
-        mixture's channels.
+        The block's count layout: one block.
+    marks : jax.Array, shape (block, n_channels)
+        The block's whitened marks, padded to the mixture's channels.
     parameters : _BatchParameters
         The electrode's mixture.
     log_weights : jax.Array, shape (n_components,)
@@ -6552,7 +6544,7 @@ def _position_free_run_block(
         ``(cell_counts, mass)`` with the block added.
     """
     responsibilities = _position_free_responsibilities_block(
-        layout.marks[0],
+        marks,
         parameters,
         log_weights,
         log_mean_rate,
@@ -6609,10 +6601,10 @@ def _position_free_statistics_by_runs(
                     _ElectrodeEvents(*(values[rows] for values in events)),
                     sample_cells,
                     n_cells,
-                    marks[rows],
                     1,
                     block,
                 ),
+                jnp.asarray(marks[rows]),
                 parameters,
                 log_weights,
                 rate,

@@ -1201,8 +1201,8 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         electrode_parameters, electrode_log_rates = _electrode_inputs(
             parameters, rates, columns
         )
-        # The device-statistics batch: the count layout's float64 marks, in
-        # blocks up to a power of two.
+        # The device-statistics batch: float64 marks, in blocks up to a power
+        # of two.
         _, statistics_spikes, count_layout = _device_statistics_batch(
             electrodes,
             events,
@@ -1229,15 +1229,25 @@ def test_batched_e_step_matches_a_per_electrode_reference():
 
         statistics = statistics_of(statistics_spikes)
         # Scoring the float32 roundings of the float64 marks is scoring a
-        # float32 upload of them.
+        # float32 upload of them: the log likelihoods, counts and masses are
+        # its. The mark sums are of the batch's own marks, in float64: the
+        # float32 upload's are those of a float64 upload of its float32
+        # values, and not the float64 batch's.
         float32_spikes, _ = _spike_batch(
             electrodes, n_ch, total_blocks=statistics_spikes.marks.shape[0]
         )
         assert float32_spikes.marks.dtype == jnp.float32
+        float32_statistics = statistics_of(float32_spikes)
+        for got, expected in zip(statistics[:4], float32_statistics[:4], strict=True):
+            np.testing.assert_allclose(got, expected, **EXACT)
+        rounded_spikes = float32_spikes._replace(
+            marks=float32_spikes.marks.astype(jnp.float64)
+        )
         for got, expected in zip(
-            statistics, statistics_of(float32_spikes), strict=True
+            float32_statistics, statistics_of(rounded_spikes), strict=True
         ):
             np.testing.assert_allclose(got, expected, **EXACT)
+        assert not np.array_equal(statistics[4], float32_statistics[4])
     assert block_unscorable.sum() == 0
     np.testing.assert_array_equal(block_ll[6:], 0.0)
     assert statistics[1] == 0
@@ -1440,9 +1450,7 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
         )
 
     with _float64_context():
-        layout = _count_layout(
-            events, sample_cells, n_cells, np.zeros((n_spikes, 1)), n_blocks, block
-        )
+        layout = _count_layout(events, sample_cells, n_cells, n_blocks, block)
         # The scatter is told its rows are distinct: each block's must be.
         for rows in np.asarray(layout.run_cell):
             assert np.unique(rows).size == rows.size
@@ -3482,7 +3490,6 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
         run_cell=Shape((n_blocks, 2 * block), i4),
         share_left=Shape(rows, f8),
         share_right=Shape(rows, f8),
-        marks=Shape((*rows, n_channels), f8),
     )
     with _float64_context():
         lowered = cpm._batch_e_step_statistics.lower(
@@ -4178,7 +4185,7 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     e_step = cpm._batch_e_step_statistics
 
     def recorded(spikes, parameters, log_rates, layout, **kwargs):
-        calls.append(layout.marks.dtype == "float64")
+        calls.append(spikes.marks.dtype == "float64")
         return e_step(spikes, parameters, log_rates, layout, **kwargs)
 
     def refuse(*args, **kwargs):
@@ -5562,7 +5569,7 @@ def test_device_statistics_batch_pads_few_blocks_to_a_power_of_two(n_blocks, n_t
         cpm._BatchShape(1, n_blocks, block, n_channels, 1),
     )
     assert spikes.marks.shape == (n_total, block, n_channels)
-    assert count_layout.marks.shape == (n_total, block, n_channels)
+    assert count_layout.order.shape == (n_total, 2 * block)
     assert int(spikes.n_filled) == n_blocks
 
 
