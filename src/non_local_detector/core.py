@@ -1588,6 +1588,14 @@ def _filter_scan(
             # ll - (shift + log(norm)), which rounds the sum to the scale of
             # a large shift.
             filtered = predicted * jnp.exp((ll - shift) - jnp.log(norm))
+            # The transition product sums this product, and the CPU compiler may
+            # merge the two into one rounding step, depending on whether the
+            # program also stores the filtered rows (jaxlib 0.12.2): a barrier
+            # for the same reason as the one above. Not on a GPU, where it
+            # slows small models that keep their rows.
+            filtered = jax.lax.platform_dependent(
+                filtered, cpu=optimization_barrier, default=lambda x: x
+            )
             increment = jnp.log(norm) + shift
             # The floor. Each term lost to underflow is below tiny, so at or
             # above it the lost terms total less than the normalizer's
