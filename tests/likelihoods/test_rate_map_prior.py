@@ -31,6 +31,9 @@ from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 # rounding is in log_rate_prior_smoothness_penalty, whose terms scale with
 # powers of the smoothness length and cancel.
 CLOSED_FORM_PENALTY_RTOL = 1e-8
+# The penalty in meters against centimeters, on its largest entry: 0.57 of
+# FLOAT64_ROUNDING.
+UNIT_PENALTY_PEAK_FRACTION = {"rtol": 0.0, "atol": 1e-9}
 
 SIGMA = 2.0
 
@@ -402,7 +405,10 @@ def test_penalty_is_unit_invariant():
     penalty_m = rate_map_prior.log_rate_prior_smoothness_penalty(
         meters, _spline_basis(meters, 0.0707), 0.2, SIGMA
     )
-    np.testing.assert_allclose(penalty_m, penalty_cm, **FLOAT64_ROUNDING)
+    peak = np.max(np.abs(penalty_cm))
+    np.testing.assert_allclose(
+        penalty_m / peak, penalty_cm / peak, **UNIT_PENALTY_PEAK_FRACTION
+    )
 
 
 def test_penalty_ignores_bins_outside_the_interior():

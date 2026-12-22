@@ -69,7 +69,7 @@ class Tolerance(NamedTuple):
 # relative (measured: 2e-6). A composition mistake moves probabilities by
 # 1e-2 or more.
 SORTED_TOLERANCE = Tolerance(
-    {"rtol": 0.0, "atol": 1e-5}, FLOAT32_ROUNDING, FLOAT32_ROUNDING
+    {"rtol": 0.0, "atol": 1e-5}, {"rtol": 1e-5, "atol": 1e-6}, FLOAT32_ROUNDING
 )
 # Clusterless KDE, model-level: the float32 scaled GEMM holds each spike's log
 # intensity to a few 1e-5 nats (measured: 1.8e-5 per bin; the estimator's own

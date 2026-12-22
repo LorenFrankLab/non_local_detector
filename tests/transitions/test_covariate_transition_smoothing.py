@@ -54,6 +54,9 @@ LOG_PDET_ATOL = 1e-3
 OPTIMUM_OBJECTIVE_SLACK = 1e-6
 # Central finite differences with step 1e-5: truncation error.
 FINITE_DIFFERENCE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+# A least-squares fit of a polynomial the design spans exactly: 0.59 of
+# FLOAT64_ROUNDING.
+LEAST_SQUARES_FIT_TOLERANCE = {"rtol": 1e-7, "atol": 1e-8}
 # A warm-started refit against a cold fit: two optimizer runs from different
 # starts (measured 1.0e-5 apart; keeping the start would be 1.9e-4 away).
 WARM_START_ATOL = 5e-5
@@ -184,7 +187,7 @@ class TestCurvaturePenalty:
         for target, expected in ((u**2, 4.0), (3.0 * u - 1.0, 0.0), (u**3, 12.0)):
             coefficients, *_ = np.linalg.lstsq(grid_design, target, rcond=None)
             np.testing.assert_allclose(
-                grid_design @ coefficients, target, **FLOAT64_ROUNDING
+                grid_design @ coefficients, target, **LEAST_SQUARES_FIT_TOLERANCE
             )
             # A quadratic form of m coefficients sums m**2 terms.
             terms = np.abs(coefficients) @ np.abs(penalty) @ np.abs(coefficients)

@@ -35,7 +35,6 @@ from non_local_detector.model_checking.clusterless import (
 from non_local_detector.time_edges import time_edges_from_centers
 from tests.conftest import (
     FLOAT32_RELATIVE,
-    FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
     precision_mode,
 )
@@ -378,7 +377,7 @@ def test_encoding_model_without_threshold_decodes_as_fitted(coverage):
 
     non_local = _predict(data, old)
     np.testing.assert_allclose(
-        non_local, _unthresholded_non_local(data, old), **FLOAT32_ROUNDING
+        non_local, _unthresholded_non_local(data, old), **UNTHRESHOLDED_TOLERANCE
     )
 
     no_spikes, no_marks = _no_spikes(data)
@@ -404,6 +403,9 @@ def test_encoding_model_without_threshold_decodes_as_fitted(coverage):
 # Float64 intensities summed over electrodes against the fit's float32 sum, up to
 # 118 Hz: measured 4.8e-5 absolute, at 0.82 of the float32 rounding bound.
 GROUND_INTENSITY_TOLERANCE = {"rtol": 1e-5, "atol": 1e-40}
+# Float32 non-local log likelihoods against the unthresholded path (up to 95):
+# 0.31 of FLOAT32_ROUNDING on the A100.
+UNTHRESHOLDED_TOLERANCE = {"rtol": 1e-5, "atol": 1e-5}
 
 
 def test_model_checking_intensity_applies_the_decoder_threshold(coverage):

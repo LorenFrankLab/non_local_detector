@@ -64,6 +64,12 @@ SCATTER_COVARIANCE_FLOAT32 = {"rtol": 0.0, "atol": 1e-5}
 # Float64 Woodbury and projected densities against the exact ones (13 to
 # 5300): 1.8e-12 measured.
 WOODBURY_DENSITY_FLOAT64 = {"rtol": 0.0, "atol": 1e-9}
+# The same in float32: 0.39 of FLOAT32_ROUNDING on the A100.
+WOODBURY_DENSITY_FLOAT32 = {"rtol": 0.0, "atol": 1e-2}
+# Two fits' mixtures, entry by entry: up to 0.64 of FLOAT64_ROUNDING on CPU and
+# 0.998 on the A100 for one compile (covariances up to 1e13 that cancel to
+# -2.6e9).
+MIXTURE_MATCH_TOLERANCE = {"rtol": 1e-10, "atol": 1e-12}
 # Float64 covariances rebuilt from factors, and the factors' Gram matrix:
 # 3.1e-13 measured (magnitudes up to 5.9).
 FACTOR_COVARIANCE_FLOAT64 = {"rtol": 0.0, "atol": 1e-12}
@@ -2075,7 +2081,7 @@ def test_local_support_projection_densities_match_the_exact_gaussians():
 
     projected, woodbury = densities(jnp.float32)
     woodbury_error = np.max(np.abs(woodbury - exact))
-    np.testing.assert_allclose(woodbury, exact, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(woodbury, exact, **WOODBURY_DENSITY_FLOAT32)
     assert np.max(np.abs(projected - exact)) <= WOODBURY_ERROR_FACTOR * woodbury_error
 
 
@@ -3321,8 +3327,8 @@ def _assert_mixtures_match(actual, expected, *, of_largest=0.0):
         np.testing.assert_allclose(
             got,
             want,
-            rtol=FLOAT64_ROUNDING["rtol"],
-            atol=FLOAT64_ROUNDING["atol"] + of_largest * np.max(np.abs(want)),
+            rtol=MIXTURE_MATCH_TOLERANCE["rtol"],
+            atol=MIXTURE_MATCH_TOLERANCE["atol"] + of_largest * np.max(np.abs(want)),
             err_msg=name,
         )
 

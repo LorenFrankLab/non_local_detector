@@ -47,6 +47,9 @@ from tests.conftest import (
 # The manifold walk differs from the Euclidean one by more than numpy's default
 # closeness; a "must differ" check, not a rounding bound.
 MANIFOLD_DIFFERENCE_TOL = {"rtol": 1e-5, "atol": 1e-8}
+# Rows of a float64 joint transition matrix sum to 1 within 5e-13 (0.50 of
+# FLOAT64_ROUNDING on every platform measured).
+JOINT_ROW_SUM_TOLERANCE = {"rtol": 1e-7, "atol": 1e-14}
 
 
 def environment(shape=(5, 7), name="", holes=True):
@@ -536,7 +539,7 @@ def test_default_four_state_and_multibin_local_match_original_masks_and_rectangu
                 dtype,
             )
         np.testing.assert_allclose(
-            joint[np.ix_(mask, mask)].sum(axis=1), 1.0, **FLOAT64_ROUNDING
+            joint[np.ix_(mask, mask)].sum(axis=1), 1.0, **JOINT_ROW_SUM_TOLERANCE
         )
 
 

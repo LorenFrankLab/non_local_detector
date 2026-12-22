@@ -75,6 +75,9 @@ SPECTRAL_GAP_MIN = 1e-6
 # below FLOAT64_ROUNDING's atol there, and tail entries carry the large ones'
 # rounding, so the original absolute bound on the peak's scale is kept.
 PEAK_SCALED_KERNEL_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
+# An eigensolver's null mode against sqrt(bin sizes / total): 0.42 of
+# FLOAT64_ROUNDING on every platform measured.
+NULL_MODE_TOLERANCE = {"rtol": 0.0, "atol": 1e-10}
 
 
 def grid_graph_2d(n_x: int, n_y: int, spacing: float = 1.0) -> nx.Graph:
@@ -1395,7 +1398,7 @@ def test_zero_length_track_edges_build_a_finite_connected_operator():
     assert eigvals[1] > SPECTRAL_GAP_MIN  # one null mode: connected
     null = eigvecs[:, 0] * np.sign(eigvecs[0, 0])
     np.testing.assert_allclose(
-        null, np.sqrt(bin_sizes / bin_sizes.sum()), **FLOAT64_ROUNDING
+        null, np.sqrt(bin_sizes / bin_sizes.sum()), **NULL_MODE_TOLERANCE
     )
 
 

@@ -139,7 +139,7 @@ def test_mark_event_term_survives_small_position_densities(
     )
     expected = -0.5 * np.log(2 * np.pi)
     np.testing.assert_allclose(
-        np.asarray(with_spike - baseline), expected, **FLOAT32_ROUNDING
+        np.asarray(with_spike - baseline), expected, **CANCELLED_LOG_INTENSITY_FLOAT32
     )
 
 
@@ -185,7 +185,9 @@ def test_tiled_mark_ratios_match_the_gaussian_reference(
     )
     np.testing.assert_allclose(baseline, -1.0, **FLOAT32_ROUNDING)
     expected = -0.5 * n_features * np.log(2 * np.pi)
-    np.testing.assert_allclose(with_spike - baseline, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(
+        with_spike - baseline, expected, **CANCELLED_LOG_INTENSITY_FLOAT32
+    )
 
 
 def test_log_ratio_keeps_tiny_rate_and_reports_invalid_densities():

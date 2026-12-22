@@ -11,7 +11,6 @@ from non_local_detector.likelihoods.clusterless_gmm import (
     fit_clusterless_gmm_encoding_model,
 )
 from non_local_detector.likelihoods.common import padded_sample_count
-from tests.conftest import FLOAT64_ROUNDING
 from tests.likelihoods.conftest import assert_same_gmm_fit, count_compilations
 
 # Shared and per-electrode padding run the same EM in different program shapes:
@@ -134,7 +133,7 @@ def test_accelerator_shared_padding_matches_per_electrode_padding(x64, use_backe
     np.testing.assert_allclose(
         shared["summed_ground_process_intensity"],
         own["summed_ground_process_intensity"],
-        **FLOAT64_ROUNDING,
+        **SHARED_PADDING_FIT_TOLERANCE,
     )
 
 

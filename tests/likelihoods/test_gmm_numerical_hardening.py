@@ -23,6 +23,9 @@ from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
 # Float32 weighted means against float64: 1.2e-6 at magnitudes up to 3 (0.51 of
 # FLOAT32_ROUNDING here, too close to it for that default).
 WEIGHTED_MEANS_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+# Float32 covariances of offset data, on the scale of the largest: 0.39 of
+# FLOAT32_ROUNDING on CPU.
+OFFSET_COVARIANCE_PEAK_FRACTION = {"rtol": 0.0, "atol": 5e-6}
 
 # Smallest fitted component weight: a guard-level phantom component sits far below.
 MIN_COMPONENT_WEIGHT = 1e-3
@@ -208,7 +211,9 @@ def test_weighted_full_covariance_m_step_matches_float64_reference(offset):
     # Observed float32 difference relative to the largest entry: 3.8e-7 at
     # offset 0, 6.6e-7 at offset 1e3.
     peak = np.abs(expected).max()
-    np.testing.assert_allclose(covariances / peak, expected / peak, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(
+        covariances / peak, expected / peak, **OFFSET_COVARIANCE_PEAK_FRACTION
+    )
 
 
 @pytest.mark.parametrize("covariance_type", ["diag", "spherical"])
@@ -278,7 +283,7 @@ def test_weight_rescaling_preserves_the_whole_estimator(covariance_type, scale, 
         np.testing.assert_allclose(
             getattr(scaled, name),
             getattr(baseline, name),
-            **FLOAT32_ROUNDING,
+            **RESCALED_WEIGHT_FIT_TOLERANCE,
             err_msg=name,
         )
     np.testing.assert_allclose(

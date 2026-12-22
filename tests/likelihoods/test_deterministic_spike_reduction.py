@@ -16,6 +16,10 @@ from tests.conftest import (
     precision_mode,
 )
 
+# Float32 component masses (0.5 to 1e4) against the float64 sum: 0.47 of
+# FLOAT32_ROUNDING on CPU JAX 0.9.0.
+COMPONENT_MASS_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
+
 
 def dtype_precision(dtype):
     """``precision_mode`` with x64 enabled for 64-bit dtypes."""
@@ -289,7 +293,7 @@ def test_large_component_mass_matches_float64_without_sequential_drift():
         [fields[labels == c].sum(axis=0, dtype=np.float64) for c in range(2)]
     )
     actual = _component_mass_sum(jnp.asarray(fields), jnp.asarray(labels), 2)
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, expected, **COMPONENT_MASS_FLOAT32)
     reference = np.asarray(actual).copy()
     for _ in range(20):
         np.testing.assert_array_equal(

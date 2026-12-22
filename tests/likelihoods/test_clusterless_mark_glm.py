@@ -74,6 +74,15 @@ from tests.likelihoods.conftest import (
 # over the marks cancel at the marks' scale. 4.3e-14 measured; float64
 # rounding alone (FLOAT64_ROUNDING) is exceeded at entries near zero.
 PADDED_COMPONENT_EM_TOLERANCE = {"rtol": 1e-9, "atol": 1e-9}
+# Float64 mixture means (up to 60) fitted at two padded sizes: 0.55 of
+# FLOAT64_ROUNDING on the A100.
+PADDED_MEANS_TOLERANCE = {"rtol": 1e-9, "atol": 1e-9}
+# Precision factors of a shared-shape fit against the separate fit: 0.32 of
+# FLOAT64_ROUNDING on CPU JAX 0.12.1.
+PRECISION_FACTOR_TOLERANCE = {"rtol": 1e-8, "atol": 1e-10}
+# The variational fit against scikit-learn's, on each array's largest entry:
+# 0.48 of FLOAT64_ROUNDING on the A100, and a scikit-learn release can move it.
+SKLEARN_PEAK_FRACTION = {"rtol": 0.0, "atol": 1e-9}
 
 # Float64 responsibilities against their closed form: 2.9e-15 measured.
 RESPONSIBILITY_FLOAT64 = {"rtol": 0.0, "atol": 3e-14}
@@ -572,7 +581,9 @@ def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding(
     np.testing.assert_allclose(
         shared_size.weights, own_size.weights, **FLOAT64_ROUNDING
     )
-    np.testing.assert_allclose(shared_size.means, own_size.means, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(
+        shared_size.means, own_size.means, **PADDED_MEANS_TOLERANCE
+    )
     np.testing.assert_allclose(
         shared_size.precisions_cholesky,
         own_size.precisions_cholesky,
@@ -740,7 +751,9 @@ def test_accelerator_fits_of_different_component_counts_share_one_compiled_fit(
         np.testing.assert_allclose(shared.weights, expected.weights, **FLOAT64_ROUNDING)
         np.testing.assert_allclose(shared.means, expected.means, **FLOAT64_ROUNDING)
         np.testing.assert_allclose(
-            shared.precisions_cholesky, expected.precisions_cholesky, **FLOAT64_ROUNDING
+            shared.precisions_cholesky,
+            expected.precisions_cholesky,
+            **PRECISION_FACTOR_TOLERANCE,
         )
     assert variational_fit._cache_size() == 1
 
@@ -1005,7 +1018,10 @@ def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
         (fit.mixture.precisions_cholesky, model.precisions_cholesky_),
         (fit.mixture.degrees_of_freedom, model.degrees_of_freedom_),
     ):
-        np.testing.assert_allclose(np.asarray(got), expected, **FLOAT64_ROUNDING)
+        peak = np.abs(expected).max()
+        np.testing.assert_allclose(
+            np.asarray(got) / peak, expected / peak, **SKLEARN_PEAK_FRACTION
+        )
     np.testing.assert_allclose(
         float(fit.lower_bound), model.lower_bound_, **FLOAT64_RELATIVE
     )

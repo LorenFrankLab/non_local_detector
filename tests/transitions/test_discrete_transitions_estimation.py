@@ -66,6 +66,9 @@ RESPONSE_COUNTS_FLOAT32 = {"rtol": 1e-7, "atol": 1e-5}
 # A float64 coefficient covariance against its transpose (entries from 3e-17
 # to 3.7): 7.1e-15 measured.
 COVARIANCE_SYMMETRY_TOLERANCE = {"rtol": 1e-7, "atol": 0.0}
+# Float32 transition responses (up to 0.59): 0.34 of FLOAT32_RELATIVE on the
+# A100.
+TRANSITION_RESPONSE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-7}
 # EM's final objective or marginal log likelihood, from float32 likelihoods,
 # against an independent evaluation (about 1200 nats): 2.4e-5 measured.
 EM_OBJECTIVE_FLOAT32 = {"rtol": 1e-7, "atol": 1e-3}
@@ -1086,7 +1089,7 @@ class TestExpandedDiscreteTransitionCounts:
 
         assert result.transition_responses.shape == (n_time - 1, n_states, n_states)
         np.testing.assert_allclose(
-            result.transition_responses, expected, **FLOAT32_RELATIVE
+            result.transition_responses, expected, **TRANSITION_RESPONSE_FLOAT32
         )
 
 
