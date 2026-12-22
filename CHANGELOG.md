@@ -7,12 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Clearer errors for likelihood options, and any array-like waveform features
+### Filtering: on the CPU, keeping the filtered rows does not change the results
 
-- **Fixed:** a float `n_rate_map_modes` (`clusterless_mark_glm`, `clusterless_probe_mixture`) or `rank` (`sorted_spikes_diffusion`), such as `4.0`, could crash Python inside the eigensolver. Both now raise a `ValidationError` unless they are a positive integer or None.
-- **Fixed:** `emission_knot_spacing=0` hung the fit, and a negative or NaN spacing failed with an unrelated error or was ignored. They now raise a `ValidationError`, as does a `mark_reg_covar` that is not finite and positive in `clusterless_mark_glm`.
-- **Fixed:** `heat_kernel_rank` (`clusterless_diffusion`) accepts NumPy integers.
-- **Fixed:** the clusterless detectors take waveform features as any array-like. DataFrames failed at `predict` and nested lists at `fit`.
+- **Fixed:** with jaxlib 0.12.2 on the CPU, a filter pass that keeps its filtered rows and one that does not could round differently, by about 1e-7 relative in float32 log normalizers: the compiler can merge the conditioning product into the transition's sum as one rounding step, and does so differently in the two programs. The conditioned row is now computed on its own on the CPU. With JAX 0.9.0 the results are bit-identical to before and the CPU time per time bin is unchanged; on a GPU nothing changes.
 
 ### Probe mixture: less host time around the EM on an accelerator
 
@@ -66,6 +63,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Likelihoods: masked array inputs are rejected
 
 - **Changed:** a NumPy masked array passed as a likelihood input (spike times, waveform features, position times, or the position a local prediction reads) now raises `ValidationError` in every likelihood's fit and predict. It was converted with `np.asarray`, which dropped the mask, so the masked values were used as data. Remove or fill the masked entries first (`array.filled(value)`).
+
+### Clearer errors for likelihood options, and any array-like waveform features
+
+- **Fixed:** a float `n_rate_map_modes` (`clusterless_mark_glm`, `clusterless_probe_mixture`) or `rank` (`sorted_spikes_diffusion`), such as `4.0`, could crash Python inside the eigensolver. Both now raise a `ValidationError` unless they are a positive integer or None.
+- **Fixed:** `emission_knot_spacing=0` hung the fit, and a negative or NaN spacing failed with an unrelated error or was ignored. They now raise a `ValidationError`, as does a `mark_reg_covar` that is not finite and positive in `clusterless_mark_glm`.
+- **Fixed:** `heat_kernel_rank` (`clusterless_diffusion`) accepts NumPy integers.
+- **Fixed:** the clusterless detectors take waveform features as any array-like. DataFrames failed at `predict` and nested lists at `fit`.
 
 ### Clusterless diffusion: fit settings and model checking
 
