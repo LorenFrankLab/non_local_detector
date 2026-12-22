@@ -1023,6 +1023,32 @@ def test_mark_mixture_prior_is_the_marks_covariance(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(("fraction", "is_regularized"), [(0.99, True), (1.01, False)])
+@pytest.mark.parametrize("reg_covar", [0.25, 4.0])
+def test_mark_mixture_prior_is_regularized_below_a_thousandth_of_reg_covar(
+    monkeypatch, reg_covar, fraction, is_regularized
+):
+    """The cutoff is on the smallest variance in any direction, not on a channel's
+    variance, and scales with ``reg_covar``."""
+    calls = capture_variational_fits(monkeypatch)
+    rng = np.random.default_rng(0)
+    weights = rng.uniform(0.5, 1.5, 400)
+    marks = rng.standard_normal((400, 3))
+    # Marks whose weighted covariance has exactly these variances, along
+    # directions that mix the channels.
+    whitener = np.linalg.inv(np.linalg.cholesky(np.cov(marks.T, aweights=weights)))
+    variances = np.array([100.0, 50.0, fraction * 1e-3 * reg_covar])
+    directions = np.linalg.qr(rng.standard_normal((3, 3)))[0]
+    marks = marks @ whitener.T * np.sqrt(variances) @ directions.T
+    fit_mark_mixture(marks, weights, n_components=2, reg_covar=reg_covar)
+
+    ((args, _, _),) = calls
+    covariance = np.cov(marks.T, aweights=weights)
+    assert covariance.diagonal().min() > reg_covar
+    expected = covariance + is_regularized * reg_covar * np.eye(3)
+    np.testing.assert_array_equal(np.asarray(args[3]), expected)
+
+
 def test_rate_maps_recover_the_units_place_fields(track_1d):
     encoding = track_1d["encoding"]
     centers = track_1d["environment"].place_bin_centers_[
