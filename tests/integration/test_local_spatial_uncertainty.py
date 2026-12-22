@@ -15,7 +15,6 @@ from non_local_detector import NonLocalSortedSpikesDetector, time_edges_from_cen
 from non_local_detector.models import NonLocalClusterlessDetector
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import FLOAT32_ROUNDING
 
 # 6.0-22.0 s at 1500 Hz: covers the replay events at 6.5 and 19.5 s.
 DECODE_WINDOW = slice(9_000, 33_000)
@@ -25,6 +24,9 @@ LOCAL_OCCUPANCY_MIN = 0.7
 # A 0.01 cm Local kernel approximates its sigma -> 0 limit (one Local bin, or
 # a delta kernel): mean state occupancies agree to about 1%.
 NARROW_KERNEL_LIMIT_TOL = {"rtol": 1e-2, "atol": 1e-3}
+# Float32 posterior and state-probability row sums against 1: up to 0.48 of
+# FLOAT32_ROUNDING on CPU JAX 0.9.0, so main's bound is kept.
+ROW_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 # Near-uniform spreading of a 1000 cm Local kernel: mean coefficient of
 # variation of the Local posterior across bins.
 UNIFORM_LOCAL_CV_MAX = 0.5
@@ -105,13 +107,13 @@ def assert_valid_posterior(results, label):
     np.testing.assert_allclose(
         posterior.sum(axis=1),
         1.0,
-        **FLOAT32_ROUNDING,
+        **ROW_SUM_TOLERANCE,
         err_msg=f"{label}: posterior sums != 1",
     )
     np.testing.assert_allclose(
         state_probs.sum(axis=1),
         1.0,
-        **FLOAT32_ROUNDING,
+        **ROW_SUM_TOLERANCE,
         err_msg=f"{label}: state prob sums != 1",
     )
     marginal_log_likelihoods = results.attrs.get("marginal_log_likelihoods")

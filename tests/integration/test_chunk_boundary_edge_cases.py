@@ -51,6 +51,9 @@ SPIKE_EFFECT_FLOOR = {"rtol": 1e-5, "atol": 1e-8}
 # up to 1.5e-5 relative (above FLOAT32_RELATIVE), and the median entry is near
 # FLOAT32_ROUNDING's atol, so the original absolute bound is kept.
 CHUNKED_POSTERIOR_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+# Chunked and whole-recording float32 log likelihoods, separately compiled:
+# 0.37 of FLOAT32_ROUNDING on CPU JAX 0.9.0, so main's bound is kept.
+CHUNKED_LOG_LIKELIHOOD_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 # 202 bins (203 edges) is not divisible by 7, so the chunk split below has a
 # ragged final chunk as well as uneven boundaries. Other non-divisible counts
@@ -195,7 +198,10 @@ def assert_log_likelihood_matches(reference: np.ndarray, chunked: np.ndarray) ->
     )
     finite = np.isfinite(reference)
     np.testing.assert_allclose(
-        chunked[finite], reference[finite], **FLOAT32_ROUNDING, err_msg="finite values"
+        chunked[finite],
+        reference[finite],
+        **CHUNKED_LOG_LIKELIHOOD_TOLERANCE,
+        err_msg="finite values",
     )
 
 
