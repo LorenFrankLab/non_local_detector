@@ -3282,6 +3282,44 @@ def test_batched_e_step_sums_match_a_two_pass_reference_per_electrode(
         )
 
 
+def _batch_electrodes(rng, n_spikes, n_cells, supports="full"):
+    """Electrodes of ``n_spikes`` spikes and their mixtures for ``_statistics_batch``.
+
+    Six channels and three components, on every channel or on local
+    supports, with their means at the clusters' centres.
+    """
+    n_ch, n_comp = 6, 3
+    electrodes, mixtures = [], []
+    for n in n_spikes:
+        if supports == "local":
+            support_indices, support_mask = _local_test_supports(rng, n_ch, n_comp)
+        else:
+            support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
+            support_mask = np.ones((n_comp, n_ch), dtype=bool)
+        centers = rng.normal(0.0, 4.0, (n_comp, n_ch))
+        values, _ = _scatter_inputs(rng, n, centers, 1.0, n_comp, n_cells)
+        means = np.take_along_axis(centers, support_indices, axis=1) * support_mask
+        mixtures.append(_scatter_test_mixture(support_indices, support_mask, means))
+        electrodes.append((*values[:5], rng.normal(-12.0, 2.0, n)))
+    return electrodes, mixtures
+
+
+@pytest.fixture
+def chunks(patch_and_retrace):
+    """Blocks per loop iteration of each batched E-step the test traces."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    chunk_loop = cpm._filled_chunk_loop
+    taken = []
+
+    def recorded(compute, add, n_blocks, n_filled, accumulated, chunk):
+        taken.append(chunk)
+        return chunk_loop(compute, add, n_blocks, n_filled, accumulated, chunk)
+
+    patch_and_retrace(cpm, "_filled_chunk_loop", recorded)
+    return taken
+
+
 @pytest.mark.parametrize("supports", ["full", "local"])
 def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
     supports, patch_and_retrace
@@ -3295,25 +3333,10 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     patch_and_retrace(cpm, "_E_STEP_BLOCK", 128)
-    rng = np.random.default_rng(9)
-    n_ch, n_comp, n_cells = 6, 3, 7
-    electrodes, mixtures = [], []
-    for n in (300, 700, 1100):
-        if supports == "local":
-            support_indices, support_mask = _local_test_supports(rng, n_ch, n_comp)
-        else:
-            support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
-            support_mask = np.ones((n_comp, n_ch), dtype=bool)
-        centers = rng.normal(0.0, 4.0, (n_comp, n_ch))
-        values, _ = _scatter_inputs(rng, n, centers, 1.0, n_comp, n_cells)
-        mixtures.append(
-            _scatter_test_mixture(
-                support_indices,
-                support_mask,
-                np.take_along_axis(centers, support_indices, axis=1) * support_mask,
-            )
-        )
-        electrodes.append((*values[:5], rng.normal(-12.0, 2.0, n)))
+    n_cells = 7
+    electrodes, mixtures = _batch_electrodes(
+        np.random.default_rng(9), (300, 700, 1100), n_cells, supports=supports
+    )
 
     def statistics(**padding):
         spikes, count_layout, parameters, log_rates, layout = _statistics_batch(
@@ -3376,7 +3399,9 @@ def test_batched_e_step_rows_of_no_share_add_nothing_whatever_their_rate(rate):
         np.testing.assert_array_equal(got, expected)
 
 
-def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retrace):
+def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(
+    patch_and_retrace, chunks
+):
     """A chunk of the batched E-step scores at most as many blocks as fit in
     ``_E_STEP_CHUNK_ELEMENTS`` of workspace: 16 blocks of 128 rows of these
     small electrodes fit in the default budget, and with a budget smaller
@@ -3385,29 +3410,10 @@ def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retra
     here.)"""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
-    rng = np.random.default_rng(9)
-    n_ch, n_comp, n_cells = 6, 3, 7
-    electrodes, mixtures = [], []
-    for n in (300, 700, 1100):
-        support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
-        centers = rng.normal(0.0, 4.0, (n_comp, n_ch))
-        values, _ = _scatter_inputs(rng, n, centers, 1.0, n_comp, n_cells)
-        mixtures.append(
-            _scatter_test_mixture(
-                support_indices,
-                np.ones((n_comp, n_ch), dtype=bool),
-                np.take_along_axis(centers, support_indices, axis=1),
-            )
-        )
-        electrodes.append((*values[:5], rng.normal(-12.0, 2.0, n)))
-    chunk_loop = cpm._filled_chunk_loop
-    chunks = []
-
-    def recorded(compute, add, n_blocks, n_filled, accumulated, chunk):
-        chunks.append(chunk)
-        return chunk_loop(compute, add, n_blocks, n_filled, accumulated, chunk)
-
-    patch_and_retrace(cpm, "_filled_chunk_loop", recorded)
+    n_cells = 7
+    electrodes, mixtures = _batch_electrodes(
+        np.random.default_rng(9), (300, 700, 1100), n_cells
+    )
     patch_and_retrace(cpm, "_E_STEP_BLOCK", 128)
 
     def statistics():
@@ -3433,7 +3439,7 @@ def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retra
     ],
 )
 def test_batched_e_step_compiled_workspace_is_within_its_budget(
-    n_blocks, n_channels, n_components, local_width, full, chunk, patch_and_retrace
+    n_blocks, n_channels, n_components, local_width, full, chunk, chunks
 ):
     """The batched E-step's chunk for a batch of 4,096-spike blocks of these
     shapes is the largest whose estimated workspace fits
@@ -3449,14 +3455,6 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
     from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
 
-    chunk_loop = cpm._filled_chunk_loop
-    chunks = []
-
-    def recorded(compute, add, n_blocks, n_filled, accumulated, chunk):
-        chunks.append(chunk)
-        return chunk_loop(compute, add, n_blocks, n_filled, accumulated, chunk)
-
-    patch_and_retrace(cpm, "_filled_chunk_loop", recorded)
     block, n_cells = 4096, 20
     f4, f8, i4 = jnp.float32, jnp.float64, jnp.int32
     rows, components = (n_blocks, block), (1, n_components)
@@ -3761,123 +3759,85 @@ def test_scatter_of_a_component_of_less_than_one_spike_of_mass(
         )
 
 
-def test_local_scatter_far_from_the_current_means_stays_within_its_rounding_scale(
-    patch_and_retrace,
-):
+@pytest.mark.parametrize("case", ["far from the current means", "marks far from zero"])
+def test_local_scatter_stays_within_its_rounding_scale(case, patch_and_retrace):
     """The local-support scatter, taken about each component's current mean
-    ``c`` and shifted to its new mean ``m``, cancels digits where ``m`` is far
-    from ``c`` relative to the component's spread: each entry rounds by
-    about ``eps (1 + |m - c|^2 / sigma^2)`` times the component's scatter
-    about ``m`` (``sigma^2``: that scatter's trace over its mass), and is
-    within that scale of a two-pass reference. Here a tight component (SD
+    ``c`` and shifted to its new mean ``m``, rounds each entry by about
+    ``eps (1 + |m - c|^2 / sigma^2)`` times the component's scatter about
+    ``m`` (``sigma^2``: that scatter's trace over its mass), and is within
+    64 times that of a two-pass reference.
+
+    Far from the current means, it cancels digits: a tight component (SD
     1e-3, 10 spikes) has a current mean 1e3 from its spikes, so the bound
     is about 1e12 times its scatter's epsilon, yet a small fraction of the
-    scatter itself: its entries must be within 64 times the bound, which a
-    zero scatter is not. The component whose current mean is its spikes'
-    keeps its scatter to float64 rounding."""
-    rng = np.random.default_rng(9)
-    n_ch, n_comp, n_spikes, n_far = 6, 2, 2000, 10
+    scatter itself, which a zero scatter is not within. The component whose
+    current mean is its spikes' keeps its scatter to float64 rounding.
+
+    Of marks far from zero, it does not: the shift is taken from the
+    weighted deviations from the current means, not from the mark sums, so
+    tight components (SD 1e-4) of marks about 1e6, whose current means are
+    0.5 from their spikes', keep the bound (about 2e-9 of their scatter;
+    the mark sums' rounding, about 1e6 epsilon in each mean, would put it
+    off by about 10%)."""
+    n_ch, n_comp = 6, 2
     support_indices = np.array([[0, 1, 2], [3, 4, 5]])
     support_mask = np.ones((n_comp, 3), dtype=bool)
-    marks = np.concatenate(
-        [
-            rng.normal(size=(n_spikes - n_far, n_ch)),
-            5.0 + 1e-3 * rng.normal(size=(n_far, n_ch)),
-        ]
-    )
-    resp = np.zeros((n_spikes, n_comp), dtype=np.float32)
-    resp[:-n_far, 0] = 1.0
-    resp[-n_far:, 1] = 1.0
+    if case == "far from the current means":
+        rng = np.random.default_rng(9)
+        counts, shift, block = (1990, 10), np.array([[0.0], [1e3]]), 256
+        marks = np.concatenate(
+            [rng.normal(size=(1990, n_ch)), 5.0 + 1e-3 * rng.normal(size=(10, n_ch))]
+        )
+    else:
+        rng = np.random.default_rng(10)
+        counts, shift, block = (2048, 2048), 0.5, 512
+        marks = 1e6 + 1e-4 * rng.normal(size=(4096, n_ch))
+    n_spikes = len(marks)
+    resp = np.repeat(np.eye(n_comp, dtype=np.float32), counts, axis=0)
     left_share = rng.uniform(0.2, 1.0, n_spikes)
-    right_share = np.zeros(n_spikes)
     cells = np.zeros(n_spikes, dtype=np.int64)
     gamma = left_share[:, None] * resp
     own_means = (gamma.T @ marks / gamma.sum(axis=0)[:, None])[
         np.arange(n_comp)[:, None], support_indices
     ]
-    centres = own_means + np.array([[0.0], [1e3]])
+    centres = own_means + shift
     mixture = _scatter_test_mixture(support_indices, support_mask, centres)
 
     ((_, mass, _, scatter, _),) = _sums_from_responsibilities(
         patch_and_retrace,
-        [(marks, cells, cells, left_share, right_share, resp, resp)],
+        [(marks, cells, cells, left_share, np.zeros(n_spikes), resp, resp)],
         [mixture],
         n_components=4,
-        block=256,
+        block=block,
     )
 
     first_ref, scatter_ref, _, about_mean = _two_pass_reference(
         marks, gamma, mixture, 3, centres
     )
-    offset = (
-        first_ref[np.arange(n_comp)[:, None], support_indices] / mass[:n_comp, None]
-        - centres
-    )
+    eps = np.finfo(np.float64).eps
+    if case == "far from the current means":
+        offset = np.sum(
+            (
+                first_ref[np.arange(n_comp)[:, None], support_indices]
+                / mass[:n_comp, None]
+                - centres
+            )
+            ** 2,
+            axis=1,
+        )
+    else:
+        offset = 3 * 0.5**2
     # Not a named bound, as in the one-pass test above: the documented
     # rounding scale, with a margin of 64.
-    bound = (
-        64
-        * np.finfo(np.float64).eps
-        * (1.0 + np.sum(offset**2, axis=1) / (about_mean / mass[:n_comp]))
-        * about_mean
-    )
-    assert bound[1] > 1e11 * np.finfo(np.float64).eps * about_mean[1]
-    assert bound[1] < 0.1 * np.abs(scatter_ref[1]).max()
+    bound = 64 * eps * (1.0 + offset / (about_mean / mass[:n_comp])) * about_mean
     for k in range(n_comp):
         np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
-    np.testing.assert_allclose(scatter[0], scatter_ref[0], **tolerance(True))
-
-
-def test_local_scatter_of_marks_far_from_zero_stays_within_its_rounding_scale(
-    patch_and_retrace,
-):
-    """The shift from the current means to the new ones is taken from the
-    weighted deviations from the current means, not from the mark sums, so
-    the marks' own scale cancels no digits: tight components (SD 1e-4) of
-    marks about 1e6, whose current means are 0.5 from their spikes', keep
-    their scatter within the rounding scale of
-    ``test_local_scatter_far_from_the_current_means_stays_within_its_rounding_scale``
-    (about 2e-9 of it here; the mark sums' rounding, about 1e6 epsilon in
-    each mean, would put it off by about 10%)."""
-    rng = np.random.default_rng(10)
-    n_ch, n_comp, n_spikes = 6, 2, 4096
-    support_indices = np.array([[0, 1, 2], [3, 4, 5]])
-    support_mask = np.ones((n_comp, 3), dtype=bool)
-    marks = 1e6 + 1e-4 * rng.normal(size=(n_spikes, n_ch))
-    resp = np.zeros((n_spikes, n_comp), dtype=np.float32)
-    resp[: n_spikes // 2, 0] = 1.0
-    resp[n_spikes // 2 :, 1] = 1.0
-    left_share = rng.uniform(0.2, 1.0, n_spikes)
-    right_share = np.zeros(n_spikes)
-    cells = np.zeros(n_spikes, dtype=np.int64)
-    gamma = left_share[:, None] * resp
-    own_means = (gamma.T @ marks / gamma.sum(axis=0)[:, None])[
-        np.arange(n_comp)[:, None], support_indices
-    ]
-    centres = own_means + 0.5
-    mixture = _scatter_test_mixture(support_indices, support_mask, centres)
-
-    ((_, mass, _, scatter, _),) = _sums_from_responsibilities(
-        patch_and_retrace,
-        [(marks, cells, cells, left_share, right_share, resp, resp)],
-        [mixture],
-        n_components=4,
-        block=512,
-    )
-
-    _, scatter_ref, _, about_mean = _two_pass_reference(
-        marks, gamma, mixture, 3, centres
-    )
-    # Not a named bound: the documented rounding scale, with a margin of 64.
-    bound = (
-        64
-        * np.finfo(np.float64).eps
-        * (1.0 + 3 * 0.5**2 / (about_mean / mass[:n_comp]))
-        * about_mean
-    )
-    assert np.all(bound < 1e-6 * about_mean)
-    for k in range(n_comp):
-        np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
+    if case == "far from the current means":
+        assert bound[1] > 1e11 * eps * about_mean[1]
+        assert bound[1] < 0.1 * np.abs(scatter_ref[1]).max()
+        np.testing.assert_allclose(scatter[0], scatter_ref[0], **tolerance(True))
+    else:
+        assert np.all(bound < 1e-6 * about_mean)
 
 
 def _assert_mixtures_match(actual, expected, *, of_largest=0.0):
