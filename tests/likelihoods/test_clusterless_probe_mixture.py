@@ -682,7 +682,7 @@ class TestProbeMarkMixtureMath:
             expected_mean = gamma[:, k] @ marks / comp_mass[k]
             diff = marks - expected_mean
             expected_cov = (diff * gamma[:, k, None]).T @ diff / comp_mass[k]
-            np.testing.assert_allclose(means[k], expected_mean, **FLOAT64_ROUNDING)
+            np.testing.assert_allclose(means[k], expected_mean, **FLOAT64_RELATIVE)
             np.testing.assert_allclose(covariances[k], expected_cov, **FLOAT64_ROUNDING)
         np.testing.assert_array_equal(covariances, np.swapaxes(covariances, 1, 2))
         np.testing.assert_array_equal(means[3], 0.0)
@@ -1313,7 +1313,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         np.testing.assert_allclose(
             np.sum(block_ll[blocks], dtype=np.float64),
             float(ref_ll),
-            **FLOAT32_ROUNDING,
+            **FLOAT32_RELATIVE,
         )
 
         # The training E-step: one call per electrode, on its own spikes.
@@ -1353,7 +1353,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         np.testing.assert_allclose(got_l, ref_l, **BATCHED_RESPONSIBILITY_TOLERANCE)
         np.testing.assert_allclose(got_r, ref_r, **BATCHED_RESPONSIBILITY_TOLERANCE)
         np.testing.assert_allclose(
-            np.sum(own_ll, dtype=np.float64), float(ref_ll), **FLOAT32_ROUNDING
+            np.sum(own_ll, dtype=np.float64), float(ref_ll), **FLOAT32_RELATIVE
         )
 
         # The device statistics: nothing for padding components, and the mark
@@ -1480,7 +1480,7 @@ def test_device_cell_counts_match_the_host_counts(n_spikes):
     np.testing.assert_array_equal(
         expected_mass, left_share @ resp_l + right_share @ resp_r
     )
-    np.testing.assert_allclose(mass, expected_mass, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(mass, expected_mass, **FLOAT64_RELATIVE)
 
 
 def test_cell_count_matrix_joins_device_counts_on_the_device():
@@ -1867,7 +1867,7 @@ def test_device_e_step_statistics_reproduce_the_host_em(monkeypatch, smoothness_
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
     np.testing.assert_allclose(
         device["log_rate_maps"][0], host["log_rate_maps"][0], **FLOAT32_ROUNDING
@@ -2105,7 +2105,7 @@ def test_local_support_projection_densities_survive_a_mark_whose_square_overflow
     )
     assert np.isfinite(projected[0, 0])
     assert np.isfinite(projected[0, 1]) == (noise_variance > 1.0)
-    np.testing.assert_allclose(projected, woodbury, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(projected, woodbury, **FLOAT32_RELATIVE)
 
 
 def test_orthonormal_bases_must_span_their_supports():
@@ -3655,7 +3655,7 @@ def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
     assert np.all(largest > 1e6)
     assert np.all(np.sort(expected.basis_variances, axis=1)[:, -2] < 3.0)
     np.testing.assert_allclose(
-        got.basis_variances, expected.basis_variances, **FLOAT32_ROUNDING
+        got.basis_variances, expected.basis_variances, **FLOAT32_RELATIVE
     )
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
@@ -3764,7 +3764,7 @@ def test_padding_channels_leave_the_component_densities_unchanged(tail_df):
     assert own.dtype == np.float64
     assert np.all(np.isfinite(own))
     np.testing.assert_array_equal(log_density(), own)
-    np.testing.assert_allclose(log_density(3), own, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(log_density(3), own, **FLOAT64_RELATIVE)
 
 
 def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
@@ -3882,9 +3882,9 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
             np.testing.assert_array_equal(resp[:, n_comp:], 0.0)
             np.testing.assert_allclose(resp[:, :n_comp], own, **FLOAT32_ROUNDING)
         np.testing.assert_allclose(
-            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_ROUNDING
+            np.sum(ll, dtype=np.float64), own_ll, **FLOAT64_RELATIVE
         )
-        np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize(
@@ -4035,9 +4035,9 @@ def test_full_support_electrodes_of_different_channel_counts_share_compiled_e_st
                 resp[:, :n_comp], own, **SHARED_E_STEP_RESPONSIBILITY_TOLERANCE
             )
         np.testing.assert_allclose(
-            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_ROUNDING
+            np.sum(ll, dtype=np.float64), own_ll, **FLOAT64_RELATIVE
         )
-        np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT32_RELATIVE)
 
 
 @pytest.mark.parametrize("mark_scale", [1.0, 0.02], ids=["far marks", "near zero"])
@@ -4180,10 +4180,10 @@ def test_local_support_e_step_by_projection_matches_the_woodbury_e_step(mark_sca
                 resp[:, :n_comp], own, **SHARED_E_STEP_RESPONSIBILITY_TOLERANCE
             )
         np.testing.assert_allclose(
-            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_ROUNDING
+            np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_RELATIVE
         )
         for by_form in batch_ll:
-            np.testing.assert_allclose(by_form[e], own_ll, **FLOAT32_ROUNDING)
+            np.testing.assert_allclose(by_form[e], own_ll, **FLOAT32_RELATIVE)
 
 
 @pytest.mark.parametrize(
@@ -4816,7 +4816,7 @@ class TestNestedLimitAndJointEM:
         run.evaluate()
         drop = objective - run.train_log_likelihood[-1]
         np.testing.assert_allclose(
-            drop, quadratic_form / max(run.total_spike_weight, 1.0), **FLOAT32_ROUNDING
+            drop, quadratic_form / max(run.total_spike_weight, 1.0), **FLOAT64_RELATIVE
         )
 
         smooth_coef = np.asarray(smooth["rate_coefficients"][0])
@@ -4972,7 +4972,7 @@ class TestNestedLimitAndJointEM:
             selection.log_rate_smoothness_std,
         )
         np.testing.assert_allclose(
-            prepared.penalty_matrix, expected, **FLOAT64_ROUNDING
+            prepared.penalty_matrix, expected, **FLOAT64_RELATIVE
         )
 
     @pytest.mark.parametrize(
@@ -5071,7 +5071,7 @@ class TestNestedLimitAndJointEM:
             mixture.log_component_density(marks),
             **FLOAT64_ROUNDING,
         )
-        np.testing.assert_allclose(rebuilt.weights, mixture.weights, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(rebuilt.weights, mixture.weights, **FLOAT64_RELATIVE)
 
     def test_joint_em_improves_held_out_likelihood_for_overlapping_marks(self):
         env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=5)

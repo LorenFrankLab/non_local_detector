@@ -27,7 +27,7 @@ from non_local_detector.models._state_space import state_layout
 from non_local_detector.models.base import (
     ObservationModel,
 )
-from tests.conftest import FLOAT64_ROUNDING, approx
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
 
 
 def _transition_grid(n_states):
@@ -421,7 +421,7 @@ class TestInitializeEnvironmentsFitting:
         assert len(received) == 1
         assert received[0].squeeze().ndim == 1
         np.testing.assert_allclose(
-            received[0].squeeze(), position_2d[:, 0], **FLOAT64_ROUNDING
+            received[0].squeeze(), position_2d[:, 0], **FLOAT64_RELATIVE
         )
         assert decoder.environments_[0].place_bin_centers_.shape[1] == 1
 

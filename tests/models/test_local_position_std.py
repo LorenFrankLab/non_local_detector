@@ -35,7 +35,9 @@ from non_local_detector.models._state_space import (
 )
 from non_local_detector.transition_operators import DEFAULT_MAX_DENSE_BYTES
 from tests.conftest import (
+    FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     uniform_density_scaling,
 )
@@ -265,7 +267,7 @@ class TestMultiBinLocalContinuousTransitions:
         local_mask = detector.state_ind_ == 0
         block = detector.continuous_state_transitions_[np.ix_(local_mask, local_mask)]
         assert block.shape == (n_local_bins, n_local_bins)
-        np.testing.assert_allclose(block, 1.0 / n_local_bins, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(block, 1.0 / n_local_bins, **FLOAT64_RELATIVE)
 
     def test_nonlocal_discrete_transitions_unaffected(self):
         """Non-local Discrete() transitions are not affected by local_position_std."""
@@ -421,7 +423,7 @@ class TestMultiBinLocalRequiresUniformEntry:
             np.ix_(detector.state_ind_ == 1, detector.state_ind_ == 0)
         ]
         np.testing.assert_allclose(
-            block, 1.0 / detector.bin_sizes_[0], **FLOAT32_ROUNDING
+            block, 1.0 / detector.bin_sizes_[0], **FLOAT64_RELATIVE
         )
 
     def test_uniform_block_into_multibin_local_accepted(self):
@@ -438,7 +440,7 @@ class TestMultiBinLocalRequiresUniformEntry:
             np.ix_(detector.state_ind_ == 2, detector.state_ind_ == 0)
         ]
         np.testing.assert_allclose(
-            block, 1.0 / detector.bin_sizes_[0], **FLOAT64_ROUNDING
+            block, 1.0 / detector.bin_sizes_[0], **FLOAT64_RELATIVE
         )
 
     def test_non_uniform_block_out_of_multibin_local_accepted(self):
@@ -832,7 +834,7 @@ class TestDeltaKernel:
         expected = np.full(n_interior, -np.inf)
         expected[expected_col] = np.log(n_interior)
 
-        np.testing.assert_allclose(log_kernel_np[0], expected, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(log_kernel_np[0], expected, **FLOAT32_RELATIVE)
 
     def test_kernel_sums_to_n_bins_in_prob_space(self):
         """exp(log_kernel) sums to n_bins per time step — same invariant as σ>0."""
@@ -855,7 +857,7 @@ class TestDeltaKernel:
         n_interior = int(env.is_track_interior_.sum())
         # exp(log(n_bins)) + exp(-inf)*(n-1) = n_bins exactly
         np.testing.assert_allclose(
-            np.exp(log_kernel_np).sum(axis=1), n_interior, **FLOAT32_ROUNDING
+            np.exp(log_kernel_np).sum(axis=1), n_interior, **FLOAT32_RELATIVE
         )
 
     def test_delta_kernel_gap_position_snaps_to_nearest_interior(self):
@@ -988,7 +990,7 @@ class TestDeltaKernel:
         finite_mask = np.isfinite(log_kernel_np[0])
         assert finite_mask.sum() == 1
         np.testing.assert_allclose(
-            log_kernel_np[0][finite_mask], np.log(n_interior), **FLOAT32_ROUNDING
+            log_kernel_np[0][finite_mask], np.log(n_interior), **FLOAT32_RELATIVE
         )
 
 

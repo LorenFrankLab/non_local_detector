@@ -7,7 +7,7 @@ The ``EncodingSupport`` cases are in ``tests/test_encoding_time.py``.
 import numpy as np
 
 from tests.conftest import (
-    FLOAT32_ROUNDING,
+    FLOAT32_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
     tiny_fixture_warnings,
@@ -70,6 +70,6 @@ def test_all_backends_recover_declared_rate_with_nan_outside_segment():
         np.testing.assert_allclose(
             -likelihood[:, center],
             (4 / 3.25) * np.diff(edges),
-            **FLOAT32_ROUNDING,
+            **FLOAT32_RELATIVE,
             err_msg=name,
         )

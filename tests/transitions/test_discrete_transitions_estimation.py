@@ -48,7 +48,9 @@ from tests._transition_statistics import (
     expanded_responses,
 )
 from tests.conftest import (
+    FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
     assert_stochastic_matrix,
@@ -697,7 +699,7 @@ class TestExpandedDiscreteTransitionCounts:
 
         assert max(block_rows) == 300
         assert sum(block_rows) == n_time - 1
-        np.testing.assert_allclose(blocked, whole, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(blocked, whole, **FLOAT32_RELATIVE)
 
     @pytest.mark.parametrize("factorized", [True, False])
     def test_stationary_counts_over_many_rows_match_float64(self, factorized):
@@ -787,7 +789,7 @@ class TestExpandedDiscreteTransitionCounts:
         ).sum(axis=0)
         counts = expanded_counts(causal, predictive, acausal, transition, state_ind)
         assert expected[1, 1] == approx(0.01, FLOAT32_ROUNDING)
-        np.testing.assert_allclose(counts, expected, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(counts, expected, **FLOAT32_RELATIVE)
 
     @pytest.mark.parametrize("bad", [np.nan, np.inf])
     def test_non_finite_statistics_are_rejected(self, bad):
@@ -960,7 +962,7 @@ class TestExpandedDiscreteTransitionCounts:
         # The eps in the transition cancels the 1/eps ratio, leaving a full
         # unit transition 0 -> 1. An isclose threshold would zero this to 0.
         np.testing.assert_allclose(
-            counts, np.array([[0.0, 1.0], [0.0, 0.0]]), **FLOAT32_ROUNDING
+            counts, np.array([[0.0, 1.0], [0.0, 0.0]]), **FLOAT32_RELATIVE
         )
 
     def test_nonstationary_responses_sum_to_stationary_counts(self, posterior_data):
@@ -1070,7 +1072,7 @@ class TestExpandedDiscreteTransitionCounts:
 
         assert result.transition_responses.shape == (n_time - 1, n_states, n_states)
         np.testing.assert_allclose(
-            result.transition_responses, expected, **FLOAT32_ROUNDING
+            result.transition_responses, expected, **FLOAT32_RELATIVE
         )
 
 
@@ -1406,7 +1408,7 @@ class TestRemlInsideEM:
                 smoothness=smoothness,
                 smoothness_matrix=detector.discrete_transition_smoothness_matrix_,
             )
-            np.testing.assert_allclose(previous[k], expected, **FLOAT64_ROUNDING)
+            np.testing.assert_allclose(previous[k], expected, **FLOAT64_RELATIVE)
 
     @pytest.mark.parametrize(("change", "converges"), [(0.0, True), (1.0, False)])
     def test_convergence_also_needs_the_transitions_to_settle(
@@ -2091,7 +2093,7 @@ class TestEstimateNonStationaryStateTransition:
             jax_centered_log_softmax_forward(improved_row[np.newaxis])
         )[0]
         np.testing.assert_allclose(
-            transition_matrix[0, 0], expected_row, **FLOAT32_ROUNDING
+            transition_matrix[0, 0], expected_row, **FLOAT32_RELATIVE
         )
 
 
@@ -2371,7 +2373,7 @@ class TestEstimateStationaryStateTransition:
         np.testing.assert_allclose(
             trans_matrix,
             _closed_form_stationary_map(joint_sum, 1.0, 0.0),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
 
     def test_concentration_keeps_unobserved_transitions_nonzero(self, posterior_data):
@@ -2391,7 +2393,7 @@ class TestEstimateStationaryStateTransition:
         np.testing.assert_allclose(
             trans_matrix,
             _closed_form_stationary_map(joint_sum, 2.0, 0.0),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
 
     def test_respects_diagonal_prior(self, posterior_data):
@@ -2414,7 +2416,7 @@ class TestEstimateStationaryStateTransition:
         np.testing.assert_allclose(
             trans_matrix,
             _closed_form_stationary_map(joint_sum, 1.0, 2.0),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
         assert np.all(np.diag(trans_matrix) > np.diag(no_prior))
 
@@ -2491,7 +2493,7 @@ class TestPriorWeightScaling:
         np.testing.assert_allclose(
             pw_result,
             _closed_form_stationary_map(joint_sum, 1.0, 2.0, prior_weight=0.1),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
         assert np.max(np.abs(pw_result - legacy_result)) > PRIOR_WEIGHT_EFFECT_MIN
         assert np.all(np.diag(pw_result) > np.diag(no_prior))
@@ -2621,7 +2623,7 @@ class TestPriorWeightScaling:
         np.testing.assert_allclose(
             mixed,
             _closed_form_stationary_map(joint_sum, 1.0, sticky, prior_weight),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
         assert np.all(np.max(np.abs(mixed[1:] - legacy[1:]), axis=1) > 1e-3)
 
@@ -2799,7 +2801,7 @@ class TestTransitionLogPrior:
 
         pseudo_counts = 0.5 + np.diag(stickiness)
         expected = np.sum((pseudo_counts * np.log(transition))[free_rows])
-        np.testing.assert_allclose(log_prior, expected, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(log_prior, expected, **FLOAT64_RELATIVE)
 
     @pytest.mark.parametrize("prior_weight", [0.0, 0.5])
     def test_stationary_m_step_maximizes_counts_plus_log_prior(self, prior_weight):
@@ -2872,7 +2874,7 @@ class TestTransitionLogPrior:
         )
         # Both in float64, as the M-step evaluates its loss.
         np.testing.assert_allclose(
-            expected_log_likelihood + log_prior, -summed_loss, **FLOAT64_ROUNDING
+            expected_log_likelihood + log_prior, -summed_loss, **FLOAT64_RELATIVE
         )
 
     def test_non_stationary_without_transitions_is_zero(self):
@@ -2998,7 +3000,7 @@ def test_factorized_counts_keep_a_declared_state_without_bins():
     assert counts.shape == (3, 3)
     np.testing.assert_array_equal(counts[2], 0.0)
     np.testing.assert_array_equal(counts[:, 2], 0.0)
-    np.testing.assert_allclose(counts[:2, :2], expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(counts[:2, :2], expected, **FLOAT32_RELATIVE)
 
 
 if __name__ == "__main__":

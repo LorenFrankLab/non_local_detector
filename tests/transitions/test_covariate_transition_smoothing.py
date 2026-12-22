@@ -30,7 +30,13 @@ from non_local_detector.discrete_state_transitions import (
     quantile_bs,  # noqa: F401  (used inside patsy formulas)
 )
 from tests._transition_statistics import dirichlet_gradient, dirichlet_hessian
-from tests.conftest import FLOAT64_ROUNDING, approx, conditioned, scaled
+from tests.conftest import (
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    approx,
+    conditioned,
+    scaled,
+)
 
 N_STATES = 3
 # Curvature change between neighbouring points of a numerically differentiated
@@ -107,8 +113,8 @@ class TestQuantileBSplineBoundary:
             dmatrix(design.design_info, new, NA_action="raise"), dtype=float
         )
 
-        np.testing.assert_allclose(rows[1], rows[0], **FLOAT64_ROUNDING)
-        np.testing.assert_allclose(rows[2], rows[0], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(rows[1], rows[0], **FLOAT64_RELATIVE)
+        np.testing.assert_allclose(rows[2], rows[0], **FLOAT64_RELATIVE)
 
     def test_interior_knots_lie_inside_the_quantile_boundaries(self):
         rng = np.random.default_rng(1)
@@ -196,7 +202,7 @@ class TestCurvaturePenalty:
         ]
 
         assert penalty.shape == (design.shape[1],) * 2
-        np.testing.assert_allclose(penalty, penalty.T, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(penalty, penalty.T, **FLOAT64_RELATIVE)
         assert np.all(np.linalg.eigvalsh(penalty) > -1e-10)
         outside = np.ones(design.shape[1], dtype=bool)
         outside[spline_columns] = False

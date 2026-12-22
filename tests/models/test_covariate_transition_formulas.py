@@ -16,7 +16,7 @@ import pytest
 from non_local_detector.discrete_state_transitions import (
     DiscreteNonStationaryDiagonal,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE, FLOAT64_ROUNDING
 
 mpl.use("Agg")
 import matplotlib.pyplot as plt
@@ -79,7 +79,7 @@ def test_formula_fits_and_decodes(fitted):
     assert n_columns > 1
     probabilities = results.acausal_state_probabilities.to_numpy()
     assert np.all(np.isfinite(probabilities))
-    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, **FLOAT32_RELATIVE)
 
 
 def test_formula_gives_intervals_and_plots(fitted):

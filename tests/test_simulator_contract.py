@@ -10,7 +10,7 @@ import pytest
 
 from non_local_detector.simulate import simulate_poisson_spikes
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 # Monte Carlo checks allow this many standard errors.
 MONTE_CARLO_SIGMAS = 3
@@ -384,8 +384,8 @@ def test_place_field_rate_does_not_depend_on_the_trajectory() -> None:
     short = simulate_place_field_firing_rate([70.0], np.linspace(0, 60, 601)[:, None])
 
     expected = _gaussian_field(60.0, 70.0, max_rate=15.0, variance=12.5)
-    np.testing.assert_allclose(full[600], expected, **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(short[-1], expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(full[600], expected, **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(short[-1], expected, **FLOAT64_RELATIVE)
 
 
 def test_place_field_beyond_the_track_follows_its_gaussian() -> None:
@@ -400,12 +400,12 @@ def test_place_field_beyond_the_track_follows_its_gaussian() -> None:
     sorted_rate = create_place_field(120.0, position)
 
     np.testing.assert_allclose(
-        rate[-1], _gaussian_field(100.0, 120.0, 15.0, 12.5), **FLOAT64_ROUNDING
+        rate[-1], _gaussian_field(100.0, 120.0, 15.0, 12.5), **FLOAT64_RELATIVE
     )
     np.testing.assert_allclose(
         sorted_rate[-1],
         0.001 + _gaussian_field(100.0, 120.0, 20.0, 12.5),
-        **FLOAT64_ROUNDING,
+        **FLOAT64_RELATIVE,
     )
 
 

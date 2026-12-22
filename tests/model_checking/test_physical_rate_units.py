@@ -16,7 +16,7 @@ from non_local_detector.model_checking.sorted_spikes import (
     point_process_residuals,
     uniform_rescaled_ISIs,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, scaled
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_RELATIVE, FLOAT64_ROUNDING, scaled
 
 
 @pytest.mark.parametrize("frequency", [30, 500])
@@ -88,7 +88,7 @@ def test_hz_quadrature_promotes_rates_before_addition_or_subtraction(rate, check
                 rate, np.zeros(3, dtype=bool), rate_units="Hz", time=time
             ),
             [0.0, -cell_mass, -(cell_mass + last)],
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
 
 

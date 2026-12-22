@@ -21,7 +21,7 @@ from non_local_detector.exceptions import NotFittedError, ValidationError
 from non_local_detector.models._input_validation import _decode_time_edges
 from non_local_detector.models.base import _DetectorBase
 from tests.conftest import (
-    FLOAT32_ROUNDING,
+    FLOAT32_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
     em_stops_at_max_iter,
@@ -75,7 +75,7 @@ def test_known_rate_is_calibrated_through_public_fit_and_predict(
         np.testing.assert_allclose(
             result.log_likelihood.sel(position=0.0).to_numpy(),
             -5.0 * width,
-            **FLOAT32_ROUNDING,
+            **FLOAT32_RELATIVE,
         )
         assert np.all(np.isfinite(result.acausal_posterior))
     (encoding,) = detector.encoding_model_.values()

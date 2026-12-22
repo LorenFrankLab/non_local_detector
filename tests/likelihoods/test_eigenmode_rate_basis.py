@@ -40,7 +40,12 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     rate_map_design,
 )
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    precision_mode,
+)
 
 # The stencil design against interpn and the nearest row: measured 8.9e-16 at
 # magnitudes up to 3.6. Main's bound.
@@ -210,9 +215,9 @@ def test_design_interpolates_only_between_connected_bins(u_arena):
         )
     )
     np.testing.assert_allclose(
-        design[0], 0.5 * (row_of(left) + row_of(right_neighbor)), **FLOAT32_ROUNDING
+        design[0], 0.5 * (row_of(left) + row_of(right_neighbor)), **FLOAT32_RELATIVE
     )
-    np.testing.assert_allclose(design[1], row_of(wall_side), **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(design[1], row_of(wall_side), **FLOAT32_RELATIVE)
     assert np.all(np.isnan(design[2]))
 
 

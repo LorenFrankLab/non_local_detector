@@ -52,6 +52,7 @@ from non_local_detector.model_checking.clusterless import (
 from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
     precision_mode,
@@ -874,7 +875,7 @@ def test_mdci_in_one_bin_equals_the_conditional_at_that_bin(separated, algorithm
     _, expected_v = ircm_transform(
         model, 0, position_time, position, spike_times, marks
     )
-    np.testing.assert_allclose(u, spike_times, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(u, spike_times, **FLOAT64_RELATIVE)
     np.testing.assert_allclose(v, expected_v, **FLOAT64_ROUNDING)
 
 
@@ -932,7 +933,7 @@ def test_diffusion_mdci_keeps_marks_far_from_every_reachable_spike():
     _, expected_v = ircm_transform(
         model, 0, position_time, position, spike_times, marks
     )
-    np.testing.assert_allclose(u, spike_times, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(u, spike_times, **FLOAT64_RELATIVE)
     np.testing.assert_allclose(v, expected_v, **FLOAT64_ROUNDING)
 
 
@@ -1038,9 +1039,9 @@ def test_diffusion_transforms_with_the_background_score_unresolved_bins():
     u, v = mdci_transform(model, 0, *arguments, mark_reference=reference)
     _, ircm_v = ircm_transform(model, 0, *arguments, mark_reference=reference)
     background_cdf = stats.t.cdf((3.0 - 0.5) / 2.0, reference.degrees_of_freedom)
-    np.testing.assert_allclose(v, [[background_cdf]], **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(ircm_v, [[background_cdf]], **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(u, [4.0 / 8.0], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(v, [[background_cdf]], **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(ircm_v, [[background_cdf]], **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(u, [4.0 / 8.0], **FLOAT64_RELATIVE)
 
 
 def test_gaussian_log_kernel_subtracts_before_squaring():
@@ -1185,9 +1186,9 @@ def test_kde_ircm_scores_a_mark_no_encoding_spike_explains_by_the_background():
     np.testing.assert_allclose(
         v[0, 0], ratio * student_t.cdf(z[0], 3.0) / (1 + ratio), **FLOAT32_RELATIVE
     )
-    np.testing.assert_allclose(v[0, 1], student_t.cdf(z[1], 3.0), **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(v[0, 1], student_t.cdf(z[1], 3.0), **FLOAT64_RELATIVE)
     assert abs(without[0, 1] - student_t.cdf(z[1], 3.0)) > BACKGROUND_EFFECT_MIN
     # The ground intensity gains the background rate.
     np.testing.assert_allclose(
-        u, 1 - np.exp(-0.5 * (ground + RATE_EPS_HZ)), **FLOAT32_ROUNDING
+        u, 1 - np.exp(-0.5 * (ground + RATE_EPS_HZ)), **FLOAT32_RELATIVE
     )

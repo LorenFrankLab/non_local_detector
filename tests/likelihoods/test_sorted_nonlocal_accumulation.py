@@ -16,7 +16,12 @@ from non_local_detector.likelihoods import (
     sorted_spikes_kde,
     sorted_spikes_mrf,
 )
-from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
+from tests.conftest import (
+    EXACT,
+    FLOAT32_RELATIVE,
+    FLOAT64_ROUNDING,
+    precision_mode,
+)
 from tests.likelihoods.conftest import spike_counts_by_edge_comparison
 
 # Downstream outputs may be at most this many times further from the oracle
@@ -733,5 +738,5 @@ def test_emission_blocks_of_any_size_agree(zero_rate):
                 block_rows=block_rows,
             ),
             expected,
-            **FLOAT32_ROUNDING,
+            **FLOAT32_RELATIVE,
         )

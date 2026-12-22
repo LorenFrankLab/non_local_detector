@@ -4,6 +4,7 @@ import numpy as np
 import pytest
 
 from tests.conftest import (
+    FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     FLOAT64_ROUNDING,
     approx,
@@ -63,7 +64,7 @@ def test_no_spike_likelihood_uses_each_direct_bin_duration():
         [np.array([])], time_edges=np.array([0.0, 0.002, 0.006]), no_spike_rate=5.0
     )
     np.testing.assert_allclose(
-        np.asarray(actual)[:, 0], [-0.01, -0.02], **FLOAT32_ROUNDING
+        np.asarray(actual)[:, 0], [-0.01, -0.02], **FLOAT32_RELATIVE
     )
 
 
@@ -111,7 +112,7 @@ def test_all_fitted_rates_are_hz_and_empty_bins_use_seconds(sampling_frequency):
         np.testing.assert_allclose(
             actual,
             -np.diff(edges)[:, None] * np.asarray(ground),
-            **FLOAT32_ROUNDING,
+            **FLOAT32_RELATIVE,
             err_msg=name,
         )
         for local in (False, True):
@@ -197,7 +198,7 @@ def test_all_backends_fit_the_same_declared_support(case):
         ), name
         if "mean_rates" in model:
             np.testing.assert_allclose(
-                model["mean_rates"], [expected_rate], **FLOAT32_ROUNDING, err_msg=name
+                model["mean_rates"], [expected_rate], **FLOAT32_RELATIVE, err_msg=name
             )
         assert np.isfinite(
             np.asarray(

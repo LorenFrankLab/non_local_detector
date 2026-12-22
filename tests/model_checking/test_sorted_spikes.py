@@ -28,7 +28,7 @@ from non_local_detector.model_checking.sorted_spikes import (
     point_process_residuals,
     uniform_rescaled_ISIs,
 )
-from tests.conftest import FLOAT64_ROUNDING, approx
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
 
 # Mean of about 200 uniform rescaled ISIs against 0.5: sampling error.
 UNIFORM_MEAN_ATOL = 0.05
@@ -485,7 +485,7 @@ class TestShortTrialCorrection:
             ci, is_spike, adjust_for_short_trials=True, rng=0
         ).uniform_rescaled_ISIs()
 
-        np.testing.assert_allclose(from_func, from_class, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(from_func, from_class, **FLOAT64_RELATIVE)
 
 
 # ---------------------------------------------------------------------------
@@ -658,7 +658,7 @@ class TestPointProcessResiduals:
         ci = np.full(10, 0.3)
         is_spike = np.full(10, 0.3)
         np.testing.assert_allclose(
-            point_process_residuals(ci, is_spike), 0.0, **FLOAT64_ROUNDING
+            point_process_residuals(ci, is_spike), 0.0, **FLOAT64_RELATIVE
         )
 
     def test_final_residual_is_spikes_minus_integral(self):
@@ -721,8 +721,8 @@ class TestPlotting:
         _, ax = plt.subplots()
         plot_rescaled_ISI_autocorrelation(autocorrelation, ax=ax, lag_max=lag_max)
         points = ax.collections[0].get_offsets()
-        np.testing.assert_allclose(points[:, 0], expected_lags, **FLOAT64_ROUNDING)
-        np.testing.assert_allclose(points[:, 1], expected_lags, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(points[:, 0], expected_lags, **FLOAT64_RELATIVE)
+        np.testing.assert_allclose(points[:, 1], expected_lags, **FLOAT64_RELATIVE)
         plt.close("all")
 
     def test_autocorrelation_lag_counts_intervals(self):

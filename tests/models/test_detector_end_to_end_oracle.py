@@ -50,7 +50,7 @@ from non_local_detector.discrete_state_transitions import (
     DiscreteStationaryCustom,
 )
 from non_local_detector.observation_models import ObservationModel
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import FLOAT64_RELATIVE
 from tests.core.test_conditioning_reference import enumerate_reference
 from tests.models._detector_reference import (
     BIN_CENTERS,
@@ -242,9 +242,9 @@ def test_forward_backward_matches_path_enumeration():
     expected = enumerate_reference(initial, transition, log_likelihood[:4])
     actual = forward_backward(initial, transition, log_likelihood[:4])
     for key in ("filtered", "predicted", "smoothed"):
-        np.testing.assert_allclose(actual[key], expected[key], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(actual[key], expected[key], **FLOAT64_RELATIVE)
     np.testing.assert_allclose(
-        actual["log_evidence"], expected["log_evidence"], **FLOAT64_ROUNDING
+        actual["log_evidence"], expected["log_evidence"], **FLOAT64_RELATIVE
     )
 
 

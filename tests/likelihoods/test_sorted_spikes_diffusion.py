@@ -40,6 +40,7 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
 from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
 )
 from tests.likelihoods._sorted_spikes_helpers import (
@@ -143,7 +144,7 @@ def test_fit_returns_full_grid_place_fields(env_2d, three_neuron_diffusion):
 
     no_spike = np.asarray(encoding["no_spike_part_log_likelihood"])
     assert no_spike.shape == (n_total,)
-    np.testing.assert_allclose(no_spike, place_fields.sum(axis=0), **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(no_spike, place_fields.sum(axis=0), **FLOAT32_RELATIVE)
 
     # node_order / bin_sizes are carried per the shared contract.
     n_interior = int(is_interior.sum())
@@ -383,7 +384,7 @@ def test_nonuniform_weights_parity_with_kde(env_2d):
     np.testing.assert_allclose(
         np.asarray(diffusion["mean_rates"]),
         np.asarray(kde["mean_rates"]),
-        **FLOAT32_ROUNDING,
+        **FLOAT64_RELATIVE,
     )
     # The weighted place fields must also track KDE's weighted result: this is the
     # load-bearing check that spike fields are weighted by weights_at_spike_times,
@@ -512,7 +513,7 @@ def test_rate_is_smoothed_count_over_smoothed_exposure_on_unequal_bins():
     expected = np.clip(counts / exposure[:, np.newaxis], RATE_EPS_HZ, None)
     fitted = np.asarray(encoding["place_fields"])[:, node_order].T
 
-    np.testing.assert_allclose(fitted, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(fitted, expected, **FLOAT32_RELATIVE)
 
 
 def test_exposure_weighted_mean_rate_equals_mean_rate_on_unequal_bins():

@@ -17,7 +17,7 @@ from non_local_detector.core import (
     chunked_filter_smoother_covariate_dependent,
     row_slice_aware,
 )
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import FLOAT64_RELATIVE
 
 N_TIME = 200_000
 
@@ -65,7 +65,7 @@ def test_chunked_evidence_is_the_float64_sum(exact_evidence_model, n_chunks, cov
         )
     else:
         result = chunked_filter_smoother(transition_matrix=uniform, **common)
-    np.testing.assert_allclose(result[2], expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(result[2], expected, **FLOAT64_RELATIVE)
 
 
 def test_checkpointed_evidence_is_the_float64_sum(exact_evidence_model):
@@ -84,5 +84,5 @@ def test_checkpointed_evidence_is_the_float64_sum(exact_evidence_model):
         chunk_size=N_TIME // 4,
     )
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, expected, **FLOAT64_ROUNDING
+        result.marginal_log_likelihood, expected, **FLOAT64_RELATIVE
     )

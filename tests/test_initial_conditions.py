@@ -11,7 +11,13 @@ from non_local_detector.initial_conditions import (
 )
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, set_place_grid
+from tests.conftest import (
+    EXACT,
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    set_place_grid,
+)
 from tests.models._helpers import SORTED_SIM_RATE
 
 
@@ -142,7 +148,7 @@ class TestContinuousICUpdate:
             np.testing.assert_allclose(
                 continuous_ic[is_state],
                 uniform,
-                **FLOAT32_ROUNDING,
+                **FLOAT32_RELATIVE,
                 err_msg=f"state {state}",
             )
         is_unreachable = np.isin(detector.state_ind_, [1, 3])
@@ -159,7 +165,7 @@ class TestContinuousICUpdate:
             np.testing.assert_allclose(
                 detector.continuous_initial_conditions_[is_state],
                 detector.initial_conditions_[is_state] / discrete_ic,
-                **FLOAT64_ROUNDING,
+                **EXACT,
             )
             # Each reachable state's continuous IC is a distribution over its
             # own bins.
@@ -262,7 +268,7 @@ def test_fit_accepts_any_initial_mass_for_a_zero_weight_state(short_recording):
     )
     detector.fit(time, position, spike_times)
     np.testing.assert_allclose(
-        detector.initial_conditions_.sum(), 1.0, **FLOAT32_ROUNDING
+        detector.initial_conditions_.sum(), 1.0, **FLOAT64_RELATIVE
     )
 
 

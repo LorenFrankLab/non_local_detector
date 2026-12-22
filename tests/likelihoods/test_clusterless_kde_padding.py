@@ -31,7 +31,7 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
 )
 from non_local_detector.time_edges import decode_bin_centers
-from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, precision_mode, tolerance
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
@@ -697,7 +697,7 @@ def test_decoding_spike_far_from_all_occupancy_is_repaired(local_occupancy):
     )
     expected = logsumexp(log_kernel, b=weights) - np.log(weights.sum())
     assert expected < -500.0
-    np.testing.assert_allclose(values[far_row], expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(values[far_row], expected, **FLOAT32_RELATIVE)
     assert np.all(np.isfinite(actual))
 
 

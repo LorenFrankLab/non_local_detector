@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from non_local_detector.visualization.static import get_multiunit_firing_rate
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 
 def test_each_row_counts_the_spikes_nearest_its_timestamp():
@@ -15,7 +15,7 @@ def test_each_row_counts_the_spikes_nearest_its_timestamp():
     spikes = [np.array([-0.4, 0.9, 1.1, 3.6, 4.4])]
     rate = np.asarray(get_multiunit_firing_rate(spikes, time, smoothing_sigma=1e-6))
     np.testing.assert_allclose(
-        rate.ravel(), [1.0, 2.0, 0.0, 0.0, 2.0], **FLOAT64_ROUNDING
+        rate.ravel(), [1.0, 2.0, 0.0, 0.0, 2.0], **FLOAT64_RELATIVE
     )
 
 

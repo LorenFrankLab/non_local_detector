@@ -23,7 +23,7 @@ from non_local_detector.likelihoods.common import place_encoding_spikes
 from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
-from tests.conftest import EXACT, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 # Edge sample positions: measured 4.5e-8 relative. Main's bound.
 EDGE_POSITION_RTOL = 1e-7
@@ -211,7 +211,7 @@ def test_placement_in_decoding_coordinates(geometry):
         expected_positions = _l_track_linear(expected_positions)[:, None]
     assert positions.shape == expected_positions.shape
     np.testing.assert_allclose(positions, expected_positions, **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(spike_weights, expected_weights, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(spike_weights, expected_weights, **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)

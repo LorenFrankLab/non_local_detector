@@ -10,7 +10,7 @@ from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDete
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from non_local_detector.visualization.static import _unit_order, plot_non_local_model
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import EXACT
 from tests.models._helpers import SORTED_SIM_RATE
 
 mpl.use("Agg")
@@ -53,9 +53,7 @@ def test_posterior_panel_uses_non_local_states_whatever_their_names():
     expected = detector.get_conditional_non_local_posterior(
         results.sel(time=time_slice)
     ).values
-    np.testing.assert_allclose(
-        drawn.reshape(expected.T.shape), expected.T, **FLOAT64_ROUNDING
-    )
+    np.testing.assert_allclose(drawn.reshape(expected.T.shape), expected.T, **EXACT)
     assert np.isfinite(drawn).all()
     # results.time is in seconds.
     assert time_label == "Time [s]"

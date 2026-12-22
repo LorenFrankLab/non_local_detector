@@ -34,7 +34,13 @@ from non_local_detector.likelihoods.common.kernel_density import (
     _repair_sizes,
     _tiled_scaled_kde_log_densities,
 )
-from tests.conftest import FLOAT32_ROUNDING, precision_mode, scaled, tolerance
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    precision_mode,
+    scaled,
+    tolerance,
+)
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
     count_compilations,
@@ -371,7 +377,7 @@ def test_true_log_density_keeps_positive_weights_of_any_ratio(entry):
     else:
         actual = _true_log_density(points, samples, std, 64, weights)
     expected = np.log(1e-30 / (1e-30 + 1e10)) - 0.5 * np.log(2 * np.pi)
-    np.testing.assert_allclose(actual, [expected], **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, [expected], **FLOAT32_RELATIVE)
 
 
 def test_true_log_density_recovers_mass_carried_by_terms_below_tiny():
@@ -389,7 +395,7 @@ def test_true_log_density_recovers_mass_carried_by_terms_below_tiny():
     expected = np.log(
         (1e-37 + 1000 * np.exp(-0.5 * np.float32(13.4) ** 2)) / (1e-37 + 1000)
     ) - 0.5 * np.log(2 * np.pi)
-    np.testing.assert_allclose(actual, [expected], **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, [expected], **FLOAT32_RELATIVE)
 
 
 @pytest.mark.parametrize("is_local", [False, True])
@@ -439,7 +445,7 @@ def test_true_log_density_keeps_nan_points_and_samples_visible():
     np.testing.assert_allclose(
         with_nan_point[1],
         _log_space_density(points, samples, std, 64, jnp.ones(3))[1],
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
     with_nan_sample = _true_log_density(
         jnp.asarray([[0.5], [5.0]]),
@@ -530,7 +536,7 @@ def test_batched_log_densities_group_bandwidths_by_value_and_dtype():
     points = jnp.asarray([[0.0], [3.0]], jnp.float32)
     for batched, model in zip(kde_log_densities(models, points), models, strict=True):
         np.testing.assert_allclose(
-            batched, kde_log_density(model, points), **FLOAT32_ROUNDING
+            batched, kde_log_density(model, points), **FLOAT32_RELATIVE
         )
 
 

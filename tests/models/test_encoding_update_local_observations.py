@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from non_local_detector import Environment, SortedSpikesDecoder
-from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
+from tests.conftest import FLOAT64_RELATIVE, em_stops_at_max_iter
 from tests.models._helpers import record_refit_weights
 
 pytestmark = em_stops_at_max_iter
@@ -77,7 +77,7 @@ def test_encoding_update_uses_local_observation_posterior(
         edges[:-1] + np.diff(edges) / 2,
         posterior_rows[0][:, local_indices].sum(axis=1),
     )
-    np.testing.assert_allclose(encoding_weights[0], expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(encoding_weights[0], expected, **FLOAT64_RELATIVE)
 
 
 def test_encoding_update_skips_models_without_local_observations(monkeypatch):

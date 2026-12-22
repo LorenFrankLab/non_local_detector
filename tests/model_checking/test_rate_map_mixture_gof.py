@@ -53,7 +53,12 @@ from non_local_detector.model_checking.clusterless import (
     ks_uniformity_test,
     mdci_transform,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+)
 
 # The float32 predict path against the model's own log intensities: up to
 # 8.4e-6 at magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here). Main's bound.
@@ -382,7 +387,7 @@ def test_component_gaussians_are_the_fitted_mark_densities(simulate, fitted, nam
     )
     expected = model["mark_mixtures"][0].log_component_density(marks)
     # Observed: up to 8.0e-14 relative (float64 rounding of the conversions).
-    np.testing.assert_allclose(log_density, expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(log_density, expected, **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize("name", CONFIGURATIONS)
@@ -580,9 +585,9 @@ def test_background_explains_marks_far_from_every_component(simulate, fitted, na
     )
     without, _ = mdci_transform(model, 0, position_time, position, spike_times, far)
     # Observed: up to 1.2e-14 relative.
-    np.testing.assert_allclose(u, elapsed, **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(v[:, 1:], background_cdf, **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(ircm_v[:, 1:], background_cdf, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(u, elapsed, **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(v[:, 1:], background_cdf, **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(ircm_v[:, 1:], background_cdf, **FLOAT64_RELATIVE)
     assert np.max(np.abs(without - elapsed)) > BACKGROUND_EFFECT_MIN
 
 
@@ -732,6 +737,6 @@ def test_2d_eigenmode_rate_maps_are_the_predict_intensity(algorithm):
     np.testing.assert_allclose(
         -silent[:, 0] - RATE_EPS_HZ,
         electrode.ground_intensity(centers),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
     _check_local_spike_terms(model, centers, held_out_marks, spike_terms)

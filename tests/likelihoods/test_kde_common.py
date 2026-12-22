@@ -20,9 +20,9 @@ from non_local_detector.likelihoods.common import (
     validate_population_lengths,
 )
 from tests.conftest import (
+    EXACT,
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
-    FLOAT64_ROUNDING,
     precision_mode,
 )
 
@@ -49,7 +49,7 @@ def test_gaussian_mixed_dtype_preserves_true_division(sigma_kind):
         )
         actual = log_gaussian_pdf(x, mean, sigma)
         assert actual.dtype == reference.dtype == jnp.float64
-        np.testing.assert_allclose(actual, reference, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(actual, reference, **EXACT)
 
 
 def test_gaussian_large_bandwidth_does_not_flush_standardized_coordinates():
@@ -167,7 +167,7 @@ def test_kde_and_block_kde_match_2d_weighted():
         block_size=7,
         weights=weights,
     )
-    assert jnp.allclose(base, blk, **FLOAT32_ROUNDING)
+    assert jnp.allclose(base, blk, **FLOAT32_RELATIVE)
 
 
 def test_kde_and_log_kde_raise_on_dimension_mismatch():
@@ -336,7 +336,7 @@ def test_kde_model_predict_and_predict_log_match_the_gaussian_kde():
     dens = model.predict(jnp.asarray(eval_points))
     log_dens = model.predict_log(jnp.asarray(eval_points))
     assert dens.shape == log_dens.shape == (eval_points.shape[0],)
-    np.testing.assert_allclose(dens, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(dens, expected, **FLOAT32_RELATIVE)
     np.testing.assert_allclose(log_dens, np.log(expected), **FLOAT32_ROUNDING)
 
 
@@ -364,7 +364,7 @@ def test_weights_scaling_invariance_and_reweighting_effect():
     # Scale invariance: multiply weights by constant doesn't change
     dens1 = kde(jnp.asarray(eval_points), jnp.asarray(samples), std, w_uniform)
     dens2 = kde(jnp.asarray(eval_points), jnp.asarray(samples), std, 3.0 * w_uniform)
-    assert jnp.allclose(dens1, dens2, **FLOAT32_ROUNDING)
+    assert jnp.allclose(dens1, dens2, **FLOAT32_RELATIVE)
 
     # Reweight: emphasize near 0, de-emphasize near 5 -> density at 0 increases
     w = np.ones(samples.shape[0])
@@ -483,7 +483,7 @@ def test_get_position_at_time_linear_interpolation():
     out = get_position_at_time(time, position, spike_times, env=None)
     # Expected equals spike_times in a column
     assert out.shape == (spike_times.shape[0], 1)
-    assert jnp.allclose(out.squeeze(), spike_times, **FLOAT32_ROUNDING)
+    assert jnp.allclose(out.squeeze(), spike_times, **FLOAT32_RELATIVE)
 
 
 def test_validate_population_lengths_returns_common_length():

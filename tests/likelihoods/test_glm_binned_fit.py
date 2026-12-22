@@ -19,7 +19,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_track_graph_basis,
     prepare_rate_map_basis,
 )
-from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT32_RELATIVE, FLOAT64_ROUNDING
 
 # Model-level tolerances (not rounding).
 # Binning the positions approximates the per-sample fit: the binned fit may be
@@ -74,7 +74,7 @@ def test_aggregation_preserves_totals_and_weights_positions():
         np.asarray(
             make_spline_predict_matrix(prepared.emission_design_info, expected[None])
         )[0],
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 

@@ -27,7 +27,7 @@ from non_local_detector.analysis.posterior import get_spatial_posterior
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.models.base import ClusterlessDetector
-from tests.conftest import FLOAT64_ROUNDING, approx
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
 
 # Headings from arctan2 and distances through sqrt: identical on CPU here, but
 # libm and SIMD paths differ between CPUs. Main's bounds.
@@ -210,7 +210,7 @@ class TestGetSpeed:
 
         speed = get_speed(velocity)
 
-        np.testing.assert_allclose(speed, [3.0, 5.0, 0.0], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(speed, [3.0, 5.0, 0.0], **FLOAT64_RELATIVE)
 
 
 class TestGet2DDistance:
@@ -810,7 +810,7 @@ class TestAheadBehindDistance2DTrackGraph:
         similarity = head_direction_similarity(head, heading, map_position, **kw)
         ahead_behind = get_ahead_behind_distance2D(head, heading, map_position, **kw)
 
-        np.testing.assert_allclose(distance, expected_distance, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(distance, expected_distance, **FLOAT64_RELATIVE)
         for t, steps in enumerate(first_step_directions):
             if steps:
                 assert np.isclose(
@@ -826,7 +826,7 @@ class TestAheadBehindDistance2DTrackGraph:
         sign = np.sign(np.cos(heading - direction))
         sign[sign == 0] = 1.0
         np.testing.assert_allclose(
-            ahead_behind, sign * expected_distance, **FLOAT64_ROUNDING
+            ahead_behind, sign * expected_distance, **FLOAT64_RELATIVE
         )
 
     @pytest.mark.parametrize(
@@ -929,7 +929,7 @@ class TestAheadBehindDistance2DTrackGraph:
         np.testing.assert_allclose(
             calls["distance"](environment=small_budget),
             expected_distance,
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
         # Many blocks per call, none above the workspace.
         assert len(block_rows) > 5 * len(calls)
@@ -1209,7 +1209,7 @@ def test_spyglass_2d_ahead_behind_call_with_a_stored_model(version, artifact):
     np.testing.assert_allclose(
         np.abs(distance[valid]),
         np.where(np.isinf(expected), np.nan, expected),
-        **FLOAT64_ROUNDING,
+        **FLOAT64_RELATIVE,
     )
     assert np.isnan(distance[~valid]).all()
     # The MAP comes from the states that have a position, so it is a bin on

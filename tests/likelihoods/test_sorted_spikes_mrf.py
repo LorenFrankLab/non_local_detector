@@ -44,7 +44,13 @@ from non_local_detector.likelihoods.sorted_spikes_mrf import (
     select_penalty_by_reml,
 )
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, approx
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    approx,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
     make_two_room_env,
@@ -585,7 +591,7 @@ def test_fit_keeps_coefficients_of_a_neuron_whose_step_is_not_finite():
     np.testing.assert_allclose(
         eta,
         np.broadcast_to(np.log(counts.sum(0) / 3.0), eta.shape),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -662,7 +668,7 @@ def test_fit_encoding_dict_keys_and_full_grid_shapes(env_2d):
     np.testing.assert_allclose(
         np.asarray(encoding["no_spike_part_log_likelihood"]),
         place_fields.sum(axis=0),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -977,7 +983,7 @@ def test_weighted_fit_mean_rates_match_kde(env_2d):
         position_std=8.0,
     )
     np.testing.assert_allclose(
-        np.asarray(mrf["mean_rates"]), np.asarray(kde["mean_rates"]), **FLOAT32_ROUNDING
+        np.asarray(mrf["mean_rates"]), np.asarray(kde["mean_rates"]), **FLOAT64_RELATIVE
     )
 
 

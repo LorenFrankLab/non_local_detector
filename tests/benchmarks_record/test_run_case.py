@@ -16,7 +16,7 @@ import pytest
 from record import cases, recordings, rules, run_case, scores, stages
 
 import non_local_detector
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, approx
+from tests.conftest import FLOAT64_ROUNDING, approx
 
 RUN_CASE = Path(run_case.__file__)
 SIMULATED = [case.name for case in cases.CASES if not case.in_record]
@@ -646,7 +646,7 @@ def test_em_learns_nothing_from_the_held_out_fold(name, tmp_path, monkeypatch):
         # Fewer spikes round float32 sums differently (about 3e-7 relative); EM
         # that saw the fold's spikes moves the transitions by about 5e-3.
         np.testing.assert_allclose(
-            model.discrete_state_transitions_, transitions, **FLOAT32_ROUNDING
+            model.discrete_state_transitions_, transitions, **FLOAT64_ROUNDING
         )
         # EM did learn: the transitions are not the ones a plain fit leaves.
         plain = run_case.build_model(case, recording)

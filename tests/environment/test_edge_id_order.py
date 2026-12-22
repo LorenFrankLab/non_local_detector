@@ -25,7 +25,8 @@ from non_local_detector.environment import Environment
 from non_local_detector.models import SortedSpikesDecoder
 from non_local_detector.time_edges import time_edges_from_centers
 from tests.conftest import (
-    FLOAT32_ROUNDING,
+    FLOAT32_RELATIVE,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     uniform_density_scaling,
 )
@@ -184,7 +185,7 @@ def test_grid_is_independent_of_edge_id_labels(
     np.testing.assert_allclose(
         nodes_df[columns].to_numpy(),
         reference_nodes_df[columns].to_numpy(),
-        **FLOAT64_ROUNDING,
+        **FLOAT64_RELATIVE,
     )
     # Each bin is labeled with its own edge's edge_id (-1 in the gaps).
     on_edge = np.asarray(nodes_df.edge_id) != -1
@@ -314,7 +315,7 @@ def test_decoding_is_independent_of_edge_id_labels(convention):
     np.testing.assert_allclose(
         posterior[convention].values,
         posterior["graph_edges_index"].values,
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
     map_position = posterior[convention].idxmax("position").values

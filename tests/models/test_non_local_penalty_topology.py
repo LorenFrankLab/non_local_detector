@@ -11,7 +11,7 @@ import jax.numpy as jnp
 import numpy as np
 
 from non_local_detector import NonLocalSortedSpikesDetector
-from tests.conftest import EXACT, FLOAT32_ROUNDING
+from tests.conftest import EXACT, FLOAT32_RELATIVE, FLOAT32_ROUNDING
 from tests.models._helpers import make_two_arm_track
 
 # A penalty on the linearized coordinate keeps more than this fraction of the
@@ -114,7 +114,7 @@ class TestNonLocalPenaltyTopology:
         arm1_bin_idx = int(np.flatnonzero(interior_centers == arm1_bin_center)[0])
 
         peak = penalty_np[0, animal_bin_idx]
-        np.testing.assert_allclose(peak, -10.0, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(peak, -10.0, **FLOAT32_RELATIVE)
         # A penalty on the linearized coordinate would be large here, so a
         # zero penalty distinguishes graph distance from linear distance.
         linear_penalty = peak * np.exp(

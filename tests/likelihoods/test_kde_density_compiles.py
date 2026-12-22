@@ -23,7 +23,7 @@ from non_local_detector.likelihoods.mark_reference import fit_mark_references
 from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE
 from tests.likelihoods.conftest import count_compilations
 
 UNIT_COUNTS = (8, 40)
@@ -207,5 +207,5 @@ def test_repair_evaluates_each_model_at_its_own_flagged_points(monkeypatch):
     assert 160 + 128 <= n_items <= 2 * (160 + 128)
     for values, model in zip(batched, models, strict=True):
         np.testing.assert_allclose(
-            values, kde_log_density(model, grid), **FLOAT32_ROUNDING
+            values, kde_log_density(model, grid), **FLOAT32_RELATIVE
         )

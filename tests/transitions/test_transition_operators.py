@@ -37,7 +37,7 @@ from non_local_detector.transition_operators import (
 )
 from tests.conftest import (
     FLOAT32_RELATIVE,
-    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     precision_mode,
     set_place_grid,
@@ -1147,7 +1147,7 @@ def test_dense_gaussian_blocks_count_against_the_dense_budget(n_dense):
     np.testing.assert_allclose(
         fused.pair_products(filtered, ratio),
         operator.pair_products(filtered, ratio),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -1170,9 +1170,9 @@ def test_backward_and_pairs_matches_separate_products(max_dense_bytes):
     filtered = jnp.asarray(rng.uniform(0.01, 1, mask.sum()), dtype=np.float32)
     ratio = jnp.asarray(rng.uniform(0.5, 2, mask.sum()), dtype=np.float32)
     backward, pairs = jax.jit(fused.backward_and_pairs)(ratio, filtered)
-    np.testing.assert_allclose(backward, fused.backward(ratio), **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(backward, fused.backward(ratio), **FLOAT32_RELATIVE)
     np.testing.assert_allclose(
-        pairs, fused.pair_products(filtered, ratio), **FLOAT32_ROUNDING
+        pairs, fused.pair_products(filtered, ratio), **FLOAT32_RELATIVE
     )
 
 
@@ -1709,7 +1709,7 @@ def test_one_bin_blocks_match_dense_across_environments(
         allow_dense_fallback=allow_dense_fallback,
     )
     np.testing.assert_allclose(
-        np.asarray(LazyDenseTransition(operator)), dense, **FLOAT64_ROUNDING
+        np.asarray(LazyDenseTransition(operator)), dense, **FLOAT64_RELATIVE
     )
     local_row = dense[np.flatnonzero(state_ind == 0)[0]]
     for state, env in ((1, envs[0]), (2, envs[1])):

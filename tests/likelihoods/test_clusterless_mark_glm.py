@@ -55,7 +55,9 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
 )
 from tests.conftest import (
     EXACT,
+    FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
     em_stops_at_max_iter,
@@ -366,7 +368,7 @@ def test_single_spike_mixture_is_a_regularized_gaussian_at_its_mark():
     covariance = np.linalg.inv(
         mixture.precisions_cholesky[0] @ mixture.precisions_cholesky[0].T
     )
-    np.testing.assert_allclose(covariance, 4.0 * np.eye(4), **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(covariance, 4.0 * np.eye(4), **FLOAT64_RELATIVE)
 
 
 def test_responsibilities_of_overlapping_components_match_scipy():
@@ -439,7 +441,7 @@ def test_soft_cell_counts_sum_each_spikes_shares_split_by_responsibility(
         expected.append(counts)
 
     got = clusterless_mark_glm._soft_cell_counts(events)(cell, n_cells)
-    np.testing.assert_allclose(got, np.concatenate(expected), **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(got, np.concatenate(expected), **FLOAT64_RELATIVE)
 
 
 def test_mark_mixture_spikes_count_by_their_weight():
@@ -804,7 +806,7 @@ def test_padding_features_changes_a_variational_fit_only_by_rounding(
     np.testing.assert_allclose(
         float(padded_fit.lower_bound),
         float(own_fit.lower_bound),
-        **FLOAT64_ROUNDING,
+        **FLOAT64_RELATIVE,
     )
 
     # The same padded marks with every feature counted fit another mixture.
@@ -913,7 +915,7 @@ def test_weighted_bound_equals_the_bound_of_replicated_spikes(monkeypatch):
         np.testing.assert_allclose(
             bound(centred, copies),
             bound(replicated, np.ones(len(replicated))),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
 
 
@@ -1001,7 +1003,7 @@ def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
     ):
         np.testing.assert_allclose(np.asarray(got), expected, **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
-        float(fit.lower_bound), model.lower_bound_, **FLOAT64_ROUNDING
+        float(fit.lower_bound), model.lower_bound_, **FLOAT64_RELATIVE
     )
     np.testing.assert_allclose(
         np.asarray(fit.counts),
@@ -1349,7 +1351,7 @@ def test_electrode_without_encoding_spikes_is_background_only(track_1d, is_local
         + reference[2].log_density(decode_marks[2])[0]
         + np.log(np.diff(time_edges)[2])
     )
-    np.testing.assert_allclose(difference[2], expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(difference[2], expected, **FLOAT32_RELATIVE)
     assert np.all(difference[np.arange(10) != 2] == 0.0)
 
 

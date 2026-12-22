@@ -24,7 +24,7 @@ from tests._transition_statistics import (
     filter_and_smooth,
     filter_and_smooth_covariate,
 )
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE
 
 N_TIME = 23
 STATE_IND = np.array([0, 0, 0, 1, 1, 1])
@@ -233,12 +233,12 @@ def test_public_smoother_given_the_filter_predictions_matches_the_driver(covaria
 
     # Measured: within 6e-8 of the driver's rows.
     np.testing.assert_allclose(
-        np.asarray(smoothed), np.asarray(expected.acausal_posterior), **FLOAT32_ROUNDING
+        np.asarray(smoothed), np.asarray(expected.acausal_posterior), **FLOAT32_RELATIVE
     )
     np.testing.assert_allclose(
         np.asarray(predicted),
         np.asarray(expected.predictive_posterior),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 

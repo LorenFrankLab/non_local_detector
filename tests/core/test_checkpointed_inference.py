@@ -16,7 +16,11 @@ from tests._transition_statistics import (
     filter_and_smooth,
     filter_and_smooth_covariate,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, tolerance
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    tolerance,
+)
 
 # The marginal log likelihood is accumulated in float64 on the host: identical
 # on CPU (JAX 0.9.0 and 0.12.1) and the A100 here. Main's bound.
@@ -1272,7 +1276,7 @@ def test_ieee_nonfinite_sum(chunks):
     with np.errstate(invalid="ignore"):
         expected = np.sum(chunks, dtype=np.float64)
     np.testing.assert_allclose(
-        _sum_evidence(iter(chunks)), expected, **FLOAT64_ROUNDING, equal_nan=True
+        _sum_evidence(iter(chunks)), expected, **FLOAT64_RELATIVE, equal_nan=True
     )
 
 
@@ -1332,7 +1336,7 @@ def test_stable_fsum_overflow_exhausts_input_and_preserves_ieee_total(tail):
             yield value
 
     np.testing.assert_allclose(
-        _sum_evidence(chunks()), reference, **FLOAT64_ROUNDING, equal_nan=True
+        _sum_evidence(chunks()), reference, **FLOAT64_RELATIVE, equal_nan=True
     )
     assert len(visited) == len(values)
 
@@ -1451,7 +1455,7 @@ def test_float64_evidence_overflow_keeps_full_replay_and_cleanup(tmp_path, tail,
         checkpoint_dir=tmp_path,
     )
     np.testing.assert_allclose(
-        result.marginal_log_likelihood, reference, **FLOAT64_ROUNDING, equal_nan=True
+        result.marginal_log_likelihood, reference, **FLOAT64_RELATIVE, equal_nan=True
     )
     np.testing.assert_array_equal(result.dataset.acausal_state_probabilities, expected)
     assert len(calls) == 2 * len(ll)

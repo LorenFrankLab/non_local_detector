@@ -298,7 +298,7 @@ class TestDeepTailRateTerm:
         )
 
         np.testing.assert_allclose(
-            np.asarray(out)[1], np.log(self.RATE), **FLOAT32_ROUNDING
+            np.asarray(out)[1], np.log(self.RATE), **FLOAT32_RELATIVE
         )
 
     @pytest.mark.parametrize("bin_tile_size", [None, 3], ids=["untiled", "tiled"])
@@ -323,7 +323,7 @@ class TestDeepTailRateTerm:
         event_term = np.asarray(with_spike - baseline)
 
         np.testing.assert_allclose(
-            event_term[1], np.log(2 * self.RATE), **FLOAT32_ROUNDING
+            event_term[1], np.log(2 * self.RATE), **FLOAT32_RELATIVE
         )
         assert np.all(event_term[[0, 2, 3]] == 0.0)
 

@@ -117,7 +117,7 @@ def test_every_em_path_leaves_the_initial_conditions_as_fit_set_them(
 
     _assert_initial_conditions_as_fitted(em, fit)
     initial = em.initial_conditions_[em.is_track_interior_state_bins_]
-    np.testing.assert_allclose(initial.sum(dtype=np.float64), 1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(initial.sum(dtype=np.float64), 1.0, **FLOAT32_RELATIVE)
 
 
 def test_non_local_states_stay_reachable_at_the_start_of_a_decode(recording):
@@ -171,7 +171,7 @@ def test_detector_after_em_decodes_another_window_as_after_fit(recording, cls, k
     _assert_initial_conditions_as_fitted(em, fit)
     expected = fit.predict(**other, time_edges=_edges(other)).acausal_posterior
     actual = em.predict(**other, time_edges=_edges(other)).acausal_posterior
-    np.testing.assert_allclose(actual.values, expected.values, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual.values, expected.values, **FLOAT32_RELATIVE)
 
 
 @em_stops_at_max_iter

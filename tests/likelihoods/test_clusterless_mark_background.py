@@ -374,7 +374,7 @@ def test_zero_rate_electrode_scores_background(run_data, algorithm, has_referenc
         if has_reference:
             expected += reference.log_density(mark)[0]
         np.testing.assert_allclose(
-            with_spike[row] - without[row], expected, **FLOAT32_ROUNDING
+            with_spike[row] - without[row], expected, **FLOAT32_RELATIVE
         )
 
 

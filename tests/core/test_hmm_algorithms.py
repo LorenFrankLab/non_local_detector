@@ -88,7 +88,7 @@ class TestFilter:
         np.testing.assert_allclose(
             predicted_next,
             np.asarray(filtered[-1]) @ np.asarray(trans),
-            **FLOAT32_ROUNDING,
+            **FLOAT32_RELATIVE,
         )
         assert np.ndim(log_marginal) == 0
 
@@ -243,7 +243,7 @@ class TestSmoother:
         # Measured error 0 (float32) and 1e-16 (float64); pulling the final
         # row back through the transition changes it by ~1e-1.
         assert smoothed.shape == filtered.shape
-        np.testing.assert_allclose(smoothed[-1], filtered[-1], **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(smoothed[-1], filtered[-1], **FLOAT32_RELATIVE)
 
     def test_smoother_with_deterministic_observations(self):
         """With very informative observations, should be very certain."""
@@ -353,7 +353,7 @@ def test_smoother_slice_under_jit_matches_the_whole_pass(covariate):
         )
 
     np.testing.assert_allclose(
-        smooth_slice(predicted[n_slice]), whole[:n_slice], **FLOAT32_ROUNDING
+        smooth_slice(predicted[n_slice]), whole[:n_slice], **FLOAT32_RELATIVE
     )
     wrong_row = np.abs(smooth_slice(predicted[n_slice - 1]) - whole[:n_slice])
     assert wrong_row.max() > 5e-3
@@ -442,7 +442,7 @@ class TestSmootherRatioRange:
         np.testing.assert_array_equal(scaled_smoothed, smoothed)
         # Scaling by a power of two is exact.
         np.testing.assert_array_equal(scaled_pairs, pairs)
-        np.testing.assert_allclose(np.sum(pairs, axis=(1, 2)), 1.0, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(np.sum(pairs, axis=(1, 2)), 1.0, **FLOAT32_RELATIVE)
 
     # The rerun scans every row again, so it also has to be right past the
     # scan's unrolled trips: a whole number of them, and leftover rows.
@@ -507,7 +507,7 @@ class TestSmootherRatioRange:
             # ``initial`` cancels in every row, the last included.
             np.testing.assert_allclose(scaled_pairs, pairs, **FLOAT32_RELATIVE)
             np.testing.assert_allclose(
-                scaled_pairs.sum(axis=(1, 2)), 1.0, **FLOAT32_ROUNDING
+                scaled_pairs.sum(axis=(1, 2)), 1.0, **FLOAT32_RELATIVE
             )
 
     @pytest.mark.parametrize("blocks", [False, True], ids=["dense", "structured"])
@@ -1812,7 +1812,7 @@ class TestSingleStateHMM:
 
         (marginal, _), (filtered, _) = filter(initial, transition, log_likelihoods)
 
-        np.testing.assert_allclose(np.asarray(filtered), 1.0, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(np.asarray(filtered), 1.0, **FLOAT32_RELATIVE)
         np.testing.assert_allclose(
             float(marginal), float(log_likelihoods.sum()), **FLOAT32_ROUNDING
         )
@@ -1869,7 +1869,7 @@ def test_covariate_smoother_keeps_a_declared_state_without_bins():
             np.testing.assert_allclose(
                 probabilities[:, :2],
                 getattr(without, name),
-                **FLOAT32_ROUNDING,
+                **FLOAT32_RELATIVE,
                 err_msg=name,
             )
         else:
@@ -1880,5 +1880,5 @@ def test_covariate_smoother_keeps_a_declared_state_without_bins():
     np.testing.assert_allclose(
         declared.transition_responses[:, :2, :2],
         without.transition_responses,
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )

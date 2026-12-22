@@ -286,7 +286,7 @@ def test_weight_rescaling_preserves_the_whole_estimator(covariance_type, scale, 
         baseline.score_samples(X),
         **RESCALED_WEIGHT_FIT_TOLERANCE,
     )
-    np.testing.assert_allclose(np.sum(scaled.weights_), 1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(np.sum(scaled.weights_), 1.0, **FLOAT32_RELATIVE)
     # Normalization happens on a copy: the caller's array is never rescaled.
     np.testing.assert_array_equal(scaled_weights, original)
 
@@ -320,7 +320,7 @@ def test_nonfinite_values_in_zero_weight_rows_are_accepted():
     actual = _fit(jnp.asarray(contaminated), weights)
     for name in ("means_", "covariances_", "weights_", "lower_bound_"):
         np.testing.assert_allclose(
-            getattr(actual, name), getattr(reference, name), **FLOAT32_ROUNDING
+            getattr(actual, name), getattr(reference, name), **FLOAT32_RELATIVE
         )
 
 
@@ -385,7 +385,7 @@ def test_full_warm_start_allows_fewer_samples_than_components():
         ),
     ).fit(X, jax.random.PRNGKey(0))
     assert np.isfinite(model.lower_bound_)
-    np.testing.assert_allclose(np.sum(model.weights_), 1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(np.sum(model.weights_), 1.0, **FLOAT32_RELATIVE)
 
 
 def test_kmeans_initialization_honors_relative_sample_weights():

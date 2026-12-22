@@ -24,7 +24,13 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
     predict_sorted_spikes_glm_log_likelihood,
 )
-from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import (
+    EXACT,
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
 )
@@ -772,7 +778,7 @@ class TestBatchedPoissonRegression:
         device, device_singular = fit()
         # The solves differ at most by float64 rounding, a few float32 ulps of
         # the coefficients after the Newton steps.
-        np.testing.assert_allclose(device, host, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(device, host, **EXACT)
         assert device_singular == host_singular
         assert bool(host_singular) == unsupported_column
 
@@ -931,7 +937,7 @@ class TestBatchedPoissonRegression:
         ) / weight_sum
         expected = -np.linalg.solve(hessian[:3], gradient[:3, :, None])[..., 0]
         # float64 rounding of well-conditioned 5 x 5 solves: observed 1e-16.
-        np.testing.assert_allclose(direction[:3], expected, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(direction[:3], expected, **FLOAT64_RELATIVE)
         assert not np.any(np.isfinite(direction[3:]))
 
     def test_device_newton_solve_takes_the_penalty_matrix(self, problem, monkeypatch):
@@ -957,7 +963,7 @@ class TestBatchedPoissonRegression:
         host = fit()
         monkeypatch.setattr(sorted_spikes_glm, "_solves_on_device", lambda array: True)
         device = fit()
-        np.testing.assert_allclose(device, host, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(device, host, **EXACT)
         # The penalty is in effect: the ridge-only fit differs.
         ridge = np.asarray(fit_poisson_regressions(design_matrix, spikes, weights))
         assert np.max(np.abs(ridge - host)) > PENALTY_MATRIX_EFFECT_MIN
@@ -1027,7 +1033,7 @@ class TestLogRatePrior:
         coefficient_variance = 1.0 / (2.0 * l2_penalty)
         implied_variance = coefficient_variance * np.sum(spline**2, axis=1)
         np.testing.assert_allclose(
-            implied_variance.mean(), prior_std**2, **FLOAT32_ROUNDING
+            implied_variance.mean(), prior_std**2, **FLOAT32_RELATIVE
         )
 
     def test_intercept_only_basis_has_no_penalty(self):
@@ -1204,7 +1210,7 @@ class TestWeightedEventOwnership:
 
         ((event_counts, exposure),) = captured
         np.testing.assert_allclose(
-            event_counts, [0.0, 1.0, 0.0, 1.5, 0.0], **FLOAT64_ROUNDING
+            event_counts, [0.0, 1.0, 0.0, 1.5, 0.0], **FLOAT64_RELATIVE
         )
         np.testing.assert_array_equal(exposure, mask)
         assert np.all(np.isfinite(encoding["place_fields"]))
@@ -1240,7 +1246,7 @@ class TestWeightedEventOwnership:
         np.testing.assert_allclose(
             event_counts.sum(),
             np.interp(spike_times, position_time, weights).sum(),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
         np.testing.assert_array_equal(event_counts[weights == 0.0], 0.0)
         assert np.all(np.isfinite(encoding["place_fields"]))
@@ -1263,7 +1269,7 @@ class TestWeightedEventOwnership:
 
         ((event_counts, _),) = captured
         np.testing.assert_allclose(
-            event_counts, [1.75, 1.25, 0.0, 0.25, 2.75], **FLOAT64_ROUNDING
+            event_counts, [1.75, 1.25, 0.0, 0.25, 2.75], **FLOAT64_RELATIVE
         )
 
 
@@ -1329,10 +1335,10 @@ def test_track_graph_fit_linearizes_two_dimensional_position():
     from_linear = fit(linear)
 
     np.testing.assert_allclose(
-        from_xy["place_fields"], from_linear["place_fields"], **FLOAT32_ROUNDING
+        from_xy["place_fields"], from_linear["place_fields"], **FLOAT32_RELATIVE
     )
     np.testing.assert_allclose(
-        from_xy["coefficients"], from_linear["coefficients"], **FLOAT32_ROUNDING
+        from_xy["coefficients"], from_linear["coefficients"], **FLOAT32_RELATIVE
     )
 
 
@@ -1384,7 +1390,7 @@ def test_place_field_rates_request_highest_precision():
     np.testing.assert_allclose(
         sorted_spikes_glm.glm_rates(design, coefficients),
         np.full((7, 3), np.exp(4.0)),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -2044,6 +2050,6 @@ class TestSmoothnessPriorOnPreparedBasis:
         np.testing.assert_allclose(
             smooth.coefficient_penalty(smooth_coef),
             np.einsum("kp,pq,kq->", smooth_coef, smooth.penalty_matrix, smooth_coef),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
         assert smooth.coefficient_penalty(smooth_coef) > 0.0

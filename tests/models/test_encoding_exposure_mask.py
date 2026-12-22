@@ -31,7 +31,11 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
 from non_local_detector.observation_models import ObservationModel
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+)
 
 SAMPLING_FREQUENCY = 100.0
 DURATION = 40.0
@@ -86,7 +90,7 @@ def test_detector_passes_exposure_mask_as_weights(monkeypatch, run_data):
 
     weights = captured["weights"]
     assert weights is not None, "the detector dropped the exposure mask"
-    np.testing.assert_allclose(weights, is_training.astype(float), **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(weights, is_training.astype(float), **FLOAT64_RELATIVE)
 
 
 def test_glm_group_without_training_coverage_returns_eps_model():

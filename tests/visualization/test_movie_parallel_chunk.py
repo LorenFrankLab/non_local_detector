@@ -20,7 +20,7 @@ from non_local_detector.visualization.movie import (
     _render_single_env_frame,
     _setup_single_env_figure,
 )
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 
 def _make_frame_data(n_time: int = 100, sampling_frequency: float = 500.0) -> dict:
@@ -243,7 +243,7 @@ def test_movie_rate_window_is_centred_on_frame_and_cut_at_recording_edges(
         is_inside = (row + offsets >= 0) & (row + offsets < n_rows)
         line = axes["multiunit_line"]
         np.testing.assert_allclose(
-            line.get_xdata(), offsets[is_inside] / 500.0, **FLOAT64_ROUNDING
+            line.get_xdata(), offsets[is_inside] / 500.0, **FLOAT64_RELATIVE
         )
         np.testing.assert_array_equal(line.get_ydata(), row + offsets[is_inside])
         assert axes["ax1"].get_xlim() == (-0.5, 0.5)

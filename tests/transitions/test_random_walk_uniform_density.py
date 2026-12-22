@@ -29,6 +29,7 @@ from non_local_detector.transition_operators import (
 )
 from tests.conftest import (
     FLOAT32_RELATIVE,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     set_place_grid,
     uniform_density_scaling,
@@ -550,5 +551,5 @@ def test_structured_block_pickled_in_the_earlier_layout_applies_its_matrix():
     np.testing.assert_allclose(
         restored.entries(np.arange(n_bins)[:, None], np.arange(n_bins)[None, :]),
         earlier,
-        **FLOAT64_ROUNDING,
+        **FLOAT64_RELATIVE,
     )

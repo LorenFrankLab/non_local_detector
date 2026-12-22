@@ -21,7 +21,7 @@ from non_local_detector.core import (
     _safe_log,
     check_converged,
 )
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
 
 # A likelihood ratio of e^10 between two equal-prior states leaves the
 # favored state's posterior at 1 - 4.5e-5; 0.99 checks it is nearly 1.
@@ -168,7 +168,7 @@ class TestSafeLog:
         expected = jnp.log(x)
 
         # Assert
-        assert jnp.allclose(result, expected, **FLOAT32_ROUNDING)
+        assert jnp.allclose(result, expected, **FLOAT32_RELATIVE)
 
     def test_safe_log_of_zero_returns_negative_inf(self):
         """Zero should return -inf (valid in log probability space)."""
@@ -233,7 +233,7 @@ class TestSafeLog:
             assert jnp.isinf(result[0])
             assert result[0] < 0
         elif expected_result == "zero":
-            assert jnp.allclose(result[0], 0.0, **FLOAT32_ROUNDING)
+            assert jnp.allclose(result[0], 0.0, **FLOAT32_RELATIVE)
         elif expected_result == "finite_positive":
             # Must not be NaN; may overflow to +inf in float32
             assert not jnp.isnan(result[0])
@@ -261,7 +261,7 @@ class TestSafeLog:
         result = _safe_log(x)
 
         # Assert
-        assert jnp.allclose(result, 0.0, **FLOAT32_ROUNDING)
+        assert jnp.allclose(result, 0.0, **FLOAT32_RELATIVE)
 
     def test_safe_log_vectorization(self):
         """Should handle vectorized operations correctly."""

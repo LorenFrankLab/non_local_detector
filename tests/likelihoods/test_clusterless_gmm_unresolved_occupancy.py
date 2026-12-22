@@ -37,7 +37,6 @@ from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
-    FLOAT64_ROUNDING,
     precision_mode,
 )
 
@@ -541,7 +540,7 @@ def test_transforms_with_the_background_score_spikes_at_unresolved_positions(
                 loc=reference.location,
                 scale=reference.scale,
             ),
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
 
 
@@ -565,5 +564,5 @@ def test_mdci_with_the_background_scores_a_trajectory_entirely_unresolved(
         coverage["encoding"], 0, *arguments, mark_reference=reference
     )
 
-    np.testing.assert_allclose(v, ircm_v, **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(u, spike_times / position_time[-1], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(v, ircm_v, **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(u, spike_times / position_time[-1], **FLOAT64_RELATIVE)

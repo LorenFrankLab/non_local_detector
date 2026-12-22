@@ -342,7 +342,7 @@ def test_random_walk_on_one_bin_grid_is_identity():
     transition = RandomWalk().make_state_transition([env])
 
     assert transition.shape == (1, 1)
-    np.testing.assert_allclose(transition, [[1.0]], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(transition, [[1.0]], **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize(("movement_mean", "movement_var"), [(0.0, 6.0), (1.5, 0.5)])
@@ -683,7 +683,7 @@ def test_empirical_movement_bins_positions_as_the_environment_does(layout):
     expected = np.zeros((n_bins, n_bins))
     np.add.at(expected, (bins[:-1], bins[1:]), 1)
     expected /= np.maximum(expected.sum(axis=1, keepdims=True), 1)
-    np.testing.assert_allclose(transition, expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(transition, expected, **FLOAT64_RELATIVE)
     assert not transition[~interior].any()
     assert not transition[:, ~interior].any()
 

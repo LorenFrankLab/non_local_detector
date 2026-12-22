@@ -26,7 +26,12 @@ from non_local_detector.likelihoods.gmm import (
     as_floating,
     compute_precision_cholesky,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    precision_mode,
+)
 from tests.likelihoods.conftest import assert_same_gmm_fit, count_compilations
 
 # Distance within which some fitted mean recovers each true cluster center
@@ -149,7 +154,7 @@ def test_partial_user_init_only_means_are_respected(key):
     init_weights, init_means, init_cov = params
     # Provided means used as-is at initialization.
     assert np.allclose(
-        np.asarray(init_means), np.asarray(means_init), **FLOAT32_ROUNDING
+        np.asarray(init_means), np.asarray(means_init), **FLOAT32_RELATIVE
     )
     # Missing weights default to the resp-based estimate (a valid simplex).
     assert np.isclose(float(np.asarray(init_weights).sum()), 1.0, **FLOAT32_ROUNDING)

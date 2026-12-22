@@ -31,7 +31,7 @@ from non_local_detector.analysis import (
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.time_edges import time_edges_from_centers
 from tests.conftest import (
-    FLOAT32_ROUNDING,
+    FLOAT32_RELATIVE,
     em_stops_at_max_iter,
     spread_over_sample_bins,
 )
@@ -202,7 +202,7 @@ def test_each_environment_matches_a_fit_on_its_samples_alone(
                 np.asarray(joint_model[key]),
                 np.asarray(alone_model[key]),
                 err_msg=f"{name}: {key}",
-                **FLOAT32_ROUNDING,
+                **FLOAT32_RELATIVE,
             )
 
 
@@ -380,5 +380,5 @@ def test_em_encoding_refit_keeps_each_environment_on_its_own_samples(
                 np.asarray(joint_model[key]),
                 np.asarray(alone_model[key]),
                 err_msg=f"{name}: {key}",
-                **FLOAT32_ROUNDING,
+                **FLOAT32_RELATIVE,
             )

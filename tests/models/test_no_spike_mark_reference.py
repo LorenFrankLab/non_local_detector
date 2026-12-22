@@ -31,7 +31,12 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    em_stops_at_max_iter,
+)
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 N_TRAIN = 8_000
@@ -261,7 +266,7 @@ def test_no_spike_adds_training_reference_log_density_per_spike():
             mark, df=REFERENCE_DEGREES_OF_FREEDOM, loc=location, scale=scale
         ).sum()
     np.testing.assert_allclose(
-        result.log_likelihood.to_numpy()[:, 0], expected, **FLOAT32_ROUNDING
+        result.log_likelihood.to_numpy()[:, 0], expected, **FLOAT32_RELATIVE
     )
 
 
@@ -323,7 +328,7 @@ def test_electrode_without_training_marks_adds_no_reference_term():
     expected = -2 * 5.0 * np.diff(edges)
     expected[10] += np.log(5.0 * np.diff(edges)[10])
     np.testing.assert_allclose(
-        result.log_likelihood.to_numpy()[:, 0], expected, **FLOAT32_ROUNDING
+        result.log_likelihood.to_numpy()[:, 0], expected, **FLOAT32_RELATIVE
     )
 
 
@@ -430,7 +435,7 @@ def test_reference_scale_adds_kernel_scale_to_training_spread(n_spikes, value):
     )
     weights = np.linspace(1.0, 2.0, n_spikes)
     reference = fit_mark_reference(marks, weights, 24.0)
-    np.testing.assert_allclose(reference.scale[0], 24.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(reference.scale[0], 24.0, **FLOAT64_RELATIVE)
     p = weights / weights.sum()
     spread = p @ (marks[:, 1] - p @ marks[:, 1]) ** 2
     np.testing.assert_allclose(

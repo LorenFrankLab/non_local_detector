@@ -8,7 +8,7 @@ import xarray as xr
 
 from non_local_detector import Environment, SortedSpikesDecoder
 from non_local_detector.likelihoods.common import get_spikecount_per_time_bin
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 
 @pytest.fixture
@@ -29,7 +29,7 @@ def test_grid_constructor_is_available_from_package():
     np.testing.assert_allclose(
         calculate_time_edges([0, 0.01], sampling_frequency=500),
         np.arange(6) * 0.002,
-        **FLOAT64_ROUNDING,
+        **FLOAT64_RELATIVE,
     )
 
 

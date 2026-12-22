@@ -24,6 +24,7 @@ from non_local_detector.exceptions import DataError, ValidationError
 from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
     em_stops_at_max_iter,
@@ -397,7 +398,7 @@ def test_em_encoding_weights_are_interpolated_from_bin_centers(family, monkeypat
     )
     assert not inside[0]
     assert inside[1:].all()
-    np.testing.assert_allclose(weights[0], expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(weights[0], expected, **FLOAT64_RELATIVE)
 
 
 # ----------------------------------------------------------------- transitions

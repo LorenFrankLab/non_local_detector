@@ -4,7 +4,7 @@ import matplotlib as mpl
 import numpy as np
 
 from non_local_detector.environment import Environment
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import FLOAT64_RELATIVE
 
 mpl.use("Agg")
 import matplotlib.pyplot as plt
@@ -46,7 +46,7 @@ def test_plot_grid_1d_open_field_draws_edges_and_interior():
         assert ax is ax_in
         mesh, edge_lines = ax.collections
         segments = np.asarray(edge_lines.get_segments())
-        np.testing.assert_allclose(segments[:, 0, 0], env.edges_[0], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(segments[:, 0, 0], env.edges_[0], **FLOAT64_RELATIVE)
         np.testing.assert_array_equal(
             np.asarray(mesh.get_array()).ravel(),
             env.is_track_interior_.astype(float),

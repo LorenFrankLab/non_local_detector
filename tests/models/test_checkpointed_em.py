@@ -16,6 +16,7 @@ from non_local_detector.exceptions import ValidationError
 from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     em_stops_at_max_iter,
 )
 
@@ -476,7 +477,7 @@ def _assert_store_keeps_em_traces(in_memory, stored, loaded, n_iter):
         np.testing.assert_array_equal(loaded.attrs[name], stored.attrs[name])
         # The final E-step writing a store is a different compiled program.
         np.testing.assert_allclose(
-            loaded.attrs[name], in_memory.attrs[name], **FLOAT32_ROUNDING
+            loaded.attrs[name], in_memory.attrs[name], **FLOAT64_RELATIVE
         )
     for name in ("em_transition_representation", "em_chunk_size"):
         assert loaded.attrs[name] == stored.attrs[name] == in_memory.attrs[name]
@@ -510,7 +511,7 @@ def test_checkpointed_em_writes_the_final_posterior_to_disk(tmp_path):
     assert stored["acausal_posterior"].variable._in_memory is False
     for name in in_memory.data_vars:
         np.testing.assert_allclose(
-            stored[name].values, in_memory[name].values, **FLOAT32_ROUNDING
+            stored[name].values, in_memory[name].values, **FLOAT32_RELATIVE
         )
     np.testing.assert_array_equal(
         stored.attrs["marginal_log_likelihoods"],
@@ -520,7 +521,7 @@ def test_checkpointed_em_writes_the_final_posterior_to_disk(tmp_path):
     np.testing.assert_allclose(
         loaded["acausal_posterior"].values,
         in_memory["acausal_posterior"].values,
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
     _assert_store_keeps_em_traces(in_memory, stored, loaded, model.n_iter_)
 

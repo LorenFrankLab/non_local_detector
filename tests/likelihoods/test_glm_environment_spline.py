@@ -15,7 +15,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     predict_sorted_spikes_glm_log_likelihood,
 )
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE
 
 # The GLM's iterative fit against the closed-form rate: the optimizer's stopping
 # point, not rounding.
@@ -172,4 +172,4 @@ def test_local_rate_beyond_the_environment_is_the_edge_bin_rate():
     )
     local_rate = -np.asarray(log_likelihood)[:, 0] / dt
     edge_rate = np.where(beyond < 50.0, field[0], field[-1])
-    np.testing.assert_allclose(local_rate, edge_rate, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(local_rate, edge_rate, **FLOAT32_RELATIVE)

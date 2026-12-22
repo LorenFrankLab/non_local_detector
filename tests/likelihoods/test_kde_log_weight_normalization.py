@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 
 from non_local_detector.likelihoods.common import LOG_EPS, log_kde
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
 
 # The floor LOG_EPS is reproduced to 8.1e-11 relative. Main's bound.
 LOG_EPS_RTOL = 1e-7
@@ -65,7 +65,7 @@ def test_log_kde_weighted_gaussian_density_and_query_gradient_match_oracle():
     expected_grad = (-difference * mass).sum(axis=1) / mass.sum(axis=1)
     np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
     np.testing.assert_allclose(
-        jax.grad(score)(query)[:, 0], expected_grad, **FLOAT32_ROUNDING
+        jax.grad(score)(query)[:, 0], expected_grad, **FLOAT32_RELATIVE
     )
 
 
@@ -78,4 +78,4 @@ def test_log_kde_keeps_a_weight_whose_ratio_to_the_largest_underflows():
         jnp.array([1e-30, 1e10]),
     )
     expected = np.log(1e-30 / (1e-30 + 1e10)) - 0.5 * np.log(2 * np.pi)
-    np.testing.assert_allclose(actual, [expected], **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, [expected], **FLOAT32_RELATIVE)

@@ -31,7 +31,7 @@ from non_local_detector.likelihoods.diffusion import (
     heat_kernel_rank,
     to_density,
 )
-from tests.conftest import EXACT, FLOAT64_ROUNDING, scaled
+from tests.conftest import EXACT, FLOAT64_RELATIVE, FLOAT64_ROUNDING, scaled
 from tests.likelihoods._sorted_spikes_helpers import (
     make_2d_env,
     make_linear_track_env,
@@ -1319,7 +1319,7 @@ def test_uniform_grids_keep_the_finite_difference_operator(make_env):
     laplacian = build_laplacian(graph).toarray()
     expected = _laplacian_from_bin_centers(env)
 
-    np.testing.assert_allclose(laplacian, expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(laplacian, expected, **FLOAT64_RELATIVE)
     sigma = np.sqrt(12.5)
     t = sigma**2 / 2.0
     root = np.sqrt(bin_sizes)
@@ -1420,7 +1420,7 @@ def test_operator_cache_entries_of_earlier_versions_are_not_used():
     np.testing.assert_allclose(
         cached_eigenbasis(env, rank=None)[0],
         cached_eigenbasis(fresh, rank=None)[0],
-        **FLOAT64_ROUNDING,
+        **FLOAT64_RELATIVE,
     )
     assert cached_heat_kernel_eigenbasis(env, sigma)[0].size > 3
     assert not np.allclose(cached_eigenbasis(env, rank=None)[0], stale_basis[0])
@@ -1468,7 +1468,7 @@ def test_center_conductances_equal_the_dense_kron_reduction():
 
     assert set(coupled) == set(expected)
     for pair, conductance in expected.items():
-        np.testing.assert_allclose(coupled[pair][0], conductance, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(coupled[pair][0], conductance, **FLOAT64_RELATIVE)
     # Path lengths through the eliminated nodes.
     assert coupled[("c0", "c2")][1] == 1.0 + 3.0 + 1.5
     assert coupled[("c3", "c4")][1] == 0.7 + 0.8

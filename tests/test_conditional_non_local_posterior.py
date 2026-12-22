@@ -33,7 +33,7 @@ from non_local_detector.models.non_local_model import (
 )
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT64_ROUNDING, make_state_bins_results
+from tests.conftest import FLOAT64_RELATIVE, make_state_bins_results
 
 DEFAULT_NAMES = [
     "Local",
@@ -159,7 +159,7 @@ def _assert_matches_expected(posterior, results, non_local_names):
     assert posterior.dims[0] == "time"
     values = posterior.values.reshape(posterior.shape[0], -1)
     np.testing.assert_allclose(
-        values, _expected_conditional(results, non_local_names), **FLOAT64_ROUNDING
+        values, _expected_conditional(results, non_local_names), **FLOAT64_RELATIVE
     )
 
 
@@ -330,5 +330,5 @@ def test_non_local_states_of_two_environments_are_not_summed():
         results, ["Local", "A"], observation_models[:2]
     )
     np.testing.assert_allclose(
-        conditional.values, [[0.75, 0.25, 0.0]], **FLOAT64_ROUNDING
+        conditional.values, [[0.75, 0.25, 0.0]], **FLOAT64_RELATIVE
     )

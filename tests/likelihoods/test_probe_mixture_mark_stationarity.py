@@ -27,7 +27,7 @@ from non_local_detector.likelihoods.clusterless_probe_mixture import (
     predict_clusterless_probe_mixture_log_likelihood,
 )
 from non_local_detector.likelihoods.mark_reference import fit_mark_references
-from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
+from tests.conftest import EXACT, FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
 
 _DURATION = 900.0  # 15 blocks of 60 s
 _POSITION_RATE = 30.0  # Hz
@@ -454,7 +454,7 @@ def test_training_seconds_by_block_splits_a_held_position_across_blocks():
     seconds = training_seconds_by_block(support, is_training)
     np.testing.assert_allclose(seconds, [0.0, 0.0, 30.05, 20.0], **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
-        seconds.sum(), support.exposure[is_training].sum(), **FLOAT64_ROUNDING
+        seconds.sum(), support.exposure[is_training].sum(), **FLOAT64_RELATIVE
     )
 
 
@@ -472,9 +472,9 @@ def test_training_seconds_by_block_integrates_sparse_samples_across_blocks():
 
     # Block 0 (0-60 s): 50 + (10 - 10**2 / 160); block 1 (60-120 s):
     # 60 - (70**2 - 10**2) / 160; block 2 (120-130 s): 10 - (80**2 - 70**2) / 160.
-    np.testing.assert_allclose(seconds, [59.375, 30.0, 0.625], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(seconds, [59.375, 30.0, 0.625], **EXACT)
     np.testing.assert_allclose(
-        seconds.sum(), support.exposure[is_training].sum(), **FLOAT64_ROUNDING
+        seconds.sum(), support.exposure[is_training].sum(), **FLOAT64_RELATIVE
     )
 
 

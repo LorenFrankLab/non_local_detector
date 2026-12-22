@@ -45,7 +45,11 @@ from non_local_detector.models.base import (
 )
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.transition_operators import GaussianGridBlock
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+)
 from tests.models._helpers import SORTED_SIM_RATE, type_violations
 
 COMPAT_DATA = Path(__file__).parents[1] / "compat_data"
@@ -690,7 +694,7 @@ def test_stored_row_refits_and_decodes(version, artifact, inputs):
     )
 
     total = results.acausal_posterior.sum("state_bins", skipna=True)
-    np.testing.assert_allclose(total, 1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(total, 1.0, **FLOAT32_RELATIVE)
 
 
 @pytest.mark.parametrize(
@@ -875,7 +879,7 @@ def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
             model.initial_conditions_,
             model.continuous_initial_conditions_
             * model.discrete_initial_conditions_[model.state_ind_],
-            **FLOAT64_ROUNDING,
+            **FLOAT64_RELATIVE,
         )
     np.testing.assert_array_equal(
         saved.initial_conditions_, pickled.initial_conditions_

@@ -12,7 +12,7 @@ import numpy as np
 
 from non_local_detector import SortedSpikesDecoder
 from non_local_detector.models.non_local_model import NonLocalSortedSpikesDetector
-from tests.conftest import FLOAT64_ROUNDING, make_state_bins_results
+from tests.conftest import FLOAT64_RELATIVE, make_state_bins_results
 
 
 class _Recorder:
@@ -88,7 +88,7 @@ def test_decode_panel_uses_non_local_states_whatever_their_names(monkeypatch):
     np.testing.assert_allclose(
         decoded["posterior"].values,
         non_local / non_local.sum(axis=1, keepdims=True),
-        **FLOAT64_ROUNDING,
+        **FLOAT64_RELATIVE,
     )
 
 

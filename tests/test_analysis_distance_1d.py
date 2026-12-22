@@ -27,7 +27,7 @@ from non_local_detector.analysis.distance1D import (
     get_trajectory_data,
 )
 from non_local_detector.exceptions import ValidationError
-from tests.conftest import FLOAT64_ROUNDING, make_state_bins_results
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, make_state_bins_results
 
 
 def _make_positioned_track(n_nodes: int, edge_length: float = 1.0) -> nx.Graph:
@@ -274,7 +274,7 @@ class TestGetTrajectoryData:
         )
 
         np.testing.assert_allclose(
-            mental_position_2d[0], [1.5, 0.0], **FLOAT64_ROUNDING
+            mental_position_2d[0], [1.5, 0.0], **FLOAT64_RELATIVE
         )
         np.testing.assert_array_equal(mental_position_edges[0], [1, 2])
 

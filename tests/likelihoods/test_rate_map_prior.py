@@ -24,7 +24,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_spline_predict_matrix,
     make_track_graph_basis,
 )
-from tests.conftest import FLOAT64_ROUNDING
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 # The penalty of a linear function matches its closed form to 1.4e-11 relative
 # (6e4 eps), where the fit's conditioning (cond about 7) explains 3e-15: the
@@ -258,7 +258,7 @@ def test_track_graph_penalty_does_not_depend_on_bin_size():
         )
         for environment in (_corner_track(2.0), _corner_track(0.25))
     ]
-    np.testing.assert_allclose(penalties[1], penalties[0], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(penalties[1], penalties[0], **FLOAT64_RELATIVE)
 
 
 def _matern_correlation(distance, nu, length):
@@ -868,7 +868,7 @@ def test_penalty_is_the_ridge_plus_the_smoothness_prior(basis_kind):
     ridge = sorted_spikes_glm.log_rate_prior_l2_penalty(predict, 2.0)
     expected = smoothness.copy()
     expected[1:, 1:] += ridge * np.eye(len(expected) - 1)
-    np.testing.assert_allclose(penalty, expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(penalty, expected, **FLOAT64_RELATIVE)
     np.testing.assert_array_equal(penalty[0], 0.0)
     np.testing.assert_array_equal(penalty[:, 0], 0.0)
     if basis_kind == "eigenmodes":

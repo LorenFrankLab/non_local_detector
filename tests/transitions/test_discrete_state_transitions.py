@@ -28,6 +28,7 @@ from non_local_detector.discrete_state_transitions import (
 from non_local_detector.exceptions import DataError, ValidationError
 from tests.conftest import (
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     assert_stochastic_matrix,
 )
@@ -435,7 +436,7 @@ class TestPredictDiscreteStateTransitions:
         expected = softmax(logits, axis=-1)
         assert isinstance(result, np.ndarray)
         assert result.shape == (speed.size, 3, 3)
-        np.testing.assert_allclose(result, expected, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(result, expected, **FLOAT64_RELATIVE)
 
     def test_predictions_vary_with_the_covariate(self, fitted_nonstationary_model):
         """Different speeds give different transition matrices."""
@@ -538,8 +539,8 @@ class TestDefaultCovariateSpline:
                 {"speed": np.array([-5.0, 0.0, 50.0, 80.0])},
             )[0]
         )
-        np.testing.assert_allclose(new_rows[0], new_rows[1], **FLOAT64_ROUNDING)
-        np.testing.assert_allclose(new_rows[3], new_rows[2], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(new_rows[0], new_rows[1], **FLOAT64_RELATIVE)
+        np.testing.assert_allclose(new_rows[3], new_rows[2], **FLOAT64_RELATIVE)
 
     def test_explicit_knots_still_supported(self):
         _, _, design_matrix = DiscreteNonStationaryDiagonal(

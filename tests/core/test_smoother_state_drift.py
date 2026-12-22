@@ -28,7 +28,7 @@ from non_local_detector.transition_operators import (
     _register_operator,
 )
 from tests._transition_statistics import dense_block_operator
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE
 
 # Dividing by the filter's predictions keeps a state's float32 smoothed
 # probability close to the filtered one. How far it drifts over N_TIME steps
@@ -171,7 +171,7 @@ def test_checkpointed_structured_operator(tmp_path, kind, fused, kwargs):
     if "transition_statistics" in kwargs:
         counts = result.transition_statistics
         assert counts[0, 1] == counts[1, 0] == 0
-        np.testing.assert_allclose(counts.sum(), N_TIME - 1, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(counts.sum(), N_TIME - 1, **FLOAT32_RELATIVE)
         np.testing.assert_allclose(
             counts[0, 0] / (N_TIME - 1), 0.503, rtol=0, atol=DRIFT_ATOL
         )

@@ -23,7 +23,6 @@ from non_local_detector.transition_operators import (
 from tests.conftest import (
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
-    FLOAT64_ROUNDING,
     conditioned,
     tolerance,
 )
@@ -505,14 +504,14 @@ def test_float32_likelihoods_with_a_float64_prediction(x64):
     )
 
     assert filtered.dtype == jnp.float64
-    np.testing.assert_allclose(increments[0], -100.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(increments[0], -100.0, **FLOAT64_RELATIVE)
     np.testing.assert_allclose(
         filtered[0], [np.exp(100.0) * 1e-200, 1.0], **FLOAT64_RELATIVE
     )
     np.testing.assert_allclose(
-        increments[1:], np.log(0.5 + 0.5 * np.exp(-100.0)), **FLOAT64_ROUNDING
+        increments[1:], np.log(0.5 + 0.5 * np.exp(-100.0)), **FLOAT64_RELATIVE
     )
-    np.testing.assert_allclose(evidence, increments.sum(), **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(evidence, increments.sum(), **FLOAT64_RELATIVE)
 
 
 def _detector_operator():

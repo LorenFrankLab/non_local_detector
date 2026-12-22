@@ -251,7 +251,7 @@ def test_get_distances_to_interior_bins_1d_graph_values():
     # Distance from animal at 2.5 to every interior bin center
     interior_centers = env.place_bin_centers_[env.is_track_interior_.ravel()].ravel()
     expected = np.abs(interior_centers - 2.5)
-    np.testing.assert_allclose(distances[0], expected, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(distances[0], expected, **EXACT)
 
 
 def test_get_distances_to_interior_bins_caches_matrix():

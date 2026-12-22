@@ -969,7 +969,7 @@ def test_public_smoothers_accept_initial_of_any_positive_scale(name):
     np.testing.assert_allclose(
         _smooth(name, initial=np.full(N_BINS, 2.0), **keywords),
         _smooth(name, initial=np.full(N_BINS, 1 / N_BINS), **keywords),
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -1100,7 +1100,7 @@ def test_public_smoothers_check_concrete_rows_a_jitted_function_closes_over(
             predicted_probs=run.predicted, predicted_probs_next=run.predicted_next
         )
     )()
-    np.testing.assert_allclose(smoothed, run.smoothed, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(smoothed, run.smoothed, **FLOAT32_RELATIVE)
     nan_rows = jnp.full_like(run.predicted, jnp.nan)
     with pytest.raises(ValidationError, match="non-finite entries"):
         jax.jit(

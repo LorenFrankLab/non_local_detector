@@ -18,7 +18,12 @@ from non_local_detector.analysis.posterior import (
     maximum_a_posteriori_estimate,
     sample_posterior,
 )
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, spread_over_sample_bins
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    spread_over_sample_bins,
+)
 
 # Model-level tolerances (not rounding).
 # Sampling: 0.05 is about 9 standard errors of a 10000-sample mean.
@@ -491,7 +496,7 @@ class TestGetPositionPosterior:
 
         result = get_position_posterior(spatial)
 
-        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.0]], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.0]], **FLOAT64_RELATIVE)
 
     def test_a_position_less_state_does_not_count_as_an_environment(self):
         spatial = self._two_environments().isel(state_bins=[0, 1, 2, 3])
@@ -501,7 +506,7 @@ class TestGetPositionPosterior:
 
         result = get_position_posterior(raw)
 
-        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.0]], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.0]], **FLOAT64_RELATIVE)
 
     def test_each_state_keeps_its_environment_on_the_grids(self):
         spatial = get_spatial_posterior(self._two_environments())
