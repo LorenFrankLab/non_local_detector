@@ -52,6 +52,9 @@ from tests.conftest import (
 )
 from tests.models._helpers import SORTED_SIM_RATE, type_violations
 
+# A float32 posterior summed over state bins: 1 to 3.6e-7 measured.
+POSTERIOR_SUM_FLOAT32 = {"rtol": 1e-7, "atol": 1e-6}
+
 COMPAT_DATA = Path(__file__).parents[1] / "compat_data"
 # The single-pass clusterless KDE rounds differently from the per-electrode
 # kernels that wrote the reference: measured 3.1e-6 (3.1x FLOAT32_ROUNDING's
@@ -590,7 +593,7 @@ def test_saved_results_support_spyglass_result_operations(version, filename):
     # Each time bin's posterior is a distribution over the state bins
     # (positions outside the track are NaN).
     total = results.acausal_posterior.sum("state_bins", skipna=True)
-    np.testing.assert_allclose(total, 1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(total, 1.0, **POSTERIOR_SUM_FLOAT32)
 
 
 @pytest.mark.parametrize(("version", "artifact"), MODELS)

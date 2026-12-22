@@ -25,6 +25,10 @@ from tests.likelihoods._kde_reference import (
 )
 from tests.likelihoods.conftest import realistic_log_background
 
+# Float32 log KDEs of one decoding batch against another, above the cutoff
+# (14 to 300 nats): 6e-5 measured.
+BATCHED_LOG_KDE_FLOAT32 = {"rtol": 0.0, "atol": 1e-4}
+
 # Float32 batches against a float64 logaddexp: 1.2e-5 at magnitudes up to 64
 # (0.65 of FLOAT32_ROUNDING here). Main's bound.
 BACKGROUND_LOGADDEXP_ATOL = 1e-4
@@ -341,7 +345,7 @@ def test_every_spike_flagged_for_exact_repair_matches_reference(
         assert n_checked == n_dec
     else:
         assert n_checked > 64
-    np.testing.assert_allclose(out[above], expected[above], **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(out[above], expected[above], **BATCHED_LOG_KDE_FLOAT32)
 
 
 def _exact_rows(rows, scale=1.0):

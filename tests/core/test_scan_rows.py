@@ -9,9 +9,9 @@ from non_local_detector import core
 from tests._transition_statistics import predicted_rows
 from tests.conftest import (
     EXACT,
+    FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
-    FLOAT64_ROUNDING,
-    tolerance,
+    FLOAT64_RELATIVE,
 )
 
 N_BINS = 5
@@ -93,7 +93,7 @@ def test_matches_lax_scan_in_64_bit_mode(reverse, x64):
     )
     actual = core._scan_rows(step, 0.0, values, reverse=reverse)
 
-    _assert_leaves_match(actual, expected, bound=FLOAT64_ROUNDING)
+    _assert_leaves_match(actual, expected, bound=FLOAT64_RELATIVE)
 
 
 BLOCK = 2 * core._HMM_SCAN_UNROLL + 4
@@ -158,7 +158,7 @@ def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
     )
     actual = core._scan_rows(_lagging_step, init, values, reverse=reverse)
 
-    _assert_leaves_match(actual, expected, dtype=jnp.float64, bound=FLOAT64_ROUNDING)
+    _assert_leaves_match(actual, expected, dtype=jnp.float64, bound=FLOAT64_RELATIVE)
 
 
 def _weak_total_step(total, row):
@@ -256,7 +256,7 @@ def test_filters_promote_a_float32_start_with_a_float64_transition(
     )
 
     # A float32 likelihood is shifted in float32 before it is promoted.
-    bound = tolerance(likelihood_dtype is np.float64)
+    bound = FLOAT64_RELATIVE if likelihood_dtype is np.float64 else FLOAT32_RELATIVE
     _assert_leaves_match(mixed, expected, dtype=jnp.float64, bound=bound)
 
 
@@ -302,7 +302,7 @@ def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
 
     mixed = run(jnp.float32)
     wanted = run(jnp.float64)
-    _assert_leaves_match(mixed, wanted, dtype=jnp.float64, bound=FLOAT64_ROUNDING)
+    _assert_leaves_match(mixed, wanted, dtype=jnp.float64, bound=FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize("reverse", [False, True])

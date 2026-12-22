@@ -37,9 +37,9 @@ from non_local_detector.likelihoods.common.kernel_density import (
 from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
     precision_mode,
     scaled,
-    tolerance,
 )
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
@@ -523,7 +523,9 @@ def test_batched_1d_scale_keeps_sample_precision_at_other_point_dtypes(
         (batched,) = kde_log_densities([model], points)
         expected = model.predict_log(jnp.asarray(points))
         assert np.all(np.isfinite(batched))
-        np.testing.assert_allclose(batched, expected, **tolerance(x64))
+        np.testing.assert_allclose(
+            batched, expected, **(FLOAT64_RELATIVE if x64 else FLOAT32_RELATIVE)
+        )
 
 
 def test_batched_log_densities_group_bandwidths_by_value_and_dtype():

@@ -37,7 +37,7 @@ from non_local_detector.discrete_state_transitions import (
     DiscreteNonStationaryCustom,
     DiscreteStationaryCustom,
 )
-from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
+from tests.conftest import em_stops_at_max_iter
 from tests.models._detector_reference import (
     BIN_CENTERS,
     CLUSTERLESS_ENCODING_MARKS,
@@ -62,6 +62,10 @@ from tests.models._detector_reference import (
     sorted_kde_rates,
     time_centers,
 )
+
+# A fitted float32 stationary transition matrix against the float64 M-step:
+# 4.6e-8 measured.
+STATIONARY_M_STEP_FLOAT32 = {"rtol": 0.0, "atol": 1e-6}
 
 # The refit place fields against a float64 weighted KDE: 7.7e-6 at magnitudes
 # up to 12 (0.61 of FLOAT32_ROUNDING here). Main's bound.
@@ -196,7 +200,7 @@ def test_stationary_m_step_is_the_closed_form_dirichlet_map(mode, tmp_path):
     np.testing.assert_allclose(
         detector.discrete_state_transitions_,
         reference_stationary_m_step(),
-        **FLOAT32_ROUNDING,
+        **STATIONARY_M_STEP_FLOAT32,
     )
 
 

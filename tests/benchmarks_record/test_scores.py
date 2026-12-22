@@ -2,7 +2,11 @@ import numpy as np
 import pytest
 from record import scores
 
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, approx
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_ROUNDING,
+    approx,
+)
 
 NAN = np.nan
 # Local and No-Spike have one bin without a position; each non-local state has
@@ -189,7 +193,7 @@ def test_each_invariant_catches_a_planted_violation(clean, plant, check, expecte
     assert not ok
     # The planted values are float32, so the row-sum deviation carries float32
     # rounding (0.6 + 0.5 - 1 is 0.1 + 2.4e-8).
-    assert checks[check] == approx(expected, FLOAT32_ROUNDING)
+    assert checks[check] == approx(expected, FLOAT32_RELATIVE)
 
 
 def test_sampled_rows_keep_every_row_of_a_small_posterior():

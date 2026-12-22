@@ -26,6 +26,10 @@ from tests.conftest import (
     precision_mode,
 )
 
+# A blocked float32 KDE against the unblocked one (0.02 to 0.3): 1.2e-7
+# measured.
+BLOCKED_KDE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-7}
+
 # The KDE at std 100 is a float32 mean of 100 nearly flat kernels, each from
 # a scale, square, exp and normalization: 4-6 float32 ulp from the float64
 # reference, too close to FLOAT32_RELATIVE's 8 to hold on every CPU.
@@ -149,7 +153,7 @@ def test_kde_and_block_kde_match_1d():
             block_size=bs,
             weights=w,
         )
-        assert jnp.allclose(base, blk, **FLOAT32_ROUNDING)
+        assert jnp.allclose(base, blk, **BLOCKED_KDE_FLOAT32)
 
 
 def test_kde_and_block_kde_match_2d_weighted():

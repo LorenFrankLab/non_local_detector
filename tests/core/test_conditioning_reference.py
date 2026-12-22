@@ -45,7 +45,6 @@ from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     approx,
-    conditioned,
     precision_mode,
     tolerance,
 )
@@ -62,29 +61,14 @@ CASE_UNREACHABLE_MAXIMUM = ([0.5, 0.5, 0.0], [-1000.0, -1001.0, 0.0])
 # posterior collapses to [1, 0]; the reference is [0.909, 0.091].
 CASE_TINY_PRIOR = ([1e-37, 1.0], [0.0, -87.5])
 # exp(-log Z) with log Z = -85.1 rounded to float32 (3.3e-6 absolute) is off by
-# 3.3e-6 relative: the exponent's rounding, amplified by its magnitude.
+# 3.3e-6 relative: the exponent's rounding, amplified by its magnitude. The
+# one-step posteriors of ONE_STEP_CASES are off by up to 1.3e-6.
 EXP_OF_LARGE_EXPONENT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 ONE_STEP_CASES = {
     "small_normalizer": CASE_SMALL_NORMALIZER,
     "unreachable_maximum": CASE_UNREACHABLE_MAXIMUM,
     "tiny_prior": CASE_TINY_PRIOR,
 }
-
-
-def _exponent_bound(prior: np.ndarray, ll: np.ndarray) -> dict[str, float]:
-    """The rounding bound of a posterior ``exp(log joint - log Z)``.
-
-    The update subtracts the largest reachable log likelihood, then adds the
-    log prior. Rounding values of magnitude m in that exponent is off by about
-    m * eps relative after exp, whose relative condition number is its
-    argument.
-    """
-    reachable = prior > 0
-    shifted = ll[reachable] - ll[reachable].max()
-    log_joint = np.log(prior[reachable].astype(np.float64)) + shifted
-    log_z = np.logaddexp.reduce(log_joint)
-    magnitude = max(float(np.abs(log_joint).max()), abs(float(log_z)))
-    return conditioned(magnitude, np.float32)
 
 
 def _as_f32(values) -> np.ndarray:
@@ -339,7 +323,9 @@ class TestConditionOnReference:
             )
 
         np.testing.assert_allclose(
-            np.asarray(posterior)[0], expected_posterior, **_exponent_bound(prior, ll)
+            np.asarray(posterior)[0],
+            expected_posterior,
+            **EXP_OF_LARGE_EXPONENT_TOLERANCE,
         )
         assert float(evidence) == approx(expected_evidence, FLOAT32_ROUNDING)
         assert not caplog.records, [r.getMessage() for r in caplog.records]
@@ -360,7 +346,9 @@ class TestConditionOnReference:
             )
 
         np.testing.assert_allclose(
-            np.asarray(posterior)[0], expected_posterior, **_exponent_bound(prior, ll)
+            np.asarray(posterior)[0],
+            expected_posterior,
+            **EXP_OF_LARGE_EXPONENT_TOLERANCE,
         )
         assert float(evidence) == approx(expected_evidence, FLOAT32_ROUNDING)
         assert not caplog.records, [r.getMessage() for r in caplog.records]

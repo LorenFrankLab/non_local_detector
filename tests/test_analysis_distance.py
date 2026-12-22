@@ -29,6 +29,9 @@ from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.models.base import ClusterlessDetector
 from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
 
+# A float64 first-step direction against the candidate directions (radians).
+DIRECTION_FLOAT64 = {"rtol": 0.0, "atol": 1e-12}
+
 # Headings from arctan2 and distances through sqrt: identical on CPU here, but
 # libm and SIMD paths differ between CPUs. Main's bounds.
 HEADING_ATOL = 1e-15
@@ -814,7 +817,7 @@ class TestAheadBehindDistance2DTrackGraph:
         for t, steps in enumerate(first_step_directions):
             if steps:
                 assert np.isclose(
-                    direction[t], sorted(steps), **FLOAT64_ROUNDING
+                    direction[t], sorted(steps), **DIRECTION_FLOAT64
                 ).any(), (
                     t,
                     direction[t],

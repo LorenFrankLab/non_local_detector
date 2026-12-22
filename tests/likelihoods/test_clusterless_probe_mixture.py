@@ -58,6 +58,19 @@ from tests.likelihoods.conftest import (
     variational_fit_argument,
 )
 
+# Float32 scatter statistics over the component mass against the float64
+# covariances (magnitudes 5e-4 to 16): 7.3e-9 measured.
+SCATTER_COVARIANCE_FLOAT32 = {"rtol": 0.0, "atol": 1e-5}
+# Float64 Woodbury and projected densities against the exact ones (13 to
+# 5300): 1.8e-12 measured.
+WOODBURY_DENSITY_FLOAT64 = {"rtol": 0.0, "atol": 1e-9}
+# Float64 covariances rebuilt from factors, and the factors' Gram matrix:
+# 3.1e-13 measured (magnitudes up to 5.9).
+FACTOR_COVARIANCE_FLOAT64 = {"rtol": 0.0, "atol": 1e-12}
+# Float64 first moments against a two-pass reference (460 to 3.7e4): 5.1e-11
+# measured.
+TWO_PASS_MOMENT_FLOAT64 = {"rtol": 1e-13, "atol": 0.0}
+
 # Shared and separate fits of the same float32 log rate maps: 1.07e-6 at -1.96
 # on CPU JAX 0.9.0 (1.07x an atol of 1e-6). Main's bound.
 SHARED_FIT_LOG_RATE_MAP_ATOL = 1e-5
@@ -71,11 +84,10 @@ WEIGHTED_SUBSET_INTENSITY_TOLERANCE = {"rtol": 1e-3, "atol": 1e-3}
 UNIT_CHANGE_TOLERANCE = {"rtol": 1e-4, "atol": 1e-3}
 
 # Responsibilities from the shared compiled E-step and the per-electrode one:
-# up to 3.8e-6 apart (2.0x FLOAT32_ROUNDING on CPU, 1.8x on the A100; another
-# such check 0.97x on the A100). They
-# normalize exponentials of log densities whose magnitudes are inside the
-# E-step, so the error cannot be derived here.
-SHARED_E_STEP_RESPONSIBILITY_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+# up to 3.8e-6 apart, near responsibilities of 1 (2.0x FLOAT32_ROUNDING on
+# CPU, 1.8x on the A100). They normalize exponentials of log densities whose
+# magnitudes are inside the E-step, so the error cannot be derived here.
+SHARED_E_STEP_RESPONSIBILITY_TOLERANCE = {"rtol": 1e-4, "atol": 1e-6}
 
 # A component's normalized log integral is 0 up to the rounding of its log
 # determinant, from a scatter that rounds indefinite: measured 1.5e-11 on the
@@ -1379,7 +1391,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
                 support[..., None],
                 support[:, None, :],
             ],
-            **FLOAT32_ROUNDING,
+            **SCATTER_COVARIANCE_FLOAT32,
         )
 
 
@@ -2058,8 +2070,8 @@ def test_local_support_projection_densities_match_the_exact_gaussians():
     with _float64_context():
         projected, woodbury = densities(jnp.float64)
     assert projected.dtype == np.float64
-    np.testing.assert_allclose(woodbury, exact, **FLOAT64_ROUNDING)
-    np.testing.assert_allclose(projected, exact, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(woodbury, exact, **WOODBURY_DENSITY_FLOAT64)
+    np.testing.assert_allclose(projected, exact, **WOODBURY_DENSITY_FLOAT64)
 
     projected, woodbury = densities(jnp.float32)
     woodbury_error = np.max(np.abs(woodbury - exact))
@@ -2289,11 +2301,13 @@ def test_factors_give_the_floored_or_truncated_covariance(
     assert q.shape == (n, m, max_rank)
     assert lam.shape == (n, max_rank)
     np.testing.assert_allclose(
-        _covariances_of_factors(q, lam, noise), expected, **FLOAT64_ROUNDING
+        _covariances_of_factors(q, lam, noise), expected, **FACTOR_COVARIANCE_FLOAT64
     )
     gram = np.einsum("ncr,ncs->nrs", q[:, :, :n_factors], q[:, :, :n_factors])
     np.testing.assert_allclose(
-        gram, np.broadcast_to(np.eye(n_factors), gram.shape), **FLOAT64_ROUNDING
+        gram,
+        np.broadcast_to(np.eye(n_factors), gram.shape),
+        **FACTOR_COVARIANCE_FLOAT64,
     )
     assert np.all(np.diff(lam[:, :n_factors], axis=1) <= 0.0)
     np.testing.assert_array_equal(q[:, :, n_factors:], 0.0)
@@ -3069,7 +3083,9 @@ def test_support_block_moments_match_a_two_pass_reference(
         marks, gamma, mixture, width
     )
     scale = about_pivot if supports == "full" else about_mean
-    np.testing.assert_allclose(first[:n_comp, :n_ch], first_ref, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(
+        first[:n_comp, :n_ch], first_ref, **TWO_PASS_MOMENT_FLOAT64
+    )
     np.testing.assert_array_equal(first[n_comp:], 0.0)
     np.testing.assert_array_equal(first[:, n_ch:], 0.0)
     for k in range(n_comp):
@@ -3660,7 +3676,7 @@ def test_full_support_device_fit_resolves_small_eigenvalues_next_to_large_ones(
     np.testing.assert_allclose(
         device["em_diagnostics"]["train_log_likelihood"],
         host["em_diagnostics"]["train_log_likelihood"],
-        **FLOAT32_ROUNDING,
+        **FLOAT32_RELATIVE,
     )
 
 

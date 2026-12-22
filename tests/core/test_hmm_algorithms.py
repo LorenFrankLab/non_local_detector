@@ -50,8 +50,8 @@ from tests.conftest import (
     precision_mode,
 )
 
-# A float32 sum of normalized probabilities is 1 to about an ulp (measured 6e-8
-# on the A100). Main's bound.
+# A float32 sum of normalized probabilities, or a lone reachable state's
+# normalized probability, is 1 to about an ulp (measured 6e-8 on the A100).
 NORMALIZED_SUM_TOLERANCE = {"rtol": 1e-7, "atol": 1e-7}
 
 # The filter's last row after 20 decisive steps (likelihood ratio e^1e6).
@@ -698,7 +698,7 @@ class TestConditionOnDegenerateLikelihoods:
         assert jnp.allclose(new_probs.sum(), 1.0, **NORMALIZED_SUM_TOLERANCE)
         # The -inf state must receive zero posterior mass.
         assert float(new_probs[0]) == 0.0
-        assert float(new_probs[1]) == approx(1.0, FLOAT32_ROUNDING)
+        assert float(new_probs[1]) == approx(1.0, NORMALIZED_SUM_TOLERANCE)
         assert jnp.isfinite(log_norm)
 
 

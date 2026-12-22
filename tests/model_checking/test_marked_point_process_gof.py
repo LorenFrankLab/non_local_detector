@@ -58,6 +58,9 @@ from tests.conftest import (
     precision_mode,
 )
 
+# A float64 chi-squared statistic over a few hundred cells (150 to 630).
+CHI_SQUARED_FLOAT64 = {"rtol": 1e-13, "atol": 1e-12}
+
 # The Gaussian log kernel against its direct formula: measured 2.2e-16
 # relative. Main's bound.
 DIRECT_KERNEL_RTOL = 1e-13
@@ -515,7 +518,7 @@ def test_pearson_chi_squared_equals_the_sum_over_every_cell(n_dims, n_bins_per_d
     expected = len(samples) / n_bins_per_dim**n_dims
     result = pearson_chi_squared_test(samples, n_bins_per_dim=n_bins_per_dim)
     assert result.statistic == approx(
-        np.sum((counts - expected) ** 2) / expected, FLOAT64_ROUNDING
+        np.sum((counts - expected) ** 2) / expected, CHI_SQUARED_FLOAT64
     )
 
 

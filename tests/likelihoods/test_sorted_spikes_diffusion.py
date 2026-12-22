@@ -53,6 +53,10 @@ from tests.likelihoods._sorted_spikes_helpers import (
     simulate_sparse_uniform_tracking,
 )
 
+# The float32 rate floor against the float64 constant RATE_EPS_HZ: 4e-9
+# relative measured.
+RATE_FLOOR_FLOAT32 = {"rtol": 1e-7, "atol": 0.0}
+
 # Heat-kernel rank truncation approximates the full-rank place fields:
 # median and largest relative error over each field's substantial bins.
 TRUNCATION_MEDIAN_REL_ERROR_MAX = 1e-5
@@ -298,7 +302,7 @@ def test_fit_silent_cell_and_zero_neurons(env_2d):
     assert np.all(np.isfinite(place_fields))
     # The silent cell has mean_rate 0, so its interior field floors uniformly to EPS.
     np.testing.assert_allclose(
-        place_fields[1, is_interior], RATE_EPS_HZ, **FLOAT32_RELATIVE
+        place_fields[1, is_interior], RATE_EPS_HZ, **RATE_FLOOR_FLOAT32
     )
 
     empty = fit_sorted_spikes_diffusion_encoding_model(

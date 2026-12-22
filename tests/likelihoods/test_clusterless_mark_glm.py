@@ -70,6 +70,9 @@ from tests.likelihoods.conftest import (
     variational_fit_argument,
 )
 
+# Float64 responsibilities against their closed form: 2.9e-15 measured.
+RESPONSIBILITY_FLOAT64 = {"rtol": 0.0, "atol": 3e-14}
+
 DT = 0.002
 MARK_STD = 4.0
 
@@ -397,9 +400,8 @@ def test_responsibilities_of_overlapping_components_match_scipy():
     # The components overlap: for 43% of the marks neither responsibility is
     # below 0.1, so the weights and log-determinants decide them.
     assert np.mean(expected.min(axis=1) > 0.1) > 0.4
-    # Observed float64 difference: 2.9e-15.
     np.testing.assert_allclose(
-        mixture.responsibilities(marks), expected, **FLOAT64_ROUNDING
+        mixture.responsibilities(marks), expected, **RESPONSIBILITY_FLOAT64
     )
 
 

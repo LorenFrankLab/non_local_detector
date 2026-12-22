@@ -20,8 +20,11 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
-from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import EXACT, FLOAT64_ROUNDING
 from tests.models._helpers import make_two_arm_track
+
+# Linear positions up to 10 cm, stored in float32: 3.8e-7 measured.
+LINEAR_POSITION_FLOAT32 = {"rtol": 1e-7, "atol": 1e-6}
 
 
 def make_line_graph(length=10.0, direction=(1.0, 0.0)):
@@ -96,7 +99,7 @@ def test_sorted_kde_encoding_uses_linearized_positions_when_graph_and_2d():
     )
     np.testing.assert_allclose(enc["marginal_models"][1].samples_, [[8.0]], **EXACT)
     np.testing.assert_allclose(
-        enc["occupancy_model"].samples_, t[:, None], **FLOAT32_ROUNDING
+        enc["occupancy_model"].samples_, t[:, None], **LINEAR_POSITION_FLOAT32
     )
     # Non-local prediction shape sanity
     time_edges = np.linspace(0.0, 10.0, 6)
@@ -136,7 +139,7 @@ def test_clusterless_kde_encoding_uses_linearized_positions_when_graph_and_2d():
         encoding["encoding_positions"][0], [[2.0], [5.0]], **EXACT
     )
     np.testing.assert_allclose(
-        encoding["occupancy_model"].samples_, t[:, None], **FLOAT32_ROUNDING
+        encoding["occupancy_model"].samples_, t[:, None], **LINEAR_POSITION_FLOAT32
     )
     # Non-local predictor shape sanity
     time_edges = np.linspace(0.0, 10.0, 6)

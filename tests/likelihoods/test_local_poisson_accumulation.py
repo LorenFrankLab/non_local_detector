@@ -20,8 +20,21 @@ from non_local_detector.likelihoods.common import (
     kde_log_density,
     poisson,
 )
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, precision_mode, tolerance
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    precision_mode,
+    tolerance,
+)
 from tests.likelihoods.conftest import spike_counts_by_edge_comparison
+
+# The no-spike log likelihood of a row range against the per-neuron
+# reference, in either precision: identical on the CPUs measured.
+NO_SPIKE_REFERENCE_TOLERANCE = {"rtol": 1e-10, "atol": 1e-10}
+# Traced against eager float64 block log KDEs (magnitudes up to 9.2):
+# identical on the CPUs measured.
+TRACED_LOG_KDE_FLOAT64 = {"rtol": 0.0, "atol": 1e-12}
 
 # Compiled and eager block KDE densities round differently (a hoisted
 # reciprocal of the bandwidth); in float32 the tails differ by about 1e-5
@@ -60,7 +73,7 @@ def test_no_spike_matches_per_neuron_reference(x64, population, rate):
             events, no_spike_rate=rate, time_edges=edges, row_slice=rows
         )
         assert actual.dtype == expected.dtype
-        np.testing.assert_allclose(actual, expected, **tolerance(x64))
+        np.testing.assert_allclose(actual, expected, **NO_SPIKE_REFERENCE_TOLERANCE)
 
 
 @pytest.mark.parametrize("rate", [-2.0, np.inf, np.nan])
@@ -251,7 +264,7 @@ def test_traced_block_kde_matches_block_kde(n_points, x64):
         # multiplies by a hoisted reciprocal of the bandwidth instead of
         # dividing; float32 differences reach about 1e-5 relative in tails.
         np.testing.assert_allclose(
-            actual, expected, **tolerance(x64, TRACED_KDE_FLOAT32)
+            actual, expected, **(FLOAT64_RELATIVE if x64 else TRACED_KDE_FLOAT32)
         )
 
 
@@ -271,7 +284,9 @@ def test_traced_block_log_kde_matches_block_log_kde(n_points, x64):
         expected = common.block_log_kde(points, samples, std, 7, weights)
         assert actual.shape == expected.shape
         # Log densities; float32 allows compiled-versus-eager rounding.
-        np.testing.assert_allclose(actual, expected, **tolerance(x64))
+        np.testing.assert_allclose(
+            actual, expected, **(TRACED_LOG_KDE_FLOAT64 if x64 else FLOAT32_ROUNDING)
+        )
 
 
 def test_large_local_glm_request_keeps_bounded_neuron_workspace(monkeypatch):

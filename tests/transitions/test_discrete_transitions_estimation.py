@@ -58,6 +58,18 @@ from tests.conftest import (
     precision_mode,
 )
 
+# Float32 expected transition counts (0.09 to 2.1): 1.3e-7 measured.
+EXPECTED_COUNTS_FLOAT32 = {"rtol": 1e-7, "atol": 1e-6}
+# Responses summed over time against the counts (0.75 to 12): 5.5e-7
+# measured.
+RESPONSE_COUNTS_FLOAT32 = {"rtol": 1e-7, "atol": 1e-5}
+# A float64 coefficient covariance against its transpose (entries from 3e-17
+# to 3.7): 7.1e-15 measured.
+COVARIANCE_SYMMETRY_TOLERANCE = {"rtol": 1e-7, "atol": 0.0}
+# EM's final objective or marginal log likelihood, from float32 likelihoods,
+# against an independent evaluation (about 1200 nats): 2.4e-5 measured.
+EM_OBJECTIVE_FLOAT32 = {"rtol": 1e-7, "atol": 1e-3}
+
 # A float32 sum over 100,000 rows accumulates rounding past FLOAT32_ROUNDING
 # (measured 3.1e-6 relative on counts of 50,000).
 LONG_SUM_COUNT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
@@ -788,7 +800,7 @@ class TestExpandedDiscreteTransitionCounts:
             state_ind,
         ).sum(axis=0)
         counts = expanded_counts(causal, predictive, acausal, transition, state_ind)
-        assert expected[1, 1] == approx(0.01, FLOAT32_ROUNDING)
+        assert expected[1, 1] == approx(0.01, FLOAT32_RELATIVE)
         np.testing.assert_allclose(counts, expected, **FLOAT32_RELATIVE)
 
     @pytest.mark.parametrize("bad", [np.nan, np.inf])
@@ -838,7 +850,7 @@ class TestExpandedDiscreteTransitionCounts:
             state_ind,
         ).sum(axis=0)
 
-        np.testing.assert_allclose(counts, expected, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(counts, expected, **EXPECTED_COUNTS_FLOAT32)
 
     def test_factorized_counts_requires_stationary_discrete_transition(self):
         """The count helper should reject time-varying discrete transitions."""
@@ -986,7 +998,9 @@ class TestExpandedDiscreteTransitionCounts:
             state_ind,
         )
 
-        np.testing.assert_allclose(response.sum(axis=0), counts, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(
+            response.sum(axis=0), counts, **RESPONSE_COUNTS_FLOAT32
+        )
 
     @pytest.mark.parametrize("n_chunks", [1, 3])
     @pytest.mark.parametrize(
@@ -1299,7 +1313,7 @@ class TestExpandedTransitionMstepEndToEnd:
         covariance = detector.discrete_transition_coefficient_covariance_
         assert covariance.shape == (n_states, n_parameters, n_parameters)
         np.testing.assert_allclose(
-            covariance, covariance.transpose(0, 2, 1), **FLOAT64_ROUNDING
+            covariance, covariance.transpose(0, 2, 1), **COVARIANCE_SYMMETRY_TOLERANCE
         )
         assert np.all(np.linalg.eigvalsh(covariance) > 0.0)
         error = _low_high_covariate_transition_error(
@@ -1671,7 +1685,7 @@ class TestEMConvergesToMaximumLikelihood:
             np.testing.assert_allclose(
                 results.attrs["marginal_log_likelihoods"][-1],
                 estimate_log_likelihood,
-                **FLOAT32_ROUNDING,
+                **EM_OBJECTIVE_FLOAT32,
             )
             # Within EM's slow final approach of the maximum (measured
             # 1.6e-3 and 2.4e-3 nats), never above it.
@@ -1735,7 +1749,7 @@ class TestEMConvergesToMapEstimate:
             np.testing.assert_allclose(
                 results.attrs["em_objectives"][-1],
                 estimate_objective,
-                **FLOAT32_ROUNDING,
+                **EM_OBJECTIVE_FLOAT32,
             )
             # Within EM's slow final approach (8.2e-5 and 4.7e-5 measured).
             assert (

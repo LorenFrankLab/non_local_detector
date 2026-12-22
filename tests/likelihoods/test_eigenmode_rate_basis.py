@@ -47,6 +47,10 @@ from tests.conftest import (
     precision_mode,
 )
 
+# The design's eigenmode columns at the bin centers (1e-5 to 1): 1.2e-7
+# measured.
+EIGENMODE_DESIGN_FLOAT32 = {"rtol": 0.0, "atol": 1e-6}
+
 # The stencil design against interpn and the nearest row: measured 8.9e-16 at
 # magnitudes up to 3.6. Main's bound.
 STENCIL_DESIGN_TOLERANCE = {"rtol": 1e-14, "atol": 1e-15}
@@ -183,7 +187,7 @@ def test_design_is_intercept_plus_modes_at_bin_centers(u_arena):
     basis, _, _ = _fit(u_arena, "eigenmodes")
     centers = np.asarray(_interior_centers(u_arena["environment"]))
     design = np.asarray(make_spline_predict_matrix(basis, centers))
-    np.testing.assert_allclose(design, basis.modes, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(design, basis.modes, **EIGENMODE_DESIGN_FLOAT32)
     np.testing.assert_array_equal(basis.modes[:, 0], 1.0)
     # The other columns are non-constant: none is a multiple of the intercept.
     assert np.all(np.ptp(basis.modes[:, 1:], axis=0) > 0)

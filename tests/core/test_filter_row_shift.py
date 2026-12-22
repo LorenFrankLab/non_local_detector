@@ -27,6 +27,17 @@ from tests.conftest import (
     tolerance,
 )
 
+# A float32 row of filtered probabilities sums to 1 within a few ulps: 4.8e-7
+# measured.
+ROW_SUM_FLOAT32 = {"rtol": 1e-7, "atol": 1e-6}
+# The float32 log normalizers of the underflow case (magnitudes up to 690):
+# 1.2e-6 measured. Their derived bound, magnitude * eps (3.2e-5), is looser
+# than this near zero.
+LOG_NORMALIZER_FLOAT32 = {"rtol": 1e-5, "atol": 1e-5}
+# Gradients through the shifted and the guarded filter, on the scale of the
+# largest one.
+GRADIENT_PEAK_FRACTION = {"rtol": 0.0, "atol": 1e-6}
+
 # Float32 evidence summed over time against float64: 0.95 at 3e6 (0.32 of
 # FLOAT32_ROUNDING here). Main's bound.
 EVIDENCE_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-4}
@@ -197,7 +208,7 @@ def test_matches_float64_reference(n_rows, offset):
     np.testing.assert_allclose(filtered, expected_filtered, **FLOAT32_ROUNDING)
     np.testing.assert_allclose(predicted, expected_predicted, **FLOAT32_ROUNDING)
     np.testing.assert_allclose(increments, expected_increments, **FLOAT32_ROUNDING)
-    np.testing.assert_allclose(filtered.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(filtered.sum(axis=1), 1.0, **ROW_SUM_FLOAT32)
     np.testing.assert_allclose(
         evidence, expected_increments.sum(), **EVIDENCE_SUM_TOLERANCE
     )
@@ -314,10 +325,12 @@ def test_a_bin_whose_joint_term_underflows_keeps_its_mass(precision, request):
         rtol=conditioned(magnitude, precision)["rtol"],
         atol=float(np.finfo(precision).tiny),
     )
-    # The log normalizers are off by the same magnitude times eps, absolutely.
-    np.testing.assert_allclose(
-        increments, expected_increments, **conditioned(magnitude, precision, scale=1.0)
+    # The float64 log normalizers are off by the same magnitude times eps,
+    # absolutely.
+    bound = (
+        conditioned(magnitude, precision, scale=1.0) if x64 else LOG_NORMALIZER_FLOAT32
     )
+    np.testing.assert_allclose(increments, expected_increments, **bound)
     np.testing.assert_allclose(evidence, expected_increments.sum(), **tolerance(x64))
 
 
@@ -463,7 +476,9 @@ def test_gradient_is_that_of_the_guarded_step(case, n_rows):
     )
     for got, want in zip(actual, expected, strict=True):
         assert np.isfinite(got).all()
-        np.testing.assert_allclose(got, want, **FLOAT32_ROUNDING)
+        # On the scale of the largest gradient (up to 3.3): 2.4e-7 measured.
+        scale = float(np.abs(np.asarray(want)).max())
+        np.testing.assert_allclose(got / scale, want / scale, **GRADIENT_PEAK_FRACTION)
 
 
 def test_batched_filter_matches_each_recording():

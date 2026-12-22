@@ -43,6 +43,9 @@ from tests.conftest import (
 )
 from tests.models._helpers import make_two_arm_track
 
+# Float32 log kernels relative to their peak (down to -4.9): 2.4e-7 measured.
+LOG_KERNEL_FLOAT32 = {"rtol": 0.0, "atol": 3e-6}
+
 DETECTOR_CLASSES = [NonLocalSortedSpikesDetector, NonLocalClusterlessDetector]
 DETECTOR_IDS = ["sorted", "clusterless"]
 
@@ -784,9 +787,8 @@ class TestComputeLocalPositionKernel:
         on_arm = centers < 50.0
         peak = int(np.flatnonzero(centers == animal_bin_center)[0])
         expected = -0.5 * (centers[on_arm] - animal_bin_center) ** 2 / sigma**2
-        # Observed float32 difference: 2.4e-7 (values down to -4.9).
         np.testing.assert_allclose(
-            log_kernel[on_arm] - log_kernel[peak], expected, **FLOAT32_ROUNDING
+            log_kernel[on_arm] - log_kernel[peak], expected, **LOG_KERNEL_FLOAT32
         )
         assert np.all(np.isneginf(log_kernel[~on_arm]))
 

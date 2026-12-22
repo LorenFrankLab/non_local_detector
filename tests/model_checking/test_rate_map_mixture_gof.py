@@ -60,6 +60,10 @@ from tests.conftest import (
     FLOAT64_ROUNDING,
 )
 
+# Rescaled times from predict's float32 bin intensities (0.005 to 0.32):
+# 5.5e-8 measured.
+BIN_INTENSITY_FLOAT32 = {"rtol": 1e-5, "atol": 1e-9}
+
 # The float32 predict path against the model's own log intensities: up to
 # 8.4e-6 at magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here). Main's bound.
 PREDICT_LOG_INTENSITY_ATOL = 5e-5
@@ -556,7 +560,7 @@ def test_mdci_times_equal_the_integrated_intensity(simulate, fitted, recording, 
     )
     # The bin intensities are predict's float32 kernels. Observed: up to
     # 1.2e-6 relative (probe mixture) and 7.2e-8 (mark GLM).
-    np.testing.assert_allclose(u, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(u, expected, **BIN_INTENSITY_FLOAT32)
 
 
 @pytest.mark.parametrize("name", ["probe_local_whitened", "probe_tail_df", "mark_glm"])

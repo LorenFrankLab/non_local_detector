@@ -570,7 +570,7 @@ def test_pair_products_aggregate_each_state_pair(local_std, dtype, fused):
             ]
         )
         rng = np.random.default_rng(7)
-        pair_tolerance = tolerance(dtype == np.float64)
+        pair_tolerance = tolerance(dtype == np.float64, float32=FLOAT32_RELATIVE)
         for restriction in (None, mask):
             selected = (
                 np.arange(len(state_ind))
@@ -1118,7 +1118,7 @@ def test_fused_gaussian_blocks_within_budget_are_dense(
         np.testing.assert_allclose(
             fused.pair_products(filtered, ratio),
             operator.pair_products(filtered, ratio),
-            **tolerance(dtype == np.float64),
+            **(FLOAT64_RELATIVE if dtype == np.float64 else FLOAT32_RELATIVE),
         )
 
 
@@ -1279,7 +1279,7 @@ def test_fused_rank_one_blocks_match_the_dense_matrix(restricted, per_step, dtyp
         expected = pair_reference(
             continuous, state_ind, RANK_ONE_WEIGHTS, filtered, ratio
         )
-        pair_tolerance = tolerance(dtype == np.float64)
+        pair_tolerance = tolerance(dtype == np.float64, float32=FLOAT32_RELATIVE)
         filtered = jnp.asarray(filtered, dtype=dtype)
         ratio = jnp.asarray(ratio, dtype=dtype)
         pairs = jax.jit(fused.pair_products)(filtered, ratio, *extra)
@@ -1290,7 +1290,7 @@ def test_fused_rank_one_blocks_match_the_dense_matrix(restricted, per_step, dtyp
         np.testing.assert_allclose(
             backward,
             joint @ np.asarray(ratio, dtype=np.float64),
-            **pair_tolerance,
+            **(FLOAT64_RELATIVE if dtype == np.float64 else FLOAT32_RELATIVE),
         )
 
         # Any NaN input makes the whole product NaN, as a dense product would
