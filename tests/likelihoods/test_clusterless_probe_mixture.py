@@ -3536,6 +3536,58 @@ def test_local_scatter_far_from_the_current_means_stays_within_its_rounding_scal
     np.testing.assert_allclose(scatter[0], scatter_ref[0], **tolerance(True))
 
 
+def test_local_scatter_of_marks_far_from_zero_stays_within_its_rounding_scale(
+    patch_and_retrace,
+):
+    """The shift from the current means to the new ones is taken from the
+    weighted deviations from the current means, not from the mark sums, so
+    the marks' own scale cancels no digits: tight components (SD 1e-4) of
+    marks about 1e6, whose current means are 0.5 from their spikes', keep
+    their scatter within the rounding scale of
+    ``test_local_scatter_far_from_the_current_means_stays_within_its_rounding_scale``
+    (about 2e-9 of it here; the mark sums' rounding, about 1e6 epsilon in
+    each mean, would put it off by about 10%)."""
+    rng = np.random.default_rng(10)
+    n_ch, n_comp, n_spikes = 6, 2, 4096
+    support_indices = np.array([[0, 1, 2], [3, 4, 5]])
+    support_mask = np.ones((n_comp, 3), dtype=bool)
+    marks = 1e6 + 1e-4 * rng.normal(size=(n_spikes, n_ch))
+    resp = np.zeros((n_spikes, n_comp), dtype=np.float32)
+    resp[: n_spikes // 2, 0] = 1.0
+    resp[n_spikes // 2 :, 1] = 1.0
+    left_share = rng.uniform(0.2, 1.0, n_spikes)
+    right_share = np.zeros(n_spikes)
+    cells = np.zeros(n_spikes, dtype=np.int64)
+    gamma = left_share[:, None] * resp
+    own_means = (gamma.T @ marks / gamma.sum(axis=0)[:, None])[
+        np.arange(n_comp)[:, None], support_indices
+    ]
+    centres = own_means + 0.5
+    mixture = _scatter_test_mixture(support_indices, support_mask, centres)
+
+    ((_, mass, _, scatter, _),) = _sums_from_responsibilities(
+        patch_and_retrace,
+        [(marks, cells, cells, left_share, right_share, resp, resp)],
+        [mixture],
+        n_components=4,
+        block=512,
+    )
+
+    _, scatter_ref, _, about_mean = _two_pass_reference(
+        marks, gamma, mixture, 3, centres
+    )
+    # Not a named bound: the documented rounding scale, with a margin of 64.
+    bound = (
+        64
+        * np.finfo(np.float64).eps
+        * (1.0 + 3 * 0.5**2 / (about_mean / mass[:n_comp]))
+        * about_mean
+    )
+    assert np.all(bound < 1e-6 * about_mean)
+    for k in range(n_comp):
+        np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
+
+
 def _assert_mixtures_match(actual, expected, *, of_largest=0.0):
     """The two mixtures' weights, means, variances and covariances agree.
 

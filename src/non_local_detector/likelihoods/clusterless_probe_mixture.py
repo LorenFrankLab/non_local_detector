@@ -4058,7 +4058,9 @@ def _batch_e_step_statistics(
     masses (``_block_counts``), the weighted mark sums, and the weighted
     scatter about a centre fixed before the E-step. Each component's scatter
     about its new mean ``m = first / mass`` is then the scatter about the
-    centre ``c`` less ``mass (m - c)(m - c)^T``, which rounds each entry by
+    centre ``c`` less ``mass (m - c)(m - c)^T``, with ``m - c`` from the
+    weighted deviations from ``c`` (so the marks' own scale cancels no
+    digits), which rounds each entry by
     about float64 epsilon times ``1 + |m - c|^2 / sigma^2`` of the scatter
     (``sigma^2``: the scatter's trace over the mass).
 
@@ -4153,7 +4155,7 @@ def _batch_e_step_statistics(
         marks = layout.marks[index]
         if one_pass:
             centered = marks - centre[electrode][None, :]
-            scatter = jnp.matmul(
+            scatter: Any = jnp.matmul(
                 gamma.T,
                 jnp.concatenate(
                     [centered, centered[:, row] * centered[:, column]], axis=1
@@ -4165,15 +4167,19 @@ def _batch_e_step_statistics(
             dev = (marks[:, support[electrode]] - centre[electrode][None]) * on_support
             shape = (splits, block // splits, n_components, c_loc)
             # One float64 product per chunk of spikes and component, summed
-            # after: a GPU runs the chunks' products in parallel.
-            scatter = jnp.sum(
-                jnp.einsum(
-                    "sbkc,sbkd->skcd",
-                    (gamma[:, :, None] * dev).reshape(shape),
-                    dev.reshape(shape),
-                    precision=highest,
+            # after: a GPU runs the chunks' products in parallel. And the
+            # weighted deviations, for the new means' offsets.
+            scatter = (
+                jnp.sum(
+                    jnp.einsum(
+                        "sbkc,sbkd->skcd",
+                        (gamma[:, :, None] * dev).reshape(shape),
+                        dev.reshape(shape),
+                        precision=highest,
+                    ),
+                    axis=0,
                 ),
-                axis=0,
+                jnp.einsum("bk,bkc->kc", gamma, dev, precision=highest),
             )
         return (log_likelihood, n_unscorable), (
             _block_counts(resp_left, resp_right, layout, index),
@@ -4197,7 +4203,11 @@ def _batch_e_step_statistics(
             counts.at[rows].set(counts[rows] + run_sums, unique_indices=True),
             mass.at[electrode].set(mass[electrode] + mass_left + mass_right),
             first.at[electrode].add(block_first),
-            scatter.at[electrode].add(block_scatter),
+            jax.tree.map(
+                lambda total, value: total.at[electrode].add(value),
+                scatter,
+                block_scatter,
+            ),
         )
 
     # Float64 elements of one block's workspace, the larger of its scoring
@@ -4234,11 +4244,11 @@ def _batch_e_step_statistics(
             ),
             jnp.zeros((n_electrodes, n_components), dtype),
             jnp.zeros((n_electrodes, n_components, n_channels), dtype),
-            jnp.zeros(
-                (n_electrodes, n_components, n_channels + len(row))
-                if one_pass
-                else (n_electrodes, n_components, c_loc, c_loc),
-                dtype,
+            jnp.zeros((n_electrodes, n_components, n_channels + len(row)), dtype)
+            if one_pass
+            else (
+                jnp.zeros((n_electrodes, n_components, c_loc, c_loc), dtype),
+                jnp.zeros((n_electrodes, n_components, c_loc), dtype),
             ),
         ),
         chunk,
@@ -4254,12 +4264,10 @@ def _batch_e_step_statistics(
             jax.vmap(lambda values, channels: values[channels][:, channels])
         )(about_means, support)
     else:
-        # The new means' offsets from the current ones, on the supports.
-        offset = (
-            jnp.take_along_axis(first, support, axis=2)
-            / jnp.maximum(mass, tiny)[..., None]
-            - centre
-        ) * mask
+        # The new means' offsets from the current ones, on the supports, from
+        # the deviations' sums: no cancellation of the marks' own scale.
+        scatter, deviations = scatter
+        offset = deviations / jnp.maximum(mass, tiny)[..., None]
         scatter = scatter - mass[..., None, None] * (
             offset[..., :, None] * offset[..., None, :]
         )
