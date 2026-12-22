@@ -688,6 +688,61 @@ def test_reml_fit_is_the_fit_at_the_selected_values(model, recorded_selections):
         np.testing.assert_array_equal(a, b)
 
 
+@pytest.mark.parametrize("floor_fraction", [0.0, 0.1, 0.99])
+def test_reml_ignores_a_map_at_the_rate_floor(floor_fraction):
+    """A map with no more events than the floor rate expects has no curvature
+    and says nothing about the prior: the selection is the one without it."""
+    time, position, spike_times, _ = _fine_knot_recording()
+    environment = Environment(
+        place_bin_size=2.5, position_range=((0.0, 100.0),)
+    ).fit_place_grid(position, infer_track_interior=False)
+    dt = float(np.median(np.diff(time)))
+    counts = np.histogram(spike_times[0], np.append(time, time[-1] + dt))[0]
+    prepared, cell_counts = _prepared_cells(
+        environment, position, counts[np.newaxis].astype(float), dt, 5.0
+    )
+    mass = floor_fraction * RATE_EPS_HZ * np.sum(prepared.cell_exposure)
+    empty = cell_counts[:1] * mass / cell_counts[0].sum()
+    without = rate_map_prior.select_log_rate_prior(prepared, environment, cell_counts)
+    beside = rate_map_prior.select_log_rate_prior(
+        prepared, environment, np.concatenate([cell_counts, empty])
+    )
+    assert beside == without
+
+
+@pytest.mark.parametrize("silent", ["one neuron", "every neuron"])
+def test_reml_fit_with_a_silent_neuron(silent):
+    """A silent neuron does not stop a ``"reml"`` fit. With nothing but silent
+    neurons there is no prior to select, and the fit is the default prior's."""
+    time, position, spike_times, _ = _fine_knot_recording()
+    environment = Environment(
+        place_bin_size=2.5, position_range=((0.0, 100.0),)
+    ).fit_place_grid(position, infer_track_interior=False)
+
+    def place_fields(trains, smoothness):
+        encoding = fit_sorted_spikes_glm_encoding_model(
+            time,
+            position,
+            trains,
+            environment,
+            emission_knot_spacing=5.0,
+            log_rate_smoothness_length=smoothness,
+            disable_progress_bar=True,
+        )
+        return np.asarray(encoding["place_fields"])
+
+    if silent == "one neuron":
+        both = place_fields([spike_times[0], np.zeros(0)], "reml")
+        np.testing.assert_allclose(
+            both[0], place_fields([spike_times[0]], "reml")[0], rtol=1e-5
+        )
+        np.testing.assert_array_equal(both[1], np.float32(RATE_EPS_HZ))
+    else:
+        np.testing.assert_array_equal(
+            place_fields([np.zeros(0)], "reml"), place_fields([np.zeros(0)], None)
+        )
+
+
 def test_reml_search_that_does_not_converge_warns(monkeypatch, recorded_selections):
     """A smoothness search stopped by its iteration cap warns once that it did
     not converge, naming the point it reached, and the fit is the fit at that
@@ -828,6 +883,11 @@ def test_penalty_is_the_ridge_plus_the_smoothness_prior(basis_kind):
     expected = smoothness.copy()
     expected[1:, 1:] += ridge * np.eye(len(expected) - 1)
     np.testing.assert_allclose(penalty, expected, rtol=1e-12, atol=0)
+    # REML scores candidates with the penalty the fits then use.
+    terms = rate_map_prior._prior_terms(basis, environment, predict, 2.0)
+    np.testing.assert_allclose(
+        terms.penalty(12.0, 0.7), penalty, rtol=1e-12, atol=1e-12 * penalty.max()
+    )
     np.testing.assert_array_equal(penalty[0], 0.0)
     np.testing.assert_array_equal(penalty[:, 0], 0.0)
     if basis_kind == "eigenmodes":

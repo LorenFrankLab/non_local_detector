@@ -3094,6 +3094,8 @@ def _select_log_rate_prior(
     selection = rate_map_prior.select_log_rate_prior(
         prepared, environment, cell_counts, log_rate_prior_std
     )
+    if selection is None:
+        return None, None
     return selection.log_rate_smoothness_length, selection.log_rate_smoothness_std
 
 

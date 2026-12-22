@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Smoothness prior: REML no longer fails beside an empty rate map
+
+- **Fixed:** with `log_rate_smoothness_length="reml"`, one rate map at the rate floor stopped the whole fit with "REML found no smoothness prior with a finite restricted likelihood". That is a neuron without encoding spikes (`sorted_spikes_glm`), or a mark component left almost empty, which `clusterless_probe_mixture` fits with `contact_positions` can have on shanks with thousands of spikes. Such maps have no curvature and say nothing about the prior, so the selection now leaves them out. Selections without one are unchanged. With only such maps the fit uses the default ridge prior.
+
 ### Probe mixture: less host time around the EM on an accelerator
 
 - **Changed:** a `clusterless_probe_mixture` fit on an accelerator spent 12.5 s of RS58's 59 s warm fit making the initial mark mixtures, most of it not on the device. Four changes cut that and the EM's setup:

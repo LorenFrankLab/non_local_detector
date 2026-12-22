@@ -949,7 +949,7 @@ def select_log_rate_prior(
     environment: Environment,
     cell_event_counts: np.ndarray,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-) -> LogRatePriorSelection:
+) -> LogRatePriorSelection | None:
     """Select the smoothness prior's length and SD by restricted likelihood.
 
     Minimizes, over ``(ell, sigma)``, the Laplace approximation to the
@@ -972,6 +972,11 @@ def select_log_rate_prior(
     then Nelder-Mead from its best point, to 0.01 in each log and 0.05 nats.
     The selection is logged at INFO level.
 
+    A map with no more events than the rate floor ``RATE_EPS_HZ`` expects over
+    the exposure (a silent neuron, an empty mark component) is fit at the
+    floor, where the likelihood has no curvature. It says nothing about the
+    prior and is left out of the sum.
+
     Parameters
     ----------
     prepared : PreparedRateMapBasis
@@ -986,7 +991,9 @@ def select_log_rate_prior(
 
     Returns
     -------
-    selection : LogRatePriorSelection
+    selection : LogRatePriorSelection or None
+        None if every map is at the rate floor: there is nothing to select
+        the prior from.
 
     Raises
     ------
@@ -1006,7 +1013,10 @@ def select_log_rate_prior(
     design = np.asarray(prepared.emission_design_matrix, dtype=np.float32)
     counts = np.asarray(cell_event_counts, dtype=np.float64)
     exposure = np.asarray(prepared.cell_exposure, dtype=np.float64)
+    counts = counts[counts.sum(axis=1) > RATE_EPS_HZ * exposure.sum()]
     n_maps = counts.shape[0]
+    if not n_maps:
+        return None
     rate = -np.log(_SIGMA_PRIOR_TAIL) / log_rate_prior_std
     length_bounds = np.log(_length_bounds(basis, environment))
     sigma_bounds = np.log([log_rate_prior_std / 1000.0, 100.0 * log_rate_prior_std])
