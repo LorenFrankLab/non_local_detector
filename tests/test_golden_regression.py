@@ -59,12 +59,12 @@ RANDOM_WALK_SEED = 33333
 SORTED_SPIKES_SEED = 54321
 NONLOCAL_SEED = 99999
 
-# The detectors compute in float32, and cross-Python-version CI (3.10-3.13)
-# and other platforms round the same algorithms differently from the machine
-# that wrote the golden data: up to 1.5e-6 at posteriors near 1 (12.6 float32
-# eps; 1.24e-6 on GitHub's Apple-silicon runners and on the A100), above
-# FLOAT32_ROUNDING's atol. The golden data are not regenerated to tighten it.
-GOLDEN_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+# The detectors compute in float32, and other platforms and Python versions
+# round the same algorithms differently from the machine that wrote the golden
+# data: up to 1.5e-6 at posteriors near 1 (12.6 float32 eps) on a lab CPU, and
+# 1.24e-6 on GitHub's Apple-silicon runners and the A100. That is above
+# FLOAT32_ROUNDING's atol of 1e-6; an atol of 2e-6 covers it (ratio 0.5).
+GOLDEN_TOLERANCE = {"rtol": 1e-6, "atol": 2e-6}
 
 
 @pytest.fixture
