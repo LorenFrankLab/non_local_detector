@@ -4884,7 +4884,7 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     monkeypatch.setattr(
         cpm,
         "_batch_signature",
-        lambda mixture: (*signature(mixture), mixture.n_channels),
+        lambda mixture, **kwargs: (*signature(mixture, **kwargs), mixture.n_channels),
     )
     separate = _fit_local_support_probe(mixed=True, **options)
     assert len(em_runs[-1].batches) == 2
@@ -4899,6 +4899,52 @@ def test_fit_of_shanks_in_one_padded_batch_matches_the_fit_of_separate_batches(
     # and unpadded products round differently, by a few float32 roundings
     # that five EM iterations carry into the mixtures and rate maps.
     _assert_same_fit(shared, separate, float32_rounding=True)
+
+
+def test_refit_on_another_fold_shares_the_compiled_device_statistics_e_step(
+    monkeypatch,
+):
+    """Fits of one recording with different held-out spans (folds) fit its
+    electrodes different component counts, so the electrodes' padded
+    component counts group them differently. A batch of the device-statistics
+    E-step takes every component count, padded to its largest, so the
+    second fit has the first's batches and compiles no E-step of its own."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
+    recordings = [
+        _make_dense_probe_recording(n_channels=4, n_units=n_units, duration=30.0, seed=seed)
+        for n_units, seed in ((3, 5), (5, 6), (2, 7))
+    ]
+    time = recordings[0]["position_time"]
+    edges = np.linspace(time[0], time[-1], 4)
+
+    def fit(fold):
+        weights = np.ones(len(time))
+        weights[(time >= edges[fold]) & (time < edges[fold + 1])] = 0.0
+        return fit_clusterless_probe_mixture_encoding_model(
+            time,
+            recordings[0]["position"],
+            [rec["spike_times"][0] for rec in recordings],
+            [rec["spike_waveform_features"][0] for rec in recordings],
+            recordings[0]["environment"],
+            weights=weights,
+            noise_covariances=[np.eye(4) * 25.0] * len(recordings),
+            **{**_FIVE_EM_ITERATIONS, "n_mark_components": 6, "n_em_iterations": 2},
+        )
+
+    first = fit(0)
+    compiled = cpm._batch_e_step_statistics._cache_size()
+    second = fit(1)
+    counts = [
+        [mixture.n_components for mixture in fitted["mark_mixtures"]]
+        for fitted in (first, second)
+    ]
+    # The case: batches of one padded component count (each count here is
+    # its own) would hold different numbers of electrodes in the two fits.
+    assert sorted(counts[0]) != sorted(counts[1])
+    assert compiled > 0
+    assert cpm._batch_e_step_statistics._cache_size() == compiled
 
 
 def _fit_full_support_electrodes(
