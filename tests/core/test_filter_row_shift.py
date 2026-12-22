@@ -44,6 +44,10 @@ GRADIENT_PEAK_FRACTION = {"rtol": 0.0, "atol": 1e-6}
 # by up to 3e4: 9.8e-4 at most (0.05 of this bound); the bound before the named
 # bounds, for terms much larger than FLOAT32_ROUNDING's atol.
 INCREMENT_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
+# The shifted pass against the guarded one, a separately compiled program:
+# 1.3e-6 relative (0.21 of FLOAT32_ROUNDING) on CPU, beyond it under XLA's CPU
+# fast math; the bound before the named bounds.
+GUARDED_PASS_FLOAT32 = {"rtol": 1e-5, "atol": 2e-6}
 
 # Float32 evidence summed over time against float64: 0.95 at 3e6 (0.32 of
 # FLOAT32_ROUNDING here, too close to it for that default).
@@ -283,7 +287,7 @@ def test_abnormal_rows_get_the_guarded_step(abnormal, n_rows):
         _guarded_filter(transition, initial, log_likelihoods),
         strict=True,
     ):
-        np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(actual, expected, **GUARDED_PASS_FLOAT32)
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])

@@ -33,6 +33,10 @@ from tests.likelihoods.conftest import training_mark_references
 # relative on CPU), through the mixture's float32 log-sum-exp over
 # components, which the test cannot see.
 CONSTANT_WEIGHT_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
+# A binary-weighted KDE fit against the fit of the weighted subset, two
+# programs that group the float32 sums differently: 4.9e-7 relative on CPU,
+# 2.3e-6 under XLA's CPU fast math; the bound before the named bounds.
+BINARY_WEIGHT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 # Fitted occupancy share left of the midpoint with uniform weights, against the
 # ideal half: kernel smoothing and the track's ends move it.
@@ -172,7 +176,7 @@ def test_binary_weights_match_subset_fit_clusterless_kde(simple_1d_environment):
         t_edges,
     )
 
-    assert np.allclose(ll_weighted, ll_subset, **FLOAT32_ROUNDING), (
+    assert np.allclose(ll_weighted, ll_subset, **BINARY_WEIGHT_TOLERANCE), (
         f"binary-weighted fit != subset fit; max|diff|="
         f"{np.abs(ll_weighted - ll_subset).max():.3e}"
     )

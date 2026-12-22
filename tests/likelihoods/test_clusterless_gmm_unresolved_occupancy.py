@@ -393,7 +393,7 @@ def test_encoding_model_without_threshold_decodes_as_fitted(coverage):
         for gpi, rate in zip(old["gpi_models"], old["mean_rates"], strict=True)
     )
     expected = -DT * (unthresholded_rate + background_rate(len(old["gpi_models"])))
-    np.testing.assert_allclose(local, expected, **FLOAT32_RELATIVE)
+    np.testing.assert_allclose(local, expected, **LOCAL_LOG_LIKELIHOOD_FLOAT32)
     if data["layout"] == "track_one_electrode":
         assert np.isposinf(stored).any()
         assert np.all(np.isneginf(non_local[:, np.isposinf(stored)]))
@@ -406,6 +406,10 @@ GROUND_INTENSITY_TOLERANCE = {"rtol": 1e-5, "atol": 1e-40}
 # Float32 non-local log likelihoods against the unthresholded path (up to 95):
 # 0.31 of FLOAT32_ROUNDING on the A100.
 UNTHRESHOLDED_TOLERANCE = {"rtol": 1e-5, "atol": 1e-5}
+# Float32 local log likelihoods (to 1.9e30) against the float64 sum of the
+# unthresholded intensities: 3.9e-8 relative on CPU, 7.7e-6 under XLA's CPU
+# fast math; the bound before the named bounds.
+LOCAL_LOG_LIKELIHOOD_FLOAT32 = {"rtol": 1e-5, "atol": 0.0}
 
 
 def test_model_checking_intensity_applies_the_decoder_threshold(coverage):

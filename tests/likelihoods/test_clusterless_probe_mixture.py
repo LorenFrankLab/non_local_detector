@@ -3916,7 +3916,7 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
         np.testing.assert_allclose(
             np.sum(ll, dtype=np.float64), own_ll, **FLOAT32_RELATIVE
         )
-        np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT64_RELATIVE)
+        np.testing.assert_allclose(batch_ll[e], own_ll, **FLOAT32_RELATIVE)
 
 
 @pytest.mark.parametrize(

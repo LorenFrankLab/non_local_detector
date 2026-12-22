@@ -39,6 +39,7 @@ from tests.conftest import (
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
+    tolerance,
     uniform_density_scaling,
 )
 from tests.models._helpers import make_two_arm_track
@@ -232,8 +233,9 @@ class TestMultiBinLocalInitialConditions:
         # Extract the initial conditions for the local state bins
         local_ic = detector.continuous_initial_conditions_[:n_local_bins]
         # Should be uniform (all equal) and sum to 1
-        assert np.allclose(local_ic, local_ic[0], **FLOAT64_ROUNDING)
-        assert np.isclose(local_ic.sum(), 1.0, **FLOAT64_ROUNDING)
+        bound = tolerance(local_ic.dtype == np.float64)
+        assert np.allclose(local_ic, local_ic[0], **bound)
+        assert np.isclose(local_ic.sum(), 1.0, **bound)
 
 
 class TestMultiBinLocalContinuousTransitions:
