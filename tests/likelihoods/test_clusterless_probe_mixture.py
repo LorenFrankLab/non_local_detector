@@ -3235,9 +3235,10 @@ def test_batched_e_step_sums_match_a_two_pass_reference_per_electrode(
         width = scatter.shape[1]
         support = mixture.support_indices
         centres = pivot[support] if supports == "full" else mixture.means
-        first_ref, scatter_ref, about_centre, _ = _two_pass_reference(
+        first_ref, scatter_ref, about_centre, about_mean = _two_pass_reference(
             values[0], gamma, mixture, width, centres
         )
+        scale = about_centre if supports == "full" else about_mean
         np.testing.assert_allclose(
             counts[:, :n_comp],
             _cell_counts_reference(values, n_cells),
@@ -3254,7 +3255,7 @@ def test_batched_e_step_sums_match_a_two_pass_reference_per_electrode(
                 scatter[k],
                 scatter_ref[k],
                 rtol=0,
-                atol=1e-12 * about_centre[k],
+                atol=1e-12 * scale[k],
                 err_msg=str(k),
             )
         np.testing.assert_array_equal(scatter[n_comp:], 0.0)
@@ -3741,7 +3742,7 @@ def test_scatter_of_a_component_of_less_than_one_spike_of_mass(
         block=256,
     )
     _, scatter_ref, _, _ = _two_pass_reference(marks, gamma, mixture, width, centres)
-    np.testing.assert_allclose(mass[1], 0.3, rtol=1e-6)
+    np.testing.assert_allclose(mass[1], gamma[:, 1].sum(), **tolerance(True))
     for k in range(2):
         np.testing.assert_allclose(
             scatter[k][:width, :width], scatter_ref[k], **tolerance(True)
