@@ -1,5 +1,7 @@
 """Preserve local/No-Spike Poisson arithmetic while batching dispatches."""
 
+from dataclasses import replace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
@@ -300,26 +302,37 @@ def test_large_local_glm_request_keeps_bounded_neuron_workspace(monkeypatch):
     np.testing.assert_allclose(result[3], np.log(0.002) - 0.002, rtol=1e-6, atol=1e-6)
 
 
-def test_local_glm_builds_its_design_one_bounded_block_at_a_time(monkeypatch):
-    """The basis is evaluated per row block, and a basis with more columns than
-    there are neurons sets the block's rows, so the design's memory does not
-    grow with the rows requested."""
-    n_columns = 128
-    small_count_blocks(monkeypatch, n_columns)
-    design_rows = []
+@pytest.mark.parametrize("pruned", [False, True])
+def test_local_glm_builds_its_design_one_bounded_block_at_a_time(monkeypatch, pruned):
+    """The basis is evaluated per row block, whose rows follow the columns
+    evaluated: every spline column, also where the fit keeps only a few. The
+    design's memory then does not grow with the rows requested."""
+    ends = np.array([[0.0], [1.0]])
+    basis = sorted_spikes_glm.TensorSplineBasis(
+        np.linspace(0.0, 1.0, 201)[:, np.newaxis], ends, knot_spacing=0.02
+    )
+    n_evaluated = basis.design_fingerprint.shape[1]
+    n_columns = n_evaluated
+    if pruned:
+        n_columns = 4
+        basis = replace(basis, columns=np.arange(n_columns))
+    small_count_blocks(monkeypatch, n_evaluated)
+    original = sorted_spikes_glm.host_spline_predict_matrix
+    evaluated = []
 
-    def design(info, points):
-        design_rows.append(len(points))
-        return jnp.ones((len(points), n_columns))
+    def record(info, points):
+        matrix = original(info, points)
+        evaluated.append(matrix.shape)
+        return matrix
 
-    monkeypatch.setattr(sorted_spikes_glm, "make_spline_predict_matrix", design)
+    monkeypatch.setattr(sorted_spikes_glm, "host_spline_predict_matrix", record)
     result = sorted_spikes_glm.predict_sorted_spikes_glm_log_likelihood(
         position_time=np.array([0.0, 6.0]),
-        position=np.array([[0.0], [1.0]]),
+        position=ends,
         spike_times=[np.array([0.006])],
         environment=line_environment(),
         coefficients=jnp.zeros((1, n_columns)),
-        emission_design_info=None,
+        emission_design_info=basis,
         place_fields=np.ones((1, 6)),
         no_spike_part_log_likelihood=np.ones(6),
         is_track_interior=np.ones(6, bool),
@@ -327,8 +340,7 @@ def test_local_glm_builds_its_design_one_bounded_block_at_a_time(monkeypatch):
         is_local=True,
         time_edges=np.arange(3001) * 0.002,
     )
-    assert max(design_rows) == 64
-    assert sum(design_rows) == 3000
+    assert max(evaluated) == (64, n_evaluated)
     assert result.shape == (3000, 1)
 
 

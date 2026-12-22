@@ -3496,6 +3496,12 @@ def predict_sorted_spikes_glm_log_likelihood(
         )
         coefficients = jnp.asarray(coefficients)
         caps = None if rate_caps is None else jnp.asarray(rate_caps)
+        # A tensor basis evaluates every spline column, then selects the fit's.
+        n_basis_columns = (
+            emission_design_info.design_fingerprint.shape[1]
+            if isinstance(emission_design_info, TensorSplineBasis)
+            else coefficients.shape[1]
+        )
 
         def evaluate(start: int, stop: int) -> jax.Array:
             block = slice(start - rows.start, stop - rows.start)
@@ -3529,7 +3535,7 @@ def predict_sorted_spikes_glm_log_likelihood(
             disable_progress_bar=disable_progress_bar,
             # A block holds a float64 (rows, basis columns) design as well as
             # the (rows, neurons) counts; in 2-D the basis is often wider.
-            block_rows=_count_block_rows(max(len(spike_times), coefficients.shape[1])),
+            block_rows=_count_block_rows(max(len(spike_times), n_basis_columns)),
         )[:, None]
     else:
         log_likelihood = blocked_nonlocal_poisson_log_likelihood(
