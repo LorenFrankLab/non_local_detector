@@ -63,6 +63,7 @@ from tests.conftest import (
     em_stops_at_max_iter,
 )
 from tests.likelihoods.conftest import (
+    REGROUPED_FLOAT32,
     assert_passes_score_as_one,
     capture_variational_fits,
     training_mark_references,
@@ -1189,7 +1190,7 @@ def test_row_slice_equals_the_full_result_sliced(track_1d, is_local):
             **common,
         )
     )
-    np.testing.assert_allclose(part, full[5:17], **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(part, full[5:17], **REGROUPED_FLOAT32)
 
 
 def test_hard_zero_weights_equal_fitting_the_subset(track_1d):

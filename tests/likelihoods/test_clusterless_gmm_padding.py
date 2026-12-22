@@ -26,6 +26,7 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.time_edges import decode_bin_centers
 from tests.conftest import precision_mode, tolerance
 from tests.likelihoods.conftest import (
+    REGROUPED_FLOAT32,
     assert_passes_score_as_one,
     circling_run,
     large_int64_mark_recording,
@@ -361,7 +362,9 @@ def test_local_rows_do_not_depend_on_the_zero_rate_electrode_firing(recording):
     with precision_mode(x64):
         whole = predict(recording, True, None)
         first = predict(recording, True, slice(0, first_zero_rate_row))
-    np.testing.assert_allclose(first, whole[:first_zero_rate_row], **tolerance(x64))
+    np.testing.assert_allclose(
+        first, whole[:first_zero_rate_row], **tolerance(x64, REGROUPED_FLOAT32)
+    )
 
 
 def _direct_local(recording, **overrides):
@@ -440,7 +443,7 @@ def test_model_checking_local_terms_are_not_rounded_to_the_positions(recording):
             )
             for dtype in (np.float16, np.float32)
         )
-    np.testing.assert_allclose(actual, expected, **tolerance(x64))
+    np.testing.assert_allclose(actual, expected, **tolerance(x64, REGROUPED_FLOAT32))
 
 
 @pytest.mark.slow

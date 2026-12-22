@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
-from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
+from tests.conftest import precision_mode, tolerance
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -170,7 +170,9 @@ def test_nonfinite_inputs_keep_baseline_masks_and_background(weight_kind, value)
     actual = streamed_joint(values)
     expected = baseline_joint(values)
     np.testing.assert_array_equal(np.isfinite(actual), np.isfinite(expected))
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING, equal_nan=True)
+    np.testing.assert_allclose(
+        actual, expected, **STREAMED_TILES_FLOAT32, equal_nan=True
+    )
 
 
 def test_float32_inputs_match_the_untiled_dtype_under_x64():
@@ -182,4 +184,4 @@ def test_float32_inputs_match_the_untiled_dtype_under_x64():
         actual = streamed_joint(values)
         expected = baseline_joint(values)
         assert actual.dtype == expected.dtype
-        np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(actual, expected, **STREAMED_TILES_FLOAT32)

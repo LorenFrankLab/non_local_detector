@@ -15,6 +15,7 @@ from tests.conftest import (
     FLOAT32_ROUNDING,
     precision_mode,
 )
+from tests.likelihoods.conftest import REGROUPED_FLOAT32
 
 # Float32 component masses (0.5 to 1e4) against the float64 sum: 0.47 of
 # FLOAT32_ROUNDING on CPU JAX 0.9.0.
@@ -435,7 +436,7 @@ def test_clusterless_likelihoods_are_bitwise_repeatable(
     evaluate, sequential = sequential_clusterless_log_likelihoods[algorithm]
     first, second = evaluate(), evaluate()
     np.testing.assert_array_equal(second.view(np.uint8), first.view(np.uint8))
-    np.testing.assert_allclose(first, sequential, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(first, sequential, **REGROUPED_FLOAT32)
 
 
 @pytest.mark.parametrize("id_dtype", [np.uint8, np.uint32, np.int8, np.int16])

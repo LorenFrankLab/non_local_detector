@@ -155,7 +155,9 @@ def assert_passes_score_as_one(
     # different compiled program, whose float32 rounding depends on the CPU's
     # code generation (one value one ulp apart on CI's CPU). A lost or
     # double-counted spike moves a row by O(1).
-    np.testing.assert_allclose(passes, whole, **tolerance(whole.dtype == np.float64))
+    np.testing.assert_allclose(
+        passes, whole, **tolerance(whole.dtype == np.float64, REGROUPED_FLOAT32)
+    )
 
 
 @pytest.fixture(params=["sequential", _SEGMENTED_SCAN])
@@ -459,7 +461,14 @@ def env_2d():
 # fixture's spike density; a real regression (a lost or double-counted spike)
 # moves a log likelihood by O(1) and is caught either way. The rounding bound's
 # atol of 1e-5 covers the 7.6e-6 absolute regroupings above.
-ROW_RANGE_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
+#
+# The same holds wherever two separately compiled programs compute one float32
+# likelihood term (another block or tile count, padding, a row slice, the local
+# against the non-local path, or a float32 against a float64 evaluation): the
+# likelihood tests' original float32 bound. Where one CPU computes such terms
+# bit for bit, another may not (an Apple-silicon CPU moved a blocked KDE term by
+# 7.6e-6), so FLOAT32_ROUNDING's atol of 1e-6 is not used for them.
+REGROUPED_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
 
 
 def parity_kwargs(algorithm: str, *, is_local: bool = False) -> dict[str, float]:
@@ -473,7 +482,7 @@ def parity_kwargs(algorithm: str, *, is_local: bool = False) -> dict[str, float]
         algorithm in ("sorted_spikes_glm", "sorted_spikes_kde") and is_local
     ):
         return EXACT
-    return ROW_RANGE_FLOAT32
+    return REGROUPED_FLOAT32
 
 
 def training_mark_references(

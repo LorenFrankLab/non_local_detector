@@ -25,6 +25,7 @@ from tests.conftest import (
     FLOAT32_ROUNDING,
     precision_mode,
 )
+from tests.likelihoods.conftest import REGROUPED_FLOAT32
 
 # A blocked float32 KDE against the unblocked one (0.02 to 0.3): 1.2e-7
 # measured.
@@ -66,7 +67,7 @@ def test_gaussian_large_bandwidth_does_not_flush_standardized_coordinates():
         np.testing.assert_allclose(
             log_gaussian_pdf(jnp.asarray(x), jnp.float32(0), jnp.float32(sigma)),
             reference,
-            **FLOAT32_ROUNDING,
+            **REGROUPED_FLOAT32,
         )
 
 

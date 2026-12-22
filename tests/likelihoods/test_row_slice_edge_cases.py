@@ -62,6 +62,7 @@ from tests.likelihoods._sorted_spikes_helpers import (
 )
 from tests.likelihoods.conftest import (
     ALGORITHMS,
+    REGROUPED_FLOAT32,
     fit_registered_backends,
     parity_kwargs,
     training_mark_references,
@@ -865,7 +866,9 @@ def test_local_glm_chunks_match_float64_reference(fitted_backends, edge_case_dat
                 time_edges=time,
             )
         )
-        np.testing.assert_allclose(actual, expected[rows], **tolerance(not is_float32))
+        np.testing.assert_allclose(
+            actual, expected[rows], **tolerance(not is_float32, REGROUPED_FLOAT32)
+        )
 
 
 def _assert_sorted_segment_ids(ids):

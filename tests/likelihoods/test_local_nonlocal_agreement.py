@@ -17,8 +17,11 @@ import pytest
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common import snap_off_track_positions
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import FLOAT32_ROUNDING
-from tests.likelihoods.conftest import ALGORITHMS, fit_registered_backends
+from tests.likelihoods.conftest import (
+    ALGORITHMS,
+    REGROUPED_FLOAT32,
+    fit_registered_backends,
+)
 
 DECODE_DT = 0.02
 N_DECODE_BINS = 10
@@ -154,7 +157,7 @@ def _held_decode_inputs(held, is_clusterless):
 def _assert_local_equals_nonlocal(fitted, environment, name, held, expected_center):
     """Hold the animal at ``held``; compare local to the bin at ``expected_center``.
 
-    Tolerance: ``FLOAT32_ROUNDING`` (rtol 1e-6, atol 1e-5). The two paths
+    Tolerance: ``REGROUPED_FLOAT32`` (rtol 1e-6, atol 1e-5). The two paths
     evaluate the same rates and marks through different float32 reductions
     (per-row matmuls or scatter-adds): on the 1-D fixture they differ by at
     most 3.1e-5 absolute on log likelihoods of order 200, 1.7e-7 relative. A
@@ -181,7 +184,7 @@ def _assert_local_equals_nonlocal(fitted, environment, name, held, expected_cent
     # The non-local row must discriminate bins, or the identity is vacuous.
     assert np.all(np.ptp(nonlocal_, axis=1) > 0.5)
     np.testing.assert_allclose(
-        local[:, 0], nonlocal_[:, interior_bin], **FLOAT32_ROUNDING
+        local[:, 0], nonlocal_[:, interior_bin], **REGROUPED_FLOAT32
     )
 
 
@@ -244,7 +247,7 @@ def test_local_likelihood_is_invariant_to_position_storage(line, name, storage):
     The integer-valued positions move between samples, so a path that reads
     interpolated positions in the integer dtype truncates them.
 
-    Tolerance: ``FLOAT32_ROUNDING``; the positions are the same values, and
+    Tolerance: ``REGROUPED_FLOAT32``; the positions are the same values, and
     reading them in the integer dtype or as columnless shifts a row by O(1).
     """
     predict, model, is_clusterless = line[1][name]
@@ -267,7 +270,7 @@ def test_local_likelihood_is_invariant_to_position_storage(line, name, storage):
     actual = np.asarray(predict(*args, time_edges=time_edges, is_local=True, **model))
 
     assert actual.shape == expected.shape == (N_DECODE_BINS, 1)
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, expected, **REGROUPED_FLOAT32)
 
 
 def test_on_track_positions_are_returned_unchanged(line, box_with_hole):

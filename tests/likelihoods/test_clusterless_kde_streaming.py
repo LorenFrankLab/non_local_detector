@@ -7,15 +7,15 @@ import pytest
 
 from non_local_detector import NonLocalClusterlessDetector
 from non_local_detector.likelihoods import clusterless_kde
-from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
-from tests.likelihoods.conftest import training_mark_references
+from tests.conftest import precision_mode, tolerance
+from tests.likelihoods.conftest import REGROUPED_FLOAT32, training_mark_references
 
 WAVEFORM_STD = 0.7
 TILING_DEFAULTS = {"enc_tile_size": None, "pos_tile_size": None, "use_streaming": False}
 STREAMED_TILING = {"enc_tile_size": 4, "pos_tile_size": 5, "use_streaming": True}
 # Tiled log-space reductions regroup float32 sums: measured differences reach
 # 2.8e-6 relative to the untiled estimate.
-TILED_FLOAT32 = {**FLOAT32_ROUNDING, "rtol": 1e-5}
+TILED_FLOAT32 = {**REGROUPED_FLOAT32, "rtol": 1e-5}
 
 
 def data(dtype=np.float32, weight_kind="weighted", empty_encoding=False):
@@ -140,7 +140,9 @@ def test_streamed_fit_and_local_nonlocal_rows_preserve_original_support(
         encoding = fit(simple_1d_environment, values, **STREAMED_TILING)
         for key in ["occupancy", "summed_ground_process_intensity"]:
             assert encoding[key].dtype == reference[key].dtype
-            np.testing.assert_allclose(encoding[key], reference[key], **tolerance(x64))
+            np.testing.assert_allclose(
+                encoding[key], reference[key], **tolerance(x64, REGROUPED_FLOAT32)
+            )
         assert (
             encoding["encoding_exposure_seconds"]
             == reference["encoding_exposure_seconds"]
@@ -220,10 +222,10 @@ def test_native_detector_preserves_workspace_policy_and_posterior(
     np.testing.assert_allclose(
         outputs[1].acausal_state_probabilities,
         outputs[0].acausal_state_probabilities,
-        **FLOAT32_ROUNDING,
+        **REGROUPED_FLOAT32,
     )
     np.testing.assert_allclose(
         outputs[1].attrs["marginal_log_likelihoods"],
         outputs[0].attrs["marginal_log_likelihoods"],
-        **FLOAT32_ROUNDING,
+        **REGROUPED_FLOAT32,
     )

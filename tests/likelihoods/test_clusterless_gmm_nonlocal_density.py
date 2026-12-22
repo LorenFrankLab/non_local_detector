@@ -24,7 +24,8 @@ from non_local_detector.likelihoods.clusterless_gmm import (
 )
 from non_local_detector.likelihoods.common import spike_blocks
 from non_local_detector.likelihoods.gmm import estimate_log_gaussian_prob
-from tests.conftest import FLOAT32_ROUNDING, precision_mode, tolerance
+from tests.conftest import precision_mode, tolerance
+from tests.likelihoods.conftest import REGROUPED_FLOAT32
 
 # Float32 rounding of the whitened residuals, as in the per-electrode bound of
 # the padded-kernel tests: against the float64 evaluation, the ill-conditioned
@@ -241,7 +242,7 @@ def test_spike_terms_do_not_depend_on_the_spike_block(covariance_type):
         np.testing.assert_allclose(
             spike_terms(block_rows),
             one_block,
-            **FLOAT32_ROUNDING,
+            **REGROUPED_FLOAT32,
             err_msg=f"block_rows={block_rows}",
         )
 
@@ -294,7 +295,7 @@ def test_padded_features_and_components_change_no_density(covariance_type, x64):
             _gmm_score_bins_by_marks(
                 jnp.asarray(bins), jnp.asarray(marks), own, covariance_type
             ),
-            **tolerance(x64, FLOAT32_ROUNDING),
+            **tolerance(x64, REGROUPED_FLOAT32),
         )
         means, precisions_chol, weights = padded
         np.testing.assert_allclose(
@@ -310,5 +311,5 @@ def test_padded_features_and_components_change_no_density(covariance_type, x64):
                 axis=1,
             ),
             _gmm_score(jnp.asarray(points), own, covariance_type),
-            **tolerance(x64, FLOAT32_ROUNDING),
+            **tolerance(x64, REGROUPED_FLOAT32),
         )

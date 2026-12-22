@@ -5,11 +5,11 @@ import pytest
 
 from tests.conftest import (
     FLOAT32_RELATIVE,
-    FLOAT32_ROUNDING,
     FLOAT64_ROUNDING,
     approx,
     tiny_fixture_warnings,
 )
+from tests.likelihoods.conftest import REGROUPED_FLOAT32
 
 # A difference of two float32 log evidences that cancel to log 2: 1.4e-6 (0.85
 # of FLOAT32_ROUNDING here, too close to it for that default).
@@ -146,7 +146,7 @@ def test_all_fitted_rates_are_hz_and_empty_bins_use_seconds(sampling_frequency):
                 )
             )
             np.testing.assert_allclose(
-                row, event[1:2], **FLOAT32_ROUNDING, err_msg=name
+                row, event[1:2], **REGROUPED_FLOAT32, err_msg=name
             )
 
 

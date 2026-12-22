@@ -40,6 +40,11 @@ UNDERFLOW_FILTERED_TOLERANCE = {"rtol": 1e-4, "atol": 1e-6}
 # largest one.
 GRADIENT_PEAK_FRACTION = {"rtol": 0.0, "atol": 1e-6}
 
+# Float32 log-normalizer increments against float64, on log likelihoods offset
+# by up to 3e4: 9.8e-4 at most (0.05 of this bound); the bound before the named
+# bounds, for terms much larger than FLOAT32_ROUNDING's atol.
+INCREMENT_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
+
 # Float32 evidence summed over time against float64: 0.95 at 3e6 (0.32 of
 # FLOAT32_ROUNDING here, too close to it for that default).
 EVIDENCE_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-4}
@@ -209,7 +214,7 @@ def test_matches_float64_reference(n_rows, offset):
     )
     np.testing.assert_allclose(filtered, expected_filtered, **FLOAT32_ROUNDING)
     np.testing.assert_allclose(predicted, expected_predicted, **FLOAT32_ROUNDING)
-    np.testing.assert_allclose(increments, expected_increments, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(increments, expected_increments, **INCREMENT_FLOAT32)
     np.testing.assert_allclose(filtered.sum(axis=1), 1.0, **ROW_SUM_FLOAT32)
     np.testing.assert_allclose(
         evidence, expected_increments.sum(), **EVIDENCE_SUM_TOLERANCE
