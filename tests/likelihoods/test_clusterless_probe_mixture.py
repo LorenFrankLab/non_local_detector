@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import warnings
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -4942,7 +4943,7 @@ def test_device_statistics_batch_pads_to_the_runs_largest_padded_component_count
     ],
 )
 def test_device_statistics_batch_takes_every_component_count_within_the_cell_array_budget(
-    case, fitted, n_components, shared, split, over_budget, monkeypatch, em_runs
+    case, fitted, n_components, shared, split, over_budget, monkeypatch
 ):
     """A device-statistics batch takes every component count only while its
     float64 position-cell counts, (electrodes, cells, components), fit
@@ -4953,18 +4954,34 @@ def test_device_statistics_batch_takes_every_component_count_within_the_cell_arr
     share one batch, and one byte under it they split into one batch per
     padded component count, each of its own padded count: three electrodes
     of 9, 3 and 2 components at 11 requested (counted as 12), and two tiled
-    shanks of 6 and 4 components at one requested (counted as 6)."""
+    shanks of 6 and 4 components at one requested (counted as 6). The fit
+    stops once the run has laid out its batches."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     n_cells = 204
     shared_bytes = len(fitted) * n_cells * n_components * np.dtype(np.float64).itemsize
     monkeypatch.setattr(cpm, "_CELL_ARRAY_BYTES", shared_bytes - over_budget)
-    if case == "clusters":
-        _fit_separated_clusters((9, 3, 2), n_mark_components=11)
-    else:
-        _fit_tiled_probes()
-    run = em_runs[-1]
+    started = []
+    start_batches = cpm._EMRun._start_batches
+
+    class BatchesStarted(Exception):
+        pass
+
+    def stop_after_start_batches(self, *args, **kwargs):
+        start_batches(self, *args, **kwargs)
+        started.append(self)
+        raise BatchesStarted
+
+    monkeypatch.setattr(cpm._EMRun, "_start_batches", stop_after_start_batches)
+    fit = (
+        partial(_fit_separated_clusters, (9, 3, 2), n_mark_components=11)
+        if case == "clusters"
+        else _fit_tiled_probes
+    )
+    with pytest.raises(BatchesStarted):
+        fit()
+    (run,) = started
     assert run._device_statistics
     assert run.prepared.n_position_cells == n_cells
     assert [mixture.n_components for mixture in run.fitted] == fitted
