@@ -7,9 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Mark mixtures: marks with constant or linearly dependent channels
+### Filtering: on the CPU, keeping the filtered rows does not change the results
 
-- **Fixed:** `clusterless_mark_glm`, and the initial mixtures of `clusterless_probe_mixture`, could place most components wrongly, without a warning, when an electrode's marks do not vary in some direction: channels zeroed by preprocessing, or an exact copy or average of other channels. The marks' covariance is the components' covariance prior, so a component left with little weight shrank to zero variance there and took other components' spikes. With 4 zeroed channels, 5 of 8 simulated fits assigned only 28-34% of the spikes to their unit, and the mean decoding error of the worst of five simulated data sets was 21.0 cm against 2.1 cm without those channels (2.1 cm now). `reg_covar` is now added to that prior when its smallest variance in any direction is below a thousandth of `reg_covar`. Other fits are unchanged.
+- **Fixed:** with jaxlib 0.12.2 on the CPU, a filter pass that keeps its filtered rows and one that does not could round differently, by about 1e-7 relative in float32 log normalizers: the compiler can merge the conditioning product into the transition's sum as one rounding step, and does so differently in the two programs. The conditioned row is now computed on its own on the CPU. With JAX 0.9.0 the results are bit-identical to before and the CPU time per time bin is unchanged; on a GPU nothing changes.
 
 ### Probe mixture: less host time around the EM on an accelerator
 
@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Fixed:** with 64-bit mode off, `clusterless_gmm` prediction converts integer waveform features to floats on the host, as the fit does since #359. It uploaded them as integers first, which wrapped int64 values beyond the int32 range (2**33 became 0), so prediction scored other marks than the fit had seen. The mark GLM and the probe mixture already converted them on the host.
 - **Fixed:** with 64-bit mode off, `clusterless_kde` non-local prediction converts integer waveform features to floats on the host as well, now that the spike blocks it shares with the mixtures hold their marks in a floating dtype. It uploaded them as integers, which wrapped int64 values beyond the int32 range; its local prediction already converted them.
 - **Fixed:** `clusterless_kde` accepts a NumPy integer `block_size` (fit or predict). Its validation accepted one, and sizing the spike blocks then raised `AttributeError` (a NumPy integer has no `bit_length`). The block and tile settings of the KDE, the clusterless GMM, the mark GLM and the probe mixture are now validated to, and stored as, Python ints.
+
+### Mark mixtures: marks with constant or linearly dependent channels
+
+- **Fixed:** `clusterless_mark_glm`, and the initial mixtures of `clusterless_probe_mixture`, could place most components wrongly, without a warning, when an electrode's marks do not vary in some direction: channels zeroed by preprocessing, or an exact copy or average of other channels. The marks' covariance is the components' covariance prior, so a component left with little weight shrank to zero variance there and took other components' spikes. With 4 zeroed channels, 5 of 8 simulated fits assigned only 28-34% of the spikes to their unit, and the mean decoding error of the worst of five simulated data sets was 21.0 cm against 2.1 cm without those channels (2.1 cm now). `reg_covar` is now added to that prior when its smallest variance in any direction is below a thousandth of `reg_covar`. Other fits are unchanged.
 
 ### Clusterless GMM: the first fit compiles a few EM programs, not one per electrode
 
