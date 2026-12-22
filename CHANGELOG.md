@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Track graphs: arms laid out without a gap keep their own samples
+
+- **Fixed:** with no gap between two consecutive edges (`edge_spacing=0`, the default), the end of the first and the start of the next share one 1-D position. Where they are different places on the track (a well and a junction, say), samples at the end of the first edge were counted in the first position bin of the next, so the diffusion and MRF place fields put the firing at one arm's end onto another arm, and a Local likelihood read the rate there. The spline rate maps made the reverse error, for samples at the start of an edge. The environment now keeps such samples just inside their own edge. Layouts with gaps, and consecutive edges that meet on the track, are unchanged.
+  - On a recording from a track with six wells (182 sorted units, 709,321 position samples) laid out without gaps, 40.6% of the samples (18.6% of those while running) were counted on the wrong arm. Decoding 60 s of running with `sorted_spikes_mrf`, the median position error was 8.02 cm and is now 5.72 cm, the same as with 15 cm gaps. With those gaps the place fields and posteriors are bit-identical to before.
+  - Refit models whose environment has such a layout: a stored model keeps the place fields it was fitted with.
+  - The KDE likelihoods and `clusterless_gmm` smooth along the 1-D line, so they still need a gap several times wider than their smoothing.
+
 ### Probe mixture: less host time around the EM on an accelerator
 
 - **Changed:** a `clusterless_probe_mixture` fit on an accelerator spent 12.5 s of RS58's 59 s warm fit making the initial mark mixtures, most of it not on the device. Four changes cut that and the EM's setup:

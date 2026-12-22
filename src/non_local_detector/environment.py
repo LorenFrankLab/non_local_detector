@@ -61,7 +61,7 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
-from itertools import compress, count, islice
+from itertools import compress, count, islice, pairwise
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, cast, overload
@@ -527,7 +527,10 @@ class Environment:
     edge_spacing : float or sequence of float, optional
         Required if `track_graph` is provided. Spacing between edges: one
         non-negative number, or one per gap (length n_edges - 1) in a list,
-        tuple or array. NumPy numbers are accepted. Defaults to 0.
+        tuple or array. NumPy numbers are accepted. Defaults to 0. The KDE
+        and GMM likelihoods smooth along the 1D layout, across edges that are
+        apart on the track, unless the gap between those is several times
+        wider than the smoothing (``position_std`` for a KDE).
     is_track_interior : np.ndarray or None, optional
         Boolean array defining valid track areas. If None and `infer_track_interior`
         is True, it will be inferred from position data.
@@ -1000,21 +1003,26 @@ class Environment:
             cache.move_to_end(key)
             return cast("np.ndarray", cache[key].copy())
         edge_order, edge_spacing = self._linearization_arguments()
+        track_graph = _with_edge_ids_in_edges_order(self.track_graph)
+        linearized = get_linearized_position(
+            points, track_graph, edge_order=edge_order, edge_spacing=edge_spacing
+        )
         # A copy: a view would keep the linearization's other columns alive,
         # outside the bytes counted below.
-        result = get_linearized_position(
-            points,
-            _with_edge_ids_in_edges_order(self.track_graph),
-            edge_order=edge_order,
-            edge_spacing=edge_spacing,
-        ).linear_position.to_numpy(copy=True)
+        result = _separate_touching_edges(
+            linearized.linear_position.to_numpy(copy=True),
+            linearized.track_segment_id.to_numpy(),
+            track_graph,
+            edge_order,
+            edge_spacing,
+        )
         cache[key] = result
         while (
             sum(value.nbytes for value in cache.values()) > _LINEAR_POSITION_CACHE_BYTES
             and len(cache) > 1
         ):
             cache.popitem(last=False)
-        return cast("np.ndarray", result.copy())
+        return result.copy()
 
     @overload
     def decoding_position(self, points: np.ndarray) -> np.ndarray: ...
@@ -2577,6 +2585,56 @@ def _with_edge_ids_in_edges_order(track_graph: nx.Graph) -> nx.Graph:
     for index, edge in enumerate(relabeled.edges):
         relabeled.edges[edge]["edge_id"] = index
     return relabeled
+
+
+def _separate_touching_edges(
+    linear_position: np.ndarray,
+    edge_id: np.ndarray,
+    track_graph: nx.Graph,
+    edge_order: list[tuple[Any, ...]],
+    edge_spacing: float | list[float],
+) -> np.ndarray:
+    """Move the ends of edges that touch only in the 1-D layout inside their edge.
+
+    With no gap between them, the end of an edge and the start of the next
+    share a linear position, which on its own no longer tells the two apart.
+    Where they are different places on the track (a well and a junction, for
+    example), points there move to the nearest float inside their own edge.
+    All other positions are returned as they are.
+
+    Parameters
+    ----------
+    linear_position : np.ndarray, shape (n_points,)
+        Changed in place.
+    edge_id : np.ndarray, shape (n_points,)
+        ``edge_id`` of the edge each point was projected onto.
+    track_graph : networkx.Graph
+        Track graph whose edges have ``distance`` and ``edge_id`` attributes.
+    edge_order : list of 2-tuples
+        Order in which the edges are laid out in 1D.
+    edge_spacing : float or list of float
+        Spacing between consecutive edges, one value or one per gap.
+
+    Returns
+    -------
+    linear_position : np.ndarray, shape (n_points,)
+    """
+    if isinstance(edge_spacing, (int, float)):
+        edge_spacing = [edge_spacing] * (len(edge_order) - 1)
+    start = 0.0
+    for (edge, following), gap in zip(pairwise(edge_order), edge_spacing, strict=True):
+        start += track_graph.edges[edge]["distance"] + gap
+        if gap > 0 or edge[1] == following[0]:
+            continue
+        on_edge = edge_id == track_graph.edges[edge]["edge_id"]
+        linear_position[on_edge] = np.minimum(
+            linear_position[on_edge], np.nextafter(start, -np.inf)
+        )
+        on_following = edge_id == track_graph.edges[following]["edge_id"]
+        linear_position[on_following] = np.maximum(
+            linear_position[on_following], np.nextafter(start, np.inf)
+        )
+    return linear_position
 
 
 def project_points_to_segment(

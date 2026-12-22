@@ -7,7 +7,7 @@ tests pin down where such samples are binned and counted.
 
 import numpy as np
 import pytest
-from track_linearization import make_track_graph
+from track_linearization import get_linearized_position, make_track_graph
 
 from non_local_detector.analysis.distance2D import get_2D_distance
 from non_local_detector.environment import (
@@ -56,6 +56,82 @@ def test_track_graph_positions_on_bin_edges_bin_to_the_right_except_at_the_end()
     n_bins = edges.size - 1
     np.testing.assert_array_equal(
         bins, np.minimum(np.searchsorted(edges, edges, side="right") - 1, n_bins - 1)
+    )
+
+
+Y_TRACK_NODES = [(0.0, 0.0), (40.0, 0.0), (70.0, 30.0), (70.0, -30.0)]
+Y_TRACK_LAYOUTS = {
+    "well before junction": [(0, 1), (1, 2), (1, 3)],
+    "well before well": [(0, 1), (1, 2), (3, 1)],
+    "junction before well": [(1, 0), (2, 1), (3, 1)],
+    "every pair of ends apart": [(1, 0), (1, 2), (1, 3)],
+}
+
+
+def _y_track(edge_order, edge_spacing, graph_edges=((0, 1), (1, 2), (1, 3))):
+    return Environment(
+        track_graph=make_track_graph(
+            Y_TRACK_NODES[: len(graph_edges) + 1], list(graph_edges)
+        ),
+        edge_order=edge_order,
+        edge_spacing=edge_spacing,
+        place_bin_size=4.0,
+    ).fit_place_grid()
+
+
+@pytest.mark.parametrize("edge_spacing", [0.0, 15.0, [0.0, 15.0], [15.0, 0.0]])
+@pytest.mark.parametrize(
+    "graph_edges",
+    [((0, 1), (1, 2), (1, 3)), ((1, 0), (2, 1), (3, 1))],
+    ids=["edges outward", "edges inward"],
+)
+@pytest.mark.parametrize(
+    "edge_order", Y_TRACK_LAYOUTS.values(), ids=list(Y_TRACK_LAYOUTS)
+)
+def test_samples_at_the_ends_of_an_arm_stay_on_that_arm(
+    edge_order, graph_edges, edge_spacing
+):
+    """A sample at a well, or at the junction end of an arm, is binned at the
+    nearest place on the track, whichever arm follows in the 1-D layout and
+    with or without a gap between them."""
+    env = _y_track(edge_order, edge_spacing, graph_edges)
+    nodes = np.asarray(Y_TRACK_NODES)
+    beyond_wells = nodes[[0, 2, 3]] + [[-2.0, 0.0], [1.5, 1.5], [1.5, -1.5]]
+    points = np.concatenate([nodes, beyond_wells])
+
+    bins = env.get_bin_ind(env.decoding_position(points))
+
+    centers = env.place_bin_centers_nodes_df_.loc[:, ["x_position", "y_position"]]
+    distance = np.linalg.norm(points[:, None] - centers.to_numpy()[None], axis=-1)
+    np.testing.assert_allclose(
+        distance[np.arange(len(points)), bins], np.nanmin(distance, axis=1), rtol=0.1
+    )
+
+
+@pytest.mark.parametrize(
+    ("edge_order", "edge_spacing"),
+    [
+        ([(0, 1), (1, 2), (1, 3)], 15.0),
+        ([(0, 1), (1, 2), (1, 3)], [0.0, 15.0]),
+        ([(0, 1), (1, 2)], 0.0),
+    ],
+    ids=["gaps", "gap where the edges do not meet", "edges that meet"],
+)
+def test_decoding_position_is_the_linearized_position_unless_arms_touch(
+    edge_order, edge_spacing
+):
+    """Only the ends of edges that touch in the layout but not on the track
+    are moved."""
+    env = _y_track(edge_order, edge_spacing, graph_edges=edge_order)
+    points = np.concatenate(
+        [Y_TRACK_NODES, np.random.default_rng(0).uniform(-40.0, 80.0, (200, 2))]
+    )
+
+    np.testing.assert_array_equal(
+        env.decoding_position(points)[:, 0],
+        get_linearized_position(
+            points, env.track_graph, edge_order=edge_order, edge_spacing=edge_spacing
+        ).linear_position,
     )
 
 

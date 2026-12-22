@@ -13,6 +13,8 @@ linear input is the graph's own linearization of the samples, so the KDE
 fits agree bit for bit.
 """
 
+from itertools import pairwise
+
 import networkx as nx
 import numpy as np
 import pytest
@@ -193,3 +195,55 @@ def test_two_dimensional_fit_on_graph_equals_linear_fit(
     # Non-trivial: the reference varies along the track.
     fitted = np.asarray(from_linear[fitted_key])
     assert np.ptp(fitted) > 0.5 * fitted.mean()
+
+
+@pytest.mark.parametrize(
+    "edge_order",
+    [[(0, 1), (1, 2), (1, 3)], [(0, 1), (1, 2), (3, 1)]],
+    ids=["well before junction", "well before well"],
+)
+@pytest.mark.parametrize(
+    "algorithm", ["sorted_spikes_diffusion", "sorted_spikes_mrf", "sorted_spikes_glm"]
+)
+def test_place_fields_do_not_need_a_gap_between_arms(algorithm, edge_order):
+    """These fits smooth along the track, so a gap between arms that are only
+    neighbors in the 1-D layout does not change their place fields. The animal
+    waits just past the wells of a Y track, where its samples project onto the
+    very ends of the arms, and one cell fires at well 2."""
+    nodes = np.array([(0.0, 0.0), (40.0, 0.0), (70.0, 30.0), (70.0, -30.0)])
+    graph = nx.Graph()
+    for node, place in enumerate(nodes):
+        graph.add_node(node, pos=tuple(place))
+    for edge_id, (a, b) in enumerate(edge_order):
+        length = float(np.linalg.norm(nodes[a] - nodes[b]))
+        graph.add_edge(a, b, distance=length, edge_id=edge_id)
+
+    rng = np.random.default_rng(0)
+    junction, wait_2, wait_3 = nodes[1], nodes[2] + 1.5, nodes[3] + [1.5, -1.5]
+    stops = [nodes[0], junction, wait_2, wait_2, junction, wait_3, wait_3, junction]
+    lap = np.concatenate([np.linspace(a, b, 300) for a, b in pairwise(stops)])
+    position = np.tile(lap, (6, 1)) + rng.normal(0.0, 0.4, (6 * len(lap), 2))
+    time = np.arange(len(position)) * 0.01
+    distance_to_well = np.linalg.norm(position - nodes[2], axis=1)
+    rate = 25.0 * np.exp(-0.5 * (distance_to_well / 8.0) ** 2)
+    spikes = time[rng.random(time.size) < rate * 0.01]
+
+    place_fields = {}
+    for edge_spacing in (0.0, 15.0):
+        environment = Environment(
+            place_bin_size=2.0,
+            track_graph=graph,
+            edge_order=edge_order,
+            edge_spacing=edge_spacing,
+        ).fit_place_grid()
+        encoding = _SORTED_SPIKES_ALGORITHMS[algorithm].fit(
+            time, position, [spikes], environment, disable_progress_bar=True
+        )
+        place_fields[edge_spacing] = np.asarray(encoding["place_fields"])[
+            0, environment.is_track_interior_flat_
+        ]
+
+    assert place_fields[15.0].max() > 15.0
+    # The MRF chooses its smoothing by an optimization, which stops a little
+    # differently for every gap: fields differ by about 0.01 of 25 Hz.
+    np.testing.assert_allclose(place_fields[0.0], place_fields[15.0], atol=0.05)
