@@ -2574,9 +2574,12 @@ def _filled_chunk_loop(
     On a GPU one block's kernels are too small to fill it, and each
     iteration of a loop of device-side length waits on the host: a chunk
     per iteration makes the kernels larger and the waits rarer. The sums
-    still take the blocks one by one in block order, so they do not depend
-    on ``chunk``. Blocks of the last chunk past ``n_filled`` add zeros and
-    output zeros.
+    still take the blocks one by one in block order, so they do not vary
+    from run to run; but XLA compiles a chunk's vectorized ``compute``
+    differently from one block's, so its float32 and float64 roundings,
+    and the sums with them, can change with ``chunk`` (in a test fit, the
+    log likelihood by 2e-7 relative and the scatter by 6e-11). Blocks of
+    the last chunk past ``n_filled`` add zeros and output zeros.
 
     Parameters
     ----------
@@ -2869,8 +2872,11 @@ def _one_pass_scatter_fits(n_channels: int, n_components: int) -> bool:
     pairs, each pair once, and the two concatenated: about ``C^2 + 3 C``
     floats for ``C`` channels; in two passes its marks, deviations and
     weighted deviations on each of the ``K`` components' supports:
-    ``3 K C``. One pass is taken when ``2 (C + 1) <= 3 K``, where it holds
-    less. The shapes are static: this adds no compile key.
+    ``3 K C``. One pass is taken when ``2 (C + 1) <= 3 K``: a stricter
+    threshold than ``C^2 + 3 C <= 3 K C`` (``C <= 3 K - 3``), kept on purpose:
+    it is the threshold whose XLA temporary memory was measured, and it
+    keeps electrodes of more than about 1.5 channels per component on two
+    passes. The shapes are static: this adds no compile key.
     """
     return 2 * (n_channels + 1) <= 3 * n_components
 
@@ -4058,8 +4064,9 @@ def _batch_e_step_statistics(
 
     Components that span every channel take each channel pair's product
     once, about the electrode's median mark (``_SpikeBatch.pivot``), where
-    that needs no more memory than the products on each component's
-    support (``_one_pass_scatter_fits``); the others take the products on
+    ``_one_pass_scatter_fits``'s conservative threshold holds (it takes one
+    pass only well inside where that needs no more memory than the
+    products on each component's support); the others take the products on
     their supports about their current means, which the new means differ
     from by EM's last step, with each block's spikes split into chunks
     whose products are summed after (``_scatter_splits``).
