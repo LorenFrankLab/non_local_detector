@@ -4928,25 +4928,32 @@ def test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_ca
     _assert_same_fit(shared, own)
 
 
+@pytest.mark.parametrize(
+    ("channels", "first_electrode_blocks"),
+    [((8, 7), (10, 20)), ((7, 8), (11, 21))],
+    ids=["widest electrode in every run", "widest electrode held out"],
+)
 def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
-    monkeypatch, em_runs
+    channels, first_electrode_blocks, monkeypatch, em_runs
 ):
     """On an accelerator (forced on the CPU) with the M-step's statistics on
     the device, each training E-step is one call over the batch, and every
     run's batch of one signature takes the runs' most electrodes and blocks
-    (``batch_shapes``), so every training E-step of the fit, the
-    inner-validation runs' included, is one compiled call. Here (blocks of
-    32 spikes) the second electrode's 250 spikes all fall in one validation
-    fold, so one validation run fits the first electrode alone, in 10
-    blocks, and the others both, in 18 and 28: on their own they would take
-    1 or 2 electrodes and 16 or 32 blocks."""
+    and their widest electrode's channels (``batch_shapes``), so every
+    training E-step of the fit, the inner-validation runs' included, is one
+    compiled call. Here (blocks of 32 spikes) the second electrode's 250
+    spikes all fall in one validation fold, so one validation run fits the
+    first electrode alone, and the others both, the second in 8 blocks (the
+    first's blocks: 10, 10 and 20 of 8 channels, 11, 11 and 21 of 7): on
+    their own the runs would take 1 or 2 electrodes and 16 or 32 blocks,
+    and where the second electrode is the wider, 7 or 8 channels."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 32)
     monkeypatch.setattr(cpm, "_default_device_is_accelerator", lambda: True)
     cpm._batch_e_step_statistics.clear_cache()
     _fit_full_support_electrodes(
-        (8, 7),
+        channels,
         measured_noise=True,
         covariance_rank=None,
         spike_counts=(None, 250),
@@ -4957,7 +4964,11 @@ def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
     assert all(run._device_statistics for run in runs)
     assert sorted(
         tuple(layout.n_blocks) for run in runs for layout in run._layouts
-    ) == [(10,), (10, 8), (20, 8)]
+    ) == [
+        (first_electrode_blocks[0],),
+        (first_electrode_blocks[0], 8),
+        (first_electrode_blocks[1], 8),
+    ]
     assert {
         (spikes.marks.shape, spikes.pivot.shape)
         for run in runs

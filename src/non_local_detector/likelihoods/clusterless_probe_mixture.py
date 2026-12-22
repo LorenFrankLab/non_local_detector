@@ -4818,11 +4818,11 @@ class _EMRun:
         # E-step blocks of each electrode whose spikes fill more than one,
         # shared by the runs on an accelerator (``_fit_initial_mixtures``)
         self.training_blocks: int
-        # Electrodes, E-step blocks and rows per block of each batch
-        # signature's training E-step call with the M-step's statistics on
-        # the device, the runs' most (``_fit_initial_mixtures``), so the runs
-        # share its compile
-        self.batch_shapes: dict[tuple[Any, ...], tuple[int, int, int]]
+        # Electrodes, E-step blocks, rows per block and channels of each
+        # batch signature's training E-step call with the M-step's statistics
+        # on the device, the runs' most (``_fit_initial_mixtures``), so the
+        # runs share its compile
+        self.batch_shapes: dict[tuple[Any, ...], tuple[int, int, int, int]]
         self._tile_kwargs = tile_kwargs
         self._init_kwargs = init_kwargs
         self._support = support
@@ -5070,6 +5070,11 @@ class _EMRun:
             and all(self._device_sums_apply(mixture) for mixture in self.fitted)
         )
         if self._device_statistics:
+            # The runs' widest electrode of each signature, which a run may
+            # not fit (an inner-validation run).
+            widest = {
+                signature: self.batch_shapes[signature][3] for signature in groups
+            }
             self._layouts, self._training_batches = self._batch_uploads(
                 initial, groups, widest, medians
             )
@@ -5158,7 +5163,7 @@ class _EMRun:
                 self.prepared.sample_cells,
                 self.prepared.n_position_cells,
                 widest[signature],
-                self.batch_shapes[signature],
+                self.batch_shapes[signature][:3],
                 [medians[i] for i in fit_indices],
             )
             layouts.append(layout)
@@ -5853,8 +5858,9 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     of the spikes it collected, the runs' shared ``training_blocks``: the
     E-step blocks of the runs' largest electrode, rounded up to a power of
     two, and their shared ``batch_shapes``: per signature, the rows of an
-    E-step block of the runs' largest electrode of it, and the most
-    electrodes and blocks of those rows of any run's batch of it.
+    E-step block of the runs' largest electrode of it, the most electrodes
+    and blocks of those rows of any run's batch of it, and the channels of
+    the runs' widest electrode of it.
     """
     tasks = [(run, entry) for run in runs for entry in run.collected]
     task_runs = [run for run, _ in tasks]
@@ -5882,11 +5888,15 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
         run.collected = []
         run.training_blocks = padded_repair_count(-(-largest // _E_STEP_BLOCK))
     run_spikes: list[dict[tuple[Any, ...], list[int]]] = []
+    channels: dict[tuple[Any, ...], int] = {}
     for run in runs:
         spikes: dict[tuple[Any, ...], list[int]] = {}
         for fit in run.initial:
             signature = _batch_signature(fit.mixture)
             spikes.setdefault(signature, []).append(len(fit.marks_whitened))
+            channels[signature] = max(
+                channels.get(signature, 0), fit.mixture.n_channels
+            )
         run_spikes.append(spikes)
     # Each signature's blocks take the rows of its runs' largest electrode,
     # and its block counts are of those rows.
@@ -5894,15 +5904,18 @@ def _fit_initial_mixtures(runs: list[_EMRun]) -> None:
     for spikes in run_spikes:
         for signature, n_spikes in spikes.items():
             blocks[signature] = max(blocks.get(signature, 0), _batch_block(n_spikes))
-    batch_shapes: dict[tuple[Any, ...], tuple[int, int, int]] = {}
+    batch_shapes: dict[tuple[Any, ...], tuple[int, int, int, int]] = {}
     for spikes in run_spikes:
         for signature, n_spikes in spikes.items():
             block = blocks[signature]
-            n_electrodes, n_blocks, _ = batch_shapes.get(signature, (0, 0, block))
+            n_electrodes, n_blocks, _, _ = batch_shapes.get(
+                signature, (0, 0, block, channels[signature])
+            )
             batch_shapes[signature] = (
                 max(n_electrodes, len(n_spikes)),
                 max(n_blocks, sum(_batch_layout(n_spikes, block).n_blocks)),
                 block,
+                channels[signature],
             )
     for run in runs:
         run.batch_shapes = batch_shapes
