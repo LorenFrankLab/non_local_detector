@@ -2879,8 +2879,6 @@ def _statistics_batch(
 
 def _batch_statistics(spikes, count_layout, parameters, log_rates, mixtures):
     """``_batch_e_step_statistics`` of a ``_statistics_batch``, on the host."""
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_e_step_statistics,
     )
@@ -5428,15 +5426,21 @@ def test_device_statistics_batch_rejects_more_than_its_shape(n_electrodes, n_blo
 def test_default_device_is_accelerator_follows_jax_default_device():
     """The probe mixture's route follows ``jax.default_device``: the CPU
     under the CPU device, wherever the test runs, and an accelerator under
-    each accelerator device the host has."""
-    import jax
-
+    each accelerator device the host has. It is read from the
+    configuration, not from a new array (no transfer): the initial fits ask
+    it from worker threads before they take their turn on the accelerator,
+    where device work from another thread invalidates a CUDA graph
+    capture."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     devices = [jax.devices("cpu")[0], *jax.devices()]
-    for device in devices:
-        with jax.default_device(device):
-            assert cpm._default_device_is_accelerator() == (device.platform != "cpu")
+    with jax.transfer_guard("disallow"):
+        cpm._default_device_is_accelerator()
+        for device in devices:
+            with jax.default_device(device):
+                assert cpm._default_device_is_accelerator() == (
+                    device.platform != "cpu"
+                )
 
 
 @pytest.mark.parametrize(
@@ -5480,21 +5484,6 @@ def test_initial_fits_and_stationarity_check_follow_the_default_device(
         if accelerator
         else cpm._best_component_distance
     ]
-
-
-def test_default_device_is_accelerator_does_no_device_work():
-    """The route is read from the configuration, not from a new array: the
-    initial fits ask it from worker threads before they take their turn on
-    the accelerator, where device work from another thread invalidates a
-    CUDA graph capture."""
-    import jax
-
-    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
-
-    with jax.transfer_guard("disallow"):
-        cpm._default_device_is_accelerator()
-        with jax.default_device(jax.devices("cpu")[0]):
-            assert not cpm._default_device_is_accelerator()
 
 
 def test_device_statistics_runs_share_the_block_rows_of_their_largest_electrode(
