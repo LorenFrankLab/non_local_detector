@@ -18,6 +18,10 @@ from non_local_detector.model_checking.sorted_spikes import (
 )
 from tests.conftest import FLOAT32_ROUNDING, FLOAT64_RELATIVE, FLOAT64_ROUNDING, scaled
 
+# The summed residual's bound before it was derived from the bin count: the
+# limit on the derived bound.
+SUMMED_RESIDUAL_LIMIT = 1e-12
+
 
 @pytest.mark.parametrize("frequency", [30, 500])
 def test_clusterless_hz_rescaling_is_independent_of_tracking_frequency(frequency):
@@ -117,7 +121,9 @@ def test_sorted_sampled_hz_rescaling_uses_physical_time(frequency):
         np.cumsum(is_spike) - 5 * time,
         # Summing the trapezoids accumulates roundoff even when the analytic
         # residual is exactly zero: one rounding per bin of the integrated rate.
-        **scaled(len(time), np.float64, rate[0] * time[-1]),
+        **scaled(
+            len(time), np.float64, rate[0] * time[-1], limit=SUMMED_RESIDUAL_LIMIT
+        ),
     )
 
 

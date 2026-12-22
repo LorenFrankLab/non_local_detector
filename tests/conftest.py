@@ -208,7 +208,8 @@ def pytest_sessionfinish(session):
 # (c) Accumulated rounding that the bounds below cannot cover: a long sum or
 #     recursion, cancellation, or an ill-conditioned solve. A bound derived
 #     from the operation with ``scaled`` or ``conditioned``, passing the real
-#     term count, magnitude or condition number. Never a literal.
+#     term count, magnitude or condition number, and a limit justified
+#     without them. Never a literal.
 # (d) Scientific or statistical accuracy: an approximation, an external
 #     reference, a recovery from simulated data. Also rounding the test cannot
 #     derive, because its term counts and magnitudes are inside the code. A
@@ -274,7 +275,9 @@ def approx(expected, bound: dict[str, float]):
     return pytest.approx(expected, rel=bound["rtol"], abs=bound["atol"])
 
 
-def scaled(n_terms: int, dtype: DTypeLike, scale: float) -> dict[str, float]:
+def scaled(
+    n_terms: int, dtype: DTypeLike, scale: float, *, limit: float
+) -> dict[str, float]:
     """The rounding bound of ``n_terms`` operations on values up to ``scale``.
 
     Each rounded floating-point operation has an error of at most the unit
@@ -301,18 +304,37 @@ def scaled(n_terms: int, dtype: DTypeLike, scale: float) -> dict[str, float]:
     scale : float
         The largest magnitude of the operands and partial results, such as
         ``np.abs(terms).max()`` or a matrix norm.
+    limit : float
+        The largest atol the check accepts, justified independently of the
+        values compared, such as the bound the check had before it was
+        derived. A count or scale taken from a corrupted result could
+        otherwise widen the bound until it checks nothing.
 
     Returns
     -------
     dict of str to float
         ``rtol`` 0 and ``atol`` ``n_terms * eps * scale``, for
         ``np.testing.assert_allclose`` or ``approx``.
+
+    Raises
+    ------
+    AssertionError
+        If the derived atol exceeds ``limit``.
     """
-    return {"rtol": 0.0, "atol": n_terms * float(np.finfo(dtype).eps) * scale}
+    atol = n_terms * float(np.finfo(dtype).eps) * scale
+    assert atol <= limit, (
+        f"derived atol {atol:.3g} ({n_terms} terms at scale {scale:.3g}) "
+        f"exceeds the limit {limit:.3g}"
+    )
+    return {"rtol": 0.0, "atol": atol}
 
 
 def conditioned(
-    condition_number: float, dtype: DTypeLike, scale: float | None = None
+    condition_number: float,
+    dtype: DTypeLike,
+    scale: float | None = None,
+    *,
+    limit: float,
 ) -> dict[str, float]:
     """The rounding bound of an ill-conditioned operation.
 
@@ -335,17 +357,34 @@ def conditioned(
         1 for a product with an inverse compared with the identity, whose
         zero entries a relative bound cannot compare. By default the bound is
         relative.
+    limit : float
+        The largest bound (rtol, or with ``scale`` atol) the check accepts,
+        justified independently of the values compared, such as the bound the
+        check had before it was derived. A condition number taken from a
+        corrupted or nearly singular result could otherwise widen the bound
+        until it checks nothing.
 
     Returns
     -------
     dict of str to float
         ``rtol`` ``condition_number * eps`` and ``atol`` 0, or with ``scale``,
         ``rtol`` 0 and ``atol`` ``condition_number * eps * scale``.
+
+    Raises
+    ------
+    AssertionError
+        If the derived bound exceeds ``limit``.
     """
     error = condition_number * float(np.finfo(dtype).eps)
+    if scale is not None:
+        error *= scale
+    assert error <= limit, (
+        f"derived bound {error:.3g} (condition number {condition_number:.3g}) "
+        f"exceeds the limit {limit:.3g}"
+    )
     if scale is None:
         return {"rtol": error, "atol": 0.0}
-    return {"rtol": 0.0, "atol": error * scale}
+    return {"rtol": 0.0, "atol": error}
 
 
 def exact_on_cpu(accelerator: dict[str, float]) -> dict[str, float]:

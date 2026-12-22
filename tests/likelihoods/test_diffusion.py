@@ -78,6 +78,9 @@ PEAK_SCALED_KERNEL_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
 # An eigensolver's null mode against sqrt(bin sizes / total): 0.42 of
 # FLOAT64_ROUNDING on every platform measured.
 NULL_MODE_TOLERANCE = {"rtol": 0.0, "atol": 1e-10}
+# The zero eigenvalue's bound before it was derived from the operator's norm:
+# the limit on the derived bound.
+ZERO_EIGENVALUE_LIMIT = 1e-9
 
 
 def grid_graph_2d(n_x: int, n_y: int, spacing: float = 1.0) -> nx.Graph:
@@ -203,8 +206,11 @@ def test_eigenbasis_dense_shapes_and_ascending():
     assert np.all(np.diff(eigvals) >= -1e-12)
     assert eigvals.min() >= 0.0
     # A backward-stable symmetric eigensolver finds each eigenvalue to about
-    # n eps of the largest (the norm).
-    np.testing.assert_allclose(eigvals[0], 0.0, **scaled(n, np.float64, eigvals.max()))
+    # n eps of the operator's norm, at most its largest absolute row sum.
+    norm = float(np.abs(L).sum(axis=1).max())
+    np.testing.assert_allclose(
+        eigvals[0], 0.0, **scaled(n, np.float64, norm, limit=ZERO_EIGENVALUE_LIMIT)
+    )
     # Orthonormal columns.
     np.testing.assert_allclose(
         eigvecs.T @ eigvecs, np.eye(n), rtol=0, atol=EIGENVECTOR_ORTHONORMALITY_ATOL

@@ -143,6 +143,9 @@ COPY_CORRELATION_MIN = 0.9
 # per-block reference: the rounding of their exponentials reaches ~1.5e-5
 # relative, above FLOAT32_RELATIVE, and FLOAT32_ROUNDING's atol hides most of them.
 BATCHED_RESPONSIBILITY_TOLERANCE = {"rtol": 1e-5, "atol": 1e-7}
+# The near component's one-pass scatter against the two-pass reference, the
+# bound before it was derived from the sum: the limit on the derived bound.
+NEAR_SCATTER_FLOAT64 = {"rtol": 1e-10, "atol": 1e-10}
 
 
 def _make_two_column_probe(n_contacts: int, pitch: float = 20.0) -> np.ndarray:
@@ -3293,7 +3296,13 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     np.testing.assert_allclose(
         scatter[0],
         scatter_ref[0],
-        **scaled(len(marks), np.float64, float(np.abs(scatter_ref[0]).max())),
+        **scaled(
+            len(marks),
+            np.float64,
+            float(np.abs(scatter_ref[0]).max()),
+            limit=NEAR_SCATTER_FLOAT64["atol"]
+            + NEAR_SCATTER_FLOAT64["rtol"] * float(np.abs(scatter_ref[0]).min()),
+        ),
     )
     _, host_covariances = _weighted_full_support_moments(marks, gamma, mass[:n_comp])
     for k in range(n_comp):

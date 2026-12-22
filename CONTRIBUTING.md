@@ -89,10 +89,10 @@ Every closeness check in the tests is one of four kinds. Use the first that fits
 
 **(c) Accumulated rounding.** Rounding that a long sum or recursion accumulates, that cancellation leaves on a small result, or that an ill-conditioned solve amplifies can exceed the bounds above in correct code. Derive the bound from the operation, never from the observed error:
 
-- `scaled(n_terms, dtype, scale)` is `n_terms * eps * scale` absolute: `n_terms` operations on values up to `scale`, such as a sum of `n` terms that should cancel to zero, or the off-diagonal entries of `Q.T @ Q`.
-- `conditioned(condition_number, dtype)` is `condition_number * eps` relative, or absolute with `scale=`: a solve or inverse (`np.linalg.cond(matrix)`), or `exp(x)` (condition number `|x|`).
+- `scaled(n_terms, dtype, scale, limit=...)` is `n_terms * eps * scale` absolute: `n_terms` operations on values up to `scale`, such as a sum of `n` terms that should cancel to zero, or the off-diagonal entries of `Q.T @ Q`.
+- `conditioned(condition_number, dtype, limit=...)` is `condition_number * eps` relative, or absolute with `scale=`: a solve or inverse (`np.linalg.cond(matrix)`), or `exp(x)` (condition number `|x|`).
 
-Pass the real term count, magnitude and condition number, computed in the test from its inputs. If a check needs a factor much larger than its operation explains, that is a possible bug: report it, do not raise the factor.
+Pass the real term count, magnitude and condition number, computed in the test from its inputs where it can be. Both require `limit`, the largest bound the check accepts, justified independently of the values compared (such as the check's bound before it was derived), and fail if the derived bound exceeds it: a count, scale or condition number taken from a wrong result, such as a nearly singular matrix, would otherwise widen the bound until it checks nothing. If a check needs a factor much larger than its operation explains, that is a possible bug: report it, do not raise the factor.
 
 **(d) Scientific or statistical accuracy.** A comparison with a reference implementation or oracle, an approximation, an optimizer's stopping point, a recovery from simulated data, or a position error in cm is a scientific choice, not rounding. Name it as a module constant with a one-line comment giving the reason for the value. Rounding that the test cannot derive, because its term counts and magnitudes are inside the code (a log-sum-exp over samples, an EM fit, an eigensolver), is named the same way, with the measured error and its ratio to the bound it misses.
 

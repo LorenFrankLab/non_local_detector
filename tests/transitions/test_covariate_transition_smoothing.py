@@ -57,6 +57,11 @@ FINITE_DIFFERENCE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 # A least-squares fit of a polynomial the design spans exactly: 0.59 of
 # FLOAT64_ROUNDING.
 LEAST_SQUARES_FIT_TOLERANCE = {"rtol": 1e-7, "atol": 1e-8}
+# The curvature integral's and the inverse Hessian's bounds before they were
+# derived from the coefficients and the condition number: the limits on the
+# derived bounds, which a nearly singular Hessian would otherwise widen.
+QUADRATIC_FORM_LIMIT = 1e-6
+INVERSE_HESSIAN_LIMIT = 1e-8
 # A warm-started refit against a cold fit: two optimizer runs from different
 # starts (measured 1.0e-5 apart; keeping the start would be 1.9e-4 away).
 WARM_START_ATOL = 5e-5
@@ -192,7 +197,13 @@ class TestCurvaturePenalty:
             # A quadratic form of m coefficients sums m**2 terms.
             terms = np.abs(coefficients) @ np.abs(penalty) @ np.abs(coefficients)
             assert coefficients @ penalty @ coefficients == approx(
-                expected, scaled(len(coefficients) ** 2, np.float64, terms)
+                expected,
+                scaled(
+                    len(coefficients) ** 2,
+                    np.float64,
+                    terms,
+                    limit=QUADRATIC_FORM_LIMIT,
+                ),
             )
 
     def test_penalty_sits_on_the_spline_columns_only(self):
@@ -848,7 +859,12 @@ class TestLaplaceIntervals:
             np.testing.assert_allclose(
                 fit.covariance[row] @ hessian,
                 np.eye(hessian.shape[0]),
-                **conditioned(np.linalg.cond(hessian), np.float64, scale=1.0),
+                **conditioned(
+                    np.linalg.cond(hessian),
+                    np.float64,
+                    scale=1.0,
+                    limit=INVERSE_HESSIAN_LIMIT,
+                ),
             )
 
     def test_delta_method_matches_sampled_coefficients(self):
