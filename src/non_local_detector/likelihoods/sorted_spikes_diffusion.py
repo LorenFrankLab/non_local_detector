@@ -771,10 +771,11 @@ def predict_sorted_spikes_diffusion_log_likelihood(
         # xlogy(count_n, rate_n) - rate_n over neurons. Local rates are floored
         # at RATE_EPS_HZ, so xlogy equals count * log(rate) here.
         local_rates = local_rates * durations[:, None]
-        # A row must not depend on the block that holds it. XLA:CPU's row
-        # reduction does not; a GPU's autotuner picks, per block shape, kernels
-        # that add in different orders, so off the CPU the neurons are added in
-        # order by a scan.
+        # A GPU's autotuner picks, per block shape, kernels that add in
+        # different orders, so a row would depend on the block that holds it:
+        # off the CPU the neurons are added in order by a scan. The CPU keeps
+        # its faster row reduction, which on some JAX versions (0.12.1, not
+        # 0.9.0) also rounds a row differently in blocks of different sizes.
         on_cpu = all(device.platform == "cpu" for device in local_rates.devices())
 
         def evaluate_local(start: int, stop: int) -> jax.Array:

@@ -1142,15 +1142,16 @@ def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch)
 def test_local_rows_do_not_depend_on_count_block_size(
     three_neuron_fit, rows, monkeypatch
 ):
-    """A local row's log likelihood is bitwise the same whatever count block
-    holds it.
+    """On a GPU, a local row's log likelihood is bitwise the same whatever
+    count block holds it.
 
     Summing each row's neuron terms with a plain array reduction let XLA's GPU
     autotuner choose, per block shape, between kernels that add in different
     orders, so some block sizes differed from the unblocked rows. The choice
     varies between processes: on an A100 most, but not all, fresh processes
-    showed it. XLA:CPU's reduction is independent of the block, so the CPU
-    passes either way; the sweep still checks the contract there.
+    showed it. The CPU keeps the plain reduction and passes either way at this
+    size. It is not independent of the block in general: on JAX 0.12.1, 2,000
+    rows of three neurons differ between block sizes by float32 rounding.
     """
     import non_local_detector.likelihoods.common.poisson as poisson
 

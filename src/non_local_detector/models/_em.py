@@ -811,10 +811,7 @@ class _EMMixin:
         dense EM's arrays fit in half the device memory, or half the available
         host memory on CPU (see ``_dense_em_memory``; unchecked when unknown).
         The dense matrix comes from the fitted operator (``to_dense``), which
-        matches the dense constructor to float64 rounding: a random walk's
-        entries can differ by one unit in the last place (2,260 of 10,000
-        entries on one 1-D track, whose float32 fit was nonetheless the same
-        either way).
+        matches the dense constructor to float64 rounding.
         When memory alone rules dense EM out, it warns:
         structured EM filters in chunks and evaluates the likelihood again in
         every E-step when the encoding model is re-estimated, or for rows that
