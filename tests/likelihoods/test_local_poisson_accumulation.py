@@ -300,6 +300,38 @@ def test_large_local_glm_request_keeps_bounded_neuron_workspace(monkeypatch):
     np.testing.assert_allclose(result[3], np.log(0.002) - 0.002, rtol=1e-6, atol=1e-6)
 
 
+def test_local_glm_builds_its_design_one_bounded_block_at_a_time(monkeypatch):
+    """The basis is evaluated per row block, and a basis with more columns than
+    there are neurons sets the block's rows, so the design's memory does not
+    grow with the rows requested."""
+    n_columns = 128
+    small_count_blocks(monkeypatch, n_columns)
+    design_rows = []
+
+    def design(info, points):
+        design_rows.append(len(points))
+        return jnp.ones((len(points), n_columns))
+
+    monkeypatch.setattr(sorted_spikes_glm, "make_spline_predict_matrix", design)
+    result = sorted_spikes_glm.predict_sorted_spikes_glm_log_likelihood(
+        position_time=np.array([0.0, 6.0]),
+        position=np.array([[0.0], [1.0]]),
+        spike_times=[np.array([0.006])],
+        environment=line_environment(),
+        coefficients=jnp.zeros((1, n_columns)),
+        emission_design_info=None,
+        place_fields=np.ones((1, 6)),
+        no_spike_part_log_likelihood=np.ones(6),
+        is_track_interior=np.ones(6, bool),
+        disable_progress_bar=True,
+        is_local=True,
+        time_edges=np.arange(3001) * 0.002,
+    )
+    assert max(design_rows) == 64
+    assert sum(design_rows) == 3000
+    assert result.shape == (3000, 1)
+
+
 def test_local_glm_blocks_read_their_own_design_rows(monkeypatch):
     """Each count block of an offset request uses its own decode bins' design."""
     monkeypatch.setattr(

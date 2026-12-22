@@ -100,6 +100,7 @@ from non_local_detector.likelihoods.common import (
     EPS,
     RATE_EPS_HZ,
     SpikeTimeOrder,
+    _count_block_rows,
     as_array,
     as_arrays,
     blocked_nonlocal_poisson_log_likelihood,
@@ -3493,10 +3494,6 @@ def predict_sorted_spikes_glm_log_likelihood(
             get_position_at_time(position_time, position, row_time, environment),
             environment,
         )
-        emission_predict_matrix = make_spline_predict_matrix(
-            emission_design_info, interpolated_position
-        )
-        design = jnp.asarray(emission_predict_matrix)
         coefficients = jnp.asarray(coefficients)
         caps = None if rate_caps is None else jnp.asarray(rate_caps)
 
@@ -3513,7 +3510,9 @@ def predict_sorted_spikes_glm_log_likelihood(
             return cast(
                 jax.Array,
                 _local_glm_log_likelihood(
-                    design[block],
+                    make_spline_predict_matrix(
+                        emission_design_info, interpolated_position[block]
+                    ),
                     coefficients,
                     jnp.asarray(counts),
                     durations[block],
@@ -3528,6 +3527,9 @@ def predict_sorted_spikes_glm_log_likelihood(
             evaluate,
             "Local Likelihood",
             disable_progress_bar=disable_progress_bar,
+            # A block holds a float64 (rows, basis columns) design as well as
+            # the (rows, neurons) counts; in 2-D the basis is often wider.
+            block_rows=_count_block_rows(max(len(spike_times), coefficients.shape[1])),
         )[:, None]
     else:
         log_likelihood = blocked_nonlocal_poisson_log_likelihood(
