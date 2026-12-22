@@ -1677,6 +1677,51 @@ def test_device_position_free_statistics_match_the_host(
     _assert_statistics_match(device, host)
 
 
+def test_device_position_free_statistics_run_during_the_accelerator_turn(
+    monkeypatch,
+):
+    """The initial fits' position-free statistics run on the device from
+    worker threads, so every one of their device calls is made while the
+    thread holds its turn on the accelerator (``_accelerator_turn``):
+    device work from another thread invalidates a CUDA graph capture."""
+    import contextlib
+    import threading
+
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    held = threading.local()
+
+    @contextlib.contextmanager
+    def turn():
+        held.value = True
+        try:
+            yield
+        finally:
+            held.value = False
+
+    kernel = cpm._position_free_statistics_block
+    outside = []
+
+    def checked(*args, **kwargs):
+        outside.append(not getattr(held, "value", False))
+        return kernel(*args, **kwargs)
+
+    monkeypatch.setattr(cpm, "_accelerator_turn", turn)
+    monkeypatch.setattr(cpm, "_position_free_statistics_block", checked)
+    monkeypatch.setattr(cpm, "_POSITION_FREE_BLOCK", 64)
+    marks, mixture = _small_probe_mixture()
+    whitened = mixture.whiten_marks(marks[:250])
+    cpm._position_free_statistics_device(
+        mixture,
+        whitened,
+        np.log(12.0),
+        np.random.default_rng(0).normal(-25.0, 5.0, len(whitened)),
+        *_position_free_events(len(whitened)),
+    )
+    assert len(outside) > 1
+    assert not any(outside)
+
+
 @pytest.mark.parametrize(
     ("block", "spike_counts"),
     [
@@ -3283,6 +3328,51 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
         np.testing.assert_array_equal(got[3:], 0.0)
 
 
+def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retrace):
+    """A chunk of the batched E-step scores at most as many blocks as fit in
+    ``_E_STEP_CHUNK_ELEMENTS`` of workspace: 16 blocks of 128 rows of these
+    small electrodes fit in the default budget, and with a budget smaller
+    than one block's workspace each chunk is one block. Either way every
+    block is scored, so the sums agree to float64 rounding."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    rng = np.random.default_rng(9)
+    n_ch, n_comp, n_cells = 6, 3, 7
+    electrodes, mixtures = [], []
+    for n in (300, 700, 1100):
+        support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
+        centers = rng.normal(0.0, 4.0, (n_comp, n_ch))
+        values, _ = _scatter_inputs(rng, n, centers, 1.0, n_comp, n_cells)
+        mixtures.append(
+            _scatter_test_mixture(
+                support_indices,
+                np.ones((n_comp, n_ch), dtype=bool),
+                np.take_along_axis(centers, support_indices, axis=1),
+            )
+        )
+        electrodes.append((*values[:5], rng.normal(-12.0, 2.0, n)))
+    chunk_loop = cpm._filled_chunk_loop
+    chunks = []
+
+    def recorded(compute, add, n_blocks, n_filled, accumulated, chunk):
+        chunks.append(chunk)
+        return chunk_loop(compute, add, n_blocks, n_filled, accumulated, chunk)
+
+    patch_and_retrace(cpm, "_filled_chunk_loop", recorded)
+    patch_and_retrace(cpm, "_E_STEP_BLOCK", 128)
+
+    def statistics():
+        batch = _statistics_batch(electrodes, mixtures, n_components=4, n_cells=n_cells)
+        return _batch_statistics(*batch[:4], mixtures)
+
+    default = statistics()
+    patch_and_retrace(cpm, "_E_STEP_CHUNK_ELEMENTS", 1)
+    one_block = statistics()
+    assert chunks == [16, 1]
+    for got, expected in zip(one_block[2:], default[2:], strict=True):
+        np.testing.assert_allclose(got, expected, **tolerance(True))
+
+
 def test_wide_full_support_scatter_takes_two_passes(patch_and_retrace):
     """The one-pass scatter holds every spike's channel-pair products, so
     full-support electrodes with many channels next to their components
@@ -3476,6 +3566,62 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale(
     for k in range(n_comp):
         np.testing.assert_allclose(
             mass[k] * host_covariances[k], scatter_ref[k], rtol=0, atol=host_bound[k]
+        )
+
+
+@pytest.mark.parametrize("supports", ["full", "local"])
+def test_scatter_of_a_component_of_less_than_one_spike_of_mass(
+    supports, patch_and_retrace
+):
+    """A component whose responsibilities sum to less than one spike (mass
+    0.3 here) still has its new mean the weighted mean of its spikes: the
+    shift from the centre divides the weighted deviations by the mass
+    itself, not by at least one. Its scatter about that mean is the two-pass
+    reference's, on full supports (one pass, about the median mark) and on
+    local ones (two passes, about the current means)."""
+    from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
+
+    rng = np.random.default_rng(12)
+    n_spikes = 600
+    if supports == "local":
+        n_ch = 6
+        support_indices = np.array([[0, 1, 2], [3, 4, 5]])
+        support_mask = np.ones((2, 3), dtype=bool)
+    else:
+        n_ch = 3
+        support_indices = np.array([rng.permutation(n_ch) for _ in range(2)])
+        support_mask = np.ones((2, n_ch), dtype=bool)
+        assert cpm._one_pass_scatter_fits(n_ch, 4)
+    width = support_indices.shape[1]
+    marks = rng.normal(0.0, 1.0, (n_spikes, n_ch)) + 40.0
+    resp = np.zeros((n_spikes, 2), dtype=np.float32)
+    resp[:, 0] = 1.0
+    # Component 1: 0.1 of three spikes, far from component 0's.
+    resp[:3, 1] = 0.1
+    resp[:3, 0] = 0.9
+    marks[:3] += 7.0
+    left_share = np.ones(n_spikes)
+    right_share = np.zeros(n_spikes)
+    cells = np.zeros(n_spikes, dtype=np.int64)
+    gamma = left_share[:, None] * resp.astype(np.float64)
+    centres = (
+        np.take_along_axis(np.full((2, n_ch), 39.0), support_indices, axis=1)
+        * support_mask
+    )
+    mixture = _scatter_test_mixture(support_indices, support_mask, centres)
+
+    ((_, mass, _, scatter, _),) = _sums_from_responsibilities(
+        patch_and_retrace,
+        [(marks, cells, cells, left_share, right_share, resp, resp)],
+        [mixture],
+        n_components=4,
+        block=256,
+    )
+    _, scatter_ref, _, _ = _two_pass_reference(marks, gamma, mixture, width, centres)
+    np.testing.assert_allclose(mass[1], 0.3, rtol=1e-6)
+    for k in range(2):
+        np.testing.assert_allclose(
+            scatter[k][:width, :width], scatter_ref[k], **tolerance(True)
         )
 
 
