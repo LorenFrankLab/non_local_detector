@@ -24,6 +24,7 @@ from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
+    exact_on_cpu,
     precision_mode,
     tolerance,
 )
@@ -243,7 +244,7 @@ def test_local_kde_rows_do_not_depend_on_count_blocks(monkeypatch):
     unblocked = sorted_spikes_kde.predict_sorted_spikes_kde_log_likelihood(**kwargs)
     small_count_blocks(monkeypatch, len(models))
     blocked = sorted_spikes_kde.predict_sorted_spikes_kde_log_likelihood(**kwargs)
-    np.testing.assert_allclose(blocked, unblocked, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(blocked, unblocked, **exact_on_cpu(FLOAT32_ROUNDING))
 
 
 @pytest.mark.parametrize("x64", [False, True])

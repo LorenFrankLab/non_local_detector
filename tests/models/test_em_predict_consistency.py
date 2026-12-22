@@ -23,6 +23,7 @@ from tests.conftest import (
     EXACT,
     FLOAT32_ROUNDING,
     em_stops_at_max_iter,
+    exact_on_cpu,
 )
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
@@ -281,7 +282,7 @@ class TestDiscreteInitialConditionsSpecPreserved:
         np.testing.assert_allclose(
             classifier.discrete_state_transitions_,
             ic_estimated_classifier.discrete_state_transitions_,
-            **FLOAT32_ROUNDING,
+            **exact_on_cpu(FLOAT32_ROUNDING),
         )
 
     def test_sklearn_clone_works_after_fit(self, ic_estimated_classifier):

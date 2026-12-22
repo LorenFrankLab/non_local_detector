@@ -25,7 +25,11 @@ from non_local_detector import time_edges_from_centers
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.diffusion import DIFFUSION_OPERATOR
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
-from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    em_stops_at_max_iter,
+    exact_on_cpu,
+)
 
 ARTIFACTS = Path(__file__).parents[1] / "compat_data" / "main-11d9b3de"
 SORTED = ("nonlocal_sorted_spikes_diffusion_tmaze", "nonlocal_sorted_spikes_mrf_tmaze")
@@ -191,5 +195,5 @@ def test_estimating_parameters_of_a_main_clusterless_detector_refits_it_first(
     np.testing.assert_allclose(
         results.acausal_posterior.values,
         fresh_results.acausal_posterior.values,
-        **FLOAT32_ROUNDING,
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )

@@ -348,6 +348,28 @@ def conditioned(
     return {"rtol": 0.0, "atol": error * scale}
 
 
+def exact_on_cpu(accelerator: dict[str, float]) -> dict[str, float]:
+    """EXACT on the CPU backend, ``accelerator`` on a GPU.
+
+    Some float32 results are bit-identical between two runs or two code paths
+    on the CPU but differ by one or two ulps on an A100: atomic additions in
+    the transition M-step and per-compile kernel choice (#367 makes those
+    deterministic), and a local KDE row's dependence on its count block (not
+    yet traced). Their checks stay exact where the backend is deterministic.
+
+    Parameters
+    ----------
+    accelerator : dict of str to float
+        The bound on a GPU, such as FLOAT32_ROUNDING.
+
+    Returns
+    -------
+    dict of str to float
+        EXACT under ``jax.default_backend() == "cpu"``, else ``accelerator``.
+    """
+    return EXACT if jax.default_backend() == "cpu" else accelerator
+
+
 def uniform_density_scaling(n_steps: int = 1) -> dict[str, float]:
     """The bound on a ``RandomWalk``'s row sums, set by its scaling's stopping rule.
 

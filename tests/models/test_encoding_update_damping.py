@@ -19,7 +19,11 @@ from non_local_detector import (
     time_edges_from_centers,
 )
 from non_local_detector.exceptions import ValidationError
-from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    em_stops_at_max_iter,
+    exact_on_cpu,
+)
 from tests.models._helpers import SORTED_SIM_RATE
 
 # Every nonzero value takes the same branch. A negative value and NaN are kept
@@ -100,5 +104,5 @@ def test_zero_damping_is_accepted(sorted_inputs):
     np.testing.assert_allclose(
         results[0].acausal_posterior.values,
         results[1].acausal_posterior.values,
-        **FLOAT32_ROUNDING,
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )

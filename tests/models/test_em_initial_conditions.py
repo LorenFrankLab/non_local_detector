@@ -22,7 +22,12 @@ from non_local_detector import (
 )
 from non_local_detector.exceptions import CompatibilityWarning
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    em_stops_at_max_iter,
+    exact_on_cpu,
+)
 
 # EM that estimates nothing, so a detector after it must equal the fitted one.
 NOTHING_ESTIMATED = {
@@ -210,12 +215,12 @@ def test_estimate_initial_conditions_warns_and_changes_nothing(recording, value)
     np.testing.assert_allclose(
         results.acausal_posterior.values,
         expected.acausal_posterior.values,
-        **FLOAT32_ROUNDING,
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )
     np.testing.assert_allclose(
         detector.discrete_state_transitions_,
         reference.discrete_state_transitions_,
-        **FLOAT32_RELATIVE,
+        **exact_on_cpu(FLOAT32_RELATIVE),
     )
 
 
@@ -248,5 +253,5 @@ def test_clusterless_estimate_initial_conditions_warns_and_changes_nothing(
     np.testing.assert_allclose(
         results.acausal_posterior.values,
         expected.acausal_posterior.values,
-        **FLOAT32_ROUNDING,
+        **exact_on_cpu(FLOAT32_ROUNDING),
     )

@@ -42,6 +42,7 @@ from tests.conftest import (
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
+    exact_on_cpu,
 )
 from tests.likelihoods._sorted_spikes_helpers import (
     binned_spike_counts_reference,
@@ -1187,7 +1188,7 @@ def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch)
     # Three neurons of int64 counts: a 128-row block budget.
     monkeypatch.setattr(poisson, "COUNT_BLOCK_BYTES", 128 * 3 * 8)
     blocked = predict(time, position, spike_times, **arguments)
-    np.testing.assert_allclose(blocked, unblocked, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(blocked, unblocked, **exact_on_cpu(FLOAT32_ROUNDING))
     start, stop, _ = (slice(None) if rows is None else rows).indices(1000)
     assert sum(block_rows) == stop - start
     assert max(block_rows, default=0) <= 128

@@ -18,6 +18,7 @@ from tests.conftest import (
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
     em_stops_at_max_iter,
+    exact_on_cpu,
 )
 
 pytestmark = em_stops_at_max_iter
@@ -863,12 +864,14 @@ def test_auto_em_uses_dense_em_for_a_small_state_space(dense_fit):
     assert model.state_space_.transition_representation == "dense"
     for name in dense[0].data_vars:
         np.testing.assert_allclose(
-            auto[0][name].values, dense[0][name].values, **FLOAT32_RELATIVE
+            auto[0][name].values,
+            dense[0][name].values,
+            **exact_on_cpu(FLOAT32_RELATIVE),
         )
     np.testing.assert_allclose(
         auto[1]["discrete_state_transitions_"],
         dense[1]["discrete_state_transitions_"],
-        **FLOAT32_RELATIVE,
+        **exact_on_cpu(FLOAT32_RELATIVE),
     )
 
 

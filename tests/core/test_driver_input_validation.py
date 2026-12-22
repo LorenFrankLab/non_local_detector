@@ -27,7 +27,12 @@ from non_local_detector.core import (
 )
 from non_local_detector.exceptions import ValidationError
 from tests._transition_statistics import filter_and_smooth, filter_and_smooth_covariate
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    exact_on_cpu,
+    precision_mode,
+)
 
 N_TIME, N_STATES = 6, 2
 STATE_IND = np.array([0, 0, 1])
@@ -844,7 +849,7 @@ def test_public_smoothers_need_no_next_rows_for_the_whole_recording(covariate, n
             predicted_probs_next=run.predicted_next,
             n_time=n_time,
         ),
-        **FLOAT32_RELATIVE,
+        **exact_on_cpu(FLOAT32_RELATIVE),
     )
 
 
