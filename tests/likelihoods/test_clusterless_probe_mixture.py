@@ -5008,8 +5008,12 @@ def _fit_tiled_probes(**options):
         covariance_rank=None,
         neighborhood_radius=45.0,
         max_local_channels=None,
-        **{**_FIVE_EM_ITERATIONS, "n_mark_components": 1, "n_em_iterations": 1},
-        **options,
+        **{
+            **_FIVE_EM_ITERATIONS,
+            "n_mark_components": 1,
+            "n_em_iterations": 1,
+            **options,
+        },
     )
 
 
