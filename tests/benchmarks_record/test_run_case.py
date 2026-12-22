@@ -26,6 +26,9 @@ COMMIT_DATE = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)"
 COMPILE_LOG_RESOLUTION_SECONDS = 1e-9
 # np.allclose's defaults: EM moves the transitions by about 5e-3, far past this.
 EM_EFFECT_FLOOR = {"rtol": 1e-5, "atol": 1e-8}
+# Transitions fitted by float32 EM with and without a fold's spikes: 3.9e-7
+# relative on CI's x86 runner, ratio 0.39 under FLOAT32_RELATIVE.
+HELD_OUT_FOLD_RTOL = {"rtol": 1e-5, "atol": 0.0}
 # The branched track separates graph and straight-line distances by more than this.
 TRACK_GEOMETRY_GAP_CM = 10.0
 
@@ -646,7 +649,7 @@ def test_em_learns_nothing_from_the_held_out_fold(name, tmp_path, monkeypatch):
         # Fewer spikes round float32 sums differently (about 3e-7 relative); EM
         # that saw the fold's spikes moves the transitions by about 5e-3.
         np.testing.assert_allclose(
-            model.discrete_state_transitions_, transitions, **FLOAT64_ROUNDING
+            model.discrete_state_transitions_, transitions, **HELD_OUT_FOLD_RTOL
         )
         # EM did learn: the transitions are not the ones a plain fit leaves.
         plain = run_case.build_model(case, recording)
