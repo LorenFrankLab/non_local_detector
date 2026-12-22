@@ -31,13 +31,16 @@ from non_local_detector._transition_estimation import _transition_log_prior
 from non_local_detector.core import EM_MONOTONICITY_SLACK, check_converged
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING, em_stops_at_max_iter
+from tests.conftest import FLOAT64_ROUNDING, em_stops_at_max_iter
 from tests.models._helpers import CLUSTERLESS_SIM_RATE, SORTED_SIM_RATE
 
 # Effect sizes: the transition M-step moves the matrix, and the encoding
 # refit the place fields, by more than these from their starts.
 MIN_TRANSITION_CHANGE = 1e-3
 MIN_FIELD_CHANGE = 1e-3
+# Discrete-only EM's marginal log likelihood (about -380 nats) may fall by at
+# most this between iterations, in nats.
+LOG_LIKELIHOOD_DECREASE_ATOL = 1e-6
 
 
 @pytest.fixture
@@ -114,8 +117,7 @@ def _assert_monotonic(lls, label=""):
     """Assert that log-likelihoods are non-decreasing (with float tolerance)."""
     assert len(lls) >= 2, f"{label}: Expected at least 2 EM iterations, got {len(lls)}"
     for i in range(1, len(lls)):
-        slack = FLOAT32_ROUNDING["atol"] + FLOAT32_ROUNDING["rtol"] * abs(lls[i - 1])
-        assert lls[i] >= lls[i - 1] - slack, (
+        assert lls[i] >= lls[i - 1] - LOG_LIKELIHOOD_DECREASE_ATOL, (
             f"{label}: EM log-likelihood decreased at iteration {i}: "
             f"{lls[i]:.6f} < {lls[i - 1]:.6f} "
             f"(diff={lls[i] - lls[i - 1]:.2e})"
