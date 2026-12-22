@@ -3329,6 +3329,41 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
         np.testing.assert_array_equal(got[3:], 0.0)
 
 
+@pytest.mark.parametrize("rate", [np.inf, np.nan])
+def test_batched_e_step_rows_of_no_share_add_nothing_whatever_their_rate(rate):
+    """A row of an E-step block with no share adds nothing to the sums, even
+    where its responsibilities are not finite: here no spike visits
+    position cell 0, which the padding rows index, and a non-finite rate of
+    the first component there leaves every electrode's log likelihood,
+    counts, masses and sums as they are with a finite one."""
+    rng = np.random.default_rng(3)
+    n_ch, n_comp, n_cells = 4, 3, 9
+    electrodes, mixtures = [], []
+    for n in (300, 700):
+        support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
+        centers = rng.normal(0.0, 4.0, (n_comp, n_ch))
+        values, _ = _scatter_inputs(rng, n, centers, 1.0, n_comp, n_cells)
+        mixtures.append(
+            _scatter_test_mixture(
+                support_indices,
+                np.ones((n_comp, n_ch), dtype=bool),
+                np.take_along_axis(centers, support_indices, axis=1),
+            )
+        )
+        cells_left, cells_right = (np.maximum(cells, 1) for cells in values[1:3])
+        electrodes.append(
+            (values[0], cells_left, cells_right, *values[3:5], np.full(n, -12.0))
+        )
+    spikes, count_layout, parameters, log_rates, _ = _statistics_batch(
+        electrodes, mixtures, n_components=4, n_cells=n_cells
+    )
+    finite = _batch_statistics(spikes, count_layout, parameters, log_rates, mixtures)
+    log_rates = log_rates.at[0, 0, 0].set(np.log(rate))
+    output = _batch_statistics(spikes, count_layout, parameters, log_rates, mixtures)
+    for got, expected in zip(output, finite, strict=True):
+        np.testing.assert_array_equal(got, expected)
+
+
 def test_batched_e_step_chunk_is_bounded_by_its_workspace_budget(patch_and_retrace):
     """A chunk of the batched E-step scores at most as many blocks as fit in
     ``_E_STEP_CHUNK_ELEMENTS`` of workspace: 16 blocks of 128 rows of these
