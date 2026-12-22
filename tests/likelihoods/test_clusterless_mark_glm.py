@@ -543,6 +543,31 @@ def test_mark_fits_take_turns_and_pad_where_jax_default_device_places_arrays(
         assert clusterless_mark_glm._compiled_size(3, 8) == (8 if accelerator else 3)
 
 
+@pytest.mark.parametrize(
+    ("backend", "accelerator", "expected_rows"),
+    [("cpu", True, 20_480), ("gpu", False, 160)],
+    ids=["accelerator device, CPU backend", "CPU device, GPU backend"],
+)
+def test_mark_fit_pads_where_its_arrays_are_placed_not_by_the_default_backend(
+    monkeypatch, use_backend, backend, accelerator, expected_rows
+):
+    """A mark fit pads its spikes to the shared count where its arrays are
+    placed on an accelerator (``_default_device_is_accelerator``, here
+    replaced, so the check runs on any host; it follows
+    ``jax.default_device``), whatever the default backend: a fit under an
+    accelerator device of a CPU-default host pads, and one under the CPU
+    device of a GPU host does not."""
+    use_backend(backend)
+    monkeypatch.setattr(
+        clusterless_mark_glm, "_default_device_is_accelerator", lambda: accelerator
+    )
+    calls = capture_variational_fits(monkeypatch)
+    marks = np.random.default_rng(5).standard_normal((150, 2))
+    fit_mark_mixture(marks, np.ones(len(marks)), n_components=2)
+    ((args, _, _),) = calls
+    assert args[0].shape[0] == expected_rows
+
+
 @pytest.mark.skipif(
     not any(d.platform != "cpu" for d in jax.devices()), reason="needs an accelerator"
 )
