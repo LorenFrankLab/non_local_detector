@@ -191,6 +191,38 @@ def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
     assert built_when_worker_ran == [True] * 4
 
 
+_WORKERS_DEVICE_CHECK = """
+import jax
+import jax.numpy as jnp
+
+from non_local_detector.likelihoods.clusterless_mark_glm import _map_in_threads
+
+second = jax.devices()[1]
+with jax.default_device(second):
+    devices = _map_in_threads(
+        lambda _: next(iter(jnp.zeros(()).devices())), range(4)
+    )
+assert devices == [second] * 4, devices
+"""
+
+
+def test_thread_pool_tasks_place_arrays_on_the_callers_default_device():
+    """Each task runs under the caller's ``jax.default_device``, which is
+    thread-local, so a worker's new arrays go where the caller's do.
+
+    Runs in a subprocess with two host devices, which must be set before JAX
+    starts.
+    """
+    env = {
+        **os.environ,
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
+        "JAX_PLATFORMS": "cpu",
+    }
+    subprocess.run(
+        [sys.executable, "-c", _WORKERS_DEVICE_CHECK], env=env, check=True, timeout=120
+    )
+
+
 def test_thread_pool_runs_at_most_max_workers_tasks_at_once(monkeypatch):
     """With more CPUs than ``max_workers``, the pool runs ``max_workers`` tasks
     at once, and no more.

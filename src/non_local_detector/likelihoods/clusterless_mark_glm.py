@@ -667,7 +667,9 @@ def _map_in_threads(
     """``list(map(function, *iterables))`` evaluated on a thread pool.
 
     For independent per-electrode NumPy work, which mostly runs outside the
-    GIL, so the electrodes overlap. Results keep the input order.
+    GIL, so the electrodes overlap. Results keep the input order. Each task
+    runs under the caller's ``jax.default_device``, which is thread-local,
+    so its JAX work goes where the caller's does.
 
     BLAS runs single-threaded meanwhile (restored afterwards), for two
     reasons. Concurrent calls share OpenBLAS's threads, and its float64
@@ -701,13 +703,21 @@ def _map_in_threads(
     )
 
     _get_threadpool_controller()
+    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
+
+    def call(args: tuple[Any, ...]) -> Any:
+        if device is None:
+            return function(*args)
+        with jax.default_device(device):
+            return function(*args)
+
     with (
         threadpool_limits(limits=1, user_api="blas"),
         ThreadPoolExecutor(
             max_workers=max(1, min(len(items), n_cpus, max_workers or n_cpus))
         ) as pool,
     ):
-        return list(pool.map(lambda args: function(*args), items))
+        return list(pool.map(call, items))
 
 
 _ACCELERATOR_LOCK = threading.Lock()
