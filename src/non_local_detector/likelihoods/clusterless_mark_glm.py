@@ -153,6 +153,12 @@ __all__ = [
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
 
+# The covariance prior is regularized when its smallest variance in any
+# direction is below this fraction of ``reg_covar``. ``reg_covar`` is added to
+# each component's empirical covariance, so marks that vary less than a
+# thousandth of it in some direction carry no information there.
+_SINGULAR_PRIOR_FRACTION = 1e-3
+
 # The default cap on the spikes of a mark-mixture fit, and the spike count
 # that smaller fits are padded to on an accelerator (``fit_mark_mixture``).
 DEFAULT_MARK_FIT_MAX_SPIKES = 20_000
@@ -577,7 +583,7 @@ def _fit_variational_mixture(
     weight_concentration_prior : jax.Array, shape ()
         Dirichlet-process concentration.
     reg_covar : jax.Array, shape ()
-        Added to each component covariance diagonal.
+        Added to the diagonal of each component's empirical covariance.
     tol : jax.Array, shape ()
         Convergence tolerance on the lower bound (a sum over spikes).
     n_fitted : jax.Array of int, shape ()
@@ -765,8 +771,12 @@ def fit_mark_mixture(
         Dirichlet-process concentration; smaller values favor fewer
         components. By default None (scikit-learn's ``1 / n_components``).
     reg_covar : float, optional
-        Added to each covariance diagonal, in squared mark units, by default
-        ``DEFAULT_GMM_REG_COVAR``.
+        Added to the diagonal of each component's empirical covariance, in
+        squared mark units, by default ``DEFAULT_GMM_REG_COVAR``. The fitted
+        covariance averages that with the covariance prior, so the variance of
+        a component with few spikes can be smaller. Also added to the covariance
+        prior (the marks' covariance) when that is singular, as with constant
+        or linearly dependent channels.
     max_spikes : int, optional
         At most this many positive-weight spikes, drawn at random with
         ``random_state``, are used for the fit, by default 20,000.
@@ -886,6 +896,15 @@ def fit_mark_mixture(
         ) + reg_covar * np.eye(n_features)
     else:
         covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
+        if (
+            np.linalg.eigvalsh(covariance_prior)[0]
+            < _SINGULAR_PRIOR_FRACTION * reg_covar
+        ):
+            # Constant or linearly dependent channels: along them a component
+            # left with little weight shrinks to the prior's zero variance,
+            # so its density there grows without bound and it takes the other
+            # components' spikes, or its factorization fails.
+            covariance_prior += reg_covar * np.eye(n_features)
     # Zero-weight padding rows let fits share a compiled fit. An accelerator
     # pads to one size: compiling costs far more there than the rows, and the
     # fits take turns. On the CPU the rows cost more than the compiles saved.
@@ -1042,8 +1061,9 @@ def fit_clusterless_mark_glm_encoding_model(
         Dirichlet-process concentration of the mark mixture; smaller values
         favor fewer components. By default None (``1 / n_mark_components``).
     mark_reg_covar : float, optional
-        Added to each mark covariance diagonal, in squared mark units, by
-        default ``DEFAULT_GMM_REG_COVAR`` (1.0).
+        Added to the diagonal of each mark component's empirical covariance, in
+        squared mark units, by default ``DEFAULT_GMM_REG_COVAR`` (1.0). See
+        ``reg_covar`` of :func:`fit_mark_mixture`.
     mark_fit_max_spikes : int, optional
         At most this many spikes per electrode, drawn at random, fit the mark
         mixture, by default 20,000. Every spike contributes to the rate maps.
