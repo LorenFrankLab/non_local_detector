@@ -3478,7 +3478,7 @@ def predict_sorted_spikes_glm_log_likelihood(
                     "before caps were stored."
                 ),
             )
-    durations = jnp.asarray(rows.durations())
+    durations = rows.durations()
     row_time = decode_bin_centers(rows.time_edges, rows.start, rows.stop)
 
     if is_local:
@@ -3521,7 +3521,7 @@ def predict_sorted_spikes_glm_log_likelihood(
                     ),
                     coefficients,
                     jnp.asarray(counts),
-                    durations[block],
+                    jnp.asarray(durations[block]),
                     caps,
                 ),
             )
@@ -3544,7 +3544,7 @@ def predict_sorted_spikes_glm_log_likelihood(
             rows.start,
             rows.stop,
             jnp.asarray(place_fields)[:, is_track_interior],
-            durations,
+            jnp.asarray(durations),
             no_spike_part_log_likelihood[is_track_interior],
             disable_progress_bar=disable_progress_bar,
             _spike_time_order=rows.spike_time_order,
