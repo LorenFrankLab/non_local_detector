@@ -44,6 +44,15 @@ def no_spike_reference(events, edges, rate, rows):
     return result[:, None]
 
 
+@pytest.mark.parametrize("population", [0, 3])
+def test_row_log_likelihood_rejects_rates_of_another_population(population):
+    """An empty population's counts are checked against the rates too."""
+    with pytest.raises(ValueError, match="broadcast"):
+        poisson.poisson_row_log_likelihood(
+            jnp.zeros((3, population), jnp.int32), jnp.ones((3, 2))
+        )
+
+
 @pytest.mark.parametrize("x64", [False, True])
 @pytest.mark.parametrize("population", [0, 3, 64])
 @pytest.mark.parametrize("rate", [0.0, 1e-10, 2.0])

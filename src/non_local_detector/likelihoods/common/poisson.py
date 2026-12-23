@@ -269,10 +269,10 @@ def _poisson_nonlocal_log_likelihood(
 @jax.jit
 def poisson_row_log_likelihood(counts: Any, expected_counts: Any) -> jax.Array:
     """Retain neuron addition order inside one compiled row-bounded scan."""
+    expected_counts = jnp.broadcast_to(expected_counts, counts.shape)
     if counts.shape[1] == 0:
         # A scan over no neurons raises when JIT is disabled.
         return jnp.zeros((counts.shape[0],))
-    expected_counts = jnp.broadcast_to(expected_counts, counts.shape)
     # xlogy's forward pass already promotes integer counts to this dtype.
     # Explicit promotion also avoids float0 tangents in its rate derivative.
     counts = counts.astype(expected_counts.dtype)
