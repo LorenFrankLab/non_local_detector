@@ -200,17 +200,16 @@ def deterministic_segment_sum(
     return _scatter_add_segment_totals(jnp.zeros(shape, values.dtype), sums, targets)
 
 
-def _reduces_sequentially(values: jax.Array, *operands: Any) -> bool | None:
+def _reduces_sequentially(values: jax.Array) -> bool | None:
     """Whether ``values`` live on CPU, where XLA scatter adds updates in order.
 
     None inside a program being compiled, whose platform is only known when it
-    is lowered: some operand is traced, or ``jit`` captured them all. ``jit``
-    compiles operations on captured arrays too, so a new constant is traced
-    there.
+    is lowered. ``jit`` compiles operations on the arrays it captures too, so
+    concrete ``values`` do not rule that out; a new constant is traced there.
     """
-    if any(
-        isinstance(operand, jax.core.Tracer) for operand in (values, *operands)
-    ) or isinstance(jnp.zeros(()), jax.core.Tracer):
+    if isinstance(values, jax.core.Tracer) or isinstance(
+        jnp.zeros(()), jax.core.Tracer
+    ):
         return None
     return all(device.platform == "cpu" for device in values.devices())
 
@@ -243,7 +242,7 @@ def reduce_by_platform(
     reduced : jax.Array
         The chosen function's result.
     """
-    on_cpu = _reduces_sequentially(values, *operands)
+    on_cpu = _reduces_sequentially(values)
     if on_cpu is None:
         return cast(
             jax.Array,
@@ -415,7 +414,7 @@ def deterministic_row_accumulate(
     only for the rows of each block. On CPU, where XLA scatter applies
     updates in order, each spike is added in place, one after another.
     Elsewhere the block's row totals are formed by a segmented scan and
-    added once each (see ``deterministic_row_add``).
+    added once each (see ``_scatter_add_segment_totals``).
 
     Parameters
     ----------
@@ -433,6 +432,8 @@ def deterministic_row_accumulate(
     output : jax.Array, same shape as ``output``
     """
     values = values.astype(output.dtype)
+    if output.size == 0 or values.size == 0:
+        return output
 
     def sequential(
         values: jax.Array, row_ids: jax.Array, output: jax.Array
@@ -442,15 +443,9 @@ def deterministic_row_accumulate(
         )
 
     def ordered(values: jax.Array, row_ids: jax.Array, output: jax.Array) -> jax.Array:
-        if output.ndim == 1:
-            return deterministic_row_add(
-                output[:, None],
-                values[:, None],
-                row_ids,
-                indices_are_sorted=indices_are_sorted,
-            )[:, 0]
-        return deterministic_row_add(
-            output, values, row_ids, indices_are_sorted=indices_are_sorted
+        sums, targets = _segment_totals(
+            values, row_ids, output.shape[0], indices_are_sorted=indices_are_sorted
         )
+        return _scatter_add_segment_totals(output, sums, targets)
 
     return reduce_by_platform(sequential, ordered, values, row_ids, output)

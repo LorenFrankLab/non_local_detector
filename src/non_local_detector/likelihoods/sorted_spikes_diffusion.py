@@ -779,8 +779,7 @@ def predict_sorted_spikes_diffusion_log_likelihood(
         # A GPU's autotuner picks, per block shape, kernels that add in
         # different orders, so a row would depend on the block that holds it:
         # off the CPU the neurons are added in order by a scan. The CPU keeps
-        # its faster row reduction, which on some JAX versions (0.12.1, not
-        # 0.9.0) also rounds a row differently in blocks of different sizes.
+        # its faster row reduction.
         def row_sum(rates: jax.Array, counts: jax.Array) -> jax.Array:
             """Sum each row's neuron terms by one array reduction."""
             return (jax.scipy.special.xlogy(counts, rates) - rates).sum(axis=1)
