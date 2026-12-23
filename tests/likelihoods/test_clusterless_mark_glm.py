@@ -246,6 +246,38 @@ def test_thread_pool_workers_find_scikit_learns_threadpool_controller_built(
     assert built_when_worker_ran == [True] * 4
 
 
+_WORKERS_DEVICE_CHECK = """
+import jax
+import jax.numpy as jnp
+
+from non_local_detector.likelihoods.clusterless_mark_glm import _map_in_threads
+
+second = jax.devices()[1]
+with jax.default_device(second):
+    devices = _map_in_threads(
+        lambda _: next(iter(jnp.zeros(()).devices())), range(4)
+    )
+assert devices == [second] * 4, devices
+"""
+
+
+def test_thread_pool_tasks_place_arrays_on_the_callers_default_device():
+    """Each task runs under the caller's ``jax.default_device``, which is
+    thread-local, so a worker's new arrays go where the caller's do.
+
+    Runs in a subprocess with two host devices, which must be set before JAX
+    starts.
+    """
+    env = {
+        **os.environ,
+        "XLA_FLAGS": "--xla_force_host_platform_device_count=2",
+        "JAX_PLATFORMS": "cpu",
+    }
+    subprocess.run(
+        [sys.executable, "-c", _WORKERS_DEVICE_CHECK], env=env, check=True, timeout=120
+    )
+
+
 def test_thread_pool_runs_at_most_max_workers_tasks_at_once(monkeypatch):
     """With more CPUs than ``max_workers``, the pool runs ``max_workers`` tasks
     at once, and no more.
@@ -548,6 +580,92 @@ def test_padded_spike_count_is_shared_only_on_an_accelerator(
     assert args[0].shape == (expected_rows, 2)
     # Padding rows carry no weight.
     np.testing.assert_array_equal(np.asarray(args[1])[n_spikes:], 0.0)
+
+
+@pytest.mark.parametrize(("device", "accelerator"), [("gpu", True), ("cpu", False)])
+def test_mark_fits_take_turns_and_pad_where_jax_default_device_places_arrays(
+    device, accelerator
+):
+    """The mark fits take turns on the accelerator and pad to a shared size
+    where ``jax.default_device`` places new arrays, not where the default
+    backend would: a fit under the CPU device on a GPU host runs on the CPU,
+    concurrently and unpadded, and one under the GPU device of a host whose
+    default backend is the CPU takes turns. The device is named, so the
+    check runs on any host; it places no array."""
+    with jax.default_device(device):
+        assert clusterless_mark_glm._default_device_is_accelerator() == accelerator
+        turn = clusterless_mark_glm._accelerator_turn()
+        assert (turn is clusterless_mark_glm._ACCELERATOR_LOCK) == accelerator
+        assert clusterless_mark_glm._compiled_size(3, 8) == (8 if accelerator else 3)
+
+
+def test_an_error_in_a_turn_on_the_accelerator_propagates_and_ends_the_turn():
+    """An exception raised by a ``_map_in_threads`` task during its turn on
+    the accelerator reaches the caller, and the turn's lock is released, so
+    the next map's tasks take their turns. The device is named, so the
+    check runs on any host; the tasks place no array."""
+    lock = clusterless_mark_glm._ACCELERATOR_LOCK
+
+    def task(index):
+        with clusterless_mark_glm._accelerator_turn():
+            assert lock.locked()
+            if index == 1:
+                message = "task 1"
+                raise ValueError(message)
+            return index
+
+    with jax.default_device("gpu"):
+        with pytest.raises(ValueError, match="task 1"):
+            clusterless_mark_glm._map_in_threads(task, range(4))
+        assert not lock.locked()
+        assert clusterless_mark_glm._map_in_threads(task, [0, 2, 3]) == [0, 2, 3]
+    assert not lock.locked()
+
+
+@pytest.mark.parametrize(
+    ("backend", "accelerator", "expected_rows"),
+    [("cpu", True, 20_480), ("gpu", False, 160)],
+    ids=["accelerator device, CPU backend", "CPU device, GPU backend"],
+)
+def test_mark_fit_pads_where_its_arrays_are_placed_not_by_the_default_backend(
+    monkeypatch, use_backend, backend, accelerator, expected_rows
+):
+    """A mark fit pads its spikes to the shared count where its arrays are
+    placed on an accelerator (``_default_device_is_accelerator``, here
+    replaced, so the check runs on any host; it follows
+    ``jax.default_device``), whatever the default backend: a fit under an
+    accelerator device of a CPU-default host pads, and one under the CPU
+    device of a GPU host does not."""
+    use_backend(backend)
+    monkeypatch.setattr(
+        clusterless_mark_glm, "_default_device_is_accelerator", lambda: accelerator
+    )
+    calls = capture_variational_fits(monkeypatch)
+    marks = np.random.default_rng(5).standard_normal((150, 2))
+    fit_mark_mixture(marks, np.ones(len(marks)), n_components=2)
+    ((args, _, _),) = calls
+    assert args[0].shape[0] == expected_rows
+
+
+@pytest.mark.skipif(
+    not any(d.platform != "cpu" for d in jax.devices()), reason="needs an accelerator"
+)
+def test_mark_fit_under_the_cpu_device_of_an_accelerator_host_is_not_padded(
+    monkeypatch,
+):
+    """On an accelerator host, a mark fit under ``jax.default_device`` of the
+    CPU runs there unpadded, and one under the accelerator pads to the shared
+    spike count."""
+    calls = capture_variational_fits(monkeypatch)
+    marks = np.random.default_rng(5).standard_normal((150, 2))
+    for device in (jax.devices("cpu")[0], jax.devices()[0]):
+        with jax.default_device(device):
+            fit_mark_mixture(marks, np.ones(len(marks)), n_components=2)
+    assert [args[0].shape[0] for args, _, _ in calls] == [160, 20_480]
+    assert [next(iter(args[0].devices())) for args, _, _ in calls] == [
+        jax.devices("cpu")[0],
+        jax.devices()[0],
+    ]
 
 
 def test_accelerator_fits_of_different_spike_counts_share_one_compiled_fit(

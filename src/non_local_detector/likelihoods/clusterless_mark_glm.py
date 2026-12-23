@@ -674,7 +674,9 @@ def _map_in_threads(
     """``list(map(function, *iterables))`` evaluated on a thread pool.
 
     For independent per-electrode NumPy work, which mostly runs outside the
-    GIL, so the electrodes overlap. Results keep the input order.
+    GIL, so the electrodes overlap. Results keep the input order. Each task
+    runs under the caller's ``jax.default_device``, which is thread-local,
+    so its JAX work goes where the caller's does.
 
     BLAS runs single-threaded meanwhile (restored afterwards), for two
     reasons. Concurrent calls share OpenBLAS's threads, and its float64
@@ -708,13 +710,36 @@ def _map_in_threads(
     )
 
     _get_threadpool_controller()
+    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
+
+    def call(args: tuple[Any, ...]) -> Any:
+        # None, JAX's default, leaves the device to the default backend.
+        with jax.default_device(device):
+            return function(*args)
+
     with (
         threadpool_limits(limits=1, user_api="blas"),
         ThreadPoolExecutor(
             max_workers=max(1, min(len(items), n_cpus, max_workers or n_cpus))
         ) as pool,
     ):
-        return list(pool.map(lambda args: function(*args), items))
+        return list(pool.map(call, items))
+
+
+def _default_device_is_accelerator() -> bool:
+    """Whether ``jnp.asarray`` places new arrays on an accelerator.
+
+    It follows ``jax.default_device``, so on a GPU host a fit inside
+    ``jax.default_device(cpu)`` takes the CPU paths: the probe mixture's
+    routes, and the mark fits' turns on the accelerator
+    (``_accelerator_turn``) and padding. It reads the configuration rather
+    than placing an array: the initial fits ask from worker threads before
+    they take their turn on the accelerator.
+    """
+    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
+    if device is None:
+        return jax.default_backend() != "cpu"
+    return (device if isinstance(device, str) else device.platform) != "cpu"
 
 
 _ACCELERATOR_LOCK = threading.Lock()
@@ -726,9 +751,10 @@ def _accelerator_turn() -> AbstractContextManager[Any]:
     On a GPU, XLA records an executable's first runs as a CUDA graph by
     capturing a stream, and device work issued from another thread meanwhile
     invalidates the capture (``CUDA_ERROR_STREAM_CAPTURE_INVALIDATED``), so
-    tasks take turns on an accelerator. On the CPU they run concurrently.
+    tasks take turns on an accelerator (``_default_device_is_accelerator``).
+    On the CPU they run concurrently.
     """
-    if jax.default_backend() == "cpu":
+    if not _default_device_is_accelerator():
         return nullcontext()
     return _ACCELERATOR_LOCK
 
@@ -738,7 +764,7 @@ def _compiled_size(own: int, shared: int | None) -> int:
 
     The sizes may be NumPy integers, and a compiled fit is cached per type.
     """
-    if shared is None or jax.default_backend() == "cpu":
+    if shared is None or not _default_device_is_accelerator():
         return int(own)
     return int(max(own, shared))
 
@@ -911,7 +937,7 @@ def fit_mark_mixture(
     # fits take turns. On the CPU the rows cost more than the compiles saved.
     n_rows = (
         n_spikes
-        if jax.default_backend() == "cpu"
+        if not _default_device_is_accelerator()
         else max(n_spikes, min(max_spikes, DEFAULT_MARK_FIT_MAX_SPIKES))
     )
     # The cap may be a NumPy integer.
