@@ -537,6 +537,21 @@ def set_place_grid(environment, **fields):
     return environment
 
 
+def fit_touching_edges(environment):
+    """Fit a track's grid as versions that accepted touching edges did.
+
+    For tests of what saved models still run: ``fit_place_grid`` refuses edges
+    that touch in the 1-D layout without meeting on the track.
+
+    Returns
+    -------
+    environment : Environment
+    """
+    environment._place_grid = environment._fit_track_graph_grid()
+    environment.clear_cache()
+    return environment
+
+
 def make_state_bins_results(
     state_names,
     position_columns,

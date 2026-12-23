@@ -73,14 +73,19 @@ W_TRACK = (
     [(0.0, 0.0), (0.0, 30.0), (15.0, 0.0), (15.0, 30.0), (30.0, 0.0), (30.0, 30.0)],
     [(0, 1), (0, 2), (2, 3), (2, 4), (4, 5)],
 )
+W_GAPS = [15.0, 0.0, 15.0, 0.0]  # only between edges that do not meet
 Y_TRACK = (
     [(0.0, 0.0), (10.0, 0.0), (20.0, 10.0), (20.0, -10.0)],
     [(0, 1), (1, 2), (1, 3)],
 )
+Y_GAPS = [0.0, 15.0]
 
 
-@pytest.mark.parametrize("edge_spacing", [0.0, 15.0])
-@pytest.mark.parametrize("track", [Y_TRACK, W_TRACK], ids=["Y", "W"])
+@pytest.mark.parametrize(
+    ("track", "edge_spacing"),
+    [(Y_TRACK, Y_GAPS), (Y_TRACK, 15.0), (W_TRACK, W_GAPS), (W_TRACK, 15.0)],
+    ids=["Y-some gaps", "Y-gaps", "W-some gaps", "W-gaps"],
+)
 @pytest.mark.parametrize(
     "labelling", [name for name in LABELLINGS if name != "0-based"]
 )

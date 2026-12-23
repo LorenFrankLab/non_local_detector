@@ -12,6 +12,9 @@ mix the earlier operator's fitted occupancy with the new kernel, so decoding
 it asks for a refit; fitting it again gives the new operator's model. The
 saved model files also hold main's ``RandomWalk`` block, which a load now
 rebuilds with a uniform stationary density, so each of them asks for a refit.
+
+The T-maze was laid out without gaps, which a new fit refuses
+(``tests/model_format/test_saved_touching_arms.py``): refits here add one.
 """
 
 import pickle
@@ -22,7 +25,8 @@ import pytest
 from sklearn.base import clone
 
 from non_local_detector import time_edges_from_centers
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.environment import Environment
+from non_local_detector.exceptions import CompatibilityWarning, ValidationError
 from non_local_detector.likelihoods.diffusion import DIFFUSION_OPERATOR
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
 from tests.conftest import (
@@ -37,6 +41,8 @@ CLUSTERLESS = "nonlocal_clusterless_diffusion_tmaze"
 # A float32 posterior decoded now against the one main pickled: 0.36 of
 # FLOAT32_ROUNDING on the A100.
 PICKLED_POSTERIOR_FLOAT32 = {"rtol": 1e-6, "atol": 2e-6}
+# The bin size, between the arms that touch, which are the last two edges.
+EDGE_SPACING = [0.0, 0.0, 3.0]
 
 
 @pytest.fixture(scope="module")
@@ -106,7 +112,8 @@ def test_sorted_diffusion_detector_pickled_by_main_decodes_as_main_did(name, rec
     Local state included, to 11d9b3de's own posterior."""
     detector = _load(name, "pickle", SortedSpikesDetector)
 
-    posterior = _decode(detector, recording)
+    with pytest.warns(CompatibilityWarning, match="touch in the 1-D layout"):
+        posterior = _decode(detector, recording)
 
     reference = pickle.loads(
         (ARTIFACTS / "diffusion_tmaze_reference.pkl").read_bytes()
@@ -131,6 +138,10 @@ def test_model_file_saved_by_main_asks_for_a_refit_of_its_random_walk(name, reco
     assert "refit the model" in str(error.value)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:Environment '' was saved by a version that accepted different places:"
+    "non_local_detector.exceptions.CompatibilityWarning"
+)
 def test_clusterless_diffusion_detector_pickled_by_main_asks_for_a_refit(recording):
     """A clusterless diffusion detector pickled by 11d9b3de loads, records no
     diffusion operator, and decoding it asks for a refit."""
@@ -144,13 +155,16 @@ def test_clusterless_diffusion_detector_pickled_by_main_asks_for_a_refit(recordi
 
 
 def test_refitting_the_encoding_of_a_main_clusterless_detector_uses_the_new_operator(
-    recording,
+    recording, monkeypatch
 ):
     """``fit_encoding_model`` on the detector fitted by 11d9b3de, whose
     environment still caches the earlier operator, gives the encoding model a
     fresh fit gives, with the operator recorded, and it decodes. Its
     transitions, which ``fit_encoding_model`` leaves alone, are still the
     ones 11d9b3de built, so its posterior is not a fresh fit's."""
+    # Stands in for a detector whose track has no touching edges: an encoding
+    # refit of this one is refused.
+    monkeypatch.setattr(Environment, "_disconnected_neighbors", lambda self: [])
     detector = _load(CLUSTERLESS, "pickle", ClusterlessDetector)
     fresh = clone(detector).fit(*_training_data(recording))
 
@@ -178,6 +192,8 @@ def test_estimating_parameters_of_a_main_clusterless_detector_refits_it_first(
     any E-step, so on the detector fitted by 11d9b3de it runs as on a fresh
     detector: the earlier operator's statistics are never decoded."""
     detector = _load(CLUSTERLESS, "pickle", ClusterlessDetector)
+    for environment in detector.environments:
+        environment.edge_spacing = EDGE_SPACING
     fresh = clone(detector)
     time, position, spike_times, features = _training_data(recording)
     options = {

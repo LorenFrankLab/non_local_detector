@@ -694,7 +694,9 @@ def _environment_from_state(state: dict[str, Any], decoder: Decoder) -> Environm
     environment = cast(Environment, decoder.decode(state["config"]))
     edges = [np.asarray(decoder.decode(edge)) for edge in state["edges"]]
     if environment.track_graph is not None:
-        environment.fit_place_grid()
+        # Not ``fit_place_grid``, which refuses layouts with touching edges that
+        # earlier versions fitted.
+        environment._place_grid = environment._fit_track_graph_grid()
     else:
         options: dict[str, Any] = {
             "compute_all_pairs_distances": state["all_pairs_distances"]

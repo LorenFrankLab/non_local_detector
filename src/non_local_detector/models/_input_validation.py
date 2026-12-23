@@ -2091,6 +2091,9 @@ class _InputValidationMixin:
         if stage == "likelihood":
             self._require_decodable()
         if stage == "encoding":
+            # ``fit`` has checked its new grids; a saved one can have them.
+            for environment in getattr(self, "environments_", ()):
+                environment._refuse_touching_edges()
             times = _sample_times(cast("ArrayLike", position_time))
             finite = times[np.isfinite(times)]
             spike_data = self._check_spike_data(
@@ -2281,6 +2284,8 @@ class _InputValidationMixin:
         """Check the fitted model a decoding call reads, and warn if it changed."""
         self._validate_time_contract()
         self._warn_if_layout_parameters_changed()
+        for environment in self.environments_:
+            environment._warn_of_saved_touching_edges()
 
     def _check_spike_data(
         self,

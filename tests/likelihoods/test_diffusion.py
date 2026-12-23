@@ -1178,7 +1178,7 @@ def make_star_env(n_arms: int, bin_size: float, arm_length: float = 29.9999):
         environment_name=f"star{n_arms}",
         track_graph=make_track_graph(nodes, edges),
         edge_order=edges,
-        edge_spacing=0.0,
+        edge_spacing=bin_size,
         place_bin_size=bin_size,
     ).fit_place_grid()
 

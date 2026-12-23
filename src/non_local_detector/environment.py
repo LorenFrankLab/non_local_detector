@@ -61,10 +61,10 @@ import warnings
 from collections import OrderedDict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, fields
-from itertools import compress, count, islice
+from itertools import compress, count, islice, pairwise
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, cast, overload
+from typing import TYPE_CHECKING, Any, NamedTuple, cast, overload
 
 import matplotlib as mpl
 import matplotlib.pyplot as plt
@@ -91,6 +91,7 @@ from non_local_detector.exceptions import (
     ConfigurationError,
     DataQualityWarning,
     NotFittedError,
+    ParameterWarning,
     ValidationError,
 )
 from non_local_detector.graph_distances import (
@@ -335,6 +336,34 @@ def _graph_distances(
     )
 
 
+# Narrowest space between two edges in the 1-D layout that keeps them apart.
+# ``get_track_grid`` merges bin edges within 1e-8, and float32 positions 100
+# along the track are 7.6e-6 apart, so a narrower one is 0 there.
+_NEGLIGIBLE_GAP = 1e-6
+
+
+class _DisconnectedNeighbors(NamedTuple):
+    """Consecutive edges of a 1-D layout whose adjacent ends are different nodes."""
+
+    gap_index: int
+    edge: tuple[Any, ...]
+    following: tuple[Any, ...]
+    spacing: float
+    touch: bool  # the gap is none to speak of
+
+
+def _describe_neighbors(neighbors: Sequence[_DisconnectedNeighbors]) -> str:
+    """Name the edges and the nodes at their adjacent ends, for a message."""
+    n_shown = 3
+    described = "; ".join(
+        f"edges {pair.edge} and {pair.following} (nodes {pair.edge[1]!r} and "
+        f"{pair.following[0]!r})"
+        for pair in neighbors[:n_shown]
+    )
+    n_more = len(neighbors) - n_shown
+    return f"{described}; and {n_more} more" if n_more > 0 else described
+
+
 @dataclass(frozen=True, eq=False, kw_only=True)
 class PlaceGrid:
     """The fitted geometry of an :class:`Environment`.
@@ -527,7 +556,13 @@ class Environment:
     edge_spacing : float or sequence of float, optional
         Required if `track_graph` is provided. Spacing between edges: one
         non-negative number, or one per gap (length n_edges - 1) in a list,
-        tuple or array. NumPy numbers are accepted. Defaults to 0.
+        tuple or array. NumPy numbers are accepted. Defaults to 0, which is
+        only possible where consecutive edges ``(a, b)`` and ``(c, d)`` of
+        ``edge_order`` meet: if ``b`` and ``c`` are different nodes,
+        :meth:`fit_place_grid` raises ``ConfigurationError`` without a gap and
+        warns if it is narrower than ``place_bin_size``. The likelihoods that
+        smooth along the 1-D layout (the KDE ones and ``clusterless_gmm``)
+        need a gap several times wider than ``position_std``.
     is_track_interior : np.ndarray or None, optional
         Boolean array defining valid track areas. If None and `infer_track_interior`
         is True, it will be inferred from position data.
@@ -972,6 +1007,132 @@ class Environment:
             self.edge_spacing
         )
 
+    def _disconnected_neighbors(self) -> list[_DisconnectedNeighbors]:
+        """Consecutive edges whose adjacent ends are different nodes.
+
+        Two edges can share a node and still be listed: ``(1, 2)`` then
+        ``(1, 3)`` puts node 2 next to node 1.
+
+        Returns
+        -------
+        neighbors : list of _DisconnectedNeighbors
+            Empty without a track graph.
+        """
+        if self.track_graph is None:
+            return []
+        edge_order, edge_spacing = self._linearization_arguments()
+        neighbors = []
+        # Added up as the layout adds it, so rounding closes the same gaps.
+        start: Any = 0.0
+        for index, (edge, following) in enumerate(pairwise(edge_order)):
+            spacing = (
+                edge_spacing[index] if isinstance(edge_spacing, list) else edge_spacing
+            )
+            distance = self.track_graph.edges[edge]["distance"]
+            following_start = start + (distance + spacing)
+            if edge[1] != following[0]:
+                neighbors.append(
+                    _DisconnectedNeighbors(
+                        gap_index=index,
+                        edge=edge,
+                        following=following,
+                        spacing=spacing,
+                        touch=bool(
+                            following_start - (start + distance) < _NEGLIGIBLE_GAP
+                        ),
+                    )
+                )
+            start = following_start
+        return neighbors
+
+    def _touching_edges(self) -> list[_DisconnectedNeighbors]:
+        """Consecutive edges that share a linear position but not a node there."""
+        return [pair for pair in self._disconnected_neighbors() if pair.touch]
+
+    def _refuse_touching_edges(self) -> None:
+        """Raise if two different nodes have the same linear position.
+
+        Samples there cannot be told apart, so this precedes every fit on the
+        grid. Environments saved before it was checked keep their grid.
+
+        Raises
+        ------
+        ConfigurationError
+        """
+        touching = self._touching_edges()
+        if not touching:
+            return
+        edge_order, edge_spacing = self._linearization_arguments()
+        suggested = (
+            list(map(str, edge_spacing))
+            if isinstance(edge_spacing, list)
+            else [str(edge_spacing)] * (len(edge_order) - 1)
+        )
+        for pair in touching:
+            suggested[pair.gap_index] = "gap"
+        msg = (
+            f"The track graph of environment {self.environment_name!r} is laid out "
+            "with different places at the same linear position: "
+            f"{_describe_neighbors(touching)} are next to each other with no gap, "
+            "but do not meet there. Samples at the two places cannot be told apart"
+        )
+        raise ConfigurationError(
+            msg,
+            expected="a gap between consecutive edges (a, b) and (c, d) of "
+            "edge_order wherever b != c",
+            got=f"edge_spacing={self.edge_spacing!r}",
+            hint=f"Leave a gap there, edge_spacing=[{', '.join(suggested)}], or change the "
+            "order or direction of the edges. Make the gap at least "
+            f"place_bin_size ({self.place_bin_size}), and several times wider than "
+            "position_std for the likelihoods that smooth along the 1-D layout "
+            "(the KDE ones and clusterless_gmm). Then fit again, with positions "
+            "linearized with the new layout if you linearize them yourself.",
+        )
+
+    def _warn_of_narrow_gaps(self) -> None:
+        """Warn of gaps between edges that do not meet and are narrower than a bin.
+
+        A sample at the end of an edge is binned in the gap and goes from there
+        to the nearest bin center, which can be the other edge's.
+        """
+        narrow = [
+            pair
+            for pair in self._disconnected_neighbors()
+            if pair.spacing < cast(float, self.place_bin_size)
+        ]
+        if narrow:
+            warnings.warn(
+                f"In environment {self.environment_name!r}, {_describe_neighbors(narrow)} "
+                "do not meet on the track but have a gap narrower than place_bin_size "
+                f"({self.place_bin_size}) between them in the 1-D layout. Samples at "
+                "the end of one can be binned on the other; use a wider edge_spacing "
+                "there.",
+                ParameterWarning,
+                stacklevel=user_stacklevel(),
+            )
+
+    def _warn_of_saved_touching_edges(self) -> None:
+        """Warn, once per environment and process, if its grid has touching edges.
+
+        A new grid is refused then, so this one was saved by an earlier version.
+        """
+        if self.get_cached("warned_touching_edges"):
+            return
+        touching = self._touching_edges()
+        if not touching:
+            return
+        self.set_cached("warned_touching_edges", value=True, transient=True)
+        warnings.warn(
+            f"Environment {self.environment_name!r} was saved by a version that "
+            "accepted different places at the same linear position: "
+            f"{_describe_neighbors(touching)} touch in the 1-D layout but not on "
+            "the track, so samples at the end of one may count on the other. "
+            "Decoding keeps the layout the model was fitted on; refit it with a gap "
+            "in edge_spacing there to correct this.",
+            CompatibilityWarning,
+            stacklevel=user_stacklevel(),
+        )
+
     def _linear_position(self, points: "np.ndarray | jax.Array") -> np.ndarray:
         """Linear position of points on the track graph, cached by value.
 
@@ -1314,6 +1475,13 @@ class Environment:
             built completely before it is assigned: if the fit raises, the
             environment keeps its previous grid (or stays unfitted) and its
             cache. A new grid clears the cache.
+
+        Raises
+        ------
+        ConfigurationError
+            If consecutive edges of ``edge_order`` touch in the 1-D layout
+            (``edge_spacing`` leaves no gap between them) at two different
+            nodes of the track graph.
         """
         # Validate position if provided
         if position is not None:
@@ -1369,7 +1537,9 @@ class Environment:
                 max_dense_distance_bytes=max_dense_distance_bytes,
             )
         else:
+            self._refuse_touching_edges()
             grid = self._fit_track_graph_grid()
+            self._warn_of_narrow_gaps()
 
         # Assigned whole, after every check: a fit that raises leaves the
         # previous grid and the cache derived from it.

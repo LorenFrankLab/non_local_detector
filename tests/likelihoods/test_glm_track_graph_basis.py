@@ -25,7 +25,12 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     predict_sorted_spikes_glm_log_likelihood,
 )
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import EXACT, FLOAT32_ROUNDING, FLOAT64_ROUNDING
+from tests.conftest import (
+    EXACT,
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    fit_touching_edges,
+)
 
 KNOT_SPACING = np.sqrt(12.5) * 2
 
@@ -44,7 +49,7 @@ JUNCTION_RATE_RATIO_MIN = 0.6
 JUNCTION_PEAK_RECOVERY_FRACTION = 0.5
 
 
-def _track_env(nodes, edges, edge_order, edge_spacing, name="track", bin_size=1.0):
+def _unfitted_track(nodes, edges, edge_order, edge_spacing, name, bin_size=1.0):
     graph = nx.Graph()
     for node, pos in nodes.items():
         graph.add_node(node, pos=pos)
@@ -57,6 +62,12 @@ def _track_env(nodes, edges, edge_order, edge_spacing, name="track", bin_size=1.
         track_graph=graph,
         edge_order=edge_order,
         edge_spacing=edge_spacing,
+    )
+
+
+def _track_env(nodes, edges, edge_order, edge_spacing, name="track", bin_size=1.0):
+    return _unfitted_track(
+        nodes, edges, edge_order, edge_spacing, name, bin_size
     ).fit_place_grid()
 
 
@@ -210,7 +221,7 @@ def _node2_field_fit(env, seed=0):
     return _fit(env, time, position, [spikes])
 
 
-@pytest.mark.parametrize("edge_spacing", [0.0, 15.0])
+@pytest.mark.parametrize("edge_spacing", [[0.0, 1.0], 15.0])
 def test_field_at_segment_end_does_not_leak_into_next_segment_in_linear_order(
     edge_spacing,
 ):
@@ -245,7 +256,7 @@ def test_fields_do_not_depend_on_edge_spacing():
     """``edge_spacing`` only lays segments out on the linear axis; the same spikes
     give the same field at the same place on the track whatever the gap."""
     rates = []
-    for edge_spacing in (0.0, 15.0):
+    for edge_spacing in ([0.0, 1.0], 15.0):
         env = _y_track(edge_spacing)
         enc = _node2_field_fit(env)
         basis = enc["emission_design_info"]
@@ -395,12 +406,14 @@ def test_branch_returning_to_its_own_junction(nodes, edges):
 
 
 def test_local_rate_at_an_arm_end_that_float32_rounds_onto_the_next_arm():
-    """With no gap, the end of arm 1-2 and the junction end of arm 1-3 share a
-    linear position. Here that position rounds up in float32, onto arm 1-3, so the
+    """In a saved model whose track was laid out with no gap, the end of arm 1-2 and
+    the junction end of arm 1-3 share a linear position. Here that position rounds up in float32, onto arm 1-3, so the
     edge must be chosen at full precision: the local rate at the arm end is the
     field there, not the junction end of the other arm."""
     nodes = {**Y_NODES, 2: (70.0, 31.0)}
-    env = _track_env(nodes, Y_EDGES, Y_EDGES, edge_spacing=0.0, name="y-float32")
+    env = fit_touching_edges(
+        _unfitted_track(nodes, Y_EDGES, Y_EDGES, edge_spacing=0.0, name="y-float32")
+    )
     linear_end = env._linear_position(np.asarray([nodes[2]]))
     basis = make_track_graph_basis(env, KNOT_SPACING)
     assert basis.edge_index(linear_end)[0] == 1
@@ -440,13 +453,16 @@ def test_local_rate_at_an_arm_end_that_float32_rounds_onto_the_next_arm():
 
 def test_fit_cells_at_an_arm_end_stay_on_their_edge(monkeypatch):
     """The fit evaluates the basis at each position cell's mean position. Averaging
-    the samples at an arm end can land one ulp past the edge's end; with no gap
-    that is the junction end of the next arm in linear order, so the cell's
-    spikes and exposure must stay on the edge they were recorded on."""
+    the samples at an arm end can land one ulp past the edge's end; with no gap,
+    as in the environments of saved models, that is the junction end of the next
+    arm in linear order, so the cell's spikes and exposure must stay on the edge
+    they were recorded on."""
     from non_local_detector.likelihoods import sorted_spikes_glm
 
     nodes = {**Y_NODES, 2: (70.0, 33.25)}
-    env = _track_env(nodes, Y_EDGES, Y_EDGES, edge_spacing=0.0, name="y-ulp")
+    env = fit_touching_edges(
+        _unfitted_track(nodes, Y_EDGES, Y_EDGES, edge_spacing=0.0, name="y-ulp")
+    )
     time, position = _walk(env, (0, 1, 2, 1, 3, 1, 0), n_laps=40)
     rng = np.random.default_rng(0)
     distance = np.linalg.norm(position - np.asarray(nodes[2]), axis=1)
