@@ -23,6 +23,7 @@ from non_local_detector.likelihoods import (
 )
 from non_local_detector.models import ClusterlessDecoder, SortedSpikesDecoder
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
+from tests.conftest import FLOAT64_ROUNDING, approx
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 # Fit arguments the detector supplies itself, not from the algorithm params.
@@ -110,7 +111,7 @@ def _record_fit_params(monkeypatch, registry, algorithm, decoder, sim):
 def test_default_position_bandwidth(registry, algorithm):
     """A detector's default position kernel is sqrt(12.5), the fits' default."""
     parameters = inspect.signature(registry[algorithm].fit).parameters
-    assert parameters["position_std"].default == pytest.approx(np.sqrt(12.5))
+    assert parameters["position_std"].default == approx(np.sqrt(12.5), FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize(

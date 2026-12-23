@@ -12,6 +12,7 @@ from non_local_detector.model_checking.posterior_consistency import (
     posterior_consistency_hpd_overlap,
     posterior_consistency_kl_divergence,
 )
+from tests.conftest import FLOAT64_ROUNDING, approx
 
 # A percentage, above one, negative, zero and NaN.
 OUT_OF_RANGE_COVERAGE = [95.0, 1.5, -0.1, 0.0, np.nan]
@@ -33,7 +34,9 @@ class TestGetHighestPosteriorThreshold:
 
         threshold = get_highest_posterior_threshold(posterior, coverage=0.75)
 
-        np.testing.assert_allclose(threshold, [0.8, np.nan, 0.8], equal_nan=True)
+        np.testing.assert_allclose(
+            threshold, [0.8, np.nan, 0.8], equal_nan=True, **FLOAT64_ROUNDING
+        )
 
     def test_partial_missing_bins_are_handled_per_row(self):
         """A missing bin in one frame remains available in other frames."""
@@ -44,7 +47,7 @@ class TestGetHighestPosteriorThreshold:
 
         threshold = get_highest_posterior_threshold(posterior, coverage=0.75)
 
-        np.testing.assert_allclose(threshold, [0.8, 0.8])
+        np.testing.assert_allclose(threshold, [0.8, 0.8], **FLOAT64_ROUNDING)
 
     def test_rows_without_mass_have_undefined_threshold(self):
         """Zero-mass and entirely missing frames do not have an HPD region."""
@@ -68,7 +71,9 @@ class TestGetHighestPosteriorThreshold:
 
         threshold = get_highest_posterior_threshold(posterior, coverage=1.0)
 
-        np.testing.assert_allclose(threshold, [min(probabilities[:-1])])
+        np.testing.assert_allclose(
+            threshold, [min(probabilities[:-1])], **FLOAT64_ROUNDING
+        )
 
     def test_delta_function_threshold(self):
         """Delta function: threshold should equal the peak value."""
@@ -79,7 +84,7 @@ class TestGetHighestPosteriorThreshold:
         threshold = get_highest_posterior_threshold(posterior, coverage=0.95)
 
         assert threshold.shape == (1,)
-        assert threshold[0] == pytest.approx(1.0)
+        assert threshold[0] == approx(1.0, FLOAT64_ROUNDING)
 
     def test_uniform_posterior_low_threshold(self):
         """Uniform posterior: threshold should be ~1/n_bins (all bins needed)."""
@@ -90,7 +95,7 @@ class TestGetHighestPosteriorThreshold:
         threshold = get_highest_posterior_threshold(posterior, coverage=0.95)
 
         # All bins are equally likely, so threshold equals any bin value
-        assert threshold[0] == pytest.approx(1.0 / n_bins, rel=0.01)
+        assert threshold[0] == approx(1.0 / n_bins, FLOAT64_ROUNDING)
 
     def test_coverage_monotonicity(self):
         """Lower coverage should yield higher or equal threshold."""
@@ -101,7 +106,7 @@ class TestGetHighestPosteriorThreshold:
         thresh_50 = get_highest_posterior_threshold(posterior, coverage=0.50)
         thresh_95 = get_highest_posterior_threshold(posterior, coverage=0.95)
 
-        assert thresh_50[0] >= thresh_95[0] - 1e-10
+        assert thresh_50[0] >= thresh_95[0] - FLOAT64_ROUNDING["atol"]
 
     def test_output_shape(self):
         """Output should be (n_time,)."""
@@ -248,7 +253,9 @@ class TestGetHPDSpatialCoverage:
 
         coverage = get_HPD_spatial_coverage(posterior, threshold, bin_width)
 
-        np.testing.assert_allclose(coverage, [1.0, np.nan], equal_nan=True)
+        np.testing.assert_allclose(
+            coverage, [1.0, np.nan], equal_nan=True, **FLOAT64_ROUNDING
+        )
 
     def test_delta_function_one_bin(self):
         """Delta function: coverage should equal one bin width."""
@@ -264,7 +271,7 @@ class TestGetHPDSpatialCoverage:
         coverage = get_HPD_spatial_coverage(posterior, threshold)
 
         assert coverage.shape == (1,)
-        assert coverage[0] == pytest.approx(bin_width)
+        assert coverage[0] == approx(bin_width, FLOAT64_ROUNDING)
 
     def test_delta_function_wider_bins(self):
         """Delta function with wider bins: coverage should scale with bin width."""
@@ -279,7 +286,7 @@ class TestGetHPDSpatialCoverage:
 
         coverage = get_HPD_spatial_coverage(posterior, threshold)
 
-        assert coverage[0] == pytest.approx(bin_width)
+        assert coverage[0] == approx(bin_width, FLOAT64_ROUNDING)
 
     def test_non_negative(self):
         """Spatial coverage must always be non-negative."""
@@ -324,7 +331,7 @@ class TestGetHPDSpatialCoverage:
         coverage = get_HPD_spatial_coverage(posterior, threshold)
 
         assert coverage.shape == (n_time,)
-        np.testing.assert_allclose(coverage, bin_area, atol=1e-12)
+        np.testing.assert_allclose(coverage, bin_area, **FLOAT64_ROUNDING)
 
     def test_hpd_spatial_coverage_2d_multibin(self):
         """Coverage scales with the number of bins in the 2D HPD region.
@@ -362,7 +369,7 @@ class TestGetHPDSpatialCoverage:
 
         expected = np.array([len(cells) for cells in frames]) * bin_area
         assert coverage.shape == (n_time,)
-        np.testing.assert_allclose(coverage, expected, atol=1e-12)
+        np.testing.assert_allclose(coverage, expected, **FLOAT64_ROUNDING)
 
     def test_hpd_spatial_coverage_3d(self):
         """3D coverage uses the bin *volume* dx*dy*dz over x/y/z_position dims.
@@ -395,7 +402,7 @@ class TestGetHPDSpatialCoverage:
         coverage = get_HPD_spatial_coverage(posterior, threshold)
 
         assert coverage.shape == (n_time,)
-        np.testing.assert_allclose(coverage, bin_volume, atol=1e-12)
+        np.testing.assert_allclose(coverage, bin_volume, **FLOAT64_ROUNDING)
 
     def test_hpd_spatial_coverage_rejects_unknown_dims(self):
         """Posteriors lacking ``position`` or ``x_position``/``y_position`` dims raise."""
@@ -450,7 +457,7 @@ class TestGetHPDSpatialCoverage:
         threshold = get_highest_posterior_threshold(posterior, coverage=0.95)
 
         exact = get_HPD_spatial_coverage(posterior, threshold, bin_width=bin_width)
-        np.testing.assert_allclose(exact, bin_width[hpd_bins].sum(), atol=1e-9)
+        np.testing.assert_allclose(exact, bin_width[hpd_bins].sum(), **FLOAT64_ROUNDING)
 
         # The uniform default differs because the HPD spans two bin widths.
         uniform = get_HPD_spatial_coverage(posterior, threshold)
@@ -550,8 +557,8 @@ class TestHPDUnequalBinWidths:
             get_highest_posterior_threshold(posterior, coverage=0.5),
             bin_width=widths,
         )
-        np.testing.assert_allclose(by_density, 64.0)
-        np.testing.assert_allclose(by_mass, 88.0)
+        np.testing.assert_allclose(by_density, 64.0, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(by_mass, 88.0, **FLOAT64_ROUNDING)
 
     def test_tied_low_density_arm_enters_whole(self):
         """Bins of equal density are all in or all out, as with equal widths.
@@ -563,6 +570,7 @@ class TestHPDUnequalBinWidths:
         np.testing.assert_allclose(
             get_HPD_spatial_coverage(posterior, bin_width=widths, coverage=0.5),
             150.0,
+            **FLOAT64_ROUNDING,
         )
 
     def test_equal_widths_give_the_mass_region(self):
@@ -582,6 +590,7 @@ class TestHPDUnequalBinWidths:
         np.testing.assert_allclose(
             get_HPD_spatial_coverage(posterior, bin_width=widths, coverage=0.8),
             by_mass,
+            **FLOAT64_ROUNDING,
         )
         # The width-free default measures the same 8 cm bins.
         np.testing.assert_allclose(
@@ -589,6 +598,7 @@ class TestHPDUnequalBinWidths:
                 posterior, get_highest_posterior_threshold(posterior, coverage=0.8)
             ),
             by_mass,
+            **FLOAT64_ROUNDING,
         )
         assert np.isnan(by_mass[-1])
 
@@ -638,7 +648,7 @@ class TestPosteriorConsistencyKLDivergence:
 
         kl = posterior_consistency_kl_divergence(p, p)
 
-        np.testing.assert_allclose(kl, 0.0, atol=1e-10)
+        np.testing.assert_allclose(kl, 0.0, **FLOAT64_ROUNDING)
 
     def test_non_negative(self):
         """KL divergence is always >= 0."""
@@ -659,7 +669,7 @@ class TestPosteriorConsistencyKLDivergence:
 
         kl = posterior_consistency_kl_divergence(p, q)
 
-        assert kl[0] == pytest.approx(expected, rel=1e-6)
+        assert kl[0] == approx(expected, FLOAT64_ROUNDING)
 
     def test_output_shape(self):
         """Output should be (n_time,)."""
@@ -705,7 +715,7 @@ class TestPosteriorConsistencyHPDOverlap:
 
         overlap = posterior_consistency_hpd_overlap(p, p, coverage=0.95)
 
-        np.testing.assert_allclose(overlap, 1.0)
+        np.testing.assert_allclose(overlap, 1.0, **FLOAT64_ROUNDING)
 
     def test_disjoint_distributions_zero_overlap(self):
         """Non-overlapping HPD regions should have overlap = 0.0."""
@@ -717,7 +727,7 @@ class TestPosteriorConsistencyHPDOverlap:
 
         overlap = posterior_consistency_hpd_overlap(p, q, coverage=0.5)
 
-        assert overlap[0] == pytest.approx(0.0)
+        assert overlap[0] == approx(0.0, FLOAT64_ROUNDING)
 
     def test_nested_regions_use_smaller_region_size(self):
         """A ⊂ B gives containment 1.0, unlike Jaccard (0.5) or Dice (2/3).
@@ -732,7 +742,7 @@ class TestPosteriorConsistencyHPDOverlap:
 
         overlap = posterior_consistency_hpd_overlap(p, q, coverage=0.9)
 
-        np.testing.assert_allclose(overlap, [1.0])
+        np.testing.assert_allclose(overlap, [1.0], **FLOAT64_ROUNDING)
 
     def test_partial_overlap_matches_containment_coefficient(self):
         """|A∩B| / min(|A|, |B|) for A = {0, 1, 2}, B = {2, 3, 4, 5}.
@@ -748,8 +758,8 @@ class TestPosteriorConsistencyHPDOverlap:
         overlap = posterior_consistency_hpd_overlap(p, q, coverage=0.9)
         swapped = posterior_consistency_hpd_overlap(q, p, coverage=0.9)
 
-        np.testing.assert_allclose(overlap, [1.0 / 3.0])
-        np.testing.assert_allclose(swapped, [1.0 / 3.0])
+        np.testing.assert_allclose(overlap, [1.0 / 3.0], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(swapped, [1.0 / 3.0], **FLOAT64_ROUNDING)
 
     def test_bin_width_measures_overlap_in_width(self):
         """With widths [1, 1, 4], A = {0, 2} and B = {1, 2} share 4 of 5 cm.
@@ -763,9 +773,12 @@ class TestPosteriorConsistencyHPDOverlap:
         np.testing.assert_allclose(
             posterior_consistency_hpd_overlap(p, q, coverage=0.95, bin_width=widths),
             [0.8],
+            **FLOAT64_ROUNDING,
         )
         np.testing.assert_allclose(
-            posterior_consistency_hpd_overlap(p, q, coverage=0.95), [0.5]
+            posterior_consistency_hpd_overlap(p, q, coverage=0.95),
+            [0.5],
+            **FLOAT64_ROUNDING,
         )
 
     def test_bin_width_takes_both_inputs_as_masses(self):

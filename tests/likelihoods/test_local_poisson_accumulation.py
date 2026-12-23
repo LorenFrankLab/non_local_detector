@@ -20,11 +20,28 @@ from non_local_detector.likelihoods.common import (
     kde_log_density,
     poisson,
 )
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import spike_counts_by_edge_comparison, tolerance
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    exact_on_cpu,
+    precision_mode,
+    tolerance,
+)
+from tests.likelihoods.conftest import spike_counts_by_edge_comparison
 
-# float32 bound for the compiled local KDE against its eager per-model sum.
-LOCAL_KDE_FLOAT32 = {"rtol": 1e-6, "atol": 1e-10}
+# The no-spike log likelihood of a row range against the per-neuron
+# reference, in either precision: identical on the CPUs measured.
+NO_SPIKE_REFERENCE_TOLERANCE = {"rtol": 1e-10, "atol": 1e-10}
+# Traced against eager float64 block log KDEs (magnitudes up to 9.2):
+# identical on the CPUs measured.
+TRACED_LOG_KDE_FLOAT64 = {"rtol": 0.0, "atol": 1e-12}
+
+# Compiled and eager block KDE densities round differently (a hoisted
+# reciprocal of the bandwidth); in float32 the tails differ by about 1e-5
+# relative, above FLOAT32_RELATIVE, and FLOAT32_ROUNDING's atol would leave
+# the tails unchecked.
+TRACED_KDE_FLOAT32 = {"rtol": 2e-5, "atol": 0.0}
 
 
 def spikes(population):
@@ -66,7 +83,7 @@ def test_no_spike_matches_per_neuron_reference(x64, population, rate):
             events, no_spike_rate=rate, time_edges=edges, row_slice=rows
         )
         assert actual.dtype == expected.dtype
-        np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(actual, expected, **NO_SPIKE_REFERENCE_TOLERANCE)
 
 
 @pytest.mark.parametrize("rate", [-2.0, np.inf, np.nan])
@@ -110,13 +127,12 @@ def test_compiled_local_glm_matches_per_neuron_rates_and_gradient(x64):
             )
 
         np.testing.assert_allclose(
-            candidate(coefficients), reference(coefficients), rtol=1e-6, atol=1e-6
+            candidate(coefficients), reference(coefficients), **tolerance(x64)
         )
         np.testing.assert_allclose(
             jax.grad(lambda coef: candidate(coef).sum())(coefficients),
             jax.grad(lambda coef: reference(coef).sum())(coefficients),
-            rtol=1e-6,
-            atol=1e-6,
+            **tolerance(x64),
         )
 
 
@@ -228,7 +244,7 @@ def test_large_local_kde_request_uses_bounded_compiled_blocks(monkeypatch, block
     assert max(rows) == 64
     assert sum(rows) == 3000
     np.testing.assert_allclose(
-        result, local_kde_reference(models, kwargs), rtol=1e-6, atol=1e-6
+        result, local_kde_reference(models, kwargs), **FLOAT32_ROUNDING
     )
 
 
@@ -237,7 +253,7 @@ def test_local_kde_rows_do_not_depend_on_count_blocks(monkeypatch):
     unblocked = sorted_spikes_kde.predict_sorted_spikes_kde_log_likelihood(**kwargs)
     small_count_blocks(monkeypatch, len(models))
     blocked = sorted_spikes_kde.predict_sorted_spikes_kde_log_likelihood(**kwargs)
-    np.testing.assert_array_equal(blocked, unblocked)
+    np.testing.assert_allclose(blocked, unblocked, **exact_on_cpu(FLOAT32_ROUNDING))
 
 
 @pytest.mark.parametrize("x64", [False, True])
@@ -257,7 +273,11 @@ def test_traced_block_kde_matches_block_kde(n_points, x64):
         # Compiled and eager forms can round differently, e.g. when XLA
         # multiplies by a hoisted reciprocal of the bandwidth instead of
         # dividing; float32 differences reach about 1e-5 relative in tails.
-        np.testing.assert_allclose(actual, expected, rtol=1e-12 if x64 else 2e-5)
+        np.testing.assert_allclose(
+            actual,
+            expected,
+            **tolerance(x64, TRACED_KDE_FLOAT32, float64=FLOAT64_RELATIVE),
+        )
 
 
 @pytest.mark.parametrize("x64", [False, True])
@@ -277,8 +297,26 @@ def test_traced_block_log_kde_matches_block_log_kde(n_points, x64):
         assert actual.shape == expected.shape
         # Log densities; float32 allows compiled-versus-eager rounding.
         np.testing.assert_allclose(
-            actual, expected, rtol=0, atol=1e-12 if x64 else 2e-5
+            actual, expected, **tolerance(x64, float64=TRACED_LOG_KDE_FLOAT64)
         )
+
+
+def local_glm_kwargs(coefficients, basis=None, spike_times=(0.006,)):
+    """A local request of one unit over 3000 bins of 2 ms on the line."""
+    return {
+        "position_time": np.array([0.0, 6.0]),
+        "position": np.array([[0.0], [1.0]]),
+        "spike_times": [np.asarray(spike_times)],
+        "environment": line_environment(),
+        "coefficients": coefficients,
+        "emission_design_info": basis,
+        "place_fields": np.ones((1, 6)),
+        "no_spike_part_log_likelihood": np.ones(6),
+        "is_track_interior": np.ones(6, bool),
+        "disable_progress_bar": True,
+        "is_local": True,
+        "time_edges": np.arange(3001) * 0.002,
+    }
 
 
 def test_large_local_glm_request_keeps_bounded_neuron_workspace(monkeypatch):
@@ -290,23 +328,32 @@ def test_large_local_glm_request_keeps_bounded_neuron_workspace(monkeypatch):
         lambda info, points: jnp.ones((len(points), 2)),
     )
     result = sorted_spikes_glm.predict_sorted_spikes_glm_log_likelihood(
-        position_time=np.array([0.0, 6.0]),
-        position=np.array([[0.0], [1.0]]),
-        spike_times=[np.array([0.006])],
-        environment=line_environment(),
-        coefficients=jnp.zeros((1, 2)),
-        emission_design_info=None,
-        place_fields=np.ones((1, 6)),
-        no_spike_part_log_likelihood=np.ones(6),
-        is_track_interior=np.ones(6, bool),
-        disable_progress_bar=True,
-        is_local=True,
-        time_edges=np.arange(3001) * 0.002,
+        **local_glm_kwargs(jnp.zeros((1, 2)))
     )
     assert max(rows) == 64
     assert sum(rows) == 3000
     assert result.shape == (3000, 1)
-    np.testing.assert_allclose(result[3], np.log(0.002) - 0.002, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(result[3], np.log(0.002) - 0.002, **FLOAT32_ROUNDING)
+
+
+def test_local_glm_design_blocks_are_sized_by_the_full_basis(monkeypatch):
+    """The basis is evaluated per row block, sized by every spline column even
+    where the fit keeps only a few."""
+    basis = sorted_spikes_glm.TensorSplineBasis(
+        np.linspace(0.0, 1.0, 201)[:, np.newaxis],
+        np.array([[0.0], [1.0]]),
+        knot_spacing=0.02,
+        columns=np.arange(4),
+    )
+    small_count_blocks(monkeypatch, basis.design_fingerprint.shape[1])
+    rows = record_rows(
+        monkeypatch, sorted_spikes_glm, "make_spline_predict_matrix", argument=1
+    )
+    sorted_spikes_glm.predict_sorted_spikes_glm_log_likelihood(
+        **local_glm_kwargs(jnp.zeros((1, 4)), basis)
+    )
+    assert max(rows) == 64
+    assert sum(rows) == 3000
 
 
 def test_local_glm_blocks_read_their_own_design_rows(monkeypatch):
@@ -316,20 +363,10 @@ def test_local_glm_blocks_read_their_own_design_rows(monkeypatch):
         "make_spline_predict_matrix",
         lambda info, points: jnp.column_stack((jnp.ones(len(points)), points[:, 0])),
     )
-    kwargs = {
-        "position_time": np.array([0.0, 6.0]),
-        "position": np.array([[0.0], [1.0]]),
-        "spike_times": [np.sort(np.random.default_rng(5).uniform(0, 6, 400))],
-        "environment": line_environment(),
-        "coefficients": jnp.array([[np.log(5.0), 3.0]]),
-        "emission_design_info": None,
-        "place_fields": np.ones((1, 6)),
-        "no_spike_part_log_likelihood": np.ones(6),
-        "is_track_interior": np.ones(6, bool),
-        "disable_progress_bar": True,
-        "is_local": True,
-        "time_edges": np.arange(3001) * 0.002,
-    }
+    kwargs = local_glm_kwargs(
+        jnp.array([[np.log(5.0), 3.0]]),
+        spike_times=np.sort(np.random.default_rng(5).uniform(0, 6, 400)),
+    )
     full = sorted_spikes_glm.predict_sorted_spikes_glm_log_likelihood(**kwargs)
     small_count_blocks(monkeypatch, 1)
     rows = record_rows(monkeypatch, sorted_spikes_glm, "_local_glm_log_likelihood")
@@ -368,7 +405,7 @@ def test_no_spike_rate_gradient_keeps_physical_exposure(x64):
         )(2.0)
         counts = sum(len(unit) for unit in events)
         expected = counts / 2.0 - len(events) * (edges[-1] - edges[0])
-        np.testing.assert_allclose(derivative, expected, rtol=1e-6, atol=1e-6)
+        np.testing.assert_allclose(derivative, expected, **tolerance(x64))
 
 
 @pytest.mark.parametrize("x64", [False, True])
@@ -420,7 +457,9 @@ def test_compiled_local_kde_matches_probability_space_rates_away_from_tails(
         # Float32 allows compiled-versus-eager rounding (see above) and the
         # rounding of the log ratio.
         np.testing.assert_allclose(
-            actual, expected, **tolerance(x64, LOCAL_KDE_FLOAT32)
+            actual,
+            expected,
+            **tolerance(x64, FLOAT32_RELATIVE),
         )
         if case == "missing" and n_rows:
             assert np.isnan(actual[0])

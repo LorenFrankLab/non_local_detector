@@ -45,9 +45,21 @@ from non_local_detector.models.base import (
 )
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.transition_operators import GaussianGridBlock
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+)
 from tests.models._helpers import SORTED_SIM_RATE, type_violations
 
+# A float32 posterior summed over state bins: 1 to 3.6e-7 measured.
+POSTERIOR_SUM_FLOAT32 = {"rtol": 1e-7, "atol": 1e-6}
+
 COMPAT_DATA = Path(__file__).parents[1] / "compat_data"
+# The single-pass clusterless KDE rounds differently from the per-electrode
+# kernels that wrote the reference: measured 3.1e-6 (3.1x FLOAT32_ROUNDING's
+# atol).
+SINGLE_PASS_KDE_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
 # Fitted before rates were recorded in Hz: refused at decode.
 LEGACY_VERSIONS = ("v0.5.0", "v0.5.12", "v0.5.13", "v0.6.0", "v0.6.9", "main-84259d49")
 VERSIONS = (*LEGACY_VERSIONS, "main-66047901", "main-d5f85823")
@@ -581,7 +593,7 @@ def test_saved_results_support_spyglass_result_operations(version, filename):
     # Each time bin's posterior is a distribution over the state bins
     # (positions outside the track are NaN).
     total = results.acausal_posterior.sum("state_bins", skipna=True)
-    np.testing.assert_allclose(total, 1.0, atol=1e-6)
+    np.testing.assert_allclose(total, 1.0, **POSTERIOR_SUM_FLOAT32)
 
 
 @pytest.mark.parametrize(("version", "artifact"), MODELS)
@@ -685,7 +697,7 @@ def test_stored_row_refits_and_decodes(version, artifact, inputs):
     )
 
     total = results.acausal_posterior.sum("state_bins", skipna=True)
-    np.testing.assert_allclose(total, 1.0, atol=1e-6)
+    np.testing.assert_allclose(total, 1.0, **FLOAT32_RELATIVE)
 
 
 @pytest.mark.parametrize(
@@ -728,9 +740,9 @@ def test_detector_saved_by_recent_main_decodes_as_it_did(version, artifact, inpu
 
     reference_path = COMPAT_DATA / version / "predict_reference.pkl"
     reference = pickle.loads(reference_path.read_bytes())[artifact]
-    # The golden-regression tolerances (test_golden_regression): float32
-    # posteriors decoded on another platform or XLA build differ by a few ulp.
-    np.testing.assert_allclose(posterior, reference, rtol=1e-6, atol=2e-6)
+    # Float32 posteriors decoded on another platform or XLA build differ by a
+    # few ulp.
+    np.testing.assert_allclose(posterior, reference, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -815,8 +827,9 @@ def test_structured_detector_pickled_before_the_uniform_density_walk_keeps_its_w
     )[STRUCTURED_FINE_BINS]
     # The single-pass clusterless KDE rounds differently from the per-electrode
     # kernels that wrote the reference, moving a few values by up to 3.1e-6;
-    # the wrong walk moves them by 0.092.
-    np.testing.assert_allclose(posterior, reference, rtol=1e-6, atol=1e-5)
+    # the wrong walk moves them by 0.092. SINGLE_PASS_KDE_TOLERANCE separates
+    # the two.
+    np.testing.assert_allclose(posterior, reference, **SINGLE_PASS_KDE_TOLERANCE)
 
 
 def test_saved_model_file_from_before_the_uniform_density_walk_asks_for_a_refit(
@@ -856,14 +869,16 @@ def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
         BEFORE_UNIFORM_DENSITY_WALK / f"{STRUCTURED_FINE_BINS}_model.pkl"
     )
     for model in (pickled, saved):
+        # EM moves the first state's probability from 0.5 to 0.87.
         assert not np.allclose(
-            model.discrete_initial_conditions_, model.discrete_initial_conditions
+            model.discrete_initial_conditions_,
+            model.discrete_initial_conditions,
         )
         np.testing.assert_allclose(
             model.initial_conditions_,
             model.continuous_initial_conditions_
             * model.discrete_initial_conditions_[model.state_ind_],
-            rtol=1e-12,
+            **FLOAT64_RELATIVE,
         )
     np.testing.assert_array_equal(
         saved.initial_conditions_, pickled.initial_conditions_

@@ -27,6 +27,7 @@ from non_local_detector.transition_operators import (
     UnsupportedTransitionError,
     _planned,
 )
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 
 def _implementers(module, method):
@@ -214,7 +215,7 @@ def test_continuous_transition_contract(cls, layout, layouts):
             structured = planned.structured_block(environments)
         except UnsupportedTransitionError:
             continue
-        np.testing.assert_allclose(_dense(structured), block, rtol=1e-6, atol=1e-12)
+        np.testing.assert_allclose(_dense(structured), block, **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize("cls", CONTINUOUS, ids=lambda cls: cls.__name__)
@@ -247,7 +248,7 @@ def test_discrete_transition_contract(cls):
         )
         assert matrix.shape == expected_shape
         assert np.all(matrix >= 0)
-        np.testing.assert_allclose(matrix.sum(axis=-1), 1.0, atol=1e-10)
+        np.testing.assert_allclose(matrix.sum(axis=-1), 1.0, **FLOAT64_ROUNDING)
         assert (initial.coefficients is None) == transition.is_stationary
         assert (initial.design_matrix is None) == transition.is_stationary
         if transition.is_stationary:

@@ -16,8 +16,19 @@ from non_local_detector.likelihoods import (
     sorted_spikes_kde,
     sorted_spikes_mrf,
 )
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import EXACT, spike_counts_by_edge_comparison
+from tests.conftest import (
+    EXACT,
+    FLOAT32_RELATIVE,
+    FLOAT64_ROUNDING,
+    precision_mode,
+)
+from tests.likelihoods.conftest import spike_counts_by_edge_comparison
+
+# Downstream outputs may be at most this many times further from the oracle
+# than the per-neuron float32 reference (2.5x on Apple-silicon runners), plus
+# an absolute allowance for outputs whose reference error is near zero.
+REFERENCE_ERROR_FACTOR = 3
+REFERENCE_ERROR_ATOL = 1e-6
 
 
 @pytest.fixture
@@ -457,7 +468,7 @@ def test_poisson_accumulation_preserves_rate_and_duration_gradients(
                 derivative(reference, argnums=(0, 1))(rates, durations),
                 strict=True,
             ):
-                np.testing.assert_allclose(result, expected, rtol=1e-10, atol=1e-10)
+                np.testing.assert_allclose(result, expected, **FLOAT64_ROUNDING)
 
 
 def per_neuron_jax_reference(position_time, position, spike_times, **arguments):
@@ -627,7 +638,11 @@ def test_many_neurons_match_native_posterior_and_evidence(nonlocal_model, monkey
             else probability_bound
         )
         error = max_difference(actual, name)
-        assert error <= 3 * bound + 1e-6, (name, error, bound)
+        assert error <= REFERENCE_ERROR_FACTOR * bound + REFERENCE_ERROR_ATOL, (
+            name,
+            error,
+            bound,
+        )
     evidence = [
         np.asarray(result.attrs["marginal_log_likelihoods"])
         for result in (reference, oracle, actual)
@@ -723,5 +738,5 @@ def test_emission_blocks_of_any_size_agree(zero_rate):
                 block_rows=block_rows,
             ),
             expected,
-            rtol=1e-6,
+            **FLOAT32_RELATIVE,
         )

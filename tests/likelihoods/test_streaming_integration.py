@@ -10,19 +10,16 @@ an independent float64 log-space reference. The tiling sweep is in
 import jax.numpy as jnp
 import numpy as np
 
+from tests.conftest import FLOAT32_RELATIVE
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
 )
-from tests.likelihoods.conftest import realistic_log_background
+from tests.likelihoods.conftest import TILED_FLOAT32, realistic_log_background
 
 MEAN_RATE = 2.5
 N_ENCODING_SPIKES = 50
-# Float32 tiles against the float64 reference: measured at most 7e-6 absolute
-# on log intensities of order 10 and 9e-5 on order 1000 (extreme marks). A
-# dropped or double-counted encoding tile moves an entry by O(0.1) or more.
-REFERENCE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-5}
 
 
 def _inputs(
@@ -115,7 +112,7 @@ def test_streaming_keeps_extreme_mark_distances_finite():
     # linear-space product would underflow to zero.
     assert np.any(expected < np.log(np.finfo(np.float32).tiny))
     assert np.all(np.isfinite(actual))
-    np.testing.assert_allclose(actual, expected, **REFERENCE_TOLERANCE)
+    np.testing.assert_allclose(actual, expected, **TILED_FLOAT32)
 
 
 def test_streaming_zero_occupancy_bins_score_the_background():
@@ -131,9 +128,9 @@ def test_streaming_zero_occupancy_bins_score_the_background():
     np.testing.assert_allclose(
         actual[:, zero_occupancy],
         np.broadcast_to(np.asarray(log_background)[:, None], (8, 3)),
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
     expected = _float64_reference(inputs, log_background)
     np.testing.assert_allclose(
-        actual[:, ~zero_occupancy], expected[:, ~zero_occupancy], **REFERENCE_TOLERANCE
+        actual[:, ~zero_occupancy], expected[:, ~zero_occupancy], **TILED_FLOAT32
     )

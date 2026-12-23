@@ -48,10 +48,79 @@ from tests._transition_statistics import (
     expanded_responses,
 )
 from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    approx,
     assert_stochastic_matrix,
     em_stops_at_max_iter,
     precision_mode,
 )
+
+# Float32 expected transition counts (0.09 to 2.1): 1.3e-7 measured.
+EXPECTED_COUNTS_FLOAT32 = {"rtol": 1e-7, "atol": 1e-6}
+# Responses summed over time against the counts (0.75 to 12): 5.5e-7
+# measured.
+RESPONSE_COUNTS_FLOAT32 = {"rtol": 1e-7, "atol": 1e-5}
+# A float64 coefficient covariance against its transpose (entries from 3e-17
+# to 3.7): 7.1e-15 measured.
+COVARIANCE_SYMMETRY_TOLERANCE = {"rtol": 1e-7, "atol": 0.0}
+# Float32 transition responses (up to 0.59): 0.34 of FLOAT32_RELATIVE on the
+# A100.
+TRANSITION_RESPONSE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-7}
+# EM's final objective or marginal log likelihood, from float32 likelihoods,
+# against an independent evaluation (about 1200 nats): 2.4e-5 measured.
+EM_OBJECTIVE_FLOAT32 = {"rtol": 1e-7, "atol": 1e-3}
+
+# A float32 sum over 100,000 rows accumulates rounding past FLOAT32_ROUNDING
+# (measured 3.1e-6 relative on counts of 50,000).
+LONG_SUM_COUNT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
+# Recovery of simulated transitions, limited by the data, not by rounding.
+# One M-step from near-certain likelihoods credits the true source bin.
+LEARNED_TRANSITION_MIN = 0.99
+# A source-blind kernel splits credit evenly; the true non-source stays below.
+SOURCE_BLIND_CREDIT_MAX = 0.5
+# M-step estimate against the empirical frequencies of 5,000 simulated steps.
+M_STEP_RECOVERY_ATOL = 0.015
+# Empirical frequencies of 5,000 sampled steps against the true matrix.
+SAMPLING_ATOL = 0.04
+# Error against the empirical frequencies with the strongest emissions.
+STRONG_EMISSION_ERROR_MAX = 1e-3
+# Error against the true matrix from 5,000 steps.
+LONG_RECORDING_ERROR_MAX = 0.02
+# One EM iteration's covariate-dependent rows, averaged at low and high covariate.
+COVARIATE_RECOVERY_ATOL = 0.16
+# Low/high-covariate transition error of a nonstationary fit from 900 steps.
+NONSTATIONARY_RECOVERY_MAX = 0.10
+# EM stops at most this far above the maximum (float32 likelihoods) ...
+EM_OVERSHOOT_NATS = 1e-4
+# ... and within its slow final approach below it (measured 1.6e-3 and
+# 2.4e-3 nats for the MLE, 8.2e-5 and 4.7e-5 for the MAP estimate).
+MLE_APPROACH_GAP_NATS = 1e-2
+MAP_APPROACH_GAP_NATS = 1e-3
+# EM's fixed point against the directly maximized estimate, and between starts.
+MLE_FIXED_POINT_ATOL = 0.02
+MAP_FIXED_POINT_ATOL = 5e-3
+# The Dirichlet prior moves the MAP estimate from the MLE (measured 0.24).
+PRIOR_SHIFT_MIN = 0.1
+# Multinomial noise of 50 draws per row limits the recovered transitions.
+MULTINOMIAL_RECOVERY_ATOL = 0.02
+# An optimizer's stopping point against a tighter reference minimization.
+OPTIMIZER_GAP_NATS = 1e-3
+# L-BFGS-B and trust-exact, each with its own stopping criterion.
+OPTIMIZER_AGREEMENT_ATOL = 1e-4
+# The covariate optimizer against the closed-form stationary estimate.
+COVARIATE_STATIONARY_ATOL = 1e-6
+# Central differences with step 1e-6: truncation and cancellation error.
+FINITE_DIFFERENCE_RTOL = 1e-6
+FINITE_DIFFERENCE_HESSIAN_ATOL = 1e-8
+# The adaptive prior weight changes the estimate by more than this.
+PRIOR_WEIGHT_EFFECT_MIN = 1e-3
+# Doubling the counts dilutes a fixed-count prior by more than this.
+FIXED_PRIOR_DILUTION_MIN = 1e-2
+# A row with stickiness 1e6 keeps nearly all its mass.
+STICKY_ROW_MIN = 0.99
 
 
 @pytest.fixture
@@ -675,7 +744,7 @@ class TestExpandedDiscreteTransitionCounts:
 
         assert max(block_rows) == 300
         assert sum(block_rows) == n_time - 1
-        np.testing.assert_allclose(blocked, whole, rtol=1e-6)
+        np.testing.assert_allclose(blocked, whole, **FLOAT32_RELATIVE)
 
     @pytest.mark.parametrize("factorized", [True, False])
     def test_stationary_counts_over_many_rows_match_float64(self, factorized):
@@ -699,7 +768,7 @@ class TestExpandedDiscreteTransitionCounts:
         else:
             counts = expanded_counts(*as32[:3], as32[5], state_ind)
 
-        np.testing.assert_allclose(counts, expected, rtol=1e-5)
+        np.testing.assert_allclose(counts, expected, **FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize("factorized", [True, False])
     def test_stationary_counts_do_not_overflow_with_rare_transitions(self, factorized):
@@ -738,7 +807,7 @@ class TestExpandedDiscreteTransitionCounts:
         else:
             counts = expanded_counts(causal, predictive, acausal, transition, state_ind)
         np.testing.assert_allclose(
-            counts, [[0.0, 50_000.0], [50_000.0, 0.0]], rtol=1e-5, atol=1e-3
+            counts, [[0.0, 50_000.0], [50_000.0, 0.0]], **LONG_SUM_COUNT_TOLERANCE
         )
 
     def test_rare_transition_does_not_erase_ordinary_counts(self):
@@ -764,8 +833,8 @@ class TestExpandedDiscreteTransitionCounts:
             state_ind,
         ).sum(axis=0)
         counts = expanded_counts(causal, predictive, acausal, transition, state_ind)
-        assert expected[1, 1] == pytest.approx(0.01, rel=1e-5)
-        np.testing.assert_allclose(counts, expected, rtol=1e-5, atol=1e-7)
+        assert expected[1, 1] == approx(0.01, FLOAT32_RELATIVE)
+        np.testing.assert_allclose(counts, expected, **FLOAT32_RELATIVE)
 
     @pytest.mark.parametrize("bad", [np.nan, np.inf])
     def test_non_finite_statistics_are_rejected(self, bad):
@@ -814,7 +883,7 @@ class TestExpandedDiscreteTransitionCounts:
             state_ind,
         ).sum(axis=0)
 
-        np.testing.assert_allclose(counts, expected, atol=1e-6)
+        np.testing.assert_allclose(counts, expected, **EXPECTED_COUNTS_FLOAT32)
 
     def test_factorized_counts_requires_stationary_discrete_transition(self):
         """The count helper should reject time-varying discrete transitions."""
@@ -910,7 +979,7 @@ class TestExpandedDiscreteTransitionCounts:
             causal, predictive, acausal, transition_matrix, state_ind
         )
 
-        np.testing.assert_allclose(counts, [[0.0, 1.0], [0.0, 0.0]], atol=1e-6)
+        np.testing.assert_allclose(counts, [[0.0, 1.0], [0.0, 0.0]], **FLOAT32_ROUNDING)
 
     def test_tiny_nonzero_predictive_bin_is_not_dropped(self):
         """A tiny but nonzero predictive bin must keep its transition count.
@@ -938,7 +1007,7 @@ class TestExpandedDiscreteTransitionCounts:
         # The eps in the transition cancels the 1/eps ratio, leaving a full
         # unit transition 0 -> 1. An isclose threshold would zero this to 0.
         np.testing.assert_allclose(
-            counts, np.array([[0.0, 1.0], [0.0, 0.0]]), atol=1e-6
+            counts, np.array([[0.0, 1.0], [0.0, 0.0]]), **FLOAT32_RELATIVE
         )
 
     def test_nonstationary_responses_sum_to_stationary_counts(self, posterior_data):
@@ -962,7 +1031,9 @@ class TestExpandedDiscreteTransitionCounts:
             state_ind,
         )
 
-        np.testing.assert_allclose(response.sum(axis=0), counts, atol=1e-5)
+        np.testing.assert_allclose(
+            response.sum(axis=0), counts, **RESPONSE_COUNTS_FLOAT32
+        )
 
     @pytest.mark.parametrize("n_chunks", [1, 3])
     @pytest.mark.parametrize(
@@ -1048,7 +1119,7 @@ class TestExpandedDiscreteTransitionCounts:
 
         assert result.transition_responses.shape == (n_time - 1, n_states, n_states)
         np.testing.assert_allclose(
-            result.transition_responses, expected, rtol=1e-5, atol=1e-7
+            result.transition_responses, expected, **TRANSITION_RESPONSE_FLOAT32
         )
 
 
@@ -1074,13 +1145,13 @@ class TestExpandedTransitionMstepEndToEnd:
         learned_transition = detector.discrete_state_transitions_
 
         assert learned_transition[1, 2] > learned_transition[0, 2]
-        assert learned_transition[1, 2] > 0.99
+        assert learned_transition[1, 2] > LEARNED_TRANSITION_MIN
         # Source 0 must be actively *not* credited for target bin 2, not merely
         # credited less than source 1. This magnitude guard fails for a
         # source-blind kernel that splits transition credit evenly across
         # sources, whereas the inequality above can hold weakly even under
         # partial credit bleed.
-        assert learned_transition[0, 2] < 0.5
+        assert learned_transition[0, 2] < SOURCE_BLIND_CREDIT_MAX
         assert_stochastic_matrix(learned_transition)
 
     @em_stops_at_max_iter
@@ -1098,12 +1169,12 @@ class TestExpandedTransitionMstepEndToEnd:
         np.testing.assert_allclose(
             learned_transition,
             empirical_transition,
-            atol=0.015,
+            atol=M_STEP_RECOVERY_ATOL,
         )
         np.testing.assert_allclose(
             empirical_transition,
             true_discrete_transition,
-            atol=0.04,
+            atol=SAMPLING_ATOL,
         )
 
     @em_stops_at_max_iter
@@ -1136,9 +1207,9 @@ class TestExpandedTransitionMstepEndToEnd:
         long_error = np.max(np.abs(long_learned - long_true))
 
         assert emission_errors[0] > emission_errors[1] > emission_errors[2]
-        assert emission_errors[2] < 0.001
+        assert emission_errors[2] < STRONG_EMISSION_ERROR_MAX
         assert long_error < short_error
-        assert long_error < 0.02
+        assert long_error < LONG_RECORDING_ERROR_MAX
 
     @em_stops_at_max_iter
     def test_exact_discrete_transition_em_is_monotonic(self):
@@ -1178,8 +1249,12 @@ class TestExpandedTransitionMstepEndToEnd:
         assert learned_high[0, 1] > learned_low[0, 1]
         assert learned_high[1, 0] > learned_low[1, 0]
         assert learned_low[1, 1] > learned_high[1, 1]
-        np.testing.assert_allclose(learned_low[:2], true_low[:2], atol=0.16)
-        np.testing.assert_allclose(learned_high[:2], true_high[:2], atol=0.16)
+        np.testing.assert_allclose(
+            learned_low[:2], true_low[:2], atol=COVARIATE_RECOVERY_ATOL
+        )
+        np.testing.assert_allclose(
+            learned_high[:2], true_high[:2], atol=COVARIATE_RECOVERY_ATOL
+        )
         # 1 EM iteration + 1 final E-step after the loop
         assert len(marginal_log_likelihoods) == 2
 
@@ -1213,7 +1288,7 @@ class TestExpandedTransitionMstepEndToEnd:
         )
 
         assert strong_error < weak_error
-        assert strong_error < 0.10
+        assert strong_error < NONSTATIONARY_RECOVERY_MAX
 
     @em_stops_at_max_iter
     def test_nonstationary_strong_emissions_do_not_freeze_rows(self):
@@ -1231,7 +1306,7 @@ class TestExpandedTransitionMstepEndToEnd:
             covariate,
         )
 
-        assert error < 0.10
+        assert error < NONSTATIONARY_RECOVERY_MAX
 
     @pytest.mark.parametrize(
         ("formula", "n_terms"),
@@ -1270,12 +1345,14 @@ class TestExpandedTransitionMstepEndToEnd:
         n_parameters = n_coefficients * n_free
         covariance = detector.discrete_transition_coefficient_covariance_
         assert covariance.shape == (n_states, n_parameters, n_parameters)
-        np.testing.assert_allclose(covariance, covariance.transpose(0, 2, 1))
+        np.testing.assert_allclose(
+            covariance, covariance.transpose(0, 2, 1), **COVARIANCE_SYMMETRY_TOLERANCE
+        )
         assert np.all(np.linalg.eigvalsh(covariance) > 0.0)
         error = _low_high_covariate_transition_error(
             detector.discrete_state_transitions_, true_transition, covariate
         )
-        assert error < 0.10
+        assert error < NONSTATIONARY_RECOVERY_MAX
 
         grid = {"covariate": np.linspace(-1.0, 1.0, 9), "phase": np.zeros(9)}
         transitions, lower, upper = detector.discrete_transition_intervals(grid)
@@ -1378,7 +1455,7 @@ class TestRemlInsideEM:
                 smoothness=smoothness,
                 smoothness_matrix=detector.discrete_transition_smoothness_matrix_,
             )
-            np.testing.assert_allclose(previous[k], expected, rtol=1e-12)
+            np.testing.assert_allclose(previous[k], expected, **FLOAT64_RELATIVE)
 
     @pytest.mark.parametrize(("change", "converges"), [(0.0, True), (1.0, False)])
     def test_convergence_also_needs_the_transitions_to_settle(
@@ -1480,8 +1557,8 @@ class TestTransitionIntervals:
         grid = {"covariate": np.linspace(-1.0, 1.0, 5), "phase": np.zeros(5)}
         transitions, lower, upper = detector.discrete_transition_intervals(grid)
 
-        np.testing.assert_allclose(lower[:, 1], transitions[:, 1], atol=1e-12)
-        np.testing.assert_allclose(upper[:, 1], transitions[:, 1], atol=1e-12)
+        np.testing.assert_allclose(lower[:, 1], transitions[:, 1], **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(upper[:, 1], transitions[:, 1], **FLOAT64_ROUNDING)
         assert np.all(upper[:, 0] - lower[:, 0] > 0.0)
 
 
@@ -1641,16 +1718,20 @@ class TestEMConvergesToMaximumLikelihood:
             np.testing.assert_allclose(
                 results.attrs["marginal_log_likelihoods"][-1],
                 estimate_log_likelihood,
-                atol=1e-3,
+                **EM_OBJECTIVE_FLOAT32,
             )
             # Within EM's slow final approach of the maximum (measured
             # 1.6e-3 and 2.4e-3 nats), never above it.
             gap = noisy_hmm.mle_log_likelihood - estimate_log_likelihood
-            assert -1e-4 < gap < 1e-2
-            np.testing.assert_allclose(estimate, noisy_hmm.mle, atol=0.02)
+            assert -EM_OVERSHOOT_NATS < gap < MLE_APPROACH_GAP_NATS
+            np.testing.assert_allclose(
+                estimate, noisy_hmm.mle, atol=MLE_FIXED_POINT_ATOL
+            )
             estimates.append(estimate)
 
-        np.testing.assert_allclose(estimates[0], estimates[1], atol=0.02)
+        np.testing.assert_allclose(
+            estimates[0], estimates[1], atol=MLE_FIXED_POINT_ATOL
+        )
 
 
 @pytest.mark.slow
@@ -1677,7 +1758,7 @@ class TestEMConvergesToMapEstimate:
         # The prior moves the free rows far from the maximum-likelihood
         # estimate (0.24 measured), so matching the MAP estimate is not
         # matching the MLE.
-        assert np.abs(map_estimate - noisy_hmm.mle)[free_rows].max() > 0.1
+        assert np.abs(map_estimate - noisy_hmm.mle)[free_rows].max() > PRIOR_SHIFT_MIN
 
         estimates = []
         for start in (
@@ -1699,15 +1780,25 @@ class TestEMConvergesToMapEstimate:
             # EM's final objective is the one maximized here (float32
             # likelihoods; 1.9e-6 and 1.3e-5 measured).
             np.testing.assert_allclose(
-                results.attrs["em_objectives"][-1], estimate_objective, atol=1e-3
+                results.attrs["em_objectives"][-1],
+                estimate_objective,
+                **EM_OBJECTIVE_FLOAT32,
             )
             # Within EM's slow final approach (8.2e-5 and 4.7e-5 measured).
-            assert -1e-4 < map_objective - estimate_objective < 1e-3
+            assert (
+                -EM_OVERSHOOT_NATS
+                < map_objective - estimate_objective
+                < MAP_APPROACH_GAP_NATS
+            )
             # 6.6e-4 and 5.0e-4 measured.
-            np.testing.assert_allclose(estimate, map_estimate, atol=5e-3)
+            np.testing.assert_allclose(
+                estimate, map_estimate, atol=MAP_FIXED_POINT_ATOL
+            )
             estimates.append(estimate)
 
-        np.testing.assert_allclose(estimates[0], estimates[1], atol=5e-3)
+        np.testing.assert_allclose(
+            estimates[0], estimates[1], atol=MAP_FIXED_POINT_ATOL
+        )
 
 
 class TestEstimateNonStationaryStateTransition:
@@ -1810,7 +1901,7 @@ class TestEstimateNonStationaryStateTransition:
         np.testing.assert_allclose(
             estimated_transition[:-1],
             true_transition[:-1],
-            atol=0.02,
+            atol=MULTINOMIAL_RECOVERY_ATOL,
         )
         assert estimated_transition[-2, 0, 0] > estimated_transition[0, 0, 0]
         assert estimated_transition[-2, 1, 1] > estimated_transition[0, 1, 1]
@@ -1963,8 +2054,8 @@ class TestEstimateNonStationaryStateTransition:
                 options={"xatol": 1e-10, "fatol": 1e-10, "maxiter": 20_000},
             )
             assert after <= before, row
-            assert after - best.fun < 1e-3, (row, after - best.fun)
-        np.testing.assert_allclose(transition.sum(axis=-1), 1.0, atol=1e-12)
+            assert after - best.fun < OPTIMIZER_GAP_NATS, (row, after - best.fun)
+        np.testing.assert_allclose(transition.sum(axis=-1), 1.0, **FLOAT64_ROUNDING)
 
     @pytest.mark.parametrize("method", ["trust-exact", "L-BFGS-B"])
     def test_single_state_has_nothing_to_fit(self, method):
@@ -2007,7 +2098,9 @@ class TestEstimateNonStationaryStateTransition:
             )[0]
             for method in ("L-BFGS-B", "trust-exact")
         ]
-        np.testing.assert_allclose(estimates[1], estimates[0], atol=1e-4)
+        np.testing.assert_allclose(
+            estimates[1], estimates[0], atol=OPTIMIZER_AGREEMENT_ATOL
+        )
 
     def test_uses_improved_coefficients_when_optimizer_reports_failure(self):
         """A non-converged optimizer result should be used if it improves loss."""
@@ -2040,11 +2133,15 @@ class TestEstimateNonStationaryStateTransition:
                 )
             )
 
-        np.testing.assert_allclose(coefficients[:, 0, :], improved_row[np.newaxis])
+        np.testing.assert_allclose(
+            coefficients[:, 0, :], improved_row[np.newaxis], **FLOAT64_ROUNDING
+        )
         expected_row = np.exp(
             jax_centered_log_softmax_forward(improved_row[np.newaxis])
         )[0]
-        np.testing.assert_allclose(transition_matrix[0, 0], expected_row, atol=1e-6)
+        np.testing.assert_allclose(
+            transition_matrix[0, 0], expected_row, **FLOAT32_RELATIVE
+        )
 
 
 def _sampled_transition_responses(
@@ -2099,9 +2196,13 @@ class TestNonStationaryPriorAndConvergence:
         )
 
         np.testing.assert_allclose(
-            covariate_transition[0], stationary_transition, atol=1e-6
+            covariate_transition[0],
+            stationary_transition,
+            atol=COVARIATE_STATIONARY_ATOL,
         )
-        np.testing.assert_allclose(covariate_transition[-1], covariate_transition[0])
+        np.testing.assert_allclose(
+            covariate_transition[-1], covariate_transition[0], **FLOAT64_ROUNDING
+        )
 
     def test_gradient_and_hessian_match_finite_differences(self):
         rng = np.random.default_rng(3)
@@ -2132,13 +2233,15 @@ class TestNonStationaryPriorAndConvergence:
         )
 
         np.testing.assert_allclose(
-            dirichlet_gradient(coefficients, *args), numerical_gradient, rtol=1e-6
+            dirichlet_gradient(coefficients, *args),
+            numerical_gradient,
+            rtol=FINITE_DIFFERENCE_RTOL,
         )
         np.testing.assert_allclose(
             dirichlet_hessian(coefficients, *args),
             numerical_hessian,
-            rtol=1e-6,
-            atol=1e-8,
+            rtol=FINITE_DIFFERENCE_RTOL,
+            atol=FINITE_DIFFERENCE_HESSIAN_ATOL,
         )
 
     def test_m_step_functions_default_to_the_detectors_ridge(self):
@@ -2256,7 +2359,7 @@ class TestNonStationaryPriorAndConvergence:
                 reference.fun, negative_log_posterior(coefficients[:, row].ravel(), row)
             )
             # Summed over ~200,000 transitions: within 1e-3 nats of optimal.
-            assert gap < 1e-3, f"row {row} stopped {gap:.3g} nats short"
+            assert gap < OPTIMIZER_GAP_NATS, f"row {row} stopped {gap:.3g} nats short"
 
 
 def _float64_joint_sum(post):
@@ -2317,7 +2420,7 @@ class TestEstimateStationaryStateTransition:
         np.testing.assert_allclose(
             trans_matrix,
             _closed_form_stationary_map(joint_sum, 1.0, 0.0),
-            rtol=1e-12,
+            **FLOAT64_RELATIVE,
         )
 
     def test_concentration_keeps_unobserved_transitions_nonzero(self, posterior_data):
@@ -2337,7 +2440,7 @@ class TestEstimateStationaryStateTransition:
         np.testing.assert_allclose(
             trans_matrix,
             _closed_form_stationary_map(joint_sum, 2.0, 0.0),
-            rtol=1e-12,
+            **FLOAT64_RELATIVE,
         )
 
     def test_respects_diagonal_prior(self, posterior_data):
@@ -2360,7 +2463,7 @@ class TestEstimateStationaryStateTransition:
         np.testing.assert_allclose(
             trans_matrix,
             _closed_form_stationary_map(joint_sum, 1.0, 2.0),
-            rtol=1e-12,
+            **FLOAT64_RELATIVE,
         )
         assert np.all(np.diag(trans_matrix) > np.diag(no_prior))
 
@@ -2437,9 +2540,9 @@ class TestPriorWeightScaling:
         np.testing.assert_allclose(
             pw_result,
             _closed_form_stationary_map(joint_sum, 1.0, 2.0, prior_weight=0.1),
-            rtol=1e-12,
+            **FLOAT64_RELATIVE,
         )
-        assert np.max(np.abs(pw_result - legacy_result)) > 1e-3
+        assert np.max(np.abs(pw_result - legacy_result)) > PRIOR_WEIGHT_EFFECT_MIN
         assert np.all(np.diag(pw_result) > np.diag(no_prior))
 
     def test_prior_weight_invariant_to_T(self, posterior_data):
@@ -2458,12 +2561,12 @@ class TestPriorWeightScaling:
             )
 
         np.testing.assert_allclose(
-            estimate(joint_sum_T, 0.1), estimate(joint_sum_2T, 0.1), atol=1e-12
+            estimate(joint_sum_T, 0.1), estimate(joint_sum_2T, 0.1), **FLOAT64_ROUNDING
         )
         legacy_change = np.max(
             np.abs(estimate(joint_sum_T, 0.0) - estimate(joint_sum_2T, 0.0))
         )
-        assert legacy_change > 1e-2
+        assert legacy_change > FIXED_PRIOR_DILUTION_MIN
 
     def test_prior_weight_produces_valid_stochastic_matrix(self, posterior_data):
         """Result should always be a valid stochastic matrix."""
@@ -2534,7 +2637,7 @@ class TestPriorWeightScaling:
             prior_weight=np.full(n_states, 0.1),
         )
 
-        np.testing.assert_allclose(scalar_result, array_result, atol=1e-12)
+        np.testing.assert_allclose(scalar_result, array_result, **FLOAT64_ROUNDING)
 
     def test_per_state_prior_weight_mixes_legacy_and_adaptive_rows(
         self, posterior_data
@@ -2562,12 +2665,12 @@ class TestPriorWeightScaling:
         )
 
         assert_stochastic_matrix(mixed)
-        assert mixed[0, 0] > 0.99
-        np.testing.assert_allclose(mixed[0], legacy[0], atol=1e-12)
+        assert mixed[0, 0] > STICKY_ROW_MIN
+        np.testing.assert_allclose(mixed[0], legacy[0], **FLOAT64_ROUNDING)
         np.testing.assert_allclose(
             mixed,
             _closed_form_stationary_map(joint_sum, 1.0, sticky, prior_weight),
-            rtol=1e-12,
+            **FLOAT64_RELATIVE,
         )
         assert np.all(np.max(np.abs(mixed[1:] - legacy[1:]), axis=1) > 1e-3)
 
@@ -2745,7 +2848,7 @@ class TestTransitionLogPrior:
 
         pseudo_counts = 0.5 + np.diag(stickiness)
         expected = np.sum((pseudo_counts * np.log(transition))[free_rows])
-        np.testing.assert_allclose(log_prior, expected, rtol=1e-12)
+        np.testing.assert_allclose(log_prior, expected, **FLOAT64_RELATIVE)
 
     @pytest.mark.parametrize("prior_weight", [0.0, 0.5])
     def test_stationary_m_step_maximizes_counts_plus_log_prior(self, prior_weight):
@@ -2818,7 +2921,7 @@ class TestTransitionLogPrior:
         )
         # Both in float64, as the M-step evaluates its loss.
         np.testing.assert_allclose(
-            expected_log_likelihood + log_prior, -summed_loss, rtol=1e-12
+            expected_log_likelihood + log_prior, -summed_loss, **FLOAT64_RELATIVE
         )
 
     def test_non_stationary_without_transitions_is_zero(self):
@@ -2880,7 +2983,7 @@ class TestTransitionLogPrior:
         scale = abs(reference(coefficients))
         change = log_prior(nearby) - log_prior(coefficients)
         reference_change = reference(nearby) - reference(coefficients)
-        assert abs(change - reference_change) < 1e-10 * scale
+        assert abs(change - reference_change) < FLOAT64_ROUNDING["rtol"] * scale
 
     def test_zero_probability_entries(self):
         """A zero entry with no pseudo-count contributes nothing; a zero entry
@@ -2893,7 +2996,7 @@ class TestTransitionLogPrior:
         sticky_second = _transition_log_prior(
             counts, transition, None, None, 1.0, np.array([0.0, 3.0]), 0.0
         )
-        np.testing.assert_allclose(sticky_second, 3.0 * np.log(0.5))
+        np.testing.assert_allclose(sticky_second, 3.0 * np.log(0.5), **FLOAT64_ROUNDING)
         uniform_prior = _transition_log_prior(
             counts, transition, None, None, 2.0, 0.0, 0.0
         )
@@ -2944,7 +3047,7 @@ def test_factorized_counts_keep_a_declared_state_without_bins():
     assert counts.shape == (3, 3)
     np.testing.assert_array_equal(counts[2], 0.0)
     np.testing.assert_array_equal(counts[:, 2], 0.0)
-    np.testing.assert_allclose(counts[:2, :2], expected, rtol=1e-6)
+    np.testing.assert_allclose(counts[:2, :2], expected, **FLOAT32_RELATIVE)
 
 
 if __name__ == "__main__":

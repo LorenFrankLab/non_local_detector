@@ -19,6 +19,18 @@ from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_
 # 6.0-22.0 s at 1500 Hz: covers the replay events at 6.5 and 19.5 s.
 DECODE_WINDOW = slice(9_000, 33_000)
 
+# Simulation premise: the animal is mostly where it is tracked, so Local dominates.
+LOCAL_OCCUPANCY_MIN = 0.7
+# A 0.01 cm Local kernel approximates its sigma -> 0 limit (one Local bin, or
+# a delta kernel): mean state occupancies agree to about 1%.
+NARROW_KERNEL_LIMIT_TOL = {"rtol": 1e-2, "atol": 1e-3}
+# Float32 posterior and state-probability row sums against 1: up to 0.48 of
+# FLOAT32_ROUNDING on CPU JAX 0.9.0.
+ROW_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+# Near-uniform spreading of a 1000 cm Local kernel: mean coefficient of
+# variation of the Local posterior across bins.
+UNIFORM_LOCAL_CV_MAX = 0.5
+
 
 @pytest.fixture(scope="module")
 def simulated_data():
@@ -95,15 +107,13 @@ def assert_valid_posterior(results, label):
     np.testing.assert_allclose(
         posterior.sum(axis=1),
         1.0,
-        rtol=1e-5,
-        atol=1e-6,
+        **ROW_SUM_TOLERANCE,
         err_msg=f"{label}: posterior sums != 1",
     )
     np.testing.assert_allclose(
         state_probs.sum(axis=1),
         1.0,
-        rtol=1e-5,
-        atol=1e-6,
+        **ROW_SUM_TOLERANCE,
         err_msg=f"{label}: state prob sums != 1",
     )
     marginal_log_likelihoods = results.attrs.get("marginal_log_likelihoods")
@@ -215,12 +225,13 @@ def test_sharp_sigma_matches_legacy(fit_predict):
     legacy_mean = legacy_results.acausal_state_probabilities.values.mean(axis=0)
     sharp_mean = sharp_results.acausal_state_probabilities.values.mean(axis=0)
     # The animal is mostly where it is tracked, so Local dominates.
-    assert legacy_mean[0] > 0.7, f"Legacy mean Local probability = {legacy_mean[0]}"
+    assert legacy_mean[0] > LOCAL_OCCUPANCY_MIN, (
+        f"Legacy mean Local probability = {legacy_mean[0]}"
+    )
     np.testing.assert_allclose(
         sharp_mean,
         legacy_mean,
-        rtol=1e-2,
-        atol=1e-3,
+        **NARROW_KERNEL_LIMIT_TOL,
         err_msg=(
             "Sharp-sigma multi-bin local should match legacy state "
             f"occupancies. Legacy={legacy_mean}, Sharp={sharp_mean}"
@@ -261,7 +272,7 @@ def test_large_sigma_spreads_local_posterior(fit_predict):
     # The coefficient of variation across bins should be small when the
     # kernel is uniform (no spatial preference).
     cv = conditional.std(axis=1) / (conditional.mean(axis=1) + 1e-12)
-    assert cv.mean() < 0.5, (
+    assert cv.mean() < UNIFORM_LOCAL_CV_MAX, (
         f"Large-sigma local posterior should be near-uniform across bins "
         f"(mean CV={cv.mean():.3f})"
     )
@@ -295,8 +306,7 @@ def test_delta_kernel_matches_narrow_gaussian(fit_predict):
     np.testing.assert_allclose(
         delta_mean,
         narrow_mean,
-        rtol=1e-2,
-        atol=1e-3,
+        **NARROW_KERNEL_LIMIT_TOL,
         err_msg=(
             f"σ=0 delta kernel should match σ=0.01 Gaussian. "
             f"delta={delta_mean}, narrow={narrow_mean}"

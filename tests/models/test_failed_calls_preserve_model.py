@@ -26,7 +26,7 @@ from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
 )
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
 from tests.models._helpers import (
     CLUSTERLESS_SIM_RATE,
     SORTED_SIM_RATE,
@@ -304,4 +304,4 @@ def test_successful_calls_store_and_replace_outputs(family_data, fitted):
     assert np.all(np.isfinite(detector.log_likelihood_))
     posterior = _posterior(detector, family_data)
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5)
+    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)

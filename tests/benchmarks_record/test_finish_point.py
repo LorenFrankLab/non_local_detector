@@ -11,6 +11,8 @@ import numpy as np
 import pytest
 from record import finish_point, rules
 
+from tests.conftest import FLOAT64_ROUNDING, approx
+
 from .helpers import make_reps, make_steps
 
 OLD, NEW = "a" * 40, "c" * 40
@@ -82,7 +84,9 @@ def test_a_point_is_written_reported_and_committed(
     moved = [r for r in rows if r["kind"] == "movement"]
     assert sorted(r["case"] for r in moved) == sorted(CASES)
     assert all(r["against_commit"] == OLD for r in moved)
-    assert all(r["state_probability_max_abs"] == pytest.approx(0.1) for r in moved)
+    assert all(
+        r["state_probability_max_abs"] == approx(0.1, FLOAT64_ROUNDING) for r in moved
+    )
     assert (record / "LATEST.md").exists()
     reports = sorted((record / "reports").glob("*_ccccccc.md"))
     assert len(reports) == 1

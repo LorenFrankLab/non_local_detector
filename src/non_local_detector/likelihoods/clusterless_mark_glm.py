@@ -13,10 +13,11 @@ each ``lambda_ek(x)`` is a Poisson GLM rate map. The fit has two stages:
     ``n_mark_components`` is an upper bound, not the number used.
 2.  **Space.** Each spike is split between the components by its mark
     responsibilities, and each component's rate map is fit to those soft counts
-    with occupancy as exposure. The maps use the sorted-spikes GLM's basis
-    (cubic splines along the branches of a track graph, or a tensor spline over
-    the environment), position-cell sums and log-rate prior (see
-    ``fit_sorted_spikes_glm_encoding_model``).
+    with occupancy as exposure. The maps use the sorted-spikes GLM's splines
+    (along the branches of a track graph, or over position in 1-D), or in 2-D
+    open fields, by default, the environment's smoothest eigenmodes
+    (``rate_map_basis``). The position-cell sums and log-rate prior are also
+    that GLM's (see ``fit_sorted_spikes_glm_encoding_model``).
 
 Every rate the model reports is the fitted map clamped at the component's rate
 cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate over the
@@ -152,6 +153,12 @@ __all__ = [
 # marks do not use keeps about one spike of prior mass but almost no
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
+
+# The covariance prior is regularized when its smallest variance in any
+# direction is below this fraction of ``reg_covar``. ``reg_covar`` is added to
+# each component's empirical covariance, so marks that vary less than a
+# thousandth of it in some direction carry no information there.
+_SINGULAR_PRIOR_FRACTION = 1e-3
 
 # The default cap on the spikes of a mark-mixture fit, and the spike count
 # that smaller fits are padded to on an accelerator (``fit_mark_mixture``).
@@ -577,7 +584,7 @@ def _fit_variational_mixture(
     weight_concentration_prior : jax.Array, shape ()
         Dirichlet-process concentration.
     reg_covar : jax.Array, shape ()
-        Added to each component covariance diagonal.
+        Added to the diagonal of each component's empirical covariance.
     tol : jax.Array, shape ()
         Convergence tolerance on the lower bound (a sum over spikes).
     n_fitted : jax.Array of int, shape ()
@@ -667,7 +674,9 @@ def _map_in_threads(
     """``list(map(function, *iterables))`` evaluated on a thread pool.
 
     For independent per-electrode NumPy work, which mostly runs outside the
-    GIL, so the electrodes overlap. Results keep the input order.
+    GIL, so the electrodes overlap. Results keep the input order. Each task
+    runs under the caller's ``jax.default_device``, which is thread-local,
+    so its JAX work goes where the caller's does.
 
     BLAS runs single-threaded meanwhile (restored afterwards), for two
     reasons. Concurrent calls share OpenBLAS's threads, and its float64
@@ -701,13 +710,36 @@ def _map_in_threads(
     )
 
     _get_threadpool_controller()
+    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
+
+    def call(args: tuple[Any, ...]) -> Any:
+        # None, JAX's default, leaves the device to the default backend.
+        with jax.default_device(device):
+            return function(*args)
+
     with (
         threadpool_limits(limits=1, user_api="blas"),
         ThreadPoolExecutor(
             max_workers=max(1, min(len(items), n_cpus, max_workers or n_cpus))
         ) as pool,
     ):
-        return list(pool.map(lambda args: function(*args), items))
+        return list(pool.map(call, items))
+
+
+def _default_device_is_accelerator() -> bool:
+    """Whether ``jnp.asarray`` places new arrays on an accelerator.
+
+    It follows ``jax.default_device``, so on a GPU host a fit inside
+    ``jax.default_device(cpu)`` takes the CPU paths: the probe mixture's
+    routes, and the mark fits' turns on the accelerator
+    (``_accelerator_turn``) and padding. It reads the configuration rather
+    than placing an array: the initial fits ask from worker threads before
+    they take their turn on the accelerator.
+    """
+    device = jax.config.jax_default_device  # type: ignore[attr-defined]  # config option registered dynamically by JAX
+    if device is None:
+        return jax.default_backend() != "cpu"
+    return (device if isinstance(device, str) else device.platform) != "cpu"
 
 
 _ACCELERATOR_LOCK = threading.Lock()
@@ -719,9 +751,10 @@ def _accelerator_turn() -> AbstractContextManager[Any]:
     On a GPU, XLA records an executable's first runs as a CUDA graph by
     capturing a stream, and device work issued from another thread meanwhile
     invalidates the capture (``CUDA_ERROR_STREAM_CAPTURE_INVALIDATED``), so
-    tasks take turns on an accelerator. On the CPU they run concurrently.
+    tasks take turns on an accelerator (``_default_device_is_accelerator``).
+    On the CPU they run concurrently.
     """
-    if jax.default_backend() == "cpu":
+    if not _default_device_is_accelerator():
         return nullcontext()
     return _ACCELERATOR_LOCK
 
@@ -731,7 +764,7 @@ def _compiled_size(own: int, shared: int | None) -> int:
 
     The sizes may be NumPy integers, and a compiled fit is cached per type.
     """
-    if shared is None or jax.default_backend() == "cpu":
+    if shared is None or not _default_device_is_accelerator():
         return int(own)
     return int(max(own, shared))
 
@@ -765,8 +798,12 @@ def fit_mark_mixture(
         Dirichlet-process concentration; smaller values favor fewer
         components. By default None (scikit-learn's ``1 / n_components``).
     reg_covar : float, optional
-        Added to each covariance diagonal, in squared mark units, by default
-        ``DEFAULT_GMM_REG_COVAR``.
+        Added to the diagonal of each component's empirical covariance, in
+        squared mark units, by default ``DEFAULT_GMM_REG_COVAR``. The fitted
+        covariance averages that with the covariance prior, so the variance of
+        a component with few spikes can be smaller. Also added to the covariance
+        prior (the marks' covariance) when that is singular, as with constant
+        or linearly dependent channels.
     max_spikes : int, optional
         At most this many positive-weight spikes, drawn at random with
         ``random_state``, are used for the fit, by default 20,000.
@@ -886,12 +923,21 @@ def fit_mark_mixture(
         ) + reg_covar * np.eye(n_features)
     else:
         covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
+        if (
+            np.linalg.eigvalsh(covariance_prior)[0]
+            < _SINGULAR_PRIOR_FRACTION * reg_covar
+        ):
+            # Constant or linearly dependent channels: along them a component
+            # left with little weight shrinks to the prior's zero variance,
+            # so its density there grows without bound and it takes the other
+            # components' spikes, or its factorization fails.
+            covariance_prior += reg_covar * np.eye(n_features)
     # Zero-weight padding rows let fits share a compiled fit. An accelerator
     # pads to one size: compiling costs far more there than the rows, and the
     # fits take turns. On the CPU the rows cost more than the compiles saved.
     n_rows = (
         n_spikes
-        if jax.default_backend() == "cpu"
+        if not _default_device_is_accelerator()
         else max(n_spikes, min(max_spikes, DEFAULT_MARK_FIT_MAX_SPIKES))
     )
     # The cap may be a NumPy integer.
@@ -1042,8 +1088,9 @@ def fit_clusterless_mark_glm_encoding_model(
         Dirichlet-process concentration of the mark mixture; smaller values
         favor fewer components. By default None (``1 / n_mark_components``).
     mark_reg_covar : float, optional
-        Added to each mark covariance diagonal, in squared mark units, by
-        default ``DEFAULT_GMM_REG_COVAR`` (1.0).
+        Added to the diagonal of each mark component's empirical covariance, in
+        squared mark units, by default ``DEFAULT_GMM_REG_COVAR`` (1.0). See
+        ``reg_covar`` of :func:`fit_mark_mixture`.
     mark_fit_max_spikes : int, optional
         At most this many spikes per electrode, drawn at random, fit the mark
         mixture, by default 20,000. Every spike contributes to the rate maps.
@@ -1127,7 +1174,7 @@ def fit_clusterless_mark_glm_encoding_model(
         ``environment_grid``, and:
 
         emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-            The rate maps' spline basis.
+            The rate maps' basis.
         mark_mixtures : list of MarkMixture or None
             Per electrode; None for a zero-rate electrode (no positive-weight
             encoding spikes).
@@ -1144,9 +1191,9 @@ def fit_clusterless_mark_glm_encoding_model(
             sample weight. Every rate the model reports is clamped at it, so a
             map does not extrapolate above the range its data reached where
             the animal never went.
-        summed_ground_process_intensity : jax.Array, shape (n_interior_bins,)
+        summed_ground_process_intensity : np.ndarray, shape (n_interior_bins,)
             Sum of every component's (clamped) rate, in Hz.
-        mean_rates : jax.Array, shape (n_electrodes,)
+        mean_rates : np.ndarray, shape (n_electrodes,)
             Weighted mean firing rate per electrode, in Hz.
         mark_dimensions : list of int
         spike_block_size, disable_progress_bar
@@ -1156,6 +1203,9 @@ def fit_clusterless_mark_glm_encoding_model(
             Weighted encoding occupancy time in seconds.
     """
     spike_block_size = validate_positive_int("spike_block_size", spike_block_size)
+    if not (np.isfinite(mark_reg_covar) and mark_reg_covar > 0.0):
+        msg = "mark_reg_covar must be finite and positive"
+        raise ValidationError(msg, expected="> 0", got=repr(mark_reg_covar))
     position_time = as_array(position_time)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
@@ -2060,7 +2110,7 @@ def predict_clusterless_mark_glm_log_likelihood(
     environment : Environment
         The environment the model was fit on.
     emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-        The rate maps' spline basis, from the fit.
+        The rate maps' basis, from the fit.
     mark_mixtures : list of MarkMixture or None
         Per electrode, from the fit; None for a zero-rate electrode.
     rate_coefficients : list of np.ndarray or None

@@ -18,7 +18,23 @@ from non_local_detector.analysis.posterior import (
     maximum_a_posteriori_estimate,
     sample_posterior,
 )
-from tests.conftest import spread_over_sample_bins
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    spread_over_sample_bins,
+)
+
+# Model-level tolerances (not rounding).
+# Sampling: 0.05 is about 9 standard errors of a 10000-sample mean.
+SAMPLE_MEAN_ATOL = 0.05
+# Monte Carlo checks allow this many standard errors.
+MONTE_CARLO_SIGMAS = 3
+# The fixture is Local-dominated, and the patched posterior's MAP follows the
+# animal: rarely on the last grid bin, with a small median error.
+LOCAL_STATE_PROBABILITY_MIN = 0.5
+FALSE_PEAK_FRACTION_MAX = 0.05
+POSITION_ERROR_CM = 15.0
 
 MIGRATION_PATCHES = Path(__file__).resolve().parents[1] / "docs" / "spyglass_migration"
 # A line a patch adds that builds the posterior its distance code reads.
@@ -142,8 +158,10 @@ class TestSamplePosterior:
             posterior, np.array([0.0, 1.0, 10.0]), n_samples=1000
         )
 
-        np.testing.assert_allclose((samples < 1.0).mean(axis=1), [0.5, 0.8])
-        np.testing.assert_allclose(samples.mean(axis=1), [3.0, 1.5])
+        np.testing.assert_allclose(
+            (samples < 1.0).mean(axis=1), [0.5, 0.8], **FLOAT64_ROUNDING
+        )
+        np.testing.assert_allclose(samples.mean(axis=1), [3.0, 1.5], **FLOAT64_ROUNDING)
 
     def test_delta_function_samples_in_correct_bin(self):
         """All samples from a delta posterior should be in the peak bin."""
@@ -193,7 +211,7 @@ class TestSamplePosterior:
 
         # Variance = 0.2 (between bins) + 1/12 (uniform within a bin), so the
         # SEM for n=10000 is about 0.0053 and 0.05 is about 9 SEM.
-        assert abs(sample_mean - expected_mean) < 0.05
+        assert abs(sample_mean - expected_mean) < SAMPLE_MEAN_ATOL
 
     def test_rng_seed_reproduces_samples(self):
         """The same seed or an equally seeded Generator gives the same samples."""
@@ -229,8 +247,8 @@ class TestSamplePosterior:
         assert np.all(np.isfinite(samples))
         assert not np.any((samples >= 1.0) & (samples < 2.0))
         standard_error = np.sqrt(0.2 * 0.8 / n_samples)
-        assert abs(np.mean(samples < 1.0) - 0.2) < 3 * standard_error
-        assert abs(np.mean(samples >= 2.0) - 0.8) < 3 * standard_error
+        assert abs(np.mean(samples < 1.0) - 0.2) < MONTE_CARLO_SIGMAS * standard_error
+        assert abs(np.mean(samples >= 2.0) - 0.8) < MONTE_CARLO_SIGMAS * standard_error
 
     def test_row_without_mass_gives_nan_samples_for_that_row_only(self):
         bin_edges = np.arange(0.0, 4.0)
@@ -430,14 +448,14 @@ class TestGetPositionPosterior:
 
         total = get_position_posterior(raw).sum("position").item()
 
-        np.testing.assert_allclose(total, 1 - local_mass)
+        np.testing.assert_allclose(total, 1 - local_mass, **FLOAT64_ROUNDING)
 
     def test_results_saved_before_bins_named_their_environment_are_summed(self):
         raw = self._two_environments().drop_vars("environment")
 
         result = get_position_posterior(raw)
 
-        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.5]])
+        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.5]], **FLOAT64_ROUNDING)
 
     def test_layout_without_position_is_refused(self):
         posterior = xr.DataArray(np.ones((2, 3)), dims=["time", "states"])
@@ -478,7 +496,7 @@ class TestGetPositionPosterior:
 
         result = get_position_posterior(spatial)
 
-        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.0]])
+        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.0]], **FLOAT64_RELATIVE)
 
     def test_a_position_less_state_does_not_count_as_an_environment(self):
         spatial = self._two_environments().isel(state_bins=[0, 1, 2, 3])
@@ -488,7 +506,7 @@ class TestGetPositionPosterior:
 
         result = get_position_posterior(raw)
 
-        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.0]])
+        np.testing.assert_allclose(result.values, [[0.3, 0.1, 0.0]], **FLOAT64_RELATIVE)
 
     def test_each_state_keeps_its_environment_on_the_grids(self):
         spatial = get_spatial_posterior(self._two_environments())
@@ -696,7 +714,10 @@ def test_spyglass_patch_posterior_map_follows_the_animal(
     Each line the patch adds is evaluated as Spyglass runs it.
     """
     results, animal_position = local_dominated_2d_results
-    assert results.acausal_state_probabilities.sel(states="Local").mean() > 0.5
+    assert (
+        results.acausal_state_probabilities.sel(states="Local").mean()
+        > LOCAL_STATE_PROBABILITY_MIN
+    )
     index = results.indexes["state_bins"]
     last_bin = [
         np.nanmax(index.get_level_values(name)) for name in ("x_position", "y_position")
@@ -710,7 +731,12 @@ def test_spyglass_patch_posterior_map_follows_the_animal(
         posterior = eval(expression, {"analysis": analysis, "results": results})
         map_position = maximum_a_posteriori_estimate(posterior)
 
-        on_last_bin = np.all(np.isclose(map_position, last_bin), axis=1).mean()
+        on_last_bin = np.all(
+            np.isclose(map_position, last_bin, **FLOAT32_ROUNDING), axis=1
+        ).mean()
         error = np.linalg.norm(map_position - animal_position, axis=1)
-        assert on_last_bin < 0.05, (expression, on_last_bin)
-        assert np.nanmedian(error) < 15.0, (expression, np.nanmedian(error))
+        assert on_last_bin < FALSE_PEAK_FRACTION_MAX, (expression, on_last_bin)
+        assert np.nanmedian(error) < POSITION_ERROR_CM, (
+            expression,
+            np.nanmedian(error),
+        )

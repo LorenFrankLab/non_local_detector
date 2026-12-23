@@ -2,6 +2,12 @@ import numpy as np
 import pytest
 from record import scores
 
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_ROUNDING,
+    approx,
+)
+
 NAN = np.nan
 # Local and No-Spike have one bin without a position; each non-local state has
 # four bins at 0, 10, 20 and 30 cm, the last off the track (NaN posterior).
@@ -50,7 +56,7 @@ def test_position_error_on_a_hand_built_posterior(hand_built):
 
     error = scores.position_error(summed, positions, animal, speed, 4.0)
     # Errors 2, 0 and 4 cm in the three scored bins.
-    assert error.median_cm == pytest.approx(2.0)
+    assert error.median_cm == approx(2.0, FLOAT64_ROUNDING)
     np.testing.assert_array_equal(error.scored, [True, True, True, False, False, False])
     # Only the running bin with no non-local probability.
     assert error.n_excluded == 1
@@ -65,7 +71,7 @@ def test_position_error_is_euclidean_in_two_dimensions():
         posterior, bin_states, bin_positions, ("Continuous",)
     )
     error = scores.position_error(summed, positions, np.zeros((1, 2)), [5.0], 4.0)
-    assert error.median_cm == pytest.approx(5.0)
+    assert error.median_cm == approx(5.0, FLOAT64_ROUNDING)
 
 
 def test_position_error_is_nan_without_scored_bins(hand_built):
@@ -108,7 +114,7 @@ def test_probability_share_over_the_scored_bins():
         scores.NON_LOCAL_STATES,
         np.array([True, True, False]),
     )
-    assert share == pytest.approx((0.4 + 0.1) / 2)
+    assert share == approx((0.4 + 0.1) / 2, FLOAT64_ROUNDING)
 
 
 def test_probability_share_is_nan_without_scored_bins():
@@ -120,8 +126,8 @@ def test_probability_share_is_nan_without_scored_bins():
 
 
 def test_log_likelihood_per_second():
-    assert scores.log_likelihood_per_second(-500.0, 1000, 0.002) == pytest.approx(
-        -250.0
+    assert scores.log_likelihood_per_second(-500.0, 1000, 0.002) == approx(
+        -250.0, FLOAT64_ROUNDING
     )
 
 
@@ -137,7 +143,7 @@ def test_invariants_pass_on_clean_outputs(clean):
     checks, ok = scores.invariants(*clean)
     assert ok
     assert checks == {
-        "rows_sum_to_one_max_deviation": pytest.approx(0.0),
+        "rows_sum_to_one_max_deviation": approx(0.0, FLOAT64_ROUNDING),
         "state_probabilities_in_range": True,
         "nan_outside_off_track": 0,
         "inf_count": 0,
@@ -185,7 +191,9 @@ def test_each_invariant_catches_a_planted_violation(clean, plant, check, expecte
     plant(state_probabilities, posterior)
     checks, ok = scores.invariants(state_probabilities, posterior, is_interior)
     assert not ok
-    assert checks[check] == pytest.approx(expected)
+    # The planted values are float32, so the row-sum deviation carries float32
+    # rounding (0.6 + 0.5 - 1 is 0.1 + 2.4e-8).
+    assert checks[check] == approx(expected, FLOAT32_RELATIVE)
 
 
 def test_sampled_rows_keep_every_row_of_a_small_posterior():
@@ -227,7 +235,7 @@ def test_pooled_position_error_is_the_median_of_the_pooled_bins():
     assert (first.median_cm, second.median_cm) == (2.0, 10.0)
     pooled = scores.pooled_position_error([first, second])
     # Pooled bins 1, 2, 3, 10: median 2.5; the mean of medians would be 6.
-    assert pooled.median_cm == pytest.approx(2.5)
+    assert pooled.median_cm == approx(2.5, FLOAT64_ROUNDING)
     assert pooled.n_excluded == first.n_excluded + second.n_excluded
     np.testing.assert_array_equal(pooled.distances, [1.0, 2.0, 3.0, 10.0])
 

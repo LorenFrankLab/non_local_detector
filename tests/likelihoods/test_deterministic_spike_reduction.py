@@ -12,8 +12,16 @@ from non_local_detector.likelihoods.common import (
     deterministic_segment_sum,
     sum_spikes_into_rows,
 )
-from tests.conftest import precision_mode
-from tests.likelihoods.conftest import FLOAT32_ROUNDING
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    assert_within,
+    precision_mode,
+)
+from tests.likelihoods.conftest import REGROUPED_FLOAT32
+
+# Float32 component masses (0.5 to 1e4) against the float64 sum: 0.47 of
+# FLOAT32_ROUNDING on CPU JAX 0.9.0.
+COMPONENT_MASS_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
 
 
 def dtype_precision(dtype):
@@ -55,7 +63,7 @@ def assert_within_pairwise_bound(actual, values, ids, n_rows):
             magnitude[row] += np.abs(value)
     n_values = len(ids)
     bound = (np.ceil(np.log2(n_values)) + 2) * np.finfo(np.float32).eps * magnitude
-    assert np.all(np.abs(np.asarray(actual, np.float64) - exact) <= bound)
+    assert_within(actual, exact, rtol=0, atol=bound)
 
 
 @pytest.mark.parametrize(
@@ -288,7 +296,7 @@ def test_large_component_mass_matches_float64_without_sequential_drift():
         [fields[labels == c].sum(axis=0, dtype=np.float64) for c in range(2)]
     )
     actual = _component_mass_sum(jnp.asarray(fields), jnp.asarray(labels), 2)
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(actual, expected, **COMPONENT_MASS_FLOAT32)
     reference = np.asarray(actual).copy()
     for _ in range(20):
         np.testing.assert_array_equal(
@@ -430,7 +438,7 @@ def test_clusterless_likelihoods_are_bitwise_repeatable(
     evaluate, sequential = sequential_clusterless_log_likelihoods[algorithm]
     first, second = evaluate(), evaluate()
     np.testing.assert_array_equal(second.view(np.uint8), first.view(np.uint8))
-    np.testing.assert_allclose(first, sequential, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(first, sequential, **REGROUPED_FLOAT32)
 
 
 @pytest.mark.parametrize("id_dtype", [np.uint8, np.uint32, np.int8, np.int16])
@@ -456,7 +464,7 @@ def test_concrete_off_cpu_calls_share_bucketed_executables(reduction_path):
             jnp.asarray(values), ids, 12, indices_are_sorted=True
         )
         np.testing.assert_allclose(
-            actual, ordered_reference(values, ids, 12), rtol=1e-6, atol=1e-6
+            actual, ordered_reference(values, ids, 12), **FLOAT32_ROUNDING
         )
     # Spike counts 1..64 pad to the seven powers of two 1, 2, 4, ..., 64.
     assert deterministic_segment_sum._cache_size() - before <= 7

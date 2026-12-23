@@ -1724,7 +1724,7 @@ class _DetectorBase(
         )
         context = self._decode_context(
             cast("np.ndarray", inputs.time_edges),
-            (inputs.position_time, inputs.position, *spike_data),
+            (inputs.position_time, inputs.position, *inputs.spike_data),
             share_no_spike_bin_sizes=False,
         )
         return self._log_likelihood_rows(
@@ -2167,7 +2167,7 @@ class _DetectorBase(
         position_time, position = inputs.position_time, inputs.position
         time_edges = cast("np.ndarray", inputs.time_edges)
         time_centers = cast("np.ndarray", inputs.time_centers)
-        is_missing = inputs.is_missing
+        spike_data, is_missing = inputs.spike_data, inputs.is_missing
 
         # Normalize return_outputs to canonical set
         requested_outputs = _normalize_return_outputs(return_outputs)
@@ -2418,7 +2418,7 @@ class _DetectorBase(
         position_time, position = inputs.position_time, inputs.position
         time_edges = cast("np.ndarray", inputs.time_edges)
         time_centers = cast("np.ndarray", inputs.time_centers)
-        is_missing = inputs.is_missing
+        spike_data, is_missing = inputs.spike_data, inputs.is_missing
         return self._run_viterbi(
             time_edges=time_edges,
             log_likelihood_args=(
@@ -3136,7 +3136,7 @@ class ClusterlessDetector(_DetectorBase):
         position_time: ArrayLike,
         position: ArrayLike,
         spike_times: list[np.ndarray],
-        spike_waveform_features: list[np.ndarray],
+        spike_waveform_features: Sequence[ArrayLike],
         *,
         is_training: ArrayLike | None = None,
         encoding_group_labels: ArrayLike | None = None,
@@ -3161,7 +3161,7 @@ class ClusterlessDetector(_DetectorBase):
         spike_times : list of np.ndarray, len (n_electrodes,)
             One 1-D array of spike times per electrode, in seconds; NaN or
             infinite times raise ``DataError``.
-        spike_waveform_features : list of np.ndarray, len (n_electrodes,)
+        spike_waveform_features : sequence of array_like, len (n_electrodes,)
             One array of shape (n_spikes, n_features) per electrode: the
             waveform features of each spike in ``spike_times``.
         is_training : array_like of bool, shape (n_time_position,), optional
@@ -3303,7 +3303,7 @@ class ClusterlessDetector(_DetectorBase):
         position_time: ArrayLike,
         position: ArrayLike,
         spike_times: list[np.ndarray],
-        spike_waveform_features: list[np.ndarray],
+        spike_waveform_features: Sequence[ArrayLike],
         *,
         is_training: ArrayLike | None = None,
         encoding_group_labels: ArrayLike | None = None,
@@ -3326,7 +3326,7 @@ class ClusterlessDetector(_DetectorBase):
         spike_times : list of np.ndarray, len (n_electrodes,)
             One 1-D array of spike times per electrode, in seconds; NaN or
             infinite times raise ``DataError``.
-        spike_waveform_features : list of np.ndarray, len (n_electrodes,)
+        spike_waveform_features : sequence of array_like, len (n_electrodes,)
             One array of shape (n_spikes, n_features) per electrode: the
             waveform features of each spike in ``spike_times``.
         is_training : array_like of bool, shape (n_time_position,), optional
@@ -3467,7 +3467,7 @@ class ClusterlessDetector(_DetectorBase):
         position_time: ArrayLike | None,
         position: ArrayLike | None,
         spike_times: list[np.ndarray],
-        spike_waveform_features: list[np.ndarray],
+        spike_waveform_features: Sequence[ArrayLike],
         is_missing: np.ndarray | None = None,
         row_slice: slice | None = None,
         *,
@@ -3486,7 +3486,7 @@ class ClusterlessDetector(_DetectorBase):
         spike_times : list of np.ndarray, len (n_electrodes,)
             One 1-D array of spike times per electrode, in seconds; NaN or
             infinite times raise ``DataError``.
-        spike_waveform_features : list of np.ndarray, len (n_electrodes,)
+        spike_waveform_features : sequence of array_like, len (n_electrodes,)
             One array of shape (n_spikes, n_features) per electrode: the
             waveform features of each spike in ``spike_times``.
         is_missing : array_like of bool, shape (n_rows,), optional
@@ -3559,7 +3559,7 @@ class ClusterlessDetector(_DetectorBase):
     def predict(
         self,
         spike_times: list[np.ndarray],
-        spike_waveform_features: list[np.ndarray],
+        spike_waveform_features: Sequence[ArrayLike],
         *,
         time_edges: ArrayLike,
         position: ArrayLike | None = None,
@@ -3587,7 +3587,7 @@ class ClusterlessDetector(_DetectorBase):
         spike_times : list of np.ndarray, len (n_electrodes,)
             One 1-D array of spike times per electrode, in seconds; NaN or
             infinite times raise ``DataError``.
-        spike_waveform_features : list of np.ndarray, len (n_electrodes,)
+        spike_waveform_features : sequence of array_like, len (n_electrodes,)
             One array of shape (n_spikes, n_features) per electrode: the
             waveform features of each spike in ``spike_times``.
         time_edges : array_like, shape (n_bins + 1,)
@@ -3810,7 +3810,7 @@ class ClusterlessDetector(_DetectorBase):
         position_time: ArrayLike,
         position: ArrayLike,
         spike_times: list[np.ndarray],
-        spike_waveform_features: list[np.ndarray],
+        spike_waveform_features: Sequence[ArrayLike],
         *,
         time_edges: ArrayLike,
         is_missing: np.ndarray | None = None,
@@ -3854,7 +3854,7 @@ class ClusterlessDetector(_DetectorBase):
         spike_times : list of np.ndarray, len (n_electrodes,)
             One 1-D array of spike times per electrode, in seconds; NaN or
             infinite times raise ``DataError``.
-        spike_waveform_features : list of np.ndarray, len (n_electrodes,)
+        spike_waveform_features : sequence of array_like, len (n_electrodes,)
             One array of shape (n_spikes, n_features) per electrode: the
             waveform features of each spike in ``spike_times``.
         time_edges : array_like, shape (n_bins + 1,)
@@ -4083,7 +4083,7 @@ class ClusterlessDetector(_DetectorBase):
     def most_likely_sequence(
         self,
         spike_times: list[np.ndarray],
-        spike_waveform_features: list[np.ndarray],
+        spike_waveform_features: Sequence[ArrayLike],
         *,
         time_edges: ArrayLike,
         position: ArrayLike | None = None,
@@ -4107,7 +4107,7 @@ class ClusterlessDetector(_DetectorBase):
         spike_times : list of np.ndarray, len (n_electrodes,)
             One 1-D array of spike times per electrode, in seconds; NaN or
             infinite times raise ``DataError``.
-        spike_waveform_features : list of np.ndarray, len (n_electrodes,)
+        spike_waveform_features : sequence of array_like, len (n_electrodes,)
             One array of shape (n_spikes, n_features) per electrode: the
             waveform features of each spike in ``spike_times``.
         time_edges : array_like, shape (n_bins + 1,)

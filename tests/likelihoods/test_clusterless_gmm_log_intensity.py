@@ -45,9 +45,20 @@ from non_local_detector.likelihoods.mark_reference import (
     MarkReference,
     background_rate,
 )
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+)
 
-RTOL = 1e-5
-ATOL = 1e-4  # float32 log densities near -60 carry ~1e-5 absolute rounding
+# The GPI and occupancy GMMs are separate fits to the same positions, so their
+# ratio recovers the mean rate only approximately.
+RATE_RECOVERY_RTOL = 1e-2
+# exp of a float32 log ratio of size 10 to 95 multiplies the rounding of the
+# log densities by that size (measured 8e-6 relative at 95), past
+# FLOAT32_ROUNDING's rtol.
+EXP_LOG_RATIO_RTOL = 1e-5
 
 
 def _env_1d(lo: float = 0.0, hi: float = 10.0, bin_size: float = 1.0) -> Environment:
@@ -154,7 +165,9 @@ class TestAccumulateBlock:
             jnp.full((1,), -jnp.inf),
         )
 
-        np.testing.assert_allclose(np.asarray(out)[1], [-52.0, -2.0], rtol=RTOL)
+        np.testing.assert_allclose(
+            np.asarray(out)[1], [-52.0, -2.0], **FLOAT32_ROUNDING
+        )
         assert np.all(np.asarray(out)[[0, 2]] == 0.0)
 
 
@@ -214,7 +227,7 @@ class TestTailSpikeIntensity:
         )
         event_term = np.asarray(with_spike - baseline)
 
-        np.testing.assert_allclose(event_term[1], expected, rtol=RTOL, atol=ATOL)
+        np.testing.assert_allclose(event_term[1], expected, **FLOAT32_ROUNDING)
         assert np.all(event_term[[0, 2, 3]] == 0.0)
 
     def test_local_event_term_matches_reference(self):
@@ -252,7 +265,7 @@ class TestTailSpikeIntensity:
         baseline = compute_local_log_likelihood(**local_kwargs)
         event_term = np.asarray(with_spike - baseline).ravel()
 
-        assert event_term[1] == pytest.approx(expected, rel=RTOL, abs=ATOL)
+        assert event_term[1] == approx(expected, FLOAT32_ROUNDING)
         assert np.all(event_term[[0, 2, 3]] == 0.0)
 
 
@@ -289,7 +302,9 @@ class TestDeepTailRateTerm:
             jnp.full((1,), -jnp.inf),
         )
 
-        np.testing.assert_allclose(np.asarray(out)[1], np.log(self.RATE), rtol=1e-6)
+        np.testing.assert_allclose(
+            np.asarray(out)[1], np.log(self.RATE), **FLOAT32_RELATIVE
+        )
 
     @pytest.mark.parametrize("bin_tile_size", [None, 3], ids=["untiled", "tiled"])
     def test_non_local_event_term_is_log_rate(self, bin_tile_size):
@@ -312,7 +327,9 @@ class TestDeepTailRateTerm:
         baseline = predict_clusterless_gmm_log_likelihood(**kwargs)
         event_term = np.asarray(with_spike - baseline)
 
-        np.testing.assert_allclose(event_term[1], np.log(2 * self.RATE), rtol=1e-6)
+        np.testing.assert_allclose(
+            event_term[1], np.log(2 * self.RATE), **FLOAT32_RELATIVE
+        )
         assert np.all(event_term[[0, 2, 3]] == 0.0)
 
     def test_local_event_term_is_log_rate(self):
@@ -344,7 +361,7 @@ class TestDeepTailRateTerm:
         event_term = np.asarray(with_spike - baseline).ravel()
 
         # The bare-rate background equals RATE: the event term is log(2 RATE).
-        assert event_term[1] == pytest.approx(np.log(2 * self.RATE), rel=1e-6)
+        assert event_term[1] == approx(np.log(2 * self.RATE), FLOAT32_ROUNDING)
         assert np.all(event_term[[0, 2, 3]] == 0.0)
 
 
@@ -365,7 +382,7 @@ class TestGroundProcessRange:
         rate = EPS
         gpi_logp = _log_gaussian([5.0], [5.0], gpi_var)[0]
         occ_logp = _log_gaussian([5.0], [occ_mean], 1.0)[0]
-        assert occ_logp == pytest.approx(-85.0, abs=1e-6)
+        assert occ_logp == approx(-85.0, FLOAT64_ROUNDING)
         diff = gpi_logp - occ_logp
         with np.errstate(over="ignore"):  # the overflow is the point of this check
             assert np.isinf(np.exp(np.float32(diff))), "separate exp must overflow"
@@ -388,7 +405,9 @@ class TestGroundProcessRange:
         )
 
         np.testing.assert_allclose(
-            np.asarray(log_likelihood).ravel(), np.full(3, expected), rtol=RTOL
+            np.asarray(log_likelihood).ravel(),
+            np.full(3, expected),
+            rtol=EXP_LOG_RATIO_RTOL,
         )
 
     @pytest.mark.parametrize(
@@ -415,7 +434,9 @@ class TestGroundProcessRange:
             jnp.asarray(rate), jnp.asarray([gpi_logp]), jnp.asarray([occ_logp])
         )
 
-        np.testing.assert_allclose(np.asarray(actual), [expected], rtol=RTOL)
+        np.testing.assert_allclose(
+            np.asarray(actual), [expected], rtol=EXP_LOG_RATIO_RTOL
+        )
 
     def test_helper_propagates_nan_occupancy(self):
         """An invalid occupancy density must not become a finite intensity."""
@@ -457,8 +478,10 @@ class TestGroundProcessRange:
 
         actual = np.asarray(model["summed_ground_process_intensity"], dtype=np.float64)
 
-        np.testing.assert_allclose(actual[resolved], expected[resolved], rtol=1e-4)
-        np.testing.assert_allclose(actual[resolved], rate, rtol=1e-2)
+        np.testing.assert_allclose(
+            actual[resolved], expected[resolved], **FLOAT32_ROUNDING
+        )
+        np.testing.assert_allclose(actual[resolved], rate, rtol=RATE_RECOVERY_RTOL)
         assert np.all(actual[~resolved] == 0.0)
 
     def test_local_likelihood_is_minus_rate_where_densities_underflow(self):
@@ -487,7 +510,9 @@ class TestGroundProcessRange:
             disable_progress_bar=True,
         )
 
-        np.testing.assert_allclose(np.asarray(log_likelihood).ravel(), -2.0, rtol=RTOL)
+        np.testing.assert_allclose(
+            np.asarray(log_likelihood).ravel(), -2.0, **FLOAT32_ROUNDING
+        )
 
     def test_local_likelihood_propagates_nan_position(self):
         """A NaN decode position must surface as a NaN likelihood, not a finite value."""
@@ -544,5 +569,5 @@ class TestGroundProcessRange:
 
         # 1 s bins: the no-spike term is minus the intensity plus the background.
         np.testing.assert_allclose(
-            -np.asarray(local).ravel(), summed + background_rate(1), rtol=1e-5
+            -np.asarray(local).ravel(), summed + background_rate(1), **FLOAT32_RELATIVE
         )

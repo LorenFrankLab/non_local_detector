@@ -5,6 +5,7 @@ import pytest
 
 from non_local_detector.encoding_time import EncodingSupport
 from non_local_detector.exceptions import DataError, ValidationError
+from tests.conftest import EXACT, FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 
 @pytest.mark.parametrize(
@@ -19,7 +20,7 @@ def test_exposure_integrates_the_original_interpolation_basis(bounds, expected):
     support = EncodingSupport(
         np.array([0.0, 1.0]), np.zeros((2, 1)), encoding_time_range=bounds
     )
-    np.testing.assert_allclose(support.exposure, expected, rtol=0, atol=1e-15)
+    np.testing.assert_allclose(support.exposure, expected, **EXACT)
 
 
 @pytest.mark.parametrize(
@@ -32,13 +33,17 @@ def test_missing_sample_splits_tracking(valid_position_intervals):
     support = EncodingSupport(
         np.arange(5.0), position, valid_position_intervals=valid_position_intervals
     )
-    np.testing.assert_allclose(support.exposure, [1.0, 1.0, 0.0, 1.0, 1.0])
+    np.testing.assert_allclose(
+        support.exposure, [1.0, 1.0, 0.0, 1.0, 1.0], **FLOAT64_RELATIVE
+    )
     np.testing.assert_array_equal(
         support.contains(np.array([1.25, 1.6, 2.0, 2.4, 2.75])),
         [True, False, False, False, True],
     )
     np.testing.assert_allclose(
-        support.interpolate(position[:, 0], np.array([1.25, 2.75])), [1.0, 3.0]
+        support.interpolate(position[:, 0], np.array([1.25, 2.75])),
+        [1.0, 3.0],
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -51,7 +56,9 @@ def test_outside_nan_does_not_shorten_declared_tracking_support(side):
     if side in ("right", "both"):
         position[-1] = np.nan
     support = EncodingSupport(time, position, valid_position_intervals=[[-0.75, 2.75]])
-    np.testing.assert_allclose(support.exposure, [0.0, 1.25, 1.0, 1.25, 0.0])
+    np.testing.assert_allclose(
+        support.exposure, [0.0, 1.25, 1.0, 1.25, 0.0], **FLOAT64_RELATIVE
+    )
     events = np.array([-0.6, 0.0, 1.0, 2.0, 2.6])
     np.testing.assert_array_equal(support.contains(events), np.ones(5, dtype=bool))
     assert support.event_counts(events, np.ones(5)).sum() == 5.0
@@ -64,10 +71,13 @@ def test_acquisition_clip_keeps_original_basis_inside_declared_interval():
         valid_position_intervals=[[-0.5, 1.5]],
         encoding_time_range=[0.0, 0.25],
     )
-    np.testing.assert_allclose(support.exposure, [0.21875, 0.03125, 0.0])
+    np.testing.assert_allclose(
+        support.exposure, [0.21875, 0.03125, 0.0], **FLOAT64_RELATIVE
+    )
     np.testing.assert_allclose(
         support.interpolate(np.array([0.0, 1.0, np.nan]), np.array([0.125])),
         [0.125],
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -76,9 +86,11 @@ def test_explicit_tracking_segments_do_not_bridge_epochs():
     support = EncodingSupport(
         time, time[:, None], valid_position_intervals=[[-0.5, 1.5], [9.5, 11.5]]
     )
-    np.testing.assert_allclose(support.exposure, np.ones(4))
+    np.testing.assert_allclose(support.exposure, np.ones(4), **FLOAT64_ROUNDING)
     np.testing.assert_allclose(
-        support.interpolate(time, np.array([1.25, 9.75])), [1.0, 10.0]
+        support.interpolate(time, np.array([1.25, 9.75])),
+        [1.0, 10.0],
+        **FLOAT64_ROUNDING,
     )
     assert not support.contains(np.array([5.0]))[0]
 
@@ -88,9 +100,11 @@ def test_adjacent_tracking_segments_keep_their_own_endpoint_basis():
     support = EncodingSupport(
         time, time[:, None], valid_position_intervals=[[-0.5, 1.1], [1.1, 3.5]]
     )
-    np.testing.assert_allclose(support.exposure, [1.0, 0.6, 1.4, 1.0])
     np.testing.assert_allclose(
-        support.interpolate(time, np.array([1.05, 1.1])), [1.0, 2.0]
+        support.exposure, [1.0, 0.6, 1.4, 1.0], **FLOAT64_ROUNDING
+    )
+    np.testing.assert_allclose(
+        support.interpolate(time, np.array([1.05, 1.1])), [1.0, 2.0], **FLOAT64_ROUNDING
     )
     np.testing.assert_array_equal(
         support.event_counts(np.array([1.1]), np.ones(4)), [0.0, 0.0, 1.0, 0.0]

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from non_local_detector.environment import Environment
+from tests.conftest import FLOAT64_ROUNDING, approx
 
 LABELLINGS = {
     "0-based": lambda i: i,
@@ -40,7 +41,9 @@ def _fit_track(positions, edges, relabel, edge_spacing=0.0, place_bin_size=2.0):
 def _center_node(environment, linear_position):
     """Id of the bin-center node at ``linear_position``."""
     centers = environment.place_bin_centers_nodes_df_
-    (node_id,) = centers.node_id[np.isclose(centers.linear_position, linear_position)]
+    (node_id,) = centers.node_id[
+        np.isclose(centers.linear_position, linear_position, **FLOAT64_ROUNDING)
+    ]
     return node_id
 
 
@@ -60,7 +63,7 @@ def test_straight_edge_grid_is_the_closed_form_for_any_labels(labelling):
     distance = environment.distance_between_nodes_[_center_node(environment, 1.0)][
         _center_node(environment, 9.0)
     ]
-    assert distance == pytest.approx(8.0, rel=1e-12)
+    assert distance == approx(8.0, FLOAT64_ROUNDING)
     graph = environment.track_graph_with_bin_centers_edges_
     np.testing.assert_array_equal(graph.nodes[relabel(0)]["pos"], (0.0, 0.0))
     np.testing.assert_array_equal(graph.nodes[relabel(1)]["pos"], (10.0, 0.0))

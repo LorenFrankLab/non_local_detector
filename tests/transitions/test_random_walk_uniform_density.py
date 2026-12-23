@@ -27,7 +27,13 @@ from non_local_detector.transition_operators import (
     LazyDenseTransition,
     build_transition_operator,
 )
-from tests.conftest import set_place_grid
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    set_place_grid,
+    uniform_density_scaling,
+)
 from tests.models._detector_reference import (
     balanced_kernel,
     joint_transition,
@@ -89,18 +95,18 @@ def bin_widths(environment):
 
 
 def assert_uniform_density_is_stationary(transition, volumes):
-    """Rows sum to one and ``volumes @ transition == volumes`` to 1e-10."""
+    """Rows sum to one and ``volumes @ transition == volumes`` to the scaling's
+    stopping tolerance."""
     interior = volumes > 0
     np.testing.assert_allclose(
-        transition[interior].sum(axis=1), 1.0, rtol=0, atol=1e-10
+        transition[interior].sum(axis=1), 1.0, **uniform_density_scaling()
     )
     np.testing.assert_array_equal(transition[~interior], 0.0)
     np.testing.assert_array_equal(transition[:, ~interior], 0.0)
     np.testing.assert_allclose(
         volumes @ transition / volumes.max(),
         volumes / volumes.max(),
-        rtol=0,
-        atol=1e-10,
+        **uniform_density_scaling(),
     )
 
 
@@ -110,10 +116,13 @@ def test_uniform_stays_uniform_on_a_line():
     n_bins = transition.shape[0]
 
     probability = np.full(n_bins, 1 / n_bins)
-    for _ in range(50):
+    n_steps = 50
+    for _ in range(n_steps):
         probability = probability @ transition
 
-    np.testing.assert_allclose(probability * n_bins, 1.0, rtol=0, atol=1e-8)
+    np.testing.assert_allclose(
+        probability * n_bins, 1.0, **uniform_density_scaling(n_steps)
+    )
     assert_uniform_density_is_stationary(transition, np.ones(n_bins))
 
 
@@ -124,11 +133,14 @@ def test_uniform_stays_uniform_in_a_field_with_a_hole():
     transition = RandomWalk().make_state_transition([env])
 
     probability = interior / interior.sum()
-    for _ in range(50):
+    n_steps = 50
+    for _ in range(n_steps):
         probability = probability @ transition
 
     np.testing.assert_allclose(
-        probability[interior] * interior.sum(), 1.0, rtol=0, atol=1e-8
+        probability[interior] * interior.sum(),
+        1.0,
+        **uniform_density_scaling(n_steps),
     )
     assert_uniform_density_is_stationary(transition, interior.astype(float))
 
@@ -142,11 +154,14 @@ def test_uniform_density_stays_uniform_on_a_track_graph_with_unequal_bins():
     transition = RandomWalk().make_state_transition([env])
 
     probability = widths / widths.sum()
-    for _ in range(50):
+    n_steps = 50
+    for _ in range(n_steps):
         probability = probability @ transition
 
     np.testing.assert_allclose(
-        probability / (widths / widths.sum()), 1.0, rtol=0, atol=1e-8
+        probability / (widths / widths.sum()),
+        1.0,
+        **uniform_density_scaling(n_steps),
     )
     assert_uniform_density_is_stationary(transition, widths)
 
@@ -156,6 +171,14 @@ def test_uniform_density_stays_uniform_on_a_track_graph_with_unequal_bins():
 # 1e-12; a different scaling (truncating and normalizing rows) moves boundary
 # entries by 1e-2.
 REFERENCE_ATOL = 1e-10
+# Rows far from a wall: the boundary correction decays below 1e-10 beyond
+# 13 standard deviations.
+BOUNDARY_DECAY_ATOL = 1e-10
+# The walk at a wall against the Gaussian reflected at it: a different
+# boundary model, close by design.
+REFLECTION_ATOL = 0.01
+# The steady-state edge posterior under the walk and under reflection.
+REFLECTION_EDGE_POSTERIOR_ATOL = 0.02
 
 
 def test_zero_mean_walk_in_a_field_with_a_hole_is_the_balanced_gaussian():
@@ -234,7 +257,7 @@ def test_disconnected_tracks_keep_their_mass():
 
     for region, other in ((edge == 0, edge == 1), (edge == 1, edge == 0)):
         np.testing.assert_allclose(
-            transition[region].sum(axis=1), 1.0, rtol=0, atol=1e-10
+            transition[region].sum(axis=1), 1.0, **uniform_density_scaling()
         )
         np.testing.assert_array_equal(transition[np.ix_(region, other)], 0.0)
     assert_uniform_density_is_stationary(transition, bin_widths(env))
@@ -256,7 +279,9 @@ def test_rows_far_from_the_walls_are_the_normalized_gaussian():
 
     transition = RandomWalk().make_state_transition([env])
 
-    np.testing.assert_allclose(transition[far], row_normalized[far], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(
+        transition[far], row_normalized[far], rtol=0, atol=BOUNDARY_DECAY_ATOL
+    )
 
 
 def reflected_walk(centers, length):
@@ -279,7 +304,7 @@ def test_close_to_image_reflection_on_a_line():
 
     transition = RandomWalk().make_state_transition([env])
 
-    assert np.max(np.abs(transition - reflected)) <= 0.01
+    assert np.max(np.abs(transition - reflected)) <= REFLECTION_ATOL
 
 
 def test_steady_state_filter_at_a_wall_is_close_to_reflection():
@@ -300,7 +325,7 @@ def test_steady_state_filter_at_a_wall_is_close_to_reflection():
     walk = steady_edge_posterior(RandomWalk().make_state_transition([env]))
     reflected = steady_edge_posterior(reflected_walk(centers, 100.0))
 
-    assert abs(walk - reflected) <= 0.02
+    assert abs(walk - reflected) <= REFLECTION_EDGE_POSTERIOR_ATOL
 
 
 @pytest.mark.parametrize(
@@ -359,13 +384,13 @@ def test_structured_block_matches_the_dense_walk(make_environment):
     p32 = jnp.asarray(probability, dtype=jnp.float32)
     v32 = jnp.asarray(values, dtype=jnp.float32)
 
-    np.testing.assert_allclose(operator.forward(p32), p32 @ matrix, rtol=1e-6, atol=0)
-    np.testing.assert_allclose(operator.backward(v32), matrix @ v32, rtol=1e-6, atol=0)
+    np.testing.assert_allclose(operator.forward(p32), p32 @ matrix, **FLOAT32_RELATIVE)
+    np.testing.assert_allclose(operator.backward(v32), matrix @ v32, **FLOAT32_RELATIVE)
     np.testing.assert_allclose(
-        operator.pair_products(p32, v32), [[p32 @ (matrix @ v32)]], rtol=1e-6, atol=0
+        operator.pair_products(p32, v32), [[p32 @ (matrix @ v32)]], **FLOAT32_RELATIVE
     )
     np.testing.assert_allclose(
-        np.asarray(LazyDenseTransition(operator)), dense, rtol=0, atol=1e-12
+        np.asarray(LazyDenseTransition(operator)), dense, **FLOAT64_ROUNDING
     )
 
 
@@ -395,12 +420,11 @@ FIELD_STEP_DISCRETE = np.array(
 )
 FIELD_VARIANCE = np.array([4.0, 9.0])
 FIELD_MEAN = 1.0
-# Float32 products of positive terms: each output sums positive float32
-# terms, so it is float32-accurate to a few eps (1.2e-7) relative (measured:
-# 2.3e-7). A transposed block or weight moves outputs by 1e-2 or more.
-FIELD_RTOL = 1e-6
 
 
+# Float32 products of positive terms: each output sums positive float32 terms,
+# so it is float32-accurate to a few eps relative. A transposed block or weight
+# moves outputs by 1e-2 or more.
 def test_fused_operator_on_a_grid_with_a_hole_matches_the_block_reference(
     monkeypatch,
 ):
@@ -467,11 +491,10 @@ def test_fused_operator_on_a_grid_with_a_hole_matches_the_block_reference(
         np.testing.assert_allclose(
             operator.forward(p32, weights),
             probability @ expected,
-            rtol=FIELD_RTOL,
-            atol=0,
+            **FLOAT32_RELATIVE,
         )
         np.testing.assert_allclose(
-            operator.backward(v32, weights), expected @ values, rtol=FIELD_RTOL, atol=0
+            operator.backward(v32, weights), expected @ values, **FLOAT32_RELATIVE
         )
         pairs = np.array(
             [
@@ -485,7 +508,7 @@ def test_fused_operator_on_a_grid_with_a_hole_matches_the_block_reference(
             ]
         )
         np.testing.assert_allclose(
-            operator.pair_products(p32, v32, weights), pairs, rtol=FIELD_RTOL, atol=0
+            operator.pair_products(p32, v32, weights), pairs, **FLOAT32_RELATIVE
         )
 
 
@@ -523,11 +546,10 @@ def test_structured_block_pickled_in_the_earlier_layout_applies_its_matrix():
     v32 = jnp.asarray(rng.random(n_bins), dtype=jnp.float32)
     matrix = jnp.asarray(earlier, dtype=jnp.float32)
 
-    np.testing.assert_allclose(restored.forward(p32), p32 @ matrix, rtol=1e-6, atol=0)
-    np.testing.assert_allclose(restored.backward(v32), matrix @ v32, rtol=1e-6, atol=0)
+    np.testing.assert_allclose(restored.forward(p32), p32 @ matrix, **FLOAT32_RELATIVE)
+    np.testing.assert_allclose(restored.backward(v32), matrix @ v32, **FLOAT32_RELATIVE)
     np.testing.assert_allclose(
         restored.entries(np.arange(n_bins)[:, None], np.arange(n_bins)[None, :]),
         earlier,
-        rtol=1e-12,
-        atol=1e-15,
+        **FLOAT64_RELATIVE,
     )

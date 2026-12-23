@@ -55,7 +55,7 @@ from scipy.special import gamma as scipy_gamma
 from non_local_detector._warnings import user_stacklevel
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import NumericalWarning, ValidationError
-from non_local_detector.likelihoods.common import RATE_EPS_HZ
+from non_local_detector.likelihoods.common import RATE_EPS_HZ, validate_finite
 from non_local_detector.likelihoods.diffusion import environment_graph
 from non_local_detector.likelihoods.sorted_spikes_glm import (
     GLM_LOG_RATE_PRIOR_STD,
@@ -68,6 +68,7 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     _narrowest_knot_interval,
     _spline_inner_knots,
     _validate_log_rate_prior_std,
+    fit_prepared_rate_maps,
     log_rate_prior_l2_penalty,
     poisson_log_likelihood_and_hessian,
 )
@@ -949,7 +950,7 @@ def select_log_rate_prior(
     environment: Environment,
     cell_event_counts: np.ndarray,
     log_rate_prior_std: float = GLM_LOG_RATE_PRIOR_STD,
-) -> LogRatePriorSelection:
+) -> LogRatePriorSelection | None:
     """Select the smoothness prior's length and SD by restricted likelihood.
 
     Minimizes, over ``(ell, sigma)``, the Laplace approximation to the
@@ -972,6 +973,11 @@ def select_log_rate_prior(
     then Nelder-Mead from its best point, to 0.01 in each log and 0.05 nats.
     The selection is logged at INFO level.
 
+    A map the fit starts at the rate floor ``RATE_EPS_HZ`` (a silent neuron, an
+    empty mark component) has no curvature there and says nothing about the
+    prior, so it is left out of the sum. The fit's own float32 Hessian at its
+    starting point decides which maps those are.
+
     Parameters
     ----------
     prepared : PreparedRateMapBasis
@@ -986,12 +992,15 @@ def select_log_rate_prior(
 
     Returns
     -------
-    selection : LogRatePriorSelection
+    selection : LogRatePriorSelection or None
+        None if every map is at the rate floor: there is nothing to select
+        the prior from.
 
     Raises
     ------
     ValidationError
-        If no candidate gives finite, positive definite penalized Hessians.
+        If the event counts or the exposure are not finite, or no candidate
+        gives finite, positive definite penalized Hessians.
 
     Warns
     -----
@@ -1006,7 +1015,25 @@ def select_log_rate_prior(
     design = np.asarray(prepared.emission_design_matrix, dtype=np.float32)
     counts = np.asarray(cell_event_counts, dtype=np.float64)
     exposure = np.asarray(prepared.cell_exposure, dtype=np.float64)
+    validate_finite(counts, "cell_event_counts")
+    validate_finite(exposure, "cell_exposure")
+    fit_start = fit_prepared_rate_maps(
+        prepared, counts, max_steps=0, warn_on_nonconvergence=False
+    )
+    has_curvature = (
+        poisson_log_likelihood_and_hessian(
+            design, counts, exposure, fit_start, RATE_EPS_HZ
+        )[1][:, 0, 0]
+        > 0.0
+    )
+    counts = counts[has_curvature]
     n_maps = counts.shape[0]
+    if not n_maps:
+        logger.info(
+            "REML selected no log-rate smoothness prior: every rate map is at "
+            "the rate floor"
+        )
+        return None
     rate = -np.log(_SIGMA_PRIOR_TAIL) / log_rate_prior_std
     length_bounds = np.log(_length_bounds(basis, environment))
     sigma_bounds = np.log([log_rate_prior_std / 1000.0, 100.0 * log_rate_prior_std])

@@ -72,6 +72,7 @@ from non_local_detector.likelihoods.diffusion import (
     n_connected_components,
     resolved_occupancy,
 )
+from tests.conftest import FLOAT32_ROUNDING, FLOAT64_ROUNDING
 from tests.likelihoods._sorted_spikes_helpers import (
     make_two_room_env,
     make_two_width_env,
@@ -81,8 +82,41 @@ from tests.likelihoods._sorted_spikes_helpers import (
 from tests.likelihoods.conftest import training_mark_references
 from tests.models._helpers import make_two_arm_track
 
+# Split spike weights sum back to the spike count: identical on CPU (JAX 0.9.0
+# and 0.12.1) and the A100 here, but a float64 sum of fractions need not be
+# exact.
+SPLIT_WEIGHT_RTOL = 1e-7
+
 WAVEFORM_STD = 6.0
 POSITION_STD = 1.5
+
+# The ground intensity is a ratio of two heat-kernel fields that the two unit
+# systems round differently (~2e-7 of the peak), so bins at 1e-4 of the peak
+# occupancy differ by far more than float32 rounding of the intensity itself.
+UNIT_SYSTEM_INTENSITY_RTOL = 1e-4
+# Entries near the float32 underflow boundary may be finite in one unit
+# system and not the other.
+UNDERFLOW_AGREEMENT_FRACTION = 0.999
+# Trapezoid quadrature over a finite mark grid approximates the mark integral.
+MARK_QUADRATURE_RTOL = 1e-4
+# Documented floor of the median per-time-bin Spearman correlation between
+# the diffusion and KDE posteriors on barrier-free geometry.
+DIFFUSION_KDE_SPEARMAN_MIN = 0.6
+# Posterior mass diffusion may leak across a barrier, and the least KDE must
+# leak for the fixture to discriminate the two.
+DIFFUSION_BARRIER_LEAK_MAX = 0.01
+KDE_BARRIER_LEAK_MIN = 0.05
+# Grid stability: expected-position drift between a coarse (4.0 bin) and a
+# fine grid, median and worst case, in position units, and the median
+# per-time-bin Spearman correlation of the posteriors.
+GRID_DRIFT_MEDIAN_MAX = 1.0
+GRID_DRIFT_MAX = 2.0
+GRID_SPEARMAN_MIN = 0.85
+# Statistical recovery of a simulated 40 Hz uniform rate under sparse tracking.
+RATE_RECOVERY_RTOL = 0.1
+# A wide bandwidth spreads occupancy only approximately uniformly over a
+# finite track: narrow- to wide-bin density ratio near 1.
+OCCUPANCY_DENSITY_RATIO_ATOL = 0.01
 
 
 def _decode_bin(spike_times, time_edges):
@@ -247,7 +281,7 @@ def test_fit_does_not_depend_on_the_position_units():
     np.testing.assert_allclose(
         np.asarray(micrometres["summed_ground_process_intensity"])[well_resolved],
         np.asarray(metres["summed_ground_process_intensity"])[well_resolved],
-        rtol=1e-4,
+        rtol=UNIT_SYSTEM_INTENSITY_RTOL,
     )
     unresolved = clear & ~resolved
     np.testing.assert_array_equal(
@@ -321,13 +355,12 @@ def test_diffused_field_keeps_each_spike_scale_in_any_units(n_features, offset):
     original, millivolts = fields
     assert np.all(np.isfinite(original.max(axis=0)))  # no spike underflows
     finite = np.isfinite(original)
-    assert np.mean(finite == np.isfinite(millivolts)) > 0.999
+    assert np.mean(finite == np.isfinite(millivolts)) > UNDERFLOW_AGREEMENT_FRACTION
     both = finite & np.isfinite(millivolts)
     np.testing.assert_allclose(
         millivolts[both] + n_features * np.log(1e-3),
         original[both],
-        rtol=1e-5,
-        atol=1e-3,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -371,7 +404,7 @@ def test_predicted_intensity_integrates_over_marks_to_the_expected_count():
     np.testing.assert_allclose(
         trapezoid(intensity, marks, axis=0),
         np.asarray(enc["summed_ground_process_intensity"]),
-        rtol=1e-4,
+        rtol=MARK_QUADRATURE_RTOL,
     )
 
 
@@ -522,7 +555,7 @@ def test_absolute_log_likelihood_small_fixture():
     _, node_order, bin_sizes = environment_graph(env)
     n_bins = node_order.shape[0]
     assert n_bins == 3
-    assert np.allclose(bin_sizes, 1.0)
+    assert np.allclose(bin_sizes, 1.0, **FLOAT64_ROUNDING)
 
     # position: pos(t) = 0.5 + 2.0 t over t in [0, 1] -> t=0 -> bin0, t=1 -> bin2
     n_pos = 101
@@ -584,7 +617,7 @@ def test_absolute_log_likelihood_small_fixture():
     assert _decode_bin(dec_times, time_edges).tolist() == [0, 1]
     assert ll.shape == expected.shape == (len(time_edges) - 1, n_bins)
     # Measured max|diff| 3.5e-7 at |ll| ~ 6.5; a 2% dV mis-scale is ~2e-2 nats.
-    assert np.allclose(ll, expected, rtol=5e-6, atol=1e-5), (
+    assert np.allclose(ll, expected, **FLOAT32_ROUNDING), (
         f"absolute log-likelihood mismatch: max|diff|={np.abs(ll - expected).max():.3e}"
     )
 
@@ -633,13 +666,13 @@ def test_mass_invariance_across_ranks():
         )
         masses[rank] = np.asarray(P.sum(axis=0))
 
-    assert np.allclose(masses[full_rank], masses[half_rank], rtol=1e-4, atol=1e-8), (
+    assert np.allclose(masses[full_rank], masses[half_rank], **FLOAT32_ROUNDING), (
         f"integrated mass changed with rank: "
         f"max|diff|={np.abs(masses[full_rank] - masses[half_rank]).max():.3e}"
     )
     # sanity: the mass equals the input column mass (sum_i w_i K)
     input_mass = np.asarray(D.sum(axis=0))
-    assert np.allclose(masses[full_rank], input_mass, rtol=1e-4, atol=1e-8)
+    assert np.allclose(masses[full_rank], input_mass, **FLOAT32_ROUNDING)
 
 
 # ----------------------------------------------------------------------------
@@ -731,7 +764,7 @@ def test_binary_weights_match_hard_subset():
         ),
     )
 
-    assert np.allclose(ll_weighted, ll_subset, rtol=1e-5, atol=1e-6), (
+    assert np.allclose(ll_weighted, ll_subset, **FLOAT32_ROUNDING), (
         f"binary-weighted fit != subset fit; max|diff|="
         f"{np.abs(ll_weighted - ll_subset).max():.3e}"
     )
@@ -800,7 +833,7 @@ def test_nonlocal_finite_and_zero_rate():
         assert np.allclose(
             ll[t_bin] + np.diff(time_edges)[t_bin] * gpi,
             LOG_RATE_EPS_HZ + np.log(np.diff(time_edges)[t_bin]),
-            atol=1e-6,
+            **FLOAT32_ROUNDING,
         ), f"zero-rate electrode did not floor to the rate floor at time bin {t_bin}"
 
 
@@ -856,8 +889,8 @@ def test_zero_rate_fit_and_predict_finite_and_warn():
     )
     assert np.all(np.isfinite(ll))
     gpi = np.asarray(enc["summed_ground_process_intensity"])
-    # all electrodes zero-rate -> gpi floored to EPS everywhere
-    assert np.allclose(gpi, EPS)
+    # All electrodes have zero rate, so the ground intensity is exactly 0.
+    assert np.all(gpi == 0)
     seg = _decode_bin(dec_times[0], time_edges)
     assert seg.tolist() == [0, 1]
     for t_bin in seg:
@@ -866,7 +899,7 @@ def test_zero_rate_fit_and_predict_finite_and_warn():
             LOG_RATE_EPS_HZ
             + np.log(np.diff(time_edges)[t_bin])
             - np.diff(time_edges)[t_bin] * RATE_EPS_HZ,
-            atol=1e-6,
+            **FLOAT32_ROUNDING,
         )
 
 
@@ -989,7 +1022,7 @@ def test_local_equals_nonlocal_per_spike():
     )
 
     assert np.allclose(
-        ll_local[t_bin, 0], ll_nonlocal[t_bin, animal_bin], rtol=1e-5, atol=1e-6
+        ll_local[t_bin, 0], ll_nonlocal[t_bin, animal_bin], **FLOAT32_ROUNDING
     ), (
         f"local != nonlocal at the spike's (time_bin, animal_bin) cell: "
         f"local={ll_local[t_bin, 0]:.6f} nonlocal={ll_nonlocal[t_bin, animal_bin]:.6f}"
@@ -1070,8 +1103,7 @@ def test_local_finite_and_zero_rate():
     np.testing.assert_allclose(
         ll[seg, 0] + dt * local_gpi[seg],
         LOG_RATE_EPS_HZ + np.log(dt),
-        rtol=1e-5,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
         err_msg="zero-rate electrode did not floor to the rate floor",
     )
 
@@ -1092,6 +1124,9 @@ def test_validation_fit():
     for bad_rank in (3.0, True, 0, -1):
         with pytest.raises(ValidationError, match="heat_kernel_rank must be"):
             _fit(s, heat_kernel_rank=bad_rank)
+    # A NumPy integer is an integer. SciPy would size its workspace,
+    # rank * (rank + 8), in the dtype given it, which overflows an int8.
+    _fit(_sim(hi=40.0), heat_kernel_rank=np.int8(13))
 
     # heat_kernel_rank < n_components: a disconnected (>= 2 component) environment,
     # rank below that count must raise (surfaced via cached_eigenbasis ->
@@ -1532,7 +1567,7 @@ def test_agreement_with_kde_simple_geometry():
     ll_k = _predict_kde_nonlocal(time, pt, pos_1d, dt_, df, enc_k, ref)
     assert ll_d.shape == ll_k.shape
     median_1d = _median_per_timebin_spearman(ll_d, ll_k)
-    assert median_1d > 0.6, (
+    assert median_1d > DIFFUSION_KDE_SPEARMAN_MIN, (
         f"1D diffusion posterior does not track KDE: median Spearman={median_1d:.3f}"
     )
 
@@ -1557,7 +1592,7 @@ def test_agreement_with_kde_simple_geometry():
     ll_k = _predict_kde_nonlocal(time, pt, pos_2d, dt_, df, enc_k, ref)
     assert ll_d.shape == ll_k.shape
     median_2d = _median_per_timebin_spearman(ll_d, ll_k)
-    assert median_2d > 0.6, (
+    assert median_2d > DIFFUSION_KDE_SPEARMAN_MIN, (
         f"2D diffusion posterior does not track KDE: median Spearman={median_2d:.3f}"
     )
 
@@ -1629,10 +1664,10 @@ def test_geometry_no_barrier_leak():
     diffusion_leak = _posterior_right_room_mass(ll_d[seg])
     kde_leak = _posterior_right_room_mass(ll_k[seg])
     # Diffusion cannot cross the disconnected component; KDE leaks a material fraction.
-    assert diffusion_leak < 0.01, (
+    assert diffusion_leak < DIFFUSION_BARRIER_LEAK_MAX, (
         f"diffusion leaked across barrier: {diffusion_leak:.3e}"
     )
-    assert kde_leak > 0.05, (
+    assert kde_leak > KDE_BARRIER_LEAK_MIN, (
         f"KDE did not leak enough to be discriminating: {kde_leak:.3e}"
     )
     assert kde_leak > 10 * diffusion_leak, (
@@ -1740,9 +1775,7 @@ def test_a_far_weak_source_alone_in_its_component_is_not_lost():
     background = LOG_RATE_EPS_HZ + reference[0].log_density(decode_mark)[0]
     right_room = env.place_bin_centers_[env.is_track_interior_.ravel()][:, 0] > 20.0
     assert np.all(oracle[right_room] > background + 5.0)
-    np.testing.assert_allclose(
-        term[right_room], oracle[right_room], rtol=1e-5, atol=1e-3
-    )
+    np.testing.assert_allclose(term[right_room], oracle[right_room], **FLOAT32_ROUNDING)
 
 
 @cache
@@ -1847,9 +1880,7 @@ def test_a_weak_source_whose_kernel_tail_underflows_is_not_lost(weak_nats):
     background = LOG_RATE_EPS_HZ + reference[0].log_density(decode_mark)[0]
     right_room = env.place_bin_centers_[env.is_track_interior_.ravel()][:, 0] > 20.0
     assert np.sum(right_room & (oracle > background + 1.0)) > 0
-    np.testing.assert_allclose(
-        term[right_room], oracle[right_room], atol=1e-3, rtol=1e-5
-    )
+    np.testing.assert_allclose(term[right_room], oracle[right_room], **FLOAT32_ROUNDING)
 
 
 # off-grid positions are the test input.
@@ -1912,7 +1943,7 @@ def test_exact_repair_scores_flagged_spikes_among_others(n_flagged, streamed, is
             env.get_bin_ind(get_position_at_time(time, position, centers, env))
         ]
         oracle = oracle[np.arange(n_spikes), bins][:, None]
-    np.testing.assert_allclose(terms, oracle, atol=1e-3, rtol=1e-5)
+    np.testing.assert_allclose(terms, oracle, **FLOAT32_ROUNDING)
 
 
 def test_dense_scorer_stays_within_its_memory_budget():
@@ -2059,11 +2090,13 @@ def test_grid_independence():
     # Sanity: the expected position genuinely moves, so the agreement is non-vacuous.
     assert np.ptp(exp_f[:, 0]) > 1.0 or np.ptp(exp_f[:, 1]) > 1.0
 
-    assert np.median(dist) < 1.0, (  # a small fraction of the coarse bin size (4.0)
+    assert np.median(dist) < GRID_DRIFT_MEDIAN_MAX, (
         f"expected position not grid-stable: median dist={np.median(dist):.3f}"
     )
-    assert dist.max() < 2.0, f"worst-case grid drift too large: {dist.max():.3f}"
-    assert median_rho > 0.85, (
+    assert dist.max() < GRID_DRIFT_MAX, (
+        f"worst-case grid drift too large: {dist.max():.3f}"
+    )
+    assert median_rho > GRID_SPEARMAN_MIN, (
         f"posterior shape not grid-stable: median Spearman={median_rho:.3f}"
     )
 
@@ -2146,7 +2179,7 @@ def test_nonuniform_dv_log_likelihood_matches_hand_computation(make_env, segment
     independent_widths = np.diff(env.place_bin_edges_.ravel())[is_interior]
 
     assert np.ptp(bin_sizes) > 0.0, "fixture must have non-uniform dV"
-    assert np.allclose(bin_sizes, independent_widths), (
+    assert np.allclose(bin_sizes, independent_widths, **FLOAT64_ROUNDING), (
         "bin_sizes must carry the true non-uniform geometry, not a dropped-to-1.0 dV"
     )
 
@@ -2213,7 +2246,7 @@ def test_nonuniform_dv_log_likelihood_matches_hand_computation(make_env, segment
     assert ll.shape == expected.shape == (len(time_edges) - 1, n_bins)
     # Measured max|diff| 2.0e-6 (two components) and 3.1e-6 (connected) at
     # |ll| ~ 22; a 2% dV mis-scale is ~2e-2 nats.
-    assert np.allclose(ll, expected, rtol=5e-6, atol=1e-5), (
+    assert np.allclose(ll, expected, **FLOAT32_ROUNDING), (
         f"non-uniform-dV log-likelihood mismatch: "
         f"max|diff|={np.abs(ll - expected).max():.3e}"
     )
@@ -2243,8 +2276,7 @@ def test_encoding_spikes_are_bin_sorted_and_legacy_unsorted_models_still_predict
         np.testing.assert_allclose(
             _predict(s, legacy, is_local=is_local),
             _predict(s, encoding, is_local=is_local),
-            rtol=1e-5,
-            atol=1e-5,
+            **FLOAT32_ROUNDING,
         )
 
 
@@ -2269,10 +2301,12 @@ def test_uniform_rate_is_recovered_under_sparse_tracking():
         disable_progress_bar=True,
     )
     ground = np.asarray(encoding["summed_ground_process_intensity"])
-    assert np.max(np.abs(ground / 40.0 - 1.0)) < 0.1
+    assert np.max(np.abs(ground / 40.0 - 1.0)) < RATE_RECOVERY_RTOL
     # Splitting conserves each spike's weight.
     np.testing.assert_allclose(
-        np.sum(encoding["encoding_weights"][0]), len(spike_times[0])
+        np.sum(encoding["encoding_weights"][0]),
+        len(spike_times[0]),
+        rtol=SPLIT_WEIGHT_RTOL,
     )
 
 
@@ -2300,7 +2334,9 @@ def test_occupancy_spreads_to_uniform_density_across_unequal_bins():
     narrow = bin_sizes < 1.5
     occupancy = encoding["occupancy"]
     np.testing.assert_allclose(
-        occupancy[narrow].mean() / occupancy[~narrow].mean(), 1.0, atol=0.01
+        occupancy[narrow].mean() / occupancy[~narrow].mean(),
+        1.0,
+        atol=OCCUPANCY_DENSITY_RATIO_ATOL,
     )
 
 

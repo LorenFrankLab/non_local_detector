@@ -23,8 +23,19 @@ from non_local_detector.likelihoods.common import place_encoding_spikes
 from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
+from tests.conftest import EXACT, FLOAT64_RELATIVE, FLOAT64_ROUNDING
+
+# Edge sample positions: measured 4.5e-8 relative.
+EDGE_POSITION_RTOL = 1e-7
 
 SIGMA = float(np.sqrt(12.5))
+# The fitted intensity is a ratio of two float32 kernel sums (about 2,400
+# spikes over 360 samples) compared with a float64 re-implementation: sum
+# rounding, not one rounding of the result.
+FLOAT64_RULE_RTOL = 1e-4
+# Past the mask edge the intensity may exceed the last inside bin's by at
+# most this factor (the bug grew it about 7,000x).
+EDGE_OVERSHOOT_RATIO_MAX = 1.1
 
 
 def _fit(algorithm, position_time, position, spike_times, environment, weights):
@@ -108,11 +119,13 @@ def test_transition_spikes_sit_at_the_share_weighted_mean_of_their_samples(
     # The 1 -> 0.5 spike at fraction 0.25 between the samples at 2 and 4 cm.
     left_share, right_share = (1 - 0.25) * 1.0, 0.25 * 0.5
     mean_position = (left_share * 2.0 + right_share * 4.0) / (left_share + right_share)
-    np.testing.assert_allclose(positions, [1.0, mean_position, 4.0, 7.0, 10.0])
+    np.testing.assert_allclose(
+        positions, [1.0, mean_position, 4.0, 7.0, 10.0], rtol=EDGE_POSITION_RTOL
+    )
     np.testing.assert_allclose(
         entry_weights,
         [1.0, left_share + right_share, (1 - 0.5) * 0.5, 0.0, 0.75 * 1.0],
-        atol=1e-7,
+        **EXACT,
     )
     if features is not None:
         np.testing.assert_array_equal(features, [0, 1, 2, 3, 4])
@@ -197,8 +210,8 @@ def test_placement_in_decoding_coordinates(geometry):
     if geometry == "track graph":
         expected_positions = _l_track_linear(expected_positions)[:, None]
     assert positions.shape == expected_positions.shape
-    np.testing.assert_allclose(positions, expected_positions, rtol=1e-12, atol=1e-12)
-    np.testing.assert_allclose(spike_weights, expected_weights, rtol=1e-12)
+    np.testing.assert_allclose(positions, expected_positions, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(spike_weights, expected_weights, **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize("algorithm", ALGORITHMS)
@@ -277,6 +290,9 @@ def test_intensity_past_a_mask_edge_matches_float64_rule(algorithm, floor):
     expected = _float64_intensity(
         position_time, position, spike_times, weights, centers
     )
-    np.testing.assert_allclose(intensity, expected, rtol=1e-4)
+    np.testing.assert_allclose(intensity, expected, rtol=FLOAT64_RULE_RTOL)
     last_inside = np.flatnonzero(centers < 100.0)[-1]
-    assert intensity[centers > 100.0].max() <= 1.1 * intensity[last_inside]
+    assert (
+        intensity[centers > 100.0].max()
+        <= EDGE_OVERSHOOT_RATIO_MAX * intensity[last_inside]
+    )

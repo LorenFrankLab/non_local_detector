@@ -31,11 +31,26 @@ from non_local_detector.likelihoods.mark_reference import (
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.time_edges import time_edges_from_centers
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    em_stops_at_max_iter,
+)
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 N_TRAIN = 8_000
 N_TEST = 400
+# The weights and the masked environment must move the reference centre from
+# the plain mean by more than this.
+WEIGHTING_SHIFT_RTOL = 1e-3
+# State odds are differences of float32 log-likelihoods computed from marks in
+# different units: they cancel only to float32 rounding of the log-likelihoods
+# (measured 1.1e-5 at odds near 0.09).
+ODDS_CANCELLATION_TOLERANCE = {"rtol": 1e-5, "atol": 1e-3}
+# The same for a double difference (with and without one spike); measured
+# 4.2e-6 relative.
+SPIKE_ODDS_CHANGE_RTOL = 1e-4
 
 # The test window runs past the positions of the training window, whose
 # data-derived grid does not reach them; these tests score marks, not where
@@ -138,7 +153,9 @@ def test_state_odds_do_not_depend_on_waveform_units(run_data, algorithm):
 
     original_odds = original - original[:, no_spike]
     rescaled_odds = rescaled - rescaled[:, no_spike]
-    np.testing.assert_allclose(rescaled_odds, original_odds, atol=1e-3, rtol=1e-5)
+    np.testing.assert_allclose(
+        rescaled_odds, original_odds, **ODDS_CANCELLATION_TOLERANCE
+    )
 
 
 # The simulated run leaves one electrode without training spikes; backends fit
@@ -205,7 +222,9 @@ def test_outlier_spike_favors_no_spike_by_rate_ratio(run_data, algorithm):
     )
     active = np.delete(odds_change, no_spike)
     np.testing.assert_allclose(
-        active, np.log(RATE_EPS_HZ / detector.no_spike_rate), rtol=1e-4
+        active,
+        np.log(RATE_EPS_HZ / detector.no_spike_rate),
+        rtol=SPIKE_ODDS_CHANGE_RTOL,
     )
 
 
@@ -245,7 +264,7 @@ def test_no_spike_adds_training_reference_log_density_per_spike():
             mark, df=REFERENCE_DEGREES_OF_FREEDOM, loc=location, scale=scale
         ).sum()
     np.testing.assert_allclose(
-        result.log_likelihood.to_numpy()[:, 0], expected, rtol=1e-5
+        result.log_likelihood.to_numpy()[:, 0], expected, **FLOAT32_RELATIVE
     )
 
 
@@ -275,8 +294,8 @@ def test_constant_training_coordinate_uses_mark_bandwidth_as_reference_scale(
         clusterless_algorithm_params={**bandwidth, "disable_progress_bar": True},
     ).fit(time, position, [np.array([0.021, 0.067])], [np.array([[3.0], [3.0]])])
     (reference,) = detector.mark_reference_
-    np.testing.assert_allclose(reference.location, [3.0])
-    np.testing.assert_allclose(reference.scale, [7.0])
+    np.testing.assert_allclose(reference.location, [3.0], **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(reference.scale, [7.0], **FLOAT64_ROUNDING)
 
 
 def test_electrode_without_training_marks_adds_no_reference_term():
@@ -307,7 +326,7 @@ def test_electrode_without_training_marks_adds_no_reference_term():
     expected = -2 * 5.0 * np.diff(edges)
     expected[10] += np.log(5.0 * np.diff(edges)[10])
     np.testing.assert_allclose(
-        result.log_likelihood.to_numpy()[:, 0], expected, rtol=1e-5
+        result.log_likelihood.to_numpy()[:, 0], expected, **FLOAT32_RELATIVE
     )
 
 
@@ -412,10 +431,12 @@ def test_reference_scale_adds_kernel_scale_to_training_spread(n_spikes, value):
     )
     weights = np.linspace(1.0, 2.0, n_spikes)
     reference = fit_mark_reference(marks, weights, 24.0)
-    np.testing.assert_allclose(reference.scale[0], 24.0, rtol=1e-12)
+    np.testing.assert_allclose(reference.scale[0], 24.0, **FLOAT64_RELATIVE)
     p = weights / weights.sum()
     spread = p @ (marks[:, 1] - p @ marks[:, 1]) ** 2
-    np.testing.assert_allclose(reference.scale[1], np.sqrt(spread + 24.0**2))
+    np.testing.assert_allclose(
+        reference.scale[1], np.sqrt(spread + 24.0**2), **FLOAT64_ROUNDING
+    )
 
 
 def test_mark_term_is_identical_when_rows_are_requested_in_chunks(run_data):
@@ -451,7 +472,9 @@ def test_fit_mark_references_weighs_spikes_uniformly_by_default():
 
     weights = [np.r_[np.zeros(10), np.ones(20)], np.zeros(0)]
     weighted = fit_mark_references(marks, 24.0, weights)
-    np.testing.assert_allclose(weighted[0].location, marks[0][10:].mean(axis=0))
+    np.testing.assert_allclose(
+        weighted[0].location, marks[0][10:].mean(axis=0), **FLOAT64_ROUNDING
+    )
 
 
 def test_every_clusterless_algorithm_has_a_mark_reference_scale():
@@ -596,6 +619,8 @@ def test_reference_uses_requested_environments_every_group_and_the_weights():
         np.testing.assert_array_equal(time[sample], times)
         spike_weights = sample_weights[sample]
         expected = spike_weights @ marks / spike_weights.sum()
-        np.testing.assert_allclose(reference.location, expected, rtol=1e-10)
+        np.testing.assert_allclose(reference.location, expected, **FLOAT64_ROUNDING)
         # The masked environment and the weights both move the centre.
-        assert not np.allclose(reference.location, marks.mean(axis=0), rtol=1e-3)
+        assert not np.allclose(
+            reference.location, marks.mean(axis=0), rtol=WEIGHTING_SHIFT_RTOL
+        )

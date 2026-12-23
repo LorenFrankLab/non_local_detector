@@ -26,7 +26,11 @@ from non_local_detector.transition_operators import (
     DenseBlock,
     build_transition_operator,
 )
-from tests.conftest import precision_mode, set_place_grid
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    precision_mode,
+    set_place_grid,
+)
 from tests.likelihoods._sorted_spikes_helpers import dot_general_precisions
 
 STATE_IND = np.array([0, 0, 1, 1])
@@ -115,7 +119,7 @@ def test_dense_pair_terms_match_a_float64_sum_in_either_form(
     expected = one_hot @ terms @ one_hot.T
     if weight is not None:
         expected = expected * np.asarray(weight, np.float64)
-    np.testing.assert_allclose(pairs, expected, rtol=1e-6)
+    np.testing.assert_allclose(pairs, expected, **FLOAT32_RELATIVE)
 
 
 @pytest.mark.parametrize(
@@ -257,7 +261,7 @@ def _assert_smooths_like_dense(operator, matrix, n_time=69):
     np.testing.assert_allclose(
         products.dataset.acausal_state_probabilities,
         dense.dataset.acausal_state_probabilities,
-        rtol=1e-5,
+        **FLOAT32_RELATIVE,
     )
 
 

@@ -24,8 +24,16 @@ from non_local_detector.continuous_state_transitions import RandomWalk
 from non_local_detector.environment import Environment
 from non_local_detector.models import SortedSpikesDecoder
 from non_local_detector.time_edges import time_edges_from_centers
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    uniform_density_scaling,
+)
 
 PLACE_BIN_SIZE = 2.0
+# Median decoding error on the simulated tracks: a scientific accuracy threshold.
+POSITION_ERROR_CM = 5.0
 
 # name: (node positions, edges in the order added, edge_order, edge_spacing).
 # In each, graph.edges lists the edges in a different order than they were
@@ -175,7 +183,9 @@ def test_grid_is_independent_of_edge_id_labels(
     assert len(nodes_df) == environment.place_bin_centers_.shape[0]
     columns = ["linear_position", "x_position", "y_position"]
     np.testing.assert_allclose(
-        nodes_df[columns].to_numpy(), reference_nodes_df[columns].to_numpy()
+        nodes_df[columns].to_numpy(),
+        reference_nodes_df[columns].to_numpy(),
+        **FLOAT64_RELATIVE,
     )
     # Each bin is labeled with its own edge's edge_id (-1 in the gaps).
     on_edge = np.asarray(nodes_df.edge_id) != -1
@@ -191,7 +201,7 @@ def test_grid_is_independent_of_edge_id_labels(
             nodes_df.loc[on_edge, ["x_position", "y_position"]].to_numpy()
         ).squeeze(),
         nodes_df.linear_position[on_edge],
-        atol=1e-9,
+        **FLOAT64_ROUNDING,
     )
 
 
@@ -203,7 +213,7 @@ def test_position_linearizes_onto_its_own_edge(track, convention):
     points, expected = _points_along_edges(track)
 
     np.testing.assert_allclose(
-        environment.decoding_position(points).squeeze(), expected, atol=1e-9
+        environment.decoding_position(points).squeeze(), expected, **FLOAT64_ROUNDING
     )
 
 
@@ -219,8 +229,10 @@ def test_random_walk_is_independent_of_edge_id_labels(
     reference = RandomWalk().make_state_transition([reference_environments[track]])
 
     interior = environment.is_track_interior_
-    np.testing.assert_allclose(transition[interior].sum(axis=1), 1.0, atol=1e-10)
-    np.testing.assert_allclose(transition, reference, atol=1e-12)
+    np.testing.assert_allclose(
+        transition[interior].sum(axis=1), 1.0, **uniform_density_scaling()
+    )
+    np.testing.assert_allclose(transition, reference, **FLOAT64_ROUNDING)
 
 
 def _w_track_session(environment: Environment):
@@ -303,13 +315,12 @@ def test_decoding_is_independent_of_edge_id_labels(convention):
     np.testing.assert_allclose(
         posterior[convention].values,
         posterior["graph_edges_index"].values,
-        rtol=1e-6,
-        atol=1e-10,
+        **FLOAT32_RELATIVE,
     )
 
     map_position = posterior[convention].idxmax("position").values
     true_position = linear_position[~is_training][::5]
-    assert np.median(np.abs(map_position - true_position)) < 5.0
+    assert np.median(np.abs(map_position - true_position)) < POSITION_ERROR_CM
 
     edges = {
         name: [

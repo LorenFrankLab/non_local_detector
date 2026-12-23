@@ -38,6 +38,13 @@ from non_local_detector.likelihoods.sorted_spikes_diffusion import (
 from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    exact_on_cpu,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     binned_spike_counts_reference,
     make_linear_track_env,
@@ -47,7 +54,42 @@ from tests.likelihoods._sorted_spikes_helpers import (
     simulate_place_data,
     simulate_sparse_uniform_tracking,
 )
-from tests.likelihoods.conftest import FLOAT32_ROUNDING
+from tests.likelihoods.conftest import REGROUPED_FLOAT32
+
+# The float32 rate floor against the float64 constant RATE_EPS_HZ: 4e-9
+# relative measured.
+RATE_FLOOR_FLOAT32 = {"rtol": 1e-7, "atol": 0.0}
+
+# Heat-kernel rank truncation approximates the full-rank place fields:
+# median and largest relative error over each field's substantial bins.
+TRUNCATION_MEDIAN_REL_ERROR_MAX = 1e-5
+TRUNCATION_MAX_REL_ERROR_MAX = 1e-3
+# Diffusion and KDE are different smoothers: median relative error of the
+# place fields' cores.
+DIFFUSION_KDE_MEDIAN_REL_ERROR_MAX = 0.05
+# Statistical recovery of simulated place-field peaks: within 2 cm for 1 cm
+# fields, within 5 cm (and 15-25 Hz for a 20 Hz cell) for a 10 cm field.
+FIELD_PEAK_ERROR_CM = 2.0
+WIDE_FIELD_PEAK_ERROR_CM = 5.0
+WIDE_FIELD_PEAK_RATE_RANGE_HZ = (15.0, 25.0)
+# Poisson noise of the simulated rates: raw pixellated rate within 20% of
+# 20 Hz, fitted rate under sparse tracking within 15% of 10 Hz.
+RAW_RATE_RTOL = 0.2
+SPARSE_TRACKING_RATE_RTOL = 0.15
+# Rate leaked across a barrier: diffusion keeps it below 1%, KDE leaks more
+# than 5% (which makes the fixture discriminating).
+DIFFUSION_BARRIER_LEAK_MAX = 0.01
+KDE_BARRIER_LEAK_MIN = 0.05
+# Occupancy bias at a reflecting boundary: diffusion stays near the flat
+# truth, KDE dips far below it, and diffusion's is under 0.3 of KDE's.
+DIFFUSION_EDGE_BIAS_MAX = 0.1
+KDE_EDGE_BIAS_MIN = 0.2
+EDGE_BIAS_RATIO_MAX = 0.3
+# Decoding accuracy on simulated data: MAP position vs true position.
+DECODING_CORRELATION_MIN = 0.9
+# A 2000 cm bandwidth spreads occupancy only approximately uniformly over a
+# finite track: narrow- to wide-bin density ratio near 1.
+OCCUPANCY_DENSITY_RATIO_ATOL = 0.01
 
 
 @pytest.fixture(scope="module")
@@ -107,7 +149,7 @@ def test_fit_returns_full_grid_place_fields(env_2d, three_neuron_diffusion):
 
     no_spike = np.asarray(encoding["no_spike_part_log_likelihood"])
     assert no_spike.shape == (n_total,)
-    np.testing.assert_allclose(no_spike, place_fields.sum(axis=0), rtol=1e-6)
+    np.testing.assert_allclose(no_spike, place_fields.sum(axis=0), **FLOAT32_RELATIVE)
 
     # node_order / bin_sizes are carried per the shared contract.
     n_interior = int(is_interior.sum())
@@ -156,6 +198,24 @@ def test_fit_coerces_scalar_position_std_and_rejects_per_dim(env_2d):
         fit_sorted_spikes_diffusion_encoding_model(
             **common, position_std=np.array([6.0, 7.0])
         )
+
+
+def test_fit_requires_a_positive_integer_rank(env_2d):
+    """NumPy integers are accepted; a float rank is refused before the
+    eigensolver, where it can crash the process."""
+    time, position, spike_times = simulate_place_data(env_2d, n_neurons=2)
+    common = {
+        "position_time": time,
+        "position": position,
+        "spike_times": spike_times,
+        "environment": env_2d,
+        "position_std": 6.0,
+    }
+    for bad_rank in (21.0, True, 0, -1):
+        with pytest.raises(ValidationError, match="rank must be"):
+            fit_sorted_spikes_diffusion_encoding_model(**common, rank=bad_rank)
+    # SciPy would size its workspace, rank * (rank + 8), in an int8.
+    fit_sorted_spikes_diffusion_encoding_model(**common, rank=np.int8(20))
 
 
 def test_fit_truncated_rank_full_grid_and_predict(env_2d):
@@ -237,8 +297,8 @@ def test_fit_auto_truncation_is_near_lossless_and_reduces_rank():
             / full_pf[neuron, substantial]
         )
     rel = np.concatenate(rels)
-    assert np.median(rel) < 1e-5
-    assert np.max(rel) < 1e-3
+    assert np.median(rel) < TRUNCATION_MEDIAN_REL_ERROR_MAX
+    assert np.max(rel) < TRUNCATION_MAX_REL_ERROR_MAX
 
 
 def test_fit_silent_cell_and_zero_neurons(env_2d):
@@ -260,7 +320,9 @@ def test_fit_silent_cell_and_zero_neurons(env_2d):
     assert place_fields.shape == (2, n_total)
     assert np.all(np.isfinite(place_fields))
     # The silent cell has mean_rate 0, so its interior field floors uniformly to EPS.
-    np.testing.assert_allclose(place_fields[1, is_interior], RATE_EPS_HZ)
+    np.testing.assert_allclose(
+        place_fields[1, is_interior], RATE_EPS_HZ, **RATE_FLOOR_FLOAT32
+    )
 
     empty = fit_sorted_spikes_diffusion_encoding_model(
         position_time=time,
@@ -310,7 +372,7 @@ def test_kde_dropin_equivalence_on_wall_less_field():
         np.asarray(diffusion["place_fields"]),
         np.asarray(kde["place_fields"]),
     )
-    assert max(medians) < 0.05
+    assert max(medians) < DIFFUSION_KDE_MEDIAN_REL_ERROR_MAX
 
 
 # synthetic tracking jumps are incidental to this test.
@@ -343,7 +405,9 @@ def test_nonuniform_weights_parity_with_kde(env_2d):
     )
     # mean_rates are smoother-independent (weighted spike sum / weight sum).
     np.testing.assert_allclose(
-        np.asarray(diffusion["mean_rates"]), np.asarray(kde["mean_rates"]), rtol=1e-6
+        np.asarray(diffusion["mean_rates"]),
+        np.asarray(kde["mean_rates"]),
+        **FLOAT64_RELATIVE,
     )
     # The weighted place fields must also track KDE's weighted result: this is the
     # load-bearing check that spike fields are weighted by weights_at_spike_times,
@@ -355,7 +419,7 @@ def test_nonuniform_weights_parity_with_kde(env_2d):
         np.asarray(diffusion["place_fields"]),
         np.asarray(kde["place_fields"]),
     )
-    assert max(medians) < 0.05
+    assert max(medians) < DIFFUSION_KDE_MEDIAN_REL_ERROR_MAX
 
 
 def simulate_linear_track_data(place_centers=(2.0, 8.0), seed: int = 3):
@@ -400,7 +464,7 @@ def test_linearized_track_graph_fit_and_predict():
     # Each field peaks near its place cell's linear position (linear ≈ x here).
     linear_centers = env.place_bin_centers_.ravel()
     for center, field in zip(place_centers, place_fields, strict=True):
-        assert abs(linear_centers[np.argmax(field)] - center) < 2.0
+        assert abs(linear_centers[np.argmax(field)] - center) < FIELD_PEAK_ERROR_CM
 
     decode_time_edges = time_edges_from_centers(time[:100])
     nonlocal_ll = predict_sorted_spikes_diffusion_log_likelihood(
@@ -472,7 +536,7 @@ def test_rate_is_smoothed_count_over_smoothed_exposure_on_unequal_bins():
     expected = np.clip(counts / exposure[:, np.newaxis], RATE_EPS_HZ, None)
     fitted = np.asarray(encoding["place_fields"])[:, node_order].T
 
-    np.testing.assert_allclose(fitted, expected, rtol=1e-5)
+    np.testing.assert_allclose(fitted, expected, **FLOAT32_RELATIVE)
 
 
 def test_exposure_weighted_mean_rate_equals_mean_rate_on_unequal_bins():
@@ -486,7 +550,9 @@ def test_exposure_weighted_mean_rate_equals_mean_rate_on_unequal_bins():
 
     weighted_mean = fitted @ exposure / exposure.sum()
 
-    np.testing.assert_allclose(weighted_mean, encoding["mean_rates"], rtol=1e-5)
+    np.testing.assert_allclose(
+        weighted_mean, encoding["mean_rates"], **FLOAT32_ROUNDING
+    )
 
 
 def test_pixellated_spikes_share_the_exposure_rule_under_sparse_tracking():
@@ -511,10 +577,12 @@ def test_pixellated_spikes_share_the_exposure_rule_under_sparse_tracking():
     unexposed = exposure == 0.0
     assert unexposed.sum() >= 15  # the odd bins (and the never-visited last bin)
     np.testing.assert_array_equal(counts[unexposed], 0.0)
-    np.testing.assert_allclose(counts.sum(), len(spike_times[0]))
-    np.testing.assert_allclose(mean_rate, counts.sum() / exposure.sum())
+    np.testing.assert_allclose(counts.sum(), len(spike_times[0]), **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(
+        mean_rate, counts.sum() / exposure.sum(), **FLOAT64_ROUNDING
+    )
     raw_rate = counts[~unexposed] / exposure[~unexposed]
-    assert np.max(np.abs(raw_rate / 20.0 - 1.0)) < 0.2
+    assert np.max(np.abs(raw_rate / 20.0 - 1.0)) < RAW_RATE_RTOL
 
 
 def test_uniform_rate_is_recovered_under_sparse_tracking():
@@ -524,7 +592,7 @@ def test_uniform_rate_is_recovered_under_sparse_tracking():
         time, position, spike_times, env, position_std=2.5, disable_progress_bar=True
     )
     place_field = np.asarray(encoding["place_fields"])[0]
-    assert np.max(np.abs(place_field / 10.0 - 1.0)) < 0.15
+    assert np.max(np.abs(place_field / 10.0 - 1.0)) < SPARSE_TRACKING_RATE_RTOL
 
 
 def test_local_no_spikes_equals_negative_local_rate_sum(env_2d):
@@ -557,7 +625,7 @@ def test_local_no_spikes_equals_negative_local_rate_sum(env_2d):
     expected = -(decode_time[1] - decode_time[0]) * np.clip(
         place_fields[:, bin_inds], RATE_EPS_HZ, None
     ).sum(axis=0)
-    np.testing.assert_allclose(ll_local, expected[:, None], rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(ll_local, expected[:, None], **FLOAT32_ROUNDING)
 
 
 def test_local_linear_interpolation_evaluates_point_rate_in_1d():
@@ -596,7 +664,7 @@ def test_local_linear_interpolation_evaluates_point_rate_in_1d():
         )
     )
 
-    np.testing.assert_allclose(ll_local, -1.75, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(ll_local, -1.75, **FLOAT32_ROUNDING)
 
 
 def test_local_linear_interpolation_evaluates_point_rate_in_2d():
@@ -645,7 +713,7 @@ def test_local_linear_interpolation_evaluates_point_rate_in_2d():
     )
 
     # No spikes -> local LL = -local_rate; the x-ramp interpolates exactly to x0.
-    np.testing.assert_allclose(ll_local, -x0, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(ll_local, -x0, **FLOAT32_ROUNDING)
 
 
 def _local_log_likelihood(env, position, place_fields, local_interpolation):
@@ -694,8 +762,7 @@ def test_local_linear_interpolation_falls_back_to_nearest_off_grid(env_2d):
     np.testing.assert_allclose(
         _local_log_likelihood(env, position, place_fields, "linear"),
         _local_log_likelihood(env, position, place_fields, "nearest"),
-        rtol=1e-6,
-        atol=1e-6,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -717,14 +784,16 @@ def test_local_linear_interpolation_falls_back_to_nearest_across_a_wall():
     centers = env.place_bin_centers_
     nearest_bin = env.get_bin_ind(position[:1])[0]
     assert is_interior[nearest_bin]
-    assert np.allclose(centers[nearest_bin], [15.0, 19.0])
-    gap_bin = np.flatnonzero(np.all(np.isclose(centers, [17.0, 19.0]), axis=1))[0]
+    assert np.allclose(centers[nearest_bin], [15.0, 19.0], **FLOAT64_ROUNDING)
+    gap_bin = np.flatnonzero(
+        np.all(np.isclose(centers, [17.0, 19.0], **FLOAT64_ROUNDING), axis=1)
+    )[0]
     assert not is_interior[gap_bin]
 
     linear_ll = _local_log_likelihood(env, position, place_fields, "linear")
     nearest_ll = _local_log_likelihood(env, position, place_fields, "nearest")
 
-    np.testing.assert_allclose(linear_ll, nearest_ll, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(linear_ll, nearest_ll, **FLOAT32_ROUNDING)
     # Interpolating would have given 0.7 * rate(x=15): a different value.
     blended = 0.7 * place_fields[0, nearest_bin] + 0.3 * place_fields[0, gap_bin]
     assert not np.isclose(blended, -nearest_ll[0, 0])
@@ -776,8 +845,8 @@ def test_no_rate_leak_across_impassable_barrier():
 
     # Diffusion assigns ~no rate across the barrier (right room has no spikes and the
     # component is isolated, so it floors to EPS); KDE leaks a substantial fraction.
-    assert diffusion_leak < 0.01
-    assert kde_leak > 0.05
+    assert diffusion_leak < DIFFUSION_BARRIER_LEAK_MAX
+    assert kde_leak > KDE_BARRIER_LEAK_MIN
     assert kde_leak > 10 * diffusion_leak
 
 
@@ -825,8 +894,11 @@ def test_unvisited_interior_bins_get_floor_rate(full_rank):
     unvisited = bin_centers > 130.0
     assert np.all(place_fields[:, unvisited] == RATE_EPS_HZ)
     # The visited mid-track field is unaffected: it still peaks near 20 Hz at 50.
-    assert abs(bin_centers[np.argmax(place_fields[0])] - 50.0) < 5.0
-    assert 15.0 < place_fields[0].max() < 25.0
+    assert (
+        abs(bin_centers[np.argmax(place_fields[0])] - 50.0) < WIDE_FIELD_PEAK_ERROR_CM
+    )
+    low, high = WIDE_FIELD_PEAK_RATE_RANGE_HZ
+    assert low < place_fields[0].max() < high
 
 
 def test_truncated_rank_conserves_per_component_occupancy_mass():
@@ -869,7 +941,7 @@ def test_truncated_rank_conserves_per_component_occupancy_mass():
 
     full = per_component_occupancy_mass(None)
     truncated = per_component_occupancy_mass(8)
-    np.testing.assert_allclose(truncated, full, atol=1e-9)
+    np.testing.assert_allclose(truncated, full, **FLOAT64_ROUNDING)
 
 
 # synthetic tracking jumps are incidental to this test.
@@ -931,9 +1003,9 @@ def test_less_edge_bias_than_kde():
 
     # Diffusion's reflecting boundary keeps the boundary ring near the flat truth; KDE's
     # boundary ring dips far below it (~40% mass loss at the wall).
-    assert diffusion_bias < 0.1
-    assert kde_bias > 0.2
-    assert diffusion_bias < 0.3 * kde_bias
+    assert diffusion_bias < DIFFUSION_EDGE_BIAS_MAX
+    assert kde_bias > KDE_EDGE_BIAS_MIN
+    assert diffusion_bias < EDGE_BIAS_RATIO_MAX * kde_bias
 
 
 # ----------------------------------------------------------------------------
@@ -1046,7 +1118,7 @@ def test_invariants_place_fields_and_likelihood(env_2d, three_neuron_fit):
     )
     # The window holds spikes, so the count term is exercised, not just -dt * rate.
     assert binned_spike_counts_reference(spike_times, edges).sum() > 20
-    np.testing.assert_allclose(ll, expected, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(ll, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize(
@@ -1096,13 +1168,15 @@ def test_end_to_end_sorted_spikes_decoder(algorithm, algorithm_params):
     posterior = results.acausal_posterior
     assert posterior.shape[0] == len(time)
     assert np.all(np.isfinite(posterior.values))
-    np.testing.assert_allclose(posterior.sum("state_bins").values, 1.0, atol=1e-5)
+    np.testing.assert_allclose(
+        posterior.sum("state_bins").values, 1.0, **FLOAT32_ROUNDING
+    )
 
     # Trajectory recovery: the MAP-decoded position tracks the true position.
     bin_position = np.asarray(posterior["position"].values)
     decoded_position = bin_position[np.asarray(posterior.values).argmax(axis=1)]
     corr = np.corrcoef(decoded_position, np.asarray(position).ravel())[0, 1]
-    assert corr > 0.9
+    assert corr > DECODING_CORRELATION_MIN
 
 
 @pytest.mark.parametrize("rows", [None, slice(37, 901), slice(100, 100)])
@@ -1132,7 +1206,7 @@ def test_local_count_blocks_match_unblocked(three_neuron_fit, rows, monkeypatch)
     # Three neurons of int64 counts: a 128-row block budget.
     monkeypatch.setattr(poisson, "COUNT_BLOCK_BYTES", 128 * 3 * 8)
     blocked = predict(time, position, spike_times, **arguments)
-    np.testing.assert_array_equal(blocked, unblocked)
+    np.testing.assert_allclose(blocked, unblocked, **exact_on_cpu(FLOAT32_ROUNDING))
     start, stop, _ = (slice(None) if rows is None else rows).indices(1000)
     assert sum(block_rows) == stop - start
     assert max(block_rows, default=0) <= 128
@@ -1195,7 +1269,7 @@ def test_local_prediction_can_be_traced(three_neuron_fit, wrap, reduction_path):
         traced = jax.eval_shape(local)
         assert (traced.shape, traced.dtype) == (eager.shape, eager.dtype)
     else:
-        np.testing.assert_allclose(jax.jit(local)(), eager, **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(jax.jit(local)(), eager, **REGROUPED_FLOAT32)
 
 
 @pytest.mark.parametrize("disable_jit", [False, True])
@@ -1351,5 +1425,7 @@ def test_occupancy_spreads_to_uniform_density_across_unequal_bins():
     narrow = bin_sizes < 1.5
     occupancy = encoding["occupancy"]
     np.testing.assert_allclose(
-        occupancy[narrow].mean() / occupancy[~narrow].mean(), 1.0, atol=0.01
+        occupancy[narrow].mean() / occupancy[~narrow].mean(),
+        1.0,
+        atol=OCCUPANCY_DENSITY_RATIO_ATOL,
     )

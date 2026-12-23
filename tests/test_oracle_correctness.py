@@ -22,6 +22,7 @@ from non_local_detector.simulate.clusterless_simulation import make_simulated_ru
 # Test configuration constants
 POSITION_STD = 6.0
 WAVEFORM_STD = 24.0
+# Oracle decoding accuracy: decoded position within this many cm of the truth.
 POSITION_TOLERANCE = 10.0
 # Measured top-1 accuracy is 0.98; decoding against shuffled time gives 0.12.
 TOP1_ACCURACY_THRESHOLD = 0.90

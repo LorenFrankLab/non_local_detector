@@ -17,12 +17,11 @@ import pytest
 
 from non_local_detector import NonLocalSortedSpikesDetector, time_edges_from_centers
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
 from tests.models._helpers import SORTED_SIM_RATE
 
 N_CHUNKS = 5
 DECODE = slice(10_000, 10_200)
-PARITY_KWARGS = {"rtol": 1e-5, "atol": 1e-6}
 
 
 def make_detector():
@@ -101,12 +100,12 @@ def assert_matches_fresh_run(reused, fresh):
     np.testing.assert_allclose(
         reused.acausal_posterior.to_numpy(),
         fresh.acausal_posterior.to_numpy(),
-        **PARITY_KWARGS,
+        **FLOAT32_ROUNDING,
     )
     np.testing.assert_allclose(
         reused.attrs["marginal_log_likelihoods"],
         fresh.attrs["marginal_log_likelihoods"],
-        **PARITY_KWARGS,
+        **FLOAT32_ROUNDING,
     )
 
 
@@ -134,7 +133,7 @@ def test_second_estimate_parameters_ignores_the_stored_log_likelihood(
     # Guard the guard: run A's stored likelihood differs from run B's, so a
     # leak would change the posterior.
     assert not np.allclose(
-        stored, log_likelihood_of(fresh_detector, second), **PARITY_KWARGS
+        stored, log_likelihood_of(fresh_detector, second), **FLOAT32_ROUNDING
     )
     assert_matches_fresh_run(reused, fresh)
 
@@ -200,8 +199,8 @@ def test_cached_likelihood_is_recomputed_after_the_encoding_model_updates(datase
 
     # Guard the guard: the M-step must have changed the likelihood, otherwise
     # a stale cache would be indistinguishable from a fresh computation.
-    assert not np.allclose(after_one_iteration, fresh, **PARITY_KWARGS)
-    np.testing.assert_allclose(stored, fresh, **PARITY_KWARGS)
+    assert not np.allclose(after_one_iteration, fresh, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(stored, fresh, **FLOAT32_ROUNDING)
 
 
 @em_stops_at_max_iter
@@ -214,7 +213,9 @@ def test_predict_ignores_the_stored_log_likelihood(datasets):
     stored = np.asarray(detector.log_likelihood_)
     # Guard the guard: the stored likelihood of A's spikes differs from this
     # model's likelihood of B's spikes, so reading it would change the result.
-    assert not np.allclose(stored, log_likelihood_of(detector, second), **PARITY_KWARGS)
+    assert not np.allclose(
+        stored, log_likelihood_of(detector, second), **FLOAT32_ROUNDING
+    )
 
     predict_kwargs = {
         "spike_times": second["spike_times"],

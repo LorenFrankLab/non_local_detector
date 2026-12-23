@@ -16,6 +16,11 @@ from non_local_detector.core import (
 from tests.conftest import precision_mode
 from tests.likelihoods._sorted_spikes_helpers import dot_general_precisions
 
+# Float32 state probabilities (0.01 to 0.99) against the float64 sum of their
+# bins: 1.4e-8 measured on the A100 at 0.01, which is 1.4e-6 relative, so
+# FLOAT32_RELATIVE fails there.
+STATE_SUM_FLOAT32 = {"rtol": 1e-6, "atol": 1e-7}
+
 
 @pytest.mark.parametrize("covariate", [False, True])
 @pytest.mark.parametrize("n_chunks", [1, 3])
@@ -59,7 +64,7 @@ def test_state_aggregation_matches_float64_sum_without_tf32(covariate, n_chunks)
                 for state in range(2)
             ]
         )
-        np.testing.assert_allclose(state_probabilities, expected, rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(state_probabilities, expected, **STATE_SUM_FLOAT32)
 
 
 def _transition_passes():

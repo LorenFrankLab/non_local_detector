@@ -12,13 +12,12 @@ import pytest
 
 from non_local_detector.models.decoder import ClusterlessDecoder
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
+from tests.conftest import FLOAT32_ROUNDING
 
 # Test configuration constants
 POSITION_STD = 6.0
 WAVEFORM_STD = 24.0
 BLOCK_SIZE = 100
-NORMALIZATION_RTOL = 1e-5
-NORMALIZATION_ATOL = 1e-8
 SIMULATION_SEED = 200
 
 
@@ -126,8 +125,7 @@ def test_posterior_is_normalized_and_nonnegative(
     np.testing.assert_allclose(
         posterior_sum,
         1.0,
-        rtol=NORMALIZATION_RTOL,
-        atol=NORMALIZATION_ATOL,
+        **FLOAT32_ROUNDING,
         err_msg=f"Posterior not normalized: min={posterior_sum.min():.10f}, "
         f"max={posterior_sum.max():.10f}, mean={posterior_sum.mean():.10f}",
     )
