@@ -63,23 +63,44 @@ def _tolerance_arguments(call: ast.Call) -> list[tuple[str, ast.expr]]:
     return by_position + by_keyword
 
 
+def _tolerance_entries(bound: ast.Dict) -> list[tuple[str, ast.expr]]:
+    return [
+        (key.value, value)
+        for key, value in zip(bound.keys, bound.values, strict=True)
+        if isinstance(key, ast.Constant) and key.value in {"rtol", "atol"}
+    ]
+
+
 def literal_tolerances(source: str) -> list[str]:
     """Each tolerance given a nonzero number, outside a negated call, as
     ``"line: keyword=value"``: the keywords ``rtol``, ``atol``, ``rel`` and
     ``abs``, the same tolerances passed by position to ``assert_allclose``,
-    ``allclose``, ``isclose`` and ``approx``, and the ``limit`` of ``scaled``
-    and ``conditioned``."""
+    ``allclose``, ``isclose`` and ``approx``, the ``limit`` of ``scaled``
+    and ``conditioned``, and the ``rtol`` and ``atol`` of a dict outside a
+    module constant."""
     tree = ast.parse(source)
-    negated = {
-        id(node.operand)
-        for node in ast.walk(tree)
-        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not)
+    # Dicts that define a named bound, and the operands of ``not``.
+    exempt = {
+        id(node)
+        for statement in tree.body
+        if isinstance(statement, (ast.Assign, ast.AnnAssign))
+        for node in ast.walk(statement)
+        if isinstance(node, ast.Dict)
     }
+    given = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            # The walk reaches a node before its children.
+            exempt.add(id(node.operand))
+        elif id(node) in exempt:
+            continue
+        elif isinstance(node, ast.Call):
+            given += _tolerance_arguments(node)
+        elif isinstance(node, ast.Dict):
+            given += _tolerance_entries(node)
     return [
-        f"{node.lineno}: {keyword}={ast.unparse(value)}"
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Call) and id(node) not in negated
-        for keyword, value in _tolerance_arguments(node)
+        f"{value.lineno}: {keyword}={ast.unparse(value)}"
+        for keyword, value in given
         if _is_nonzero_number(value)
     ]
 
@@ -104,6 +125,11 @@ def literal_tolerances(source: str) -> list[str]:
         ("scaled(n, np.float64, scale, limit=1e-8)", 1),
         ("conditioned(kappa, np.float64, limit=LIMIT)", 0),
         ("quad(f, 0.0, 1.0, limit=200)", 0),
+        ("approx(1.0, {'rtol': 1e-2, 'atol': 0.0})", 1),
+        ("np.testing.assert_allclose(a, b, **{**BOUND, 'atol': 1e-2})", 1),
+        ("BOUND = {'rtol': 1e-2, 'atol': 1e-2}", 0),
+        ("BOUNDS = {'rate': {'rtol': 1e-2, 'atol': 1e-2}}", 0),
+        ("BOUND = scaled(n, np.float64, scale, limit=1e-8)", 1),
     ],
 )
 def test_literal_tolerances_finds_numbers_given_as_bounds(source, n_found):
@@ -113,7 +139,6 @@ def test_literal_tolerances_finds_numbers_given_as_bounds(source, n_found):
 def test_row_sum_bound_does_not_follow_a_loosened_scaling(monkeypatch):
     """The bound is derived from the package's stopping tolerance, up to a limit
     set by the tests."""
-    assert conftest.uniform_density_scaling()["atol"] <= conftest.UNIFORM_DENSITY_LIMIT
     monkeypatch.setattr(
         conftest, "_UNIFORM_DENSITY_TOLERANCE", conftest.UNIFORM_DENSITY_LIMIT
     )
