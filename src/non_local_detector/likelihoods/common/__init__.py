@@ -111,6 +111,7 @@ from non_local_detector.likelihoods.common.reductions import (
     deterministic_row_add,
     deterministic_row_sum,
     deterministic_segment_sum,
+    reduce_by_platform,
 )
 from non_local_detector.likelihoods.common.spike_blocks import (
     LOCAL_SPIKE_BLOCK,
@@ -118,6 +119,7 @@ from non_local_detector.likelihoods.common.spike_blocks import (
     common_mark_dtype,
     fold_spike_blocks,
     mixture_block_passes,
+    rows_in_blocks,
     shared_block_rows,
     spike_block_passes,
     spike_blocks,
@@ -267,10 +269,12 @@ __all__ = [
     "prepare_kde_local_inputs",
     "prepared_kde_log_densities",
     "prepared_kde_log_density",
+    "reduce_by_platform",
     "repair_flagged",
     "require_position",
     "requires_time_edges",
     "resolve_row_slice",
+    "rows_in_blocks",
     "select_decode_marks",
     "select_spike_rows",
     "select_spikes_in_rows",
