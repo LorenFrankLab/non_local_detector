@@ -15,9 +15,9 @@ package's warnings without matching message text. Warnings from other libraries
 All of them are importable from `non_local_detector` and
 `non_local_detector.exceptions`. A warning about a method's data fires once per
 public call, however many chunks or EM iterations the call runs. The exception
-is a warning from an encoding fit: `estimate_parameters` with
-`estimate_encoding_model=True` refits the encoding model at each iteration, and
-each refit can repeat it. The
+is a warning from an encoding fit, which can repeat for each environment and
+encoding group, and for each EM iteration that refits the encoding model
+(`estimate_parameters` with `estimate_encoding_model=True`). The
 [data contract](data_contract.md) says what the package expects of your data.
 
 ## Filtering

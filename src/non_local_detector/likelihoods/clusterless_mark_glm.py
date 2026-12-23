@@ -16,8 +16,8 @@ each ``lambda_ek(x)`` is a Poisson GLM rate map. The fit has two stages:
     with occupancy as exposure. The maps use the sorted-spikes GLM's splines
     (along the branches of a track graph, or over position in 1-D), or in 2-D
     open fields, by default, the environment's smoothest eigenmodes
-    (``rate_map_basis``), and its position-cell sums and log-rate prior (see
-    ``fit_sorted_spikes_glm_encoding_model``).
+    (``rate_map_basis``). The position-cell sums and log-rate prior are also
+    that GLM's (see ``fit_sorted_spikes_glm_encoding_model``).
 
 Every rate the model reports is the fitted map clamped at the component's rate
 cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate over the
@@ -1128,7 +1128,7 @@ def fit_clusterless_mark_glm_encoding_model(
         ``environment_grid``, and:
 
         emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-            The rate maps' spline basis.
+            The rate maps' basis.
         mark_mixtures : list of MarkMixture or None
             Per electrode; None for a zero-rate electrode (no positive-weight
             encoding spikes).
@@ -2061,7 +2061,7 @@ def predict_clusterless_mark_glm_log_likelihood(
     environment : Environment
         The environment the model was fit on.
     emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-        The rate maps' spline basis, from the fit.
+        The rate maps' basis, from the fit.
     mark_mixtures : list of MarkMixture or None
         Per electrode, from the fit; None for a zero-rate electrode.
     rate_coefficients : list of np.ndarray or None

@@ -7626,7 +7626,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
     environment : Environment
         Environment the model was fit on.
     emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-        Rate-map spline basis, from the fit.
+        Rate-map basis, from the fit.
     mark_mixtures : list of ProbeMarkMixture or None
         Fitted probe mixtures per electrode; None for zero-rate electrodes.
     rate_coefficients : list of np.ndarray or None
