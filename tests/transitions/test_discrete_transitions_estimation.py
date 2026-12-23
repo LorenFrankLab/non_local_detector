@@ -677,12 +677,8 @@ class TestExpandedDiscreteTransitionCounts:
     def test_stationary_counts_are_reproducible(self):
         """Repeated calls on the same rows give bit-identical counts.
 
-        Summing bin pairs into discrete-state pairs by scatter-add let a GPU
-        add the float32 terms in a different order on every call: 50 of 50
-        calls of one compiled function differed, by up to 2.6e-7 relative, on
-        an A100, so the same EM fit differed from run to run. XLA:CPU applies
-        a scatter's updates in order, so on a CPU this passes either way; it
-        can only catch the scatter on a backend with floating-point atomics.
+        Fails only on a backend whose scatter-add uses floating-point atomics
+        (see ``tests/models/test_em_reproducibility.py``).
         """
         rng = np.random.default_rng(34)
         n_time, n_states = 2_000, 4
