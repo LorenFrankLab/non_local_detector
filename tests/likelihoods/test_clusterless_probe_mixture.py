@@ -5096,6 +5096,49 @@ def _fit_full_support_electrodes(
         )
 
 
+@pytest.mark.parametrize("n_em_iterations", [0, 2])
+def test_numpy_integer_options_fit_as_python_integers(n_em_iterations):
+    """The options that count something accept NumPy integers, as a parameter
+    grid holds them."""
+    options = {
+        "n_mark_components": 4,
+        "mark_fit_max_spikes": 500,
+        "mark_max_iter": 20,
+        "covariance_rank": 2,
+        "max_local_channels": 8,
+        "n_em_iterations": n_em_iterations,
+        "em_glm_steps": 3,
+        "em_patience": 2,
+        "em_validation_blocks": 2,
+        "em_validation_runs": 1,
+    }
+    rec = _make_dense_probe_recording(n_channels=12, n_units=4, duration=12.0, seed=2)
+
+    def fit(options):
+        with warnings.catch_warnings():
+            # The noise is not measured, on more than 4 channels.
+            warnings.simplefilter("ignore", ParameterWarning)
+            return fit_clusterless_probe_mixture_encoding_model(
+                rec["position_time"],
+                rec["position"],
+                rec["spike_times"],
+                rec["spike_waveform_features"],
+                rec["environment"],
+                contact_positions=rec["contact_positions"],
+                disable_progress_bar=True,
+                **options,
+            )
+
+    expected = fit(options)
+    actual = fit({name: np.int64(value) for name, value in options.items()})
+    np.testing.assert_array_equal(
+        actual["rate_coefficients"][0], expected["rate_coefficients"][0]
+    )
+    np.testing.assert_array_equal(
+        actual["mark_mixtures"][0].means, expected["mark_mixtures"][0].means
+    )
+
+
 @pytest.mark.parametrize(
     "em_validation_blocks", [0, 2], ids=["no validation", "inner validation"]
 )

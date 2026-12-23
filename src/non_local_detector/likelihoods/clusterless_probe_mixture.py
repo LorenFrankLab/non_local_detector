@@ -6908,12 +6908,16 @@ def fit_clusterless_probe_mixture_encoding_model(
     spike_block_size, max_candidate_components = _validate_predict_options(
         spike_block_size, max_candidate_components
     )
-    validate_positive_int("n_mark_components", n_mark_components)
-    validate_positive_int("mark_fit_max_spikes", mark_fit_max_spikes)
-    validate_positive_int("mark_max_iter", mark_max_iter)
-    validate_positive_int("em_patience", em_patience)
-    validate_positive_int("em_glm_steps", em_glm_steps)
-    validate_positive_int("covariance_rank", covariance_rank, allow_none=True)
+    n_mark_components = validate_positive_int("n_mark_components", n_mark_components)
+    mark_fit_max_spikes = validate_positive_int(
+        "mark_fit_max_spikes", mark_fit_max_spikes
+    )
+    mark_max_iter = validate_positive_int("mark_max_iter", mark_max_iter)
+    em_patience = validate_positive_int("em_patience", em_patience)
+    em_glm_steps = validate_positive_int("em_glm_steps", em_glm_steps)
+    covariance_rank = validate_positive_int(
+        "covariance_rank", covariance_rank, allow_none=True
+    )
     tail_df = _validate_tail_df(tail_df)
     rate_map_prior.validate_penalty_options(
         None,
@@ -6921,12 +6925,16 @@ def fit_clusterless_probe_mixture_encoding_model(
         allow_reml=True,
         log_rate_smoothness_std=log_rate_smoothness_std,
     )
-    validate_positive_int("max_local_channels", max_local_channels, allow_none=True)
+    max_local_channels = validate_positive_int(
+        "max_local_channels", max_local_channels, allow_none=True
+    )
     n_em_iterations = _validate_nonnegative_int("n_em_iterations", n_em_iterations)
     em_validation_blocks = _validate_nonnegative_int(
         "em_validation_blocks", em_validation_blocks
     )
-    validate_positive_int("em_validation_runs", em_validation_runs, allow_none=True)
+    em_validation_runs = validate_positive_int(
+        "em_validation_runs", em_validation_runs, allow_none=True
+    )
     if not (np.isfinite(mark_reg_covar) and mark_reg_covar > 0.0):
         msg = "mark_reg_covar must be finite and positive"
         raise ValidationError(msg, expected="> 0", got=repr(mark_reg_covar))
