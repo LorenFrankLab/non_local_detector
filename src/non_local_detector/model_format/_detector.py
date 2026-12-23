@@ -8,9 +8,9 @@ in ``_STORED`` (file name, attribute), plus:
     Each fitted environment (``environments_``): its configuration, and for an
     environment without a track graph the bin ``edges`` and interior mask it
     was fitted with. The grid is rebuilt from these (a track graph's from its
-    configuration alone, and whether it separates touching edges). The bin
-    centers and mask are stored too, for reading the grid without
-    non_local_detector.
+    configuration alone, and whether its edges were laid out by their measured
+    lengths). The bin centers and mask are stored too, for reading the grid
+    without non_local_detector.
 ``encoding_models``
     ``encoding_model_`` as ``{environment_name, encoding_group, model}``
     entries; each model's ``environment`` refers to a fitted environment by
@@ -696,12 +696,15 @@ def _environment_state(environment: Environment, encoder: Encoder, where: str) -
 def _environment_from_state(state: dict[str, Any], decoder: Decoder) -> Environment:
     environment = cast(Environment, decoder.decode(state["config"]))
     edges = [np.asarray(decoder.decode(edge)) for edge in state["edges"]]
-    if environment.track_graph is not None:
+    # Absent from files written before edges were measured: only the layout of
+    # that time gives the bins their models belong to.
+    is_saved_layout = environment.track_graph is not None and not state.get(
+        "has_measured_layout", False
+    )
+    if is_saved_layout:
+        environment = environment._with_grid_before_measured_layouts()
+    elif environment.track_graph is not None:
         environment.fit_place_grid()
-        # Absent from files written before positions were kept apart.
-        environment = environment._replace_place_grid(
-            has_measured_layout=state.get("has_measured_layout", False)
-        )
     else:
         options: dict[str, Any] = {
             "compute_all_pairs_distances": state["all_pairs_distances"]
@@ -721,6 +724,10 @@ def _environment_from_state(state: dict[str, Any], decoder: Decoder) -> Environm
     }
     if "place_bin_edges" in state:
         stored["place_bin_edges"] = np.asarray(decoder.decode(state["place_bin_edges"]))
+    if is_saved_layout and not _has_stored_grid(environment, stored):
+        # Also absent where measuring the edges changes nothing, and then a
+        # nearly vertical edge has other bins than it had before.
+        environment.fit_place_grid()
     return _with_stored_grid(environment, stored)
 
 
@@ -741,6 +748,25 @@ def _same_within_tolerance(rebuilt: Any, saved: np.ndarray) -> bool:
     )
 
 
+def _has_stored_grid(environment: Environment, stored: dict[str, Any]) -> bool:
+    """Whether every rebuilt grid array matches the one the file stores.
+
+    Within the rebuild tolerance; booleans exactly.
+    """
+    grid = environment.place_grid_
+    return len(stored["edges"]) == len(grid.edges) and all(
+        _same_within_tolerance(rebuilt, saved)
+        for rebuilt, saved in [
+            *zip(grid.edges, stored["edges"], strict=True),
+            *(
+                (getattr(grid, name), saved)
+                for name, saved in stored.items()
+                if name != "edges"
+            ),
+        ]
+    )
+
+
 def _with_stored_grid(environment: Environment, stored: dict[str, Any]) -> Environment:
     """``environment`` with the grid arrays the file stores, exactly.
 
@@ -748,27 +774,11 @@ def _with_stored_grid(environment: Environment, stored: dict[str, Any]) -> Envir
     record an exact hash of them (``environment_grid_fingerprint``). A rebuild
     on another platform can differ in the last bits (``np.interp`` is
     FMA-fused on some), so when every rebuilt array matches its stored value
-    within the rebuild tolerance (booleans exactly), the grid takes the stored
-    values. Otherwise the rebuilt grid is kept, and the environment's
-    fingerprint check refuses to decode.
+    (``_has_stored_grid``), the grid takes the stored values. Otherwise the
+    rebuilt grid is kept, and the environment's fingerprint check refuses to
+    decode.
     """
-    grid = environment.place_grid_
-    rebuilt = {
-        "edges": grid.edges,
-        "place_bin_centers": grid.place_bin_centers,
-        "is_track_interior": grid.is_track_interior,
-        "place_bin_edges": grid.place_bin_edges,
-    }
-    if len(stored["edges"]) != len(grid.edges) or not all(
-        _same_within_tolerance(a, b)
-        for a, b in zip(grid.edges, stored["edges"], strict=True)
-    ):
-        return environment
-    if not all(
-        _same_within_tolerance(rebuilt[name], value)
-        for name, value in stored.items()
-        if name != "edges"
-    ):
+    if not _has_stored_grid(environment, stored):
         return environment
     return environment._replace_place_grid(**stored)
 

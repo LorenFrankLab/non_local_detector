@@ -1069,6 +1069,18 @@ class Environment:
             or _with_measured_edges(self.track_graph, *layout) is not self.track_graph
         )
 
+    def _counts_samples_as_saved(self) -> bool:
+        """Whether the grid was saved before edges were measured, and differs for it.
+
+        See ``PlaceGrid.has_measured_layout``.
+        """
+        return (
+            self._place_grid is not None
+            and not self._place_grid.has_measured_layout
+            and self.track_graph is not None
+            and self._needs_measured_layout()
+        )
+
     @contextlib.contextmanager
     def _refitting_every_model(self) -> Iterator[None]:
         """Count samples on a grid saved before edges were measured as on a new one.
@@ -1084,22 +1096,20 @@ class Environment:
             detector's state space and transitions belong.
         """
         saved = self._place_grid
-        if (
-            saved is not None
-            and not saved.has_measured_layout
-            and self.track_graph is not None
-            and self._needs_measured_layout()
-        ):
-            (saved_edges,), (new_edges,) = (
-                saved.edges,
-                self._fit_track_graph_grid().edges,
-            )
+        if self._counts_samples_as_saved():
+            assert saved is not None  # checked above
+            new = self._fit_track_graph_grid()
+            (saved_edges,), (new_edges,) = saved.edges, new.edges
             # Samples are kept further than this from a boundary.
-            if saved_edges.shape != new_edges.shape or not np.allclose(
-                saved_edges,
-                new_edges,
-                rtol=0.0,
-                atol=_SHARED_BOUNDARY_TOLERANCE / 2,
+            if (
+                saved_edges.shape != new_edges.shape
+                or not np.allclose(
+                    saved_edges,
+                    new_edges,
+                    rtol=0.0,
+                    atol=_SHARED_BOUNDARY_TOLERANCE / 2,
+                )
+                or not np.array_equal(saved.is_track_interior, new.is_track_interior)
             ):
                 msg = (
                     f"The place grid of environment {self.environment_name!r} "
@@ -1109,8 +1119,10 @@ class Environment:
                 )
                 raise ValidationError(
                     msg,
-                    expected=f"the {new_edges.size - 1} bins of a new grid",
-                    got=f"{saved_edges.size - 1} bins with other edges",
+                    expected=f"the {np.sum(new.is_track_interior)} bins on the "
+                    "track of a new grid",
+                    got=f"{np.sum(saved.is_track_interior)} bins on the track, or "
+                    "as many with other edges",
                     hint="Refit the whole detector with fit(); its encoding "
                     "models alone cannot be refitted on this grid.",
                 )
@@ -1742,8 +1754,13 @@ class Environment:
             track_graphDD=track_graph_dd,
         )
 
-    def _fit_track_graph_grid(self) -> PlaceGrid:
+    def _fit_track_graph_grid(self, *, measured: bool = True) -> PlaceGrid:
         """Return the grid of an environment with a track graph.
+
+        Parameters
+        ----------
+        measured : bool, optional
+            See :func:`get_track_grid`. By default True.
 
         Returns
         -------
@@ -1781,6 +1798,7 @@ class Environment:
             edge_order,
             edge_spacing,
             self.place_bin_size,
+            measured=measured,
         )
         return PlaceGrid(
             edges=tuple(edges),
@@ -1795,8 +1813,19 @@ class Environment:
             place_bin_edges_nodes_df=place_bin_edges_nodes_df,
             place_bin_centers_nodes_df=place_bin_centers_nodes_df,
             nodes_df=nodes_df,
-            has_measured_layout=self._needs_measured_layout(),
+            has_measured_layout=measured and self._needs_measured_layout(),
         )
+
+    def _with_grid_before_measured_layouts(self) -> "Environment":
+        """Return a copy fitted to the grid that earlier versions gave it.
+
+        For a grid saved without ``PlaceGrid.has_measured_layout``: models
+        fitted on it, and their transitions, belong to its bins.
+        """
+        view = copy.copy(self)
+        view._place_grid = self._fit_track_graph_grid(measured=False)
+        view.clear_cache()
+        return view
 
     def plot_grid(self, ax: mpl.axes.Axes | None = None) -> mpl.axes.Axes:
         """Plot the fitted spatial grid of the environment.
@@ -2998,6 +3027,8 @@ def make_track_graph_with_bin_centers_edges(
     track_graph: nx.Graph,
     place_bin_size: float,
     n_bins_of_edges: Sequence[int] | None = None,
+    *,
+    measured: bool = True,
 ) -> nx.Graph:
     """Insert the bin center and bin edge positions as nodes in the track graph.
 
@@ -3012,6 +3043,8 @@ def make_track_graph_with_bin_centers_edges(
     n_bins_of_edges : sequence of int, length n_edges, optional
         Number of bins of each edge, in ``track_graph.edges`` order, by default
         None, which gives ``ceil(length / place_bin_size)``.
+    measured : bool, optional
+        See :func:`get_track_grid`. By default True.
 
     Returns
     -------
@@ -3051,7 +3084,8 @@ def make_track_graph_with_bin_centers_edges(
         else:
             # Along the edge in x too: nodes off a nearly vertical edge would
             # give its ends linear positions that differ from the edge's.
-            xnew = np.linspace(node1_x_pos, node2_x_pos, num=n_bins, endpoint=True)
+            last_x_pos = node2_x_pos if measured else node1_x_pos
+            xnew = np.linspace(node1_x_pos, last_x_pos, num=n_bins, endpoint=True)
             ynew = np.linspace(node1_y_pos, node2_y_pos, num=n_bins, endpoint=True)
             xy = np.stack((xnew, ynew), axis=1)
         dist_between_nodes = np.linalg.norm(np.diff(xy, axis=0), axis=1)
@@ -3226,6 +3260,8 @@ def get_track_grid(
     edge_order: list[tuple[Any, ...]],
     edge_spacing: float | list[float],
     place_bin_size: float,
+    *,
+    measured: bool = True,
 ) -> tuple[
     np.ndarray,
     np.ndarray,
@@ -3254,6 +3290,10 @@ def get_track_grid(
     place_bin_size : float
         Approximate size of the position bins, in the units of the node
         positions.
+    measured : bool, optional
+        By default True. False rebuilds, for a model saved then, the grid that
+        versions gave before edges were laid out by the distance between their
+        nodes (``PlaceGrid.has_measured_layout``).
 
     Returns
     -------
@@ -3284,9 +3324,10 @@ def get_track_grid(
         centers.
     """
     n_bins_of_edges = _n_bins_of_edges(track_graph, place_bin_size)
-    track_graph = _with_measured_edges(track_graph, edge_order, edge_spacing)
+    if measured:
+        track_graph = _with_measured_edges(track_graph, edge_order, edge_spacing)
     track_graph_with_bin_centers_edges = make_track_graph_with_bin_centers_edges(
-        track_graph, place_bin_size, n_bins_of_edges
+        track_graph, place_bin_size, n_bins_of_edges, measured=measured
     )
     nodes_df = extract_bin_info_from_track_graph(
         track_graph, track_graph_with_bin_centers_edges, edge_order, edge_spacing
@@ -3314,7 +3355,7 @@ def get_track_grid(
         ~is_duplicate_edge
     ]
     place_bin_edges = np.asarray(no_duplicate_place_bin_edges_nodes_df.linear_position)
-    if np.any(np.diff(place_bin_edges) <= 0):
+    if measured and np.any(np.diff(place_bin_edges) <= 0):
         msg = "The edges of the track graph overlap in the 1-D layout"
         raise ValidationError(
             msg,
