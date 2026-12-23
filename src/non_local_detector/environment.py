@@ -2734,10 +2734,12 @@ def _with_measured_edges(
     Returns
     -------
     track_graph : networkx.Graph
-        ``track_graph`` itself if every gap is positive or its distances
-        already are the measured ones.
+        ``track_graph`` itself if there is a gap between every two edges or its
+        distances already are the measured ones.
     """
-    if len(edge_order) < 2 or np.all(np.asarray(edge_spacing) > 0):
+    if len(edge_order) < 2 or np.all(
+        np.asarray(edge_spacing) > _SHARED_BOUNDARY_TOLERANCE
+    ):
         return track_graph
     measured = track_graph.copy()
     is_measured = True
@@ -2789,9 +2791,10 @@ def _with_edge_ids_in_edges_order(track_graph: nx.Graph) -> nx.Graph:
     return relabeled
 
 
-# Bin edges this close in linear position, in position units, are one boundary,
-# and samples at a boundary between touching edges are kept this far inside
-# their own edge. Well above the rounding of a linear position, far below a bin.
+# Bin edges this close in linear position, in position units, are one boundary:
+# a gap no wider than this is none. Samples at a boundary between touching edges
+# are kept this far inside their own edge. Well above the rounding of a linear
+# position, far below a bin.
 _SHARED_BOUNDARY_TOLERANCE = 1e-8
 
 # An edge's stored distance this close to the distance between its nodes
@@ -2806,10 +2809,14 @@ def _touching_edges(
 ) -> Iterator[tuple[float, tuple[Any, ...], tuple[Any, ...]]]:
     """Consecutive edges that touch in the 1-D layout but not on the track.
 
+    Two edges touch if there is no gap between them, or if the first is longer
+    than its stored distance by the width of the gap, so that its last bin ends
+    where the next edge starts.
+
     Parameters
     ----------
     track_graph : networkx.Graph
-        Track graph whose edges have a ``distance`` attribute.
+        Track graph whose nodes have a ``pos`` and whose edges a ``distance``.
     edge_order : list of 2-tuples
         Order in which the edges are laid out in 1D.
     edge_spacing : float or list of float
@@ -2826,8 +2833,14 @@ def _touching_edges(
         edge_spacing = [edge_spacing] * (len(edge_order) - 1)
     start = 0.0
     for (edge, following), gap in zip(pairwise(edge_order), edge_spacing, strict=True):
-        start += track_graph.edges[edge]["distance"] + gap
-        if gap == 0 and edge[1] != following[0]:
+        distance = track_graph.edges[edge]["distance"]
+        start += distance + gap
+        length = math.dist(*(track_graph.nodes[node]["pos"] for node in edge))
+        is_touching = (
+            gap <= _SHARED_BOUNDARY_TOLERANCE
+            or abs(distance + gap - length) <= _SHARED_BOUNDARY_TOLERANCE
+        )
+        if is_touching and edge[1] != following[0]:
             yield start, edge, following
 
 
@@ -3285,8 +3298,8 @@ def get_track_grid(
         Order in which the edges are laid out in 1D.
     edge_spacing : float or list of float
         Spacing between consecutive edges in 1D, either one value or one per
-        gap (``len(edge_order) - 1``). Bins that fall in a gap with positive
-        spacing are marked as not on the track.
+        gap (``len(edge_order) - 1``). Bins that fall in a gap are marked as not
+        on the track. A gap no wider than 1e-8 is none.
     place_bin_size : float
         Approximate size of the position bins, in the units of the node
         positions.
@@ -3347,8 +3360,9 @@ def get_track_grid(
 
     # Determine place bin edges and centers.
     # Make sure to remove duplicate nodes from bins with no gaps
-    is_duplicate_edge = np.isclose(
-        np.diff(np.asarray(place_bin_edges_nodes_df.linear_position)), 0.0
+    is_duplicate_edge = (
+        np.abs(np.diff(np.asarray(place_bin_edges_nodes_df.linear_position)))
+        <= _SHARED_BOUNDARY_TOLERANCE
     )
     is_duplicate_edge = np.append(is_duplicate_edge, False)
     no_duplicate_place_bin_edges_nodes_df = place_bin_edges_nodes_df.iloc[
@@ -3375,14 +3389,15 @@ def get_track_grid(
         np.diff(no_duplicate_place_bin_edges_nodes_df.edge_id)
     )[0]
 
-    if isinstance(edge_spacing, (int, float)):
-        n_edges = len(edge_order)
-        edge_spacing = [
-            edge_spacing,
-        ] * (n_edges - 1)
+    if measured:
+        # There is a bin between two edges unless their ends were one boundary.
+        ends = np.nonzero(np.diff(place_bin_edges_nodes_df.edge_id))[0]
+        is_gap = ~is_duplicate_edge[ends]
+    else:
+        is_gap = np.broadcast_to(np.asarray(edge_spacing) > 0, (len(edge_order) - 1,))
 
     is_track_interior = np.ones_like(place_bin_centers, dtype=bool)
-    not_track = change_edge_ind[np.asarray(edge_spacing) > 0]
+    not_track = change_edge_ind[is_gap]
     is_track_interior[not_track] = False
 
     # Add information about bin centers not on track

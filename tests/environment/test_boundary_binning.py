@@ -16,6 +16,7 @@ from non_local_detector.environment import (
     make_nD_track_graph_from_environment,
 )
 from non_local_detector.exceptions import ValidationError
+from tests.conftest import FLOAT64_ROUNDING
 
 # A sample's distance to the bin it falls in, against the nearest bin's: near
 # the junction two bins can be almost as near. Up to 3.7% farther measured.
@@ -171,6 +172,38 @@ def test_edges_that_overlap_in_the_layout_are_refused():
 
     with pytest.raises(ValidationError, match="overlap in the 1-D layout"):
         env.fit_place_grid()
+
+
+@pytest.mark.parametrize("distance", [20.0, 20.01, 19.5])
+@pytest.mark.parametrize(
+    "edge_spacing",
+    [1e-9, 1e-8, [0.0, 1e-9], [1e-9, 0.0], [1e-9, 15.0], [0.0, 1e-7], 0.5, 15.0],
+    ids=str,
+)
+def test_the_gap_bins_are_those_between_bin_edges_that_were_not_merged(
+    edge_spacing, distance
+):
+    """A gap too narrow for a bin of its own is none, and with a stored distance
+    short by its gap (19.5 with 0.5) the last bin of an edge ends where the next
+    edge starts. Neither may cost the track a bin."""
+    nodes = [(0.0, 0.0), (20.0, 0.0), (40.0, 0.0), (20.0, 20.0)]
+    edges = [(0, 1), (1, 2), (1, 3)]
+    track_graph = make_track_graph(nodes, edges)
+    for edge in edges:
+        track_graph.edges[edge]["distance"] = distance
+    env = Environment(
+        track_graph=track_graph,
+        edge_order=edges,
+        edge_spacing=edge_spacing,
+        place_bin_size=2.0,
+    ).fit_place_grid()
+
+    assert env.is_track_interior_.sum() == 3 * 10
+    assert len(env.place_bin_centers_nodes_df_) == len(env.place_bin_centers_)
+    centers = env.place_bin_centers_nodes_df_.loc[:, ["x_position", "y_position"]]
+    bins = env.get_bin_ind(env.decoding_position(np.asarray(nodes)))
+    distance_to_bin = np.linalg.norm(nodes - centers.to_numpy()[bins], axis=1)
+    np.testing.assert_allclose(distance_to_bin, 1.0, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("edge_spacing", [0.0, 15.0, [0.0, 15.0]])
