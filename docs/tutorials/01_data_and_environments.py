@@ -589,9 +589,9 @@ plt.show()
 # the graph, so the random-walk movement model would still keep them apart, and
 # each sample is still counted on its own arm. But anything that smooths in
 # 1-D, like a kernel density estimate of a place field, would leak firing from
-# the left well onto the right arm. Make each gap several times wider than that
-# smoothing (the `position_std` of a KDE encoding model, about 3.5 cm by
-# default).
+# the left well onto the right half of the base. Make each gap several times
+# wider than that smoothing (the `position_std` of a KDE encoding model, about
+# 3.5 cm by default).
 #
 # ### Linearizing position
 #

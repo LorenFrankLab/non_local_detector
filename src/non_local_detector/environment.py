@@ -528,9 +528,9 @@ class Environment:
         Required if `track_graph` is provided. Spacing between edges: one
         non-negative number, or one per gap (length n_edges - 1) in a list,
         tuple or array. NumPy numbers are accepted. Defaults to 0. The KDE
-        and GMM likelihoods smooth along the 1D layout, across edges that are
-        apart on the track, unless the gap between those is several times
-        wider than the smoothing (``position_std`` for a KDE).
+        likelihoods and ``clusterless_gmm`` smooth along the 1D layout, across
+        edges that are apart on the track, unless the gap between those is
+        several times wider than the smoothing (``position_std`` for a KDE).
     is_track_interior : np.ndarray or None, optional
         Boolean array defining valid track areas. If None and `infer_track_interior`
         is True, it will be inferred from position data.
@@ -1064,6 +1064,10 @@ class Environment:
         are linearized onto the track; points with one column, or a 1-D array,
         are taken as already linear and returned unchanged. Without a track
         graph the points are returned unchanged.
+
+        Linearized points at the end of an edge that touches the next one only
+        in the 1-D layout are moved 1e-8 into their own edge, so that they are
+        binned on it. Points given as already linear cannot be told apart there.
 
         Parameters
         ----------
@@ -2612,8 +2616,9 @@ def _with_edge_ids_in_edges_order(track_graph: nx.Graph) -> nx.Graph:
     return relabeled
 
 
-# Bin edges this close in linear position, in position units, are one boundary:
-# the end of an edge and the start of the next, laid out without a gap.
+# Bin edges this close in linear position, in position units, are one boundary,
+# and samples at a boundary between touching edges are kept this far inside
+# their own edge. Well above the rounding of a linear position, far below a bin.
 _SHARED_BOUNDARY_TOLERANCE = 1e-8
 
 
