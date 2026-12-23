@@ -16,9 +16,6 @@ from tests.conftest import FLOAT64_ROUNDING, approx
 
 # A percentage, above one, negative, zero and NaN.
 OUT_OF_RANGE_COVERAGE = [95.0, 1.5, -0.1, 0.0, np.nan]
-# Coverage with the true bin widths must differ from the uniform-width coverage
-# by more than this (np.isclose's defaults): the widths have an effect.
-BIN_WIDTH_EFFECT = {"rtol": 1e-5, "atol": 1e-8}
 
 # ---------------------------------------------------------------------------
 # HPD threshold tests
@@ -464,7 +461,7 @@ class TestGetHPDSpatialCoverage:
 
         # The uniform default differs because the HPD spans two bin widths.
         uniform = get_HPD_spatial_coverage(posterior, threshold)
-        assert not np.isclose(exact[0], uniform[0], **BIN_WIDTH_EFFECT)
+        assert not np.isclose(exact[0], uniform[0])
 
     def test_hpd_spatial_coverage_bin_width_rejects_multidim(self):
         """``bin_width`` is only valid for a single position dim."""

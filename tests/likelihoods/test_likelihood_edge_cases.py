@@ -41,7 +41,7 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, assert_finite_allclose
 from tests.likelihoods._sorted_spikes_helpers import (
     poisson_log_likelihood_reference,
 )
@@ -750,8 +750,7 @@ def test_clusterless_kde_extreme_waveform():
     expected = -dt[:, None] * ground_rate[None, :]
     expected[2] += np.logaddexp(log_intensity + np.log(dt[2]), log_background)
 
-    assert np.all(np.isfinite(ll))
-    np.testing.assert_allclose(ll, expected, **FLOAT32_ROUNDING)
+    assert_finite_allclose(ll, expected, FLOAT32_ROUNDING)
 
 
 def test_clusterless_gmm_extreme_waveform():

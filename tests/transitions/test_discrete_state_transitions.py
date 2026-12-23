@@ -33,9 +33,6 @@ from tests.conftest import (
     assert_stochastic_matrix,
 )
 
-# np.isclose's defaults: a tenfold Dirichlet concentration must move the
-# negative log likelihood by more than this.
-PRIOR_EFFECT_FLOOR = {"rtol": 1e-5, "atol": 1e-8}
 # Smallest change in a predicted transition between speeds 0 and 10.
 COVARIATE_EFFECT_MIN = 0.05
 # Largest condition number allowed for the default speed basis's design.
@@ -327,7 +324,7 @@ class TestDirichletNegLogLikelihood:
         )
 
         # Different priors should give different likelihoods
-        assert not np.isclose(nll_weak, nll_strong, **PRIOR_EFFECT_FLOOR)
+        assert not np.isclose(nll_weak, nll_strong)
 
 
 # Tests for DiscreteStationaryDiagonal class

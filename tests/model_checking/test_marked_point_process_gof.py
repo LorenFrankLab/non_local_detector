@@ -57,7 +57,7 @@ from tests.conftest import (
     approx,
     precision_mode,
 )
-from tests.model_checking.conftest import FEATURE_ORDER_TOLERANCE
+from tests.model_checking.conftest import MODEL_SIGNIFICANCE_LEVEL, REJECTION_P_VALUE
 
 # A float64 chi-squared statistic over a few hundred cells (150 to 630).
 CHI_SQUARED_FLOAT64 = {"rtol": 1e-13, "atol": 1e-12}
@@ -74,12 +74,8 @@ ALGORITHMS = [
 POSITION_STD = 5.0
 WAVEFORM_STD = 1.0
 SAMPLING_FREQUENCY = 100.0
-# Uniformity p-value above which data simulated from the fitted model passes.
-MODEL_SIGNIFICANCE_LEVEL = 1e-3
 # Uniformity p-value that separates uniform from nonuniform samples.
 SIGNIFICANCE_LEVEL = 0.01
-# p-value below which a misspecified model or nonuniform sample must be rejected.
-REJECTION_P_VALUE = 1e-6
 # How far a mark reference must move a background-dominated score.
 BACKGROUND_EFFECT_MIN = 0.1
 # Coordinates near 1e8 are rounded to 1.5e-8 before any arithmetic, which moves
@@ -420,7 +416,7 @@ def test_feature_order_reorders_the_sequential_conditionals(
         marks,
         feature_order=[1, 0],
     )
-    assert not np.allclose(forward[:, 0], backward[:, 1], **FEATURE_ORDER_TOLERANCE)
+    assert not np.allclose(forward[:, 0], backward[:, 1])
     assert np.all((backward >= 0) & (backward <= 1))
 
 

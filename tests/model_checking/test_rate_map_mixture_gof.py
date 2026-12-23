@@ -59,6 +59,7 @@ from tests.conftest import (
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
 )
+from tests.model_checking.conftest import MODEL_SIGNIFICANCE_LEVEL, REJECTION_P_VALUE
 
 # Rescaled times from predict's float32 bin intensities (0.005 to 0.32):
 # 5.5e-8 measured.
@@ -72,10 +73,6 @@ PREDICT_LOG_INTENSITY_ATOL = 5e-5
 # FLOAT32_ROUNDING here, too close to it for that default).
 GROUND_INTENSITY_RTOL = 2e-6
 
-# KS acceptance: transforms of data simulated from the fitted model are
-# uniform at this p-value; rejection: a misspecified model's are not.
-UNIFORMITY_P_VALUE_MIN = 1e-3
-REJECTION_P_VALUE_MAX = 1e-6
 # Effect size: the transform without the mark reference moves u this far
 # from the elapsed fraction.
 BACKGROUND_EFFECT_MIN = 0.1
@@ -456,7 +453,7 @@ def test_transforms_are_uniform_for_data_from_the_fitted_model(
     assert u.shape == (len(spike_times),)
     assert v.shape == marks.shape
     result = ks_uniformity_test(np.column_stack((u, v)))
-    assert result.p_value.min() > UNIFORMITY_P_VALUE_MIN, result
+    assert result.p_value.min() > MODEL_SIGNIFICANCE_LEVEL, result
 
 
 @pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
@@ -469,7 +466,7 @@ def test_transforms_reject_shifted_marks(simulate, fitted, name, transform):
     _, v = transform(
         fitted[name], 0, position_time, position, spike_times, marks + shift
     )
-    assert ks_uniformity_test(v).p_value[0] < REJECTION_P_VALUE_MAX
+    assert ks_uniformity_test(v).p_value[0] < REJECTION_P_VALUE
 
 
 @pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
@@ -486,7 +483,7 @@ def test_ircm_rejects_a_doubled_rate(simulate, fitted, name):
     coefficients = np.asarray(model["rate_coefficients"][0], float) + log_two
     doubled = {**model, "rate_coefficients": [coefficients]}
     u, _ = ircm_transform(doubled, 0, position_time, position, spike_times, marks)
-    assert ks_uniformity_test(u[:, None]).p_value[0] < REJECTION_P_VALUE_MAX
+    assert ks_uniformity_test(u[:, None]).p_value[0] < REJECTION_P_VALUE
 
 
 @pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
@@ -503,10 +500,7 @@ def test_mdci_rejects_a_missing_component(simulate, fitted, name):
     log_rate_maps[:, busiest] = LOG_RATE_EPS_HZ
     missing = {**model, "log_rate_maps": [log_rate_maps]}
     u, v = mdci_transform(missing, 0, position_time, position, spike_times, marks)
-    assert (
-        ks_uniformity_test(np.column_stack((u, v))).p_value.min()
-        < REJECTION_P_VALUE_MAX
-    )
+    assert ks_uniformity_test(np.column_stack((u, v))).p_value.min() < REJECTION_P_VALUE
 
 
 def _window(simulate, name, seed, duration=30.0, n_spikes=60):

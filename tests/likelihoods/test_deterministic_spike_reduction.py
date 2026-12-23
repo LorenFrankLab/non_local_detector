@@ -13,6 +13,7 @@ from non_local_detector.likelihoods.common import (
 )
 from tests.conftest import (
     FLOAT32_ROUNDING,
+    assert_within,
     precision_mode,
 )
 from tests.likelihoods.conftest import REGROUPED_FLOAT32
@@ -61,7 +62,7 @@ def assert_within_pairwise_bound(actual, values, ids, n_rows):
             magnitude[row] += np.abs(value)
     n_values = len(ids)
     bound = (np.ceil(np.log2(n_values)) + 2) * np.finfo(np.float32).eps * magnitude
-    assert np.all(np.abs(np.asarray(actual, np.float64) - exact) <= bound)
+    assert_within(actual, exact, rtol=0, atol=bound)
 
 
 @pytest.mark.parametrize(

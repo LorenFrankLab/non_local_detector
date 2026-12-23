@@ -265,7 +265,9 @@ def test_traced_block_kde_matches_block_kde(n_points, x64):
         # multiplies by a hoisted reciprocal of the bandwidth instead of
         # dividing; float32 differences reach about 1e-5 relative in tails.
         np.testing.assert_allclose(
-            actual, expected, **(FLOAT64_RELATIVE if x64 else TRACED_KDE_FLOAT32)
+            actual,
+            expected,
+            **tolerance(x64, TRACED_KDE_FLOAT32, float64=FLOAT64_RELATIVE),
         )
 
 
@@ -286,7 +288,7 @@ def test_traced_block_log_kde_matches_block_log_kde(n_points, x64):
         assert actual.shape == expected.shape
         # Log densities; float32 allows compiled-versus-eager rounding.
         np.testing.assert_allclose(
-            actual, expected, **(TRACED_LOG_KDE_FLOAT64 if x64 else FLOAT32_ROUNDING)
+            actual, expected, **tolerance(x64, float64=TRACED_LOG_KDE_FLOAT64)
         )
 
 

@@ -12,6 +12,7 @@ from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
+    tolerance,
 )
 
 N_BINS = 5
@@ -256,7 +257,9 @@ def test_filters_promote_a_float32_start_with_a_float64_transition(
     )
 
     # A float32 likelihood is shifted in float32 before it is promoted.
-    bound = FLOAT64_RELATIVE if likelihood_dtype is np.float64 else FLOAT32_RELATIVE
+    bound = tolerance(
+        likelihood_dtype is np.float64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE
+    )
     _assert_leaves_match(mixed, expected, dtype=jnp.float64, bound=bound)
 
 

@@ -31,6 +31,7 @@ from tests.conftest import (
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     assert_finite_allclose,
+    assert_within,
 )
 from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
@@ -67,7 +68,7 @@ FLOAT64_OPTIMUM_LOG_RATE_ATOL = 3e-4
 BFGS_REFERENCE_TOL = {"rtol": 1e-3, "atol": 1e-3}
 # Newton solves on the device against solves on the host: float64 rounding in
 # the solves, a few float32 ulps of the coefficients; bit-identical on the
-# CPUs measured but separately compiled programs, so main's bound.
+# CPUs measured, but the two are separately compiled programs.
 SOLVE_PLACEMENT_TOLERANCE = {"rtol": 0.0, "atol": 1e-5}
 BFGS_OBJECTIVE_SLACK = 1e-6
 # Reordered float32 sums stop the Newton steps at different points of a flat
@@ -569,7 +570,7 @@ def test_step_change_of_the_data_term_applies_the_rate_floor():
     summation_rounding = (
         2 * np.finfo(np.float32).eps * np.sqrt(n_rows) * np.abs(terms).sum(axis=1)
     )
-    assert np.all(np.abs(np.asarray(change) - terms.sum(axis=1)) <= summation_rounding)
+    assert_within(change, terms.sum(axis=1), rtol=0, atol=summation_rounding)
 
 
 class TestBatchedPoissonRegression:

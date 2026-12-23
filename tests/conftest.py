@@ -198,26 +198,8 @@ def pytest_sessionfinish(session):
 # ==============================================================================
 # TOLERANCES
 # ==============================================================================
-# Every closeness check is one of four kinds (CONTRIBUTING.md, "Test
-# tolerances"):
-#
-# (a) An exact invariant: EXACT, or ``==``.
-# (b) Ordinary rounding: two computations of the same quantity that differ in
-#     reduction order, code path or block size. The named bounds below, which
-#     follow the dtype, not the platform.
-# (c) Accumulated rounding that the bounds below cannot cover: a long sum or
-#     recursion, cancellation, or an ill-conditioned solve. A bound derived
-#     from the operation with ``scaled`` or ``conditioned``, passing the real
-#     term count, magnitude or condition number, and a limit justified
-#     without them. Never a literal.
-# (d) Scientific or statistical accuracy: an approximation, an external
-#     reference, a recovery from simulated data. Also rounding the test cannot
-#     derive, because its term counts and magnitudes are inside the code. A
-#     named constant with its reason (for rounding, the measured error), in
-#     the test that uses it.
-#
-# A GPU float32 matmul that misses a (b) bound is usually running in TF32; the
-# fix is precision=HIGHEST at the call site, not a looser bound.
+# Which bound to use, and when to derive or name one instead: CONTRIBUTING.md,
+# "Test tolerances".
 
 # Bit-identical: only where the code promises it, never for GPU float32.
 EXACT: dict[str, float] = {"rtol": 0.0, "atol": 0.0}
@@ -234,7 +216,10 @@ FLOAT32_RELATIVE: dict[str, float] = {"rtol": 1e-6, "atol": 0.0}
 
 
 def tolerance(
-    is_float64: bool, float32: dict[str, float] = FLOAT32_ROUNDING
+    is_float64: bool,
+    float32: dict[str, float] = FLOAT32_ROUNDING,
+    *,
+    float64: dict[str, float] = FLOAT64_ROUNDING,
 ) -> dict[str, float]:
     """The rounding bound for compared values of float64 or float32.
 
@@ -245,13 +230,23 @@ def tolerance(
         parametrized over JAX's 64-bit mode or ``dtype == np.float64``.
     float32 : dict of str to float, optional
         The float32 bound, FLOAT32_ROUNDING by default.
+    float64 : dict of str to float, optional
+        The float64 bound, FLOAT64_ROUNDING by default.
 
     Returns
     -------
     dict of str to float
         ``rtol`` and ``atol`` keyword arguments for ``np.testing.assert_allclose``.
     """
-    return FLOAT64_ROUNDING if is_float64 else float32
+    return float64 if is_float64 else float32
+
+
+def _within_limit(bound: float, limit: float, source: str) -> float:
+    """``bound``, which must not exceed ``limit``."""
+    assert bound <= limit, (
+        f"derived bound {bound:.3g} ({source}) exceeds the limit {limit:.3g}"
+    )
+    return bound
 
 
 def assert_finite_allclose(
@@ -278,6 +273,34 @@ def assert_finite_allclose(
         n_nonfinite = np.size(values) - np.count_nonzero(np.isfinite(values))
         assert n_nonfinite == 0, f"{n_nonfinite} non-finite {name} entries. {err_msg}"
     np.testing.assert_allclose(actual, desired, **bound, err_msg=err_msg)
+
+
+def assert_within(actual, desired, *, rtol: float, atol) -> None:
+    """``|actual - desired| <= atol + rtol * |desired|`` entrywise.
+
+    For an ``atol`` that differs between entries, which
+    ``np.testing.assert_allclose`` does not accept. NaN fails.
+
+    Parameters
+    ----------
+    actual, desired : array_like
+        The compared values, of equal shapes.
+    rtol : float
+        The relative bound.
+    atol : float or array_like
+        The absolute bound, broadcast against the values.
+    """
+    actual = np.asarray(actual, dtype=np.float64)
+    desired = np.asarray(desired, dtype=np.float64)
+    assert actual.shape == desired.shape
+    error = np.abs(actual - desired)
+    bound = np.broadcast_to(atol + rtol * np.abs(desired), error.shape)
+    worst = int(np.argmax(error - bound))
+    assert np.all(error <= bound), (
+        f"{int((~(error <= bound)).sum())} of {error.size} entries exceed the "
+        f"tolerance; worst at {worst}: |{actual.flat[worst]} - "
+        f"{desired.flat[worst]}| = {error.flat[worst]:.3g} > {bound.flat[worst]:.3g}"
+    )
 
 
 def approx(expected, bound: dict[str, float]):
@@ -348,11 +371,8 @@ def scaled(
         If the derived atol exceeds ``limit``.
     """
     atol = n_terms * float(np.finfo(dtype).eps) * scale
-    assert atol <= limit, (
-        f"derived atol {atol:.3g} ({n_terms} terms at scale {scale:.3g}) "
-        f"exceeds the limit {limit:.3g}"
-    )
-    return {"rtol": 0.0, "atol": atol}
+    source = f"{n_terms} terms at scale {scale:.3g}"
+    return {"rtol": 0.0, "atol": _within_limit(atol, limit, source)}
 
 
 def conditioned(
@@ -404,10 +424,7 @@ def conditioned(
     error = condition_number * float(np.finfo(dtype).eps)
     if scale is not None:
         error *= scale
-    assert error <= limit, (
-        f"derived bound {error:.3g} (condition number {condition_number:.3g}) "
-        f"exceeds the limit {limit:.3g}"
-    )
+    _within_limit(error, limit, f"condition number {condition_number:.3g}")
     if scale is None:
         return {"rtol": error, "atol": 0.0}
     return {"rtol": 0.0, "atol": error}
@@ -467,10 +484,8 @@ def uniform_density_scaling(n_steps: int = 1) -> dict[str, float]:
         If the bound exceeds ``UNIFORM_DENSITY_LIMIT`` per step, so that a looser
         stopping tolerance fails the checks instead of loosening them.
     """
-    row_sum_error = 2 * _UNIFORM_DENSITY_TOLERANCE
-    assert row_sum_error <= UNIFORM_DENSITY_LIMIT, (
-        f"derived row-sum bound {row_sum_error:.3g} exceeds the limit "
-        f"{UNIFORM_DENSITY_LIMIT:.3g}"
+    row_sum_error = _within_limit(
+        2 * _UNIFORM_DENSITY_TOLERANCE, UNIFORM_DENSITY_LIMIT, "row sum"
     )
     return {"rtol": 0.0, "atol": n_steps * row_sum_error}
 
@@ -635,18 +650,16 @@ def spread_over_sample_bins(rng, time, counts, sampling_frequency):
 # ==============================================================================
 
 
-def assert_stochastic_matrix(matrix, rtol=None, atol=None):
+def assert_stochastic_matrix(matrix, bound: dict[str, float] | None = None):
     """Assert matrix is row-stochastic (each row sums to 1).
 
     Parameters
     ----------
     matrix : array-like
         2D array to validate.
-    rtol : float, optional
-        Relative tolerance for row sum check. Defaults to the rounding bound
-        of the matrix's dtype (``tolerance(matrix.dtype == np.float64)``).
-    atol : float, optional
-        Absolute tolerance for row sum check. Defaults like ``rtol``.
+    bound : dict of str to float, optional
+        The row sums' bound. Defaults to the rounding bound of the matrix's
+        dtype (``tolerance(matrix.dtype == np.float64)``).
 
     Raises
     ------
@@ -657,10 +670,9 @@ def assert_stochastic_matrix(matrix, rtol=None, atol=None):
     assert matrix.shape[0] == matrix.shape[1], "Must be square matrix"
     assert np.all(matrix >= 0), "Elements must be non-negative"
 
-    bound = tolerance(matrix.dtype == np.float64)
-    rtol = bound["rtol"] if rtol is None else rtol
-    atol = bound["atol"] if atol is None else atol
+    if bound is None:
+        bound = tolerance(matrix.dtype == np.float64)
     row_sums = matrix.sum(axis=1)
-    assert np.allclose(row_sums, 1.0, rtol=rtol, atol=atol), (
+    assert np.allclose(row_sums, 1.0, **bound), (
         f"Rows must sum to 1, got row sums: {row_sums}"
     )

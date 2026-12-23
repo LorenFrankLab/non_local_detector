@@ -110,9 +110,6 @@ CLIPPED_OPTIMUM_ATOL = 5e-3
 MLE_ATOL = 1e-3
 # Fraction of the peak rate that may leak across a wall.
 WALL_LEAK_FRACTION = 0.02
-# numpy's allclose default: the place fields at penalties 0 and 1 must differ by
-# more than this.
-PENALTY_EFFECT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
 # Rates in two fits whose Newton iterations stop at different steps, because the
 # batch iterates until its slowest neuron stops: 3.0e-4 measured.
 STOPPING_STEP_RTOL = 1e-3
@@ -964,7 +961,7 @@ def test_penalty_zero_is_respected_not_overridden(env_2d):
             )["place_fields"]
         )
 
-    assert not np.allclose(fit(0.0), fit(1.0), **PENALTY_EFFECT_TOLERANCE)
+    assert not np.allclose(fit(0.0), fit(1.0))
 
 
 # synthetic tracking jumps are incidental to this test.

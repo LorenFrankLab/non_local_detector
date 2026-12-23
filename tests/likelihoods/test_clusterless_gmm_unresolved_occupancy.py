@@ -408,7 +408,7 @@ GROUND_INTENSITY_TOLERANCE = {"rtol": 1e-5, "atol": 1e-40}
 UNTHRESHOLDED_TOLERANCE = {"rtol": 1e-5, "atol": 1e-5}
 # Float32 local log likelihoods (to 1.9e30) against the float64 sum of the
 # unthresholded intensities: 3.9e-8 relative on CPU, 7.7e-6 under XLA's CPU
-# fast math; the bound before the named bounds.
+# fast math.
 LOCAL_LOG_LIKELIHOOD_FLOAT32 = {"rtol": 1e-5, "atol": 0.0}
 
 

@@ -35,7 +35,7 @@ from tests.likelihoods.conftest import training_mark_references
 CONSTANT_WEIGHT_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
 # A binary-weighted KDE fit against the fit of the weighted subset, two
 # programs that group the float32 sums differently: 4.9e-7 relative on CPU,
-# 2.3e-6 under XLA's CPU fast math; the bound before the named bounds.
+# 2.3e-6 under XLA's CPU fast math.
 BINARY_WEIGHT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 # Fitted occupancy share left of the midpoint with uniform weights, against the

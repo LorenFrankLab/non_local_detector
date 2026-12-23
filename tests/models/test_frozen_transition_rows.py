@@ -39,8 +39,6 @@ from tests.models._helpers import CLUSTERLESS_SIM_RATE, SORTED_SIM_RATE
 
 # Four states with the No-Spike state second, as in the non-local detector.
 NO_SPIKE_1 = np.array([False, True, False, False])
-# np.allclose's defaults: EM moves the free rows' coefficients by far more.
-COEFFICIENT_CHANGE_TOL = {"rtol": 1e-5, "atol": 1e-8}
 
 pytestmark = em_stops_at_max_iter
 
@@ -344,7 +342,6 @@ class TestFrozenRowEndToEnd:
         assert not np.allclose(
             detector.discrete_transition_coefficients_[:, 0],
             initial_coefficients[:, 0],
-            **COEFFICIENT_CHANGE_TOL,
         )
 
     def test_no_spike_cont_frag_freezes_no_spike_row_by_default(self, em_recording):

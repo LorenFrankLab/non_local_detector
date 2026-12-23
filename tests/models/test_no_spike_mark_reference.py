@@ -41,8 +41,6 @@ from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 N_TRAIN = 8_000
 N_TEST = 400
-# numpy's allclose default: the M-step refit must move the mean rates by more.
-REFIT_CHANGE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
 # The weights and the masked environment must move the reference centre from
 # the plain mean by more than this.
 WEIGHTING_SHIFT_RTOL = 1e-3
@@ -367,9 +365,7 @@ def test_encoding_refit_keeps_training_reference(run_data):
     after = detector.mark_reference_
     # The posterior-weighted M-step did refit the encoding models.
     assert any(
-        not np.allclose(
-            np.asarray(model["mean_rates"]), rates, **REFIT_CHANGE_TOLERANCE
-        )
+        not np.allclose(np.asarray(model["mean_rates"]), rates)
         for model, rates in zip(
             detector.encoding_model_.values(), fitted_rates, strict=True
         )

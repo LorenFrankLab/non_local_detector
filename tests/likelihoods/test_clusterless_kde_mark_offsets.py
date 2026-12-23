@@ -13,7 +13,7 @@ from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common import (
     compute_log_mark_kernel_gemm,
 )
-from tests.conftest import precision_mode, tolerance
+from tests.conftest import assert_finite_allclose, precision_mode, tolerance
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
 
@@ -25,12 +25,8 @@ OFFSET_KERNEL_FLOAT32_TOLERANCE = {"rtol": 1e-6, "atol": 1e-5}
 
 
 def _assert_allclose(actual, expected, x64=False):
-    bounds = tolerance(x64, OFFSET_KERNEL_FLOAT32_TOLERANCE)
-    np.testing.assert_allclose(
-        np.asarray(actual),
-        np.asarray(expected),
-        rtol=bounds["rtol"],
-        atol=bounds["atol"],
+    assert_finite_allclose(
+        actual, expected, tolerance(x64, OFFSET_KERNEL_FLOAT32_TOLERANCE)
     )
 
 
@@ -59,7 +55,6 @@ def test_mark_kernel_preserves_nearby_distances_in_separated_clusters(x64, n_fea
         actual = jax.jit(compute_log_mark_kernel_gemm)(
             jnp.asarray(decoding), jnp.asarray(encoding), jnp.asarray(std)
         )
-        assert np.isfinite(actual).all()
         _assert_allclose(actual, expected, x64)
 
 
@@ -73,7 +68,6 @@ def test_mark_kernel_identical_large_features_do_not_produce_nan():
         actual = jax.jit(compute_log_mark_kernel_gemm)(
             jnp.asarray(decoding), jnp.asarray(encoding), jnp.asarray(std)
         )
-        assert np.isfinite(actual).all()
         _assert_allclose(actual, _gaussian_log_kernel(decoding, encoding, std))
 
 
@@ -100,7 +94,6 @@ def test_mark_kernel_opposite_finite_features_with_large_bandwidth(x64):
         actual = jax.jit(compute_log_mark_kernel_gemm)(
             jnp.asarray(decoding), jnp.asarray(encoding), jnp.asarray(std)
         )
-        assert np.isfinite(actual).all()
         _assert_allclose(actual, expected, x64)
 
 
@@ -183,7 +176,6 @@ def test_mark_offsets_match_weighted_gaussian_reference_on_every_path(n_features
         encoding_weights=weights,
         **policy,
     )
-    assert np.isfinite(actual).all()
     _assert_allclose(actual, expected)
 
 
@@ -226,6 +218,5 @@ def test_public_decoder_posterior_is_invariant_to_waveform_translation(path):
 
     expected = decode(0.0)
     actual = decode(100000.0)
-    assert np.isfinite(actual).all()
     _assert_allclose(actual.sum(), 1.0)
     _assert_allclose(actual, expected)

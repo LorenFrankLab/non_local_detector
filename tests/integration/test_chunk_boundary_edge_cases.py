@@ -44,15 +44,12 @@ from non_local_detector.simulate.clusterless_simulation import make_simulated_ru
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
 from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
 
-# np.allclose's defaults: the boundary spikes must move the log likelihood by
-# more than this for the parity checks not to be vacuous.
-SPIKE_EFFECT_FLOOR = {"rtol": 1e-5, "atol": 1e-8}
 # Chunked and whole-recording float32 posteriors: entries below ~1e-5 differ by
 # up to 1.5e-5 relative (above FLOAT32_RELATIVE), and the median entry is near
-# FLOAT32_ROUNDING's atol, so the original absolute bound is kept.
+# FLOAT32_ROUNDING's atol.
 CHUNKED_POSTERIOR_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 # Chunked and whole-recording float32 log likelihoods, separately compiled:
-# 0.37 of FLOAT32_ROUNDING on CPU JAX 0.9.0, so main's bound is kept.
+# 0.37 of FLOAT32_ROUNDING on CPU JAX 0.9.0.
 CHUNKED_LOG_LIKELIHOOD_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 # 202 bins (203 edges) is not divisible by 7, so the chunk split below has a
@@ -522,7 +519,6 @@ def test_spikes_only_on_chunk_boundaries_match_unchunked(sorted_setup):
     assert not np.allclose(
         reference.log_likelihood.to_numpy(),
         no_spikes.log_likelihood.to_numpy(),
-        **SPIKE_EFFECT_FLOOR,
     )
 
 

@@ -5,6 +5,7 @@ import numpy as np
 import pytest
 
 from non_local_detector.likelihoods.common import _KDE_SAMPLE_TILE
+from tests.conftest import assert_finite_allclose
 from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
 from tests.likelihoods.conftest import realistic_log_background
 
@@ -63,8 +64,7 @@ def test_empty_encoding_tiles_match_independent_density(tiling, empty_tile):
         encoding_weights=weights.astype(np.float32),
         **tiling,
     )
-    assert np.isfinite(actual).all()
-    np.testing.assert_allclose(actual, expected, **DIRECT_PRODUCT_TOL)
+    assert_finite_allclose(actual, expected, DIRECT_PRODUCT_TOL)
 
 
 @pytest.mark.parametrize("tiling", TILINGS.values(), ids=TILINGS.keys())

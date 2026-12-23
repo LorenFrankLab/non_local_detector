@@ -39,14 +39,13 @@ from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
+    assert_finite_allclose,
+    assert_within,
     precision_mode,
     set_place_grid,
     tolerance,
 )
 
-# The manifold walk differs from the Euclidean one by more than numpy's default
-# closeness; a "must differ" check, not a rounding bound.
-MANIFOLD_DIFFERENCE_TOL = {"rtol": 1e-5, "atol": 1e-8}
 # Rows of a float64 joint transition matrix sum to 1 within 5e-13 (0.50 of
 # FLOAT64_ROUNDING on every platform measured).
 JOINT_ROW_SUM_TOLERANCE = {"rtol": 1e-7, "atol": 1e-14}
@@ -126,7 +125,7 @@ def test_dense_manifold_random_walk_uses_deferred_graph_distances(direction):
     euclidean = RandomWalk(direction=None).make_state_transition([environments[0]])
     assert isinstance(environments[1].distance_between_nodes_, LazyGraphDistances)
     np.testing.assert_allclose(lazy, eager, **FLOAT64_ROUNDING)
-    assert not np.allclose(lazy, euclidean, **MANIFOLD_DIFFERENCE_TOL)
+    assert not np.allclose(lazy, euclidean)
 
 
 def test_manifold_fallback_cumulative_distance_and_block_budget_preflight(monkeypatch):
@@ -238,8 +237,7 @@ def test_gaussian_forward_large_finite_input_with_disjoint_axis_mask():
     values = jnp.asarray([0.0, 1e38, 0.0, 0.0], dtype=jnp.float32)
     expected = values @ jnp.asarray(dense, dtype=values.dtype)
     actual = operator.forward(values)
-    assert np.all(np.isfinite(actual))
-    np.testing.assert_allclose(actual, expected, **FLOAT32_RELATIVE)
+    assert_finite_allclose(actual, expected, FLOAT32_RELATIVE)
 
 
 def test_gaussian_backward_tiny_finite_input_with_disjoint_axis_mask():
@@ -402,20 +400,6 @@ def test_cross_environment_discrete_with_multibin_local_is_rejected():
         dense_reference(transitions, [env1, env2], (5, 5), observations, 2.0)
     with pytest.raises(ValueError, match=match):
         build_transition_operator(transitions, [env1, env2], (5, 5), observations, 2.0)
-
-
-def assert_within(actual, desired, rtol, atol):
-    """``|actual - desired| <= atol + rtol * |desired|`` entrywise; ``atol`` may be an array."""
-    actual = np.asarray(actual, dtype=np.float64)
-    desired = np.asarray(desired, dtype=np.float64)
-    error = np.abs(actual - desired)
-    bound = atol + rtol * np.abs(desired)
-    worst = int(np.argmax(error - bound))
-    assert np.all(error <= bound), (
-        f"{int((error > bound).sum())} of {error.size} entries exceed the tolerance; "
-        f"worst at {worst}: |{actual.flat[worst]} - {desired.flat[worst]}| = "
-        f"{error.flat[worst]:.3g} > {np.broadcast_to(bound, error.shape).flat[worst]:.3g}"
-    )
 
 
 def assert_products(operator, dense, dtype):
@@ -1082,8 +1066,7 @@ def test_hmm_boundary_gradients_match_dense_reference(all_impossible, fused):
         actual = jax.grad(objective, argnums=(0, 1, 2))(prior, ll, weights)
         expected = jax.grad(reference, argnums=(0, 1, 2))(prior, ll, weights)
         for left, right in zip(actual, expected, strict=True):
-            assert np.all(np.isfinite(left))
-            np.testing.assert_allclose(left, right, **FLOAT64_ROUNDING)
+            assert_finite_allclose(left, right, FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("dense_gaussian_bytes", [None, 0])
@@ -1121,7 +1104,9 @@ def test_fused_gaussian_blocks_within_budget_are_dense(
         np.testing.assert_allclose(
             fused.pair_products(filtered, ratio),
             operator.pair_products(filtered, ratio),
-            **(FLOAT64_RELATIVE if dtype == np.float64 else FLOAT32_RELATIVE),
+            **tolerance(
+                dtype == np.float64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE
+            ),
         )
 
 
@@ -1293,7 +1278,9 @@ def test_fused_rank_one_blocks_match_the_dense_matrix(restricted, per_step, dtyp
         np.testing.assert_allclose(
             backward,
             joint @ np.asarray(ratio, dtype=np.float64),
-            **(FLOAT64_RELATIVE if dtype == np.float64 else FLOAT32_RELATIVE),
+            **tolerance(
+                dtype == np.float64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE
+            ),
         )
 
         # Any NaN input makes the whole product NaN, as a dense product would

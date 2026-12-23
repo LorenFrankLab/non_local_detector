@@ -97,7 +97,10 @@ def _fit(model, data, **kwargs):
 
 # Derived from the row count: each row's float32 increment to the marginal
 # log likelihood is accurate to about 1e-7 of its size, so the evidence
-# bound grows with the rows instead of with its magnitude (1e3 to 1e6).
+# bound grows with the rows instead of with its magnitude (1e3 to 1e6), where
+# rtol=1e-5 would allow 0.01 to 10 units and hide evidence that drifts with
+# recording length. 8x the measured 4e-5; a float32 running total drifted by
+# 3.4e-4 on these fits.
 EVIDENCE_ATOL_PER_ROW = 1e-6
 
 
@@ -108,11 +111,6 @@ def _assert_same_fit(structured, dense, bound=FLOAT32_ROUNDING):
     assert fitted["n_iter_"] == reference_fitted["n_iter_"]
     for name in ("discrete_state_transitions_", "initial_conditions_"):
         np.testing.assert_allclose(fitted[name], reference_fitted[name], **bound)
-    # Marginal log likelihoods are checked separately: at magnitudes of 1e3 to
-    # 1e6, rtol=1e-5 would allow 0.01 to 10 units and hide evidence that drifts
-    # with recording length. Each row's float32 increment is accurate to about
-    # 1e-7 of its size, so the bound grows with the rows (8x the measured 4e-5
-    # here; a float32 running total drifted by 3.4e-4 on these fits).
     np.testing.assert_allclose(
         results.attrs["marginal_log_likelihoods"],
         reference.attrs["marginal_log_likelihoods"],

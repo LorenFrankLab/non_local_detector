@@ -7,17 +7,15 @@ from scipy.stats import kstest, norm
 
 from non_local_detector.model_checking.clusterless import interval_rescaling_transform
 from tests.conftest import FLOAT64_ROUNDING
-from tests.model_checking.conftest import FEATURE_ORDER_TOLERANCE
+from tests.model_checking.conftest import MODEL_SIGNIFICANCE_LEVEL
 
 # The transform against its direct formula through exp and log: identical on
 # CPU here, but libm differs between CPUs.
 DIRECT_FORMULA_TOLERANCE = {"rtol": 1e-14, "atol": 1e-15}
 
-# Kolmogorov-Smirnov p-value above which a calibrated transform passes.
-SIGNIFICANCE_LEVEL = 0.001
 # p-value below which a misspecified mark model must be rejected: the shift is
 # 3 standard deviations over 4000 marks.
-REJECTION_P_VALUE = 1e-100
+SHIFTED_MARKS_P_VALUE_MAX = 1e-100
 # Correlation between sequential conditional CDFs over 5000 marks: sampling noise.
 CALIBRATION_CORRELATION_MAX = 0.04
 # Correlation left by a model that omits rho = 0.85: the effect it must show.
@@ -40,8 +38,8 @@ def test_observed_marks_use_fixed_cdf_and_wrong_model_is_rejected():
 
     _, correct = interval_rescaling_transform(time, spikes, marks, np.ones(2), good)
     _, wrong = interval_rescaling_transform(time, spikes, marks, np.ones(2), bad)
-    assert kstest(correct[:, 0], "uniform").pvalue > SIGNIFICANCE_LEVEL
-    assert kstest(wrong[:, 0], "uniform").pvalue < REJECTION_P_VALUE
+    assert kstest(correct[:, 0], "uniform").pvalue > MODEL_SIGNIFICANCE_LEVEL
+    assert kstest(wrong[:, 0], "uniform").pvalue < SHIFTED_MARKS_P_VALUE_MAX
 
 
 def test_correlated_gaussian_uses_sequential_conditionals():
@@ -64,7 +62,8 @@ def test_correlated_gaussian_uses_sequential_conditionals():
     assert_allclose(result, expected, **FLOAT64_ROUNDING)
     assert abs(np.corrcoef(result.T)[0, 1]) < CALIBRATION_CORRELATION_MAX
     assert all(
-        kstest(result[:, i], "uniform").pvalue > SIGNIFICANCE_LEVEL for i in range(2)
+        kstest(result[:, i], "uniform").pvalue > MODEL_SIGNIFICANCE_LEVEL
+        for i in range(2)
     )
     independent = GaussianMixtureConditionalCDF(
         [1.0], [[0.0, 0.0]], np.ones((1, 2)), covariance_type="diag"
@@ -120,7 +119,7 @@ def test_mixture_responsibilities_condition_on_prior_features_and_order():
     )
     assert_allclose(result[:, 1], expected_second, **FLOAT64_ROUNDING)
     reversed_result = fitted.transform(marks, feature_order=[1, 0])
-    assert not np.allclose(reversed_result, result[:, ::-1], **FEATURE_ORDER_TOLERANCE)
+    assert not np.allclose(reversed_result, result[:, ::-1])
     _, callback_result = interval_rescaling_transform(
         np.array([0.0, 1.0]),
         np.array([0.1, 0.5, 0.9]),

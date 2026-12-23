@@ -74,8 +74,6 @@ WIDE_FIELD_PEAK_RATE_RANGE_HZ = (15.0, 25.0)
 # 20 Hz, fitted rate under sparse tracking within 15% of 10 Hz.
 RAW_RATE_RTOL = 0.2
 SPARSE_TRACKING_RATE_RTOL = 0.15
-# np.isclose's defaults: a blended rate would differ by far more.
-BLEND_DISTINCT_TOL = {"rtol": 1e-5, "atol": 1e-8}
 # Rate leaked across a barrier: diffusion keeps it below 1%, KDE leaks more
 # than 5% (which makes the fixture discriminating).
 DIFFUSION_BARRIER_LEAK_MAX = 0.01
@@ -796,7 +794,7 @@ def test_local_linear_interpolation_falls_back_to_nearest_across_a_wall():
     np.testing.assert_allclose(linear_ll, nearest_ll, **FLOAT32_ROUNDING)
     # Interpolating would have given 0.7 * rate(x=15): a different value.
     blended = 0.7 * place_fields[0, nearest_bin] + 0.3 * place_fields[0, gap_bin]
-    assert not np.isclose(blended, -nearest_ll[0, 0], **BLEND_DISTINCT_TOL)
+    assert not np.isclose(blended, -nearest_ll[0, 0])
 
 
 # synthetic tracking jumps are incidental to this test.

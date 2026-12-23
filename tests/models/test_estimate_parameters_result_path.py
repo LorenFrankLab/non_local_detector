@@ -60,7 +60,7 @@ N_TIME = POSITION_TIME.size
 CHUNK_SIZE = 64
 # Float32 posteriors from two computation paths: entries differ by up to ~2e-6
 # relative (above FLOAT32_RELATIVE), and the median entry is near or below
-# FLOAT32_ROUNDING's atol, so the original absolute bound is kept.
+# FLOAT32_ROUNDING's atol.
 POSTERIOR_PATH_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 

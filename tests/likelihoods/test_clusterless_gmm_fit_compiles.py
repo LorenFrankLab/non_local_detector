@@ -129,7 +129,7 @@ def test_accelerator_shared_padding_matches_per_electrode_padding(x64, use_backe
     pairs = list(zip(own["joint_models"], shared["joint_models"], strict=True))
     assert all(joint is not None for joint, _ in pairs)
     for own_joint, shared_joint in pairs:
-        assert_same_gmm_fit(shared_joint, own_joint, **SHARED_PADDING_FIT_TOLERANCE)
+        assert_same_gmm_fit(shared_joint, own_joint, SHARED_PADDING_FIT_TOLERANCE)
     np.testing.assert_allclose(
         shared["summed_ground_process_intensity"],
         own["summed_ground_process_intensity"],

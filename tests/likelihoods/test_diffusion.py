@@ -79,7 +79,7 @@ UNIFORM_DENSITY_ATOL = 0.01
 SPECTRAL_GAP_MIN = 1e-6
 # Two float64 expm heat kernels on the scale of their peak: most entries are
 # below FLOAT64_ROUNDING's atol there, and tail entries carry the large ones'
-# rounding, so the original absolute bound on the peak's scale is kept.
+# rounding.
 PEAK_SCALED_KERNEL_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
 # An eigensolver's null mode against sqrt(bin sizes / total): 0.42 of
 # FLOAT64_ROUNDING on every platform measured.

@@ -47,6 +47,7 @@ from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     approx,
+    assert_finite_allclose,
     precision_mode,
 )
 
@@ -493,8 +494,7 @@ class TestSmootherRatioRange:
             )[1]
 
         smoothed, pairs = with_pairs(self.initial)
-        assert np.all(np.isfinite(scaled))
-        np.testing.assert_allclose(scaled, expected, **FLOAT32_RELATIVE)
+        assert_finite_allclose(scaled, expected, FLOAT32_RELATIVE)
         for run in (with_pairs, with_predictions):
             unscaled_smoothed, unscaled_pairs = run(self.initial)
             scaled_smoothed, scaled_pairs = run(self.initial * self.big)

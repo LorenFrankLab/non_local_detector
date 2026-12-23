@@ -41,12 +41,11 @@ UNDERFLOW_FILTERED_TOLERANCE = {"rtol": 1e-4, "atol": 1e-6}
 GRADIENT_PEAK_FRACTION = {"rtol": 0.0, "atol": 1e-6}
 
 # Float32 log-normalizer increments against float64, on log likelihoods offset
-# by up to 3e4: 9.8e-4 at most (0.05 of this bound); the bound before the named
-# bounds, for terms much larger than FLOAT32_ROUNDING's atol.
+# by up to 3e4: 9.8e-4 at most (0.05 of this bound).
 INCREMENT_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
 # The shifted pass against the guarded one, a separately compiled program:
 # 1.3e-6 relative (0.21 of FLOAT32_ROUNDING) on CPU, beyond it under XLA's CPU
-# fast math; the bound before the named bounds.
+# fast math.
 GUARDED_PASS_FLOAT32 = {"rtol": 1e-5, "atol": 2e-6}
 
 # Float32 evidence summed over time against float64: 0.95 at 3e6 (0.32 of
@@ -325,7 +324,7 @@ def test_a_bin_whose_joint_term_underflows_keeps_its_mass(precision, request):
     )
     # The first row holds the underflowing bin's tiny mass: check it relatively.
     x64 = precision == "float64"
-    relative = FLOAT64_RELATIVE if x64 else UNDERFLOW_ROW_FLOAT32
+    relative = tolerance(x64, UNDERFLOW_ROW_FLOAT32, float64=FLOAT64_RELATIVE)
     np.testing.assert_allclose(filtered[0], expected_filtered[0], **relative)
     np.testing.assert_allclose(
         filtered, expected_filtered, **UNDERFLOW_FILTERED_TOLERANCE

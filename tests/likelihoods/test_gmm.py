@@ -577,7 +577,7 @@ def test_fit_padded_to_a_larger_shared_size_matches_its_own_size(
         ).fit(X, key, sample_weight=weights, min_padded_samples=min_padded_samples)
         for min_padded_samples in (0, shared_size)
     )
-    assert_same_gmm_fit(shared, own, **FLOAT64_ROUNDING)
+    assert_same_gmm_fit(shared, own, FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("n_samples", [10, 150, 300])

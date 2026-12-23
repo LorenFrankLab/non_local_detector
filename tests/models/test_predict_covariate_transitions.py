@@ -20,9 +20,6 @@ from non_local_detector.discrete_state_transitions import (
 from non_local_detector.exceptions import ValidationError
 from tests.conftest import em_stops_at_max_iter
 
-# np.allclose's defaults: different covariates must move the posterior by more.
-MIN_COVARIATE_EFFECT = {"rtol": 1e-5, "atol": 1e-8}
-
 
 @pytest.fixture
 def nonstationary_transition_artifacts():
@@ -87,9 +84,7 @@ def test_predict_with_new_covariates_keeps_fitted_transitions(
     )
 
     np.testing.assert_array_equal(model.discrete_state_transitions_, fitted_transitions)
-    assert not np.allclose(
-        moving.acausal_posterior, still.acausal_posterior, **MIN_COVARIATE_EFFECT
-    )
+    assert not np.allclose(moving.acausal_posterior, still.acausal_posterior)
 
 
 class TestCovariateTimeLengthValidation:

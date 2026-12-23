@@ -12,7 +12,7 @@ from scipy.stats import norm
 
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_ROUNDING, assert_finite_allclose
 from tests.likelihoods.conftest import (
     ALGORITHMS,
     fit_registered_backends,
@@ -272,8 +272,7 @@ def test_no_spike_likelihood_matches_expected_counts(cross_model_data, name, bin
     likelihood = _predict(cross_model_data, name, time_edges=edges, empty=True)
     expected = -np.diff(edges)[:, None] * rates[None, :]
     assert likelihood.shape == expected.shape
-    assert np.all(np.isfinite(likelihood)), "No-spike likelihood must be finite"
-    np.testing.assert_allclose(likelihood, expected, **NO_SPIKE_TOLERANCE)
+    assert_finite_allclose(likelihood, expected, NO_SPIKE_TOLERANCE)
 
 
 @pytest.mark.parametrize("name", ALGORITHMS)

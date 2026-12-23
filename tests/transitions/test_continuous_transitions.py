@@ -46,8 +46,8 @@ def test_random_walk_row_stochastic_and_spread_var(simple_1d_environment):
     ).make_state_transition(envs)
 
     assert rw_tight.shape == (env.place_bin_centers_.shape[0],) * 2
-    assert_stochastic_matrix(rw_tight, **uniform_density_scaling())
-    assert_stochastic_matrix(rw_wide, **uniform_density_scaling())
+    assert_stochastic_matrix(rw_tight, uniform_density_scaling())
+    assert_stochastic_matrix(rw_wide, uniform_density_scaling())
 
     # Off-diagonal mass increases with larger variance
     offdiag_tight = (1.0 - np.diag(rw_tight)).mean()
@@ -416,7 +416,7 @@ def test_identity_transition_is_identity_masked(simple_1d_environment):
     envs = (env,)
     tm = Identity(environment_name=env.environment_name).make_state_transition(envs)
     assert tm.shape == (env.place_bin_centers_.shape[0],) * 2
-    assert_stochastic_matrix(tm, **FLOAT64_ROUNDING)
+    assert_stochastic_matrix(tm, FLOAT64_ROUNDING)
     assert np.allclose(np.diag(tm), 1.0, **FLOAT64_ROUNDING)
     assert np.allclose(tm - np.diag(np.diag(tm)), 0.0, **FLOAT64_ROUNDING)
 
@@ -427,7 +427,7 @@ def test_uniform_transition_within_env(simple_1d_environment):
     tm = Uniform(environment_name=env.environment_name).make_state_transition(envs)
     n = env.place_bin_centers_.shape[0]
     assert tm.shape == (n, n)
-    assert_stochastic_matrix(tm, **FLOAT64_ROUNDING)
+    assert_stochastic_matrix(tm, FLOAT64_ROUNDING)
     # Each row is uniform
     assert np.allclose(tm, np.ones((n, n)) / n, **FLOAT64_ROUNDING)
 
@@ -467,7 +467,7 @@ def test_empirical_movement_row_stochastic_and_locality(simple_1d_environment):
         environment_name=env.environment_name, speedup=1, is_time_reversed=False
     ).make_state_transition(envs, TransitionContext(position=pos))
     assert tm.shape == (env.place_bin_centers_.shape[0],) * 2
-    assert_stochastic_matrix(tm, **FLOAT64_ROUNDING)
+    assert_stochastic_matrix(tm, FLOAT64_ROUNDING)
     # Empirical movement should favor near-diagonal transitions on average
     nearer = np.mean(np.diag(tm))
     farther = np.mean(tm[:, 0] + tm[:, -1])

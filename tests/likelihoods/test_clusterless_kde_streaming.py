@@ -8,14 +8,15 @@ import pytest
 from non_local_detector import NonLocalClusterlessDetector
 from non_local_detector.likelihoods import clusterless_kde
 from tests.conftest import precision_mode, tolerance
-from tests.likelihoods.conftest import REGROUPED_FLOAT32, training_mark_references
+from tests.likelihoods.conftest import (
+    REGROUPED_FLOAT32,
+    TILED_FLOAT32,
+    training_mark_references,
+)
 
 WAVEFORM_STD = 0.7
 TILING_DEFAULTS = {"enc_tile_size": None, "pos_tile_size": None, "use_streaming": False}
 STREAMED_TILING = {"enc_tile_size": 4, "pos_tile_size": 5, "use_streaming": True}
-# Tiled log-space reductions regroup float32 sums: measured differences reach
-# 2.8e-6 relative to the untiled estimate.
-TILED_FLOAT32 = {**REGROUPED_FLOAT32, "rtol": 1e-5}
 
 
 def data(dtype=np.float32, weight_kind="weighted", empty_encoding=False):

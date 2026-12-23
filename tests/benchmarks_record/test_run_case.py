@@ -24,8 +24,6 @@ SIMULATED = [case.name for case in cases.CASES if not case.in_record]
 COMMIT_DATE = r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(Z|[+-]\d\d:\d\d)"
 # Compile times are parsed from JAX's log, which prints them to 9 decimals.
 COMPILE_LOG_RESOLUTION_SECONDS = 1e-9
-# np.allclose's defaults: EM moves the transitions by about 5e-3, far past this.
-EM_EFFECT_FLOOR = {"rtol": 1e-5, "atol": 1e-8}
 # Transitions fitted by float32 EM with and without a fold's spikes: 3.9e-7
 # relative on CI's x86 runner, ratio 0.39 under FLOAT32_RELATIVE.
 HELD_OUT_FOLD_RTOL = {"rtol": 1e-5, "atol": 0.0}
@@ -651,12 +649,11 @@ def test_em_learns_nothing_from_the_held_out_fold(name, tmp_path, monkeypatch):
         np.testing.assert_allclose(
             model.discrete_state_transitions_, transitions, **HELD_OUT_FOLD_RTOL
         )
-        # EM did learn: the transitions are not the ones a plain fit leaves.
+        # EM did learn: the transitions are not the ones a plain fit leaves
+        # (they move by about 5e-3).
         plain = run_case.build_model(case, recording)
         plain.fit(**recordings.fit_inputs(recording, edges, rows))
-        assert not np.allclose(
-            plain.discrete_state_transitions_, transitions, **EM_EFFECT_FLOOR
-        )
+        assert not np.allclose(plain.discrete_state_transitions_, transitions)
 
 
 def _measure_recording_calls(monkeypatch, tmp_path, decode_rows=None):

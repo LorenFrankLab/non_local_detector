@@ -61,6 +61,7 @@ from tests.conftest import (
     FLOAT64_RELATIVE,
     FLOAT64_ROUNDING,
     approx,
+    assert_finite_allclose,
     em_stops_at_max_iter,
 )
 from tests.likelihoods.conftest import (
@@ -73,12 +74,10 @@ from tests.likelihoods.conftest import (
 
 # A mixture fitted with padded components against the one fitted without:
 # each EM iteration rounds the arrays at their own scale (up to 900) and sums
-# over the marks cancel at the marks' scale. 4.3e-14 measured; float64
-# rounding alone (FLOAT64_ROUNDING) is exceeded at entries near zero.
+# over the marks cancel at the marks' scale. 4.3e-14 measured, past
+# FLOAT64_ROUNDING at entries near zero; means (up to 60) reach 0.55 of it on
+# the A100.
 PADDED_COMPONENT_EM_TOLERANCE = {"rtol": 1e-9, "atol": 1e-9}
-# Float64 mixture means (up to 60) fitted at two padded sizes: 0.55 of
-# FLOAT64_ROUNDING on the A100.
-PADDED_MEANS_TOLERANCE = {"rtol": 1e-9, "atol": 1e-9}
 # Precision factors of a shared-shape fit against the separate fit: 0.32 of
 # FLOAT64_ROUNDING on CPU JAX 0.12.1.
 PRECISION_FACTOR_TOLERANCE = {"rtol": 1e-8, "atol": 1e-10}
@@ -584,7 +583,7 @@ def test_padding_to_the_shared_spike_count_changes_a_fit_only_by_rounding(
         shared_size.weights, own_size.weights, **FLOAT64_ROUNDING
     )
     np.testing.assert_allclose(
-        shared_size.means, own_size.means, **PADDED_MEANS_TOLERANCE
+        shared_size.means, own_size.means, **PADDED_COMPONENT_EM_TOLERANCE
     )
     np.testing.assert_allclose(
         shared_size.precisions_cholesky,
@@ -1184,8 +1183,7 @@ def test_nonlocal_matches_a_direct_computation(track_1d):
             np.logaddexp(intensity, background[:, None])
             + np.log(durations[rows])[:, None],
         )
-    assert np.all(np.isfinite(result))
-    np.testing.assert_allclose(result, expected, **FLOAT32_ROUNDING)
+    assert_finite_allclose(result, expected, FLOAT32_ROUNDING)
 
 
 def _dwell_data(track_1d):
@@ -1785,13 +1783,12 @@ def test_electrodes_of_different_feature_and_spike_counts_match_a_direct_computa
     result = _predict_mark_glm(
         mixed_features, spike_times, features, time_edges, is_local
     )
-    assert np.all(np.isfinite(result))
-    np.testing.assert_allclose(
+    assert_finite_allclose(
         result,
         _direct_log_likelihood(
             mixed_features, spike_times, features, time_edges, is_local
         ),
-        **DIRECT_FORMULA_TOLERANCE,
+        DIRECT_FORMULA_TOLERANCE,
     )
 
 
@@ -1843,11 +1840,10 @@ def test_a_wider_zero_rate_electrode_leaves_the_fitted_terms(wider_zero_rate, is
     time_edges = np.linspace(20.0, 22.0, 51)
     assert data["encoding"]["mark_mixtures"][2] is None
     result = _predict_mark_glm(data, spike_times, features, time_edges, is_local)
-    assert np.all(np.isfinite(result))
-    np.testing.assert_allclose(
+    assert_finite_allclose(
         result,
         _direct_log_likelihood(data, spike_times, features, time_edges, is_local),
-        **DIRECT_FORMULA_TOLERANCE,
+        DIRECT_FORMULA_TOLERANCE,
     )
 
 
@@ -1978,7 +1974,6 @@ def test_clusterless_mark_glm_smoothness_length_roundtrip(tmp_path, track_1d):
     r2 = reloaded.predict(
         track_1d["spike_times"], track_1d["features"], time_edges=edges
     )
-    assert np.all(np.isfinite(r1.acausal_posterior.values))
-    np.testing.assert_allclose(
-        r1.acausal_posterior.values, r2.acausal_posterior.values, **EXACT
+    assert_finite_allclose(
+        r1.acausal_posterior.values, r2.acausal_posterior.values, EXACT
     )

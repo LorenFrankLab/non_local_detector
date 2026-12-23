@@ -852,11 +852,6 @@ def test_saved_model_file_from_before_the_uniform_density_walk_asks_for_a_refit(
     assert "refit the model" in str(error.value)
 
 
-# numpy's allclose default: the EM-estimated discrete initial conditions (0.87)
-# must differ from the constructor's (0.5) by more.
-INITIAL_CONDITIONS_SEPARATION = {"rtol": 1e-5, "atol": 1e-8}
-
-
 def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
     structured_pickle_and_decode,
 ):
@@ -874,10 +869,10 @@ def test_detector_whose_em_estimated_its_initial_conditions_keeps_them(
         BEFORE_UNIFORM_DENSITY_WALK / f"{STRUCTURED_FINE_BINS}_model.pkl"
     )
     for model in (pickled, saved):
+        # EM moves the first state's probability from 0.5 to 0.87.
         assert not np.allclose(
             model.discrete_initial_conditions_,
             model.discrete_initial_conditions,
-            **INITIAL_CONDITIONS_SEPARATION,
         )
         np.testing.assert_allclose(
             model.initial_conditions_,

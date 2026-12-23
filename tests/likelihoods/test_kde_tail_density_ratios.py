@@ -38,7 +38,9 @@ from tests.conftest import (
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
     FLOAT64_RELATIVE,
+    assert_finite_allclose,
     precision_mode,
+    tolerance,
 )
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
@@ -524,9 +526,10 @@ def test_batched_1d_scale_keeps_sample_precision_at_other_point_dtypes(
         points = np.array([[point]], point_dtype)
         (batched,) = kde_log_densities([model], points)
         expected = model.predict_log(jnp.asarray(points))
-        assert np.all(np.isfinite(batched))
-        np.testing.assert_allclose(
-            batched, expected, **(FLOAT64_RELATIVE if x64 else FLOAT32_RELATIVE)
+        assert_finite_allclose(
+            batched,
+            expected,
+            tolerance(x64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE),
         )
 
 

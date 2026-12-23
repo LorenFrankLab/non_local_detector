@@ -10,17 +10,11 @@ from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
 )
-from tests.likelihoods.conftest import realistic_log_background
-
-# Streamed tiles regroup the float32 log-sum-exps of the finished oracle and
-# the baseline: up to 7.8e-6 (0.94 of FLOAT32_ROUNDING here; other CPUs round
-# tiles differently).
-STREAMED_TILES_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
-
-# Float32 tiles against float64: measured at most 1.1e-5 absolute on terms of
-# order 5-40 (an eighth of this bound), past FLOAT32_ROUNDING's 0.5 margin;
-# dropping one encoding spike moves terms by 0.24 or more.
-TILE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-5}
+from tests.likelihoods.conftest import (
+    REGROUPED_FLOAT32,
+    TILED_FLOAT32,
+    realistic_log_background,
+)
 
 
 def weights_for(n_samples, kind):
@@ -124,11 +118,9 @@ def test_joint_tiles_match_finished_oracle(x64, shape, weight_kind):
         actual = streamed_joint(values)
         oracle = joint_oracle(values)
         assert actual.shape == (shape[0], shape[2])
+        np.testing.assert_allclose(actual, oracle, **tolerance(x64, REGROUPED_FLOAT32))
         np.testing.assert_allclose(
-            actual, oracle, **tolerance(x64, STREAMED_TILES_FLOAT32)
-        )
-        np.testing.assert_allclose(
-            actual, baseline_joint(values), **tolerance(x64, STREAMED_TILES_FLOAT32)
+            actual, baseline_joint(values), **tolerance(x64, REGROUPED_FLOAT32)
         )
 
 
@@ -158,8 +150,8 @@ def test_streamed_tilings_match_finished_oracle(
     supported = np.asarray(values["occupancy"]) > 0
     background = np.asarray(values["log_background"])[:, None]
     assert np.all(oracle[:, supported] > background + 1.0)
-    np.testing.assert_allclose(actual, oracle, **TILE_TOLERANCE)
-    np.testing.assert_allclose(actual, baseline_joint(values), **TILE_TOLERANCE)
+    np.testing.assert_allclose(actual, oracle, **TILED_FLOAT32)
+    np.testing.assert_allclose(actual, baseline_joint(values), **TILED_FLOAT32)
 
 
 @pytest.mark.parametrize("weight_kind", ["none", "zero"])
@@ -170,9 +162,7 @@ def test_nonfinite_inputs_keep_baseline_masks_and_background(weight_kind, value)
     actual = streamed_joint(values)
     expected = baseline_joint(values)
     np.testing.assert_array_equal(np.isfinite(actual), np.isfinite(expected))
-    np.testing.assert_allclose(
-        actual, expected, **STREAMED_TILES_FLOAT32, equal_nan=True
-    )
+    np.testing.assert_allclose(actual, expected, **REGROUPED_FLOAT32, equal_nan=True)
 
 
 def test_float32_inputs_match_the_untiled_dtype_under_x64():
@@ -184,4 +174,4 @@ def test_float32_inputs_match_the_untiled_dtype_under_x64():
         actual = streamed_joint(values)
         expected = baseline_joint(values)
         assert actual.dtype == expected.dtype
-        np.testing.assert_allclose(actual, expected, **STREAMED_TILES_FLOAT32)
+        np.testing.assert_allclose(actual, expected, **REGROUPED_FLOAT32)

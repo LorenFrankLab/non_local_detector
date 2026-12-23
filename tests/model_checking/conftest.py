@@ -11,9 +11,10 @@ intervals are exponential with mean 1 (uniform after the CDF transform).
 import numpy as np
 import pytest
 
-# numpy's allclose default: results computed with the mark features in another
-# order must differ by more.
-FEATURE_ORDER_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
+# Uniformity p-value above which data simulated from the fitted model passes.
+MODEL_SIGNIFICANCE_LEVEL = 1e-3
+# p-value below which a misspecified model or nonuniform sample must be rejected.
+REJECTION_P_VALUE = 1e-6
 
 
 @pytest.fixture

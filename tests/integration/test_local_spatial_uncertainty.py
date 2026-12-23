@@ -25,7 +25,7 @@ LOCAL_OCCUPANCY_MIN = 0.7
 # a delta kernel): mean state occupancies agree to about 1%.
 NARROW_KERNEL_LIMIT_TOL = {"rtol": 1e-2, "atol": 1e-3}
 # Float32 posterior and state-probability row sums against 1: up to 0.48 of
-# FLOAT32_ROUNDING on CPU JAX 0.9.0, so main's bound is kept.
+# FLOAT32_ROUNDING on CPU JAX 0.9.0.
 ROW_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 # Near-uniform spreading of a 1000 cm Local kernel: mean coefficient of
 # variation of the Local posterior across bins.

@@ -31,27 +31,24 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
 )
 from non_local_detector.time_edges import decode_bin_centers
-from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING, precision_mode, tolerance
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    assert_finite_allclose,
+    precision_mode,
+    tolerance,
+)
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
     reference_log_position_kernel,
 )
 from tests.likelihoods.conftest import (
+    PER_ELECTRODE_FLOAT32,
     count_compilations,
     large_int64_mark_recording,
     log_duration_per_spike,
     training_mark_references,
 )
-
-# Padded kernels regroup the per-electrode float32 sums: 1.5e-5 at magnitudes
-# up to 69 (0.59 of FLOAT32_ROUNDING here, too close to it for that default).
-PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
-
-# One pass over every electrode sums each row's per-spike float32 terms in
-# another order (sequential scatter or segmented scan, GEMM groups) than the
-# per-electrode formulation; the rows differ by up to ~16 ulp, past half of
-# FLOAT32_ROUNDING.
-BATCHED_ELECTRODES_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
 
 
 def fit_encoding(position_time, spike_times, spike_waveform_features, **params):
@@ -318,8 +315,7 @@ def test_degenerate_electrodes_match_the_per_electrode_formulation(is_local):
     recording = (env, position_time, position, encoding, times, marks, edges)
     actual = predict(recording, is_local, slice(0, 2000))
     expected = reference(recording, is_local, slice(0, 2000))
-    assert np.all(np.isfinite(actual))
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    assert_finite_allclose(actual, expected, FLOAT32_ROUNDING)
 
 
 def make_isolation_recording():
@@ -434,8 +430,7 @@ def test_batched_electrodes_never_mix(
     assert block_rows == 16
     assert (group_blocks > 1) == (block_size > 16)
     expected = reference(recording, is_local, rows)
-    assert np.all(np.isfinite(actual))
-    np.testing.assert_allclose(actual, expected, **BATCHED_ELECTRODES_FLOAT32)
+    assert_finite_allclose(actual, expected, PER_ELECTRODE_FLOAT32)
     if not is_local:
         bins = recording[0].place_bin_centers_
         left, right = (
@@ -520,8 +515,7 @@ def test_high_dimensional_marks_use_the_logsumexp_path():
     for is_local in (False, True):
         actual = predict(recording, is_local, slice(0, 2000))
         expected = reference(recording, is_local, slice(0, 2000))
-        assert np.all(np.isfinite(actual))
-        np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+        assert_finite_allclose(actual, expected, FLOAT32_ROUNDING)
 
 
 def test_ragged_final_encoding_tile_counts_each_sample_once():
@@ -668,8 +662,7 @@ def test_padding_rows_far_from_the_origin_are_not_repaired(local_occupancy):
     assert [rows.size for _, _, rows in local_occupancy] == [0]
     assert compiled == []
     expected = reference(translated, True, slice(0, len(translated[-1]) - 1))
-    assert np.all(np.isfinite(actual))
-    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    assert_finite_allclose(actual, expected, FLOAT32_ROUNDING)
 
 
 def test_decoding_spike_far_from_all_occupancy_is_repaired(local_occupancy):

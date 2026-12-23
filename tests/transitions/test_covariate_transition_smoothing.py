@@ -523,10 +523,8 @@ class TestSmoothedRowObjective:
             loss_down = dirichlet_neg_log_likelihood(
                 coefficients - shift, *args, **kwargs
             )
-            assert gradient[index] == pytest.approx(
-                (loss_up - loss_down) / (2 * step),
-                rel=FINITE_DIFFERENCE_TOLERANCE["rtol"],
-                abs=FINITE_DIFFERENCE_TOLERANCE["atol"],
+            assert gradient[index] == approx(
+                (loss_up - loss_down) / (2 * step), FINITE_DIFFERENCE_TOLERANCE
             )
             np.testing.assert_allclose(
                 hessian[index],

@@ -23,7 +23,7 @@ from non_local_detector.likelihoods.mark_reference import (
     background_log_intensity,
     fit_mark_references,
 )
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_ROUNDING, assert_finite_allclose
 from tests.likelihoods.conftest import assert_passes_score_as_one, count_compilations
 from tests.likelihoods.test_clusterless_probe_mixture import (
     _make_dense_probe_recording,
@@ -194,8 +194,7 @@ def test_shanks_of_different_channel_counts_match_their_own_densities(
         )
     if is_local:
         result = result[:, 0]
-    assert np.all(np.isfinite(result))
-    np.testing.assert_allclose(result, expected, **FLOAT32_ROUNDING)
+    assert_finite_allclose(result, expected, FLOAT32_ROUNDING)
 
     # Chunks of rows score each spike as the whole does.
     n_rows = len(edges) - 1

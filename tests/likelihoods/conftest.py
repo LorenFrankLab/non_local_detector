@@ -259,12 +259,12 @@ def variational_fit_argument(args, name: str):
     return args[_VARIATIONAL_FIT_PARAMETERS.index(name)]
 
 
-def assert_same_gmm_fit(actual, expected, *, rtol: float, atol: float) -> None:
+def assert_same_gmm_fit(actual, expected, bound: dict[str, float]) -> None:
     """Assert two fitted Gaussian mixture models match.
 
     The iteration counts and convergence flags must be equal; the parameters
-    and precision factors must agree to ``rtol`` and ``atol``, and the lower
-    bounds to ``rtol``.
+    and precision factors must agree within ``bound``, and the lower bounds
+    within its ``rtol``.
     """
     assert (actual.n_iter_, actual.converged_) == (
         expected.n_iter_,
@@ -274,11 +274,12 @@ def assert_same_gmm_fit(actual, expected, *, rtol: float, atol: float) -> None:
         np.testing.assert_allclose(
             getattr(actual, attribute),
             getattr(expected, attribute),
-            rtol=rtol,
-            atol=atol,
+            **bound,
             err_msg=attribute,
         )
-    np.testing.assert_allclose(actual.lower_bound_, expected.lower_bound_, rtol=rtol)
+    np.testing.assert_allclose(
+        actual.lower_bound_, expected.lower_bound_, rtol=bound["rtol"]
+    )
 
 
 _LOWERING_EVENT = "/jax/core/compile/jaxpr_to_mlir_module_duration"
@@ -438,37 +439,22 @@ def env_2d():
     return make_2d_env()
 
 
-# Tolerances by prediction path.
-#
-# The sorted-spikes backends and the no-spike model accumulate integer spike
-# COUNTS per row. Most then use fixed fitted rate maps, so a row range is
-# bit-identical to the corresponding full-time rows. The local GLM instead
-# evaluates exp(spline_matrix @ coefficients) for each requested row range;
-# changing the matrix shape can change float32 rounding on some CPU backends.
-# Linux x86 CI measured 7.63e-6 absolute / 2.41e-7 relative likelihood differences,
-# including a final row with no spikes. Its counts must still match exactly.
-#
-# The clusterless backends scatter-add one float32 row per selected spike into
-# the output rows (``jax.ops.segment_sum`` / ``.at[].add``). A row range hands
-# XLA a different number of input rows and a different ``num_segments``, so it
-# may group that reduction differently; the same happens when the decoding
-# spikes arrive in a different order. ``clusterless_kde`` additionally
-# re-blocks its stabilized log-sum over the decoding spikes. Those regroupings
-# are float32 rounding, not a different answer: measured at one to two spikes
-# per row, ``clusterless_kde`` moves by 7.6e-6 abs, ``clusterless_gmm`` by 2.0
-# abs on values of order 2e7 and ``clusterless_diffusion`` by 3.8e-6 abs -- at
-# most 1.2e-7 RELATIVE in every case. The tolerance therefore follows the reduction kind rather than any one
-# fixture's spike density; a real regression (a lost or double-counted spike)
-# moves a log likelihood by O(1) and is caught either way. The rounding bound's
-# atol of 1e-5 covers the 7.6e-6 absolute regroupings above.
-#
-# The same holds wherever two separately compiled programs compute one float32
-# likelihood term (another block or tile count, padding, a row slice, the local
-# against the non-local path, or a float32 against a float64 evaluation): the
-# likelihood tests' original float32 bound. Where one CPU computes such terms
-# bit for bit, another may not (an Apple-silicon CPU moved a blocked KDE term by
-# 7.6e-6), so FLOAT32_ROUNDING's atol of 1e-6 is not used for them.
+# Float32 likelihood terms computed by two programs that sum in another order:
+# a row range, spike order, block or tile count, padding, the local against the
+# non-local path, or float32 against float64. XLA may group such a sum
+# differently: up to 7.6e-6 absolute and 2.4e-7 relative on Linux x86 CI and an
+# Apple-silicon CPU, past FLOAT32_ROUNDING's atol. A lost or double-counted spike
+# moves a log likelihood by O(1). Integer spike counts must still match exactly.
 REGROUPED_FLOAT32 = {"rtol": 1e-6, "atol": 1e-5}
+# Per-electrode float32 sums regrouped by padding, or by one pass over every
+# electrode (sequential scatter or segmented scan, GEMM groups): up to 1.5e-5 at
+# magnitudes up to 69 (about 16 ulp).
+PER_ELECTRODE_FLOAT32 = {"rtol": 1e-5, "atol": 1e-4}
+# Tiled float32 log-space KDE reductions, against the untiled estimate or a
+# float64 reference: up to 2.8e-6 relative, 1.1e-5 absolute on terms of order 5
+# to 40 and 9e-5 on order 1000. Dropping one encoding spike or tile moves a term
+# by 0.1 or more.
+TILED_FLOAT32 = {"rtol": 1e-5, "atol": 1e-5}
 
 
 def parity_kwargs(algorithm: str, *, is_local: bool = False) -> dict[str, float]:

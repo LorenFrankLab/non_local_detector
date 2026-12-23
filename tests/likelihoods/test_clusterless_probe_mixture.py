@@ -51,8 +51,8 @@ from tests.conftest import (
     FLOAT64_ROUNDING,
     approx,
     assert_finite_allclose,
+    assert_within,
     scaled,
-    tolerance,
 )
 from tests.likelihoods.conftest import (
     capture_variational_fits,
@@ -65,8 +65,6 @@ SCATTER_COVARIANCE_FLOAT32 = {"rtol": 0.0, "atol": 1e-5}
 # Float64 Woodbury and projected densities against the exact ones (13 to
 # 5300): 1.8e-12 measured.
 WOODBURY_DENSITY_FLOAT64 = {"rtol": 0.0, "atol": 1e-9}
-# The same in float32: 0.39 of FLOAT32_ROUNDING on the A100.
-WOODBURY_DENSITY_FLOAT32 = {"rtol": 0.0, "atol": 1e-2}
 # Two fits' mixtures, entry by entry: up to 0.64 of FLOAT64_ROUNDING on CPU and
 # 0.998 on the A100 for one compile (covariances up to 1e13 that cancel to
 # -2.6e9).
@@ -681,8 +679,7 @@ class TestProbeMarkMixtureMath:
                 all_full_support=True,
             )
         )
-        assert np.all(np.isfinite(f32))
-        np.testing.assert_allclose(f32, exact, **FLOAT32_ROUNDING)
+        assert_finite_allclose(f32, exact, FLOAT32_ROUNDING)
 
     def test_full_support_moments_match_two_pass_per_component(self):
         """Blocked one-pass moments equal each component's two-pass weighted moments."""
@@ -2087,7 +2084,7 @@ def test_local_support_projection_densities_match_the_exact_gaussians():
 
     projected, woodbury = densities(jnp.float32)
     woodbury_error = np.max(np.abs(woodbury - exact))
-    np.testing.assert_allclose(woodbury, exact, **WOODBURY_DENSITY_FLOAT32)
+    assert woodbury_error < WOODBURY_FLOAT32_ERROR_MAX
     assert np.max(np.abs(projected - exact)) <= WOODBURY_ERROR_FACTOR * woodbury_error
 
 
@@ -3293,9 +3290,9 @@ def test_wide_full_support_scatter_takes_two_passes(monkeypatch):
     _, _, one_pass = scatter_sums()
 
     first_ref, scatter_ref, _, _ = _two_pass_reference(marks, gamma, mixture, n_ch)
-    np.testing.assert_allclose(first, first_ref, **tolerance(True))
-    np.testing.assert_allclose(two_pass, scatter_ref, **tolerance(True))
-    np.testing.assert_allclose(two_pass, one_pass, **tolerance(True))
+    np.testing.assert_allclose(first, first_ref, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(two_pass, scatter_ref, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(two_pass, one_pass, **FLOAT64_ROUNDING)
 
 
 def test_two_pass_scatter_splits_short_blocks_of_wide_supports_less(monkeypatch):
@@ -3350,8 +3347,8 @@ def test_two_pass_scatter_splits_short_blocks_of_wide_supports_less(monkeypatch)
             n_components=n_comp,
             block=block,
         )
-        np.testing.assert_allclose(first, first_ref, **tolerance(True))
-        np.testing.assert_allclose(scatter, scatter_ref, **tolerance(True))
+        np.testing.assert_allclose(first, first_ref, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(scatter, scatter_ref, **FLOAT64_ROUNDING)
     assert taken == [1, 2, 4, 8]
 
 
@@ -3402,10 +3399,8 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     offset = first_ref / mass[:n_comp, None] - pivot
     spread = about_mean / mass[:n_comp]
     # Not a named bound: the one-pass forms round the far component's scatter
-    # by 2e-4 to 4e-4 of its largest entry here (measured on a CPU, device
-    # and host), which tolerance(True) would refuse, while FLOAT32_ROUNDING's
-    # atol (1e-5) exceeds its entries (about 6e-6), so a zero scatter would
-    # pass it. The documented bound, with a margin of 64, is about 5% of it.
+    # by 2e-4 to 4e-4 of its largest entry (about 6e-6) here, on a CPU, device
+    # and host. The documented bound, with a margin of 64, is about 5% of it.
     bound = (
         64
         * np.finfo(np.float64).eps
@@ -3416,8 +3411,7 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
     # but under a tenth of its largest entry: a zero scatter fails it.
     assert bound[1] > 1e11 * np.finfo(np.float64).eps * about_mean[1]
     assert bound[1] < 0.1 * np.abs(scatter_ref[1]).max()
-    for k in range(n_comp):
-        np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
+    assert_within(scatter[:n_comp], scatter_ref, rtol=0, atol=bound[:, None, None])
     # The near component's scatter sums one product per mark.
     np.testing.assert_allclose(
         scatter[0],
@@ -3431,10 +3425,12 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale():
         ),
     )
     _, host_covariances = _weighted_full_support_moments(marks, gamma, mass[:n_comp])
-    for k in range(n_comp):
-        np.testing.assert_allclose(
-            scatter[k], mass[k] * host_covariances[k], rtol=0, atol=bound[k]
-        )
+    assert_within(
+        scatter[:n_comp],
+        mass[:n_comp, None, None] * host_covariances,
+        rtol=0,
+        atol=bound[:, None, None],
+    )
 
 
 def _assert_mixtures_match(actual, expected, *, of_largest=0.0):
@@ -4713,7 +4709,7 @@ def test_mark_m_step_keeps_components_normalized_when_a_scatter_rounds_indefinit
         for k in range(mixture.n_components):
             basis = mixture.basis[k][mixture.support_mask[k]]
             np.testing.assert_allclose(
-                np.linalg.norm(basis, axis=0), 1.0, **tolerance(True)
+                np.linalg.norm(basis, axis=0), 1.0, **FLOAT64_ROUNDING
             )
             precision = (
                 np.eye(len(basis))

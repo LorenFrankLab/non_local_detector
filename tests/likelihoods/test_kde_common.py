@@ -23,6 +23,7 @@ from tests.conftest import (
     EXACT,
     FLOAT32_RELATIVE,
     FLOAT32_ROUNDING,
+    assert_within,
     precision_mode,
 )
 from tests.likelihoods.conftest import REGROUPED_FLOAT32
@@ -638,16 +639,11 @@ def assert_kde_within_summation_rounding(
             *(np.asarray(x, np.float64) for x in (points, samples, std, weights))
         )
     )
-    actual = np.asarray(actual, dtype=np.float64)
-    desired = np.asarray(desired, dtype=np.float64)
-    assert actual.shape == desired.shape
-    error = np.abs(actual - desired)
-    bound = 1e-6 * np.abs(desired) + 2 * eps * np.sqrt(n_terms) * summed_terms
-    worst = int(np.argmax(error / bound))
-    assert np.all(error <= bound), (
-        f"{int((error > bound).sum())} of {error.size} entries exceed the tolerance; "
-        f"worst at {worst}: |{actual[worst]} - {desired[worst]}| = "
-        f"{error[worst]:.3g} > {bound[worst]:.3g}"
+    assert_within(
+        actual,
+        desired,
+        rtol=FLOAT32_RELATIVE["rtol"],
+        atol=2 * eps * np.sqrt(n_terms) * summed_terms,
     )
 
 
