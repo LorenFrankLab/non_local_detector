@@ -32,6 +32,7 @@ from non_local_detector.core import (
     _call_log_likelihood_chunk,
     _check_operator_rows,
     _check_shape,
+    _count_skipped_steps,
     _CovariateTransition,
     _degenerate_and_nan_masks_device,
     _filter_scan,
@@ -981,6 +982,7 @@ def checkpointed_forward_backward(
 
     degenerate_rows = np.zeros(n_time, dtype=bool)
     n_nan = 0
+    n_skipped = 0
     pair_statistics = transition_statistics is not None
     statistics = (
         np.zeros((n_states, n_states))
@@ -1103,7 +1105,7 @@ def checkpointed_forward_backward(
                 increments: Any,
             ) -> Any:
                 """Pull one dispatched chunk's results to the host and checkpoint it."""
-                nonlocal n_nan
+                nonlocal n_nan, n_skipped
                 for store, rows, place in kept:
                     # An array, or a chunk's filtered and predicted rows.
                     nbytes = sum(leaf.nbytes for leaf in jax.tree.leaves(rows))
@@ -1124,7 +1126,9 @@ def checkpointed_forward_backward(
                 diagnostics["checkpoint_bytes"] += checkpoint.stat().st_size
                 degenerate = np.asarray(degenerate)
                 degenerate_rows[start:stop] = degenerate
-                diagnostics["n_degenerate"] += int(degenerate.sum())
+                n_degenerate = int(degenerate.sum())
+                diagnostics["n_degenerate"] += n_degenerate
+                n_skipped += _count_skipped_steps(increments, n_degenerate)
                 n_nan += int(np.asarray(nan).sum())
                 return (
                     _float64_evidence(increments)
@@ -1174,7 +1178,7 @@ def checkpointed_forward_backward(
                         None if weights is None else jnp.asarray(weights[start:stop]),
                         transition_operator,
                         keep_rows=rows_place is not None,
-                        keep_increments=evidence_accumulation == "stable",
+                        keep_increments=True,
                     )
                     if rows_place is not None:
                         filtered, predictive, increments = out
@@ -1199,10 +1203,7 @@ def checkpointed_forward_backward(
                     pass
                 marginal = float(evidence)
             _report_degenerate_and_nan_timesteps(
-                diagnostics["n_degenerate"],
-                n_nan,
-                n_time,
-                marginal_log_likelihood=marginal,
+                diagnostics["n_degenerate"], n_nan, n_time, n_skipped=n_skipped
             )
             next_smoothed = jnp.asarray(initial)
             # The smoother divides the smoothed row after a chunk's last row by

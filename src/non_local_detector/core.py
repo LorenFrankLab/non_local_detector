@@ -426,7 +426,7 @@ def _report_degenerate_and_nan_timesteps(
     n_nan: int,
     n_total: int,
     *,
-    marginal_log_likelihood: float | None = None,
+    n_skipped: int = 0,
     context: Literal["filter", "viterbi"] = "filter",
 ) -> None:
     """Log degenerate time steps and raise on NaN ones, on the host.
@@ -447,15 +447,13 @@ def _report_degenerate_and_nan_timesteps(
     n_degenerate, n_nan, n_total : int
         Counts of all-``-inf`` steps, NaN steps (any state ``NaN`` or
         ``+inf``), and total steps.
-    marginal_log_likelihood : float, optional
-        The marginal log-likelihood, for filtering paths only. When it is
-        ``-inf`` yet no step was all-``-inf`` (``n_degenerate == 0``), a zero
-        Bayes normalizer arose from a prediction/likelihood *support mismatch*
-        or underflow (finite log-likelihoods, but the predicted state
-        distribution placed ~no mass on the supported states). ``_condition_on``
-        marks such steps ``-inf`` in the marginal but they are not all-``-inf``,
-        so this is the only place they are surfaced. Viterbi has no marginal and
-        passes ``None``.
+    n_skipped : int, optional
+        For filtering paths only: steps with a zero Bayes normalizer that are
+        not all-``-inf`` (:func:`_count_skipped_steps`), from a
+        prediction/likelihood *support mismatch* or underflow (finite
+        log-likelihoods, but the predicted state distribution placed ~no mass
+        on the supported states). ``_condition_on`` marks such steps ``-inf``
+        in the marginal, and this is the only place they are surfaced.
     context : {"filter", "viterbi"}, optional
         Names the algorithm in the messages. Viterbi passes
         ``n_degenerate=0``: its scan counts and reports the rows it treats as
@@ -489,20 +487,32 @@ def _report_degenerate_and_nan_timesteps(
             "non-converged or degenerate encoding model, or a custom algorithm), "
             "not impossible data. Check the log-likelihood inputs.",
         )
-    if (
-        marginal_log_likelihood is not None
-        and n_degenerate == 0
-        and np.isneginf(marginal_log_likelihood)
-    ):
+    if n_skipped > 0:
         logger.warning(
-            "HMM %s produced a -inf marginal log-likelihood with no all-(-inf) "
-            "time step: a zero Bayes normalizer arose from a prediction/likelihood "
-            "support mismatch or underflow (finite log-likelihoods, but the "
-            "predicted state distribution placed ~no mass on the supported "
-            "states). The affected step(s) are marked -inf in the marginal "
-            "likelihood.",
+            "HMM %s ignored the log-likelihoods of %d/%d time step(s) that have "
+            "finite values: a zero Bayes normalizer arose from a "
+            "prediction/likelihood support mismatch or underflow (the predicted "
+            "state distribution placed ~no mass on the supported states). The "
+            "posterior at those steps fell back to the predicted distribution, "
+            "and they are marked -inf in the marginal likelihood.",
             label,
+            n_skipped,
+            n_total,
         )
+
+
+def _count_skipped_steps(increments: ConcreteArray, n_degenerate: int) -> int:
+    """Count the steps whose evidence was ignored although some state allows it.
+
+    Parameters
+    ----------
+    increments : array-like, shape (n_time,)
+        Per-row log normalizers; ``-inf`` where the normalizer was zero, as at
+        every all-``-inf`` row.
+    n_degenerate : int
+        How many of the rows are all-``-inf``.
+    """
+    return int(np.isneginf(np.asarray(increments)).sum()) - n_degenerate
 
 
 def _is_traced(*values: object) -> bool:
@@ -516,19 +526,17 @@ def _is_traced(*values: object) -> bool:
 
 def _report_degenerate_timesteps(
     log_likelihoods: ConcreteArray,
-    *,
-    marginal_log_likelihood: ConcreteArray | None = None,
+    increments: ConcreteArray,
 ) -> None:
-    """Log all-``-inf`` filter time steps and raise on a NaN or ``+inf`` one.
+    """Log the filter steps without evidence and raise on a NaN or ``+inf`` one.
 
     Parameters
     ----------
     log_likelihoods : array-like
         Log-likelihood array. The last axis is the state axis.
-    marginal_log_likelihood : array-like, optional
-        Marginal log-likelihood; forwarded to
-        ``_report_degenerate_and_nan_timesteps`` to surface support-mismatch /
-        underflow steps.
+    increments : array-like, shape (n_time,)
+        The filter's per-row log normalizers, which show the support-mismatch
+        and underflow steps.
 
     Raises
     ------
@@ -537,25 +545,23 @@ def _report_degenerate_timesteps(
 
     Notes
     -----
-    Skipped when ``log_likelihoods`` is a JAX tracer (i.e. the wrappers are
-    being run inside ``jit``/``vmap``/``scan``). The diagnostics need concrete
+    Skipped when either argument is a JAX tracer (i.e. the wrappers are being
+    run inside ``jit``/``vmap``/``grad``). The diagnostics need concrete
     values (``int(jnp.sum(...))``) and warnings cannot be emitted during
     tracing, so skipping keeps the public wrappers JAX-transformable; the pure
     computation still runs.
     """
     ll_array = jnp.asarray(log_likelihoods)
-    if _is_traced(ll_array):
+    if _is_traced(ll_array, increments):
         return
     n_total = int(np.prod(ll_array.shape[:-1])) if ll_array.ndim > 1 else 1
     degenerate_mask, nan_mask = _degenerate_and_nan_masks(ll_array)
-    marginal = (
-        None if marginal_log_likelihood is None else float(marginal_log_likelihood)
-    )
+    n_degenerate = int(degenerate_mask.sum())
     _report_degenerate_and_nan_timesteps(
-        int(degenerate_mask.sum()),
+        n_degenerate,
         int(nan_mask.sum()),
         n_total,
-        marginal_log_likelihood=marginal,
+        n_skipped=_count_skipped_steps(increments, n_degenerate),
     )
 
 
@@ -2177,9 +2183,7 @@ def filter(
     ``_condition_on`` also falls back (and marks the step ``-inf`` in the
     marginal) when the Bayes normalizer is zero for a *finite*-likelihood step —
     a prediction/likelihood support mismatch or an underflow. Such a step is not
-    all-``-inf``, so it is surfaced separately: when the returned marginal
-    log-likelihood is ``-inf`` but no step was all-``-inf``, an additional
-    ``logger.warning`` is emitted.
+    all-``-inf``, so a separate ``logger.warning`` counts them.
     """
     if not _is_traced(initial_distribution, transition_matrix, log_likelihoods):
         _check_hmm_arrays(
@@ -2189,13 +2193,10 @@ def filter(
             log_likelihoods=log_likelihoods,
             initial_mass_loss=True,
         )
-    (marginal, predicted_probs_next), (filtered, predicted, _) = _filter_jit(
+    (marginal, predicted_probs_next), (filtered, predicted, increments) = _filter_jit(
         initial_distribution, transition_matrix, log_likelihoods
     )
-    # Forwarding the marginal surfaces support-mismatch / underflow steps (a
-    # -inf marginal with no all-(-inf) step) that the per-step degeneracy
-    # check alone cannot see.
-    _report_degenerate_timesteps(log_likelihoods, marginal_log_likelihood=marginal)
+    _report_degenerate_timesteps(log_likelihoods, increments)
     return (marginal, predicted_probs_next), (filtered, predicted)
 
 
@@ -4021,16 +4022,19 @@ def _chunked_filter_smoother(
 
         chunk_increments.append(increments)
 
-    marginal_likelihood = 0.0
-    for increments in chunk_increments:
-        marginal_likelihood += _float64_evidence(increments)
+    all_increments = [np.asarray(increments) for increments in chunk_increments]
     del chunk_increments
+    marginal_likelihood = 0.0
+    for increments in all_increments:
+        marginal_likelihood += _float64_evidence(increments)
     degenerate_time_indices = np.concatenate(degenerate_indices)
     _report_degenerate_and_nan_timesteps(
         len(degenerate_time_indices),
         n_nan_total,
         n_time,
-        marginal_log_likelihood=float(marginal_likelihood),
+        n_skipped=_count_skipped_steps(
+            np.concatenate(all_increments), len(degenerate_time_indices)
+        ),
     )
 
     if accumulated_log_likelihoods is not None:
@@ -4682,9 +4686,7 @@ def filter_covariate_dependent(
     ``_condition_on`` also falls back (and marks the step ``-inf`` in the
     marginal) when the Bayes normalizer is zero for a *finite*-likelihood step —
     a prediction/likelihood support mismatch or an underflow. Such a step is not
-    all-``-inf``, so it is surfaced separately: when the returned marginal
-    log-likelihood is ``-inf`` but no step was all-``-inf``, an additional
-    ``logger.warning`` is emitted.
+    all-``-inf``, so a separate ``logger.warning`` counts them.
     """
     if not _is_traced(
         initial_distribution,
@@ -4702,7 +4704,7 @@ def filter_covariate_dependent(
             log_likelihoods=log_likelihoods,
             initial_mass_loss=True,
         )
-    (marginal, predicted_probs_next), (filtered, predicted, _) = (
+    (marginal, predicted_probs_next), (filtered, predicted, increments) = (
         _filter_covariate_dependent_jit(
             initial_distribution,
             discrete_transition_matrix,
@@ -4711,9 +4713,7 @@ def filter_covariate_dependent(
             log_likelihoods,
         )
     )
-    # Forwarding the marginal surfaces support-mismatch / underflow steps that
-    # are not all-(-inf).
-    _report_degenerate_timesteps(log_likelihoods, marginal_log_likelihood=marginal)
+    _report_degenerate_timesteps(log_likelihoods, increments)
     return (marginal, predicted_probs_next), (filtered, predicted)
 
 
