@@ -15,7 +15,7 @@ from non_local_detector.likelihoods.clusterless_kde import (
 )
 from non_local_detector.likelihoods.common import EPS, LOG_EPS
 from non_local_detector.likelihoods.mark_reference import MarkReference
-from tests.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_ROUNDING, assert_finite_allclose
 from tests.likelihoods._kde_nonlocal import TILINGS, nonlocal_log_terms
 from tests.likelihoods._kde_reference import (
     reference_log_joint_mark_intensity,
@@ -25,7 +25,7 @@ from tests.likelihoods._kde_reference import (
 # Float32 tiled GEMM log terms against a float64 logsumexp: 1.2e-5 at
 # magnitudes up to 39 (0.53 of FLOAT32_ROUNDING here, too close to it for that
 # default).
-FLOAT64_REFERENCE_ATOL = 1e-4
+FLOAT64_REFERENCE = {"rtol": 0.0, "atol": 1e-4}
 
 
 def test_log_kde_distance_matches_scipy():
@@ -99,9 +99,7 @@ class TestScaledGemmJointIntensity:
             reference_log_position_kernel(eval_pos, enc_pos, pos_std),
             log_background=background,
         )
-        np.testing.assert_allclose(
-            result, reference, rtol=0, atol=FLOAT64_REFERENCE_ATOL
-        )
+        assert_finite_allclose(result, reference, FLOAT64_REFERENCE)
 
     # At 8 features many intensities sit far below LOG_EPS; they still count.
     # Feature count does not select an approximation: 9D is exact too.
