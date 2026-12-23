@@ -109,6 +109,38 @@ def test_samples_at_the_ends_of_an_arm_stay_on_that_arm(
     )
 
 
+@pytest.mark.parametrize("node_type", [np.float32, np.float64])
+@pytest.mark.parametrize(
+    "rounded", [np.float32, lambda length: round(float(length), 1)], ids=["f4", "0.1"]
+)
+@pytest.mark.parametrize(
+    "edge_order", Y_TRACK_LAYOUTS.values(), ids=list(Y_TRACK_LAYOUTS)
+)
+def test_arm_ends_stay_on_their_arm_with_rounded_edge_lengths(
+    edge_order, rounded, node_type
+):
+    """A stored edge length is often rounded from the distance between its
+    nodes, so that the bins of an edge end short of or past the start of the
+    next. Without a gap the two are still one bin edge."""
+    nodes = np.asarray(Y_TRACK_NODES, dtype=node_type) + node_type(0.1)
+    track_graph = make_track_graph(nodes, [(0, 1), (1, 2), (1, 3)])
+    for *_, data in track_graph.edges(data=True):
+        data["distance"] = rounded(data["distance"])
+    env = Environment(
+        track_graph=track_graph,
+        edge_order=edge_order,
+        edge_spacing=0.0,
+        place_bin_size=4.0,
+    ).fit_place_grid()
+
+    centers = env.place_bin_centers_nodes_df_.loc[:, ["x_position", "y_position"]]
+    assert len(centers) == len(env.place_bin_centers_) == 2 * 11 + 10
+    points = nodes.astype(float)
+    bins = env.get_bin_ind(env.decoding_position(points))
+    distance = np.linalg.norm(points - centers.to_numpy()[bins], axis=1)
+    assert distance.max() < 2.5
+
+
 @pytest.mark.parametrize("edge_spacing", [0.0, 15.0])
 @pytest.mark.parametrize(("x", "tilt"), [(100.0, 1e-4), (1000.0, 5e-3)])
 def test_the_wells_of_a_nearly_vertical_arm_are_binned_apart(x, tilt, edge_spacing):

@@ -19,6 +19,7 @@ module.
 """
 
 import abc
+import contextlib
 import copy
 import inspect
 import textwrap
@@ -2720,24 +2721,29 @@ class _DetectorBase(
             (obs.environment_name, obs.encoding_group)
             for obs in self.observation_models
         )
-        for likelihood_name in likelihood_names:
-            environment_name, encoding_group = likelihood_name
-            environment = self._get_environment_by_name(environment_name)
+        with contextlib.ExitStack() as refits:
+            for environment in self.environments_:
+                refits.enter_context(environment._refitting_every_model())
+            for likelihood_name in likelihood_names:
+                environment_name, encoding_group = likelihood_name
+                environment = self._get_environment_by_name(environment_name)
 
-            is_encoding = np.isin(encoding_group_labels, encoding_group)
-            is_environment = environment_labels == environment_name
-            is_group = is_training & is_encoding & is_environment
-            # The mask is this model's exposure: a sample outside the selection
-            # must contribute no occupancy, because only in-group spikes are
-            # counted. Passing ``weights=None`` means "uniform over every
-            # supplied sample", which is only true when the mask selects
-            # everything -- otherwise occupancy accumulates over held-out
-            # samples and other environments / encoding groups while the spike
-            # count does not, biasing every place field low. The position array
-            # stays full-length so it remains aligned with the weights and with
-            # the grid used to interpolate per-spike weights.
-            group_weights = _group_weights(is_group, weights, likelihood_name, support)
-            encoding_model[likelihood_name] = fit_group(environment, group_weights)
+                is_encoding = np.isin(encoding_group_labels, encoding_group)
+                is_environment = environment_labels == environment_name
+                is_group = is_training & is_encoding & is_environment
+                # The mask is this model's exposure: a sample outside the selection
+                # must contribute no occupancy, because only in-group spikes are
+                # counted. Passing ``weights=None`` means "uniform over every
+                # supplied sample", which is only true when the mask selects
+                # everything -- otherwise occupancy accumulates over held-out
+                # samples and other environments / encoding groups while the spike
+                # count does not, biasing every place field low. The position array
+                # stays full-length so it remains aligned with the weights and with
+                # the grid used to interpolate per-spike weights.
+                group_weights = _group_weights(
+                    is_group, weights, likelihood_name, support
+                )
+                encoding_model[likelihood_name] = fit_group(environment, group_weights)
         return encoding_model
 
     @abc.abstractmethod

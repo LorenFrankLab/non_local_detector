@@ -444,6 +444,9 @@ def environment_grid_fingerprint(environment: Environment) -> dict[str, Any]:
     ):
         digest.update(repr(array.shape).encode())
         digest.update(np.ascontiguousarray(array).tobytes())
+    if environment.place_grid_.separates_touching_edges:
+        # The same bins hold other samples than under a grid saved before.
+        digest.update(b"separates_touching_edges")
     return {
         "centers_shape": centers_shape,
         "n_interior_bins": int(np.sum(is_track_interior)),

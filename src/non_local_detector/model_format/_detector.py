@@ -8,8 +8,9 @@ in ``_STORED`` (file name, attribute), plus:
     Each fitted environment (``environments_``): its configuration, and for an
     environment without a track graph the bin ``edges`` and interior mask it
     was fitted with. The grid is rebuilt from these (a track graph's from its
-    configuration alone). The bin centers and mask are stored too, for
-    reading the grid without non_local_detector.
+    configuration alone, and whether it separates touching edges). The bin
+    centers and mask are stored too, for reading the grid without
+    non_local_detector.
 ``encoding_models``
     ``encoding_model_`` as ``{environment_name, encoding_group, model}``
     entries; each model's ``environment`` refers to a fitted environment by
@@ -676,6 +677,8 @@ def _environment_state(environment: Environment, encoder: Encoder, where: str) -
         state["place_bin_edges"] = encoder.encode(
             np.asarray(grid.place_bin_edges), f"{where}/place_bin_edges"
         )
+        if grid.separates_touching_edges:
+            state["separates_touching_edges"] = True
     else:
         distances = grid.distance_between_nodes
         state.update(
@@ -695,6 +698,10 @@ def _environment_from_state(state: dict[str, Any], decoder: Decoder) -> Environm
     edges = [np.asarray(decoder.decode(edge)) for edge in state["edges"]]
     if environment.track_graph is not None:
         environment.fit_place_grid()
+        # Absent from files written before positions were kept apart.
+        environment = environment._replace_place_grid(
+            separates_touching_edges=state.get("separates_touching_edges", False)
+        )
     else:
         options: dict[str, Any] = {
             "compute_all_pairs_distances": state["all_pairs_distances"]
@@ -1228,7 +1235,8 @@ _MANIFEST_NAMES = frozenset(
     }
 )
 # The fields of each entry of these lists of state.json; an environment holds
-# "place_bin_edges" with a track graph and the distance options without.
+# "place_bin_edges" with a track graph, with "separates_touching_edges" where
+# that is so, and the distance options without.
 _ENTRY_FIELDS = {
     "environments": frozenset(
         {
@@ -1237,6 +1245,7 @@ _ENTRY_FIELDS = {
             "is_track_interior",
             "edges",
             "place_bin_edges",
+            "separates_touching_edges",
             "infer_track_interior",
             "all_pairs_distances",
             "max_dense_distance_bytes",

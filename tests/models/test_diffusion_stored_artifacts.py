@@ -16,13 +16,16 @@ rebuilds with a uniform stationary density, so each of them asks for a refit.
 
 import pickle
 from pathlib import Path
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
 from sklearn.base import clone
+from track_linearization import get_linearized_position
 
 from non_local_detector import time_edges_from_centers
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import CompatibilityWarning, ValidationError
+from non_local_detector.likelihoods.common import environment_grid_fingerprint
 from non_local_detector.likelihoods.diffusion import DIFFUSION_OPERATOR
 from non_local_detector.models.base import ClusterlessDetector, SortedSpikesDetector
 from tests.conftest import em_stops_at_max_iter
@@ -99,12 +102,94 @@ def test_sorted_diffusion_detector_pickled_by_main_decodes_as_main_did(name, rec
     Local state included, to 11d9b3de's own posterior."""
     detector = _load(name, "pickle", SortedSpikesDetector)
 
-    posterior = _decode(detector, recording)
+    with pytest.warns(CompatibilityWarning, match="end of an arm on the next arm"):
+        posterior = _decode(detector, recording)
 
     reference = pickle.loads(
         (ARTIFACTS / "diffusion_tmaze_reference.pkl").read_bytes()
     )[name]
     np.testing.assert_allclose(posterior, reference, rtol=1e-6, atol=2e-6)
+
+
+@pytest.mark.parametrize("form", ["pickle", "model"])
+def test_grid_saved_by_main_counts_samples_as_main_did(form, recording):
+    """The maze's two arms touch in the layout but not on the track. A detector
+    fitted by 11d9b3de counted the samples at the end of one on the other, so
+    its place fields are read that way too, whether it was pickled or saved,
+    now and after it is pickled again."""
+    detector = _load(SORTED[0], form, SortedSpikesDetector)
+    (environment,) = detector.environments_
+    position = np.array([*recording["position"], (-31.0, 53.0), (-32.0, 53.0)])
+    as_main = get_linearized_position(
+        position,
+        environment.track_graph,
+        edge_order=environment.edge_order,
+        edge_spacing=0.0,
+    ).linear_position
+
+    with pytest.warns(CompatibilityWarning, match="end of an arm on the next arm"):
+        linear_position = environment.decoding_position(position)
+
+    np.testing.assert_array_equal(linear_position[:, 0], as_main)
+    # The warning is given once.
+    environment.decoding_position(position[:10])
+    with pytest.warns(CompatibilityWarning, match="end of an arm on the next arm"):
+        again = pickle.loads(pickle.dumps(environment)).decoding_position(position)
+    np.testing.assert_array_equal(again, linear_position)
+
+
+def test_refitting_only_the_environment_of_a_saved_detector_is_refused(recording):
+    """The refitted grid has the same bins, but no longer counts samples as the
+    saved place fields did."""
+    detector = _load(SORTED[0], "pickle", SortedSpikesDetector)
+    (environment,) = detector.environments_
+    (encoding_model,) = detector.encoding_model_.values()
+    encoding_model["environment_grid"] = environment_grid_fingerprint(environment)
+    environment.fit_place_grid()
+
+    with pytest.raises(ValidationError, match="different environment grid"):
+        _decode(detector, recording)
+
+
+def test_failed_encoding_refit_keeps_a_saved_detector_as_it_was(recording, monkeypatch):
+    detector = _load(SORTED[0], "pickle", SortedSpikesDetector)
+    (environment,) = detector.environments_
+    n_train = recording["n_train"]
+    end = recording["time"][n_train]
+
+    algorithm = Mock(fit=Mock(side_effect=RuntimeError("no fit")))
+    monkeypatch.setattr(detector, "_sorted_spikes_algorithm", lambda: algorithm)
+    grid = environment.place_grid_
+    with pytest.raises(RuntimeError, match="no fit"):
+        detector.fit_encoding_model(
+            recording["time"][:n_train],
+            recording["position"][:n_train],
+            _window(recording["spike_times"], 0.0, end),
+        )
+    assert environment.place_grid_ is grid
+
+
+def test_saved_model_file_keeps_touching_arms_apart(recording, tmp_path):
+    """A detector fitted now decodes the same after saving and loading, with
+    samples at the end of an arm on that arm and no warning."""
+    n_train = recording["n_train"]
+    detector = clone(_load(SORTED[0], "pickle", SortedSpikesDetector)).fit(
+        recording["time"][:n_train],
+        recording["position"][:n_train],
+        _window(recording["spike_times"], 0.0, recording["time"][n_train]),
+    )
+    detector.save_model(tmp_path / "model.nld")
+    loaded = SortedSpikesDetector.load_model(tmp_path / "model.nld")
+
+    well = np.array([(-31.0, 53.0)])
+    np.testing.assert_array_equal(
+        loaded.environments_[0].decoding_position(well),
+        detector.environments_[0].decoding_position(well),
+    )
+    assert loaded.environments_[0].decoding_position(well) < 84.0
+    np.testing.assert_array_equal(
+        _decode(loaded, recording), _decode(detector, recording)
+    )
 
 
 @pytest.mark.parametrize("name", [*SORTED, CLUSTERLESS])
