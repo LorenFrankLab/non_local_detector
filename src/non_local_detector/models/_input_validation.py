@@ -2801,8 +2801,10 @@ class _InputValidationMixin:
             If the detector has no encoding model yet.
         ValidationError
             If the transition formula is untrusted, the saved model no longer
-            rebuilds as saved, or it has a legacy or unknown time contract
-            (encoding units or transition clocks) and must be refit.
+            rebuilds as saved, it has a legacy or unknown time contract
+            (encoding units or transition clocks) and must be refit, or an
+            encoding model saved without its grid is on a refitted environment
+            that counts samples in other bins.
         """
         if not hasattr(self, "encoding_model_"):
             msg = "Detector is not fitted; call fit(...) before decoding."
@@ -2841,4 +2843,22 @@ class _InputValidationMixin:
                     "needs a fitted encoding dictionary with rate_units='Hz'. "
                     "Call fit(...) or estimate_parameters(..., time_edges=...) "
                     "with the original recording. No-Spike uses its constructor rate in Hz.",
+                )
+            environment = self._get_environment_by_name(key[0])
+            if (
+                self.encoding_model_[key].get("environment_grid") is None
+                and environment.track_graph is not None
+                and environment.place_grid_.has_measured_layout
+                and environment._measuring_moves_samples()
+            ):
+                msg = (
+                    f"Encoding entry {key!r} was fitted by a version that counted "
+                    "samples at the ends of arms in other bins than its refitted "
+                    "environment does; refit before decoding."
+                )
+                raise ValidationError(
+                    msg,
+                    hint="The environment was refitted (Environment.fit_place_grid) "
+                    "after this encoding model was fitted. Call fit(...) with the "
+                    "original recording, or load the saved model again.",
                 )

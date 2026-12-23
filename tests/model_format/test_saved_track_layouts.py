@@ -7,6 +7,7 @@ belong to the bins they were fitted on, so those are the bins a load gives
 them, and only a refit of the whole detector replaces them.
 """
 
+import copy
 import pickle
 from dataclasses import dataclass, replace
 
@@ -15,7 +16,7 @@ import pytest
 from track_linearization import make_track_graph
 
 import non_local_detector as nld
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import NotFittedError, ValidationError
 from non_local_detector.models.base import SortedSpikesDetector
 from tests.compat_data.generate_track_layout_files import (
     LAYOUTS,
@@ -32,6 +33,12 @@ FILES = COMPAT_DATA / "main-9e25c50f"
 TRANSITIONS = ("uniform", "empirical")
 # Bins of the saved grid and of a new one.
 N_BINS = {"exact": (30, 30), "long": (31, 30), "steep": (77, 76), "overlap": (32, 32)}
+
+# The distances that "long" and "overlap" store are not those between their nodes.
+pytestmark = pytest.mark.filterwarnings(
+    "ignore:The stored 'distance' of the track graph's edges differs:"
+    "non_local_detector.exceptions.ParameterWarning"
+)
 
 
 def _recording(layout):
@@ -263,3 +270,40 @@ def test_an_encoding_fit_before_any_transitions_uses_the_new_grid(layout):
     (environment,) = model.environments_
     assert environment.place_grid_.has_measured_layout
     assert len(environment.place_bin_centers_) == N_BINS[layout][1]
+
+
+def test_an_encoding_refit_leaves_other_holders_of_the_environment_alone():
+    """A shallow copy shares the environment, whose grid the original's models
+    belong to."""
+    model = _load("exact", "uniform")
+    (environment,), grid = model.environments_, model.environments_[0].place_grid_
+    before = _decode(model, "exact")
+
+    refitted = copy.copy(model)
+    refitted.fit_encoding_model(*_recording("exact"))
+
+    assert refitted.environments_[0].place_grid_.has_measured_layout
+    assert model.environments_ == (environment,)
+    assert environment.place_grid_ is grid
+    np.testing.assert_array_equal(_decode(model, "exact"), before)
+
+
+def test_an_encoding_refit_of_a_changed_configuration_is_refused():
+    """Turning an arm round keeps the bins, but not where they are on the track."""
+    model = _load("exact", "uniform")
+    model.environments_[0].edge_order = [(1, 0), (1, 2), (1, 3)]
+    with pytest.raises(NotFittedError, match="configuration changed"):
+        model.fit_encoding_model(*_recording("exact"))
+
+
+def test_an_encoding_model_without_its_grid_is_not_read_on_a_refitted_environment():
+    """Models saved up to 0.6.9 do not record the grid they were fitted on."""
+    model = _load("exact", "uniform")
+    for encoding_model in model.encoding_model_.values():
+        encoding_model["environment_grid"] = None
+    before = _decode(model, "exact")
+    assert np.isfinite(before).any()
+
+    model.environments_[0].fit_place_grid()
+    with pytest.raises(ValidationError, match="ends of arms in other bins"):
+        _decode(model, "exact")

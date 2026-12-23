@@ -51,7 +51,6 @@ unfitted; `save_environment` pickles a fitted one, and
 `load_environment(filename, allow_pickle=True)` unpickles it.
 """
 
-import contextlib
 import copy
 import dataclasses
 import functools
@@ -93,6 +92,7 @@ from non_local_detector.exceptions import (
     ConfigurationError,
     DataQualityWarning,
     NotFittedError,
+    ParameterWarning,
     ValidationError,
 )
 from non_local_detector.graph_distances import (
@@ -507,6 +507,7 @@ def _legacy_place_grid(
             environment.track_graph,
             *environment._linearization_arguments(),
             cast("float", environment.place_bin_size),
+            measured=False,
         )[3]
     return PlaceGrid(
         **{
@@ -1114,25 +1115,52 @@ class Environment:
             and np.array_equal(saved.is_track_interior, grid.is_track_interior)
         )
 
-    @contextlib.contextmanager
-    def _refitting_every_model(self) -> Iterator[None]:
-        """Replace a grid saved before ``has_measured_layout`` by a new one.
+    def _on_measured_layout(self) -> "Environment":
+        """Return this environment, or a refitted copy if its layout was saved.
 
-        For the refit of every model on this environment: a model fitted before
-        no longer matches the grid and is refused at decoding. If the body
-        raises, the saved grid is put back.
+        For the refit of every model on it: a grid saved before
+        ``has_measured_layout`` is replaced by a new one. The copy leaves other
+        holders of this environment, whose models belong to its grid, as they
+        are.
+
+        Raises
+        ------
+        NotFittedError
+            If the configuration changed since the saved grid was fitted.
         """
-        saved = self._place_grid
-        if self._has_saved_layout():
-            self._place_grid = self._fit_track_graph_grid()
-            self.clear_cache()
-        try:
-            yield
-        except BaseException:
-            if self._place_grid is not saved:
-                self._place_grid = saved
-                self.clear_cache()
-            raise
+        if not self._has_saved_layout():
+            return self
+        _ = self.place_grid_  # raises if the configuration changed
+        view = copy.copy(self)
+        view._place_grid = self._fit_track_graph_grid()
+        view.clear_cache()
+        return view
+
+    def _warn_of_inexact_edge_lengths(self) -> None:
+        """Warn if positions linearized by the stored distances miss their bins."""
+        stored = cast("nx.Graph", self.track_graph)
+        edge_order, edge_spacing = self._linearization_arguments()
+        measured, *_ = _measured_layout(stored, edge_order, edge_spacing)
+        shift = np.cumsum(
+            [
+                float(measured.edges[edge]["distance"])
+                - float(stored.edges[edge]["distance"])
+                for edge in edge_order[:-1]
+            ]
+        )
+        largest = float(np.max(np.abs(shift), initial=0.0))
+        if largest <= _MAX_UNREPORTED_SHIFT_BINS * self._track_bin_size():
+            return
+        warnings.warn(
+            f"The stored 'distance' of the track graph's edges differs from the "
+            f"distance between their nodes in environment {self.environment_name!r}. "
+            "The edges are laid out by the distance between their nodes, which "
+            f"moves linear positions by up to {largest:.3g}. Positions linearized "
+            "elsewhere with this graph do not match the grid: pass (x, y), or set "
+            "each 'distance' as track_linearization.make_track_graph does.",
+            ParameterWarning,
+            stacklevel=user_stacklevel(),
+        )
 
     def _warn_that_touching_edges_share_samples(self) -> None:
         """Warn, once per environment and process, that its saved grid is old."""
@@ -1508,6 +1536,7 @@ class Environment:
             )
         else:
             grid = self._fit_track_graph_grid()
+            self._warn_of_inexact_edge_lengths()
 
         # Assigned whole, after every check: a fit that raises leaves the
         # previous grid and the cache derived from it.
@@ -2801,6 +2830,10 @@ _ARM_END_DISTANCE = 1e-8
 # An edge's stored distance this close to the distance between its nodes
 # differs from it by rounding only, far less than the distance above.
 _MEASURED_LENGTH_TOLERANCE = 1e-10
+
+# Inexact stored distances are reported if they would move a linear position by
+# more than this fraction of a bin. Those of a float32 graph do not.
+_MAX_UNREPORTED_SHIFT_BINS = 0.01
 
 
 def _close_arms(

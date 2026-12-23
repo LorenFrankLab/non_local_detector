@@ -24,7 +24,7 @@ import inspect
 import textwrap
 import warnings
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
@@ -2839,9 +2839,10 @@ class _DetectorBase(
     def _refitting_encoding(self) -> Iterator[None]:
         """Prepare the fitted environments for a refit of every encoding model.
 
-        Holds the whole update, up to the new models being assigned: if any of
-        it fails, the environments go back to the grids that the kept encoding
-        models were fitted on (``Environment._refitting_every_model``).
+        Holds the whole update, up to the new models being assigned. An
+        environment whose track was laid out as in earlier versions is replaced
+        by a copy with a new grid (``Environment._on_measured_layout``); if any
+        of the update fails, the detector is left as it was.
 
         Raises
         ------
@@ -2849,9 +2850,10 @@ class _DetectorBase(
             See ``_require_transitions_of_these_samples``.
         """
         grids_before = [environment._place_grid for environment in self.environments_]
-        with ExitStack() as refits:
-            for environment in self.environments_:
-                refits.enter_context(environment._refitting_every_model())
+        with self._restore_state_on_error():
+            self.environments_ = tuple(
+                environment._on_measured_layout() for environment in self.environments_
+            )
             self._require_transitions_of_these_samples(grids_before)
             yield
 

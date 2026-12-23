@@ -15,10 +15,15 @@ from non_local_detector.environment import (
     get_track_interior,
     make_nD_track_graph_from_environment,
 )
-from non_local_detector.exceptions import ValidationError
+from non_local_detector.exceptions import ParameterWarning, ValidationError
 from non_local_detector.likelihoods.sorted_spikes_glm import make_track_graph_basis
 from tests.conftest import FLOAT64_ROUNDING
 
+# For tracks stored with edge distances that are not those between their nodes.
+inexact_edge_lengths = pytest.mark.filterwarnings(
+    "ignore:The stored 'distance' of the track graph's edges differs:"
+    "non_local_detector.exceptions.ParameterWarning"
+)
 # A sample's distance to the bin it falls in, against the nearest bin's: near
 # the junction two bins can be almost as near. Up to 3.7% farther measured.
 NEAREST_BIN_DISTANCE_RTOL = 0.1
@@ -120,6 +125,7 @@ def test_samples_at_the_ends_of_an_arm_stay_on_that_arm(
     )
 
 
+@inexact_edge_lengths
 @pytest.mark.parametrize("node_type", [np.float32, np.float64])
 @pytest.mark.parametrize(
     "rounded",
@@ -160,6 +166,7 @@ def test_arm_ends_stay_on_their_arm_with_rounded_edge_lengths(
     assert distance.max() < 2.5
 
 
+@inexact_edge_lengths
 def test_an_edge_stored_shorter_than_its_gap_does_not_overlap_the_next():
     """The second edge is 40 long and stored as 30: laid out by that, the third
     would start 5 after it, inside it."""
@@ -213,6 +220,7 @@ def test_wells_stay_on_arms_of_unequal_bins_whatever_the_gap(edge_spacing, node_
     )
 
 
+@inexact_edge_lengths
 @pytest.mark.parametrize("dtype", [float, np.float32])
 @pytest.mark.parametrize("distance", [20.0, 20.01, 19.5])
 @pytest.mark.parametrize(
@@ -461,6 +469,7 @@ def test_graph_distance_bins_wall_positions_like_the_environment():
     np.testing.assert_array_equal(distance, 0.0)
 
 
+@inexact_edge_lengths
 @pytest.mark.parametrize("node_type", [np.float32, np.float64])
 @pytest.mark.parametrize("seed", range(20))
 def test_every_sample_is_binned_on_an_arm_it_lies_on(seed, node_type):
@@ -499,3 +508,28 @@ def test_every_sample_is_binned_on_an_arm_it_lies_on(seed, node_type):
     # The points were made on the edges, to the rounding of these coordinates.
     for edge in (in_grid, in_basis):
         assert distance[np.arange(len(points)), edge].max() < 1e-9
+
+
+def test_inexact_edge_lengths_that_move_positions_are_reported():
+    """Positions linearized elsewhere by the stored lengths would miss their
+    bins. Those of float32 lengths differ by rounding only."""
+    nodes = np.array(Y_TRACK_NODES) + 0.1
+    for round_length, is_reported in [
+        (lambda length: 0.9 * length, True),
+        (np.float32, False),
+    ]:
+        track_graph = make_track_graph(nodes, [(0, 1), (1, 2), (1, 3)])
+        for *_, data in track_graph.edges(data=True):
+            data["distance"] = round_length(data["distance"])
+        env = Environment(
+            track_graph=track_graph,
+            edge_order=[(0, 1), (1, 2), (1, 3)],
+            edge_spacing=15.0,
+            place_bin_size=4.0,
+        )
+        if is_reported:
+            # A tenth of the 40 and 42.4 long edges before the last one.
+            with pytest.warns(ParameterWarning, match="by up to 8.24"):
+                env.fit_place_grid()
+        else:
+            env.fit_place_grid()
