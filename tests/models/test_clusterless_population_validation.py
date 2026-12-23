@@ -155,6 +155,8 @@ def test_features_may_be_any_array_like(sim, algorithm):
     expected = fit_and_decode(marks)
     for features in (
         [pd.DataFrame(electrode) for electrode in marks],
+        # Nullable columns, which NumPy reads as an object array.
+        [pd.DataFrame(electrode).astype("Float64") for electrode in marks],
         [electrode.tolist() for electrode in marks],
     ):
         sequence, *arrays = fit_and_decode(features)
