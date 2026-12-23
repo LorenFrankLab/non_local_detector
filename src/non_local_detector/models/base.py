@@ -19,13 +19,12 @@ module.
 """
 
 import abc
-import contextlib
 import copy
 import inspect
 import textwrap
 import warnings
 from collections.abc import Callable, Collection, Iterator, Sequence
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import dataclass
 from logging import getLogger
 from pathlib import Path
@@ -2721,30 +2720,38 @@ class _DetectorBase(
             (obs.environment_name, obs.encoding_group)
             for obs in self.observation_models
         )
-        with contextlib.ExitStack() as refits:
+        for likelihood_name in likelihood_names:
+            environment_name, encoding_group = likelihood_name
+            environment = self._get_environment_by_name(environment_name)
+
+            is_encoding = np.isin(encoding_group_labels, encoding_group)
+            is_environment = environment_labels == environment_name
+            is_group = is_training & is_encoding & is_environment
+            # The mask is this model's exposure: a sample outside the selection
+            # must contribute no occupancy, because only in-group spikes are
+            # counted. Passing ``weights=None`` means "uniform over every
+            # supplied sample", which is only true when the mask selects
+            # everything -- otherwise occupancy accumulates over held-out
+            # samples and other environments / encoding groups while the spike
+            # count does not, biasing every place field low. The position array
+            # stays full-length so it remains aligned with the weights and with
+            # the grid used to interpolate per-spike weights.
+            group_weights = _group_weights(is_group, weights, likelihood_name, support)
+            encoding_model[likelihood_name] = fit_group(environment, group_weights)
+        return encoding_model
+
+    @contextmanager
+    def _refitting_encoding(self) -> Iterator[None]:
+        """Prepare the fitted environments for a refit of every encoding model.
+
+        Holds the whole update, up to the new models being assigned: if any of
+        it fails, the environments go back to the grids that the kept encoding
+        models were fitted on (``Environment._refitting_every_model``).
+        """
+        with ExitStack() as refits:
             for environment in self.environments_:
                 refits.enter_context(environment._refitting_every_model())
-            for likelihood_name in likelihood_names:
-                environment_name, encoding_group = likelihood_name
-                environment = self._get_environment_by_name(environment_name)
-
-                is_encoding = np.isin(encoding_group_labels, encoding_group)
-                is_environment = environment_labels == environment_name
-                is_group = is_training & is_encoding & is_environment
-                # The mask is this model's exposure: a sample outside the selection
-                # must contribute no occupancy, because only in-group spikes are
-                # counted. Passing ``weights=None`` means "uniform over every
-                # supplied sample", which is only true when the mask selects
-                # everything -- otherwise occupancy accumulates over held-out
-                # samples and other environments / encoding groups while the spike
-                # count does not, biasing every place field low. The position array
-                # stays full-length so it remains aligned with the weights and with
-                # the grid used to interpolate per-spike weights.
-                group_weights = _group_weights(
-                    is_group, weights, likelihood_name, support
-                )
-                encoding_model[likelihood_name] = fit_group(environment, group_weights)
-        return encoding_model
+            yield
 
     @abc.abstractmethod
     def fit_encoding_model(self, *args: Any, **kwargs: Any) -> None:
@@ -3275,34 +3282,35 @@ class ClusterlessDetector(_DetectorBase):
                 **kwargs,
             )
 
-        encoding_model = self._fit_encoding_groups(
-            fit_group,
-            is_training=is_training,
-            encoding_group_labels=encoding_group_labels,
-            environment_labels=environment_labels,
-            weights=weights,
-            support=support,
-        )
-
-        mark_reference = (
-            self._fit_mark_reference(
-                position_time,
-                spike_times,
-                spike_waveform_features,
-                is_training,
-                environment_labels,
-                weights,
-                support,
-                kwargs,
+        with self._refitting_encoding():
+            encoding_model = self._fit_encoding_groups(
+                fit_group,
+                is_training=is_training,
+                encoding_group_labels=encoding_group_labels,
+                environment_labels=environment_labels,
+                weights=weights,
+                support=support,
             )
-            if refit_mark_reference
-            else self.mark_reference_
-        )
 
-        self._invalidate_stored_log_likelihood()  # stale: encoding model replaced
-        self.encoding_model_ = encoding_model
-        self.mark_reference_ = mark_reference
-        self.time_contract_ = dict(_TIME_CONTRACT)
+            mark_reference = (
+                self._fit_mark_reference(
+                    position_time,
+                    spike_times,
+                    spike_waveform_features,
+                    is_training,
+                    environment_labels,
+                    weights,
+                    support,
+                    kwargs,
+                )
+                if refit_mark_reference
+                else self.mark_reference_
+            )
+
+            self._invalidate_stored_log_likelihood()  # stale: encoding model replaced
+            self.encoding_model_ = encoding_model
+            self.mark_reference_ = mark_reference
+            self.time_contract_ = dict(_TIME_CONTRACT)
 
     def fit(
         self: _Detector,
@@ -4417,18 +4425,19 @@ class SortedSpikesDetector(_DetectorBase):
                 **kwargs,
             )
 
-        encoding_model = self._fit_encoding_groups(
-            fit_group,
-            is_training=is_training,
-            encoding_group_labels=encoding_group_labels,
-            environment_labels=environment_labels,
-            weights=weights,
-            support=support,
-        )
+        with self._refitting_encoding():
+            encoding_model = self._fit_encoding_groups(
+                fit_group,
+                is_training=is_training,
+                encoding_group_labels=encoding_group_labels,
+                environment_labels=environment_labels,
+                weights=weights,
+                support=support,
+            )
 
-        self._invalidate_stored_log_likelihood()  # stale: encoding model replaced
-        self.encoding_model_ = encoding_model
-        self.time_contract_ = dict(_TIME_CONTRACT)
+            self._invalidate_stored_log_likelihood()  # stale: encoding model replaced
+            self.encoding_model_ = encoding_model
+            self.time_contract_ = dict(_TIME_CONTRACT)
 
     def fit(
         self: _Detector,

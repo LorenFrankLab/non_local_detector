@@ -169,6 +169,22 @@ def test_failed_encoding_refit_keeps_a_saved_detector_as_it_was(recording, monke
     assert environment.place_grid_ is grid
 
 
+def test_failed_mark_reference_keeps_a_saved_detector_as_it_was(recording, monkeypatch):
+    """The mark reference is fitted after the encoding models, which are not
+    kept if it fails."""
+    detector = _load(CLUSTERLESS, "pickle", ClusterlessDetector)
+    (environment,) = detector.environments_
+    grid, encoding_model = environment.place_grid_, detector.encoding_model_
+
+    monkeypatch.setattr(
+        detector, "_fit_mark_reference", Mock(side_effect=RuntimeError("no reference"))
+    )
+    with pytest.raises(RuntimeError, match="no reference"):
+        detector.fit_encoding_model(*_training_data(recording))
+    assert environment.place_grid_ is grid
+    assert detector.encoding_model_ is encoding_model
+
+
 def test_saved_model_file_keeps_touching_arms_apart(recording, tmp_path):
     """A detector fitted now decodes the same after saving and loading, with
     samples at the end of an arm on that arm and no warning."""
