@@ -94,7 +94,11 @@ from non_local_detector.encoding_time import (
     prepare_encoding_support,
     warn_if_no_encoding_exposure,
 )
-from non_local_detector.environment import Environment, get_n_bins
+from non_local_detector.environment import (
+    _SHARED_BOUNDARY_TOLERANCE,
+    Environment,
+    get_n_bins,
+)
 from non_local_detector.exceptions import NumericalWarning, ValidationError
 from non_local_detector.likelihoods.common import (
     EPS,
@@ -2733,10 +2737,14 @@ def prepare_rate_map_basis(
         if isinstance(emission_design_info, TrackGraphBasis):
             linear = np.asarray(encoding_positions, dtype=float).reshape(-1)
             edge = emission_design_info.edge_index(linear)
-            offset = (
-                environment._ends_of_touching_edges(linear)
-                - emission_design_info.edge_starts[edge]
-            )
+            offset = linear - emission_design_info.edge_starts[edge]
+            # Put a sample at an end of its edge exactly there. The subtraction
+            # rounds, by an amount that depends on where the layout puts the
+            # edge, and cells often start at the edge's end.
+            for end in (0.0, emission_design_info.edge_lengths[edge]):
+                offset = np.where(
+                    np.abs(offset - end) < 2 * _SHARED_BOUNDARY_TOLERANCE, end, offset
+                )
             pos_arr = np.column_stack([offset, edge])
             region: np.ndarray | None = edge
         else:

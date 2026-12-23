@@ -18,12 +18,14 @@ from itertools import pairwise
 import networkx as nx
 import numpy as np
 import pytest
+from track_linearization import make_track_graph
 
 from non_local_detector.environment import Environment
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
 )
+from non_local_detector.likelihoods.sorted_spikes_glm import prepare_rate_map_basis
 from tests.likelihoods.conftest import FLOAT32_ROUNDING, training_mark_references
 
 FS = 500.0
@@ -284,3 +286,35 @@ def test_glm_place_fields_do_not_need_a_gap_where_arms_end_on_a_fitting_cell():
         "sorted_spikes_glm", nodes, [(0, 1), (1, 2), (1, 3)]
     )
     np.testing.assert_allclose(field, gap_field, **FLOAT32_ROUNDING)
+
+
+@pytest.mark.parametrize("edge_spacing", [0.0, 7.3, 15.0])
+@pytest.mark.parametrize("stem", [(50.0, 0.0), (30.0, 55.0), (55.0, 30.0)])
+def test_glm_fitting_cells_do_not_depend_on_where_the_layout_puts_an_arm(
+    stem, edge_spacing
+):
+    """Samples at the wells of two 30 cm arms, a whole number of fitting cells
+    long, start a cell of their own. Subtracting the arm's linear start from
+    the well's can round to just under 30."""
+    junction = np.array(stem)
+    wells = junction + 30.0 * np.eye(2)
+    edge_order = [(0, 1), (1, 2), (1, 3)]
+    environment = Environment(
+        place_bin_size=2.0,
+        track_graph=make_track_graph([(0.0, 0.0), stem, *wells], edge_order),
+        edge_order=edge_order,
+        edge_spacing=edge_spacing,
+    ).fit_place_grid()
+    just_before = wells - 0.01 * (wells - junction) / 30.0
+    points = np.concatenate([wells, just_before])
+
+    prepared = prepare_rate_map_basis(
+        environment,
+        environment.place_bin_edges_,
+        environment.place_bin_centers_[environment.is_track_interior_flat_],
+        environment.decoding_position(points),
+        np.ones(len(points)),
+        emission_knot_spacing=7.0,
+    )
+
+    assert len(np.unique(prepared.sample_cells)) == 4
