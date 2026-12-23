@@ -6,6 +6,7 @@ interior-bin graph, so a field does not reach across a wall the animal never
 crossed.
 """
 
+import copy
 import pickle
 
 import jax.numpy as jnp
@@ -127,9 +128,8 @@ def _fit(u_arena, rate_map_basis, **kwargs):
         _interior_centers(environment),
         u_arena["position"],
         np.full(len(u_arena["position"]), DT),
-        emission_knot_spacing=KNOT_SPACING,
         rate_map_basis=rate_map_basis,
-        **kwargs,
+        **{"emission_knot_spacing": KNOT_SPACING, **kwargs},
     )
     cell_counts = np.bincount(
         prepared.sample_cells,
@@ -181,6 +181,25 @@ def test_explicit_mode_count(u_arena):
     basis, coefficients, _ = _fit(u_arena, "eigenmodes", n_rate_map_modes=12)
     assert basis.modes.shape[1] == 12
     assert coefficients.shape == (1, 12)
+
+
+@pytest.mark.parametrize("n_modes", [np.int8(13), np.int16(100)])
+def test_numpy_integer_mode_count(u_arena, n_modes):
+    """SciPy would size its workspace, about ``n_modes**2``, in the dtype given
+    it, which overflows these. The arena is copied without its cached modes."""
+    environment = copy.deepcopy(u_arena["environment"])
+    environment.clear_cache()
+    basis, _, _ = _fit(
+        {**u_arena, "environment": environment}, "eigenmodes", n_rate_map_modes=n_modes
+    )
+    assert basis.modes.shape[1] == n_modes
+
+
+@pytest.mark.parametrize("bad_count", [0, -1, 13.0, np.nan, True, "12"])
+def test_invalid_mode_count_raises(u_arena, bad_count):
+    """Refused before the eigensolver, where a float count can crash the process."""
+    with pytest.raises(ValidationError, match="n_rate_map_modes"):
+        _fit(u_arena, "eigenmodes", n_rate_map_modes=bad_count)
 
 
 def test_design_is_intercept_plus_modes_at_bin_centers(u_arena):
@@ -348,6 +367,12 @@ def test_basis_survives_pickling(u_arena):
 def test_unknown_basis_name_raises(u_arena):
     with pytest.raises(ValidationError, match="rate_map_basis"):
         _fit(u_arena, "fourier")
+
+
+@pytest.mark.parametrize("bad_spacing", [0.0, -5.0, np.nan])
+def test_invalid_knot_spacing_raises(u_arena, bad_spacing):
+    with pytest.raises(ValidationError, match="emission_knot_spacing"):
+        _fit(u_arena, "spline", emission_knot_spacing=bad_spacing)
 
 
 def _track_graph_environment():

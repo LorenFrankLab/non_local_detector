@@ -1124,6 +1124,9 @@ def test_validation_fit():
     for bad_rank in (3.0, True, 0, -1):
         with pytest.raises(ValidationError, match="heat_kernel_rank must be"):
             _fit(s, heat_kernel_rank=bad_rank)
+    # A NumPy integer is an integer. SciPy would size its workspace,
+    # rank * (rank + 8), in the dtype given it, which overflows an int8.
+    _fit(_sim(hi=40.0), heat_kernel_rank=np.int8(13))
 
     # heat_kernel_rank < n_components: a disconnected (>= 2 component) environment,
     # rank below that count must raise (surfaced via cached_eigenbasis ->

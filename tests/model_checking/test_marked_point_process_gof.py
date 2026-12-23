@@ -244,7 +244,11 @@ def _diffusion_ground(model, environment, positions):
 
 def _diffusion_components(model, environment, positions):
     """Spatial-kernel component probabilities of f(m | x) and mark centres."""
-    sources = np.asarray(model["encoding_bin_indices"][0])
+    # One column per bin that holds spikes, as the model checks compute them: the
+    # columns are float32, and round differently in a batch of another size.
+    sources, source_index = np.unique(
+        np.asarray(model["encoding_bin_indices"][0]), return_inverse=True
+    )
     heat = np.asarray(
         spatial_kernel_columns(
             environment, int(model["resolved_rank"]), POSITION_STD, sources
@@ -252,7 +256,9 @@ def _diffusion_components(model, environment, positions):
         float,
     )
     bins = _diffusion_bins(model, environment, positions)
-    kernel = heat[bins] * np.asarray(model["encoding_weights"][0], float)
+    kernel = heat[bins][:, source_index] * np.asarray(
+        model["encoding_weights"][0], float
+    )
     centers = np.asarray(model["encoding_marks"][0], float)
     return kernel / kernel.sum(axis=1, keepdims=True), centers
 

@@ -18,6 +18,7 @@ import jax.numpy as jnp
 import networkx as nx
 import numpy as np
 import pytest
+from scipy.linalg import block_diag
 from scipy.special import logsumexp
 from scipy.stats import multivariate_normal
 from sklearn.mixture import BayesianGaussianMixture  # type: ignore[import-untyped]
@@ -28,7 +29,7 @@ from sklearn.utils._openmp_helpers import (  # type: ignore[import-untyped]
 
 from non_local_detector.encoding_time import prepare_encoding_support
 from non_local_detector.environment import Environment
-from non_local_detector.exceptions import DataQualityWarning
+from non_local_detector.exceptions import DataQualityWarning, ValidationError
 from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     clusterless_mark_glm,
@@ -664,11 +665,13 @@ def test_components_beyond_the_fitted_ones_are_finite_with_a_singular_prior(
         [center + MARK_STD * rng.standard_normal((300, 4)) for center in centers]
     )
     marks -= marks.mean(axis=1, keepdims=True)
-    fit_mark_mixture(marks, rng.uniform(0.5, 1.5, len(marks)), n_components=3)
+    weights = rng.uniform(0.5, 1.5, len(marks))
+    fit_mark_mixture(marks, weights, n_components=3)
     ((args, kwargs, _),) = calls
-    # The prior's zero eigenvalue (the common mode), pushed just below zero.
+    # The covariance's zero eigenvalue (the common mode), pushed just below
+    # zero (fit_mark_mixture regularizes such a prior).
     n_features = marks.shape[1]
-    indefinite_prior = np.asarray(args[3]) - 1e-6 / n_features
+    indefinite_prior = np.cov(marks.T, aweights=weights) - 1e-6 / n_features
     assert np.linalg.eigvalsh(indefinite_prior)[0] < 0.0
 
     with clusterless_mark_glm._float64_context(), jax.debug_nans(True):
@@ -1033,6 +1036,86 @@ def test_mark_mixture_fit_matches_scikit_learn(monkeypatch):
     )
 
 
+def _four_units(rng, n_spikes, n_channels=8):
+    """Spikes of four units with well separated mean amplitudes, 8 uV noise."""
+    centers = rng.uniform(20.0, 120.0, (4, n_channels))
+    units = rng.integers(4, size=n_spikes)
+    return units, centers[units] + 8.0 * rng.standard_normal((n_spikes, n_channels))
+
+
+@pytest.mark.parametrize(
+    "dependent",
+    [
+        pytest.param(lambda m: np.c_[m, np.zeros((len(m), 4))], id="zeroed channels"),
+        pytest.param(lambda m: np.c_[m, m[:, 0]], id="copied channel"),
+        pytest.param(
+            lambda m: m - m.mean(axis=1, keepdims=True), id="average reference"
+        ),
+    ],
+)
+@pytest.mark.parametrize("seed", [500, 501, 503])
+def test_mark_mixture_with_channels_that_add_no_information(dependent, seed):
+    """Constant or linearly dependent channels make the marks' covariance
+    singular. The mixture still separates the units: no component left without
+    spikes shrinks to a point along those channels and takes the others'."""
+    units, marks = _four_units(np.random.default_rng(seed), 1600)
+    marks = dependent(marks)
+    mixture = fit_mark_mixture(marks[:800], np.ones(800))
+    covariances = np.linalg.inv(
+        mixture.precisions_cholesky @ np.swapaxes(mixture.precisions_cholesky, 1, 2)
+    )
+    assert np.linalg.eigvalsh(covariances).min() > 1e-3
+    component = mixture.responsibilities(marks).argmax(axis=1)
+    unit_of = {
+        k: np.bincount(units[:800][component[:800] == k]).argmax()
+        for k in np.unique(component[:800])
+    }
+    predicted = np.array([unit_of.get(k, -1) for k in component[800:]])
+    assert np.mean(predicted == units[800:]) > 0.99
+
+
+def test_mark_mixture_prior_is_the_marks_covariance(monkeypatch):
+    """Marks that vary in every direction keep scikit-learn's covariance prior
+    exactly; only a singular one is regularized."""
+    calls = capture_variational_fits(monkeypatch)
+    _, marks = _four_units(np.random.default_rng(0), 800)
+    weights = np.ones(800)
+    fit_mark_mixture(marks, weights)
+    fit_mark_mixture(np.c_[marks, np.zeros(800)], weights)
+    ordinary, singular = (np.asarray(args[3]) for args, _, _ in calls)
+    covariance = np.cov(marks.T, aweights=weights)
+    np.testing.assert_array_equal(ordinary, covariance)
+    np.testing.assert_allclose(
+        singular, block_diag(covariance, 0.0) + np.eye(9), **FLOAT64_ROUNDING
+    )
+
+
+@pytest.mark.parametrize(("fraction", "is_regularized"), [(0.99, True), (1.01, False)])
+@pytest.mark.parametrize("reg_covar", [0.25, 4.0])
+def test_mark_mixture_prior_is_regularized_below_a_thousandth_of_reg_covar(
+    monkeypatch, reg_covar, fraction, is_regularized
+):
+    """The cutoff is on the smallest variance in any direction, not on a channel's
+    variance, and scales with ``reg_covar``."""
+    calls = capture_variational_fits(monkeypatch)
+    rng = np.random.default_rng(0)
+    weights = rng.uniform(0.5, 1.5, 400)
+    marks = rng.standard_normal((400, 3))
+    # Marks whose weighted covariance has exactly these variances, along
+    # directions that mix the channels.
+    whitener = np.linalg.inv(np.linalg.cholesky(np.cov(marks.T, aweights=weights)))
+    variances = np.array([100.0, 50.0, fraction * 1e-3 * reg_covar])
+    directions = np.linalg.qr(rng.standard_normal((3, 3)))[0]
+    marks = marks @ whitener.T * np.sqrt(variances) @ directions.T
+    fit_mark_mixture(marks, weights, n_components=2, reg_covar=reg_covar)
+
+    ((args, _, _),) = calls
+    covariance = np.cov(marks.T, aweights=weights)
+    assert covariance.diagonal().min() > reg_covar
+    expected = covariance + is_regularized * reg_covar * np.eye(3)
+    np.testing.assert_array_equal(np.asarray(args[3]), expected)
+
+
 def test_rate_maps_recover_the_units_place_fields(track_1d):
     encoding = track_1d["encoding"]
     centers = track_1d["environment"].place_bin_centers_[
@@ -1315,6 +1398,19 @@ def test_2d_rate_maps_match_a_sorted_fit_with_the_true_units():
         # Measured max rel diff 1.1e-7 (abs 1.9e-6 on rates up to 23 Hz); a
         # 1% rate mis-scale is a 1e-2 rel diff.
         np.testing.assert_allclose(estimate, expected, **FLOAT32_ROUNDING)
+
+
+@pytest.mark.parametrize("bad_reg_covar", [0.0, -1.0, np.nan, np.inf])
+def test_invalid_mark_reg_covar_raises(track_1d, bad_reg_covar):
+    with pytest.raises(ValidationError, match="mark_reg_covar"):
+        fit_clusterless_mark_glm_encoding_model(
+            track_1d["time"],
+            track_1d["position"],
+            track_1d["spike_times"],
+            track_1d["features"],
+            track_1d["environment"],
+            mark_reg_covar=bad_reg_covar,
+        )
 
 
 @pytest.mark.parametrize("is_local", [False, True])

@@ -16,9 +16,12 @@ the model's mark kernel. Its polynomial tails exceed any Gaussian kernel or
 mixture far from the training marks, so a spike no state explains is scored by
 the background ``RATE_EPS_HZ * q(mark)`` and favours No-Spike. It is a fixed
 reference measure, not a fitted model of firing, and stays frozen during
-posterior-weighted encoding updates. The encoding fits do not fit it: a detector fits it once
-(``mark_reference_``) and passes it to every state, and direct callers fit it
-with ``fit_mark_references``.
+posterior-weighted encoding updates. The encoding models do not hold it: a
+detector fits it once (``mark_reference_``) and passes it to every state, and
+direct callers fit it with ``fit_mark_references``. The
+``clusterless_probe_mixture`` fit also fits its own, from the spikes and weights
+of that fit, for the background term of its EM; those are not frozen or
+returned.
 """
 
 from dataclasses import dataclass
@@ -232,8 +235,8 @@ def fit_mark_references(
     kernel_scale : float or np.ndarray, shape (n_features,)
         The mark-kernel width, added in quadrature to each feature's training
         spread: ``<backend>.mark_reference_scale(**fit_params)``, which is
-        ``waveform_std`` for KDE and diffusion and ``sqrt(gmm_reg_covar)`` for
-        GMM.
+        ``waveform_std`` for KDE and diffusion, ``sqrt(gmm_reg_covar)`` for
+        GMM and ``sqrt(mark_reg_covar)`` for the mark GLM and probe mixture.
     spike_weights : list of np.ndarray, each shape (n_spikes,), optional
         Training weight of each spike; spikes with zero weight are ignored.
         Uniform by default.

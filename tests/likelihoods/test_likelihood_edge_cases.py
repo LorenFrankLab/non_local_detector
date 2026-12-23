@@ -7,6 +7,7 @@ occupancy, and extreme regularization.
 
 import jax.numpy as jnp
 import numpy as np
+import pandas as pd
 import pytest
 from scipy.special import logsumexp
 from scipy.stats import norm
@@ -345,6 +346,15 @@ def test_clusterless_gmm_fit_rejects_masked_marks():
         _fit_clusterless_gmm(
             env, spike_times, [np.ma.masked_array(marks, mask=mask)], n_components=1
         )
+
+
+def test_clusterless_gmm_fit_rejects_missing_marks():
+    """A pandas missing value is refused with the package's error."""
+    env = _make_env_1d()
+    marks = pd.DataFrame(np.ones((12, 2))).astype("Float64")
+    marks.iloc[3, 1] = pd.NA
+    with pytest.raises(ValidationError, match="arrays must hold only numbers"):
+        _fit_clusterless_gmm(env, [np.linspace(0.0, 10.0, 12)], [marks], n_components=1)
 
 
 def test_sorted_kde_rejects_masked_spike_times_at_fit_and_predict():

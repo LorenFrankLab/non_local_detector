@@ -119,6 +119,8 @@ WOODBURY_FLOAT32_ERROR_MAX = 1e-2
 # BFGS stops at its gradient tolerance (~1e-5), so its maximizer is this close.
 OPTIMIZER_ATOL = 1e-4
 OPTIMIZER_RTOL = 1e-4
+# Its covariance (entries up to 5), from Cholesky factors: 4.6e-5 measured.
+OPTIMIZER_COVARIANCE_ATOL = 1e-3
 # Joint EM runs its E-step in float32; that rounding, carried through two EM
 # iterations into the mark M-step, exceeds FLOAT32_ROUNDING's rtol.
 UNIT_RESCALING_AFTER_EM = {"rtol": 1e-5, "atol": 1e-10}
@@ -2162,19 +2164,21 @@ def test_orthonormal_bases_must_span_their_supports():
     np.testing.assert_array_equal(flags, [True, False, False, False])
 
 
-def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
+@pytest.mark.parametrize("tail_df", [None, 4.0])
+def test_silent_channel_update_maximizes_expected_complete_data_likelihood(tail_df):
     """The background mean and the noise variance of a channel no component
     covers maximize the expected complete-data log likelihood when part of each
     spike belongs to the background ``beta q(m)``, which does not depend on
     them: only the component responsibilities of components that leave a
-    channel off their support weigh that channel's marks."""
-    from dataclasses import replace
-
+    channel off their support weigh that channel's marks. With heavy tails,
+    each of those marks has its own latent scale, whose posterior is taken
+    under the previous mixture."""
     from scipy.optimize import minimize
+    from scipy.special import logsumexp
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _log_component_density_whitened,
         _mark_m_step,
+        _tail_scale_quadrature,
     )
 
     rng = np.random.default_rng(7)
@@ -2194,6 +2198,7 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
         log_det_whitener=0.0,
         contact_positions=None,
         component_peak_channels=np.array([0, 2], dtype=np.int32),
+        tail_df=tail_df,
     )
     marks = rng.normal(3.0, 3.0, size=(n_spikes, n_ch))
     # Responsibilities of the two components; the rest of each spike, on
@@ -2211,16 +2216,31 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
         mark_reg_covar=1e-6,
     )
 
-    def negative_expected_log_likelihood(params: np.ndarray) -> float:
-        candidate = replace(
-            previous,
-            background_mean=params[:n_ch],
-            noise_variance=np.concatenate(
-                [previous.noise_variance[:4], np.exp(params[n_ch:])]
-            ),
+    log_scale_weights, scales = (
+        (np.zeros(1), np.ones(1))
+        if tail_df is None
+        else _tail_scale_quadrature(tail_df)
+    )
+
+    def log_density(mean: np.ndarray, variance: np.ndarray) -> np.ndarray:
+        """Of each mark under each latent scale, shape (n_spikes, n_ch, n_scales)."""
+        return norm.logpdf(
+            marks[:, :, None], mean[:, None], np.sqrt(variance[:, None] / scales)
         )
-        log_density = _log_component_density_whitened(candidate, marks)
-        return -float(np.sum(gamma * log_density) / np.sum(gamma))
+
+    is_off_support = np.array([[0, 0, 1, 1, 1], [1, 1, 0, 0, 1]])
+    log_joint = log_scale_weights + log_density(
+        previous.background_mean, previous.noise_variance
+    )
+    gamma_scales = (gamma @ is_off_support)[:, :, None] * np.exp(
+        log_joint - logsumexp(log_joint, axis=2, keepdims=True)
+    )
+
+    def negative_expected_log_likelihood(params: np.ndarray) -> float:
+        variance = np.append(previous.noise_variance[:4], np.exp(params[n_ch]))
+        return -float(
+            np.sum(gamma_scales * log_density(params[:n_ch], variance)) / np.sum(gamma)
+        )
 
     best = minimize(
         negative_expected_log_likelihood,
@@ -2235,6 +2255,111 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
     np.testing.assert_allclose(
         updated.noise_variance[4], np.exp(best.x[n_ch]), rtol=OPTIMIZER_RTOL
     )
+
+
+def test_heavy_tail_mark_update_maximizes_expected_complete_data_likelihood():
+    """With heavy tails, each component's updated mean and covariance maximize
+    the expected complete-data log likelihood over the spikes' latent scales,
+    whose posterior is taken under the previous mixture. The marks have heavier
+    tails than the model, so the expected scales do not average 1: weighting by
+    them, and dividing by the responsibility mass rather than their sum, both
+    matter."""
+    from scipy.optimize import minimize
+    from scipy.special import logsumexp
+
+    from non_local_detector.likelihoods.clusterless_probe_mixture import (
+        _mark_m_step,
+        _tail_scale_quadrature,
+    )
+
+    rng = np.random.default_rng(3)
+    n_spikes, n_ch, tail_df = 400, 3, 4.0
+    previous = ProbeMarkMixture(
+        weights=np.array([0.5, 0.5]),
+        means=np.array([[6.0, 4.0, 0.0], [0.0, 5.0, 7.0]]),
+        basis=np.tile(np.eye(n_ch), (2, 1, 1)),
+        basis_variances=np.array([[2.0, 1.0, 3.0], [1.5, 2.5, 1.0]]),
+        support_indices=np.tile(np.arange(n_ch, dtype=np.int32), (2, 1)),
+        support_mask=np.ones((2, n_ch), dtype=bool),
+        noise_variance=np.ones(n_ch),
+        background_mean=np.zeros(n_ch),
+        noise_whitener=None,
+        log_det_whitener=0.0,
+        contact_positions=None,
+        component_peak_channels=np.array([0, 2], dtype=np.int32),
+        tail_df=tail_df,
+    )
+    marks = previous.means[rng.integers(2, size=n_spikes)] + rng.standard_t(
+        2.0, size=(n_spikes, n_ch)
+    )
+    # The rest of each spike, on average a third, is the background's.
+    responsibilities = rng.dirichlet(np.ones(3), size=n_spikes)[:, :2]
+    weights = rng.uniform(0.5, 1.5, n_spikes)
+    log_scale_weights, scales = _tail_scale_quadrature(tail_df)
+
+    updated = _mark_m_step(
+        marks,
+        weights,
+        responsibilities,
+        previous,
+        covariance_rank=None,
+        mark_reg_covar=1e-6,
+    )
+
+    diagonal, lower = np.diag_indices(n_ch), np.tril_indices(n_ch, -1)
+    for k in range(2):
+        log_joint = np.column_stack(
+            [
+                log_weight
+                + multivariate_normal.logpdf(
+                    marks, previous.means[k], np.diag(previous.basis_variances[k]) / s
+                )
+                for log_weight, s in zip(log_scale_weights, scales, strict=True)
+            ]
+        )
+        scale_posterior = np.exp(log_joint - logsumexp(log_joint, axis=1)[:, None])
+        gamma = (weights * responsibilities[:, k])[:, None] * scale_posterior
+
+        def cholesky(params: np.ndarray) -> np.ndarray:
+            factor = np.zeros((n_ch, n_ch))
+            factor[diagonal] = np.exp(params[n_ch : 2 * n_ch])
+            factor[lower] = params[2 * n_ch :]
+            return factor
+
+        def negative_expected_log_likelihood(
+            params: np.ndarray, gamma: np.ndarray = gamma
+        ) -> float:
+            factor = cholesky(params)
+            covariance = factor @ factor.T
+            log_density = np.column_stack(
+                [
+                    multivariate_normal.logpdf(marks, params[:n_ch], covariance / s)
+                    for s in scales
+                ]
+            )
+            return -float(np.sum(gamma * log_density) / np.sum(gamma))
+
+        best = minimize(
+            negative_expected_log_likelihood,
+            np.concatenate([previous.means[k], np.zeros(2 * n_ch)]),
+            method="BFGS",
+        )
+        assert best.success, best.message
+        # The numerical maximizer is accurate to ~1e-5 (gradient tolerance).
+        np.testing.assert_allclose(
+            updated.means[k], best.x[:n_ch], rtol=0, atol=OPTIMIZER_ATOL
+        )
+        factor = cholesky(best.x)
+        np.testing.assert_allclose(
+            _covariances_of_factors(
+                updated.basis[[k]],
+                updated.basis_variances[[k]],
+                updated.noise_variance[None],
+            )[0],
+            factor @ factor.T,
+            rtol=0,
+            atol=OPTIMIZER_COVARIANCE_ATOL,
+        )
 
 
 def _covariances_of_factors(q, lam, noise):
@@ -5172,6 +5297,27 @@ class TestNestedLimitAndJointEM:
         assert fit_joint["em_diagnostics"]["n_iterations"] > 0
         assert ll_joint > ll0 + 10.0
 
+    def test_joint_em_keeps_the_best_validated_iteration(self):
+        """With spare components the held-out likelihood peaks and then falls:
+        the fit runs to the peak, not to where the validation runs stopped."""
+        env, time, pos, spikes, marks = _make_overlapping_marks_recording(seed=3)
+        diagnostics = fit_clusterless_probe_mixture_encoding_model(
+            time,
+            pos,
+            spikes,
+            marks,
+            env,
+            n_mark_components=8,
+            n_em_iterations=60,
+            em_validation_blocks=4,
+            em_patience=5,
+            disable_progress_bar=True,
+        )["em_diagnostics"]
+        validation = diagnostics["validation_log_likelihood"]
+        best = int(np.argmax(validation))
+        assert 0 < best < len(validation) - 1
+        assert diagnostics["n_iterations"] == best
+
 
 class TestDenseProbeAndCandidatePruning:
     """High-channel probe decoding, local support bounds, and top-k candidate LUT."""
@@ -6578,17 +6724,26 @@ class TestHeavyTailedProbeMixture:
     def test_tail_df_em_is_monotone_across_configurations(
         self, use_geom, use_noise, rank
     ):
-        """ECM EM with ``tail_df=6.0`` never decreases penalized train LL."""
+        """ECM EM with ``tail_df=6.0`` never decreases penalized train LL.
+
+        A twentieth of the spikes carry six times the noise of the rest, so the
+        spikes' expected scales differ."""
         n_ch = 12 if use_geom else 4
         rec = _make_dense_probe_recording(
             n_channels=n_ch, n_units=3, duration=12.0, seed=203
+        )
+        rng = np.random.default_rng(0)
+        spike_marks = rec["spike_waveform_features"][0]
+        is_noisy = rng.random(len(spike_marks)) < 0.05
+        spike_marks = spike_marks + is_noisy[:, None] * rng.normal(
+            0.0, 30.0, spike_marks.shape
         )
         noise = [np.eye(n_ch) * 20.0 + 1.0] if use_noise else None
         enc = fit_clusterless_probe_mixture_encoding_model(
             rec["position_time"],
             rec["position"],
             rec["spike_times"],
-            rec["spike_waveform_features"],
+            [spike_marks],
             rec["environment"],
             contact_positions=rec["contact_positions"] if use_geom else None,
             noise_covariances=noise,

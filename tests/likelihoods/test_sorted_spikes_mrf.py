@@ -10,6 +10,7 @@ robustness, REML field recovery, no cross-wall leakage, and the encoding contrac
 """
 
 import warnings
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 
+from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods import sorted_spikes_mrf
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
@@ -111,6 +113,15 @@ WALL_LEAK_FRACTION = 0.02
 # numpy's allclose default: the place fields at penalties 0 and 1 must differ by
 # more than this.
 PENALTY_EFFECT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-8}
+# Rates in two fits whose Newton iterations stop at different steps, because the
+# batch iterates until its slowest neuron stops: 3.0e-4 measured.
+STOPPING_STEP_RTOL = 1e-3
+# A bin's unpenalized rate where the Newton iterations stop against its closed
+# form, for a spike of weight 1.5e-9: 3.4e-5 measured.
+NEGLIGIBLE_SPIKE_RATE_RTOL = 1e-3
+# Float32 rates of two neurons with the same spikes in one room, whose fits
+# differ in the other: 8.1e-7 measured, 0.81 of FLOAT32_RELATIVE.
+SHARED_ROOM_RATE_RTOL = 1e-5
 # Median relative difference of weighted and subset fits: the boundary bins get
 # fractional interpolated weights by design.
 SUBSET_RTOL = 0.01
@@ -1160,12 +1171,12 @@ def test_spike_counts_in_unoccupied_component_are_ignored(monkeypatch):
 # default rank cap is incidental here.
 @pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
 def test_component_with_any_exposure_is_fit_not_floored():
-    """'Unoccupied' means exactly zero exposure: one exposed right-room sample with
-    the neurons' spikes is information, so that component is fit, not EPS-floored,
-    and no unoccupied-component warning is raised."""
+    """'Unoccupied' means exactly zero exposure: 2 s of exposed right-room samples
+    with the neurons' spikes are information, so that component is fit, not
+    EPS-floored, and no unoccupied-component warning is raised."""
     _env, position = make_two_room_env()
     weights = np.zeros(position.shape[0])
-    weights[np.flatnonzero(position[:, 0] > 20.0)[0]] = 1.0
+    weights[np.flatnonzero(position[:, 0] > 20.0)[:200]] = 1.0
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=".*connected components.*")
         encoding, right_bins = _fit_two_rooms_with_right_room_weights(weights)
@@ -1173,7 +1184,100 @@ def test_component_with_any_exposure_is_fit_not_floored():
     node_order = np.asarray(encoding["node_order"])
     place_fields = np.asarray(encoding["place_fields"])[:, node_order]
     assert np.all(np.isfinite(place_fields))
-    assert np.all(place_fields[:, right_bins] > 1e3 * RATE_EPS_HZ)
+    assert np.all(place_fields[:, right_bins] > 1e-3)
+
+
+def test_silent_neuron_gets_the_floor_rate(env_2d):
+    """A neuron with no encoding spikes has a maximum likelihood rate of zero,
+    stored as the floor the other sorted-spikes models store, not the rate the
+    Newton iterations happened to reach. Its companions keep their fields, to
+    the fit's tolerance: the batch iterates until its slowest neuron stops."""
+    time, position, spike_times = simulate_place_data(env_2d, n_neurons=2)
+    fit = partial(
+        fit_sorted_spikes_mrf_encoding_model,
+        position_time=time,
+        position=position,
+        environment=env_2d,
+        penalty=1.0,
+    )
+    companions = fit(spike_times=spike_times)
+    encoding = fit(spike_times=[*spike_times, np.array([])])
+
+    is_interior = env_2d.is_track_interior_.ravel()
+    place_fields = np.asarray(encoding["place_fields"])
+    np.testing.assert_array_equal(place_fields[2, is_interior], np.float32(RATE_EPS_HZ))
+    np.testing.assert_array_equal(np.asarray(encoding["mrf_coefficients"])[:, 2], 0.0)
+    np.testing.assert_allclose(
+        place_fields[:2],
+        np.asarray(companions["place_fields"]),
+        rtol=STOPPING_STEP_RTOL,
+    )
+
+
+def test_rate_of_a_briefly_visited_bin_survives_long_exposure_elsewhere():
+    """A spike of negligible weight over the whole component's exposure can still
+    be a resolved rate in the bin where it fell. Without a penalty the bins are fit
+    separately, so that rate is the bin's own spikes over its own exposure."""
+    dt = 0.01
+    long_visit, spike_weight = 360_000, 1.5e-9
+    # An hour in the first bin, then one full-weight sample in the second, after
+    # samples there of the spike's weight.
+    position = np.repeat([[5.0], [15.0]], [long_visit, 51], axis=0)
+    weights = np.repeat([1.0, spike_weight, 1.0], [long_visit, 50, 1])
+    time = np.arange(position.shape[0]) * dt
+    environment = Environment(
+        place_bin_size=10.0, position_range=((0.0, 20.0),)
+    ).fit_place_grid(position)
+
+    encoding = fit_sorted_spikes_mrf_encoding_model(
+        position_time=time,
+        position=position,
+        spike_times=[time[[long_visit + 25]]],
+        environment=environment,
+        weights=weights,
+        rank=2,
+        penalty=0.0,
+    )
+
+    assert encoding["mrf_converged"]
+    exposure = weights[long_visit:].sum() * dt
+    assert spike_weight / (long_visit * dt + exposure) < RATE_EPS_HZ
+    np.testing.assert_allclose(
+        np.asarray(encoding["place_fields"])[0, 1],
+        spike_weight / exposure,
+        rtol=NEGLIGIBLE_SPIKE_RATE_RTOL,
+    )
+
+
+# default rank cap is incidental here.
+@pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
+def test_neuron_silent_in_one_component_gets_the_floor_rate_there():
+    """The same holds per connected component: a neuron that fires only in the
+    left room has the floor rate in the visited right room, and its left-room
+    field is the one it has without the floor."""
+    env, position = make_two_room_env()
+    time = np.arange(position.shape[0]) / 100.0
+    in_right_room = position[:, 0] > 20.0
+    everywhere = time[np.random.default_rng(1).random(time.shape[0]) < 0.05]
+    left_only = everywhere[~in_right_room[np.searchsorted(time, everywhere)]]
+    encoding = fit_sorted_spikes_mrf_encoding_model(
+        position_time=time,
+        position=position,
+        spike_times=[everywhere, left_only],
+        environment=env,
+        penalty=1.0,
+    )
+    node_order = np.asarray(encoding["node_order"])
+    right_bins = env.place_bin_centers_[node_order, 0] > 20.0
+    place_fields = np.asarray(encoding["place_fields"])[:, node_order]
+    np.testing.assert_array_equal(place_fields[1, right_bins], np.float32(RATE_EPS_HZ))
+    # Rooms do not interact, and the two neurons share their left-room spikes.
+    np.testing.assert_allclose(
+        place_fields[1, ~right_bins],
+        place_fields[0, ~right_bins],
+        rtol=SHARED_ROOM_RATE_RTOL,
+    )
+    assert np.all(place_fields[0] > 1e-3)
 
 
 def test_uniform_rate_is_recovered_under_sparse_tracking():
