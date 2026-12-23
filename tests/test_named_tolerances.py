@@ -13,6 +13,8 @@ from pathlib import Path
 
 import pytest
 
+from tests import conftest
+
 TESTS = Path(__file__).parent
 TOLERANCE_KEYWORDS = {"rtol", "atol", "rel", "abs"}
 # Tolerances passed by position: the argument's index and the keyword it fills.
@@ -106,6 +108,17 @@ def literal_tolerances(source: str) -> list[str]:
 )
 def test_literal_tolerances_finds_numbers_given_as_bounds(source, n_found):
     assert len(literal_tolerances(source)) == n_found
+
+
+def test_row_sum_bound_does_not_follow_a_loosened_scaling(monkeypatch):
+    """The bound is derived from the package's stopping tolerance, up to a limit
+    set by the tests."""
+    assert conftest.uniform_density_scaling()["atol"] <= conftest.UNIFORM_DENSITY_LIMIT
+    monkeypatch.setattr(
+        conftest, "_UNIFORM_DENSITY_TOLERANCE", conftest.UNIFORM_DENSITY_LIMIT
+    )
+    with pytest.raises(AssertionError, match="exceeds the limit"):
+        conftest.uniform_density_scaling()
 
 
 def test_tests_name_their_tolerances():

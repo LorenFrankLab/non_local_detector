@@ -435,6 +435,11 @@ def exact_on_cpu(accelerator: dict[str, float]) -> dict[str, float]:
     return EXACT if jax.default_backend() == "cpu" else accelerator
 
 
+# The largest row-sum error of a RandomWalk the tests accept, whatever tolerance
+# its scaling stops at: the bound most row-sum checks had before it was derived.
+UNIFORM_DENSITY_LIMIT = 1e-10
+
+
 def uniform_density_scaling(n_steps: int = 1) -> dict[str, float]:
     """The bound on a ``RandomWalk``'s row sums, set by its scaling's stopping rule.
 
@@ -455,8 +460,19 @@ def uniform_density_scaling(n_steps: int = 1) -> dict[str, float]:
     -------
     dict of str to float
         ``rtol`` 0 and ``atol`` ``2 * n_steps * _UNIFORM_DENSITY_TOLERANCE``.
+
+    Raises
+    ------
+    AssertionError
+        If the bound exceeds ``UNIFORM_DENSITY_LIMIT`` per step, so that a looser
+        stopping tolerance fails the checks instead of loosening them.
     """
-    return {"rtol": 0.0, "atol": 2 * n_steps * _UNIFORM_DENSITY_TOLERANCE}
+    row_sum_error = 2 * _UNIFORM_DENSITY_TOLERANCE
+    assert row_sum_error <= UNIFORM_DENSITY_LIMIT, (
+        f"derived row-sum bound {row_sum_error:.3g} exceeds the limit "
+        f"{UNIFORM_DENSITY_LIMIT:.3g}"
+    )
+    return {"rtol": 0.0, "atol": n_steps * row_sum_error}
 
 
 # ==============================================================================
