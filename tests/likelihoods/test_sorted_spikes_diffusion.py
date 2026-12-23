@@ -156,6 +156,24 @@ def test_fit_coerces_scalar_position_std_and_rejects_per_dim(env_2d):
         )
 
 
+def test_fit_requires_a_positive_integer_rank(env_2d):
+    """NumPy integers are accepted; a float rank is refused before the
+    eigensolver, where it can crash the process."""
+    time, position, spike_times = simulate_place_data(env_2d, n_neurons=2)
+    common = {
+        "position_time": time,
+        "position": position,
+        "spike_times": spike_times,
+        "environment": env_2d,
+        "position_std": 6.0,
+    }
+    for bad_rank in (21.0, True, 0, -1):
+        with pytest.raises(ValidationError, match="rank must be"):
+            fit_sorted_spikes_diffusion_encoding_model(**common, rank=bad_rank)
+    # SciPy would size its workspace, rank * (rank + 8), in an int8.
+    fit_sorted_spikes_diffusion_encoding_model(**common, rank=np.int8(20))
+
+
 def test_fit_truncated_rank_full_grid_and_predict(env_2d):
     """A truncated-rank fit still yields finite full-grid place fields and a valid
     posterior (exercises pixellate -> truncated diffuse -> to_density through the fit)."""

@@ -57,6 +57,7 @@ from non_local_detector.likelihoods.common import (
     spike_counts_matrix,
     validate_encoding_contract,
     validate_population_lengths,
+    validate_positive_int,
     weighted_mean_rate,
 )
 from non_local_detector.likelihoods.diffusion import (
@@ -538,6 +539,8 @@ def fit_sorted_spikes_diffusion_encoding_model(
         _encoding_support=_encoding_support,
     )
     local_interpolation = validate_local_interpolation(local_interpolation)
+    # Before it reaches SciPy, where a float rank can crash the process.
+    rank = validate_positive_int("rank", rank, allow_none=True)
     # Coerce position_std to a plain float: it becomes part of the bandwidth-keyed rank
     # cache key, so a JAX scalar/array (unhashable) would raise. The heat kernel is
     # isotropic in graph distance, so per-dimension bandwidths are not supported.

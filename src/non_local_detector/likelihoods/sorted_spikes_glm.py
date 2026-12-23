@@ -118,6 +118,7 @@ from non_local_detector.likelihoods.common import (
     spike_counts_matrix,
     validate_encoding_contract,
     validate_population_lengths,
+    validate_positive_int,
 )
 from non_local_detector.likelihoods.diffusion import (
     cached_eigenbasis,
@@ -910,9 +911,8 @@ def default_rate_map_basis(
 def _validate_rate_map_basis(
     rate_map_basis: str,
     environment: Environment,
-    n_rate_map_modes: int | None,
 ) -> None:
-    """Check the rate-map basis name, its environment, and its mode count."""
+    """Check the rate-map basis name and its environment."""
     if rate_map_basis not in get_args(RateMapBasis):
         msg = f"rate_map_basis must be one of {get_args(RateMapBasis)}"
         raise ValidationError(msg, got=repr(rate_map_basis))
@@ -922,9 +922,6 @@ def _validate_rate_map_basis(
             "graph: on a track graph the branch splines already follow its topology"
         )
         raise ValidationError(msg, hint='Use rate_map_basis="spline".')
-    if n_rate_map_modes is not None and n_rate_map_modes < 1:
-        msg = "n_rate_map_modes must be a positive integer or None"
-        raise ValidationError(msg, got=repr(n_rate_map_modes))
 
 
 @dataclass(frozen=True, eq=False)
@@ -2688,7 +2685,17 @@ def prepare_rate_map_basis(
         validate_penalty_options,
     )
 
-    _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
+    _validate_rate_map_basis(rate_map_basis, environment)
+    n_rate_map_modes = validate_positive_int(
+        "n_rate_map_modes", n_rate_map_modes, allow_none=True
+    )
+    if not emission_knot_spacing > 0:
+        msg = "emission_knot_spacing must be positive"
+        raise ValidationError(
+            msg,
+            expected="a spacing > 0, in position units",
+            got=repr(emission_knot_spacing),
+        )
     validate_penalty_options(
         l2_penalty,
         log_rate_smoothness_length,

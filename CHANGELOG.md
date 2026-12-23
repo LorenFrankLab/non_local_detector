@@ -68,6 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Changed:** a NumPy masked array passed as a likelihood input (spike times, waveform features, position times, or the position a local prediction reads) now raises `ValidationError` in every likelihood's fit and predict. It was converted with `np.asarray`, which dropped the mask, so the masked values were used as data. Remove or fill the masked entries first (`array.filled(value)`).
 
+### Clearer errors for likelihood options, and any array-like waveform features
+
+- **Fixed:** a float `n_rate_map_modes` (`clusterless_mark_glm`, `clusterless_probe_mixture`) or `rank` (`sorted_spikes_diffusion`), such as `4.0`, could crash Python inside the eigensolver. Both now raise a `ValidationError` unless they are a positive integer or None.
+- **Fixed:** `emission_knot_spacing=0` hung the fit, and a negative or NaN spacing failed with an unrelated error or was ignored. They now raise a `ValidationError`, as does a `mark_reg_covar` that is not finite and positive in `clusterless_mark_glm`.
+- **Fixed:** `heat_kernel_rank` (`clusterless_diffusion`) accepts NumPy integers. A narrow one (`np.int8(13)`, `np.int16(100)`), there or as `n_rate_map_modes`, no longer overflows inside SciPy.
+- **Fixed:** the clusterless detectors take waveform features as any array-like. DataFrames failed at `predict` and nested lists at `fit`. DataFrames with pandas' nullable columns (`Float64`) work too; a missing value (`pandas.NA`) raises a `ValidationError`.
+
 ### Clusterless diffusion: fit settings and model checking
 
 - **Fixed:** `fit_clusterless_diffusion_encoding_model` accepts a NumPy integer `memory_budget`. It passed validation and then raised `AttributeError` while sizing tiles; it now gives the same model as a Python `int` budget. The fit also stores a NumPy integer `block_size` as a Python `int`, as prediction already reads it (#269).
