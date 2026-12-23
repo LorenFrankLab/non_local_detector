@@ -27,7 +27,12 @@ from non_local_detector.core import (
 )
 from non_local_detector.exceptions import ValidationError
 from tests._transition_statistics import filter_and_smooth, filter_and_smooth_covariate
-from tests.conftest import precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    exact_on_cpu,
+    precision_mode,
+)
 
 N_TIME, N_STATES = 6, 2
 STATE_IND = np.array([0, 0, 1])
@@ -676,7 +681,9 @@ def test_public_filter_chains_through_a_lossy_prediction(covariate):
     (first, prediction), _ = run(inputs["initial_distribution"], slice(split))
     assert float(np.sum(prediction)) < 1 - 1e-3
     (second, _), _ = run(prediction, slice(split, None))
-    np.testing.assert_allclose(float(first) + float(second), float(whole), rtol=1e-5)
+    np.testing.assert_allclose(
+        float(first) + float(second), float(whole), **FLOAT32_ROUNDING
+    )
 
 
 @pytest.mark.parametrize(
@@ -830,16 +837,19 @@ def _random_filter_and_smooth(covariate):
 def test_public_smoothers_need_no_next_rows_for_the_whole_recording(covariate, n_time):
     """The rows after the recording's last row are unread: the prediction
     omitted (and ``initial``, as always here), the posterior is the one
-    given the filter's prediction, bit for bit."""
+    given the filter's prediction, to float32 rounding (bit for bit on a
+    CPU; on a GPU two runs of the same float32 smoother can differ by an
+    ulp)."""
     run, smooth = _random_filter_and_smooth(covariate)
     assert not np.array_equal(run.predicted_next, run.predicted[-1])
-    np.testing.assert_array_equal(
+    np.testing.assert_allclose(
         smooth(predicted_probs=run.predicted, n_time=n_time),
         smooth(
             predicted_probs=run.predicted,
             predicted_probs_next=run.predicted_next,
             n_time=n_time,
         ),
+        **exact_on_cpu(FLOAT32_RELATIVE),
     )
 
 
@@ -964,7 +974,7 @@ def test_public_smoothers_accept_initial_of_any_positive_scale(name):
     np.testing.assert_allclose(
         _smooth(name, initial=np.full(N_BINS, 2.0), **keywords),
         _smooth(name, initial=np.full(N_BINS, 1 / N_BINS), **keywords),
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -1095,7 +1105,7 @@ def test_public_smoothers_check_concrete_rows_a_jitted_function_closes_over(
             predicted_probs=run.predicted, predicted_probs_next=run.predicted_next
         )
     )()
-    np.testing.assert_allclose(smoothed, run.smoothed, rtol=1e-6)
+    np.testing.assert_allclose(smoothed, run.smoothed, **FLOAT32_RELATIVE)
     nan_rows = jnp.full_like(run.predicted, jnp.nan)
     with pytest.raises(ValidationError, match="non-finite entries"):
         jax.jit(

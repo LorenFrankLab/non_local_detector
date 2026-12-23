@@ -12,8 +12,8 @@ Poisson GLM spatial rate map per component:
 where every component ``k`` has:
 
 - a local contact support ``S_k`` of at most ``max_local_channels`` contacts
-  within ``neighborhood_radius`` of its peak contact (inferred automatically
-  from contact pitch when ``contact_positions`` is given; all channels when
+  within ``neighborhood_radius`` of its peak contact (a physical distance,
+  260 um by default, whatever the contact pitch; all channels when
   ``contact_positions`` is None);
 - a factor-analysis-plus-noise covariance ``Sigma_ek = Psi_e + U_ek U_ek^T``
   with ``U_ek`` of rank at most ``covariance_rank`` supported strictly on
@@ -21,8 +21,10 @@ where every component ``k`` has:
   are supplied, and estimating a shared per-channel diagonal residual variance
   ``Psi_e`` otherwise; ``covariance_rank=None`` uses full covariance on
   ``S_k``);
-- a Poisson GLM rate map ``lambda_ek(x)`` on ``sorted_spikes_glm``'s spline
-  basis (branch splines on track graphs, picklable tensor splines in 1-D/2-D).
+- a Poisson GLM rate map ``lambda_ek(x)`` on ``sorted_spikes_glm``'s splines
+  (along the branches of a track graph, or over position in 1-D), or in 2-D
+  open fields, by default, the environment's smoothest eigenmodes
+  (``rate_map_basis``).
   Every rate the model reports is the fitted map clamped at the component's
   rate cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate
   over the fit's training positions (see ``training_rate_caps``), since the
@@ -2487,10 +2489,7 @@ def _filled_block_loop(
     """Stack ``compute``'s outputs over blocks ``0, ..., n_filled - 1`` of ``n_blocks``.
 
     The loop has ``n_filled``'s length, so batches of one shape share a
-    compiled loop whatever number of their blocks hold spikes. (Running
-    the first ``n_blocks // 2`` blocks, which hold spikes in a batch of the
-    default size, in a loop of fixed length did not change an RS58 fit's
-    time on an A100.)
+    compiled loop whatever number of their blocks hold spikes.
 
     Parameters
     ----------
@@ -5118,6 +5117,8 @@ class _EMRun:
             np.asarray(self._cell_count_matrix(statistics)),
             cast(float, self._reml_prior_std),
         )
+        if selection is None:
+            return
         predict_matrix = np.asarray(self.prepared.emission_predict_matrix)
         penalty_matrix = _validate_penalty_matrix(
             rate_map_prior.rate_map_penalty_matrix(
@@ -8026,7 +8027,7 @@ def predict_clusterless_probe_mixture_log_likelihood(
     environment : Environment
         Environment the model was fit on.
     emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-        Rate-map spline basis, from the fit.
+        Rate-map basis, from the fit.
     mark_mixtures : list of ProbeMarkMixture or None
         Fitted probe mixtures per electrode; None for zero-rate electrodes.
     rate_coefficients : list of np.ndarray or None

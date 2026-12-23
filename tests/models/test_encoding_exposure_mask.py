@@ -31,9 +31,17 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
 )
 from non_local_detector.observation_models import ObservationModel
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+)
 
 SAMPLING_FREQUENCY = 100.0
 DURATION = 40.0
+# Masked against subset fit: a spike beside the mask transition gets a
+# fractional interpolated weight that the subset fit rounds to 0 or 1.
+MASK_TRANSITION_RTOL = 1e-3
 
 
 @pytest.fixture
@@ -82,7 +90,7 @@ def test_detector_passes_exposure_mask_as_weights(monkeypatch, run_data):
 
     weights = captured["weights"]
     assert weights is not None, "the detector dropped the exposure mask"
-    np.testing.assert_allclose(weights, is_training.astype(float))
+    np.testing.assert_allclose(weights, is_training.astype(float), **FLOAT64_RELATIVE)
 
 
 def test_glm_group_without_training_coverage_returns_eps_model():
@@ -118,8 +126,9 @@ def test_glm_group_without_training_coverage_returns_eps_model():
     assert np.all(np.isfinite(encoding_model["coefficients"]))
     interior = np.asarray(encoding_model["is_track_interior"])
     place_fields = np.asarray(encoding_model["place_fields"])
+    # Rates at the floor are near 1e-15: compare them relatively.
     np.testing.assert_allclose(
-        place_fields[:, interior], RATE_EPS_HZ, rtol=1e-5, atol=0.0
+        place_fields[:, interior], RATE_EPS_HZ, **FLOAT32_RELATIVE
     )
 
     results = detector.predict(
@@ -127,7 +136,7 @@ def test_glm_group_without_training_coverage_returns_eps_model():
     )
     posterior = results.acausal_posterior.values
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5, atol=0.0)
+    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
 
 def test_masked_fit_matches_subset_fit(run_data):
@@ -161,9 +170,11 @@ def test_masked_fit_matches_subset_fit(run_data):
     np.testing.assert_allclose(
         np.asarray(masked["place_fields"]),
         np.asarray(subset["place_fields"]),
-        rtol=1e-3,
+        rtol=MASK_TRANSITION_RTOL,
     )
-    assert masked["mean_rates"][0] == pytest.approx(subset["mean_rates"][0], rel=1e-3)
+    assert masked["mean_rates"][0] == pytest.approx(
+        subset["mean_rates"][0], rel=MASK_TRANSITION_RTOL
+    )
 
 
 def _group_exposure_warnings(kind, run_data, *, position, is_training, **fit_kwargs):

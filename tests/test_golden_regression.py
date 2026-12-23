@@ -59,15 +59,12 @@ RANDOM_WALK_SEED = 33333
 SORTED_SPIKES_SEED = 54321
 NONLOCAL_SEED = 99999
 
-# Tolerances for comparison. Looser than CLAUDE.md's 1e-10 standard
-# because these tests must survive cross-Python-version CI
-# (3.10/3.11/3.12/3.13) where JAX's XLA compilation and double-where
-# patterns produce ~1e-8 differences for identical algorithms. On
-# GitHub's Apple-silicon runners (not on a local M-series Mac) one
-# clusterless posterior value differs by 1.24e-6, so ATOL is 2e-6. This
-# still catches meaningful regressions while allowing cross-platform noise.
-RTOL = 1e-6
-ATOL = 2e-6
+# The detectors compute in float32, and other platforms and Python versions
+# round the same algorithms differently from the machine that wrote the golden
+# data: up to 1.5e-6 at posteriors near 1 (12.6 float32 eps) on a lab CPU, and
+# 1.24e-6 on GitHub's Apple-silicon runners and the A100. That is above
+# FLOAT32_ROUNDING's atol of 1e-6; an atol of 2e-6 covers it (ratio 0.5).
+GOLDEN_TOLERANCE = {"rtol": 1e-6, "atol": 2e-6}
 
 
 @pytest.fixture
@@ -111,9 +108,8 @@ def compare_golden_arrays(
     np.testing.assert_allclose(
         actual,
         expected,
-        rtol=RTOL,
-        atol=ATOL,
         err_msg=f"{name} does not match golden data",
+        **GOLDEN_TOLERANCE,
     )
 
 

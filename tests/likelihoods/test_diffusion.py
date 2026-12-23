@@ -31,6 +31,13 @@ from non_local_detector.likelihoods.diffusion import (
     heat_kernel_rank,
     to_density,
 )
+from tests.conftest import (
+    EXACT,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    assert_finite_allclose,
+    scaled,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     make_2d_env,
     make_linear_track_env,
@@ -38,6 +45,48 @@ from tests.likelihoods._sorted_spikes_helpers import (
     make_w_track_env,
     path_graph,
 )
+
+# eigh's eigenvectors are orthonormal to a low-degree polynomial in n times
+# eps, not n * eps: measured 1.8e-14 for n = 20 (4x n * eps) on CPU and the
+# A100.
+EIGENVECTOR_ORTHONORMALITY_ATOL = 1e-10
+
+# scipy's scaling-and-squaring Pade expm is an independent algorithm whose error
+# grows with the operator's norm and conditioning.
+EXPM_REFERENCE_ATOL = 1e-8
+# ARPACK's shift-invert eigsh stops at its convergence tolerance, not at the
+# rounding of dense LAPACK.
+EIGSH_REFERENCE_ATOL = 1e-8
+# The 2-D finite-difference kernel's standard deviation against sigma: grid
+# discretization and boundary truncation.
+BANDWIDTH_RTOL = 0.05
+# The discrete Laplacian's heat kernel against the continuum Gaussian within
+# 2 sigma: discretization error.
+ANALYTIC_GAUSSIAN_RTOL = 0.02
+# The truncated-Taylor expm_multiply oracle against the eigendecomposition:
+# two algorithms, each with its own truncation error.
+ORACLE_ATOL = 1e-8
+# Mass leaking across disconnected arms, as a fraction of the peak.
+LEAK_FRACTION = 0.02
+# Mass the discrete junction coupling sends to the other arms against the
+# metric-graph (Kirchhoff) heat kernel at a degree-3 or 4 vertex.
+JUNCTION_SHARE_ATOL = 0.03
+# The same share at every bin size, and through a degree-2 vertex: discretization.
+METRIC_GRAPH_SHARE_ATOL = 0.02
+# Density ratio after a long but finite diffusion: still approaching uniform.
+UNIFORM_DENSITY_ATOL = 0.01
+# Smallest nonzero eigenvalue (Fiedler value) of a connected track's operator.
+SPECTRAL_GAP_MIN = 1e-6
+# Two float64 expm heat kernels on the scale of their peak: most entries are
+# below FLOAT64_ROUNDING's atol there, and tail entries carry the large ones'
+# rounding.
+PEAK_SCALED_KERNEL_TOLERANCE = {"rtol": 1e-12, "atol": 1e-12}
+# An eigensolver's null mode against sqrt(bin sizes / total): 0.42 of
+# FLOAT64_ROUNDING on every platform measured.
+NULL_MODE_TOLERANCE = {"rtol": 0.0, "atol": 1e-10}
+# The zero eigenvalue's bound before it was derived from the operator's norm:
+# the limit on the derived bound.
+ZERO_EIGENVALUE_LIMIT = 1e-9
 
 
 def grid_graph_2d(n_x: int, n_y: int, spacing: float = 1.0) -> nx.Graph:
@@ -79,13 +128,13 @@ def test_laplacian_symmetric_zero_rowsum():
     assert scipy.sparse.issparse(L)
     dense = L.toarray()
     # Symmetric
-    np.testing.assert_allclose(dense, dense.T, atol=1e-12)
+    np.testing.assert_allclose(dense, dense.T, **FLOAT64_ROUNDING)
     # Zero row sums -> mass-conserving heat kernel
-    np.testing.assert_allclose(dense @ np.ones(6), 0.0, atol=1e-12)
-    np.testing.assert_allclose(np.ones(6) @ dense, 0.0, atol=1e-12)
+    np.testing.assert_allclose(dense @ np.ones(6), 0.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(np.ones(6) @ dense, 0.0, **FLOAT64_ROUNDING)
     # Positive semi-definite (single connected component -> one zero eigenvalue)
     eigvals = np.linalg.eigvalsh(dense)
-    assert eigvals.min() > -1e-9
+    assert eigvals.min() > -FLOAT64_ROUNDING["atol"]
     assert np.count_nonzero(np.abs(eigvals) < 1e-9) == 1
 
 
@@ -104,7 +153,7 @@ def test_laplacian_finite_difference_weight():
             [0.0, 0.0, -w, w],
         ]
     )
-    np.testing.assert_allclose(dense, expected, atol=1e-12)
+    np.testing.assert_allclose(dense, expected, **FLOAT64_ROUNDING)
 
 
 def test_laplacian_disconnected_components_two_zero_modes():
@@ -162,9 +211,16 @@ def test_eigenbasis_dense_shapes_and_ascending():
     # Ascending, non-negative (clipped), smallest is the zero mode.
     assert np.all(np.diff(eigvals) >= -1e-12)
     assert eigvals.min() >= 0.0
-    assert eigvals[0] < 1e-9
+    # A backward-stable symmetric eigensolver finds each eigenvalue to about
+    # n eps of the operator's norm, at most its largest absolute row sum.
+    norm = float(np.abs(L).sum(axis=1).max())
+    np.testing.assert_allclose(
+        eigvals[0], 0.0, **scaled(n, np.float64, norm, limit=ZERO_EIGENVALUE_LIMIT)
+    )
     # Orthonormal columns.
-    np.testing.assert_allclose(eigvecs.T @ eigvecs, np.eye(n), atol=1e-10)
+    np.testing.assert_allclose(
+        eigvecs.T @ eigvecs, np.eye(n), rtol=0, atol=EIGENVECTOR_ORTHONORMALITY_ATOL
+    )
 
 
 def test_mode_reconstruction_matches_expm():
@@ -176,7 +232,7 @@ def test_mode_reconstruction_matches_expm():
     t = sigma**2 / 2.0
     reconstructed = (eigvecs * np.exp(-t * eigvals)) @ eigvecs.T
     exact = scipy.linalg.expm(-t * L.toarray())
-    assert np.abs(reconstructed - exact).max() < 1e-8
+    assert np.abs(reconstructed - exact).max() < EXPM_REFERENCE_ATOL
 
 
 def test_truncated_eigsh_matches_dense_slice():
@@ -195,16 +251,16 @@ def test_truncated_eigsh_matches_dense_slice():
     assert trunc_vals.shape == (rank,)
     assert trunc_vecs.shape == (L.shape[0], rank)
     # Zero mode retained.
-    assert trunc_vals[0] < 1e-9
+    np.testing.assert_allclose(trunc_vals[0], 0.0, **FLOAT64_ROUNDING)
     # Eigenvalues match the dense smallest-rank slice (no singular-factor failure).
-    np.testing.assert_allclose(trunc_vals, dense_vals[:rank], atol=1e-8)
+    np.testing.assert_allclose(trunc_vals, dense_vals[:rank], atol=EIGSH_REFERENCE_ATOL)
 
     t = 3.0
     trunc_op = (trunc_vecs * np.exp(-t * trunc_vals)) @ trunc_vecs.T
     dense_op = (dense_vecs[:, :rank] * np.exp(-t * dense_vals[:rank])) @ dense_vecs[
         :, :rank
     ].T
-    assert np.abs(trunc_op - dense_op).max() < 1e-8
+    assert np.abs(trunc_op - dense_op).max() < EIGSH_REFERENCE_ATOL
 
 
 def test_truncated_eigsh_is_reproducible():
@@ -251,8 +307,9 @@ def test_truncated_modes_are_component_local_no_leak(rank):
     source[5] = 1.0  # first component only (nodes 0..19)
     smoothed = diffuse(eigvals, eigvecs, sigma=3.0, fields=source).ravel()
 
-    assert smoothed[20:].sum() < 1e-9  # no leak into the untouched component
-    np.testing.assert_allclose(smoothed.sum(), 1.0, atol=1e-9)  # mass conserved
+    # No leak into the untouched component, and the mass is conserved.
+    np.testing.assert_allclose(smoothed[20:].sum(), 0.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(smoothed.sum(), 1.0, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("rank", [6, 12, 30])
@@ -277,8 +334,8 @@ def test_diffuse_conserves_each_component_mass_under_truncation(rank):
         eigvals, eigvecs, sigma=3.0, fields=field, component_labels=labels
     )[:, 0]
 
-    np.testing.assert_allclose(smoothed[:60].sum(), 1.0, atol=1e-9)
-    np.testing.assert_allclose(smoothed[60:].sum(), 3.0, atol=1e-9)
+    np.testing.assert_allclose(smoothed[:60].sum(), 1.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(smoothed[60:].sum(), 3.0, **FLOAT64_ROUNDING)
 
 
 def test_connected_component_labels_matches_graph_components():
@@ -324,8 +381,9 @@ def test_truncated_eigsh_falls_back_when_shift_invert_fails(monkeypatch):
     dense_vals, _ = diffusion_eigenbasis(L, rank=None)
 
     assert trunc_vals.shape == (6,)
-    assert trunc_vals[0] < 1e-9  # zero mode retained via the fallback
-    np.testing.assert_allclose(trunc_vals, dense_vals[:6], atol=1e-8)
+    # Zero mode retained via the fallback.
+    np.testing.assert_allclose(trunc_vals[0], 0.0, **FLOAT64_ROUNDING)
+    np.testing.assert_allclose(trunc_vals, dense_vals[:6], atol=EIGSH_REFERENCE_ATOL)
 
 
 def test_fallback_eigsh_is_reproducible(monkeypatch):
@@ -557,7 +615,7 @@ def test_diffuse_conserves_mass():
     smoothed = diffuse(eigvals, eigvecs, sigma=1.5, fields=fields)
 
     assert smoothed.shape == fields.shape
-    np.testing.assert_allclose(smoothed.sum(0), fields.sum(0), atol=1e-10)
+    np.testing.assert_allclose(smoothed.sum(0), fields.sum(0), **FLOAT64_ROUNDING)
     assert np.all(smoothed >= 0.0)  # clipped
 
 
@@ -576,7 +634,9 @@ def test_diffuse_truncated_point_source_conserves_mass():
     smoothed = diffuse(eigvals, eigvecs, sigma=3.0, fields=source)
 
     assert np.all(smoothed >= 0.0)
-    np.testing.assert_allclose(smoothed.sum(), 1.0, atol=1e-10)  # mass preserved
+    np.testing.assert_allclose(
+        smoothed.sum(), 1.0, **FLOAT64_ROUNDING
+    )  # mass preserved
 
 
 def test_diffuse_bandwidth_independent_of_bin_size_2d():
@@ -602,7 +662,7 @@ def test_diffuse_bandwidth_independent_of_bin_size_2d():
         smoothed = scipy.sparse.linalg.expm_multiply(-t * L, source)
 
         stds = _weighted_std_per_axis(smoothed, (n, n), spacing)
-        np.testing.assert_allclose(stds, sigma, rtol=0.05)
+        np.testing.assert_allclose(stds, sigma, rtol=BANDWIDTH_RTOL)
 
 
 def test_diffuse_matches_analytic_gaussian_1d():
@@ -627,7 +687,7 @@ def test_diffuse_matches_analytic_gaussian_1d():
         np.abs(smoothed[within_2sigma] - analytic[within_2sigma])
         / analytic[within_2sigma]
     )
-    assert rel_err.max() < 0.02
+    assert rel_err.max() < ANALYTIC_GAUSSIAN_RTOL
 
 
 def test_diffuse_matches_analytic_gaussian_2d():
@@ -656,7 +716,7 @@ def test_diffuse_matches_analytic_gaussian_2d():
         np.abs(smoothed[within_2sigma] - analytic[within_2sigma])
         / analytic[within_2sigma]
     )
-    assert rel_err.max() < 0.02
+    assert rel_err.max() < ANALYTIC_GAUSSIAN_RTOL
 
 
 def test_to_density_divides_mass_fractions_by_bin_volume():
@@ -678,14 +738,16 @@ def test_to_density_divides_mass_fractions_by_bin_volume():
 
     # Column 0: masses [2, 4, 6] / 12 = [1/6, 1/3, 1/2], divided by the volumes.
     # Column 2: masses [1, 3, 1] / 5 = [0.2, 0.6, 0.2], divided by the volumes.
-    np.testing.assert_allclose(density[:, 0], [1 / 3, 1 / 6, 1 / 2], rtol=1e-14)
-    np.testing.assert_allclose(density[:, 2], [0.4, 0.3, 0.2], rtol=1e-14)
+    np.testing.assert_allclose(density[:, 0], [1 / 3, 1 / 6, 1 / 2], **EXACT)
+    np.testing.assert_allclose(density[:, 2], [0.4, 0.3, 0.2], **EXACT)
     # Zero-mass columns map to zeros; the others integrate to one.
     np.testing.assert_array_equal(density[:, 1], 0.0)
-    np.testing.assert_allclose(bin_sizes @ density, [1.0, 0.0, 1.0], atol=1e-12)
+    np.testing.assert_allclose(bin_sizes @ density, [1.0, 0.0, 1.0], **FLOAT64_ROUNDING)
     # Uniform unit bins reduce to divide-by-sum.
     uniform = to_density(smoothed[:, [0]], np.ones(3))
-    np.testing.assert_allclose(uniform.ravel(), smoothed[:, 0] / smoothed[:, 0].sum())
+    np.testing.assert_allclose(
+        uniform.ravel(), smoothed[:, 0] / smoothed[:, 0].sum(), **FLOAT64_ROUNDING
+    )
 
 
 def test_to_density_equal_volumes_match_volume_weighted_normalization():
@@ -706,11 +768,9 @@ def test_to_density_equal_volumes_match_volume_weighted_normalization():
     volume_weighted = smoothed / (bin_sizes @ smoothed)
 
     unit_roundoff = np.finfo(np.float64).eps / 2
+    normalization_bound = {"rtol": (3 * n_bins + 1) * unit_roundoff, "atol": 0.0}
     np.testing.assert_allclose(
-        to_density(smoothed, bin_sizes),
-        volume_weighted,
-        rtol=(3 * n_bins + 1) * unit_roundoff,
-        atol=0.0,
+        to_density(smoothed, bin_sizes), volume_weighted, **normalization_bound
     )
 
 
@@ -747,8 +807,8 @@ def test_to_density_nonuniform_matches_oracle():
     )
     oracle_density = oracle / oracle.sum() / widths
 
-    np.testing.assert_allclose(density.ravel(), oracle_density, atol=1e-8)
-    np.testing.assert_allclose(widths @ density.ravel(), 1.0, atol=1e-12)
+    np.testing.assert_allclose(density.ravel(), oracle_density, atol=ORACLE_ATOL)
+    np.testing.assert_allclose(widths @ density.ravel(), 1.0, **FLOAT64_ROUNDING)
 
 
 # ==============================================================================
@@ -818,7 +878,7 @@ def test_environment_graph_nd_node_order_face_only_and_bin_sizes():
 
     # Uniform 5x5 bins.
     assert bin_sizes.shape == (100,)
-    np.testing.assert_allclose(bin_sizes, 25.0)
+    np.testing.assert_allclose(bin_sizes, 25.0, **FLOAT64_ROUNDING)
 
 
 def test_environment_graph_nd_roundtrip():
@@ -829,7 +889,7 @@ def test_environment_graph_nd_roundtrip():
     k_local = int(np.where(interior == (6 * 12 + 6))[0][0])
     _, _, _, smoothed = diffuse_point_source(env, k_local, sigma=6.0)
     assert int(np.argmax(smoothed)) == k_local
-    np.testing.assert_allclose(smoothed.sum(), 1.0, atol=1e-10)
+    np.testing.assert_allclose(smoothed.sum(), 1.0, **FLOAT64_ROUNDING)
 
 
 def test_environment_graph_linearized_roundtrip_and_bin_sizes():
@@ -844,7 +904,7 @@ def test_environment_graph_linearized_roundtrip_and_bin_sizes():
     # -> 5 bins of width 1.0; edge 1 (length 5.5) -> 6 bins of width 5.5/6; the
     # wide 0.25 gap bin between them is excluded.
     hand_computed = np.concatenate([np.full(5, 1.0), np.full(6, 5.5 / 6.0)])
-    np.testing.assert_allclose(bin_sizes, hand_computed, atol=1e-9)
+    np.testing.assert_allclose(bin_sizes, hand_computed, **FLOAT64_ROUNDING)
     assert 0.25 not in np.round(bin_sizes, 2)  # the gap bin is excluded
 
     for k in (2, 8):
@@ -894,7 +954,7 @@ def test_environment_graph_three_arm_junction_links_all_arms():
     source = np.zeros((graph.number_of_nodes(), 1))
     source[0] = 1.0
     smoothed = diffuse(eigvals, eigvecs, sigma=2.0, fields=source).ravel()
-    np.testing.assert_allclose(smoothed.sum(), 1.0, atol=1e-10)
+    np.testing.assert_allclose(smoothed.sum(), 1.0, **FLOAT64_ROUNDING)
 
 
 def test_environment_graph_disconnected_components_mass_conserved():
@@ -918,8 +978,9 @@ def test_environment_graph_disconnected_components_mass_conserved():
 
     mask0 = np.zeros(graph.number_of_nodes(), dtype=bool)
     mask0[comp0] = True
-    np.testing.assert_allclose(smoothed[mask0].sum(), 1.0, atol=1e-9)
-    assert smoothed[~mask0].sum() < 1e-9  # no leak into the other component
+    np.testing.assert_allclose(smoothed[mask0].sum(), 1.0, **FLOAT64_ROUNDING)
+    # No leak into the other component.
+    np.testing.assert_allclose(smoothed[~mask0].sum(), 0.0, **FLOAT64_ROUNDING)
 
 
 def test_environment_graph_no_leak_across_disconnected_arms():
@@ -939,7 +1000,7 @@ def test_environment_graph_no_leak_across_disconnected_arms():
     peak = smoothed.max()
     mask0 = np.zeros(graph.number_of_nodes(), dtype=bool)
     mask0[arm0] = True
-    assert smoothed[~mask0].max() < 0.02 * peak
+    assert smoothed[~mask0].max() < LEAK_FRACTION * peak
 
 
 # ==============================================================================
@@ -967,8 +1028,8 @@ def test_cached_eigenbasis_reuse_and_rank_keying():
     # A cached full-rank basis serves a smaller-rank request by slicing, and the
     # slice is stored under its own rank key.
     trunc_vals, trunc_vecs = cached_eigenbasis(env, rank=5)
-    np.testing.assert_allclose(trunc_vals, full1[0][:5])
-    np.testing.assert_allclose(trunc_vecs, full1[1][:, :5])
+    np.testing.assert_allclose(trunc_vals, full1[0][:5], **EXACT)
+    np.testing.assert_allclose(trunc_vecs, full1[1][:, :5], **EXACT)
     assert 5 in env.get_cached(_EIGENBASIS_KEY)
 
 
@@ -996,7 +1057,8 @@ def test_cached_eigenbasis_slice_is_leak_free_on_disconnected_env():
 
     mask0 = np.zeros(graph.number_of_nodes(), dtype=bool)
     mask0[comp0] = True
-    assert smoothed[~mask0].sum() < 1e-9  # no leak into the other component
+    # No leak into the other component.
+    np.testing.assert_allclose(smoothed[~mask0].sum(), 0.0, **FLOAT64_ROUNDING)
 
 
 def test_cached_objects_are_read_only():
@@ -1031,7 +1093,7 @@ def test_cached_eigenbasis_immune_to_graph_edge_attribute_mutation():
     graph.edges[an_edge]["conductance"] = 999.0  # freeze does NOT block this
 
     got, _ = cached_eigenbasis(env, rank=8)  # built from the pristine snapshot
-    np.testing.assert_allclose(got, reference, atol=1e-8)
+    np.testing.assert_allclose(got, reference, **FLOAT64_ROUNDING)
 
 
 def test_eig_cache_invalidated_on_refit():
@@ -1193,7 +1255,7 @@ def test_junction_passes_the_metric_graph_share_to_the_other_arms(n_arms, distan
     leak, exact = other_arm_mass(
         make_star_env(n_arms, bin_size=2.0), np.sqrt(12.5), distance
     )
-    np.testing.assert_allclose(leak / exact, 1.0, atol=0.03)
+    np.testing.assert_allclose(leak / exact, 1.0, atol=JUNCTION_SHARE_ATOL)
 
 
 @pytest.mark.parametrize("bin_size", [2.0, 1.0, 0.5, 0.25])
@@ -1204,7 +1266,7 @@ def test_junction_share_holds_at_every_bin_size(bin_size):
     leak, exact = other_arm_mass(
         make_star_env(3, bin_size=bin_size), np.sqrt(12.5), 7.0
     )
-    np.testing.assert_allclose(leak / exact, 1.0, atol=0.02)
+    np.testing.assert_allclose(leak / exact, 1.0, atol=METRIC_GRAPH_SHARE_ATOL)
 
 
 @pytest.mark.parametrize("distance", [1.0, 7.0])
@@ -1213,7 +1275,7 @@ def test_degree_two_vertex_is_a_straight_path(distance):
     leak, exact = other_arm_mass(
         make_star_env(2, bin_size=2.0), np.sqrt(12.5), distance
     )
-    np.testing.assert_allclose(leak / exact, 1.0, atol=0.02)
+    np.testing.assert_allclose(leak / exact, 1.0, atol=METRIC_GRAPH_SHARE_ATOL)
 
 
 def _finite_difference_laplacian(graph: nx.Graph) -> np.ndarray:
@@ -1265,14 +1327,14 @@ def make_uniform_track_path_env() -> Environment:
 )
 def test_uniform_grids_keep_the_finite_difference_operator(make_env):
     """On equal bins the operator is the ``1 / h**2`` finite-difference
-    Laplacian, and its heat kernel matches that Laplacian's to 1e-12."""
+    Laplacian, and its heat kernel matches that Laplacian's to rounding."""
     env = make_env()
     graph, _, bin_sizes = environment_graph(env)
-    assert np.ptp(bin_sizes) <= 1e-12 * bin_sizes.max()
+    assert_finite_allclose(bin_sizes, bin_sizes.max(), FLOAT64_ROUNDING)
     laplacian = build_laplacian(graph).toarray()
     expected = _laplacian_from_bin_centers(env)
 
-    np.testing.assert_allclose(laplacian, expected, rtol=1e-12, atol=0.0)
+    np.testing.assert_allclose(laplacian, expected, **FLOAT64_RELATIVE)
     sigma = np.sqrt(12.5)
     t = sigma**2 / 2.0
     root = np.sqrt(bin_sizes)
@@ -1280,9 +1342,10 @@ def test_uniform_grids_keep_the_finite_difference_operator(make_env):
     expected_kernel = scipy.linalg.expm(-t * expected)
     # Both kernels come from expm, so only the operators differ. Entries far in
     # the tail (~1e-23) carry the rounding of the large ones, which depends on
-    # the platform's BLAS, so the absolute tolerance is relative to the peak.
+    # the platform's BLAS, so the kernels are compared on the scale of the peak.
+    peak = expected_kernel.max()
     np.testing.assert_allclose(
-        kernel, expected_kernel, rtol=1e-12, atol=1e-12 * expected_kernel.max()
+        kernel / peak, expected_kernel / peak, **PEAK_SCALED_KERNEL_TOLERANCE
     )
 
 
@@ -1295,7 +1358,7 @@ def test_kernel_conserves_mass_on_a_track_with_unequal_bin_widths():
 
     kernel = dense_mass_kernel(env, np.sqrt(12.5))
 
-    np.testing.assert_allclose(kernel.sum(axis=0), 1.0, rtol=0.0, atol=1e-10)
+    np.testing.assert_allclose(kernel.sum(axis=0), 1.0, **FLOAT64_ROUNDING)
 
 
 def test_long_diffusion_spreads_mass_to_uniform_density():
@@ -1308,7 +1371,9 @@ def test_long_diffusion_spreads_mass_to_uniform_density():
     narrow = bin_sizes < 1.5
 
     np.testing.assert_allclose(
-        density[narrow].mean() / density[~narrow].mean(), 1.0, atol=0.01
+        density[narrow].mean() / density[~narrow].mean(),
+        1.0,
+        atol=UNIFORM_DENSITY_ATOL,
     )
 
 
@@ -1323,7 +1388,7 @@ def test_diffuse_with_bin_sizes_applies_the_mass_kernel():
     smoothed = diffuse(eigvals, eigvecs, 3.0, fields, bin_sizes=bin_sizes)
 
     np.testing.assert_allclose(
-        smoothed, dense_mass_kernel(env, 3.0) @ fields, rtol=1e-9, atol=1e-12
+        smoothed, dense_mass_kernel(env, 3.0) @ fields, **FLOAT64_ROUNDING
     )
 
 
@@ -1341,11 +1406,11 @@ def test_zero_length_track_edges_build_a_finite_connected_operator():
 
     assert np.all(np.isfinite(laplacian))
     assert nx.is_connected(graph)
-    assert eigvals[0] > -1e-12
-    assert eigvals[1] > 1e-6  # one null mode: connected
+    assert eigvals[0] > -FLOAT64_ROUNDING["atol"]
+    assert eigvals[1] > SPECTRAL_GAP_MIN  # one null mode: connected
     null = eigvecs[:, 0] * np.sign(eigvecs[0, 0])
     np.testing.assert_allclose(
-        null, np.sqrt(bin_sizes / bin_sizes.sum()), rtol=0.0, atol=1e-10
+        null, np.sqrt(bin_sizes / bin_sizes.sum()), **NULL_MODE_TOLERANCE
     )
 
 
@@ -1368,7 +1433,9 @@ def test_operator_cache_entries_of_earlier_versions_are_not_used():
 
     fresh = make_star_env(3, bin_size=2.0)
     np.testing.assert_allclose(
-        cached_eigenbasis(env, rank=None)[0], cached_eigenbasis(fresh, rank=None)[0]
+        cached_eigenbasis(env, rank=None)[0],
+        cached_eigenbasis(fresh, rank=None)[0],
+        **FLOAT64_RELATIVE,
     )
     assert cached_heat_kernel_eigenbasis(env, sigma)[0].size > 3
     assert not np.allclose(cached_eigenbasis(env, rank=None)[0], stale_basis[0])
@@ -1416,7 +1483,7 @@ def test_center_conductances_equal_the_dense_kron_reduction():
 
     assert set(coupled) == set(expected)
     for pair, conductance in expected.items():
-        np.testing.assert_allclose(coupled[pair][0], conductance, rtol=1e-12)
+        np.testing.assert_allclose(coupled[pair][0], conductance, **FLOAT64_RELATIVE)
     # Path lengths through the eliminated nodes.
     assert coupled[("c0", "c2")][1] == 1.0 + 3.0 + 1.5
     assert coupled[("c3", "c4")][1] == 0.7 + 0.8

@@ -5,6 +5,7 @@ import pandas as pd
 import xarray as xr
 
 from non_local_detector.analysis import align_tracking_to_results
+from tests.conftest import FLOAT64_ROUNDING
 
 
 def _result_grid(start=0.0, stop=1.0, n_bins=500):
@@ -37,10 +38,12 @@ def test_camera_tracking_alignment_interpolates_linear_motion_at_bin_centers():
     assert valid.all()
     np.testing.assert_array_equal(aligned.index, results.time)
     # x is linear in time, so linear interpolation is exact up to rounding.
-    np.testing.assert_allclose(aligned["x"], 100 * results.time.values, atol=1e-10)
+    np.testing.assert_allclose(
+        aligned["x"], 100 * results.time.values, **FLOAT64_ROUNDING
+    )
     np.testing.assert_array_equal(aligned["y"], 0.0)
     np.testing.assert_array_equal(aligned["segment"], 0)
-    np.testing.assert_allclose(aligned["angle"], 0.0, atol=1e-12)
+    np.testing.assert_allclose(aligned["angle"], 0.0, **FLOAT64_ROUNDING)
 
 
 def test_alignment_preserves_gaps_missingness_and_endpoint_support():
@@ -60,7 +63,7 @@ def test_alignment_preserves_gaps_missingness_and_endpoint_support():
     np.testing.assert_array_equal(valid, expected)
     assert aligned.loc[~valid, "x"].isna().all()
     np.testing.assert_allclose(
-        aligned.loc[valid, "x"], [0.75, 3.25, 3.75, 100.25, 100.75]
+        aligned.loc[valid, "x"], [0.75, 3.25, 3.75, 100.25, 100.75], **FLOAT64_ROUNDING
     )
 
 
@@ -85,7 +88,9 @@ def test_categorical_ownership_and_shortest_arc_stay_within_segments():
     np.testing.assert_array_equal(valid, [True, True, False, False, True, True])
     assert aligned.loc[valid, "label"].tolist() == ["a", "a", "c", "c"]
     assert (np.abs(aligned.loc[valid, "angle"].to_numpy()[:2]) > 3.1).all()
-    np.testing.assert_allclose(aligned.loc[valid, "x"], [0.25, 0.75, 100.25, 100.75])
+    np.testing.assert_allclose(
+        aligned.loc[valid, "x"], [0.25, 0.75, 100.25, 100.75], **FLOAT64_ROUNDING
+    )
 
 
 def test_adjacent_tracking_intervals_do_not_interpolate_across_segment_boundaries():

@@ -25,14 +25,15 @@ from non_local_detector.likelihoods.sorted_spikes_kde import (
     fit_sorted_spikes_kde_encoding_model,
     predict_sorted_spikes_kde_log_likelihood,
 )
+from tests.conftest import FLOAT32_ROUNDING
 
 POSITION_TIME = np.linspace(0.0, 10.0, 201)
 POSITION = POSITION_TIME[:, None]
 POSITION_STD = 1.0
-# Float32 evaluation against the float64 reference: measured at most 2.3e-6
-# (sorted) and 1.4e-5 (clusterless) absolute on log likelihoods of order 1-50.
-# Moving one encoding position by one bin shifts the profiles by O(1).
-REFERENCE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-4}
+# Clusterless float32 evaluation against the float64 reference: measured
+# 1.4e-5 absolute on log likelihoods of order 1-25, past the float32 rounding
+# bound. Moving one encoding position by one bin shifts the profiles by O(1).
+CLUSTERLESS_REFERENCE_TOLERANCE = {"rtol": 1e-5, "atol": 1e-4}
 
 
 def _line(n_bins: int) -> Environment:
@@ -103,7 +104,7 @@ def test_sorted_kde_nonlocal_profile_matches_gaussian_reference():
     np.testing.assert_allclose(
         log_likelihood,
         np.broadcast_to(expected, log_likelihood.shape),
-        **REFERENCE_TOLERANCE,
+        **FLOAT32_ROUNDING,
     )
     np.testing.assert_array_equal(log_likelihood.argmax(axis=1), expected.argmax())
 
@@ -164,5 +165,7 @@ def test_clusterless_kde_nonlocal_profile_matches_gaussian_reference():
     )
 
     assert log_likelihood.shape == (1, expected.size)
-    np.testing.assert_allclose(log_likelihood[0], expected, **REFERENCE_TOLERANCE)
+    np.testing.assert_allclose(
+        log_likelihood[0], expected, **CLUSTERLESS_REFERENCE_TOLERANCE
+    )
     assert log_likelihood[0].argmax() == expected.argmax()

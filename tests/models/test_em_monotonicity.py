@@ -31,8 +31,16 @@ from non_local_detector._transition_estimation import _transition_log_prior
 from non_local_detector.core import EM_MONOTONICITY_SLACK, check_converged
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import FLOAT64_ROUNDING, em_stops_at_max_iter
 from tests.models._helpers import CLUSTERLESS_SIM_RATE, SORTED_SIM_RATE
+
+# Effect sizes: the transition M-step moves the matrix, and the encoding
+# refit the place fields, by more than these from their starts.
+MIN_TRANSITION_CHANGE = 1e-3
+MIN_FIELD_CHANGE = 1e-3
+# Discrete-only EM's marginal log likelihood (about -380 nats) may fall by at
+# most this between iterations, in nats.
+LOG_LIKELIHOOD_DECREASE_ATOL = 1e-6
 
 
 @pytest.fixture
@@ -109,7 +117,7 @@ def _assert_monotonic(lls, label=""):
     """Assert that log-likelihoods are non-decreasing (with float tolerance)."""
     assert len(lls) >= 2, f"{label}: Expected at least 2 EM iterations, got {len(lls)}"
     for i in range(1, len(lls)):
-        assert lls[i] >= lls[i - 1] - 1e-6, (
+        assert lls[i] >= lls[i - 1] - LOG_LIKELIHOOD_DECREASE_ATOL, (
             f"{label}: EM log-likelihood decreased at iteration {i}: "
             f"{lls[i]:.6f} < {lls[i - 1]:.6f} "
             f"(diff={lls[i] - lls[i - 1]:.2e})"
@@ -189,7 +197,7 @@ class TestEMMonotonicity:
         # The transition M-step ran: the fitted matrix moved off its start.
         assert (
             np.max(np.abs(detector.discrete_state_transitions_ - initial_transitions))
-            > 1e-3
+            > MIN_TRANSITION_CHANGE
         )
 
 
@@ -300,7 +308,7 @@ class TestEncodingUpdateGuards:
         assert refit_fields.shape == initial_fields.shape
         # Measured max |difference| is 0.049 Hz (peak rate 16.6 Hz); an EM that
         # skipped the refit leaves the fields identical (difference 0).
-        assert np.abs(refit_fields - initial_fields).max() > 1e-3
+        assert np.abs(refit_fields - initial_fields).max() > MIN_FIELD_CHANGE
 
 
 class TestEMAttributeInitialization:
@@ -643,7 +651,7 @@ class TestEMMonitorsMapObjective:
             results.attrs["em_objectives"][-1]
             - results.attrs["marginal_log_likelihoods"][-1],
             log_prior,
-            rtol=1e-9,
+            **FLOAT64_ROUNDING,
         )
 
     @pytest.mark.parametrize("prior_weight", [0.0, 0.5])

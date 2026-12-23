@@ -35,7 +35,20 @@ from non_local_detector.transition_operators import (
     UnsupportedTransitionError,
     build_transition_operator,
 )
-from tests.conftest import precision_mode, set_place_grid
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    assert_finite_allclose,
+    assert_within,
+    precision_mode,
+    set_place_grid,
+    tolerance,
+)
+
+# Rows of a float64 joint transition matrix sum to 1 within 5e-13 (0.50 of
+# FLOAT64_ROUNDING on every platform measured).
+JOINT_ROW_SUM_TOLERANCE = {"rtol": 1e-7, "atol": 1e-14}
 
 
 def environment(shape=(5, 7), name="", holes=True):
@@ -74,7 +87,7 @@ def test_auto_manifold_fallback_preserves_deferred_topology(direction):
         [[descriptor]], [lazy], (count,), allow_dense_fallback=True
     )
     np.testing.assert_allclose(
-        np.asarray(LazyDenseTransition(operator)), reference, rtol=1e-12, atol=1e-14
+        np.asarray(LazyDenseTransition(operator)), reference, **FLOAT64_ROUNDING
     )
     # The descriptor keeps only its configuration, not the dense view.
     assert vars(descriptor) == vars(
@@ -111,7 +124,7 @@ def test_dense_manifold_random_walk_uses_deferred_graph_distances(direction):
     )
     euclidean = RandomWalk(direction=None).make_state_transition([environments[0]])
     assert isinstance(environments[1].distance_between_nodes_, LazyGraphDistances)
-    np.testing.assert_allclose(lazy, eager, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(lazy, eager, **FLOAT64_ROUNDING)
     assert not np.allclose(lazy, euclidean)
 
 
@@ -224,8 +237,7 @@ def test_gaussian_forward_large_finite_input_with_disjoint_axis_mask():
     values = jnp.asarray([0.0, 1e38, 0.0, 0.0], dtype=jnp.float32)
     expected = values @ jnp.asarray(dense, dtype=values.dtype)
     actual = operator.forward(values)
-    assert np.all(np.isfinite(actual))
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=0)
+    assert_finite_allclose(actual, expected, FLOAT32_RELATIVE)
 
 
 def test_gaussian_backward_tiny_finite_input_with_disjoint_axis_mask():
@@ -238,7 +250,7 @@ def test_gaussian_backward_tiny_finite_input_with_disjoint_axis_mask():
     operator = build_transition_operator([[transition]], [env], (4,))
     values = jnp.full(4, 1e-35, dtype=jnp.float32)
     expected = jnp.asarray(dense, dtype=values.dtype) @ values
-    np.testing.assert_allclose(operator.backward(values), expected, rtol=1e-6, atol=0)
+    np.testing.assert_allclose(operator.backward(values), expected, **FLOAT32_RELATIVE)
 
 
 def test_scaled_subnormal_valid_terms_reject_before_their_row_sum_underflows():
@@ -390,20 +402,6 @@ def test_cross_environment_discrete_with_multibin_local_is_rejected():
         build_transition_operator(transitions, [env1, env2], (5, 5), observations, 2.0)
 
 
-def assert_within(actual, desired, rtol, atol):
-    """``|actual - desired| <= atol + rtol * |desired|`` entrywise; ``atol`` may be an array."""
-    actual = np.asarray(actual, dtype=np.float64)
-    desired = np.asarray(desired, dtype=np.float64)
-    error = np.abs(actual - desired)
-    bound = atol + rtol * np.abs(desired)
-    worst = int(np.argmax(error - bound))
-    assert np.all(error <= bound), (
-        f"{int((error > bound).sum())} of {error.size} entries exceed the tolerance; "
-        f"worst at {worst}: |{actual.flat[worst]} - {desired.flat[worst]}| = "
-        f"{error.flat[worst]:.3g} > {np.broadcast_to(bound, error.shape).flat[worst]:.3g}"
-    )
-
-
 def assert_products(operator, dense, dtype):
     rng = np.random.default_rng(20261006)
     left = rng.uniform(0.01, 1.0, dense.shape[0]).astype(dtype)
@@ -416,15 +414,15 @@ def assert_products(operator, dense, dtype):
         eps = np.finfo(np.float32).eps
         magnitude = np.abs(np.asarray(dense, dtype=np.float64))
         forward_tolerance = {
-            "rtol": 1e-6,
+            **FLOAT32_RELATIVE,
             "atol": 2 * eps * (np.abs(left.astype(np.float64)) @ magnitude),
         }
         backward_tolerance = {
-            "rtol": 1e-6,
+            **FLOAT32_RELATIVE,
             "atol": 2 * eps * (magnitude @ np.abs(right.astype(np.float64))),
         }
     else:
-        forward_tolerance = backward_tolerance = {"rtol": 1e-12, "atol": 1e-14}
+        forward_tolerance = backward_tolerance = FLOAT64_ROUNDING
     dense = jnp.asarray(dense, dtype=dtype)
     left, right = jnp.asarray(left), jnp.asarray(right)
     assert_within(jax.jit(operator.forward)(left), left @ dense, **forward_tolerance)
@@ -468,7 +466,7 @@ def test_separable_gaussian_products_with_holes_nonzero_mean_and_diagonal_covari
         assert_products(operator, dense, dtype)
         assert_products(operator.fused(), dense, dtype)
         np.testing.assert_allclose(
-            np.asarray(LazyDenseTransition(operator)), dense, rtol=1e-12, atol=1e-14
+            np.asarray(LazyDenseTransition(operator)), dense, **FLOAT64_ROUNDING
         )
 
 
@@ -525,7 +523,7 @@ def test_default_four_state_and_multibin_local_match_original_masks_and_rectangu
                 dtype,
             )
         np.testing.assert_allclose(
-            joint[np.ix_(mask, mask)].sum(axis=1), 1.0, atol=1e-14
+            joint[np.ix_(mask, mask)].sum(axis=1), 1.0, **JOINT_ROW_SUM_TOLERANCE
         )
 
 
@@ -559,11 +557,7 @@ def test_pair_products_aggregate_each_state_pair(local_std, dtype, fused):
             ]
         )
         rng = np.random.default_rng(7)
-        tolerance = (
-            {"rtol": 1e-5, "atol": 1e-7}
-            if dtype == np.float32
-            else {"rtol": 1e-12, "atol": 1e-14}
-        )
+        pair_tolerance = tolerance(dtype == np.float64, float32=FLOAT32_RELATIVE)
         for restriction in (None, mask):
             selected = (
                 np.arange(len(state_ind))
@@ -586,14 +580,14 @@ def test_pair_products_aggregate_each_state_pair(local_std, dtype, fused):
             )
             bound = product_operator(base.bind_discrete(weights), fused)
             np.testing.assert_allclose(
-                jax.jit(bound.pair_products)(*args), expected, **tolerance
+                jax.jit(bound.pair_products)(*args), expected, **pair_tolerance
             )
             per_step = product_operator(base, fused)
             actual = jax.jit(per_step.pair_products)(
                 *args, jnp.asarray(weights, dtype=dtype)
             )
             assert actual.dtype == dtype
-            np.testing.assert_allclose(actual, expected, **tolerance)
+            np.testing.assert_allclose(actual, expected, **pair_tolerance)
 
 
 def test_rectangular_multienvironment_uniform_blocks():
@@ -767,7 +761,7 @@ def test_runtime_products_and_discrete_weights_have_correct_gradients(fused):
         actual = jax.grad(objective, argnums=(0, 1, 2))(x, y, weights)
         expected = jax.grad(reference, argnums=(0, 1, 2))(x, y, weights)
         for left, right in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(left, right, rtol=1e-12, atol=1e-13)
+            np.testing.assert_allclose(left, right, **FLOAT64_ROUNDING)
 
 
 def test_float32_gaussian_preserves_float64_normalized_rows_when_raw_pdf_is_tiny():
@@ -862,8 +856,7 @@ def test_large_finite_backward_values_do_not_overflow_before_normalization(kind)
     np.testing.assert_allclose(
         operator.backward(values),
         jnp.asarray(dense, dtype=jnp.float32) @ values,
-        rtol=1e-6,
-        atol=0,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -973,17 +966,13 @@ def test_hmm_filter_smoother_and_evidence_match_dense_reference(
 
         actual = production_scans(operator, initial, likelihood, weights)
         expected = (expected_final, filtered, predicted, smoothed)
-        tolerance = (
-            {"rtol": 1e-6, "atol": 1e-6}
-            if dtype == np.float32
-            else {"rtol": 1e-12, "atol": 1e-13}
-        )
+        scan_tolerance = tolerance(dtype == np.float64)
         for left, right in zip(
             jax.tree_util.tree_leaves(actual),
             jax.tree_util.tree_leaves(expected),
             strict=True,
         ):
-            np.testing.assert_allclose(left, right, equal_nan=True, **tolerance)
+            np.testing.assert_allclose(left, right, equal_nan=True, **scan_tolerance)
 
 
 @pytest.mark.parametrize("fused", [False, True])
@@ -1032,7 +1021,7 @@ def test_hmm_gradients_through_nonuniform_prior_likelihood_and_discrete_paramete
         actual = jax.grad(objective, argnums=(0, 1, 2))(logits, likelihood, weights)
         expected = jax.grad(reference, argnums=(0, 1, 2))(logits, likelihood, weights)
         for left, right in zip(actual, expected, strict=True):
-            np.testing.assert_allclose(left, right, rtol=1e-12, atol=1e-13)
+            np.testing.assert_allclose(left, right, **FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("all_impossible", [False, True])
@@ -1077,8 +1066,7 @@ def test_hmm_boundary_gradients_match_dense_reference(all_impossible, fused):
         actual = jax.grad(objective, argnums=(0, 1, 2))(prior, ll, weights)
         expected = jax.grad(reference, argnums=(0, 1, 2))(prior, ll, weights)
         for left, right in zip(actual, expected, strict=True):
-            assert np.all(np.isfinite(left))
-            np.testing.assert_allclose(left, right, rtol=1e-12, atol=1e-13)
+            assert_finite_allclose(left, right, FLOAT64_ROUNDING)
 
 
 @pytest.mark.parametrize("dense_gaussian_bytes", [None, 0])
@@ -1116,7 +1104,9 @@ def test_fused_gaussian_blocks_within_budget_are_dense(
         np.testing.assert_allclose(
             fused.pair_products(filtered, ratio),
             operator.pair_products(filtered, ratio),
-            rtol=1e-6 if dtype == np.float32 else 1e-12,
+            **tolerance(
+                dtype == np.float64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE
+            ),
         )
 
 
@@ -1145,7 +1135,7 @@ def test_dense_gaussian_blocks_count_against_the_dense_budget(n_dense):
     np.testing.assert_allclose(
         fused.pair_products(filtered, ratio),
         operator.pair_products(filtered, ratio),
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -1168,8 +1158,10 @@ def test_backward_and_pairs_matches_separate_products(max_dense_bytes):
     filtered = jnp.asarray(rng.uniform(0.01, 1, mask.sum()), dtype=np.float32)
     ratio = jnp.asarray(rng.uniform(0.5, 2, mask.sum()), dtype=np.float32)
     backward, pairs = jax.jit(fused.backward_and_pairs)(ratio, filtered)
-    np.testing.assert_allclose(backward, fused.backward(ratio), rtol=1e-6)
-    np.testing.assert_allclose(pairs, fused.pair_products(filtered, ratio), rtol=1e-6)
+    np.testing.assert_allclose(backward, fused.backward(ratio), **FLOAT32_RELATIVE)
+    np.testing.assert_allclose(
+        pairs, fused.pair_products(filtered, ratio), **FLOAT32_RELATIVE
+    )
 
 
 def rank_one_operator():
@@ -1275,22 +1267,20 @@ def test_fused_rank_one_blocks_match_the_dense_matrix(restricted, per_step, dtyp
         expected = pair_reference(
             continuous, state_ind, RANK_ONE_WEIGHTS, filtered, ratio
         )
-        tolerance = (
-            {"rtol": 1e-5, "atol": 1e-7}
-            if dtype == np.float32
-            else {"rtol": 1e-12, "atol": 1e-14}
-        )
+        pair_tolerance = tolerance(dtype == np.float64, float32=FLOAT32_RELATIVE)
         filtered = jnp.asarray(filtered, dtype=dtype)
         ratio = jnp.asarray(ratio, dtype=dtype)
         pairs = jax.jit(fused.pair_products)(filtered, ratio, *extra)
         assert pairs.dtype == dtype
-        np.testing.assert_allclose(pairs, expected, **tolerance)
+        np.testing.assert_allclose(pairs, expected, **pair_tolerance)
         backward, pairs = jax.jit(fused.backward_and_pairs)(ratio, filtered, *extra)
-        np.testing.assert_allclose(pairs, expected, **tolerance)
+        np.testing.assert_allclose(pairs, expected, **pair_tolerance)
         np.testing.assert_allclose(
             backward,
             joint @ np.asarray(ratio, dtype=np.float64),
-            rtol=1e-6 if dtype == np.float32 else 1e-12,
+            **tolerance(
+                dtype == np.float64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE
+            ),
         )
 
         # Any NaN input makes the whole product NaN, as a dense product would
@@ -1709,7 +1699,7 @@ def test_one_bin_blocks_match_dense_across_environments(
         allow_dense_fallback=allow_dense_fallback,
     )
     np.testing.assert_allclose(
-        np.asarray(LazyDenseTransition(operator)), dense, rtol=1e-12, atol=1e-15
+        np.asarray(LazyDenseTransition(operator)), dense, **FLOAT64_RELATIVE
     )
     local_row = dense[np.flatnonzero(state_ind == 0)[0]]
     for state, env in ((1, envs[0]), (2, envs[1])):

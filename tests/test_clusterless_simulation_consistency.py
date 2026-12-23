@@ -19,6 +19,19 @@ from non_local_detector.simulate.clusterless_simulation import (
     make_simulated_run_data,
 )
 
+# Median position of a replayed cell's run spikes against its field center:
+# simulated spikes scatter around the center.
+PLACE_FIELD_POSITION_CM = 5.0
+# The simulated track spans [0, TRACK_HEIGHT].
+TRACK_START_CM = 0.0
+# Fraction of running samples within 2 cm of each field mean: the simulation
+# must visit every field.
+SIMULATION_COVERAGE_FLOOR = 0.01
+# A 100 cm track's last linear distance, allowing half a bin.
+TRACK_END_CM = 100.5
+# The last place field peak must lie near the far end of a 100 cm track.
+LAST_PEAK_MIN_CM = 90.0
+
 
 def _replay_marks(multiunits, tetrode):
     marks = multiunits[:, 0, tetrode]
@@ -61,7 +74,7 @@ def _assert_hover_matches_cell(run, replay, cell_ind) -> None:
     spike_pos = np.interp(
         run.spike_times[tet][spike_ind], run.position_time, run.position[:, 0]
     )
-    assert abs(np.median(spike_pos) - place_means[tet, cell]) < 5.0
+    assert abs(np.median(spike_pos) - place_means[tet, cell]) < PLACE_FIELD_POSITION_CM
 
 
 def test_hover_replay_mark_matches_run_data_cell(default_run) -> None:
@@ -73,7 +86,7 @@ def test_hover_replay_mark_matches_run_data_cell(default_run) -> None:
 def test_default_place_fields_are_on_the_track() -> None:
     """Every default place field mean lies within [0, TRACK_HEIGHT]."""
     means = cs.PLACE_FIELD_MEANS
-    assert means.min() >= 0.0
+    assert means.min() >= TRACK_START_CM
     assert means.max() <= cs.TRACK_HEIGHT
     assert means.size % cs.N_TETRODES == 0
 
@@ -150,7 +163,7 @@ def test_default_place_fields_are_visited_during_running(default_run) -> None:
     position = default_run.position[:, 0]
     for mean in cs.PLACE_FIELD_MEANS:
         occupancy = np.mean(np.abs(position - mean) < 2.0)
-        assert occupancy > 0.01, (mean, occupancy)
+        assert occupancy > SIMULATION_COVERAGE_FLOOR, (mean, occupancy)
 
 
 def test_sorted_spikes_place_fields_follow_track_height() -> None:
@@ -162,6 +175,6 @@ def test_sorted_spikes_place_fields_follow_track_height() -> None:
     out = make_simulated_data(track_height=100.0, n_neurons=5, sampling_frequency=500)
     place_fields, linear_distance = out[7], out[1]
     peak_position = linear_distance[np.argmax(place_fields, axis=0)]
-    assert linear_distance.max() <= 100.5
+    assert linear_distance.max() <= TRACK_END_CM
     assert np.all(np.diff(np.sort(peak_position)) > 0)
-    assert peak_position.max() > 90.0
+    assert peak_position.max() > LAST_PEAK_MIN_CM

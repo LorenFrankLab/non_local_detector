@@ -29,7 +29,8 @@ Each electrode `e` has one normalized reference density `q_e(m)`, `mark_referenc
   the modelled environments.
 - Each feature's scale is `sqrt(training variance + h²)`, the spread of the marks
   after the model's mark kernel, with `h` the mark bandwidth (`waveform_std`, or
-  `sqrt(gmm_reg_covar)`). A constant feature therefore has scale `h`.
+  `sqrt(gmm_reg_covar)` for the GMM and `sqrt(mark_reg_covar)` for the mark GLM and
+  probe mixture). A constant feature therefore has scale `h`.
 - Its tails fall polynomially, so far from the training marks `q` exceeds every
   Gaussian mark kernel and every GMM component, whatever their widths.
 - An electrode without training spikes has no reference.

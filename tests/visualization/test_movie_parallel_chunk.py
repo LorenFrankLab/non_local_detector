@@ -20,6 +20,7 @@ from non_local_detector.visualization.movie import (
     _render_single_env_frame,
     _setup_single_env_figure,
 )
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING
 
 
 def _make_frame_data(n_time: int = 100, sampling_frequency: float = 500.0) -> dict:
@@ -77,9 +78,9 @@ def test_bottom_axis_limits_set_on_worker_first_frame_not_global_frame_zero():
         xlim = axes["ax1"].get_xlim()
         ylim = axes["ax1"].get_ylim()
 
-        np.testing.assert_allclose(xlim, expected_xlim, atol=1e-12)
-        np.testing.assert_allclose(ylim[0], 0.0, atol=1e-12)
-        np.testing.assert_allclose(ylim[1], data["rate"].max(), atol=1e-9)
+        np.testing.assert_allclose(xlim, expected_xlim, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(ylim[0], 0.0, **FLOAT64_ROUNDING)
+        np.testing.assert_allclose(ylim[1], data["rate"].max(), **FLOAT64_ROUNDING)
         assert axes["_ax1_init"] is True
     finally:
         plt.close(fig)
@@ -144,7 +145,7 @@ def test_ax1_limits_set_once_per_worker():
         _render_single_env_frame(fig, axes, 11, data)
 
         # The second render must not have re-initialized (overwritten) the limits.
-        np.testing.assert_allclose(axes["ax1"].get_ylim(), sentinel, atol=1e-9)
+        np.testing.assert_allclose(axes["ax1"].get_ylim(), sentinel, **FLOAT64_ROUNDING)
     finally:
         plt.close(fig)
 
@@ -241,7 +242,9 @@ def test_movie_rate_window_is_centred_on_frame_and_cut_at_recording_edges(
         offsets = np.arange(-250, 251)
         is_inside = (row + offsets >= 0) & (row + offsets < n_rows)
         line = axes["multiunit_line"]
-        np.testing.assert_allclose(line.get_xdata(), offsets[is_inside] / 500.0)
+        np.testing.assert_allclose(
+            line.get_xdata(), offsets[is_inside] / 500.0, **FLOAT64_RELATIVE
+        )
         np.testing.assert_array_equal(line.get_ydata(), row + offsets[is_inside])
         assert axes["ax1"].get_xlim() == (-0.5, 0.5)
         # The y limit is the largest rate in the windows of all frames.
@@ -295,7 +298,7 @@ def test_movie_posterior_has_no_false_peak_at_last_bin():
 
     posterior = _spatial_posterior_for_movie(results, slice(0, 2), interior)
 
-    np.testing.assert_allclose(posterior.values, 0.02)
+    np.testing.assert_allclose(posterior.values, 0.02, **FLOAT64_ROUNDING)
 
 
 def test_movie_map_position_is_nan_without_spatial_mass(monkeypatch):

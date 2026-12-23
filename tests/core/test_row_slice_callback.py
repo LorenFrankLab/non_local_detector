@@ -25,13 +25,12 @@ from non_local_detector.core import (
     chunked_filter_smoother_covariate_dependent,
     row_slice_aware,
 )
-from tests.conftest import precision_mode
+from tests.conftest import FLOAT32_ROUNDING, precision_mode
 
 N_TIME = 12
 N_STATES = 3
 N_CHUNKS = 4
 RATES = np.array([0.5, 4.0, 20.0])
-PARITY_KWARGS = {"rtol": 1e-5, "atol": 1e-6}
 
 
 def count_spikes(spike_times, time_edges, row_slice=None):
@@ -201,8 +200,8 @@ def test_unmarked_callback_is_called_once_on_the_full_time(driver, problem):
     for calls in (single_calls, cached_calls):
         assert len(calls) == 1
         np.testing.assert_array_equal(calls[0], problem["time_edges"])
-    np.testing.assert_allclose(cached[2], single[2], **PARITY_KWARGS)
-    np.testing.assert_allclose(reference[2], single[2], **PARITY_KWARGS)
+    np.testing.assert_allclose(cached[2], single[2], **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(reference[2], single[2], **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
@@ -211,9 +210,9 @@ def test_row_aware_chunked_matches_unchunked(driver, problem):
     chunked = run_driver(driver, problem, row_aware_callback, [], N_CHUNKS)
     unchunked = run_driver(driver, problem, row_aware_callback, [], 1)
 
-    np.testing.assert_allclose(chunked[0], unchunked[0], **PARITY_KWARGS)
-    np.testing.assert_allclose(chunked[1], unchunked[1], **PARITY_KWARGS)
-    np.testing.assert_allclose(chunked[2], unchunked[2], **PARITY_KWARGS)
+    np.testing.assert_allclose(chunked[0], unchunked[0], **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(chunked[1], unchunked[1], **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(chunked[2], unchunked[2], **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
@@ -235,7 +234,7 @@ def test_accumulated_log_likelihoods_cover_every_row(driver, problem):
     )
 
     assert accumulated[5].shape == expected.shape
-    np.testing.assert_allclose(accumulated[5], expected, **PARITY_KWARGS)
+    np.testing.assert_allclose(accumulated[5], expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("driver", DRIVERS, ids=DRIVER_IDS)
@@ -386,5 +385,5 @@ def test_checkpointed_driver_calls_callbacks_as_the_dense_drivers_do(problem):
     dense = run_driver(chunked_filter_smoother, problem, row_aware_callback, [], 1)
     for result in (single, chunked):
         np.testing.assert_allclose(
-            result.marginal_log_likelihood, dense[2], **PARITY_KWARGS
+            result.marginal_log_likelihood, dense[2], **FLOAT32_ROUNDING
         )

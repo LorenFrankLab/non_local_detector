@@ -27,7 +27,7 @@ from non_local_detector.analysis.distance1D import (
     get_trajectory_data,
 )
 from non_local_detector.exceptions import ValidationError
-from tests.conftest import make_state_bins_results
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, make_state_bins_results
 
 
 def _make_positioned_track(n_nodes: int, edge_length: float = 1.0) -> nx.Graph:
@@ -164,7 +164,7 @@ class TestGetTrajectoryData:
 
         x = mental_position_2d[:, 0]
         assert np.all(np.diff(x) > 0)
-        np.testing.assert_allclose(x, [0.5, 1.5, 2.5])
+        np.testing.assert_allclose(x, [0.5, 1.5, 2.5], **FLOAT64_ROUNDING)
 
     def test_raw_posterior_is_reduced_over_its_states(self):
         """A raw ``state_bins`` posterior gives the MAP of position over states."""
@@ -273,7 +273,9 @@ class TestGetTrajectoryData:
             actual_orientation=np.array([0.0]),
         )
 
-        np.testing.assert_allclose(mental_position_2d[0], [1.5, 0.0])
+        np.testing.assert_allclose(
+            mental_position_2d[0], [1.5, 0.0], **FLOAT64_RELATIVE
+        )
         np.testing.assert_array_equal(mental_position_edges[0], [1, 2])
 
     def test_track_graph_without_edge_id_raises(self):
@@ -322,7 +324,7 @@ class TestGetAheadBehindDistance:
 
         assert dist.shape == (1,)
         assert dist[0] > 0
-        np.testing.assert_allclose(dist[0], 0.3, atol=1e-10)
+        np.testing.assert_allclose(dist[0], 0.3, **FLOAT64_ROUNDING)
 
     def test_behind_is_negative_same_edge(self):
         """Mental position behind the head (opposite head direction) is negative."""
@@ -345,7 +347,7 @@ class TestGetAheadBehindDistance:
         )
 
         assert dist[0] < 0
-        np.testing.assert_allclose(dist[0], -0.5, atol=1e-10)
+        np.testing.assert_allclose(dist[0], -0.5, **FLOAT64_ROUNDING)
 
     def test_orientation_flips_sign(self):
         """Reversing head direction flips ahead/behind for a fixed geometry."""
@@ -377,7 +379,7 @@ class TestGetAheadBehindDistance:
         assert facing_backward[0] < 0
         # Magnitude (path length) is unchanged; only the sign flips.
         np.testing.assert_allclose(
-            abs(facing_forward[0]), abs(facing_backward[0]), atol=1e-10
+            abs(facing_forward[0]), abs(facing_backward[0]), **FLOAT64_ROUNDING
         )
 
     def test_different_edges_ahead(self):
@@ -402,7 +404,7 @@ class TestGetAheadBehindDistance:
 
         assert dist[0] > 0
         # Path: 0.5 -> node 1 (0.5) -> node 2 (1.0) -> mental 2.5 (0.5) = 2.0.
-        np.testing.assert_allclose(dist[0], 2.0, atol=1e-10)
+        np.testing.assert_allclose(dist[0], 2.0, **FLOAT64_ROUNDING)
 
     def test_multiple_timesteps(self):
         """Distances are computed independently and isolated per time step."""
@@ -424,8 +426,8 @@ class TestGetAheadBehindDistance:
         )
 
         assert dist.shape == (2,)
-        np.testing.assert_allclose(dist[0], 0.3, atol=1e-10)  # ahead
-        np.testing.assert_allclose(dist[1], -0.3, atol=1e-10)  # behind
+        np.testing.assert_allclose(dist[0], 0.3, **FLOAT64_ROUNDING)  # ahead
+        np.testing.assert_allclose(dist[1], -0.3, **FLOAT64_ROUNDING)  # behind
 
     def test_missing_orientation_gives_nan(self):
         """Without a heading, ahead or behind is undefined: the time step is
@@ -443,7 +445,7 @@ class TestGetAheadBehindDistance:
         )
 
         assert np.isnan(dist[0])
-        np.testing.assert_allclose(dist[1], 0.3, atol=1e-10)
+        np.testing.assert_allclose(dist[1], 0.3, **FLOAT64_ROUNDING)
         assert np.isnan(dist[2])
 
 
@@ -491,4 +493,4 @@ class TestGetMapSpeedShortSeries:
             sampling_frequency=500.0,
         )
 
-        np.testing.assert_allclose(speed, [1500.0, 1500.0])
+        np.testing.assert_allclose(speed, [1500.0, 1500.0], **FLOAT64_ROUNDING)

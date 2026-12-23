@@ -12,6 +12,7 @@ from non_local_detector.continuous_state_transitions import (
 from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods.common import get_position_at_time
+from tests.conftest import EXACT
 
 
 @pytest.fixture
@@ -87,7 +88,7 @@ def test_position_at_time_keeps_prelinearized_track_position(track_environment, 
 
     result = get_position_at_time(time, linear, time, track_environment)
 
-    np.testing.assert_allclose(result, linear, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(result, linear, **EXACT)
 
 
 def test_empirical_movement_prelinearized_matches_raw_track_position(

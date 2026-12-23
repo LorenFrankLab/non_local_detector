@@ -70,6 +70,35 @@ jq -S -s 'reduce .[] as $part ({}; . * $part)' /tmp/shard-durations/*/shard-dura
 
 Every warning is an error in the test suite, unless a test expects it (`pytest.warns`) or marks it incidental with a reason (`pytest.mark.filterwarnings`). Tests should be deterministic (fixed seeds) and use the shared fixtures in `tests/conftest.py`. New tests should say what they verify and fail when the behavior breaks.
 
+### Test tolerances
+
+Every closeness check in the tests is one of four kinds. Use the first that fits.
+
+**(a) Exact invariants.** Where the code promises bit-identical results or an exact value, such as a partition that must reproduce the whole or a rate that must be exactly zero, use `EXACT` or `==`. Never for GPU float32, which differs between processes (GEMM autotuning, the A100's approximate float32 division).
+
+**(b) Ordinary rounding.** Two computations of the same quantity that differ only in floating-point rounding (a reordered reduction, another code path or block size) use a named bound from `tests/conftest.py`. The bound depends on the dtype, not the platform.
+
+| Bound | Value | Use |
+| --- | --- | --- |
+| `EXACT` | `rtol = atol = 0` | (a) above. |
+| `FLOAT64_ROUNDING` | `rtol = 1e-12`, `atol = 1e-14` (about 4500 and 45 float64 eps) | Float64, on CPU and GPU. |
+| `FLOAT32_ROUNDING` | `rtol = atol = 1e-6` (about 8 float32 eps) | Float32, on CPU and GPU. |
+| `FLOAT64_RELATIVE`, `FLOAT32_RELATIVE` | the rounding bound's `rtol`, `atol = 0` | The default for positive probabilities and densities, and for any quantity of small magnitude: the rounding bounds' `atol` checks nothing at or below it and allows a 10% error at ten times it. Not for values that may be exactly zero. |
+
+`tolerance(is_float64)` returns `FLOAT64_ROUNDING` if the compared values are float64 and `FLOAT32_ROUNDING` if they are float32; pass the values' dtype, such as `tolerance(dtype == np.float64)`, or `x64` in a test parametrized over JAX's 64-bit mode. A second argument replaces the float32 bound and `float64=` the float64 one, so `tolerance(is_float64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE)` is relative-only for both. `approx(expected, bound)` is `pytest.approx` with a named bound, `assert_finite_allclose(actual, desired, bound)` also fails on NaN and infinity, and `assert_within(actual, desired, rtol=, atol=)` accepts an `atol` that differs between entries.
+
+**(c) Accumulated rounding.** Rounding that a long sum or recursion accumulates, that cancellation leaves on a small result, or that an ill-conditioned solve amplifies can exceed the bounds above in correct code. Derive the bound from the operation, never from the observed error:
+
+- `scaled(n_terms, dtype, scale, limit=...)` is `n_terms * eps * scale` absolute: `n_terms` operations on values up to `scale`, such as a sum of `n` terms that should cancel to zero, or the off-diagonal entries of `Q.T @ Q`.
+- `conditioned(condition_number, dtype, limit=...)` is `condition_number * eps` relative, or absolute with `scale=`: a solve or inverse (`np.linalg.cond(matrix)`), or `exp(x)` (condition number `|x|`).
+
+Pass the real term count, magnitude and condition number, computed in the test from its inputs where it can be. Both require `limit`, the largest bound the check accepts, justified independently of the values compared (such as the check's bound before it was derived), and fail if the derived bound exceeds it: a count, scale or condition number taken from a wrong result, such as a nearly singular matrix, would otherwise widen the bound until it checks nothing. If a check needs a factor much larger than its operation explains, that is a possible bug: report it, do not raise the factor.
+
+**(d) Scientific or statistical accuracy.** A comparison with a reference implementation or oracle, an approximation, an optimizer's stopping point, a recovery from simulated data, or a position error in cm is a scientific choice, not rounding. Name it as a module constant with a one-line comment giving the reason for the value. Rounding that the test cannot derive, because its term counts and magnitudes are inside the code (a log-sum-exp over samples, an EM fit, an eigensolver), is named the same way, with the measured error and its ratio to the bound it misses.
+
+- GPU float32 uses the same bounds as CPU float32; there is no looser GPU bound. A GPU float32 comparison that passes only near 1e-3 is almost always TF32: on Ampere and later GPUs, JAX runs float32 matmuls in TF32 by default. Fix it by passing `precision=jax.lax.Precision.HIGHEST` to the matmul (see [Dtypes](#dtypes)), not by loosening the bound.
+- Changing a tolerance's value, like changing a convergence criterion or golden data, needs the maintainer's approval (see [Numerical changes](#numerical-changes)). Never assert a float32 difference measured on one machine as a bound: other CPUs and GPUs round differently.
+
 ## Code style
 
 - [ruff](https://docs.astral.sh/ruff/) for linting and formatting, and strict [mypy](https://mypy.readthedocs.io/) on `src/non_local_detector/`. Add type annotations to every function.

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from non_local_detector import NonLocalSortedSpikesDetector
+from tests.conftest import FLOAT64_ROUNDING, approx
 
 mpl.use("Agg")
 import matplotlib.pyplot as plt
@@ -41,13 +42,19 @@ def test_probability_heatmap_content(detector):
     fig, ax = _plot(detector)
     try:
         mesh = ax.collections[0]
-        np.testing.assert_allclose(mesh.get_array().reshape(4, 4), TRANSITIONS)
+        np.testing.assert_allclose(
+            mesh.get_array().reshape(4, 4), TRANSITIONS, **FLOAT64_ROUNDING
+        )
         assert mesh.get_clim() == (0.0, 1.0)
         assert mesh.get_cmap().name == "Oranges"
         assert [t.get_text() for t in ax.get_xticklabels()] == STATE_NAMES
         assert [t.get_text() for t in ax.get_yticklabels()] == STATE_NAMES
-        np.testing.assert_allclose(ax.get_xticks(), np.arange(4) + 0.5)
-        np.testing.assert_allclose(ax.get_yticks(), np.arange(4) + 0.5)
+        np.testing.assert_allclose(
+            ax.get_xticks(), np.arange(4) + 0.5, **FLOAT64_ROUNDING
+        )
+        np.testing.assert_allclose(
+            ax.get_yticks(), np.arange(4) + 0.5, **FLOAT64_ROUNDING
+        )
         # Row 0 is at the top.
         assert ax.get_ylim() == (4.0, 0.0)
         assert [t.get_text() for t in ax.texts] == [
@@ -92,15 +99,20 @@ def test_expected_duration_heatmap_shows_dwell_seconds_on_diagonal(
                 TRANSITIONS, kwargs.get("sampling_frequency", 500.0)
             ),
             expected_diagonal,
+            **FLOAT64_ROUNDING,
         )
         mesh = ax.collections[0]
         cells = np.ma.asarray(mesh.get_array()).reshape(4, 4)
-        np.testing.assert_allclose(np.diag(cells), expected_diagonal)
+        np.testing.assert_allclose(
+            np.diag(cells), expected_diagonal, **FLOAT64_ROUNDING
+        )
         # A cell off the diagonal has no duration: it is left blank.
         off_diagonal = ~np.eye(4, dtype=bool)
         assert np.ma.getmaskarray(cells)[off_diagonal].all()
         assert not np.ma.getmaskarray(cells)[~off_diagonal].any()
-        assert mesh.get_clim() == pytest.approx((0.0, max(expected_diagonal)))
+        assert mesh.get_clim() == approx(
+            (0.0, max(expected_diagonal)), FLOAT64_ROUNDING
+        )
         assert [t.get_text() for t in ax.texts] == [
             f"{v:.3f}" for v in expected_diagonal
         ]
@@ -117,7 +129,9 @@ def test_expected_duration_uses_detector_sampling_frequency(detector):
     fig, ax = _plot(detector, convert_to_seconds=True)
     try:
         cells = np.ma.asarray(ax.collections[0].get_array()).reshape(4, 4)
-        np.testing.assert_allclose(np.diag(cells), [0.04, 0.02, 0.01, 0.01])
+        np.testing.assert_allclose(
+            np.diag(cells), [0.04, 0.02, 0.01, 0.01], **FLOAT64_ROUNDING
+        )
     finally:
         plt.close(fig)
 
@@ -132,12 +146,12 @@ def test_absorbing_state_has_infinite_dwell(detector):
         mesh = ax.collections[0]
         cells = np.ma.getdata(mesh.get_array()).reshape(2, 2)
         assert np.isposinf(cells[0, 0])
-        np.testing.assert_allclose(cells[1, 1], 5 / 500)
+        np.testing.assert_allclose(cells[1, 1], 5 / 500, **FLOAT64_ROUNDING)
         # The finite dwell sets the color scale; the infinite one is drawn at
         # its top.
-        assert mesh.get_clim() == pytest.approx((0.0, 5 / 500))
+        assert mesh.get_clim() == approx((0.0, 5 / 500), FLOAT64_ROUNDING)
         np.testing.assert_allclose(
-            mesh.to_rgba(cells[0, 0]), mesh.cmap(mesh.cmap.N - 1)
+            mesh.to_rgba(cells[0, 0]), mesh.cmap(mesh.cmap.N - 1), **FLOAT64_ROUNDING
         )
         assert [t.get_text() for t in ax.texts] == ["inf", "0.010"]
     finally:

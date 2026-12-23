@@ -11,7 +11,13 @@ from non_local_detector.initial_conditions import (
 )
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import set_place_grid
+from tests.conftest import (
+    EXACT,
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    set_place_grid,
+)
 from tests.models._helpers import SORTED_SIM_RATE
 
 
@@ -25,8 +31,8 @@ def test_uniform_initial_conditions_local_and_no_spike(simple_1d_environment):
     )
     arr = ic.make_initial_conditions(local_obs, envs)
     assert arr.shape == (1,)
-    assert np.isclose(arr.sum(), 1.0)
-    assert np.isclose(arr[0], 1.0)
+    assert np.isclose(arr.sum(), 1.0, **FLOAT32_ROUNDING)
+    assert np.isclose(arr[0], 1.0, **FLOAT32_ROUNDING)
 
     # No-spike => single-bin initial conditions
     ns_obs = ObservationModel(
@@ -34,7 +40,7 @@ def test_uniform_initial_conditions_local_and_no_spike(simple_1d_environment):
     )
     arr2 = ic.make_initial_conditions(ns_obs, envs)
     assert arr2.shape == (1,)
-    assert np.isclose(arr2[0], 1.0)
+    assert np.isclose(arr2[0], 1.0, **FLOAT32_ROUNDING)
 
 
 def test_uniform_initial_conditions_nonlocal_with_mask(simple_1d_environment):
@@ -48,11 +54,13 @@ def test_uniform_initial_conditions_nonlocal_with_mask(simple_1d_environment):
     obs = ObservationModel(environment_name=env.environment_name, is_local=False)
     arr = ic.make_initial_conditions(obs, envs)
     assert arr.shape == (env.place_bin_centers_.shape[0],)
-    assert np.isclose(arr.sum(), 1.0)
+    assert np.isclose(arr.sum(), 1.0, **FLOAT32_ROUNDING)
     # Zero probability on masked bins
     assert np.all(arr[-2:] == 0.0)
     # Uniform across unmasked bins
-    assert np.allclose(arr[:-2], 1.0 / (env.place_bin_centers_.shape[0] - 2))
+    assert np.allclose(
+        arr[:-2], 1.0 / (env.place_bin_centers_.shape[0] - 2), **FLOAT32_ROUNDING
+    )
 
 
 def test_uniform_initial_conditions_unfitted_environment_raises(simple_1d_environment):
@@ -138,7 +146,10 @@ class TestContinuousICUpdate:
             is_state = detector.state_ind_ == state
             uniform = is_interior[is_state] / is_interior[is_state].sum()
             np.testing.assert_allclose(
-                continuous_ic[is_state], uniform, rtol=1e-6, err_msg=f"state {state}"
+                continuous_ic[is_state],
+                uniform,
+                **FLOAT32_RELATIVE,
+                err_msg=f"state {state}",
             )
         is_unreachable = np.isin(detector.state_ind_, [1, 3])
         np.testing.assert_array_equal(detector.initial_conditions_[is_unreachable], 0.0)
@@ -154,14 +165,14 @@ class TestContinuousICUpdate:
             np.testing.assert_allclose(
                 detector.continuous_initial_conditions_[is_state],
                 detector.initial_conditions_[is_state] / discrete_ic,
-                rtol=1e-12,
+                **EXACT,
             )
             # Each reachable state's continuous IC is a distribution over its
             # own bins.
             np.testing.assert_allclose(
                 detector.continuous_initial_conditions_[is_state].sum(),
                 1.0,
-                rtol=1e-5,
+                **FLOAT32_ROUNDING,
             )
 
     def test_tiny_probability_states_keep_a_distribution(self):
@@ -176,7 +187,7 @@ class TestContinuousICUpdate:
             np.testing.assert_allclose(
                 detector.continuous_initial_conditions_[is_state].sum(),
                 1.0,
-                rtol=1e-5,
+                **FLOAT32_ROUNDING,
                 err_msg=f"state {state}",
             )
 
@@ -256,7 +267,9 @@ def test_fit_accepts_any_initial_mass_for_a_zero_weight_state(short_recording):
         ],
     )
     detector.fit(time, position, spike_times)
-    np.testing.assert_allclose(detector.initial_conditions_.sum(), 1.0, rtol=1e-6)
+    np.testing.assert_allclose(
+        detector.initial_conditions_.sum(), 1.0, **FLOAT64_RELATIVE
+    )
 
 
 def test_fit_checks_entries_of_a_zero_weight_state(short_recording):

@@ -16,7 +16,7 @@ from non_local_detector.models.cont_frag_model import (
 from non_local_detector.models.multienvironment_model import (
     MultiEnvironmentSortedSpikesClassifier,
 )
-from tests.conftest import make_state_bins_results
+from tests.conftest import FLOAT64_ROUNDING, make_state_bins_results
 
 
 def _make_cont_frag_results(
@@ -114,6 +114,8 @@ class TestContFragGetPosterior:
                 d == "position" or d.endswith("_position") for d in state_probs.dims
             )
             # Each time row sums to ~1 (probability marginalized over space).
-            np.testing.assert_allclose(state_probs.sum("state").values, 1.0, atol=1e-10)
+            np.testing.assert_allclose(
+                state_probs.sum("state").values, 1.0, **FLOAT64_ROUNDING
+            )
             # The documented selection API keeps working.
             assert state_probs.sel(state="Continuous").shape == (n_time,)

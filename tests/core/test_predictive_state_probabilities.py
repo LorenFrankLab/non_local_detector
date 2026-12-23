@@ -10,6 +10,9 @@ from non_local_detector.core import (
 
 BINS_PER_STATE = (1, 1, 64, 64)
 N_STATES, N_BINS, N_TIME = len(BINS_PER_STATE), sum(BINS_PER_STATE), 203
+# Float32 sums of n_state_bins products of probabilities: absolute error of a
+# few float32 eps, growing as the square root of the number of terms.
+PREDICTIVE_SUM_ATOL = 8 * np.finfo(np.float32).eps * np.sqrt(N_BINS)
 STATE_IND = np.repeat(np.arange(N_STATES), BINS_PER_STATE)
 STATE_PAIRS = np.ix_(STATE_IND, STATE_IND)
 
@@ -91,10 +94,7 @@ def test_predictive_state_probabilities_match_float64_product(
     actual = result.predictive_state_probabilities
     assert actual.shape == (N_TIME, N_STATES)
     assert actual.dtype == np.float32
-    # Float32 sums of n_state_bins products of probabilities.
-    np.testing.assert_allclose(
-        actual, expected, rtol=0, atol=8 * np.finfo(np.float32).eps * np.sqrt(N_BINS)
-    )
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=PREDICTIVE_SUM_ATOL)
 
 
 @pytest.mark.parametrize("n_chunks", [1, 3])

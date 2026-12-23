@@ -19,6 +19,7 @@ from non_local_detector.likelihoods import (
     _SORTED_SPIKES_ALGORITHMS,
 )
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
+from tests.conftest import FLOAT32_RELATIVE
 
 MESSAGE = "zero training exposure"
 N_SAMPLES = 201
@@ -67,7 +68,7 @@ def _assert_floor_model(algorithm, model):
     if algorithm in _SORTED_SPIKES_ALGORITHMS:
         interior = np.asarray(model["is_track_interior"]).ravel()
         place_fields = np.asarray(model["place_fields"])[:, interior]
-        np.testing.assert_allclose(place_fields, RATE_EPS_HZ, rtol=1e-5)
+        np.testing.assert_allclose(place_fields, RATE_EPS_HZ, **FLOAT32_RELATIVE)
     else:
         np.testing.assert_array_equal(np.asarray(model["mean_rates"]), 0.0)
 

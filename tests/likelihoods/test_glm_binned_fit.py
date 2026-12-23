@@ -19,6 +19,20 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     make_track_graph_basis,
     prepare_rate_map_basis,
 )
+from tests.conftest import EXACT, FLOAT32_RELATIVE, FLOAT64_ROUNDING
+
+# Model-level tolerances (not rounding).
+# Binning the positions approximates the per-sample fit: the binned fit may be
+# this much further from the true field, in nats per spike.
+KL_PER_SPIKE_SLACK = 2e-3
+# Dropping columns without support refits a different (smaller) model; its
+# rates stay this close to the full model's.
+COLUMN_PRUNING_MEDIAN_RTOL = 1e-3
+COLUMN_PRUNING_IN_FIELD_RTOL = 2e-4
+# Statistical recovery of a simulated field's shape and peak location
+# (position units).
+FIELD_CONTRAST_MIN = 5.0
+PEAK_LOCATION_ATOL = 0.1
 
 
 def test_aggregation_preserves_totals_and_weights_positions():
@@ -43,7 +57,9 @@ def test_aggregation_preserves_totals_and_weights_positions():
         emission_knot_spacing=knot_spacing,
     )
     cell = prepared.sample_cells
-    np.testing.assert_allclose(prepared.cell_exposure.sum(), exposure.sum())
+    np.testing.assert_allclose(
+        prepared.cell_exposure.sum(), exposure.sum(), **FLOAT64_ROUNDING
+    )
     assert prepared.emission_design_matrix.shape[0] == prepared.cell_exposure.size
     # Cells are square and at most 1/16 of the knot spacing wide.
     for index in np.unique(cell):
@@ -58,7 +74,7 @@ def test_aggregation_preserves_totals_and_weights_positions():
         np.asarray(
             make_spline_predict_matrix(prepared.emission_design_info, expected[None])
         )[0],
-        atol=1e-6,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -161,7 +177,7 @@ def test_binned_fit_is_as_close_to_the_truth_as_the_per_sample_fit():
 
     binned = np.asarray(enc["place_fields"]).T[interior]
     per_sample = np.exp(predict @ reference.T)
-    assert kl_per_spike(binned) < kl_per_spike(per_sample) + 2e-3
+    assert kl_per_spike(binned) < kl_per_spike(per_sample) + KL_PER_SPIKE_SLACK
 
 
 def _plus_maze(seed=0, n_laps=6):
@@ -226,13 +242,15 @@ def test_2d_basis_drops_columns_without_support_on_the_environment(monkeypatch):
     )
     assert np.asarray(enc["coefficients"]).shape[1] < 0.7 * full_predict.shape[1]
     assert np.asarray(every_column["coefficients"]).shape[1] == full_predict.shape[1]
+    # The pruned basis selects columns of the same host evaluation: bit-identical.
     np.testing.assert_allclose(
         np.asarray(make_spline_predict_matrix(design, bin_centers)),
         full_predict[:, design.columns],
+        **EXACT,
     )
     fitted = np.asarray(enc["place_fields"]).T[interior]
     full = np.asarray(every_column["place_fields"]).T[interior]
-    assert np.median(np.abs(fitted - full) / full) < 1e-3
+    assert np.median(np.abs(fitted - full) / full) < COLUMN_PRUNING_MEDIAN_RTOL
 
 
 def _open_field_fit(bin_size, box, field_center, field_std, n_time):
@@ -294,7 +312,9 @@ def test_2d_column_support_includes_positions_between_bin_centers(monkeypatch):
     assert every_column[in_field].mean() > 10.0
     # Measured max rel diff 3.7e-5; checking support only at bin centers drops
     # in-field columns and gives a max rel diff of 0.85.
-    np.testing.assert_allclose(pruned[in_field], every_column[in_field], rtol=2e-4)
+    np.testing.assert_allclose(
+        pruned[in_field], every_column[in_field], rtol=COLUMN_PRUNING_IN_FIELD_RTOL
+    )
 
 
 def test_fit_cells_are_narrower_than_the_actual_knot_intervals():
@@ -321,5 +341,5 @@ def test_fit_cells_are_narrower_than_the_actual_knot_intervals():
     interior = env.is_track_interior_.ravel()
     field = np.asarray(enc["place_fields"])[0][interior]
     centers = env.place_bin_centers_.ravel()[interior]
-    assert field.max() / field.min() > 5.0
-    assert abs(centers[np.argmax(field)] - 0.1) < 0.1
+    assert field.max() / field.min() > FIELD_CONTRAST_MIN
+    assert abs(centers[np.argmax(field)] - 0.1) < PEAK_LOCATION_ATOL

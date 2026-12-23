@@ -19,7 +19,8 @@ from non_local_detector.models.cont_frag_model import (
     ContFragClusterlessClassifier,
     ContFragSortedSpikesClassifier,
 )
-from tests.likelihoods.conftest import FLOAT32_ROUNDING
+from tests.conftest import FLOAT32_ROUNDING
+from tests.likelihoods.conftest import REGROUPED_FLOAT32
 from tests.models._helpers import (
     ALGORITHMS,
     _assert_unchanged,
@@ -123,7 +124,7 @@ def test_correct_empty_trains_remain_valid_for_missing_tracking(
     assert results.is_missing.all()
     assert np.all(np.isfinite(results.acausal_posterior.values))
     np.testing.assert_allclose(
-        results.acausal_posterior.sum("state_bins"), 1.0, **FLOAT32_ROUNDING
+        results.acausal_posterior.sum("state_bins"), 1.0, **REGROUPED_FLOAT32
     )
 
 
@@ -251,7 +252,7 @@ def test_new_aligned_covariates_replace_the_stored_grid(fitted_covariates):
     )
     assert result.sizes["time"] == n_bins
     np.testing.assert_allclose(
-        result.acausal_posterior.sum("state_bins"), 1.0, rtol=1e-6, atol=1e-6
+        result.acausal_posterior.sum("state_bins"), 1.0, **FLOAT32_ROUNDING
     )
 
 

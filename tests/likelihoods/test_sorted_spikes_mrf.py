@@ -10,6 +10,7 @@ robustness, REML field recovery, no cross-wall leakage, and the encoding contrac
 """
 
 import warnings
+from functools import partial
 
 import jax
 import jax.numpy as jnp
@@ -18,6 +19,7 @@ import numpy as np
 import pytest
 import scipy.linalg
 
+from non_local_detector.environment import Environment
 from non_local_detector.exceptions import ValidationError
 from non_local_detector.likelihoods import sorted_spikes_mrf
 from non_local_detector.likelihoods.common import RATE_EPS_HZ
@@ -44,6 +46,13 @@ from non_local_detector.likelihoods.sorted_spikes_mrf import (
     select_penalty_by_reml,
 )
 from non_local_detector.time_edges import time_edges_from_centers
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    approx,
+)
 from tests.likelihoods._sorted_spikes_helpers import (
     dot_general_precisions,
     make_two_room_env,
@@ -75,6 +84,49 @@ ENCODING_DICT_KEYS = {
     "mrf_log_penalty_bounds",
     "mrf_penalty_selected_by_reml",
 }
+
+# The float32 batched IRLS fit against an independent float64 per-neuron fit:
+# the two optimizers' stopping points, amplified by the Hessian's conditioning.
+REFERENCE_ATOL = 1e-5
+# The same at the REML-selected penalty, on simulated place fields.
+REML_PENALTY_REFERENCE_ATOL = 1e-4
+# Float32 REML scores (up to 579) against a float64 computation: float32
+# log-determinants and penalized fits; measured up to 1.0e-4 over
+# log(lambda) = -8, -6, ..., 20.
+REML_OBJECTIVE_ATOL = 1e-3
+# Coefficients up to ~25 from the float32 fit against the float64 reference fit.
+REFERENCE_COEFFICIENT_TOLERANCE = {"rtol": 1e-5, "atol": 5e-4}
+# Correlation of a fitted rate with the simulated one: statistical recovery from
+# Poisson counts.
+RECOVERY_CORR_MIN = 0.95
+# Selected log penalty against a float64 bounded search: the package search stops
+# at xatol = 1e-3.
+LOG_PENALTY_SEARCH_ATOL = 5e-3
+# A 1e-4 penalty moves a log rate's optimum off its unpenalized value.
+PENALTY_BIAS_ATOL = 1e-2
+# The same penalty moves a clipped bin's optimum by ~3e-3.
+CLIPPED_OPTIMUM_ATOL = 5e-3
+# A small penalty and the fit's convergence against the per-bin closed-form MLE.
+MLE_ATOL = 1e-3
+# Fraction of the peak rate that may leak across a wall.
+WALL_LEAK_FRACTION = 0.02
+# Rates in two fits whose Newton iterations stop at different steps, because the
+# batch iterates until its slowest neuron stops: 3.0e-4 measured.
+STOPPING_STEP_RTOL = 1e-3
+# A bin's unpenalized rate where the Newton iterations stop against its closed
+# form, for a spike of weight 1.5e-9: 3.4e-5 measured.
+NEGLIGIBLE_SPIKE_RATE_RTOL = 1e-3
+# Float32 rates of two neurons with the same spikes in one room, whose fits
+# differ in the other: 8.1e-7 measured, 0.81 of FLOAT32_RELATIVE.
+SHARED_ROOM_RATE_RTOL = 1e-5
+# Median relative difference of weighted and subset fits: the boundary bins get
+# fractional interpolated weights by design.
+SUBSET_RTOL = 0.01
+# A uniform 10 Hz rate recovered under sparse tracking: Poisson noise.
+RATE_RECOVERY_RTOL = 0.1
+# Narrow over wide bin rate for a flat cell: spike counts equal exposure times
+# rate only to half a spike per bin, plus the truncated basis.
+FLAT_RATE_ATOL = 0.01
 
 
 def reference_fit_one_neuron(counts, occupancy, basis, penalty_weights, penalty):
@@ -139,10 +191,10 @@ def test_population_fit_matches_per_neuron_reference():
         expected = reference_fit_one_neuron(
             counts[:, neuron], occupancy, basis, penalty_weights, penalty
         )
-        np.testing.assert_allclose(coeffs[:, neuron], expected, atol=1e-5)
+        np.testing.assert_allclose(coeffs[:, neuron], expected, atol=REFERENCE_ATOL)
     # eta / mu are consistent with the fitted coefficients (float32 self-consistency).
-    np.testing.assert_allclose(eta, basis @ coeffs, atol=1e-5)
-    np.testing.assert_allclose(mu, occupancy[:, None] * np.exp(eta), rtol=1e-5)
+    np.testing.assert_allclose(eta, basis @ coeffs, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(mu, occupancy[:, None] * np.exp(eta), **FLOAT32_ROUNDING)
 
 
 def test_fit_uses_smoothest_eigenmodes_as_basis_and_eigenvalues_as_ridge(env_2d):
@@ -170,7 +222,7 @@ def test_fit_uses_smoothest_eigenmodes_as_basis_and_eigenvalues_as_ridge(env_2d)
     np.testing.assert_array_equal(penalty_weights, eigenvalues)
     # Smoothest modes first: ascending eigenvalues, starting at the constant null mode.
     assert np.all(np.diff(penalty_weights) >= 0.0)
-    assert penalty_weights[0] < 1e-9
+    np.testing.assert_allclose(penalty_weights[0], 0.0, **FLOAT64_ROUNDING)
 
     coefficients = np.asarray(encoding["mrf_coefficients"])
     assert coefficients.shape == (rank, len(spike_times))
@@ -179,7 +231,7 @@ def test_fit_uses_smoothest_eigenmodes_as_basis_and_eigenvalues_as_ridge(env_2d)
     np.testing.assert_allclose(
         np.log(np.asarray(encoding["place_fields"])[:, node_order]),
         (basis @ coefficients).T,
-        atol=1e-5,
+        **FLOAT32_ROUNDING,
     )
 
     exposure, spike_counts, _ = pixellate_interior_fields(
@@ -189,9 +241,8 @@ def test_fit_uses_smoothest_eigenmodes_as_basis_and_eigenvalues_as_ridge(env_2d)
         expected = reference_fit_one_neuron(
             counts, exposure, basis, eigenvalues, penalty
         )
-        # float32 fit vs float64 reference: coefficients up to ~25, errors ~1e-4.
         np.testing.assert_allclose(
-            coefficients[:, neuron], expected, rtol=1e-5, atol=5e-4
+            coefficients[:, neuron], expected, **REFERENCE_COEFFICIENT_TOLERANCE
         )
 
 
@@ -224,7 +275,7 @@ def test_reml_recovers_smooth_field():
         counts, occupancy, basis, penalty_weights, penalty
     )
     corr = np.corrcoef(np.exp(eta[:, 0]), np.exp(true_log_rate))[0, 1]
-    assert corr > 0.95
+    assert corr > RECOVERY_CORR_MIN
 
 
 def _float64_negative_reml(
@@ -275,9 +326,7 @@ def test_reml_objective_and_selected_penalty_match_a_float64_reference():
         )
         for log_penalty in log_penalties
     ]
-    # Observed float32 difference: 3.1e-5 here (scores up to 579), 1.0e-4 over
-    # log(lambda) = -8, -6, ..., 20.
-    np.testing.assert_allclose(package, expected, rtol=0, atol=1e-3)
+    np.testing.assert_allclose(package, expected, rtol=0, atol=REML_OBJECTIVE_ATOL)
 
     penalty, _ = select_penalty_by_reml(counts, occupancy, basis, penalty_weights)
     reference = scipy.optimize.minimize_scalar(
@@ -289,7 +338,9 @@ def test_reml_objective_and_selected_penalty_match_a_float64_reference():
     )
     # Observed: 4e-4 in log(lambda) (2.5488 against 2.5484); the search stops
     # at xatol = 1e-3.
-    np.testing.assert_allclose(np.log(penalty), reference.x, rtol=0, atol=5e-3)
+    np.testing.assert_allclose(
+        np.log(penalty), reference.x, rtol=0, atol=LOG_PENALTY_SEARCH_ATOL
+    )
 
 
 def test_population_recovers_distinct_place_fields():
@@ -330,13 +381,15 @@ def test_population_recovers_distinct_place_fields():
         assert abs(int(np.argmax(rate[:, neuron])) - center) <= 1
         # Tracks the simulated field.
         corr = np.corrcoef(rate[:, neuron], np.exp(true_log_rate[:, neuron]))[0, 1]
-        assert corr > 0.95
+        assert corr > RECOVERY_CORR_MIN
         # The batched column equals an independent per-neuron reference fit at the same
         # penalty (no cross-neuron coupling from the shared design / batched solve).
         expected = reference_fit_one_neuron(
             counts[:, neuron], occupancy, basis, penalty_weights, penalty
         )
-        np.testing.assert_allclose(coeffs[:, neuron], expected, atol=1e-4)
+        np.testing.assert_allclose(
+            coeffs[:, neuron], expected, atol=REML_PENALTY_REFERENCE_ATOL
+        )
 
 
 @pytest.mark.parametrize("stage", ["newton", "reml"])
@@ -420,9 +473,9 @@ def test_fit_reaches_the_mle_beside_a_bin_at_the_rate_clip():
         penalty=1e-4,
     )
     assert diagnostics["converged"]
-    assert eta[0, 0] == pytest.approx(30.0)
+    assert eta[0, 0] == approx(30.0, FLOAT32_ROUNDING)
     # The 1e-4 penalty moves the optimum off 0 by ~1e-4.
-    assert eta[1, 0] == pytest.approx(0.0, abs=1e-2)
+    assert eta[1, 0] == pytest.approx(0.0, abs=PENALTY_BIAS_ATOL)
 
 
 @pytest.mark.parametrize("penalty_weights", [[0.0, 1.0], [1.0, 1.0]])
@@ -444,8 +497,8 @@ def test_fit_returns_from_past_the_clip_to_an_mle_inside_it(penalty_weights):
     )
     assert diagnostics["converged"]
     # The 1e-4 penalty moves the optimum by ~3e-3 when bin 0 is penalized.
-    assert eta[0, 0] == pytest.approx(np.log(4e12), abs=5e-3)
-    assert eta[1, 0] == pytest.approx(0.0, abs=1e-2)
+    assert eta[0, 0] == pytest.approx(np.log(4e12), abs=CLIPPED_OPTIMUM_ATOL)
+    assert eta[1, 0] == pytest.approx(0.0, abs=PENALTY_BIAS_ATOL)
 
 
 def test_nearly_unpenalized_fit_matches_per_bin_mle_with_tiny_occupancy_bins():
@@ -477,7 +530,7 @@ def test_nearly_unpenalized_fit_matches_per_bin_mle_with_tiny_occupancy_bins():
         counts[has_spikes]
         / np.broadcast_to(occupancy[:, None], counts.shape)[has_spikes]
     )
-    np.testing.assert_allclose(eta[has_spikes], mle, atol=1e-3)
+    np.testing.assert_allclose(eta[has_spikes], mle, atol=MLE_ATOL)
 
 
 @pytest.mark.parametrize(
@@ -512,9 +565,9 @@ def test_fit_converges_when_a_bin_mle_is_just_inside_the_clip(
     )
     assert diagnostics["converged"]
     assert diagnostics["n_iter"] < 30
-    assert eta[0, 0] == pytest.approx(np.log(counts[0, 0] / occupancy[0]), abs=1e-3)
+    assert eta[0, 0] == pytest.approx(np.log(counts[0, 0] / occupancy[0]), abs=MLE_ATOL)
     # The 1e-4 penalty on bin 1 moves its optimum off log(1 / 1) = 0 by ~1e-4.
-    assert eta[1, 0] == pytest.approx(0.0, abs=1e-2)
+    assert eta[1, 0] == pytest.approx(0.0, abs=PENALTY_BIAS_ATOL)
 
 
 def test_fit_keeps_coefficients_of_a_neuron_whose_step_is_not_finite():
@@ -544,7 +597,9 @@ def test_fit_keeps_coefficients_of_a_neuron_whose_step_is_not_finite():
     assert np.all(np.isfinite(coeffs))
     # The warm start: a constant log-rate log(total counts / total occupancy).
     np.testing.assert_allclose(
-        eta, np.broadcast_to(np.log(counts.sum(0) / 3.0), eta.shape), rtol=1e-6
+        eta,
+        np.broadcast_to(np.log(counts.sum(0) / 3.0), eta.shape),
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -584,7 +639,7 @@ def test_mrf_penalty_does_not_smooth_across_a_wall():
         counts, occupancy, basis, penalty_weights, penalty=1.0
     )
     rate = np.exp(eta[:, 0])
-    assert rate[20:].max() < 0.02 * rate[:20].max()
+    assert rate[20:].max() < WALL_LEAK_FRACTION * rate[:20].max()
 
 
 def test_fit_encoding_dict_keys_and_full_grid_shapes(env_2d):
@@ -621,7 +676,7 @@ def test_fit_encoding_dict_keys_and_full_grid_shapes(env_2d):
     np.testing.assert_allclose(
         np.asarray(encoding["no_spike_part_log_likelihood"]),
         place_fields.sum(axis=0),
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
 
 
@@ -791,7 +846,7 @@ def test_fit_finite_under_near_zero_occupancy_and_low_penalty():
     assert np.all(np.isfinite(eta))
     assert np.all(np.isfinite(mu))
     assert np.all(np.isfinite(np.exp(eta)))
-    assert np.abs(eta).max() <= 30.0 + 1e-9  # clipped to _ETA_CLIP
+    assert np.abs(eta).max() <= 30.0 + FLOAT64_ROUNDING["atol"]  # _ETA_CLIP
 
 
 def test_step_halving_converges_on_near_zero_exposure_overshoot():
@@ -848,7 +903,7 @@ def test_low_penalty_full_rank_tracks_saturated_ratio():
     )
     saturated_ratio = counts[:, 0] / occupancy
     corr = np.corrcoef(np.exp(eta[:, 0]), saturated_ratio)[0, 1]
-    assert corr > 0.95
+    assert corr > RECOVERY_CORR_MIN
 
 
 def test_fit_empty_spike_times_returns_empty_place_fields(env_2d):
@@ -936,7 +991,7 @@ def test_weighted_fit_mean_rates_match_kde(env_2d):
         position_std=8.0,
     )
     np.testing.assert_allclose(
-        np.asarray(mrf["mean_rates"]), np.asarray(kde["mean_rates"]), rtol=1e-6
+        np.asarray(mrf["mean_rates"]), np.asarray(kde["mean_rates"]), **FLOAT64_RELATIVE
     )
 
 
@@ -986,7 +1041,7 @@ def test_weighted_place_fields_match_subset_fit(env_2d):
             np.abs(weighted[neuron, substantial] - subset[neuron, substantial])
             / subset[neuron, substantial]
         )
-        assert rel < 0.01
+        assert rel < SUBSET_RTOL
 
 
 # zero weights give zero exposure by design.
@@ -1113,12 +1168,12 @@ def test_spike_counts_in_unoccupied_component_are_ignored(monkeypatch):
 # default rank cap is incidental here.
 @pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
 def test_component_with_any_exposure_is_fit_not_floored():
-    """'Unoccupied' means exactly zero exposure: one exposed right-room sample with
-    the neurons' spikes is information, so that component is fit, not EPS-floored,
-    and no unoccupied-component warning is raised."""
+    """'Unoccupied' means exactly zero exposure: 2 s of exposed right-room samples
+    with the neurons' spikes are information, so that component is fit, not
+    EPS-floored, and no unoccupied-component warning is raised."""
     _env, position = make_two_room_env()
     weights = np.zeros(position.shape[0])
-    weights[np.flatnonzero(position[:, 0] > 20.0)[0]] = 1.0
+    weights[np.flatnonzero(position[:, 0] > 20.0)[:200]] = 1.0
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=".*connected components.*")
         encoding, right_bins = _fit_two_rooms_with_right_room_weights(weights)
@@ -1126,7 +1181,100 @@ def test_component_with_any_exposure_is_fit_not_floored():
     node_order = np.asarray(encoding["node_order"])
     place_fields = np.asarray(encoding["place_fields"])[:, node_order]
     assert np.all(np.isfinite(place_fields))
-    assert np.all(place_fields[:, right_bins] > 1e3 * RATE_EPS_HZ)
+    assert np.all(place_fields[:, right_bins] > 1e-3)
+
+
+def test_silent_neuron_gets_the_floor_rate(env_2d):
+    """A neuron with no encoding spikes has a maximum likelihood rate of zero,
+    stored as the floor the other sorted-spikes models store, not the rate the
+    Newton iterations happened to reach. Its companions keep their fields, to
+    the fit's tolerance: the batch iterates until its slowest neuron stops."""
+    time, position, spike_times = simulate_place_data(env_2d, n_neurons=2)
+    fit = partial(
+        fit_sorted_spikes_mrf_encoding_model,
+        position_time=time,
+        position=position,
+        environment=env_2d,
+        penalty=1.0,
+    )
+    companions = fit(spike_times=spike_times)
+    encoding = fit(spike_times=[*spike_times, np.array([])])
+
+    is_interior = env_2d.is_track_interior_.ravel()
+    place_fields = np.asarray(encoding["place_fields"])
+    np.testing.assert_array_equal(place_fields[2, is_interior], np.float32(RATE_EPS_HZ))
+    np.testing.assert_array_equal(np.asarray(encoding["mrf_coefficients"])[:, 2], 0.0)
+    np.testing.assert_allclose(
+        place_fields[:2],
+        np.asarray(companions["place_fields"]),
+        rtol=STOPPING_STEP_RTOL,
+    )
+
+
+def test_rate_of_a_briefly_visited_bin_survives_long_exposure_elsewhere():
+    """A spike of negligible weight over the whole component's exposure can still
+    be a resolved rate in the bin where it fell. Without a penalty the bins are fit
+    separately, so that rate is the bin's own spikes over its own exposure."""
+    dt = 0.01
+    long_visit, spike_weight = 360_000, 1.5e-9
+    # An hour in the first bin, then one full-weight sample in the second, after
+    # samples there of the spike's weight.
+    position = np.repeat([[5.0], [15.0]], [long_visit, 51], axis=0)
+    weights = np.repeat([1.0, spike_weight, 1.0], [long_visit, 50, 1])
+    time = np.arange(position.shape[0]) * dt
+    environment = Environment(
+        place_bin_size=10.0, position_range=((0.0, 20.0),)
+    ).fit_place_grid(position)
+
+    encoding = fit_sorted_spikes_mrf_encoding_model(
+        position_time=time,
+        position=position,
+        spike_times=[time[[long_visit + 25]]],
+        environment=environment,
+        weights=weights,
+        rank=2,
+        penalty=0.0,
+    )
+
+    assert encoding["mrf_converged"]
+    exposure = weights[long_visit:].sum() * dt
+    assert spike_weight / (long_visit * dt + exposure) < RATE_EPS_HZ
+    np.testing.assert_allclose(
+        np.asarray(encoding["place_fields"])[0, 1],
+        spike_weight / exposure,
+        rtol=NEGLIGIBLE_SPIKE_RATE_RTOL,
+    )
+
+
+# default rank cap is incidental here.
+@pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
+def test_neuron_silent_in_one_component_gets_the_floor_rate_there():
+    """The same holds per connected component: a neuron that fires only in the
+    left room has the floor rate in the visited right room, and its left-room
+    field is the one it has without the floor."""
+    env, position = make_two_room_env()
+    time = np.arange(position.shape[0]) / 100.0
+    in_right_room = position[:, 0] > 20.0
+    everywhere = time[np.random.default_rng(1).random(time.shape[0]) < 0.05]
+    left_only = everywhere[~in_right_room[np.searchsorted(time, everywhere)]]
+    encoding = fit_sorted_spikes_mrf_encoding_model(
+        position_time=time,
+        position=position,
+        spike_times=[everywhere, left_only],
+        environment=env,
+        penalty=1.0,
+    )
+    node_order = np.asarray(encoding["node_order"])
+    right_bins = env.place_bin_centers_[node_order, 0] > 20.0
+    place_fields = np.asarray(encoding["place_fields"])[:, node_order]
+    np.testing.assert_array_equal(place_fields[1, right_bins], np.float32(RATE_EPS_HZ))
+    # Rooms do not interact, and the two neurons share their left-room spikes.
+    np.testing.assert_allclose(
+        place_fields[1, ~right_bins],
+        place_fields[0, ~right_bins],
+        rtol=SHARED_ROOM_RATE_RTOL,
+    )
+    assert np.all(place_fields[0] > 1e-3)
 
 
 def test_uniform_rate_is_recovered_under_sparse_tracking():
@@ -1140,7 +1288,7 @@ def test_uniform_rate_is_recovered_under_sparse_tracking():
         time, position, spike_times, env, disable_progress_bar=True
     )
     place_field = np.asarray(encoding["place_fields"])[0]
-    assert np.max(np.abs(place_field / 10.0 - 1.0)) < 0.1
+    assert np.max(np.abs(place_field / 10.0 - 1.0)) < RATE_RECOVERY_RTOL
 
 
 # default rank cap is incidental here.
@@ -1314,7 +1462,9 @@ def test_flat_rate_stays_flat_across_unequal_bins(flat_rate_on_two_widths, penal
         time, position, spike_times, env, penalty=penalty
     )
 
-    np.testing.assert_allclose(_narrow_over_wide_rate(env, encoding), 1.0, atol=0.01)
+    np.testing.assert_allclose(
+        _narrow_over_wide_rate(env, encoding), 1.0, atol=FLAT_RATE_ATOL
+    )
 
 
 @pytest.mark.parametrize("rank", [20, 40])
@@ -1330,7 +1480,9 @@ def test_truncated_basis_holds_a_flat_rate_on_unequal_bins(
         time, position, spike_times, env, rank=rank, penalty=penalty
     )
 
-    np.testing.assert_allclose(_narrow_over_wide_rate(env, encoding), 1.0, atol=0.01)
+    np.testing.assert_allclose(
+        _narrow_over_wide_rate(env, encoding), 1.0, atol=FLAT_RATE_ATOL
+    )
 
 
 @pytest.mark.filterwarnings("ignore:MRF basis auto-capped:UserWarning")
@@ -1346,4 +1498,6 @@ def test_default_rank_cap_holds_a_flat_rate_on_unequal_bins(penalty):
     )
 
     assert encoding["mrf_rank"] == 250
-    np.testing.assert_allclose(_narrow_over_wide_rate(env, encoding), 1.0, atol=0.01)
+    np.testing.assert_allclose(
+        _narrow_over_wide_rate(env, encoding), 1.0, atol=FLAT_RATE_ATOL
+    )

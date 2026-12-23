@@ -9,6 +9,7 @@ from non_local_detector.core import (
     _covariate_forward_product,
     _state_one_hot,
 )
+from tests.conftest import FLOAT32_RELATIVE
 
 
 @pytest.mark.parametrize("n_states", [1, 4, 16])
@@ -35,11 +36,11 @@ def test_products_match_the_dense_transition(n_states, permuted):
     forward = _covariate_forward_product(jnp.asarray(vector), *args)
     backward, per_target = _covariate_backward_product(jnp.asarray(vector), *args)
 
-    np.testing.assert_allclose(np.asarray(forward), vector @ dense, rtol=1e-5)
-    np.testing.assert_allclose(np.asarray(backward), dense @ vector, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(forward), vector @ dense, **FLOAT32_RELATIVE)
+    np.testing.assert_allclose(np.asarray(backward), dense @ vector, **FLOAT32_RELATIVE)
     # The continuous transition into each target state, before its weight.
     into_state = np.stack(
         [continuous @ (vector * (state_ind == state)) for state in range(n_states)],
         axis=1,
     )
-    np.testing.assert_allclose(np.asarray(per_target), into_state, rtol=1e-5)
+    np.testing.assert_allclose(np.asarray(per_target), into_state, **FLOAT32_RELATIVE)

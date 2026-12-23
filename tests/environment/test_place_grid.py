@@ -24,6 +24,7 @@ from non_local_detector.exceptions import (
     ValidationError,
 )
 from non_local_detector.graph_distances import LazyGraphDistances
+from tests.conftest import FLOAT64_ROUNDING
 
 POSITION = np.random.default_rng(0).uniform(0.0, 20.0, size=(500, 2))
 FITTED_ATTRIBUTES = (
@@ -305,7 +306,7 @@ def test_legacy_open_field_with_x_fastest_centers_gets_its_own_bin_graph():
     for node, data in graph.nodes(data=True):
         np.testing.assert_array_equal(data["pos"], x_fastest[node])
         x_ind, y_ind = (
-            np.flatnonzero(np.isclose(axis, value))[0]
+            np.flatnonzero(np.isclose(axis, value, **FLOAT64_ROUNDING))[0]
             for axis, value in zip(centers, x_fastest[node], strict=True)
         )
         assert data["is_track_interior"] == interior[x_ind, y_ind]

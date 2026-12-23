@@ -11,6 +11,7 @@ from non_local_detector import (
 )
 from non_local_detector.core import row_slice_aware
 from non_local_detector.likelihoods.common import SpikeTimeOrder, select_spikes_in_rows
+from tests.conftest import FLOAT32_ROUNDING
 
 
 def test_prepared_no_spike_durations_match_exact_global_rows():
@@ -180,9 +181,7 @@ def test_no_spike_duration_prepared_once_per_prediction(
                 accumulate_log_likelihoods=True,
             )
 
-        np.testing.assert_allclose(
-            result.log_likelihood, expected, rtol=1e-5, atol=1e-6
-        )
+        np.testing.assert_allclose(result.log_likelihood, expected, **FLOAT32_ROUNDING)
         assert len(durations) == 1
         np.testing.assert_array_equal(durations[0], np.diff(time))
         time *= 2
@@ -224,7 +223,7 @@ def test_custom_likelihood_with_the_detector_signature(fitted_detector, monkeypa
         n_chunks=3,
         accumulate_log_likelihoods=True,
     )
-    np.testing.assert_allclose(result.log_likelihood, expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(result.log_likelihood, expected, **FLOAT32_ROUNDING)
 
 
 def test_likelihood_replaced_on_the_family_class_is_called(
@@ -269,7 +268,7 @@ def test_likelihood_replaced_on_the_family_class_is_called(
         accumulate_log_likelihoods=True,
     )
     assert rows == [slice(0, 10), slice(10, 20), slice(20, 30)]
-    np.testing.assert_allclose(result.log_likelihood, expected, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(result.log_likelihood, expected, **FLOAT32_ROUNDING)
 
 
 def test_direct_likelihood_uses_fresh_order_preparation(fitted_detector, monkeypatch):
@@ -338,9 +337,7 @@ def test_spike_order_checked_once_per_prediction(
                 accumulate_log_likelihoods=True,
             )
         assert checks == [ascending]
-        np.testing.assert_allclose(
-            result.log_likelihood, expected, rtol=1e-5, atol=1e-6
-        )
+        np.testing.assert_allclose(result.log_likelihood, expected, **FLOAT32_ROUNDING)
         order = np.random.default_rng(10).permutation(len(spikes))
         spikes[:] = spikes[order]
         if len(args) == 4:
