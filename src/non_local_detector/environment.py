@@ -59,7 +59,7 @@ import numbers
 import pickle
 import warnings
 from collections import OrderedDict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, fields
 from itertools import compress, count, islice, pairwise
 from pathlib import Path
@@ -1023,6 +1023,31 @@ class Environment:
         ):
             cache.popitem(last=False)
         return result.copy()
+
+    def _ends_of_touching_edges(self, linear_position: np.ndarray) -> np.ndarray:
+        """Put positions kept just inside an edge's end back on that end.
+
+        ``decoding_position`` moves them so that the grid bins them on their own
+        edge (see ``_separate_touching_edges``). Distances along the edge, once
+        the edge is known, are measured to its true end.
+
+        Parameters
+        ----------
+        linear_position : np.ndarray, shape (n_points,)
+            Positions as ``decoding_position`` returns them, without the
+            trailing axis.
+
+        Returns
+        -------
+        linear_position : np.ndarray, shape (n_points,)
+        """
+        for boundary, _, _ in _touching_edges(
+            self.track_graph, *self._linearization_arguments()
+        ):
+            # Twice the tolerance: the moved positions are rounded.
+            at_end = np.abs(linear_position - boundary) < 2 * _SHARED_BOUNDARY_TOLERANCE
+            linear_position = np.where(at_end, boundary, linear_position)
+        return linear_position
 
     @overload
     def decoding_position(self, points: np.ndarray) -> np.ndarray: ...
@@ -2587,6 +2612,43 @@ def _with_edge_ids_in_edges_order(track_graph: nx.Graph) -> nx.Graph:
     return relabeled
 
 
+# Bin edges this close in linear position, in position units, are one boundary:
+# the end of an edge and the start of the next, laid out without a gap.
+_SHARED_BOUNDARY_TOLERANCE = 1e-8
+
+
+def _touching_edges(
+    track_graph: nx.Graph,
+    edge_order: list[tuple[Any, ...]],
+    edge_spacing: float | list[float],
+) -> Iterator[tuple[float, tuple[Any, ...], tuple[Any, ...]]]:
+    """Consecutive edges that touch in the 1-D layout but not on the track.
+
+    Parameters
+    ----------
+    track_graph : networkx.Graph
+        Track graph whose edges have a ``distance`` attribute.
+    edge_order : list of 2-tuples
+        Order in which the edges are laid out in 1D.
+    edge_spacing : float or list of float
+        Spacing between consecutive edges, one value or one per gap.
+
+    Yields
+    ------
+    boundary : float
+        Linear position the two edges share.
+    edge, following : tuple
+        The edges that end and start there.
+    """
+    if isinstance(edge_spacing, (int, float)):
+        edge_spacing = [edge_spacing] * (len(edge_order) - 1)
+    start = 0.0
+    for (edge, following), gap in zip(pairwise(edge_order), edge_spacing, strict=True):
+        start += track_graph.edges[edge]["distance"] + gap
+        if gap == 0 and edge[1] != following[0]:
+            yield start, edge, following
+
+
 def _separate_touching_edges(
     linear_position: np.ndarray,
     edge_id: np.ndarray,
@@ -2599,8 +2661,9 @@ def _separate_touching_edges(
     With no gap between them, the end of an edge and the start of the next
     share a linear position, which on its own no longer tells the two apart.
     Where they are different places on the track (a well and a junction, for
-    example), points there move to the nearest float inside their own edge.
-    All other positions are returned as they are.
+    example), points there move ``_SHARED_BOUNDARY_TOLERANCE`` into their own
+    edge, past any rounding of the grid's boundary. All other positions are
+    returned as they are.
 
     Parameters
     ----------
@@ -2619,20 +2682,16 @@ def _separate_touching_edges(
     -------
     linear_position : np.ndarray, shape (n_points,)
     """
-    if isinstance(edge_spacing, (int, float)):
-        edge_spacing = [edge_spacing] * (len(edge_order) - 1)
-    start = 0.0
-    for (edge, following), gap in zip(pairwise(edge_order), edge_spacing, strict=True):
-        start += track_graph.edges[edge]["distance"] + gap
-        if gap > 0 or edge[1] == following[0]:
-            continue
+    for boundary, edge, following in _touching_edges(
+        track_graph, edge_order, edge_spacing
+    ):
         on_edge = edge_id == track_graph.edges[edge]["edge_id"]
         linear_position[on_edge] = np.minimum(
-            linear_position[on_edge], np.nextafter(start, -np.inf)
+            linear_position[on_edge], boundary - _SHARED_BOUNDARY_TOLERANCE
         )
         on_following = edge_id == track_graph.edges[following]["edge_id"]
         linear_position[on_following] = np.maximum(
-            linear_position[on_following], np.nextafter(start, np.inf)
+            linear_position[on_following], boundary + _SHARED_BOUNDARY_TOLERANCE
         )
     return linear_position
 
@@ -2816,8 +2875,10 @@ def make_track_graph_with_bin_centers_edges(
             xnew = np.linspace(node1_x_pos, node2_x_pos, num=n_bins, endpoint=True)
             xy = np.stack((xnew, f(xnew)), axis=1)
         else:
+            # Along the edge in x too: nodes off a nearly vertical edge would
+            # give its ends linear positions that differ from the edge's.
+            xnew = np.linspace(node1_x_pos, node2_x_pos, num=n_bins, endpoint=True)
             ynew = np.linspace(node1_y_pos, node2_y_pos, num=n_bins, endpoint=True)
-            xnew = np.ones_like(ynew) * node1_x_pos
             xy = np.stack((xnew, ynew), axis=1)
         dist_between_nodes = np.linalg.norm(np.diff(xy, axis=0), axis=1)
 
@@ -3070,7 +3131,9 @@ def get_track_grid(
     # Determine place bin edges and centers.
     # Make sure to remove duplicate nodes from bins with no gaps
     is_duplicate_edge = np.isclose(
-        np.diff(np.asarray(place_bin_edges_nodes_df.linear_position)), 0.0
+        np.diff(np.asarray(place_bin_edges_nodes_df.linear_position)),
+        0.0,
+        atol=_SHARED_BOUNDARY_TOLERANCE,
     )
     is_duplicate_edge = np.append(is_duplicate_edge, False)
     no_duplicate_place_bin_edges_nodes_df = place_bin_edges_nodes_df.iloc[

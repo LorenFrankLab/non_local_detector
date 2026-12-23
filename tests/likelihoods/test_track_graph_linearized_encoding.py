@@ -24,7 +24,7 @@ from non_local_detector.likelihoods import (
     _CLUSTERLESS_ALGORITHMS,
     _SORTED_SPIKES_ALGORITHMS,
 )
-from tests.likelihoods.conftest import training_mark_references
+from tests.likelihoods.conftest import FLOAT32_ROUNDING, training_mark_references
 
 FS = 500.0
 SPEED = 20.0
@@ -247,3 +247,44 @@ def test_place_fields_do_not_need_a_gap_between_arms(algorithm, edge_order):
     # The MRF chooses its smoothing by an optimization, which stops a little
     # differently for every gap: fields differ by about 0.01 of 25 Hz.
     np.testing.assert_allclose(place_fields[0.0], place_fields[15.0], atol=0.05)
+
+
+def test_glm_place_fields_do_not_need_a_gap_where_arms_end_on_a_fitting_cell():
+    """On a T track the arm length is a whole number of the GLM's fitting cells,
+    so a sample kept just short of the arm's end, to be binned on that arm, must
+    still fall in the cell that starts at the end."""
+    nodes = np.array([(0.0, 0.0), (50.0, 0.0), (100.0, 0.0), (50.0, 50.0)])
+    edge_order = [(0, 1), (1, 2), (1, 3)]
+    graph = nx.Graph()
+    for node, place in enumerate(nodes):
+        graph.add_node(node, pos=tuple(place))
+    for edge_id, (a, b) in enumerate(edge_order):
+        graph.add_edge(a, b, distance=50.0, edge_id=edge_id)
+
+    rng = np.random.default_rng(0)
+    left, right, top = nodes[0] - [1.5, 0.0], nodes[2] + [1.5, 0.0], nodes[3] + [0, 1.5]
+    stops = [left, nodes[1], right, right, nodes[1], top, top, nodes[1], left]
+    lap = np.concatenate([np.linspace(a, b, 300) for a, b in pairwise(stops)])
+    position = np.tile(lap, (6, 1)) + rng.normal(0.0, 0.4, (6 * len(lap), 2))
+    time = np.arange(len(position)) * 0.01
+    distance_to_well = np.linalg.norm(position - nodes[2], axis=1)
+    rate = 25.0 * np.exp(-0.5 * (distance_to_well / 8.0) ** 2)
+    spikes = time[rng.random(time.size) < rate * 0.01]
+
+    touching, apart = (
+        np.asarray(
+            _SORTED_SPIKES_ALGORITHMS["sorted_spikes_glm"].fit(
+                time, position, [spikes], environment, disable_progress_bar=True
+            )["place_fields"]
+        )[0, environment.is_track_interior_flat_]
+        for environment in (
+            Environment(
+                place_bin_size=2.0,
+                track_graph=graph,
+                edge_order=edge_order,
+                edge_spacing=edge_spacing,
+            ).fit_place_grid()
+            for edge_spacing in (0.0, 15.0)
+        )
+    )
+    np.testing.assert_allclose(touching, apart, **FLOAT32_ROUNDING)

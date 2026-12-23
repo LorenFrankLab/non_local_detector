@@ -108,6 +108,28 @@ def test_samples_at_the_ends_of_an_arm_stay_on_that_arm(
     )
 
 
+@pytest.mark.parametrize("edge_spacing", [0.0, 15.0])
+@pytest.mark.parametrize(("x", "tilt"), [(100.0, 1e-4), (1000.0, 5e-3)])
+def test_the_wells_of_a_nearly_vertical_arm_are_binned_apart(x, tilt, edge_spacing):
+    """The grid's boundary between two arms is their shared linear position,
+    also where an arm leans too little to count as sloped. Bins drawn straight
+    down such an arm put the boundary up to ``tilt**2 / 100`` past it, which
+    binned both wells on one arm or added a bin of that width."""
+    nodes = [(x - 50.0, 50.0), (x, 50.0), (x, 100.0), (x + tilt, 0.0)]
+    edges = [(0, 1), (1, 2), (3, 1)]
+    env = Environment(
+        track_graph=make_track_graph(nodes, edges),
+        edge_order=edges,
+        edge_spacing=edge_spacing,
+        place_bin_size=2.0,
+    ).fit_place_grid()
+
+    centers = env.place_bin_centers_nodes_df_.y_position.to_numpy()
+    wells = env.get_bin_ind(env.decoding_position(np.asarray(nodes[2:])))
+    np.testing.assert_allclose(centers[wells], [99.0, 1.0], atol=0.1)
+    assert np.diff(env.edges_[0]).min() > 1.0
+
+
 @pytest.mark.parametrize(
     ("edge_order", "edge_spacing"),
     [

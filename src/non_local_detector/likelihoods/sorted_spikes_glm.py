@@ -2733,7 +2733,10 @@ def prepare_rate_map_basis(
         if isinstance(emission_design_info, TrackGraphBasis):
             linear = np.asarray(encoding_positions, dtype=float).reshape(-1)
             edge = emission_design_info.edge_index(linear)
-            offset = linear - emission_design_info.edge_starts[edge]
+            offset = (
+                environment._ends_of_touching_edges(linear)
+                - emission_design_info.edge_starts[edge]
+            )
             pos_arr = np.column_stack([offset, edge])
             region: np.ndarray | None = edge
         else:
