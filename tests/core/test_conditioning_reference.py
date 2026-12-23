@@ -41,11 +41,18 @@ from non_local_detector.core import (
     viterbi,
     viterbi_covariate_dependent,
 )
-from tests.conftest import precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    approx,
+    precision_mode,
+    tolerance,
+)
 
-# Tolerance for comparing float32 JAX output with the float64 reference.
-RTOL = 1e-5
-ATOL = 1e-6
+# Float32 prior Hessian at a zero prior against its closed form: 1.1e-5 at
+# magnitudes up to 30 (0.35 of FLOAT32_ROUNDING here, too close to it for that
+# default).
+HESSIAN_FLOAT32_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 # (prior, log-likelihood) pairs reproducing the two historical defects.
 CASE_SMALL_NORMALIZER = ([1e-20, 1.0], [0.0, -100.0])
@@ -54,6 +61,10 @@ CASE_UNREACHABLE_MAXIMUM = ([0.5, 0.5, 0.0], [-1000.0, -1001.0, 0.0])
 # log-joint shift, the competing state's weight flushes to zero and the
 # posterior collapses to [1, 0]; the reference is [0.909, 0.091].
 CASE_TINY_PRIOR = ([1e-37, 1.0], [0.0, -87.5])
+# exp(-log Z) with log Z = -85.1 rounded to float32 (3.3e-6 absolute) is off by
+# 3.3e-6 relative: the exponent's rounding, amplified by its magnitude. The
+# one-step posteriors of ONE_STEP_CASES are off by up to 1.3e-6.
+EXP_OF_LARGE_EXPONENT_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 ONE_STEP_CASES = {
     "small_normalizer": CASE_SMALL_NORMALIZER,
     "unreachable_maximum": CASE_UNREACHABLE_MAXIMUM,
@@ -261,9 +272,11 @@ class TestNormalizeSmallMass:
 
         normalized, const = _normalize(u)
 
-        np.testing.assert_allclose(np.asarray(normalized), [0.25, 0.75], rtol=RTOL)
-        assert float(normalized.sum()) == pytest.approx(1.0, rel=RTOL)
-        assert float(const) == pytest.approx(4e-20, rel=RTOL)
+        np.testing.assert_allclose(
+            np.asarray(normalized), [0.25, 0.75], **FLOAT32_ROUNDING
+        )
+        assert float(normalized.sum()) == approx(1.0, FLOAT32_ROUNDING)
+        assert float(const) == approx(4e-20, FLOAT32_RELATIVE)
 
     def test_zero_input_keeps_zero_contract(self):
         u = jnp.zeros(4)
@@ -293,10 +306,10 @@ class TestConditionOnReference:
         posterior, log_norm = _condition_on(jnp.asarray(prior), jnp.asarray(ll))
 
         np.testing.assert_allclose(
-            np.asarray(posterior), expected_posterior, rtol=RTOL, atol=ATOL
+            np.asarray(posterior), expected_posterior, **FLOAT32_ROUNDING
         )
-        assert float(np.asarray(posterior).sum()) == pytest.approx(1.0, rel=RTOL)
-        assert float(log_norm) == pytest.approx(expected_evidence, rel=1e-6)
+        assert float(np.asarray(posterior).sum()) == approx(1.0, FLOAT32_ROUNDING)
+        assert float(log_norm) == approx(expected_evidence, FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize("case", ONE_STEP_CASES, ids=list(ONE_STEP_CASES))
     def test_filter_matches_reference_without_false_warning(self, case, caplog):
@@ -311,9 +324,11 @@ class TestConditionOnReference:
             )
 
         np.testing.assert_allclose(
-            np.asarray(posterior)[0], expected_posterior, rtol=RTOL, atol=ATOL
+            np.asarray(posterior)[0],
+            expected_posterior,
+            **EXP_OF_LARGE_EXPONENT_TOLERANCE,
         )
-        assert float(evidence) == pytest.approx(expected_evidence, rel=1e-6)
+        assert float(evidence) == approx(expected_evidence, FLOAT32_ROUNDING)
         assert not caplog.records, [r.getMessage() for r in caplog.records]
 
     @pytest.mark.parametrize("case", ONE_STEP_CASES, ids=list(ONE_STEP_CASES))
@@ -332,9 +347,11 @@ class TestConditionOnReference:
             )
 
         np.testing.assert_allclose(
-            np.asarray(posterior)[0], expected_posterior, rtol=RTOL, atol=ATOL
+            np.asarray(posterior)[0],
+            expected_posterior,
+            **EXP_OF_LARGE_EXPONENT_TOLERANCE,
         )
-        assert float(evidence) == pytest.approx(expected_evidence, rel=1e-6)
+        assert float(evidence) == approx(expected_evidence, FLOAT32_ROUNDING)
         assert not caplog.records, [r.getMessage() for r in caplog.records]
 
 
@@ -354,10 +371,9 @@ class TestConditionOnInvariants:
         np.testing.assert_allclose(
             np.asarray(posterior_perm),
             np.asarray(posterior)[perm],
-            rtol=RTOL,
-            atol=ATOL,
+            **FLOAT32_ROUNDING,
         )
-        assert float(log_norm_perm) == pytest.approx(float(log_norm), rel=1e-6)
+        assert float(log_norm_perm) == approx(float(log_norm), FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize("case", ONE_STEP_CASES, ids=list(ONE_STEP_CASES))
     def test_common_offset_shifts_evidence_only(self, case):
@@ -370,10 +386,12 @@ class TestConditionOnInvariants:
         )
 
         np.testing.assert_allclose(
-            np.asarray(posterior_shift), np.asarray(posterior), rtol=RTOL, atol=ATOL
+            np.asarray(posterior_shift), np.asarray(posterior), **FLOAT32_ROUNDING
         )
-        assert float(log_norm_shift) - float(log_norm) == pytest.approx(
-            float(offset), abs=1e-3
+        # The evidences are of order 1e3: compare at their magnitude, not
+        # their difference's.
+        assert float(log_norm_shift) == approx(
+            float(log_norm) + float(offset), FLOAT32_ROUNDING
         )
 
     def test_extreme_finite_likelihoods_do_not_overflow(self):
@@ -388,9 +406,9 @@ class TestConditionOnInvariants:
         posterior, log_norm = _condition_on(jnp.asarray(prior), jnp.asarray(ll))
 
         np.testing.assert_allclose(
-            np.asarray(posterior), expected_posterior, rtol=RTOL, atol=ATOL
+            np.asarray(posterior), expected_posterior, **FLOAT32_ROUNDING
         )
-        assert float(log_norm) == pytest.approx(expected_evidence, rel=1e-6)
+        assert float(log_norm) == approx(expected_evidence, FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize("unreachable_ll", [0.0, 500.0, -3000.0, 3e38, -3e38])
     def test_unreachable_state_likelihood_has_no_effect(self, unreachable_ll):
@@ -402,10 +420,10 @@ class TestConditionOnInvariants:
         posterior, log_norm = _condition_on(jnp.asarray(prior), jnp.asarray(ll_variant))
 
         np.testing.assert_allclose(
-            np.asarray(posterior), expected_posterior, rtol=RTOL, atol=ATOL
+            np.asarray(posterior), expected_posterior, **FLOAT32_ROUNDING
         )
         assert float(np.asarray(posterior)[2]) == 0.0
-        assert float(log_norm) == pytest.approx(expected_evidence, rel=1e-6)
+        assert float(log_norm) == approx(expected_evidence, FLOAT32_ROUNDING)
 
 
 class TestGenuineImpossibilityAndNaN:
@@ -514,11 +532,11 @@ class TestConditionOnGradients:
         )
 
         np.testing.assert_allclose(
-            np.asarray(evidence_grad), posterior, rtol=RTOL, atol=ATOL
+            np.asarray(evidence_grad), posterior, **FLOAT32_ROUNDING
         )
         expected_jac = np.diag(posterior) - np.outer(posterior, posterior)
         np.testing.assert_allclose(
-            np.asarray(posterior_jac), expected_jac, rtol=RTOL, atol=ATOL
+            np.asarray(posterior_jac), expected_jac, **FLOAT32_ROUNDING
         )
 
     @pytest.mark.parametrize(
@@ -559,7 +577,9 @@ class TestConditionOnGradients:
         # rather than becoming inf/NaN; only representable entries are compared.
         representable = expected < np.finfo(np.float32).max
         np.testing.assert_allclose(
-            prior_grad[representable], expected[representable], rtol=RTOL, atol=ATOL
+            prior_grad[representable],
+            expected[representable],
+            **EXP_OF_LARGE_EXPONENT_TOLERANCE,
         )
         assert np.all(np.isfinite(prior_grad[~representable]))
         assert np.all(prior_grad[~representable] > 0)
@@ -581,7 +601,7 @@ class TestConditionOnGradients:
             transition
         )
 
-        assert float(grad[0, 1]) == pytest.approx(float(np.exp(-2.0)), rel=RTOL)
+        assert float(grad[0, 1]) == approx(float(np.exp(-2.0)), FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize("offset", [0.0, 10000.0, -10000.0, -1000000.0])
     def test_joint_jvp_matches_reference(self, offset):
@@ -603,11 +623,9 @@ class TestConditionOnGradients:
         )(*(jnp.asarray(x) for x in (prior, ll, prior_dot, ll_dot)))
 
         np.testing.assert_allclose(
-            np.asarray(posterior_dot), expected_posterior_dot, rtol=RTOL, atol=ATOL
+            np.asarray(posterior_dot), expected_posterior_dot, **FLOAT32_ROUNDING
         )
-        assert float(evidence_dot) == pytest.approx(
-            expected_evidence_dot, rel=RTOL, abs=ATOL
-        )
+        assert float(evidence_dot) == approx(expected_evidence_dot, FLOAT32_ROUNDING)
 
     def test_batched_prior_gradient_with_large_likelihood_offsets(self):
         """Center likelihoods before calculating derivatives in float32."""
@@ -623,7 +641,7 @@ class TestConditionOnGradients:
         )
 
         np.testing.assert_allclose(
-            np.asarray(actual), np.asarray(expected), rtol=RTOL, atol=ATOL
+            np.asarray(actual), np.asarray(expected), **FLOAT32_ROUNDING
         )
 
     @pytest.mark.parametrize("offset", [0.0, 10000.0, -1000000.0])
@@ -642,13 +660,14 @@ class TestConditionOnGradients:
         )
 
         np.testing.assert_allclose(
-            np.asarray(prior_hessian), -np.outer(ratio, ratio), rtol=RTOL, atol=ATOL
+            np.asarray(prior_hessian),
+            -np.outer(ratio, ratio),
+            **HESSIAN_FLOAT32_TOLERANCE,
         )
         np.testing.assert_allclose(
             np.asarray(mixed_hessian),
             np.diag(ratio) - np.outer(ratio, posterior),
-            rtol=RTOL,
-            atol=ATOL,
+            **FLOAT32_ROUNDING,
         )
 
     def test_mixed_second_derivative_at_the_saturation_boundary(self):
@@ -672,7 +691,7 @@ class TestConditionOnGradients:
             argnums=1,
         )(prior, ll)
 
-        assert float(mixed_hessian[1, 1]) == pytest.approx(expected, rel=RTOL)
+        assert float(mixed_hessian[1, 1]) == approx(expected, FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize("ll", [[-np.inf, -np.inf], [-np.inf, 0.0]])
     def test_zero_support_fallback_has_identity_prior_derivative(self, ll):
@@ -698,7 +717,7 @@ class TestConditionOnGradients:
 
         actual = jax.jit(jax.grad(lambda p: _condition_on(p, ll)[1]))(prior)
 
-        np.testing.assert_allclose(np.asarray(actual), expected, rtol=RTOL, atol=ATOL)
+        np.testing.assert_allclose(np.asarray(actual), expected, **FLOAT32_ROUNDING)
 
 
 class TestMultiStepEnumerationReference:
@@ -718,10 +737,16 @@ class TestMultiStepEnumerationReference:
             predicted_probs_next=predicted_next,
         )
 
-        np.testing.assert_allclose(np.asarray(filtered), ref["filtered"], atol=1e-5)
-        np.testing.assert_allclose(np.asarray(predicted), ref["predicted"], atol=1e-5)
-        np.testing.assert_allclose(np.asarray(smoothed), ref["smoothed"], atol=1e-5)
-        assert float(evidence) == pytest.approx(ref["log_evidence"], abs=1e-4)
+        np.testing.assert_allclose(
+            np.asarray(filtered), ref["filtered"], **FLOAT32_ROUNDING
+        )
+        np.testing.assert_allclose(
+            np.asarray(predicted), ref["predicted"], **FLOAT32_ROUNDING
+        )
+        np.testing.assert_allclose(
+            np.asarray(smoothed), ref["smoothed"], **FLOAT32_ROUNDING
+        )
+        assert float(evidence) == approx(ref["log_evidence"], FLOAT32_ROUNDING)
 
     def test_reverse_mode_evidence_gradient_equals_smoothed_marginals(self):
         """``d log Z / d ll[t, s] == p(s_t = s | y_{1:T})`` through ``lax.scan``.
@@ -739,7 +764,9 @@ class TestMultiStepEnumerationReference:
             )[0][0]
         )(jnp.asarray(ll, dtype=jnp.float32))
 
-        np.testing.assert_allclose(np.asarray(grad), ref["smoothed"], atol=1e-5)
+        np.testing.assert_allclose(
+            np.asarray(grad), ref["smoothed"], **FLOAT32_ROUNDING
+        )
 
     def test_covariate_dependent_filter_and_smoother(self):
         initial, discrete, continuous, state_ind, ll, expanded = _covariate_model()
@@ -761,10 +788,16 @@ class TestMultiStepEnumerationReference:
             predicted_probs_next=predicted_next,
         )
 
-        np.testing.assert_allclose(np.asarray(filtered), ref["filtered"], atol=1e-5)
-        np.testing.assert_allclose(np.asarray(predicted), ref["predicted"], atol=1e-5)
-        np.testing.assert_allclose(np.asarray(smoothed), ref["smoothed"], atol=1e-5)
-        assert float(evidence) == pytest.approx(ref["log_evidence"], abs=1e-4)
+        np.testing.assert_allclose(
+            np.asarray(filtered), ref["filtered"], **FLOAT32_ROUNDING
+        )
+        np.testing.assert_allclose(
+            np.asarray(predicted), ref["predicted"], **FLOAT32_ROUNDING
+        )
+        np.testing.assert_allclose(
+            np.asarray(smoothed), ref["smoothed"], **FLOAT32_ROUNDING
+        )
+        assert float(evidence) == approx(ref["log_evidence"], FLOAT32_ROUNDING)
 
     def test_constant_covariate_matches_stationary_expanded(self):
         initial, discrete, continuous, state_ind, ll, expanded = _covariate_model()
@@ -783,12 +816,12 @@ class TestMultiStepEnumerationReference:
         )
 
         np.testing.assert_allclose(
-            np.asarray(filt_cov), np.asarray(filt_stat), rtol=1e-5, atol=1e-6
+            np.asarray(filt_cov), np.asarray(filt_stat), **FLOAT32_ROUNDING
         )
         np.testing.assert_allclose(
-            np.asarray(pred_cov), np.asarray(pred_stat), rtol=1e-5, atol=1e-6
+            np.asarray(pred_cov), np.asarray(pred_stat), **FLOAT32_ROUNDING
         )
-        assert float(ev_cov) == pytest.approx(float(ev_stat), rel=1e-6)
+        assert float(ev_cov) == approx(float(ev_stat), FLOAT32_ROUNDING)
 
     @pytest.mark.parametrize("path", ["stationary", "covariate"])
     @pytest.mark.parametrize("n_chunks", [1, 3, 5])
@@ -847,10 +880,10 @@ class TestMultiStepEnumerationReference:
             )
         acausal, _, marginal, _, _, _, causal, predictive, *_ = result
 
-        np.testing.assert_allclose(acausal, ref["smoothed"], atol=1e-5)
-        np.testing.assert_allclose(causal, ref["filtered"], atol=1e-5)
-        np.testing.assert_allclose(predictive, ref["predicted"], atol=1e-5)
-        assert marginal == pytest.approx(ref["log_evidence"], abs=1e-4)
+        np.testing.assert_allclose(acausal, ref["smoothed"], **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(causal, ref["filtered"], **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(predictive, ref["predicted"], **FLOAT32_ROUNDING)
+        assert marginal == approx(ref["log_evidence"], FLOAT32_ROUNDING)
 
     def test_chunked_driver_on_a_single_row_matches_enumeration(self):
         initial, transitions, ll = _tiny_model(n_time=1)
@@ -867,10 +900,10 @@ class TestMultiStepEnumerationReference:
             log_likelihoods=ll,
         )
 
-        np.testing.assert_allclose(acausal, ref["smoothed"], atol=1e-5)
-        np.testing.assert_allclose(causal, ref["filtered"], atol=1e-5)
-        np.testing.assert_allclose(predictive, ref["predicted"], atol=1e-5)
-        assert marginal == pytest.approx(ref["log_evidence"], abs=1e-4)
+        np.testing.assert_allclose(acausal, ref["smoothed"], **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(causal, ref["filtered"], **FLOAT32_ROUNDING)
+        np.testing.assert_allclose(predictive, ref["predicted"], **FLOAT32_ROUNDING)
+        assert marginal == approx(ref["log_evidence"], FLOAT32_ROUNDING)
 
 
 class TestViterbiEnumerationReference:
@@ -1112,6 +1145,10 @@ class TestDtypes:
         assert posterior.dtype == dtype
         assert evidence.dtype == dtype
         np.testing.assert_allclose(
-            np.asarray(posterior)[0], expected_posterior, rtol=RTOL, atol=ATOL
+            np.asarray(posterior)[0],
+            expected_posterior,
+            **tolerance(dtype == jnp.float64),
         )
-        assert float(evidence) == pytest.approx(expected_evidence, rel=1e-6)
+        assert float(evidence) == approx(
+            expected_evidence, tolerance(dtype == jnp.float64)
+        )

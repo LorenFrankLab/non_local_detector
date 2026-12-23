@@ -215,7 +215,8 @@ def as_array(array: ArrayLike) -> np.ndarray | jax.Array:
     """Return a JAX array as is and any other array-like as a NumPy array.
 
     A detector passes NumPy arrays, returned as is. A JAX array stays on its
-    devices, so a sharded input is never gathered to the host.
+    devices, so a sharded input is never gathered to the host. An object array
+    of numbers, as NumPy reads pandas' nullable columns, becomes float64.
 
     Parameters
     ----------
@@ -225,13 +226,15 @@ def as_array(array: ArrayLike) -> np.ndarray | jax.Array:
     Returns
     -------
     array : np.ndarray or jax.Array
-        ``array`` if it is a JAX array, else ``np.asarray(array)``.
+        ``array`` if it is a JAX array, else ``np.asarray(array)``, in float64
+        if that is an object array.
 
     Raises
     ------
     ValidationError
         If ``array`` is a NumPy masked array: converting it would drop the
-        mask and use the masked values.
+        mask and use the masked values. Or if it is an object array with
+        entries that are not numbers, such as pandas' missing values.
     """
     if isinstance(array, np.ma.MaskedArray):
         msg = "numpy masked arrays are not supported"
@@ -244,7 +247,21 @@ def as_array(array: ArrayLike) -> np.ndarray | jax.Array:
             "or fill them, before passing the array",
             example="    array = array.filled(fill_value)",
         )
-    return array if isinstance(array, jax.Array) else np.asarray(array)
+    if isinstance(array, jax.Array):
+        return array
+    array = np.asarray(array)
+    if array.dtype != np.dtype(object):
+        return array
+    try:
+        return array.astype(np.float64)
+    except (TypeError, ValueError) as error:
+        msg = "arrays must hold only numbers"
+        raise ValidationError(
+            msg,
+            expected="a numeric array with no missing entries",
+            got=f"an object array that does not convert to float ({error})",
+            hint="Remove or fill missing entries (pandas.NA) before passing the array",
+        ) from error
 
 
 def host_floating(x: ArrayLike) -> np.ndarray:

@@ -15,6 +15,11 @@ from non_local_detector.likelihoods.diffusion import (
     get_device_point_source_basis,
     heat_kernel_apply,
 )
+from tests.conftest import FLOAT32_ROUNDING
+
+# Float32 mass after the heat kernel against the input mass: 8e-6 at magnitudes
+# up to 32 (0.31 of FLOAT32_ROUNDING here, too close to it for that default).
+MASS_SUM_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
 
 
 def _grid_basis(n=6, rank=None):
@@ -38,9 +43,9 @@ def test_heat_kernel_apply_matches_diffuse_full_and_truncated():
                 jnp.asarray(vals), jnp.asarray(vecs), 2.0, jnp.asarray(fields), None
             )
         )
-        assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+        assert_allclose(got, ref, **FLOAT32_ROUNDING)
         # mass conservation regardless of rank
-        assert_allclose(got.sum(0), np.asarray(fields).sum(0), rtol=1e-5, atol=1e-6)
+        assert_allclose(got.sum(0), np.asarray(fields).sum(0), **MASS_SUM_TOLERANCE)
 
 
 def test_heat_kernel_apply_disconnected_components_preserve_mass_independently():
@@ -76,11 +81,11 @@ def test_heat_kernel_apply_disconnected_components_preserve_mass_independently()
             jnp.asarray(vals), jnp.asarray(vecs), 1.5, jnp.asarray(fields), labels
         )
     )
-    assert_allclose(got, ref, rtol=1e-5, atol=1e-6)
+    assert_allclose(got, ref, **FLOAT32_ROUNDING)
     # per-component mass preserved independently
     for comp in (0, 1):
         m = labels == comp
-        assert_allclose(got[m].sum(0), fields[m].sum(0), rtol=1e-5, atol=1e-6)
+        assert_allclose(got[m].sum(0), fields[m].sum(0), **FLOAT32_ROUNDING)
 
 
 def _fitted_env():

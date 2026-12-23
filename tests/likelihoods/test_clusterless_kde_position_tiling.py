@@ -11,6 +11,12 @@ from tests.likelihoods._kde_reference import (
 from tests.likelihoods.conftest import realistic_log_background
 
 POSITION_STD = np.array([3.0])
+# The GEMM path takes the log of float32 sums of exp-scaled kernel products
+# over 100 encoding spikes; its rounding reaches ~16 ulp of the log terms
+# (|values| 9-19) whether tiles regroup the sums or a float64 reference is the
+# comparison: tiled and untiled differ by 1.5e-5 on CI's x86 CPU (JAX 0.12.1),
+# past FLOAT32_ROUNDING, and by 7.6e-6 on the lab's CPUs.
+GEMM_LOG_TERMS_FLOAT32 = {"rtol": 1e-5, "atol": 1e-6}
 
 
 def make_data(seed, n_enc, n_dec, n_features, n_pos, waveform_stds=None):
@@ -52,7 +58,7 @@ def test_log_space_no_tiling_vs_tiling(tiling_test_data, use_streaming):
     )
 
     assert result_no_tile.shape == result_tiled.shape
-    assert np.allclose(result_no_tile, result_tiled, rtol=1e-5, atol=1e-6), (
+    assert np.allclose(result_no_tile, result_tiled, **GEMM_LOG_TERMS_FLOAT32), (
         f"Tiled and non-tiled results differ: "
         f"max diff = {np.abs(result_no_tile - result_tiled).max()}"
     )
@@ -65,7 +71,7 @@ def test_various_tile_sizes(tiling_test_data):
     for tile_size in [50, 100, 150, 250, 600]:  # Last one > n_pos (500)
         result_tiled = nonlocal_log_terms(**tiling_test_data, pos_tile_size=tile_size)
 
-        assert np.allclose(reference, result_tiled, rtol=1e-5, atol=1e-6), (
+        assert np.allclose(reference, result_tiled, **GEMM_LOG_TERMS_FLOAT32), (
             f"Tile size {tile_size} produces different result: "
             f"max diff = {np.abs(reference - result_tiled).max()}"
         )
@@ -79,8 +85,8 @@ def test_tiling_edge_cases():
     result_tile_1 = nonlocal_log_terms(**data, pos_tile_size=1)
     result_tile_3 = nonlocal_log_terms(**data, pos_tile_size=3)
 
-    assert np.allclose(reference, result_tile_1, rtol=1e-5, atol=1e-6)
-    assert np.allclose(reference, result_tile_3, rtol=1e-5, atol=1e-6)
+    assert np.allclose(reference, result_tile_1, **GEMM_LOG_TERMS_FLOAT32)
+    assert np.allclose(reference, result_tile_3, **GEMM_LOG_TERMS_FLOAT32)
 
 
 def test_tiled_gemm_matches_float64_reference(tiling_test_data):
@@ -99,7 +105,7 @@ def test_tiled_gemm_matches_float64_reference(tiling_test_data):
         log_background=data["log_background"],
     )
 
-    assert np.allclose(result_gemm_tiled, reference, rtol=1e-5, atol=1e-6)
+    assert np.allclose(result_gemm_tiled, reference, **GEMM_LOG_TERMS_FLOAT32)
 
 
 def test_tiling_very_large_grid():
@@ -111,6 +117,6 @@ def test_tiling_very_large_grid():
 
     assert result.shape == (n_dec, n_pos)
     assert np.all(np.isfinite(result))
-    assert np.allclose(result, reference, rtol=1e-5, atol=1e-6), (
+    assert np.allclose(result, reference, **GEMM_LOG_TERMS_FLOAT32), (
         f"max diff = {np.abs(result - reference).max()}"
     )

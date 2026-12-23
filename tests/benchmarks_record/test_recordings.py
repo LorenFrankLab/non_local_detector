@@ -5,6 +5,7 @@ import pytest
 from record import cases, recordings, run_case
 
 import non_local_detector
+from tests.conftest import FLOAT64_ROUNDING
 
 
 @pytest.mark.parametrize("n_bins", [5, 6, 13, 10_001, 709_321])
@@ -76,7 +77,7 @@ def test_a_decode_of_some_bins_holds_their_spikes_and_covers_them(simulated):
 def test_time_edges_are_uniform_at_the_sampling_frequency(simulated):
     edges = recordings.time_edges(simulated.position_time)
     np.testing.assert_allclose(
-        np.diff(edges), 1 / recordings.SAMPLING_FREQUENCY, rtol=1e-9
+        np.diff(edges), 1 / recordings.SAMPLING_FREQUENCY, **FLOAT64_ROUNDING
     )
     assert edges[0] == simulated.position_time[0]
     assert edges[-1] <= simulated.position_time[-1]

@@ -38,7 +38,12 @@ from non_local_detector.models.cont_frag_model import (
 )
 from non_local_detector.observation_models import ObservationModel
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import (
+    FLOAT32_ROUNDING,
+    FLOAT64_ROUNDING,
+    approx,
+    em_stops_at_max_iter,
+)
 from tests.models._helpers import CLUSTERLESS_SIM_RATE
 
 FAMILIES = ["sorted", "clusterless"]
@@ -79,9 +84,9 @@ def _canonical(spike_times, position_time, sample_weights) -> dict[float, float]
 
 
 def _assert_same_weights(actual, expected):
-    assert sorted(actual) == pytest.approx(sorted(expected))
+    assert sorted(actual) == approx(sorted(expected), FLOAT64_ROUNDING)
     for t, w in expected.items():
-        assert actual[t] == pytest.approx(w, abs=1e-12), f"spike at t={t}"
+        assert actual[t] == approx(w, FLOAT64_ROUNDING), f"spike at t={t}"
 
 
 def _spy(monkeypatch, family):
@@ -279,7 +284,7 @@ def test_clusterless_exposure_uses_full_timeline_mask(
         / (mask.sum() * np.median(np.diff(sim.position_time)))
         for times in sim.spike_times
     ]
-    np.testing.assert_allclose(model["mean_rates"], expected_rates, rtol=1e-5)
+    np.testing.assert_allclose(model["mean_rates"], expected_rates, **FLOAT32_ROUNDING)
 
     if algorithm in ("clusterless_mark_glm", "clusterless_probe_mixture"):
         # No occupancy is stored: exposure enters each rate map's GLM fit, and
@@ -305,7 +310,7 @@ def test_clusterless_exposure_uses_full_timeline_mask(
         **detector._resolve_clusterless_algorithm_params(),
     )
     key = "log_occupancy" if algorithm == "clusterless_gmm" else "occupancy"
-    np.testing.assert_allclose(model[key], subset[key], rtol=1e-4, atol=1e-6)
+    np.testing.assert_allclose(model[key], subset[key], **FLOAT32_ROUNDING)
 
 
 # The test asserts the "no training samples" warning; the backend's zero-exposure
@@ -345,7 +350,7 @@ def test_clusterless_group_without_training_coverage(gapped_clusterless_run, alg
         time_edges=time_edges_from_centers(sim.position_time[:500]),
     ).acausal_posterior.values
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5)
+    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
 
 # The test asserts the "no training samples" warning; the backend's zero-exposure
@@ -387,7 +392,7 @@ def test_sorted_group_without_training_coverage(clusterless_sim, algorithm):
         spike_times, time_edges=time_edges_from_centers(sim.position_time[:500])
     ).acausal_posterior.values
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5)
+    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)
 
 
 # max_iter=2 is a speed cap, so EM stops before convergence.
@@ -435,4 +440,4 @@ def test_glm_em_refit_with_gapped_mask_and_off_sample_spikes():
     assert np.all(np.isfinite(model["place_fields"]))
     posterior = results.acausal_state_probabilities.values
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, rtol=1e-5)
+    np.testing.assert_allclose(posterior.sum(axis=-1), 1.0, **FLOAT32_ROUNDING)

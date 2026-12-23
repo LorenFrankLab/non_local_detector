@@ -42,9 +42,9 @@ Key functionalities include:
     - `fit_sorted_spikes_glm_encoding_model`: Orchestrates the fitting process
       for *all neurons*: it builds every neuron's weighted spike counts, sums
       them and the exposure over position cells a sixteenth of the knot
-      spacing wide (`prepare_rate_map_basis`), calls
-      `fit_poisson_regressions` once on the cells (`fit_prepared_rate_maps`),
-      and computes the resulting place fields (expected firing rate across
+      spacing wide (`prepare_rate_map_basis`), fits all the neurons to the
+      cells in one call of the same solver (`fit_prepared_rate_maps`), and
+      computes the resulting place fields (expected firing rate across
       space).
 
 3.  **Likelihood Prediction:**
@@ -104,6 +104,7 @@ from non_local_detector.likelihoods.common import (
     EPS,
     RATE_EPS_HZ,
     SpikeTimeOrder,
+    _count_block_rows,
     as_array,
     as_arrays,
     blocked_nonlocal_poisson_log_likelihood,
@@ -121,6 +122,7 @@ from non_local_detector.likelihoods.common import (
     spike_counts_matrix,
     validate_encoding_contract,
     validate_population_lengths,
+    validate_positive_int,
 )
 from non_local_detector.likelihoods.diffusion import (
     cached_eigenbasis,
@@ -913,9 +915,8 @@ def default_rate_map_basis(
 def _validate_rate_map_basis(
     rate_map_basis: str,
     environment: Environment,
-    n_rate_map_modes: int | None,
 ) -> None:
-    """Check the rate-map basis name, its environment, and its mode count."""
+    """Check the rate-map basis name and its environment."""
     if rate_map_basis not in get_args(RateMapBasis):
         msg = f"rate_map_basis must be one of {get_args(RateMapBasis)}"
         raise ValidationError(msg, got=repr(rate_map_basis))
@@ -925,9 +926,6 @@ def _validate_rate_map_basis(
             "graph: on a track graph the branch splines already follow its topology"
         )
         raise ValidationError(msg, hint='Use rate_map_basis="spline".')
-    if n_rate_map_modes is not None and n_rate_map_modes < 1:
-        msg = "n_rate_map_modes must be a positive integer or None"
-        raise ValidationError(msg, got=repr(n_rate_map_modes))
 
 
 @dataclass(frozen=True, eq=False)
@@ -2691,7 +2689,17 @@ def prepare_rate_map_basis(
         validate_penalty_options,
     )
 
-    _validate_rate_map_basis(rate_map_basis, environment, n_rate_map_modes)
+    _validate_rate_map_basis(rate_map_basis, environment)
+    n_rate_map_modes = validate_positive_int(
+        "n_rate_map_modes", n_rate_map_modes, allow_none=True
+    )
+    if not emission_knot_spacing > 0:
+        msg = "emission_knot_spacing must be positive"
+        raise ValidationError(
+            msg,
+            expected="a spacing > 0, in position units",
+            got=repr(emission_knot_spacing),
+        )
     validate_penalty_options(
         l2_penalty,
         log_rate_smoothness_length,
@@ -3028,7 +3036,8 @@ def _select_log_rate_prior(
     Builds the fit's basis and position cells with ``prepare_rate_map_basis``
     and selects the prior with
     :func:`~non_local_detector.likelihoods.rate_map_prior.select_log_rate_prior`.
-    Without a rate map there is no prior to select, and none is set.
+    Without a rate map above the rate floor there is no prior to select, and
+    none is set.
 
     Parameters
     ----------
@@ -3063,10 +3072,11 @@ def _select_log_rate_prior(
     Returns
     -------
     log_rate_smoothness_length : float or None
-        Selected length scale, in position units; None when ``n_maps`` is 0.
+        Selected length scale, in position units; None when ``n_maps`` is 0 or
+        every map is at the rate floor.
     log_rate_smoothness_std : float or None
         Selected marginal SD of the Whittle-Matern term, in nats; None when
-        ``n_maps`` is 0.
+        ``n_maps`` is 0 or every map is at the rate floor.
     """
     # Imported here: rate_map_prior imports the basis classes from this module.
     from non_local_detector.likelihoods import rate_map_prior
@@ -3105,6 +3115,8 @@ def _select_log_rate_prior(
     selection = rate_map_prior.select_log_rate_prior(
         prepared, environment, cell_counts, log_rate_prior_std
     )
+    if selection is None:
+        return None, None
     return selection.log_rate_smoothness_length, selection.log_rate_smoothness_std
 
 
@@ -3488,7 +3500,7 @@ def predict_sorted_spikes_glm_log_likelihood(
                     "before caps were stored."
                 ),
             )
-    durations = jnp.asarray(rows.durations())
+    durations = rows.durations()
     row_time = decode_bin_centers(rows.time_edges, rows.start, rows.stop)
 
     if is_local:
@@ -3504,12 +3516,14 @@ def predict_sorted_spikes_glm_log_likelihood(
             get_position_at_time(position_time, position, row_time, environment),
             environment,
         )
-        emission_predict_matrix = make_spline_predict_matrix(
-            emission_design_info, interpolated_position
-        )
-        design = jnp.asarray(emission_predict_matrix)
         coefficients = jnp.asarray(coefficients)
         caps = None if rate_caps is None else jnp.asarray(rate_caps)
+        # A tensor basis evaluates every spline column, then selects the fit's.
+        n_basis_columns = (
+            emission_design_info.design_fingerprint.shape[1]
+            if isinstance(emission_design_info, TensorSplineBasis)
+            else coefficients.shape[1]
+        )
 
         def evaluate(start: int, stop: int) -> jax.Array:
             block = slice(start - rows.start, stop - rows.start)
@@ -3524,10 +3538,12 @@ def predict_sorted_spikes_glm_log_likelihood(
             return cast(
                 jax.Array,
                 _local_glm_log_likelihood(
-                    design[block],
+                    make_spline_predict_matrix(
+                        emission_design_info, interpolated_position[block]
+                    ),
                     coefficients,
                     jnp.asarray(counts),
-                    durations[block],
+                    jnp.asarray(durations[block]),
                     caps,
                 ),
             )
@@ -3539,6 +3555,9 @@ def predict_sorted_spikes_glm_log_likelihood(
             evaluate,
             "Local Likelihood",
             disable_progress_bar=disable_progress_bar,
+            # A block holds a float64 (rows, basis columns) design as well as
+            # the (rows, neurons) counts; in 2-D the basis is often wider.
+            block_rows=_count_block_rows(max(len(spike_times), n_basis_columns)),
         )[:, None]
     else:
         log_likelihood = blocked_nonlocal_poisson_log_likelihood(
@@ -3547,7 +3566,7 @@ def predict_sorted_spikes_glm_log_likelihood(
             rows.start,
             rows.stop,
             jnp.asarray(place_fields)[:, is_track_interior],
-            durations,
+            jnp.asarray(durations),
             no_spike_part_log_likelihood[is_track_interior],
             disable_progress_bar=disable_progress_bar,
             _spike_time_order=rows.spike_time_order,

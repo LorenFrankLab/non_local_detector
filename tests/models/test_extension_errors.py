@@ -26,6 +26,7 @@ from non_local_detector.discrete_state_transitions import (
 )
 from non_local_detector.exceptions import DataError, ValidationError
 from non_local_detector.likelihoods import _SORTED_SPIKES_ALGORITHMS
+from tests.conftest import FLOAT32_RELATIVE
 from tests.models._helpers import SORTED_SIM_RATE, _assert_unchanged, _snapshot
 
 _ALGORITHM = "sorted_spikes_kde"
@@ -341,7 +342,7 @@ def test_missing_bins_hold_when_a_replaced_likelihood_ignores_the_mask(sorted_si
 
     result = detector.predict(**decode, is_missing=is_missing).acausal_posterior
 
-    np.testing.assert_allclose(result.values, expected.values, atol=1e-6)
+    np.testing.assert_allclose(result.values, expected.values, **FLOAT32_RELATIVE)
 
 
 def test_block_between_one_bin_states_has_no_bins_to_check():

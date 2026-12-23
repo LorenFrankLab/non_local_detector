@@ -27,6 +27,7 @@ from non_local_detector.models._state_space import state_layout
 from non_local_detector.models.base import (
     ObservationModel,
 )
+from tests.conftest import FLOAT64_RELATIVE, FLOAT64_ROUNDING, approx
 
 
 def _transition_grid(n_states):
@@ -339,7 +340,9 @@ class TestInitializeEnvironmentsFitting:
         decoder.initialize_environments(np.linspace(0, 100, 50)[:, np.newaxis])
         decoder.initialize_environments(np.linspace(0, 50, 50)[:, np.newaxis])
 
-        assert decoder.environments_[0].place_bin_edges_.max() == pytest.approx(50.0)
+        assert decoder.environments_[0].place_bin_edges_.max() == approx(
+            50.0, FLOAT64_ROUNDING
+        )
 
     def test_initialize_environments_fits_position_data(self, simple_1d_environment):
         """Test that initialize_environments fits the environment on position data."""
@@ -417,7 +420,9 @@ class TestInitializeEnvironmentsFitting:
         # straight edge from (0, 0) to (10, 0) equals the x coordinate
         assert len(received) == 1
         assert received[0].squeeze().ndim == 1
-        np.testing.assert_allclose(received[0].squeeze(), position_2d[:, 0])
+        np.testing.assert_allclose(
+            received[0].squeeze(), position_2d[:, 0], **FLOAT64_RELATIVE
+        )
         assert decoder.environments_[0].place_bin_centers_.shape[1] == 1
 
 

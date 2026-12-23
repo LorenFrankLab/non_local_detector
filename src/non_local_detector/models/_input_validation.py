@@ -42,6 +42,7 @@ from non_local_detector.exceptions import (
     ValidationError,
 )
 from non_local_detector.likelihoods.common import (
+    as_arrays,
     resolve_row_slice,
     validate_spike_feature_population,
 )
@@ -766,7 +767,7 @@ class _ValidatedInputs:
     spike_data : tuple
         ``spike_times``, then ``spike_waveform_features`` when clusterless.
         ``spike_times`` are numeric arrays except when decoding, whose
-        binning reads them as they are.
+        binning reads them as they are. The features are arrays.
     position_time : np.ndarray, shape (n_time_position,), or None
     position : np.ndarray, shape (n_time_position, n_position_dims), or None
     is_training : np.ndarray of bool, shape (n_time_position,), or None
@@ -2207,7 +2208,9 @@ class _InputValidationMixin:
                 )
         return replace(
             inputs,
-            spike_data=spike_data,
+            # Fitting and decoding index the features by spike: a DataFrame would
+            # be indexed by column, a list not at all.
+            spike_data=(*spike_data[:1], *map(as_arrays, spike_data[1:])),
             position=position,
             encoding_support=encoding_support,
             time_edges=checked_edges,

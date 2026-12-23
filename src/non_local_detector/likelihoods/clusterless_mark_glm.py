@@ -13,10 +13,11 @@ each ``lambda_ek(x)`` is a Poisson GLM rate map. The fit has two stages:
     ``n_mark_components`` is an upper bound, not the number used.
 2.  **Space.** Each spike is split between the components by its mark
     responsibilities, and each component's rate map is fit to those soft counts
-    with occupancy as exposure. The maps use the sorted-spikes GLM's basis
-    (cubic splines along the branches of a track graph, or a tensor spline over
-    the environment), position-cell sums and log-rate prior (see
-    ``fit_sorted_spikes_glm_encoding_model``).
+    with occupancy as exposure. The maps use the sorted-spikes GLM's splines
+    (along the branches of a track graph, or over position in 1-D), or in 2-D
+    open fields, by default, the environment's smoothest eigenmodes
+    (``rate_map_basis``). The position-cell sums and log-rate prior are also
+    that GLM's (see ``fit_sorted_spikes_glm_encoding_model``).
 
 Every rate the model reports is the fitted map clamped at the component's rate
 cap, ``min(lambda_ek(x), rate_caps[e][k])``: the largest fitted rate over the
@@ -152,6 +153,12 @@ __all__ = [
 # marks do not use keeps about one spike of prior mass but almost no
 # responsibility, at any number of spikes.
 _MIN_COMPONENT_SPIKES = 1.0
+
+# The covariance prior is regularized when its smallest variance in any
+# direction is below this fraction of ``reg_covar``. ``reg_covar`` is added to
+# each component's empirical covariance, so marks that vary less than a
+# thousandth of it in some direction carry no information there.
+_SINGULAR_PRIOR_FRACTION = 1e-3
 
 # The default cap on the spikes of a mark-mixture fit, and the spike count
 # that smaller fits are padded to on an accelerator (``fit_mark_mixture``).
@@ -577,7 +584,7 @@ def _fit_variational_mixture(
     weight_concentration_prior : jax.Array, shape ()
         Dirichlet-process concentration.
     reg_covar : jax.Array, shape ()
-        Added to each component covariance diagonal.
+        Added to the diagonal of each component's empirical covariance.
     tol : jax.Array, shape ()
         Convergence tolerance on the lower bound (a sum over spikes).
     n_fitted : jax.Array of int, shape ()
@@ -765,8 +772,12 @@ def fit_mark_mixture(
         Dirichlet-process concentration; smaller values favor fewer
         components. By default None (scikit-learn's ``1 / n_components``).
     reg_covar : float, optional
-        Added to each covariance diagonal, in squared mark units, by default
-        ``DEFAULT_GMM_REG_COVAR``.
+        Added to the diagonal of each component's empirical covariance, in
+        squared mark units, by default ``DEFAULT_GMM_REG_COVAR``. The fitted
+        covariance averages that with the covariance prior, so the variance of
+        a component with few spikes can be smaller. Also added to the covariance
+        prior (the marks' covariance) when that is singular, as with constant
+        or linearly dependent channels.
     max_spikes : int, optional
         At most this many positive-weight spikes, drawn at random with
         ``random_state``, are used for the fit, by default 20,000.
@@ -886,6 +897,15 @@ def fit_mark_mixture(
         ) + reg_covar * np.eye(n_features)
     else:
         covariance_prior = np.atleast_2d(np.cov(marks.T, aweights=weights))
+        if (
+            np.linalg.eigvalsh(covariance_prior)[0]
+            < _SINGULAR_PRIOR_FRACTION * reg_covar
+        ):
+            # Constant or linearly dependent channels: along them a component
+            # left with little weight shrinks to the prior's zero variance,
+            # so its density there grows without bound and it takes the other
+            # components' spikes, or its factorization fails.
+            covariance_prior += reg_covar * np.eye(n_features)
     # Zero-weight padding rows let fits share a compiled fit. An accelerator
     # pads to one size: compiling costs far more there than the rows, and the
     # fits take turns. On the CPU the rows cost more than the compiles saved.
@@ -1042,8 +1062,9 @@ def fit_clusterless_mark_glm_encoding_model(
         Dirichlet-process concentration of the mark mixture; smaller values
         favor fewer components. By default None (``1 / n_mark_components``).
     mark_reg_covar : float, optional
-        Added to each mark covariance diagonal, in squared mark units, by
-        default ``DEFAULT_GMM_REG_COVAR`` (1.0).
+        Added to the diagonal of each mark component's empirical covariance, in
+        squared mark units, by default ``DEFAULT_GMM_REG_COVAR`` (1.0). See
+        ``reg_covar`` of :func:`fit_mark_mixture`.
     mark_fit_max_spikes : int, optional
         At most this many spikes per electrode, drawn at random, fit the mark
         mixture, by default 20,000. Every spike contributes to the rate maps.
@@ -1127,7 +1148,7 @@ def fit_clusterless_mark_glm_encoding_model(
         ``environment_grid``, and:
 
         emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-            The rate maps' spline basis.
+            The rate maps' basis.
         mark_mixtures : list of MarkMixture or None
             Per electrode; None for a zero-rate electrode (no positive-weight
             encoding spikes).
@@ -1144,9 +1165,9 @@ def fit_clusterless_mark_glm_encoding_model(
             sample weight. Every rate the model reports is clamped at it, so a
             map does not extrapolate above the range its data reached where
             the animal never went.
-        summed_ground_process_intensity : jax.Array, shape (n_interior_bins,)
+        summed_ground_process_intensity : np.ndarray, shape (n_interior_bins,)
             Sum of every component's (clamped) rate, in Hz.
-        mean_rates : jax.Array, shape (n_electrodes,)
+        mean_rates : np.ndarray, shape (n_electrodes,)
             Weighted mean firing rate per electrode, in Hz.
         mark_dimensions : list of int
         spike_block_size, disable_progress_bar
@@ -1156,6 +1177,9 @@ def fit_clusterless_mark_glm_encoding_model(
             Weighted encoding occupancy time in seconds.
     """
     spike_block_size = validate_positive_int("spike_block_size", spike_block_size)
+    if not (np.isfinite(mark_reg_covar) and mark_reg_covar > 0.0):
+        msg = "mark_reg_covar must be finite and positive"
+        raise ValidationError(msg, expected="> 0", got=repr(mark_reg_covar))
     position_time = as_array(position_time)
     spike_times = as_arrays(spike_times)
     spike_waveform_features = as_arrays(spike_waveform_features)
@@ -2060,7 +2084,7 @@ def predict_clusterless_mark_glm_log_likelihood(
     environment : Environment
         The environment the model was fit on.
     emission_design_info : TrackGraphBasis, TensorSplineBasis or EigenmodeBasis
-        The rate maps' spline basis, from the fit.
+        The rate maps' basis, from the fit.
     mark_mixtures : list of MarkMixture or None
         Per electrode, from the fit; None for a zero-rate electrode.
     rate_coefficients : list of np.ndarray or None

@@ -34,13 +34,25 @@ from non_local_detector.likelihoods.common.kernel_density import (
     _repair_sizes,
     _tiled_scaled_kde_log_densities,
 )
-from tests.conftest import precision_mode
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    assert_finite_allclose,
+    precision_mode,
+    tolerance,
+)
 from tests.likelihoods._kde_nonlocal import nonlocal_log_terms
 from tests.likelihoods.conftest import (
     count_compilations,
     realistic_log_background,
     training_mark_references,
 )
+
+# The log kernel and log occupancy, both near -201 in float32, cancel to the
+# log intensity: two roundings of that magnitude, each up to half an ulp
+# (7.6e-6). 3.4e-6 measured.
+CANCELLED_LOG_INTENSITY_FLOAT32 = {"rtol": 1e-5, "atol": 2e-5}
 
 
 def fit_clusterless_kde(
@@ -93,7 +105,7 @@ def test_equal_occupancy_and_spike_densities_keep_the_mean_rate(
     score = predict(
         *decode_args, time_edges=np.array([0.0, 1.0]), is_local=is_local, **model
     )
-    np.testing.assert_allclose(score, -1.0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(score, -1.0, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize(("fit", "predict", "clusterless"), MODELS[1:])
@@ -129,7 +141,7 @@ def test_mark_event_term_survives_small_position_densities(
     )
     expected = -0.5 * np.log(2 * np.pi)
     np.testing.assert_allclose(
-        np.asarray(with_spike - baseline), expected, rtol=1e-5, atol=2e-5
+        np.asarray(with_spike - baseline), expected, **CANCELLED_LOG_INTENSITY_FLOAT32
     )
 
 
@@ -173,14 +185,18 @@ def test_tiled_mark_ratios_match_the_gaussian_reference(
         [np.zeros((1, n_features))],
         **common,
     )
-    np.testing.assert_allclose(baseline, -1.0, rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(baseline, -1.0, **FLOAT32_ROUNDING)
     expected = -0.5 * n_features * np.log(2 * np.pi)
-    np.testing.assert_allclose(with_spike - baseline, expected, rtol=1e-5, atol=2e-5)
+    np.testing.assert_allclose(
+        with_spike - baseline, expected, **CANCELLED_LOG_INTENSITY_FLOAT32
+    )
 
 
 def test_log_ratio_keeps_tiny_rate_and_reports_invalid_densities():
     log_rate = log_density_intensity(1e-30, jnp.asarray([95.0]), jnp.asarray([0.0]))
-    np.testing.assert_allclose(np.exp(log_rate), 1e-30 * np.exp(95.0), rtol=1e-5)
+    np.testing.assert_allclose(
+        np.exp(log_rate), 1e-30 * np.exp(95.0), **FLOAT32_ROUNDING
+    )
     assert np.isneginf(
         log_density_intensity(0.0, jnp.asarray(-np.inf), jnp.asarray(-np.inf))
     )
@@ -210,7 +226,7 @@ def test_tiled_tail_ratio_is_correct_with_zero_weight_prefix(use_streaming):
     )[0, 0]
     log_intensity = -0.02 - 0.5 * np.log(2 * np.pi)
     expected = np.logaddexp(log_intensity, float(log_background[0]))
-    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-5)
+    np.testing.assert_allclose(actual, expected, **CANCELLED_LOG_INTENSITY_FLOAT32)
 
 
 def test_sorted_public_local_path_preserves_nan_position_diagnostic():
@@ -277,7 +293,7 @@ def test_true_log_density_matches_log_space_evaluation_in_and_beyond_tails(
     assert np.isfinite(expected).all()
     assert (np.asarray(expected[-3:]) < LOG_EPS).all()
     assert (np.asarray(expected[:-3]) > LOG_EPS).all()
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=2e-5)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 def test_one_dimensional_pass_scales_distant_tails_without_log_space(monkeypatch):
@@ -293,7 +309,7 @@ def test_one_dimensional_pass_scales_distant_tails_without_log_space(monkeypatch
     )
     values = _true_log_density(points, samples, std, 64, weights)
     expected = _log_space_density(points, samples, std, 64, weights)
-    np.testing.assert_allclose(values, expected, rtol=1e-6, atol=2e-5)
+    np.testing.assert_allclose(values, expected, **FLOAT32_ROUNDING)
 
 
 def _float64_log_kde(points, samples, std, weights):
@@ -331,7 +347,7 @@ def test_repairs_of_different_counts_share_compiled_kernels():
     for n_far, points in cases.items():
         expected = _float64_log_kde(points, samples, std, weights)
         assert (expected[:n_far] < -10_000).all()
-        np.testing.assert_allclose(actual[n_far], expected, rtol=1e-6, atol=2e-5)
+        np.testing.assert_allclose(actual[n_far], expected, **FLOAT32_ROUNDING)
 
 
 def test_true_log_density_matches_log_space_for_extremely_light_neighbors():
@@ -346,7 +362,7 @@ def test_true_log_density_matches_log_space_for_extremely_light_neighbors():
     std = jnp.ones(1)
     actual = _true_log_density(points, samples, std, 64, weights)
     expected = _log_space_density(points, samples, std, 64, weights)
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-4)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
 
 
 @pytest.mark.parametrize("entry", ["kde_log_density", "predict_log"])
@@ -365,7 +381,7 @@ def test_true_log_density_keeps_positive_weights_of_any_ratio(entry):
     else:
         actual = _true_log_density(points, samples, std, 64, weights)
     expected = np.log(1e-30 / (1e-30 + 1e10)) - 0.5 * np.log(2 * np.pi)
-    np.testing.assert_allclose(actual, [expected], rtol=1e-6)
+    np.testing.assert_allclose(actual, [expected], **FLOAT32_RELATIVE)
 
 
 def test_true_log_density_recovers_mass_carried_by_terms_below_tiny():
@@ -383,7 +399,7 @@ def test_true_log_density_recovers_mass_carried_by_terms_below_tiny():
     expected = np.log(
         (1e-37 + 1000 * np.exp(-0.5 * np.float32(13.4) ** 2)) / (1e-37 + 1000)
     ) - 0.5 * np.log(2 * np.pi)
-    np.testing.assert_allclose(actual, [expected], rtol=1e-6)
+    np.testing.assert_allclose(actual, [expected], **FLOAT32_RELATIVE)
 
 
 @pytest.mark.parametrize("is_local", [False, True])
@@ -419,8 +435,8 @@ def test_public_tiled_prediction_keeps_the_rate_for_weights_near_float_max(is_lo
                 **model,
             )
         )
-    np.testing.assert_allclose(scores[0], -1.0, rtol=1e-5)
-    np.testing.assert_allclose(scores[1], scores[0], rtol=1e-5)
+    np.testing.assert_allclose(scores[0], -1.0, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(scores[1], scores[0], **FLOAT32_ROUNDING)
 
 
 def test_true_log_density_keeps_nan_points_and_samples_visible():
@@ -433,7 +449,7 @@ def test_true_log_density_keeps_nan_points_and_samples_visible():
     np.testing.assert_allclose(
         with_nan_point[1],
         _log_space_density(points, samples, std, 64, jnp.ones(3))[1],
-        rtol=1e-6,
+        **FLOAT32_RELATIVE,
     )
     with_nan_sample = _true_log_density(
         jnp.asarray([[0.5], [5.0]]),
@@ -481,7 +497,7 @@ def test_batched_log_densities_match_each_model(n_dims):
     )
     for batched, model in zip(kde_log_densities(models, points), models, strict=True):
         np.testing.assert_allclose(
-            batched, kde_log_density(model, points), rtol=1e-6, atol=2e-5
+            batched, kde_log_density(model, points), **FLOAT32_ROUNDING
         )
 
 
@@ -510,8 +526,11 @@ def test_batched_1d_scale_keeps_sample_precision_at_other_point_dtypes(
         points = np.array([[point]], point_dtype)
         (batched,) = kde_log_densities([model], points)
         expected = model.predict_log(jnp.asarray(points))
-        assert np.all(np.isfinite(batched))
-        np.testing.assert_allclose(batched, expected, rtol=1e-6)
+        assert_finite_allclose(
+            batched,
+            expected,
+            tolerance(x64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE),
+        )
 
 
 def test_batched_log_densities_group_bandwidths_by_value_and_dtype():
@@ -523,7 +542,9 @@ def test_batched_log_densities_group_bandwidths_by_value_and_dtype():
     ]
     points = jnp.asarray([[0.0], [3.0]], jnp.float32)
     for batched, model in zip(kde_log_densities(models, points), models, strict=True):
-        np.testing.assert_allclose(batched, kde_log_density(model, points), rtol=1e-6)
+        np.testing.assert_allclose(
+            batched, kde_log_density(model, points), **FLOAT32_RELATIVE
+        )
 
 
 @pytest.mark.parametrize(

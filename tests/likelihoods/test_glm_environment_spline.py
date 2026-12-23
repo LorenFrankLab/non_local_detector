@@ -15,6 +15,11 @@ from non_local_detector.likelihoods.sorted_spikes_glm import (
     predict_sorted_spikes_glm_log_likelihood,
 )
 from non_local_detector.time_edges import time_edges_from_centers
+from tests.conftest import FLOAT32_RELATIVE
+
+# The GLM's iterative fit against the closed-form rate: the optimizer's stopping
+# point, not rounding.
+GLM_FIT_RTOL = 1e-6
 
 
 def _fit(env, time, position, spikes, **kwargs):
@@ -105,7 +110,7 @@ def test_one_center_grid_is_intercept_only():
         encoding_time_range=[time[0], time[-1]],
     )
     assert model["coefficients"].shape == (1, 1)
-    np.testing.assert_allclose(model["place_fields"], 2.0, rtol=1e-6)
+    np.testing.assert_allclose(model["place_fields"], 2.0, rtol=GLM_FIT_RTOL)
 
 
 def test_unvisited_bins_do_not_extrapolate_in_two_dimensions():
@@ -167,4 +172,4 @@ def test_local_rate_beyond_the_environment_is_the_edge_bin_rate():
     )
     local_rate = -np.asarray(log_likelihood)[:, 0] / dt
     edge_rate = np.where(beyond < 50.0, field[0], field[-1])
-    np.testing.assert_allclose(local_rate, edge_rate, rtol=1e-5)
+    np.testing.assert_allclose(local_rate, edge_rate, **FLOAT32_RELATIVE)

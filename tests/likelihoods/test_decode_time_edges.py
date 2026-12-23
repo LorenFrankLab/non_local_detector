@@ -21,6 +21,11 @@ from non_local_detector.likelihoods.no_spike import predict_no_spike_log_likelih
 from tests.conftest import tiny_fixture_warnings
 from tests.likelihoods.conftest import ALGORITHMS
 
+# Local rows against the non-local column at the same bin center, two float32
+# paths: 4.8e-6 at magnitudes up to 8.5 (0.50 of FLOAT32_ROUNDING here, too
+# close to it for that default).
+LOCAL_AT_CENTER_RTOL = 1e-3
+
 pytestmark = tiny_fixture_warnings
 
 EDGES = np.arange(6.0)  # five bins
@@ -224,4 +229,4 @@ def test_local_position_is_evaluated_at_bin_centers(
         non_local[i, low if p == 25.0 else high]
         for i, p in enumerate(expected_position)
     ]
-    np.testing.assert_allclose(local, expected, rtol=1e-3)
+    np.testing.assert_allclose(local, expected, rtol=LOCAL_AT_CENTER_RTOL)

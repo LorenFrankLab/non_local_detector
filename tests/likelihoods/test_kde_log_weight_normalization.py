@@ -6,6 +6,8 @@ import numpy as np
 import pytest
 
 from non_local_detector.likelihoods.common import LOG_EPS, log_kde
+from tests.conftest import FLOAT32_RELATIVE, FLOAT32_ROUNDING
+from tests.likelihoods.conftest import LOG_EPS_RTOL
 
 
 @pytest.mark.parametrize("count", [3, 7, 257])
@@ -30,7 +32,7 @@ def test_log_kde_zero_weights_have_zero_safe_query_and_sample_gradients(count):
     value, (query_grad, sample_grad) = jax.value_and_grad(score, argnums=(0, 1))(
         query, samples
     )
-    np.testing.assert_allclose(value, LOG_EPS)
+    np.testing.assert_allclose(value, LOG_EPS, rtol=LOG_EPS_RTOL)
     np.testing.assert_array_equal(query_grad, 0.0)
     np.testing.assert_array_equal(sample_grad, 0.0)
 
@@ -42,7 +44,7 @@ def test_log_kde_is_invariant_to_global_weight_scale(scale):
     weights = jnp.linspace(0.1, 1.0, 8)
     reference = log_kde(query, samples, jnp.ones(1), weights)
     actual = log_kde(query, samples, jnp.ones(1), weights * scale)
-    np.testing.assert_allclose(actual, reference, rtol=1e-6, atol=1e-6)
+    np.testing.assert_allclose(actual, reference, **FLOAT32_ROUNDING)
 
 
 def test_log_kde_weighted_gaussian_density_and_query_gradient_match_oracle():
@@ -59,8 +61,10 @@ def test_log_kde_weighted_gaussian_density_and_query_gradient_match_oracle():
     mass = kernels * np.asarray(weights)[None, :]
     expected = np.log(mass.sum(axis=1) / np.asarray(weights).sum())
     expected_grad = (-difference * mass).sum(axis=1) / mass.sum(axis=1)
-    np.testing.assert_allclose(actual, expected, rtol=1e-6, atol=1e-6)
-    np.testing.assert_allclose(jax.grad(score)(query)[:, 0], expected_grad, rtol=1e-6)
+    np.testing.assert_allclose(actual, expected, **FLOAT32_ROUNDING)
+    np.testing.assert_allclose(
+        jax.grad(score)(query)[:, 0], expected_grad, **FLOAT32_RELATIVE
+    )
 
 
 def test_log_kde_keeps_a_weight_whose_ratio_to_the_largest_underflows():
@@ -72,4 +76,4 @@ def test_log_kde_keeps_a_weight_whose_ratio_to_the_largest_underflows():
         jnp.array([1e-30, 1e10]),
     )
     expected = np.log(1e-30 / (1e-30 + 1e10)) - 0.5 * np.log(2 * np.pi)
-    np.testing.assert_allclose(actual, [expected], rtol=1e-6)
+    np.testing.assert_allclose(actual, [expected], **FLOAT32_RELATIVE)

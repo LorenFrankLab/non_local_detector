@@ -53,6 +53,29 @@ from non_local_detector.model_checking.clusterless import (
     ks_uniformity_test,
     mdci_transform,
 )
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+)
+from tests.model_checking.conftest import MODEL_SIGNIFICANCE_LEVEL, REJECTION_P_VALUE
+
+# Rescaled times from predict's float32 bin intensities (0.005 to 0.32):
+# 5.5e-8 measured.
+BIN_INTENSITY_FLOAT32 = {"rtol": 1e-5, "atol": 1e-9}
+
+# The float32 predict path against the model's own log intensities: up to
+# 8.4e-6 at magnitudes up to 26 (0.32 of FLOAT32_ROUNDING here, too close to it
+# for that default).
+PREDICT_LOG_INTENSITY_ATOL = 5e-5
+# Float32 ground intensities: 7.6e-6 at magnitudes up to 21 (0.54 of
+# FLOAT32_ROUNDING here, too close to it for that default).
+GROUND_INTENSITY_RTOL = 2e-6
+
+# Effect size: the transform without the mark reference moves u this far
+# from the elapsed fraction.
+BACKGROUND_EFFECT_MIN = 0.1
 
 N_CHANNELS = 6
 SAMPLING_FREQUENCY = 100.0
@@ -275,8 +298,7 @@ def _check_local_spike_terms(model, centers, marks, spike_terms):
         likelihood.electrode_spike_log_intensities(
             model, 0, marks, background, positions=centers
         ),
-        rtol=0,
-        atol=5e-5,
+        **FLOAT32_ROUNDING,
     )
     log_intensity = logsumexp(
         likelihood.electrode_component_log_rates(model, 0, centers)
@@ -287,7 +309,7 @@ def _check_local_spike_terms(model, centers, marks, spike_terms):
         spike_terms[:, 0],
         np.logaddexp(log_intensity, LOG_RATE_EPS_HZ),
         rtol=0,
-        atol=5e-5,
+        atol=PREDICT_LOG_INTENSITY_ATOL,
     )
 
 
@@ -367,7 +389,7 @@ def test_component_gaussians_are_the_fitted_mark_densities(simulate, fitted, nam
     )
     expected = model["mark_mixtures"][0].log_component_density(marks)
     # Observed: up to 8.0e-14 relative (float64 rounding of the conversions).
-    np.testing.assert_allclose(log_density, expected, rtol=1e-12)
+    np.testing.assert_allclose(log_density, expected, **FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize("name", CONFIGURATIONS)
@@ -386,7 +408,9 @@ def test_intensity_at_bins_is_the_nonlocal_predict_intensity(simulate, fitted, n
     expected = np.logaddexp(log_intensity, LOG_RATE_EPS_HZ)
     # Predict scores in float32. Log intensities here are -28 to -12, where a
     # float32 ulp is 1.9e-6. Observed: up to 8.4e-6.
-    np.testing.assert_allclose(spike_terms, expected, rtol=0, atol=5e-5)
+    np.testing.assert_allclose(
+        spike_terms, expected, rtol=0, atol=PREDICT_LOG_INTENSITY_ATOL
+    )
 
 
 @pytest.mark.parametrize("name", CONFIGURATIONS)
@@ -412,7 +436,9 @@ def test_rates_at_positions_are_the_local_predict_rates(
     )
     ground = electrode.ground_intensity(centers)
     # Float32. Observed: up to 3.2e-7 relative.
-    np.testing.assert_allclose(-silent[:, 0] - RATE_EPS_HZ, ground, rtol=2e-6)
+    np.testing.assert_allclose(
+        -silent[:, 0] - RATE_EPS_HZ, ground, rtol=GROUND_INTENSITY_RTOL
+    )
     _check_local_spike_terms(model, centers, marks, spike_terms)
 
 
@@ -427,7 +453,7 @@ def test_transforms_are_uniform_for_data_from_the_fitted_model(
     assert u.shape == (len(spike_times),)
     assert v.shape == marks.shape
     result = ks_uniformity_test(np.column_stack((u, v)))
-    assert result.p_value.min() > 1e-3, result
+    assert result.p_value.min() > MODEL_SIGNIFICANCE_LEVEL, result
 
 
 @pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
@@ -440,7 +466,7 @@ def test_transforms_reject_shifted_marks(simulate, fitted, name, transform):
     _, v = transform(
         fitted[name], 0, position_time, position, spike_times, marks + shift
     )
-    assert ks_uniformity_test(v).p_value[0] < 1e-6
+    assert ks_uniformity_test(v).p_value[0] < REJECTION_P_VALUE
 
 
 @pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
@@ -453,11 +479,11 @@ def test_ircm_rejects_a_doubled_rate(simulate, fitted, name):
         make_spline_predict_matrix(model["emission_design_info"], position), float
     )
     log_two, *_ = np.linalg.lstsq(design, np.full(len(design), np.log(2.0)), rcond=None)
-    np.testing.assert_allclose(design @ log_two, np.log(2.0), rtol=1e-5)
+    np.testing.assert_allclose(design @ log_two, np.log(2.0), **FLOAT64_ROUNDING)
     coefficients = np.asarray(model["rate_coefficients"][0], float) + log_two
     doubled = {**model, "rate_coefficients": [coefficients]}
     u, _ = ircm_transform(doubled, 0, position_time, position, spike_times, marks)
-    assert ks_uniformity_test(u[:, None]).p_value[0] < 1e-6
+    assert ks_uniformity_test(u[:, None]).p_value[0] < REJECTION_P_VALUE
 
 
 @pytest.mark.parametrize("name", ["probe_local_whitened", "mark_glm"])
@@ -474,7 +500,7 @@ def test_mdci_rejects_a_missing_component(simulate, fitted, name):
     log_rate_maps[:, busiest] = LOG_RATE_EPS_HZ
     missing = {**model, "log_rate_maps": [log_rate_maps]}
     u, v = mdci_transform(missing, 0, position_time, position, spike_times, marks)
-    assert ks_uniformity_test(np.column_stack((u, v))).p_value.min() < 1e-6
+    assert ks_uniformity_test(np.column_stack((u, v))).p_value.min() < REJECTION_P_VALUE
 
 
 def _window(simulate, name, seed, duration=30.0, n_spikes=60):
@@ -529,7 +555,7 @@ def test_mdci_times_equal_the_integrated_intensity(simulate, fitted, recording, 
     )
     # The bin intensities are predict's float32 kernels. Observed: up to
     # 1.2e-6 relative (probe mixture) and 7.2e-8 (mark GLM).
-    np.testing.assert_allclose(u, expected, rtol=1e-5, atol=1e-9)
+    np.testing.assert_allclose(u, expected, **BIN_INTENSITY_FLOAT32)
 
 
 @pytest.mark.parametrize("name", ["probe_local_whitened", "probe_tail_df", "mark_glm"])
@@ -558,10 +584,10 @@ def test_background_explains_marks_far_from_every_component(simulate, fitted, na
     )
     without, _ = mdci_transform(model, 0, position_time, position, spike_times, far)
     # Observed: up to 1.2e-14 relative.
-    np.testing.assert_allclose(u, elapsed, rtol=1e-12)
-    np.testing.assert_allclose(v[:, 1:], background_cdf, rtol=1e-12)
-    np.testing.assert_allclose(ircm_v[:, 1:], background_cdf, rtol=1e-12)
-    assert np.max(np.abs(without - elapsed)) > 0.1
+    np.testing.assert_allclose(u, elapsed, **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(v[:, 1:], background_cdf, **FLOAT64_RELATIVE)
+    np.testing.assert_allclose(ircm_v[:, 1:], background_cdf, **FLOAT64_RELATIVE)
+    assert np.max(np.abs(without - elapsed)) > BACKGROUND_EFFECT_MIN
 
 
 def test_heavy_tails_on_local_supports_are_refused(recording):
@@ -697,7 +723,9 @@ def test_2d_eigenmode_rate_maps_are_the_predict_intensity(algorithm):
         electrode.log_intensity_at_bins(held_out_marks).T, LOG_RATE_EPS_HZ
     )
     # Float32 predict, as in the 1-D tests.
-    np.testing.assert_allclose(spike_terms, expected, rtol=0, atol=5e-5)
+    np.testing.assert_allclose(
+        spike_terms, expected, rtol=0, atol=PREDICT_LOG_INTENSITY_ATOL
+    )
 
     spike_terms, silent = _spike_terms(
         model, time, position, held_out_times, held_out_marks, is_local=True
@@ -706,6 +734,8 @@ def test_2d_eigenmode_rate_maps_are_the_predict_intensity(algorithm):
         get_position_at_time(time, position, held_out_times, environment), float
     )
     np.testing.assert_allclose(
-        -silent[:, 0] - RATE_EPS_HZ, electrode.ground_intensity(centers), rtol=2e-6
+        -silent[:, 0] - RATE_EPS_HZ,
+        electrode.ground_intensity(centers),
+        **FLOAT32_RELATIVE,
     )
     _check_local_spike_terms(model, centers, held_out_marks, spike_terms)

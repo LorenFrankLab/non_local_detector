@@ -171,7 +171,6 @@ def _validate_execution_settings(memory_budget: Any, block_size: Any) -> None:
 def _validate_diffusion_params(
     position_std: float,
     waveform_std: float | np.ndarray | jax.Array,
-    heat_kernel_rank: int | None,
     memory_budget: int,
     block_size: int,
 ) -> float:
@@ -209,23 +208,6 @@ def _validate_diffusion_params(
             expected="0 < waveform_std < inf",
             got=f"waveform_std = {waveform_std}",
         )
-
-    if heat_kernel_rank is not None:
-        # Reject float/bool/zero/negative before it reaches SciPy / cache slicing.
-        if isinstance(heat_kernel_rank, bool) or not isinstance(heat_kernel_rank, int):
-            msg = "heat_kernel_rank must be None or a positive integer"
-            raise ValidationError(
-                msg,
-                expected="None or a positive int",
-                got=f"{heat_kernel_rank!r} (type {type(heat_kernel_rank).__name__})",
-            )
-        if heat_kernel_rank < 1:
-            msg = "heat_kernel_rank must be a positive integer"
-            raise ValidationError(
-                msg,
-                expected="heat_kernel_rank >= 1",
-                got=f"heat_kernel_rank = {heat_kernel_rank}",
-            )
 
     _validate_execution_settings(memory_budget, block_size)
 
@@ -421,7 +403,11 @@ def fit_clusterless_diffusion_encoding_model(
     )
     n_time_position = position.shape[0]
     position_std = _validate_diffusion_params(
-        position_std, waveform_std, heat_kernel_rank, memory_budget, block_size
+        position_std, waveform_std, memory_budget, block_size
+    )
+    # Before it reaches SciPy, where a float rank can crash the process.
+    heat_kernel_rank = validate_positive_int(
+        "heat_kernel_rank", heat_kernel_rank, allow_none=True
     )
     memory_budget, block_size = int(memory_budget), int(block_size)
 

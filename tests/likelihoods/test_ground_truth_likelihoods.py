@@ -86,6 +86,33 @@ LEVEL_TOLERANCE = {
     "clusterless_mark_glm": 0.75,
     "clusterless_probe_mixture": 0.75,
 }
+DEFAULT_LEVEL_TOLERANCE = 0.5
+
+# Statistical recovery of the simulated fields and intensities from finite
+# data (measured values in each test's docstring).
+FIELD_CORRELATION_MIN = 0.8
+FIELD_CORRELATION_MIN_2D = 0.85
+PEAK_POSITION_ERROR_CM = 4.0  # two 2 cm bins
+GLM_MEDIAN_PEAK_RATIO_RANGE = (0.9, 1.15)
+INTENSITY_CORRELATION_MIN = 0.9
+INTENSITY_CORRELATION_MIN_2D = 0.85
+INTENSITY_MEAN_RATIO_RANGE = (0.9, 1.1)
+INTENSITY_RATIO_RANGE_2D = (0.85, 1.15)
+# Agreement of held-out non-local log likelihoods with the exact one: median
+# row correlation and fraction of rows whose most likely bin is near the
+# exact one's (the GMM's rougher mark fit has its own floors).
+LIKELIHOOD_CORRELATION_MIN = 0.7
+WITHIN_2_BINS_MIN = 0.95
+GMM_LIKELIHOOD_CORRELATION_MIN = 0.4
+GMM_WITHIN_3_BINS_MIN = 0.9
+LIKELIHOOD_CORRELATION_MIN_2D = 0.8
+WITHIN_RADIUS_MIN_2D = 0.85
+GMM_LIKELIHOOD_CORRELATION_MIN_2D = 0.5
+GMM_WITHIN_RADIUS_MIN_2D = 0.5
+# Negative control: against reassigned cells, the correlation and the
+# fraction of rows near the exact most likely bin stay below these.
+WRONG_CELLS_CORRELATION_MAX = 0.3
+WRONG_CELLS_WITHIN_MAX = 0.3
 
 
 def _true_rates(x):
@@ -357,9 +384,11 @@ def test_sorted_place_fields_recover_the_true_fields(algorithm, recording, fits)
     fitted = np.asarray(encoding["place_fields"])[:, interior]
     truth = _true_rates(x)
     correlation = [np.corrcoef(fitted[c], truth[:, c])[0, 1] for c in range(MEANS.size)]
-    assert min(correlation) > 0.8
+    assert min(correlation) > FIELD_CORRELATION_MIN
     # Peaks within two 2 cm bins of the true centers.
-    assert np.max(np.abs(x[np.argmax(fitted, axis=1)] - MEANS)) <= 4.0
+    assert (
+        np.max(np.abs(x[np.argmax(fitted, axis=1)] - MEANS)) <= PEAK_POSITION_ERROR_CM
+    )
     ratio = fitted.mean(axis=1) / truth.mean(axis=0)
     assert np.all((ratio > 0.8) & (ratio < 1.25))
 
@@ -376,7 +405,8 @@ def test_glm_place_field_peaks_match_the_truth(recording, fits):
     fitted = np.asarray(encoding["place_fields"])[:, interior]
     peak = fitted.max(axis=1) / _true_rates(centers[:, 0]).max(axis=0)
     assert np.all((peak > 0.7) & (peak < 1.4)), peak
-    assert 0.9 < np.median(peak) < 1.15
+    low, high = GLM_MEDIAN_PEAK_RATIO_RANGE
+    assert low < np.median(peak) < high
 
 
 @pytest.mark.parametrize("algorithm", CLUSTERLESS)
@@ -390,8 +420,9 @@ def test_clusterless_ground_process_recovers_the_true_intensity(
     if fitted.size != centers.shape[0]:
         fitted = fitted[interior]
     truth = _true_rates(centers[:, 0]).sum(axis=1)
-    assert np.corrcoef(fitted, truth)[0, 1] > 0.9
-    assert 0.9 < fitted.mean() / truth.mean() < 1.1
+    assert np.corrcoef(fitted, truth)[0, 1] > INTENSITY_CORRELATION_MIN
+    low, high = INTENSITY_MEAN_RATIO_RANGE
+    assert low < fitted.mean() / truth.mean() < high
 
 
 @pytest.mark.parametrize("algorithm", SORTED + CLUSTERLESS)
@@ -425,15 +456,15 @@ def test_nonlocal_likelihood_tracks_the_exact_likelihood(algorithm, recording, f
         model, algorithm, test, edges, centers, _true_rates(centers[:, 0]), (5.0, 7.0)
     )
     if algorithm == "clusterless_gmm":
-        assert correlation > 0.4
-        assert within_3 > 0.9
+        assert correlation > GMM_LIKELIHOOD_CORRELATION_MIN
+        assert within_3 > GMM_WITHIN_3_BINS_MIN
     else:
-        assert correlation > 0.7
-        assert within_2 > 0.95
+        assert correlation > LIKELIHOOD_CORRELATION_MIN
+        assert within_2 > WITHIN_2_BINS_MIN
     wrong_correlation, _, wrong_within_3 = wrong
-    assert wrong_correlation < 0.3
-    assert wrong_within_3 < 0.3
-    assert abs(offset) < LEVEL_TOLERANCE.get(algorithm, 0.5), (
+    assert wrong_correlation < WRONG_CELLS_CORRELATION_MAX
+    assert wrong_within_3 < WRONG_CELLS_WITHIN_MAX
+    assert abs(offset) < LEVEL_TOLERANCE.get(algorithm, DEFAULT_LEVEL_TOLERANCE), (
         f"level off by {offset:.2f} nats per spike"
     )
 
@@ -456,7 +487,7 @@ def test_2d_sorted_place_fields_recover_the_true_fields(algorithm, recording_2d,
     fitted = np.asarray(encoding["place_fields"])[:, interior]
     truth = _true_rates_2d(centers).T  # (n_cells, n_bins)
     correlation = [np.corrcoef(f, t)[0, 1] for f, t in zip(fitted, truth, strict=True)]
-    assert min(correlation) > 0.85
+    assert min(correlation) > FIELD_CORRELATION_MIN_2D
     error = np.abs(_center_of_mass(fitted, centers) - _center_of_mass(truth, centers))
     assert np.all(error <= PLACE_BIN_SIZE_2D), error.max(axis=0)
     occupancy = _occupancy(centers, train["position"])
@@ -479,9 +510,10 @@ def test_2d_clusterless_ground_process_recovers_the_true_intensity(
     if fitted.size != centers.shape[0]:
         fitted = fitted[interior]
     truth = _true_rates_2d(centers).sum(axis=1)
-    assert np.corrcoef(fitted, truth)[0, 1] > 0.85
+    assert np.corrcoef(fitted, truth)[0, 1] > INTENSITY_CORRELATION_MIN_2D
     occupancy = _occupancy(centers, train["position"])
-    assert 0.85 < (fitted @ occupancy) / (truth @ occupancy) < 1.15
+    low, high = INTENSITY_RATIO_RANGE_2D
+    assert low < (fitted @ occupancy) / (truth @ occupancy) < high
 
 
 @pytest.mark.parametrize("algorithm", SORTED + CLUSTERLESS)
@@ -504,14 +536,14 @@ def test_2d_nonlocal_likelihood_tracks_the_exact_likelihood(
         model, algorithm, test, edges, centers, _true_rates_2d(centers), (6.5,)
     )
     if algorithm == "clusterless_gmm":
-        assert correlation > 0.5
-        assert within > 0.5
+        assert correlation > GMM_LIKELIHOOD_CORRELATION_MIN_2D
+        assert within > GMM_WITHIN_RADIUS_MIN_2D
     else:
-        assert correlation > 0.8
-        assert within > 0.85
+        assert correlation > LIKELIHOOD_CORRELATION_MIN_2D
+        assert within > WITHIN_RADIUS_MIN_2D
     wrong_correlation, wrong_within = wrong
-    assert wrong_correlation < 0.3
-    assert wrong_within < 0.3
-    assert abs(offset) < LEVEL_TOLERANCE.get(algorithm, 0.5), (
+    assert wrong_correlation < WRONG_CELLS_CORRELATION_MAX
+    assert wrong_within < WRONG_CELLS_WITHIN_MAX
+    assert abs(offset) < LEVEL_TOLERANCE.get(algorithm, DEFAULT_LEVEL_TOLERANCE), (
         f"level off by {offset:.2f} nats per spike"
     )

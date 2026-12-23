@@ -14,6 +14,11 @@ from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_
 from tests.models._helpers import SORTED_SIM_RATE
 
 PENALTY_STD = 5.0
+# Non-local mass near the animal without a penalty: enough for the penalty to
+# have something to suppress.
+MIN_NEAR_NON_LOCAL_MASS = 0.01
+# The penalty must cut the non-local mass near the animal to below this fraction.
+PENALTY_EFFECT_RATIO = 0.1
 
 
 def _non_local_mass_near_animal(results, animal_position, radius):
@@ -76,8 +81,10 @@ def test_penalty_suppresses_non_local_mass_near_animal():
     near_off = _non_local_mass_near_animal(results_off, animal_position, PENALTY_STD)
     near_on = _non_local_mass_near_animal(results_on, animal_position, PENALTY_STD)
 
-    assert near_off > 0.01, f"too little non-local mass near the animal: {near_off}"
-    assert near_on < 0.1 * near_off, (
+    assert near_off > MIN_NEAR_NON_LOCAL_MASS, (
+        f"too little non-local mass near the animal: {near_off}"
+    )
+    assert near_on < PENALTY_EFFECT_RATIO * near_off, (
         f"penalty did not suppress non-local mass near the animal: "
         f"{near_off:.4f} without penalty, {near_on:.4f} with"
     )

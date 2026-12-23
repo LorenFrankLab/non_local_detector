@@ -34,10 +34,27 @@ from non_local_detector.models._state_space import (
     state_layout,
 )
 from non_local_detector.transition_operators import DEFAULT_MAX_DENSE_BYTES
+from tests.conftest import (
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    FLOAT64_ROUNDING,
+    tolerance,
+    uniform_density_scaling,
+)
 from tests.models._helpers import make_two_arm_track
+
+# Float32 log kernels relative to their peak (down to -4.9): 2.4e-7 measured.
+LOG_KERNEL_FLOAT32 = {"rtol": 0.0, "atol": 3e-6}
 
 DETECTOR_CLASSES = [NonLocalSortedSpikesDetector, NonLocalClusterlessDetector]
 DETECTOR_IDS = ["sorted", "clusterless"]
+
+# Model-level tolerances (not rounding).
+# The kernel's peak position is limited by the bin size and graph geometry.
+PEAK_POSITION_TOLERANCE_CM = 10.0
+# A kernel this close to constant would be flat, not Gaussian.
+FLAT_KERNEL_ATOL = 1e-3
 
 
 def _fit_state_space(detector, position, transition_representation="dense"):
@@ -216,8 +233,9 @@ class TestMultiBinLocalInitialConditions:
         # Extract the initial conditions for the local state bins
         local_ic = detector.continuous_initial_conditions_[:n_local_bins]
         # Should be uniform (all equal) and sum to 1
-        assert np.allclose(local_ic, local_ic[0])
-        assert np.isclose(local_ic.sum(), 1.0, atol=1e-10)
+        bound = tolerance(local_ic.dtype == np.float64)
+        assert np.allclose(local_ic, local_ic[0], **bound)
+        assert np.isclose(local_ic.sum(), 1.0, **bound)
 
 
 class TestMultiBinLocalContinuousTransitions:
@@ -240,7 +258,7 @@ class TestMultiBinLocalContinuousTransitions:
 
         # Shape should be (n_local_bins, 1), all values 1.0
         assert block.shape == (n_local_bins, 1)
-        np.testing.assert_allclose(block, 1.0)
+        np.testing.assert_allclose(block, 1.0, **FLOAT64_ROUNDING)
 
     def test_discrete_auto_upgraded_to_uniform_for_multibin_local(self):
         """Discrete() is auto-upgraded to Uniform() for multi-bin local transitions."""
@@ -254,7 +272,7 @@ class TestMultiBinLocalContinuousTransitions:
         local_mask = detector.state_ind_ == 0
         block = detector.continuous_state_transitions_[np.ix_(local_mask, local_mask)]
         assert block.shape == (n_local_bins, n_local_bins)
-        np.testing.assert_allclose(block, 1.0 / n_local_bins, rtol=1e-12)
+        np.testing.assert_allclose(block, 1.0 / n_local_bins, **FLOAT64_RELATIVE)
 
     def test_nonlocal_discrete_transitions_unaffected(self):
         """Non-local Discrete() transitions are not affected by local_position_std."""
@@ -313,8 +331,8 @@ class TestMultiBinLocalContinuousTransitions:
                     np.testing.assert_allclose(
                         row_sums,
                         1.0,
-                        atol=1e-10,
                         err_msg=f"Block ({from_state},{to_state}) not stochastic",
+                        **uniform_density_scaling(),
                     )
 
 
@@ -409,7 +427,9 @@ class TestMultiBinLocalRequiresUniformEntry:
         block = np.asarray(detector.continuous_state_transitions_)[
             np.ix_(detector.state_ind_ == 1, detector.state_ind_ == 0)
         ]
-        np.testing.assert_allclose(block, 1.0 / detector.bin_sizes_[0], rtol=1e-6)
+        np.testing.assert_allclose(
+            block, 1.0 / detector.bin_sizes_[0], **FLOAT64_RELATIVE
+        )
 
     def test_uniform_block_into_multibin_local_accepted(self):
         detector = NonLocalSortedSpikesDetector(
@@ -424,7 +444,9 @@ class TestMultiBinLocalRequiresUniformEntry:
         block = detector.continuous_state_transitions_[
             np.ix_(detector.state_ind_ == 2, detector.state_ind_ == 0)
         ]
-        np.testing.assert_allclose(block, 1.0 / detector.bin_sizes_[0], rtol=1e-12)
+        np.testing.assert_allclose(
+            block, 1.0 / detector.bin_sizes_[0], **FLOAT64_RELATIVE
+        )
 
     def test_non_uniform_block_out_of_multibin_local_accepted(self):
         """Leaving Local does not touch the cancelled 1/n, so any block may."""
@@ -440,7 +462,7 @@ class TestMultiBinLocalRequiresUniformEntry:
         block = detector.continuous_state_transitions_[
             np.ix_(detector.state_ind_ == 0, detector.state_ind_ == 2)
         ]
-        np.testing.assert_allclose(block.sum(axis=1), 1.0, atol=1e-10)
+        np.testing.assert_allclose(block.sum(axis=1), 1.0, **uniform_density_scaling())
 
     def test_non_uniform_initial_conditions_of_multibin_local_raise(self):
         initial_conditions_types = list(
@@ -540,7 +562,7 @@ class TestComputeLocalPositionKernel:
         probs = np.exp(np.asarray(log_kernel))
         row_sums = probs.sum(axis=1)
         n_interior = int(env.is_track_interior_.sum())
-        np.testing.assert_allclose(row_sums, n_interior, rtol=1e-5)
+        np.testing.assert_allclose(row_sums, n_interior, **FLOAT32_ROUNDING)
 
     def test_kernel_peak_at_nearest_bin(self):
         """Kernel peak is at the bin nearest to animal position."""
@@ -673,12 +695,12 @@ class TestComputeLocalPositionKernel:
         is_interior = env.is_track_interior_.ravel()
         n_interior = int(is_interior.sum())
         np.testing.assert_allclose(
-            np.exp(log_kernel_np[0]).sum(), n_interior, rtol=1e-5
+            np.exp(log_kernel_np[0]).sum(), n_interior, **FLOAT32_ROUNDING
         )
         # Peak should be near position 50
         bin_centers = env.place_bin_centers_[is_interior].ravel()
         peak_idx = int(np.argmax(log_kernel_np[0]))
-        assert abs(bin_centers[peak_idx] - 50.0) < 10.0
+        assert abs(bin_centers[peak_idx] - 50.0) < PEAK_POSITION_TOLERANCE_CM
 
     def test_gaussian_kernel_at_arm_junction_centers_on_nearest_interior(self):
         """Animal at an arm-end linear coord snaps, kernel centers on arm's last bin.
@@ -716,7 +738,7 @@ class TestComputeLocalPositionKernel:
         # Kernel must NOT be uniform — snap brings the Gaussian to arm A's
         # last interior bin, so adjacent-arm-A bins are weighted more than
         # far-arm-A bins, and unreachable arm-B bins get zero probability.
-        assert not np.allclose(lk[0], lk[0, 0], atol=1e-3), (
+        assert not np.allclose(lk[0], lk[0, 0], atol=FLAT_KERNEL_ATOL), (
             "Kernel is uniform. Expected a Gaussian "
             f"centered on the snapped bin. Got: {lk[0]}"
         )
@@ -767,9 +789,8 @@ class TestComputeLocalPositionKernel:
         on_arm = centers < 50.0
         peak = int(np.flatnonzero(centers == animal_bin_center)[0])
         expected = -0.5 * (centers[on_arm] - animal_bin_center) ** 2 / sigma**2
-        # Observed float32 difference: 2.4e-7 (values down to -4.9).
         np.testing.assert_allclose(
-            log_kernel[on_arm] - log_kernel[peak], expected, rtol=0, atol=3e-6
+            log_kernel[on_arm] - log_kernel[peak], expected, **LOG_KERNEL_FLOAT32
         )
         assert np.all(np.isneginf(log_kernel[~on_arm]))
 
@@ -817,7 +838,7 @@ class TestDeltaKernel:
         expected = np.full(n_interior, -np.inf)
         expected[expected_col] = np.log(n_interior)
 
-        np.testing.assert_allclose(log_kernel_np[0], expected, rtol=1e-6)
+        np.testing.assert_allclose(log_kernel_np[0], expected, **FLOAT32_RELATIVE)
 
     def test_kernel_sums_to_n_bins_in_prob_space(self):
         """exp(log_kernel) sums to n_bins per time step — same invariant as σ>0."""
@@ -840,7 +861,7 @@ class TestDeltaKernel:
         n_interior = int(env.is_track_interior_.sum())
         # exp(log(n_bins)) + exp(-inf)*(n-1) = n_bins exactly
         np.testing.assert_allclose(
-            np.exp(log_kernel_np).sum(axis=1), n_interior, rtol=1e-6
+            np.exp(log_kernel_np).sum(axis=1), n_interior, **FLOAT32_RELATIVE
         )
 
     def test_delta_kernel_gap_position_snaps_to_nearest_interior(self):
@@ -973,9 +994,7 @@ class TestDeltaKernel:
         finite_mask = np.isfinite(log_kernel_np[0])
         assert finite_mask.sum() == 1
         np.testing.assert_allclose(
-            log_kernel_np[0][finite_mask],
-            np.log(n_interior),
-            rtol=1e-6,
+            log_kernel_np[0][finite_mask], np.log(n_interior), **FLOAT32_RELATIVE
         )
 
 
@@ -1081,7 +1100,7 @@ def test_decoding_through_a_tracking_gap_stays_finite(local_position_std):
     assert not np.any(np.isnan(log_likelihood) | (log_likelihood == np.inf))
     posterior = results.acausal_posterior.to_numpy()
     assert np.all(np.isfinite(posterior))
-    np.testing.assert_allclose(posterior.sum(axis=1), 1.0, rtol=1e-4)
+    np.testing.assert_allclose(posterior.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
 
 
 def test_save_refuses_a_held_block_into_multibin_local_it_would_not_rebuild(tmp_path):

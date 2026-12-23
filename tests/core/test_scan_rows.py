@@ -7,8 +7,21 @@ import pytest
 
 from non_local_detector import core
 from tests._transition_statistics import predicted_rows
+from tests.conftest import (
+    EXACT,
+    FLOAT32_RELATIVE,
+    FLOAT32_ROUNDING,
+    FLOAT64_RELATIVE,
+    tolerance,
+)
 
 N_BINS = 5
+# Derived from the magnitude: float64's ulp at 1.7e7 is 3.7e-9 and the rows
+# add ~1e-8 log normalizers, while a carry rounded to float32 is off by 1.
+EVIDENCE_NEAR_1P7E7_ATOL = 1e-6
+# Reordered float32 sums agree to rounding at the gradient's largest entry, not
+# entry by entry: 1.5e-5 at most over entries up to 52, 0.95 of FLOAT32_ROUNDING.
+GRADIENT_SCALE_ATOL = 1e-5
 
 
 def _step(carry, row):
@@ -34,11 +47,11 @@ def _inputs(n_rows):
     )
 
 
-def _assert_leaves_match(actual, expected, *, dtype=None, rtol=0.0):
-    """Leaf by leaf, ``expected``'s values, and its dtype or ``dtype``."""
+def _assert_leaves_match(actual, expected, *, dtype=None, bound=EXACT):
+    """Leaf by leaf, ``expected``'s values within ``bound``, and its dtype or ``dtype``."""
     for a, e in zip(jax.tree.leaves(actual), jax.tree.leaves(expected), strict=True):
         assert a.dtype == (e.dtype if dtype is None else dtype)
-        np.testing.assert_allclose(np.asarray(a), np.asarray(e), rtol=rtol, atol=0)
+        np.testing.assert_allclose(np.asarray(a), np.asarray(e), **bound)
 
 
 def _promotion_model(rng, n_rows):
@@ -81,7 +94,7 @@ def test_matches_lax_scan_in_64_bit_mode(reverse, x64):
     )
     actual = core._scan_rows(step, 0.0, values, reverse=reverse)
 
-    _assert_leaves_match(actual, expected, rtol=1e-12)
+    _assert_leaves_match(actual, expected, bound=FLOAT64_RELATIVE)
 
 
 BLOCK = 2 * core._HMM_SCAN_UNROLL + 4
@@ -146,7 +159,7 @@ def test_carry_leaves_that_promote_each_other_settle(n_rows, reverse, x64):
     )
     actual = core._scan_rows(_lagging_step, init, values, reverse=reverse)
 
-    _assert_leaves_match(actual, expected, dtype=jnp.float64, rtol=1e-12)
+    _assert_leaves_match(actual, expected, dtype=jnp.float64, bound=FLOAT64_RELATIVE)
 
 
 def _weak_total_step(total, row):
@@ -209,7 +222,10 @@ def test_promoted_evidence_is_rounded_only_to_its_final_dtype(n_rows, x64):
         return float(total)
 
     # The rows add log normalizers of about 1e-8 (float32 1 / N_BINS).
-    assert abs(evidence(-16777217.0) - (-16777217.0 + evidence(0.0))) < 1e-6
+    assert (
+        abs(evidence(-16777217.0) - (-16777217.0 + evidence(0.0)))
+        < EVIDENCE_NEAR_1P7E7_ATOL
+    )
 
 
 @pytest.mark.parametrize("likelihood_dtype", [np.float32, np.float64])
@@ -241,8 +257,10 @@ def test_filters_promote_a_float32_start_with_a_float64_transition(
     )
 
     # A float32 likelihood is shifted in float32 before it is promoted.
-    rtol = 1e-12 if likelihood_dtype is np.float64 else 1e-6
-    _assert_leaves_match(mixed, expected, dtype=jnp.float64, rtol=rtol)
+    bound = tolerance(
+        likelihood_dtype is np.float64, FLOAT32_RELATIVE, float64=FLOAT64_RELATIVE
+    )
+    _assert_leaves_match(mixed, expected, dtype=jnp.float64, bound=bound)
 
 
 @pytest.mark.parametrize("n_rows", [1, 8, 9], ids=lambda n: f"{n}-rows")
@@ -287,7 +305,7 @@ def test_smoothers_promote_float32_rows_with_a_float64_transition(n_rows, x64):
 
     mixed = run(jnp.float32)
     wanted = run(jnp.float64)
-    _assert_leaves_match(mixed, wanted, dtype=jnp.float64, rtol=1e-12)
+    _assert_leaves_match(mixed, wanted, dtype=jnp.float64, bound=FLOAT64_RELATIVE)
 
 
 @pytest.mark.parametrize("reverse", [False, True])
@@ -380,7 +398,10 @@ def test_reverse_mode_gradient_matches_lax_scan(n_rows, reverse):
         # at the gradient's scale, not entry by entry.
         scale_of_gradient = float(np.abs(np.asarray(e)).max())
         np.testing.assert_allclose(
-            np.asarray(a), np.asarray(e), rtol=0, atol=1e-5 * scale_of_gradient
+            np.asarray(a),
+            np.asarray(e),
+            rtol=0,
+            atol=GRADIENT_SCALE_ATOL * scale_of_gradient,
         )
 
 
@@ -412,7 +433,7 @@ def test_filter_evidence_gradient_is_the_smoothed_posterior(n_rows):
         predicted_probs_next=predicted_next,
     )
     np.testing.assert_allclose(
-        np.asarray(gradient), np.asarray(smoothed), rtol=0, atol=1e-5
+        np.asarray(gradient), np.asarray(smoothed), **FLOAT32_ROUNDING
     )
 
 

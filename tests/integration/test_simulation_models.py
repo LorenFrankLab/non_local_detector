@@ -13,6 +13,16 @@ from non_local_detector.models import (
     SortedSpikesDecoder,
 )
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
+from tests.conftest import FLOAT32_ROUNDING
+
+# Mean Local probability outside the simulated replay events.
+LOCAL_OUTSIDE_EVENTS_MIN = 0.6
+# Mean non-local probability inside the simulated replay events.
+NON_LOCAL_DURING_EVENTS_MIN = 0.45
+# Median MAP error while running; measured 3.0 cm, about 29 cm with shuffled spikes.
+POSITION_ERROR_CM = 6.0
+# Mean No-Spike probability in the silenced second (measured about 0.59).
+NO_SPIKE_SILENT_MIN = 0.4
 
 
 @pytest.fixture(scope="module")
@@ -97,8 +107,10 @@ def test_nonlocal_detector_is_local_while_running_and_non_local_in_events(
         .sum("states")
         .values
     )
-    assert local[~is_event].mean() > 0.6, local[~is_event].mean()
-    assert non_local[is_event].mean() > 0.45, non_local[is_event].mean()
+    assert local[~is_event].mean() > LOCAL_OUTSIDE_EVENTS_MIN, local[~is_event].mean()
+    assert non_local[is_event].mean() > NON_LOCAL_DURING_EVENTS_MIN, non_local[
+        is_event
+    ].mean()
 
 
 def test_contfrag_classifier_decodes_position_while_running(simulated_data):
@@ -125,7 +137,7 @@ def test_contfrag_classifier_decodes_position_while_running(simulated_data):
     )
 
     error = median_map_error_while_running(results, simulated_data)
-    assert error < 6.0, error
+    assert error < POSITION_ERROR_CM, error
 
 
 def test_sorted_spikes_decoder_decodes_position_while_running(simulated_data):
@@ -154,7 +166,7 @@ def test_sorted_spikes_decoder_decodes_position_while_running(simulated_data):
     )
 
     error = median_map_error_while_running(results, simulated_data)
-    assert error < 6.0, error
+    assert error < POSITION_ERROR_CM, error
 
 
 def test_silent_period_shifts_mass_to_no_spike_state(simulated_data, nonlocal_detector):
@@ -186,13 +198,15 @@ def test_silent_period_shifts_mass_to_no_spike_state(simulated_data, nonlocal_de
 
     state_probs = results.acausal_state_probabilities
     assert np.all(np.isfinite(results.acausal_posterior.values))
-    np.testing.assert_allclose(state_probs.sum(axis=1), 1.0, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(state_probs.sum(axis=1), 1.0, **FLOAT32_ROUNDING)
 
     no_spike = state_probs.sel(states="No-Spike").values
     is_silent = (time >= silent_start) & (time < silent_stop)
     silent_mean = no_spike[is_silent].mean()
     other_mean = no_spike[~is_silent].mean()
-    assert silent_mean > 0.4, f"No-Spike mean in silent window = {silent_mean:.3f}"
+    assert silent_mean > NO_SPIKE_SILENT_MIN, (
+        f"No-Spike mean in silent window = {silent_mean:.3f}"
+    )
     assert silent_mean > 3 * other_mean, (
         f"No-Spike mean: silent {silent_mean:.3f} vs elsewhere {other_mean:.3f}"
     )

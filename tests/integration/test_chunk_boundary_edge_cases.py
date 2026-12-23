@@ -42,9 +42,16 @@ from non_local_detector import (
 from non_local_detector.likelihoods.common import get_spikecount_per_time_bin
 from non_local_detector.simulate.clusterless_simulation import make_simulated_run_data
 from non_local_detector.simulate.sorted_spikes_simulation import make_simulated_data
-from tests.conftest import em_stops_at_max_iter
+from tests.conftest import FLOAT32_ROUNDING, em_stops_at_max_iter
 
-PARITY_KWARGS = {"rtol": 1e-5, "atol": 1e-6}
+# Chunked and whole-recording float32 posteriors: entries below ~1e-5 differ by
+# up to 1.5e-5 relative (above FLOAT32_RELATIVE), and the median entry is near
+# FLOAT32_ROUNDING's atol.
+CHUNKED_POSTERIOR_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+# Chunked and whole-recording float32 log likelihoods, separately compiled:
+# 0.37 of FLOAT32_ROUNDING on CPU JAX 0.9.0.
+CHUNKED_LOG_LIKELIHOOD_TOLERANCE = {"rtol": 1e-5, "atol": 1e-6}
+
 # 202 bins (203 edges) is not divisible by 7, so the chunk split below has a
 # ragged final chunk as well as uneven boundaries. Other non-divisible counts
 # are the same kind of split; single-row chunks are tested separately.
@@ -150,14 +157,14 @@ def assert_results_match(reference, chunked, check_log_likelihood: bool = True):
         np.testing.assert_allclose(
             chunked[name].to_numpy(),
             reference[name].to_numpy(),
-            **PARITY_KWARGS,
+            **CHUNKED_POSTERIOR_TOLERANCE,
             equal_nan=False,
             err_msg=name,
         )
     np.testing.assert_allclose(
         chunked.attrs["marginal_log_likelihoods"],
         reference.attrs["marginal_log_likelihoods"],
-        **PARITY_KWARGS,
+        **FLOAT32_ROUNDING,
         equal_nan=False,
         err_msg="marginal_log_likelihoods",
     )
@@ -188,7 +195,10 @@ def assert_log_likelihood_matches(reference: np.ndarray, chunked: np.ndarray) ->
     )
     finite = np.isfinite(reference)
     np.testing.assert_allclose(
-        chunked[finite], reference[finite], **PARITY_KWARGS, err_msg="finite values"
+        chunked[finite],
+        reference[finite],
+        **CHUNKED_LOG_LIKELIHOOD_TOLERANCE,
+        err_msg="finite values",
     )
 
 
@@ -507,7 +517,8 @@ def test_spikes_only_on_chunk_boundaries_match_unchunked(sorted_setup):
         **{**kwargs, "spike_times": [np.array([]) for _ in spike_times]}, n_chunks=1
     )
     assert not np.allclose(
-        reference.log_likelihood.to_numpy(), no_spikes.log_likelihood.to_numpy()
+        reference.log_likelihood.to_numpy(),
+        no_spikes.log_likelihood.to_numpy(),
     )
 
 
@@ -775,7 +786,7 @@ def test_chunked_estimate_parameters_returns_requested_log_likelihood(
         )
     )
     np.testing.assert_allclose(
-        results.log_likelihood.to_numpy(), expected, **PARITY_KWARGS
+        results.log_likelihood.to_numpy(), expected, **FLOAT32_ROUNDING
     )
 
 

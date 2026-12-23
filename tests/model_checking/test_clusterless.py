@@ -12,6 +12,7 @@ from scipy.stats import norm
 from non_local_detector.model_checking.clusterless import (
     interval_rescaling_transform,
 )
+from tests.conftest import FLOAT64_ROUNDING
 
 
 def _standard_normal_cdf(times, observed, order):
@@ -47,7 +48,9 @@ class TestIntervalRescalingTransform:
             np.full(201, 3.0),
             _standard_normal_cdf,
         )
-        np.testing.assert_allclose(u, 1.0 - np.exp(-3.0 * np.array([0.5, 1.0])))
+        np.testing.assert_allclose(
+            u, 1.0 - np.exp(-3.0 * np.array([0.5, 1.0])), **FLOAT64_ROUNDING
+        )
 
     def test_fitted_cdf_receives_observed_marks_at_spike_times(self):
         """The CDF is evaluated at the observed marks and spike times."""
@@ -64,7 +67,9 @@ class TestIntervalRescalingTransform:
             time, spike_times, features, np.linspace(1.0, 3.0, 50), conditional
         )
 
-        np.testing.assert_allclose(v, norm.cdf(features - spike_times[:, None]))
+        np.testing.assert_allclose(
+            v, norm.cdf(features - spike_times[:, None]), **FLOAT64_ROUNDING
+        )
         np.testing.assert_array_equal(calls[0][0], spike_times)
         np.testing.assert_array_equal(calls[0][1], features)
         assert calls[0][2] is None
@@ -81,7 +86,9 @@ class TestIntervalRescalingTransform:
             _standard_normal_cdf,
             feature_order=[3, 1, 0, 2],
         )
-        np.testing.assert_allclose(v, norm.cdf(features[:, [3, 1, 0, 2]]))
+        np.testing.assert_allclose(
+            v, norm.cdf(features[:, [3, 1, 0, 2]]), **FLOAT64_ROUNDING
+        )
 
     def test_n_features_equals_n_time_does_not_silently_broadcast(self):
         """Equal time and feature counts still evaluate CDFs at observed marks.
@@ -94,7 +101,7 @@ class TestIntervalRescalingTransform:
         _, v = interval_rescaling_transform(
             time, time, features, np.array([1.0, 2.0, 4.0]), _standard_normal_cdf
         )
-        np.testing.assert_allclose(v, norm.cdf(features))
+        np.testing.assert_allclose(v, norm.cdf(features), **FLOAT64_ROUNDING)
 
     @pytest.mark.parametrize(
         "bad_value",

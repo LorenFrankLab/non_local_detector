@@ -17,6 +17,13 @@ from non_local_detector.environment import (
 )
 from non_local_detector.exceptions import ValidationError
 
+# A sample's distance to the bin it falls in, against the nearest bin's: near
+# the junction two bins can be almost as near. Up to 3.7% farther measured.
+NEAREST_BIN_DISTANCE_RTOL = 0.1
+# Centers of the bins at the wells of a 50 cm arm, against those of 2 cm bins:
+# the arm's 26 bins of 1.92 cm put them 0.04 cm off.
+WELL_BIN_CENTER_ATOL_CM = 0.1
+
 
 @pytest.mark.parametrize("n_dims", [1, 2])
 def test_samples_on_bin_edges_bin_to_the_right_except_at_the_maximum(n_dims):
@@ -105,7 +112,9 @@ def test_samples_at_the_ends_of_an_arm_stay_on_that_arm(
     centers = env.place_bin_centers_nodes_df_.loc[:, ["x_position", "y_position"]]
     distance = np.linalg.norm(points[:, None] - centers.to_numpy()[None], axis=-1)
     np.testing.assert_allclose(
-        distance[np.arange(len(points)), bins], np.nanmin(distance, axis=1), rtol=0.1
+        distance[np.arange(len(points)), bins],
+        np.nanmin(distance, axis=1),
+        rtol=NEAREST_BIN_DISTANCE_RTOL,
     )
 
 
@@ -199,7 +208,9 @@ def test_the_wells_of_a_nearly_vertical_arm_are_binned_apart(x, tilt, edge_spaci
 
     centers = env.place_bin_centers_nodes_df_.y_position.to_numpy()
     wells = env.get_bin_ind(env.decoding_position(np.asarray(nodes[2:])))
-    np.testing.assert_allclose(centers[wells], [99.0, 1.0], atol=0.1)
+    np.testing.assert_allclose(
+        centers[wells], [99.0, 1.0], atol=WELL_BIN_CENTER_ATOL_CM
+    )
     assert np.diff(env.edges_[0]).min() > 1.0
 
 

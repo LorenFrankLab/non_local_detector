@@ -28,6 +28,7 @@ from non_local_detector.discrete_state_transitions import (
 from non_local_detector.exceptions import DataError, ValidationError
 from non_local_detector.models import SortedSpikesDecoder
 from non_local_detector.observation_models import ObservationModel
+from tests.conftest import FLOAT64_ROUNDING
 
 
 @pytest.fixture
@@ -192,7 +193,9 @@ class TestValidateProbabilityDistributions:
 
         # Assert: Model created successfully
         assert decoder is not None
-        assert np.allclose(decoder.discrete_initial_conditions.sum(), 1.0)
+        assert np.allclose(
+            decoder.discrete_initial_conditions.sum(), 1.0, **FLOAT64_ROUNDING
+        )
 
 
 class TestValidateNumericalParameters:
