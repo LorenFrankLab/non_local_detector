@@ -111,7 +111,14 @@ def test_samples_at_the_ends_of_an_arm_stay_on_that_arm(
 
 @pytest.mark.parametrize("node_type", [np.float32, np.float64])
 @pytest.mark.parametrize(
-    "rounded", [np.float32, lambda length: round(float(length), 1)], ids=["f4", "0.1"]
+    "rounded",
+    [
+        np.float32,
+        lambda length: round(float(length), 1),
+        lambda length: 0.9 * length,
+        lambda length: 1.1 * length,
+    ],
+    ids=["f4", "0.1", "short", "long"],
 )
 @pytest.mark.parametrize(
     "edge_order", Y_TRACK_LAYOUTS.values(), ids=list(Y_TRACK_LAYOUTS)
@@ -135,10 +142,43 @@ def test_arm_ends_stay_on_their_arm_with_rounded_edge_lengths(
 
     centers = env.place_bin_centers_nodes_df_.loc[:, ["x_position", "y_position"]]
     assert len(centers) == len(env.place_bin_centers_) == 2 * 11 + 10
+    assert np.diff(env.edges_[0]).min() > 3.5
     points = nodes.astype(float)
     bins = env.get_bin_ind(env.decoding_position(points))
     distance = np.linalg.norm(points - centers.to_numpy()[bins], axis=1)
     assert distance.max() < 2.5
+
+
+def test_edges_that_overlap_in_the_layout_are_refused():
+    """The second edge is 40 long and stored as 30, so 5 after it the third
+    would start inside it."""
+    nodes = [(0.0, 0.0), (40.0, 0.0), (80.0, 0.0), (40.0, 40.0)]
+    edges = [(0, 1), (1, 2), (1, 3)]
+    track_graph = make_track_graph(nodes, edges)
+    track_graph.edges[1, 2]["distance"] = 30.0
+    env = Environment(
+        track_graph=track_graph, edge_order=edges, edge_spacing=5.0, place_bin_size=4.0
+    )
+
+    with pytest.raises(ValidationError, match="overlap in the 1-D layout"):
+        env.fit_place_grid()
+
+
+@pytest.mark.parametrize("edge_spacing", [0.0, 15.0, [0.0, 15.0]])
+def test_float32_edges_have_as_many_bins_with_and_without_gaps(edge_spacing):
+    """These edges are 30 long in float32, and slightly longer when their node
+    positions are converted to float64."""
+    nodes = np.array([(0, 0), (30, 0), (60, 0), (30, 30)], np.float32) + np.float32(0.2)
+    edges = [(0, 1), (1, 2), (1, 3)]
+    assert np.linalg.norm(np.diff(nodes[:2].astype(float), axis=0)) > 30.0
+    env = Environment(
+        track_graph=make_track_graph(nodes, edges),
+        edge_order=edges,
+        edge_spacing=edge_spacing,
+        place_bin_size=2.0,
+    ).fit_place_grid()
+
+    assert env.is_track_interior_.sum() == 3 * 15
 
 
 @pytest.mark.parametrize("edge_spacing", [0.0, 15.0])

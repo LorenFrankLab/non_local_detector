@@ -677,8 +677,8 @@ def _environment_state(environment: Environment, encoder: Encoder, where: str) -
         state["place_bin_edges"] = encoder.encode(
             np.asarray(grid.place_bin_edges), f"{where}/place_bin_edges"
         )
-        if grid.separates_touching_edges:
-            state["separates_touching_edges"] = True
+        if grid.has_measured_layout:
+            state["has_measured_layout"] = True
     else:
         distances = grid.distance_between_nodes
         state.update(
@@ -700,7 +700,7 @@ def _environment_from_state(state: dict[str, Any], decoder: Decoder) -> Environm
         environment.fit_place_grid()
         # Absent from files written before positions were kept apart.
         environment = environment._replace_place_grid(
-            separates_touching_edges=state.get("separates_touching_edges", False)
+            has_measured_layout=state.get("has_measured_layout", False)
         )
     else:
         options: dict[str, Any] = {
@@ -1235,7 +1235,7 @@ _MANIFEST_NAMES = frozenset(
     }
 )
 # The fields of each entry of these lists of state.json; an environment holds
-# "place_bin_edges" with a track graph, with "separates_touching_edges" where
+# "place_bin_edges" with a track graph, with "has_measured_layout" where
 # that is so, and the distance options without.
 _ENTRY_FIELDS = {
     "environments": frozenset(
@@ -1245,7 +1245,7 @@ _ENTRY_FIELDS = {
             "is_track_interior",
             "edges",
             "place_bin_edges",
-            "separates_touching_edges",
+            "has_measured_layout",
             "infer_track_interior",
             "all_pairs_distances",
             "max_dense_distance_bytes",

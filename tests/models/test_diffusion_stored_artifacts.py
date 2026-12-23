@@ -185,6 +185,34 @@ def test_failed_mark_reference_keeps_a_saved_detector_as_it_was(recording, monke
     assert detector.encoding_model_ is encoding_model
 
 
+def test_encoding_refit_on_a_saved_grid_with_other_bins_is_refused(recording):
+    """A grid saved when edges were laid out by a float32 distance can have a
+    bin edge where no arm ends, on which a well would be binned on the next
+    arm. The transitions belong to its bins, so only ``fit`` replaces it."""
+    detector = _load(SORTED[0], "pickle", SortedSpikesDetector)
+    (environment,) = detector.environments_
+    edges = environment.edges_[0].copy()
+    edges[len(edges) // 2 :] -= 4e-6
+    environment = environment._replace_place_grid(edges=(edges,))
+    detector.environments_ = (environment,)
+    grid, encoding_model = environment.place_grid_, detector.encoding_model_
+    n_train = recording["n_train"]
+    training_data = (
+        recording["time"][:n_train],
+        recording["position"][:n_train],
+        _window(recording["spike_times"], 0.0, recording["time"][n_train]),
+    )
+
+    with pytest.raises(ValidationError, match="other position bins") as error:
+        detector.fit_encoding_model(*training_data)
+    assert "fit()" in str(error.value)
+    assert environment.place_grid_ is grid
+    assert detector.encoding_model_ is encoding_model
+
+    detector.fit(*training_data)
+    assert detector.environments_[0].place_grid_.has_measured_layout
+
+
 def test_saved_model_file_keeps_touching_arms_apart(recording, tmp_path):
     """A detector fitted now decodes the same after saving and loading, with
     samples at the end of an arm on that arm and no warning."""

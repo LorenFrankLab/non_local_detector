@@ -825,7 +825,7 @@ def make_track_graph_basis(
     basis : TrackGraphBasis
         The spline basis along the branches of the track graph.
     """
-    graph = cast(Any, environment.track_graph)
+    graph = cast(Any, environment._layout_graph())
     edge_order = [
         tuple(edge) for edge in cast(list[tuple[Any, ...]], environment.edge_order)
     ]
