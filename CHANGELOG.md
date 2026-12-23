@@ -7,11 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Filtering: skipped time bins are always reported
+### Filtering: lost probability raises, and skipped time bins are always reported
 
+- **Fixed:** decoding raises a `DataError` naming the time bin when the filter loses all probability, instead of returning a posterior of zeros for the whole recording. This happens when the data put all the probability, to float precision, on position bins with all-zero transition rows, such as an `EmpiricalMovement` bin the animal was never seen to leave (for example, one it entered only as the recording ended), in a model with no other state to move to. The next prediction was then zero, as was every later one, and the smoother carried the zeros back to the first time bin with only a general warning. It applies to the in-memory and the checkpointed passes, and so to `predict` and `estimate_parameters`.
 - **Fixed:** the warning for time bins whose finite log likelihoods the filter ignored, because they allow only states the prediction excludes, now appears when the recording also has a bin that is `-inf` in every state (that bin used to hide it), and says how many there are.
 - **Fixed:** `core.filter` and `core.filter_covariate_dependent` can be differentiated, mapped or compiled with only the transition or the initial distribution traced. They raised a JAX `ConcretizationTypeError` from the diagnostics.
 - **Changed:** with `transition_statistics`, `checkpointed_forward_backward` also checks that a custom transition operator's `backward_and_pairs` returns what its `backward` and `pair_products` do, and raises a `ValidationError` otherwise. The expected transition counts come from that method alone, so an error there gave wrong counts silently.
+- Posteriors, evidence and transition counts of recordings that decoded before are unchanged.
 
 ### Filtering: on the CPU, keeping the filtered rows does not change the results
 

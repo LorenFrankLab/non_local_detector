@@ -1,7 +1,9 @@
 """What the drivers report when evidence and predictions exclude each other.
 
 A row whose likelihood is nonzero only where the prediction has no mass is
-skipped with a warning.
+skipped with a warning. A prediction with no mass at all cannot be recovered
+from: every later row, and through the smoother every earlier one, would be
+zero, so the drivers raise.
 """
 
 import logging
@@ -20,11 +22,14 @@ from non_local_detector.core import (
     filter_covariate_dependent,
     row_slice_aware,
 )
+from non_local_detector.exceptions import DataError
 
 INF = np.inf
 N_BINS = 3
 STATE_IND = np.zeros(N_BINS, dtype=int)
 INITIAL = np.full(N_BINS, 1 / N_BINS)
+# Nothing leaves the last bin, as for an EmpiricalMovement bin never left.
+DEAD_END = np.array([[0.4, 0.4, 0.2], [0.4, 0.4, 0.2], [0.0, 0.0, 0.0]])
 
 
 def _dense(transition, log_likelihoods, chunk_size, **kwargs):
@@ -86,6 +91,45 @@ DRIVERS = {
     "checkpointed_cached": _checkpointed_cached,
     "checkpointed_reference": _checkpointed_reference,
 }
+all_drivers = pytest.mark.parametrize("driver", DRIVERS.values(), ids=DRIVERS)
+
+
+@all_drivers
+@pytest.mark.parametrize("chunk_size", [7, 3, 2], ids="chunk_size={}".format)
+@pytest.mark.parametrize("others", [-INF, -200.0], ids=["impossible", "underflow"])
+def test_prediction_without_mass_raises_with_its_time_bin(driver, chunk_size, others):
+    """All mass on a bin nothing leaves: the next bin cannot be predicted."""
+    log_likelihoods = np.zeros((7, N_BINS))
+    log_likelihoods[3, :2] = others
+    with pytest.raises(DataError, match="time bin 4") as caught:
+        driver(DEAD_END, log_likelihoods, chunk_size)
+    assert "all-zero rows" in str(caught.value)
+
+
+@all_drivers
+def test_prediction_without_mass_is_located_after_a_skipped_row(driver):
+    """A row skipped just before the mass is lost is not the one named."""
+    transition = np.array([[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]])
+    log_likelihoods = np.zeros((6, N_BINS))
+    log_likelihoods[0, 1:] = -INF  # bin 0, then 1, then 2, then nothing
+    log_likelihoods[1, 1] = -INF
+    with pytest.raises(DataError, match="time bin 3"):
+        driver(transition, log_likelihoods, 2)
+
+
+@all_drivers
+def test_mass_may_end_in_a_dead_end_at_the_last_time_bin(driver):
+    """No later bin has to be predicted, so the decode is complete."""
+    log_likelihoods = np.zeros((6, N_BINS))
+    log_likelihoods[2] = -INF  # a -inf evidence alone must not raise
+    log_likelihoods[-1, :2] = -INF
+    result = driver(DEAD_END, log_likelihoods, 2)
+    probabilities = (
+        result.dataset["acausal_state_probabilities"].values
+        if hasattr(result, "dataset")
+        else result.acausal_state_probabilities
+    )
+    np.testing.assert_allclose(probabilities, 1.0, rtol=1e-6)
 
 
 def _mismatch_inputs():

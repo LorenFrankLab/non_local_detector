@@ -15,6 +15,7 @@ from typing import (
     Any,
     Literal,
     NamedTuple,
+    NoReturn,
     Protocol,
     TypeAlias,
     cast,
@@ -513,6 +514,33 @@ def _count_skipped_steps(increments: ConcreteArray, n_degenerate: int) -> int:
         How many of the rows are all-``-inf``.
     """
     return int(np.isneginf(np.asarray(increments)).sum()) - n_degenerate
+
+
+def _raise_lost_prediction(time_bin: int) -> NoReturn:
+    """Raise for the first time bin whose predicted distribution is all zeros.
+
+    Every later prediction is then zero too, and the smoother would carry the
+    zeros back to the first time bin.
+
+    Parameters
+    ----------
+    time_bin : int
+        Recording row index of that prediction.
+    """
+    msg = (
+        f"HMM filtering lost all probability at time bin {time_bin}: no state "
+        f"bin that is possible at time bin {time_bin - 1} has a transition out "
+        "of it"
+    )
+    raise DataError(
+        msg,
+        expected="a transition out of at least one state bin the data allow",
+        got=f"a predicted distribution of zeros at time bin {time_bin}",
+        hint="The continuous transition matrix has all-zero rows, such as an "
+        "EmpiricalMovement bin the animal was never seen to leave. Fit it on "
+        "data that leave those bins, or use a transition without all-zero rows "
+        "(e.g. RandomWalk).",
+    )
 
 
 def _is_traced(*values: object) -> bool:
@@ -4027,6 +4055,11 @@ def _chunked_filter_smoother(
     marginal_likelihood = 0.0
     for increments in all_increments:
         marginal_likelihood += _float64_evidence(increments)
+    # A row predicted without any mass has a -inf increment.
+    if np.isneginf(marginal_likelihood):
+        lost = ~np.concatenate(predictive_state_probabilities).any(axis=1)
+        if lost.any():
+            _raise_lost_prediction(int(np.argmax(lost)))
     degenerate_time_indices = np.concatenate(degenerate_indices)
     _report_degenerate_and_nan_timesteps(
         len(degenerate_time_indices),
@@ -4236,7 +4269,9 @@ def chunked_filter_smoother(
         probability contract of its parameter description; or
         ``log_likelihood_func`` returns the wrong shape.
     DataError
-        If a log likelihood outside the bins marked missing is NaN or ``+inf``.
+        If a log likelihood outside the bins marked missing is NaN or ``+inf``,
+        or a time bin's predicted distribution is all zeros: every state bin
+        possible at the time bin before has an all-zero transition row.
     """
     _, n_states = _validate_hmm_inputs(
         n_time=_validate_time_edges(time_edges),
@@ -5041,7 +5076,9 @@ def chunked_filter_smoother_covariate_dependent(
         probability contract of its parameter description; or
         ``log_likelihood_func`` returns the wrong shape.
     DataError
-        If a log likelihood outside the bins marked missing is NaN or ``+inf``.
+        If a log likelihood outside the bins marked missing is NaN or ``+inf``,
+        or a time bin's predicted distribution is all zeros: every state bin
+        possible at the time bin before has an all-zero transition row.
     """
     _, n_states = _validate_hmm_inputs(
         n_time=_validate_time_edges(time_edges),
