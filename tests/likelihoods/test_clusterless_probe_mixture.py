@@ -3336,6 +3336,49 @@ def test_batched_e_step_rows_of_no_share_add_nothing_whatever_their_rate(rate):
         np.testing.assert_array_equal(got, expected)
 
 
+@pytest.mark.parametrize("rate", [np.inf, np.nan])
+def test_batched_e_step_ignores_the_rates_of_padding_components(rate):
+    """An electrode with fewer components than its batch is padded with
+    components that take the batch's first rate map. A rate there that is not
+    finite, at cells the electrode's spikes visit, leaves every electrode's
+    log likelihood, counts, masses and sums as they are, in the training and
+    the validation E-step."""
+    from non_local_detector.likelihoods.clusterless_probe_mixture import _e_step_batch
+    from non_local_detector.likelihoods.sorted_spikes_glm import _float64_context
+
+    n_cells = 9
+    electrodes, mixtures = _batch_electrodes(
+        np.random.default_rng(3), (300, 700), n_cells, n_channels=4
+    )
+    spikes, count_layout, parameters, log_rates, _ = _statistics_batch(
+        electrodes, mixtures, n_components=8, n_cells=n_cells
+    )
+
+    def outputs(log_rates):
+        with _float64_context():
+            validation = _e_step_batch(
+                spikes,
+                parameters,
+                log_rates,
+                np.zeros(len(mixtures), dtype=bool),
+                all_full_support=all(m.all_full_support for m in mixtures),
+                full_rank_eligible=False,
+                tail_df=None,
+            )
+        return (
+            *_batch_statistics(spikes, count_layout, parameters, log_rates, mixtures),
+            *jax.device_get(validation),
+        )
+
+    is_component = np.asarray(parameters.is_component)
+    assert not is_component.all(axis=1).any()
+    expected = outputs(log_rates)
+    assert np.all(expected[3][is_component] > 0.0)
+    contaminated = jnp.where(is_component[:, None, :], log_rates, np.float32(rate))
+    for got, value in zip(outputs(contaminated), expected, strict=True):
+        np.testing.assert_array_equal(got, value)
+
+
 @pytest.mark.parametrize(
     ("n_blocks", "n_channels", "n_components", "local_width", "full", "chunk"),
     [

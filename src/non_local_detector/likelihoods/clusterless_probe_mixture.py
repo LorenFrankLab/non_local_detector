@@ -1953,7 +1953,13 @@ def _e_step_block(
     log_bg = log_background.astype(dtype)
 
     def side(log_rates: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
-        joint = log_rates + log_dens
+        # A padding component takes another component's rate map, whose rate
+        # may be infinite or NaN here.
+        joint = jnp.where(
+            is_component[None, :],
+            log_rates + log_dens,
+            jnp.asarray(-jnp.inf, dtype=dtype),
+        )
         log_signal = jax.scipy.special.logsumexp(joint, axis=1)
         has_signal = jnp.isfinite(log_signal)
         log_signal = jnp.where(
