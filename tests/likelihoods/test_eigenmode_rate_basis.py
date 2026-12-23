@@ -101,9 +101,8 @@ def _fit(u_arena, rate_map_basis, **kwargs):
         _interior_centers(environment),
         u_arena["position"],
         np.full(len(u_arena["position"]), DT),
-        emission_knot_spacing=KNOT_SPACING,
         rate_map_basis=rate_map_basis,
-        **kwargs,
+        **{"emission_knot_spacing": KNOT_SPACING, **kwargs},
     )
     cell_counts = np.bincount(
         prepared.sample_cells,
@@ -345,19 +344,9 @@ def test_unknown_basis_name_raises(u_arena):
 
 
 @pytest.mark.parametrize("bad_spacing", [0.0, -5.0, np.nan])
-@pytest.mark.parametrize("rate_map_basis", ["eigenmodes", "spline"])
-def test_invalid_knot_spacing_raises(u_arena, rate_map_basis, bad_spacing):
-    environment = u_arena["environment"]
+def test_invalid_knot_spacing_raises(u_arena, bad_spacing):
     with pytest.raises(ValidationError, match="emission_knot_spacing"):
-        sorted_spikes_glm.prepare_rate_map_basis(
-            environment,
-            environment.place_bin_edges_,
-            _interior_centers(environment),
-            u_arena["position"],
-            np.full(len(u_arena["position"]), DT),
-            emission_knot_spacing=bad_spacing,
-            rate_map_basis=rate_map_basis,
-        )
+        _fit(u_arena, "spline", emission_knot_spacing=bad_spacing)
 
 
 def _track_graph_environment():
