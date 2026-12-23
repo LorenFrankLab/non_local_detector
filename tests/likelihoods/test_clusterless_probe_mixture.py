@@ -267,8 +267,6 @@ def _one_electrode_e_step(
     unscorable spikes. ``full_rank`` picks the density form; by default the
     one a fit uses for the mixture.
     """
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
         _electrode_e_step,
@@ -748,8 +746,6 @@ def test_device_full_support_mark_m_step_matches_the_host_m_step(
     2e8 next to others of 1 to 50: the eigenvalues agree to float64 rounding
     of the largest. (Float32 moments and eigendecomposition resolve them
     only to about 20: they moved them by up to 15, the smallest 4.5-fold.)"""
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
         _device_m_step_batch,
@@ -857,8 +853,6 @@ def test_device_mark_m_step_of_a_padded_batch_matches_each_electrode(
     5 channels with a padding slot on its padding channel, and its sums are
     the E-step's on its marks padded with zero: it comes back on its own 4
     channels."""
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
         _device_m_step_batch,
@@ -1047,8 +1041,6 @@ def test_device_local_support_mark_m_step_matches_the_host_m_step(
     (covariance entries up to about 1e13): float64 still resolves the
     singular covariance's zero eigenvalue (off the channel axes) to about
     3e-3, well under the floor, which a larger scale would not."""
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_parameters,
         _device_m_step_batch,
@@ -1188,11 +1180,8 @@ def test_batched_e_step_matches_a_per_electrode_reference():
     scored by the Woodbury densities while the others use the full-rank
     ones in the per-electrode calls; the statistics call scores every
     block by the Woodbury densities."""
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_columns,
-        _batch_e_step_statistics,
         _batch_log_rates,
         _batch_parameters,
         _BatchShape,
@@ -1203,6 +1192,7 @@ def test_batched_e_step_matches_a_per_electrode_reference():
         _electrode_inputs,
         _ElectrodeEvents,
         _full_rank_projection,
+        _median_marks,
         _orthonormal_bases,
         _spike_batch,
         _weighted_full_support_moments,
@@ -1304,20 +1294,15 @@ def test_batched_e_step_matches_a_per_electrode_reference():
             _BatchShape(
                 len(electrodes), sum(layout.n_blocks), layout.block, n_ch, n_padded
             ),
+            _median_marks([values[0] for values in electrodes]),
         )
         assert statistics_spikes.marks.dtype == jnp.float64
 
+        log_rates = _batch_log_rates(rates, columns)
+
         def statistics_of(batch):
-            return jax.device_get(
-                _batch_e_step_statistics(
-                    batch,
-                    parameters,
-                    _batch_log_rates(rates, columns),
-                    count_layout,
-                    all_full_support=True,
-                    full_rank=False,
-                    tail_df=None,
-                )
+            return _batch_statistics(
+                batch, count_layout, parameters, log_rates, mixtures
             )
 
         statistics = statistics_of(statistics_spikes)
@@ -1504,8 +1489,6 @@ def test_cell_count_matrix_joins_device_counts_on_the_device():
     matrix, joined on their device without a read-back. The electrodes'
     padded widths differ, as electrodes of different batches' may."""
     import types
-
-    import jax
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _ElectrodeStatistics,
@@ -2869,8 +2852,6 @@ def test_tiles_of_one_size_share_a_compiled_initial_fit_on_an_accelerator(
     accelerator every tile's fit is compiled for the electrode's count, and
     for the shared contact count (the widest tile's), so the tiles share one
     compiled fit, and the merged initial mixture changes only by rounding."""
-    import jax
-
     from non_local_detector.likelihoods import clusterless_mark_glm
 
     variational_fit = clusterless_mark_glm._fit_variational_mixture
@@ -3083,6 +3064,7 @@ def _statistics_batch(
             n_channels,
             n_components,
         ),
+        cpm._median_marks([values[0] for values in electrodes]),
     )
     own = [m.n_components for m in mixtures]
     rates = np.random.default_rng(0).uniform(0.5, 30.0, (n_cells, sum(own)))
@@ -3112,7 +3094,6 @@ def _batch_statistics(spikes, count_layout, parameters, log_rates, mixtures):
                 count_layout,
                 all_full_support=all(m.all_full_support for m in mixtures),
                 full_rank=False,
-                tail_df=None,
             )
         )
 
@@ -3203,6 +3184,17 @@ def _support_sums_from_responsibilities(
         n_channels=n_channels or marks.shape[1],
     )
     return mass, first, scatter
+
+
+def _scatter_rounding_bound(squared_offset, about_mean, mass):
+    """64 times the documented rounding scale of a scatter moved to its new mean.
+
+    ``eps (1 + |m - c|^2 / sigma^2)`` of each component's scatter trace
+    ``about_mean`` about its mean ``m``, with ``squared_offset`` its
+    ``|m - c|^2`` from the centre and ``sigma^2`` the trace over the mass.
+    """
+    eps = np.finfo(np.float64).eps
+    return 64 * eps * (1.0 + squared_offset / (about_mean / mass)) * about_mean
 
 
 def _scatter_test_mixture(support_indices, support_mask, means=None):
@@ -3304,8 +3296,12 @@ def _cell_counts_reference(values, n_cells):
     return counts
 
 
-def _local_test_supports(rng, n_ch, n_comp):
-    """Supports of 3 slots, the third a padding slot for the first component."""
+def _test_supports(rng, supports, n_ch, n_comp):
+    """Every channel, permuted, or local supports of 3 slots, the third a
+    padding slot for the first component."""
+    if supports == "full":
+        permuted = [rng.permutation(n_ch) for _ in range(n_comp)]
+        return np.array(permuted), np.ones((n_comp, n_ch), dtype=bool)
     support_indices = np.stack(
         [np.sort(rng.choice(n_ch, 3, replace=False)) for _ in range(n_comp)]
     )
@@ -3343,29 +3339,24 @@ def test_batched_e_step_sums_match_a_two_pass_reference_per_electrode(
     batch are a NumPy computation's of the same share-weighted float32
     responsibilities: the position-cell counts and masses, the first
     moments, and the scatter by two passes about each component's own mean.
-    The batch takes full-support components' channel-pair products about
-    their electrode's median mark (in their own support order, also padded to
-    more channels), and components on local supports (one with a padding
-    slot) about their current means, here their new means moved by 0.5 on
-    every channel, as EM's last step would; then each moves its scatter to
-    the new means. Each electrode's marks lie 1e4 from the last's, so a
-    centre of another electrode's would round far more. The spikes fill blocks raggedly (each electrode's last
-    one partly, then empty blocks: 67 filled of 80 for three electrodes in
-    chunks of 16), some have zero shares, and the padding components get no
-    mass. The counts, masses and first moments agree to float64 rounding;
-    each component's scatter entries to 1e-12 of its weighted second
-    moment on its support about its centre, the scale of the rounding of
-    moving it."""
+    The batch takes full-support components' channel-pair products about their
+    electrode's median mark (in their own support order, also padded to more
+    channels), and components on local supports (one with a padding slot) about
+    their current means, here their new means moved by 0.5 on every channel, as EM's
+    last step would; then each moves its scatter to the new means. Each electrode's
+    marks lie 1e4 from the last's, so a centre of another electrode's would round
+    far more. The spikes fill blocks raggedly (each electrode's last one partly,
+    then empty blocks: 67 filled of 80 for three electrodes in chunks of 16), some
+    have zero shares, and the padding components get no mass. The counts, masses and
+    first moments agree to float64 rounding; each component's scatter entries to
+    1e-12 of its weighted second moment on its support about its centre, the scale
+    of the rounding of moving it."""
     rng = np.random.default_rng(5)
     n_ch, n_comp = 6, 4
     n_cells = 7
     electrodes, mixtures, references = [], [], []
     for e, n in enumerate(n_spikes):
-        if supports == "local":
-            support_indices, support_mask = _local_test_supports(rng, n_ch, n_comp)
-        else:
-            support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
-            support_mask = np.ones((n_comp, n_ch), dtype=bool)
+        support_indices, support_mask = _test_supports(rng, supports, n_ch, n_comp)
         # Each electrode's marks 1e4 from the last's: a centre of another
         # electrode's would cost about 1e7 times its scatter's epsilon.
         centers = rng.normal(300.0 + 1e4 * e, 20.0, (n_comp, n_ch))
@@ -3415,14 +3406,12 @@ def test_batched_e_step_sums_match_a_two_pass_reference_per_electrode(
         )
         np.testing.assert_array_equal(first[n_comp:], 0.0)
         np.testing.assert_array_equal(first[:, n_ch:], 0.0)
-        for k in range(n_comp):
-            np.testing.assert_allclose(
-                scatter[k],
-                scatter_ref[k],
-                rtol=0,
-                atol=SCATTER_ATOL_OF_SECOND_MOMENT * scale[k],
-                err_msg=str(k),
-            )
+        assert_within(
+            scatter[:n_comp],
+            scatter_ref,
+            rtol=0,
+            atol=SCATTER_ATOL_OF_SECOND_MOMENT * scale[:, None, None],
+        )
         np.testing.assert_array_equal(scatter[n_comp:], 0.0)
         # Padding slots, the local one and those past the mixture's channels.
         np.testing.assert_array_equal(
@@ -3445,11 +3434,7 @@ def _batch_electrodes(rng, n_spikes, n_cells, supports="full", n_channels=6):
     n_ch, n_comp = n_channels, 3
     electrodes, mixtures = [], []
     for n in n_spikes:
-        if supports == "local":
-            support_indices, support_mask = _local_test_supports(rng, n_ch, n_comp)
-        else:
-            support_indices = np.array([rng.permutation(n_ch) for _ in range(n_comp)])
-            support_mask = np.ones((n_comp, n_ch), dtype=bool)
+        support_indices, support_mask = _test_supports(rng, supports, n_ch, n_comp)
         centers = rng.normal(0.0, 4.0, (n_comp, n_ch))
         values, _ = _scatter_inputs(rng, n, centers, 1.0, n_comp, n_cells)
         means = np.take_along_axis(centers, support_indices, axis=1) * support_mask
@@ -3537,11 +3522,12 @@ def test_batched_e_step_padding_electrodes_and_blocks_change_nothing(
 
 @pytest.mark.parametrize("rate", [np.inf, np.nan])
 def test_batched_e_step_rows_of_no_share_add_nothing_whatever_their_rate(rate):
-    """A row of an E-step block with no share adds nothing to the sums, even
-    where its responsibilities are not finite: here no spike visits
-    position cell 0, which the padding rows index, and a non-finite rate of
-    the first component there leaves every electrode's log likelihood,
-    counts, masses and sums as they are with a finite one."""
+    """A row whose signal is not finite gets no responsibility, so a row of an E-step
+    block with no share adds nothing to the sums even where a rate at its cell is
+    infinite or NaN: here no spike visits position cell 0, which the padding rows
+    index, and a non-finite rate of the first component there leaves every
+    electrode's log likelihood, counts, masses and sums as they are with a finite
+    one."""
     n_cells = 9
     electrodes, mixtures = _batch_electrodes(
         np.random.default_rng(3), (300, 700), n_cells, n_channels=4
@@ -3685,7 +3671,6 @@ def test_batched_e_step_compiled_workspace_is_within_its_budget(
                 layout,
                 all_full_support=full,
                 full_rank=full,
-                tail_df=None,
             )
 
     call = lowered()
@@ -3811,17 +3796,11 @@ def test_one_pass_scatter_far_from_the_pivot_stays_within_its_rounding_scale(
         marks, gamma, mixture, n_ch, np.zeros((n_comp, n_ch))
     )
     np.testing.assert_array_equal(pivot, np.median(marks, axis=0).astype(np.float32))
-    spread = about_mean / mass[:n_comp]
+    new_means = first_ref / mass[:n_comp, None]
 
     def rounding_bound(centre):
-        """64 times the documented rounding scale of a one pass about ``centre``."""
-        offset = first_ref / mass[:n_comp, None] - centre
-        return (
-            64
-            * np.finfo(np.float64).eps
-            * (1.0 + np.sum(offset**2, axis=1) / spread)
-            * about_mean
-        )
+        squared_offset = np.sum((new_means - centre) ** 2, axis=1)
+        return _scatter_rounding_bound(squared_offset, about_mean, mass[:n_comp])
 
     # Not a named bound: the one-pass forms round the far component's scatter
     # by 2e-4 to 4e-4 of its largest entry (about 6e-6) here, on a CPU, device
@@ -3887,7 +3866,6 @@ def test_scatter_of_a_component_of_less_than_one_spike_of_mass(
     marks[:3] += 7.0
     left_share = np.ones(n_spikes)
     right_share = np.zeros(n_spikes)
-    cells = np.zeros(n_spikes, dtype=np.int64)
     gamma = left_share[:, None] * resp.astype(np.float64)
     centres = (
         np.take_along_axis(np.full((2, n_ch), 39.0), support_indices, axis=1)
@@ -3895,10 +3873,14 @@ def test_scatter_of_a_component_of_less_than_one_spike_of_mass(
     )
     mixture = _scatter_test_mixture(support_indices, support_mask, centres)
 
-    ((_, mass, _, scatter, _),) = _sums_from_responsibilities(
+    mass, _, scatter = _support_sums_from_responsibilities(
         patch_and_retrace,
-        [(marks, cells, cells, left_share, right_share, resp, resp)],
-        [mixture],
+        marks,
+        left_share,
+        right_share,
+        resp,
+        resp,
+        mixture,
         n_components=4,
         block=256,
     )
@@ -3946,7 +3928,6 @@ def test_local_scatter_stays_within_its_rounding_scale(case, patch_and_retrace):
     n_spikes = len(marks)
     resp = np.repeat(np.eye(n_comp, dtype=np.float32), counts, axis=0)
     left_share = rng.uniform(0.2, 1.0, n_spikes)
-    cells = np.zeros(n_spikes, dtype=np.int64)
     gamma = left_share[:, None] * resp
     own_means = (gamma.T @ marks / gamma.sum(axis=0)[:, None])[
         np.arange(n_comp)[:, None], support_indices
@@ -3954,10 +3935,14 @@ def test_local_scatter_stays_within_its_rounding_scale(case, patch_and_retrace):
     centres = own_means + shift
     mixture = _scatter_test_mixture(support_indices, support_mask, centres)
 
-    ((_, mass, _, scatter, _),) = _sums_from_responsibilities(
+    mass, _, scatter = _support_sums_from_responsibilities(
         patch_and_retrace,
-        [(marks, cells, cells, left_share, np.zeros(n_spikes), resp, resp)],
-        [mixture],
+        marks,
+        left_share,
+        np.zeros(n_spikes),
+        resp,
+        resp,
+        mixture,
         n_components=4,
         block=block,
     )
@@ -3967,22 +3952,16 @@ def test_local_scatter_stays_within_its_rounding_scale(case, patch_and_retrace):
     )
     eps = np.finfo(np.float64).eps
     if case == "far from the current means":
-        offset = np.sum(
-            (
-                first_ref[np.arange(n_comp)[:, None], support_indices]
-                / mass[:n_comp, None]
-                - centres
-            )
-            ** 2,
-            axis=1,
+        new_means = (
+            first_ref[np.arange(n_comp)[:, None], support_indices] / mass[:n_comp, None]
         )
+        squared_offset = np.sum((new_means - centres) ** 2, axis=1)
     else:
-        offset = 3 * 0.5**2
+        squared_offset = 3 * 0.5**2
     # Not a named bound, as in the one-pass test above: the documented
     # rounding scale, with a margin of 64.
-    bound = 64 * eps * (1.0 + offset / (about_mean / mass[:n_comp])) * about_mean
-    for k in range(n_comp):
-        np.testing.assert_allclose(scatter[k], scatter_ref[k], rtol=0, atol=bound[k])
+    bound = _scatter_rounding_bound(squared_offset, about_mean, mass[:n_comp])
+    assert_within(scatter[:n_comp], scatter_ref, rtol=0, atol=bound[:, None, None])
     if case == "far from the current means":
         assert bound[1] > 1e11 * eps * about_mean[1]
         assert bound[1] < 0.1 * np.abs(scatter_ref[1]).max()
@@ -4265,24 +4244,22 @@ def test_fit_with_device_statistics_matches_the_host_fit(
     monkeypatch,
     em_runs,
 ):
-    """With Gaussian components whose mark M-step needs only sums over the
-    spikes, the E-step on an accelerator (forced on the CPU) returns the
-    M-step's sums and the M-step runs from them: the responsibilities are
-    not read back, the host keeps no whitened marks, and after five EM
-    iterations the fit is the host fit to within one float32 rounding step of
-    each array's largest value, and the training log likelihood to float32
-    rounding (``REGROUPED_FLOAT32``). The two routes score the spikes in
-    different compiled programs (the device route a chunk of blocks per loop
-    iteration, as in production), whose float32 responsibilities and block
-    log likelihoods can differ in the last bit; from the same
-    responsibilities the sums give the host M-step to float64 rounding (the
-    tests above). Full-covariance components on local
-    supports with measured noise, on full supports with or without it, and
-    runs that mix the two (also with measured noise on the local shank
-    only, whose batch keeps its noise variance and a floor of 1 while the
-    full-support batch resets it and floors at ``mark_reg_covar``) take the
-    device mark M-step from the float64 sums; low-rank components, which span all channels, with or without
-    measured noise, take the host M-step from them."""
+    """With Gaussian components whose mark M-step needs only sums over the spikes, the
+    E-step on an accelerator (forced on the CPU) returns the M-step's sums and the
+    M-step runs from them: the responsibilities are not read back, the host keeps no
+    whitened marks, and after five EM iterations the fit is the host fit to within
+    one float32 rounding step of each array's largest value, and the training log
+    likelihood to float32 rounding (``REGROUPED_FLOAT32``). The two routes score the
+    spikes in different compiled programs (the device route a chunk of blocks per
+    loop iteration, as in production), whose float32 responsibilities and block log
+    likelihoods can differ in the last bit; from the same responsibilities the sums
+    give the host M-step to float64 rounding (the tests above). Full-covariance
+    components on local supports with measured noise, on full supports with or
+    without it, and runs that mix the two (also with measured noise on the local
+    shank only, whose batch keeps its noise variance and a floor of 1 while the
+    full-support batch resets it and floors at ``mark_reg_covar``) take the device
+    mark M-step from the float64 sums; low-rank components, which span all channels,
+    with or without measured noise, take the host M-step from them."""
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     # The reference takes the host M-step also where the spikes are on an
@@ -4492,8 +4469,6 @@ def test_local_support_electrodes_of_similar_shape_share_compiled_e_steps():
     one call. Each electrode's responsibilities and log likelihood are those
     of a call on its own unpadded arrays, up to float32 rounding of the sums
     over the channels."""
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_columns,
         _batch_log_rates,
@@ -4621,8 +4596,6 @@ def test_full_support_electrodes_of_different_channel_counts_share_compiled_e_st
     of the sums over the channels, in each density form: the single-product
     form for full-rank components, the Woodbury form for factor-rank and
     heavy-tailed ones."""
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_columns,
         _batch_log_rates,
@@ -4771,8 +4744,6 @@ def test_local_support_e_step_by_projection_matches_the_woodbury_e_step(mark_sca
     gets no responsibility either way. ``mark_scale`` 0.02 puts the marks near zero,
     where a padding component (mean 0, identity covariance) would take
     responsibility if it were scored."""
-    import jax
-
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
         _batch_columns,
         _batch_log_rates,
@@ -5202,7 +5173,7 @@ def test_device_statistics_batch_pads_to_the_runs_largest_padded_component_count
     monkeypatch.setattr(cpm._EMRun, "_start_batches", recording_start_batches)
     cpm._batch_e_step_statistics.clear_cache()
     _fit_separated_clusters((9, 3, 2), n_mark_components=12, em_validation_blocks=2)
-    runs = list({id(run): run for run in em_runs}.values())
+    runs = list(dict.fromkeys(em_runs))
     assert all(run._device_statistics for run in runs)
     # The case: the runs' own largest counts pad to different tile counts.
     assert sorted(started.values()) == [8, 9, 9]
@@ -5328,7 +5299,7 @@ def test_device_statistics_fit_matches_the_host_fit_across_batch_layouts(
         )
         first_run = len(em_runs)
         fits[device] = fit()
-        runs = list({id(run): run for run in em_runs[first_run:]}.values())
+        runs = list(dict.fromkeys(em_runs[first_run:]))
         assert all(run._device_statistics == device for run in runs)
     batches = [[batch.fit_indices for batch in run.batches] for run in runs]
     expected = {
@@ -5681,7 +5652,7 @@ def test_device_statistics_e_steps_of_every_run_share_one_compiled_call(
     cpm._batch_e_step_statistics.clear_cache()
     shared = _fit_full_support_electrodes(channels, **options)
     assert cpm._batch_e_step_statistics._cache_size() == 1
-    runs = list({id(run): run for run in em_runs}.values())
+    runs = list(dict.fromkeys(em_runs))
     assert all(run._device_statistics for run in runs)
     assert sorted(
         tuple(layout.n_blocks) for run in runs for layout in run._layouts
@@ -5846,7 +5817,7 @@ def test_device_statistics_runs_share_the_block_rows_of_their_largest_electrode(
         em_validation_blocks=2,
         n_em_iterations=1,
     )
-    runs = list({id(run): run for run in em_runs}.values())
+    runs = list(dict.fromkeys(em_runs))
     assert all(run._device_statistics for run in runs)
     layouts = [layout for run in runs for layout in run._layouts]
     assert sorted(cpm._batch_block(layout.n_spikes) for layout in layouts) == [
@@ -5910,8 +5881,6 @@ def test_cpu_training_e_steps_score_each_electrode_in_its_own_blocks(
     E-step. (The fit is the padded one exactly: the host M-step case of
     ``test_training_e_steps_of_electrodes_of_different_sizes_share_one_compiled_call``,
     whose unpadded fit takes the same path as this one.)"""
-    import jax
-
     from non_local_detector.likelihoods import clusterless_probe_mixture as cpm
 
     monkeypatch.setattr(cpm, "_E_STEP_BLOCK", 64)
