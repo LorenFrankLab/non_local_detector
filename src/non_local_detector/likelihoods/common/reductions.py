@@ -200,12 +200,17 @@ def deterministic_segment_sum(
     return _scatter_add_segment_totals(jnp.zeros(shape, values.dtype), sums, targets)
 
 
-def _reduces_sequentially(values: jax.Array) -> bool | None:
+def _reduces_sequentially(values: jax.Array, *operands: Any) -> bool | None:
     """Whether ``values`` live on CPU, where XLA scatter adds updates in order.
 
-    None for traced values, whose platform is only known when they are lowered.
+    None inside a program being compiled, whose platform is only known when it
+    is lowered: some operand is traced, or ``jit`` captured them all. ``jit``
+    compiles operations on captured arrays too, so a new constant is traced
+    there.
     """
-    if isinstance(values, jax.core.Tracer):
+    if any(
+        isinstance(operand, jax.core.Tracer) for operand in (values, *operands)
+    ) or isinstance(jnp.zeros(()), jax.core.Tracer):
         return None
     return all(device.platform == "cpu" for device in values.devices())
 
@@ -218,10 +223,10 @@ def reduce_by_platform(
 ) -> jax.Array:
     """Reduce ``values`` by one function on CPU and by another elsewhere.
 
-    Concrete values are reduced for the devices that hold them. Traced values
-    are reduced for the platform their program is compiled for, which can
-    differ from JAX's default backend (``jax.default_device``, or arguments
-    committed to a device); the compiled program holds only that branch.
+    Outside a compiled function, values are reduced for the devices that hold
+    them. Inside one, they are reduced for the platform the program is compiled
+    for, wherever captured arrays live and whatever JAX's default backend is;
+    the compiled program holds only that branch.
 
     Parameters
     ----------
@@ -229,7 +234,7 @@ def reduce_by_platform(
         ``f(values, *operands)`` for the CPU, and for every other platform.
         Both must return the same shape and dtype.
     values : jax.Array, shape (n, ...)
-        Values to reduce; where they live chooses the function.
+        Values to reduce.
     *operands : array-like
         The functions' other arguments.
 
@@ -238,7 +243,7 @@ def reduce_by_platform(
     reduced : jax.Array
         The chosen function's result.
     """
-    on_cpu = _reduces_sequentially(values)
+    on_cpu = _reduces_sequentially(values, *operands)
     if on_cpu is None:
         return cast(
             jax.Array,

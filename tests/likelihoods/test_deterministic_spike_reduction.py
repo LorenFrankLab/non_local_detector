@@ -518,22 +518,31 @@ def test_traced_reduction_on_the_cpu_ignores_the_default_backend(name, use_backe
     np.testing.assert_array_equal(actual, ordered_reference(values, ids, 6))
 
 
+@pytest.mark.parametrize(
+    "traced", [("output", "values", "ids"), ("ids",), ("output",), ()]
+)
 @pytest.mark.parametrize("name", REDUCTIONS)
-def test_traced_reduction_for_a_gpu_has_no_accumulating_scatter(name, use_backend):
+def test_reduction_compiled_for_a_gpu_has_no_accumulating_scatter(
+    name, traced, use_backend
+):
     """Compiled for a GPU in a process whose default backend is the CPU, a
     reduction still avoids scatters that add several values to one element,
-    which a GPU applies in an order that changes from call to call."""
+    which a GPU applies in an order that changes from call to call. The arrays
+    that are not ``traced`` arguments are CPU arrays the function captures."""
     use_backend("cpu")
-    arrays = (
-        jax.ShapeDtypeStruct((6, 4), jnp.float32),
-        jax.ShapeDtypeStruct((500, 4), jnp.float32),
-        jax.ShapeDtypeStruct((500,), jnp.int32),
-    )
+    arrays = {
+        "output": jnp.zeros((6, 4), jnp.float32),
+        "values": jnp.ones((500, 4), jnp.float32),
+        "ids": jnp.arange(500, dtype=jnp.int32) % 6,
+    }
+
+    def reduce(arguments):
+        return _reduce(name, **{**arrays, **arguments})
 
     def scatters(platform):
-        exported = jax.export.export(
-            jax.jit(lambda *arrays: _reduce(name, *arrays)), platforms=[platform]
-        )(*arrays)
+        exported = jax.export.export(jax.jit(reduce), platforms=[platform])(
+            {argument: arrays[argument] for argument in traced}
+        )
         return [
             line
             for line in exported.mlir_module().splitlines()

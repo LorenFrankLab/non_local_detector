@@ -186,7 +186,9 @@ def reduction_path(request, monkeypatch):
     ``pytest_runtest_teardown``) instead of each clearing every JAX cache.
     """
     if request.param == _SEGMENTED_SCAN:
-        monkeypatch.setattr(reductions, "_reduces_sequentially", lambda values: False)
+        monkeypatch.setattr(
+            reductions, "_reduces_sequentially", lambda *operands: False
+        )
         _retrace_under(_SEGMENTED_SCAN)
     return request.param
 
