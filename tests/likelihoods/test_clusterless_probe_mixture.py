@@ -2069,19 +2069,21 @@ def test_orthonormal_bases_must_span_their_supports():
     np.testing.assert_array_equal(flags, [True, False, False, False])
 
 
-def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
+@pytest.mark.parametrize("tail_df", [None, 4.0])
+def test_silent_channel_update_maximizes_expected_complete_data_likelihood(tail_df):
     """The background mean and the noise variance of a channel no component
     covers maximize the expected complete-data log likelihood when part of each
     spike belongs to the background ``beta q(m)``, which does not depend on
     them: only the component responsibilities of components that leave a
-    channel off their support weigh that channel's marks."""
-    from dataclasses import replace
-
+    channel off their support weigh that channel's marks. With heavy tails,
+    each of those marks has its own latent scale, whose posterior is taken
+    under the previous mixture."""
     from scipy.optimize import minimize
+    from scipy.special import logsumexp
 
     from non_local_detector.likelihoods.clusterless_probe_mixture import (
-        _log_component_density_whitened,
         _mark_m_step,
+        _tail_scale_quadrature,
     )
 
     rng = np.random.default_rng(7)
@@ -2101,6 +2103,7 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
         log_det_whitener=0.0,
         contact_positions=None,
         component_peak_channels=np.array([0, 2], dtype=np.int32),
+        tail_df=tail_df,
     )
     marks = rng.normal(3.0, 3.0, size=(n_spikes, n_ch))
     # Responsibilities of the two components; the rest of each spike, on
@@ -2118,16 +2121,31 @@ def test_silent_channel_update_maximizes_expected_complete_data_likelihood():
         mark_reg_covar=1e-6,
     )
 
-    def negative_expected_log_likelihood(params: np.ndarray) -> float:
-        candidate = replace(
-            previous,
-            background_mean=params[:n_ch],
-            noise_variance=np.concatenate(
-                [previous.noise_variance[:4], np.exp(params[n_ch:])]
-            ),
+    log_scale_weights, scales = (
+        (np.zeros(1), np.ones(1))
+        if tail_df is None
+        else _tail_scale_quadrature(tail_df)
+    )
+
+    def log_density(mean: np.ndarray, variance: np.ndarray) -> np.ndarray:
+        """Of each mark under each latent scale, shape (n_spikes, n_ch, n_scales)."""
+        return norm.logpdf(
+            marks[:, :, None], mean[:, None], np.sqrt(variance[:, None] / scales)
         )
-        log_density = _log_component_density_whitened(candidate, marks)
-        return -float(np.sum(gamma * log_density) / np.sum(gamma))
+
+    is_off_support = np.array([[0, 0, 1, 1, 1], [1, 1, 0, 0, 1]])
+    log_joint = log_scale_weights + log_density(
+        previous.background_mean, previous.noise_variance
+    )
+    gamma_scales = (gamma @ is_off_support)[:, :, None] * np.exp(
+        log_joint - logsumexp(log_joint, axis=2, keepdims=True)
+    )
+
+    def negative_expected_log_likelihood(params: np.ndarray) -> float:
+        variance = np.append(previous.noise_variance[:4], np.exp(params[n_ch]))
+        return -float(
+            np.sum(gamma_scales * log_density(params[:n_ch], variance)) / np.sum(gamma)
+        )
 
     best = minimize(
         negative_expected_log_likelihood,
